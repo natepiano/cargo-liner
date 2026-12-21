@@ -57,8 +57,10 @@ impl WithdrawalReason {
 
 #[derive(Serialize)]
 struct WithdrawnFinding {
-    finding_id: String,
-    reason:     WithdrawalReason,
+    #[serde(skip)]
+    build_ticket: String,
+    finding_id:   String,
+    reason:       WithdrawalReason,
 }
 
 #[derive(Serialize)]
@@ -99,10 +101,7 @@ impl WithdrawalReply {
         };
         let candidates = candidate_pins(connection, catalog, pins, &synced_tip)?;
         let findings = DecisionRows::read_for_withdrawal(connection, &candidates)?.findings;
-        let mut judgments = match &synced_tip {
-            FindingSync::Recorded(tip) => Some(SupersedingJudgments::read(connection, tip)?),
-            FindingSync::NoSync => None,
-        };
+        let mut judgments = None;
         let mut reply = Self {
             schema:    WITHDRAWAL_REPLY_SCHEMA,
             observed:  ObservedLedger {
@@ -115,8 +114,12 @@ impl WithdrawalReply {
         for finding in findings {
             let rule = catalog.rule(rule_snapshot::base_rule(&finding.rule))?;
             let reason = if pins.current_text_matches(&finding.rule, &finding.rule_blob)? {
-                let Some(reader) = judgments.as_mut() else {
+                let FindingSync::Recorded(tip) = &reply.observed.synced_tip else {
                     continue;
+                };
+                let reader = match &mut judgments {
+                    Some(reader) => reader,
+                    slot @ None => slot.insert(SupersedingJudgments::read(connection, tip)?),
                 };
                 let NewerJudgment::Settled(judgment) =
                     reader.judge(source, pins, &finding, rule)?
@@ -141,6 +144,7 @@ impl WithdrawalReply {
         reason: WithdrawalReason,
     ) -> Result<(), LedgerReadFailure> {
         let superseded = WithdrawnFinding {
+            build_ticket: finding.build_ticket.clone(),
             finding_id: finding.id,
             reason,
         };
@@ -245,10 +249,9 @@ pub(crate) fn withdrawal_plan(db: &Connection, repo: &Path) -> Result<Value, Box
         &pins
     ))?;
     let mut obsolete = HashSet::new();
-    let mut owner = db.prepare("SELECT build_ticket FROM held_findings WHERE finding_id=?")?;
     for item in &proof.withdrawn {
         if matches!(item.reason, WithdrawalReason::RuleBodyChanged { .. }) {
-            obsolete.insert(owner.query_row([&item.finding_id], |row| row.get::<_, String>(0))?);
+            obsolete.insert(item.build_ticket.clone());
         }
     }
     let mut cancelled = Vec::new();
