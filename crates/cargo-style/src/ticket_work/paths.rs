@@ -9,10 +9,8 @@ use serde_json::json;
 use crate::finding_source::CommitResolution;
 use crate::finding_source::EntryKind;
 use crate::finding_source::FindingSource;
-use crate::finding_source::FindingSourceFailure;
-use crate::finding_source::NamingSearch;
-use crate::finding_source::SearchFiles;
 use crate::finding_source::TreeBlobs;
+use crate::footprint::TicketReservation;
 use crate::ledger_read::FindingEdit;
 use crate::rename_classifiers::RenameClassifiers;
 use crate::stage_times;
@@ -76,8 +74,16 @@ impl TicketPaths {
             } => {
                 let mut source =
                     FindingSource::open(&self.repo).map_err(|error| error.to_string())?;
-                return references(&mut source, &commits, &names, attributes)
-                    .map_err(|error| error.to_string());
+                let mut paths = BTreeSet::new();
+                TicketReservation::extend_paths(
+                    &mut source,
+                    commits.iter().map(String::as_str),
+                    &names,
+                    attributes,
+                    &mut paths,
+                )
+                .map_err(|error| error.to_string())?;
+                return Ok(json!({"paths":paths}));
             },
         };
         if paths.is_empty() {
@@ -111,36 +117,4 @@ impl TicketPaths {
         });
         Ok(json!({"new":new,"existing":existing}))
     }
-}
-
-fn references(
-    source: &mut FindingSource<'_>,
-    commits: &[String],
-    names: &[String],
-    attributes: bool,
-) -> Result<Value, FindingSourceFailure> {
-    let mut paths = BTreeSet::new();
-    for commit in commits {
-        for name in names {
-            paths.extend(
-                source
-                    .paths_naming(
-                        commit,
-                        name,
-                        NamingSearch::Footprint(SearchFiles::RustAndMarkdown),
-                    )?
-                    .iter()
-                    .cloned(),
-            );
-        }
-        if attributes {
-            paths.extend(
-                source
-                    .paths_naming(commit, "path", NamingSearch::Footprint(SearchFiles::Rust))?
-                    .iter()
-                    .cloned(),
-            );
-        }
-    }
-    Ok(json!({"paths":paths}))
 }

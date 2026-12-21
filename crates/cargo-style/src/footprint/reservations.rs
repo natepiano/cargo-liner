@@ -206,13 +206,23 @@ impl TicketReservation {
         commits: impl IntoIterator<Item = &'a str>,
         paths: &mut HashSet<String>,
     ) -> Result<(), FindingSourceFailure> {
+        Self::extend_paths(source, commits, &self.names, self.attributes.into(), paths)
+    }
+
+    pub(crate) fn extend_paths<'a>(
+        source: &mut FindingSource<'_>,
+        commits: impl IntoIterator<Item = &'a str>,
+        reference_names: &[String],
+        scan_attributes: bool,
+        paths: &mut impl Extend<String>,
+    ) -> Result<(), FindingSourceFailure> {
         let names = NamingSearch::Footprint(SearchFiles::RustAndMarkdown);
         let attributes = NamingSearch::Footprint(SearchFiles::Rust);
         for commit in commits {
-            for name in &self.names {
+            for name in reference_names {
                 paths.extend(source.paths_naming(commit, name, names)?.iter().cloned());
             }
-            if matches!(self.attributes, PathAttributes::Scan) {
+            if scan_attributes {
                 paths.extend(
                     source
                         .paths_naming(commit, "path", attributes)?
