@@ -308,13 +308,14 @@ fn rename_proofs(
             before: edit.before,
             after:  edit.after,
         };
-        let answer = rename_applied::applied_at(&change, &edit.path, &tip, &mut source)
-            .map_err(|error| FindingFailure::Applied {
+        let answer = rename_applied::applied_at(&change, &edit.path, &tip, &mut source).map_err(
+            |error| FindingFailure::Applied {
                 id: id.clone(),
                 path: edit.path,
                 tip,
                 source: Box::new(error),
-            })?;
+            },
+        )?;
         return Ok(json!({"applied":answer}));
     }
     let proof = FindingRequest::rename_proofs(&mut source, db, ids, policy, commit)?;

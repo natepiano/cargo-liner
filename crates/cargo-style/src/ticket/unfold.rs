@@ -9,7 +9,9 @@ use rusqlite::Connection;
 use serde_json::Value;
 use serde_json::json;
 
-pub(super) fn file_names() -> Result<Regex, regex::Error> { Regex::new(r"[A-Za-z0-9_./-]*[A-Za-z0-9_]\.rs\b") }
+pub(super) fn file_names() -> Result<Regex, regex::Error> {
+    Regex::new(r"[A-Za-z0-9_./-]*[A-Za-z0-9_]\.rs\b")
+}
 
 fn names(path: &str, name: &str) -> bool {
     path.strip_suffix(name)

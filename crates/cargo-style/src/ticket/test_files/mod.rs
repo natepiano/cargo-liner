@@ -86,7 +86,8 @@ pub(super) fn from_members(
         let Some(destination) = cache[&anchor].get(&path) else {
             continue;
         };
-        members.retain(|member| unfold::moves(&files, &member.description, &path, &destination.path));
+        members
+            .retain(|member| unfold::moves(&files, &member.description, &path, &destination.path));
         if let Some(first) = lead(&members) {
             let anchor = if first.anchor.is_empty() {
                 resolve(&mut source, "")?
