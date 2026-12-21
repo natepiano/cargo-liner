@@ -358,6 +358,10 @@ mod tests {
     use std::fs;
     use std::fs::File;
     use std::os::fd::AsFd;
+    use std::os::fd::AsRawFd;
+
+    use nix::sys::fanotify::MarkFlags;
+    use nix::sys::fanotify::MaskFlags;
 
     use super::WATCH_MASK;
     #[cfg(target_endian = "little")]
@@ -544,6 +548,44 @@ mod tests {
                 Change::Target(target, record) if *target == expected && record.parent == parent
                     && record.operation == operation && record.name == super::EventName::Named(name.to_owned())
             )), "{changes:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_hard_link_reports_a_create_and_a_change_without_a_parent() -> anyhow::Result<()> {
+        let path = tempfile::tempdir()?;
+        let folder = File::open(path.path())?;
+        let group = super::inode_mark(super::group()?, folder.as_fd(), WATCH_MASK)?;
+        let source = path.path().join("source");
+        fs::write(&source, [1; 8192])?;
+        let target = FileHandle::of(folder.as_fd(), c"source")?;
+        let parent = FileHandle::of_open(folder.as_fd())?;
+        let created = read_test_changes(&group)?;
+        let change = Change::LinkedFile(target, Operation::Change);
+        assert!(!created.contains(&change), "{created:?}");
+
+        // The file mark captures the change to the link count without a filesystem mark.
+        group.mark(
+            MarkFlags::FAN_MARK_ADD | MarkFlags::FAN_MARK_INODE,
+            MaskFlags::FAN_ATTRIB,
+            Some(folder.as_raw_fd()),
+            Some(c"source"),
+        )?;
+        fs::hard_link(source, path.path().join("second"))?;
+        let linked = read_test_changes(&group)?;
+        assert!(linked.contains(&change), "{linked:?}");
+        for (events, name) in [(&created, c"source"), (&linked, c"second")] {
+            let create = Change::Target(
+                target,
+                TargetChange {
+                    operation: Operation::Create,
+                    parent,
+                    name: EventName::Named(name.to_owned()),
+                    kind: TargetKind::File,
+                },
+            );
+            assert!(events.contains(&create), "{events:?}");
         }
         Ok(())
     }

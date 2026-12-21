@@ -2,6 +2,7 @@
 
 mod scan;
 mod schedule;
+mod single_names;
 mod tracked;
 mod worker;
 
