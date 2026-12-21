@@ -54,6 +54,7 @@ mod store;
 mod sync;
 #[path = "../../line_boundaries.rs"]
 mod unicode_tables;
+mod withdrawal;
 
 use std::ffi::c_char;
 use std::ffi::c_int;
