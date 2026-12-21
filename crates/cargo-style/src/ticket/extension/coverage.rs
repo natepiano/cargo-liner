@@ -1,6 +1,10 @@
 //! Select workspace lint runs in the ledger snapshot.
 
 use std::collections::BTreeSet;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::Path;
+use std::path::PathBuf;
 
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
@@ -14,7 +18,7 @@ use super::store::WriteError;
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Request {
-    Workspace(String),
+    Workspace(String, Option<[PathBuf; 2]>),
     Lint(String, String, String),
     History(Vec<[String; 2]>),
     Members {
@@ -29,7 +33,7 @@ pub(super) enum Request {
 impl Request {
     pub(super) fn read(self, db: &Connection) -> Result<Value, WriteError> {
         match self {
-            Self::Workspace(tree) => workspace(db, &tree),
+            Self::Workspace(tree, roots) => workspace(db, &tree, roots),
             Self::Members {
                 tip,
                 rust,
@@ -159,12 +163,34 @@ impl Membership {
 }
 
 // Keep the most recent run for each configuration of the requested tree.
-fn workspace(db: &Connection, tree: &str) -> Result<Value, WriteError> {
+// Use the catalog reader for any possible rule, member directory or read error.
+fn empty_directory(path: &Path) -> bool {
+    match fs::read_dir(path) {
+        Ok(mut entries) => entries.next().is_none(),
+        Err(error) => error.kind() == ErrorKind::NotFound,
+    }
+}
+
+fn workspace(
+    db: &Connection,
+    tree: &str,
+    roots: Option<[PathBuf; 2]>,
+) -> Result<Value, WriteError> {
     let (tip, revision): (String, i64) = db.query_row(
         "SELECT tip,revision FROM sync,ledger_revision WHERE sync.id=1 AND ledger_revision.id=1",
         [],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
+    if let Some([global, checkout]) = roots
+        && empty_directory(&global.join("rust"))
+        && empty_directory(&checkout.join("docs"))
+    {
+        return Ok(json!({"report": {
+            "ledger_revision": {"revision": revision},
+            "rules": [],
+            "result": {"rules": [], "cells": []}
+        }}));
+    }
     let mut tools = db.prepare("SELECT DISTINCT tool FROM lint_runs WHERE scope='workspace'")?;
     let seen = tools
         .query_map([], |row| row.get::<_, String>(0))?

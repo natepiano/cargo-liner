@@ -215,6 +215,41 @@ fn need(db: &Connection, identity: &str, path: &str) -> Result<Value, WriteError
     Ok(json!([blocked, unit, plan]))
 }
 
+// At the style tip the ticket has no private edits. Reuse only an exact source plan.
+fn at_style_tip(db: &Connection, id: &str) -> Result<Value, WriteError> {
+    let row = db
+        .query_row(
+            "SELECT t.base,t.files,r.plan FROM tickets t JOIN ticket_reservations r ON r.ticket=t.id
+             WHERE t.id=?1 AND t.kind IN ('read','listed') AND t.base<>'' AND t.state='assigned'
+             AND NOT EXISTS(SELECT 1 FROM ticket_predecessors WHERE ticket=?1 OR predecessor=?1)
+             AND NOT EXISTS(SELECT 1 FROM ticket_yields WHERE ticket=?1)
+             AND NOT EXISTS(SELECT 1 FROM ticket_widened_paths WHERE ticket=?1)",
+            [id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)),
+        )
+        .optional()?;
+    let Some((base, files, encoded)) = row else {
+        return Ok(Value::Null);
+    };
+    let files: Vec<String> = serde_json::from_str(&files)?;
+    let plan: PublicationPlan = serde_json::from_str(&encoded)?;
+    if !files.is_empty()
+        && plan.base == base
+        && plan.moves.is_empty()
+        && plan.names.is_empty()
+        && !plan.attributes
+        && plan.reservation.roots.is_empty()
+        && plan.reservation.paths
+            == files
+                .into_iter()
+                .map(|path| (path, "source".to_owned()))
+                .collect()
+    {
+        return Ok(Value::String(encoded));
+    }
+    Ok(Value::Null)
+}
+
 pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     match action {
         "decide-reservation-plan" => {
@@ -228,6 +263,10 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
                 Err("proposal needs repository data".into())
             })
             .map_err(|error| Refused(error.to_string()))
+        },
+        "decide-reservation-at-tip" => {
+            let [id]: [String; 1] = serde_json::from_str(request)?;
+            at_style_tip(db, &id)
         },
         "decide-reservation-widen" => {
             let (id, paths, reason): (String, Vec<String>, String) = serde_json::from_str(request)?;
