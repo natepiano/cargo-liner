@@ -14,6 +14,7 @@ use super::store::WriteError;
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Request {
+    Workspace(String),
     Lint(String, String, String),
     History(Vec<[String; 2]>),
     Members {
@@ -28,6 +29,7 @@ pub(super) enum Request {
 impl Request {
     pub(super) fn read(self, db: &Connection) -> Result<Value, WriteError> {
         match self {
+            Self::Workspace(tree) => workspace(db, &tree),
             Self::Members {
                 tip,
                 rust,
@@ -154,4 +156,34 @@ impl Membership {
         }
         selected.into_iter().collect()
     }
+}
+
+// Keep the most recent run for each configuration of the requested tree.
+fn workspace(db: &Connection, tree: &str) -> Result<Value, WriteError> {
+    let (tip, revision): (String, i64) = db.query_row(
+        "SELECT tip,revision FROM sync,ledger_revision WHERE sync.id=1 AND ledger_revision.id=1",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let mut tools = db.prepare("SELECT DISTINCT tool FROM lint_runs WHERE scope='workspace'")?;
+    let seen = tools
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut query = db.prepare(
+        "SELECT tool,config_hash,passed,diagnostics_json,rule_blobs_json
+         FROM lint_runs WHERE scope='workspace' AND tree=? ORDER BY id DESC LIMIT 17",
+    )?;
+    let mut rows = query.query([tree])?;
+    let mut runs = Vec::new();
+    while let Some(row) = rows.next()? {
+        if runs.len() == 16 {
+            return Ok(Value::Null);
+        }
+        let text = |index: usize| row.get::<_, String>(index);
+        runs.push(
+            json!({"tool":text(0)?,"config":text(1)?,"passed":row.get::<_,bool>(2)?,
+            "diagnostics":text(3)?,"pins":text(4)?}),
+        );
+    }
+    Ok(json!({"revision":revision,"commit":tip,"tree":tree,"seen":seen,"runs":runs}))
 }
