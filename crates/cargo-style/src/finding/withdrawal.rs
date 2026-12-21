@@ -122,7 +122,7 @@ impl WithdrawalReply {
                     Some(reader) => reader,
                     slot @ None => slot.insert(SupersedingJudgments::read(connection, tip)?),
                 };
-                let source = match source {
+                let source = match &mut *source {
                     Some(source) => source,
                     slot @ None => slot.insert(FindingSource::open(repo)?),
                 };
