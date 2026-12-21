@@ -31,11 +31,11 @@ mod tests {
     use super::retained_cache_usage_under;
     use crate::lint::CacheRetentionLimit;
     use crate::lint::history::records;
+    use crate::lint::latest_lint_record;
     use crate::lint::run::LintRun;
     use crate::lint::run::LintRunDuration;
     use crate::lint::run::LintRunFinishTime;
     use crate::lint::run::LintRunStatus;
-    use crate::lint::runtime;
 
     fn run(lint_run_status: LintRunStatus) -> LintRun {
         LintRun {
@@ -55,8 +55,12 @@ mod tests {
         let project_dir = tempfile::tempdir().expect("tempdir");
         let completed_lint_run = run(LintRunStatus::Passed);
 
-        runtime::write_latest_under(cache_dir.path(), project_dir.path(), &completed_lint_run)
-            .expect("write latest");
+        latest_lint_record::write_latest_under(
+            cache_dir.path(),
+            project_dir.path(),
+            &completed_lint_run,
+        )
+        .expect("write latest");
         records::append_history_under(
             cache_dir.path(),
             project_dir.path(),
