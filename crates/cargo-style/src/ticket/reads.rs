@@ -17,6 +17,7 @@ use super::bulk::Person;
 use super::bulk::Release;
 use super::candidates::Candidates;
 use super::fold::Member;
+use super::quiet;
 use super::recheck;
 use super::test_files;
 use super::yield_couplings;
@@ -65,6 +66,7 @@ enum Request {
     BulkRelease(Release),
     TicketRefuse(Person),
     Withdrawal,
+    QuietFollow(quiet::FollowInputs),
     Fold {
         id: Option<String>,
     },
@@ -218,6 +220,7 @@ fn read_snapshot(
             request.release()?.read(&tx, repo, true)?
         },
         ("checkpoint", Request::Withdrawal) => finding::withdrawal_plan(&tx, repo)?,
+        ("checkpoint", Request::QuietFollow(inputs)) => inputs.read(&tx, repo)?,
         ("checkpoint", Request::Fold { id }) => test_files::fold(&tx, repo, id.as_deref())?,
         ("checkpoint", Request::Unfold) => test_files::unfold(&tx)?,
         (
