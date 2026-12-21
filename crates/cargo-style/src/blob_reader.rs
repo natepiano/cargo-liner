@@ -100,7 +100,7 @@ impl BlobReader {
             return false;
         };
         self.has_stable_objects()
-            && id.to_string() == revision
+            && !revision.bytes().any(|byte| byte.is_ascii_uppercase())
             && during!(Stage::Git, || {
                 let repo = self.repository.to_thread_local();
                 id.kind() == repo.object_hash() && repo.find_commit(id).is_ok()
