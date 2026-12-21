@@ -22,38 +22,41 @@ pub(super) fn versions(db: &Connection) -> Result<Vec<(String, i64)>, WriteError
         .collect::<Result<_, _>>()?)
 }
 
+fn count_plan(db: &Connection, request: &str) -> Result<Value, WriteError> {
+    let (store, blobs, available): (String, Vec<String>, HashSet<String>) =
+        serde_json::from_str(request)?;
+    let mut query = db.prepare(
+        "SELECT line_count FROM refill_objects WHERE object_store=? AND object_id=?
+         AND reader_version=1 AND fact_kind='line_count' AND fact_key=''",
+    )?;
+    let mut counts = BTreeMap::new();
+    let mut required = Vec::new();
+    let mut missing = Vec::new();
+    let mut seen = HashSet::new();
+    for blob in &blobs {
+        if !seen.insert(blob) {
+            continue;
+        }
+        if let Some(count) = query
+            .query_row([&store, blob], |row| row.get::<_, i64>(0))
+            .optional()?
+        {
+            counts.insert(blob, count);
+            if available.contains(blob) {
+                continue;
+            }
+        } else {
+            missing.push(blob);
+        }
+        required.push(blob);
+    }
+    Ok(json!([counts, required, missing]))
+}
+
 pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     match action {
         "lookup-versions" => Ok(json!(versions(db)?)),
-        "lookup-ancestor" => {
-            let key: [String; 2] = serde_json::from_str(request)?;
-            Ok(json!(
-                db.query_row(
-                    "SELECT witness FROM refill_cell_ancestors
-                WHERE object_store=? AND judgment_commit=?",
-                    key,
-                    |row| row.get::<_, String>(0)
-                )
-                .optional()?
-            ))
-        },
-        "lookup-counts" => {
-            let (store, blobs): (String, Vec<String>) = serde_json::from_str(request)?;
-            let mut query = db.prepare(
-                "SELECT line_count FROM refill_objects WHERE object_store=? AND object_id=?
-                AND reader_version=1 AND fact_kind='line_count' AND fact_key=''",
-            )?;
-            let mut counts = BTreeMap::new();
-            for blob in blobs {
-                if let Some(count) = query
-                    .query_row([&store, &blob], |row| row.get::<_, i64>(0))
-                    .optional()?
-                {
-                    counts.insert(blob, count);
-                }
-            }
-            Ok(json!(counts))
-        },
+        "lookup-counts" => count_plan(db, request),
         "lookup-cell" => {
             let key: [String; 1] = serde_json::from_str(request)?;
             let row = db
@@ -312,6 +315,13 @@ pub(super) fn write(db: &Connection, action: &str, request: &str) -> Result<(), 
             }
         },
         "save-result" => {
+            if !db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='refill_results')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )? {
+                return Ok(());
+            }
             let values: [String; 3] = serde_json::from_str(request)?;
             db.execute(
                 "INSERT INTO refill_results(unit,at,outcome) VALUES (?,?,?)

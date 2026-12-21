@@ -8,6 +8,7 @@ use std::process::Command;
 use Failure::Refused;
 use rusqlite::Connection;
 use rusqlite::Error;
+use rusqlite::OptionalExtension;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
@@ -27,6 +28,7 @@ impl From<Error> for Failure {
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Request {
+    Ancestor { store: String, commit: String, tip: String },
     Changed {
         ticket: String,
         base:   String,
@@ -85,6 +87,7 @@ fn read(db: &Connection, repo: &str, request: Request) -> Result<Value, Failure>
         parents: HashMap::new(),
     };
     match request {
+        Request::Ancestor { store, commit, tip } => history.ancestor(db, &store, &commit, &tip),
         Request::Changed {
             ticket,
             base,
@@ -203,6 +206,26 @@ fn read(db: &Connection, repo: &str, request: Request) -> Result<Value, Failure>
 }
 
 impl History<'_> {
+    fn ancestor(&self, db: &Connection, store: &str, commit: &str, tip: &str) -> Result<Value, Failure> {
+        let witness = db.query_row(
+            "SELECT witness FROM refill_cell_ancestors WHERE object_store=? AND judgment_commit=?",
+            [store, commit], |row| row.get::<_, String>(0),
+        ).optional()?;
+        if let Some(saved) = &witness
+            && self.git(&["cat-file", "-e", commit]).is_ok()
+            && self.check_ancestor(saved, tip).unwrap_or(false)
+        {
+            return Ok(json!([true, null]));
+        }
+        let answer = self.check_ancestor(commit, tip)?;
+        let change = if answer {
+            json!(["save-ancestor", tip])
+        } else {
+            json!(witness.map(|saved| ("save-removal", saved)))
+        };
+        Ok(json!([answer, change]))
+    }
+
     fn style_tip(&self, db: &Connection) -> Result<String, Failure> {
         let branch: String = db.query_row("SELECT coalesce((SELECT style_branch FROM sync WHERE id=1),'')", [], |row| row.get(0))?;
         if branch.is_empty() {
