@@ -100,15 +100,21 @@ impl ReservationRequest {
         freed: HashSet<String>,
         word_class: NameWordClass,
     ) -> Result<Value, Box<dyn Error>> {
-        let saved: String = db.query_row(
-            "SELECT plan FROM ticket_reservations WHERE ticket=?",
-            [&id],
-            |row| row.get(0),
-        ).optional()?.ok_or_else(|| format!("{id}: missing saved reservation"))?;
+        let saved: String = db
+            .query_row(
+                "SELECT plan FROM ticket_reservations WHERE ticket=?",
+                [&id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| format!("{id}: missing saved reservation"))?;
         let previous = serde_json::from_str(&saved)?;
         Self {
             id,
-            change: Change::Update { previous, release: true },
+            change: Change::Update {
+                previous,
+                release: true,
+            },
             report: true,
             trees: None,
             checkpoint: None,
