@@ -1989,7 +1989,8 @@ const fn paused_git_wrapper() -> &'static str {
 should_pause() {
     case "$CARGO_BERTH_TEST_GIT_OBSERVATION" in
         unborn) grep -q incoming.rs .git/cargo-berth-bash.json ;;
-        claim)
+        failed-head) [ "$2" = cat-file ] && [ "$3" = "--batch-check=%(objectname) %(objecttype)" ] ;;
+        claim|failed-claim)
             [ "$2" = rev-parse ] && [ "$3" = HEAD ] &&
                 [ "$(grep -c acquire "${CARGO_BERTH_TEST_MUTATION_LOCK_READY_PATH}.acquisitions" 2>/dev/null)" = 2 ] ;;
         rev-parse) [ "$2" = rev-parse ] && [ "$3" = HEAD ] && grep -q incoming.rs .git/cargo-berth-bash.json ;;
@@ -2003,6 +2004,7 @@ if [ "$1" = "--no-optional-locks" ] && [ ! -e "$CARGO_BERTH_TEST_GIT_READY" ] &&
     fi
     : > "$CARGO_BERTH_TEST_GIT_READY"
     IFS= read -r continuation < "$CARGO_BERTH_TEST_GIT_CONTINUE"
+    case "$CARGO_BERTH_TEST_GIT_OBSERVATION" in failed-*) exit 1 ;; esac
 fi
 exec "$CARGO_BERTH_TEST_REAL_GIT" "$@"
 "#
@@ -4188,7 +4190,8 @@ fn post_tool_use_states_each_line_once_to_each_reader() -> TestResult {
 /// The hook reaches the mutation lock in a repository with an unborn trunk.
 #[test]
 fn post_tool_use_stays_silent_when_the_ledger_lock_is_held() -> TestResult {
-    let repository = UNBORN_REPOSITORY.instantiate();
+    // The hook needs a valid reflog to reach the ledger lock.
+    let repository = CONFIGURED_REPOSITORY.instantiate();
     begin_bash(repository.path(), QUIET_DRIFT_SESSION)?;
     fs::write(repository.path().join("lock-test.rs"), "write")?;
     let competing_lock = File::options()
@@ -6803,6 +6806,7 @@ fn review_6_retry_preserves_the_caller_commit() -> TestResult {
     assert_eq!(bash_fingerprint(root)?["head"], committed);
     GIT.run_without_hooks(root, ["update-ref", "HEAD", tip.trim()]);
     require_success(&call.continue_and_wait()?, "commit before HEAD moves")?;
+    assert_single_widen(root, "caller.rs")?;
     require_success(&run_post_tool_use(root, &payload)?, "next Bash call")?;
     assert_single_widen(root, "caller.rs")
 }
@@ -6825,4 +6829,228 @@ fn bash_custom_reflog_message_does_not_claim() -> TestResult {
     let output = GIT.output_with_environment(root, &args, "GIT_REFLOG_ACTION", "custom");
     require_success(&output, "custom commit")?;
     assert_unchanged_bash_ledger(root, &payload)
+}
+
+#[test]
+fn review2_1_import_with_commit_message() -> TestResult {
+    let repository = HELD_EDIT_REPOSITORY.instantiate();
+    let root = repository.path();
+    prepare_incoming_branch(root)?;
+    let payload = begin_bash(root, HELD_EDIT_SESSION)?;
+    run_git(root, &["read-tree", "-m", "-u", "HEAD", "incoming"])?;
+    run_git(
+        root,
+        &["update-ref", "-m", "commit: incoming", "HEAD", "incoming"],
+    )?;
+    require_success(&run_post_tool_use(root, &payload)?, "import")?;
+    assert_discarded_baseline(root)?;
+    assert_only_merge_observations(root, 1)
+}
+
+#[test]
+fn review2_2_incoming_descendant_after_foreign_claim() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    run_git(root, &["switch", "-qc", "topic"])?;
+    let own = run_berth_with_claude_code_session(
+        root,
+        &["claim", "file:own.rs", "--target", "main", "--json"],
+        HELD_EDIT_SESSION,
+    )?;
+    require_success(&own, "local reservation")?;
+    let foreign = TempDir::new()?;
+    let other = foreign.path().join("foreign");
+    GIT.add_worktree_without_hooks(root, &other, "foreign", "main");
+    let payload = begin_bash(root, HELD_EDIT_SESSION)?;
+    fs::write(root.join("shared.rs"), "caller")?;
+    run_git(root, &["add", "shared.rs"])?;
+    let output = git_command(BERTH_EXECUTABLE)
+        .current_dir(root)
+        .env(CLAUDE_CODE_SESSION_ENVIRONMENT, HELD_EDIT_SESSION)
+        .env("GIT_COMMITTER_DATE", "2020-01-01T00:00:00Z")
+        .args(["commit", "-qm", "caller"])
+        .output()?;
+    require_success(&output, "managed caller commit")?;
+    let id = claimed_reservation_id(&own)?;
+    let claim = run_berth_with_session(
+        &other,
+        &[
+            "claim",
+            "file:shared.rs",
+            "--after",
+            &id,
+            "--overlap-why",
+            "later change",
+            "--why",
+            "foreign edit",
+            "--json",
+        ],
+        HOLDER_SESSION,
+    )?;
+    require_success(&claim, "later foreign reservation")?;
+    let mut call = PausedHookCall::spawn(root, &payload, "post-tool-use", "diff-tree")?;
+    call.wait_until_paused()?;
+    fs::write(root.join("shared.rs"), "incoming")?;
+    run_git(root, &["add", "shared.rs"])?;
+    let tree = git_revision(root, "HEAD")?;
+    let staged = GIT.output(root, ["write-tree"]);
+    let staged = String::from_utf8(staged.stdout)?;
+    let tip = GIT.output(
+        root,
+        ["commit-tree", staged.trim(), "-p", &tree, "-m", "incoming"],
+    );
+    require_success(&tip, "incoming commit")?;
+    let tip = String::from_utf8(tip.stdout)?;
+    run_git(root, &["reset", "--hard", tip.trim()])?;
+    require_success(&call.continue_and_wait()?, "retry after incoming commit")?;
+    let events = journal_events(root)?;
+    assert!(
+        !events.iter().any(|event| event["op"] == "incursion"),
+        "{events:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn review2_3_failed_head_does_not_transfer_a_write() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let payload = begin_bash(root, HELD_EDIT_SESSION)?;
+    fs::write(root.join("incoming.rs"), "first writer")?;
+    let mut call = PausedHookCall::spawn(root, &payload, "post-tool-use", "failed-head")?;
+    call.wait_until_paused()?;
+    require_success(&call.continue_and_wait()?, "failed HEAD")?;
+    assert_discarded_baseline(root)?;
+    assert_no_incoming_claim(root)?;
+    require_success(
+        &run_post_tool_use(root, &bash_payload(root, HOLDER_SESSION))?,
+        "second reader",
+    )?;
+    assert_no_incoming_claim(root)
+}
+
+#[test]
+fn review2_4_failed_validation_prevents_retry() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    prepare_incoming_branch(root)?;
+    let payload = begin_bash(root, HELD_EDIT_SESSION)?;
+    fs::write(root.join("incoming.rs"), "local")?;
+    let ready = UdpSocket::bind("127.0.0.1:0")?;
+    let mut call = PausedHookCall::spawn_with_signal(
+        root,
+        &payload,
+        "post-tool-use",
+        "failed-claim",
+        Some(&ready),
+    )?;
+    call.wait_until_paused()?;
+    run_git(root, &["update-ref", "HEAD", "incoming"])?;
+    require_success(&call.continue_and_wait()?, "failed validation")?;
+    assert_discarded_baseline(root)?;
+    assert_no_incoming_claim(root)
+}
+
+#[test]
+fn review2_5_identical_commits_after_reset() -> TestResult {
+    let repository = HELD_EDIT_REPOSITORY.instantiate();
+    let root = repository.path();
+    let payload = begin_bash(root, HELD_EDIT_SESSION)?;
+    fs::write(root.join("caller.rs"), "caller")?;
+    GIT.run_without_hooks(root, ["add", "caller.rs"]);
+    let commit = || {
+        git_command(BERTH_EXECUTABLE)
+            .current_dir(root)
+            .env("GIT_COMMITTER_DATE", "2020-01-01T00:00:00Z")
+            .env("GIT_AUTHOR_DATE", "2020-01-01T00:00:00Z")
+            .args(["-c", "core.hooksPath=/dev/null", "commit", "-qm", "caller"])
+            .output()
+    };
+    require_success(&commit()?, "original commit")?;
+    let id = git_revision(root, "HEAD")?;
+    GIT.run_without_hooks(root, ["reset", "--soft", "HEAD^"]);
+    require_success(&commit()?, "repeated commit")?;
+    assert_eq!(git_revision(root, "HEAD")?, id);
+    require_success(&run_post_tool_use(root, &payload)?, "duplicate commits")?;
+    assert_only_merge_observations(root, 1)
+}
+
+#[test]
+fn review2_6_message_only_amend_of_caller_commit() -> TestResult {
+    let repository = HELD_EDIT_REPOSITORY.instantiate();
+    let root = repository.path();
+    let payload = begin_bash(root, HELD_EDIT_SESSION)?;
+    commit_fixture_file(root, "caller.rs")?;
+    GIT.run_without_hooks(root, ["commit", "--amend", "-qm", "new message"]);
+    require_success(&run_post_tool_use(root, &payload)?, "caller amend")?;
+    assert_only_merge_observations(root, 1)
+}
+
+fn assert_discarded_baseline(root: &Path) -> TestResult {
+    assert_eq!(
+        fs::read(root.join(".git/cargo-berth-bash.json"))?,
+        [] as [u8; 0]
+    );
+    Ok(())
+}
+
+fn assert_uncertain_log(edit: impl FnOnce(&Path) -> TestResult) -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let payload = begin_bash(root, HELD_EDIT_SESSION)?;
+    fs::write(root.join("incoming.rs"), "unattributed")?;
+    let log = root.join(".git/logs/HEAD");
+    let original = fs::read(&log)?;
+    edit(&log)?;
+    require_success(&run_post_tool_use(root, &payload)?, "uncertain reflog")?;
+    assert_discarded_baseline(root)?;
+    assert_no_incoming_claim(root)?;
+    fs::write(log, original)?;
+    require_success(
+        &run_post_tool_use(root, &bash_payload(root, HOLDER_SESSION))?,
+        "fresh baseline",
+    )?;
+    assert!(bash_fingerprint(root)?["files"]["incoming.rs"].is_object());
+    assert_no_incoming_claim(root)
+}
+
+#[test]
+fn bash_missing_reflog_discards_the_baseline() -> TestResult {
+    assert_uncertain_log(|log| Ok(fs::remove_file(log)?))
+}
+
+#[test]
+fn bash_expired_reflog_discards_the_baseline() -> TestResult {
+    assert_uncertain_log(|log| Ok(fs::write(log, [])?))
+}
+
+#[test]
+fn bash_replaced_reflog_discards_the_baseline() -> TestResult {
+    assert_uncertain_log(|log| {
+        let replacement = log.with_extension("new");
+        fs::copy(log, &replacement)?;
+        fs::rename(replacement, log)?;
+        Ok(())
+    })
+}
+
+#[test]
+fn bash_malformed_reflog_discards_the_baseline() -> TestResult {
+    assert_uncertain_log(|log| {
+        let mut bytes = fs::read(log)?;
+        bytes.extend_from_slice(b"truncated entry");
+        fs::write(log, bytes)?;
+        Ok(())
+    })
+}
+
+#[test]
+fn bash_unborn_without_a_reflog_skips_the_claim() -> TestResult {
+    let repository = UNBORN_REPOSITORY.instantiate();
+    let root = repository.path();
+    let payload = begin_bash(root, QUIET_DRIFT_SESSION)?;
+    fs::write(root.join("incoming.rs"), "write")?;
+    require_success(&run_post_tool_use(root, &payload)?, "unborn without a log")?;
+    assert_discarded_baseline(root)?;
+    assert_no_incoming_claim(root)
 }

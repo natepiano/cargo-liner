@@ -55,7 +55,10 @@ use crate::git::ReferenceLookup;
 use crate::git::RetentionMaintenance;
 use crate::git::WorktreeOperation;
 use crate::git::WorktreeSettlement;
+use crate::hook;
+use crate::ids::GitObjectId;
 use crate::ids::ReservationId;
+use crate::ids::ReservationScopePath;
 use crate::ids::WorktreeId;
 use crate::ledger;
 use crate::ledger::EditAuthorization;
@@ -171,6 +174,7 @@ fn execute_with_observation(
     bash: Option<BashChanges>,
     retry: bool,
 ) -> OutputEnvelope {
+    let observing_bash = bash.is_some();
     let candidates = bash
         .as_ref()
         .filter(|_| retry)
@@ -239,36 +243,26 @@ fn execute_with_observation(
             expected_configuration_path,
         }) => OutputEnvelope::unconfigured(CommandVerb::Drift, &expected_configuration_path),
         Err(DriftExecutionError::Claim(ClaimError::BashHead(reason))) => {
-            if matches!(reason, git::BashHeadFailure::Unreadable) {
-                return check_bash(recovery_command_line);
-            }
-            // Repeat preparation outside the lock. Revalidate the original commits against the new
-            // tip.
-            if let Some((mut changed, commits)) = candidates
-                && let Ok(fresh) = git::RepositorySnapshot::discover(&invocation_directory)
-                && let Ok(head) = fresh.head_object_id()
-                && let Some(current) = observation::bash_fingerprint(&fresh)
+            if matches!(reason, BashHeadFailure::Changed)
+                && let Some((changed, commits)) = candidates
+                && let Some(changes) = retry_bash(&invocation_directory, changed, commits)
             {
-                let dirty = current.modified_paths();
-                changed.retain(|path| dirty.contains(path));
-                if !changed.is_empty() || !commits.is_empty() {
-                    let changes = BashChanges {
-                        head: ReferenceLookup::Present(head.clone()),
-                        commits,
-                        changed,
-                        current,
-                    };
-                    return execute_with_observation(
-                        request,
-                        recovery_command_line,
-                        Some(changes),
-                        false,
-                    );
-                }
+                return execute_with_observation(
+                    request,
+                    recovery_command_line,
+                    Some(changes),
+                    false,
+                );
             }
+            hook::discard_bash_fingerprint(&repository);
             check_bash(recovery_command_line)
         },
-        Err(error) => drift_error(error, &repository, &ledger),
+        Err(error) => {
+            if observing_bash {
+                hook::discard_bash_fingerprint(&repository);
+            }
+            drift_error(error, &repository, &ledger)
+        },
     };
     // `alert_routing` uses `EngineAnswerOccasion::current`: hook-driven drift answers one
     // worktree's session, so it carries only that worktree's alerts; drift run by hand carries
@@ -279,6 +273,26 @@ fn execute_with_observation(
         .with_retention_maintenance(&reconciliation_report.retention_maintenance)
         .with_automatic_releases(&reconciliation_report.settlements);
     capacity_recovery.into_output(output_envelope)
+}
+
+// A retry can keep the original writes only while the saved reflog interval remains intact.
+fn retry_bash(
+    directory: &Path,
+    mut changed: Vec<ReservationScopePath>,
+    commits: Vec<(GitObjectId, Option<GitObjectId>)>,
+) -> Option<BashChanges> {
+    let fresh = git::RepositorySnapshot::discover(directory).ok()?;
+    let head = fresh.head_object_id().ok()?;
+    hook::verify_bash_interval(&fresh, head)?;
+    let current = observation::bash_fingerprint(&fresh)?;
+    let dirty = current.modified_paths();
+    changed.retain(|path| dirty.contains(path));
+    (!changed.is_empty() || !commits.is_empty()).then(|| BashChanges {
+        head: ReferenceLookup::Present(head.clone()),
+        commits,
+        changed,
+        current,
+    })
 }
 
 fn drift_error(

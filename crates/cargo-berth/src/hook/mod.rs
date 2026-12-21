@@ -14,4 +14,6 @@ mod process_binding;
 pub(crate) mod session_start;
 mod told_record;
 
+pub(crate) use bash_observation::discard_bash_fingerprint;
 pub(crate) use bash_observation::mark_hooked;
+pub(crate) use bash_observation::verify_bash_interval;

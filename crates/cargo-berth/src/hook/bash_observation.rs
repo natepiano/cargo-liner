@@ -19,6 +19,7 @@ use crate::config::BerthConfig;
 use crate::config::Enrollment;
 use crate::drift;
 use crate::drift::BashChanges;
+use crate::git;
 use crate::git::ReferenceLookup;
 use crate::git::RepositorySnapshot;
 use crate::git::WorktreeSettlement;
@@ -36,7 +37,7 @@ pub(super) enum Outcome {
 #[derive(Deserialize, Serialize)]
 struct Observation {
     head:   Option<GitObjectId>,
-    cursor: Option<(u64, usize, String)>,
+    cursor: LogCursor,
     hooked: HashSet<ReservationScopePath>,
     files:  Files,
 }
@@ -166,25 +167,61 @@ pub(super) fn observe() -> Outcome {
 
 fn compare(repository: &RepositorySnapshot) -> Option<Outcome> {
     let mut storage = Storage::open(repository, true)?;
+    let result = read_changes(repository, &mut storage);
+    if result.is_none() {
+        let _ = storage.0.set_len(0);
+    }
+    result
+}
+
+pub(crate) fn discard_bash_fingerprint(repository: &RepositorySnapshot) {
+    if let Some(storage) = Storage::open(repository, false) {
+        let _ = storage.0.set_len(0);
+    }
+}
+
+type LogCursor = (u64, usize, String);
+
+fn read_log(repository: &RepositorySnapshot) -> Option<(LogCursor, Vec<u8>)> {
+    let path = repository
+        .context()
+        .administrative_directory()
+        .join("logs/HEAD");
+    let mut file = File::open(path).ok()?;
+    let inode = file.metadata().ok()?.ino();
+    let mut log = Vec::new();
+    file.read_to_end(&mut log).ok()?;
+    if !log.ends_with(b"\n") {
+        return None;
+    }
+    Some(((inode, log.len(), digest(&log)?), log))
+}
+
+pub(crate) fn verify_bash_interval(
+    repository: &RepositorySnapshot,
+    head: &GitObjectId,
+) -> Option<()> {
+    let storage = Storage::open(repository, false)?;
+    let before = storage.read()?;
+    let (cursor, log) = read_log(repository)?;
+    let now = Observation {
+        head: Some(head.clone()),
+        cursor,
+        files: Files::new(),
+        hooked: HashSet::new(),
+    };
+    bash_commits(repository.repository_root(), &before, &now, &log)?;
+    Some(())
+}
+
+fn read_changes(repository: &RepositorySnapshot, storage: &mut Storage) -> Option<Outcome> {
     let saved = storage.read();
     let observed = ReferenceLookup::bash(repository)?;
     let head = match &observed {
         ReferenceLookup::Present(id) => Some(id.clone()),
         ReferenceLookup::Missing => None,
     };
-    let mut log = Vec::new();
-    let cursor = File::open(
-        repository
-            .context()
-            .administrative_directory()
-            .join("logs/HEAD"),
-    )
-    .ok()
-    .and_then(|mut file| {
-        let inode = file.metadata().ok()?.ino();
-        file.read_to_end(&mut log).ok()?;
-        Some((inode, log.len(), digest(&log)?))
-    });
+    let (cursor, log) = read_log(repository)?;
     let current = drift::bash_fingerprint(repository)?;
     let mut files = Files::new();
     let mut changed = Vec::new();
@@ -207,9 +244,12 @@ fn compare(repository: &RepositorySnapshot) -> Option<Outcome> {
         files,
         hooked: HashSet::new(),
     };
+    let Some(before) = saved else {
+        storage.save(&next)?;
+        return Some(Outcome::Skipped);
+    };
+    let commits = bash_commits(repository.repository_root(), &before, &next, &log)?;
     storage.save(&next)?;
-    let before = saved?;
-    let commits = bash_commits(&before, &next, &log).unwrap_or_default();
     if before.head == next.head {
         changed.extend(
             before
@@ -239,15 +279,22 @@ fn digest(bytes: &[u8]) -> Option<String> {
 
 // The saved prefix distinguishes repeated visits to the same HEAD.
 fn bash_commits(
+    root: &Path,
     before: &Observation,
     now: &Observation,
     log: &[u8],
 ) -> Option<Vec<(GitObjectId, Option<GitObjectId>)>> {
-    let (inode, offset, hash) = before.cursor.as_ref()?;
-    if *inode != now.cursor.as_ref()?.0 || digest(log.get(..*offset)?)? != *hash {
+    if before.head.is_none() && now.head.is_none() && before.cursor == now.cursor {
+        return Some(Vec::new());
+    }
+    let (inode, offset, hash) = &before.cursor;
+    if *inode != now.cursor.0 || digest(log.get(..*offset)?)? != *hash {
         return None;
     }
     let log = log.get(*offset..)?;
+    if log.starts_with(b"\n") || log.windows(2).any(|pair| pair == b"\n\n") {
+        return None;
+    }
     let mut expected = now.head.as_ref()?.to_string();
     let start = before
         .head
@@ -264,23 +311,61 @@ fn bash_commits(
         if fields.next()? != expected.as_bytes() {
             return None;
         }
-        let message = fields
-            .next()?
-            .splitn(2, |byte| *byte == b'\t')
-            .nth(1)
-            .unwrap_or_default();
-        if message.starts_with(b"commit:")
-            || message.starts_with(b"commit (amend):")
-            || message.starts_with(b"commit (initial):")
+        let mut entry = fields.next()?.splitn(2, |byte| *byte == b'\t');
+        let identity = entry.next()?;
+        if !identity.contains(&b'<') || !identity.contains(&b'>') {
+            return None;
+        }
+        let message = entry.next().unwrap_or_default();
+        let old_id = old.parse::<GitObjectId>().ok()?;
+        if let Some((kind, subject)) =
+            [b"commit".as_slice(), b"commit (initial)", b"commit (amend)"]
+                .into_iter()
+                .find_map(|kind| Some((kind, message.strip_prefix(kind)?.strip_prefix(b": ")?)))
         {
-            let parent = if message.starts_with(b"commit (amend):") {
-                Some(old.parse().ok()?)
-            } else {
-                None
+            let (parents, title) = commit_details(root, &expected)?;
+            if title != subject {
+                return None;
+            }
+            let parent = match kind {
+                b"commit" if parents == old => None,
+                b"commit (initial)" if parents.is_empty() && old.bytes().all(|b| b == b'0') => None,
+                b"commit (amend)" if parents == commit_details(root, old)?.0 => Some(old_id),
+                _ => return None,
             };
             commits.push((expected.parse().ok()?, parent));
+        } else if message.starts_with(b"commit") && !message.starts_with(b"commit (merge): ") {
+            return None;
         }
         old.clone_into(&mut expected);
     }
     (expected == start).then_some(commits)
+}
+
+fn commit_details(root: &Path, id: &str) -> Option<(String, Vec<u8>)> {
+    let reply = git::query(
+        root,
+        [
+            "show",
+            "-s",
+            "--no-show-signature",
+            "--format=%H%x00%P%x00%s",
+            id,
+        ],
+    )
+    .ok()?
+    .success()
+    .ok()?;
+    let mut fields = reply
+        .output
+        .stdout
+        .strip_suffix(b"\n")?
+        .splitn(3, |byte| *byte == 0);
+    if fields.next()? != id.as_bytes() {
+        return None;
+    }
+    Some((
+        std::str::from_utf8(fields.next()?).ok()?.to_owned(),
+        fields.next()?.to_vec(),
+    ))
 }

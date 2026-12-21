@@ -276,7 +276,11 @@ The hook saves the HEAD reflog inode, byte count and prefix hash with each finge
 It checks the complete interval after that position, even when HEAD returns to an earlier commit.
 It counts only entries that start with `commit:`, `commit (amend):` or `commit (initial):`.
 It compares each amend with the commit it replaces and checks each reachable commit against integration history.
-A missing, expired, replaced or broken log gives no commit claim when the hook cannot verify the saved boundary and chain.
+The hook checks the commit ID, subject and parents against the entry.
+A normal commit must have the previous HEAD as its parent. An amend must keep the original parents.
+A failed HEAD read or an invalid reflog stops acquisition, including on a retry.
+The hook discards the fingerprint if the log is missing, expired, replaced or malformed.
+The next successful call records a new baseline without a claim.
 The hook skips custom messages outside the three prefixes and still checks dirty edits.
 A pull, rebase, switch, reset or merge alone gives no commit evidence.
 
@@ -298,6 +302,15 @@ With Git hooks off, the Bash hook misses a conflict resolution that `git commit`
 | Known gaps | `bash_known_gap_both_head_reads_before_update_ref_claim_incoming_file`, `bash_known_gap_cherry_pick_with_hooks_does_not_widen`, `bash_known_gap_cherry_pick_without_hooks_does_not_widen` |
 | Known gaps | `bash_known_gap_revert_with_hooks_does_not_widen`, `bash_known_gap_revert_without_hooks_does_not_widen`, `bash_known_gap_merge_commit_without_hooks_does_not_widen` |
 
+Three limits remain in the Bash comparison.
+
+- A forged entry can match a real commit's ID, subject and parents. The hook cannot distinguish that entry from a caller commit.
+  `review2_1_import_with_commit_message` checks that a different subject prevents acquisition.
+- With Git hooks off, a reset and an identical commit can repeat an object ID.
+  The Bash hook misses the write in `review2_5_identical_commits_after_reset`.
+- With Git hooks off, a message-only amend can hide a commit from the same Bash call.
+  The Bash hook misses the file in `review2_6_message_only_amend_of_caller_commit`.
+
 The reflog cannot identify the process that made a commit.
 Another process can commit in this worktree with hooks off between two Bash calls.
 The hook can attribute that commit to the caller.
@@ -306,10 +319,18 @@ The engine reads HEAD again under the ledger lock before first touch or widening
 A failed read prevents acquisition. An unborn branch must still lack a tip.
 If HEAD changes, the engine retries with the original dirty paths that remain dirty and the original commits that remain reachable.
 If HEAD changes again during the retry, the engine skips the claim.
-A checkout mover can run `read-tree -m -u` before `update-ref`.
-If both HEAD reads occur between these commands, the engine can claim the incoming files.
-The index looks the same after a real `git add`.
-This gap remains until the mover fix in List 5889 reaches main.
+
+List 5889 closes this gap for the main checkout move (`~/.claude/scripts/lib/waiting_rows.py:1179–1196`).
+The mover holds `index.lock` and runs `read-tree -m -u` on a private index.
+It publishes the index after `update-ref` moves HEAD.
+
+The test `bash_known_gap_both_head_reads_before_update_ref_claim_incoming_file` shows what happens when a mover releases `index.lock` before HEAD moves.
+If both HEAD reads see the old commit with the new index, cargo-berth can claim an incoming file.
+Two movers still expose this window. Both prepare a ref transaction but release `index.lock` before they commit it.
+
+- The showrunner fast-forward updates the tree at `~/.claude/scripts/production/merge_checkpoint.py:739` and commits the ref transaction at line 741.
+- The gate rollback updates the tree at `~/.claude/scripts/production/gate.py:3613` or line 3617. It commits the ref transaction at line 3556.
+
 The comparison can include other writes in the same worktree since the last foreground call.
 Background calls skip the comparison.
 A read checks the ledger and the session identity without changing reservations.

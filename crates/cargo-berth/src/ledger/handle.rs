@@ -1250,8 +1250,10 @@ impl Ledger {
             })
             .map_err(LedgerTransactionError::from)
             .map_err(LedgerCommittedActionError::Transaction)?;
-        let validation =
-            locked_rejection().map_or(validation, PreparedCommittedActionValidation::Reject);
+        let validation = match validation {
+            PreparedCommittedActionValidation::Reject(_) => validation,
+            _ => locked_rejection().map_or(validation, PreparedCommittedActionValidation::Reject),
+        };
         self.conclude(transaction, |transaction| {
             let mut session_mapping_publication = SessionIdentityMappingPublication::Published;
             let (operations, action) = match validation {
