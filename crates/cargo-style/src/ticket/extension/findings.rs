@@ -5,7 +5,6 @@ use std::collections::HashMap;
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
 use rusqlite::params;
-use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
 
@@ -17,7 +16,7 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
         "decide-finding-hold" => hold(db, input),
         "decide-finding-decline-cells" => decline_cells(db, input),
         "decide-finding-newest" => newest(db, input),
-        "decide-finding-remaining" | "decide-finding-decline" => decline(db, action, input),
+        "decide-finding-decline" => decline(db, input),
         "decide-finding-replace"
         | "decide-finding-waive"
         | "decide-finding-unwaive"
@@ -253,76 +252,58 @@ const NEWEST: &str = r#"SELECT json_array(id,rule,path,"commit",ticket,worker,ru
 
 fn newest(db: &Connection, input: &str) -> Result<Value, WriteError> {
     let cell: [String; 2] = serde_json::from_str(input)?;
-    let row = db.query_row(NEWEST, cell, |r| r.get::<_, String>(0)).optional()?;
+    let row = db
+        .query_row(NEWEST, cell, |r| r.get::<_, String>(0))
+        .optional()?;
     Ok(serde_json::from_str(row.as_deref().unwrap_or("null"))?)
 }
 
-#[derive(Deserialize)]
-struct DeclineCell {
-    rule:    String,
-    path:    String,
-    scope:   String,
-    pin:     String,
-    blob:    String,
-    members: Vec<String>,
-    shared:  bool,
-}
-
 fn decline_cells(db: &Connection, input: &str) -> Result<Value, WriteError> {
-    let (tip, cells): (String, Vec<DeclineCell>) = serde_json::from_str(input)?;
+    let [cells]: [Vec<[String; 2]>; 1] = serde_json::from_str(input)?;
     let mut query = db.prepare(NEWEST)?;
     let mut answers = Vec::with_capacity(cells.len());
     for cell in cells {
         let row = query
-            .query_row([&cell.rule, &cell.path], |r| r.get::<_, String>(0))
+            .query_row(cell, |r| r.get::<_, String>(0))
             .optional()?;
-        let Some(data) = row else {
-            answers.push(json!([null, "missing"]));
-            continue;
-        };
-        let row: Value = serde_json::from_str(&data)?;
-        // Only exact pins and file inputs at this tip need no historical comparison.
-        let decision = if row[3] != tip
-            || cell.pin.is_empty()
-            || row[6] != cell.pin
-            || cell.members.iter().any(|pin| pin != &cell.pin)
-            || row[7] != "file"
-            || (row[9] != "file" && cell.scope != "file")
-            || row[10] != "null"
-            || cell.blob.is_empty()
-            || row[8] != cell.blob
-        {
-            "compare"
-        } else if row[0] != row[11] {
-            "changed"
-        } else if cell.shared {
-            "held"
-        } else {
-            "waived"
-        };
-        answers.push(json!([row, decision]));
+        answers.push(serde_json::from_str(row.as_deref().unwrap_or("null"))?);
     }
     Ok(Value::Array(answers))
 }
 
-fn decline(db: &Connection, action: &str, input: &str) -> Result<Value, WriteError> {
+fn decline(db: &Connection, input: &str) -> Result<Value, WriteError> {
     let [ids]: [Vec<String>; 1] = serde_json::from_str(input)?;
-    if action == "decide-finding-remaining" {
-        let mut query=db.prepare("SELECT rule,path FROM held_findings WHERE state NOT IN ('waived','built','withdrawn') AND finding_id NOT IN (SELECT value FROM json_each(?))")?;
-        return Ok(json!(
-            query
-                .query_map([serde_json::to_string(&ids)?], |r| Ok([
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?
-                ]))?
-                .collect::<Result<Vec<_>, _>>()?
-        ));
+    let mut query = db.prepare(
+        "WITH chosen AS (SELECT value AS id,key AS position FROM json_each(?1))
+         SELECT finding_id,rule,path,rule_blob,state,position FROM held_findings
+         LEFT JOIN chosen ON finding_id=chosen.id
+         WHERE position IS NOT NULL OR (state NOT IN ('waived','built','withdrawn') AND rule IN
+         (SELECT rule FROM held_findings JOIN chosen ON finding_id=chosen.id))
+         ORDER BY position IS NULL,position",
+    )?;
+    let mut rows = query.query([serde_json::to_string(&ids)?])?;
+    let mut newest = db.prepare(NEWEST)?;
+    let mut findings = Vec::new();
+    let mut judgments = Vec::new();
+    let mut remaining = Vec::new();
+    while let Some(row) = rows.next()? {
+        let rule: String = row.get(1)?;
+        let path: String = row.get(2)?;
+        if row.get::<_, Option<i64>>(5)?.is_none() {
+            remaining.push([rule, path]);
+            continue;
+        }
+        let id: String = row.get(0)?;
+        let state: String = row.get(4)?;
+        if matches!(state.as_str(), "built" | "withdrawn") {
+            return Err(Refused(format!("{id}: finding already {state}")));
+        }
+        let pin: String = row.get(3)?;
+        let data = newest.query_row([&rule, &path], |r| r.get::<_, String>(0)).optional()?;
+        judgments.push(serde_json::from_str::<Value>(data.as_deref().unwrap_or("null"))?);
+        findings.push([id, rule, path, pin]);
     }
-    let resolved=db.query_row("SELECT finding_id,state FROM json_each(?) i JOIN held_findings h ON h.finding_id=i.value WHERE state IN ('built','withdrawn') ORDER BY i.key LIMIT 1",[serde_json::to_string(&ids)?],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?))).optional()?;
-    if let Some((id, state)) = resolved {
-        return Err(Refused(format!("{id}: finding already {state}")));
-    }
-    Ok(Value::Null)
+    Ok(json!({"findings": findings, "judgments": judgments, "remaining": remaining}))
 }
 
 fn waiver(db: &Connection, action: &str, input: &str) -> Result<Value, WriteError> {
