@@ -1,5 +1,8 @@
 //! Select the active peers on the caller connection.
 
+use std::collections::BTreeMap;
+use std::process::Command;
+
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
 use serde_json::Value;
@@ -91,26 +94,8 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
             Ok(Value::Null)
         },
         "decide-pipeline-pairs" => {
-            let [unit]: [String; 1] = serde_json::from_str(request)?;
-            let mut query=db.prepare("SELECT p.predecessor,p.ticket FROM ticket_predecessors p
-              JOIN tickets t ON t.id=p.ticket JOIN tickets peer ON peer.id=p.predecessor
-              WHERE t.state<>'dropped' AND peer.state<>'dropped'
-              AND (t.state IN ('assigned','checkpointed') OR peer.state IN ('assigned','checkpointed'))
-              AND (?1='' OR t.unit=?1)")?;
-            let mut checkpoints = db.prepare(peers::CHECKPOINTS)?;
-            let mut pairs = Vec::new();
-            for row in query.query_map([unit], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-            })? {
-                let (a, b) = row?;
-                pairs.push((
-                    a.clone(),
-                    b.clone(),
-                    peers::checkpoints(&mut checkpoints, &a)?,
-                    peers::checkpoints(&mut checkpoints, &b)?,
-                ));
-            }
-            Ok(json!(pairs))
+            let [repo, unit, resume]: [String; 3] = serde_json::from_str(request)?;
+            pairs(db, &repo, unit, &resume)
         },
         "decide-pipeline-merge" => {
             let [unit, id, tip]: [String; 3] = serde_json::from_str(request)?;
@@ -126,26 +111,150 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
         },
         "decide-pipeline-active" => {
             let (id, unit, bulk): (String, String, bool) = serde_json::from_str(request)?;
-            let mut query=db.prepare("SELECT id FROM tickets WHERE unit=?1 AND state IN ('assigned','checkpointed')
+            let mut query=db.prepare("SELECT id,state,branch,base,checkpoint FROM tickets WHERE unit=?1 AND state IN ('assigned','checkpointed')
              AND NOT (?2 AND EXISTS(SELECT 1 FROM ticket_batch_owners WHERE ticket=?3)) ORDER BY created_at,id")?;
             let rows = query
                 .query_map(rusqlite::params![unit, bulk, id], |row| {
-                    row.get::<_, String>(0)
+                    Ok(json!({"id":row.get::<_,String>(0)?,"state":row.get::<_,String>(1)?,
+                        "branch":row.get::<_,String>(2)?,"base":row.get::<_,String>(3)?,"checkpoint":row.get::<_,String>(4)?}))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(json!(rows))
         },
-        "decide-pipeline-resume" => {
-            let [id]: [String; 1] = serde_json::from_str(request)?;
-            let state: String =
-                db.query_row("SELECT state FROM tickets WHERE id=?", [&id], |row| {
-                    row.get(0)
-                })?;
-            if matches!(state.as_str(), "merged" | "dropped") {
-                return Err(Refused(format!("{id}: cannot resume or gate from {state}")));
-            }
-            Ok(Value::Null)
-        },
         _ => Err(Refused("unknown pipeline decision".into())),
     }
+}
+
+fn pairs(db: &Connection, repo: &str, mut unit: String, resume: &str) -> Result<Value, WriteError> {
+    if !resume.is_empty() {
+        let (owner, state): (String, String) = db
+            .query_row("SELECT unit,state FROM tickets WHERE id=?", [resume], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?
+            .ok_or_else(|| Refused(format!("unknown ticket {resume}")))?;
+        if matches!(state.as_str(), "merged" | "dropped") {
+            return Err(Refused(format!(
+                "{resume}: cannot resume or gate from {state}"
+            )));
+        }
+        if state != "queued" {
+            let _ = super::reservation::saved(db, resume)?;
+        }
+        unit = owner;
+    }
+    let mut query = db.prepare(
+        "SELECT p.predecessor,p.ticket FROM ticket_predecessors p
+        JOIN tickets t ON t.id=p.ticket JOIN tickets peer ON peer.id=p.predecessor
+        WHERE t.state<>'dropped' AND peer.state<>'dropped'
+        AND (t.state IN ('assigned','checkpointed') OR peer.state IN ('assigned','checkpointed'))
+        AND (?1='' OR t.unit=?1)",
+    )?;
+    let mut rows = query.query([unit])?;
+    let mut pairs = Vec::new();
+    let mut refs = BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        let left: String = row.get(0)?;
+        let right: String = row.get(1)?;
+        match pair(db, repo, &left, &right, &mut refs) {
+            Ok(value) => {
+                let failed = value.get("git").is_some();
+                pairs.push(value);
+                if failed {
+                    break;
+                }
+            },
+            Err(Refused(reason)) => {
+                pairs.push(json!({"failure":reason,"left":left,"right":right}));
+                break;
+            },
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(Value::Array(pairs))
+}
+
+fn pair(
+    db: &Connection,
+    repo: &str,
+    left: &str,
+    right: &str,
+    refs: &mut BTreeMap<String, String>,
+) -> Result<Value, WriteError> {
+    let (synced, branch): (String, String) = db
+        .query_row("SELECT tip,style_branch FROM sync WHERE id=1", [], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .optional()?
+        .ok_or_else(|| Refused("no synced tip; run set-tip first".into()))?;
+    let mut live = BTreeMap::new();
+    let mut commits = vec![synced];
+    let mut style = String::new();
+    if !branch.is_empty() {
+        style = match resolve(repo, &branch, refs) {
+            Ok(commit) => commit,
+            Err(failure) => return Ok(failure),
+        };
+        live.insert(branch, style.clone());
+        commits.push(style.clone());
+    }
+    let mut tickets = Vec::new();
+    let mut checkpoints = db.prepare(peers::CHECKPOINTS)?;
+    for id in [left, right] {
+        let (unit, state, branch, base, checkpoint): (String, String, String, String, String) = db
+            .query_row(
+                "SELECT unit,state,branch,base,checkpoint FROM tickets WHERE id=?",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )?;
+        if base.is_empty() || (state != "assigned" && checkpoint.is_empty()) {
+            return Err(Refused(format!(
+                "{id}: footprint has no base or checkpoint"
+            )));
+        }
+        let mut end = checkpoint;
+        if state == "assigned" {
+            let tip = match resolve(repo, &branch, refs) {
+                Ok(commit) => commit,
+                Err(failure) => return Ok(failure),
+            };
+            live.insert(branch.clone(), tip.clone());
+            commits.push(tip.clone());
+            if end.is_empty() {
+                end = tip;
+            }
+        }
+        commits.extend([base.clone(), end.clone()]);
+        let plan: Value = serde_json::from_str(&super::reservation::saved(db, id)?)?;
+        let peers = peers::checkpoints(&mut checkpoints, id)?;
+        tickets.push(json!({"unit":unit,"branch":branch,"assigned":state=="assigned","plan":plan,"base":base,"end":end,"peers":peers}));
+    }
+    commits.sort_unstable();
+    commits.dedup();
+    Ok(
+        json!({"left":left,"right":right,"style":style,"tickets":tickets,"commits":commits,"refs":live}),
+    )
+}
+
+fn resolve(repo: &str, branch: &str, refs: &mut BTreeMap<String, String>) -> Result<String, Value> {
+    if let Some(tip) = refs.get(branch) {
+        return Ok(tip.clone());
+    }
+    let peel = format!("{branch}^{{commit}}");
+    let args = ["rev-parse", "--verify", &peel];
+    let result = Command::new("git")
+        .args(["-C", repo])
+        .args(args)
+        .output()
+        .map_err(|error| json!({"git":args,"status":-1,"stderr":error.to_string()}))?;
+    if !result.status.success() {
+        return Err(
+            json!({"git":args,"status":result.status.code().unwrap_or(-1),"stderr":String::from_utf8_lossy(&result.stderr)}),
+        );
+    }
+    let tip = String::from_utf8_lossy(&result.stdout)
+        .trim_end()
+        .to_owned();
+    let _ = refs.insert(branch.to_owned(), tip.clone());
+    Ok(tip)
 }
