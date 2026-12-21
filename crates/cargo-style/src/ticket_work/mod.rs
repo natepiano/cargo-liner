@@ -9,6 +9,7 @@ mod lint_cleanup;
 mod lint_records;
 mod lint_supervision;
 mod migration;
+mod paths;
 mod phase;
 mod pipeline;
 mod proofs;
@@ -33,6 +34,7 @@ use self::formatting::FormatCheck;
 use self::gate::GateInput;
 use self::migration::Duplicates;
 use self::migration::Migration;
+use self::paths::TicketPaths;
 use self::phase::Phase;
 use self::pipeline::Pipeline;
 use self::proposals::Candidates;
@@ -57,6 +59,8 @@ use crate::rename_admission::AdmissionError;
 use crate::rename_applied::AppliedError;
 use crate::rule_snapshot::RuleCatalog;
 use crate::sites::Evaluation;
+use crate::stage_times;
+use crate::stage_times::Stage;
 
 pub(crate) const SUBCOMMAND: &str = "ticket-work";
 
@@ -85,6 +89,7 @@ enum Request {
     RepositorySetup,
     RuleChange(Box<RuleChange>),
     TicketCoverage(Box<TicketCoverage>),
+    TicketPaths(TicketPaths),
     LineCounts(LineCounts),
     RuleCatalog(RuleCatalog),
     RuleEvaluation(Box<Evaluation>),
@@ -127,7 +132,7 @@ enum RequestError {
 }
 
 pub(crate) fn run(mut arguments: impl Iterator<Item = OsString>) -> ExitCode {
-    match answer(arguments.next().as_ref()) {
+    match stage_times::record(|| answer(arguments.next().as_ref())) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("cargo-style: {}", error_chain(&error));
@@ -175,6 +180,7 @@ fn answer(argument: Option<&OsString>) -> Result<(), RequestError> {
         Request::RuleEvaluation(input) => reply(&input.evaluate()),
         Request::RuleChange(input) => reply(&input.plan()),
         Request::TicketCoverage(input) => reply(&input.read()),
+        Request::TicketPaths(input) => reply(&input.read()),
         Request::LineCounts(input) => reply(&input.read()),
         Request::RuleCatalog(input) => reply(&input.read()),
         Request::Reopen(input) => reply(&input.plan()),
@@ -184,5 +190,9 @@ fn answer(argument: Option<&OsString>) -> Result<(), RequestError> {
 }
 
 fn reply(value: &impl Serialize) -> Result<(), RequestError> {
-    serde_json::to_writer(io::stdout().lock(), value).map_err(RequestError::Encode)
+    stage_times::during!(Stage::Reply, || serde_json::to_writer(
+        io::stdout().lock(),
+        value
+    )
+    .map_err(RequestError::Encode))
 }

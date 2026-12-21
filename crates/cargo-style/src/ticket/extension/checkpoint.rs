@@ -61,6 +61,12 @@ impl Request {
                 ORDER BY o.rule,o.path"#,
                 &id,
             ),
+            // Skip the view when the ticket index has no matching row.
+            Self::Latest(id) if !db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM judgments WHERE ticket=?)",
+                [&id],
+                |row| row.get::<_, bool>(0),
+            )? => Ok(json!([])),
             Self::Latest(id) => rows(
                 db,
                 r#"

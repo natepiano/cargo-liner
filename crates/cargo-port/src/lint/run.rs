@@ -177,6 +177,36 @@ pub(super) fn lint_run_fixture(status: LintRunStatus) -> LintRun {
 }
 
 #[cfg(test)]
+pub(super) fn run_with_commands(run_id: &str, started_at: &str) -> LintRun {
+    LintRun {
+        run_id:        run_id.to_string(),
+        started_at:    started_at.to_string(),
+        finished_at:   LintRunFinishTime::Recorded(started_at.to_string()),
+        duration_ms:   LintRunDuration::MeasuredMilliseconds(5_000),
+        status:        LintRunStatus::Passed,
+        commands:      vec![
+            LintCommand {
+                name:        "clippy".to_string(),
+                command:     "cargo clippy".to_string(),
+                status:      LintCommandStatus::Passed,
+                duration_ms: LintCommandDuration::MeasuredMilliseconds(3_000),
+                exit_code:   LintCommandExitCode::Recorded(0),
+                log_file:    "clippy-latest.log".to_string(),
+            },
+            LintCommand {
+                name:        "mend".to_string(),
+                command:     "cargo mend".to_string(),
+                status:      LintCommandStatus::Passed,
+                duration_ms: LintCommandDuration::MeasuredMilliseconds(2_000),
+                exit_code:   LintCommandExitCode::Recorded(0),
+                log_file:    "mend-latest.log".to_string(),
+            },
+        ],
+        archive_bytes: 0,
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use serde_json::json;
 

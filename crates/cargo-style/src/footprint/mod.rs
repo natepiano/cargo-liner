@@ -15,4 +15,3 @@ pub(crate) use self::paths::OpenTicketReservations;
 pub(crate) use self::paths::under;
 pub(crate) use self::reservations::ReservationRequest;
 pub(crate) use self::reservations::TicketReservation;
-pub(crate) use self::reservations::crate_overlaps;

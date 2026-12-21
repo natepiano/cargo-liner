@@ -6,6 +6,7 @@ use super::constants::NOTICE_TOAST_MIN_INTERIOR_LINES;
 use super::constants::NOTICE_TOAST_VISIBLE;
 use super::controller::Attract;
 use super::controller::AttractConfigurationRestoreOutcome;
+use super::controller::AttractKeyboardOwnership;
 use super::controller::AttractMode;
 use crate::KeyBind;
 use crate::KeyOutcome;
@@ -64,7 +65,7 @@ pub fn dispatch_attract_key<A: AttractHost>(
     keymap: &Keymap<A>,
     key_bind: &KeyBind,
 ) -> KeyOutcome {
-    let Some(mode) = app.attract().keyed_mode() else {
+    let AttractKeyboardOwnership::Animation(mode) = app.attract().keyed_mode() else {
         return KeyOutcome::Unhandled;
     };
     keymap.dispatch_app_pane(attract_pane_id::<A>(mode), key_bind, app)

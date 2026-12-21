@@ -19,6 +19,8 @@ use super::store::WriteError;
 
 pub(super) fn decide(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     match action {
+        "decide-publication" => super::publication_check::read(db, request),
+        "decide-history" => super::history::decide(db, request),
         "decide-build-inputs" => super::build_inputs::read(db, request),
         "decide-withdrawal-pins" => super::withdrawal::pins(db),
         "decide-withdrawal" => super::withdrawal::plan(db, request),
@@ -148,28 +150,7 @@ pub(super) fn decide(db: &Connection, action: &str, request: &str) -> Result<Val
                 .ok_or_else(|| WriteError::Refused(missing.into()))
         },
 
-        "decide-sync" => {
-            let (tip, branch, ensure): (String, Option<String>, bool) =
-                serde_json::from_str(request)?;
-            let Some(name) = branch else {
-                return Ok(Value::Null);
-            };
-            let normalized = format!(
-                "refs/heads/{}",
-                name.strip_prefix("refs/heads/").unwrap_or(&name)
-            );
-            if ensure
-                && db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sync WHERE id=1 AND tip=? AND style_branch=?)",
-                    [&tip, &normalized],
-                    |row| row.get::<_, bool>(0),
-                )?
-            {
-                return Ok(Value::Null);
-            }
-            Ok(json!(normalized))
-        },
-
+        "decide-sync" => super::sync::plan(db, request),
         _ => Err(WriteError::Refused("unknown ledger decision".into())),
     }
 }

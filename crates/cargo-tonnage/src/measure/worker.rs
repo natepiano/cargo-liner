@@ -12,6 +12,7 @@ use anyhow::Context;
 use super::MeasureLimits;
 use super::tracked::MeasurePass;
 use super::tracked::TrackedFolders;
+use super::tracked::WalkWork;
 use crate::drive::Drive;
 use crate::drive::DriveCommand;
 use crate::drive::DriveWake;
@@ -249,34 +250,38 @@ impl MeasureWorker {
         {
             return publish_failure(&self.reporter, &root.folders, progress.history(), &error);
         }
-        if !matches!(progress, MeasureProgress::Following(_))
-            && matches!(root.folders.next_wake(Instant::now()), DriveWake::OnCommand)
-        {
-            let batch = match root.watch.drain() {
-                Ok(batch) => batch,
-                Err(error) => return Ok(reader_failed(&self.reporter, &error)),
-            };
-            match root.note_changes(&self.reporter, self.depth, batch) {
-                Ok(Changes::Applied) => (),
-                Ok(Changes::Lost) => return Ok(MeasureStep::Reopen),
-                Err(error) => {
-                    return publish_failure(
-                        &self.reporter,
-                        &root.folders,
-                        progress.history(),
-                        &error,
-                    );
-                },
-            }
-            if matches!(root.folders.next_wake(Instant::now()), DriveWake::OnCommand) {
-                if root.folders.refusal().is_none() {
-                    *progress = MeasureProgress::Following(UnixSeconds::now());
+        if !matches!(progress, MeasureProgress::Following(_)) {
+            let mut work = root.folders.walk_work();
+            if matches!(work, WalkWork::AllCurrent) {
+                let batch = match root.watch.drain() {
+                    Ok(batch) => batch,
+                    Err(error) => return Ok(reader_failed(&self.reporter, &error)),
+                };
+                match root.note_changes(&self.reporter, self.depth, batch) {
+                    Ok(Changes::Applied) => (),
+                    Ok(Changes::Lost) => return Ok(MeasureStep::Reopen),
+                    Err(error) => {
+                        return publish_failure(
+                            &self.reporter,
+                            &root.folders,
+                            progress.history(),
+                            &error,
+                        );
+                    },
                 }
-            } else if let MeasureProgress::FirstWalk { completion_passes } = progress
-                && *completion_passes > 0
-            {
-                *completion_passes -= 1;
-                return Ok(MeasureStep::CompleteFirstWalk);
+                // After scan_due, note_changes can process a directory creation
+                // and add a tracked folder in the UnreadThisWalk state.
+                work = root.folders.walk_work();
+                if let MeasureProgress::FirstWalk { completion_passes } = progress
+                    && *completion_passes > 0
+                    && !matches!(work, WalkWork::AllCurrent)
+                {
+                    *completion_passes -= 1;
+                    return Ok(MeasureStep::CompleteFirstWalk);
+                }
+            }
+            if !matches!(work, WalkWork::UnreadThisWalk) && root.folders.refusal().is_none() {
+                *progress = MeasureProgress::Following(UnixSeconds::now());
             }
         }
         let state = root.folders.refusal().map_or_else(
@@ -364,6 +369,7 @@ mod tests {
     use std::path::Path;
     use std::sync::Weak;
     use std::time::Duration;
+    use std::time::Instant;
     use std::time::SystemTime;
 
     use serde_json::Value;
@@ -374,13 +380,70 @@ mod tests {
     use super::OpenMeasure;
     use crate::drive::Drive;
     use crate::drive::Reporter;
+    use crate::follow::BatchDue;
+    use crate::follow::ChangeBatch;
     use crate::follow::DriveWatch;
     use crate::follow::FilesystemWatches;
+    use crate::follow::TestChange;
     use crate::measure::MeasureLimits;
     use crate::measure::tracked::MeasurePass;
     use crate::measure::tracked::TrackedFolders;
     use crate::output::UnixSeconds;
     use crate::roots::Depth;
+
+    #[test]
+    fn a_refusal_keeps_the_settle_time_while_a_sibling_waits() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let parent = directory.path();
+        let refused = parent.join("refused");
+        let sibling = Path::new("sibling");
+        fs::create_dir(&refused)?;
+        fs::create_dir(parent.join(sibling))?;
+        let drive = Drive::folder(parent)?;
+        let depth = Depth::Children;
+        let limits = MeasureLimits::new(Duration::from_secs(60), 1.0)?;
+        let settle = Duration::from_secs(10);
+        let mut folders = TrackedFolders::default();
+        folders.discover(&drive, depth)?;
+        fs::set_permissions(&refused, fs::Permissions::from_mode(0o000))?;
+        folders.scan_due(&drive, depth, limits, MeasurePass::Scheduled)?;
+        assert!(folders.retry_folder(sibling));
+
+        let (reporter, reports) = Reporter::measure_fixture(parent.to_path_buf(), depth);
+        let mut worker = MeasureWorker::new(
+            reporter,
+            limits,
+            settle,
+            depth,
+            FilesystemWatches::default(),
+            Weak::new(),
+        );
+        let watch = DriveWatch::test();
+        let handle = drive.root_handle()?;
+        let arrival = Instant::now();
+        watch.inject(TestChange::Folder(handle), arrival);
+        worker.session = MeasureSession::Open {
+            root:     OpenMeasure {
+                drive,
+                watch,
+                folders,
+            },
+            progress: MeasureProgress::Rewalking(UnixSeconds::from(SystemTime::UNIX_EPOCH)),
+        };
+        let result = worker.step(MeasurePass::Scheduled);
+        fs::set_permissions(&refused, fs::Permissions::from_mode(0o700))?;
+        assert!(result.is_ok());
+        let report = serde_json::to_value(reports.try_recv()?.report)?;
+        assert_eq!(report["state"], "error");
+        let MeasureSession::Open { root, .. } = &worker.session else {
+            anyhow::bail!("the measure root closed");
+        };
+        assert!(matches!(
+            root.watch.take_due(arrival + settle, settle)?,
+            BatchDue::Ready(ChangeBatch::Pending { folders, .. }) if folders.contains(&handle)
+        ));
+        Ok(())
+    }
 
     #[test]
     fn a_child_retry_keeps_the_parent_refusal_until_the_parent_measures() -> anyhow::Result<()> {

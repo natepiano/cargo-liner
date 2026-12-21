@@ -72,6 +72,10 @@ struct AppliedEdit {
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
     Reservation(ReservationRequest),
+    WidenOverlap {
+        id:    String,
+        paths: Vec<String>,
+    },
     Candidates {
         decision: Candidates,
     },
@@ -117,6 +121,7 @@ enum Request {
     RenameProofs {
         applied_only: Option<AppliedEdit>,
         merge_edits:  Option<Vec<AppliedEdit>>,
+        merge_branch: Option<String>,
         policy:       Option<PathBuf>,
         commit:       Option<String>,
         ids:          Vec<String>,
@@ -177,9 +182,10 @@ pub(super) fn read(
 fn checkpoint_proofs(
     repo: &Path,
     ids: &[String],
-    edits: Vec<AppliedEdit>,
+    edits: &[AppliedEdit],
     target: &str,
-) -> Result<Option<Vec<Value>>, Box<dyn Error>> {
+    branch: &str,
+) -> Result<Option<Value>, Box<dyn Error>> {
     if edits.len() != ids.len()
         || edits.iter().any(|edit| {
             edit.kind != "rename" || !rename_admission::is_qualified_pair(&edit.before, &edit.after)
@@ -189,20 +195,50 @@ fn checkpoint_proofs(
     }
     // The extension selected these rows. Only local names need the anchor and companions.
     let reader = BlobReader::open(repo)?;
-    let rows = ids.iter().zip(edits).map(|(id, edit)| {
-                let change = FindingEdit {
-                    kind: edit.kind.into(),
-                    before: edit.before,
-                    after: edit.after,
-                };
-                let applied = rename_applied::checkpoint_edit(&reader, &change, &edit.path, target)?;
-                Some(json!({"id":id,"rename_admission":{"status":"non_local_reference_companion"},"rename_applied":applied}))
-            }).collect::<Option<Vec<_>>>();
-    Ok(rows)
+    let paths = edits.iter().map(|edit| edit.path.as_str()).collect();
+    let Some(blobs) = reader.checkpoint_blobs(target, &paths) else {
+        return Ok(None);
+    };
+    let mut findings = Vec::with_capacity(ids.len());
+    for (id, edit) in ids.iter().zip(edits) {
+        let change = FindingEdit {
+            kind:   edit.kind.clone().into(),
+            before: edit.before.clone(),
+            after:  edit.after.clone(),
+        };
+        let Some(applied) = blobs
+            .get(edit.path.as_str())
+            .and_then(|bytes| rename_applied::checkpoint_edit(&change, &edit.path, bytes))
+        else {
+            return Ok(None);
+        };
+        findings.push(json!({"id":id,"rename_admission":{"status":"non_local_reference_companion"},"rename_applied":applied}));
+    }
+    Ok(Some(
+        json!({"findings":findings,"at_checkpoint":reader.branch_at_checkpoint(branch, target)}),
+    ))
 }
 
 fn decide(ledger: &Path, repo: &Path, action: &str, input: &str) -> Result<Value, Box<dyn Error>> {
     let request = serde_json::from_str(input)?;
+    if action == "checkpoint"
+        && let Request::RenameProofs {
+            merge_edits: Some(edits),
+            merge_branch,
+            ids,
+            commit: Some(target),
+            ..
+        } = &request
+        && let Some(reply) = checkpoint_proofs(
+            repo,
+            ids,
+            edits,
+            target,
+            merge_branch.as_deref().unwrap_or_default(),
+        )?
+    {
+        return Ok(reply);
+    }
     if matches!(request, Request::Reservation(_)) {
         select_search_locale();
     }
@@ -217,61 +253,6 @@ fn decide(ledger: &Path, repo: &Path, action: &str, input: &str) -> Result<Value
             return Err("ticket action does not match read operation".into());
         }
         return follow.read(repo, ledger);
-    }
-    if let Request::RenameProofs {
-        applied_only,
-        merge_edits,
-        ids,
-        policy,
-        commit,
-    } = request
-    {
-        if action != "checkpoint" {
-            return Err("ticket action does not match read operation".into());
-        }
-        if let (Some(edits), Some(target)) = (merge_edits, commit.as_deref())
-            && let Some(findings) = checkpoint_proofs(repo, &ids, edits, target)?
-        {
-            return Ok(json!({"findings":findings}));
-        }
-        let mut source = FindingSource::open(repo)?;
-        if let (Some(edit), [id], Some(target)) = (applied_only, ids.as_slice(), commit.as_ref())
-            && matches!(
-                binding::read_pair(&edit.kind, &edit.before, &edit.after, edit.line, &edit.text),
-                Pair::NonLocal
-            )
-        {
-            if target.is_empty() || target.starts_with('-') {
-                return Err(FindingFailure::Usage.into());
-            }
-            let CommitResolution::Resolved(tip) = source.resolve_commit(target)? else {
-                return Err(FindingFailure::UnresolvedRenameTarget(target.clone()).into());
-            };
-            let tip = tip.clone();
-            let change = FindingEdit {
-                kind:   edit.kind.into(),
-                before: edit.before,
-                after:  edit.after,
-            };
-            let answer = rename_applied::applied_at(&change, &edit.path, &tip, &mut source)
-                .map_err(|error| FindingFailure::Applied {
-                    id: id.clone(),
-                    path: edit.path,
-                    tip,
-                    source: Box::new(error),
-                })?;
-            return Ok(json!({"applied":answer}));
-        }
-        return LedgerSnapshot::read_projection(ledger, |db| {
-            let proof = FindingRequest::rename_proofs(
-                &mut source,
-                db,
-                ids.clone(),
-                policy.clone(),
-                commit.clone(),
-            )?;
-            Ok(serde_json::to_value(proof)?)
-        });
     }
     if let Request::NameDomain { commit, files } = request {
         if action != "checkpoint" {
@@ -313,6 +294,19 @@ fn read_snapshot(
     db.busy_timeout(super::WRITE_TIMEOUT)?;
     let tx = db.transaction()?;
     let reply = match (action, request) {
+        (
+            "checkpoint",
+            Request::RenameProofs {
+                applied_only,
+                ids,
+                policy,
+                commit,
+                ..
+            },
+        ) => rename_proofs(&tx, repo, applied_only, ids, policy, commit)?,
+        ("checkpoint", Request::WidenOverlap { id, paths }) => {
+            ReservationRequest::widen_overlap(&tx, repo, &id, paths)?
+        },
         ("checkpoint", Request::Reservation(plan)) => plan.read(&tx, repo)?,
         ("checkpoint", Request::Candidates { decision }) => decision.read(&tx, repo)?,
         ("checkpoint", Request::Build { decision }) => build::read(&tx, repo, decision)?,
@@ -348,6 +342,47 @@ fn read_snapshot(
     };
     tx.commit()?;
     Ok(reply)
+}
+
+fn rename_proofs(
+    db: &Connection,
+    repo: &Path,
+    applied_only: Option<AppliedEdit>,
+    ids: Vec<String>,
+    policy: Option<PathBuf>,
+    commit: Option<String>,
+) -> Result<Value, Box<dyn Error>> {
+    let mut source = FindingSource::open(repo)?;
+    if let (Some(edit), [id], Some(target)) = (applied_only, ids.as_slice(), commit.as_ref())
+        && matches!(
+            binding::read_pair(&edit.kind, &edit.before, &edit.after, edit.line, &edit.text),
+            Pair::NonLocal
+        )
+    {
+        if target.is_empty() || target.starts_with('-') {
+            return Err(FindingFailure::Usage.into());
+        }
+        let CommitResolution::Resolved(tip) = source.resolve_commit(target)? else {
+            return Err(FindingFailure::UnresolvedRenameTarget(target.clone()).into());
+        };
+        let tip = tip.clone();
+        let change = FindingEdit {
+            kind:   edit.kind.into(),
+            before: edit.before,
+            after:  edit.after,
+        };
+        let answer = rename_applied::applied_at(&change, &edit.path, &tip, &mut source).map_err(
+            |error| FindingFailure::Applied {
+                id: id.clone(),
+                path: edit.path,
+                tip,
+                source: Box::new(error),
+            },
+        )?;
+        return Ok(json!({"applied":answer}));
+    }
+    let proof = FindingRequest::rename_proofs(&mut source, db, ids, policy, commit)?;
+    Ok(serde_json::to_value(proof)?)
 }
 
 fn outside(

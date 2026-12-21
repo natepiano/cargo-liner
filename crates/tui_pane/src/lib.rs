@@ -611,6 +611,8 @@ pub use text_alignment::fit_leading_indent;
 pub use text_alignment::pad_center;
 pub use text_alignment::pad_left;
 pub use text_alignment::pad_right;
+pub use text_alignment::value_line;
+pub use text_alignment::value_span_line;
 pub use theme::Appearance;
 pub use theme::AppearanceMode;
 pub use theme::BackdropPolicy;

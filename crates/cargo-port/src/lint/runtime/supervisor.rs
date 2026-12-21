@@ -77,8 +77,9 @@ use crate::lint::constants::RUNTIME_TEST_DELETE_DEBOUNCE;
 use crate::lint::constants::RUNTIME_TEST_IDLE;
 #[cfg(test)]
 use crate::lint::constants::RUNTIME_TEST_STOP_POLL;
+use crate::lint::latest_status;
 use crate::lint::run_lock;
-use crate::lint::run_lock::LintRunExclusion;
+use crate::lint::run_lock::HeldRunLock;
 use crate::lint::run_lock::RunLockAttempt;
 
 /// Debounce, quiet-time and poll intervals for lint workers. [`spawn`] builds
@@ -237,6 +238,15 @@ pub(super) struct WorkerConfig {
 enum ForeignLintCoverage {
     DoesNotCoverRequest,
     CoversRequest(LintStatus),
+}
+
+/// Whether `RunClaim::Run` holds the project lock during lint.
+enum LintRunExclusion {
+    /// `HeldRunLock` holds the project lock for the entire run.
+    Held { _lock: HeldRunLock },
+    /// `try_acquire` could not open or lock the file.
+    /// Run lint even if another instance repeats the work.
+    Unprotected,
 }
 
 /// What [`WorkerContext::claim_run`] decided for one scheduled run.
@@ -413,7 +423,7 @@ impl WorkerContext {
     /// waiting for it. Nothing is published unless `latest.json` reads as
     /// `Running`.
     fn publish_foreign_run(&self, origin: LintRunOrigin) {
-        let status = status::read_status_under(&self.cache_root, &self.project_root);
+        let status = latest_status::read_status_under(&self.cache_root, &self.project_root);
         if matches!(status, LintStatus::Running(..)) {
             publish_status(
                 &self.status_cache,
@@ -482,11 +492,13 @@ impl WorkerContext {
     }
 }
 
-pub struct SpawnResult {
-    pub handle:            Option<RuntimeHandle>,
-    pub warning:           Option<String>,
-    #[cfg(test)]
-    pub(crate) supervisor: Option<JoinHandle<()>>,
+pub enum SpawnResult {
+    Disabled,
+    Running {
+        handle:     RuntimeHandle,
+        #[cfg(test)]
+        supervisor: JoinHandle<()>,
+    },
 }
 
 pub fn spawn(
@@ -503,12 +515,7 @@ pub(super) fn spawn_with_timing(
     timing: LintTiming,
 ) -> SpawnResult {
     if !bool::from(cargo_port_config.lint.enabled) {
-        return SpawnResult {
-            handle:                  None,
-            warning:                 None,
-            #[cfg(test)]
-            supervisor:              None,
-        };
+        return SpawnResult::Disabled;
     }
 
     let cache_root = paths::lint_runs_root_for(cargo_port_config);
@@ -531,16 +538,13 @@ pub(super) fn spawn_with_timing(
             timing,
         );
     });
-    #[cfg(test)]
-    let supervisor = Some(supervisor);
     #[cfg(not(test))]
     drop(supervisor);
-    SpawnResult {
-        handle: Some(RuntimeHandle {
+    SpawnResult::Running {
+        handle: RuntimeHandle {
             supervisor_sender,
             pause_state,
-        }),
-        warning: None,
+        },
         #[cfg(test)]
         supervisor,
     }
@@ -685,10 +689,7 @@ fn sync_persisted_project_pauses<'a>(
         })
         .cloned()
         .collect();
-    let Ok(mut paused_projects) = pause_state.paused_projects.lock() else {
-        return;
-    };
-    *paused_projects = persisted_pauses;
+    pause_state.replace_persisted_pauses(persisted_pauses);
 }
 
 /// Refresh one persisted project pause before its newly discovered worker can
@@ -999,8 +1000,7 @@ mod tests {
     use crate::lint::StartupLintRequestTime;
     use crate::lint::constants::DEFER_EXIT_CODE;
     use crate::lint::history;
-    use crate::lint::run_lock::HeldRunLock;
-    use crate::lint::runtime;
+    use crate::lint::latest_lint_record::write_latest_under;
     use crate::lint::trigger::LintEventKind::CreateOrModify;
     use crate::lint::trigger::LintEventKind::Remove;
     use crate::lint::trigger::LintTriggerKind::RustSource;
@@ -1008,6 +1008,15 @@ mod tests {
 
     fn request(path: &str, abs_path: &Path) -> RegisterProjectRequest {
         RegisterProjectRequest::new(path, AbsolutePath::from(abs_path))
+    }
+
+    impl SpawnResult {
+        pub(crate) fn expect_handle(self) -> RuntimeHandle {
+            match self {
+                Self::Running { handle, .. } => handle,
+                Self::Disabled => panic!("expected a running lint runtime"),
+            }
+        }
     }
 
     #[test]
@@ -1281,9 +1290,8 @@ mod tests {
         project_root: &Path,
     ) -> (RuntimeHandle, Receiver<BackgroundMsg>) {
         let (background_tx, background_rx) = channel::unbounded();
-        let runtime = RuntimeHandle::spawn_for_test(cargo_port_config, background_tx)
-            .handle
-            .expect("runtime handle");
+        let spawn = RuntimeHandle::spawn_for_test(cargo_port_config, background_tx);
+        let runtime = spawn.expect_handle();
         let request = request("~/rust/demo", project_root);
         runtime.sync_projects(vec![request.clone()]);
         runtime.register_project(request);
@@ -1313,7 +1321,7 @@ mod tests {
         else {
             panic!("lock is free");
         };
-        runtime::write_latest_under(
+        write_latest_under(
             cache_root.as_path(),
             project_root,
             &foreign_run(LintRunStatus::Running, foreign_started_at),
@@ -1343,7 +1351,7 @@ mod tests {
             source_trigger,
         );
 
-        runtime::write_latest_under(
+        write_latest_under(
             cache_root.as_path(),
             project_dir.path(),
             &foreign_run(LintRunStatus::Passed, Local::now().fixed_offset()),
@@ -1377,7 +1385,7 @@ mod tests {
             source_trigger,
         );
 
-        runtime::write_latest_under(
+        write_latest_under(
             cache_root.as_path(),
             project_dir.path(),
             &foreign_run(LintRunStatus::Passed, foreign_started_at),
@@ -1423,7 +1431,7 @@ mod tests {
             },
         );
 
-        runtime::write_latest_under(
+        write_latest_under(
             cache_root.as_path(),
             project_dir.path(),
             &foreign_run(LintRunStatus::Passed, foreign_started_at),
@@ -1451,7 +1459,7 @@ mod tests {
         let (project_dir, _cache_dir, cargo_port_config) = single_project_fixture();
         let cache_root = paths::lint_runs_root_for(&cargo_port_config);
         let prior_started_at = Local::now().fixed_offset() - chrono::Duration::seconds(5);
-        runtime::write_latest_under(
+        write_latest_under(
             cache_root.as_path(),
             project_dir.path(),
             &foreign_run(LintRunStatus::Passed, prior_started_at),
@@ -1543,7 +1551,7 @@ mod tests {
         // a held `HeldRunLock` to model a previous process exiting mid-run.
         let (project_dir, _cache_dir, cargo_port_config) = single_project_fixture();
         let cache_root = paths::lint_runs_root_for(&cargo_port_config);
-        runtime::write_latest_under(
+        write_latest_under(
             cache_root.as_path(),
             project_dir.path(),
             &foreign_run(
@@ -1629,7 +1637,7 @@ mod tests {
 
         let (background_tx, background_rx) = channel::unbounded();
         let spawn = RuntimeHandle::spawn_for_test(&cargo_port_config, background_tx);
-        let runtime = spawn.handle.expect("runtime handle");
+        let runtime = spawn.expect_handle();
         let request = request("~/rust/demo", project_dir.path());
         runtime.sync_projects(vec![request.clone()]);
         runtime.register_project(request);
@@ -1689,7 +1697,7 @@ mod tests {
 
         let (background_tx, background_rx) = channel::unbounded();
         let spawn = RuntimeHandle::spawn_for_test(&cargo_port_config, background_tx);
-        let runtime = spawn.handle.expect("runtime handle");
+        let runtime = spawn.expect_handle();
         let request = request("~/rust/demo", project_dir.path());
         runtime.sync_projects(vec![request.clone()]);
         runtime.register_project(request);
@@ -1757,21 +1765,23 @@ mod tests {
             commands:      Vec::new(),
             archive_bytes: 0,
         };
-        runtime::write_latest_under(cache_root.as_path(), project_dir.path(), &cached_run)
+        write_latest_under(cache_root.as_path(), project_dir.path(), &cached_run)
             .expect("write cached latest");
 
         let (background_tx, background_rx) = channel::unbounded();
         let spawn = spawn(&cargo_port_config, background_tx);
-        let runtime = spawn.handle.expect("runtime handle");
+        let SpawnResult::Running {
+            handle: runtime,
+            supervisor,
+        } = spawn
+        else {
+            panic!("expected a running lint runtime");
+        };
         runtime.sync_projects(vec![request("~/rust/demo", project_dir.path())]);
 
         runtime.assert_idle_worker_for_test(project_dir.path());
         drop(runtime);
-        spawn
-            .supervisor
-            .expect("supervisor handle")
-            .join()
-            .expect("supervisor exits");
+        supervisor.join().expect("supervisor exits");
         let mut saw_cached_passed = false;
         for message in background_rx.try_iter() {
             match message {
@@ -1817,16 +1827,18 @@ mod tests {
 
         let (background_tx, background_rx) = channel::unbounded();
         let spawn = spawn(&cargo_port_config, background_tx);
-        let runtime = spawn.handle.expect("runtime handle");
+        let SpawnResult::Running {
+            handle: runtime,
+            supervisor,
+        } = spawn
+        else {
+            panic!("expected a running lint runtime");
+        };
         runtime.sync_projects(vec![request("~/rust/demo", project_dir.path())]);
 
         runtime.assert_idle_worker_for_test(project_dir.path());
         drop(runtime);
-        spawn
-            .supervisor
-            .expect("supervisor handle")
-            .join()
-            .expect("supervisor exits");
+        supervisor.join().expect("supervisor exits");
         let mut saw_nolog = false;
         for message in background_rx.try_iter() {
             match message {
@@ -1872,7 +1884,7 @@ mod tests {
 
         let (background_tx, background_rx) = channel::unbounded();
         let spawn = spawn(&cargo_port_config, background_tx);
-        let runtime = spawn.handle.expect("runtime handle");
+        let runtime = spawn.expect_handle();
         runtime.register_project(request("~/rust/demo", project_dir.path()));
 
         let deadline = Instant::now() + Duration::from_secs(5);

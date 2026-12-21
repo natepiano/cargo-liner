@@ -17,6 +17,7 @@ use super::ReservedMove;
 use super::ReservedPath;
 use super::TicketReservation;
 use super::paths;
+use crate::finding_source::CommitResolution;
 use crate::finding_source::FindingSource;
 use crate::finding_source::SearchFiles;
 use crate::finding_source::TreeBlobs;
@@ -41,11 +42,27 @@ enum Change {
     },
 }
 
+#[derive(Debug, thiserror::Error)]
+enum Refusal {
+    #[error("{0}")]
+    Invalid(String),
+    #[error("overlap: {} held by ticket {holder}", paths.join(", "))]
+    Overlap { paths: Vec<String>, holder: String },
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReservationRequest {
     id:         String,
     change:     Change,
+    #[serde(default)]
+    report:     bool,
+    trees:      Option<(String, BTreeSet<String>)>,
+    checkpoint: Option<String>,
+    #[serde(default)]
+    freed:      HashSet<String>,
+    #[serde(default)]
+    yielded:    Vec<String>,
     #[serde(default)]
     branch_tip: String,
     #[serde(default)]
@@ -58,6 +75,83 @@ pub(crate) struct ReservationRequest {
 
 impl ReservationRequest {
     pub(crate) fn read(self, db: &Connection, repo: &Path) -> Result<Value, Box<dyn Error>> {
+        let report = self.report;
+        let revision = LedgerRevision::read(db)?;
+        match self.plan(db, repo) {
+            Ok(plan) => Ok(json!({"plan":plan,"revision":revision})),
+            Err(error) if report => match error.downcast_ref::<Refusal>() {
+                Some(Refusal::Invalid(reason)) => Ok(json!({"refused":reason,"revision":revision})),
+                Some(Refusal::Overlap { paths, holder }) => {
+                    Ok(json!({"overlap":paths,"holder":holder,"revision":revision}))
+                },
+                None => Err(error),
+            },
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) fn widen_overlap(
+        db: &Connection,
+        repo: &Path,
+        id: &str,
+        paths: Vec<String>,
+    ) -> Result<Value, Box<dyn Error>> {
+        let revision = LedgerRevision::read(db)?;
+        let mut query = db.prepare("SELECT t.id,t.state,t.base,t.branch,r.plan FROM tickets t
+            LEFT JOIN ticket_reservations r ON r.ticket=t.id
+            WHERE t.id<>? AND t.state IN ('assigned','checkpointed','queued') ORDER BY t.created_at,t.id")?;
+        let mut rows = query.query([id])?;
+        let mut source = FindingSource::open(repo)?;
+        let wanted = paths.into_iter().collect();
+        while let Some(row) = rows.next()? {
+            let holder: String = row.get(0)?;
+            let plan: TicketReservation = if row.get::<_, String>(1)? == "queued" {
+                let mut base: String = row.get(2)?;
+                let branch: String = row.get(3)?;
+                if base.is_empty()
+                    && !branch.is_empty()
+                    && let CommitResolution::Resolved(commit) = source.resolve_commit(&branch)?
+                {
+                    base.clone_from(commit);
+                }
+                if base.is_empty() {
+                    let CommitResolution::Resolved(commit) = source.resolve_commit("HEAD")? else {
+                        return Err("cannot resolve HEAD for queued reservations".into());
+                    };
+                    base.clone_from(commit);
+                }
+                let request = Self {
+                    id:         holder.clone(),
+                    change:     Change::Plan,
+                    report:     false,
+                    trees:      None,
+                    checkpoint: None,
+                    freed:      HashSet::new(),
+                    yielded:    Vec::new(),
+                    branch_tip: base,
+                    head:       String::new(),
+                    actual:     Vec::new(),
+                    word_class: NameWordClass::Ascii,
+                };
+                let mut plan = request.plan(db, repo)?;
+                plan.paths
+                    .retain(|path| path.1 != ReservationRole::RecordedNeed);
+                plan
+            } else {
+                let encoded: String = row
+                    .get::<_, Option<String>>(4)?
+                    .ok_or_else(|| format!("{holder}: missing saved reservation"))?;
+                serde_json::from_str(&encoded)?
+            };
+            let common = plan.into_open_reservations().overlaps(&wanted, &[]);
+            if !common.is_empty() {
+                return Ok(json!({"revision":revision,"overlap":[holder,common]}));
+            }
+        }
+        Ok(json!({"revision":revision,"overlap":null}))
+    }
+
+    fn plan(self, db: &Connection, repo: &Path) -> Result<TicketReservation, Box<dyn Error>> {
         let id = &self.id;
         let mut query = db.prepare(
             "SELECT unit,kind,base,checkpoint,files,crate,finding_ids,state='queued',
@@ -68,7 +162,9 @@ impl ReservationRequest {
         let unit: String = row.get(0)?;
         let kind: String = row.get(1)?;
         let mut base: String = row.get(2)?;
-        if base.is_empty() {
+        if let Some((requested, _)) = &self.trees {
+            base.clone_from(requested);
+        } else if base.is_empty() {
             base = match &self.change {
                 Change::Update { previous, .. } => match &previous.base {
                     ReservationBase::Recorded(commit) => commit.clone(),
@@ -97,9 +193,17 @@ impl ReservationRequest {
         }
         if kind == "proposal" {
             let mut source = FindingSource::open(repo)?;
-            let ids: String = row.get(6)?;
+            let mut ids: String = row.get(6)?;
+            if !self.freed.is_empty() {
+                let mut kept: Vec<String> = serde_json::from_str(&ids)?;
+                kept.retain(|finding| !self.freed.contains(finding));
+                ids = serde_json::to_string(&kept)?;
+            }
             plan.proposal(db, &mut source, id, &ids, row.get(7)?, &base)?;
-            let commits = BTreeSet::from([base, row.get(3)?, row.get(8)?]);
+            let commits = match self.trees {
+                Some((_, commits)) => commits,
+                None => BTreeSet::from([base, self.checkpoint.unwrap_or(row.get(3)?), row.get(8)?]),
+            };
             plan.references(&mut source, &commits, self.word_class)?;
         } else {
             let files: Vec<String> = serde_json::from_str(&row.get::<_, String>(4)?)?;
@@ -107,13 +211,14 @@ impl ReservationRequest {
                 if kind == "structure" {
                     plan.roots.push(row.get(5)?);
                 } else if plan.paths.is_empty() {
-                    return Err(format!("{id}: empty pipeline footprint").into());
+                    return Err(Refusal::Invalid(format!("{id}: empty pipeline footprint")).into());
                 }
             }
             let mut statement = db.prepare("SELECT path FROM ticket_yields WHERE ticket=?")?;
-            let yielded = statement
+            let mut yielded = statement
                 .query_map([id], |r| r.get(0))?
                 .collect::<Result<HashSet<String>, _>>()?;
+            yielded.extend(self.yielded);
             plan.paths.extend(
                 files
                     .into_iter()
@@ -124,7 +229,7 @@ impl ReservationRequest {
         plan.validate(db, id, &unit, self.change)?;
         plan.paths.sort_unstable();
         plan.paths.dedup();
-        Ok(json!({"plan":plan,"revision":LedgerRevision::read(db)?}))
+        Ok(plan)
     }
 }
 
@@ -201,7 +306,11 @@ fn check(
             .collect::<Vec<_>>();
         if !overlap.is_empty() {
             overlap.sort_unstable();
-            return Err(format!("overlap: {} held by ticket {holder}", overlap.join(", ")).into());
+            return Err(Refusal::Overlap {
+                paths: overlap,
+                holder,
+            }
+            .into());
         }
     }
     Ok(())
@@ -222,7 +331,7 @@ impl TicketReservation {
         let mut findings = Vec::new();
         while let Some(row) = rows.next()? {
             let Some(path) = row.get::<_, Option<String>>(1)? else {
-                return Err(format!("{id}: findings cannot be read").into());
+                return Err(Refusal::Invalid(format!("{id}: findings cannot be read")).into());
             };
             findings.push((
                 row.get::<_, String>(0)?,
@@ -235,7 +344,7 @@ impl TicketReservation {
             ));
         }
         if findings.is_empty() {
-            return Err(format!("{id}: findings cannot be read").into());
+            return Err(Refusal::Invalid(format!("{id}: findings cannot be read")).into());
         }
         let mut moves = Vec::new();
         let mut destinations = Vec::new();
@@ -246,9 +355,10 @@ impl TicketReservation {
             destinations.extend(classifiers.split_destinations(&path, &edit)?);
             match RenameIntent::read(&path, &edit) {
                 RenameIntent::Unparsed => {
-                    return Err(
-                        format!("{identity}: cannot parse all file renames in {path}").into(),
-                    );
+                    return Err(Refusal::Invalid(format!(
+                        "{identity}: cannot parse all file renames in {path}"
+                    ))
+                    .into());
                 },
                 RenameIntent::FileMoves(plan) => moves.push(plan),
                 _ => match classifiers.classify(&path, &edit)? {
@@ -266,10 +376,10 @@ impl TicketReservation {
             .into_iter()
             .collect::<Vec<_>>();
         if !reused.is_empty() {
-            return Err(format!(
+            return Err(Refusal::Invalid(format!(
                 "paths used in more than one file rename: {}",
                 reused.join(", ")
-            )
+            ))
             .into());
         }
         for moved in moves.iter().flat_map(FileRenamePlan::moves) {
@@ -288,7 +398,19 @@ impl TicketReservation {
             self.paths
                 .push(ReservedPath(path?, ReservationRole::RecordedNeed));
         }
-        let base = if base.is_empty() { "HEAD" } else { base };
+        if destinations.is_empty() {
+            return Ok(());
+        }
+        let head;
+        let base = if base.is_empty() {
+            let CommitResolution::Resolved(commit) = source.resolve_commit("HEAD")? else {
+                return Err("cannot resolve HEAD for reservation destinations".into());
+            };
+            head = commit.clone();
+            head.as_str()
+        } else {
+            base
+        };
         for path in destinations {
             let prefix = format!("{}/", path.trim_end_matches('/'));
             let exists = source.blob(base, &path)?.is_some()

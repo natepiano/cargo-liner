@@ -806,13 +806,7 @@ fn read_evidence(row: &Row<'_>, id: &str) -> Result<AnchorEvidence, LedgerReadFa
     if judging.is_some() {
         let checkpoint = read_revision(row, "tickets", &ticket, "checkpoint")?;
         let base = read_revision(row, "tickets", &ticket, "base")?;
-        let revisions = match (checkpoint.is_empty(), base.is_empty()) {
-            (true, true) => return Ok(AnchorEvidence::NoJudgingTicket),
-            (true, false) => JudgingCommits::One(base),
-            (false, true) => JudgingCommits::One(checkpoint),
-            (false, false) => JudgingCommits::CheckpointAndBase([checkpoint, base]),
-        };
-        return Ok(AnchorEvidence::Judging(JudgingRevisions(revisions)));
+        return Ok(AnchorEvidence::judging(checkpoint, base));
     }
     Ok(AnchorEvidence::NoJudgingTicket)
 }
@@ -850,6 +844,18 @@ pub(crate) fn invalid_row(
         table,
         key: key.to_owned(),
         detail: format!("{column}: {reason}"),
+    }
+}
+
+impl AnchorEvidence {
+    pub(crate) fn judging(checkpoint: String, base: String) -> Self {
+        let revisions = match (checkpoint.is_empty(), base.is_empty()) {
+            (true, true) => return Self::NoJudgingTicket,
+            (true, false) => JudgingCommits::One(base),
+            (false, true) => JudgingCommits::One(checkpoint),
+            (false, false) => JudgingCommits::CheckpointAndBase([checkpoint, base]),
+        };
+        Self::Judging(JudgingRevisions(revisions))
     }
 }
 

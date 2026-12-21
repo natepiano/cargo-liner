@@ -15,13 +15,14 @@ use super::RequestError;
 use super::lint_cleanup::Cleanup;
 use super::lint_records::Verification;
 use super::lint_supervision::Supervision;
+use super::paths::TicketPaths;
 use super::renames::ApprovedEdits;
 use super::renames::BindingEdits;
 use crate::coverage::TicketCoverage;
-use crate::facts;
 use crate::git_objects;
 use crate::rule_snapshot::RuleCatalog;
 use crate::sites::Evaluation;
+use crate::source_lines;
 use crate::tip_view;
 
 #[derive(Deserialize)]
@@ -33,6 +34,7 @@ enum Setup {
     LintSupervision(Supervision),
     LintRecords(Verification),
     TicketCoverage(Box<TicketCoverage>),
+    TicketPaths(TicketPaths),
     LineCounts(LineCounts),
     RuleCatalog(RuleCatalog),
     RuleEvaluation(Box<Evaluation>),
@@ -229,7 +231,7 @@ impl LineCounts {
             let Ok(text) = str::from_utf8(bytes) else {
                 return json!({"invalid_utf8":bytes});
             };
-            counts.insert(id, facts::line_count(&text.chars().collect::<Vec<_>>()));
+            counts.insert(id, source_lines::split_lines(text).count());
         }
         json!({"counts":counts})
     }
@@ -243,7 +245,10 @@ impl Setup {
             Self::LintCleanup(input) => input.decide(),
             Self::LintSupervision(input) => input.decide(),
             Self::LintRecords(input) => Ok(input.result()),
-            Self::TicketCoverage(input) => Ok(input.read()),
+            Self::TicketCoverage(input) => {
+                serde_json::to_value(input.read()).map_err(|error| error.to_string())
+            },
+            Self::TicketPaths(input) => Ok(input.read()),
             Self::LineCounts(input) => Ok(input.read()),
             Self::RuleCatalog(input) => Ok(input.read()),
             Self::RuleEvaluation(input) => Ok(input.evaluate()),

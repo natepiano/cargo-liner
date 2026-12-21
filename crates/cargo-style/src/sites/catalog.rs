@@ -178,6 +178,16 @@ pub(crate) enum Origin {
     Local,
 }
 
+impl Origin {
+    fn id(self, relative: &Path) -> String {
+        let prefix = match self {
+            Self::Global => "global",
+            Self::Local => "local",
+        };
+        format!("{prefix}:{}", relative.display())
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum CatalogFailure {
     #[error("cannot read catalog path {path:?}")]
@@ -207,14 +217,25 @@ impl Catalog {
         global: &Path,
         repository: Option<&Path>,
     ) -> Result<Self, CatalogFailure> {
+        Self::read_matching(global, repository, &[])
+    }
+
+    pub(crate) fn read_matching(
+        global: &Path,
+        repository: Option<&Path>,
+        names: &[String],
+    ) -> Result<Self, CatalogFailure> {
         let mut rules = Vec::new();
-        load_directory(
-            &global.join("rust"),
-            global,
-            Origin::Global,
-            &Reach::Repository,
-            &mut rules,
-        )?;
+        if names.is_empty() || names.iter().any(|name| name.starts_with("global:")) {
+            load_directory(
+                &global.join("rust"),
+                global,
+                Origin::Global,
+                &Reach::Repository,
+                names,
+                &mut rules,
+            )?;
+        }
         let Some(checkout) = repository else {
             return Ok(Self {
                 checkout: String::new(),
@@ -228,6 +249,7 @@ impl Catalog {
             checkout,
             Origin::Local,
             &Reach::Repository,
+            names,
             &mut rules,
         )?;
 
@@ -239,7 +261,7 @@ impl Catalog {
         if !directories.is_empty() {
             let members = checkout_members(checkout)?;
             for directory in directories {
-                let paths = markdown(&directory)?;
+                let paths = markdown(&directory, checkout, Origin::Local, names)?;
                 if paths.is_empty() {
                     continue;
                 }
@@ -360,12 +382,8 @@ impl Rule {
         let pin = gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, &bytes)
             .map_err(|error| fail(error.to_string()))?
             .to_string();
-        let prefix = match origin {
-            Origin::Global => "global",
-            Origin::Local => "local",
-        };
         Ok(Self {
-            id: format!("{prefix}:{}", relative.display()),
+            id: origin.id(relative),
             pin,
             reach: reach.clone(),
             fields,
@@ -393,6 +411,10 @@ impl Rule {
                 .and_then(|name| name.to_str()),
         };
         json!({
+            "classified": self.policy.tier != Tier::Unclassified,
+            "uncovered": (self.policy.tier == Tier::B
+                && self.policy.surface == CandidateSurface::Declared(Surface::Partial))
+                .then(|| format!("{}#uncovered", self.id)),
             "path": path, "rule_id": self.id, "blob": self.pin, "tier": self.policy.tier,
             "family": self.policy.family, "input_scope": self.policy.input_scope,
             "surface": self.policy.surface, "member": member, "directory": self.reach,
@@ -457,9 +479,16 @@ fn load_directory(
     root: &Path,
     origin: Origin,
     reach: &Reach,
+    names: &[String],
     rules: &mut Vec<Rule>,
 ) -> Result<(), CatalogFailure> {
-    add_rules(markdown(directory)?, root, origin, reach, rules)
+    add_rules(
+        markdown(directory, root, origin, names)?,
+        root,
+        origin,
+        reach,
+        rules,
+    )
 }
 
 fn add_rules(
@@ -525,12 +554,42 @@ fn entries(directory: &Path) -> Result<Vec<FolderEntry>, CatalogFailure> {
     Ok(entries)
 }
 
-fn markdown(directory: &Path) -> Result<Vec<PathBuf>, CatalogFailure> {
+fn markdown(
+    directory: &Path,
+    root: &Path,
+    origin: Origin,
+    names: &[String],
+) -> Result<Vec<PathBuf>, CatalogFailure> {
+    // A direct global file has repository reach even if another entry links to it.
+    if let (Origin::Global, [name]) = (origin, names) {
+        let name = rule_snapshot::base_rule(name);
+        if let Some(file) = name
+            .strip_prefix("global:rust/")
+            .filter(|file| !file.contains('/'))
+        {
+            let path = directory.join(file);
+            if path.extension().is_some_and(|extension| extension == "md")
+                && outside_reads::is_file(&path)
+                && outside_reads::canonicalize(&path).is_ok_and(|absolute| absolute == path)
+            {
+                return Ok(vec![path]);
+            }
+        }
+    }
     Ok(children(directory)?
         .into_iter()
         .filter(|path| {
             path.extension().is_some_and(|extension| extension == "md")
                 && outside_reads::is_file(path)
+                && (names.is_empty()
+                    || outside_reads::canonicalize(path).is_ok_and(|absolute| {
+                        absolute.strip_prefix(root).is_ok_and(|relative| {
+                            let id = origin.id(relative);
+                            names
+                                .iter()
+                                .any(|name| rule_snapshot::base_rule(name) == id)
+                        })
+                    }))
         })
         .collect())
 }

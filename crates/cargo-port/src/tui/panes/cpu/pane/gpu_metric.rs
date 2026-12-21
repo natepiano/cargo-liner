@@ -4,8 +4,8 @@ use ratatui::text::Line;
 use ratatui::text::Span;
 #[cfg(target_os = "macos")]
 use tui_pane::text_default;
+use tui_pane::value_span_line;
 
-use super::value_span_line;
 use crate::config::CpuConfig;
 
 /// Availability of one metric reported by the GPU monitor.

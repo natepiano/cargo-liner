@@ -1,8 +1,11 @@
 //! Check the history of all open ticket pairs with one repository.
 
+use std::cmp::Reverse;
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::process::Command;
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -11,7 +14,7 @@ use serde_json::json;
 use super::RequestError;
 use crate::finding_source::FindingSource;
 use crate::finding_source::FindingSourceFailure;
-use crate::footprint;
+use crate::footprint::TicketReservation;
 use crate::next::checkpoint;
 
 #[derive(Deserialize)]
@@ -26,14 +29,16 @@ pub(super) struct Pipeline {
 #[derive(Deserialize)]
 struct Pair {
     tickets: [Work; 2],
-    crates:  Vec<String>,
+    commits: BTreeSet<String>,
+    refs:    BTreeMap<String, String>,
     style:   String,
 }
 
 #[derive(Deserialize)]
 struct Work {
+    plan:  TicketReservation,
+    #[serde(skip)]
     paths: HashSet<String>,
-    roots: Vec<String>,
     base:  String,
     end:   String,
     peers: Vec<String>,
@@ -71,19 +76,31 @@ impl Pipeline {
         }
         for (index, pair) in self.pairs.iter_mut().enumerate() {
             let [prior, current] = &mut pair.tickets;
+            pair.commits
+                .extend([prior.end.clone(), current.end.clone()]);
+            let mut crates = Vec::new();
+            for commit in &pair.commits {
+                crates.extend(source.tip(commit)?.crates().map(str::to_owned));
+            }
+            crates.sort_unstable_by_key(|path| Reverse(path.len()));
             for work in [&mut *prior, &mut *current] {
+                work.paths = work.plan.reserved_paths();
+                work.plan.add_references(
+                    &mut source,
+                    pair.commits.iter().map(String::as_str),
+                    &mut work.paths,
+                )?;
                 work.changes(&mut source, &pair.style)?;
             }
-            let mut paths = match checkpoint::overlap(&prior.paths, &current.paths, &pair.crates) {
+            let mut paths = match checkpoint::overlap(&prior.paths, &current.paths, &crates) {
                 Ok(paths) => paths,
                 Err(error) => return Ok(json!([index, error.to_string()])),
             };
-            paths.extend(footprint::crate_overlaps(
-                &prior.paths,
-                &prior.roots,
-                &current.paths,
-                &current.roots,
-            ));
+            paths.extend(
+                prior
+                    .plan
+                    .crate_overlaps(&current.plan, &prior.paths, &current.paths),
+            );
             if !paths.is_empty() {
                 return Ok(json!([
                     index,
@@ -92,6 +109,25 @@ impl Pipeline {
                         paths.into_iter().collect::<Vec<_>>().join(", ")
                     )
                 ]));
+            }
+            if !pair.refs.is_empty() {
+                let output = Command::new("git")
+                    .arg("-C")
+                    .arg(&self.repo)
+                    .args(["rev-parse", "--end-of-options"])
+                    .args(pair.refs.keys().map(|name| format!("{name}^{{commit}}")))
+                    .output()?;
+                if !output.status.success() {
+                    return Err(RequestError::Format(
+                        String::from_utf8_lossy(&output.stderr).into_owned(),
+                    ));
+                }
+                let tips = String::from_utf8_lossy(&output.stdout);
+                if tips.lines().ne(std::iter::once("--end-of-options")
+                    .chain(pair.refs.values().map(String::as_str)))
+                {
+                    return Ok(json!([index, "branch moved during footprint check"]));
+                }
             }
         }
         Ok(json!(waiting))

@@ -2,6 +2,7 @@
 
 mod constants;
 
+mod archive_sizes;
 mod cache_hydration;
 mod cache_size_index;
 mod cached_status;
@@ -9,6 +10,7 @@ mod command;
 mod history;
 mod history_file;
 mod latest_lint_record;
+mod latest_status;
 mod paths;
 mod persisted_pause;
 mod reclaim;
@@ -24,6 +26,7 @@ mod trigger;
 
 use std::path::Path;
 
+pub use archive_sizes::ArchiveSizeLookup;
 pub(crate) use cache_hydration::read_status_from_disk;
 pub use cached_status::CachedLintStatus;
 #[cfg(test)]
@@ -52,12 +55,12 @@ pub use run::LintRun;
 pub use run::LintRunDuration;
 pub use run::LintRunFinishTime;
 pub use run::LintRunStatus;
-pub use runs::ArchiveSizeLookup;
 pub use runs::CachedLintAvailability;
 pub use runs::LintRuns;
 pub use runtime::LintRunOrigin;
 pub use runtime::RegisterProjectRequest;
 pub use runtime::RuntimeHandle;
+pub use runtime::SpawnResult;
 pub use runtime::StartupLintRequestTime;
 pub use runtime::project_is_eligible;
 pub use runtime::spawn;

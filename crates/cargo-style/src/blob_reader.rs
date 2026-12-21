@@ -59,8 +59,35 @@ impl BlobReader {
         })
     }
 
-    // A single build proof needs one blob. Check all path encodings as raw_file does.
-    pub(crate) fn checkpoint_blob(&self, commit: &str, path: &str) -> Option<Vec<u8>> {
+    /// The blob proof already opened this commit. Leave symbolic and indirect names to Git.
+    pub(crate) fn branch_at_checkpoint(&self, branch: &str, commit: &str) -> bool {
+        if !branch.starts_with("refs/heads/")
+            || !self.has_stable_objects()
+            || [
+                "GIT_DIR",
+                "GIT_COMMON_DIR",
+                "GIT_NAMESPACE",
+                "GIT_OBJECT_DIRECTORY",
+            ]
+            .iter()
+            .any(|name| env::var_os(name).is_some())
+        {
+            return false;
+        }
+        let repo = self.repository.to_thread_local();
+        let Ok(reference) = repo.find_reference(branch) else {
+            return false;
+        };
+        reference.name().as_bstr() == branch.as_bytes()
+            && reference.try_id().is_some_and(|id| id == commit)
+    }
+
+    // Check all path encodings once for the whole batch, as raw_file does.
+    pub(crate) fn checkpoint_blobs<'a>(
+        &self,
+        commit: &str,
+        paths: &BTreeSet<&'a str>,
+    ) -> Option<BTreeMap<&'a str, Vec<u8>>> {
         if !self.has_stable_objects() || commit.bytes().any(|byte| byte.is_ascii_uppercase()) {
             return None;
         }
@@ -72,13 +99,16 @@ impl BlobReader {
         let tree = repo.find_commit(id).ok()?.tree().ok()?;
         let mut recorder = Recorder::default();
         tree.traverse().breadthfirst(&mut recorder).ok()?;
-        let mut blob = None;
+        let mut blobs = BTreeMap::new();
         for entry in recorder.records {
-            if std::str::from_utf8(&entry.filepath).ok()? == path && entry.mode.is_blob() {
-                blob = Some(entry.oid);
+            let path = std::str::from_utf8(&entry.filepath).ok()?;
+            if entry.mode.is_blob()
+                && let Some(&key) = paths.get(path)
+            {
+                blobs.insert(key, repo.find_blob(entry.oid).ok()?.detach().data);
             }
         }
-        Some(repo.find_blob(blob?).ok()?.detach().data)
+        Some(blobs)
     }
 
     /// Read each tree once, including directories, links, and submodules.

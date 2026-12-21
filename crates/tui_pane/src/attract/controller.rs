@@ -337,6 +337,15 @@ impl AttractMode {
     }
 }
 
+/// The pane that receives keyboard input first.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum AttractKeyboardOwnership {
+    /// The grid handles keyboard input.
+    Grid,
+    /// The active animation handles its bound keys first.
+    Animation(AttractMode),
+}
+
 /// Result of applying attract settings through the selected animation's clamp setters.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SettingsApplicationOutcome {
@@ -379,6 +388,27 @@ impl AnimationSizing {
             AttractMode::Pixelate => self.pixels = sized_area,
         }
     }
+}
+
+/// The roster, user instruction, and fade determine whether the attract screen appears.
+/// Compare these values to avoid duplicate log entries.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct AttractStandingReading {
+    /// The work that determines the fade direction.
+    work:        AttractWork,
+    /// The roster state.
+    standing:    Standing,
+    /// The visibility instruction from the user.
+    instruction: AttractVisibilityInstruction,
+    /// Whether the terminal shows any part of the attract screen.
+    showing:     bool,
+}
+
+/// The last reading that [`Attract::note_standing`] sent to the probe.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StandingLogState {
+    NeverLogged,
+    Logged(AttractStandingReading),
 }
 
 /// The attract screen's state between frames.
@@ -441,34 +471,13 @@ pub struct Attract<P: FrameProbe> {
     /// The attract backdrop values most recently written to the probe, so
     /// unchanged capture and window-selection results do not repeat every frame.
     noted_backdrop_diagnostic: BackdropDiagnostic,
-    /// The last reading written to the frame log, so the log carries a
-    /// line where the screen changed its mind rather than one per
-    /// frame. See [`Attract::note_standing`].
-    noted:                     Option<Reading>,
+    /// [`Self::note_standing`] logs the first reading and each subsequent change.
+    standing_log:              StandingLogState,
     /// When the screen last asked the event loop for a frame. See
     /// [`Self::frame_due`].
     attracted:                 Instant,
     /// The probe the frame log's lines and timings go to.
     probe:                     PhantomData<fn() -> P>,
-}
-
-/// What the screen decided on a frame, in the terms that decide whether
-/// it is on the terminal at all.
-///
-/// The three together are the whole of that answer: what the roster
-/// said, what the reader said over the top of it, and where the fade
-/// ended up between them. Kept as a value so a frame that decided the
-/// same thing as the one before writes nothing.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Reading {
-    /// What the fade was moved toward.
-    work:        AttractWork,
-    /// Where the screen stands with the roster.
-    standing:    Standing,
-    /// What the reader has instructed.
-    instruction: AttractVisibilityInstruction,
-    /// Whether the screen is anywhere on the terminal.
-    showing:     bool,
 }
 
 impl<P: FrameProbe> Default for Attract<P> {
@@ -505,7 +514,7 @@ impl<P: FrameProbe> Attract<P> {
                 captured_window_id:      LastSuccessfulCaptureWindowId::WaitingForFirstSuccess,
                 latest_window_selection: LatestCaptureAttemptWindowSelection::WaitingForFirstResult,
             },
-            noted:                     None,
+            standing_log:              StandingLogState::NeverLogged,
             attracted:                 Instant::now(),
             probe:                     PhantomData,
         }
@@ -581,35 +590,25 @@ impl<P: FrameProbe> Attract<P> {
         )
     }
 
-    /// Which animation is taking the reader's keys, or [`None`] while
-    /// there is a grid on screen for them to mean what they usually do.
+    /// Returns [`AttractKeyboardOwnership::Animation`] immediately when the user requests the
+    /// attract screen. An automatic animation receives keys only when it covers the entire idle
+    /// grid. Otherwise, arrow keys could move the hidden focus ring between empty cells.
     ///
-    /// An attract screen that was asked for owns the keyboard from the
-    /// moment it is asked for, before it has finished arriving. One
-    /// that came on by itself owns it once it has arrived, which is
-    /// when there is nothing else on the screen: the animations fill
-    /// the window, so an arrow that reached the grid instead would move
-    /// a focus ring nobody can see, around cells that are empty -- an
-    /// idle grid is what brought the screen on in the first place.
+    /// [`AttractKeyboardOwnership::Grid`] keeps keys with the grid during automatic fades.
+    /// When work arrives, the user can control the grid as it returns.
     ///
-    /// Never while it is arriving or leaving on its own account. A
-    /// screen going out is one work has just arrived under, and the
-    /// grid coming back is what the reader's keys are for.
-    ///
-    /// Only the keys an animation actually binds are taken either way,
-    /// so `s` still opens settings and `a` still gives the grid back --
-    /// a developer who has stopped typing has not stopped meaning
-    /// "settings".
+    /// The animation handles only its bound keys. The user can still open settings
+    /// with `s` or restore the grid with `a` after a pause in typing.
     #[must_use]
-    pub const fn keyed_mode(&self) -> Option<AttractMode> {
+    pub(super) const fn keyed_mode(&self) -> AttractKeyboardOwnership {
         if matches!(
             self.visibility_instruction,
             AttractVisibilityInstruction::Show
         ) || self.faded == 0
         {
-            Some(self.mode)
+            AttractKeyboardOwnership::Animation(self.mode)
         } else {
-            None
+            AttractKeyboardOwnership::Grid
         }
     }
 
@@ -1161,16 +1160,16 @@ impl<P: FrameProbe> Attract<P> {
     /// instead. Costs nothing with the probe off, and with it on writes
     /// a line where the answer changed rather than one per frame.
     fn note_standing(&mut self, work: AttractWork) {
-        let reading = Reading {
+        let reading = AttractStandingReading {
             work,
             standing: self.standing,
             instruction: self.visibility_instruction,
             showing: self.showing(),
         };
-        if self.noted == Some(reading) {
+        if self.standing_log == StandingLogState::Logged(reading) {
             return;
         }
-        self.noted = Some(reading);
+        self.standing_log = StandingLogState::Logged(reading);
         P::note(&format!(
             "attract: work={:?} standing={:?} instruction={:?} showing={} faded={}",
             reading.work, reading.standing, reading.instruction, reading.showing, self.faded,
@@ -1838,7 +1837,11 @@ mod tests {
             AttractGrid::Full,
             "which is what gives the panes back"
         );
-        assert_eq!(attract.keyed_mode(), None, "and the keys with them");
+        assert_eq!(
+            attract.keyed_mode(),
+            AttractKeyboardOwnership::Grid,
+            "and the keys with them"
+        );
 
         walk(&mut attract, AttractWork::Idle, now, ATTRACT_RETURN_QUIET);
         assert_eq!(attract.faded, 0, "the idle grid brings it back");
@@ -1941,7 +1944,11 @@ mod tests {
     #[test]
     fn a_screen_that_came_on_by_itself_still_steers() {
         let mut attract = Attract::new();
-        assert_eq!(attract.keyed_mode(), None, "nothing is on screen yet");
+        assert_eq!(
+            attract.keyed_mode(),
+            AttractKeyboardOwnership::Grid,
+            "nothing is on screen yet"
+        );
 
         assert_eq!(
             settle(&mut attract, AttractWork::Idle),
@@ -1949,7 +1956,10 @@ mod tests {
             "it comes on by itself"
         );
 
-        assert_eq!(attract.keyed_mode(), Some(attract.mode));
+        assert_eq!(
+            attract.keyed_mode(),
+            AttractKeyboardOwnership::Animation(attract.mode)
+        );
         assert!(
             !attract.asked_for(),
             "and the status line still says it was not asked for"
@@ -1965,7 +1975,7 @@ mod tests {
         attract.advance(AREA, AttractWork::Idle, Updates::Live, Instant::now());
 
         assert!(attract.faded > 0, "it has only started arriving");
-        assert_eq!(attract.keyed_mode(), None);
+        assert_eq!(attract.keyed_mode(), AttractKeyboardOwnership::Grid);
     }
 
     /// Asking for it hands the keys over at once, before it has
@@ -1977,7 +1987,10 @@ mod tests {
         attract.toggle();
 
         assert_eq!(attract.faded, u8::MAX, "it has not started arriving");
-        assert_eq!(attract.keyed_mode(), Some(attract.mode));
+        assert_eq!(
+            attract.keyed_mode(),
+            AttractKeyboardOwnership::Animation(attract.mode)
+        );
     }
 
     /// Giving the grid back while work is running leaves the grid up
