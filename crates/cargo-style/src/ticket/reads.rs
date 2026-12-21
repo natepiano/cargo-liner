@@ -1,8 +1,10 @@
 //! Read a ticket decision in one ledger snapshot.
 
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::path::Path;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use rusqlite::Connection;
 use rusqlite::OpenFlags;
@@ -24,12 +26,16 @@ use super::yield_couplings;
 use super::yields;
 use crate::applied_tickets::AppliedTickets;
 use crate::declaration_reading::ApprovalSnapshot;
+use crate::facts;
 use crate::finding;
 use crate::finding::FindingRequest;
 use crate::finding::RuleFindingReader;
 use crate::finding_source::CommitResolution;
 use crate::finding_source::FindingSource;
+use crate::finding_source::FindingSourceFailure;
 use crate::finding_source::SearchFiles;
+use crate::finding_source::TreeBlobs;
+use crate::finding_source::TreeFile;
 use crate::footprint::NameSearch;
 use crate::footprint::ReservationRequest;
 use crate::ledger_read;
@@ -75,6 +81,10 @@ enum Request {
     },
     Unfold,
     Follow(TicketFollow),
+    NameDomain {
+        commit: String,
+        files:  SearchFiles,
+    },
     FilesNaming {
         commit:     String,
         names:      Vec<String>,
@@ -170,6 +180,12 @@ fn decide(ledger: &Path, repo: &Path, action: &str, input: &str) -> Result<Value
             )?;
             Ok(serde_json::to_value(proof)?)
         });
+    }
+    if let Request::NameDomain { commit, files } = request {
+        if action != "checkpoint" {
+            return Err("ticket action does not match read operation".into());
+        }
+        return name_domain(repo, &commit, files);
     }
     if let Request::FilesNaming {
         commit,
@@ -269,6 +285,40 @@ fn outside(
         findings.push(row);
     }
     Ok(json!({"observed":{"synced_tip":tip,"ledger_revision":revision},"findings":findings}))
+}
+
+/// Dynamic declaration searches share the words of each blob in a domain.
+fn name_domain(repo: &Path, revision: &str, files: SearchFiles) -> Result<Value, Box<dyn Error>> {
+    let mut source = FindingSource::open(repo)?;
+    let CommitResolution::Resolved(commit) = source.resolve_commit(revision)? else {
+        return Err(format!("cannot resolve search commit {revision:?}").into());
+    };
+    let commit = commit.clone();
+    let TreeBlobs::Listed(entries) = source.tree(&commit)? else {
+        return Err(FindingSourceFailure::UndecodableSyncedTree(commit).into());
+    };
+    let entries = Rc::clone(entries);
+    let mut paths = Vec::new();
+    let mut words = BTreeMap::new();
+    for (path, entry) in entries.iter() {
+        if !entry.is_regular_file()
+            || !(path.ends_with(".rs")
+                || files == SearchFiles::RustAndMarkdown && path.ends_with(".md"))
+        {
+            continue;
+        }
+        paths.push((path, &entry.object));
+        if words.contains_key(&entry.object) {
+            continue;
+        }
+        let names = match source.raw_file(&commit, path) {
+            Ok(TreeFile::Bytes(bytes)) => Some(facts::ascii_names(bytes)),
+            Ok(_) | Err(FindingSourceFailure::MissingBlob(_)) => None,
+            Err(error) => return Err(error.into()),
+        };
+        words.insert(entry.object.clone(), names);
+    }
+    Ok(json!({"commit":commit,"paths":paths,"words":words}))
 }
 
 fn files_naming(
