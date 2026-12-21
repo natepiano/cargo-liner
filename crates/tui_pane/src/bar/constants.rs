@@ -16,6 +16,3 @@ pub(super) const DISK_READ_UNIT_BASE: f64 = 1000.0;
 // `SEPARATOR` configures spacing in bar regions.
 /// Inter-slot separator inside one region.
 pub(super) const SEPARATOR: &str = "  ";
-
-/// Minimum number of blank cells between key hints and a status-line note.
-pub(super) const STATUS_NOTE_MIN_GAP: usize = 3;
