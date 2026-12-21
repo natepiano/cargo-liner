@@ -686,10 +686,7 @@ fn sync_persisted_project_pauses<'a>(
         })
         .cloned()
         .collect();
-    let Ok(mut paused_projects) = pause_state.paused_projects.lock() else {
-        return;
-    };
-    *paused_projects = persisted_pauses;
+    pause_state.replace_persisted_pauses(persisted_pauses);
 }
 
 /// Refresh one persisted project pause before its newly discovered worker can
