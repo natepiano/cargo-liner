@@ -81,17 +81,18 @@ pub(super) struct WithdrawalReply {
 impl WithdrawalReply {
     pub(super) fn read(repo: &Path, ledger: &Path) -> Result<Self, FindingFailure> {
         let catalog = Catalog::read(repo)?;
-        let mut source = FindingSource::open(repo)?;
+        let mut source = Some(FindingSource::open(repo)?);
         LedgerSnapshot::read_projection(ledger, |connection| {
             let pins =
                 RuleSnapshot::from_catalog(&catalog, &ledger_read::historical_pins(connection)?);
-            Self::prove(connection, &mut source, &catalog, &pins)
+            Self::prove(connection, repo, &mut source, &catalog, &pins)
         })
     }
 
-    fn prove(
+    fn prove<'a>(
         connection: &Connection,
-        source: &mut FindingSource<'_>,
+        repo: &'a Path,
+        source: &mut Option<FindingSource<'a>>,
         catalog: &Catalog,
         pins: &RuleSnapshot,
     ) -> Result<Self, FindingFailure> {
@@ -120,6 +121,10 @@ impl WithdrawalReply {
                 let reader = match &mut judgments {
                     Some(reader) => reader,
                     slot @ None => slot.insert(SupersedingJudgments::read(connection, tip)?),
+                };
+                let source = match source {
+                    Some(source) => source,
+                    slot @ None => slot.insert(FindingSource::open(repo)?),
                 };
                 let NewerJudgment::Settled(judgment) =
                     reader.judge(source, pins, &finding, rule)?
@@ -212,7 +217,7 @@ pub(crate) fn withdrawal_plan(db: &Connection, repo: &Path) -> Result<Value, Box
     let mut history = ledger_read::historical_pins(db)?;
     let mut tickets = Vec::new();
     let mut statement = db.prepare(
-        "SELECT id,rule_blobs FROM tickets WHERE state IN ('queued','assigned') ORDER BY id",
+        "SELECT id,rule_blobs,unit,branch FROM tickets WHERE state IN ('queued','assigned') ORDER BY id",
     )?;
     let mut rows = statement.query([])?;
     while let Some(row) = rows.next()? {
@@ -223,7 +228,12 @@ pub(crate) fn withdrawal_plan(db: &Connection, repo: &Path) -> Result<Value, Box
                 .or_default()
                 .push(pin.clone());
         }
-        tickets.push((row.get::<_, String>(0)?, rules));
+        tickets.push((
+            row.get::<_, String>(0)?,
+            rules,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+        ));
     }
     let mut generations = Vec::new();
     let mut statement =
@@ -243,10 +253,7 @@ pub(crate) fn withdrawal_plan(db: &Connection, repo: &Path) -> Result<Value, Box
     }
     let pins = RuleSnapshot::from_catalog(&catalog, &history);
     let proof = stage_times::during!(Stage::Selection, || WithdrawalReply::prove(
-        db,
-        &mut FindingSource::open(repo)?,
-        &catalog,
-        &pins
+        db, repo, &mut None, &catalog, &pins
     ))?;
     let mut obsolete = HashSet::new();
     for item in &proof.withdrawn {
@@ -255,7 +262,8 @@ pub(crate) fn withdrawal_plan(db: &Connection, repo: &Path) -> Result<Value, Box
         }
     }
     let mut cancelled = Vec::new();
-    for (id, rules) in tickets {
+    let mut owners = HashMap::new();
+    for (id, rules, unit, branch) in tickets {
         for (rule, pin) in rules {
             if catalog.rule(rule_snapshot::base_rule(&rule)).is_ok()
                 && !pins.current_text_matches(&rule, &pin)?
@@ -265,6 +273,9 @@ pub(crate) fn withdrawal_plan(db: &Connection, repo: &Path) -> Result<Value, Box
             }
         }
         if obsolete.contains(&id) {
+            if !branch.is_empty() {
+                owners.insert(id.clone(), unit);
+            }
             cancelled.push(id);
         }
     }
@@ -299,6 +310,7 @@ pub(crate) fn withdrawal_plan(db: &Connection, repo: &Path) -> Result<Value, Box
             .collect::<HashMap<_, _>>()
     );
     reply["cancelled"] = json!(cancelled);
+    reply["drop_owners"] = json!(owners);
     reply["generations"] = Value::Array(changes);
     Ok(reply)
 }
