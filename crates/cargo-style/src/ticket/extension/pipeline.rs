@@ -1,7 +1,6 @@
 //! Select the active peers on the caller connection.
 
 use std::collections::BTreeMap;
-use std::process::Command;
 
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
@@ -12,6 +11,7 @@ use super::checkpoint::Request;
 use super::peers;
 use super::store::WriteError;
 use super::store::WriteError::Refused;
+use super::sync::git_read;
 
 pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     match action {
@@ -224,19 +224,7 @@ fn resolve(repo: &str, branch: &str, refs: &mut BTreeMap<String, String>) -> Res
     }
     let peel = format!("{branch}^{{commit}}");
     let args = ["rev-parse", "--verify", &peel];
-    let result = Command::new("git")
-        .args(["-C", repo])
-        .args(args)
-        .output()
-        .map_err(|error| json!({"git":args,"status":-1,"stderr":error.to_string()}))?;
-    if !result.status.success() {
-        return Err(
-            json!({"git":args,"status":result.status.code().unwrap_or(-1),"stderr":String::from_utf8_lossy(&result.stderr)}),
-        );
-    }
-    let tip = String::from_utf8_lossy(&result.stdout)
-        .trim_end()
-        .to_owned();
+    let tip = git_read(repo, &args)?;
     let _ = refs.insert(branch.to_owned(), tip.clone());
     Ok(tip)
 }
@@ -287,6 +275,9 @@ fn assignment(db: &Connection, request: &str) -> Result<Value, WriteError> {
         if current != branch {
             return Err(Refused(format!("{id}: assigned to branch {current}")));
         }
+        if let Err(error) = git_read(&repo, &["check-ref-format", &branch]) {
+            return Ok(error);
+        }
         return Ok(json!(true));
     }
     if state != "queued" {
@@ -321,24 +312,8 @@ fn assignment(db: &Connection, request: &str) -> Result<Value, WriteError> {
             "{id}: unit {unit} already has {peer} in state {status}"
         )));
     }
-    if !super::sync::VALID_BRANCH
-        .lock()
-        .is_ok_and(|name| *name == branch && !branch.is_empty())
-    {
-        let args = ["check-ref-format", &branch];
-        let result = Command::new("git").args(["-C", &repo]).args(args).output();
-        let output = match result {
-            Ok(output) => output,
-            Err(error) => return Ok(json!({"git":args,"status":-1,"stderr":error.to_string()})),
-        };
-        if !output.status.success() {
-            return Ok(
-                json!({"git":args,"status":output.status.code().unwrap_or(-1),"stderr":String::from_utf8_lossy(&output.stderr)}),
-            );
-        }
-        if let Ok(mut name) = super::sync::VALID_BRANCH.lock() {
-            name.clone_from(&branch);
-        }
+    if let Err(error) = git_read(&repo, &["check-ref-format", &branch]) {
+        return Ok(error);
     }
     let mut refs = BTreeMap::new();
     let mut tip = String::new();

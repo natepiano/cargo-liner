@@ -2,7 +2,6 @@
 
 use std::collections::HashSet;
 use std::process::Command;
-use std::sync::Mutex;
 
 use rusqlite::Connection;
 use rusqlite::params;
@@ -13,9 +12,6 @@ use super::paths::OpenTicketReservations;
 use super::store::Reply;
 use super::store::WriteError;
 use super::store::WriteError::Refused;
-
-// Git checks the spelling of a ref independently of the repository.
-pub(super) static VALID_BRANCH: Mutex<String> = Mutex::new(String::new());
 
 pub(super) fn write(db: &Connection, action: &str, input: &str) -> Result<Reply, WriteError> {
     match action {
@@ -58,50 +54,31 @@ pub(super) fn plan(db: &Connection, input: &str) -> Result<Value, WriteError> {
             name.strip_prefix("refs/heads/").unwrap_or(&name)
         )
     });
-    if ensure
+    let matches = ensure
         && db.query_row(
             "SELECT EXISTS(SELECT 1 FROM sync WHERE id=1 AND tip=? AND style_branch=?)",
             params![tip, branch],
             |row| row.get::<_, bool>(0),
-        )?
+        )?;
+    let commit = if matches {
+        None
+    } else {
+        match git_read(
+            &repo,
+            &["rev-parse", "--verify", &format!("{tip}^{{commit}}")],
+        ) {
+            Ok(commit) => Some(commit),
+            Err(error) => return Ok(error),
+        }
+    };
+    if let Some(name) = &branch
+        && let Err(error) = git_read(&repo, &["check-ref-format", name])
     {
+        return Ok(error);
+    }
+    let Some(commit) = commit else {
         return Ok(Value::Null);
-    }
-    let mut commit = String::new();
-    let peel = format!("{tip}^{{commit}}");
-    let resolve = ["rev-parse", "--verify", &peel];
-    let check = ["check-ref-format", branch.as_deref().unwrap_or_default()];
-    for args in [resolve.as_slice()]
-        .into_iter()
-        .chain(branch.as_ref().map(|_| check.as_slice()))
-    {
-        if args[0] == "check-ref-format"
-            && VALID_BRANCH
-                .lock()
-                .is_ok_and(|name| *name == args[1] && !name.is_empty())
-        {
-            continue;
-        }
-        let output = Command::new("git")
-            .arg("-C")
-            .arg(&repo)
-            .args(args)
-            .output()
-            .map_err(|error| Refused(error.to_string()))?;
-        if !output.status.success() {
-            return Ok(
-                json!({"git":args,"status":output.status.code().unwrap_or(-1),
-                "stderr":String::from_utf8_lossy(&output.stderr)}),
-            );
-        }
-        if args[0] == "rev-parse" {
-            commit = String::from_utf8_lossy(&output.stdout)
-                .trim_end()
-                .to_owned();
-        } else if let Ok(mut name) = VALID_BRANCH.lock() {
-            args[1].clone_into(&mut name);
-        }
-    }
+    };
     let revision: i64 = db.query_row(
         "SELECT revision FROM ledger_revision WHERE id=1",
         [],
@@ -212,4 +189,21 @@ fn references(
         .split_terminator('\0')
         .filter_map(|entry| entry.split_once(':').map(|(_, path)| path.to_owned()))
         .collect())
+}
+
+pub(super) fn git_read(repo: &str, args: &[&str]) -> Result<String, Value> {
+    let result = Command::new("git")
+        .args(["-C", repo])
+        .args(args)
+        .output()
+        .map_err(|error| json!({"git":args,"status":-1,"stderr":error.to_string()}))?;
+    if !result.status.success() {
+        return Err(
+            json!({"git":args,"status":result.status.code().unwrap_or(-1),"stderr":String::from_utf8_lossy(&result.stderr)}),
+        );
+    }
+    let tip = String::from_utf8_lossy(&result.stdout)
+        .trim_end()
+        .to_owned();
+    Ok(tip)
 }
