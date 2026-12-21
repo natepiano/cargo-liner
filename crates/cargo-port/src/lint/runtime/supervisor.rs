@@ -262,6 +262,11 @@ enum RunClaim {
     Cancelled,
 }
 
+enum RunClaimPhase {
+    Uncontended,
+    WaitingForForeignRun,
+}
+
 struct WorkerContext {
     project_root:    AbsolutePath,
     project_label:   String,
@@ -374,11 +379,11 @@ impl WorkerContext {
     /// and `RunClaim::Cancelled` when this worker was stopped or paused while
     /// waiting.
     fn claim_run(&self, scheduled: ScheduledLintRun) -> RunClaim {
-        let mut waited = false;
+        let mut phase = RunClaimPhase::Uncontended;
         loop {
             match run_lock::try_acquire(&self.cache_root, &self.project_root) {
                 Ok(RunLockAttempt::Acquired(lock)) => {
-                    if waited
+                    if matches!(phase, RunClaimPhase::WaitingForForeignRun)
                         && let ForeignLintCoverage::CoversRequest(status) = covering_status(
                             &self.cache_root,
                             &self.project_root,
@@ -397,8 +402,8 @@ impl WorkerContext {
                     return RunClaim::Run(LintRunExclusion::Held { _lock: lock });
                 },
                 Ok(RunLockAttempt::Busy) => {
-                    if !waited {
-                        waited = true;
+                    if matches!(phase, RunClaimPhase::Uncontended) {
+                        phase = RunClaimPhase::WaitingForForeignRun;
                         self.publish_foreign_run(scheduled.origin);
                     }
                 },
@@ -1365,25 +1370,66 @@ mod tests {
         }
     }
 
+    enum StatusMatch {
+        Matched,
+        KeepWaiting,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum StatusWait {
+        Matched,
+        EndedWithoutMatch,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum ExpectedStatusObservation {
+        Pending,
+        Observed,
+    }
+
+    fn match_running(status: &LintStatus) -> StatusMatch {
+        match status {
+            LintStatus::Running(..) => StatusMatch::Matched,
+            _ => StatusMatch::KeepWaiting,
+        }
+    }
+
+    fn match_passed(status: &LintStatus) -> StatusMatch {
+        match status {
+            LintStatus::Passed(_) => StatusMatch::Matched,
+            _ => StatusMatch::KeepWaiting,
+        }
+    }
+
+    fn match_waiting(status: &LintStatus) -> StatusMatch {
+        match status {
+            LintStatus::Waiting => StatusMatch::Matched,
+            _ => StatusMatch::KeepWaiting,
+        }
+    }
+
     fn wait_for_status(
         background_rx: &Receiver<BackgroundMsg>,
         project_root: &Path,
-        matches_status: impl Fn(&LintStatus) -> bool,
-    ) -> bool {
+        matches_status: impl Fn(&LintStatus) -> StatusMatch,
+    ) -> StatusWait {
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
             let remaining = deadline.saturating_duration_since(Instant::now());
             match background_rx.recv_timeout(remaining) {
                 Ok(BackgroundMsg::LintStatus { path, status, .. })
-                    if path.as_path() == project_root && matches_status(&status) =>
+                    if path.as_path() == project_root
+                        && matches!(matches_status(&status), StatusMatch::Matched) =>
                 {
-                    return true;
+                    return StatusWait::Matched;
                 },
                 Ok(_) => {},
-                Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => return false,
+                Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {
+                    return StatusWait::EndedWithoutMatch;
+                },
             }
         }
-        false
+        StatusWait::EndedWithoutMatch
     }
 
     #[derive(Debug)]
@@ -1456,11 +1502,9 @@ mod tests {
 
         let (runtime, background_rx) = spawn_registered(cargo_port_config, project_root);
         trigger(&runtime, project_root);
-        assert!(
-            wait_for_status(&background_rx, project_root, |status| matches!(
-                status,
-                LintStatus::Running(..)
-            )),
+        assert_eq!(
+            wait_for_status(&background_rx, project_root, match_running),
+            StatusWait::Matched,
             "a worker waiting on a foreign run should show it as running"
         );
         (foreign_lock, runtime, background_rx)
@@ -1485,11 +1529,9 @@ mod tests {
         .expect("write foreign terminal run");
         drop(foreign_lock);
 
-        assert!(
-            wait_for_status(&background_rx, project_dir.path(), |status| matches!(
-                status,
-                LintStatus::Passed(_)
-            )),
+        assert_eq!(
+            wait_for_status(&background_rx, project_dir.path(), match_passed),
+            StatusWait::Matched,
             "the waiting worker should publish the foreign result"
         );
         let history = history::read_history_under(cache_root.as_path(), project_dir.path());
@@ -1519,11 +1561,9 @@ mod tests {
         .expect("write foreign terminal run");
         drop(foreign_lock);
 
-        assert!(
-            wait_for_status(&background_rx, project_dir.path(), |status| matches!(
-                status,
-                LintStatus::Passed(_)
-            )),
+        assert_eq!(
+            wait_for_status(&background_rx, project_dir.path(), match_passed),
+            StatusWait::Matched,
             "the waiting worker should finish its own run"
         );
         let history = history::read_history_under(cache_root.as_path(), project_dir.path());
@@ -1565,11 +1605,9 @@ mod tests {
         .expect("write foreign terminal run");
         drop(foreign_lock);
 
-        assert!(
-            wait_for_status(&background_rx, project_dir.path(), |status| matches!(
-                status,
-                LintStatus::Passed(_)
-            )),
+        assert_eq!(
+            wait_for_status(&background_rx, project_dir.path(), match_passed),
+            StatusWait::Matched,
             "the waiting worker should publish the foreign result"
         );
         let history = history::read_history_under(cache_root.as_path(), project_dir.path());
@@ -1644,11 +1682,9 @@ mod tests {
         let (runtime, background_rx) = spawn_registered(&cargo_port_config, project_dir.path());
         source_trigger(&runtime, project_dir.path());
 
-        assert!(
-            wait_for_status(&background_rx, project_dir.path(), |status| matches!(
-                status,
-                LintStatus::Waiting
-            )),
+        assert_eq!(
+            wait_for_status(&background_rx, project_dir.path(), match_waiting),
+            StatusWait::Matched,
             "a deferred run should show Waiting"
         );
         let next = next_status(&background_rx, project_dir.path());
@@ -1656,11 +1692,9 @@ mod tests {
             matches!(next, NextLintStatus::Received(LintStatus::Running(..))),
             "Waiting should hold until the retry starts: {next:?}"
         );
-        assert!(
-            wait_for_status(&background_rx, project_dir.path(), |status| matches!(
-                status,
-                LintStatus::Passed(_)
-            )),
+        assert_eq!(
+            wait_for_status(&background_rx, project_dir.path(), match_passed),
+            StatusWait::Matched,
             "the retry should pass"
         );
         let history = history::read_history_under(cache_root.as_path(), project_dir.path());
@@ -1693,11 +1727,9 @@ mod tests {
             StartupLintRequestTime::SourceChangedAt(SystemTime::now() - Duration::from_secs(10)),
         );
 
-        assert!(
-            wait_for_status(&background_rx, project_dir.path(), |status| matches!(
-                status,
-                LintStatus::Passed(_)
-            )),
+        assert_eq!(
+            wait_for_status(&background_rx, project_dir.path(), match_passed),
+            StatusWait::Matched,
             "the restarted instance should finish the interrupted lint"
         );
         let history = history::read_history_under(cache_root.as_path(), project_dir.path());
@@ -1774,7 +1806,7 @@ mod tests {
         });
 
         let deadline = Instant::now() + Duration::from_secs(5);
-        let mut saw_passed = false;
+        let mut observation = ExpectedStatusObservation::Pending;
         while Instant::now() < deadline {
             let remaining = deadline.saturating_duration_since(Instant::now());
             match background_rx.recv_timeout(remaining) {
@@ -1786,7 +1818,7 @@ mod tests {
                     && matches!(status, LintStatus::Passed(_))
                     && origin == LintRunOrigin::Normal =>
                 {
-                    saw_passed = true;
+                    observation = ExpectedStatusObservation::Observed;
                     break;
                 },
                 Ok(_) => {},
@@ -1796,8 +1828,9 @@ mod tests {
             }
         }
 
-        assert!(
-            saw_passed,
+        assert_eq!(
+            observation,
+            ExpectedStatusObservation::Observed,
             "expected watcher-originated lint trigger to run lint"
         );
     }
@@ -1835,7 +1868,7 @@ mod tests {
         });
 
         let deadline = Instant::now() + Duration::from_secs(5);
-        let mut saw_stale = false;
+        let mut observation = ExpectedStatusObservation::Pending;
         while Instant::now() < deadline {
             let remaining = deadline.saturating_duration_since(Instant::now());
             match background_rx.recv_timeout(remaining) {
@@ -1847,7 +1880,7 @@ mod tests {
                         "a paused trigger must not start or finish a run, got {status:?}"
                     );
                     if matches!(status, LintStatus::Stale) {
-                        saw_stale = true;
+                        observation = ExpectedStatusObservation::Observed;
                         break;
                     }
                 },
@@ -1856,8 +1889,9 @@ mod tests {
             }
         }
 
-        assert!(
-            saw_stale,
+        assert_eq!(
+            observation,
+            ExpectedStatusObservation::Observed,
             "a trigger that arrives while paused should publish Stale"
         );
     }
@@ -1908,14 +1942,14 @@ mod tests {
         runtime.assert_idle_worker_for_test(project_dir.path());
         drop(runtime);
         supervisor.join().expect("supervisor exits");
-        let mut saw_cached_passed = false;
+        let mut observation = ExpectedStatusObservation::Pending;
         for message in background_rx.try_iter() {
             match message {
                 BackgroundMsg::LintStartupStatus { path, status }
                     if path.as_path() == project_dir.path()
                         && matches!(status.clone().into_lint_status(), LintStatus::Passed(_)) =>
                 {
-                    saw_cached_passed = true;
+                    observation = ExpectedStatusObservation::Observed;
                 },
                 BackgroundMsg::LintStatus { path, status, .. }
                     if path.as_path() == project_dir.path() =>
@@ -1926,8 +1960,9 @@ mod tests {
             }
         }
 
-        assert!(
-            saw_cached_passed,
+        assert_eq!(
+            observation,
+            ExpectedStatusObservation::Observed,
             "sync should publish the cached terminal startup lint status"
         );
     }
@@ -1965,14 +2000,14 @@ mod tests {
         runtime.assert_idle_worker_for_test(project_dir.path());
         drop(runtime);
         supervisor.join().expect("supervisor exits");
-        let mut saw_nolog = false;
+        let mut observation = ExpectedStatusObservation::Pending;
         for message in background_rx.try_iter() {
             match message {
                 BackgroundMsg::LintStartupStatus { path, status }
                     if path.as_path() == project_dir.path()
                         && matches!(status, CachedLintStatus::NoLog) =>
                 {
-                    saw_nolog = true;
+                    observation = ExpectedStatusObservation::Observed;
                 },
                 BackgroundMsg::LintStatus { path, status, .. }
                     if path.as_path() == project_dir.path() =>
@@ -1983,8 +2018,9 @@ mod tests {
             }
         }
 
-        assert!(
-            saw_nolog,
+        assert_eq!(
+            observation,
+            ExpectedStatusObservation::Observed,
             "sync should hydrate the uncached startup status as NoLog"
         );
     }
@@ -2014,7 +2050,7 @@ mod tests {
         runtime.register_project(request("~/rust/demo", project_dir.path()));
 
         let deadline = Instant::now() + Duration::from_secs(5);
-        let mut saw_passed = false;
+        let mut observation = ExpectedStatusObservation::Pending;
         while Instant::now() < deadline {
             let remaining = deadline.saturating_duration_since(Instant::now());
             match background_rx.recv_timeout(remaining) {
@@ -2026,7 +2062,7 @@ mod tests {
                     && matches!(status, LintStatus::Passed(_))
                     && origin == LintRunOrigin::Normal =>
                 {
-                    saw_passed = true;
+                    observation = ExpectedStatusObservation::Observed;
                     break;
                 },
                 Ok(_) => {},
@@ -2034,8 +2070,9 @@ mod tests {
             }
         }
 
-        assert!(
-            saw_passed,
+        assert_eq!(
+            observation,
+            ExpectedStatusObservation::Observed,
             "new project discovery should still honor immediate lint runs"
         );
     }
