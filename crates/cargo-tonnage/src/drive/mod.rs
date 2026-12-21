@@ -357,7 +357,7 @@ mod tests {
     #[test]
     #[ignore = "needs CAP_SYS_ADMIN: run the test binary in `unshare -Urm`"]
     fn an_open_drive_has_no_mounts_below_it() {
-        let folder = tempfile::tempdir().expect("make the folder");
+        let folder = crate::fixture::tempdir().expect("make the folder");
         mount_memory(folder.path());
         let inner = folder.path().join("inner");
         fs::create_dir(&inner).expect("make the mount point");

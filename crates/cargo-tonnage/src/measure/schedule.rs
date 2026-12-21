@@ -32,6 +32,13 @@ impl MeasureLimits {
             .ok_or(InvalidProcessorShare)
     }
 
+    pub(super) const fn for_sum(self) -> Self {
+        Self {
+            interval: Duration::ZERO,
+            ..self
+        }
+    }
+
     fn delay(self, processor_time: Duration) -> Duration {
         let seconds = processor_time.as_secs_f64() / self.processor_share;
         let delay = Duration::try_from_secs_f64(seconds).unwrap_or(Duration::MAX);
@@ -90,13 +97,16 @@ mod tests {
     fn the_next_measure_obeys_both_limits() -> anyhow::Result<()> {
         let limits = MeasureLimits::new(Duration::from_secs(10), 0.05)?;
         let now = Instant::now();
-        for (cpu, wait) in [(0, 10), (1, 20), (15, 300)] {
+        for (cpu, wait, sum_wait) in [(0, 10, 0), (1, 20, 20), (15, 300, 300)] {
             let mut window = MeasureWindow::FirstMeasure;
             window.record(now, Duration::from_secs(cpu), limits);
             let before = now + Duration::from_secs(wait - 1);
             let due = now + Duration::from_secs(wait);
             assert_eq!(window.remaining(before), Duration::from_secs(1));
             assert!(window.remaining(due).is_zero());
+
+            window.record(now, Duration::from_secs(cpu), limits.for_sum());
+            assert_eq!(window.remaining(now), Duration::from_secs(sum_wait));
         }
         Ok(())
     }

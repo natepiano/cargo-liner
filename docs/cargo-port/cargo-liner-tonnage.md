@@ -268,14 +268,19 @@ Version 2, from Phase 4, extended in Phase 6. Agreed with the report unit on 202
 
 ### Phase 9 — Live acceptance on natedev  · status: blocked on nate's word
 
-**Depends on:** Phase 8
+**Depends on:** Phase 15
 
 #### Work Order
 
 **Goal:** The service runs on natedev with the natedev roots, and its cost and sizes are measured.
 
-**Spec:** nate gives a second word before the install and the NixOS change. nate applies the NixOS change. Then the director runs the Phase 6 measure tools and records the results in the README:
-- First walk, and 1-hour cost: the deployed process with all six roots through startup, steady changes and one rewalk. Whole-service processor and peak memory. The per-folder processor share does not cap the total.
+**Spec:** Step 1 needs no word of nate. One worker completes the measure tools in the unit session folder `phases/4/measure/` and rehearses them on fixtures:
+- `service_cost.py` also records the disk bytes that the service cgroup reads (`io.stat` difference) with the elapsed time, and the `attempt_id` of each root. More than one walk in a sample fails the sample.
+- `du_compare.py` repeats the comparison for a folder that differs, until it agrees or a bound ends. The bound is three times the longest wait in the README (hard links in measure roots). A difference that stays is an error; one that ends is recorded as temporary. It lists the folders above a refused folder apart, because they keep an earlier size, and compares them again after the refusal clears.
+- `RUN.md` gets a procedure for a forced overflow in an isolated unit, with the recovery check for each root that shares the watch, and a procedure for the rewalk checks with an isolated refusal fixture.
+
+Step 2: nate gives a second word before the install and the NixOS change. nate applies the NixOS change. Then the director runs the measure tools and records the results in the README:
+- First walk, and 1-hour cost: the deployed process with all six roots through startup, steady changes and one rewalk. Whole-service processor, peak memory, and the bytes that the service cgroup reads from disk (`io.stat`). The per-folder processor share does not cap the total. Before the change read of one tracked folder, the service read 29 TB in 18 hours (List 1120); report the new rate beside that number.
 - Overflow: a forced overflow writes its journal line and ends in a rewalk and a `ready` report that matches `du`.
 - Update time for `/build`: one monotonic clock from the first event of a batch to the matching `sizes.json` rename, minus the configured settle, under steady changes while the measure roots also publish.
 - 100,000 small writes: each folder matches `du` after the writes settle. Run this sample apart from the 1-hour sample, because it restarts the service.
@@ -287,18 +292,21 @@ Version 2, from Phase 4, extended in Phase 6. Agreed with the report unit on 202
 Limits: total memory 200 MB as the service cgroup peak (the NixOS `MemoryMax = "2G"` is a separate guard); mean processor 5% of one core; for `/build`, a size less than 2 s after its settle time ends; each folder within 0.1% of `du -x -B1` between the two `du` captures, with disjoint hard-link groups for index roots. Record a failed capture and run again when folder membership changes between captures.
 
 **Constraints from prior phases:**
-- One cutover: checkpoint 739561e72 or later (service, with Phases 7 and 8), Disks page revision ef66ddfc79 or later (admin-console, deployed by the showrunner), and `phases/6/nixos_text.md` held by sdlc (restart, Nice 10, idle IO, MemoryMax 2G). After nate applies NixOS and the showrunner deploys the page, confirm six `ready` roots and one working Measure now.
+- One cutover: the service at 117bac785 or later, not 7ce9de950 (service, with the change read of one tracked folder and the repair of renamed folders), Disks page revision ef66ddfc79 or later (admin-console, deployed by the showrunner), and `phases/6/nixos_text.md` held by sdlc (restart, Nice 10, idle IO, MemoryMax 2G). After nate applies NixOS and the showrunner deploys the page, confirm six `ready` roots and one working Measure now.
 - Before sampling, verify the Nix-store binary, the service user and its capabilities, journal access, `/build` as its own ext4 filesystem, and the `/session` bind mount.
 - Commands come from the unit session folder `phases/4/measure/RUN.md`: three runs of each timed sample, the first walk in a temporary unit, and paired small-write runs outside the cost hour. Wait two quiet settle periods before each timed probe and keep the later `/tmp` publication check.
-- Rehearse the tools first: generate the serializer reports with `TONNAGE_REFUSAL_FIXTURE` and `verify.sh ... --no-cache` (RUN.md:92–114) and pass them to `fixture_check.py --refusal-reports`.
+- Rehearse the tools in step 1: generate the serializer reports with `TONNAGE_REFUSAL_FIXTURE` and `verify.sh ... --no-cache` (RUN.md:92–114) and pass them to `fixture_check.py --refusal-reports`.
 - `du_compare` lists service refusals, unread samples and `du` errors apart; the Disks page shows the root's one-line error and reads sizes from `folders`.
-- A plain file delete in an index root does not start a rewalk; `attempt_id` stays. A create or move of the target in the same batch, or a file with more than one link, still starts a rewalk.
-- Package tests, the fixture rehearsal and the Phase 5 `/build` memory test already give their evidence; Phase 9 adds only the installed-service results.
+- A plain file delete in an index root does not start a rewalk; `attempt_id` stays. A create or move of the target in the same batch still starts a rewalk. A file with more than one link starts one only when the service cannot find a name that remains.
+- A change in a file reads only the tracked folder that holds it. The sizes above it are sums and read no folder. A new, moved or removed folder above the depth limit also makes the service list the folders above the limit again.
+- After a hard link change, a folder above the two names can count the file two times until the first folder is read again. A difference that ends in the bound of step 1 is not a failure.
+- A file removal or a new hard link searches the inode sets one time for each batch, and a part read that finds a new link searches them one more time. On natedev, one search took 20 ms median and 26 ms at most for 22.5 million inodes and 1,000 candidates; the sets took 1.01 bytes for each inode. The whole-service processor sample includes the searches.
+- Package tests and the Phase 5 `/build` memory test already give their evidence. Step 1 adds the rehearsal of the new tool parts, and step 2 adds the installed-service results.
 
 **Files:**
 - `crates/cargo-tonnage/README.md` — the live results
 
-**Workers:** none — the director runs the tools after nate's word. Handoffs: nate (second word, NixOS apply), sdlc (NixOS text), the showrunner (Disks page deploy), the director (measurements).
+**Workers:** step 1: 1 writer — `test`, the measure tools in the unit session folder. Step 2: none — the director runs the tools after nate's word. Handoffs: nate (second word, NixOS apply), sdlc (NixOS text), the showrunner (Disks page deploy), the director (measurements).
 
 **Acceptance gate:** each limit passes on natedev, and the README records the medians and spreads.
 
@@ -374,6 +382,41 @@ Limits: total memory 200 MB as the service cgroup peak (the NixOS `MemoryMax = "
 - `crates/cargo-tonnage/tests/follow/measure.rs` — the steady-write live test
 
 **Gotchas:** `note_changes` can add a folder as `UnreadThisWalk` after `scan_due`; read `walk_work()` again after it. The root set needs no change: `RootLayout` places `/session` inside `/home/natepiano` by file handle across the bind mount.
+
+### Phase 15 — A change measures only the deepest tracked folder  · status: done
+
+**Depends on:** Phase 14
+
+#### As-built
+
+- Each tracked folder (`src/measure/tracked.rs`) owns one part of its root, and no two parts overlap. At the depth limit the part is the full subtree. Above the limit it is the folder itself and its direct entries that are not folders.
+- A size is the part plus the sizes of the direct tracked children, joined with `Allocation::include`. A sum reads no folder. Its sample time is the time of the sum. Sums run children first, so one pass brings a change to the root.
+- A change makes only the part of its deepest tracked folder due. In Test A, each measure reads 3 folders; it read 17 before.
+- A part read obeys `interval_seconds` and `processor_share`. A sum has its own window with `processor_share` only. `FirstWalkCompletion` ignores both.
+- A parent keeps its last size while a child is unread, refused or blocked. A refusal belongs to the folder whose part read failed, and clears on its next good read.
+- `SingleNames` (`src/measure/single_names.rs`) keeps the inode numbers of the one-name files of each part, sorted and delta-encoded. A new link, or a link-count event, searches the sets and makes the part that holds the first name due. One batch starts one search.
+- A renamed tracked folder, and each tracked folder below it, is read again. The match uses the file handle, so a rename away and back is covered. A directory rename without a target handle starts a rewalk.
+- A failed change batch writes its error to the journal, waits for the settle time and starts a rewalk.
+- Test waits end on the event or on the exit of the service. `HANG_LIMIT` (5 s, `tests/support/fixture.rs`) is only a guard, and its error gives the last report. Incidental test folders are in `/dev/shm`.
+- Measured on natedev for 22.5 million inodes: the sets take 1.01 bytes for each inode; one search of 1,000 numbers takes 20 ms median and 26 ms at most.
+
+**Files:**
+- `crates/cargo-tonnage/src/measure/` — `tracked.rs` (parts, sums, due states), `scan.rs`, `schedule.rs` (windows), `worker.rs`, `single_names.rs` (inode sets)
+- `crates/cargo-tonnage/src/folder_contents.rs` — inode numbers and link counts of the names in a folder
+- `crates/cargo-tonnage/src/follow/` — `batch.rs` (handles of files whose link count changed), `fanotify.rs` (rename records)
+- `crates/cargo-tonnage/tests/follow/measure.rs` — folder reads for each change, and hard link changes against `du`
+- `crates/cargo-tonnage/tests/support/fixture.rs` — test folders in memory and the progress wait; the binary tests share it by `#[path]`
+- `crates/cargo-tonnage/README.md` — limits, refusals and hard links in measure roots
+
+**Binds later work:** the live acceptance installs 117bac785 or later. After a hard link change, a folder above both names can count the file two times until the first folder is read again; the README gives the longest time.
+
+**Gotchas:**
+- The Mac does not compile the Linux code. Run clippy and the tests for this crate on natedev.
+- The removal of a name gives the same event as a new link, so it also decodes the sets.
+- An observer that must see a short state reads the traced writes, because a late read of `sizes.json` can miss that state.
+- The cause of three 800 ms wait failures on a loaded natedev is not proved.
+
+**Ruled out:** a full walk to find the first name of a linked file; a new config key or public item.
 
 ### natedev roots
 

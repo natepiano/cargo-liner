@@ -20,19 +20,21 @@ use std::process::Command;
 use std::process::ExitStatus;
 use std::sync::Barrier;
 use std::thread;
+use std::time::Duration;
 use std::time::SystemTime;
 
 use serde_json::Value;
 
 use self::support::BINARY;
-use self::support::RESPONSE_LIMIT;
 use self::support::ServicePaths;
 use self::support::TRACKED_DEPTH;
 use self::support::TonnageProcess;
 use self::support::exit_output;
 use self::support::parse_sizes;
-use self::support::within_response_limit;
+use self::support::wait_for_progress;
 
+#[path = "support/fixture.rs"]
+mod fixture;
 #[path = "support/namespace_test.rs"]
 mod namespace_test;
 mod support;
@@ -43,7 +45,7 @@ impl ServicePaths {
     fn connect(&self) -> UnixStream {
         let socket = UnixStream::connect(self.socket_path()).expect("connect to the service");
         socket
-            .set_read_timeout(Some(RESPONSE_LIMIT))
+            .set_read_timeout(Some(Duration::from_millis(800)))
             .expect("set the socket read timeout");
         socket
     }
@@ -191,12 +193,16 @@ fn concurrent_starts_leave_one_reachable_service() {
         let second = start();
         (first.join().expect("start the other service"), second)
     });
-    let (loser, status) = within_response_limit("reject one of the services", || {
-        first
-            .exited()
-            .map(|status| (0, status))
-            .or_else(|| second.exited().map(|status| (1, status)))
-    });
+    let (loser, status) = wait_for_progress(
+        "reject one of the services",
+        || paths.read_sizes(),
+        || {
+            first
+                .exited()
+                .map(|status| (0, status))
+                .or_else(|| second.exited().map(|status| (1, status)))
+        },
+    );
     let (loser, winner) = if loser == 0 {
         (&mut first, &mut second)
     } else {
@@ -249,7 +255,7 @@ fn restart_replaces_the_stale_socket_and_publishes_a_whole_file() {
 
     paths.write_settings(&paths.settings(REPLACEMENT_DEPTH));
     let mut replacement = TonnageProcess::start(&mut paths.command(&["serve"]));
-    let next = within_response_limit("read the replacement sizes file", || {
+    let next = paths.wait_for_progress(&mut replacement, "read the replacement sizes file", || {
         let bytes = fs::read(&file).expect("the path stays readable during replacement");
         let sizes = parse_sizes(&bytes);
         (sizes != previous).then_some(sizes)
@@ -369,11 +375,11 @@ fn a_drive_without_admin_rights_reports_an_error_and_retries_on_rewalk() {
     let (status, stderr) = exit_output(paths.command(&["rewalk"]).arg("--root").arg(&paths.drive));
     assert!(status.success(), "{stderr}");
     if trace_available {
-        within_response_limit("retry the failed drive open", || {
+        paths.wait_for_progress(&mut service, "retry the failed drive open", || {
             (count_open_attempts(&trace_path) == 2).then_some(())
         });
     }
-    let retried = within_response_limit("publish the failed rewalk", || {
+    let retried = paths.wait_for_progress(&mut service, "publish the failed rewalk", || {
         let sizes = paths.read_sizes()?;
         let root = support::single_drive(&sizes, &paths.drive);
         (root["attempt_id"] == 2).then_some(sizes)

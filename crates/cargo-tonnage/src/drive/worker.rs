@@ -417,6 +417,7 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::mpsc;
     use std::sync::mpsc::Receiver;
+    use std::sync::mpsc::RecvTimeoutError;
     use std::sync::mpsc::Sender;
     use std::thread;
     use std::time::Duration;
@@ -467,7 +468,7 @@ mod tests {
     impl Worker {
         pub(in crate::drive) fn new() -> Self {
             Self::with_installer(
-                tempfile::tempdir().expect("make a drive folder"),
+                crate::fixture::tempdir().expect("make a drive folder"),
                 WatchInstaller::Test(Box::new(|| Ok(DriveWatch::test()))),
             )
         }
@@ -821,7 +822,8 @@ mod tests {
 
         assert!(worker.thread.step().is_ok());
         assert_eq!(worker.next_report().state, DriveState::Rewalking(first));
-        let rewalked = worker.check_ready(worker.next_report());
+        let last = worker.next_report();
+        let rewalked = worker.check_ready(last.clone());
         assert!(worker.reports.try_recv().is_err(), "queue only one rewalk");
         assert!(worker.thread.commands.try_recv().is_err());
 
@@ -832,12 +834,24 @@ mod tests {
         assert!(matches!(worker.next_wake(arrival), DriveWake::After(delay) if delay == SETTLE));
 
         let report = thread::scope(|scope| {
+            // Drop commands on a timeout so the drive can leave its receive call.
+            let commands = worker.send;
             let drive = &mut worker.thread;
             let step = scope.spawn(move || drive.step());
-            let report = worker.reports.recv_timeout(Duration::from_millis(400));
-            drop(worker.send);
+            let report = crate::fixture::progress(
+                "receive the report after settle",
+                || &last,
+                |retry| match worker.reports.recv_timeout(retry) {
+                    Ok(update) => Some(Ok(update)),
+                    Err(RecvTimeoutError::Timeout) if !step.is_finished() => None,
+                    Err(_) => Some(worker.reports.try_recv()),
+                },
+            );
+            drop(commands);
             assert!(step.join().expect("join the drive thread").is_ok());
-            report.expect("read the report after settle").report
+            report
+                .expect("the drive must send the report after settle")
+                .report
         });
         assert_eq!(report.state, DriveState::Ready(rewalked));
         let record = serde_json::to_value(report).expect("serialize the report");

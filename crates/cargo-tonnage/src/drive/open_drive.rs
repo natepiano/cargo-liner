@@ -504,7 +504,7 @@ mod tests {
                 Vec::new()
             }
         };
-        let folder = tempfile::tempdir()?;
+        let folder = crate::fixture::tempdir()?;
         let mut worker = Worker::with_watch(folder, DriveWatch::test_with_drain(drain));
         let first = worker.complete_walk();
         let mut other = Worker::new();
@@ -558,7 +558,7 @@ mod tests {
                 }
                 Ok(DriveWatch::test())
             };
-            let folder = tempfile::tempdir()?;
+            let folder = crate::fixture::tempdir()?;
             let mut worker =
                 Worker::with_installer(folder, WatchInstaller::Test(Box::new(install)));
             let first = worker.complete_walk();

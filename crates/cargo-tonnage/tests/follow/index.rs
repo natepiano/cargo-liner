@@ -18,12 +18,13 @@ use std::time::Instant;
 use rustix::fs::inotify;
 use serde_json::Value;
 
-use super::UPDATE_LIMIT;
+use super::HANG_LIMIT;
 use super::file_event;
 use super::namespace_test;
 use super::support;
 use super::support::ServicePaths;
 use super::support::TonnageProcess;
+use crate::fixture;
 
 const SETTLE: Duration = Duration::from_millis(25);
 const SHRINK_TEST: &str =
@@ -44,7 +45,7 @@ fn updates() {
     let _mount = namespace_test::Tmpfs::mount(&paths.drive);
     let root = paths.drive.join("index");
     let [left, right, outside] = make_folders(&paths, &root);
-    let (changes, _service, ready) = start(&paths, &root);
+    let (changes, mut service, ready) = start(&paths, &root);
     let walked_at = &ready["walked_at"];
 
     let file = left.join("file");
@@ -55,11 +56,11 @@ fn updates() {
     let linked = right.join("linked");
     let write = |path: &Path, bytes| fs::write(path, vec![1; bytes]).expect("write a file");
 
-    let apply = |label: &str, change: &mut dyn FnMut(), absent: &[&Path], tracked: &[&Path]| {
+    let mut apply = |label: &str, change: &mut dyn FnMut(), absent: &[&Path], tracked: &[&Path]| {
         change();
         let expected = du(std::iter::once(root.as_path()));
         let child_bytes = du(tracked.iter().copied());
-        let report = published(&paths, &changes, label, |report| {
+        let report = published(&mut service, &paths, &changes, label, |report| {
             report["state"] == "ready"
                 && report["walked_at"] == *walked_at
                 && bytes(report, &root) == expected
@@ -152,7 +153,7 @@ fn an_indexed_shrink_replaces_a_nested_measure_charge_at_publication() {
             mixed_shrink(Path::new(&trace));
             return;
         }
-        let directory = tempfile::tempdir().expect("create the trace directory");
+        let directory = fixture::tempdir().expect("create the trace directory");
         let trace = directory.path().join("shrink.trace");
         let mut test = Command::new(env::current_exe().expect("locate the test binary"));
         test.args(["--exact", SHRINK_TEST, "--nocapture"]);
@@ -204,11 +205,12 @@ fn mixed_shrink(trace: &Path) {
     settings[3].1 = SETTLE.as_secs_f64().to_string();
     paths.write_settings(&settings);
     let changes = watch_publications(&paths);
-    let _service = TonnageProcess::start(&mut paths.command(&["serve"]));
+    let mut service = TonnageProcess::start(&mut paths.command(&["serve"]));
     let initial = publication(
+        &mut service,
         &paths,
         &changes,
-        Instant::now() + UPDATE_LIMIT,
+        Instant::now() + HANG_LIMIT,
         "first walk",
         |report| report["roots"][0]["state"] == "ready" && report["roots"][1]["state"] == "ready",
     );
@@ -228,7 +230,7 @@ fn mixed_shrink(trace: &Path) {
     let expected = du([outer.as_path()]);
     assert_ne!(initial_bytes, expected);
     let limit = SETTLE + SETTLE + Duration::from_secs(1);
-    let deadline = Instant::now() + UPDATE_LIMIT;
+    let deadline = Instant::now() + HANG_LIMIT;
     loop {
         let log = fs::read_to_string(trace).expect("read the shrink trace");
         if let Some(elapsed) = shrink_publication(&log, &file, |report| {
@@ -243,7 +245,7 @@ fn mixed_shrink(trace: &Path) {
             break;
         }
         assert!(
-            file_event(&trace_changes, deadline),
+            file_event(&mut service, &trace_changes, deadline, "publish the shrink"),
             "no rename published the new outer total and the unchanged nested sample: {:?}",
             paths.read_sizes(),
         );
@@ -294,7 +296,7 @@ fn shrink_publication(
     None
 }
 
-fn trace_calls(log: &str) -> impl Iterator<Item = (Duration, &str, Cow<'_, str>)> {
+pub(super) fn trace_calls(log: &str) -> impl Iterator<Item = (Duration, &str, Cow<'_, str>)> {
     // Keep every delta in the shared monotonic clock, including failed calls.
     let mut at = Duration::ZERO;
     let mut unfinished = BTreeMap::new();
@@ -362,18 +364,20 @@ fn scaled_publication() {
     settings[3].1 = DEPLOYMENT_SETTLE.as_secs_f64().to_string();
     paths.write_settings(&settings);
     let notifications = watch_publications(&paths);
-    let _service = TonnageProcess::start(&mut paths.command(&["serve"]));
-    let publication = |label: &str, matches: &dyn Fn(&Value) -> bool| {
-        matching_publication(
-            &paths,
-            &notifications,
-            Instant::now() + UPDATE_LIMIT,
-            label,
-            matches,
-        )
-        .1
-    };
-    let initial = publication("first walk", &|report| {
+    let mut service = TonnageProcess::start(&mut paths.command(&["serve"]));
+    let publication =
+        |service: &mut TonnageProcess, label: &str, matches: &dyn Fn(&Value) -> bool| {
+            matching_publication(
+                service,
+                &paths,
+                &notifications,
+                Instant::now() + HANG_LIMIT,
+                label,
+                matches,
+            )
+            .1
+        };
+    let initial = publication(&mut service, "first walk", &|report| {
         report["roots"][0]["state"] == "ready" && report["roots"][1]["state"] == "ready"
     });
 
@@ -382,7 +386,7 @@ fn scaled_publication() {
     let measured_bytes = du([measure.as_path()]);
     // `publication` returns `measured` before the write to `probe` so the index rename cannot
     // replace the measure report first.
-    let measured = publication("measure change", &|report| {
+    let measured = publication(&mut service, "measure change", &|report| {
         bytes(&report["roots"][1], &measure) == measured_bytes
     });
     assert_ne!(
@@ -411,12 +415,21 @@ fn scaled_publication() {
                 write_pair();
             }
         });
-        ready
-            .recv_timeout(UPDATE_LIMIT)
-            .expect("start both traffic writes");
+        fixture::progress(
+            "start both traffic writes",
+            || paths.read_sizes(),
+            |retry| {
+                service.check_running("start both traffic writes");
+                match ready.recv_timeout(retry) {
+                    Err(RecvTimeoutError::Timeout) => None,
+                    result => Some(result),
+                }
+            },
+        )
+        .expect("the traffic writer must send the first signal");
         fs::write(probe.join("file"), [1; 16_384]).expect("start the index batch");
         let expected = du([probe.as_path()]);
-        let updated = publication("index size under steady changes", &|report| {
+        let updated = publication(&mut service, "index size under steady changes", &|report| {
             bytes(&report["roots"][0], &probe) == expected
         });
         assert_eq!(
@@ -448,8 +461,8 @@ fn start(paths: &ServicePaths, root: &Path) -> (OwnedFd, TonnageProcess, Value) 
     settings[3].1 = SETTLE.as_secs_f64().to_string();
     paths.write_settings(&settings);
     let changes = watch_publications(paths);
-    let service = TonnageProcess::start(&mut paths.command(&["serve"]));
-    let ready = published(paths, &changes, "first walk", |root| {
+    let mut service = TonnageProcess::start(&mut paths.command(&["serve"]));
+    let ready = published(&mut service, paths, &changes, "first walk", |root| {
         root["state"] == "ready"
     });
     (changes, service, ready)
@@ -492,35 +505,39 @@ fn bytes(report: &Value, path: &Path) -> u64 {
 }
 
 fn published(
+    service: &mut TonnageProcess,
     paths: &ServicePaths,
     notifications: &OwnedFd,
     label: &str,
     matches: impl Fn(&Value) -> bool,
 ) -> Value {
     // Give ordinary du checks time to read the report.
-    let deadline = Instant::now() + UPDATE_LIMIT;
-    let mut report = publication(paths, notifications, deadline, label, |report| {
+    let deadline = Instant::now() + HANG_LIMIT;
+    let mut report = publication(service, paths, notifications, deadline, label, |report| {
         matches(&report["roots"][0])
     });
     report["roots"][0].take()
 }
 
 fn publication(
+    service: &mut TonnageProcess,
     paths: &ServicePaths,
     notifications: &OwnedFd,
     deadline: Instant,
     label: &str,
     mut matches: impl FnMut(&Value) -> bool,
 ) -> Value {
-    let (at, report) = matching_publication(paths, notifications, deadline, label, &mut matches);
+    let (at, report) =
+        matching_publication(service, paths, notifications, deadline, label, &mut matches);
     assert!(
         at <= deadline,
-        "the rename after {label} missed its deadline"
+        "the rename after {label} missed its deadline. Last report: {report}"
     );
     report
 }
 
 fn matching_publication(
+    service: &mut TonnageProcess,
     paths: &ServicePaths,
     notifications: &OwnedFd,
     deadline: Instant,
@@ -529,7 +546,7 @@ fn matching_publication(
 ) -> (Instant, Value) {
     loop {
         assert!(
-            file_event(notifications, deadline),
+            file_event(service, notifications, deadline, label),
             "timed out after {label}: {:?}",
             paths.read_sizes()
         );
