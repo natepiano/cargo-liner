@@ -13,6 +13,16 @@ use super::store::WriteError::Refused;
 
 pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value, WriteError> {
     match action {
+        "decide-finding-recheck" => {
+            let mut query = db.prepare(
+                "SELECT h.finding_id FROM main.held_findings h JOIN main.tickets t ON t.id=h.build_ticket
+                 WHERE h.state='filed' AND t.state='merged' AND t.kind='proposal' ORDER BY h.finding_id",
+            )?;
+            let ids = query
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(json!(ids))
+        },
         "decide-finding-marks" => {
             let [marks]: [Marks; 1] = serde_json::from_str(input)?;
             let effects = marks
@@ -72,7 +82,9 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
         | "decide-finding-retained"
         | "decide-finding-move"
         | "decide-finding-duplicate" => filing(db, action, input),
-        "decide-finding-unfold" => super::unfold::plan(db).map_err(|error| Refused(error.to_string())),
+        "decide-finding-unfold" => {
+            super::unfold::plan(db).map_err(|error| Refused(error.to_string()))
+        },
         _ => Err(Refused("unknown finding decision".into())),
     }
 }
