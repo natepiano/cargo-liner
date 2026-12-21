@@ -47,6 +47,14 @@ pub(crate) fn run(arguments: impl Iterator<Item = OsString>) -> ExitCode {
 }
 
 fn answer(arguments: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
+    if arguments == ["--protocol", "--version"] {
+        println!(
+            "{} {}",
+            store::PROTOCOL,
+            env!("CARGO_STYLE_PROGRAM_VERSION")
+        );
+        return Ok(());
+    }
     if arguments == ["--protocol"] {
         println!("{}", store::PROTOCOL);
         return Ok(());
