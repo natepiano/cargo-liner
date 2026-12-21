@@ -15,10 +15,14 @@ mod selection;
 mod widening;
 mod writes;
 
+pub(crate) use execution::check_bash;
 pub(crate) use execution::execute;
+pub(crate) use execution::execute_bash;
 pub(crate) use fingerprint::WorkingTreeFingerprint;
 pub(crate) use git_output::unparsed_working_tree_changed_paths;
 pub(crate) use identity::DriftScopeAcquisition;
+pub(crate) use observation::BashChanges;
+pub(crate) use observation::bash_fingerprint;
 pub(crate) use observation::observe_merge_working_tree;
 pub(crate) use observation::working_tree_changed_paths;
 pub(crate) use report::DriftEffect;

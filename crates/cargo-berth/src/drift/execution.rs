@@ -19,6 +19,7 @@ use super::identity::DriftActingIdentity;
 use super::identity::DriftRunValidation;
 use super::identity::DriftScopeAcquisition;
 use super::observation;
+use super::observation::BashChanges;
 use super::observation::FingerprintObservation;
 use super::observation::PostWriteAuthorship;
 use super::observation::PostWriteClaimSubject;
@@ -36,6 +37,9 @@ use super::selection::DriftReservationSelection;
 use super::selection::DriftSelectionError;
 use super::selection::PostWriteFirstTouchRequirement;
 use super::selection::ResolvedDriftSubjects;
+use crate::alert;
+use crate::alert::Alert;
+use crate::config::BerthConfig;
 use crate::config::Enrollment;
 use crate::coordination_identity;
 use crate::coordination_identity::CoordinationIdentityRejection;
@@ -43,13 +47,16 @@ use crate::coordination_identity::CoordinationIdentityValidationContext;
 use crate::coordination_identity::CoordinationIdentityValidationError;
 use crate::coordination_identity::IssuingWorktreeRun;
 use crate::coordination_identity::RecoveryCommandLine;
+use crate::edge::JudgedTargetTip;
 use crate::edge::RepositorySnapshot;
+use crate::git;
 use crate::git::RetentionMaintenance;
 use crate::git::WorktreeOperation;
 use crate::git::WorktreeSettlement;
 use crate::ids::ReservationId;
 use crate::ids::WorktreeId;
 use crate::ledger;
+use crate::ledger::EditAuthorization;
 use crate::ledger::Ledger;
 use crate::ledger::LedgerCommittedActionError;
 use crate::ledger::LedgerError;
@@ -66,6 +73,8 @@ use crate::reconcile;
 use crate::reconcile::ReconciledDriftPreflight;
 use crate::reconcile::ReconciliationReport;
 use crate::reservation::ActingHeadContainment;
+use crate::reservation::MergeExtent;
+use crate::reservation::ReservationLifecycle;
 use crate::reservation::ReservationReplayError;
 use crate::reservation::RetainedReservationSet;
 use crate::scope::DeclaredReservationScopeSet;
@@ -73,6 +82,7 @@ use crate::scope::DeclaredReservationScopeSetError;
 use crate::scope::PathCase;
 use crate::scope::PathCaseError;
 use crate::session;
+use crate::session::SessionIdentityLookup;
 use crate::verb::claim;
 use crate::verb::claim::ClaimCapacityRecovery;
 use crate::verb::claim::ClaimError;
@@ -95,7 +105,7 @@ enum PreparedDriftExecution {
 struct ObservedDriftExecution {
     initial_reservations:        RetainedReservationSet,
     initial_subjects:            ResolvedDriftSubjects,
-    cache_path:                  PathBuf,
+    cache_path:                  Option<PathBuf>,
     observation:                 FingerprintObservation,
     acting_identity:             DriftActingIdentity,
     resolved_edit_authorization: ResolvedEditAuthorization,
@@ -136,6 +146,22 @@ pub(crate) fn execute(
     request: DriftRequest,
     recovery_command_line: &RecoveryCommandLine,
 ) -> OutputEnvelope {
+    execute_with_observation(request, recovery_command_line, None)
+}
+
+pub(crate) fn execute_bash(
+    request: DriftRequest,
+    recovery: &RecoveryCommandLine,
+    changes: BashChanges,
+) -> OutputEnvelope {
+    execute_with_observation(request, recovery, Some(changes))
+}
+
+fn execute_with_observation(
+    request: DriftRequest,
+    recovery_command_line: &RecoveryCommandLine,
+    bash: Option<BashChanges>,
+) -> OutputEnvelope {
     let invocation_directory = match session::command_directory() {
         Ok(invocation_directory) => invocation_directory,
         Err(error) => {
@@ -158,7 +184,13 @@ pub(crate) fn execute(
     let reconciled_drift_preflight = match reconcile::reconcile_for_drift(
         &invocation_directory,
         |repository, _, reservations| {
-            prepare_drift_execution(request, repository, reservations, recovery_command_line)
+            prepare_drift_execution(
+                request,
+                repository,
+                reservations,
+                recovery_command_line,
+                bash,
+            )
         },
     ) {
         Ok(Enrollment::Enrolled(reconciled_drift_preflight)) => reconciled_drift_preflight,
@@ -193,30 +225,7 @@ pub(crate) fn execute(
         Ok(Enrollment::Unconfigured {
             expected_configuration_path,
         }) => OutputEnvelope::unconfigured(CommandVerb::Drift, &expected_configuration_path),
-        Err(DriftExecutionError::Selection(error)) => OutputEnvelope::invalid_input(
-            CommandVerb::Drift,
-            &error.diagnostic(repository.context().repository_root()),
-        ),
-        Err(DriftExecutionError::PostWriteClaimRejected(rejection)) => {
-            OutputEnvelope::invalid_with_recovery(
-                CommandVerb::Drift,
-                &rejection.diagnostic(repository.context().repository_root()),
-            )
-        },
-        Err(DriftExecutionError::CoordinationIdentity(rejection)) => {
-            OutputEnvelope::coordination_identity_rejected(CommandVerb::Drift, rejection)
-        },
-        Err(DriftExecutionError::Claim(error)) => error.into_output(CommandVerb::Drift),
-        Err(DriftExecutionError::Transaction(error)) => {
-            OutputEnvelope::transaction_error(CommandVerb::Drift, &error)
-        },
-        Err(DriftExecutionError::Ledger(error)) => {
-            OutputEnvelope::ledger_error(CommandVerb::Drift, &error)
-        },
-        Err(DriftExecutionError::Replay(error)) => {
-            OutputEnvelope::replay_failure(CommandVerb::Drift, ledger.journal_path(), &error)
-        },
-        Err(error) => OutputEnvelope::ledger_unreadable(CommandVerb::Drift, &error),
+        Err(error) => drift_error(error, &repository, &ledger),
     };
     // `alert_routing` uses `EngineAnswerOccasion::current`: hook-driven drift answers one
     // worktree's session, so it carries only that worktree's alerts; drift run by hand carries
@@ -229,11 +238,151 @@ pub(crate) fn execute(
     capacity_recovery.into_output(output_envelope)
 }
 
+fn drift_error(
+    error: DriftExecutionError,
+    repository: &crate::git::RepositorySnapshot,
+    ledger: &Ledger,
+) -> OutputEnvelope {
+    match error {
+        DriftExecutionError::Selection(error) => OutputEnvelope::invalid_input(
+            CommandVerb::Drift,
+            &error.diagnostic(repository.context().repository_root()),
+        ),
+        DriftExecutionError::PostWriteClaimRejected(rejection) => {
+            OutputEnvelope::invalid_with_recovery(
+                CommandVerb::Drift,
+                &rejection.diagnostic(repository.context().repository_root()),
+            )
+        },
+        DriftExecutionError::CoordinationIdentity(rejection) => {
+            OutputEnvelope::coordination_identity_rejected(CommandVerb::Drift, rejection)
+        },
+        DriftExecutionError::Claim(error) => error.into_output(CommandVerb::Drift),
+        DriftExecutionError::Transaction(error) => {
+            OutputEnvelope::transaction_error(CommandVerb::Drift, &error)
+        },
+        DriftExecutionError::Ledger(error) => {
+            OutputEnvelope::ledger_error(CommandVerb::Drift, &error)
+        },
+        DriftExecutionError::Replay(error) => {
+            OutputEnvelope::replay_failure(CommandVerb::Drift, ledger.journal_path(), &error)
+        },
+        error => OutputEnvelope::ledger_unreadable(CommandVerb::Drift, &error),
+    }
+}
+
+/// Check the retained state without reconciliation, marker updates or drift publication.
+pub(crate) fn check_bash(recovery: &RecoveryCommandLine) -> OutputEnvelope {
+    let directory = match session::command_directory() {
+        Ok(directory) => directory,
+        Err(error) => return OutputEnvelope::ledger_unreadable(CommandVerb::Drift, &error),
+    };
+    let repository = match crate::git::RepositorySnapshot::discover(&directory) {
+        Ok(repository) => repository,
+        Err(error) => return OutputEnvelope::ledger_error(CommandVerb::Drift, &error),
+    };
+    let ledger = match Ledger::open_from_discovered_worktree(repository.context()) {
+        Ok(ledger) => ledger,
+        Err(error) => return OutputEnvelope::ledger_error(CommandVerb::Drift, &error),
+    };
+    match retained_alerts(&repository, &ledger, recovery) {
+        Ok(alerts) => OutputEnvelope::drift(DriftOutcome::Checked(Box::new(
+            DriftReport::unchanged(DriftComparisonChoice::CheapDelta.report_mode(), &[]),
+        )))
+        .with_alerts(alerts),
+        Err(error) => drift_error(error, &repository, &ledger),
+    }
+}
+
+fn retained_alerts(
+    repository: &crate::git::RepositorySnapshot,
+    ledger: &Ledger,
+    recovery: &RecoveryCommandLine,
+) -> Result<Vec<Alert>, DriftExecutionError> {
+    let reservations = ledger.read_validated_journal()?.into_reservations()?;
+    let context = repository.context();
+    let mut alerts = Vec::new();
+    let identity = match ledger::read_worktree_identity(context.administrative_directory()) {
+        Ok(_) => ledger::resolve_identity(context)?,
+        Err(LedgerError::Io(error)) if error.cause().kind() == ErrorKind::NotFound => {
+            let SessionIdentityLookup::Mapped(mapped) =
+                session::resolve(&context.ledger_directory())
+            else {
+                return Ok(alerts);
+            };
+            // A new checkout cannot own a recorded selection. Validate it without writing an ID.
+            let worktree_id = WorktreeId::new();
+            ResolvedEditAuthorization::for_edit_authorization(
+                worktree_id,
+                EditAuthorization::Session {
+                    coordination_run_id: mapped.coordination_run_id(),
+                    reservation_id: mapped.reservation_id(),
+                    worktree_id,
+                },
+            )
+        },
+        Err(error) => return Err(error.into()),
+    };
+    let worktree = identity.worktree_id;
+    let validation =
+        CoordinationIdentityValidationContext::for_user_command(identity, context, recovery);
+    coordination_identity::validate_coordination_identity(&reservations, &validation)?;
+    let Ok(Enrollment::Enrolled(config)) = BerthConfig::read(&context.configuration_lookup())
+    else {
+        return Ok(alerts);
+    };
+    let Ok(trunk) = config.repository_trunk() else {
+        return Ok(alerts);
+    };
+    for reservation in reservations
+        .iter()
+        .filter(|reservation| reservation.actor().worktree == worktree)
+    {
+        let target = reservation.target().or_trunk(&trunk);
+        let branch = target
+            .judging_branch(context.repository_root(), &trunk)
+            .ok();
+        if matches!(
+            reservation.lifecycle(),
+            ReservationLifecycle::Released { .. }
+        ) {
+            let tip = branch
+                .and_then(|branch| {
+                    git::branch_object_id(&repository.object_reader(), branch.target().short_name())
+                        .ok()
+                })
+                .map_or(JudgedTargetTip::ObjectUnknown, JudgedTargetTip::Resolved);
+            alerts.extend(alert::for_lost_integration_evidence(reservation, &tip)?);
+            continue;
+        }
+        if branch.is_some_and(|branch| branch.target() != target) {
+            alerts.push(Alert::TargetMissing {
+                reservation_id: reservation.id(),
+                target:         target.clone(),
+                commands:       vec![format!(
+                    "cargo-berth retarget {} --target <branch>",
+                    reservation.id()
+                )],
+            });
+        }
+        if let MergeExtent::Unavailable { failure, .. } = reservation.merge_extent()
+            && reservation.merge_extent().retains_protection()
+        {
+            alerts.push(Alert::MergeExtentUnavailable {
+                reservation_id: reservation.id(),
+                failure:        failure.clone(),
+            });
+        }
+    }
+    Ok(alerts)
+}
+
 fn prepare_drift_execution(
     request: DriftRequest,
     repository: &crate::git::RepositorySnapshot,
     initial_reservations: RetainedReservationSet,
     recovery_command_line: &RecoveryCommandLine,
+    bash: Option<BashChanges>,
 ) -> Result<PreparedDriftExecution, DriftExecutionError> {
     let worktree_context = repository.context();
     let (resolved_edit_authorization, worktree_id) = match request.reservation {
@@ -280,18 +429,26 @@ fn prepare_drift_execution(
         .resolve(&initial_reservations, acting_identity)?;
     let cache_path =
         fingerprint::fingerprint_cache_path(worktree_context.common_git_directory(), worktree_id);
-    let observation = observation::observe(
-        request.comparison,
-        repository,
-        &initial_reservations,
-        initial_subjects.reporting.as_slice(),
-        &cache_path,
-    )?;
+    let direct = bash.is_none();
+    let observation = match bash {
+        Some(changes) => changes.into_observation(
+            repository,
+            &initial_reservations,
+            initial_subjects.reporting.as_slice(),
+        )?,
+        None => observation::observe(
+            request.comparison,
+            repository,
+            &initial_reservations,
+            initial_subjects.reporting.as_slice(),
+            &cache_path,
+        )?,
+    };
     Ok(PreparedDriftExecution::Observed(Box::new(
         ObservedDriftExecution {
             initial_reservations,
             initial_subjects,
-            cache_path,
+            cache_path: direct.then_some(cache_path),
             observation,
             acting_identity,
             resolved_edit_authorization,
@@ -329,17 +486,12 @@ fn execute_inner(
         &reconciliation_report.repository_snapshot,
         &initial_reservations,
     )?;
-    if !observation
-        .changes
-        .has_changes_for(initial_subjects.reporting.as_slice())
-    {
-        if !initial_subjects.reporting.is_empty() {
-            fingerprint::publish_fingerprint(&cache_path, &observation.cache_value);
+    let reporting = initial_subjects.reporting.as_slice();
+    if !observation.changes.has_changes_for(reporting) {
+        let report = DriftReport::unchanged(observation.comparison, reporting);
+        if !reporting.is_empty() {
+            finish_drift_fingerprint(&report, cache_path.as_deref(), &observation);
         }
-        let report = DriftReport::unchanged(
-            observation.comparison,
-            initial_subjects.reporting.as_slice(),
-        );
         return Ok(Enrollment::Enrolled(report));
     }
     // This branch returns before `transact_classification` decides refusal, stating
@@ -373,7 +525,7 @@ fn execute_inner(
             results:           attribution.results,
             scope_acquisition: DriftScopeAcquisition::Permitted,
         };
-        finish_drift_fingerprint(&report, &cache_path, &observation);
+        finish_drift_fingerprint(&report, cache_path.as_deref(), &observation);
         return Ok(Enrollment::Enrolled(report));
     }
     let path_case = PathCase::read(worktree_context.common_git_directory())?;
@@ -435,15 +587,16 @@ fn execute_inner(
         report.path_attribution = attribution.outcome;
         report.results.extend(attribution.results);
     }
-    finish_drift_fingerprint(&report, &cache_path, &observation);
+    finish_drift_fingerprint(&report, cache_path.as_deref(), &observation);
     Ok(Enrollment::Enrolled(report))
 }
 
 fn finish_drift_fingerprint(
     report: &DriftReport,
-    cache_path: &Path,
+    cache_path: Option<&Path>,
     observation: &FingerprintObservation,
 ) {
+    let Some(cache_path) = cache_path else { return };
     if matches!(report.scope_acquisition, DriftScopeAcquisition::Permitted)
         && !report.has_blocking_effect()
     {
@@ -1098,6 +1251,7 @@ mod tests {
             ),
             RetainedReservationSet::default(),
             &RecoveryCommandLine::current_process(),
+            None,
         )
         .expect("missing post-commit identity should be accepted");
 
@@ -1138,6 +1292,7 @@ mod tests {
                 ),
                 RetainedReservationSet::default(),
                 &RecoveryCommandLine::current_process(),
+                None,
             )
             .expect("pending operation should defer comparison");
 

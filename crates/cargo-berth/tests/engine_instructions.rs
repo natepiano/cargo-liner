@@ -1,5 +1,11 @@
 //! Real-binary acceptance guard for executable engine instructions.
 
+#[path = "support/reader_compat_hooks.rs"]
+#[expect(dead_code, reason = "This test uses only the Bash helpers.")]
+mod reader_compat_hooks;
+
+use reader_compat_hooks::begin_bash_with;
+
 #[path = "support/engine_instruction_templates.rs"]
 mod engine_instruction_templates;
 
@@ -276,12 +282,15 @@ fn post_tool_use_invalid_payload_envelope() -> TestResult<Value> {
 fn post_tool_use_identity_recovery_envelope() -> TestResult<Value> {
     let repository = POST_TOOL_USE.instantiate();
 
-    let payload = serde_json::json!({
-        "hook_event_name": "PostToolUse",
-        "tool_name": "Bash",
-        "cwd": working_directory_argument(repository.path())?,
-        "session_id": POST_TOOL_USE_SESSION,
-    });
+    let payload = begin_bash_with(
+        Path::new(BERTH_EXECUTABLE),
+        repository.path(),
+        POST_TOOL_USE_SESSION,
+    )?;
+    fs::write(
+        repository.path().join("outside.rs"),
+        "// Bash changed the unclaimed file\n",
+    )?;
     let answered = run_hook_verb(repository.path(), "post-tool-use", &payload)?;
     require_success(&answered, POST_TOOL_USE_SCENARIO)?;
     hook_response_envelope(&answered, POST_TOOL_USE_SCENARIO)

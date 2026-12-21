@@ -1,5 +1,9 @@
 //! Repository preparation shared by hook tests and recorded templates.
 
+#[path = "reader_compat_hooks.rs"]
+#[allow(dead_code, reason = "The template builder only uses the Bash helpers.")]
+mod reader_compat_hooks;
+
 use std::error::Error;
 use std::fs;
 use std::path::Path;
@@ -15,6 +19,17 @@ use cargo_berth_test_support::RepositoryTemplate;
 use cargo_berth_test_support::berth_command;
 use cargo_berth_test_support::git_command;
 use cargo_berth_test_support::spawn_hook_verb;
+#[allow(unused_imports, reason = "Only hooks.rs reads the hook responses.")]
+pub(super) use reader_compat_hooks::HookFeedback;
+#[allow(unused_imports, reason = "Only hooks.rs reads the hook responses.")]
+pub(super) use reader_compat_hooks::HookResponseEvent;
+#[allow(unused_imports, reason = "Only hooks.rs reads the hook responses.")]
+pub(super) use reader_compat_hooks::bash_payload;
+use reader_compat_hooks::begin_bash_with;
+#[allow(unused_imports, reason = "Only hooks.rs reads the hook responses.")]
+pub(super) use reader_compat_hooks::expected_hook_feedback;
+#[allow(unused_imports, reason = "Only hooks.rs reads the hook responses.")]
+pub(super) use reader_compat_hooks::hook_feedback;
 use serde_json::Value;
 
 use super::git_configuration;
@@ -334,13 +349,8 @@ pub(super) fn claimed_reservation_id(claimed: &Output) -> TestResult<String> {
     Ok(required_string(&envelope, "/payload/data/reservation_id", "claim")?.to_owned())
 }
 
-pub(super) fn bash_payload(working_directory: &Path, session_id: &str) -> Value {
-    serde_json::json!({
-        "tool_name": "Bash",
-        "cwd": working_directory,
-        "tool_input": {"command": "true"},
-        "session_id": session_id,
-    })
+pub(super) fn begin_bash(root: &Path, session: &str) -> TestResult<Value> {
+    begin_bash_with(Path::new(BERTH_EXECUTABLE), root, session)
 }
 
 pub(super) fn add_named_worktree(repository: &Path, branch: &str, root: &Path) -> TestResult {

@@ -262,7 +262,24 @@ A local symlink to an external directory can still require a reservation under i
 If that name contains `..`, `WorktreeRelativeEditName` returns `NamesNoWorktreeFile` and the hook allows the external edit.
 The hook refuses an `Unresolved` target.
 
-**`hook post-tool-use`** reports on a Bash call that has already completed, so nothing it says can block and every route ends at exit 0. It performs the drift comparison and, when the answer depends on it, reads the live incursion board in the same process — the harness is never asked to run a second command to finish an answer. `PostToolUseAnswer` is `Silent` or `Stated { summary, detail }`; `LiveIncursionState` is `Read` or `Unverifiable`; `PostToolUseObservableToolCall` separates a Bash call from a payload this verb was invoked on by mistake. Invalid payload and unavailable working directory fail open with distinct messages under `continue: true`. A drift answer states each detail line once per reader (`src/hook/told_record.rs`): a reader is the payload's `session_id` plus its `agent_id`, or none for the main agent, and its record `hook-told-<FNV-1a of session_id NUL agent_id>.json` in the ledger directory lists the lines already stated. An answer whose every line was told is silent; otherwise the unchanged summary carries only the untold lines. `hook session-start` removes the main agent's record for its `session_id` and every record unwritten for 7 days. A background launch (`tool_input.run_in_background`, or a non-empty `tool_response.backgroundTaskId`) is `BashLaunch::Background` and records nothing, because the command can still be writing; the next hook observes its writes. A drift that exhausts the ledger-lock deadline after Bash is silent: contention returns before any fingerprint is published, so the next Bash call's comparison still covers the change.
+**`hook post-tool-use`** compares each completed foreground Bash call with the last fingerprint for that worktree.
+The engine saves one `cargo-berth-bash.json` file in each worktree's Git directory.
+The fingerprint includes HEAD, dirty tracked paths and untracked paths.
+The engine reuses each Git blob hash while the file size, modification time and inode stay the same.
+If the fingerprint is missing or unreadable, the hook saves a baseline and stays silent.
+
+Only new paths, removed paths and paths with changed content enter drift.
+A successful `check` marks the authorized paths for Claude edits, Codex patches and Codex shell writes.
+The next comparison refreshes those paths and excludes them from the Bash changes.
+The hook saves the new fingerprint even when drift blocks the write.
+If HEAD moves, the engine also checks the paths that changed between the two commits.
+The comparison can include other writes in the same worktree since the last foreground call.
+Background calls skip the comparison.
+A read checks the ledger and the session identity without changing reservations.
+The engine reports errors with `continue: true` and exits with status 0.
+The hook reports each standing alert once per session and agent.
+A widening selects the reservation only if the session owns it or already maps to its run.
+The worktree marker alone cannot select a reservation for the session.
 
 **`hook session-start`** always exits with code 0. It omits the continuation field. It reads `BoardModel::envelope_presentation` to distinguish an unconfigured repository from an unreadable ledger. Only `EngineAnswerOccasion::OpeningSession` selects `BoardReportRendering::SessionOverview` in `src/board/overview.rs`. Other occasions select `PayloadAlone`. After the notices, the overview counts entries in `Ready now`, `Waiting` and `Unresolved overlaps`. It lists instructions for reservations in the invoking worktree. It gives a reservation query and a jq filter for `cargo-berth board --json`. The hook adds each missing commit warning once, even after a second pass for a cover claim. If only warnings remain, the summary reads “cargo-berth reported on this session in its own words.” The hook stays silent when no notices, overview entries or warnings remain.
 
@@ -272,7 +289,16 @@ The hook refuses an `Unresolved` target.
 
 ### The installed front end
 
-The installed front end is three shell wrappers — `berth_pre_edit.sh`, `berth_post_bash.sh`, and `berth_session_start.sh` — and each decides exactly one thing: whether `cargo-berth` is on `PATH`. If it is, the wrapper `exec`s `cargo-berth hook <event>`, so stdout, stderr, and exit status pass through byte for byte and the response is identical to invoking the engine directly. The one policy each wrapper states alone is its binary-absent failure mode: pre-edit refuses with exit 2 and a stderr notice; the other two state the problem and exit 0, since neither can refuse what it reports on. Both of those notices are static JSON written with `printf` rather than composed through `jq`, so they hold when nothing else on the path does.
+The front end has three shell wrappers.
+
+- `berth_pre_edit.sh` checks an edit.
+- `berth_post_bash.sh` checks a completed Bash call.
+- `berth_session_start.sh` reports the session state.
+
+Each wrapper executes `cargo-berth hook <event>` if the binary is on `PATH`.
+If the binary is missing, the edit wrapper refuses the edit with exit status 2.
+The other wrappers print a static JSON notice and exit with status 0.
+The Codex shell hook still sends paths directly to `cargo-berth check`.
 
 `tests/fixtures/front_end_corpus.json` records what the three installed hooks printed for real engine responses, and `tests/front_end_corpus.rs` is an independent oracle over it: nothing there regenerates the fixture, relaxes a comparison, or drops an entry because nothing drives it any more. Every entry is either driven by a named test or carries the measured reason it cannot be, asserted as a partition rather than a count, and `MINIMUM_FROZEN_CORPUS_ENTRIES` (50) is a ratchet so a deletion cannot balance the partition back to green.
 

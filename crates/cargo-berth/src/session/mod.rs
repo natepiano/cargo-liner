@@ -43,6 +43,7 @@ use crate::ledger::LedgerError;
 use crate::ledger::SessionJournalAppend;
 use crate::ledger::SessionJournalPosition;
 use crate::ledger::publication;
+use crate::output::EngineAnswerOccasion;
 use crate::reservation::MergeExtent;
 use crate::reservation::ReservationRunStatus;
 
@@ -493,6 +494,20 @@ enum SessionReplay {
 }
 
 impl SessionIdentityStore {
+    /// Direct commands retain their selection rules. Replay cannot assume a direct command.
+    fn apply_command(&mut self, mut change: SessionMappingChange) {
+        if let SessionMappingChange::Select { origin, .. } = &mut change
+            && matches!(origin, SelectionOrigin::Widen)
+            && matches!(
+                EngineAnswerOccasion::current(),
+                EngineAnswerOccasion::DirectInvocation
+            )
+        {
+            *origin = SelectionOrigin::Selection;
+        }
+        self.apply(change);
+    }
+
     /// Apply one journal consequence to the selections and the owned reservations.
     fn apply(&mut self, change: SessionMappingChange) {
         match change {
@@ -502,6 +517,16 @@ impl SessionIdentityStore {
                 identity,
                 origin,
             } => {
+                if matches!(origin, SelectionOrigin::Widen)
+                    && !self.identities.get(&session).is_some_and(|current| {
+                        current.coordination_run_id == identity.coordination_run_id
+                    })
+                    && !self.owned_reservations.get(&session).is_some_and(|owned| {
+                        owned.get(&identity.reservation_id) == Some(&identity.coordination_run_id)
+                    })
+                {
+                    return;
+                }
                 self.record_ownership(&session, identity, origin);
                 self.identities.insert(session, identity);
             },
@@ -747,6 +772,7 @@ enum SessionMappingChange {
 enum SelectionOrigin {
     /// The session claimed the reservation, so the session owns it.
     Claim,
+    Widen,
     /// The session selected a reservation. Its owner stays the same.
     Selection,
 }
@@ -816,7 +842,7 @@ impl SessionMappingChange {
                 Self::select(session, run, *reservation_id, SelectionOrigin::Claim)
             },
             JournalOperation::Widen { reservation_id, .. } => {
-                Self::select(session, run, *reservation_id, SelectionOrigin::Selection)
+                Self::select(session, run, *reservation_id, SelectionOrigin::Widen)
             },
             JournalOperation::Checkpoint { reservation_id, .. }
             | JournalOperation::Release { reservation_id, .. }
@@ -863,13 +889,17 @@ pub(crate) struct SessionCompactionRoots {
 
 pub(crate) fn compaction_roots(events: &[JournalEvent]) -> SessionCompactionRoots {
     let mut selections = BTreeMap::new();
+    let mut store = SessionIdentityStore::default();
     let mut retirements = BTreeMap::new();
     for (ordinal, event) in events.iter().enumerate() {
+        store.apply(SessionMappingChange::for_event(event));
         match SessionMappingChange::for_event(event) {
             SessionMappingChange::Select {
                 session, identity, ..
             } => {
-                selections.insert(session, (identity.reservation_id(), ordinal));
+                if store.identities.get(&session) == Some(&identity) {
+                    selections.insert(session, (identity.reservation_id(), ordinal));
+                }
             },
             SessionMappingChange::Retire(reservations) => {
                 retirements.extend(reservations.into_iter().map(|id| (id, ordinal)));
@@ -907,7 +937,7 @@ impl PreparedSessionMappingPublication {
                 Some(publication @ Self::LeftUnmapped) => without_write = publication,
                 Some(_) => {},
                 None => match store.get_or_insert_with(|| Self::read_store(ledger_directory)) {
-                    Ok(store) => store.apply(change),
+                    Ok(store) => store.apply_command(change),
                     Err(error) => {
                         return Self::Unavailable {
                             diagnostic: error.to_string(),
@@ -1061,7 +1091,7 @@ impl PreparedSessionMappingPublication {
                 let store = store.get_or_insert_with(|| Self::read_store(ledger_directory));
                 match store {
                     Ok(store) => {
-                        store.apply(change);
+                        store.apply_command(change);
                         Self::encode(ledger_directory, store)
                     },
                     Err(error) => Self::Unavailable {

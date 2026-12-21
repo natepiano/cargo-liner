@@ -24,7 +24,9 @@ use crate::coordination_identity::CoordinationIdentityValidationContext;
 use crate::coordination_identity::CoordinationIdentityValidationError;
 use crate::coordination_identity::PresentedCoordinationRun;
 use crate::coordination_identity::RecoveryCommandLine;
+use crate::exit::BerthExit;
 use crate::git::RepositorySnapshot;
+use crate::hook;
 use crate::ids::WorktreeId;
 use crate::ledger;
 use crate::ledger::Ledger;
@@ -153,6 +155,7 @@ fn execute_at(
     } else {
         Ledger::for_command_check(repository.context())
     };
+    let scopes = check_request.declared_scopes.clone();
     let mut capacity_recovery = ClaimCapacityRecovery::default();
     let output = execute_with_capacity_recovery(
         &ledger,
@@ -161,7 +164,11 @@ fn execute_at(
         recovery_command_line,
         &mut capacity_recovery,
     );
-    capacity_recovery.into_output(output)
+    let answer = capacity_recovery.into_output(output);
+    if answer.exit_code() == BerthExit::Clear {
+        hook::mark_hooked(&repository, scopes);
+    }
+    answer
 }
 
 fn execute_with_capacity_recovery(

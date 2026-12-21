@@ -5,21 +5,27 @@
 
 //! A director can coordinate parallel phases without combining their reservations.
 
+#[path = "support/reader_compat_hooks.rs"]
+#[expect(dead_code, reason = "This test uses only the Bash helpers.")]
+mod reader_compat_hooks;
+
+use reader_compat_hooks::begin_bash_with;
+
 #[path = "support/parallel_templates.rs"]
 mod parallel_templates;
 
 use std::fs;
-use std::io::Write;
 use std::path::Path;
 use std::process::Output;
-use std::process::Stdio;
 
+use cargo_berth_test_support::AmbientHarnessSession;
 use cargo_berth_test_support::GitDriver;
 use cargo_berth_test_support::OptionalLocks;
 use cargo_berth_test_support::assert_success;
 use cargo_berth_test_support::berth_command;
 use cargo_berth_test_support::json;
 use cargo_berth_test_support::reservation_row;
+use cargo_berth_test_support::spawn_hook_verb;
 use parallel_templates::Phase16InitialCoverage;
 use parallel_templates::SiblingPhases;
 use serde_json::Value;
@@ -98,10 +104,19 @@ fn a_director_runs_two_phases_each_with_its_own_reservation() {
         r16
     );
 
+    let payload = begin_bash_with(Path::new(BERTH_EXECUTABLE), root, DIRECTOR_SESSION)
+        .expect("Bash baseline succeeds");
     fs::write(root.join("c.rs"), "// unheld Bash write\n")
         .expect("Bash's unheld file should write");
     let before_hook = journal_events(root);
-    let hook = run_post_tool_use(root);
+    let hook = spawn_hook_verb(
+        Path::new(BERTH_EXECUTABLE),
+        root,
+        "post-tool-use",
+        &serde_json::to_vec(&payload).expect("Bash payload encodes"),
+        &AmbientHarnessSession::Absent,
+    )
+    .expect("Bash post hook finishes");
     assert_success(&hook);
     let after_hook = journal_events(root);
     assert!(
@@ -1879,33 +1894,6 @@ fn run_berth_with_session(root: &Path, arguments: &[&str], session_id: &str) -> 
         .env("CARGO_BERTH_SESSION_ID", session_id)
         .output()
         .expect("cargo-berth should run")
-}
-
-fn run_post_tool_use(root: &Path) -> Output {
-    let payload = serde_json::json!({
-        "tool_name": "Bash",
-        "cwd": root,
-        "tool_input": {"command": "printf '// unheld Bash write\\n' > c.rs"},
-        "session_id": DIRECTOR_SESSION,
-    });
-    let mut child = berth_command(BERTH_EXECUTABLE)
-        .args(["hook", "post-tool-use"])
-        .current_dir(root)
-        .env_remove("CARGO_BERTH_RUN")
-        .env_remove("CARGO_BERTH_SESSION_ID")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("post-tool-use hook should start");
-    let mut stdin = child.stdin.take().expect("hook stdin should be piped");
-    stdin
-        .write_all(&serde_json::to_vec(&payload).expect("Bash payload should serialize"))
-        .expect("Bash payload should reach the hook");
-    drop(stdin);
-    child
-        .wait_with_output()
-        .expect("post-tool-use hook should finish")
 }
 
 fn journal_events(root: &Path) -> Vec<Value> {
