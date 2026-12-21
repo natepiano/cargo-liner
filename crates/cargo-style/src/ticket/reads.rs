@@ -39,6 +39,7 @@ use crate::next::TicketFollow;
 use crate::request::NameWordClass;
 use crate::rule_snapshot::RuleSnapshot;
 use crate::stage_times;
+use crate::stage_times::Stage;
 
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
@@ -128,7 +129,7 @@ pub(super) fn read(
     action: &str,
     input: &str,
 ) -> Result<Value, Box<dyn Error>> {
-    match decide(ledger, repo, action, input) {
+    match stage_times::record(|| decide(ledger, repo, action, input)) {
         Err(error) if error.is::<LedgerChanged>() => {
             Ok(json!({"status":"changed","message":error.to_string()}))
         },
@@ -145,7 +146,7 @@ fn decide(ledger: &Path, repo: &Path, action: &str, input: &str) -> Result<Value
         if action != "checkpoint" {
             return Err("ticket action does not match read operation".into());
         }
-        return stage_times::record(|| follow.read(repo, ledger));
+        return follow.read(repo, ledger);
     }
     if let Request::RenameProofs {
         ids,
@@ -187,6 +188,17 @@ fn decide(ledger: &Path, repo: &Path, action: &str, input: &str) -> Result<Value
         // The writer checks the proposed identity against its own uncommitted rows.
         return test_files::from_members(repo, members, |_| Ok(true));
     }
+    stage_times::during!(Stage::Ledger, || read_snapshot(
+        ledger, repo, action, request
+    ))
+}
+
+fn read_snapshot(
+    ledger: &Path,
+    repo: &Path,
+    action: &str,
+    request: Request,
+) -> Result<Value, Box<dyn Error>> {
     let mut db = Connection::open_with_flags(ledger, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     db.busy_timeout(super::WRITE_TIMEOUT)?;
     let tx = db.transaction()?;

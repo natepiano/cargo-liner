@@ -13,6 +13,8 @@ use super::reads;
 use super::reads::LedgerChanged;
 use crate::finding::FindingRequest;
 use crate::finding_source::FindingSource;
+use crate::stage_times;
+use crate::stage_times::Stage;
 
 pub(super) fn merged(
     db: &Connection,
@@ -70,21 +72,27 @@ pub(super) fn proofs(
     commit: String,
     ids: Vec<String>,
 ) -> Result<Vec<Value>, Box<dyn Error>> {
-    let reply = serde_json::to_value(FindingRequest::rename_proofs(
+    let proof = stage_times::during!(Stage::Selection, || FindingRequest::rename_proofs(
         source,
         db,
         ids,
         policy.map(Path::to_owned),
         Some(commit),
-    )?)?;
-    checked_findings(reply, &json!({"revision":revision}))
+    ))?;
+    stage_times::during!(Stage::Reply, || checked_findings(
+        serde_json::to_value(proof)?,
+        &json!({"revision":revision})
+    ))
 }
 
 fn checked_findings(mut reply: Value, revision: &Value) -> Result<Vec<Value>, Box<dyn Error>> {
     if &reply["observed"]["ledger_revision"] != revision {
         return Err(LedgerChanged("build checks").into());
     }
-    Ok(serde_json::from_value(reply["findings"].take())?)
+    match reply["findings"].take() {
+        Value::Array(rows) => Ok(rows),
+        _ => Err("missing build checks".into()),
+    }
 }
 
 pub(super) fn outcome(row: &Value) -> Result<&Value, Box<dyn Error>> {

@@ -393,6 +393,9 @@ impl<'a> FindingSource<'a> {
         }
         let commit = match self.commits.entry(revision.to_owned()) {
             Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) if self.blob_reader.is_commit_id(revision) => {
+                entry.insert(CommitResolution::Resolved(revision.to_owned()))
+            },
             Entry::Vacant(entry) => {
                 let peel = format!("{revision}^{{commit}}");
                 let output = git(
