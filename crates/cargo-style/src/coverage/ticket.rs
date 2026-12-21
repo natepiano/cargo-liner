@@ -139,6 +139,10 @@ struct StoredReport {
 #[derive(Serialize)]
 #[serde(untagged)]
 enum TicketResult {
+    LockedBase {
+        repeated: Vec<usize>,
+        ancestry: Vec<((String, String), bool)>,
+    },
     History {
         states:    Vec<(CellState, Option<Verdict>)>,
         ancestors: Vec<String>,
@@ -652,7 +656,7 @@ impl LockedHistory {
                         policy,
                         &cell.path,
                         &merged,
-                        RepetitionTarget::Base,
+                        RepetitionTarget::LockedBase,
                     )? {
                         repeated.push(index);
                     }
@@ -672,7 +676,10 @@ impl LockedHistory {
                 }
                 TicketResult::History { states, ancestors }
             },
-            HistoryQuery::Repeated(_) => TicketResult::Repeated { repeated },
+            HistoryQuery::Repeated(_) => TicketResult::LockedBase {
+                repeated,
+                ancestry: reader.ancestry.into_iter().collect(),
+            },
         })
     }
 }

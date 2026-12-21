@@ -1,5 +1,7 @@
 //! Find the judgment that covers a cell at the synced tip.
 
+use std::collections::BTreeMap;
+
 use super::CoverageError;
 use super::comparison::InputComparison;
 use super::comparison::JudgmentComparison;
@@ -37,14 +39,16 @@ pub(super) struct CoveredTip<'a> {
 }
 
 pub(super) struct JudgmentReader<'a> {
-    covered:    CoveredTip<'a>,
-    pins:       &'a RuleSnapshot,
-    comparison: InputComparison,
+    covered:             CoveredTip<'a>,
+    pins:                &'a RuleSnapshot,
+    comparison:          InputComparison,
+    pub(super) ancestry: BTreeMap<(String, String), bool>,
 }
 
 #[derive(Clone, Copy)]
 pub(super) enum RepetitionTarget<'a> {
     Base,
+    LockedBase,
     ChangedAt {
         commit: &'a str,
         tip:    &'a RepositoryTip,
@@ -64,6 +68,7 @@ impl<'a> JudgmentReader<'a> {
             covered,
             pins,
             comparison: InputComparison::default(),
+            ancestry: BTreeMap::new(),
         }
     }
 
@@ -198,10 +203,15 @@ impl<'a> JudgmentReader<'a> {
             let HistoricalCommit::Present(judged) = historical_commit(source, &row.commit)? else {
                 return Ok(false);
             };
-            if !source.is_ancestor(&judged, self.covered.commit)?
-                || !source.is_ancestor(&judged, merged)?
-            {
-                return Ok(false);
+            for tip in [self.covered.commit, merged] {
+                let answer = source.is_ancestor(&judged, tip)?;
+                if matches!(target, RepetitionTarget::LockedBase) {
+                    self.ancestry
+                        .insert((judged.clone(), tip.to_owned()), answer);
+                }
+                if !answer {
+                    return Ok(false);
+                }
             }
             let comparison = JudgmentComparison {
                 judgment:          row,
@@ -215,7 +225,7 @@ impl<'a> JudgmentReader<'a> {
                 return Ok(false);
             }
             return match target {
-                RepetitionTarget::Base => Ok(true),
+                RepetitionTarget::Base | RepetitionTarget::LockedBase => Ok(true),
                 RepetitionTarget::ChangedAt { commit, tip } => {
                     let changed = JudgmentComparison {
                         judgment: row,
