@@ -28,6 +28,7 @@ use super::yields;
 use crate::applied_tickets::AppliedTickets;
 use crate::binding;
 use crate::binding::Pair;
+use crate::blob_reader::BlobReader;
 use crate::declaration_reading::ApprovalSnapshot;
 use crate::facts;
 use crate::finding;
@@ -48,6 +49,7 @@ use crate::ledger_read::FindingLookup;
 use crate::ledger_read::LedgerRevision;
 use crate::ledger_read::LedgerSnapshot;
 use crate::next::TicketFollow;
+use crate::rename_admission;
 use crate::rename_applied;
 use crate::request::NameWordClass;
 use crate::rule_snapshot::RuleSnapshot;
@@ -114,6 +116,7 @@ enum Request {
     },
     RenameProofs {
         applied_only: Option<AppliedEdit>,
+        merge_edits:  Option<Vec<AppliedEdit>>,
         policy:       Option<PathBuf>,
         commit:       Option<String>,
         ids:          Vec<String>,
@@ -190,6 +193,7 @@ fn decide(ledger: &Path, repo: &Path, action: &str, input: &str) -> Result<Value
     }
     if let Request::RenameProofs {
         applied_only,
+        merge_edits,
         ids,
         policy,
         commit,
@@ -197,6 +201,28 @@ fn decide(ledger: &Path, repo: &Path, action: &str, input: &str) -> Result<Value
     {
         if action != "checkpoint" {
             return Err("ticket action does not match read operation".into());
+        }
+        if let (Some(edits), Some(target)) = (merge_edits, commit.as_deref())
+            && edits.len() == ids.len()
+            && edits.iter().all(|edit| {
+                edit.kind == "rename"
+                    && rename_admission::is_qualified_pair(&edit.before, &edit.after)
+            })
+        {
+            // The extension selected these rows. Only local names need the anchor and companions.
+            let reader = BlobReader::open(repo)?;
+            let rows = ids.iter().zip(edits).map(|(id, edit)| {
+                let change = FindingEdit {
+                    kind: edit.kind.into(),
+                    before: edit.before,
+                    after: edit.after,
+                };
+                let applied = rename_applied::checkpoint_edit(&reader, &change, &edit.path, target)?;
+                Some(json!({"id":id,"rename_admission":{"status":"non_local_reference_companion"},"rename_applied":applied}))
+            }).collect::<Option<Vec<_>>>();
+            if let Some(findings) = rows {
+                return Ok(json!({"findings":findings}));
+            }
         }
         let mut source = FindingSource::open(repo)?;
         if let (Some(edit), [id], Some(target)) = (applied_only, ids.as_slice(), commit.as_ref())
