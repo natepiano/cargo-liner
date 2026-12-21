@@ -76,7 +76,7 @@ fn tickets(db: &Connection) -> Result<Vec<(String, String)>, WriteError> {
         .collect::<Result<Vec<_>, _>>()?)
 }
 
-fn references(db: &Connection) -> Result<Value, WriteError> {
+fn references(db: &Connection) -> Result<Vec<(String, bool)>, WriteError> {
     let mut statement=db.prepare("SELECT t.unit,count(*)=count(b.ticket) FROM tickets t LEFT JOIN ticket_batch_owners b ON b.ticket=t.id GROUP BY t.unit")?;
     let mut rows = statement
         .query_map([], |row| {
@@ -96,15 +96,17 @@ fn references(db: &Connection) -> Result<Value, WriteError> {
             }
         }
     }
-    Ok(json!(rows))
+    Ok(rows)
 }
 
 fn plan(db: &Connection, request: &str) -> Result<Value, WriteError> {
-    let (rows, owners): (Vec<(String, String)>, HashMap<String, String>) =
-        serde_json::from_str(request)?;
-    let counter: i64 = db.query_row("SELECT value FROM ticket_counter WHERE id=1", [], |row| {
-        row.get(0)
-    })?;
+    let [owners]: [HashMap<String, String>; 1] = serde_json::from_str(request)?;
+    let rows = tickets(db)?;
+    let (counter, revision): (i64, i64) = db.query_row(
+        "SELECT c.value,r.revision FROM ticket_counter c,ledger_revision r WHERE c.id=1 AND r.id=1",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
     let mut highest = counter.max(0).to_string();
     let mut legacy = Vec::new();
     for (id, _) in &rows {
@@ -159,29 +161,106 @@ fn plan(db: &Connection, request: &str) -> Result<Value, WriteError> {
             batches.extend(members.iter().map(|ticket| (ticket, first)));
         }
     }
-    Ok(json!([changed, identities, batches, highest]))
+    let mut reservations = Vec::new();
+    if !identities.is_empty() {
+        let mut phases = db.prepare("SELECT DISTINCT reservation_session_dir,reservation_phase FROM tickets WHERE reservation_session_dir!=''")?;
+        for row in phases.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })? {
+            reservations.push(row?);
+        }
+    }
+    Ok(json!([
+        changed,
+        identities,
+        batches,
+        highest,
+        rows,
+        revision,
+        reservations
+    ]))
+}
+
+#[derive(Deserialize)]
+struct StaffMember {
+    id:      String,
+    session: String,
+    name:    String,
+    kind:    String,
+    legacy:  bool,
+}
+
+fn migration_owners(db: &Connection, input: &str) -> Result<Value, WriteError> {
+    let [members]: [Vec<StaffMember>; 1] = serde_json::from_str(input)?;
+    let mut ids = HashMap::new();
+    let mut sessions = HashMap::new();
+    let mut names = HashMap::new();
+    for row in &members {
+        if !row.legacy {
+            ids.insert(row.id.as_str(), row);
+            sessions.entry(row.session.as_str()).or_insert(row);
+        }
+        if matches!(row.kind.as_str(), "unit" | "test_unit") {
+            names
+                .entry((row.name.as_str(), row.kind.as_str()))
+                .or_insert_with(Vec::new)
+                .push(row);
+        }
+    }
+    let mut owners = Vec::new();
+    for (reference, bulk) in references(db)? {
+        let key = reference.as_str();
+        let fixed = ids.get(key).or_else(|| sessions.get(key));
+        let selected = if let Some(row) = fixed {
+            *row
+        } else {
+            let matches = names
+                .get(&(key, "unit"))
+                .or_else(|| names.get(&(key, "test_unit")));
+            match matches.map(Vec::as_slice).unwrap_or_default() {
+                [row] => *row,
+                [] if bulk => {
+                    owners.push(json!([key, "bulk", ""]));
+                    continue;
+                },
+                [] => {
+                    owners.push(json!([key, "missing", ""]));
+                    continue;
+                },
+                _ => {
+                    owners.push(json!([key, "ambiguous", ""]));
+                    continue;
+                },
+            }
+        };
+        let kind = if matches!(selected.kind.as_str(), "unit" | "showrunner") {
+            "owner"
+        } else {
+            "unavailable"
+        };
+        owners.push(json!([key, kind, selected.id]));
+    }
+    Ok(json!(owners))
 }
 
 pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value, WriteError> {
     match action {
-        "decide-staff-references" => references(db),
-        "decide-staff-tickets" => Ok(json!(tickets(db)?)),
+        "decide-staff-owners" => migration_owners(db, input),
         "decide-staff-plan" => plan(db, input),
-        "decide-staff-owner" => {
-            let (reference, kind, id, error): (String, String, String, Option<String>) =
+        "decide-staff-bulk" => {
+            let (common, candidates): (String, Vec<(String, String, String)>) =
                 serde_json::from_str(input)?;
-            if let Some(reason) = error {
-                return Ok(json!([reference, reason]));
+            let mut holders = candidates
+                .iter()
+                .filter(|(_, kind, root)| kind == "style" && root == &common);
+            match (holders.next(), holders.next()) {
+                (Some((id, _, _)), None) => Ok(json!(id)),
+                _ => Err(WriteError::Refused(
+                    "the style production's showrunner ownership is unavailable or ambiguous"
+                        .into(),
+                )),
             }
-            if matches!(kind.as_str(), "unit" | "showrunner") {
-                return Ok(json!([id, null]));
-            }
-            Ok(json!([
-                reference,
-                format!("{reference}: staff ticket ownership is unavailable")
-            ]))
         },
-
         "decide-staff-current" => {
             let [before]: [Vec<(String, String)>; 1] = serde_json::from_str(input)?;
             if before != tickets(db)? {
