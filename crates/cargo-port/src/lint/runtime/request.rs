@@ -263,12 +263,12 @@ mod tests {
             commands: Vec::new(),
             ..LintConfig::default()
         };
-        let request =
+        let register_project_request =
             RegisterProjectRequest::new("~/rust/test", AbsolutePath::from(project_dir.path()))
                 .with_linked_primary_root(Some(primary_root));
 
         assert_eq!(
-            watch_eligibility(&lint, &request),
+            watch_eligibility(&lint, &register_project_request),
             WatchEligibility::Eligible
         );
     }
