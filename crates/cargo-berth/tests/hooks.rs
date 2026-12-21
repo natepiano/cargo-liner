@@ -2593,8 +2593,22 @@ fn spawn_pre_tool_use_with_run(
     payload: &Value,
     coordination_run_id: &str,
 ) -> TestResult<Output> {
+    spawn_tool_use_with_run(
+        repository_root,
+        payload,
+        coordination_run_id,
+        "pre-tool-use",
+    )
+}
+
+fn spawn_tool_use_with_run(
+    repository_root: &Path,
+    payload: &Value,
+    coordination_run_id: &str,
+    event: &str,
+) -> TestResult<Output> {
     let mut child = berth_command(env!("CARGO_BIN_EXE_cargo-berth"))
-        .args(["hook", "pre-tool-use"])
+        .args(["hook", event])
         .current_dir(repository_root)
         .env("CARGO_BERTH_RUN", coordination_run_id)
         .env_remove("CARGO_BERTH_SESSION_ID")
@@ -7053,4 +7067,388 @@ fn bash_unborn_without_a_reflog_skips_the_claim() -> TestResult {
     require_success(&run_post_tool_use(root, &payload)?, "unborn without a log")?;
     assert_discarded_baseline(root)?;
     assert_no_incoming_claim(root)
+}
+
+// Create a branch tip without running a checkout or changing the caller's HEAD.
+fn review_incoming_tip(root: &Path, path: &str) -> TestResult {
+    fs::write(root.join(path), "incoming\n")?;
+    run_git(root, &["add", path])?;
+    let tree = GIT.output(root, ["write-tree"]);
+    require_success(&tree, "write incoming tree")?;
+    let tree = String::from_utf8(tree.stdout)?;
+    let tip = GIT.output(
+        root,
+        ["commit-tree", tree.trim(), "-p", "HEAD", "-m", "incoming"],
+    );
+    require_success(&tip, "create incoming tip")?;
+    let tip = String::from_utf8(tip.stdout)?;
+    run_git(root, &["branch", "incoming", tip.trim()])?;
+    run_git(
+        root,
+        &[
+            "restore",
+            "--source=HEAD",
+            "--staged",
+            "--worktree",
+            "--",
+            path,
+        ],
+    )
+}
+
+fn assert_no_reported_incursion(root: &Path, output: &Output) -> TestResult {
+    require_success(output, "Bash reader")?;
+    let feedback = String::from_utf8_lossy(&output.stdout);
+    assert!(!feedback.to_lowercase().contains("incursion"), "{feedback}");
+    let events = journal_events(root)?;
+    assert!(
+        !events.iter().any(|event| event["op"] == "incursion"),
+        "{events:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn review3_1_blocked_incoming_path_after_head_advances() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    run_git(root, &["switch", "-qc", "topic"])?;
+    review_incoming_tip(root, "incoming.rs")?;
+    let (_worktrees, other) = add_worktree(&repository, "foreign")?;
+    let claim = run_berth_with_session(
+        &other,
+        &["claim", "file:incoming.rs", "--json"],
+        HOLDER_SESSION,
+    )?;
+    require_success(&claim, "foreign claim")?;
+    let payload = begin_bash(root, HELD_EDIT_SESSION)?;
+    run_git(root, &["read-tree", "-m", "-u", "HEAD", "incoming"])?;
+    let lock = File::options()
+        .read(true)
+        .write(true)
+        .open(root.join(MUTATION_LOCK_PATH))?;
+    let ready = UdpSocket::bind("127.0.0.1:0")?;
+    ready.set_read_timeout(Some(SCHEDULING_ALLOWANCE))?;
+    let call =
+        PausedHookCall::spawn_with_signal(root, &payload, "post-tool-use", "claim", Some(&ready))?;
+    let mut message = [0; 6];
+    let count = ready.recv(&mut message)?;
+    assert_eq!(&message[..count], b"pause\n");
+    lock.lock()?;
+    fs::write(&call.continue_path, b"continue\n")?;
+    ready.recv(&mut message)?;
+    run_git(root, &["symbolic-ref", "HEAD", "refs/heads/incoming"])?;
+    assert_eq!(git_revision(root, "HEAD")?, git_revision(root, "incoming")?);
+    lock.unlock()?;
+    assert_no_reported_incursion(root, &call.child.wait_with_output()?)
+}
+
+#[test]
+#[ignore = "review3 finding 2"]
+fn review3_2_reader_does_not_enter_the_committers_reservation() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let claim = run_berth_with_session(
+        root,
+        &["claim", "file:held.rs", "--run", FIRST_RUN, "--json"],
+        HOLDER_SESSION,
+    )?;
+    require_success(&claim, "first run claim")?;
+    let payload = begin_bash(root, WIDENING_SESSION)?;
+    fs::write(root.join("held.rs"), "owner edit")?;
+    run_git(root, &["add", "held.rs"])?;
+    let commit = git_command(BERTH_EXECUTABLE)
+        .current_dir(root)
+        .env("CARGO_BERTH_RUN", FIRST_RUN)
+        .env(CLAUDE_CODE_SESSION_ENVIRONMENT, HOLDER_SESSION)
+        .args(["commit", "-qm", "owner edit"])
+        .output()?;
+    require_success(&commit, "managed owner commit")?;
+    let output = spawn_tool_use_with_run(root, &payload, SECOND_RUN, "post-tool-use")?;
+    assert_no_reported_incursion(root, &output)
+}
+
+#[test]
+#[ignore = "review3 finding 3"]
+fn review3_3_managed_amend_after_fast_forward() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    run_git(root, &["switch", "-qc", "topic"])?;
+    let claim = run_berth_with_claude_code_session(
+        root,
+        &["claim", "file:own.rs", "--target", "main", "--json"],
+        HELD_EDIT_SESSION,
+    )?;
+    require_success(&claim, "topic claim")?;
+    review_incoming_tip(root, "incoming.rs")?;
+    begin_bash(root, HELD_EDIT_SESSION)?;
+    run_git(root, &["merge", "--ff-only", "incoming"])?;
+    let before = journal_events(root)?.len();
+    let amend = git_command(BERTH_EXECUTABLE)
+        .current_dir(root)
+        .env(CLAUDE_CODE_SESSION_ENVIRONMENT, HELD_EDIT_SESSION)
+        .args(["commit", "--amend", "-qm", "message only"])
+        .output()?;
+    require_success(&amend, "managed amend")?;
+    assert_eq!(
+        git_revision(root, "HEAD^{tree}")?,
+        git_revision(root, "incoming^{tree}")?
+    );
+    let events = journal_events(root)?;
+    assert!(
+        !events[before..].iter().any(|event| event["op"] == "widen"),
+        "{events:?}"
+    );
+    Ok(())
+}
+
+fn review_reader(root: &Path) -> TestResult {
+    let output = run_post_tool_use(root, &bash_payload(root, HOLDER_SESSION))?;
+    require_success(&output, "read by another session")?;
+    assert_no_incoming_claim(root)
+}
+
+#[test]
+#[ignore = "review3 finding 4"]
+fn review3_4_reader_after_index_lock_skips_the_writer() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let payload = begin_bash(root, HELD_EDIT_SESSION)?;
+    fs::write(
+        root.join(".git/info/attributes"),
+        "README.md filter=observe\n",
+    )?;
+    fs::write(root.join(".git/input"), serde_json::to_vec(&payload)?)?;
+    // Git runs the clean filter while it holds the index lock.
+    let filter = r#"filter.observe.clean=test -f .git/index.lock && echo write > incoming.rs && "$REVIEW_BERTH" hook post-tool-use < .git/input > .git/answer && cat"#;
+    let add = git_command(BERTH_EXECUTABLE)
+        .current_dir(root)
+        .env("REVIEW_BERTH", BERTH_EXECUTABLE)
+        .args([
+            "-c",
+            filter,
+            "-c",
+            "filter.observe.required=true",
+            "add",
+            "--renormalize",
+            "README.md",
+        ])
+        .output()?;
+    require_success(&add, "Git holds the index lock")?;
+    assert_eq!(fs::read(root.join(".git/answer"))?, [] as [u8; 0]);
+    assert_eq!(fs::read(root.join("incoming.rs"))?, b"write\n");
+    assert_no_incoming_claim(root)?;
+    review_reader(root)
+}
+
+#[test]
+#[ignore = "review3 finding 5"]
+fn review3_5_reader_after_mixed_reset() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    review_incoming_tip(root, "incoming.rs")?;
+    run_git(root, &["merge", "--ff-only", "incoming"])?;
+    begin_bash(root, HELD_EDIT_SESSION)?;
+    let contents = fs::read(root.join("incoming.rs"))?;
+    run_git(root, &["reset", "--mixed", "HEAD^"])?;
+    assert_eq!(fs::read(root.join("incoming.rs"))?, contents);
+    review_reader(root)
+}
+
+#[test]
+#[ignore = "review3 finding 6"]
+fn review3_6_reader_between_index_and_ref_publication() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    review_incoming_tip(root, "incoming.rs")?;
+    begin_bash(root, HELD_EDIT_SESSION)?;
+    run_git(root, &["read-tree", "-m", "-u", "HEAD", "incoming"])?;
+    let output = run_post_tool_use(root, &bash_payload(root, HOLDER_SESSION))?;
+    run_git(root, &["update-ref", "HEAD", "incoming"])?;
+    require_success(&output, "reader before ref publication")?;
+    assert_no_incoming_claim(root)
+}
+
+#[test]
+#[ignore = "review3 finding 7"]
+fn review3_7_failed_validation_survives_journal_change() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let (_worktrees, other) = add_worktree(&repository, "foreign")?;
+    let payload = begin_bash(root, HELD_EDIT_SESSION)?;
+    fs::write(root.join("incoming.rs"), "writer")?;
+    let ready = UdpSocket::bind("127.0.0.1:0")?;
+    let mut call = PausedHookCall::spawn_with_signal(
+        root,
+        &payload,
+        "post-tool-use",
+        "failed-claim",
+        Some(&ready),
+    )?;
+    call.wait_until_paused()?;
+    let claim = run_berth_with_session(
+        &other,
+        &["claim", "file:other.rs", "--json"],
+        HOLDER_SESSION,
+    )?;
+    require_success(&claim, "concurrent journal append")?;
+    require_success(&call.continue_and_wait()?, "repeated validation")?;
+    assert_no_incoming_claim(root)?;
+    assert_discarded_baseline(root)
+}
+
+#[test]
+#[ignore = "review3 finding 8"]
+fn review3_8_reader_after_repository_discovery_failure() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let payload = begin_bash(root, HELD_EDIT_SESSION)?;
+    fs::write(root.join("incoming.rs"), "writer")?;
+    let head = root.join(".git/HEAD");
+    let saved = root.join(".git/HEAD.saved");
+    fs::rename(&head, &saved)?;
+    let output = run_post_tool_use(root, &payload)?;
+    fs::rename(saved, head)?;
+    require_success(&output, "missing HEAD")?;
+    assert_no_incoming_claim(root)?;
+    review_reader(root)
+}
+
+#[test]
+#[ignore = "review3 finding 9"]
+fn review3_9_reflog_without_timestamp_or_zone() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let payload = begin_bash(root, HELD_EDIT_SESSION)?;
+    fs::write(root.join("incoming.rs"), "writer")?;
+    let head = git_revision(root, "HEAD")?;
+    let mut log = OpenOptions::new()
+        .append(true)
+        .open(root.join(".git/logs/HEAD"))?;
+    writeln!(log, "{head} {head} <>")?;
+    require_success(&run_post_tool_use(root, &payload)?, "invalid log")?;
+    assert_no_incoming_claim(root)?;
+    assert_discarded_baseline(root)
+}
+
+#[test]
+#[ignore = "review3 finding 10"]
+fn review3_10_retry_rejects_a_replacement_baseline() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    review_incoming_tip(root, "other.rs")?;
+    let payload = begin_bash(root, HELD_EDIT_SESSION)?;
+    fs::write(root.join("incoming.rs"), "writer")?;
+    let mut call = PausedHookCall::spawn(root, &payload, "post-tool-use", "rev-parse")?;
+    call.wait_until_paused()?;
+    run_git(root, &["merge", "--ff-only", "incoming"])?;
+    let log = root.join(".git/logs/HEAD");
+    let previous = log.with_extension("previous");
+    fs::rename(&log, &previous)?;
+    fs::copy(previous, log)?;
+    review_reader(root)?;
+    assert_discarded_baseline(root)?;
+    review_reader(root)?;
+    assert_eq!(bash_fingerprint(root)?["head"], git_revision(root, "HEAD")?);
+    require_success(&call.continue_and_wait()?, "retry with new baseline")?;
+    assert_no_incoming_claim(root)
+}
+
+#[test]
+#[ignore = "review3 finding 11"]
+fn review3_11_ledger_read_failure_discards_the_observation() -> TestResult {
+    let repository = HELD_EDIT_REPOSITORY.instantiate();
+    let root = repository.path();
+    let payload = begin_bash(root, HELD_EDIT_SESSION)?;
+    fs::write(root.join("incoming.rs"), "writer")?;
+    let path = root.join(JOURNAL_PATH);
+    let original = fs::read(&path)?;
+    OpenOptions::new()
+        .append(true)
+        .open(&path)?
+        .write_all(CORRUPT_JOURNAL_RECORD)?;
+    let output = run_post_tool_use(root, &payload)?;
+    fs::write(path, original)?;
+    require_success(&output, "unreadable journal")?;
+    assert!(!output.stdout.is_empty(), "{output:?}");
+    assert_discarded_baseline(root)
+}
+
+#[test]
+#[ignore = "review3 finding 8"]
+fn review3_8_reader_after_inaccessible_fingerprint() -> TestResult {
+    let repository = HELD_EDIT_REPOSITORY.instantiate();
+    let root = repository.path();
+    let payload = begin_bash(root, HELD_EDIT_SESSION)?;
+    fs::write(root.join("incoming.rs"), "writer")?;
+    let path = root.join(".git/cargo-berth-bash.json");
+    let original = path.metadata()?.permissions();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0))?;
+    assert_eq!(
+        fs::read(&path).err().map(|error| error.kind()),
+        Some(std::io::ErrorKind::PermissionDenied)
+    );
+    let output = run_post_tool_use(root, &payload)?;
+    fs::set_permissions(path, original)?;
+    require_success(&output, "inaccessible fingerprint")?;
+    let before = journal_events(root)?;
+    review_reader(root)?;
+    let events = journal_events(root)?;
+    assert!(
+        !events[before.len()..].iter().any(|event| {
+            event["op"] == "widen" || event["op"] == "claim" || event["op"] == "incursion"
+        }),
+        "{events:?}"
+    );
+    Ok(())
+}
+
+fn managed_move(arguments: &[&str], divergent: bool) -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    prepare_incoming_branch(root)?;
+    run_git(root, &["switch", "-qc", "topic"])?;
+    if divergent {
+        commit_fixture_file(root, "local.rs")?;
+    }
+    let claim = run_berth_with_claude_code_session(
+        root,
+        &["claim", "file:own.rs", "--target", "main", "--json"],
+        HELD_EDIT_SESSION,
+    )?;
+    require_success(&claim, "topic claim")?;
+    let payload = begin_bash(root, HELD_EDIT_SESSION)?;
+    let before = journal_events(root)?.len();
+    let head = git_revision(root, "HEAD")?;
+    run_git(root, arguments)?;
+    assert_ne!(head, git_revision(root, "HEAD")?);
+    let events = journal_events(root)?;
+    let updates = &events[before..];
+    assert!(
+        updates.iter().all(|event| {
+            event["op"] == "holder_merge_extent_observed" || event["op"] == "resnapshot"
+        }),
+        "{updates:?}"
+    );
+    assert_unchanged_bash_ledger(root, &payload)
+}
+
+#[test]
+fn managed_move_pull() -> TestResult { managed_move(&["pull", "--ff-only", ".", "incoming"], false) }
+
+#[test]
+fn managed_move_rebase() -> TestResult { managed_move(&["rebase", "incoming"], true) }
+
+#[test]
+fn managed_move_switch() -> TestResult { managed_move(&["switch", "-q", "incoming"], true) }
+
+#[test]
+fn managed_move_reset() -> TestResult { managed_move(&["reset", "--hard", "HEAD^"], true) }
+
+#[test]
+fn managed_move_merge() -> TestResult { managed_move(&["merge", "--no-edit", "incoming"], true) }
+
+#[test]
+fn managed_move_external_fast_forward() -> TestResult {
+    managed_move(&["merge", "--ff-only", "incoming"], false)
 }
