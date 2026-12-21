@@ -565,7 +565,7 @@ fn markdown(
         let name = rule_snapshot::base_rule(name);
         if let Some(file) = name
             .strip_prefix("global:rust/")
-            .filter(|file| !file.contains('/') && file.ends_with(".md"))
+            .filter(|file| !file.contains('/'))
         {
             let path = directory.join(file);
             if path.extension().is_some_and(|extension| extension == "md")
