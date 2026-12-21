@@ -79,9 +79,7 @@ impl BlobReader {
             return false;
         };
         reference.name().as_bstr() == branch.as_bytes()
-            && reference
-                .try_id()
-                .is_some_and(|id| id.to_string() == commit)
+            && reference.try_id().is_some_and(|id| id == commit)
     }
 
     // Check all path encodings once for the whole batch, as raw_file does.
