@@ -99,14 +99,6 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
             )?;
             Ok(json!(reference))
         },
-        "decide-claim-branch" => {
-            let (branch, refs): (String, Vec<(String, String)>) = serde_json::from_str(input)?;
-            Ok(json!(
-                refs.into_iter()
-                    .find(|(name, path)| name == &branch && !path.is_empty())
-                    .map(|(_, path)| path)
-            ))
-        },
         "decide-claim-holder" => {
             let [ticket]: [String; 1] = serde_json::from_str(input)?;
             if !has(db, "ticket_berth_worktrees")? {
@@ -120,15 +112,6 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
                 )
                 .optional()?;
             Ok(json!(path))
-        },
-        "decide-claim-phases" => {
-            let (ticket, phases): (String, Vec<Value>) = serde_json::from_str(input)?;
-            Ok(Value::Array(
-                phases
-                    .into_iter()
-                    .filter(|phase| phase["title"] == ticket)
-                    .collect(),
-            ))
         },
         "decide-claim-save" => {
             let [id, reservation, root, expected]: [String; 4] = serde_json::from_str(input)?;
