@@ -86,23 +86,27 @@ fn require_built(db: &Connection, id: &str) -> Result<(), Box<dyn Error>> {
 }
 
 pub(super) fn filed(db: &Connection, id: &str, unbuilt: bool) -> Result<String, Box<dyn Error>> {
-    let current = state(db, id)?;
+    let (current, ticket, status) = db
+        .query_row(
+            "SELECT h.state,h.build_ticket,t.state FROM held_findings h
+             LEFT JOIN tickets t ON t.id=h.build_ticket WHERE h.finding_id=?",
+            [id],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            },
+        )
+        .optional()?
+        .ok_or_else(|| format!("unknown held finding {id}"))?;
     if current != "filed" {
         let target = if unbuilt { "unbuilt" } else { "built" };
         return Err(format!("{id}: cannot mark a {current} finding {target}").into());
     }
-    let ticket: String = db.query_row(
-        "SELECT build_ticket FROM held_findings WHERE finding_id=?",
-        [id],
-        |row| row.get(0),
-    )?;
     if !ticket.is_empty() {
-        let status: String = db
-            .query_row("SELECT state FROM tickets WHERE id=?", [&ticket], |row| {
-                row.get(0)
-            })
-            .optional()?
-            .ok_or_else(|| format!("unknown ticket {ticket}"))?;
+        let status = status.ok_or_else(|| format!("unknown ticket {ticket}"))?;
         if !matches!(status.as_str(), "merged" | "dropped") {
             return Err(format!("{id}: build ticket {ticket} still holds the finding").into());
         }
