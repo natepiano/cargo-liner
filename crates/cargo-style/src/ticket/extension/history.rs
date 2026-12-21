@@ -28,6 +28,7 @@ impl From<Error> for Failure {
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Request {
+    Surviving { tip: String, rows: Vec<(String, bool)> },
     Ancestor { store: String, commit: String, tip: String },
     Changed {
         ticket: String,
@@ -87,6 +88,7 @@ fn read(db: &Connection, repo: &str, request: Request) -> Result<Value, Failure>
         parents: HashMap::new(),
     };
     match request {
+        Request::Surviving { tip, rows } => history.surviving(&tip, &rows),
         Request::Ancestor { store, commit, tip } => history.ancestor(db, &store, &commit, &tip),
         Request::Changed {
             ticket,
@@ -206,6 +208,28 @@ fn read(db: &Connection, repo: &str, request: Request) -> Result<Value, Failure>
 }
 
 impl History<'_> {
+    fn surviving(&self, tip: &str, rows: &[(String, bool)]) -> Result<Value, Failure> {
+        let mut removals = BTreeSet::new();
+        for (commit, removed) in rows {
+            if *removed && self.check_ancestor(commit, tip)? {
+                removals.insert(commit);
+            }
+        }
+        let mut retained = Vec::new();
+        'row: for (index, (commit, removed)) in rows.iter().enumerate() {
+            if *removed && removals.contains(commit) {
+                continue;
+            }
+            for removal in &removals {
+                if !self.check_ancestor(removal, commit)? {
+                    continue 'row;
+                }
+            }
+            retained.push(index);
+        }
+        Ok(json!(retained))
+    }
+
     fn ancestor(&self, db: &Connection, store: &str, commit: &str, tip: &str) -> Result<Value, Failure> {
         let witness = db.query_row(
             "SELECT witness FROM refill_cell_ancestors WHERE object_store=? AND judgment_commit=?",

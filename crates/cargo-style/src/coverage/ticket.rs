@@ -27,6 +27,14 @@ use super::RuleInputs;
 use super::comparison::InputComparison;
 use super::comparison::InputFingerprint;
 use super::comparison::JudgmentComparison;
+use super::judgment;
+use super::judgment::CellJudgmentPolicy;
+use super::judgment::CoveredTip;
+use super::judgment::JudgmentReader;
+use super::judgment::RepetitionTarget;
+use super::ledger::Judgment;
+use super::ledger::PriorGeneration;
+use super::ledger::StyleBranch;
 use super::ledger::Verdict;
 use crate::finding_source::CommitResolution;
 use crate::finding_source::FindingSource;
@@ -57,6 +65,10 @@ pub(crate) struct TicketCoverage {
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Selection {
+    History {
+        history: LockedHistory,
+        query:   HistoryQuery,
+    },
     Checkpoint {
         commit:    String,
         family:    String,
@@ -127,6 +139,10 @@ struct StoredReport {
 #[derive(Serialize)]
 #[serde(untagged)]
 enum TicketResult {
+    History {
+        states:    Vec<(CellState, Option<Verdict>)>,
+        ancestors: Vec<String>,
+    },
     Checkpoint {
         carried: Vec<(i64, InputScope, String)>,
     },
@@ -179,6 +195,14 @@ impl TicketCoverage {
         let mut source = stage_times::during!(Stage::Git, || FindingSource::open(&self.repo))?;
         let selection = match &self.selection {
             Selection::Ledger(selection) => selection,
+            Selection::History { history, query } => {
+                return stage_times::during!(Stage::Selection, || {
+                    Ok(TicketReply::Inputs {
+                        result: history.evaluate(&mut source, &native, query)?,
+                        rules:  native.rules().map(Rule::catalog_entry).collect(),
+                    })
+                });
+            },
             Selection::Checkpoint {
                 commit,
                 family,
@@ -529,4 +553,126 @@ fn checkpoint(
         }
     }
     Ok(TicketResult::Checkpoint { carried })
+}
+
+#[derive(Deserialize)]
+struct LockedHistory {
+    tip:    String,
+    branch: String,
+    cells:  Vec<CellHistory>,
+}
+
+#[derive(Deserialize)]
+struct CellHistory {
+    rule:     String,
+    path:     String,
+    rows:     Vec<Judgment>,
+    inactive: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum HistoryQuery {
+    States,
+    Repeated(String),
+}
+
+impl LockedHistory {
+    fn evaluate(
+        &self,
+        source: &mut FindingSource<'_>,
+        catalog: &Catalog,
+        query: &HistoryQuery,
+    ) -> Result<TicketResult, CoverageError> {
+        let mut history = HashMap::<String, Vec<String>>::new();
+        for cell in &self.cells {
+            let pins = history
+                .entry(rule_snapshot::base_rule(&cell.rule).to_owned())
+                .or_default();
+            pins.extend(cell.rows.iter().map(|row| row.pin.clone()));
+        }
+        for pins in history.values_mut() {
+            pins.sort_unstable();
+            pins.dedup();
+        }
+        let pins = RuleSnapshot::from_catalog(catalog, &history);
+        let branch = if self.branch.is_empty() {
+            StyleBranch::Unspecified
+        } else {
+            StyleBranch::Saved(self.branch.clone())
+        };
+        let synced = source.tip(&self.tip)?;
+        let (commit, merged) = match query {
+            HistoryQuery::States => (&self.tip, String::new()),
+            HistoryQuery::Repeated(base) => (
+                base,
+                match &branch {
+                    StyleBranch::Saved(name) => judgment::branch_commit(source, name)?,
+                    StyleBranch::Unspecified => self.tip.clone(),
+                },
+            ),
+        };
+        let tip = source.tip(commit)?;
+        let mut reader = JudgmentReader::new(
+            CoveredTip {
+                commit,
+                tip: &tip,
+                branch: &branch,
+            },
+            &pins,
+        );
+        let mut states = Vec::new();
+        let mut repeated = Vec::new();
+        for (index, cell) in self.cells.iter().enumerate() {
+            let rule = component(catalog, &cell.rule)
+                .ok_or_else(|| CoverageError::UnknownRule(cell.rule.clone()))?;
+            let path = CoveredPath {
+                path:   &cell.path,
+                member: synced.crate_of(&cell.path),
+            };
+            let policy = CellJudgmentPolicy {
+                identity: &cell.rule,
+                scope:    path.judgment_scope(rule.policy.tier, rule.policy.input_scope),
+                family:   rule.policy.family,
+            };
+            match query {
+                HistoryQuery::States => {
+                    states.push(reader.evaluate(source, policy, &cell.path, &cell.rows, || {
+                        Ok(if cell.inactive {
+                            PriorGeneration::InactiveJudgment
+                        } else {
+                            PriorGeneration::NoInactiveJudgment
+                        })
+                    })?);
+                },
+                HistoryQuery::Repeated(_) => {
+                    if reader.repeats_at_base(
+                        &cell.rows,
+                        source,
+                        policy,
+                        &cell.path,
+                        &merged,
+                        RepetitionTarget::Base,
+                    )? {
+                        repeated.push(index);
+                    }
+                },
+            }
+        }
+        Ok(match query {
+            HistoryQuery::States => {
+                let mut ancestors = Vec::new();
+                let mut seen = HashSet::new();
+                for row in self.cells.iter().flat_map(|cell| &cell.rows) {
+                    if seen.insert(&row.commit)
+                        && source.is_ancestor(&row.commit, commit).unwrap_or(false)
+                    {
+                        ancestors.push(row.commit.clone());
+                    }
+                }
+                TicketResult::History { states, ancestors }
+            },
+            HistoryQuery::Repeated(_) => TicketResult::Repeated { repeated },
+        })
+    }
 }

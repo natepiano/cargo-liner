@@ -12,6 +12,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
 
+use super::facts;
 use super::store::WriteError;
 
 pub(super) fn versions(db: &Connection) -> Result<Vec<(String, i64)>, WriteError> {
@@ -280,8 +281,71 @@ fn finish(db: &Connection, domain: Domain) -> Result<(), WriteError> {
     Ok(())
 }
 
+#[derive(Deserialize)]
+struct LockedCell {
+    cell:    BTreeMap<String, Value>,
+    ids:     Vec<i64>,
+    verdict: String,
+}
+
+impl LockedCell {
+    fn publish(self, db: &Connection, catalog: &str, tip: &str) -> Result<(), WriteError> {
+        let mut values = self.cell;
+        let key = facts::python_ascii_json(&serde_json::to_string(&(
+            catalog,
+            &values["rule"],
+            &values["path"],
+            "synced",
+        ))?)?;
+        // Only the locked reader can prove these inputs. Other readers must check their own
+        // identity.
+        values.insert("consumer_key".into(), json!(key));
+        values.insert("catalog".into(), json!(catalog));
+        values.insert("view".into(), json!("synced"));
+        values.insert("input_identity".into(), json!(format!("locked:{tip}")));
+        values.insert("objects".into(), json!("[]"));
+        values.insert("tip_reads".into(), json!(""));
+        values.insert("dirty_version".into(), json!(0));
+        values.insert("verdict".into(), json!(self.verdict));
+        let edges = self
+            .ids
+            .into_iter()
+            .map(|id| ["judgments".into(), id.to_string(), String::new()])
+            .collect();
+        replace(
+            db,
+            "refill_cells",
+            Publication {
+                versions: Vec::new(),
+                values,
+                edges,
+            },
+        )
+    }
+}
+
 pub(super) fn write(db: &Connection, action: &str, request: &str) -> Result<(), WriteError> {
     match action {
+        "save-history" => {
+            let (store, tip, ancestors, catalog, cells): (
+                String,
+                String,
+                Vec<String>,
+                String,
+                Vec<LockedCell>,
+            ) = serde_json::from_str(request)?;
+            let mut insert = db.prepare(
+                "INSERT INTO refill_cell_ancestors VALUES (?,?,?)
+                 ON CONFLICT(object_store,judgment_commit) DO UPDATE SET witness=excluded.witness
+                 WHERE witness<>excluded.witness",
+            )?;
+            for commit in ancestors {
+                insert.execute([&store, &commit, &tip])?;
+            }
+            for cell in cells {
+                cell.publish(db, &catalog, &tip)?;
+            }
+        },
         "save-cell" => {
             let [publication]: [Publication; 1] = serde_json::from_str(request)?;
             publish(db, publication)?;
