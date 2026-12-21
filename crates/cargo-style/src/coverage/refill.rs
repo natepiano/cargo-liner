@@ -384,7 +384,7 @@ pub(super) fn write(db: &Connection, action: &str, request: &str) -> Result<Valu
                 [],
                 |row| row.get::<_, bool>(0),
             )? {
-                return Ok(());
+                return Ok(Value::Null);
             }
             let values: [String; 3] = serde_json::from_str(request)?;
             db.execute(
