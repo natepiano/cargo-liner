@@ -18,6 +18,7 @@ mod reads;
 mod recheck;
 mod store;
 mod test_files;
+mod unfold;
 mod yield_couplings;
 mod yields;
 

@@ -28,8 +28,6 @@ mod handoff;
 mod held;
 mod history;
 mod judgment;
-#[path = "../../facts/lines.rs"]
-mod lines;
 #[path = "../listing.rs"]
 mod listing;
 #[path = "../maintenance.rs"]
@@ -54,8 +52,8 @@ mod status;
 #[path = "../store.rs"]
 mod store;
 mod sync;
-#[path = "../../line_boundaries.rs"]
-mod unicode_tables;
+#[path = "../unfold.rs"]
+mod unfold;
 mod withdrawal;
 
 use std::ffi::c_char;

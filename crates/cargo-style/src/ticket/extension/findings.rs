@@ -72,17 +72,7 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
         | "decide-finding-retained"
         | "decide-finding-move"
         | "decide-finding-duplicate" => filing(db, action, input),
-        "decide-finding-anchor" => {
-            let [ticket]: [String; 1] = serde_json::from_str(input)?;
-            let row = db
-                .query_row(
-                    "SELECT checkpoint,base FROM tickets WHERE id=?",
-                    [ticket],
-                    |r| Ok([r.get::<_, String>(0)?, r.get::<_, String>(1)?]),
-                )
-                .optional()?;
-            Ok(json!(row.as_slice()))
-        },
+        "decide-finding-unfold" => super::unfold::plan(db).map_err(|error| Refused(error.to_string())),
         _ => Err(Refused("unknown finding decision".into())),
     }
 }
