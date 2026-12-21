@@ -25,10 +25,10 @@ impl BindingScan {
             .iter()
             .any(|word| scan::plain(word) == rename.new)
         {
-            return Err(EditRefusal);
+            return Err(EditRefusal::Unproved);
         }
         if self.has_glob() {
-            return Err(EditRefusal);
+            return Err(EditRefusal::Unproved);
         }
         let name = |index| scan::plain(self.word(index)) == rename.old;
         if self
@@ -39,7 +39,7 @@ impl BindingScan {
                 name(index) && (self.lead(index) == "::" || self.word(index + 1) == "::")
             })
         {
-            return Err(EditRefusal);
+            return Err(EditRefusal::Unproved);
         }
         let bindings = self
             .sites
@@ -75,6 +75,8 @@ impl BindingScan {
                 } else {
                     finish
                 }
+            } else if word == ":" && self.literal_field_colon(index) {
+                continue;
             } else if matches!(word, ":" | "->" | "as") || word == "<" && self.lead(index) == "::" {
                 self.level(index + 1, end, true)
                     .into_iter()
@@ -89,10 +91,23 @@ impl BindingScan {
                 continue;
             };
             if (index + 1..finish).any(|position| name(position) && !bindings.contains(&position)) {
-                return Err(EditRefusal);
+                return Err(EditRefusal::Unproved);
             }
         }
         Ok(())
+    }
+
+    fn literal_field_colon(&self, index: usize) -> bool {
+        index >= 2
+            && matches!(self.word(index - 2), "{" | ",")
+            && self.parents.get(&index).is_some_and(|&parent| {
+                self.word(parent) == "{"
+                    && !self.named_items.iter().any(|item| {
+                        item.start < parent
+                            && parent < item.end
+                            && matches!(self.word(item.start), "struct" | "union" | "enum")
+                    })
+            })
     }
 
     pub(super) fn check_visibility(
@@ -102,7 +117,7 @@ impl BindingScan {
         capture_edit: CaptureEdit,
     ) -> Result<(), EditRefusal> {
         if self.unread_binding(scope, rename) {
-            return Err(EditRefusal);
+            return Err(EditRefusal::Unproved);
         }
         let macros = self.macros.iter().filter(|&&(bang, finish)| {
             scope
@@ -113,17 +128,17 @@ impl BindingScan {
         if matches!(capture_edit, CaptureEdit::Edited) && self.uncertain_format_macros()
             || self.uncertain_macro_origins() && macros.clone().next().is_some()
         {
-            return Err(EditRefusal);
+            return Err(EditRefusal::Unproved);
         }
         if scope.ranges.iter().cloned().flatten().any(|index| {
             self.word(index)
                 .strip_prefix("r#")
                 .is_some_and(|word| word == rename.old || word == rename.new)
         }) {
-            return Err(EditRefusal);
+            return Err(EditRefusal::Unproved);
         }
         if self.parameter_collision(scope, rename.new) {
-            return Err(EditRefusal);
+            return Err(EditRefusal::Unproved);
         }
         for &index in &self.formats {
             if !scan::contains(&scope.ranges, index) {
@@ -136,17 +151,17 @@ impl BindingScan {
                         bytes.starts_with(b"\\x") && bytes[2..].iter().all(u8::is_ascii_hexdigit)
                     }))
             {
-                return Err(EditRefusal);
+                return Err(EditRefusal::Unproved);
             }
             if has_capture(literal, rename.new) {
-                return Err(EditRefusal);
+                return Err(EditRefusal::Unproved);
             }
         }
         if macros.clone().any(|&(bang, _)| {
             let name = self.lead(bang);
             matches!(name, "concat" | "stringify") || !STANDARD_EXPRESSION_MACROS.contains(&name)
         }) {
-            return Err(EditRefusal);
+            return Err(EditRefusal::Unproved);
         }
         Ok(())
     }

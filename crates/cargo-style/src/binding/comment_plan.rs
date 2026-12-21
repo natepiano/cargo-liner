@@ -27,6 +27,7 @@ pub(super) struct ProseMention;
 impl<'a> CommentPlan<'a> {
     pub(super) fn read(
         scan: &BindingScan,
+        after: &BindingScan,
         scope: &BindingScope,
         rename: &BindingRename<'a>,
     ) -> Result<Self, ProseMention> {
@@ -64,6 +65,12 @@ impl<'a> CommentPlan<'a> {
                         .iter()
                         .any(|code| code.start <= span.start && span.end <= code.end)
                 {
+                    if after.comments.get(index).is_some_and(|current| {
+                        after.chars[current.start..current.end]
+                            == scan.chars[comment.start..comment.end]
+                    }) {
+                        continue;
+                    }
                     return Err(ProseMention);
                 }
                 edits.push(CommentEdit {

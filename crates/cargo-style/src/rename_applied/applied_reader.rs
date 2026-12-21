@@ -136,7 +136,7 @@ pub(crate) fn binding_result(
                 },
             }
         },
-        BindingOutcome::Unchanged => RenameApplied::NotApplied {
+        BindingOutcome::NotApplied => RenameApplied::NotApplied {
             path: path.to_owned(),
         },
         BindingOutcome::Unchecked => RenameApplied::NoAppliedCheck {

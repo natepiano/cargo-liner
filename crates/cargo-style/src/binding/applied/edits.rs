@@ -63,7 +63,7 @@ pub(super) fn compare<'a>(
         );
         for result in results.values_mut() {
             if matches!(result, Ok(EditProof::Applied(plan)) if !plan.agrees(&bad)) {
-                *result = Err(EditRefusal);
+                *result = Err(EditRefusal::Unproved);
             }
         }
     }
@@ -85,7 +85,7 @@ fn edit_proof<'a>(
     let (Some(pair), AlignmentProof::Proved(alignment)) =
         (pairs.index(rename.old, rename.new), alignment)
     else {
-        return Err(EditRefusal);
+        return Err(EditRefusal::Unproved);
     };
     let own = alignment
         .edits
@@ -96,9 +96,10 @@ fn edit_proof<'a>(
         return Ok(EditProof::Unchanged);
     }
     if !own.iter().any(|edit| edit.before == scope.declaration) {
-        return Err(EditRefusal);
+        return Err(EditRefusal::Unproved);
     }
-    let comments = CommentPlan::read(before, &scope, rename).map_err(|_| EditRefusal)?;
+    let comments =
+        CommentPlan::read(before, after, &scope, rename).map_err(|_| EditRefusal::Unproved)?;
     let capture_edit = if own.iter().any(|edit| edit.form == EditForm::Capture) {
         CaptureEdit::Edited
     } else {
@@ -112,7 +113,7 @@ fn edit_proof<'a>(
                 || !after.name_word(edit.after)
                 || after.shorthand(edit.after))
     }) {
-        return Err(EditRefusal);
+        return Err(EditRefusal::Unproved);
     }
     let targets = own
         .iter()
@@ -120,19 +121,23 @@ fn edit_proof<'a>(
         .map(|edit| edit.after)
         .collect::<BTreeSet<_>>();
     let visible = visible_positions(alignment, &scope, own.iter().map(|edit| edit.after));
+    if visible
+        .iter()
+        .any(|&index| after.word(index) == rename.old && after.name_word(index))
+    {
+        return Err(EditRefusal::MissedUse);
+    }
     if visible.iter().any(|&index| {
-        let word = after.word(index);
-        (word == rename.old || word == rename.new && !targets.contains(&index))
-            && after.name_word(index)
+        after.word(index) == rename.new && !targets.contains(&index) && after.name_word(index)
     }) {
-        return Err(EditRefusal);
+        return Err(EditRefusal::Unproved);
     }
     if after
         .formats
         .intersection(&visible)
         .any(|&index| visibility::has_capture(after.word(index), rename.old))
     {
-        return Err(EditRefusal);
+        return Err(EditRefusal::Unproved);
     }
     Ok(EditProof::Applied(comments))
 }
@@ -146,9 +151,9 @@ fn inline_module_edit<'a>(
     declaration: usize,
 ) -> Result<EditProof<'a>, EditRefusal> {
     let AlignmentProof::Proved(alignment) = alignment else {
-        return Err(EditRefusal);
+        return Err(EditRefusal::Unproved);
     };
-    let current = alignment.locations[declaration].ok_or(EditRefusal)?;
+    let current = alignment.locations[declaration].ok_or(EditRefusal::Unproved)?;
     if after.word(current) == rename.old {
         return Ok(EditProof::Unchanged);
     }
@@ -166,9 +171,11 @@ fn inline_module_edit<'a>(
             .flat_map(|scan| &scan.words)
             .any(|word| NAME_MACROS.contains(&scan::plain(word)))
     {
-        return Err(EditRefusal);
+        return Err(EditRefusal::Unproved);
     }
-    let pair = pairs.index(rename.old, rename.new).ok_or(EditRefusal)?;
+    let pair = pairs
+        .index(rename.old, rename.new)
+        .ok_or(EditRefusal::Unproved)?;
     let mentions = before
         .tokens
         .iter()
@@ -180,7 +187,7 @@ fn inline_module_edit<'a>(
         (edit.pair == pair && edit.form == EditForm::Name).then_some(edit.before)
     });
     if !mentions.eq(edits.clone()) {
-        return Err(EditRefusal);
+        return Err(EditRefusal::Unproved);
     }
     let starts = word_syntax::code_item_starts(&before.words);
     let imports = module_sites::use_trees(&before.words, &starts);
@@ -193,7 +200,7 @@ fn inline_module_edit<'a>(
                 .iter()
                 .any(|&(start, end)| start < index && index < end)
         {
-            return Err(EditRefusal);
+            return Err(EditRefusal::Unproved);
         }
     }
     let modules = word_syntax::inline_modules(&before.words, &starts);
