@@ -838,6 +838,18 @@ pub(crate) fn invalid_row(
     }
 }
 
+impl AnchorEvidence {
+    pub(crate) fn judging(checkpoint: String, base: String) -> Self {
+        let revisions = match (checkpoint.is_empty(), base.is_empty()) {
+            (true, true) => return Self::NoJudgingTicket,
+            (true, false) => JudgingCommits::One(base),
+            (false, true) => JudgingCommits::One(checkpoint),
+            (false, false) => JudgingCommits::CheckpointAndBase([checkpoint, base]),
+        };
+        Self::Judging(JudgingRevisions(revisions))
+    }
+}
+
 #[cfg(test)]
 #[allow(
     clippy::expect_used,
@@ -957,17 +969,5 @@ mod tests {
         let second = read_copy_path(&path);
         assert!(!second.exists());
         assert_eq!(fs::read(copy).expect("read abandoned copy"), b"partial");
-    }
-}
-
-impl AnchorEvidence {
-    pub(crate) fn judging(checkpoint: String, base: String) -> Self {
-        let revisions = match (checkpoint.is_empty(), base.is_empty()) {
-            (true, true) => return Self::NoJudgingTicket,
-            (true, false) => JudgingCommits::One(base),
-            (false, true) => JudgingCommits::One(checkpoint),
-            (false, false) => JudgingCommits::CheckpointAndBase([checkpoint, base]),
-        };
-        Self::Judging(JudgingRevisions(revisions))
     }
 }
