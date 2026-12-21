@@ -263,7 +263,7 @@ The `candidate_reservation_ids` field and the envelope's `reservations` field li
 - The claim to copy is rendered from `ClaimArguments::answer_recovery`, never from process argv.
 - An unreadable session store leaves ambiguity candidates bare; only a read store can say `(no session)`.
 - At a shared start outside the group, each commit must fit exactly one side's scopes. A selected sibling outside the group stays eligible to protect work.
-- `already_held` on the wire is additive and absent when empty; `answered` and `left_unmapped` are values in `docs/cargo-berth/generated/output-contract.json`.
+- `already_held` on the wire is additive and absent when empty; `answered` and `left_unmapped` are values in `crates/cargo-berth/generated/output-contract.json`.
 
 ## Gotchas
 

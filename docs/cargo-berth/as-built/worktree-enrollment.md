@@ -111,7 +111,7 @@ The report lists individual worktree failures in `report.failures`.
 - An enrolled reservation ends like any other run: checkpoint and release, or automatically once its work reaches its target. Journal history is never removed.
 - The version 6 schema removed the enrollment failure reason `configuration`. No command ever emitted that value.
 - Older journals replay unchanged. Keep the bytes in `tests/fixtures/reader_compat` and the Serde default for `InitializationPayload.enrollment`.
-- The generator must reproduce `docs/cargo-berth/generated/output-contract.json` exactly. To regenerate it, run `generated_artifacts_are_reproducible_from_the_checked_in_contract` with `CARGO_BERTH_REGENERATE_OUTPUT_CONTRACT=1`.
+- The generator must reproduce `crates/cargo-berth/generated/output-contract.json` exactly. To regenerate it, run `generated_artifacts_are_reproducible_from_the_checked_in_contract` with `CARGO_BERTH_REGENERATE_OUTPUT_CONTRACT=1`.
 - A journal record is at most 16 KiB. An enrolled claim that does not fit is reported as `record_too_large`, never split.
 - `AuthorizedOverlap` still requires `scope_revision` on the wire, even though edit coverage for `Enrollment` and the recorded answers ignores it. It is a fixed-size digest of the counterpart's scopes, so a counterpart with hundreds of scopes cannot push an answer or enrollment record past the 16 KiB limit; records written before the digest carry the scope array and decode unchanged.
 - Adding a variant to `ClaimSource` or `ConflictAuthorization` means updating its exhaustive match sites, including `verb/claim/acquisition.rs`, `verb/claim/authorization.rs` and `output.rs`.
