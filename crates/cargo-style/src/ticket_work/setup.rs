@@ -19,10 +19,10 @@ use super::paths::TicketPaths;
 use super::renames::ApprovedEdits;
 use super::renames::BindingEdits;
 use crate::coverage::TicketCoverage;
-use crate::facts;
 use crate::git_objects;
 use crate::rule_snapshot::RuleCatalog;
 use crate::sites::Evaluation;
+use crate::source_lines;
 use crate::tip_view;
 
 #[derive(Deserialize)]
@@ -231,7 +231,7 @@ impl LineCounts {
             let Ok(text) = str::from_utf8(bytes) else {
                 return json!({"invalid_utf8":bytes});
             };
-            counts.insert(id, facts::line_count(&text.chars().collect::<Vec<_>>()));
+            counts.insert(id, source_lines::split_lines(text).count());
         }
         json!({"counts":counts})
     }
