@@ -17,15 +17,16 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
     }
     if action == "decide-record-lock" {
         let (ticket, path, revision): (String, String, i64) = serde_json::from_str(input)?;
-        let saved: i64 = db.query_row(
-            "SELECT revision FROM ledger_revision WHERE id=1",
-            [],
-            |row| row.get(0),
+        let (saved, released): (i64, bool) = db.query_row(
+            "SELECT revision, EXISTS(SELECT 1 FROM ticket_yields WHERE ticket=? AND path=?)
+             FROM ledger_revision WHERE id=1",
+            [&ticket, &path],
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         if saved != revision {
             return Ok(Value::Bool(false));
         }
-        if yielded(db, &ticket, &path)? {
+        if released {
             return Err(Refused(format!("{ticket}: {path} was yielded")));
         }
         return Ok(Value::Bool(true));

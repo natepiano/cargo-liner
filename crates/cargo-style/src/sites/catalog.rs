@@ -226,14 +226,16 @@ impl Catalog {
         names: &[String],
     ) -> Result<Self, CatalogFailure> {
         let mut rules = Vec::new();
-        load_directory(
-            &global.join("rust"),
-            global,
-            Origin::Global,
-            &Reach::Repository,
-            names,
-            &mut rules,
-        )?;
+        if names.is_empty() || names.iter().any(|name| name.starts_with("global:")) {
+            load_directory(
+                &global.join("rust"),
+                global,
+                Origin::Global,
+                &Reach::Repository,
+                names,
+                &mut rules,
+            )?;
+        }
         let Some(checkout) = repository else {
             return Ok(Self {
                 checkout: String::new(),
@@ -558,6 +560,22 @@ fn markdown(
     origin: Origin,
     names: &[String],
 ) -> Result<Vec<PathBuf>, CatalogFailure> {
+    // A direct global file has repository reach even if another entry links to it.
+    if let (Origin::Global, [name]) = (origin, names) {
+        let name = rule_snapshot::base_rule(name);
+        if let Some(file) = name
+            .strip_prefix("global:rust/")
+            .filter(|file| !file.contains('/') && file.ends_with(".md"))
+        {
+            let path = directory.join(file);
+            if path.extension().is_some_and(|extension| extension == "md")
+                && outside_reads::is_file(&path)
+                && outside_reads::canonicalize(&path).is_ok_and(|absolute| absolute == path)
+            {
+                return Ok(vec![path]);
+            }
+        }
+    }
     Ok(children(directory)?
         .into_iter()
         .filter(|path| {
