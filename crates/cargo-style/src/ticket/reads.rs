@@ -165,27 +165,6 @@ fn decide(ledger: &Path, repo: &Path, action: &str, input: &str) -> Result<Value
         }
         return follow.read(repo, ledger);
     }
-    if let Request::RenameProofs {
-        ids,
-        policy,
-        commit,
-    } = request
-    {
-        if action != "checkpoint" {
-            return Err("ticket action does not match read operation".into());
-        }
-        let mut source = FindingSource::open(repo)?;
-        return LedgerSnapshot::read_projection(ledger, |db| {
-            let proof = FindingRequest::rename_proofs(
-                &mut source,
-                db,
-                ids.clone(),
-                policy.clone(),
-                commit.clone(),
-            )?;
-            Ok(serde_json::to_value(proof)?)
-        });
-    }
     if let Request::NameDomain { commit, files } = request {
         if action != "checkpoint" {
             return Err("ticket action does not match read operation".into());
@@ -226,6 +205,18 @@ fn read_snapshot(
     db.busy_timeout(super::WRITE_TIMEOUT)?;
     let tx = db.transaction()?;
     let reply = match (action, request) {
+        (
+            "checkpoint",
+            Request::RenameProofs {
+                ids,
+                policy,
+                commit,
+            },
+        ) => {
+            let mut source = FindingSource::open(repo)?;
+            let proof = FindingRequest::rename_proofs(&mut source, &tx, ids, policy, commit)?;
+            serde_json::to_value(proof)?
+        },
         ("checkpoint", Request::WidenOverlap { id, paths }) => {
             ReservationRequest::widen_overlap(&tx, repo, &id, paths)?
         },
