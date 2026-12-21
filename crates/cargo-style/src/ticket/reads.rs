@@ -5,6 +5,7 @@ use std::error::Error;
 use std::path::Path;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Once;
 
 use rusqlite::Connection;
 use rusqlite::OpenFlags;
@@ -476,7 +477,7 @@ fn files_naming(
     reason = "POSIX name searches use the host character class."
 )]
 pub(crate) fn select_search_locale() {
-    static LOCALE: std::sync::Once = std::sync::Once::new();
+    static LOCALE: Once = std::sync::Once::new();
     LOCALE.call_once(|| {
         // SAFETY: The ticket command selects the locale before it opens the repository or starts
         // threads.
