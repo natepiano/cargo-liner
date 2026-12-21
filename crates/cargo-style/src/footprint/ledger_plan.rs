@@ -170,10 +170,12 @@ impl<W> PlanRequest<W> {
         revision: impl Serialize,
         proposal: impl FnOnce(
             &mut TicketReservation,
-            &Self,
-            &Connection,
+            &str,
             &Row<'_>,
-            String,
+            &str,
+            BTreeSet<String>,
+            HashSet<String>,
+            W,
         ) -> Result<(), Box<dyn Error>>,
     ) -> Result<Value, Box<dyn Error>> {
         let report = self.report;
@@ -191,14 +193,16 @@ impl<W> PlanRequest<W> {
     }
 
     pub(super) fn plan(
-        mut self,
+        self,
         db: &Connection,
         proposal: impl FnOnce(
             &mut TicketReservation,
-            &Self,
-            &Connection,
+            &str,
             &Row<'_>,
-            String,
+            &str,
+            BTreeSet<String>,
+            HashSet<String>,
+            W,
         ) -> Result<(), Box<dyn Error>>,
     ) -> Result<TicketReservation, Box<dyn Error>> {
         let id = &self.id;
@@ -219,13 +223,14 @@ impl<W> PlanRequest<W> {
                     ReservationBase::Recorded(commit) => commit.clone(),
                     ReservationBase::Unrecorded => String::new(),
                 },
-                _ if self.branch_tip.is_empty() => std::mem::take(&mut self.head),
-                _ => std::mem::take(&mut self.branch_tip),
+                _ if self.branch_tip.is_empty() => self.head,
+                _ => self.branch_tip,
             };
         }
         let mut plan = TicketReservation {
             base:       base.clone().into(),
-            paths:      std::mem::take(&mut self.actual)
+            paths:      self
+                .actual
                 .into_iter()
                 .map(|path| ReservedPath(path, ReservationRole::CheckpointEdit))
                 .collect(),
@@ -240,7 +245,23 @@ impl<W> PlanRequest<W> {
                 .push(ReservedPath(path?, ReservationRole::WidenedPath));
         }
         if kind == "proposal" {
-            proposal(&mut plan, &self, db, row, base)?;
+            let commits = match self.trees {
+                Some((_, commits)) => commits,
+                None => BTreeSet::from([
+                    base.clone(),
+                    self.checkpoint.unwrap_or(row.get(3)?),
+                    row.get(8)?,
+                ]),
+            };
+            proposal(
+                &mut plan,
+                id,
+                row,
+                &base,
+                commits,
+                self.freed,
+                self.word_class,
+            )?;
         } else {
             let files: Vec<String> = serde_json::from_str(&row.get::<_, String>(4)?)?;
             if files.is_empty() {

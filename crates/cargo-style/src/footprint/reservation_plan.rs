@@ -37,7 +37,7 @@ pub(crate) type ReservationRequest = PlanRequest<NameWordClass>;
 impl ReservationRequest {
     pub(crate) fn read(self, db: &Connection, repo: &Path) -> Result<Value, Box<dyn Error>> {
         let revision = LedgerRevision::read(db)?;
-        self.report(db, revision, repo_proposal(repo))
+        self.report(db, revision, repo_proposal(repo, db))
     }
 
     pub(crate) fn widen_overlap(
@@ -83,7 +83,7 @@ impl ReservationRequest {
                     actual:     Vec::new(),
                     word_class: NameWordClass::Ascii,
                 };
-                let mut plan = request.plan(db, repo_proposal(repo))?;
+                let mut plan = request.plan(db, repo_proposal(repo, db))?;
                 plan.paths
                     .retain(|path| path.1 != ReservationRole::RecordedNeed);
                 plan
@@ -104,33 +104,26 @@ impl ReservationRequest {
 
 fn repo_proposal(
     repo: &Path,
+    db: &Connection,
 ) -> impl FnOnce(
     &mut TicketReservation,
-    &ReservationRequest,
-    &Connection,
+    &str,
     &Row<'_>,
-    String,
+    &str,
+    BTreeSet<String>,
+    HashSet<String>,
+    NameWordClass,
 ) -> Result<(), Box<dyn Error>> {
-    move |plan, request, db, row, base| {
-        let id = &request.id;
+    move |plan, id, row, base, commits, freed, word_class| {
         let mut source = FindingSource::open(repo)?;
         let mut ids: String = row.get(6)?;
-        if !request.freed.is_empty() {
+        if !freed.is_empty() {
             let mut kept: Vec<String> = serde_json::from_str(&ids)?;
-            kept.retain(|finding| !request.freed.contains(finding));
+            kept.retain(|finding| !freed.contains(finding));
             ids = serde_json::to_string(&kept)?;
         }
-        plan.proposal(db, &mut source, id, &ids, row.get(7)?, &base)?;
-        let commits = match request.trees.clone() {
-            Some((_, commits)) => commits,
-            None => BTreeSet::from([
-                base,
-                request.checkpoint.clone().unwrap_or(row.get(3)?),
-                row.get(8)?,
-            ]),
-        };
-        plan.references(&mut source, &commits, request.word_class)?;
-        Ok(())
+        plan.proposal(db, &mut source, id, &ids, row.get(7)?, base)?;
+        plan.references(&mut source, &commits, word_class)
     }
 }
 

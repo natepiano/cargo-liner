@@ -224,7 +224,7 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
                 [],
                 |row| row.get::<_, i64>(0),
             )?;
-            plan.report(db, json!({"revision":revision}), |_, _, _, _, _| {
+            plan.report(db, json!({"revision":revision}), |_, _, _, _, _, _, _| {
                 Err("proposal needs repository data".into())
             })
             .map_err(|error| Refused(error.to_string()))
