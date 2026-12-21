@@ -24,7 +24,6 @@ mod yields;
 
 use std::ffi::OsString;
 use std::io;
-use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -33,8 +32,6 @@ use gix::hash;
 use rusqlite::Connection;
 use rusqlite::OpenFlags;
 use rusqlite::TransactionBehavior;
-
-use crate::constants::PROTOCOL_VERSION;
 
 pub(crate) const SUBCOMMAND: &str = "ticket";
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -62,19 +59,6 @@ fn answer(arguments: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", store::PROTOCOL);
         return Ok(());
     }
-    // The caller checks both versions before it sends the read request.
-    let checked_read = arguments.starts_with(&[OsString::from("--protocol"), OsString::from("--version")]);
-    let arguments = if checked_read {
-        println!(
-            "cargo-style {} protocol {PROTOCOL_VERSION}",
-            env!("CARGO_PKG_VERSION")
-        );
-        println!("{} {}", store::PROTOCOL, env!("CARGO_STYLE_PROGRAM_VERSION"));
-        io::stdout().flush()?;
-        &arguments[2..]
-    } else {
-        arguments
-    };
     let [action, repo_flag, repo, ledger_flag, ledger] = arguments else {
         return Err("expected ticket <action> --repo <worktree> --ledger <file>".into());
     };
@@ -93,9 +77,6 @@ fn answer(arguments: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
             .map_err(|error| crate::error_chain(error.as_ref()).replace(['\r', '\n'], " "))?;
         println!("{}", serde_json::to_string(&reply)?);
         return Ok(());
-    }
-    if checked_read {
-        return Err("expected a ticket read".into());
     }
     let mut connection = Connection::open_with_flags(ledger, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     connection.busy_timeout(WRITE_TIMEOUT)?;
