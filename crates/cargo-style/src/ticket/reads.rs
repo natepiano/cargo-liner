@@ -182,7 +182,7 @@ pub(super) fn read(
 fn checkpoint_proofs(
     repo: &Path,
     ids: &[String],
-    edits: Vec<AppliedEdit>,
+    edits: &[AppliedEdit],
     target: &str,
     branch: &str,
 ) -> Result<Option<Value>, Box<dyn Error>> {
@@ -195,27 +195,37 @@ fn checkpoint_proofs(
     }
     // The extension selected these rows. Only local names need the anchor and companions.
     let reader = BlobReader::open(repo)?;
-    let rows = ids.iter().zip(edits).map(|(id, edit)| {
-                let change = FindingEdit {
-                    kind: edit.kind.into(),
-                    before: edit.before,
-                    after: edit.after,
-                };
-                let applied = rename_applied::checkpoint_edit(&reader, &change, &edit.path, target)?;
-                Some(json!({"id":id,"rename_admission":{"status":"non_local_reference_companion"},"rename_applied":applied}))
-            }).collect::<Option<Vec<_>>>();
-    Ok(rows.map(|findings| {
-        json!({"findings":findings,"at_checkpoint":reader.branch_at_checkpoint(branch, target)})
-    }))
+    let paths = edits.iter().map(|edit| edit.path.as_str()).collect();
+    let Some(blobs) = reader.checkpoint_blobs(target, &paths) else {
+        return Ok(None);
+    };
+    let mut findings = Vec::with_capacity(ids.len());
+    for (id, edit) in ids.iter().zip(edits) {
+        let change = FindingEdit {
+            kind:   edit.kind.clone().into(),
+            before: edit.before.clone(),
+            after:  edit.after.clone(),
+        };
+        let Some(applied) = blobs.get(edit.path.as_str()).and_then(|bytes| {
+            rename_applied::checkpoint_edit(&change, &edit.path, bytes)
+        }) else {
+            return Ok(None);
+        };
+        findings.push(json!({"id":id,"rename_admission":{"status":"non_local_reference_companion"},"rename_applied":applied}));
+    }
+    Ok(Some(json!({"findings":findings,"at_checkpoint":reader.branch_at_checkpoint(branch, target)})))
 }
 
 fn decide(ledger: &Path, repo: &Path, action: &str, input: &str) -> Result<Value, Box<dyn Error>> {
-    let mut request = serde_json::from_str(input)?;
+    let request = serde_json::from_str(input)?;
     if action == "checkpoint"
         && let Request::RenameProofs {
-            merge_edits, merge_branch, ids, commit: Some(target), ..
-        } = &mut request
-        && let Some(edits) = merge_edits.take()
+            merge_edits: Some(edits),
+            merge_branch,
+            ids,
+            commit: Some(target),
+            ..
+        } = &request
         && let Some(reply) = checkpoint_proofs(repo, ids, edits, target, merge_branch.as_deref().unwrap_or_default())?
     {
         return Ok(reply);

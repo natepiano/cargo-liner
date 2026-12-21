@@ -295,12 +295,11 @@ pub(super) fn prove(repo: &Path, inputs: BuildInputs) -> Result<Value, Box<dyn E
             before: edit.before.clone(),
             after:  edit.after.clone(),
         };
-        if let Some(applied) = rename_applied::checkpoint_edit(
-            &BlobReader::open(repo)?,
-            &change,
-            &edit.path,
-            &inputs.target,
-        ) {
+        let path = edit.path.as_str();
+        if let Some(blobs) = BlobReader::open(repo)?.checkpoint_blobs(&inputs.target, &[path].into())
+            && let Some(bytes) = blobs.get(path)
+            && let Some(applied) = rename_applied::checkpoint_edit(&change, path, bytes)
+        {
             let row = json!({"id":edit.id,"rename_admission":{"status":"non_local_reference_companion"},"rename_applied":applied});
             return results(
                 inputs.revision,

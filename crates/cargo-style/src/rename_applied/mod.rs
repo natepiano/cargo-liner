@@ -12,7 +12,6 @@ pub(crate) use self::applied_reader::AppliedReading;
 pub(crate) use self::applied_reader::applied_at;
 pub(crate) use self::applied_reader::binding_result;
 pub(crate) use self::qualified::declaration_sites;
-use crate::blob_reader::BlobReader;
 use crate::finding_source::FindingSource;
 use crate::finding_source::FindingSourceFailure;
 use crate::finding_source::TreeFile;
@@ -69,16 +68,14 @@ pub(crate) enum AppliedError {
 }
 
 pub(crate) fn checkpoint_edit(
-    reader: &BlobReader,
     edit: &FindingEdit,
     path: &str,
-    commit: &str,
+    bytes: &[u8],
 ) -> Option<RenameApplied> {
     let RenameIntent::Qualified(rename) = RenameIntent::read(path, edit) else {
         return None;
     };
-    let bytes = reader.checkpoint_blob(commit, path)?;
-    Some(qualified::check(&rename, path, &TreeFile::Bytes(&bytes)))
+    Some(qualified::check(&rename, path, &TreeFile::Bytes(bytes)))
 }
 
 fn read_source<'a>(
