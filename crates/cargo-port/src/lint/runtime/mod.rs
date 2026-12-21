@@ -43,6 +43,7 @@ use pause_state::PauseState;
 pub use request::RegisterProjectRequest;
 pub use request::project_is_eligible;
 pub use run_origin::LintRunOrigin;
+pub use supervisor::SpawnResult;
 use supervisor::project_still_runnable;
 pub use supervisor::spawn;
 
