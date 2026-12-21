@@ -28,6 +28,7 @@ Cannot read the merge bases of A and B (holder reservation H) for requesting res
 | `git/reachability.rs`, `MergeTreeProcess::merge` | A silent failure in the path comparison produced an empty diagnostic. | The `merge-tree` exit status when Git writes no stderr. |
 | `reconcile.rs`, `observe_merge_extent` | A merge path error did not identify the commit pair. | The source commit, the destination commit, and the error. |
 | `hook/pre_tool_use.rs`, `execute` and `resolve_named_edit_target` | Directory and repository errors omitted the supplied path. | The repository working directory, hook working directory, or edit path that failed. |
+| `hook/pre_tool_use.rs`, `ResolvedEditTarget::Ledger` | The hook reported an invalid reservation scope for a ledger edit. | The resolved path and an instruction to use cargo-berth commands. |
 | `hook/pre_tool_use.rs`, `place_in_repository` and `repository_relative_edit_target` | The ancestor or Unicode error omitted the edit path. | The supplied path or its repository-relative form. |
 | `hook/post_tool_use.rs`, `PostToolUseObservationError::answer` | The directory entry error omitted the supplied directory and the operating system error. | The directory and the error from entering it. |
 | `gate/install.rs`, `ManagedHook::script` | The post-commit warning omitted the selected executable and its status. | The executable path and the status if the executable returns one. |

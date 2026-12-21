@@ -22,7 +22,9 @@ The problem was measured on natedev in `hana_catalyst-inspectors` (17 worktrees,
 ### Two callers, one engine
 
 - **Native Claude Code hook.** `hook/pre_tool_use.rs::execute` resolves the edit
-  target and enters the worktree root. It selects the session name in the
+  target. Inside a Git directory in the worktree, the hook refuses ledger edits
+  and silently allows other files. Neither result calls `check` or takes its lock.
+  For worktree files, the hook enters the root. It selects the session name in the
   payload and calls `check::execute` with `CheckReservationSelection::EditHook`.
   `render_pre_tool_use_answer` maps the exit code to a hook result:
   - `Clear` allows the edit.

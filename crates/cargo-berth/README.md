@@ -135,15 +135,18 @@ satisfied. A caller does not need an editor integration for that protection.
 The shipped configuration uses `gate_mode = "observe"`: violations are reported
 and the update is permitted. Set `gate_mode = "enforce"` to reject them.
 
-Editing has a different boundary. `cargo-berth hook pre-tool-use` reads a raw
-Claude Code `PreToolUse` payload from standard input, resolves its edit target,
-and runs the reservation check. It emits nothing for an ordinary allow, emits
-an allow notice on standard output when the engine supplied rendered blocks,
-and writes the engine-rendered refusal to standard error with exit code 2 when
-the edit is blocked. At check exit code 4, an unconfigured repository carries
-deliberate silence, while an unreadable configured ledger carries a rendered
-fail-open notice. A missing blocking presentation fails closed with a hook
-diagnostic instead.
+`cargo-berth hook pre-tool-use` reads a Claude Code `PreToolUse` payload from
+standard input. It resolves the edit path before it checks reservations.
+Inside the worktree, files in a Git directory need no reservation.
+This rule includes nested repositories. The hook exits 0 without output or
+journal changes. It refuses edits to the `cargo-berth` folder in that Git
+directory with exit 2. Use cargo-berth commands to change those files.
+
+For ordinary edits, the hook allows the edit silently or writes an allow
+notice to standard output. It writes refusals to standard error and exits 2.
+When `check` exits 4, the hook allows the edit. It stays silent for an
+unconfigured repository and reports an unreadable configured ledger.
+If the engine omits the refusal detail, the hook blocks the edit and reports the error.
 
 The edit check covers only Claude Code's `Edit`, `Write`, and `NotebookEdit`
 tools; the hook answers every other tool name with no check. A write made by a

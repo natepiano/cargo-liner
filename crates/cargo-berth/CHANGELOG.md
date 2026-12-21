@@ -118,6 +118,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `hook pre-tool-use` now allows Git metadata edits without a reservation and directs ledger edits to cargo-berth commands.
+
 - A proposed ordering cycle returns `ordering_cycle` and exit code `2` during transaction validation.
 
 - Ledger failures identify the journal, projection or lock file. Drift errors from `GitOperation` name the failed step.
