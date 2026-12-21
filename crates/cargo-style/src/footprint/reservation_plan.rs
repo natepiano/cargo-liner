@@ -45,7 +45,7 @@ impl ReservationRequest {
                     db,
                     repo,
                     row,
-                    ProposalSearch {
+                    &ProposalSearch {
                         id,
                         base,
                         commits,
@@ -106,7 +106,7 @@ impl ReservationRequest {
                             db,
                             repo,
                             row,
-                            ProposalSearch {
+                            &ProposalSearch {
                                 id,
                                 base,
                                 commits,
@@ -147,7 +147,7 @@ impl TicketReservation {
         db: &Connection,
         repo: &Path,
         row: &Row<'_>,
-        search: ProposalSearch<'_>,
+        search: &ProposalSearch<'_>,
     ) -> Result<(), Box<dyn Error>> {
         let mut source = FindingSource::open(repo)?;
         let mut ids: String = row.get(6)?;
