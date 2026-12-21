@@ -1,11 +1,14 @@
 //! Select workspace lint runs in the ledger snapshot.
 
+use std::collections::BTreeSet;
+
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
 
+use super::paths;
 use super::store::WriteError;
 
 #[derive(Deserialize)]
@@ -13,11 +16,45 @@ use super::store::WriteError;
 pub(super) enum Request {
     Lint(String, String, String),
     History(Vec<[String; 2]>),
+    Members {
+        tip:    String,
+        rust:   Vec<String>,
+        crates: Vec<String>,
+        member: Option<String>,
+        rules:  Vec<Membership>,
+    },
 }
 
 impl Request {
     pub(super) fn read(self, db: &Connection) -> Result<Value, WriteError> {
         match self {
+            Self::Members {
+                tip,
+                rust,
+                crates,
+                member,
+                rules,
+            } => {
+                let mut listed =
+                    db.prepare("SELECT DISTINCT path FROM listed_sites WHERE rule=? AND tip=?")?;
+                let mut groups = Vec::new();
+                for rule in rules {
+                    let sites = if matches!(rule.tier.as_str(), "B" | "D") {
+                        listed
+                            .query_map([&rule.id, &tip], |row| row.get::<_, String>(0))?
+                            .collect::<Result<Vec<_>, _>>()?
+                    } else {
+                        Vec::new()
+                    };
+                    groups.push(json!(rule.select(
+                        &rust,
+                        &crates,
+                        &sites,
+                        member.as_deref()
+                    )));
+                }
+                Ok(json!(groups))
+            },
             Self::History(keys) => history(db, keys),
             Self::Lint(tool, tree, config) => {
                 let run = db.query_row("SELECT id,passed,diagnostics_json,rule_blobs_json FROM lint_runs
@@ -79,4 +116,42 @@ fn history(db: &Connection, keys: Vec<[String; 2]>) -> Result<Value, WriteError>
         cells.push(json!({"rule":rule,"path":path,"rows":active,"inactive":inactive,"ids":ids}));
     }
     Ok(json!({"tip":tip,"branch":branch,"cells":cells}))
+}
+
+#[derive(Deserialize)]
+pub(super) struct Membership {
+    id:       String,
+    tier:     String,
+    reach:    String,
+    manifest: bool,
+}
+
+impl Membership {
+    fn select<'a>(
+        &self,
+        rust: &'a [String],
+        crates: &'a [String],
+        sites: &'a [String],
+        member: Option<&str>,
+    ) -> Vec<(&'a str, &'a str)> {
+        let mut selected = BTreeSet::new();
+        let files = rust
+            .iter()
+            .filter(|file| self.tier != "B" && paths::under(file, &self.reach));
+        for file in files.chain(sites) {
+            let owner = crates
+                .iter()
+                .find(|dir| paths::under(file, dir))
+                .map_or(".", String::as_str);
+            if member.is_none_or(|name| name == owner) {
+                let path = if self.tier == "D" && self.manifest {
+                    owner
+                } else {
+                    file.as_str()
+                };
+                selected.insert((path, owner));
+            }
+        }
+        selected.into_iter().collect()
+    }
 }

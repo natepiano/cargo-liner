@@ -9,7 +9,9 @@ use super::catalog::CoverageRule;
 use super::membership::CoverageComponent;
 use super::membership::CoveredPath;
 use crate::ledger_read::LedgerRevision;
+use crate::rule_snapshot;
 use crate::rule_snapshot::RuleFamily;
+use crate::sites::Catalog;
 use crate::sites::RuleInputScope;
 use crate::sites::Tier;
 
@@ -227,4 +229,18 @@ pub(super) struct CoverageReply<'a> {
     pub(super) schema:   u32,
     pub(super) observed: Observation<'a>,
     pub(super) coverage: CoverageAnswer<'a>,
+}
+
+impl CoverageReport<'_> {
+    pub(super) fn order_for_ticket(&mut self, catalog: &Catalog) {
+        let mut order = BTreeMap::new();
+        for (index, rule) in catalog.classified_rules().enumerate() {
+            order.entry(rule.id.as_str()).or_insert(index);
+        }
+        self.rules
+            .sort_by_key(|row| order.get(row.rule_id).copied());
+        if let CellProjection::IncludeCells(cells) = &mut self.cells {
+            cells.sort_by_key(|cell| order.get(rule_snapshot::base_rule(&cell.rule)).copied());
+        }
+    }
 }

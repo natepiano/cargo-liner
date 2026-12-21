@@ -1,29 +1,44 @@
 //! Evaluate one ticket command against one snapshot.
 
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::collections::btree_map::Entry;
+use std::path::Path;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use rusqlite::Connection;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
 use serde_json::json;
+use serde_json::value;
 use serde_json::value::RawValue;
 
 use super::BaseJudgments;
 use super::Cell;
+use super::CellPresentation;
+use super::CellProjection;
 use super::CellState;
 use super::CoverageCatalog;
+use super::CoverageComponent;
 use super::CoverageError;
 use super::CoverageFilter;
+use super::CoverageInputs;
 use super::CoverageLedger;
+use super::CoverageReport;
 use super::CoverageRule;
+use super::CoverageTotals;
 use super::CoveredPath;
 use super::CrateFilter;
+use super::HeldCoverage;
+use super::LintCoverage;
+use super::LintTool;
+use super::Mechanism;
 use super::ReplyDetail;
 use super::RuleFilter;
-use super::RuleInputs;
+use super::RuleTally;
 use super::comparison::InputComparison;
 use super::comparison::InputFingerprint;
 use super::comparison::JudgmentComparison;
@@ -36,18 +51,25 @@ use super::ledger::Judgment;
 use super::ledger::PriorGeneration;
 use super::ledger::StyleBranch;
 use super::ledger::Verdict;
+use crate::finding_anchor::FindingAnchor;
 use crate::finding_source::CommitResolution;
 use crate::finding_source::FindingSource;
 use crate::finding_source::FindingSourceFailure;
+use crate::finding_source::TreeBlobs;
 use crate::ledger_read;
+use crate::ledger_read::AnchorEvidence;
+use crate::ledger_read::HeldAnchor;
 use crate::ledger_read::LedgerRevision;
 use crate::rule_snapshot;
+use crate::rule_snapshot::PinComparison;
+use crate::rule_snapshot::RuleFamily;
 use crate::rule_snapshot::RuleSnapshot;
 use crate::site_ledger::InputScope;
 use crate::site_ledger::ReadScope;
 use crate::sites::Catalog;
 use crate::sites::Rule;
 use crate::sites::RuleInputScope;
+use crate::sites::SiteProjection;
 use crate::sites::Tier;
 use crate::stage_times;
 use crate::stage_times::Stage;
@@ -65,6 +87,13 @@ pub(crate) struct TicketCoverage {
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Selection {
+    LintStates(LintStates),
+    Lint {
+        commit:      String,
+        tool:        LintTool,
+        diagnostics: BTreeMap<String, i64>,
+    },
+    Holdings(Holdings),
     History {
         history: LockedHistory,
         query:   HistoryQuery,
@@ -130,15 +159,62 @@ enum Outcome {
     Waived,
 }
 
-// Keep the encoded report intact when the ticket reader adds its catalog.
 #[derive(Deserialize)]
-struct StoredReport {
-    coverage: Box<RawValue>,
+struct LintStates {
+    rule:        String,
+    paths:       Vec<String>,
+    has_runs:    bool,
+    passed:      bool,
+    diagnostics: BTreeMap<String, usize>,
+    pins:        BTreeMap<String, String>,
+}
+impl LintStates {
+    fn evaluate(&self, native: &Catalog) -> Result<TicketReply, CoverageError> {
+        let Self {
+            rule,
+            paths,
+            has_runs,
+            passed,
+            diagnostics,
+            pins,
+        } = self;
+        let history =
+            HashMap::from([(rule.clone(), pins.get(rule).cloned().into_iter().collect())]);
+        let rules = RuleSnapshot::from_catalog(native, &history);
+        let coverage = if !has_runs {
+            LintCoverage::NeverRun
+        } else if *passed {
+            LintCoverage::Passed {
+                diagnostics: diagnostics.clone(),
+                pins:        pins.clone(),
+            }
+        } else {
+            LintCoverage::Stale
+        };
+        let lint_states = paths
+            .iter()
+            .map(|path| super::lint_cell(&coverage, path, rule, &rules))
+            .collect::<Result<_, _>>()?;
+        Ok(TicketReply::Inputs {
+            result: TicketResult::LintStates { lint_states },
+            rules:  native.rules().map(Rule::catalog_entry).collect(),
+        })
+    }
 }
 
 #[derive(Serialize)]
 #[serde(untagged)]
 enum TicketResult {
+    LintStates {
+        lint_states: Vec<CellState>,
+    },
+    Lint {
+        config_hash: String,
+        rule_blobs:  BTreeMap<String, String>,
+    },
+    Conflicts {
+        conflicts: Vec<String>,
+    },
     LockedBase {
         repeated: Vec<usize>,
         ancestry: Vec<((String, String), bool)>,
@@ -198,7 +274,42 @@ impl TicketCoverage {
         ))?;
         let mut source = stage_times::during!(Stage::Git, || FindingSource::open(&self.repo))?;
         let selection = match &self.selection {
+            Selection::Holdings(holdings) => {
+                return stage_times::during!(Stage::Selection, || Ok(TicketReply::Inputs {
+                    result: holdings.evaluate(&mut source, &native)?,
+                    rules:  native.rules().map(Rule::catalog_entry).collect(),
+                }));
+            },
             Selection::Ledger(selection) => selection,
+            Selection::LintStates(states) => return states.evaluate(&native),
+            Selection::Lint {
+                commit,
+                tool,
+                diagnostics,
+            } => {
+                if diagnostics.values().any(|count| *count < 0) {
+                    return Ok(TicketReply::Failure(
+                        json!({"error":"diagnostic counts must be nonnegative"}),
+                    ));
+                }
+                let TreeBlobs::Listed(entries) = source.tree(commit)? else {
+                    return Err(FindingSourceFailure::UnreadableTip(commit.clone()).into());
+                };
+                let entries = Rc::clone(entries);
+                let config_hash = super::config_digest(&mut source, &entries, *tool)?;
+                let rule_blobs = native
+                    .rules()
+                    .filter(|rule| rule.policy.tier == Tier::A && rule.mechanism == tool.name())
+                    .map(|rule| (rule.id.clone(), rule.pin.clone()))
+                    .collect();
+                return Ok(TicketReply::Inputs {
+                    result: TicketResult::Lint {
+                        config_hash,
+                        rule_blobs,
+                    },
+                    rules:  native.rules().map(Rule::catalog_entry).collect(),
+                });
+            },
             Selection::History { history, query } => {
                 return stage_times::during!(Stage::Selection, || {
                     Ok(TicketReply::Inputs {
@@ -257,10 +368,6 @@ impl TicketCoverage {
                         cells,
                     } => {
                         let synced = ledger_read::read_synced_tip(connection)?;
-                        let pins = RuleSnapshot::from_catalog(
-                            native,
-                            &ledger_read::historical_pins(connection)?,
-                        );
                         let filter = CoverageFilter {
                             rule_filter:  rule.clone().map_or(RuleFilter::All, RuleFilter::Named),
                             crate_filter: member
@@ -272,21 +379,7 @@ impl TicketCoverage {
                                 ReplyDetail::CountsOnly
                             },
                         };
-                        let rules = RuleInputs {
-                            catalog: CoverageCatalog::from_native(native),
-                            digest: pins.digest()?,
-                            pins,
-                        };
-                        let reply = filter.reply(
-                            &self.repo,
-                            CoverageLedger::read(connection, &synced)?,
-                            &rules,
-                            native,
-                            source,
-                        )?;
-                        let report: StoredReport =
-                            stage_times::during!(Stage::Reply, || serde_json::from_slice(&reply))?;
-                        TicketResult::Coverage(report.coverage)
+                        filter.ticket_report(&self.repo, connection, source, &synced, native)?
                     },
                     LedgerSelection::Repeated { base, cells } => {
                         let synced = ledger_read::read_synced_tip(connection)?;
@@ -681,5 +774,270 @@ impl LockedHistory {
                 ancestry: reader.ancestry.into_iter().collect(),
             },
         })
+    }
+}
+
+#[derive(Deserialize)]
+struct Holdings {
+    commit:   String,
+    rule:     String,
+    path:     String,
+    pin:      String,
+    findings: Vec<LiveFinding>,
+}
+
+#[derive(Deserialize)]
+struct LiveFinding {
+    id:         String,
+    path:       String,
+    line:       usize,
+    text:       String,
+    pin:        String,
+    followed:   String,
+    anchor:     String,
+    checkpoint: String,
+    base:       String,
+    rows:       Vec<Judgment>,
+}
+
+impl LiveFinding {
+    fn coordinate(&self) -> HeldAnchor {
+        let evidence = if !self.followed.is_empty() {
+            AnchorEvidence::Followed(self.followed.clone())
+        } else if !self.anchor.is_empty() {
+            AnchorEvidence::Recorded(self.anchor.clone())
+        } else {
+            AnchorEvidence::judging(self.checkpoint.clone(), self.base.clone())
+        };
+        HeldAnchor {
+            path: self.path.clone(),
+            line: self.line,
+            text: self.text.clone(),
+            evidence,
+        }
+    }
+}
+
+impl Holdings {
+    fn snapshot(&self, catalog: &Catalog) -> RuleSnapshot {
+        let mut history = HashSet::from([self.pin.clone()]);
+        for finding in &self.findings {
+            history.insert(finding.pin.clone());
+            history.extend(finding.rows.iter().map(|row| row.pin.clone()));
+        }
+        RuleSnapshot::from_catalog(
+            catalog,
+            &HashMap::from([(
+                rule_snapshot::base_rule(&self.rule).to_owned(),
+                history.into_iter().collect(),
+            )]),
+        )
+    }
+
+    fn evaluate(
+        &self,
+        source: &mut FindingSource<'_>,
+        catalog: &Catalog,
+    ) -> Result<TicketResult, CoverageError> {
+        let rule = component(catalog, &self.rule)
+            .ok_or_else(|| CoverageError::UnknownRule(self.rule.clone()))?;
+        let pins = self.snapshot(catalog);
+        let tip = source.tip(&self.commit)?;
+        let scope = cell_scope(&rule, &self.path, &tip);
+        let mut comparison = InputComparison::default();
+        let mut conflicts = Vec::new();
+        for finding in &self.findings {
+            if !matches!(
+                pins.compares_pins(&self.rule, &self.pin, &finding.pin)?,
+                PinComparison::Matches
+            ) {
+                continue;
+            }
+            let mut selected = None;
+            for row in &finding.rows {
+                if matches!(
+                    pins.compares_pins(&self.rule, &finding.pin, &row.pin)?,
+                    PinComparison::Matches
+                ) {
+                    selected = Some(row);
+                    break;
+                }
+            }
+            let same = if let Some(row) = selected {
+                let input = JudgmentComparison {
+                    judgment: row,
+                    historical_commit: &row.commit,
+                    covered_commit: &self.commit,
+                    tip: &tip,
+                    scope,
+                    family: RuleFamily::Unspecified,
+                };
+                match comparison.matches(source, &self.path, input) {
+                    Ok(value) => value,
+                    Err(CoverageError::Source(error)) => {
+                        if matches!(
+                            source.resolve_commit(&row.commit)?,
+                            CommitResolution::Resolved(_)
+                        ) {
+                            return Err(error.into());
+                        }
+                        false
+                    },
+                    Err(_) => false,
+                }
+            } else {
+                let FindingAnchor::Anchored(anchor) =
+                    FindingAnchor::prove(&finding.coordinate(), source)?
+                else {
+                    continue;
+                };
+                let original = source.tip(&anchor.commit)?;
+                let owner = if rule.policy.tier == Tier::D
+                    && rule.policy.input_scope == RuleInputScope::Manifest
+                {
+                    original.crate_of(&anchor.path)
+                } else {
+                    &anchor.path
+                };
+                if owner != self.path {
+                    continue;
+                }
+                let before = comparison.checkpoint(
+                    &anchor.commit,
+                    &original,
+                    &self.path,
+                    scope,
+                    &ReadScope::Inferred,
+                )?;
+                let now = comparison.checkpoint(
+                    &self.commit,
+                    &tip,
+                    &self.path,
+                    scope,
+                    &ReadScope::Inferred,
+                )?;
+                matches!((before,now),(InputFingerprint::Read(a),InputFingerprint::Read(b)) if a==b)
+            };
+            if same {
+                conflicts.push(finding.id.clone());
+            }
+        }
+        Ok(TicketResult::Conflicts { conflicts })
+    }
+}
+
+impl CoverageFilter {
+    fn ticket_report(
+        &self,
+        repo: &Path,
+        connection: &Connection,
+        source: &mut FindingSource<'_>,
+        synced: &str,
+        native: &Catalog,
+    ) -> Result<TicketResult, CoverageError> {
+        let catalog = CoverageCatalog::from_native(native);
+        let selected = self.selected_rules(&catalog, native)?;
+
+        let pins;
+        let sites;
+        let mut report = if selected.iter().all(|(_, rule)| rule.policy.tier == Tier::A) {
+            self.lint_report(connection, source, synced, native, selected)?
+        } else {
+            pins = RuleSnapshot::from_catalog(native, &ledger_read::historical_pins(connection)?);
+            let tip = source.tip(synced)?;
+            sites = native.membership(
+                repo,
+                connection,
+                synced,
+                source,
+                &tip,
+                SiteProjection::Paths,
+            )?;
+            self.report(
+                CoverageLedger::read(connection, synced)?,
+                source,
+                CoverageInputs {
+                    catalog: &catalog,
+                    native,
+                    pins: &pins,
+                    sites: &sites,
+                },
+            )?
+        };
+        report.order_for_ticket(native);
+        Ok(TicketResult::Coverage(stage_times::during!(
+            Stage::Reply,
+            || { value::to_raw_value(&report) }
+        )?))
+    }
+
+    fn lint_report<'a>(
+        &self,
+        db: &Connection,
+        source: &mut FindingSource<'_>,
+        commit: &str,
+        catalog: &Catalog,
+        selected: Vec<(&'a str, &'a CoverageRule)>,
+    ) -> Result<CoverageReport<'a>, CoverageError> {
+        let tip = source.tip(commit)?;
+        let tree = source.tree_id(commit)?.to_owned();
+        let TreeBlobs::Listed(entries) = source.tree(commit)? else {
+            return Err(FindingSourceFailure::UndecodableSyncedTree(commit.to_owned()).into());
+        };
+        let entries = Rc::clone(entries);
+        let mut lints = BTreeMap::new();
+        let mut history = HashMap::<String, Vec<String>>::new();
+        let mut tools = Vec::new();
+        for (id, rule) in selected {
+            let Mechanism::Lint(tool) = rule.mechanism else {
+                return Err(CoverageError::MissingMechanism(id.to_owned()));
+            };
+            if let Entry::Vacant(entry) = lints.entry(tool) {
+                let digest = super::config_digest(source, &entries, tool)?;
+                let lint = LintCoverage::read(db, tool, &tree, &digest)?;
+                if let LintCoverage::Passed { pins, .. } = &lint {
+                    for (name, pin) in pins {
+                        history.entry(name.clone()).or_default().push(pin.clone());
+                    }
+                }
+                entry.insert(lint);
+            }
+            tools.push((id, rule, tool));
+        }
+        let pins = RuleSnapshot::from_catalog(catalog, &history);
+        let mut totals = CoverageTotals::new(match self.detail {
+            ReplyDetail::CountsOnly => CellProjection::CountsOnly,
+            ReplyDetail::WithCells => CellProjection::IncludeCells(Vec::new()),
+        });
+        for (id, rule, tool) in tools {
+            let lint = lints
+                .get(&tool)
+                .ok_or_else(|| CoverageError::MissingMechanism(id.to_owned()))?;
+            let mut tally = RuleTally::new(id, rule);
+            let component = CoverageComponent::base(id, rule);
+            let mut discoveries = 0;
+            for definition in catalog.discoveries(id) {
+                discoveries += 1;
+                for path in tip
+                    .rust_paths()
+                    .filter(|path| definition.reach.includes(path))
+                {
+                    let member = tip.crate_of(path);
+                    if self.crate_filter.includes(member) {
+                        let state = super::lint_cell(lint, path, id, &pins)?;
+                        totals.record(
+                            &mut tally,
+                            &component,
+                            CoveredPath { path, member },
+                            state,
+                            HeldCoverage::NoCurrentHold,
+                            CellPresentation::Show,
+                        );
+                    }
+                }
+            }
+            totals.finish_rule(tally, discoveries);
+        }
+        Ok(totals.finish())
     }
 }
