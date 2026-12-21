@@ -111,7 +111,8 @@ enum DeclaredScope {
     File,
 }
 
-#[derive(Hash)]
+#[derive(Hash, Deserialize)]
+#[serde(untagged)]
 pub(crate) enum ReadScope {
     Inferred,
     Explicit(Vec<String>),

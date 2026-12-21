@@ -3,6 +3,7 @@
 use rusqlite::Connection;
 use rusqlite::Row;
 use rusqlite::Statement;
+use serde::Deserialize;
 use serde::Serialize;
 
 use crate::ledger_read;
@@ -12,7 +13,8 @@ use crate::site_ledger::ReadScope;
 
 const ACTIVE_JUDGMENTS: &str = "active_judgments";
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(super) enum DeclaredScope {
     Rule,
     File,
@@ -27,7 +29,7 @@ impl DeclaredScope {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Verdict {
     Clean,
@@ -38,6 +40,7 @@ pub(super) enum Verdict {
     Waived,
 }
 
+#[derive(Deserialize)]
 pub(super) struct Judgment {
     pub(super) id:          i64,
     pub(super) ticket:      String,

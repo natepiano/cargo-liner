@@ -12,6 +12,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
 
+use super::facts;
 use super::store::WriteError;
 
 pub(super) fn versions(db: &Connection) -> Result<Vec<(String, i64)>, WriteError> {
@@ -22,38 +23,41 @@ pub(super) fn versions(db: &Connection) -> Result<Vec<(String, i64)>, WriteError
         .collect::<Result<_, _>>()?)
 }
 
+fn count_plan(db: &Connection, request: &str) -> Result<Value, WriteError> {
+    let (store, blobs, available): (String, Vec<String>, HashSet<String>) =
+        serde_json::from_str(request)?;
+    let mut query = db.prepare(
+        "SELECT line_count FROM refill_objects WHERE object_store=? AND object_id=?
+         AND reader_version=1 AND fact_kind='line_count' AND fact_key=''",
+    )?;
+    let mut counts = BTreeMap::new();
+    let mut required = Vec::new();
+    let mut missing = Vec::new();
+    let mut seen = HashSet::new();
+    for blob in &blobs {
+        if !seen.insert(blob) {
+            continue;
+        }
+        if let Some(count) = query
+            .query_row([&store, blob], |row| row.get::<_, i64>(0))
+            .optional()?
+        {
+            counts.insert(blob, count);
+            if available.contains(blob) {
+                continue;
+            }
+        } else {
+            missing.push(blob);
+        }
+        required.push(blob);
+    }
+    Ok(json!([counts, required, missing]))
+}
+
 pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     match action {
         "lookup-versions" => Ok(json!(versions(db)?)),
-        "lookup-ancestor" => {
-            let key: [String; 2] = serde_json::from_str(request)?;
-            Ok(json!(
-                db.query_row(
-                    "SELECT witness FROM refill_cell_ancestors
-                WHERE object_store=? AND judgment_commit=?",
-                    key,
-                    |row| row.get::<_, String>(0)
-                )
-                .optional()?
-            ))
-        },
-        "lookup-counts" => {
-            let (store, blobs): (String, Vec<String>) = serde_json::from_str(request)?;
-            let mut query = db.prepare(
-                "SELECT line_count FROM refill_objects WHERE object_store=? AND object_id=?
-                AND reader_version=1 AND fact_kind='line_count' AND fact_key=''",
-            )?;
-            let mut counts = BTreeMap::new();
-            for blob in blobs {
-                if let Some(count) = query
-                    .query_row([&store, &blob], |row| row.get::<_, i64>(0))
-                    .optional()?
-                {
-                    counts.insert(blob, count);
-                }
-            }
-            Ok(json!(counts))
-        },
+        "lookup-counts" => count_plan(db, request),
         "lookup-cell" => {
             let key: [String; 1] = serde_json::from_str(request)?;
             let row = db
@@ -277,8 +281,71 @@ fn finish(db: &Connection, domain: Domain) -> Result<(), WriteError> {
     Ok(())
 }
 
+#[derive(Deserialize)]
+struct LockedCell {
+    cell:    BTreeMap<String, Value>,
+    ids:     Vec<i64>,
+    verdict: String,
+}
+
+impl LockedCell {
+    fn publish(self, db: &Connection, catalog: &str, tip: &str) -> Result<(), WriteError> {
+        let mut values = self.cell;
+        let key = facts::python_ascii_json(&serde_json::to_string(&(
+            catalog,
+            &values["rule"],
+            &values["path"],
+            "synced",
+        ))?)?;
+        // Only the locked reader can prove these inputs. Other readers must check their own
+        // identity.
+        values.insert("consumer_key".into(), json!(key));
+        values.insert("catalog".into(), json!(catalog));
+        values.insert("view".into(), json!("synced"));
+        values.insert("input_identity".into(), json!(format!("locked:{tip}")));
+        values.insert("objects".into(), json!("[]"));
+        values.insert("tip_reads".into(), json!(""));
+        values.insert("dirty_version".into(), json!(0));
+        values.insert("verdict".into(), json!(self.verdict));
+        let edges = self
+            .ids
+            .into_iter()
+            .map(|id| ["judgments".into(), id.to_string(), String::new()])
+            .collect();
+        replace(
+            db,
+            "refill_cells",
+            Publication {
+                versions: Vec::new(),
+                values,
+                edges,
+            },
+        )
+    }
+}
+
 pub(super) fn write(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     match action {
+        "save-history" => {
+            let (store, tip, ancestors, catalog, cells): (
+                String,
+                String,
+                Vec<String>,
+                String,
+                Vec<LockedCell>,
+            ) = serde_json::from_str(request)?;
+            let mut insert = db.prepare(
+                "INSERT INTO refill_cell_ancestors VALUES (?,?,?)
+                 ON CONFLICT(object_store,judgment_commit) DO UPDATE SET witness=excluded.witness
+                 WHERE witness<>excluded.witness",
+            )?;
+            for commit in ancestors {
+                insert.execute([&store, &commit, &tip])?;
+            }
+            for cell in cells {
+                cell.publish(db, &catalog, &tip)?;
+            }
+        },
         "save-cell" => {
             let [publication]: [Publication; 1] = serde_json::from_str(request)?;
             publish(db, publication)?;
@@ -312,6 +379,13 @@ pub(super) fn write(db: &Connection, action: &str, request: &str) -> Result<Valu
             }
         },
         "save-result" => {
+            if !db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='refill_results')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )? {
+                return Ok(());
+            }
             let values: [String; 3] = serde_json::from_str(request)?;
             db.execute(
                 "INSERT INTO refill_results(unit,at,outcome) VALUES (?,?,?)

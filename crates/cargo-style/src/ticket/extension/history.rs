@@ -8,6 +8,7 @@ use std::process::Command;
 use Failure::Refused;
 use rusqlite::Connection;
 use rusqlite::Error;
+use rusqlite::OptionalExtension;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
@@ -27,11 +28,13 @@ impl From<Error> for Failure {
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Request {
+    Surviving { tip: String, rows: Vec<(String, bool)> },
+    Ancestor { store: String, commit: String, tip: String },
     Changed {
         ticket: String,
         base:   String,
         end:    String,
-        style:  String,
+        style:  StyleTip,
     },
     Deleted {
         ticket: String,
@@ -45,6 +48,13 @@ enum Request {
         end:       String,
         judgments: Vec<Candidate>,
     },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum StyleTip {
+    Synced,
+    Resolved(String),
 }
 
 #[derive(Deserialize)]
@@ -78,12 +88,21 @@ fn read(db: &Connection, repo: &str, request: Request) -> Result<Value, Failure>
         parents: HashMap::new(),
     };
     match request {
+        Request::Surviving { tip, rows } => history.surviving(&tip, &rows),
+        Request::Ancestor { store, commit, tip } => history.ancestor(db, &store, &commit, &tip),
         Request::Changed {
             ticket,
             base,
             end,
             style,
         } => {
+            if base.is_empty() {
+                return Err(Refused(format!("{ticket}: changed paths require a ticket base")));
+            }
+            let style = match style {
+                StyleTip::Resolved(commit) => commit,
+                StyleTip::Synced => history.style_tip(db)?,
+            };
             let linked = peers::checkpoints(&mut db.prepare(peers::CHECKPOINTS)?, &ticket)?;
             if !linked.is_empty() {
                 let _ = history.load(&end, &base)?;
@@ -189,6 +208,57 @@ fn read(db: &Connection, repo: &str, request: Request) -> Result<Value, Failure>
 }
 
 impl History<'_> {
+    fn surviving(&self, tip: &str, rows: &[(String, bool)]) -> Result<Value, Failure> {
+        let mut removals = BTreeSet::new();
+        for (commit, removed) in rows {
+            if *removed && self.check_ancestor(commit, tip)? {
+                removals.insert(commit);
+            }
+        }
+        let mut retained = Vec::new();
+        'row: for (index, (commit, removed)) in rows.iter().enumerate() {
+            if *removed && removals.contains(commit) {
+                continue;
+            }
+            for removal in &removals {
+                if !self.check_ancestor(removal, commit)? {
+                    continue 'row;
+                }
+            }
+            retained.push(index);
+        }
+        Ok(json!(retained))
+    }
+
+    fn ancestor(&self, db: &Connection, store: &str, commit: &str, tip: &str) -> Result<Value, Failure> {
+        let witness = db.query_row(
+            "SELECT witness FROM refill_cell_ancestors WHERE object_store=? AND judgment_commit=?",
+            [store, commit], |row| row.get::<_, String>(0),
+        ).optional()?;
+        if let Some(saved) = &witness
+            && self.git(&["cat-file", "-e", commit]).is_ok()
+            && self.check_ancestor(saved, tip).unwrap_or(false)
+        {
+            return Ok(json!([true, null]));
+        }
+        let answer = self.check_ancestor(commit, tip)?;
+        let change = if answer {
+            json!(["save-ancestor", tip])
+        } else {
+            json!(witness.map(|saved| ("save-removal", saved)))
+        };
+        Ok(json!([answer, change]))
+    }
+
+    fn style_tip(&self, db: &Connection) -> Result<String, Failure> {
+        let branch: String = db.query_row("SELECT coalesce((SELECT style_branch FROM sync WHERE id=1),'')", [], |row| row.get(0))?;
+        if branch.is_empty() {
+            return Ok(branch);
+        }
+        let output = self.git(&["rev-parse", "--verify", &format!("{branch}^{{commit}}")])?;
+        Ok(String::from_utf8_lossy(&output).trim().to_owned())
+    }
+
     fn git(&self, args: &[&str]) -> Result<Vec<u8>, Failure> {
         let output = Command::new("git")
             .arg("-C")

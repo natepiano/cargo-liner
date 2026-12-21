@@ -15,6 +15,7 @@ use super::RequestError;
 use super::lint_cleanup::Cleanup;
 use super::lint_records::Verification;
 use super::lint_supervision::Supervision;
+use super::paths::TicketPaths;
 use super::renames::ApprovedEdits;
 use super::renames::BindingEdits;
 use crate::coverage::TicketCoverage;
@@ -33,6 +34,7 @@ enum Setup {
     LintSupervision(Supervision),
     LintRecords(Verification),
     TicketCoverage(Box<TicketCoverage>),
+    TicketPaths(TicketPaths),
     LineCounts(LineCounts),
     RuleCatalog(RuleCatalog),
     RuleEvaluation(Box<Evaluation>),
@@ -246,6 +248,7 @@ impl Setup {
             Self::TicketCoverage(input) => {
                 serde_json::to_value(input.read()).map_err(|error| error.to_string())
             },
+            Self::TicketPaths(input) => Ok(input.read()),
             Self::LineCounts(input) => Ok(input.read()),
             Self::RuleCatalog(input) => Ok(input.read()),
             Self::RuleEvaluation(input) => Ok(input.evaluate()),

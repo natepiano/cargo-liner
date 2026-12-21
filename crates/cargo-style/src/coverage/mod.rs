@@ -595,7 +595,8 @@ impl BaseJudgments<'_> {
                 scope:    path.judgment_scope(cell.tier, rule.policy.input_scope),
                 family:   cell.family,
             };
-            if reader.repeats_at_base(&mut ledger, source, policy, &cell.path, &merged, target)? {
+            let rows = ledger.judgments(&cell.rule, &cell.path)?;
+            if reader.repeats_at_base(&rows, source, policy, &cell.path, &merged, target)? {
                 let _ = repeated.insert((cell.rule.as_str(), cell.path.as_str()));
             }
         }

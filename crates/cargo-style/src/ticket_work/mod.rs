@@ -9,6 +9,7 @@ mod lint_cleanup;
 mod lint_records;
 mod lint_supervision;
 mod migration;
+mod paths;
 mod phase;
 mod pipeline;
 mod proofs;
@@ -33,6 +34,7 @@ use self::formatting::FormatCheck;
 use self::gate::GateInput;
 use self::migration::Duplicates;
 use self::migration::Migration;
+use self::paths::TicketPaths;
 use self::phase::Phase;
 use self::pipeline::Pipeline;
 use self::proposals::Candidates;
@@ -87,6 +89,7 @@ enum Request {
     RepositorySetup,
     RuleChange(Box<RuleChange>),
     TicketCoverage(Box<TicketCoverage>),
+    TicketPaths(TicketPaths),
     LineCounts(LineCounts),
     RuleCatalog(RuleCatalog),
     RuleEvaluation(Box<Evaluation>),
@@ -177,6 +180,7 @@ fn answer(argument: Option<&OsString>) -> Result<(), RequestError> {
         Request::RuleEvaluation(input) => reply(&input.evaluate()),
         Request::RuleChange(input) => reply(&input.plan()),
         Request::TicketCoverage(input) => reply(&input.read()),
+        Request::TicketPaths(input) => reply(&input.read()),
         Request::LineCounts(input) => reply(&input.read()),
         Request::RuleCatalog(input) => reply(&input.read()),
         Request::Reopen(input) => reply(&input.plan()),
