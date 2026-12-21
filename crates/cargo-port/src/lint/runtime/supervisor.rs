@@ -27,6 +27,7 @@ use super::LintChildOwnership;
 use super::LintCommandConfig;
 use super::LintConfig;
 use super::LintEventKind;
+use super::LintPause;
 use super::LintRunStatus;
 use super::LintStatus;
 use super::LintTriggerEvent;
@@ -36,6 +37,7 @@ use super::Mutex;
 use super::Ordering;
 use super::Path;
 use super::PauseState;
+use super::ProjectPause;
 use super::RecvTimeoutError;
 use super::RegisterProjectRequest;
 use super::RunAttempt;
@@ -52,6 +54,8 @@ use super::mpsc;
 use super::paths;
 use super::publish_status;
 use super::request;
+use super::request::ProjectAvailability;
+use super::request::WatchEligibility;
 use super::run_commands_for_project;
 use super::run_origin;
 use super::run_origin::LintRunOrigin;
@@ -411,7 +415,7 @@ impl WorkerContext {
             if self.stop.load(Ordering::Relaxed) {
                 return RunClaim::Cancelled;
             }
-            if self.pause_state.is_project_paused(&self.project_root) {
+            if self.pause_state.project_pause(&self.project_root) == ProjectPause::Paused {
                 self.hold_for_pause(scheduled.origin);
                 return RunClaim::Cancelled;
             }
@@ -439,11 +443,12 @@ impl WorkerContext {
     /// lint the project during the wait.
     fn run_due(&self, scheduled: ScheduledLintRun) -> LintRunSchedule {
         let origin = scheduled.origin;
-        if self.pause_state.is_project_paused(&self.project_root) {
+        if self.pause_state.project_pause(&self.project_root) == ProjectPause::Paused {
             self.hold_for_pause(origin);
             return LintRunSchedule::Unscheduled;
         }
-        if self.stop.load(Ordering::Relaxed) || !request::project_still_runnable(&self.project_root)
+        if self.stop.load(Ordering::Relaxed)
+            || request::project_availability(&self.project_root) == ProjectAvailability::Unavailable
         {
             return LintRunSchedule::Unscheduled;
         }
@@ -471,10 +476,10 @@ impl WorkerContext {
             &self.child_slot,
             origin,
         );
-        // If `PauseState::is_project_paused` reports a mid-run pause,
+        // If `PauseState::project_pause` reports a mid-run pause,
         // `remember_catch_up` queues `project_root` in `catch_up` for resume
         // after its child was killed.
-        if self.pause_state.is_project_paused(&self.project_root) {
+        if self.pause_state.project_pause(&self.project_root) == ProjectPause::Paused {
             remember_catch_up(&self.catch_up, &self.project_root);
         }
         tracing::trace!(
@@ -556,10 +561,10 @@ impl RuntimeHandle {
             .send(SupervisorMsg::ResumeProject { project_root });
     }
 
-    pub fn is_globally_paused(&self) -> bool { self.pause_state.is_globally_paused() }
+    pub fn global_pause(&self) -> LintPause { self.pause_state.global_pause() }
 
-    pub fn is_project_paused(&self, project_root: &AbsolutePath) -> bool {
-        self.pause_state.is_project_paused(project_root)
+    pub fn project_pause(&self, project_root: &AbsolutePath) -> ProjectPause {
+        self.pause_state.project_pause(project_root)
     }
 
     /// Schedule a lint run for a project the app's post-startup staleness
@@ -689,15 +694,15 @@ fn supervisor_loop(
             },
             Ok(SupervisorMsg::RegisterProject { project }) => {
                 let abs_path = project.abs_path.clone();
-                let accepted = request::should_watch_project(lint, &project);
+                let eligibility = request::watch_eligibility(lint, &project);
                 tracing::trace!(
                     target: PERF_LOG_TARGET,
                     path = %abs_path.display(),
                     label = %project.project_label,
-                    accepted,
+                    accepted = eligibility == WatchEligibility::Eligible,
                     "lint_supervisor_register_project"
                 );
-                if accepted {
+                if eligibility == WatchEligibility::Eligible {
                     sync_persisted_project_pause(pause_state, cache_root, &abs_path);
                     workers.entry(abs_path.clone()).or_insert_with(|| {
                         spawn_project_worker(
@@ -837,7 +842,7 @@ pub(super) fn desired_projects(
 ) -> HashMap<AbsolutePath, RegisterProjectRequest> {
     projects
         .iter()
-        .filter(|request| request::should_watch_project(lint, request))
+        .filter(|request| request::watch_eligibility(lint, request) == WatchEligibility::Eligible)
         .cloned()
         .map(|request| (request.abs_path.clone(), request))
         .collect()
@@ -982,7 +987,7 @@ fn resume_catch_up_workers(
         .lock()
         .map_or_default(|mut set| std::mem::take(&mut *set));
     for project_root in pending {
-        if pause_state.is_project_paused(&project_root) {
+        if pause_state.project_pause(&project_root) == ProjectPause::Paused {
             remember_catch_up(catch_up, &project_root);
             continue;
         }

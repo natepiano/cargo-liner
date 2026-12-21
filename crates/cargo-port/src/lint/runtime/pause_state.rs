@@ -11,6 +11,18 @@ use std::sync::atomic::Ordering;
 use super::supervisor::WorkerStart;
 use crate::project::AbsolutePath;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LintPause {
+    Active,
+    Paused,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProjectPause {
+    Active,
+    Paused,
+}
+
 /// Each lint worker reads `PauseState` before it runs lint.
 /// `globally_paused` stops all workers.
 /// `paused_projects` tracks workspace or package roots independently of `globally_paused`.
@@ -29,7 +41,13 @@ impl PauseState {
 
     pub(super) fn resume_all(&self) { self.globally_paused.store(false, Ordering::Relaxed); }
 
-    pub(super) fn is_globally_paused(&self) -> bool { self.globally_paused.load(Ordering::Relaxed) }
+    pub(super) fn global_pause(&self) -> LintPause {
+        if self.globally_paused.load(Ordering::Relaxed) {
+            LintPause::Paused
+        } else {
+            LintPause::Active
+        }
+    }
 
     pub(super) fn replace_persisted_pauses(&self, persisted_pauses: HashSet<AbsolutePath>) {
         if let Ok(mut paused_projects) = self.paused_projects.lock() {
@@ -49,11 +67,13 @@ impl PauseState {
         }
     }
 
-    pub(super) fn is_project_paused(&self, project_root: &AbsolutePath) -> bool {
-        self.is_globally_paused()
-            || self
-                .paused_projects
-                .lock()
-                .is_ok_and(|paused_projects| paused_projects.contains(project_root))
+    pub(super) fn project_pause(&self, project_root: &AbsolutePath) -> ProjectPause {
+        if self.global_pause() == LintPause::Paused {
+            return ProjectPause::Paused;
+        }
+        match self.paused_projects.lock() {
+            Ok(projects) if projects.contains(project_root) => ProjectPause::Paused,
+            Ok(_) | Err(_) => ProjectPause::Active,
+        }
     }
 }
