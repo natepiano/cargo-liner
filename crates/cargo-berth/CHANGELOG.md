@@ -120,6 +120,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The Bash hook excludes incoming HEAD moves from commit attribution. It checks HEAD again under the ledger lock before it claims paths (List 5866).
+
 - `release` names an unavailable holder worktree and recommends object recovery only when Git confirms a missing object ID. When an absent holder lacks a clean recorded HEAD, `release` and `resolve --integrated-as` give recovery and retirement commands.
 
 - `hook pre-tool-use` now allows Git metadata edits without a reservation and directs ledger edits to cargo-berth commands.

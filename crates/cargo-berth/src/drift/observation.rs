@@ -514,9 +514,10 @@ pub(super) fn observe(
 }
 
 pub(crate) struct BashChanges {
-    pub(crate) committed_from: Option<GitObjectId>,
-    pub(crate) changed:        Vec<ReservationScopePath>,
-    pub(crate) current:        WorkingTreeFingerprint,
+    pub(crate) head:    Option<GitObjectId>,
+    pub(crate) commits: Vec<GitObjectId>,
+    pub(crate) changed: Vec<ReservationScopePath>,
+    pub(crate) current: WorkingTreeFingerprint,
 }
 
 impl BashChanges {
@@ -526,29 +527,30 @@ impl BashChanges {
         reservations: &RetainedReservationSet,
         ids: &[ReservationId],
     ) -> Result<FingerprintObservation, DriftFingerprintError> {
-        if let Some(head) = self.committed_from {
+        if !self.commits.is_empty() {
             let mut observation = observe_full(
                 repository,
                 reservations,
                 ids,
                 DriftComparisonMode::FullPhaseStart,
             )?;
-            let history = observe_phase_history(repository, std::slice::from_ref(&head))?;
-            let committed = history.committed_by_anchor.get(&head).ok_or_else(|| {
-                DriftFingerprintError::History(
-                    repository.repository_root().to_owned(),
-                    format!("cannot compare Bash call with {head}"),
-                )
-            })?;
+            let output =
+                git_output::completed_git_output(repository.bash_commit_diffs(&self.commits))?;
+            let paths: HashSet<_> =
+                git_output::parse_phase_committed_paths(&output.output.stdout, &self.commits)
+                    .map_err(|error| error.output_at(&output.source))?
+                    .into_values()
+                    .flatten()
+                    .collect();
             if let ObservedDriftChanges::Full(changes) = &mut observation.changes {
-                let paths: HashSet<_> = committed.iter().collect();
                 for history in changes.committed.values_mut() {
                     if let FullReservationPhaseHistory::Compared(files) = history {
                         files.0.retain(|path| paths.contains(path));
                     }
                 }
                 if let HeadCommitOwnAttribution::Read(files) = &mut changes.head_commit {
-                    files.0.retain(|path| paths.contains(path));
+                    files.0 = paths.into_iter().collect();
+                    ordering::normalize_paths(&mut files.0);
                 }
                 let dirty: HashSet<_> = self.changed.into_iter().collect();
                 changes.staged.0.retain(|path| dirty.contains(path));

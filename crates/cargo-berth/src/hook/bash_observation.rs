@@ -190,21 +190,69 @@ fn compare(repository: &RepositorySnapshot) -> Option<Outcome> {
     };
     storage.save(&next)?;
     let before = saved?;
-    changed.extend(
-        before
-            .files
-            .into_keys()
-            .filter(|path| !next.files.contains_key(path) && !before.hooked.contains(path)),
-    );
-    let committed_from = before
-        .head
-        .filter(|old| next.head.as_ref().is_some_and(|now| old != now));
-    if changed.is_empty() && committed_from.is_none() {
+    let commits = if before.head == next.head {
+        changed.extend(
+            before
+                .files
+                .into_keys()
+                .filter(|path| !next.files.contains_key(path) && !before.hooked.contains(path)),
+        );
+        Vec::new()
+    } else {
+        bash_commits(repository, before.head.as_ref(), next.head.as_ref()).unwrap_or_default()
+    };
+    if changed.is_empty() && commits.is_empty() {
         return Some(Outcome::Unchanged);
     }
     Some(Outcome::Changed(BashChanges {
-        committed_from,
+        head: next.head,
+        commits,
         changed,
         current,
     }))
+}
+
+// Require a continuous chain. A missing or expired entry cannot prove a commit.
+fn bash_commits(
+    repository: &RepositorySnapshot,
+    before: Option<&GitObjectId>,
+    now: Option<&GitObjectId>,
+) -> Option<Vec<GitObjectId>> {
+    let mut expected = now?.to_string();
+    let start = before.map_or_else(|| "0".repeat(expected.len()), ToString::to_string);
+    let log = fs::read(
+        repository
+            .context()
+            .administrative_directory()
+            .join("logs/HEAD"),
+    )
+    .ok()?;
+    let mut commits = Vec::new();
+    for line in log
+        .split(|byte| *byte == b'\n')
+        .rev()
+        .filter(|line| !line.is_empty())
+    {
+        let mut fields = line.splitn(3, |byte| *byte == b' ');
+        let old = std::str::from_utf8(fields.next()?).ok()?;
+        if fields.next()? != expected.as_bytes() {
+            return None;
+        }
+        let message = fields
+            .next()?
+            .splitn(2, |byte| *byte == b'\t')
+            .nth(1)
+            .unwrap_or_default();
+        if message.starts_with(b"commit:")
+            || message.starts_with(b"commit (amend):")
+            || message.starts_with(b"commit (initial):")
+        {
+            commits.push(expected.parse().ok()?);
+        }
+        if old == start {
+            return Some(commits);
+        }
+        old.clone_into(&mut expected);
+    }
+    None
 }
