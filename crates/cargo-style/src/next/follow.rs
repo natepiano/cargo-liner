@@ -150,6 +150,78 @@ impl BuiltHistory {
     }
 }
 
+pub(super) struct FollowReader {
+    memos:  FollowMemos,
+    reader: RuleFindingReader,
+}
+
+impl FollowReader {
+    pub(super) fn locked(
+        pins: RuleSnapshot,
+        approvals: ApprovalSnapshot,
+        built: Vec<BuiltRow>,
+    ) -> Self {
+        Self {
+            memos:  FollowMemos::disabled(),
+            reader: RuleFindingReader::new(pins, approvals, built),
+        }
+    }
+
+    pub(super) fn new(
+        pins: &RuleSnapshot,
+        approvals: ApprovalSnapshot,
+        built: Vec<BuiltRow>,
+    ) -> Self {
+        Self {
+            memos:  FollowMemos::load(pins, &approvals, &built),
+            reader: RuleFindingReader::new(pins.clone(), approvals, built),
+        }
+    }
+
+    pub(super) fn revalidate(
+        &mut self,
+        source: &mut FindingSource<'_>,
+        site: &HeldSite,
+        tip: &str,
+    ) -> Result<FollowResult, QueueError> {
+        let (anchor, answer, outside) = self.reader.declaration(site, tip, source)?;
+        Ok(FollowResult {
+            anchor,
+            answer,
+            outside_refusal: outside.into(),
+        })
+    }
+
+    pub(super) fn prove<T>(
+        &mut self,
+        source: &mut FindingSource<'_>,
+        id: &str,
+        site: &HeldSite,
+        tip: &str,
+        save: impl FnOnce(&[u8]) -> Result<T, QueueError>,
+    ) -> Result<(FollowResult, T), QueueError> {
+        let key = self.memos.key(site);
+        Ok(match self.memos.recall(source, id, &key, tip) {
+            Ok(item) => {
+                Reuse::FollowMemos.hit();
+                let span = save(&serde_json::to_vec(&item)?)?;
+                (*item, span)
+            },
+            Err(reason) => {
+                Reuse::FollowMemos.miss(reason);
+                tip_reads::start(tip);
+                let read = self.revalidate(source, site, tip);
+                let reads = tip_reads::finish();
+                let item = read?;
+                let bytes = serde_json::to_vec(&item)?;
+                let span = save(&bytes)?;
+                FollowMemos::keep(source, id, key, tip, reads, bytes);
+                (item, span)
+            },
+        })
+    }
+}
+
 impl FollowInputs<'_> {
     pub(super) fn run(
         &mut self,
@@ -270,38 +342,15 @@ impl FollowInputs<'_> {
                 }),
         );
         let built = self.built.ordered(connection, &positions)?.to_vec();
-        let mut memos = FollowMemos::load(pins, &approvals, &built);
-        let mut reader = RuleFindingReader::new(pins.clone(), approvals, built);
+        let mut reader = FollowReader::new(pins, approvals, built);
         let mut followed = Vec::new();
         for id in ids {
             let (Some(&index), Some(site)) = (positions.get(id.as_str()), self.held.get(&id))
             else {
                 continue;
             };
-            let key = memos.key(site);
-            let (item, span) = match memos.recall(source, &id, &key, tip) {
-                Ok(item) => {
-                    Reuse::FollowMemos.hit();
-                    let span = spool.append(&serde_json::to_vec(&item)?)?;
-                    (*item, span)
-                },
-                Err(reason) => {
-                    Reuse::FollowMemos.miss(reason);
-                    tip_reads::start(tip);
-                    let read = reader.declaration(site, tip, source);
-                    let reads = tip_reads::finish();
-                    let (anchor, answer, outside) = read?;
-                    let item = FollowResult {
-                        anchor,
-                        answer,
-                        outside_refusal: outside.into(),
-                    };
-                    let bytes = serde_json::to_vec(&item)?;
-                    let span = spool.append(&bytes)?;
-                    FollowMemos::keep(source, &id, key, tip, reads, bytes);
-                    (item, span)
-                },
-            };
+            let (item, span) =
+                reader.prove(source, &id, site, tip, |bytes| Ok(spool.append(bytes)?))?;
             followed.push(RecordedFollow {
                 index,
                 span,

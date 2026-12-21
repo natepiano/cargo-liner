@@ -3,6 +3,8 @@
 #[path = "support/ledger_revision.rs"]
 mod ledger_revision;
 mod support;
+#[path = "support/ticket_proofs.rs"]
+mod ticket_proofs;
 
 use std::path::Path;
 use std::process::Output;
@@ -132,6 +134,27 @@ fn assert_relocation_reply(root: &Path, oracle: &OracleReplies) -> TestResult<()
     );
     assert_eq!(output.stderr.as_slice(), b"");
     let mut reply: Value = serde_json::from_slice(&output.stdout)?;
+    let batch = ticket_proofs::read(
+        root,
+        &root.join("ledger.sqlite"),
+        &json!({"operation":"outside_rename","rules":root.join("rules.json"),"ids":ids}),
+    )?;
+    assert!(
+        batch.status.success(),
+        "{}",
+        String::from_utf8_lossy(&batch.stderr)
+    );
+    let ticket: Value = serde_json::from_slice(&batch.stdout)?;
+    assert_eq!(ticket["observed"], reply["observed"]);
+    let rows = ticket["findings"]
+        .as_array()
+        .ok_or("missing ticket proofs")?;
+    assert_eq!(rows.len(), oracle.cases.len());
+    for (row, case) in rows.iter().zip(&oracle.cases) {
+        for (key, value) in case.answer.as_object().ok_or("missing oracle fields")? {
+            assert_eq!(&row[key], value, "{} {key}", case.name);
+        }
+    }
     let findings = reply["findings"]
         .as_array_mut()
         .ok_or("missing finding replies")?;

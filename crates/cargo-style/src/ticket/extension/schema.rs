@@ -1,0 +1,70 @@
+//! Apply the ledger migrations inside the host's write transaction.
+
+use rusqlite::Connection;
+
+use super::store::Reply;
+use super::store::WriteError;
+
+const VERSION: i64 = 54;
+const TIP_READS: &str = "ALTER TABLE refill_cells ADD COLUMN tip_reads TEXT NOT NULL DEFAULT '';";
+
+pub(super) fn open(db: &Connection) -> Result<Reply, WriteError> {
+    db.execute_batch("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)")?;
+    let version: i64 = db.query_row(
+        "SELECT coalesce((SELECT version FROM schema_version LIMIT 1),0)",
+        [],
+        |row| row.get(0),
+    )?;
+    if version > VERSION {
+        return Err(WriteError::Refused(format!(
+            "unsupported ledger schema version {version}"
+        )));
+    }
+    if version < VERSION {
+        migrate(db, version)?;
+    }
+    db.execute_batch(
+        "CREATE INDEX IF NOT EXISTS withdrawal_open_findings ON held_findings(rule,rule_blob) WHERE state IN ('unfiled','filed');
+         CREATE INDEX IF NOT EXISTS withdrawal_open_tickets ON tickets(id) WHERE state IN ('queued','assigned');
+         CREATE INDEX IF NOT EXISTS withdrawal_recent_judgments ON judgments(rule,recorded_at) WHERE verdict!='removed';
+         CREATE INDEX IF NOT EXISTS judgments_ticket_cell ON judgments(ticket,rule,path,recorded_at DESC,id DESC);
+         CREATE INDEX IF NOT EXISTS proposal_completion ON held_findings(proposal,state) WHERE proposal<>'' AND state<>'withdrawn';
+         CREATE INDEX IF NOT EXISTS proposal_findings_order ON held_findings(proposal,created_at,finding_id);",
+    )?;
+    Ok(Reply::Applied)
+}
+
+fn migrate(db: &Connection, mut version: i64) -> Result<(), WriteError> {
+    // ledger.sql contains the expanded MIGRATIONS in numeric order. Keep trigger bodies intact.
+    for migration in include_str!("ledger.sql").split("-- Version ").skip(1) {
+        let (number, mut sql) = migration
+            .split_once('\n')
+            .ok_or_else(|| WriteError::Refused("missing migration body".into()))?;
+        let next: i64 = serde_json::from_str(number)?;
+        if next <= version {
+            continue;
+        }
+        if next != version + 1 {
+            return Err(WriteError::Refused("missing ledger migration".into()));
+        }
+        if next == 54
+            && db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('refill_cells') WHERE name='tip_reads')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            sql = sql.strip_prefix(TIP_READS).ok_or_else(|| {
+                WriteError::Refused("missing tip_reads migration".into())
+            })?;
+        }
+        db.execute_batch(sql)?;
+        db.execute("DELETE FROM schema_version", [])?;
+        db.execute("INSERT INTO schema_version VALUES (?)", [next])?;
+        version = next;
+    }
+    if version != VERSION {
+        return Err(WriteError::Refused("incomplete ledger migration".into()));
+    }
+    Ok(())
+}

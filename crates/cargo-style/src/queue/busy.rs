@@ -8,9 +8,9 @@ use super::reply::HolderKind;
 use super::state::EditBlockingStatus;
 use super::state::QueueState;
 use super::state::Reservation;
+use crate::footprint;
 use crate::footprint::OpenTicketReservations;
 use crate::ledger_read::LedgerReadFailure;
-use crate::tip_view;
 
 pub(crate) enum FileAvailability {
     Free,
@@ -77,7 +77,7 @@ impl Reservation {
             && self.scopes.iter().any(|scope| {
                 scope.strip_prefix("tree:").map_or_else(
                     || path == scope.strip_prefix("file:").unwrap_or(scope),
-                    |root| tip_view::under(path, root.trim_end_matches('/')),
+                    |root| footprint::under(path, root.trim_end_matches('/')),
                 )
             })
     }

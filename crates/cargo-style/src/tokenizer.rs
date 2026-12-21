@@ -407,7 +407,6 @@ impl<'a> Tokenizer<'a> {
 pub(crate) fn read_with_comments(text: &[char]) -> TokenReading { Tokenizer::new(text).read() }
 
 /// Python `tokenized_text`: the code tokens of text.
-#[cfg(test)]
 pub(crate) fn tokenize(text: &[char]) -> Vec<Token> { Tokenizer::new(text).run() }
 
 /// Reuse unchanged tokens and gaps; read changed regions until their token boundaries align.

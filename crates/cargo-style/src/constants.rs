@@ -64,8 +64,6 @@ pub(crate) const NAME_MACROS: &[&str] = &["concat_idents", "include", "paste"];
 pub(crate) const LEDGER_SCHEMA_VERSIONS: [i64; 5] = [47, 51, 52, 53, 54];
 
 // lines
-/// The line end that Python reads as one boundary, though both characters are boundaries.
-pub(crate) const CARRIAGE_RETURN_LINE_FEED: [char; 2] = ['\r', '\n'];
 /// The minimum sequence length for Python `SequenceMatcher` to omit popular lines.
 pub(crate) const AUTOJUNK_MIN_LINES: usize = 200;
 /// The divisor that Python `SequenceMatcher` uses to find popular lines.
@@ -129,8 +127,7 @@ pub(crate) const CREATE_MEMBERSHIP: &str = "CREATE TABLE IF NOT EXISTS membershi
     PRIMARY KEY (summary_key, program_version)
 ) WITHOUT ROWID";
 pub(crate) const MEMBERSHIP_TABLE: &str = "membership_summaries";
-pub(crate) const SELECT_TABLE: &str =
-    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1";
+pub(crate) const SELECT_TABLES: &str = "SELECT name FROM sqlite_master WHERE type = 'table'";
 pub(crate) const SELECT_MEMBERSHIP: &str = "SELECT membership FROM membership_summaries \
      WHERE summary_key = ?1 AND program_version = ?2";
 // A stored membership is a function of its key, so a new row may replace a damaged one.

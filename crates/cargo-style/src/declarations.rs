@@ -591,12 +591,201 @@ pub(crate) fn read(text: &[char]) -> DeclaredFile { read_tokens(&tokenizer::toke
 mod tests {
     use std::error::Error;
 
+    use super::DeclarationAt;
     use super::DeclarationOwner;
     use super::DeclaredFile;
+    use super::DeclaredItem;
     use super::ImplMembership;
     use super::ImportPosition;
     use super::ItemSpan;
     use super::read;
+    use super::read_tokens;
+    use crate::tokenizer;
+
+    fn named<'a>(file: &'a DeclaredFile, name: &str) -> Result<&'a DeclaredItem, String> {
+        file.items
+            .iter()
+            .find(|item| item.name == name)
+            .ok_or_else(|| format!("missing declaration for {name}"))
+    }
+
+    #[test]
+    fn declaration_coordinates_include_attributes_and_skip_unnamed_headers() {
+        let source = "use std::fmt;
+
+/// The parent.
+#[derive(Debug)]
+pub struct Parent {
+    old: u32,
+}
+
+impl fmt::Display for App {
+    fn fmt(&self) -> u32 {
+        1
+    }
+}
+";
+        let tokens = tokenizer::tokenize(&source.chars().collect::<Vec<_>>());
+        let lines = tokens.iter().map(|token| token.line).collect::<Vec<_>>();
+        let file = read_tokens(&tokens);
+        for line in [6, 4, 3] {
+            let declaration = file.at(&lines, line);
+            assert!(matches!(
+                declaration,
+                DeclarationAt::Named(item)
+                    if item.keyword == "struct" && item.name == "Parent" && item.is_module_item()
+            ));
+        }
+        for line in [1, 9] {
+            assert!(matches!(file.at(&lines, line), DeclarationAt::Unnamed));
+        }
+    }
+
+    #[test]
+    fn inline_and_top_level_structs_share_declaration_identity() -> Result<(), Box<dyn Error>> {
+        let inline = read(&"mod a {\n    struct X;\n}\n".chars().collect::<Vec<_>>());
+        let top = read(&"struct X;\n".chars().collect::<Vec<_>>());
+        assert!(named(&inline, "X")?.same_declaration(named(&top, "X")?));
+        Ok(())
+    }
+
+    #[test]
+    fn trait_headers_preserve_the_method_owner() -> Result<(), Box<dyn Error>> {
+        for header in [
+            "impl Trait for Type",
+            "impl<T> crate::traits::Trait<T> for Type<T>",
+            "impl<T> Trait for Type<T> where T: for<'a> Fn(&'a str)",
+            "impl<T: for<'a> Fn(&'a str)> Trait for Type<T>",
+            "impl <Type as Family>::Trait for Type",
+        ] {
+            let source = format!("{header} {{\n    fn method(&self) {{}}\n}}\n");
+            let tokens = tokenizer::tokenize(&source.chars().collect::<Vec<_>>());
+            let lines = tokens.iter().map(|token| token.line).collect::<Vec<_>>();
+            let file = read_tokens(&tokens);
+            let DeclarationAt::Named(method) = file.at(&lines, 2) else {
+                return Err(format!("missing method in {header}").into());
+            };
+            assert_eq!(method.keyword, "fn");
+            assert_eq!(method.name, "method");
+            assert_eq!(
+                method.owner,
+                DeclarationOwner::ImplOrTrait("Type".to_owned())
+            );
+            if header.contains("as Family") {
+                assert_eq!(method.implemented_trait, ImplMembership::unreadable());
+                continue;
+            }
+            let ImplMembership::Path(path) = &method.implemented_trait else {
+                return Err(format!("missing trait in {header}").into());
+            };
+            if header.contains("crate::") {
+                assert_eq!(path.path, ["crate", "traits", "Trait"]);
+                assert_eq!(path.arguments, ["<", "T", ">"]);
+            } else {
+                assert_eq!(path.path, ["Trait"]);
+                assert_eq!(path.arguments, Vec::<String>::new());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn trait_arguments_ignore_spaces_but_distinguish_types() -> Result<(), Box<dyn Error>> {
+        let membership = |argument: &str| {
+            let source = format!("impl Trait{argument} for Type {{ fn method() {{}} }}");
+            let file = read(&source.chars().collect::<Vec<_>>());
+            named(&file, "method").map(|item| item.implemented_trait.clone())
+        };
+        let first = membership("<u8>")?;
+        assert_ne!(first, membership("<u16>")?);
+        assert_eq!(first, membership(" < u8 >")?);
+        Ok(())
+    }
+
+    #[test]
+    fn only_direct_impl_members_inherit_the_trait() -> Result<(), Box<dyn Error>> {
+        let source = "impl Type {
+    fn inherent() {}
+}
+trait Trait {
+    fn required();
+}
+impl Trait for Type {
+    fn method() {
+        fn nested() {}
+        { fn block_nested() {} }
+    }
+    const VALUE: u32 = {
+        fn constant_nested() {}
+        1
+    };
+}
+";
+        let file = read(&source.chars().collect::<Vec<_>>());
+        for (name, owner) in [
+            ("inherent", DeclarationOwner::ImplOrTrait("Type".to_owned())),
+            (
+                "required",
+                DeclarationOwner::ImplOrTrait("Trait".to_owned()),
+            ),
+            ("nested", DeclarationOwner::Module),
+            ("block_nested", DeclarationOwner::Module),
+            ("constant_nested", DeclarationOwner::Module),
+        ] {
+            let item = named(&file, name)?;
+            assert_eq!(item.owner, owner, "{name}");
+            assert_eq!(item.implemented_trait, ImplMembership::none(), "{name}");
+        }
+        let ImplMembership::Path(path) = &named(&file, "method")?.implemented_trait else {
+            return Err("missing trait membership".into());
+        };
+        assert_eq!(path.path, ["Trait"]);
+        assert_eq!(path.arguments, Vec::<String>::new());
+        Ok(())
+    }
+
+    #[test]
+    fn implementing_types_keep_paths_arguments_and_scope() -> Result<(), Box<dyn Error>> {
+        let source = "impl<T> Trait for one::Type<T> where T: Copy {
+    fn first() {}
+}
+fn enclosing() {
+    impl Trait for two::Type<u8> {
+        fn second() {}
+    }
+}
+impl Type {
+    fn inherent() {}
+}
+";
+        let file = read(&source.chars().collect::<Vec<_>>());
+        let first = named(&file, "first")?;
+        let second = named(&file, "second")?;
+        assert_eq!(first.owner, second.owner);
+        for (item, module, argument) in [(first, "one", "T"), (second, "two", "u8")] {
+            let ImplMembership::Path(path) = item.implemented_type() else {
+                return Err(format!("missing type for {}", item.name).into());
+            };
+            assert_eq!(path.path, [module, "Type"]);
+            assert_eq!(path.arguments, ["<", argument, ">"]);
+            if module == "one" {
+                assert_eq!(path.position, ImportPosition::FileLevel);
+            } else {
+                assert!(matches!(path.position, ImportPosition::BlockScoped(_)));
+            }
+        }
+        let ImplMembership::Path(path) = named(&file, "inherent")?.implemented_type() else {
+            return Err("missing inherent type".into());
+        };
+        assert_eq!(path.path, ["Type"]);
+        assert_eq!(path.arguments, Vec::<String>::new());
+        assert_eq!(path.position, ImportPosition::FileLevel);
+        assert_eq!(
+            named(&file, "enclosing")?.implemented_type,
+            ImplMembership::none()
+        );
+        Ok(())
+    }
 
     #[test]
     fn span_storage_counts_unused_capacity_in_both_vectors() {

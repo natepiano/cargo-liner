@@ -6,6 +6,8 @@ use serde::Serialize;
 use super::assignment;
 use super::create::TicketDraft;
 use super::edits;
+use super::fold;
+use super::held;
 use super::maintenance;
 use super::merge;
 use super::publication;
@@ -50,8 +52,19 @@ pub(super) fn write(
         )));
     }
     match action {
-        "withdraw-superseded" | "finding-need" => maintenance::write(connection, action, input),
-        "merge" | "share-checkpoint" | "release-berth" => merge::write(connection, action, input),
+        "fold" | "unfold" | "move-issue" | "duplicate" => fold::write(connection, action, input),
+        "hold" => held::hold(connection, input),
+        "follow" => held::follow(connection, input),
+        "file-held" => held::file(connection, input),
+        "replace-held" => held::replace(connection, input),
+        "waive-held" => held::waive(connection, input),
+        "unwaive-held" => held::unwaive(connection, input),
+        "withdraw-superseded" | "finding-need" | "handoff" => {
+            maintenance::write(connection, action, input)
+        },
+        "build-change" | "merge" | "share-checkpoint" | "release-berth" => {
+            merge::write(connection, action, input)
+        },
         "reserve-id" => reserve_id(connection),
         "prepare-publication" | "finish-publication" | "checkpoint" | "restore-checkpoint" => {
             publication::write(connection, action, input)

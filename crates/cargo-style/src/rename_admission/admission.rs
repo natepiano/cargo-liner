@@ -170,7 +170,7 @@ fn name_pair(finding: &HeldRename) -> PairReading {
     }
 }
 
-fn is_qualified_pair(before: &str, after: &str) -> bool {
+pub(crate) fn is_qualified_pair(before: &str, after: &str) -> bool {
     let left = before.rsplit_once("::");
     let right = after.rsplit_once("::");
     matches!((left, right), (Some((owner, old)), Some((next_owner, new)))

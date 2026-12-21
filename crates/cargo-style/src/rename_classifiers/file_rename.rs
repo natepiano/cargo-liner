@@ -43,6 +43,13 @@ impl FileRenamePlan {
         if !matches!(edit.kind, FindingKind::Rename) {
             return FileMoveParse::NotFileMove;
         }
+        // A file side contains a dot. An instruction verb requires a space.
+        if !edit.before.contains('.')
+            && !edit.after.contains('.')
+            && !edit.after.contains(tokenizer::python_space)
+        {
+            return FileMoveParse::NotFileMove;
+        }
         let Ok(patterns) = INSTRUCTIONS.as_ref() else {
             return FileMoveParse::Invalid;
         };

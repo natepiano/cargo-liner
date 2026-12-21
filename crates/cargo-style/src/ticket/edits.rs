@@ -8,11 +8,13 @@ use rusqlite::Connection;
 use rusqlite::OptionalExtension as _;
 use rusqlite::params;
 use serde::Deserialize;
+use serde::Serialize;
 
 use super::assignment;
 use super::store::Reply;
 use super::store::WriteError;
 use super::store::WriteError::Refused;
+use crate::facts;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -59,7 +61,7 @@ struct Refusal {
     disposition: Option<Disposition>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Disposition {
     name:   String,
@@ -134,6 +136,8 @@ pub(super) fn write(db: &Connection, action: &str, input: &str) -> Result<Reply,
         ) if proposal && (assigned || state == "checkpointed") => {
             for entry in entries {
                 if record_refusal(db, id, now, &entry)? {
+                    // Row versions follow the request order for refusals.
+                    release_finding(db, id, now, &entry.identity)?;
                     released.insert(entry.identity);
                 }
             }
@@ -280,7 +284,11 @@ fn yield_findings(
     if pending.is_empty() {
         return Ok(released);
     }
-    for (identity, reason) in closure(kept, pending, paths)? {
+    for (identity, reason) in closure(
+        kept.iter().map(|member| member.identity.as_str()),
+        pending,
+        paths,
+    )? {
         db.execute(
             "INSERT INTO main.ticket_finding_yields VALUES(?,?,?,?)",
             [id, &identity, &reason, now],
@@ -293,6 +301,18 @@ fn yield_findings(
     Ok(released)
 }
 
+fn release_finding(db: &Connection, id: &str, now: &str, identity: &str) -> Result<(), WriteError> {
+    if db.execute(
+        "UPDATE main.held_findings SET build_ticket='',updated_at=?
+         WHERE finding_id=? AND build_ticket=? AND state IN ('filed','waived')",
+        [now, identity, id],
+    )? != 1
+    {
+        return Err(Refused(format!("{identity}: owner changed")));
+    }
+    Ok(())
+}
+
 fn release_members(
     db: &Connection,
     id: &str,
@@ -301,14 +321,9 @@ fn release_members(
     kept: &mut Vec<Member>,
     released: &BTreeSet<String>,
 ) -> Result<(), WriteError> {
-    for identity in released {
-        if db.execute(
-            "UPDATE main.held_findings SET build_ticket='',updated_at=?
-             WHERE finding_id=? AND build_ticket=? AND state IN ('filed','waived')",
-            [now, identity, id],
-        )? != 1
-        {
-            return Err(Refused(format!("{identity}: owner changed")));
+    if action != "refuse" {
+        for identity in released {
+            release_finding(db, id, now, identity)?;
         }
     }
     let count = kept.len();
@@ -319,7 +334,7 @@ fn release_members(
     let remaining: Vec<_> = kept.iter().map(|m| &m.identity).collect();
     db.execute(
         "UPDATE main.tickets SET finding_ids=?,updated_at=? WHERE id=?",
-        params![serde_json::to_string(&remaining)?, now, id],
+        params![facts::spaced_python_json(&remaining)?, now, id],
     )?;
     if action == "yield-findings" {
         trim(db, id, kept)?;
@@ -352,24 +367,26 @@ fn check_decisions(
     Ok(())
 }
 
-fn closure(
-    members: &[Member],
+pub(super) fn closure<'a>(
+    members: impl Iterator<Item = &'a str>,
     named: Vec<String>,
     paths: &BTreeMap<String, Vec<String>>,
 ) -> Result<Vec<(String, String)>, WriteError> {
     let mut index: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut members_by_id = BTreeSet::new();
     for member in members {
+        members_by_id.insert(member);
         for path in paths
-            .get(&member.identity)
+            .get(member)
             .ok_or_else(|| Refused("missing edit paths".into()))?
         {
-            index.entry(path).or_default().push(&member.identity);
+            index.entry(path).or_default().push(member);
         }
     }
     let mut queue = VecDeque::new();
     let mut seen = BTreeSet::new();
     for identity in named {
-        if !members.iter().any(|m| m.identity == identity) {
+        if !members_by_id.contains(identity.as_str()) {
             return Err(Refused(format!("unknown finding {identity}")));
         }
         if seen.insert(identity.clone()) {
@@ -407,19 +424,20 @@ fn trim(db: &Connection, id: &str, kept: &[Member]) -> Result<(), WriteError> {
     names.retain(|rule| rules.contains(rule));
     pins.retain(|rule, _| rules.contains(rule));
     db.execute("DELETE FROM main.ticket_proposals WHERE ticket=? AND proposal NOT IN (SELECT value FROM json_each(?))",params![id,serde_json::to_string(&issues)?])?;
-    let issue = if issues.contains(&primary) {
-        &primary
-    } else {
-        *issues
+    if !issues.contains(&primary) {
+        let issue = issues
             .first()
-            .ok_or_else(|| Refused(format!("{id}: missing decision")))?
-    };
+            .ok_or_else(|| Refused(format!("{id}: missing decision")))?;
+        db.execute(
+            "UPDATE main.tickets SET proposal=? WHERE id=?",
+            [issue.as_str(), id],
+        )?;
+    }
     db.execute(
-        "UPDATE main.tickets SET rules=?,rule_blobs=?,proposal=? WHERE id=?",
+        "UPDATE main.tickets SET rules=?,rule_blobs=? WHERE id=?",
         params![
-            serde_json::to_string(&names)?,
-            serde_json::to_string(&pins)?,
-            issue,
+            facts::spaced_python_json(&names)?,
+            facts::spaced_python_json(&pins)?,
             id
         ],
     )?;

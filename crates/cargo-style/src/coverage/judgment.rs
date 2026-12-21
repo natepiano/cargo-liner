@@ -1,5 +1,7 @@
 //! Find the judgment that covers a cell at the synced tip.
 
+use std::collections::BTreeMap;
+
 use super::CoverageError;
 use super::comparison::InputComparison;
 use super::comparison::JudgmentComparison;
@@ -22,7 +24,7 @@ use crate::tip_view::RepositoryTip;
 enum NonCurrentCoverage {
     Open,
     Stale,
-    AwaitingMerge,
+    AwaitingMerge(Verdict),
 }
 
 enum HistoricalCommit {
@@ -37,14 +39,16 @@ pub(super) struct CoveredTip<'a> {
 }
 
 pub(super) struct JudgmentReader<'a> {
-    covered:    CoveredTip<'a>,
-    pins:       &'a RuleSnapshot,
-    comparison: InputComparison,
+    covered:             CoveredTip<'a>,
+    pins:                &'a RuleSnapshot,
+    comparison:          InputComparison,
+    pub(super) ancestry: BTreeMap<(String, String), bool>,
 }
 
 #[derive(Clone, Copy)]
 pub(super) enum RepetitionTarget<'a> {
     Base,
+    LockedBase,
     ChangedAt {
         commit: &'a str,
         tip:    &'a RepositoryTip,
@@ -64,6 +68,7 @@ impl<'a> JudgmentReader<'a> {
             covered,
             pins,
             comparison: InputComparison::default(),
+            ancestry: BTreeMap::new(),
         }
     }
 
@@ -74,19 +79,35 @@ impl<'a> JudgmentReader<'a> {
         policy: CellJudgmentPolicy<'_>,
         path: &str,
     ) -> Result<(CellState, HeldCoverage), CoverageError> {
+        let rows = ledger.judgments(policy.identity, path)?;
+        let (state, verdict) = self.evaluate(source, policy, path, &rows, || {
+            Ok(ledger.prior_generation(policy.identity, path)?)
+        })?;
+        let held = if state == CellState::Current && verdict == Some(Verdict::Held) {
+            HeldCoverage::Current
+        } else {
+            HeldCoverage::NoCurrentHold
+        };
+        Ok((state, held))
+    }
+
+    pub(super) fn evaluate(
+        &mut self,
+        source: &mut FindingSource<'_>,
+        policy: CellJudgmentPolicy<'_>,
+        path: &str,
+        rows: &[Judgment],
+        prior: impl FnOnce() -> Result<PriorGeneration, CoverageError>,
+    ) -> Result<(CellState, Option<Verdict>), CoverageError> {
         let CellJudgmentPolicy {
             identity,
             scope,
             family,
         } = policy;
-        let rows = ledger.judgments(identity, path)?;
-        let removals = self.removals(source, &rows)?;
-        let rows = surviving_rows(source, &rows, &removals)?;
-        let mut state = if rows.is_empty()
-            && matches!(
-                ledger.prior_generation(identity, path)?,
-                PriorGeneration::InactiveJudgment
-            ) {
+        let removals = self.removals(source, rows)?;
+        let rows = surviving_rows(source, rows, &removals)?;
+        let mut state = if rows.is_empty() && matches!(prior()?, PriorGeneration::InactiveJudgment)
+        {
             NonCurrentCoverage::Stale
         } else {
             NonCurrentCoverage::Open
@@ -97,10 +118,10 @@ impl<'a> JudgmentReader<'a> {
             .map_or(DeclaredScope::Rule, |row| row.declared);
         for row in rows {
             if row.verdict == Verdict::Removed {
-                if !matches!(state, NonCurrentCoverage::AwaitingMerge)
+                if !matches!(state, NonCurrentCoverage::AwaitingMerge(_))
                     && branch_removes(source, self.covered.branch, row, path)?
                 {
-                    state = NonCurrentCoverage::AwaitingMerge;
+                    state = NonCurrentCoverage::AwaitingMerge(row.verdict);
                 }
                 continue;
             }
@@ -128,12 +149,7 @@ impl<'a> JudgmentReader<'a> {
                     family,
                 };
                 if self.comparison.matches(source, path, comparison)? {
-                    let held = if row.verdict == Verdict::Held {
-                        HeldCoverage::Current
-                    } else {
-                        HeldCoverage::NoCurrentHold
-                    };
-                    return Ok((CellState::Current, held));
+                    return Ok((CellState::Current, Some(row.verdict)));
                 }
             } else if let StyleBranch::Saved(branch) = self.covered.branch {
                 let branch = branch_commit(source, branch)?;
@@ -148,31 +164,30 @@ impl<'a> JudgmentReader<'a> {
                 };
                 if source.is_ancestor(&judged, &branch)?
                     && self.comparison.matches(source, path, comparison)?
+                    && !matches!(state, NonCurrentCoverage::AwaitingMerge(_))
                 {
-                    state = NonCurrentCoverage::AwaitingMerge;
+                    state = NonCurrentCoverage::AwaitingMerge(row.verdict);
                 }
             }
         }
-        let cell = match state {
-            NonCurrentCoverage::Open => CellState::Open,
-            NonCurrentCoverage::Stale => CellState::Stale,
-            NonCurrentCoverage::AwaitingMerge => CellState::AwaitingMerge,
-        };
-        Ok((cell, HeldCoverage::NoCurrentHold))
+        Ok(match state {
+            NonCurrentCoverage::Open => (CellState::Open, None),
+            NonCurrentCoverage::Stale => (CellState::Stale, None),
+            NonCurrentCoverage::AwaitingMerge(verdict) => (CellState::AwaitingMerge, Some(verdict)),
+        })
     }
 
     pub(super) fn repeats_at_base(
         &mut self,
-        ledger: &mut CoverageLedger<'_>,
+        rows: &[Judgment],
         source: &mut FindingSource<'_>,
         policy: CellJudgmentPolicy<'_>,
         path: &str,
         merged: &str,
         target: RepetitionTarget<'_>,
     ) -> Result<bool, CoverageError> {
-        let rows = ledger.judgments(policy.identity, path)?;
-        let removals = self.removals(source, &rows)?;
-        let rows = surviving_rows(source, &rows, &removals)?;
+        let removals = self.removals(source, rows)?;
+        let rows = surviving_rows(source, rows, &removals)?;
         let Some(first) = rows.first() else {
             return Ok(false);
         };
@@ -188,10 +203,15 @@ impl<'a> JudgmentReader<'a> {
             let HistoricalCommit::Present(judged) = historical_commit(source, &row.commit)? else {
                 return Ok(false);
             };
-            if !source.is_ancestor(&judged, self.covered.commit)?
-                || !source.is_ancestor(&judged, merged)?
-            {
-                return Ok(false);
+            for tip in [self.covered.commit, merged] {
+                let answer = source.is_ancestor(&judged, tip)?;
+                if matches!(target, RepetitionTarget::LockedBase) {
+                    self.ancestry
+                        .insert((judged.clone(), tip.to_owned()), answer);
+                }
+                if !answer {
+                    return Ok(false);
+                }
             }
             let comparison = JudgmentComparison {
                 judgment:          row,
@@ -205,7 +225,7 @@ impl<'a> JudgmentReader<'a> {
                 return Ok(false);
             }
             return match target {
-                RepetitionTarget::Base => Ok(true),
+                RepetitionTarget::Base | RepetitionTarget::LockedBase => Ok(true),
                 RepetitionTarget::ChangedAt { commit, tip } => {
                     let changed = JudgmentComparison {
                         judgment: row,
