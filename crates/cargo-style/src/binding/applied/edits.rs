@@ -98,7 +98,7 @@ fn edit_proof<'a>(
     if !own.iter().any(|edit| edit.before == scope.declaration) {
         return Err(EditRefusal);
     }
-    let comments = CommentPlan::read(before, &scope, rename).map_err(|_| EditRefusal)?;
+    let comments = CommentPlan::read(before, after, &scope, rename).map_err(|_| EditRefusal)?;
     let capture_edit = if own.iter().any(|edit| edit.form == EditForm::Capture) {
         CaptureEdit::Edited
     } else {

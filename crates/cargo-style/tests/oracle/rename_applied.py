@@ -132,6 +132,12 @@ def binding_rows(cases: Cases) -> None:
     shorthand = LOCAL.replace("consume(old)", "consume(Value { old })")
     cases.binding("shorthand expansion", shorthand, shorthand.replace("let old", "let fresh")
                   .replace("{ old }", "{ old: fresh }"), expect="unproved")
+    trigger = ("impl DispatchedTrigger {\n"
+               "    /// A watcher event is sent after the change it reports.\n"
+               "    pub(super) fn now(event: LintTriggerEvent) -> Self {\n"
+               "        Self { event, requested_at: Local::now().fixed_offset() }\n    }\n}\n")
+    dispatched = trigger.replace("now(event:", "now(lint_trigger_event:").replace("{ event,", "{ event: lint_trigger_event,")
+    cases.binding("dispatched trigger", trigger, dispatched, line=3, before="event", after="lint_trigger_event")
     collapse = LOCAL.replace("consume(old)", "consume(Value { fresh: old })")
     cases.binding("shorthand collapse", collapse, collapse.replace("let old", "let fresh")
                   .replace("fresh: old", "fresh"), expect="unproved")

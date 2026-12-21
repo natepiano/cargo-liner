@@ -111,7 +111,7 @@ pub(super) fn map_approved_renames(
     let Some(pair) = pairs.index(rename.old, rename.new) else {
         return refused(RefusalCause::EditsUnproved, rename);
     };
-    let aligned = match align_items(previous, scan, old_scope, pairs) {
+    let mut aligned = match align_items(previous, scan, old_scope, pairs) {
         Ok(alignment) => alignment,
         Err(RefusalCause::EditsUnproved) => {
             let cause = match attempt {
@@ -122,6 +122,12 @@ pub(super) fn map_approved_renames(
         },
         Err(cause) => return refused(cause, rename),
     };
+    // Map a shorthand binding to its value. The token alignment maps it to the field.
+    for edit in &aligned.alignment.edits {
+        if edit.form == EditForm::Shorthand && previous.shorthand(aligned.old_start + edit.before) {
+            aligned.alignment.locations[edit.before] = Some(edit.after);
+        }
+    }
     let Some(current_index) = aligned
         .alignment
         .locations
@@ -493,12 +499,15 @@ fn replacements(
                     ));
                 }
             }
-        } else if edit.form == EditForm::Name
-            && previous.name_word(before)
-            && scan.name_word(after)
-            && !previous.shorthand(before)
+        } else if scan.name_word(after)
             && !scan.shorthand(after)
+            && match edit.form {
+                EditForm::Shorthand => previous.shorthand(before),
+                EditForm::Name => previous.name_word(before) && !previous.shorthand(before),
+                EditForm::Capture => false,
+            }
         {
+            // Restore only the value so the declaration keeps its token index.
             replacements.insert((start, scan.token_end(after)));
         } else {
             return Err(RefusalCause::EditsUnproved);
