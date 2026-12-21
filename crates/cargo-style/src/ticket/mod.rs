@@ -2,6 +2,7 @@
 
 mod assignment;
 mod build;
+mod build_marks;
 mod bulk;
 mod candidates;
 mod create;

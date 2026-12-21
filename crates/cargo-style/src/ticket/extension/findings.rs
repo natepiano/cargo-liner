@@ -6,11 +6,35 @@ use rusqlite::params;
 use serde_json::Value;
 use serde_json::json;
 
+use super::build_marks::Marks;
 use super::store::WriteError;
 use super::store::WriteError::Refused;
 
 pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value, WriteError> {
     match action {
+        "decide-finding-marks" => {
+            let [marks]: [Marks; 1] = serde_json::from_str(input)?;
+            let effects = marks
+                .effects(db)
+                .map_err(|error| Refused(error.to_string()))?;
+            Ok(json!({"effects":effects}))
+        },
+        "decide-finding-open-build" => {
+            let [id, ticket]: [String; 2] = serde_json::from_str(input)?;
+            refuse_build(db, &id, &ticket)?;
+            Ok(Value::Null)
+        },
+        "decide-finding-links" => {
+            let [id, ticket]: [String; 2] = serde_json::from_str(input)?;
+            let mut query = db.prepare("SELECT id,state,checkpoint FROM main.tickets
+                WHERE id=? OR EXISTS(SELECT 1 FROM json_each(finding_ids) WHERE value=?) ORDER BY id")?;
+            let links = query
+                .query_map([ticket, id], |row| {
+                    Ok([row.get::<_, String>(0)?, row.get(1)?, row.get(2)?])
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(json!(links))
+        },
         "decide-finding-hold" => hold(db, input),
         "decide-finding-newest" => newest(db, input),
         "decide-finding-remaining" | "decide-finding-decline" => decline(db, action, input),
@@ -112,7 +136,10 @@ pub(super) enum HeldSelection {
 // Keep the projection in HeldFindingRow order.
 pub(super) fn held_rows(db: &Connection, selection: HeldSelection) -> Result<Value, WriteError> {
     let (filter, key) = match selection {
-        HeldSelection::Proposal(path) => ("WHERE h.proposal=? ORDER BY h.created_at,h.finding_id", path),
+        HeldSelection::Proposal(path) => (
+            "WHERE h.proposal=? ORDER BY h.created_at,h.finding_id",
+            path,
+        ),
         HeldSelection::Reservation(ids) => (
             "JOIN json_each(?) j ON h.finding_id=j.value ORDER BY j.key",
             serde_json::to_string(&ids)?,

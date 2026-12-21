@@ -3,6 +3,8 @@
 #[path = "../assignment.rs"]
 mod assignment;
 mod berth;
+#[path = "../build_marks.rs"]
+mod build_marks;
 mod candidates;
 #[path = "../../coverage/refill.rs"]
 mod cells;
