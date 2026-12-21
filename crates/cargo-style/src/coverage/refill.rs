@@ -283,6 +283,7 @@ fn finish(db: &Connection, domain: Domain) -> Result<(), WriteError> {
 
 #[derive(Deserialize)]
 struct LockedCell {
+    base:    String,
     cell:    BTreeMap<String, Value>,
     ids:     Vec<i64>,
     verdict: String,
@@ -297,12 +298,16 @@ impl LockedCell {
             &values["path"],
             "synced",
         ))?)?;
-        // Only the locked reader can prove these inputs. Other readers must check their own
-        // identity.
+        // Cells without judgments have no other inputs. History needs a separate proof.
+        let identity = if self.ids.is_empty() {
+            self.base
+        } else {
+            format!("locked:{tip}")
+        };
         values.insert("consumer_key".into(), json!(key));
         values.insert("catalog".into(), json!(catalog));
         values.insert("view".into(), json!("synced"));
-        values.insert("input_identity".into(), json!(format!("locked:{tip}")));
+        values.insert("input_identity".into(), json!(identity));
         values.insert("objects".into(), json!("[]"));
         values.insert("tip_reads".into(), json!(""));
         values.insert("dirty_version".into(), json!(0));
