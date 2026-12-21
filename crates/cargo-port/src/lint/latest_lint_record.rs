@@ -17,6 +17,16 @@ pub(super) enum LatestLintRecord {
     Unavailable,
 }
 
+pub(super) fn write_latest_under(
+    cache_root: &Path,
+    project_root: &Path,
+    run: &LintRun,
+) -> io::Result<()> {
+    let json = serde_json::to_vec_pretty(run)
+        .map_err(|err| io::Error::new(ErrorKind::InvalidData, err))?;
+    write_latest_bytes_under(cache_root, project_root, &json)
+}
+
 pub(super) fn write_latest_bytes_under(
     cache_root: &Path,
     project_root: &Path,

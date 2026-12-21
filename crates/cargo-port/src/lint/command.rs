@@ -86,12 +86,12 @@ impl LintCommand {
             status:      LintCommandStatus::Pending,
             duration_ms: LintCommandDuration::NotRecorded,
             exit_code:   LintCommandExitCode::NotRecorded,
-            log_file:    format!("{log_name}-latest.log"),
+            log_file:    rolling_log_file_name(&log_name),
         }
     }
 
-    pub(super) fn log_name(name: &str, index: usize) -> String {
-        command_log_name(CommandLabel::from(name), index)
+    pub(super) fn rolling_log_file_name(name: &str, index: usize) -> String {
+        rolling_log_file_name(&command_log_name(CommandLabel::from(name), index))
     }
 
     pub(super) const fn record_completion(
@@ -117,7 +117,7 @@ impl LintCommand {
             status: LintCommandStatus::Failed,
             duration_ms: duration,
             exit_code,
-            log_file: format!("{ENV_PROBE_NAME}-latest.log"),
+            log_file: rolling_log_file_name(ENV_PROBE_NAME),
         }
     }
 
@@ -159,6 +159,8 @@ fn command_log_name(label: CommandLabel<'_>, index: usize) -> String {
         sanitized
     }
 }
+
+fn rolling_log_file_name(log_name: &str) -> String { format!("{log_name}-latest.log") }
 
 #[cfg(test)]
 mod tests {

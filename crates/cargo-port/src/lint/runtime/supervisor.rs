@@ -77,6 +77,7 @@ use crate::lint::constants::RUNTIME_TEST_DELETE_DEBOUNCE;
 use crate::lint::constants::RUNTIME_TEST_IDLE;
 #[cfg(test)]
 use crate::lint::constants::RUNTIME_TEST_STOP_POLL;
+use crate::lint::latest_status;
 use crate::lint::run_lock;
 use crate::lint::run_lock::LintRunExclusion;
 use crate::lint::run_lock::RunLockAttempt;
@@ -413,7 +414,7 @@ impl WorkerContext {
     /// waiting for it. Nothing is published unless `latest.json` reads as
     /// `Running`.
     fn publish_foreign_run(&self, origin: LintRunOrigin) {
-        let status = status::read_status_under(&self.cache_root, &self.project_root);
+        let status = latest_status::read_status_under(&self.cache_root, &self.project_root);
         if matches!(status, LintStatus::Running(..)) {
             publish_status(
                 &self.status_cache,
@@ -685,10 +686,7 @@ fn sync_persisted_project_pauses<'a>(
         })
         .cloned()
         .collect();
-    let Ok(mut paused_projects) = pause_state.paused_projects.lock() else {
-        return;
-    };
-    *paused_projects = persisted_pauses;
+    pause_state.replace_persisted_pauses(persisted_pauses);
 }
 
 /// Refresh one persisted project pause before its newly discovered worker can
@@ -999,8 +997,8 @@ mod tests {
     use crate::lint::StartupLintRequestTime;
     use crate::lint::constants::DEFER_EXIT_CODE;
     use crate::lint::history;
+    use crate::lint::latest_lint_record::write_latest_under;
     use crate::lint::run_lock::HeldRunLock;
-    use crate::lint::runtime;
     use crate::lint::trigger::LintEventKind::CreateOrModify;
     use crate::lint::trigger::LintEventKind::Remove;
     use crate::lint::trigger::LintTriggerKind::RustSource;
@@ -1313,7 +1311,7 @@ mod tests {
         else {
             panic!("lock is free");
         };
-        runtime::write_latest_under(
+        write_latest_under(
             cache_root.as_path(),
             project_root,
             &foreign_run(LintRunStatus::Running, foreign_started_at),
@@ -1343,7 +1341,7 @@ mod tests {
             source_trigger,
         );
 
-        runtime::write_latest_under(
+        write_latest_under(
             cache_root.as_path(),
             project_dir.path(),
             &foreign_run(LintRunStatus::Passed, Local::now().fixed_offset()),
@@ -1377,7 +1375,7 @@ mod tests {
             source_trigger,
         );
 
-        runtime::write_latest_under(
+        write_latest_under(
             cache_root.as_path(),
             project_dir.path(),
             &foreign_run(LintRunStatus::Passed, foreign_started_at),
@@ -1423,7 +1421,7 @@ mod tests {
             },
         );
 
-        runtime::write_latest_under(
+        write_latest_under(
             cache_root.as_path(),
             project_dir.path(),
             &foreign_run(LintRunStatus::Passed, foreign_started_at),
@@ -1451,7 +1449,7 @@ mod tests {
         let (project_dir, _cache_dir, cargo_port_config) = single_project_fixture();
         let cache_root = paths::lint_runs_root_for(&cargo_port_config);
         let prior_started_at = Local::now().fixed_offset() - chrono::Duration::seconds(5);
-        runtime::write_latest_under(
+        write_latest_under(
             cache_root.as_path(),
             project_dir.path(),
             &foreign_run(LintRunStatus::Passed, prior_started_at),
@@ -1543,7 +1541,7 @@ mod tests {
         // a held `HeldRunLock` to model a previous process exiting mid-run.
         let (project_dir, _cache_dir, cargo_port_config) = single_project_fixture();
         let cache_root = paths::lint_runs_root_for(&cargo_port_config);
-        runtime::write_latest_under(
+        write_latest_under(
             cache_root.as_path(),
             project_dir.path(),
             &foreign_run(
@@ -1757,7 +1755,7 @@ mod tests {
             commands:      Vec::new(),
             archive_bytes: 0,
         };
-        runtime::write_latest_under(cache_root.as_path(), project_dir.path(), &cached_run)
+        write_latest_under(cache_root.as_path(), project_dir.path(), &cached_run)
             .expect("write cached latest");
 
         let (background_tx, background_rx) = channel::unbounded();

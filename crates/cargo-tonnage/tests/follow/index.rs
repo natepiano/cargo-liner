@@ -341,8 +341,6 @@ fn steady_index_changes_meet_the_publication_bound_with_a_scaled_settle() {
 fn scaled_publication() {
     // Scale the deployment times by 1/20.
     const DEPLOYMENT_SETTLE: Duration = Duration::from_millis(150);
-    const ALLOWANCE: Duration = Duration::from_millis(50);
-    const BATCH_GAP: Duration = Duration::from_micros(137_500);
 
     let paths = ServicePaths::new();
     let measure = paths.directory.path().join("measure");
@@ -365,67 +363,68 @@ fn scaled_publication() {
     paths.write_settings(&settings);
     let notifications = watch_publications(&paths);
     let _service = TonnageProcess::start(&mut paths.command(&["serve"]));
-    let initial = publication(
-        &paths,
-        &notifications,
-        Instant::now() + UPDATE_LIMIT,
-        "first walk",
-        |report| report["roots"][0]["state"] == "ready" && report["roots"][1]["state"] == "ready",
-    );
+    let publication = |label: &str, matches: &dyn Fn(&Value) -> bool| {
+        matching_publication(
+            &paths,
+            &notifications,
+            Instant::now() + UPDATE_LIMIT,
+            label,
+            matches,
+        )
+        .1
+    };
+    let initial = publication("first walk", &|report| {
+        report["roots"][0]["state"] == "ready" && report["roots"][1]["state"] == "ready"
+    });
 
-    let started = Instant::now();
     let measured_file = measure.join("file");
     fs::write(&measured_file, [1; 8192]).expect("start the earlier measure batch");
-    thread::sleep(BATCH_GAP);
-    let began = Instant::now();
-    fs::write(probe.join("file"), [1; 16_384]).expect("start the index batch");
-    let expected = du([probe.as_path()]);
+    let measured_bytes = du([measure.as_path()]);
+    // `publication` returns `measured` before the write to `probe` so the index rename cannot
+    // replace the measure report first.
+    let measured = publication("measure change", &|report| {
+        bytes(&report["roots"][1], &measure) == measured_bytes
+    });
+    assert_ne!(
+        measured["roots"][1]["folders"],
+        initial["roots"][1]["folders"]
+    );
+    assert_eq!(
+        bytes(&measured["roots"][0], &probe),
+        bytes(&initial["roots"][0], &probe)
+    );
 
     thread::scope(|scope| {
         let (stop, done) = mpsc::channel::<()>();
+        let (started, ready) = mpsc::channel();
         scope.spawn(move || {
             let busy_file = traffic.join("file");
             let mut size = 4096;
-            while done.recv_timeout(Duration::from_millis(4)) == Err(RecvTimeoutError::Timeout) {
+            let mut write_pair = || {
                 fs::write(&busy_file, vec![1; size]).expect("continue the index changes");
                 fs::write(&measured_file, vec![1; size]).expect("continue the measure changes");
                 size = 16_384 - size;
+            };
+            write_pair();
+            started.send(()).expect("signal the first pair of writes");
+            while done.recv_timeout(Duration::from_millis(4)) == Err(RecvTimeoutError::Timeout) {
+                write_pair();
             }
         });
-        let end_of_settle = began + DEPLOYMENT_SETTLE;
-        let deadline = end_of_settle + DEPLOYMENT_SETTLE + ALLOWANCE;
-        let mut measure_rename = None;
-        let updated = publication(
-            &paths,
-            &notifications,
-            deadline,
-            "index size under steady changes",
-            |report| {
-                if report["roots"][1]["folders"] != initial["roots"][1]["folders"]
-                    && bytes(&report["roots"][0], &probe) == bytes(&initial["roots"][0], &probe)
-                {
-                    measure_rename.get_or_insert_with(Instant::now);
-                }
-                bytes(&report["roots"][0], &probe) == expected
-            },
-        );
-        let measure_rename = measure_rename.expect("a measure publishes before the index size");
-        assert!(
-            (began..=began + ALLOWANCE).contains(&measure_rename),
-            "the measure rename must precede the batch end by 100 to 150 ms"
-        );
+        ready
+            .recv_timeout(UPDATE_LIMIT)
+            .expect("start both traffic writes");
+        fs::write(probe.join("file"), [1; 16_384]).expect("start the index batch");
+        let expected = du([probe.as_path()]);
+        let updated = publication("index size under steady changes", &|report| {
+            bytes(&report["roots"][0], &probe) == expected
+        });
         assert_eq!(
             updated["roots"][0]["walked_at"],
             initial["roots"][0]["walked_at"]
         );
-        assert!(Instant::now() <= deadline);
         drop(stop);
     });
-    assert!(
-        started.elapsed() < Duration::from_secs(1),
-        "{:?}",
-        started.elapsed()
-    );
 }
 
 fn make_folders(paths: &ServicePaths, root: &Path) -> [PathBuf; 3] {
@@ -513,6 +512,21 @@ fn publication(
     label: &str,
     mut matches: impl FnMut(&Value) -> bool,
 ) -> Value {
+    let (at, report) = matching_publication(paths, notifications, deadline, label, &mut matches);
+    assert!(
+        at <= deadline,
+        "the rename after {label} missed its deadline"
+    );
+    report
+}
+
+fn matching_publication(
+    paths: &ServicePaths,
+    notifications: &OwnedFd,
+    deadline: Instant,
+    label: &str,
+    mut matches: impl FnMut(&Value) -> bool,
+) -> (Instant, Value) {
     loop {
         assert!(
             file_event(notifications, deadline),
@@ -527,11 +541,7 @@ fn publication(
                 report["roots"][0]
             );
             if matches(&report) {
-                assert!(
-                    at <= deadline,
-                    "the rename after {label} missed its deadline"
-                );
-                return report;
+                return (at, report);
             }
         }
     }

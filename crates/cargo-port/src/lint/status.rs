@@ -1,18 +1,10 @@
 use std::cmp::Ordering;
-use std::path::Path;
 
 use chrono::DateTime;
 use chrono::FixedOffset;
 use chrono::Utc;
 
-use super::latest_lint_record;
-use super::latest_lint_record::LatestLintRecord;
-use super::paths;
 use super::run::LintRun;
-#[cfg(test)]
-use super::run::LintRunDuration;
-#[cfg(test)]
-use super::run::LintRunFinishTime;
 use super::run::LintRunStatus;
 use super::run::LintRunTimestamp;
 use crate::config;
@@ -29,21 +21,6 @@ pub enum LintRunPhase {
     #[default]
     Executing,
     Blocked,
-}
-
-/// Display-agnostic discriminant of [`LintStatus`]. The TUI integration
-/// layer (`crate::tui::integration::lint_display`) maps this to the
-/// concrete `tui_pane::Icon` used at render time, keeping `lint/` free
-/// of UI-framework imports.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LintStatusKind {
-    Running(LintRunPhase),
-    Passed,
-    Failed,
-    EnvUnavailable,
-    Stale,
-    Waiting,
-    NoLog,
 }
 
 /// Lint status derived from the latest lint run record.
@@ -128,15 +105,19 @@ impl LintStatus {
     }
 }
 
-pub fn read_status_under(cache_root: &Path, project_root: &Path) -> LintStatus {
-    read_status_from_path(&paths::latest_path_under(cache_root, project_root))
-}
-
-fn read_status_from_path(path: &Path) -> LintStatus {
-    match latest_lint_record::read_latest_file(path) {
-        LatestLintRecord::Readable(run) => parse_run(&run),
-        LatestLintRecord::Unavailable => LintStatus::NoLog,
-    }
+/// Display-agnostic discriminant of [`LintStatus`]. The TUI integration
+/// layer (`crate::tui::integration::lint_display`) maps this to the
+/// concrete `tui_pane::Icon` used at render time, keeping `lint/` free
+/// of UI-framework imports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LintStatusKind {
+    Running(LintRunPhase),
+    Passed,
+    Failed,
+    EnvUnavailable,
+    Stale,
+    Waiting,
+    NoLog,
 }
 
 pub(super) fn parse_run(run: &LintRun) -> LintStatus {
@@ -176,44 +157,34 @@ mod tests {
     use chrono::Utc;
 
     use super::*;
-    use crate::lint::CacheRetentionLimit;
-    use crate::lint::history;
-    use crate::lint::runtime;
-
-    fn run(status: LintRunStatus) -> LintRun {
-        LintRun {
-            run_id: "run-1".to_string(),
-            started_at: "2026-03-30T14:22:01-05:00".to_string(),
-            finished_at: LintRunFinishTime::Recorded("2026-03-30T14:22:18-05:00".to_string()),
-            duration_ms: LintRunDuration::MeasuredMilliseconds(17_000),
-            status,
-            commands: Vec::new(),
-            archive_bytes: 0,
-        }
-    }
+    use crate::lint::LintRunFinishTime;
+    use crate::lint::support;
 
     #[test]
     fn parse_run_cases() {
-        let mut running = run(LintRunStatus::Running);
+        let mut running = support::run(LintRunStatus::Running);
         running.started_at = Utc::now().format("%+").to_string();
         running.finished_at = LintRunFinishTime::NotRecorded;
 
-        let mut stale = run(LintRunStatus::Running);
+        let mut stale = support::run(LintRunStatus::Running);
         stale.started_at = "2020-01-01T00:00:00+00:00".to_string();
         stale.finished_at = LintRunFinishTime::NotRecorded;
 
-        let mut garbage = run(LintRunStatus::Passed);
+        let mut garbage = support::run(LintRunStatus::Passed);
         garbage.started_at = "not a valid timestamp".to_string();
         garbage.finished_at = LintRunFinishTime::Recorded("not a valid timestamp".to_string());
 
-        let mut empty = run(LintRunStatus::Passed);
+        let mut empty = support::run(LintRunStatus::Passed);
         empty.started_at.clear();
         empty.finished_at = LintRunFinishTime::NotRecorded;
 
         let cases = [
-            ("passed", run(LintRunStatus::Passed)),
-            ("failed", run(LintRunStatus::Failed)),
-            ("env_unavailable", run(LintRunStatus::EnvUnavailable)),
+            ("passed", support::run(LintRunStatus::Passed)),
+            ("failed", support::run(LintRunStatus::Failed)),
+            (
+                "env_unavailable",
+                support::run(LintRunStatus::EnvUnavailable),
+            ),
             ("running", running),
             ("stale", stale),
             ("garbage", garbage),
@@ -285,47 +256,5 @@ mod tests {
         let newer = DateTime::parse_from_rfc3339("2026-03-30T15:22:18-05:00").expect("newer");
         let status = LintStatus::aggregate([LintStatus::Passed(older), LintStatus::Passed(newer)]);
         assert_eq!(status, LintStatus::Passed(newer));
-    }
-
-    fn write_latest(cache_root: &Path, project_root: &Path, run: &LintRun) {
-        runtime::write_latest_under(cache_root, project_root, run).expect("write latest");
-    }
-
-    #[test]
-    fn read_status_reads_latest_and_reports_missing_log() {
-        let cache_dir = tempfile::tempdir().expect("tempdir");
-        let dir = tempfile::tempdir().expect("tempdir");
-        write_latest(cache_dir.path(), dir.path(), &run(LintRunStatus::Passed));
-        assert!(matches!(
-            read_status_under(cache_dir.path(), dir.path()),
-            LintStatus::Passed(_)
-        ));
-
-        let missing = tempfile::tempdir().expect("tempdir");
-        assert!(matches!(
-            read_status_under(cache_dir.path(), missing.path()),
-            LintStatus::NoLog
-        ));
-    }
-
-    #[test]
-    fn read_status_uses_latest_over_history() {
-        let cache_dir = tempfile::tempdir().expect("tempdir");
-        let dir = tempfile::tempdir().expect("tempdir");
-        history::append_history_under(
-            cache_dir.path(),
-            dir.path(),
-            &run(LintRunStatus::Failed),
-            CacheRetentionLimit::Unlimited,
-        )
-        .expect("append history");
-        write_latest(cache_dir.path(), dir.path(), &run(LintRunStatus::Passed));
-        assert!(
-            matches!(
-                read_status_under(cache_dir.path(), dir.path()),
-                LintStatus::Passed(_)
-            ),
-            "should read latest.json, not older history"
-        );
     }
 }

@@ -218,8 +218,8 @@ impl Desktop {
         let padding = (frame.size.0 - text_area.0) / 2.0;
         let left = frame.origin.0 - self.origin.0 + padding;
         let top = frame.origin.1 - self.origin.1 + (frame.size.1 - text_area.1 - padding).max(0.0);
-        let column = cell_index(left / self.cell.0)?;
-        let row = cell_index(top / self.cell.1)?;
+        let column = cell_index(left / self.cell.0).ok()?;
+        let row = cell_index(top / self.cell.1).ok()?;
         Some(Placement { column, row })
     }
 

@@ -4,6 +4,7 @@ use std::fs::File;
 use std::io;
 use std::io::BufRead;
 use std::io::BufReader;
+use std::io::Write;
 use std::path::Path;
 
 use tui_pane::file_size_or_zero;
@@ -11,7 +12,6 @@ use tui_pane::total_bytes_under;
 
 use super::prunable_run;
 use crate::lint::cache_size_index;
-use crate::lint::history_file;
 use crate::lint::run::LintRun;
 use crate::lint::run::LintRunTimestamp;
 use crate::project::AbsolutePath;
@@ -151,7 +151,7 @@ pub(super) fn prune_runs_under(
         // Subtract `file_before - file_after` after `rewrite_history_file` from
         // `total_bytes` to account for deleted history lines.
         let file_before = file_size_or_zero(history_path.as_path());
-        history_file::rewrite_history_file(history_path, &kept)?;
+        rewrite_history_file(history_path, &kept)?;
         let file_after = file_size_or_zero(history_path.as_path());
         total_bytes = total_bytes.saturating_sub(file_before.saturating_sub(file_after));
     }
@@ -163,6 +163,27 @@ pub(super) fn prune_runs_under(
     })
 }
 
+fn rewrite_history_file(path: &Path, kept_indices: &[usize]) -> io::Result<()> {
+    if kept_indices.is_empty() {
+        match std::fs::remove_file(path) {
+            Ok(()) | Err(_) => return Ok(()),
+        }
+    }
+
+    let file = File::open(path)?;
+    let reader = BufReader::new(file);
+    let all_lines: Vec<String> = reader.lines().map_while(Result::ok).collect();
+
+    let tmp_path = path.with_extension("jsonl.tmp");
+    let mut output_file = File::create(&tmp_path)?;
+    for &index in kept_indices {
+        if let Some(line) = all_lines.get(index) {
+            writeln!(output_file, "{line}")?;
+        }
+    }
+    std::fs::rename(tmp_path, path)
+}
+
 #[cfg(test)]
 #[expect(clippy::expect_used, reason = "history test operations must succeed")]
 mod tests {
@@ -171,6 +192,7 @@ mod tests {
     use crate::lint::history::archive;
     use crate::lint::history::records;
     use crate::lint::paths;
+    use crate::lint::run::run_with_commands;
 
     fn archive_run_with_logs(
         cache_root: &Path,
@@ -179,7 +201,7 @@ mod tests {
         started_at: &str,
         content: &str,
     ) -> LintRun {
-        let run = archive::run_with_commands(run_id, started_at);
+        let run = run_with_commands(run_id, started_at);
         archive::write_fake_logs(cache_root, project_root, content);
         archive::archive_run_output(cache_root, project_root, &run).expect("archive run")
     }
