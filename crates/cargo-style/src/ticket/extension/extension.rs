@@ -26,6 +26,8 @@ mod held;
 mod judgment;
 #[path = "../../facts/lines.rs"]
 mod lines;
+#[path = "../listing.rs"]
+mod listing;
 #[path = "../maintenance.rs"]
 mod maintenance;
 #[path = "../merge.rs"]

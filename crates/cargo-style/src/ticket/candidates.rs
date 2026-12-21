@@ -8,10 +8,10 @@ use std::path::PathBuf;
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
 use serde::Deserialize;
-use serde::Serialize;
 use serde_json::Value;
 use serde_json::json;
 
+use super::listing::Observation;
 use crate::finding_source::CommitResolution;
 use crate::finding_source::FindingSource;
 use crate::ledger_read::LedgerRevision;
@@ -41,15 +41,6 @@ pub(super) enum Candidates {
         current:  Observation,
         previous: Option<Observation>,
     },
-}
-
-#[derive(Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Observation {
-    commit:     String,
-    catalog:    String,
-    pins:       BTreeSet<(String, String)>,
-    regex_tool: String,
 }
 
 impl Candidates {
@@ -159,26 +150,8 @@ impl Observation {
         checkout: &Path,
         previous: Option<&Self>,
     ) -> Result<Value, Box<dyn Error>> {
-        let mut query = db.prepare("SELECT rule,rule_blob FROM listed_rules WHERE tip=?")?;
-        let markers = query
-            .query_map([&self.commit], |row| Ok((row.get(0)?, row.get(1)?)))?
-            .collect::<Result<BTreeSet<_>, _>>()?;
-        if markers.is_empty() && self.pins.is_empty() {
-            return Ok(json!({"status":"empty","observation":previous}));
-        }
-        if markers == self.pins {
-            if previous == Some(self) {
-                return Ok(json!({"status":"matching","observation":self}));
-            }
-            if previous.is_none()
-                && !db.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM refill_candidates WHERE catalog=?)",
-                    [&self.catalog],
-                    |row| row.get::<_, bool>(0),
-                )?
-            {
-                return Ok(json!({"status":"legacy","observation":self}));
-            }
+        if let Some(reply) = self.retained(db, previous)? {
+            return Ok(reply);
         }
         let catalog = Catalog::read(checkout)?;
         let mut source = FindingSource::open(repo)?;
