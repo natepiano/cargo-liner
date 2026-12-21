@@ -36,12 +36,17 @@ use super::ledger::Judgment;
 use super::ledger::PriorGeneration;
 use super::ledger::StyleBranch;
 use super::ledger::Verdict;
+use crate::finding_anchor::FindingAnchor;
 use crate::finding_source::CommitResolution;
 use crate::finding_source::FindingSource;
 use crate::finding_source::FindingSourceFailure;
 use crate::ledger_read;
+use crate::ledger_read::AnchorEvidence;
+use crate::ledger_read::HeldAnchor;
 use crate::ledger_read::LedgerRevision;
 use crate::rule_snapshot;
+use crate::rule_snapshot::PinComparison;
+use crate::rule_snapshot::RuleFamily;
 use crate::rule_snapshot::RuleSnapshot;
 use crate::site_ledger::InputScope;
 use crate::site_ledger::ReadScope;
@@ -65,6 +70,7 @@ pub(crate) struct TicketCoverage {
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Selection {
+    Holdings(Holdings),
     History {
         history: LockedHistory,
         query:   HistoryQuery,
@@ -139,6 +145,9 @@ struct StoredReport {
 #[derive(Serialize)]
 #[serde(untagged)]
 enum TicketResult {
+    Conflicts {
+        conflicts: Vec<String>,
+    },
     LockedBase {
         repeated: Vec<usize>,
         ancestry: Vec<((String, String), bool)>,
@@ -198,6 +207,12 @@ impl TicketCoverage {
         ))?;
         let mut source = stage_times::during!(Stage::Git, || FindingSource::open(&self.repo))?;
         let selection = match &self.selection {
+            Selection::Holdings(holdings) => {
+                return stage_times::during!(Stage::Selection, || Ok(TicketReply::Inputs {
+                    result: holdings.evaluate(&mut source, &native)?,
+                    rules:  native.rules().map(Rule::catalog_entry).collect(),
+                }));
+            },
             Selection::Ledger(selection) => selection,
             Selection::History { history, query } => {
                 return stage_times::during!(Stage::Selection, || {
@@ -681,5 +696,150 @@ impl LockedHistory {
                 ancestry: reader.ancestry.into_iter().collect(),
             },
         })
+    }
+}
+
+#[derive(Deserialize)]
+struct Holdings {
+    commit:   String,
+    rule:     String,
+    path:     String,
+    pin:      String,
+    findings: Vec<LiveFinding>,
+}
+
+#[derive(Deserialize)]
+struct LiveFinding {
+    id:         String,
+    path:       String,
+    line:       usize,
+    text:       String,
+    pin:        String,
+    followed:   String,
+    anchor:     String,
+    checkpoint: String,
+    base:       String,
+    rows:       Vec<Judgment>,
+}
+
+impl LiveFinding {
+    fn coordinate(&self) -> HeldAnchor {
+        let evidence = if !self.followed.is_empty() {
+            AnchorEvidence::Followed(self.followed.clone())
+        } else if !self.anchor.is_empty() {
+            AnchorEvidence::Recorded(self.anchor.clone())
+        } else {
+            AnchorEvidence::judging(self.checkpoint.clone(), self.base.clone())
+        };
+        HeldAnchor {
+            path: self.path.clone(),
+            line: self.line,
+            text: self.text.clone(),
+            evidence,
+        }
+    }
+}
+
+impl Holdings {
+    fn evaluate(
+        &self,
+        source: &mut FindingSource<'_>,
+        catalog: &Catalog,
+    ) -> Result<TicketResult, CoverageError> {
+        let rule = component(catalog, &self.rule)
+            .ok_or_else(|| CoverageError::UnknownRule(self.rule.clone()))?;
+        let mut history = HashSet::from([self.pin.clone()]);
+        for finding in &self.findings {
+            history.insert(finding.pin.clone());
+            history.extend(finding.rows.iter().map(|row| row.pin.clone()));
+        }
+        let pins = RuleSnapshot::from_catalog(
+            catalog,
+            &HashMap::from([(
+                rule_snapshot::base_rule(&self.rule).to_owned(),
+                history.into_iter().collect(),
+            )]),
+        );
+        let tip = source.tip(&self.commit)?;
+        let scope = cell_scope(&rule, &self.path, &tip);
+        let mut comparison = InputComparison::default();
+        let mut conflicts = Vec::new();
+        for finding in &self.findings {
+            if !matches!(
+                pins.compares_pins(&self.rule, &self.pin, &finding.pin)?,
+                PinComparison::Matches
+            ) {
+                continue;
+            }
+            let mut selected = None;
+            for row in &finding.rows {
+                if matches!(
+                    pins.compares_pins(&self.rule, &finding.pin, &row.pin)?,
+                    PinComparison::Matches
+                ) {
+                    selected = Some(row);
+                    break;
+                }
+            }
+            let same = if let Some(row) = selected {
+                let input = JudgmentComparison {
+                    judgment: row,
+                    historical_commit: &row.commit,
+                    covered_commit: &self.commit,
+                    tip: &tip,
+                    scope,
+                    family: RuleFamily::Unspecified,
+                };
+                match comparison.matches(source, &self.path, input) {
+                    Ok(value) => value,
+                    Err(CoverageError::Source(error)) => {
+                        if matches!(
+                            source.resolve_commit(&row.commit)?,
+                            CommitResolution::Resolved(_)
+                        ) {
+                            return Err(error.into());
+                        }
+                        false
+                    },
+                    Err(_) => false,
+                }
+            } else {
+                let FindingAnchor::Anchored(anchor) =
+                    FindingAnchor::prove(&finding.coordinate(), source)?
+                else {
+                    continue;
+                };
+                let original = source.tip(&anchor.commit)?;
+                let owner = if rule.policy.tier == Tier::D
+                    && rule.policy.input_scope == RuleInputScope::Manifest
+                {
+                    original.crate_of(&anchor.path)
+                } else {
+                    &anchor.path
+                };
+                if owner != self.path {
+                    continue;
+                }
+                let before = comparison.checkpoint(
+                    &anchor.commit,
+                    &original,
+                    &self.path,
+                    scope,
+                    &ReadScope::Inferred,
+                )?;
+                let now = comparison.checkpoint(
+                    &self.commit,
+                    &tip,
+                    &self.path,
+                    scope,
+                    &ReadScope::Inferred,
+                )?;
+                matches!((before,now),(InputFingerprint::Read(a),InputFingerprint::Read(b)) if a==b)
+            };
+            if same {
+                conflicts.push(finding.id.clone());
+            }
+        }
+        Ok(TicketResult::Conflicts { conflicts })
     }
 }

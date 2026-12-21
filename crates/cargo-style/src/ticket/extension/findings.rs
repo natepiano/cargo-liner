@@ -1,7 +1,5 @@
 //! Choose a finding from the rows visible to the ticket writer.
 
-use std::collections::HashMap;
-
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
 use rusqlite::params;
@@ -95,13 +93,7 @@ fn cell(db: &Connection, input: &str) -> Result<Value, WriteError> {
     let mut selected = Vec::new();
     while let Some(row) = rows.next()? {
         let site: String = row.get(1)?;
-        let owner = crates.as_ref().map_or(site.as_str(), |dirs| {
-            dirs.iter()
-                .map(String::as_str)
-                .find(|dir| super::paths::under(&site, dir))
-                .unwrap_or(".")
-        });
-        if owner == path {
+        if owner(&site, crates.as_deref()) == path {
             selected.push([row.get::<_, String>(0)?, row.get::<_, String>(2)?]);
         }
     }
@@ -299,8 +291,12 @@ fn decline(db: &Connection, input: &str) -> Result<Value, WriteError> {
             return Err(Refused(format!("{id}: finding already {state}")));
         }
         let pin: String = row.get(3)?;
-        let data = newest.query_row([&rule, &path], |r| r.get::<_, String>(0)).optional()?;
-        judgments.push(serde_json::from_str::<Value>(data.as_deref().unwrap_or("null"))?);
+        let data = newest
+            .query_row([&rule, &path], |r| r.get::<_, String>(0))
+            .optional()?;
+        judgments.push(serde_json::from_str::<Value>(
+            data.as_deref().unwrap_or("null"),
+        )?);
         findings.push([id, rule, path, pin]);
     }
     Ok(json!({"findings": findings, "judgments": judgments, "remaining": remaining}))
@@ -382,45 +378,49 @@ fn waiver(db: &Connection, action: &str, input: &str) -> Result<Value, WriteErro
     }
 }
 
-// Select the most specific holding judgment. Keep the newest row for equal paths.
+// Read all candidate judgments in order of specificity on the caller connection.
 fn holding_inputs(db: &Connection, input: &str) -> Result<Value, WriteError> {
-    let (rule, ids, identities, compared): (String, Vec<String>, HashMap<String, String>, String) =
-        serde_json::from_str(input)?;
-    let same = |left: &str, right: &str| {
-        identities
-            .get(left)
-            .is_some_and(|text| !text.is_empty() && Some(text) == identities.get(right))
-    };
-    let mut findings=db.prepare("SELECT h.finding_id,h.rule_blob,h.ticket,CASE WHEN h.followed_at='' THEN h.path ELSE h.followed_from END
-        FROM json_each(?) i JOIN held_findings h ON h.finding_id=i.value WHERE h.rule=? AND h.state IN ('unfiled','filed') ORDER BY i.key")?;
-    let mut rows = findings.query([&serde_json::to_string(&ids)?, &rule])?;
-    let mut judgments=db.prepare(r#"SELECT path,rule_blob,input_fingerprint,"commit",input_scope,declared_scope,read_files
+    let (rule, path, crates): (String, String, Option<Vec<String>>) = serde_json::from_str(input)?;
+    let mut findings=db.prepare("SELECT h.finding_id,h.path,h.line,h.text,h.rule_blob,h.ticket,h.followed_at,h.followed_from,h.anchor_commit,
+        coalesce(t.checkpoint,''),coalesce(t.base,'') FROM held_findings h LEFT JOIN tickets t ON t.id=h.ticket
+        WHERE h.rule=? AND h.state IN ('unfiled','filed') ORDER BY h.created_at,h.finding_id")?;
+    let mut rows = findings.query([&rule])?;
+    let mut judgments=db.prepare(r#"SELECT path,id,ticket,recorded_at,rule_blob,"commit",input_fingerprint,input_scope,declared_scope,read_files,verdict
         FROM active_judgments WHERE rule=? AND ticket=? ORDER BY length(path) DESC,recorded_at DESC,id DESC"#)?;
     let mut selected = Vec::new();
     while let Some(row) = rows.next()? {
-        let id: String = row.get(0)?;
-        let pin: String = row.get(1)?;
-        if !same(&pin, &compared) {
+        let text = |i: usize| row.get::<_, String>(i);
+        let site = text(1)?;
+        if owner(&site, crates.as_deref()) != path {
             continue;
         }
-        let site: String = row.get(3)?;
-        let mut evidence = judgments.query([&rule, &row.get::<_, String>(2)?])?;
-        let mut held = Value::Null;
-        while let Some(entry) = evidence.next()? {
-            if super::paths::under(&site, &entry.get::<_, String>(0)?)
-                && same(&entry.get::<_, String>(1)?, &pin)
-            {
-                held = json!([
-                    entry.get::<_, String>(2)?,
-                    entry.get::<_, String>(3)?,
-                    entry.get::<_, String>(4)?,
-                    entry.get::<_, String>(5)?,
-                    entry.get::<_, String>(6)?
-                ]);
-                break;
+        let followed = text(6)?;
+        let judged = if followed.is_empty() {
+            site.clone()
+        } else {
+            text(7)?
+        };
+        let mut entries = judgments.query([&rule, &text(5)?])?;
+        let mut evidence = Vec::new();
+        while let Some(entry) = entries.next()? {
+            let field = |i: usize| entry.get::<_, String>(i);
+            if super::paths::under(&judged, &field(0)?) {
+                evidence.push(json!({"id":entry.get::<_,i64>(1)?,"ticket":field(2)?,"recorded_at":field(3)?,"pin":field(4)?,
+                    "commit":field(5)?,"fingerprint":field(6)?,"scope":field(7)?,"declared":field(8)?,
+                    "reads":serde_json::from_str::<Value>(&field(9)?)?,"verdict":field(10)?}));
             }
         }
-        selected.push(json!([id, held]));
+        selected.push(json!({"id":text(0)?,"path":site,"line":row.get::<_,usize>(2)?,"text":text(3)?,
+          "pin":text(4)?,"followed":followed,"anchor":text(8)?,"checkpoint":text(9)?,"base":text(10)?,"rows":evidence}));
     }
     Ok(Value::Array(selected))
+}
+
+fn owner<'a>(site: &'a str, crates: Option<&'a [String]>) -> &'a str {
+    crates.map_or(site, |dirs| {
+        dirs.iter()
+            .map(String::as_str)
+            .find(|dir| super::paths::under(site, dir))
+            .unwrap_or(".")
+    })
 }

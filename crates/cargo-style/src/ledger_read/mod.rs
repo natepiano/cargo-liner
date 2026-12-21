@@ -797,13 +797,7 @@ fn read_evidence(row: &Row<'_>, id: &str) -> Result<AnchorEvidence, LedgerReadFa
     if judging.is_some() {
         let checkpoint = read_revision(row, "tickets", &ticket, "checkpoint")?;
         let base = read_revision(row, "tickets", &ticket, "base")?;
-        let revisions = match (checkpoint.is_empty(), base.is_empty()) {
-            (true, true) => return Ok(AnchorEvidence::NoJudgingTicket),
-            (true, false) => JudgingCommits::One(base),
-            (false, true) => JudgingCommits::One(checkpoint),
-            (false, false) => JudgingCommits::CheckpointAndBase([checkpoint, base]),
-        };
-        return Ok(AnchorEvidence::Judging(JudgingRevisions(revisions)));
+        return Ok(AnchorEvidence::judging(checkpoint, base));
     }
     Ok(AnchorEvidence::NoJudgingTicket)
 }
@@ -963,5 +957,17 @@ mod tests {
         let second = read_copy_path(&path);
         assert!(!second.exists());
         assert_eq!(fs::read(copy).expect("read abandoned copy"), b"partial");
+    }
+}
+
+impl AnchorEvidence {
+    pub(crate) fn judging(checkpoint: String, base: String) -> Self {
+        let revisions = match (checkpoint.is_empty(), base.is_empty()) {
+            (true, true) => return Self::NoJudgingTicket,
+            (true, false) => JudgingCommits::One(base),
+            (false, true) => JudgingCommits::One(checkpoint),
+            (false, false) => JudgingCommits::CheckpointAndBase([checkpoint, base]),
+        };
+        Self::Judging(JudgingRevisions(revisions))
     }
 }
