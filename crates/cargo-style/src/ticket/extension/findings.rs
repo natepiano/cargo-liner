@@ -46,6 +46,10 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
                 .optional()?;
             Ok(json!(origin))
         },
+        "decide-finding-build" => {
+            let [id]: [String; 1] = serde_json::from_str(input)?;
+            held_rows(db, HeldSelection::Build(id))
+        },
         "decide-finding-row" => {
             let [id]: [String; 1] = serde_json::from_str(input)?;
             held_rows(db, HeldSelection::Identity(id))
@@ -145,6 +149,7 @@ fn cell(db: &Connection, input: &str) -> Result<Value, WriteError> {
 
 pub(super) enum HeldSelection {
     Identity(String),
+    Build(String),
     Proposal(String),
     Reservation(Vec<String>),
 }
@@ -152,6 +157,10 @@ pub(super) enum HeldSelection {
 // Keep the projection in HeldFindingRow order.
 pub(super) fn held_rows(db: &Connection, selection: HeldSelection) -> Result<Value, WriteError> {
     let (filter, key) = match selection {
+        HeldSelection::Build(id) => (
+            "WHERE h.build_ticket=? AND h.state='filed' ORDER BY h.finding_id",
+            id,
+        ),
         HeldSelection::Identity(id) => ("WHERE h.finding_id=?", id),
         HeldSelection::Proposal(path) => (
             "WHERE h.proposal=? ORDER BY h.created_at,h.finding_id",

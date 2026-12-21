@@ -55,6 +55,17 @@ pub(super) fn decide(db: &Connection, action: &str, request: &str) -> Result<Val
         },
         "decide-merge-pending" => {
             let [id]: [String; 1] = serde_json::from_str(request)?;
+            let merged: bool = db
+                .query_row(
+                    "SELECT state='merged' FROM main.tickets WHERE id=?",
+                    [&id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .ok_or_else(|| WriteError::Refused(format!("unknown ticket {id}")))?;
+            if !merged {
+                return Ok(Value::Null);
+            }
             let mut query = db.prepare("SELECT finding_id,kind FROM main.held_findings WHERE build_ticket=? AND state='filed' ORDER BY finding_id")?;
             let pending = query
                 .query_map([id], |row| {
