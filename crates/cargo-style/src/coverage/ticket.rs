@@ -1,8 +1,10 @@
 //! Evaluate one ticket command against one snapshot.
 
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use rusqlite::Connection;
 use serde::Deserialize;
@@ -10,6 +12,7 @@ use serde::Serialize;
 use serde_json::Value;
 use serde_json::json;
 use serde_json::value::RawValue;
+use serde_json::value::to_raw_value;
 
 use super::BaseJudgments;
 use super::Cell;
@@ -21,6 +24,8 @@ use super::CoverageLedger;
 use super::CoverageRule;
 use super::CoveredPath;
 use super::CrateFilter;
+use super::LintCoverage;
+use super::LintTool;
 use super::ReplyDetail;
 use super::RuleFilter;
 use super::RuleInputs;
@@ -40,6 +45,7 @@ use crate::finding_anchor::FindingAnchor;
 use crate::finding_source::CommitResolution;
 use crate::finding_source::FindingSource;
 use crate::finding_source::FindingSourceFailure;
+use crate::finding_source::TreeBlobs;
 use crate::ledger_read;
 use crate::ledger_read::AnchorEvidence;
 use crate::ledger_read::HeldAnchor;
@@ -70,6 +76,19 @@ pub(crate) struct TicketCoverage {
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Selection {
+    LintStates {
+        rule:        String,
+        paths:       Vec<String>,
+        has_runs:    bool,
+        passed:      bool,
+        diagnostics: BTreeMap<String, usize>,
+        pins:        BTreeMap<String, String>,
+    },
+    Lint {
+        commit:      String,
+        tool:        LintTool,
+        diagnostics: BTreeMap<String, i64>,
+    },
     Holdings(Holdings),
     History {
         history: LockedHistory,
@@ -145,6 +164,13 @@ struct StoredReport {
 #[derive(Serialize)]
 #[serde(untagged)]
 enum TicketResult {
+    LintStates {
+        lint_states: Vec<CellState>,
+    },
+    Lint {
+        config_hash: String,
+        rule_blobs:  BTreeMap<String, String>,
+    },
     Conflicts {
         conflicts: Vec<String>,
     },
@@ -214,6 +240,64 @@ impl TicketCoverage {
                 }));
             },
             Selection::Ledger(selection) => selection,
+            Selection::LintStates {
+                rule,
+                paths,
+                has_runs,
+                passed,
+                diagnostics,
+                pins,
+            } => {
+                let history =
+                    HashMap::from([(rule.clone(), pins.get(rule).cloned().into_iter().collect())]);
+                let rules = RuleSnapshot::from_catalog(&native, &history);
+                let coverage = if !has_runs {
+                    LintCoverage::NeverRun
+                } else if *passed {
+                    LintCoverage::Passed {
+                        diagnostics: diagnostics.clone(),
+                        pins:        pins.clone(),
+                    }
+                } else {
+                    LintCoverage::Stale
+                };
+                let lint_states = paths
+                    .iter()
+                    .map(|path| super::lint_cell(&coverage, path, rule, &rules))
+                    .collect::<Result<_, _>>()?;
+                return Ok(TicketReply::Inputs {
+                    result: TicketResult::LintStates { lint_states },
+                    rules:  native.rules().map(Rule::catalog_entry).collect(),
+                });
+            },
+            Selection::Lint {
+                commit,
+                tool,
+                diagnostics,
+            } => {
+                if diagnostics.values().any(|count| *count < 0) {
+                    return Ok(TicketReply::Failure(
+                        json!({"error":"diagnostic counts must be nonnegative"}),
+                    ));
+                }
+                let TreeBlobs::Listed(entries) = source.tree(commit)? else {
+                    return Err(FindingSourceFailure::UnreadableTip(commit.clone()).into());
+                };
+                let entries = Rc::clone(entries);
+                let config_hash = super::config_digest(&mut source, &entries, *tool)?;
+                let rule_blobs = native
+                    .rules()
+                    .filter(|rule| rule.policy.tier == Tier::A && rule.mechanism == tool.name())
+                    .map(|rule| (rule.id.clone(), rule.pin.clone()))
+                    .collect();
+                return Ok(TicketReply::Inputs {
+                    result: TicketResult::Lint {
+                        config_hash,
+                        rule_blobs,
+                    },
+                    rules:  native.rules().map(Rule::catalog_entry).collect(),
+                });
+            },
             Selection::History { history, query } => {
                 return stage_times::during!(Stage::Selection, || {
                     Ok(TicketReply::Inputs {
@@ -301,7 +385,7 @@ impl TicketCoverage {
                         )?;
                         let report: StoredReport =
                             stage_times::during!(Stage::Reply, || serde_json::from_slice(&reply))?;
-                        TicketResult::Coverage(report.coverage)
+                        TicketResult::Coverage(ordered_report(&report.coverage, native)?)
                     },
                     LedgerSelection::Repeated { base, cells } => {
                         let synced = ledger_read::read_synced_tip(connection)?;
@@ -842,4 +926,50 @@ impl Holdings {
         }
         Ok(TicketResult::Conflicts { conflicts })
     }
+}
+
+// Preserve the stored CLI report. Ticket callers need the catalog discovery order.
+#[derive(Deserialize, Serialize)]
+struct TicketReport {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cells:    Option<Vec<Box<RawValue>>>,
+    rules:    Vec<Box<RawValue>>,
+    families: Box<RawValue>,
+}
+
+#[derive(Deserialize)]
+struct ReportKey {
+    #[serde(alias = "rule_id")]
+    rule: String,
+}
+
+fn ordered_report(raw: &RawValue, catalog: &Catalog) -> Result<Box<RawValue>, CoverageError> {
+    let mut report: TicketReport = serde_json::from_str(raw.get())?;
+    let mut counts = HashMap::new();
+    for row in &report.rules {
+        let key: ReportKey = serde_json::from_str(row.get())?;
+        counts.insert(key.rule, row);
+    }
+    let mut groups = HashMap::new();
+    for row in report.cells.iter().flatten() {
+        let key: ReportKey = serde_json::from_str(row.get())?;
+        groups.entry(key.rule).or_insert_with(Vec::new).push(row);
+    }
+    let mut ordered = Vec::new();
+    let mut cells = Vec::new();
+    for rule in catalog.classified_rules() {
+        if let Some(row) = counts.get(rule.id.as_str()) {
+            ordered.push((*row).clone());
+        }
+        if report.cells.is_some() {
+            for id in [&rule.id, &format!("{}#uncovered", rule.id)] {
+                if let Some(rows) = groups.get(id.as_str()) {
+                    cells.extend(rows.iter().map(|row| (*row).clone()));
+                }
+            }
+        }
+    }
+    report.rules = ordered;
+    report.cells = report.cells.map(|_| cells);
+    Ok(to_raw_value(&report)?)
 }
