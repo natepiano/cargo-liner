@@ -16,6 +16,7 @@ use gix::odb::pack::index;
 use gix::odb::pack::multi_index;
 use gix::odb::store::structure::IndexState;
 use gix::odb::store::structure::Record;
+use gix::traverse::tree::Recorder;
 use rayon::prelude::*;
 
 use crate::cache_constants::PARSE_COUNT_ENV;
@@ -56,6 +57,28 @@ impl BlobReader {
             repository,
             replacements,
         })
+    }
+
+    // A single build proof needs one blob. Check all path encodings as raw_file does.
+    pub(crate) fn checkpoint_blob(&self, commit: &str, path: &str) -> Option<Vec<u8>> {
+        if !self.has_stable_objects() || commit.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            return None;
+        }
+        let repo = self.repository.to_thread_local();
+        let id = ObjectId::from_hex(commit.as_bytes()).ok()?;
+        if id.kind() != repo.object_hash() {
+            return None;
+        }
+        let tree = repo.find_commit(id).ok()?.tree().ok()?;
+        let mut recorder = Recorder::default();
+        tree.traverse().breadthfirst(&mut recorder).ok()?;
+        let mut blob = None;
+        for entry in recorder.records {
+            if std::str::from_utf8(&entry.filepath).ok()? == path && entry.mode.is_blob() {
+                blob = Some(entry.oid);
+            }
+        }
+        Some(repo.find_blob(blob?).ok()?.detach().data)
     }
 
     /// Read each tree once, including directories, links, and submodules.

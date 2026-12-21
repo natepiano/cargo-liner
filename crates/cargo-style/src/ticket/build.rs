@@ -17,6 +17,7 @@ use super::build_marks::Marks;
 use super::bulk;
 use super::reads;
 use super::recheck;
+use crate::blob_reader::BlobReader;
 use crate::finding::FindingFailure;
 use crate::finding_source::CommitResolution;
 use crate::finding_source::FindingSource;
@@ -284,6 +285,30 @@ pub(super) fn prove(repo: &Path, inputs: BuildInputs) -> Result<Value, Box<dyn E
     }) {
         // A local binding needs the ticket companions and the original anchor.
         return Ok(json!({"status":"binding_proof"}));
+    }
+    if !inputs.ticket.is_empty()
+        && let [edit] = inputs.edits.as_slice()
+        && edit.kind == "rename"
+    {
+        let change = FindingEdit {
+            kind:   edit.kind.clone().into(),
+            before: edit.before.clone(),
+            after:  edit.after.clone(),
+        };
+        if let Some(applied) = rename_applied::checkpoint_edit(
+            &BlobReader::open(repo)?,
+            &change,
+            &edit.path,
+            &inputs.target,
+        ) {
+            let row = json!({"id":edit.id,"rename_admission":{"status":"non_local_reference_companion"},"rename_applied":applied});
+            return results(
+                inputs.revision,
+                &[row],
+                &format!("{} checkpoint", inputs.ticket),
+                Some(""),
+            );
+        }
     }
     let mut source = FindingSource::open(repo)?;
     let merge = inputs.ticket.is_empty();
