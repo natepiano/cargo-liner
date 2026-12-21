@@ -15,7 +15,7 @@ use super::store::WriteError;
 use super::store::WriteError::Refused;
 
 // Git checks the spelling of a ref independently of the repository.
-static VALID_BRANCH: Mutex<String> = Mutex::new(String::new());
+pub(super) static VALID_BRANCH: Mutex<String> = Mutex::new(String::new());
 
 pub(super) fn write(db: &Connection, action: &str, input: &str) -> Result<Reply, WriteError> {
     match action {

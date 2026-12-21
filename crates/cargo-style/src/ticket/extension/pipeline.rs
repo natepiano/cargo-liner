@@ -49,7 +49,7 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
             Ok(json!(false))
         },
         "decide-pipeline-base" => {
-            let (id, locked): (String, bool) = serde_json::from_str(request)?;
+            let (id, locked, repo): (String, bool, String) = serde_json::from_str(request)?;
             let (base,state,pending):(String,String,bool)=db.query_row(
                 "SELECT base,state,EXISTS(SELECT 1 FROM ticket_publications WHERE ticket=?1) FROM tickets WHERE id=?1",
                 [&id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
@@ -63,36 +63,30 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
                     return Err(Refused(format!("{id}: publication is pending")));
                 }
             }
-            Ok(json!(base))
+            if !locked && base.is_empty() {
+                let branch: String =
+                    db.query_row("SELECT branch FROM tickets WHERE id=?", [id], |row| {
+                        row.get(0)
+                    })?;
+                return Ok(match resolve(&repo, &branch, &mut BTreeMap::new()) {
+                    Ok(commit) => json!([false, commit]),
+                    Err(error) => error,
+                });
+            }
+            Ok(json!([true, base]))
         },
         "decide-pipeline-batch" => {
-            let [id]: [String; 1] = serde_json::from_str(request)?;
+            let [id, expected]: [String; 2] = serde_json::from_str(request)?;
             let ticket=db.query_row("SELECT t.state,b.batch FROM tickets t LEFT JOIN ticket_batch_owners b ON b.ticket=t.id WHERE t.id=?",
                 [&id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?))).optional()?;
-            Ok(json!(ticket))
+            Ok(match ticket {
+                Some((_, owner)) if owner.as_ref() != Some(&expected) => json!([owner]),
+                Some((state, _)) => json!(state != "merged"),
+                None => json!(false),
+            })
         },
-        "decide-pipeline-capacity" => {
-            let (id, unit, ids, limit): (String, String, Vec<String>, usize) =
-                serde_json::from_str(request)?;
-            let mut query=db.prepare("SELECT t.id,t.state FROM json_each(?) j JOIN tickets t ON t.id=j.value ORDER BY j.key")?;
-            let rows = query
-                .query_map([serde_json::to_string(&ids)?], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            let assigned = rows
-                .iter()
-                .filter(|(_, state)| state == "assigned")
-                .collect::<Vec<_>>();
-            if rows.len() - assigned.len() >= 2 || (!assigned.is_empty() && assigned.len() >= limit)
-            {
-                let (peer, state) = assigned.first().copied().unwrap_or(&rows[0]);
-                return Err(Refused(format!(
-                    "{id}: unit {unit} already has {peer} in state {state}"
-                )));
-            }
-            Ok(Value::Null)
-        },
+        "decide-pipeline-assign" => assignment(db, request),
+        "decide-pipeline-drop" => drop_state(db, request),
         "decide-pipeline-pairs" => {
             let [repo, unit, resume]: [String; 3] = serde_json::from_str(request)?;
             pairs(db, &repo, unit, &resume)
@@ -105,18 +99,6 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
             let rows = query
                 .query_map([&unit, &id, &tip], |row| {
                     Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, &tip))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(json!(rows))
-        },
-        "decide-pipeline-active" => {
-            let (id, unit, bulk): (String, String, bool) = serde_json::from_str(request)?;
-            let mut query=db.prepare("SELECT id,state,branch,base,checkpoint FROM tickets WHERE unit=?1 AND state IN ('assigned','checkpointed')
-             AND NOT (?2 AND EXISTS(SELECT 1 FROM ticket_batch_owners WHERE ticket=?3)) ORDER BY created_at,id")?;
-            let rows = query
-                .query_map(rusqlite::params![unit, bulk, id], |row| {
-                    Ok(json!({"id":row.get::<_,String>(0)?,"state":row.get::<_,String>(1)?,
-                        "branch":row.get::<_,String>(2)?,"base":row.get::<_,String>(3)?,"checkpoint":row.get::<_,String>(4)?}))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(json!(rows))
@@ -257,4 +239,134 @@ fn resolve(repo: &str, branch: &str, refs: &mut BTreeMap<String, String>) -> Res
         .to_owned();
     let _ = refs.insert(branch.to_owned(), tip.clone());
     Ok(tip)
+}
+
+fn drop_state(db: &Connection, request: &str) -> Result<Value, WriteError> {
+    let (id, required, batch): (String, Option<String>, Option<String>) =
+        serde_json::from_str(request)?;
+    let (state, owner, pending): (String, Option<String>, bool) = db.query_row(
+        "SELECT state,(SELECT batch FROM ticket_batch_owners WHERE ticket=?1),
+         EXISTS(SELECT 1 FROM ticket_publications WHERE ticket=?1) FROM tickets WHERE id=?1",
+        [&id],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    if let Some(expected) = required
+        && state != expected
+    {
+        return Err(Refused(format!(
+            "{id}: expected a {expected} ticket, found {state}"
+        )));
+    }
+    if pending {
+        return Err(Refused(format!("{id}: publication is pending")));
+    }
+    if batch.is_some() && batch != owner {
+        return Ok(json!([owner]));
+    }
+    if state == "merged" {
+        return Err(Refused(format!("{id}: cannot become dropped from merged")));
+    }
+    Ok(json!(state == "dropped"))
+}
+
+fn assignment(db: &Connection, request: &str) -> Result<Value, WriteError> {
+    let (repo, id, branch, bulk, limit, locked): (
+        String,
+        String,
+        String,
+        bool,
+        Option<usize>,
+        bool,
+    ) = serde_json::from_str(request)?;
+    let (unit, state, current): (String, String, String) = db.query_row(
+        "SELECT unit,state,branch FROM tickets WHERE id=?",
+        [&id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    if state == "assigned" {
+        if current != branch {
+            return Err(Refused(format!("{id}: assigned to branch {current}")));
+        }
+        return Ok(json!(true));
+    }
+    if state != "queued" {
+        return Err(Refused(format!(
+            "{id}: cannot become assigned from {state}"
+        )));
+    }
+    let mut query=db.prepare("SELECT id,state,branch,base,checkpoint FROM tickets WHERE unit=?1 AND state IN ('assigned','checkpointed')
+             AND NOT (?2 AND EXISTS(SELECT 1 FROM ticket_batch_owners WHERE ticket=?3)) ORDER BY created_at,id")?;
+    let rows = query
+        .query_map(rusqlite::params![unit, bulk, id], |row| {
+            Ok([
+                row.get::<_, String>(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ])
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let assigned = rows
+        .iter()
+        .filter(|peer| peer[1] == "assigned")
+        .collect::<Vec<_>>();
+    let waiting = rows.len() - assigned.len();
+    if waiting < 2 && !assigned.is_empty() && limit.is_none() {
+        return Ok(Value::Null);
+    }
+    if waiting >= 2 || (!assigned.is_empty() && assigned.len() >= limit.unwrap_or(1)) {
+        let [peer, status, ..] = assigned.first().copied().unwrap_or(&rows[0]);
+        return Err(Refused(format!(
+            "{id}: unit {unit} already has {peer} in state {status}"
+        )));
+    }
+    if !super::sync::VALID_BRANCH
+        .lock()
+        .is_ok_and(|name| *name == branch && !branch.is_empty())
+    {
+        let args = ["check-ref-format", &branch];
+        let result = Command::new("git").args(["-C", &repo]).args(args).output();
+        let output = match result {
+            Ok(output) => output,
+            Err(error) => return Ok(json!({"git":args,"status":-1,"stderr":error.to_string()})),
+        };
+        if !output.status.success() {
+            return Ok(
+                json!({"git":args,"status":output.status.code().unwrap_or(-1),"stderr":String::from_utf8_lossy(&output.stderr)}),
+            );
+        }
+        if let Ok(mut name) = super::sync::VALID_BRANCH.lock() {
+            name.clone_from(&branch);
+        }
+    }
+    let mut refs = BTreeMap::new();
+    let mut tip = String::new();
+    if !rows.is_empty() {
+        tip = match resolve(&repo, &branch, &mut refs) {
+            Ok(value) => value,
+            Err(error) => return Ok(error),
+        };
+        if rows.len() == 1 && rows[0][1] == "checkpointed" && tip != rows[0][4] {
+            return Err(Refused(format!(
+                "{id}: branch must start at waiting checkpoint {}",
+                rows[0][4]
+            )));
+        }
+    }
+    let mut predecessors = BTreeMap::new();
+    if locked {
+        for [peer, status, name, base, _] in rows {
+            let commit = if status == "assigned" && base.is_empty() {
+                match resolve(&repo, &name, &mut refs) {
+                    Ok(value) => Some(value),
+                    Err(error) => return Ok(error),
+                }
+            } else {
+                None
+            };
+            let _ = predecessors.insert(peer, commit);
+        }
+    }
+    Ok(json!([tip, predecessors]))
 }

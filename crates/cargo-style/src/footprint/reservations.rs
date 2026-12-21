@@ -225,7 +225,7 @@ impl TicketReservation {
     }
 }
 
-pub(crate) fn crate_overlaps<'a>(
+fn crate_overlaps<'a>(
     own: &'a HashSet<String>,
     roots: &'a [String],
     other: &'a HashSet<String>,
