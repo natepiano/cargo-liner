@@ -393,6 +393,10 @@ impl Rule {
                 .and_then(|name| name.to_str()),
         };
         json!({
+            "classified": self.policy.tier != Tier::Unclassified,
+            "uncovered": (self.policy.tier == Tier::B
+                && self.policy.surface == CandidateSurface::Declared(Surface::Partial))
+                .then(|| format!("{}#uncovered", self.id)),
             "path": path, "rule_id": self.id, "blob": self.pin, "tier": self.policy.tier,
             "family": self.policy.family, "input_scope": self.policy.input_scope,
             "surface": self.policy.surface, "member": member, "directory": self.reach,
