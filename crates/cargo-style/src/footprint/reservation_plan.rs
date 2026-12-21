@@ -443,6 +443,15 @@ impl TicketReservation {
             self.paths
                 .push(ReservedPath(path?, ReservationRole::RecordedNeed));
         }
+        self.reserve_destinations(source, base, destinations)
+    }
+
+    fn reserve_destinations(
+        &mut self,
+        source: &mut FindingSource<'_>,
+        base: &str,
+        destinations: Vec<String>,
+    ) -> Result<(), Box<dyn Error>> {
         if destinations.is_empty() {
             return Ok(());
         }
