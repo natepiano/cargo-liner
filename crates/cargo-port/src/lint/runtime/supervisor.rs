@@ -9,7 +9,6 @@ use super::AbsolutePath;
 use super::Arc;
 use super::AtomicBool;
 use super::BackgroundMsg;
-use super::CARGO_TOML;
 use super::CachedLintStatus;
 use super::CargoPortConfig;
 use super::ChildSlot;
@@ -24,6 +23,7 @@ use super::Instant;
 use super::JoinHandle;
 use super::LINT_DEBOUNCE;
 use super::LatestLintRecord;
+use super::LintChildOwnership;
 use super::LintCommandConfig;
 use super::LintConfig;
 use super::LintEventKind;
@@ -40,14 +40,13 @@ use super::RecvTimeoutError;
 use super::RegisterProjectRequest;
 use super::RunAttempt;
 use super::RunCommandsConfig;
-use super::RuntimeHandle;
 use super::STOP_POLL;
 use super::Sender;
 use super::StdReceiver;
 use super::StdSender;
-use super::SupervisorMsg;
 use super::handle::DispatchedTrigger;
-use super::handle::LintChildOwnership;
+use super::handle::StartupLintRequestTime;
+use super::handle::SupervisorMsg;
 use super::latest_lint_record;
 use super::mpsc;
 use super::paths;
@@ -444,7 +443,8 @@ impl WorkerContext {
             self.hold_for_pause(origin);
             return LintRunSchedule::Unscheduled;
         }
-        if self.stop.load(Ordering::Relaxed) || !project_still_runnable(&self.project_root) {
+        if self.stop.load(Ordering::Relaxed) || !request::project_still_runnable(&self.project_root)
+        {
             return LintRunSchedule::Unscheduled;
         }
         let RunClaim::Run(_run_exclusion) = self.claim_run(scheduled) else {
@@ -489,6 +489,100 @@ impl WorkerContext {
         } else {
             LintRunSchedule::Unscheduled
         }
+    }
+}
+
+#[derive(Clone)]
+pub struct RuntimeHandle {
+    pub(super) supervisor_sender: StdSender<SupervisorMsg>,
+    pub(super) pause_state:       Arc<PauseState>,
+}
+
+impl RuntimeHandle {
+    pub fn sync_projects(&self, projects: Vec<RegisterProjectRequest>) {
+        let _ = self
+            .supervisor_sender
+            .send(SupervisorMsg::SyncProjects { projects });
+    }
+
+    pub fn register_project(&self, project: RegisterProjectRequest) {
+        let _ = self
+            .supervisor_sender
+            .send(SupervisorMsg::RegisterProject { project });
+    }
+
+    pub fn unregister_project(&self, abs_path: AbsolutePath) {
+        let _ = self
+            .supervisor_sender
+            .send(SupervisorMsg::UnregisterProject { abs_path });
+    }
+
+    pub fn lint_trigger(&self, event: LintTriggerEvent) {
+        let _ = self.supervisor_sender.send(SupervisorMsg::LintTriggered {
+            trigger: DispatchedTrigger::now(event),
+        });
+    }
+
+    /// Pause all lint work: kill every in-flight run and hold new runs until
+    /// [`Self::resume`]. Projects whose runs are killed or whose triggers
+    /// arrive while paused are remembered and re-linted on resume.
+    pub fn pause(&self) {
+        self.pause_state.pause_all();
+        let _ = self.supervisor_sender.send(SupervisorMsg::Pause);
+    }
+
+    /// Resume lint work and re-dispatch the catch-up runs accumulated while
+    /// paused (same `CatchUp` origin as the startup staleness sweep).
+    pub fn resume(&self) {
+        self.pause_state.resume_all();
+        let _ = self.supervisor_sender.send(SupervisorMsg::Resume);
+    }
+
+    /// Pause lint work for one workspace or standalone package. The selected
+    /// project root is held independently of the global pause toggle.
+    pub fn pause_project(&self, project_root: AbsolutePath) {
+        self.pause_state.pause_project(&project_root);
+        let _ = self
+            .supervisor_sender
+            .send(SupervisorMsg::PauseProject { project_root });
+    }
+
+    /// Resume lint work for one workspace or standalone package. A global
+    /// pause, when active, still holds this project's catch-up work.
+    pub fn resume_project(&self, project_root: AbsolutePath) {
+        self.pause_state.resume_project(&project_root);
+        let _ = self
+            .supervisor_sender
+            .send(SupervisorMsg::ResumeProject { project_root });
+    }
+
+    pub fn is_globally_paused(&self) -> bool { self.pause_state.is_globally_paused() }
+
+    pub fn is_project_paused(&self, project_root: &AbsolutePath) -> bool {
+        self.pause_state.is_project_paused(project_root)
+    }
+
+    /// Schedule a lint run for a project the app's post-startup staleness
+    /// check flagged (source newer than the last run, or never linted under
+    /// immediate discovery). Routed through the same `LintTriggered` path as
+    /// watcher events so the worker debounces and coalesces it normally.
+    ///
+    /// `SourceChangedAt` carries the newest source mtime from the check.
+    /// The worker can adopt a foreign run that started after that change.
+    /// `AtRequest` uses the time when the handle sends the request.
+    pub fn request_startup_lint(
+        &self,
+        project_root: AbsolutePath,
+        request_time: StartupLintRequestTime,
+    ) {
+        let event = LintTriggerEvent {
+            project_root,
+            trigger: LintTriggerKind::Startup,
+            event_kind: LintEventKind::CreateOrModify,
+        };
+        let _ = self.supervisor_sender.send(SupervisorMsg::LintTriggered {
+            trigger: DispatchedTrigger::changed_at(event, request_time),
+        });
     }
 }
 
@@ -969,10 +1063,6 @@ fn covering_status(
     }
 }
 
-pub(super) fn project_still_runnable(project_root: &Path) -> bool {
-    project_root.is_dir() && project_root.join(CARGO_TOML).is_file()
-}
-
 #[cfg(test)]
 #[allow(
     clippy::expect_used,
@@ -997,7 +1087,6 @@ mod tests {
     use crate::config::LintIndicator;
     use crate::lint::LintRun;
     use crate::lint::LintTriggerDecision;
-    use crate::lint::StartupLintRequestTime;
     use crate::lint::constants::DEFER_EXIT_CODE;
     use crate::lint::history;
     use crate::lint::latest_lint_record::write_latest_under;
@@ -1008,6 +1097,38 @@ mod tests {
 
     fn request(path: &str, abs_path: &Path) -> RegisterProjectRequest {
         RegisterProjectRequest::new(path, AbsolutePath::from(abs_path))
+    }
+
+    impl RuntimeHandle {
+        /// Spawn a runtime whose workers debounce and poll on `LintTiming::for_test`.
+        pub(crate) fn spawn_for_test(
+            cargo_port_config: &CargoPortConfig,
+            background_tx: Sender<BackgroundMsg>,
+        ) -> SpawnResult {
+            spawn_with_timing(cargo_port_config, background_tx, LintTiming::for_test())
+        }
+
+        /// Wait for worker initialization and inspect its actual initial schedule.
+        pub(crate) fn assert_idle_worker_for_test(&self, project_root: &Path) {
+            let (starts, _) = self
+                .pause_state
+                .worker_started
+                .wait_timeout_while(
+                    self.pause_state
+                        .worker_starts
+                        .lock()
+                        .expect("worker starts lock"),
+                    Duration::from_secs(5),
+                    |starts| !starts.contains_key(project_root),
+                )
+                .expect("worker startup signal");
+            assert!(
+                matches!(starts.get(project_root), Some(WorkerStart::Idle)),
+                "worker should initialize without a scheduled lint: {}",
+                project_root.display()
+            );
+            drop(starts);
+        }
     }
 
     impl SpawnResult {

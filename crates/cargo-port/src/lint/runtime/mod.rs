@@ -35,16 +35,14 @@ use command::RunAttempt;
 use command::RunCommandsConfig;
 use command::publish_status;
 use command::run_commands_for_project;
-use handle::LintChildOwnership;
-pub use handle::RuntimeHandle;
 pub use handle::StartupLintRequestTime;
-use handle::SupervisorMsg;
 use pause_state::PauseState;
 pub use request::RegisterProjectRequest;
 pub use request::project_is_eligible;
+use request::project_still_runnable;
 pub use run_origin::LintRunOrigin;
+pub use supervisor::RuntimeHandle;
 pub use supervisor::SpawnResult;
-use supervisor::project_still_runnable;
 pub use supervisor::spawn;
 
 use super::cache_size_index;
@@ -78,5 +76,10 @@ use crate::constants::CARGO_TOML;
 use crate::project;
 use crate::project::AbsolutePath;
 use crate::scan::BackgroundMsg;
+
+enum LintChildOwnership {
+    Idle,
+    Running(Child),
+}
 
 type ChildSlot = Arc<Mutex<LintChildOwnership>>;
