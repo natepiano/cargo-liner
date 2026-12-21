@@ -24,22 +24,22 @@ pub(super) fn merged(
 ) -> Result<Value, Box<dyn Error>> {
     let revision = reads::revision(db)?;
     let mut statement = db.prepare(
-        "SELECT h.finding_id,t.checkpoint,h.path,h.kind,h.before,h.after,h.line,h.text FROM held_findings h
+        "SELECT t.checkpoint,h.* FROM held_findings h
         JOIN tickets t ON t.id=h.build_ticket
         WHERE h.state='filed' AND t.state='merged' AND t.kind='proposal' ORDER BY h.finding_id",
     )?;
     let mut batches = BTreeMap::<String, (Vec<String>, Vec<AppliedEdit>)>::new();
     let mut rows = statement.query([])?;
     while let Some(row) = rows.next()? {
-        let (ids, edits) = batches.entry(row.get(1)?).or_default();
-        ids.push(row.get(0)?);
+        let (ids, edits) = batches.entry(row.get(0)?).or_default();
+        ids.push(row.get("finding_id")?);
         edits.push(AppliedEdit {
-            path:   row.get(2)?,
-            kind:   row.get(3)?,
-            before: row.get(4)?,
-            after:  row.get(5)?,
-            line:   usize::try_from(row.get::<_, i64>(6)?)?,
-            text:   row.get(7)?,
+            path:   row.get("path")?,
+            kind:   row.get("kind")?,
+            before: row.get("before")?,
+            after:  row.get("after")?,
+            line:   usize::try_from(row.get::<_, i64>("line")?)?,
+            text:   row.get("text")?,
         });
     }
     let mut evidence = BTreeMap::new();
