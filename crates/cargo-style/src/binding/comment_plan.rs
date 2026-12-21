@@ -66,7 +66,8 @@ impl<'a> CommentPlan<'a> {
                         .any(|code| code.start <= span.start && span.end <= code.end)
                 {
                     if after.comments.get(index).is_some_and(|current| {
-                        after.chars[current.start..current.end] == scan.chars[comment.start..comment.end]
+                        after.chars[current.start..current.end]
+                            == scan.chars[comment.start..comment.end]
                     }) {
                         continue;
                     }

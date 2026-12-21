@@ -554,7 +554,8 @@ fn check_comments(source: &str, edited: &str, line: usize, expected: bool) -> Te
     let before = BindingScan::read(source.to_owned())?;
     let after = BindingScan::read(edited.to_owned())?;
     let scope = before.locate(&rename).map_err(|_| "missing scope")?;
-    let plan = CommentPlan::read(&before, &after, &scope, &rename).map_err(|_| "unexpected prose")?;
+    let plan =
+        CommentPlan::read(&before, &after, &scope, &rename).map_err(|_| "unexpected prose")?;
     let pairs = RenamePairs::from(std::slice::from_ref(&rename));
     let AlignmentProof::Proved(map) = alignment::binding_alignment(&before, &after, &pairs) else {
         return Err("missing alignment".into());

@@ -188,6 +188,11 @@ fn shorthand_expands_without_changing_the_field() -> TestResult<()> {
             .replace("Foo { fresh }", "Foo { old: fresh }");
         check(&source, &edited, PatternKind::Let, true)?;
     }
+    let source = "/// An old event.\npub(super) fn now(old: Event) -> Self { Self { old } }\n";
+    let missed = source.replace("now(old:", "now(fresh:");
+    let edited = missed.replace("Self { old }", "Self { old: fresh }");
+    check(source, &missed, PatternKind::FunctionParameter, false)?;
+    check(source, &edited, PatternKind::FunctionParameter, true)?;
     Ok(())
 }
 
