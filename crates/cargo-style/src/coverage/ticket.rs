@@ -240,6 +240,9 @@ enum TicketResult {
 #[derive(Serialize)]
 #[serde(untagged)]
 enum TicketReply {
+    LintInputs {
+        result: TicketResult,
+    },
     Inputs {
         result: TicketResult,
         rules:  Vec<Value>,
@@ -301,12 +304,11 @@ impl TicketCoverage {
                     .filter(|rule| rule.policy.tier == Tier::A && rule.mechanism == tool.name())
                     .map(|rule| (rule.id.clone(), rule.pin.clone()))
                     .collect();
-                return Ok(TicketReply::Inputs {
+                return Ok(TicketReply::LintInputs {
                     result: TicketResult::Lint {
                         config_hash,
                         rule_blobs,
                     },
-                    rules:  native.rules().map(Rule::catalog_entry).collect(),
                 });
             },
             Selection::History { history, query } => {

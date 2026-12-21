@@ -15,6 +15,21 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
         let [request]: [RecordInputs; 1] = serde_json::from_str(input)?;
         return request.select(db);
     }
+    if action == "decide-record-lock" {
+        let (ticket, path, revision): (String, String, i64) = serde_json::from_str(input)?;
+        let saved: i64 = db.query_row(
+            "SELECT revision FROM ledger_revision WHERE id=1",
+            [],
+            |row| row.get(0),
+        )?;
+        if saved != revision {
+            return Ok(Value::Bool(false));
+        }
+        if yielded(db, &ticket, &path)? {
+            return Err(Refused(format!("{ticket}: {path} was yielded")));
+        }
+        return Ok(Value::Bool(true));
+    }
     if action == "decide-record-generation" {
         let [rule]: [String; 1] = serde_json::from_str(input)?;
         return Ok(json!(db.query_row(
@@ -26,12 +41,6 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
     let [ticket, rule, path]: [String; 3] = serde_json::from_str(input)?;
     match action {
         "decide-record-correction" => correction(db, &ticket, &rule, &path),
-        "decide-record-lock" => {
-            if yielded(db, &ticket, &path)? {
-                return Err(Refused(format!("{ticket}: {path} was yielded")));
-            }
-            Ok(Value::Null)
-        },
         "decide-record-cell" | "decide-record-removed" => {
             let removed = action == "decide-record-removed";
             let row = db
