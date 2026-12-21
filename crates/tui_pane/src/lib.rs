@@ -122,6 +122,8 @@ pub use attract::AttractGridPresentation;
 #[cfg(feature = "backdrop")]
 pub use attract::AttractHost;
 #[cfg(feature = "backdrop")]
+pub use attract::AttractKeyboardOwnership;
+#[cfg(feature = "backdrop")]
 pub use attract::AttractMode;
 #[cfg(feature = "backdrop")]
 pub use attract::AttractSettings;
