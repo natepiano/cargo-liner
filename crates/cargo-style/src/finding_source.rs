@@ -490,7 +490,7 @@ impl<'a> FindingSource<'a> {
         let entries = Rc::clone(entries);
         let mut paths = HashMap::<String, Rc<Vec<String>>>::new();
         let mut remaining = 256 * 1024_usize;
-        for (path, entry) in entries
+        for (path, _) in entries
             .iter()
             .filter(|(path, entry)| entry.is_regular_file() && path.ends_with(".rs"))
         {
