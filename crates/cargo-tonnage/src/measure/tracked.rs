@@ -3,7 +3,6 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::io::ErrorKind;
-use std::iter;
 use std::mem;
 use std::path::Path;
 use std::path::PathBuf;
@@ -12,13 +11,11 @@ use std::time::Instant;
 use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet;
 
-use super::Allocation;
 use super::MeasureLimits;
 use super::scan;
 use super::scan::MeasureReadError;
 use super::schedule;
 use super::schedule::MeasureWindow;
-use super::single_names::SingleNames;
 use crate::drive::Drive;
 use crate::drive::DriveWake;
 use crate::file_handle::FileHandle;
@@ -36,67 +33,18 @@ pub(super) struct TrackedFolders {
     unread_branches: BTreeMap<PathBuf, MeasureReadError>,
 }
 
+#[derive(Clone)]
 enum DirectoryOwner {
     Tracked(PathBuf),
     OutsideRoot,
 }
 
 struct TrackedFolder {
-    handle:       FileHandle,
-    window:       MeasureWindow,
-    work:         FolderWork,
-    last:         SizeSample,
-    single_names: SingleNames,
-    sum:          FolderSum,
-    refusals:     Vec<MeasureReadError>,
-}
-
-// A leaf stores its part in `TrackedFolder::last`. Only a branch needs a separate part.
-enum FolderSum {
-    Leaf,
-    Branch {
-        part:   SizeSample,
-        window: MeasureWindow,
-        work:   SumWork,
-    },
-}
-
-enum SumWork {
-    UnreadThisWalk,
-    Due,
-    Current,
-}
-
-impl FolderSum {
-    fn for_path(depth: Depth, path: &Path) -> Self {
-        if depth.tracks_children(path) {
-            Self::Branch {
-                part:   SizeSample::Unread,
-                window: MeasureWindow::FirstMeasure,
-                work:   SumWork::UnreadThisWalk,
-            }
-        } else {
-            Self::Leaf
-        }
-    }
-
-    const fn pending(&self) -> bool {
-        matches!(
-            self,
-            Self::Branch {
-                work: SumWork::UnreadThisWalk | SumWork::Due,
-                ..
-            }
-        )
-    }
-
-    const fn dirty(&mut self) {
-        if let Self::Branch { work, .. } = self
-            && matches!(work, SumWork::Current)
-        {
-            *work = SumWork::Due;
-        }
-    }
+    handle:   FileHandle,
+    window:   MeasureWindow,
+    work:     FolderWork,
+    last:     SizeSample,
+    refusals: Vec<MeasureReadError>,
 }
 
 pub(super) enum WalkWork {
@@ -123,19 +71,6 @@ impl FolderWork {
 }
 
 impl TrackedFolder {
-    const fn part(&self) -> &SizeSample {
-        match &self.sum {
-            FolderSum::Leaf => &self.last,
-            FolderSum::Branch { part, .. } => part,
-        }
-    }
-
-    const fn has_part(&self) -> bool {
-        matches!(self.work, FolderWork::Current | FolderWork::Due)
-            && self.refusals.is_empty()
-            && matches!(self.part(), SizeSample::Measured { .. })
-    }
-
     fn read_due(&self, now: Instant, pass: MeasurePass) -> bool {
         self.work.needs_read()
             && (matches!(pass, MeasurePass::FirstWalkCompletion)
@@ -145,10 +80,7 @@ impl TrackedFolder {
     fn record_measure(&mut self, measured: Result<SizeSample, Vec<MeasureReadError>>) {
         match measured {
             Ok(sample) => {
-                match &mut self.sum {
-                    FolderSum::Leaf => self.last = sample,
-                    FolderSum::Branch { part, .. } => *part = sample,
-                }
+                self.last = sample;
                 self.work = FolderWork::Current;
                 self.refusals.clear();
             },
@@ -211,13 +143,6 @@ impl TrackedFolders {
                     for error in &mut folder.refusals {
                         error.move_with_folder(&from, &to);
                     }
-                    if depth.tracks_children(&previous) != depth.tracks_children(&path) {
-                        folder.sum = FolderSum::for_path(depth, &path);
-                        folder.work = FolderWork::UnreadThisWalk;
-                    }
-                    if !folder.refusals.is_empty() {
-                        folder.work.dirty();
-                    }
                     changed.extend([previous, path.clone()]);
                 }
                 folder
@@ -228,8 +153,6 @@ impl TrackedFolders {
                     window: self.absent_windows.remove(&handle).unwrap_or_default(),
                     work: FolderWork::UnreadThisWalk,
                     last: SizeSample::Unread,
-                    single_names: SingleNames::Empty,
-                    sum: FolderSum::for_path(depth, &path),
                     refusals: Vec::new(),
                 }
             };
@@ -252,16 +175,11 @@ impl TrackedFolders {
             }
         }
         for path in &changed {
-            if let Some(parent) = path.parent() {
-                self.dirty_ancestors(parent);
-            }
+            self.dirty_ancestors(path);
         }
         for path in unread_branches.keys() {
-            self.dirty_ancestors(path);
-            if !self.unread_branches.contains_key(path)
-                && let Some(folder) = self.folders.get_mut(path)
-            {
-                folder.work.dirty();
+            if !self.unread_branches.contains_key(path) {
+                self.dirty_ancestors(path);
             }
         }
         self.unread_branches = unread_branches;
@@ -273,22 +191,12 @@ impl TrackedFolders {
         self.directories.clear();
         for folder in self.folders.values_mut() {
             folder.work = FolderWork::UnreadThisWalk;
-            if let FolderSum::Branch { work, .. } = &mut folder.sum {
-                *work = SumWork::UnreadThisWalk;
-            }
         }
     }
 
     pub(super) fn walk_work(&self) -> WalkWork {
         let mut work = WalkWork::AllCurrent;
         for folder in self.folders.values() {
-            if let FolderSum::Branch { work: sum, .. } = &folder.sum {
-                match sum {
-                    SumWork::UnreadThisWalk => return WalkWork::UnreadThisWalk,
-                    SumWork::Due => work = WalkWork::PendingUpdates,
-                    SumWork::Current => (),
-                }
-            }
             match folder.work {
                 FolderWork::UnreadThisWalk => return WalkWork::UnreadThisWalk,
                 FolderWork::Due => work = WalkWork::PendingUpdates,
@@ -379,64 +287,16 @@ impl TrackedFolders {
                     })
                     .map_or(DirectoryOwner::OutsideRoot, DirectoryOwner::Tracked)
             });
-            if let DirectoryOwner::Tracked(path) = path
-                && let Some(folder) = self.folders.get_mut(path)
-            {
-                folder.work.dirty();
+            if let DirectoryOwner::Tracked(path) = path.clone() {
+                self.dirty_ancestors(&path);
             }
         }
         Ok(())
-    }
-
-    #[cfg(test)]
-    pub(super) fn cache_outside_directory(&mut self, handle: FileHandle) {
-        self.directories.insert(handle, DirectoryOwner::OutsideRoot);
-    }
-
-    pub(super) fn note_link_count_changes(
-        &mut self,
-        handles: &FxHashSet<FileHandle>,
-    ) -> io::Result<()> {
-        // The kernel can send the create event in a different batch.
-        let mut candidates = Vec::with_capacity(handles.len());
-        for handle in handles {
-            match handle.inode() {
-                Ok(inode) => candidates.push(inode.number),
-                Err(error) if error.kind() == ErrorKind::Unsupported => (),
-                Err(error) => return Err(error),
-            }
-        }
-        // One unknown inode can belong to any part that holds a file with one name.
-        if candidates.len() != handles.len() {
-            for folder in self.folders.values_mut() {
-                if !folder.work.needs_read()
-                    && matches!(folder.single_names, SingleNames::Files { .. })
-                {
-                    folder.work.dirty();
-                }
-            }
-            return Ok(());
-        }
-        candidates.sort_unstable();
-        self.dirty_first_names(&candidates);
-        Ok(())
-    }
-
-    fn dirty_first_names(&mut self, candidates: &[u64]) {
-        if candidates.is_empty() {
-            return;
-        }
-        // A pending read already covers changes to that part.
-        for folder in self.folders.values_mut() {
-            if !folder.work.needs_read() && folder.single_names.intersects(candidates) {
-                folder.work.dirty();
-            }
-        }
     }
 
     pub(super) fn dirty_link_holders(&mut self, links: &FxHashSet<FileHandle>) {
         for folder in self.folders.values_mut() {
-            if let SizeSample::Measured { allocation, .. } = folder.part()
+            if let SizeSample::Measured { allocation, .. } = &folder.last
                 && links.iter().any(|&handle| allocation.holds(handle))
             {
                 folder.work.dirty();
@@ -447,7 +307,7 @@ impl TrackedFolders {
     fn dirty_ancestors(&mut self, path: &Path) {
         for parent in path.ancestors() {
             if let Some(folder) = self.folders.get_mut(parent) {
-                folder.sum.dirty();
+                folder.work.dirty();
             }
         }
     }
@@ -461,77 +321,13 @@ impl TrackedFolders {
         false
     }
 
-    fn children<'a>(&'a self, path: &'a Path) -> impl Iterator<Item = &'a TrackedFolder> {
-        self.folders
-            .range(path.to_path_buf()..)
-            .take_while(move |(child, _)| child.starts_with(path))
-            .filter_map(move |(child, folder)| (child.parent() == Some(path)).then_some(folder))
-    }
-
-    fn can_sum(&self, path: &Path, folder: &TrackedFolder) -> bool {
-        folder.sum.pending()
-            && folder.has_part()
-            && !self.unread_branches.contains_key(path)
-            && self
-                .children(path)
-                .all(|child| child.has_part() && !child.sum.pending())
-    }
-
     pub(super) fn next_wake(&self, now: Instant) -> DriveWake {
-        let mut wake = DriveWake::OnCommand;
-        for (path, folder) in &self.folders {
-            if folder.work.needs_read() {
-                wake = wake.earlier(folder.window.remaining(now));
-            }
-            if let FolderSum::Branch { window, .. } = folder.sum
-                && self.can_sum(path, folder)
-            {
-                wake = wake.earlier(window.remaining(now));
-            }
-        }
-        wake
-    }
-
-    fn sum_due(&mut self, limits: MeasureLimits, pass: MeasurePass) -> io::Result<()> {
-        // Reverse path order puts each child before its parent in `folders`.
-        let branches: Vec<_> = self
-            .folders
-            .iter()
-            .rev()
-            .filter_map(|(path, folder)| {
-                let FolderSum::Branch { window, .. } = &folder.sum else {
-                    return None;
-                };
-                (folder.sum.pending()
-                    && (matches!(pass, MeasurePass::FirstWalkCompletion)
-                        || window.remaining(Instant::now()).is_zero()))
-                .then(|| path.clone())
+        self.folders
+            .values()
+            .filter(|&folder| folder.work.needs_read())
+            .fold(DriveWake::OnCommand, |wake, folder| {
+                wake.earlier(folder.window.remaining(now))
             })
-            .collect();
-        for path in branches {
-            let folder = &self.folders[&path];
-            if !self.can_sum(&path, folder) {
-                continue;
-            }
-            let start = schedule::processor_time()?;
-            let mut total = Allocation::default();
-            for sample in
-                iter::once(folder.part()).chain(self.children(&path).map(|child| &child.last))
-            {
-                if let SizeSample::Measured { allocation, .. } = sample {
-                    total.include(allocation);
-                }
-            }
-            if let Some(folder) = self.folders.get_mut(&path)
-                && let FolderSum::Branch { window, work, .. } = &mut folder.sum
-            {
-                folder.last = SizeSample::measured(total);
-                *work = SumWork::Current;
-                let cpu = schedule::processor_time()?.saturating_sub(start);
-                window.record(Instant::now(), cpu, limits.for_sum());
-            }
-        }
-        Ok(())
     }
 
     pub(super) fn scan_due(
@@ -549,30 +345,17 @@ impl TrackedFolders {
         }) {
             self.discover(drive, depth)?;
         }
-        let due: Vec<_> = self
-            .folders
-            .iter()
-            .filter(|(_, folder)| folder.read_due(Instant::now(), pass))
-            .map(|(path, _)| path.clone())
-            .collect();
-        for path in due {
+        for (path, folder) in &mut self.folders {
+            if !folder.read_due(Instant::now(), pass) {
+                continue;
+            }
             let start = schedule::processor_time()?;
-            let measured = scan::measure(drive, &path, depth);
-            if let Ok(part) = &measured {
-                self.dirty_first_names(&part.links_elsewhere);
-            }
-            if let Some(folder) = self.folders.get_mut(&path) {
-                let sample = measured.map(|part| {
-                    folder.single_names = part.single_names;
-                    part.sample
-                });
-                folder.record_measure(sample);
-                let cpu = schedule::processor_time()?.saturating_sub(start);
-                folder.window.record(Instant::now(), cpu, limits);
-            }
-            self.dirty_ancestors(&path);
+            let measured = scan::measure(drive, path);
+            let cpu = schedule::processor_time()?.saturating_sub(start);
+            folder.window.record(Instant::now(), cpu, limits);
+            folder.record_measure(measured);
         }
-        self.sum_due(limits, pass)
+        Ok(())
     }
 
     fn refusals(&self) -> impl Iterator<Item = &MeasureReadError> {
@@ -608,7 +391,6 @@ mod tests {
     use std::time::Duration;
     use std::time::Instant;
 
-    use super::FolderWork;
     use super::MeasurePass;
     use super::MeasureReadError;
     use super::TrackedFolders;
@@ -676,35 +458,11 @@ mod tests {
             assert!(cause.is_some_and(|cause| cause.contains(&refused.display().to_string())));
             let changed = folders.sizes(root.path());
             assert_eq!(changed.get(&refused), original.get(&refused));
-            assert_eq!(changed.get(root.path()), original.get(root.path()));
-            assert!(matches!(
-                folders.next_wake(Instant::now()),
-                DriveWake::OnCommand
-            ));
             assert_ne!(bytes_at(&changed, &sibling), bytes_at(&original, &sibling));
-            assert!(folders.retry_folder(Path::new("refused")));
+            folders.dirty_ancestors(Path::new("refused"));
             folders.scan_due(&drive, depth, limits, MeasurePass::FirstWalkCompletion)?;
             assert!(folders.refusal().is_none());
             let recovered = folders.sizes(root.path());
-            let bytes: usize = folders
-                .folders
-                .values()
-                .map(|folder| folder.single_names.memory_bytes())
-                .sum();
-            let inodes: usize = folders
-                .folders
-                .values()
-                .map(|folder| folder.single_names.inode_count())
-                .sum();
-            assert_eq!(inodes, 2);
-            let average = f64::from(u32::try_from(bytes)?) / f64::from(u32::try_from(inodes)?);
-            println!(
-                "{depth:?} single-name sets use {bytes} bytes for {inodes} inodes ({average:.2} bytes per inode)"
-            );
-            assert_ne!(
-                bytes_at(&recovered, root.path()),
-                bytes_at(&original, root.path())
-            );
             if depth == Depth::Grandchildren {
                 let output = Command::new("du")
                     .args(["-sx", "-B1"])
@@ -754,46 +512,6 @@ mod tests {
             MeasurePass::FirstWalkCompletion,
         )?;
         assert!(folders.refusal().is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn a_move_retries_only_the_refused_part() -> anyhow::Result<()> {
-        let root = tempfile::tempdir()?;
-        let blocked = root.path().join("blocked");
-        let current = root.path().join("current");
-        fs::create_dir(&blocked)?;
-        fs::create_dir(&current)?;
-        fs::write(blocked.join("file"), [1; 8192])?;
-        let drive = Drive::folder(root.path())?;
-        let mut folders = TrackedFolders::default();
-        let depth = Depth::Children;
-        let limits = MeasureLimits::new(Duration::from_nanos(1), 1.0)?;
-        let pass = MeasurePass::FirstWalkCompletion;
-        folders.discover(&drive, depth)?;
-        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000))?;
-        folders.scan_due(&drive, depth, limits, pass)?;
-        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700))?;
-        assert_eq!(
-            folders.refusal().map(MeasureReadError::path),
-            Some(blocked.as_path())
-        );
-
-        let moved = root.path().join("moved");
-        fs::rename(blocked, &moved)?;
-        fs::rename(current, root.path().join("unchanged"))?;
-        folders.discover(&drive, depth)?;
-        assert_eq!(
-            folders.refusal().map(MeasureReadError::path),
-            Some(moved.as_path())
-        );
-        assert!(matches!(
-            folders.folders[Path::new("unchanged")].work,
-            FolderWork::Current
-        ));
-        folders.scan_due(&drive, depth, limits, pass)?;
-        assert!(folders.refusal().is_none());
-        assert!(folders.folders[Path::new("moved")].last.bytes() >= 8192);
         Ok(())
     }
 

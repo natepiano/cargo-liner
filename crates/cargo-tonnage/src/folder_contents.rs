@@ -28,8 +28,6 @@ use crate::file_handle::InodeIdentity;
 pub(crate) struct LinkedName {
     pub(crate) file_handle: FileHandle,
     pub(crate) bytes:       u64,
-    pub(crate) inode:       u64,
-    pub(crate) names:       u32,
 }
 
 /// A folder in the folder that was read.
@@ -43,10 +41,9 @@ pub(crate) struct Subfolder {
 #[derive(Debug)]
 pub(crate) struct FolderContents {
     /// The blocks of the folder and of each entry that has one name.
-    pub(crate) own_bytes:    u64,
-    pub(crate) single_names: Vec<u64>,
-    pub(crate) links:        Vec<LinkedName>,
-    pub(crate) subfolders:   Vec<Subfolder>,
+    pub(crate) own_bytes:  u64,
+    pub(crate) links:      Vec<LinkedName>,
+    pub(crate) subfolders: Vec<Subfolder>,
 }
 
 /// Selects the data to read from each entry.
@@ -62,14 +59,13 @@ impl ReadPolicy {
     }
 
     /// Add a single-name file directly. Only other entries need a file handle.
-    fn records_handle(self, measured: &Statx, contents: &mut FolderContents) -> bool {
+    const fn records_handle(self, measured: &Statx, contents: &mut FolderContents) -> bool {
         let Self::Blocks = self else {
             return false;
         };
         if measured.stx_nlink != 1 {
             return true;
         }
-        contents.single_names.push(measured.stx_ino);
         contents.own_bytes += bytes_of(measured);
         false
     }
@@ -91,10 +87,9 @@ impl FolderContents {
     fn scan(folder: BorrowedFd<'_>, policy: ReadPolicy) -> io::Result<Self> {
         let own = measure(folder, c"", AtFlags::EMPTY_PATH)?;
         let mut contents = Self {
-            own_bytes:    bytes_of(&own),
-            single_names: Vec::new(),
-            links:        Vec::new(),
-            subfolders:   Vec::new(),
+            own_bytes:  bytes_of(&own),
+            links:      Vec::new(),
+            subfolders: Vec::new(),
         };
         let mut buffer = Vec::with_capacity(DIRECTORY_BUFFER_BYTES);
         let mut entries = RawDir::new(folder, buffer.spare_capacity_mut());
@@ -135,8 +130,6 @@ impl FolderContents {
                 contents.links.push(LinkedName {
                     file_handle,
                     bytes: bytes_of(&measured),
-                    inode: measured.stx_ino,
-                    names: measured.stx_nlink,
                 });
             }
         }

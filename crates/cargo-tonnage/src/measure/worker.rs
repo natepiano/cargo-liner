@@ -252,16 +252,7 @@ impl MeasureWorker {
         }
         if !matches!(progress, MeasureProgress::Following(_)) {
             let mut work = root.folders.walk_work();
-            // A later part can reveal a new link to a part that we already read.
-            if matches!(work, WalkWork::AllCurrent)
-                || (matches!(work, WalkWork::PendingUpdates)
-                    && matches!(
-                        progress,
-                        MeasureProgress::FirstWalk {
-                            completion_passes: 1..,
-                        }
-                    ))
-            {
+            if matches!(work, WalkWork::AllCurrent) {
                 let batch = match root.watch.drain() {
                     Ok(batch) => batch,
                     Err(error) => return Ok(reader_failed(&self.reporter, &error)),
@@ -348,7 +339,6 @@ impl OpenMeasure {
             ChangeBatch::Pending {
                 folders,
                 links,
-                link_count_changes,
                 directories,
                 ..
             } => {
@@ -357,7 +347,6 @@ impl OpenMeasure {
                 }
                 self.folders.dirty_directories(&self.drive, folders)?;
                 self.folders.dirty_link_holders(&links);
-                self.folders.note_link_count_changes(&link_count_changes)?;
             },
             ChangeBatch::Lost(cause) => {
                 reporter.diagnostic(&cause);
@@ -376,11 +365,8 @@ impl OpenMeasure {
 )]
 mod tests {
     use std::fs;
-    use std::fs::File;
-    use std::os::fd::AsFd;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
-    use std::process::Command;
     use std::sync::Weak;
     use std::time::Duration;
     use std::time::Instant;
@@ -390,27 +376,18 @@ mod tests {
 
     use super::MeasureProgress;
     use super::MeasureSession;
-    use super::MeasureStep;
     use super::MeasureWorker;
     use super::OpenMeasure;
     use crate::drive::Drive;
     use crate::drive::Reporter;
-    use crate::file_handle::FileHandle;
     use crate::follow::BatchDue;
     use crate::follow::ChangeBatch;
     use crate::follow::DriveWatch;
-    use crate::follow::EventName;
     use crate::follow::FilesystemWatches;
-    use crate::follow::Operation;
-    use crate::follow::TargetChange;
-    use crate::follow::TargetKind;
     use crate::follow::TestChange;
     use crate::measure::MeasureLimits;
-    use crate::measure::scan;
     use crate::measure::tracked::MeasurePass;
     use crate::measure::tracked::TrackedFolders;
-    use crate::output::DriveState;
-    use crate::output::FolderSampleLookup;
     use crate::output::UnixSeconds;
     use crate::roots::Depth;
 
@@ -468,183 +445,8 @@ mod tests {
         Ok(())
     }
 
-    fn du_total_for_both_roots(root: &Path, outside: &Path) -> anyhow::Result<u64> {
-        let output = Command::new("du")
-            .args(["-scx", "-B1"])
-            .arg(root)
-            .arg(outside)
-            .output()?;
-        assert!(output.status.success(), "{output:?}");
-        let totals = String::from_utf8(output.stdout)?;
-        let total = totals
-            .lines()
-            .next_back()
-            .expect("read the du total")
-            .split_once('\t')
-            .expect("read the du size")
-            .0;
-        Ok(total.parse()?)
-    }
-
     #[test]
-    fn a_link_count_change_finds_the_first_name_without_a_create_in_its_batch() -> anyhow::Result<()>
-    {
-        enum LinkEvent {
-            ChangeOnly,
-            ChangeAfterCreate,
-            UnsupportedHandle,
-        }
-        for event in [
-            LinkEvent::ChangeOnly,
-            LinkEvent::ChangeAfterCreate,
-            LinkEvent::UnsupportedHandle,
-        ] {
-            let directory = tempfile::tempdir()?;
-            let root = directory.path().join("root");
-            let outside = directory.path().join("outside");
-            let quiet = root.join("quiet");
-            fs::create_dir_all(&quiet)?;
-            fs::create_dir(&outside)?;
-            let file = quiet.join("original");
-            fs::write(&file, [1; 8192])?;
-            let target = match event {
-                LinkEvent::UnsupportedHandle => FileHandle::from_event(2, &[1; 8])?,
-                LinkEvent::ChangeOnly | LinkEvent::ChangeAfterCreate => {
-                    FileHandle::of_open(File::open(&file)?.as_fd())?
-                },
-            };
-            let drive = Drive::folder(&root)?;
-            let other = Drive::folder(&outside)?;
-            let parent = other.root_handle()?;
-            let depth = Depth::Children;
-            let mut folders = TrackedFolders::default();
-            folders.discover(&drive, depth)?;
-            // Cache the outside parent so this test needs no privileged handle open.
-            folders.cache_outside_directory(parent);
-            let (reporter, reports) = Reporter::measure_fixture(root.clone(), depth);
-            let mut worker = MeasureWorker::new(
-                reporter,
-                MeasureLimits::new(Duration::from_nanos(1), 1.0)?,
-                Duration::ZERO,
-                depth,
-                FilesystemWatches::default(),
-                Weak::new(),
-            );
-            worker.session = MeasureSession::Open {
-                root:     OpenMeasure {
-                    drive,
-                    watch: DriveWatch::test(),
-                    folders,
-                },
-                progress: MeasureProgress::FirstWalk {
-                    completion_passes: 2,
-                },
-            };
-            let pass = MeasurePass::Scheduled;
-            assert!(matches!(worker.step(pass), Ok(MeasureStep::Continue)));
-            assert!(matches!(
-                reports.try_recv()?.report.state,
-                DriveState::Ready(_)
-            ));
-
-            fs::hard_link(&file, outside.join("second"))?;
-            let total = du_total_for_both_roots(&root, &outside)?;
-            let mut combined = scan::measure(&other, Path::new(""), Depth::Root)
-                .expect("measure the other root")
-                .sample;
-            let mut deliver = |change| -> anyhow::Result<_> {
-                let MeasureSession::Open { root, .. } = &worker.session else {
-                    anyhow::bail!("the measure root closed");
-                };
-                root.watch.inject(change, Instant::now());
-                assert!(matches!(worker.step(pass), Ok(MeasureStep::Continue)));
-                let report = reports.try_recv()?.report;
-                assert!(matches!(report.state, DriveState::Ready(_)));
-                Ok(report.folders)
-            };
-            if matches!(event, LinkEvent::ChangeAfterCreate) {
-                deliver(TestChange::Target(
-                    target,
-                    TargetChange {
-                        operation: Operation::Create,
-                        parent,
-                        name: EventName::Named(c"second".to_owned()),
-                        kind: TargetKind::File,
-                    },
-                ))?;
-            }
-            let updated = deliver(TestChange::LinkedFile(target, Operation::Change))?;
-            let FolderSampleLookup::Present(sample) = updated.get(&root) else {
-                anyhow::bail!("the report omitted the root");
-            };
-            combined.include(sample);
-            assert_eq!(combined.bytes(), total);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn the_first_ready_sum_counts_a_link_from_a_later_part_once() -> anyhow::Result<()> {
-        let directory = tempfile::tempdir()?;
-        let parent = directory.path();
-        let first = parent.join("first");
-        let later = parent.join("later");
-        fs::create_dir(&first)?;
-        fs::create_dir(&later)?;
-        fs::write(first.join("file"), [1; 8192])?;
-        let drive = Drive::folder(parent)?;
-        let depth = Depth::Children;
-        let limits = MeasureLimits::new(Duration::from_secs(60), 1.0)?;
-        let mut folders = TrackedFolders::default();
-        folders.discover(&drive, depth)?;
-        folders.scan_due(&drive, depth, limits, MeasurePass::Scheduled)?;
-
-        // Only the later part can reveal the new link during this pass.
-        fs::hard_link(first.join("file"), later.join("link"))?;
-        assert!(folders.retry_folder(Path::new("later")));
-        let (reporter, reports) = Reporter::measure_fixture(parent.to_path_buf(), depth);
-        let mut worker = MeasureWorker::new(
-            reporter,
-            limits,
-            Duration::ZERO,
-            depth,
-            FilesystemWatches::default(),
-            Weak::new(),
-        );
-        worker.session = MeasureSession::Open {
-            root:     OpenMeasure {
-                drive,
-                watch: DriveWatch::test(),
-                folders,
-            },
-            progress: MeasureProgress::FirstWalk {
-                completion_passes: 1,
-            },
-        };
-        let pass = MeasurePass::FirstWalkCompletion;
-        assert!(matches!(
-            worker.step(pass),
-            Ok(MeasureStep::CompleteFirstWalk)
-        ));
-        assert!(matches!(worker.step(pass), Ok(MeasureStep::Continue)));
-        let report = serde_json::to_value(reports.try_recv()?.report)?;
-        assert_eq!(report["state"], "ready");
-        let output = Command::new("du")
-            .args(["-sx", "-B1"])
-            .arg(parent)
-            .output()?;
-        assert!(output.status.success(), "{output:?}");
-        let size = String::from_utf8(output.stdout)?;
-        let bytes: u64 = size.split_once('\t').expect("read the du size").0.parse()?;
-        assert_eq!(
-            report["folders"][parent.to_string_lossy().as_ref()]["bytes"],
-            bytes
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn a_child_retry_clears_the_refusal_and_updates_the_parent_sum() -> anyhow::Result<()> {
+    fn a_child_retry_keeps_the_parent_refusal_until_the_parent_measures() -> anyhow::Result<()> {
         let directory = tempfile::tempdir()?;
         let parent = directory.path();
         let child = parent.join("child");
@@ -692,20 +494,30 @@ mod tests {
         assert_eq!(refusals.len(), 1);
         assert_eq!(refusals[0]["path"], child_name.as_ref());
 
-        assert_eq!(
-            refused["folders"][parent_name.as_ref()],
-            initial[parent_name.as_ref()]
-        );
         retry(&mut worker, Path::new("child"), pass);
         let child_recovered = next_report()?;
-        assert_eq!(child_recovered["state"], "ready");
-        assert_ne!(child_recovered["walked_at"], refused["walked_at"]);
+        assert_eq!(child_recovered["state"], "error");
+        assert_eq!(child_recovered["walked_at"], refused["walked_at"]);
+        assert_eq!(child_recovered["refusals"], refused["refusals"]);
+        assert_eq!(
+            child_recovered["folders"][parent_name.as_ref()],
+            initial[parent_name.as_ref()]
+        );
+        assert_ne!(
+            child_recovered["folders"][child_name.as_ref()]["bytes"],
+            initial[child_name.as_ref()]["bytes"]
+        );
+
+        retry(&mut worker, Path::new(""), pass);
+        let parent_recovered = next_report()?;
+        assert_eq!(parent_recovered["state"], "ready");
+        assert_ne!(parent_recovered["walked_at"], refused["walked_at"]);
         assert!(
-            child_recovered["refusals"]
+            parent_recovered["refusals"]
                 .as_array()
                 .is_some_and(Vec::is_empty)
         );
-        let new_parent = &child_recovered["folders"][parent_name.as_ref()]["bytes"];
+        let new_parent = &parent_recovered["folders"][parent_name.as_ref()]["bytes"];
         let old_parent = initial[parent_name.as_ref()]["bytes"]
             .as_u64()
             .expect("read the initial parent size");
@@ -715,7 +527,6 @@ mod tests {
         let new_child = child_recovered["folders"][child_name.as_ref()]["bytes"]
             .as_u64()
             .expect("read the new child size");
-        assert!(new_child > old_child);
         assert_eq!(*new_parent, old_parent + new_child - old_child);
         Ok(())
     }

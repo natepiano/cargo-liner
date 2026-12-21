@@ -79,12 +79,11 @@ pub(crate) enum DirectoryChanges {
 pub(crate) enum ChangeBatch {
     Empty,
     Pending {
-        folders:            FxHashSet<FileHandle>,
-        links:              FxHashSet<FileHandle>,
-        link_count_changes: FxHashSet<FileHandle>,
-        directories:        DirectoryChanges,
-        targets:            ChangedTargets,
-        fallback:           FxHashSet<FileHandle>,
+        folders:     FxHashSet<FileHandle>,
+        links:       FxHashSet<FileHandle>,
+        directories: DirectoryChanges,
+        targets:     ChangedTargets,
+        fallback:    FxHashSet<FileHandle>,
     },
     Lost(LostChanges),
 }
@@ -98,12 +97,11 @@ pub(super) enum WaitingChanges {
 impl From<Change> for WaitingChanges {
     fn from(change: Change) -> Self {
         let mut batch = Self::Pending(ChangedHandles {
-            folders:            FxHashSet::default(),
-            links:              FxHashSet::default(),
-            link_count_changes: FxHashSet::default(),
-            directories:        DirectoryChanges::Stable,
-            targets:            FxHashMap::default(),
-            fallback:           FxHashSet::default(),
+            folders:     FxHashSet::default(),
+            links:       FxHashSet::default(),
+            directories: DirectoryChanges::Stable,
+            targets:     FxHashMap::default(),
+            fallback:    FxHashSet::default(),
         });
         batch.add(change);
         batch
@@ -127,9 +125,7 @@ impl WaitingChanges {
             },
             Change::LinkedFile(handle, operation) => {
                 handles.links.insert(handle);
-                if operation == Operation::Change {
-                    handles.link_count_changes.insert(handle);
-                } else {
+                if operation != Operation::Change {
                     handles
                         .targets
                         .entry(handle)
@@ -161,12 +157,11 @@ impl From<WaitingChanges> for ChangeBatch {
     fn from(changes: WaitingChanges) -> Self {
         match changes {
             WaitingChanges::Pending(handles) => Self::Pending {
-                folders:            handles.folders,
-                links:              handles.links,
-                link_count_changes: handles.link_count_changes,
-                directories:        handles.directories,
-                targets:            handles.targets,
-                fallback:           handles.fallback,
+                folders:     handles.folders,
+                links:       handles.links,
+                directories: handles.directories,
+                targets:     handles.targets,
+                fallback:    handles.fallback,
             },
             WaitingChanges::Lost(cause) => Self::Lost(cause),
         }
@@ -175,12 +170,11 @@ impl From<WaitingChanges> for ChangeBatch {
 
 /// The handles of a batch that has changes.
 pub(super) struct ChangedHandles {
-    folders:            FxHashSet<FileHandle>,
-    links:              FxHashSet<FileHandle>,
-    link_count_changes: FxHashSet<FileHandle>,
-    directories:        DirectoryChanges,
-    targets:            ChangedTargets,
-    fallback:           FxHashSet<FileHandle>,
+    folders:     FxHashSet<FileHandle>,
+    links:       FxHashSet<FileHandle>,
+    directories: DirectoryChanges,
+    targets:     ChangedTargets,
+    fallback:    FxHashSet<FileHandle>,
 }
 
 impl ChangedHandles {
@@ -225,7 +219,6 @@ mod tests {
             WaitingChanges::Pending(handles)
                 if handles.folders == iter::once(handle).collect()
                     && handles.links == iter::once(other).collect()
-                    && handles.link_count_changes == iter::once(other).collect()
         ));
 
         batch.add(Change::Lost(LostChanges::QueueOverflow));

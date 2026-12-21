@@ -9,7 +9,6 @@ use std::path::PathBuf;
 use rustc_hash::FxHashMap;
 use rustix::io::Errno;
 
-use super::single_names::SingleNames;
 use crate::drive::Drive;
 use crate::file_handle::FileHandle;
 use crate::folder_contents::FolderContents;
@@ -18,7 +17,6 @@ use crate::index;
 use crate::output::FolderSizes;
 use crate::output::SizeSample;
 use crate::roots;
-use crate::roots::Depth;
 
 /// A read that could not measure a folder.
 #[derive(Debug, thiserror::Error)]
@@ -136,20 +134,8 @@ fn read_folder(drive: &Drive, path: &Path) -> Result<FolderContents, MeasureRead
         .map_err(|source| MeasureReadError::new(roots::join_relative(drive.path(), path), source))
 }
 
-pub(super) struct MeasuredPart {
-    pub(super) sample:          SizeSample,
-    pub(super) single_names:    SingleNames,
-    pub(super) links_elsewhere: Vec<u64>,
-}
-
-pub(super) fn measure(
-    drive: &Drive,
-    path: &Path,
-    depth: Depth,
-) -> Result<MeasuredPart, Vec<MeasureReadError>> {
+pub(super) fn measure(drive: &Drive, path: &Path) -> Result<SizeSample, Vec<MeasureReadError>> {
     let mut allocation = Allocation::default();
-    let mut single_names = Vec::new();
-    let mut names_remaining = FxHashMap::default();
     let mut refusals = Vec::new();
     let mut pending = vec![path.to_path_buf()];
     while let Some(folder) = pending.pop() {
@@ -162,17 +148,12 @@ pub(super) fn measure(
             },
         };
         allocation.own += contents.own_bytes;
-        single_names.extend(contents.single_names);
-        for link in contents.links {
-            let remaining = names_remaining.entry(link.inode).or_insert(link.names);
-            *remaining = remaining.saturating_sub(1);
-            allocation
-                .linked
-                .insert(link.file_handle, Charge::Measured(link.bytes));
-        }
-        if depth.tracks_children(path) {
-            break;
-        }
+        allocation.linked.extend(
+            contents
+                .links
+                .into_iter()
+                .map(|link| (link.file_handle, Charge::Measured(link.bytes))),
+        );
         pending.extend(
             contents
                 .subfolders
@@ -180,19 +161,11 @@ pub(super) fn measure(
                 .map(|child| folder.join(&*child.name)),
         );
     }
-    if !refusals.is_empty() {
-        return Err(refusals);
+    if refusals.is_empty() {
+        Ok(SizeSample::measured(allocation))
+    } else {
+        Err(refusals)
     }
-    let mut links_elsewhere: Vec<_> = names_remaining
-        .into_iter()
-        .filter_map(|(inode, remaining)| (remaining > 0).then_some(inode))
-        .collect();
-    links_elsewhere.sort_unstable();
-    Ok(MeasuredPart {
-        sample: SizeSample::measured(allocation),
-        single_names: SingleNames::encode(single_names),
-        links_elsewhere,
-    })
 }
 
 #[cfg(test)]

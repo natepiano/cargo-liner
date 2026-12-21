@@ -8,7 +8,6 @@ use std::os::unix::fs::FileExt;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::symlink;
 use std::path::Path;
-use std::path::PathBuf;
 use std::process::Command;
 use std::sync::mpsc;
 use std::thread;
@@ -22,240 +21,6 @@ use super::namespace_test::Tmpfs;
 use super::support;
 use super::support::ServicePaths;
 use super::support::TonnageProcess;
-
-#[test]
-fn a_change_reads_only_the_deepest_tracked_subtree() {
-    support::in_namespace(
-        "measure::a_change_reads_only_the_deepest_tracked_subtree",
-        deepest_tracked_subtree,
-    );
-}
-
-fn create_measure_tree(root: &Path) {
-    for branch in [
-        "left/busy/one",
-        "left/busy/two",
-        "left/quiet",
-        "right/a",
-        "right/b",
-    ] {
-        fs::create_dir_all(root.join(branch)).expect("create the measure tree");
-    }
-}
-
-fn trace_measure_tree(paths: &ServicePaths, root: &Path, trace: &Path) -> TonnageProcess {
-    settings(
-        paths,
-        format!(
-            r#"[{{path = {}, depth = 2, follow = "measure"}}]"#,
-            serde_json::to_string(root).expect("quote the measure root"),
-        ),
-    );
-    TonnageProcess::start(&mut support::traced(
-        &paths.command(&["serve"]),
-        trace,
-        &["-y", "-e", "trace=getdents64"],
-    ))
-}
-
-fn deepest_tracked_subtree() {
-    let paths = ServicePaths::new();
-    let _mounted = namespace_filesystem(&paths);
-    let parent = paths.drive.join("left");
-    let changed = parent.join("busy");
-    create_measure_tree(&paths.drive);
-    let shared = changed.join("two/shared");
-    write(&shared, 8192);
-    fs::hard_link(&shared, parent.join("quiet/link")).expect("link across tracked folders");
-    let file = File::create(changed.join("one/growing")).expect("create the changing file");
-    let trace = paths.directory.path().join("subtree.trace");
-    let mut service = trace_measure_tree(&paths, &paths.drive, &trace);
-    let first = wait_for(&paths, &mut service, |report| {
-        drive(report, 0)["state"] == "ready"
-    });
-    let mut offset = fs::read_to_string(&trace)
-        .expect("read the first walk trace")
-        .len();
-    let subtree = ["left/busy", "left/busy/one", "left/busy/two"];
-    for change in 1..=3 {
-        // Each change adds six blocks. The sizes in expected identify the report after the last
-        // write.
-        for block in 0..6 {
-            let position = ((change - 1) * 6 + block) * 8192;
-            file.write_all_at(&[1], position)
-                .expect("grow the busy file");
-            thread::sleep(Duration::from_millis(2));
-        }
-        let expected = [&changed, &parent, &paths.drive].map(|path| (path, du(path)));
-        wait_for(&paths, &mut service, |report| {
-            let root = drive(report, 0);
-            assert_eq!(root["state"], "ready", "{report}");
-            assert_eq!(root["walked_at"], drive(&first, 0)["walked_at"]);
-            expected
-                .iter()
-                .all(|(path, size)| bytes(root, path) == *size)
-        });
-        let (end, reads) = support::within_response_limit("finish the last measure", || {
-            let text = fs::read_to_string(&trace).expect("read the measure trace");
-            let batch = &text[offset..];
-            if !batch.ends_with(" = 0\n") {
-                return None;
-            }
-            let reads = folder_reads(batch);
-            let complete = reads.len().is_multiple_of(subtree.len());
-            let outside = reads
-                .iter()
-                .any(|path| !subtree.iter().any(|folder| path.ends_with(folder)));
-            (complete || outside).then_some((text.len(), reads))
-        });
-        offset = end;
-        let measures = reads.len() / subtree.len();
-        eprintln!(
-            "change {change}: {measures} measures, {} folder reads {reads:?}",
-            reads.len()
-        );
-        assert!(measures > 0, "{reads:?}");
-        assert_eq!(reads.len(), measures * subtree.len(), "{reads:?}");
-        for folder in subtree {
-            let count = reads.iter().filter(|path| path.ends_with(folder)).count();
-            assert_eq!(count, measures, "{reads:?}");
-        }
-    }
-}
-
-#[test]
-fn a_measure_root_counts_a_new_hard_link_once_across_tracked_folders() {
-    support::in_namespace(
-        "measure::a_measure_root_counts_a_new_hard_link_once_across_tracked_folders",
-        link_across_tracked_folders,
-    );
-}
-
-fn link_across_tracked_folders() {
-    let paths = ServicePaths::new();
-    let _mounted = namespace_filesystem(&paths);
-    let root = paths.drive.join("measured");
-    create_measure_tree(&root);
-    let parent = root.join("left");
-    let quiet = parent.join("quiet");
-    let busy = parent.join("busy");
-    let first = quiet.join("original");
-    let second = busy.join("one/link");
-    write(&first, 8192);
-
-    let trace = paths.directory.path().join("links.trace");
-    let mut service = trace_measure_tree(&paths, &root, &trace);
-    let initial = wait_for(&paths, &mut service, |report| {
-        drive(report, 0)["state"] == "ready"
-    });
-    let check_sizes = |service: &mut TonnageProcess| {
-        // Include quiet and busy in expected because the parent and root totals can stay the same.
-        let expected = [&quiet, &busy, &parent, &root].map(|path| (path, du(path)));
-        wait_for(&paths, service, |report| {
-            let current = drive(report, 0);
-            assert_eq!(current["state"], "ready", "{report}");
-            assert_eq!(current["attempt_id"], drive(&initial, 0)["attempt_id"]);
-            expected
-                .iter()
-                .all(|(path, size)| bytes(current, path) == *size)
-        });
-    };
-    check_sizes(&mut service);
-    fs::hard_link(&first, &second).expect("link the quiet file into the busy folder");
-    check_sizes(&mut service);
-    fs::remove_file(&second).expect("remove the second name");
-    check_sizes(&mut service);
-    fs::hard_link(&first, &second).expect("restore the second name");
-    check_sizes(&mut service);
-    fs::remove_file(&first).expect("keep only the second name");
-    check_sizes(&mut service);
-    fs::rename(&second, &first).expect("move the single name back to the quiet folder");
-    check_sizes(&mut service);
-
-    let offset = fs::read_to_string(&trace)
-        .expect("read the trace before the external link")
-        .len();
-    fs::hard_link(&first, paths.drive.join("outside")).expect("link outside the measured root");
-    // Grow the file in quiet so check_sizes requires a new sample.
-    write(&first, 16_384);
-    check_sizes(&mut service);
-    let text = fs::read_to_string(&trace).expect("read the external link trace");
-    let reads = folder_reads(&text[offset..]);
-    assert!(!reads.is_empty(), "{reads:?}");
-    assert!(
-        reads.iter().all(|path| path.ends_with("left/quiet")),
-        "{reads:?}"
-    );
-}
-
-#[test]
-fn a_measure_root_counts_a_new_hard_link_once_across_nested_roots() {
-    support::in_namespace(
-        "measure::a_measure_root_counts_a_new_hard_link_once_across_nested_roots",
-        link_across_nested_roots,
-    );
-}
-
-fn link_across_nested_roots() {
-    let paths = ServicePaths::new();
-    let _mounted = namespace_filesystem(&paths);
-    let outer = &paths.drive;
-    create_measure_tree(outer);
-    let quiet = outer.join("left/quiet");
-    let nested = outer.join("right");
-    let outer_file = quiet.join("original");
-    let inner_file = nested.join("original");
-    write(&outer_file, 8192);
-    write(&inner_file, 16_384);
-    settings(
-        &paths,
-        format!(
-            r#"[{{path = {}, depth = 2, follow = "measure"}}, {{path = {}, depth = 0, follow = "measure"}}]"#,
-            serde_json::to_string(outer).expect("quote the outer root"),
-            serde_json::to_string(&nested).expect("quote the nested root"),
-        ),
-    );
-    let mut service = TonnageProcess::start(&mut paths.command(&["serve"]));
-    observe(&paths, &mut service, |report| {
-        drive(report, 0)["state"] == "ready" && drive(report, 1)["state"] == "ready"
-    });
-    let check_sizes = |service: &mut TonnageProcess| {
-        let report = sizes(&paths, service, outer, &quiet, &nested);
-        for slot in 0..2 {
-            assert_eq!(drive(&report, slot)["state"], "ready", "{report}");
-        }
-    };
-    check_sizes(&mut service);
-    let inner_link = nested.join("link");
-    fs::hard_link(&outer_file, &inner_link).expect("link the quiet file into the nested root");
-    check_sizes(&mut service);
-    fs::remove_file(&inner_link).expect("remove the link in the nested root");
-    check_sizes(&mut service);
-    fs::hard_link(&inner_file, quiet.join("link"))
-        .expect("link the nested file into the quiet folder");
-    check_sizes(&mut service);
-    fs::remove_file(&inner_file).expect("keep only the name in the quiet folder");
-    check_sizes(&mut service);
-}
-
-fn folder_reads(trace: &str) -> Vec<PathBuf> {
-    // Each small folder fits in one getdents64 buffer. The next call returns zero at EOF.
-    trace
-        .lines()
-        .filter_map(|line| {
-            let (_, call) = line.split_once("getdents64(")?;
-            let (_, result) = call.rsplit_once(" = ").expect("read the getdents64 result");
-            if result == "0" {
-                return None;
-            }
-            let (_, descriptor) = call.split_once('<').expect("read the directory descriptor");
-            let (path, _) = descriptor
-                .split_once('>')
-                .expect("read the descriptor path");
-            Some(PathBuf::from(path))
-        })
-        .collect()
-}
 
 #[test]
 fn measure_roots_follow_changes_on_one_filesystem() {
@@ -452,8 +217,8 @@ fn measure_roots() {
     let changed = sizes(&paths, &mut service, &outer, &left, &inner);
     let after_change = fs::read_to_string(&trace).expect("read the measure trace");
     let reads = &after_change[initial_trace.len()..];
-    assert_eq!(reads_of(reads, "left"), 1, "{reads}");
-    assert_eq!(reads_of(reads, "right"), 0, "{reads}");
+    assert_eq!(reads_of(reads, "left"), 2, "{reads}");
+    assert_eq!(reads_of(reads, "right"), 1, "{reads}");
     assert_eq!(reads_of(reads, "nested"), 0, "{reads}");
     assert_eq!(sample(drive(&changed, 0), &right), sample(initial, &right));
     assert_eq!(
@@ -461,35 +226,27 @@ fn measure_roots() {
         sample(drive(&before, 1), &inner)
     );
 
-    let outer_worker = reading_worker(&initial_trace, "right");
-    // outer_worker reads "." for discovery and again for its own part after each folder change.
-    let wait_for_outer_reads = |offset: usize| {
-        support::within_response_limit("read the outer root twice", || {
-            let text = fs::read_to_string(&trace).expect("read the trace after the folder change");
-            (worker_reads(&text[offset..], outer_worker, ".") >= 2).then_some(text.len())
-        })
-    };
     let new = outer.join("new");
-    let before_creation = after_change.len();
     fs::create_dir(&new).expect("create a tracked folder");
     write(&new.join("file"), 8192);
     let added = sizes(&paths, &mut service, &outer, &new, &inner);
     assert_eq!(bytes(drive(&added, 0), &new), du(&new));
 
-    let before_rename = wait_for_outer_reads(before_creation);
     fs::rename(&new, paths.drive.join("outside")).expect("move the tracked folder out of the root");
     let outer_bytes = du(&outer);
     observe(&paths, &mut service, |report| {
         sample(drive(report, 0), &new).is_null() && bytes(drive(report, 0), &outer) == outer_bytes
     });
 
-    let before_nested = wait_for_outer_reads(before_rename);
+    let before_nested =
+        fs::read_to_string(&trace).expect("read the trace before an unrelated move");
+    let outer_worker = reading_worker(&initial_trace, "right");
     fs::create_dir(paths.drive.join("unrelated")).expect("create a folder outside both roots");
     write(&inner.join("file"), 32_768);
     let nested = sizes(&paths, &mut service, &outer, &left, &inner);
     let after_nested = fs::read_to_string(&trace).expect("read the handle trace");
     assert!(after_nested.contains("open_by_handle_at("));
-    let nested_reads = &after_nested[before_nested..];
+    let nested_reads = &after_nested[before_nested.len()..];
     assert_eq!(reads_of(nested_reads, "nested"), 0);
     assert_eq!(
         worker_reads(nested_reads, outer_worker, "."),
@@ -509,7 +266,7 @@ fn measure_roots() {
     write(&outer.join("barrier"), 4096);
     sizes(&paths, &mut service, &outer, &left, &inner);
     let after_barrier = fs::read_to_string(&trace).expect("read the trace after the outer update");
-    let outer_reads = &after_barrier[before_nested..];
+    let outer_reads = &after_barrier[before_nested.len()..];
     assert_eq!(
         worker_reads(outer_reads, outer_worker, "."),
         1,
@@ -802,9 +559,9 @@ fn rewalk_during_first_walk() {
             "inject=getdents64:delay_exit=20ms",
         ],
     ));
-    let before_creation = support::within_response_limit("start reading the child", || {
+    support::within_response_limit("start reading the child", || {
         let text = fs::read_to_string(&trace).ok()?;
-        (reads_of(&text, "last") > 0).then_some(text.len())
+        (reads_of(&text, "last") > 0).then_some(())
     });
     fs::create_dir(&inner).expect("create the nested root during the first walk");
     write(&inner.join("changing"), 8192);
@@ -828,11 +585,10 @@ fn rewalk_during_first_walk() {
                 );
             }
         });
-        // After before_creation, reads_of counts one root read for discovery and one for the
-        // completion pass.
+        // Wait for a completion read before requesting the rewalk.
         support::within_response_limit("start a first-walk completion read", || {
             let text = fs::read_to_string(&trace).ok()?;
-            (reads_of(&text[before_creation..], ".") >= 2).then_some(())
+            (reads_of(&text, "last") >= 3).then_some(())
         });
         request_rewalk(&paths, &inner);
         let settled = wait_for(&paths, &mut service, |report| {
@@ -1021,25 +777,18 @@ fn first_ready_includes_change() {
             "-e",
             "trace=openat2,getdents64",
             "-e",
-            "inject=getdents64:delay_exit=120ms:when=6+2",
+            "inject=getdents64:delay_exit=120ms:when=5+6",
         ],
     ));
-    // strace prints the zero result before delay_exit releases the worker.
-    // Call 6 ends the child read. Call 8 ends the first completion read of the root.
-    let before_change = support::within_response_limit("start reading the child", || {
+    // Discovery reads the root first. The next root read precedes this child read.
+    support::within_response_limit("start reading the child", || {
         let text = fs::read_to_string(&trace).ok()?;
-        (reads_of(&text, "last") > 0).then_some(text.len())
+        (reads_of(&text, "last") > 0).then_some(())
     });
     write(&paths.drive.join("during-walk"), 8192);
-    support::within_response_limit("read the root again during the completion pass", || {
+    support::within_response_limit("start reading the child again during catch-up", || {
         let text = fs::read_to_string(&trace).ok()?;
-        let worker = reading_worker(&text, "last");
-        text[before_change..]
-            .lines()
-            .filter(|line| line.split_ascii_whitespace().next() == Some(worker))
-            .skip_while(|line| reads_of(line, ".") == 0)
-            .any(|line| line.contains("getdents64(") && line.contains(" = 0 (DELAYED)"))
-            .then_some(())
+        (reads_of(&text, "last") >= 3).then_some(())
     });
     write(&paths.drive.join("during-catch-up"), 16_384);
     let wanted = du(&paths.drive);

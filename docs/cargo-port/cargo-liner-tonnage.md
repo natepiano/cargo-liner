@@ -375,51 +375,6 @@ Limits: total memory 200 MB as the service cgroup peak (the NixOS `MemoryMax = "
 
 **Gotchas:** `note_changes` can add a folder as `UnreadThisWalk` after `scan_due`; read `walk_work()` again after it. The root set needs no change: `RootLayout` places `/session` inside `/home/natepiano` by file handle across the bind mount.
 
-### Phase 15 — A change measures only the deepest tracked folder  · status: done
-
-**Depends on:** Phase 14
-
-#### Work Order
-
-**Goal:** A change reads only the deepest tracked folder that holds it. The size of a folder above it is a sum, with no walk. List 1120: on Dec 20 and 21 the service read 29 TB in 18 hours.
-
-**Spec:**
-1. Cause: `TrackedFolders::dirty_ancestors` (`src/measure/tracked.rs`) marks each tracked folder above a change as due, and `scan_due` walks the full subtree of each due folder. One write below `/home/natepiano/a/b` walks `a/b`, `a` and `/home/natepiano`.
-2. Each tracked folder owns one part of the root, and no two parts overlap. For a folder at the depth limit, the part is its full subtree. For a folder above the limit (`Depth::tracks_children`), the part is the folder itself and its direct entries that are not folders: one folder read. Its subfolders are tracked children, or nested roots that `Drive` leaves out.
-3. A folder's published size is its part plus the sizes of its direct tracked children, joined with `Allocation::include`. Thus an inode with names in two children counts once. At the depth limit, the size is the part.
-4. A changed directory makes only the part of its deepest tracked folder due. A changed linked inode makes each part that holds one of its names due, and no folder above them. A new, moved or removed tracked folder makes the sizes above it due for a new sum; only a new folder's part is unread.
-5. When a folder's size changes, its parent's sum is due. Sums read no directory. Do the children before the parents in one pass, so that one pass brings a change to the root.
-6. A part read obeys the present measure window (`interval_seconds` and `processor_share`). A sum has its own window with `processor_share` only, so the interval does not delay it once for each level. `FirstWalkCompletion` ignores both windows, as now.
-7. A parent keeps its last size and sample time while a direct child has no size from this walk, has a refusal, or waits for such a child. A blocked sum sets no wake time; the child's read releases it. The worker must not wake in a loop for a blocked sum.
-8. A walk completes (`walk_work`) when each part is read in this walk and each sum includes the parts of this walk. A sum that is due again because of a later change does not hold back `ready`. The Phase 14 rules stay.
-9. A refusal belongs to the folder whose part read failed. When that part reads again, the refusal clears and the parent's sum follows. The report still lists each failed path once.
-10. `sample time` of a sum is the time of the sum.
-11. A file with one name can get a second name in another tracked folder. The event does not name the first folder, so the service finds it. (dwight and cargo-liner, 2026-12-21.)
-    - Each part keeps the inode numbers of its files that have one name, sorted and delta-encoded in bytes. The sample gave 1 byte for each inode. Use the `stx_ino` that `FolderContents::read_sizes` already reads. Add no system call.
-    - A part read counts the names that it holds for each linked inode. When the count is lower than `stx_nlink`, the inode has a name elsewhere.
-    - After a part read, look for those inodes in the sets of the other parts. Mark each part that has one as due, inside its own window. Its next read removes the inode from its set and adds the link, so the lookup cannot repeat for that name. A read with no such inode decodes no set.
-    - A link from a nested root gives an event with a parent outside this root, so no part read starts the search. `link()` also gives an attribute event with no parent. A batch keeps the handles of those events. Search the sets for each of these handles, with no other condition: the create event can come in another batch. The removal of a name gives the same event, so a batch with a removal also decodes the sets of the parts that are not due. A new file and a write decode no set.
-    - A reused inode number can cause one read that is not necessary. It causes no wrong size.
-    - A moved tracked folder keeps its set. A refused read keeps the old set. A removed folder drops its set.
-    - README: change the measure text (limits, refusals, hard links). Replace the double-count limit with one line: an ancestor can count such a file two times until the first folder is read again. Give the longest time: the settle time, the rest of the first folder's measure window (the longer of `interval_seconds` and its last processor time divided by `processor_share`), the reads, and the window of each sum above it. A refused read extends it.
-12. No new config key and no new public item. No change to the index mode or to `sizes.json` fields.
-13. The unit test `a_child_retry_keeps_the_parent_refusal_until_the_parent_measures` (`src/measure/worker.rs`) states the old rule. Change it to rule 9: after the child's retry the state is `ready`, the refusals are empty, and the parent size grows by the child's growth in the same step. Keep its other assertions.
-
-**Files:**
-- `crates/cargo-tonnage/src/measure/` — tracked.rs, scan.rs, schedule.rs, worker.rs, and one new file for the inode set
-- `crates/cargo-tonnage/src/folder_contents.rs` — the inode numbers and the link count of each name
-- `crates/cargo-tonnage/src/follow/batch.rs` — the handles of the files whose link count changed
-- `crates/cargo-tonnage/tests/follow/measure.rs` — Test A, Test C and the caller tests
-- `crates/cargo-tonnage/README.md` — measure text
-
-**Workers:** 1 writer + 1 tester.
-- `impl` — `src/measure/`, `src/folder_contents.rs`, README; hub: `src/measure/mod.rs`. A unit test for the encoded set: empty, one, dense, large gaps and 64-bit numbers; each member is found and each neighbour is not.
-- `test` — `tests/follow/measure.rs`. Test A is a namespace test with a depth-2 measure root, several tracked folders at each level, and steady writes in one folder at depth 2 that has subfolders. It traces `getdents64` with strace and the folder paths of the descriptors (`-y`). After `ready`, each folder that the service reads is in the changed tracked folder, and the reads for each measure are at most the folders of that tracked folder. The sizes of the changed folder, its parent and the root equal `du` after the writes. An inode with names in two tracked folders counts once above them. The test prints its reads for each measure. Test C is a namespace test. After `ready`, it compares each ancestor with `du` after each step: (a) link a one-name file from a quiet tracked folder into a busy tracked folder, with no other change; (b) remove the second name; (c) link it again, then remove the first name while the second stays; (d) move a one-name file between two tracked folders. Step (a) fails without item 11. A file with a second name outside the root causes no read of another tracked folder.
-
-**State:** none
-
-**Acceptance gate:** `verify.sh final cargo-tonnage` passes on natedev. Test A fails on the tree before the change and passes after it. The checkpoint report gives the folder reads for each change, before and after, and the set bytes for each inode on the test tree and on a `/home` sample.
-
 ### natedev roots
 
 | Root | Depth | Follow | Tracked folders now |
