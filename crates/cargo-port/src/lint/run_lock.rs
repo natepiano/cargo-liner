@@ -23,15 +23,6 @@ pub(super) struct HeldRunLock {
     _file: File,
 }
 
-/// How one lint run is kept apart from the runs of other cargo-port instances.
-pub(super) enum LintRunExclusion {
-    /// The run holds the project's run lock.
-    Held { _lock: HeldRunLock },
-    /// The run proceeds without cross-process exclusion, because the lock
-    /// file could not be opened or locked. Duplicate work beats no lint at all.
-    Unprotected,
-}
-
 /// The result of one non-blocking attempt to take the project's run lock.
 pub(super) enum RunLockAttempt {
     /// The lock was free and is now held.

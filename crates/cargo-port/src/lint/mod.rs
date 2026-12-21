@@ -60,6 +60,7 @@ pub use runs::LintRuns;
 pub use runtime::LintRunOrigin;
 pub use runtime::RegisterProjectRequest;
 pub use runtime::RuntimeHandle;
+pub use runtime::SpawnResult;
 pub use runtime::StartupLintRequestTime;
 pub use runtime::project_is_eligible;
 pub use runtime::spawn;
