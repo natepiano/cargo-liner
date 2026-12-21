@@ -3,6 +3,7 @@
 #[path = "../assignment.rs"]
 mod assignment;
 mod berth;
+mod build_inputs;
 #[path = "../build_marks.rs"]
 mod build_marks;
 mod candidates;

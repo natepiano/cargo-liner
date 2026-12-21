@@ -127,3 +127,24 @@ pub(super) fn merged(
         .ok_or_else(|| format!("{id}: no merged build ticket"))?;
     Ok((ticket, checkpoint))
 }
+
+#[derive(serde::Serialize, Deserialize)]
+pub(super) struct BuildInputs {
+    pub(super) revision: u64,
+    pub(super) target:   String,
+    pub(super) tip:      String,
+    pub(super) by:       Option<String>,
+    pub(super) ticket:   String,
+    pub(super) edits:    Vec<BuildEdit>,
+}
+
+#[derive(serde::Serialize, Deserialize)]
+pub(super) struct BuildEdit {
+    pub(super) id:      String,
+    pub(super) path:    String,
+    pub(super) kind:    String,
+    pub(super) before:  String,
+    pub(super) after:   String,
+    pub(super) judging: [String; 2],
+    pub(super) links:   BTreeMap<String, String>,
+}

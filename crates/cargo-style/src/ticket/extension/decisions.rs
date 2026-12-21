@@ -17,6 +17,7 @@ use super::store::WriteError;
 
 pub(super) fn decide(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     match action {
+        "decide-build-inputs" => super::build_inputs::read(db, request),
         "decide-withdrawal-pins" => super::withdrawal::pins(db),
         "decide-withdrawal" => super::withdrawal::plan(db, request),
         "decide-candidate-owner" | "decide-listing" | "decide-listed-sites" => {

@@ -1,0 +1,102 @@
+//! Read the build and its linked checkpoints before the repository proof.
+
+use std::error::Error;
+
+use rusqlite::Connection;
+use rusqlite::OptionalExtension;
+use serde::Deserialize;
+use serde_json::Value;
+use serde_json::json;
+
+use super::build_marks;
+use super::build_marks::BuildEdit;
+use super::build_marks::BuildInputs;
+use super::store::WriteError;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Build {
+    MarkBuilt {
+        id: String,
+    },
+    MarkBuiltAtMerge {
+        names: Vec<String>,
+        merge: String,
+        by:    Option<String>,
+    },
+}
+
+pub(super) fn read(db: &Connection, input: &str) -> Result<Value, WriteError> {
+    let [request]: [Build; 1] = serde_json::from_str(input)?;
+    request
+        .read(db)
+        .map_err(|error| WriteError::Refused(error.to_string()))
+}
+
+impl Build {
+    fn read(self, db: &Connection) -> Result<Value, Box<dyn Error>> {
+        let revision =
+            db.query_row("SELECT revision FROM ledger_revision WHERE id=1", [], |r| {
+                r.get::<_, u64>(0)
+            })?;
+        let (ids, ticket, target, tip, by) = match self {
+            Self::MarkBuilt { id } => {
+                if build_marks::state(db, &id)? == "built" {
+                    return Ok(json!({"revision":revision,"effects":[]}));
+                }
+                let (ticket, target) = build_marks::merged(db, &id, false)?;
+                (vec![id], ticket, target, String::new(), Some(String::new()))
+            },
+            Self::MarkBuiltAtMerge { names, merge, by } => {
+                let tip = db
+                    .query_row("SELECT tip FROM sync WHERE id=1", [], |r| {
+                        r.get::<_, String>(0)
+                    })
+                    .optional()?
+                    .ok_or("no synced tip; run set-tip first")?;
+                let ids = build_marks::named(db, &names)?;
+                for id in &ids {
+                    build_marks::filed(db, id, false)?;
+                }
+                (ids, String::new(), merge, tip, by)
+            },
+        };
+        let mut query = db.prepare(
+            "SELECT h.path,h.kind,h.before,h.after,coalesce(j.checkpoint,''),coalesce(j.base,'')
+            FROM held_findings h LEFT JOIN tickets j ON j.id=h.ticket WHERE h.finding_id=?",
+        )?;
+        let mut edits = Vec::with_capacity(ids.len());
+        for id in &ids {
+            edits.push(query.query_row([id], |r| {
+                Ok(BuildEdit {
+                    id:      id.clone(),
+                    path:    r.get(0)?,
+                    kind:    r.get(1)?,
+                    before:  r.get(2)?,
+                    after:   r.get(3)?,
+                    judging: [r.get(4)?, r.get(5)?],
+                    links:   Default::default(),
+                })
+            })?);
+        }
+        if ticket.is_empty() {
+            let mut links=db.prepare("SELECT h.finding_id,t.id,t.checkpoint FROM tickets t JOIN held_findings h ON h.build_ticket=t.id
+                WHERE t.state!='dropped' AND t.checkpoint!='' AND h.finding_id IN (SELECT value FROM json_each(?))
+                UNION SELECT f.value,t.id,t.checkpoint FROM tickets t,json_each(t.finding_ids) f WHERE t.state!='dropped' AND t.checkpoint!=''")?;
+            let mut rows = links.query([serde_json::to_string(&ids)?])?;
+            while let Some(row) = rows.next()? {
+                if let Ok(i) = ids.binary_search(&row.get::<_, String>(0)?) {
+                    edits[i].links.insert(row.get(1)?, row.get(2)?);
+                }
+            }
+        }
+        Ok(serde_json::to_value(BuildInputs {
+            revision,
+            target,
+            tip,
+            by,
+            ticket,
+            edits,
+        })?)
+    }
+}

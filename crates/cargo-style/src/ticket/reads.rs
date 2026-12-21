@@ -14,6 +14,7 @@ use serde_json::json;
 
 use super::build;
 use super::build::Decision;
+use super::build_marks::BuildInputs;
 use super::bulk;
 use super::bulk::Person;
 use super::bulk::Release;
@@ -71,6 +72,9 @@ enum Request {
     Reservation(ReservationRequest),
     Candidates {
         decision: Candidates,
+    },
+    BuildProof {
+        inputs: BuildInputs,
     },
     Build {
         decision: Decision,
@@ -171,6 +175,12 @@ fn decide(ledger: &Path, repo: &Path, action: &str, input: &str) -> Result<Value
     let request = serde_json::from_str(input)?;
     if matches!(request, Request::Reservation(_)) {
         select_search_locale();
+    }
+    if let Request::BuildProof { inputs } = request {
+        if action != "checkpoint" {
+            return Err("ticket action does not match read operation".into());
+        }
+        return build::prove(repo, inputs);
     }
     if let Request::Follow(follow) = request {
         if action != "checkpoint" {

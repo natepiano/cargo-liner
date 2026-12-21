@@ -12,12 +12,17 @@ use serde_json::Value;
 use serde_json::json;
 
 use super::build_marks;
+use super::build_marks::BuildInputs;
 use super::build_marks::Marks;
 use super::bulk;
 use super::reads;
 use super::recheck;
+use crate::finding::FindingFailure;
 use crate::finding_source::CommitResolution;
 use crate::finding_source::FindingSource;
+use crate::ledger_read::FindingEdit;
+use crate::rename_admission;
+use crate::rename_applied;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
@@ -195,6 +200,17 @@ fn at_merge(
     }
     let _ = source.confirm_follow_commits(revisions);
     listing_tickets(db, &ids, &mut links)?;
+    check_history(source, merge, commit, ids, &judging, &links)
+}
+
+fn check_history(
+    source: &mut FindingSource<'_>,
+    merge: &str,
+    commit: String,
+    ids: Vec<String>,
+    judging: &BTreeMap<String, [String; 2]>,
+    links: &BTreeMap<String, BTreeMap<String, String>>,
+) -> Result<MergePlan, Box<dyn Error>> {
     let mut checked = Vec::new();
     for id in ids {
         if let Some(pair) = judging.get(&id) {
@@ -260,4 +276,74 @@ fn listing_tickets(
         }
     }
     Ok(())
+}
+
+pub(super) fn prove(repo: &Path, inputs: BuildInputs) -> Result<Value, Box<dyn Error>> {
+    if inputs.edits.iter().any(|edit| {
+        edit.kind == "rename" && !rename_admission::is_qualified_pair(&edit.before, &edit.after)
+    }) {
+        // A local binding needs the ticket companions and the original anchor.
+        return Ok(json!({"status":"binding_proof"}));
+    }
+    let mut source = FindingSource::open(repo)?;
+    let merge = inputs.ticket.is_empty();
+    let target = &inputs.target;
+    if !merge && (target.is_empty() || target.starts_with('-')) {
+        return Err(FindingFailure::Usage.into());
+    }
+    let CommitResolution::Resolved(commit) = source.resolve_commit(target)? else {
+        if merge {
+            return Err(format!("{target}: no such commit").into());
+        }
+        return Err(FindingFailure::UnresolvedRenameTarget(target.clone()).into());
+    };
+    let commit = commit.clone();
+    let mut limit = inputs.edits.len();
+    let mut refusal = None;
+    let label = if merge {
+        if !source.is_ancestor(&commit, &inputs.tip)? {
+            return Err(
+                format!("{target} is not on the synced branch at {:.7}", inputs.tip).into(),
+            );
+        }
+        let ids = inputs.edits.iter().map(|e| e.id.clone()).collect();
+        let judging = inputs
+            .edits
+            .iter()
+            .map(|e| (e.id.clone(), e.judging.clone()))
+            .collect();
+        let links = inputs
+            .edits
+            .iter()
+            .map(|e| (e.id.clone(), e.links.clone()))
+            .collect();
+        let plan = check_history(&mut source, target, commit.clone(), ids, &judging, &links)?;
+        limit = plan.ids.len();
+        refusal = plan.refusal;
+        target.clone()
+    } else {
+        format!("{} checkpoint", inputs.ticket)
+    };
+    let mut rows = Vec::with_capacity(limit);
+    for edit in inputs.edits.into_iter().take(limit) {
+        let change = FindingEdit {
+            kind:   edit.kind.into(),
+            before: edit.before,
+            after:  edit.after,
+        };
+        let applied = rename_applied::applied_at(&change, &edit.path, &commit, &mut source)
+            .map_err(|error| FindingFailure::Applied {
+                id:     edit.id.clone(),
+                path:   edit.path,
+                tip:    commit.clone(),
+                source: Box::new(error),
+            })?;
+        rows.push(json!({"id":edit.id,"rename_admission":{"status":"non_local_reference_companion"},"rename_applied":applied}));
+    }
+    let mut reply = results(inputs.revision, &rows, &label, inputs.by.as_deref())?;
+    if let Some(reason) = refusal {
+        return Err(reason.into());
+    }
+    reply["commit"] = json!(commit);
+    Ok(reply)
 }

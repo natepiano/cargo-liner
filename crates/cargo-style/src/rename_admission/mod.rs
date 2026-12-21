@@ -8,6 +8,7 @@ mod unprintable;
 
 pub(crate) use self::admission::AdmissionError;
 pub(crate) use self::admission::admit;
+pub(crate) use self::admission::is_qualified_pair;
 pub(crate) use self::outcome::BindingRename;
 pub(crate) use self::outcome::OuterBinding;
 pub(crate) use self::outcome::OwnedRename;
