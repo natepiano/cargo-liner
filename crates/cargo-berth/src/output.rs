@@ -1620,7 +1620,48 @@ enum FirstTouchReservationSelectionPayload {
     },
 }
 
+/// Detail for the release message only. The journal still records `ObjectUnknown`.
+#[derive(Debug)]
+pub(crate) enum ReleaseDiagnostic {
+    /// The evidence needs no failure message.
+    Conclusive,
+    /// The holder cannot supply the merge extent.
+    HolderUnavailable(CanonicalWorktreeRoot),
+    /// Another observation failed.
+    ExtentUnavailable(PendingPathsUnavailableCause),
+    /// The object reader confirmed the missing ID.
+    MissingObject(GitObjectId),
+    /// Git could not verify integration.
+    GitFailure(String),
+}
+
+impl ReleaseDiagnostic {
+    fn message(&self, id: ReservationId, state: &str) -> String {
+        let detail = match self {
+            Self::HolderUnavailable(root) => format!(
+                "Berth cannot derive the merge extent because the holder worktree {root} is unavailable. Berth cannot verify its remaining edits. Restore access to the holder worktree."
+            ),
+            Self::ExtentUnavailable(cause) => {
+                format!("Berth cannot verify the remaining edits because {cause}.")
+            },
+            Self::MissingObject(oid) => {
+                format!("Git object {oid} is missing. Restore the missing Git objects.")
+            },
+            Self::GitFailure(error) => format!(
+                "{}. No Git object is known to be missing.",
+                error.trim_end_matches('.')
+            ),
+            Self::Conclusive => {
+                "Berth could not verify integration. No Git object is known to be missing."
+                    .to_owned()
+            },
+        };
+        format!("Reservation {id} {state}. {detail} Run `cargo-berth release {id}` again.")
+    }
+}
+
 /// Why release has no current list of pending paths.
+#[derive(Debug)]
 pub(crate) enum PendingPathsUnavailableCause {
     /// The ledger has no merge extent observation for this reservation.
     MergeExtentNotDerived,
@@ -3593,6 +3634,7 @@ impl OutputEnvelope {
         marker: CoordinationRunMarkerRetirement,
         target: &IntegrationTarget,
         protected_tip: &ProtectedReservationTip,
+        diagnostic: &ReleaseDiagnostic,
     ) -> Self {
         let target = target.reference();
         let message = match &evidence {
@@ -3605,9 +3647,9 @@ impl OutputEnvelope {
             IntegrationEvidenceStatus::TrunkRewritten => format!(
                 "Reservation {reservation_id} is blocking again because {target} no longer contains protected tip {protected_tip}. Restore the tip on the target. Run `cargo-berth release {reservation_id}`."
             ),
-            IntegrationEvidenceStatus::ObjectUnknown => format!(
-                "Reservation {reservation_id} is blocking because Git cannot verify protected tip {protected_tip} against {target}. Restore the missing Git objects. Run `cargo-berth release {reservation_id}`."
-            ),
+            IntegrationEvidenceStatus::ObjectUnknown => {
+                diagnostic.message(reservation_id, "remains outstanding")
+            },
         };
         Self::released_with_message(
             ReleasePayload::EvidenceRevalidated {
@@ -3625,6 +3667,7 @@ impl OutputEnvelope {
         evidence: IntegrationEvidenceStatus,
         target: &IntegrationTarget,
         protected_tip: &ProtectedReservationTip,
+        diagnostic: &ReleaseDiagnostic,
     ) -> Self {
         let marker = CoordinationRunMarkerRetirement::AlreadyAbsent;
         if let Some(message) = lost_integration_message(
@@ -3644,7 +3687,24 @@ impl OutputEnvelope {
                 BerthExit::BlockedByOrdering,
             );
         }
-        Self::release_evidence_revalidated(reservation_id, evidence, marker, target, protected_tip)
+        if matches!(evidence, IntegrationEvidenceStatus::ObjectUnknown) {
+            return Self::released_with_message(
+                ReleasePayload::EvidenceRevalidated {
+                    reservation_id,
+                    evidence,
+                    marker,
+                },
+                diagnostic.message(reservation_id, "was already released"),
+            );
+        }
+        Self::release_evidence_revalidated(
+            reservation_id,
+            evidence,
+            marker,
+            target,
+            protected_tip,
+            diagnostic,
+        )
     }
 
     pub(crate) fn release_already_settled(
@@ -3653,6 +3713,7 @@ impl OutputEnvelope {
         evidence: IntegrationEvidenceStatus,
         target: &IntegrationTarget,
         protected_tip: &ProtectedReservationTip,
+        diagnostic: &ReleaseDiagnostic,
     ) -> Self {
         let lost = lost_integration_message(
             reservation_id,
@@ -3670,21 +3731,10 @@ impl OutputEnvelope {
                     release_outcome(&disposition)
                 ),
             ),
-            (IntegrationEvidenceStatus::ObjectUnknown, None) => {
-                let commit = match disposition.revalidation_subject() {
-                    ReleaseRevalidationSubject::RewrittenIntegration(witness) => witness.as_ref(),
-                    ReleaseRevalidationSubject::ProtectedTip | ReleaseRevalidationSubject::None => {
-                        protected_tip.as_ref()
-                    },
-                };
-                (
-                    BerthExit::Clear,
-                    format!(
-                        "Reservation {reservation_id} was already released. Git cannot verify commit {commit} against {}. Restore the missing Git objects. Run `cargo-berth release {reservation_id}`.",
-                        target.reference()
-                    ),
-                )
-            },
+            (IntegrationEvidenceStatus::ObjectUnknown, None) => (
+                BerthExit::Clear,
+                diagnostic.message(reservation_id, "was already released"),
+            ),
             (_, None) => (
                 BerthExit::Clear,
                 format!(
@@ -6258,11 +6308,14 @@ mod tests {
             IntegrationEvidenceStatus::ObjectUnknown,
             &target,
             &tip.parse()?,
+            &super::ReleaseDiagnostic::GitFailure(
+                "Git could not compare the scoped patches".to_owned(),
+            ),
         );
         assert_recovery(
             &output,
             &format!(
-                "Reservation {id} was already released. Git cannot verify commit {tip} against refs/heads/main. Restore the missing Git objects. Run `cargo-berth release {id}`."
+                "Reservation {id} was already released. Git could not compare the scoped patches. No Git object is known to be missing. Run `cargo-berth release {id}` again."
             ),
         )?;
         Ok(())
@@ -6298,6 +6351,7 @@ mod tests {
             evidence,
             &target,
             &commit.parse()?,
+            &super::ReleaseDiagnostic::Conclusive,
         );
         assert_eq!(settled.status, status);
         assert_eq!(
@@ -6335,6 +6389,7 @@ mod tests {
             evidence,
             &target,
             &commit,
+            &super::ReleaseDiagnostic::Conclusive,
         );
         assert_eq!(settled.exit_code(), crate::exit::BerthExit::Clear);
         assert_eq!(
@@ -6349,6 +6404,7 @@ mod tests {
             IntegrationEvidenceStatus::NotIntegrated,
             &target,
             &commit,
+            &super::ReleaseDiagnostic::Conclusive,
         );
         assert_eq!(
             settled.message,

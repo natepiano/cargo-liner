@@ -58,6 +58,7 @@ use crate::reservation::IntegrationEvidenceStatus;
 use crate::reservation::OrphanRetirementReason;
 use crate::reservation::PriorIntegrationStatus;
 use crate::reservation::ProtectedReservationTip;
+use crate::reservation::RecordedWorkHead;
 use crate::reservation::ReleaseDisposition;
 use crate::reservation::ReleaseRevalidationSubject;
 use crate::reservation::Reservation;
@@ -701,8 +702,27 @@ fn validate_absent_holder_integration(
     let registry =
         WorktreeRegistry::read(&holder_observation).map_err(RecoveryRejection::Registry)?;
     let work_head =
-        HolderIntegration::observe_work_head(&holder_observation, &registry, reservation)
-            .map_err(RecoveryRejection::from)?;
+        HolderIntegration::observe_work_head(&holder_observation, &registry, reservation).map_err(
+            |refusal| {
+                // Use the release check only to select guidance after integration failed.
+                if matches!(refusal, HolderIntegrationRefusal::CheckpointRequired)
+                    && matches!(
+                        reservation.recorded_work_head(),
+                        RecordedWorkHead::Unverified
+                    )
+                    && matches!(
+                        registry.release_holder_presence(reservation),
+                        HolderIdentityPresence::Absent
+                    )
+                {
+                    RecoveryRejection::AbsentHolderWithoutCleanHead(
+                        reservation.absent_holder_checkpoint_refusal(),
+                    )
+                } else {
+                    RecoveryRejection::from(refusal)
+                }
+            },
+        )?;
     let claim_branch_at_target = reservation
         .claim_branch_at_target(repository.repository_root(), target.as_ref())
         .map_err(RecoveryRejection::Git)?;
@@ -1181,6 +1201,7 @@ enum RecoveryRejection {
     NoOutstandingIncursion(ReservationId),
     Replay(ReservationReplayError),
     CheckpointRequired,
+    AbsentHolderWithoutCleanHead(String),
     AlreadyResolved,
     SameWorktreeRecovery,
     RecoveryPathMismatch(CanonicalWorktreeRoot),
@@ -1343,6 +1364,7 @@ impl RecoveryRejection {
                 )
             },
             Self::Replay(error) => error.to_string(),
+            Self::AbsentHolderWithoutCleanHead(message) => message.clone(),
             Self::CheckpointRequired => format!(
                 "Reservation {reservation} needs a protected checkpoint. Run `cargo-berth release {reservation}`."
             ),

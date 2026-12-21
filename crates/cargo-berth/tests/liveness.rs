@@ -3016,6 +3016,113 @@ fn append_changed_merge_extent(root: &Path, history: &AbsentHolderHistory) {
     fs::write(path, journal).expect("changed merge extent should append");
 }
 
+fn remove_holder_with_pending_paths(root: &Path) -> AbsentHolderHistory {
+    let history: AbsentHolderHistory = recorded_history::read(root);
+    fs::write(history.holder.join(HOLDER_WORK_PATH), "pending edit\n").expect("edit tracked file");
+    fs::write(history.holder.join("new.txt"), "pending file\n").expect("write untracked file");
+    assert_success(&run_berth(root, &["board", "--json"]));
+    remove_integration_holder(root, &history);
+    history
+}
+
+fn pending_holder_refusal(root: &Path, args: &[&str]) -> String {
+    let output = run_berth(root, args);
+    let response = json_output(&output);
+    assert_eq!(output.status.code(), Some(5), "{response}");
+    assert_eq!(response["status"], "invalid_input", "{response}");
+    response["message"]
+        .as_str()
+        .expect("read refusal")
+        .to_owned()
+}
+
+fn assert_pending_holder_guidance(message: &str, id: &str) {
+    assert!(message.contains("2 pending paths"), "{message}");
+    assert!(message.contains(&format!("Recover surviving work with `cargo-berth resolve {id} --recovered` from a replacement worktree. If the owner confirms the work landed or is not needed, run `cargo-berth resolve {id} --retire-orphan --why <reason>`.")), "{message}");
+    assert!(!message.contains("cargo-berth release"), "{message}");
+}
+
+#[test]
+fn pending_holder_release_names_recovery() {
+    let repository = CLEAN_MERGED_HOLDER.instantiate();
+    let root = repository.path();
+    let history = remove_holder_with_pending_paths(root);
+    let id = &history.reservation_id;
+    let message = pending_holder_refusal(root, &["release", id, "--json"]);
+    assert_pending_holder_guidance(&message, id);
+}
+
+#[test]
+fn pending_holder_integration_names_recovery() {
+    let repository = CLEAN_MERGED_HOLDER.instantiate();
+    let root = repository.path();
+    let history = remove_holder_with_pending_paths(root);
+    let id = &history.reservation_id;
+    let unrelated = tempfile::tempdir().expect("create unrelated worktree directory");
+    GIT.add_worktree_without_hooks(root, &unrelated.path().join("other"), "other", "HEAD");
+    let message = pending_holder_refusal(
+        root,
+        &["resolve", id, "--integrated-as", &history.target, "--json"],
+    );
+    assert_pending_holder_guidance(&message, id);
+}
+
+#[test]
+fn pending_holder_retirement_succeeds_after_either_refusal() {
+    for release in [true, false] {
+        let repository = CLEAN_MERGED_HOLDER.instantiate();
+        let root = repository.path();
+        let history = remove_holder_with_pending_paths(root);
+        let id = &history.reservation_id;
+        let message = if release {
+            pending_holder_refusal(root, &["release", id, "--json"])
+        } else {
+            pending_holder_refusal(
+                root,
+                &["resolve", id, "--integrated-as", &history.target, "--json"],
+            )
+        };
+        assert_pending_holder_guidance(&message, id);
+        let retired = run_berth(
+            root,
+            &[
+                "resolve",
+                id,
+                "--retire-orphan",
+                "--why",
+                "Owner confirmed the pending edits are unnecessary",
+                "--json",
+            ],
+        );
+        assert_success(&retired);
+        let board = json_output(&run_berth(root, &["board", "--json"]));
+        assert_eq!(
+            reservation_row(&board, id)["lifecycle"]["stage"],
+            "released"
+        );
+    }
+}
+
+#[test]
+fn pending_holder_clean_head_still_allows_release() {
+    let repository = MERGED_ACTIVE_HOLDER.instantiate();
+    let root = repository.path();
+    let history: AbsentHolderHistory = recorded_history::read(root);
+    remove_integration_holder(root, &history);
+    assert_checkpoint_free_refusal(root, &history, &history.claim_head);
+    assert_success(&run_berth(
+        root,
+        &["release", &history.reservation_id, "--json"],
+    ));
+    let journal = fs::read_to_string(root.join(JOURNAL_PATH)).expect("read the checkpoint");
+    assert!(journal.lines().any(|line| {
+        let event: Value = serde_json::from_str(line).expect("read event");
+        event["op"] == "checkpoint"
+            && event["reservation_id"] == history.reservation_id
+            && event["protected_tip"] == history.work_head
+    }));
+}
+
 #[test]
 fn absent_holder_refuses_an_ancestor_target_that_lacks_its_work_head() {
     let repository = MERGED_ACTIVE_HOLDER.instantiate();

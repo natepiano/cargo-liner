@@ -14,6 +14,7 @@ use crate::config::Enrollment;
 use crate::coordination_identity;
 use crate::coordination_identity::RecoveryCommandLine;
 use crate::edge::EdgeReplayError;
+use crate::edge::JudgedTargetTip;
 use crate::edge::OrderingGraph;
 use crate::edge::RepositoryReservationEvidence;
 use crate::exit::BerthExit;
@@ -22,6 +23,7 @@ use crate::git::CheckpointEvidenceStep;
 use crate::git::CheckpointOwnershipCheck;
 use crate::git::CheckpointRefusal;
 use crate::git::GitError;
+use crate::git::OperationObjectReader;
 use crate::git::Reachability;
 use crate::git::RepositorySnapshot;
 use crate::git::ReservationCheckpointCommits;
@@ -57,6 +59,7 @@ use crate::output::CommandVerb;
 use crate::output::CoordinationRunMarkerRetirement;
 use crate::output::OutputEnvelope;
 use crate::output::PendingPathsUnavailableCause;
+use crate::output::ReleaseDiagnostic;
 use crate::reconcile;
 use crate::reconcile::ReconciliationReport;
 use crate::reconcile::RecoveredBypassReporting;
@@ -211,28 +214,12 @@ fn release_reconciled_request(
         )
         .with_alerts(reconciliation_report.alerts);
     }
-    // Already settled reservations still report a changed proof without another lifecycle edit.
-    if let Ok(snapshot) = reconciliation_report
-        .repository_snapshot
-        .reservation(release_request.reservation_id)
-        && let RepositoryReservationEvidence::Released {
-            protected_tip,
-            disposition,
-            ..
-        } = &snapshot.evidence
-        && let Some(evidence) = reconciliation_report
-            .evidence
-            .iter()
-            .find(|evidence| evidence.reservation_id == release_request.reservation_id)
-    {
-        return OutputEnvelope::release_reconciled_evidence(
-            release_request.reservation_id,
-            disposition,
-            evidence.status.clone(),
-            target,
-            protected_tip,
-        )
-        .with_alerts(reconciliation_report.alerts);
+    if let Some(output) = reconciled_release_output(
+        &reconciliation_report,
+        release_request.reservation_id,
+        target,
+    ) {
+        return output.with_alerts(reconciliation_report.alerts);
     }
     let release_result = match execute_release(
         release_request,
@@ -259,6 +246,69 @@ fn release_reconciled_request(
         Err(error) => release_error_output(error),
     };
     output_envelope.with_alerts(reconciliation_report.alerts)
+}
+
+fn reconciled_release_output(
+    reconciliation_report: &ReconciliationReport,
+    reservation_id: ReservationId,
+    target: &IntegrationTarget,
+) -> Option<OutputEnvelope> {
+    // Already settled reservations still report a changed proof without another lifecycle edit.
+    if let Ok(snapshot) = reconciliation_report
+        .repository_snapshot
+        .reservation(reservation_id)
+        && let RepositoryReservationEvidence::Released {
+            protected_tip,
+            disposition,
+            ..
+        } = &snapshot.evidence
+        && let Some(evidence) = reconciliation_report
+            .evidence
+            .iter()
+            .find(|evidence| evidence.reservation_id == reservation_id)
+    {
+        let diagnostic = if matches!(evidence.status, IntegrationEvidenceStatus::ObjectUnknown) {
+            let commit = match disposition.revalidation_subject() {
+                ReleaseRevalidationSubject::RewrittenIntegration(witness) => witness.as_ref(),
+                ReleaseRevalidationSubject::ProtectedTip | ReleaseRevalidationSubject::None => {
+                    protected_tip.as_ref()
+                },
+            };
+            let objects = &reconciliation_report.object_reader;
+            match reconciliation_report.target_for(reservation_id) {
+                JudgedTargetTip::Resolved(trunk) => git_diagnostic(
+                    objects,
+                    &[commit, trunk],
+                    format!(
+                        "Git could not verify commit {commit} against {}",
+                        target.reference()
+                    ),
+                ),
+                JudgedTargetTip::ObjectUnknown => ReleaseDiagnostic::GitFailure(
+                    reservation::current_trunk(objects, target.short_name()).map_or_else(
+                        |error| error.to_string(),
+                        |_| {
+                            format!(
+                                "Git could not resolve {} during reconciliation",
+                                target.reference()
+                            )
+                        },
+                    ),
+                ),
+            }
+        } else {
+            ReleaseDiagnostic::Conclusive
+        };
+        return Some(OutputEnvelope::release_reconciled_evidence(
+            reservation_id,
+            disposition,
+            evidence.status.clone(),
+            target,
+            protected_tip,
+            &diagnostic,
+        ));
+    }
+    None
 }
 
 fn release_error_output(error: ReleaseError) -> OutputEnvelope {
@@ -886,10 +936,7 @@ fn absent_holder_checkpoint(
     let refuse = ReleaseRejection::ForeignActiveReservation;
     let registry = require_absent_holder(repository, reservation)?;
     let RecordedWorkHead::Clean(head) = reservation.recorded_work_head() else {
-        return Err(refuse(format!(
-            "Cannot checkpoint reservation {id}. No record confirms a clean HEAD for the holder at {}. Run `cargo-berth board --reservation {id} --json` to inspect the recorded work before recovery.",
-            holder.display()
-        )));
+        return Err(refuse(reservation.absent_holder_checkpoint_refusal()));
     };
     let ReservationJudgingBranch::RepositoryTrunk(trunk) = context.judging_branch else {
         return Err(refuse(format!(
@@ -959,6 +1006,88 @@ fn absent_holder_checkpoint(
     Ok(append)
 }
 
+fn git_diagnostic(
+    objects: &OperationObjectReader,
+    required: &[&GitObjectId],
+    error: String,
+) -> ReleaseDiagnostic {
+    for oid in required {
+        if matches!(
+            objects.commit(&oid.to_string()),
+            Err(GitError::MissingCommitExpression { .. })
+        ) {
+            return ReleaseDiagnostic::MissingObject((*oid).clone());
+        }
+    }
+    ReleaseDiagnostic::GitFailure(error)
+}
+
+type ReleaseEvidence = Result<IntegrationEvidenceStatus, ReleaseDiagnostic>;
+
+fn release_evidence(result: ReleaseEvidence) -> (IntegrationEvidenceStatus, ReleaseDiagnostic) {
+    match result {
+        Ok(status) => (status, ReleaseDiagnostic::Conclusive),
+        Err(diagnostic) => (IntegrationEvidenceStatus::ObjectUnknown, diagnostic),
+    }
+}
+
+impl ReleaseRepositoryContext<'_> {
+    fn current_trunk(&self) -> Result<GitObjectId, ReleaseDiagnostic> {
+        reservation::current_trunk(
+            &self.repository.object_reader(),
+            self.judging_branch.target().short_name(),
+        )
+        .map_err(|error| ReleaseDiagnostic::GitFailure(error.to_string()))
+    }
+
+    fn check_tip(
+        &self,
+        tip: &ProtectedReservationTip,
+        previous: &GitObjectId,
+        current: &GitObjectId,
+        prior: PriorIntegrationStatus,
+    ) -> ReleaseEvidence {
+        let result = reservation::outstanding_integration_status(
+            self.repository.repository_root(),
+            self.phase_start_head,
+            self.scopes,
+            tip,
+            previous,
+            current,
+            prior,
+        );
+        match result {
+            Ok(IntegrationEvidenceStatus::ObjectUnknown) => Err(git_diagnostic(
+                &self.repository.object_reader(),
+                &[tip.as_ref(), current, self.phase_start_head.as_ref()],
+                format!("Git could not compare the scoped patches for {tip} and {current}"),
+            )),
+            Err((error, subject)) => Err(git_diagnostic(
+                &self.repository.object_reader(),
+                &[subject, current],
+                error.to_string(),
+            )),
+            Ok(status) => Ok(status),
+        }
+    }
+
+    fn witness_ancestry(
+        &self,
+        witness: &GitObjectId,
+        current: &GitObjectId,
+    ) -> Result<Reachability, ReleaseDiagnostic> {
+        Reachability::for_release(self.repository.repository_root(), witness, current).map_err(
+            |error| {
+                git_diagnostic(
+                    &self.repository.object_reader(),
+                    &[witness, current],
+                    error.to_string(),
+                )
+            },
+        )
+    }
+}
+
 fn outstanding_operation(
     release_repository_context: &ReleaseRepositoryContext<'_>,
     reservation: &Reservation,
@@ -967,44 +1096,41 @@ fn outstanding_operation(
     materialized_status: &IntegrationEvidenceStatus,
 ) -> ReleaseAppend {
     let reservation_id = reservation.id();
-    let Ok(current_trunk) = reservation::current_trunk(
-        &release_repository_context.repository.object_reader(),
-        release_repository_context
-            .judging_branch
-            .target()
-            .short_name(),
-    ) else {
-        return judged_evidence_operation(
-            release_repository_context.judging_branch.target(),
-            reservation,
-            reservation::judge_integration(
-                &IntegrationEvidenceStatus::ObjectUnknown,
-                release_repository_context.merge_extent,
-            ),
-            protected_tip.clone(),
-        );
+    let current_trunk = match release_repository_context.current_trunk() {
+        Ok(trunk) => trunk,
+        Err(diagnostic) => {
+            return judged_evidence_operation(
+                release_repository_context.judging_branch.target(),
+                reservation,
+                reservation::judge_integration(
+                    &IntegrationEvidenceStatus::ObjectUnknown,
+                    release_repository_context.merge_extent,
+                ),
+                protected_tip.clone(),
+                diagnostic,
+            );
+        },
     };
-    let evidence = if matches!(
-        materialized_status,
-        IntegrationEvidenceStatus::Integrated { .. }
-    ) {
-        revalidate_proven_integration(
-            release_repository_context,
-            protected_tip,
-            &current_trunk,
+    let (evidence, mut diagnostic) = release_evidence(
+        if matches!(
             materialized_status,
-        )
-    } else {
-        reservation::outstanding_integration_status(
-            release_repository_context.repository.repository_root(),
-            release_repository_context.phase_start_head,
-            release_repository_context.scopes,
-            protected_tip,
-            trunk_snapshot,
-            &current_trunk,
-        )
-        .unwrap_or(IntegrationEvidenceStatus::ObjectUnknown)
-    };
+            IntegrationEvidenceStatus::Integrated { .. }
+        ) {
+            revalidate_proven_integration(
+                release_repository_context,
+                protected_tip,
+                &current_trunk,
+                materialized_status,
+            )
+        } else {
+            release_repository_context.check_tip(
+                protected_tip,
+                trunk_snapshot,
+                &current_trunk,
+                PriorIntegrationStatus::Unproven,
+            )
+        },
+    );
     let observed_target_path_case = match release_repository_context.judging_branch {
         ReservationJudgingBranch::MissingTargetFallback(_) => None,
         ReservationJudgingBranch::RepositoryTrunk(_)
@@ -1048,11 +1174,21 @@ fn outstanding_operation(
     ) {
         return append;
     }
+    if matches!(judgment, ReservationIntegrationJudgment::ObjectUnknown)
+        && matches!(diagnostic, ReleaseDiagnostic::Conclusive)
+    {
+        diagnostic = ReleasePendingPaths::from_extent(
+            release_repository_context.merge_extent,
+            reservation.worktree_root(),
+        )
+        .diagnostic();
+    }
     judged_evidence_operation(
         release_repository_context.judging_branch.target(),
         reservation,
         judgment,
         protected_tip.clone(),
+        diagnostic,
     )
 }
 
@@ -1099,28 +1235,18 @@ fn revalidate_proven_integration(
     protected_tip: &ProtectedReservationTip,
     current_trunk: &GitObjectId,
     materialized_status: &IntegrationEvidenceStatus,
-) -> IntegrationEvidenceStatus {
+) -> ReleaseEvidence {
     revalidate_integrated_evidence(
         materialized_status,
         current_trunk,
-        |witness| {
-            git::reachability(
-                release_repository_context.repository.repository_root(),
-                witness,
-                current_trunk,
-            )
-            .unwrap_or(Reachability::ObjectUnknown)
-        },
+        |witness| release_repository_context.witness_ancestry(witness, current_trunk),
         || {
-            reservation::integration_status(
-                release_repository_context.repository.repository_root(),
-                release_repository_context.phase_start_head,
-                release_repository_context.scopes,
+            release_repository_context.check_tip(
                 protected_tip,
+                current_trunk,
                 current_trunk,
                 PriorIntegrationStatus::Proven,
             )
-            .unwrap_or(IntegrationEvidenceStatus::ObjectUnknown)
         },
     )
 }
@@ -1129,17 +1255,18 @@ fn revalidate_proven_integration(
 fn revalidate_integrated_evidence(
     materialized_status: &IntegrationEvidenceStatus,
     current_trunk: &GitObjectId,
-    witness_reachability: impl FnOnce(&GitObjectId) -> Reachability,
-    evaluate_current_trunk: impl FnOnce() -> IntegrationEvidenceStatus,
-) -> IntegrationEvidenceStatus {
+    witness_reachability: impl FnOnce(&GitObjectId) -> Result<Reachability, ReleaseDiagnostic>,
+    evaluate_current_trunk: impl FnOnce() -> ReleaseEvidence,
+) -> ReleaseEvidence {
     if let IntegrationEvidenceStatus::Integrated {
         witness: IntegrationWitness::Historical(witness),
         ..
     } = materialized_status
     {
-        let revalidated = witness.revalidate_ancestry(current_trunk, witness_reachability);
+        let ancestry = witness_reachability(witness.as_ref())?;
+        let revalidated = witness.revalidate_ancestry(current_trunk, |_| ancestry);
         if !matches!(revalidated, IntegrationEvidenceStatus::TrunkRewritten) {
-            return revalidated;
+            return Ok(revalidated);
         }
     }
     evaluate_current_trunk()
@@ -1261,45 +1388,30 @@ fn released_evidence_operation(
     ) {
         return Err(ReleaseRejection::AlreadyReleased);
     }
-    let Ok(current_trunk) = reservation::current_trunk(
-        &release_repository_context.repository.object_reader(),
-        release_repository_context
-            .judging_branch
-            .target()
-            .short_name(),
-    ) else {
-        return Ok(already_settled_operation(
-            reservation,
-            release_repository_context.repository_trunk,
-            disposition,
-            IntegrationEvidenceStatus::ObjectUnknown,
-            protected_tip.clone(),
-        ));
-    };
-    let evidence = match disposition.revalidation_subject() {
-        ReleaseRevalidationSubject::ProtectedTip => revalidate_proven_integration(
-            release_repository_context,
-            protected_tip,
-            &current_trunk,
-            materialized_status,
-        ),
-        ReleaseRevalidationSubject::RewrittenIntegration(trunk_commit) => trunk_commit
-            .revalidate_ancestry(&current_trunk, |witness| {
-                git::reachability(
-                    release_repository_context.repository.repository_root(),
-                    witness,
-                    &current_trunk,
-                )
-                .unwrap_or(Reachability::ObjectUnknown)
-            }),
-        ReleaseRevalidationSubject::None => return Err(ReleaseRejection::AlreadyReleased),
-    };
+    let result = release_repository_context
+        .current_trunk()
+        .and_then(|current_trunk| match disposition.revalidation_subject() {
+            ReleaseRevalidationSubject::ProtectedTip => revalidate_proven_integration(
+                release_repository_context,
+                protected_tip,
+                &current_trunk,
+                materialized_status,
+            ),
+            ReleaseRevalidationSubject::RewrittenIntegration(trunk_commit) => {
+                let ancestry = release_repository_context
+                    .witness_ancestry(trunk_commit.as_ref(), &current_trunk)?;
+                Ok(trunk_commit.revalidate_ancestry(&current_trunk, |_| ancestry))
+            },
+            ReleaseRevalidationSubject::None => Ok(IntegrationEvidenceStatus::ObjectUnknown),
+        });
+    let (evidence, diagnostic) = release_evidence(result);
     Ok(already_settled_operation(
         reservation,
         release_repository_context.repository_trunk,
         disposition,
         evidence,
         protected_tip.clone(),
+        diagnostic,
     ))
 }
 
@@ -1315,6 +1427,7 @@ fn already_settled_operation(
     disposition: &ReleaseDisposition,
     evidence: IntegrationEvidenceStatus,
     protected_tip: ProtectedReservationTip,
+    diagnostic: ReleaseDiagnostic,
 ) -> ReleaseAppend {
     let reservation_id = reservation.id();
     let retention_plan = match (&evidence, disposition.revalidation_subject()) {
@@ -1351,6 +1464,7 @@ fn already_settled_operation(
             edit_blocking_status: reservation.edit_blocking_status(),
         },
         payload_seed: ReleasePayloadSeed::AlreadySettled {
+            diagnostic,
             target: reservation.target().or_trunk(repository_trunk).clone(),
             protected_tip,
             reservation_id,
@@ -1396,12 +1510,14 @@ fn judged_evidence_operation(
     reservation: &Reservation,
     judgment: ReservationIntegrationJudgment,
     protected_tip: ProtectedReservationTip,
+    diagnostic: ReleaseDiagnostic,
 ) -> ReleaseAppend {
     let mut append = evidence_operation(
         target,
         reservation,
         judgment.evidence_status(),
         protected_tip,
+        diagnostic,
     );
     if let ReservationIntegrationJudgment::Outstanding { pending_paths, .. } = judgment {
         append.payload_seed = ReleasePayloadSeed::Outstanding {
@@ -1417,6 +1533,7 @@ fn evidence_operation(
     reservation: &Reservation,
     evidence: IntegrationEvidenceStatus,
     protected_tip: ProtectedReservationTip,
+    diagnostic: ReleaseDiagnostic,
 ) -> ReleaseAppend {
     let reservation_id = reservation.id();
     ReleaseAppend::new(
@@ -1426,6 +1543,7 @@ fn evidence_operation(
             edit_blocking_status: reservation.edit_blocking_status(),
         },
         ReleasePayloadSeed::EvidenceRevalidated {
+            diagnostic,
             target: target.clone(),
             protected_tip: protected_tip.clone(),
             reservation_id,
@@ -1568,6 +1686,19 @@ enum ReleasePendingPaths {
 }
 
 impl ReleasePendingPaths {
+    fn diagnostic(self) -> ReleaseDiagnostic {
+        match self {
+            Self::Observed(_) => ReleaseDiagnostic::Conclusive,
+            Self::Unavailable {
+                worktree_root,
+                cause: PendingPathsUnavailableCause::MergeExtentObservationFailed { failure },
+            } if failure == MergeExtent::holder_unavailable(&worktree_root) => {
+                ReleaseDiagnostic::HolderUnavailable(worktree_root)
+            },
+            Self::Unavailable { cause, .. } => ReleaseDiagnostic::ExtentUnavailable(cause),
+        }
+    }
+
     fn from_extent(extent: &MergeExtent, worktree_root: &CanonicalWorktreeRoot) -> Self {
         match extent {
             MergeExtent::Protected { scopes, .. } => Self::Observed(
@@ -1610,12 +1741,14 @@ enum ReleasePayloadSeed {
         trunk_oid:      GitObjectId,
     },
     EvidenceRevalidated {
+        diagnostic:     ReleaseDiagnostic,
         target:         IntegrationTarget,
         protected_tip:  ProtectedReservationTip,
         reservation_id: ReservationId,
         evidence:       IntegrationEvidenceStatus,
     },
     AlreadySettled {
+        diagnostic:     ReleaseDiagnostic,
         target:         IntegrationTarget,
         protected_tip:  ProtectedReservationTip,
         reservation_id: ReservationId,
@@ -1696,6 +1829,7 @@ impl ReleasePayloadSeed {
                 ),
             },
             Self::EvidenceRevalidated {
+                diagnostic,
                 target,
                 protected_tip,
                 reservation_id,
@@ -1706,8 +1840,10 @@ impl ReleasePayloadSeed {
                 marker,
                 &target,
                 &protected_tip,
+                &diagnostic,
             ),
             Self::AlreadySettled {
+                diagnostic,
                 target,
                 protected_tip,
                 reservation_id,
@@ -1719,6 +1855,7 @@ impl ReleasePayloadSeed {
                 evidence,
                 &target,
                 &protected_tip,
+                &diagnostic,
             ),
             Self::Released {
                 reservation_id,
@@ -1976,7 +2113,9 @@ mod tests {
     use std::cell::Cell;
     use std::error::Error;
 
+    use cargo_berth_test_support::CommandDeadlineExt as _;
     use serde_json::Value;
+    use serde_json::json;
 
     use super::ReleaseError;
     use super::ReleasePayloadSeed;
@@ -2003,6 +2142,193 @@ mod tests {
     use crate::reservation::RewrittenIntegrationTrunkCommit;
     use crate::scope::PathCase;
     use crate::session::SessionIdentityMappingPublication;
+
+    #[derive(Clone, Copy)]
+    enum EvidenceCase {
+        MissingHolder,
+        MissingTip,
+        TreeAsTip,
+    }
+
+    fn checkpoint_events(
+        id: ReservationId,
+        head: &GitObjectId,
+        tip: &str,
+    ) -> Result<[super::JournalEvent; 2], serde_json::Error> {
+        let event = |generation: u64,
+                     mut fields: Value|
+         -> Result<super::JournalEvent, serde_json::Error> {
+            fields["schema_version"] = json!(2);
+            fields["event_id"] = json!(ReservationId::new());
+            fields["actor"] = json!({"repository": id, "worktree": id, "run": id});
+            fields["at"] = json!("2026-12-14T12:13:08.000Z");
+            fields["projection_generation"] = json!(generation);
+            fields["reservation_id"] = json!(id);
+            serde_json::from_value(fields)
+        };
+        let scopes = json!([{"kind":"file","path":"pending.rs"}]);
+        Ok([
+            event(
+                1,
+                json!({
+                    "op":"claim", "scopes":scopes, "source":{"kind":"explicit"},
+                    "purpose":{"kind":"not_provided_by_caller"}, "trunk_at_claim":head,
+                    "head_snapshot":{"kind":"branch","full_ref":"refs/heads/holder","head":head},
+                    "phase_start_head":head, "worktree_root":"/repo/absent",
+                    "worktree_administrative_locator":".", "authorization":{"kind":"no_conflict"},
+                    "coordination_identity_provenance":"presented",
+                }),
+            )?,
+            event(
+                2,
+                json!({"op":"checkpoint","protected_tip":tip,"trunk_snapshot":head}),
+            )?,
+        ])
+    }
+
+    fn release_diagnostic(case: EvidenceCase, settled: bool) -> Result<String, Box<dyn Error>> {
+        let checkout = tempfile::tempdir()?;
+        let git = |args: &[&str]| -> Result<String, Box<dyn Error>> {
+            let output = cargo_berth_test_support::fixture_git_command()
+                .current_dir(checkout.path())
+                .args(args)
+                .bounded_output()?;
+            cargo_berth_test_support::assert_success(&output);
+            Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+        };
+        git(&["init", "-q", "-b", "main"])?;
+        git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "base",
+        ])?;
+        let repository = super::RepositorySnapshot::discover(checkout.path())?;
+        let head = repository.head_object_id()?.clone();
+        let tip = match case {
+            EvidenceCase::MissingHolder => head.to_string(),
+            EvidenceCase::MissingTip => "a".repeat(40),
+            EvidenceCase::TreeAsTip => git(&["rev-parse", "HEAD^{tree}"])?,
+        };
+        let id = ReservationId::new();
+        let events = checkpoint_events(id, &head, &tip)?;
+        let scopes = json!([{"kind":"file","path":"pending.rs"}]);
+        let reservations = super::RetainedReservationSet::replay(&events)?;
+        let reservation = reservations.reservation(id)?;
+        let key = json!({"trunk":head,"head":head,"working_tree":{"tracked_paths":[],"untracked_paths":[]}});
+        let extent: MergeExtent = if matches!(case, EvidenceCase::MissingHolder) {
+            let observed: MergeExtent =
+                serde_json::from_value(json!({"status":"protected","key":key,"scopes":scopes}))?;
+            observed.unavailable(
+                "cannot derive merge extent: holder worktree /repo/absent is unavailable"
+                    .to_owned(),
+            )
+        } else {
+            serde_json::from_value(json!({"status":"empty","key":key}))?
+        };
+        let target = IntegrationTarget::from_branch_argument("main")?;
+        let context = super::ReleaseRepositoryContext {
+            repository:          &repository,
+            repository_trunk:    &target,
+            coordination_events: &events,
+            reservations:        &reservations,
+            judging_branch:      super::ReservationJudgingBranch::RepositoryTrunk(&target),
+            holder_worktree:     super::HolderWorktree::Different,
+            phase_start_head:    reservation.phase_start_head(),
+            scopes:              reservation.scopes(),
+            merge_extent:        &extent,
+        };
+        let tip = tip.parse()?;
+        let prior = IntegrationEvidenceStatus::NotIntegrated;
+        let append = if settled {
+            super::released_evidence_operation(
+                &context,
+                reservation,
+                &tip,
+                &ReleaseDisposition::Integrated,
+                &prior,
+            )
+            .map_err(|_| std::io::Error::other("revalidation failed"))?
+        } else {
+            let append = super::outstanding_operation(&context, reservation, &tip, &head, &prior);
+            assert!(matches!(
+                append.operation,
+                JournalOperation::EvidenceRevalidated {
+                    edit_blocking_status: super::EditBlockingStatus::Blocking,
+                    ..
+                }
+            ));
+            assert!(matches!(
+                append.retention_plan,
+                ReleaseRetentionPlan::RetainProtectedTip { .. }
+            ));
+            append
+        };
+        let output = append.payload_seed.into_output(
+            CoordinationRunMarkerRetirement::AlreadyAbsent,
+            SessionIdentityMappingPublication::Published,
+        );
+        assert_eq!(output.exit_code, super::BerthExit::Clear);
+        let envelope = serde_json::to_value(output)?;
+        assert_eq!(envelope["status"], "object_unknown");
+        Ok(envelope["message"]
+            .as_str()
+            .ok_or("no message")?
+            .replace(&id.to_string(), "<id>"))
+    }
+
+    #[test]
+    fn release_diagnostic_missing_holder() -> Result<(), Box<dyn Error>> {
+        let message = release_diagnostic(EvidenceCase::MissingHolder, false)?;
+        assert_eq!(
+            message,
+            "Reservation <id> remains outstanding. Berth cannot derive the merge extent because the holder worktree /repo/absent is unavailable. Berth cannot verify its remaining edits. Restore access to the holder worktree. Run `cargo-berth release <id>` again."
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn release_diagnostic_missing_object() -> Result<(), Box<dyn Error>> {
+        let message = release_diagnostic(EvidenceCase::MissingTip, false)?;
+        assert!(
+            message.contains(&format!(
+                "Git object {} is missing. Restore the missing Git objects.",
+                "a".repeat(40)
+            )),
+            "{message}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn release_diagnostic_inconclusive() -> Result<(), Box<dyn Error>> {
+        let message = release_diagnostic(EvidenceCase::TreeAsTip, false)?;
+        assert!(
+            message.contains("No Git object is known to be missing."),
+            "{message}"
+        );
+        assert!(message.contains("merge-base"), "{message}");
+        assert!(!message.contains("missing Git objects"));
+        Ok(())
+    }
+
+    #[test]
+    fn release_diagnostic_settled() -> Result<(), Box<dyn Error>> {
+        let message = release_diagnostic(EvidenceCase::TreeAsTip, true)?;
+        assert!(message.contains("was already released"));
+        assert!(!message.contains("missing Git objects"), "{message}");
+        assert!(message.contains("merge-base"), "{message}");
+        let missing = release_diagnostic(EvidenceCase::MissingTip, true)?;
+        assert!(missing.contains(&format!(
+            "Git object {} is missing. Restore the missing Git objects.",
+            "a".repeat(40)
+        )));
+        Ok(())
+    }
 
     #[test]
     fn refusal_recovery_checkpoint_evidence() -> Result<(), Box<dyn Error>> {
@@ -2511,13 +2837,14 @@ mod tests {
                 &current_trunk,
                 |commit| {
                     assert_eq!(commit, &historical);
-                    Reachability::Ancestor
+                    Ok(Reachability::Ancestor)
                 },
                 || {
                     replayed.set(true);
-                    IntegrationEvidenceStatus::TrunkRewritten
+                    Ok(IntegrationEvidenceStatus::TrunkRewritten)
                 },
-            );
+            )
+            .map_err(|_| "unexpected Git error")?;
             assert_eq!(
                 evidence,
                 IntegrationEvidenceStatus::Integrated {
@@ -2577,13 +2904,14 @@ mod tests {
                 &current_trunk,
                 |_| {
                     checked_witness.set(true);
-                    reachability
+                    Ok(reachability)
                 },
                 || {
                     replayed.set(true);
-                    fallback.clone()
+                    Ok(fallback.clone())
                 },
-            );
+            )
+            .map_err(|_| "unexpected Git error")?;
             assert_eq!(evidence, expected);
             assert_eq!(replayed.get(), should_replay);
             assert_eq!(checked_witness.get(), should_check_witness);

@@ -1046,21 +1046,50 @@ pub(crate) fn reachability(
     ancestor: &GitObjectId,
     descendant: &GitObjectId,
 ) -> Result<Reachability, GitError> {
+    classify_ancestry(repository_root, ancestor, descendant, |_| {
+        Ok(Reachability::ObjectUnknown)
+    })
+}
+
+impl Reachability {
+    /// Keep the Git error for the release message.
+    pub(crate) fn for_release(
+        root: &Path,
+        ancestor: &GitObjectId,
+        descendant: &GitObjectId,
+    ) -> Result<Self, GitError> {
+        classify_ancestry(root, ancestor, descendant, |reply| {
+            if reply.output.stderr.is_empty() {
+                return Err(GitError::CommandFailed {
+                    command: reply.source,
+                    stderr:  format!("Git returned {}", reply.output.status),
+                });
+            }
+            Err(reply.failure())
+        })
+    }
+}
+
+fn classify_ancestry(
+    repository_root: &Path,
+    ancestor: &GitObjectId,
+    descendant: &GitObjectId,
+    unexpected_exit: impl FnOnce(GitReply) -> Result<Reachability, GitError>,
+) -> Result<Reachability, GitError> {
     if ancestor == descendant {
         return Ok(Reachability::Ancestor);
     }
-    let output = ancestry_output(
+    let reply = ancestry_output(
         repository_root,
         &ancestor.to_string(),
         &descendant.to_string(),
-    )?
-    .output;
-    if output.status.success() {
+    )?;
+    if reply.output.status.success() {
         Ok(Reachability::Ancestor)
-    } else if output.status.code() == Some(GIT_NOT_ANCESTOR_EXIT_CODE) {
+    } else if reply.output.status.code() == Some(GIT_NOT_ANCESTOR_EXIT_CODE) {
         Ok(Reachability::NotAncestor)
     } else {
-        Ok(Reachability::ObjectUnknown)
+        unexpected_exit(reply)
     }
 }
 

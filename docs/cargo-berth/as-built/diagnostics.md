@@ -1,5 +1,42 @@
 # Failure messages
 
+## Release with incomplete evidence (List 3093)
+
+Git can prove ancestry while Berth cannot verify the remaining edits.
+When the holder worktree is unavailable, `release` reports the recorded path.
+
+```text
+Reservation <id> remains outstanding. Berth cannot derive the merge extent because the holder worktree <path> is unavailable. Berth cannot verify its remaining edits. Restore access to the holder worktree. Run `cargo-berth release <id>` again.
+```
+
+For both outstanding and previously released reservations, the object reader must confirm a missing ID before Berth recommends recovery.
+
+```text
+Git object <oid> is missing. Restore the missing Git objects.
+```
+
+For other Git failures, Berth gives the error or names the check that failed.
+The message adds “No Git object is known to be missing.”
+
+## Active reservation without a checkpoint (List 3093)
+
+An absent holder needs a clean recorded HEAD for a checkpoint.
+If the last observation includes pending paths, `release` and `resolve --integrated-as` return `invalid_input` with exit 5.
+Berth counts tracked and untracked paths.
+
+```text
+Cannot checkpoint reservation <id>. No record confirms a clean HEAD for the holder at <path>. The last observation recorded <count> pending paths. Recover surviving work with `cargo-berth resolve <id> --recovered` from a replacement worktree. If the owner confirms the work landed or is not needed, run `cargo-berth resolve <id> --retire-orphan --why <reason>`.
+```
+
+Without an observation, Berth says “Berth has no record of the pending path count.”
+Recovery transfers the active reservation. Retirement ends it.
+
+If the holder is present or has a clean recorded HEAD, the checkpoint refusal for `resolve --integrated-as` still gives the release command.
+
+```text
+Reservation <id> needs a protected checkpoint. Run `cargo-berth release <id>`.
+```
+
 ## Release refusal for a merge-base error (List 2975)
 
 `release` compares the requesting reservation's commit with the holder's commit.

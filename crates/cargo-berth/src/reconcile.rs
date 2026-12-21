@@ -167,6 +167,8 @@ pub(crate) enum RecoveredBypassReporting {
 
 /// Alerts that remain after one complete reconciliation.
 pub(crate) struct ReconciliationReport {
+    /// Release uses this reader to confirm a missing commit after reconciliation.
+    pub(crate) object_reader:                 OperationObjectReader,
     pub(crate) retention_maintenance:         RetentionMaintenance,
     /// Durable alerts derived from retained journal state.
     pub(crate) alerts:                        Vec<Alert>,
@@ -3034,10 +3036,7 @@ fn observe_merge_extent(
         .reservation(reservation.id())
         .map_err(|error| error.to_string())?;
     let WorktreeHead::Resolved(head) = &holder.worktree_head else {
-        return Err(format!(
-            "cannot derive merge extent: holder worktree {} is unavailable",
-            reservation.worktree_root()
-        ));
+        return Err(MergeExtent::holder_unavailable(reservation.worktree_root()));
     };
     // A locked registration stays Unavailable in the liveness report, but its HEAD
     // is usable here only after the registry validates the accessible checkout's identity.
@@ -3045,10 +3044,7 @@ fn observe_merge_extent(
         holder.worktree_liveness,
         WorktreeLiveness::Live | WorktreeLiveness::Unavailable
     ) {
-        return Err(format!(
-            "cannot derive merge extent: holder worktree {} is unavailable",
-            reservation.worktree_root()
-        ));
+        return Err(MergeExtent::holder_unavailable(reservation.worktree_root()));
     }
     let root = planned
         .iter()
@@ -6545,6 +6541,7 @@ impl ReconciliationAction {
             RecoveredBypassReporting::Defer => Vec::new(),
         };
         Ok(ReconciliationReport {
+            object_reader: self.object_reader,
             retention_maintenance: self.retention_maintenance,
             alerts,
             evidence: self.evidence,
