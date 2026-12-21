@@ -266,7 +266,7 @@ mod tests {
 
     #[test]
     fn a_name_and_its_open_file_have_one_handle() {
-        let folder = tempfile::tempdir().expect("make the folder");
+        let folder = crate::fixture::tempdir().expect("make the folder");
         fs::create_dir(folder.path().join("child")).expect("make the child");
         let parent = File::open(folder.path()).expect("open the folder");
         let child = File::open(folder.path().join("child")).expect("open the child");
@@ -283,7 +283,7 @@ mod tests {
 
     #[test]
     fn a_remade_folder_has_a_new_handle() {
-        let folder = tempfile::tempdir().expect("make the folder");
+        let folder = crate::fixture::tempdir().expect("make the folder");
         let parent = File::open(folder.path()).expect("open the folder");
         let child = folder.path().join("child");
         fs::create_dir(&child).expect("make the child");

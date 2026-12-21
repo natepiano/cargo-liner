@@ -668,7 +668,7 @@ mod tests {
             (Duration::from_secs(10), 1.0),
             (Duration::from_nanos(1), 1e-10),
         ] {
-            let root = tempfile::tempdir()?;
+            let root = crate::fixture::tempdir()?;
             let drive = Drive::folder(root.path())?;
             let file = root.path().join("file");
             let limits = MeasureLimits::new(interval, share)?;
@@ -695,7 +695,7 @@ mod tests {
             FolderSampleLookup::OutsideReport => None,
         };
         for depth in [Depth::Children, Depth::Grandchildren] {
-            let root = tempfile::tempdir()?;
+            let root = crate::fixture::tempdir()?;
             let refused = root.path().join("refused");
             let sibling = root.path().join("sibling");
             fs::create_dir(&refused)?;
@@ -766,7 +766,7 @@ mod tests {
 
     #[test]
     fn a_measure_records_each_refusal_below_the_sample_depth() -> anyhow::Result<()> {
-        let root = tempfile::tempdir()?;
+        let root = crate::fixture::tempdir()?;
         let drive = Drive::folder(root.path())?;
         let limits = MeasureLimits::new(Duration::from_nanos(1), 1.0)?;
         let paths = ["one/blocked", "two/blocked"];
@@ -802,7 +802,7 @@ mod tests {
 
     #[test]
     fn a_move_retries_only_the_refused_part() -> anyhow::Result<()> {
-        let root = tempfile::tempdir()?;
+        let root = crate::fixture::tempdir()?;
         let blocked = root.path().join("blocked");
         let current = root.path().join("current");
         fs::create_dir(&blocked)?;
@@ -842,7 +842,7 @@ mod tests {
 
     #[test]
     fn a_folder_that_moves_out_and_back_keeps_its_measure_window() -> anyhow::Result<()> {
-        let root = tempfile::tempdir()?;
+        let root = crate::fixture::tempdir()?;
         let scope = root.path().join("root");
         let relative = Path::new("tracked");
         let tracked = scope.join(relative);

@@ -440,7 +440,7 @@ mod tests {
 
     #[test]
     fn a_refusal_keeps_the_settle_time_while_a_sibling_waits() -> anyhow::Result<()> {
-        let directory = tempfile::tempdir()?;
+        let directory = crate::fixture::tempdir()?;
         let parent = directory.path();
         let refused = parent.join("refused");
         let sibling = Path::new("sibling");
@@ -536,7 +536,7 @@ mod tests {
             (Depth::Children, "a", "a"),
             (Depth::Grandchildren, "b", "b/x"),
         ] {
-            let directory = tempfile::tempdir()?;
+            let directory = crate::fixture::tempdir()?;
             let root = directory.path();
             let original = root.join("a");
             let moved = root.join("b");
@@ -623,7 +623,7 @@ mod tests {
             Drain,
         }
         for delivery in [Delivery::Settled, Delivery::Drain] {
-            let directory = tempfile::tempdir()?;
+            let directory = crate::fixture::tempdir()?;
             let root = directory.path();
             // The live mount and the open folder have different devices.
             let drive = Drive::folder_with_report_path(root, Path::new("/proc"))?;
@@ -713,7 +713,7 @@ mod tests {
             LinkEvent::ChangeAfterCreate,
             LinkEvent::UnsupportedHandle,
         ] {
-            let directory = tempfile::tempdir()?;
+            let directory = crate::fixture::tempdir()?;
             let root = directory.path().join("root");
             let outside = directory.path().join("outside");
             let quiet = root.join("quiet");
@@ -799,7 +799,7 @@ mod tests {
 
     #[test]
     fn the_first_ready_sum_counts_a_link_from_a_later_part_once() -> anyhow::Result<()> {
-        let directory = tempfile::tempdir()?;
+        let directory = crate::fixture::tempdir()?;
         let parent = directory.path();
         let first = parent.join("first");
         let later = parent.join("later");
@@ -859,7 +859,7 @@ mod tests {
 
     #[test]
     fn a_child_retry_clears_the_refusal_and_updates_the_parent_sum() -> anyhow::Result<()> {
-        let directory = tempfile::tempdir()?;
+        let directory = crate::fixture::tempdir()?;
         let parent = directory.path();
         let child = parent.join("child");
         let depth = Depth::Children;

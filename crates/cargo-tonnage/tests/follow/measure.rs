@@ -1,6 +1,6 @@
 //! Tests the measure mode on namespace-owned tmpfs.
 
-use std::cell::Cell;
+use std::env;
 use std::fs;
 use std::fs::File;
 use std::fs::OpenOptions;
@@ -18,10 +18,12 @@ use std::time::Instant;
 use rustix::mount;
 use serde_json::Value;
 
+use super::index;
 use super::namespace_test::Tmpfs;
 use super::support;
 use super::support::ServicePaths;
 use super::support::TonnageProcess;
+use crate::fixture;
 
 #[test]
 fn a_change_reads_only_the_deepest_tracked_subtree() {
@@ -95,7 +97,7 @@ fn deepest_tracked_subtree() {
                 .iter()
                 .all(|(path, size)| bytes(root, path) == *size)
         });
-        let (end, reads) = support::within_response_limit("finish the last measure", || {
+        let (end, reads) = paths.wait_for_progress(&mut service, "finish the last measure", || {
             let text = fs::read_to_string(&trace).expect("read the measure trace");
             let batch = &text[offset..];
             if !batch.ends_with(" = 0\n") {
@@ -336,8 +338,8 @@ fn ready_under_steady_writes() {
             }
         });
         first_write
-            .recv_timeout(support::RESPONSE_LIMIT)
-            .expect("start steady writes");
+            .recv_timeout(fixture::HANG_LIMIT)
+            .expect("start steady writes before the first report");
 
         // The 8 ms delay at each getdents64 exit lets the writer thread run during
         // each completion read.
@@ -352,13 +354,13 @@ fn ready_under_steady_writes() {
                 "inject=getdents64:delay_exit=8ms",
             ],
         ));
-        let first = support::within_response_limit("reach ready under steady writes", || {
-            assert!(service.exited().is_none(), "{}", service.stderr());
-            let report = paths.read_sizes()?;
-            let root = drive(&report, 0);
-            assert_ne!(root["state"], "error", "{report}");
-            (root["state"] == "ready").then_some(report)
-        });
+        let first =
+            paths.wait_for_progress(&mut service, "reach ready under steady writes", || {
+                let report = paths.read_sizes()?;
+                let root = drive(&report, 0);
+                assert_ne!(root["state"], "error", "{report}");
+                (root["state"] == "ready").then_some(report)
+            });
         let ready = drive(&first, 0);
         assert_eq!(bytes(ready, &tracked), initial);
         assert!(ready["walked_at"].is_u64(), "{first}");
@@ -367,8 +369,7 @@ fn ready_under_steady_writes() {
             .expect("allocate another block");
         let grown = du(&tracked);
         assert!(grown > initial);
-        support::within_response_limit("publish the growth while still ready", || {
-            assert!(service.exited().is_none(), "{}", service.stderr());
+        paths.wait_for_progress(&mut service, "publish the growth while still ready", || {
             let report = paths.read_sizes()?;
             let root = drive(&report, 0);
             assert_eq!(root["state"], "ready", "{report}");
@@ -397,10 +398,40 @@ fn a_failed_rewalk_probe_keeps_the_healthy_report() {
 
 #[test]
 fn the_measure_worker_waits_for_both_limits() {
-    support::in_namespace(
-        "measure::the_measure_worker_waits_for_both_limits",
-        worker_limits,
-    );
+    const TEST: &str = "measure::the_measure_worker_waits_for_both_limits";
+    const TRACE: &str = "CARGO_TONNAGE_LIMITS_TRACE";
+    support::in_namespace(TEST, || {
+        if let Some(trace) = env::var_os(TRACE) {
+            worker_limits(Path::new(&trace));
+            return;
+        }
+        let folder = fixture::tempdir().expect("create the trace directory");
+        let trace = folder.path().join("limits.trace");
+        let mut test = Command::new(env::current_exe().expect("locate the test binary"));
+        test.args(["--exact", TEST, "--nocapture"]);
+        let output = support::traced(
+            &test,
+            &trace,
+            &[
+                "--relative-timestamps=ns",
+                "-y",
+                "-qq",
+                "-e",
+                "signal=none",
+                "-e",
+                "trace=write,openat2,open_by_handle_at",
+            ],
+        )
+        .env(TRACE, &trace)
+        .output()
+        .expect("trace the write and the root reads");
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    });
 }
 
 #[test]
@@ -463,8 +494,8 @@ fn measure_roots() {
 
     let outer_worker = reading_worker(&initial_trace, "right");
     // outer_worker reads "." for discovery and again for its own part after each folder change.
-    let wait_for_outer_reads = |offset: usize| {
-        support::within_response_limit("read the outer root twice", || {
+    let wait_for_outer_reads = |service: &mut TonnageProcess, offset: usize| {
+        paths.wait_for_progress(service, "read the outer root twice", || {
             let text = fs::read_to_string(&trace).expect("read the trace after the folder change");
             (worker_reads(&text[offset..], outer_worker, ".") >= 2).then_some(text.len())
         })
@@ -476,14 +507,14 @@ fn measure_roots() {
     let added = sizes(&paths, &mut service, &outer, &new, &inner);
     assert_eq!(bytes(drive(&added, 0), &new), du(&new));
 
-    let before_rename = wait_for_outer_reads(before_creation);
+    let before_rename = wait_for_outer_reads(&mut service, before_creation);
     fs::rename(&new, paths.drive.join("outside")).expect("move the tracked folder out of the root");
     let outer_bytes = du(&outer);
     observe(&paths, &mut service, |report| {
         sample(drive(report, 0), &new).is_null() && bytes(drive(report, 0), &outer) == outer_bytes
     });
 
-    let before_nested = wait_for_outer_reads(before_rename);
+    let before_nested = wait_for_outer_reads(&mut service, before_rename);
     fs::create_dir(paths.drive.join("unrelated")).expect("create a folder outside both roots");
     write(&inner.join("file"), 32_768);
     let nested = sizes(&paths, &mut service, &outer, &left, &inner);
@@ -663,11 +694,21 @@ fn rewalk_ownership_in_mode(mode: &str) {
     paths.write_settings(&config);
     let command = paths.command(&["serve"]);
     let trace = paths.directory.path().join("ownership.trace");
-    let mut service = if mode == "index" {
-        slow_index(&command, &trace)
-    } else {
-        TonnageProcess::start(&mut paths.command(&["serve"]))
-    };
+    let mut options = vec![
+        "--relative-timestamps=ns",
+        "-y",
+        "-qq",
+        "-s",
+        "65535",
+        "-e",
+        "signal=none",
+        "-e",
+        "trace=openat2,getdents64,write,rename,renameat,renameat2",
+    ];
+    if mode == "index" {
+        options.extend(["-e", "inject=getdents64:delay_enter=22ms"]);
+    }
+    let mut service = TonnageProcess::start(&mut support::traced(&command, &trace, &options));
     let initial = wait_for(&paths, &mut service, |report| {
         drive(report, 0)["state"] == "ready" && drive(report, 1)["state"] == "error"
     });
@@ -676,45 +717,53 @@ fn rewalk_ownership_in_mode(mode: &str) {
 
     fs::create_dir(&inner).expect("create the nested root");
     write(&inner.join("file"), 8192);
-    let baseline = if mode == "index" {
-        fs::read_to_string(&trace)
-            .expect("read the first walk trace")
-            .len()
-    } else {
-        0
-    };
+    let baseline = fs::read_to_string(&trace)
+        .expect("read the first walk trace")
+        .len();
     request_rewalk(&paths, &inner);
     let fresh = sibling.join("fresh");
     if mode == "index" {
-        support::within_response_limit("start the sibling read on rewalk", || {
+        paths.wait_for_progress(&mut service, "start the sibling read on rewalk", || {
             let text = fs::read_to_string(&trace).expect("read the rewalk trace");
             (reads_of(&text[baseline..], "sibling") > 0).then_some(())
         });
         fs::create_dir(&fresh).expect("create a tracked child during the sibling read");
     }
-    let saw_child_pending = Cell::new(mode == "measure");
-    let saw_root_held = Cell::new(false);
-    wait_for(&paths, &mut service, |report| {
-        let outer = drive(report, 0);
-        assert_eq!(
-            sample(outer, &sibling),
-            sample(drive(&initial, 0), &sibling),
-            "{report}"
-        );
-        if outer["state"] == "walking" && !sample(outer, &fresh).is_null() {
-            assert!(sample(outer, &fresh)["measured_at"].is_null(), "{report}");
-            saw_child_pending.set(true);
-        }
-        if outer["state"] == "walking" && drive(report, 1)["state"] == "ready" {
-            assert_eq!(
-                sample(outer, &paths.drive),
-                sample(drive(&initial, 0), &paths.drive),
-                "{report}"
-            );
-            saw_root_held.set(true);
-        }
-        saw_child_pending.get() && saw_root_held.get()
-    });
+    // The real service can replace sizes.json before the test reads a walking report.
+    // Read each publication from the trace in the order of successful renames.
+    paths.wait_for_progress(
+        &mut service,
+        "publish the pending child and retained root",
+        || {
+            let text = fs::read_to_string(&trace).expect("read the ownership trace");
+            let mut saw_child_pending = mode == "measure";
+            let mut saw_root_held = false;
+            for report in ownership_reports(&text[baseline..]) {
+                let outer = drive(&report, 0);
+                assert_eq!(
+                    sample(outer, &sibling),
+                    sample(drive(&initial, 0), &sibling),
+                    "{report}"
+                );
+                if outer["state"] == "walking" && !sample(outer, &fresh).is_null() {
+                    assert!(sample(outer, &fresh)["measured_at"].is_null(), "{report}");
+                    saw_child_pending = true;
+                }
+                if outer["state"] == "walking" && drive(&report, 1)["state"] == "ready" {
+                    assert_eq!(
+                        sample(outer, &paths.drive),
+                        sample(drive(&initial, 0), &paths.drive),
+                        "{report}"
+                    );
+                    saw_root_held = true;
+                }
+                if saw_child_pending && saw_root_held {
+                    return Some(());
+                }
+            }
+            None
+        },
+    );
     let current = wait_for(&paths, &mut service, |report| {
         drive(report, 0)["state"] == "ready"
     });
@@ -723,17 +772,31 @@ fn rewalk_ownership_in_mode(mode: &str) {
     assert!(sample(drive(&current, 0), &inner).is_null());
 }
 
-fn slow_index(command: &Command, trace: &Path) -> TonnageProcess {
-    TonnageProcess::start(&mut support::traced(
-        command,
-        trace,
-        &[
-            "-e",
-            "trace=openat2,getdents64",
-            "-e",
-            "inject=getdents64:delay_enter=22ms",
-        ],
-    ))
+fn ownership_reports(trace: &str) -> impl Iterator<Item = Value> + '_ {
+    let mut contents = String::new();
+    index::trace_calls(trace).filter_map(move |(_, _, call)| {
+        let (operation, result) = call.rsplit_once(" = ")?;
+        if result.starts_with('-') {
+            return None;
+        }
+        if operation.starts_with("write(")
+            && let Some((_, payload)) = operation.split_once("/sizes.json.new>, ")
+        {
+            let (quoted, _) = payload.rsplit_once(", ")?;
+            let chunk: String =
+                serde_json::from_str(quoted).expect("decode the traced report write");
+            contents.push_str(&chunk);
+        }
+        if operation.starts_with("rename")
+            && operation.contains("/sizes.json\"")
+            && !contents.is_empty()
+        {
+            let report = serde_json::from_str(&contents).expect("read the published report");
+            contents.clear();
+            return Some(report);
+        }
+        None
+    })
 }
 
 fn unsupported_root() {
@@ -802,7 +865,7 @@ fn rewalk_during_first_walk() {
             "inject=getdents64:delay_exit=20ms",
         ],
     ));
-    let before_creation = support::within_response_limit("start reading the child", || {
+    let before_creation = paths.wait_for_progress(&mut service, "start reading the child", || {
         let text = fs::read_to_string(&trace).ok()?;
         (reads_of(&text, "last") > 0).then_some(text.len())
     });
@@ -830,7 +893,7 @@ fn rewalk_during_first_walk() {
         });
         // After before_creation, reads_of counts one root read for discovery and one for the
         // completion pass.
-        support::within_response_limit("start a first-walk completion read", || {
+        paths.wait_for_progress(&mut service, "start a first-walk completion read", || {
             let text = fs::read_to_string(&trace).ok()?;
             (reads_of(&text[before_creation..], ".") >= 2).then_some(())
         });
@@ -926,14 +989,14 @@ fn failed_rewalk_probe() {
     assert!(service.exited().is_none());
     let old = File::open(paths.sizes_path()).expect("open the report after refusal");
     let inode = old.metadata().expect("read the report inode").ino();
-    let later: Value = support::within_response_limit("publish again after the refusal", || {
-        assert!(service.exited().is_none());
-        let current = File::open(paths.sizes_path()).ok()?;
-        if current.metadata().ok()?.ino() == inode {
-            return None;
-        }
-        Some(serde_json::from_reader(current).expect("read the later report"))
-    });
+    let later: Value =
+        paths.wait_for_progress(&mut service, "publish again after the refusal", || {
+            let current = File::open(paths.sizes_path()).ok()?;
+            if current.metadata().ok()?.ino() == inode {
+                return None;
+            }
+            Some(serde_json::from_reader(current).expect("read the later report"))
+        });
     assert_eq!(later["roots"], healthy["roots"]);
 
     drop(cover);
@@ -954,7 +1017,7 @@ fn failed_rewalk_probe() {
     assert_eq!(bytes(drive(&restored, 1), &alias), du(&moved));
 }
 
-fn worker_limits() {
+fn worker_limits(trace: &Path) {
     for (interval, share, quiet, wakes) in [
         ("0.16", "1.0", Duration::from_millis(70), true),
         (
@@ -972,33 +1035,43 @@ fn worker_limits() {
         share.clone_into(&mut config[2].1);
         "0.01".clone_into(&mut config[3].1);
         paths.write_settings(&config);
-        let trace = paths.directory.path().join("limits.trace");
-        let mut service = TonnageProcess::start(&mut support::traced(
-            &paths.command(&["serve"]),
-            &trace,
-            &["-e", "trace=openat2,open_by_handle_at"],
-        ));
+        let mut service = TonnageProcess::start(&mut paths.command(&["serve"]));
         let initial = wait_for(&paths, &mut service, |report| {
             drive(report, 0)["state"] == "ready"
         });
         assert_eq!(bytes(drive(&initial, 0), &paths.drive), du(&paths.drive));
-        let baseline = fs::read_to_string(&trace).expect("read the initial trace");
-        write(&paths.drive.join("file"), 8192);
-        let wanted = du(&paths.drive);
+        let baseline = fs::read_to_string(trace)
+            .expect("read the initial trace")
+            .len();
+        let file = paths.drive.join("file");
+        let descriptor = format!("<{}>", file.display());
+        write(&file, 8192);
         let changed = Instant::now();
-        support::within_response_limit("process the change without measuring early", || {
-            let text = fs::read_to_string(&trace).expect("read the trace after the change");
-            let added = &text[baseline.len()..];
-            assert_eq!(reads_of(added, "."), 0, "{interval} {share}: {added}");
-            (changed.elapsed() >= quiet && added.contains("open_by_handle_at(")).then_some(())
-        });
+        let wanted = du(&paths.drive);
+        paths.wait_for_progress(
+            &mut service,
+            "process the change without measuring early",
+            || {
+                let text = fs::read_to_string(trace).expect("read the trace after the change");
+                let added = &text[baseline..];
+                let (written, _, _) = index::trace_calls(added).find(|(_, _, call)| {
+                    call.starts_with("write(") && call.contains(&descriptor)
+                })?;
+                // Compare quiet with the traced operations even if the observer resumes late.
+                let early = index::trace_calls(added)
+                    .filter(|(at, _, call)| *at < written + quiet && reads_of(call, ".") != 0)
+                    .count();
+                assert_eq!(early, 0, "{interval} {share}: {added}");
+                (changed.elapsed() >= quiet && added.contains("open_by_handle_at(")).then_some(())
+            },
+        );
         if wakes {
             wait_for(&paths, &mut service, |report| {
                 bytes(drive(report, 0), &paths.drive) == wanted
             });
             let text =
-                fs::read_to_string(&trace).expect("read the trace after the scheduled measure");
-            assert_eq!(reads_of(&text[baseline.len()..], "."), 1, "{text}");
+                fs::read_to_string(trace).expect("read the trace after the scheduled measure");
+            assert_eq!(reads_of(&text[baseline..], "."), 1, "{text}");
         }
     }
 }
@@ -1026,21 +1099,25 @@ fn first_ready_includes_change() {
     ));
     // strace prints the zero result before delay_exit releases the worker.
     // Call 6 ends the child read. Call 8 ends the first completion read of the root.
-    let before_change = support::within_response_limit("start reading the child", || {
+    let before_change = paths.wait_for_progress(&mut service, "start reading the child", || {
         let text = fs::read_to_string(&trace).ok()?;
         (reads_of(&text, "last") > 0).then_some(text.len())
     });
     write(&paths.drive.join("during-walk"), 8192);
-    support::within_response_limit("read the root again during the completion pass", || {
-        let text = fs::read_to_string(&trace).ok()?;
-        let worker = reading_worker(&text, "last");
-        text[before_change..]
-            .lines()
-            .filter(|line| line.split_ascii_whitespace().next() == Some(worker))
-            .skip_while(|line| reads_of(line, ".") == 0)
-            .any(|line| line.contains("getdents64(") && line.contains(" = 0 (DELAYED)"))
-            .then_some(())
-    });
+    paths.wait_for_progress(
+        &mut service,
+        "read the root again during the completion pass",
+        || {
+            let text = fs::read_to_string(&trace).ok()?;
+            let worker = reading_worker(&text, "last");
+            text[before_change..]
+                .lines()
+                .filter(|line| line.split_ascii_whitespace().next() == Some(worker))
+                .skip_while(|line| reads_of(line, ".") == 0)
+                .any(|line| line.contains("getdents64(") && line.contains(" = 0 (DELAYED)"))
+                .then_some(())
+        },
+    );
     write(&paths.drive.join("during-catch-up"), 16_384);
     let wanted = du(&paths.drive);
     wait_for(&paths, &mut service, |report| {
@@ -1132,9 +1209,7 @@ fn wait_for(
     service: &mut TonnageProcess,
     accept: impl Fn(&Value) -> bool,
 ) -> Value {
-    support::within_response_limit("publish the measured sizes", || {
-        let exited = service.exited();
-        assert!(exited.is_none(), "service exited: {}", service.stderr());
+    paths.wait_for_progress(service, "publish the measured sizes", || {
         let report = paths.read_sizes()?;
         accept(&report).then_some(report)
     })

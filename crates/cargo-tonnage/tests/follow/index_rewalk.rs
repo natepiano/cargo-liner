@@ -22,7 +22,6 @@ use std::sync::mpsc;
 use std::sync::mpsc::Receiver;
 use std::thread;
 use std::thread::JoinHandle;
-use std::time::Duration;
 use std::time::Instant;
 
 use libc::c_ulong;
@@ -53,6 +52,8 @@ use crate::drive::index_walk::NameLookup;
 use crate::drive::worker;
 use crate::drive::worker::Worker;
 use crate::file_handle::FileHandle;
+use crate::fixture;
+use crate::fixture::HANG_LIMIT;
 use crate::follow::DriveWatch;
 use crate::follow::EventName;
 use crate::follow::Operation;
@@ -124,7 +125,7 @@ fn a_parent_read_removes_a_deleted_folder_during_an_index_rewalk() {
 }
 
 fn deleted_during_index_rewalk() {
-    let directory = tempfile::tempdir().expect("create the test directory");
+    let directory = fixture::tempdir().expect("create the test directory");
     let root = directory.path().join("index");
     let runtime = directory.path().join("run");
     fs::create_dir(&root).expect("create the mount point");
@@ -158,7 +159,7 @@ fn deleted_during_index_rewalk() {
     inotify::add_watch(&publications, &runtime, inotify::WatchFlags::MOVED_TO)
         .expect("watch for sizes file renames");
     let sizes = runtime.join(SIZES_FILE_NAME);
-    let _service;
+    let service;
     let (read_root, before_root) = mpsc::channel();
     let (read_sibling, after_root_report) = mpsc::channel();
     assert!(
@@ -170,23 +171,39 @@ fn deleted_during_index_rewalk() {
             .is_ok(),
         "set the rewalk pauses once"
     );
-    _service = TestService::start(config.clone());
-    let before = published(&sizes, &publications, |report| report["state"] == "ready");
+    service = TestService::start(config.clone());
+    let before = published(
+        "publish the initial index",
+        &sizes,
+        &publications,
+        || service.finished(),
+        |report| report["state"] == "ready",
+    );
     assert_eq!(
         sample(&before, &deleted)["bytes"],
         worker::du_bytes(&deleted)
     );
 
     control::rewalk(&config, &RewalkTarget::OneRoot(root.clone())).expect("request the rewalk");
-    let walking = published(&sizes, &publications, |report| report["state"] == "walking");
+    let walking = published(
+        "publish the walking state",
+        &sizes,
+        &publications,
+        || service.finished(),
+        |report| report["state"] == "walking",
+    );
     assert_eq!(sample(&walking, &deleted), sample(&before, &deleted));
 
     fs::remove_dir_all(&deleted).expect("delete the published folder");
     fs::create_dir(&added).expect("create a folder to identify the new parent read");
     read_root.send(()).expect("release the root read");
-    let progress = published(&sizes, &publications, |report| {
-        report["state"] == "walking" && !sample(report, &added).is_null()
-    });
+    let progress = published(
+        "publish the new child during the walk",
+        &sizes,
+        &publications,
+        || service.finished(),
+        |report| report["state"] == "walking" && !sample(report, &added).is_null(),
+    );
     assert!(sample(&progress, &deleted).is_null(), "{progress}");
     assert_eq!(
         sample(&progress, &sibling),
@@ -198,10 +215,16 @@ fn deleted_during_index_rewalk() {
     fs::create_dir(&added).expect("replace the folder before its read");
     fs::write(added.join("current"), [1; 4096]).expect("write to the replacement folder");
     read_sibling.send(()).expect("release the next read");
-    let after = published(&sizes, &publications, |report| {
-        assert!(sample(report, &deleted).is_null(), "{report}");
-        report["state"] == "ready"
-    });
+    let after = published(
+        "publish the completed rewalk",
+        &sizes,
+        &publications,
+        || service.finished(),
+        |report| {
+            assert!(sample(report, &deleted).is_null(), "{report}");
+            report["state"] == "ready"
+        },
+    );
     assert_eq!(sample(&after, &root)["bytes"], worker::du_bytes(&root));
     assert_eq!(sample(&after, &added)["bytes"], worker::du_bytes(&added));
 }
@@ -216,8 +239,26 @@ fn the_first_ready_index_includes_a_write_through_the_new_nested_root() {
     support::in_namespace(name, hard_link_during_ownership_rewalk);
 }
 
+fn write_hard_link_settings(config: &Path, root: &Path, nested: &Path, runtime: &Path) {
+    fs::write(
+        config,
+        format!(
+            "roots = [{{path = {}, depth = 1, follow = \"index\"}}, {{path = {}, depth = 0, follow = \"measure\"}}]\n\
+             runtime_directory = {}\n\
+             settle_seconds = 0.01\n\
+             refresh_seconds = 60\n\
+             [measure]\n\
+             interval_seconds = 0.02\n\
+             processor_share = 1.0\n",
+            serde_json::to_string(root).expect("quote the root path"),
+            serde_json::to_string(nested).expect("quote the nested path"),
+            serde_json::to_string(runtime).expect("quote the runtime path"),
+        ),
+    ).expect("write the settings");
+}
+
 fn hard_link_during_ownership_rewalk() {
-    let directory = tempfile::tempdir().expect("create the test directory");
+    let directory = fixture::tempdir().expect("create the test directory");
     let root = directory.path().join("index");
     let runtime = directory.path().join("run");
     fs::create_dir(&root).expect("create a mount point");
@@ -229,27 +270,19 @@ fn hard_link_during_ownership_rewalk() {
     let original = owned.join("file");
     fs::write(&original, [1; 4096]).expect("write the original file");
     let config = directory.path().join("tonnage.toml");
-    fs::write(
-        &config,
-        format!(
-            "roots = [{{path = {}, depth = 1, follow = \"index\"}}, {{path = {}, depth = 0, follow = \"measure\"}}]\n\
-             runtime_directory = {}\n\
-             settle_seconds = 0.01\n\
-             refresh_seconds = 60\n\
-             [measure]\n\
-             interval_seconds = 0.02\n\
-             processor_share = 1.0\n",
-            serde_json::to_string(&root).expect("quote the root path"),
-            serde_json::to_string(&nested).expect("quote the nested path"),
-            serde_json::to_string(&runtime).expect("quote the runtime path"),
-        ),
-    ).expect("write the settings");
+    write_hard_link_settings(&config, &root, &nested, &runtime);
     let publications = inotify::init(inotify::CreateFlags::CLOEXEC).expect("start inotify");
     inotify::add_watch(&publications, &runtime, inotify::WatchFlags::MOVED_TO)
         .expect("watch for sizes file renames");
     let sizes = runtime.join(SIZES_FILE_NAME);
     let service = TestService::start(config.clone());
-    let before = published(&sizes, &publications, |report| report["state"] == "ready");
+    let before = published(
+        "publish the initial ownership",
+        &sizes,
+        &publications,
+        || service.finished(),
+        |report| report["state"] == "ready",
+    );
     let (entered, read) = mpsc::channel();
     let (release, resume) = mpsc::channel();
     assert!(
@@ -266,16 +299,41 @@ fn hard_link_during_ownership_rewalk() {
     let link = nested.join("link");
     fs::hard_link(&original, &link).expect("link into the nested root");
     control::rewalk(&config, &RewalkTarget::OneRoot(nested)).expect("request the ownership rewalk");
-    read.recv_timeout(Duration::from_millis(500))
-        .expect("wait for the old size read");
-    let walking = published(&sizes, &publications, |report| report["state"] == "walking");
+    fixture::progress(
+        "receive the old size read",
+        || fs::read_to_string(&sizes),
+        |retry| {
+            assert!(
+                !service.finished(),
+                "service stopped before the old size read"
+            );
+            match read.recv_timeout(retry) {
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                result => Some(result),
+            }
+        },
+    )
+    .expect("the read pause must signal the old size");
+    let walking = published(
+        "publish the retained ownership during the walk",
+        &sizes,
+        &publications,
+        || service.finished(),
+        |report| report["state"] == "walking",
+    );
     assert_eq!(sample(&walking, &owned), sample(&before, &owned));
 
     fs::write(&link, vec![1; 32_768]).expect("write through the excluded name");
     let expected = worker::du_bytes(&owned);
     assert_ne!(sample(&before, &owned)["bytes"], expected);
     release.send(()).expect("release the ownership rewalk");
-    let ready = published(&sizes, &publications, |report| report["state"] == "ready");
+    let ready = published(
+        "publish the new ownership",
+        &sizes,
+        &publications,
+        || service.finished(),
+        |report| report["state"] == "ready",
+    );
     assert_eq!(sample(&ready, &owned)["bytes"], expected, "{ready}");
     assert_eq!(sample(&ready, &root)["bytes"], worker::du_bytes(&root));
     assert!(runtime.join(CONTROL_SOCKET_NAME).exists());
@@ -302,7 +360,7 @@ fn a_name_lookup_distinguishes_a_moved_parent_from_a_deleted_parent() {
 }
 
 fn check_name_lookup() {
-    let folder = tempfile::tempdir().expect("create the test directory");
+    let folder = fixture::tempdir().expect("create the test directory");
     let _mount = Tmpfs::mount(folder.path());
     let root = folder.path().join("index");
     let holder = root.join("holder");
@@ -463,7 +521,7 @@ enum RecoveryEvent {
 }
 
 fn check_handle_recovery(event: RecoveryEvent) {
-    let mount = tempfile::tempdir().expect("create the mount point");
+    let mount = fixture::tempdir().expect("create the mount point");
     let _mounted = Tmpfs::mount(mount.path());
     let folder = tempfile::tempdir_in(mount.path()).expect("create the indexed root");
     let source = folder.path().join("source");
@@ -570,9 +628,9 @@ fn check_handle_recovery(event: RecoveryEvent) {
 
 #[test]
 fn a_failed_ownership_rewalk_keeps_the_du_total() -> anyhow::Result<()> {
-    let directory = tempfile::tempdir()?;
+    let directory = fixture::tempdir()?;
     let runtime = directory.path();
-    let root = tempfile::tempdir()?;
+    let root = fixture::tempdir()?;
     let outer = root.path().to_path_buf();
     let nested = outer.join("nested");
     let config = ownership_settings(runtime, &outer, &nested)?;
@@ -617,8 +675,14 @@ fn a_failed_ownership_rewalk_keeps_the_du_total() -> anyhow::Result<()> {
     let sizes = runtime.join(SIZES_FILE_NAME);
     thread::scope(|scope| -> anyhow::Result<()> {
         let (send, receive) = mpsc::channel();
-        scope.spawn(move || publisher.run(&receive));
-        let first = published(&sizes, &publications, |report| report["state"] == "ready");
+        let task = scope.spawn(move || publisher.run(&receive));
+        let first = published(
+            "publish the original total",
+            &sizes,
+            &publications,
+            || task.is_finished(),
+            |report| report["state"] == "ready",
+        );
         assert_eq!(sample(&first, &outer)["bytes"], expected);
 
         let new_layout = RootLayout::read(config.roots())?;
@@ -637,7 +701,13 @@ fn a_failed_ownership_rewalk_keeps_the_du_total() -> anyhow::Result<()> {
             report:   nested_report(DriveState::Ready(at), measured),
         })?;
         send.send(failed)?;
-        let report = published(&sizes, &publications, |report| report["state"] == "error");
+        let report = published(
+            "publish the failed ownership rewalk",
+            &sizes,
+            &publications,
+            || task.is_finished(),
+            |report| report["state"] == "error",
+        );
         assert_eq!(sample(&report, &outer)["bytes"], expected, "{report}");
         assert!(sample(&report, &nested).is_null(), "{report}");
         assert_eq!(report["walked_at"], first["walked_at"]);
@@ -672,6 +742,8 @@ struct TestService {
 }
 
 impl TestService {
+    fn finished(&self) -> bool { self.thread.as_ref().is_none_or(JoinHandle::is_finished) }
+
     fn start(config: PathBuf) -> Self {
         let (ready, started) = mpsc::channel();
         let thread = thread::spawn(move || {
@@ -680,7 +752,9 @@ impl TestService {
                 ready.send(handle).map_err(std::io::Error::other)
             })
         });
-        let listener = started.recv().expect("start the service");
+        let listener = started
+            .recv_timeout(HANG_LIMIT)
+            .expect("start the service listener before the first report");
         Self {
             listener,
             thread: Some(thread),
@@ -707,29 +781,41 @@ fn sample<'a>(root: &'a Value, path: &Path) -> &'a Value {
 }
 
 #[track_caller]
-fn published(path: &Path, publications: &OwnedFd, accept: impl Fn(&Value) -> bool) -> Value {
-    let start = Instant::now();
-    loop {
-        match fs::read(path) {
-            Ok(bytes) => {
-                let mut report: Value =
-                    serde_json::from_slice(&bytes).expect("read a complete report");
-                if accept(&report["roots"][0]) {
-                    return report["roots"][0].take();
-                }
-            },
-            Err(error) => assert_eq!(error.kind(), ErrorKind::NotFound, "{error}"),
-        }
+fn published(
+    operation: &str,
+    path: &Path,
+    publications: &OwnedFd,
+    finished: impl Fn() -> bool,
+    accept: impl Fn(&Value) -> bool,
+) -> Value {
+    fixture::progress(
+        operation,
+        || fs::read_to_string(path),
+        |retry| {
+            assert!(
+                !finished(),
+                "service stopped while waiting to {operation}. Last report: {:?}",
+                fs::read_to_string(path)
+            );
+            match fs::read(path) {
+                Ok(bytes) => {
+                    let mut report: Value =
+                        serde_json::from_slice(&bytes).expect("read a complete report");
+                    if accept(&report["roots"][0]) {
+                        return Some(report["roots"][0].take());
+                    }
+                },
+                Err(error) => assert_eq!(error.kind(), ErrorKind::NotFound, "{error}"),
+            }
 
-        let remaining = Duration::from_millis(800).saturating_sub(start.elapsed());
-        let timeout = Timespec::try_from(remaining).expect("set the publication deadline");
-        let mut events = [PollFd::new(publications, PollFlags::IN)];
-        let ready = event::poll(&mut events, Some(&timeout)).expect("wait for a sizes file rename");
-        assert!(
-            ready > 0,
-            "timed out waiting for the sizes file: {:?}",
-            fs::read_to_string(path)
-        );
-        rustix::io::read(publications, &mut [0; 4096]).expect("read the rename events");
-    }
+            let timeout = Timespec::try_from(retry).expect("set the publication deadline");
+            let mut events = [PollFd::new(publications, PollFlags::IN)];
+            let ready =
+                event::poll(&mut events, Some(&timeout)).expect("wait for a sizes file rename");
+            if ready > 0 {
+                rustix::io::read(publications, &mut [0; 4096]).expect("read the rename events");
+            }
+            None
+        },
+    )
 }

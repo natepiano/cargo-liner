@@ -567,7 +567,7 @@ mod tests {
 
     #[test]
     fn a_hard_link_reports_a_create_and_a_change_without_a_parent() -> anyhow::Result<()> {
-        let path = tempfile::tempdir()?;
+        let path = crate::fixture::tempdir()?;
         let folder = File::open(path.path())?;
         let group = super::inode_mark(super::group()?, folder.as_fd(), WATCH_MASK)?;
         let source = path.path().join("source");
@@ -605,7 +605,7 @@ mod tests {
 
     #[test]
     fn a_child_event_gives_the_handle_of_the_marked_folder() {
-        let path = tempfile::tempdir().expect("make a folder");
+        let path = crate::fixture::tempdir().expect("make a folder");
         let folder = File::open(path.path()).expect("open the marked folder");
         let group = test_inode_watch(folder.as_fd()).expect("mark the folder");
 
