@@ -468,6 +468,24 @@ mod tests {
         Ok(())
     }
 
+    fn du_total_for_both_roots(root: &Path, outside: &Path) -> anyhow::Result<u64> {
+        let output = Command::new("du")
+            .args(["-scx", "-B1"])
+            .arg(root)
+            .arg(outside)
+            .output()?;
+        assert!(output.status.success(), "{output:?}");
+        let totals = String::from_utf8(output.stdout)?;
+        let total = totals
+            .lines()
+            .next_back()
+            .expect("read the du total")
+            .split_once('\t')
+            .expect("read the du size")
+            .0;
+        Ok(total.parse()?)
+    }
+
     #[test]
     fn a_link_count_change_finds_the_first_name_without_a_create_in_its_batch() -> anyhow::Result<()>
     {
@@ -530,21 +548,7 @@ mod tests {
             ));
 
             fs::hard_link(&file, outside.join("second"))?;
-            let output = Command::new("du")
-                .args(["-scx", "-B1"])
-                .arg(&root)
-                .arg(&outside)
-                .output()?;
-            assert!(output.status.success(), "{output:?}");
-            let totals = String::from_utf8(output.stdout)?;
-            let total: u64 = totals
-                .lines()
-                .last()
-                .expect("read the du total")
-                .split_once('\t')
-                .expect("read the du size")
-                .0
-                .parse()?;
+            let total = du_total_for_both_roots(&root, &outside)?;
             let mut combined = scan::measure(&other, Path::new(""), Depth::Root)
                 .expect("measure the other root")
                 .sample;
