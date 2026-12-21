@@ -9,7 +9,9 @@ use std::process::Output;
 
 use cargo_berth_test_support::FixtureCommand;
 use cargo_berth_test_support::fixture_tempdir;
+use rusqlite::Connection;
 use serde_json::Value;
+use serde_json::json;
 use support::TestResult;
 use support::output_with_input;
 
@@ -70,4 +72,62 @@ fn json_reply(output: &Output, reader: &str) -> TestResult<Value> {
         String::from_utf8_lossy(&output.stderr)
     );
     Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+fn withdrawal(root: &Path) -> TestResult<Value> {
+    json_reply(
+        &output_with_input(
+            FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"))
+                .env("STYLE_HISTORY_NATE_STYLE_DIR", root.join("global-rules"))
+                .args(["ticket", "checkpoint", "--repo"])
+                .arg(root.join("repo"))
+                .arg("--ledger")
+                .arg(root.join("ledger.sqlite")),
+            br#"{"operation":"withdrawal"}"#,
+        )?,
+        "ticket",
+    )
+}
+
+#[test]
+fn withdrawal_cancels_stale_tickets_and_preserves_fresh_judgments() -> TestResult<()> {
+    let directory = fixture_tempdir("cargo-style-generation-");
+    let root = directory.path();
+    let oracle = python_reply(root)?;
+    let db = Connection::open(root.join("ledger.sqlite"))?;
+    db.execute_batch("INSERT INTO rule_generations SELECT DISTINCT rule,rule_blob,0 FROM held_findings;
+        INSERT INTO rule_generations VALUES ('removed','old',4),('absent','',2);
+        UPDATE tickets SET rule_blobs=(SELECT json_object(rule,rule_blob) FROM held_findings WHERE finding_id='body-kept') WHERE id='2';
+        UPDATE held_findings SET build_ticket='' WHERE finding_id='body-withdrawn';")?;
+    let reply = withdrawal(root)?;
+    assert_eq!(reply["withdrawn"], oracle["withdrawn"]);
+    assert_eq!(reply["kept"], oracle["kept"]);
+    assert_eq!(reply["cancelled"], json!(["2"]));
+    assert_eq!(reply["generations"][0]["rule"], "local:docs/style/body.md");
+    assert_eq!(
+        reply["generations"][1],
+        json!({"rule":"removed","generation":4,"current_blob":"","fresh_judgments":[]})
+    );
+    assert_eq!(
+        reply["generations"]
+            .as_array()
+            .ok_or("missing changes")?
+            .len(),
+        2
+    );
+    db.execute_batch(
+        "UPDATE rule_generations SET rule_blob='' WHERE rule LIKE '%stable.md';
+        DELETE FROM sync;
+        UPDATE tickets SET rule_blobs='{}';
+        UPDATE held_findings SET build_ticket='2' WHERE finding_id='body-withdrawn';",
+    )?;
+    let unsynced = withdrawal(root)?;
+    assert_eq!(unsynced["cancelled"], json!(["2"]));
+    assert_eq!(unsynced["withdrawn"], json!([oracle["withdrawn"][0]]));
+    assert_eq!(unsynced["kept"], json!([oracle["kept"][0]]));
+    assert_eq!(
+        unsynced["generations"][1]["fresh_judgments"],
+        json!([1, 2, 3, 4, 5, 6, 7, 8])
+    );
+    Ok(())
 }

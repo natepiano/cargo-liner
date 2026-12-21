@@ -16,6 +16,7 @@ use gix::odb::pack::index;
 use gix::odb::pack::multi_index;
 use gix::odb::store::structure::IndexState;
 use gix::odb::store::structure::Record;
+use gix::traverse::tree::Recorder;
 use rayon::prelude::*;
 
 use crate::cache_constants::PARSE_COUNT_ENV;
@@ -58,6 +59,58 @@ impl BlobReader {
         })
     }
 
+    /// The blob proof already opened this commit. Leave symbolic and indirect names to Git.
+    pub(crate) fn branch_at_checkpoint(&self, branch: &str, commit: &str) -> bool {
+        if !branch.starts_with("refs/heads/")
+            || !self.has_stable_objects()
+            || [
+                "GIT_DIR",
+                "GIT_COMMON_DIR",
+                "GIT_NAMESPACE",
+                "GIT_OBJECT_DIRECTORY",
+            ]
+            .iter()
+            .any(|name| env::var_os(name).is_some())
+        {
+            return false;
+        }
+        let repo = self.repository.to_thread_local();
+        let Ok(reference) = repo.find_reference(branch) else {
+            return false;
+        };
+        reference.name().as_bstr() == branch.as_bytes()
+            && reference.try_id().is_some_and(|id| id == commit)
+    }
+
+    // Check all path encodings once for the whole batch, as raw_file does.
+    pub(crate) fn checkpoint_blobs<'a>(
+        &self,
+        commit: &str,
+        paths: &BTreeSet<&'a str>,
+    ) -> Option<BTreeMap<&'a str, Vec<u8>>> {
+        if !self.has_stable_objects() || commit.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            return None;
+        }
+        let repo = self.repository.to_thread_local();
+        let id = ObjectId::from_hex(commit.as_bytes()).ok()?;
+        if id.kind() != repo.object_hash() {
+            return None;
+        }
+        let tree = repo.find_commit(id).ok()?.tree().ok()?;
+        let mut recorder = Recorder::default();
+        tree.traverse().breadthfirst(&mut recorder).ok()?;
+        let mut blobs = BTreeMap::new();
+        for entry in recorder.records {
+            let path = std::str::from_utf8(&entry.filepath).ok()?;
+            if entry.mode.is_blob()
+                && let Some(&key) = paths.get(path)
+            {
+                blobs.insert(key, repo.find_blob(entry.oid).ok()?.detach().data);
+            }
+        }
+        Some(blobs)
+    }
+
     /// Read each tree once, including directories, links, and submodules.
     pub(crate) fn inventories(
         &self,
@@ -93,6 +146,19 @@ impl BlobReader {
 
     /// Whether object ids name their contents: no replacement ref can change a tree or blob.
     pub(crate) fn has_stable_objects(&self) -> bool { !self.replacements.can_change_tree() }
+
+    /// Git must resolve names, tags and replacement refs.
+    pub(crate) fn is_commit_id(&self, revision: &str) -> bool {
+        let Ok(id) = ObjectId::from_hex(revision.as_bytes()) else {
+            return false;
+        };
+        self.has_stable_objects()
+            && !revision.bytes().any(|byte| byte.is_ascii_uppercase())
+            && during!(Stage::Git, || {
+                let repo = self.repository.to_thread_local();
+                id.kind() == repo.object_hash() && repo.find_commit(id).is_ok()
+            })
+    }
 
     pub(crate) fn history_reader(&self) -> HistoryReader {
         HistoryReader::open(

@@ -2,8 +2,6 @@ use std::io;
 use std::path::Path;
 
 #[cfg(test)]
-pub(super) use self::tests::run_with_commands;
-#[cfg(test)]
 pub(super) use self::tests::write_fake_logs;
 use crate::lint::cache_size_index;
 use crate::lint::paths;
@@ -75,42 +73,7 @@ pub(in crate::lint) fn archive_run_output(
 #[expect(clippy::expect_used, reason = "history test operations must succeed")]
 mod tests {
     use super::*;
-    use crate::lint::command::LintCommand;
-    use crate::lint::command::LintCommandDuration;
-    use crate::lint::command::LintCommandExitCode;
-    use crate::lint::command::LintCommandStatus;
-    use crate::lint::run::LintRunDuration;
-    use crate::lint::run::LintRunFinishTime;
-    use crate::lint::run::LintRunStatus;
-
-    pub(in crate::lint::history) fn run_with_commands(run_id: &str, started_at: &str) -> LintRun {
-        LintRun {
-            run_id:        run_id.to_string(),
-            started_at:    started_at.to_string(),
-            finished_at:   LintRunFinishTime::Recorded(started_at.to_string()),
-            duration_ms:   LintRunDuration::MeasuredMilliseconds(5_000),
-            status:        LintRunStatus::Passed,
-            commands:      vec![
-                LintCommand {
-                    name:        "clippy".to_string(),
-                    command:     "cargo clippy".to_string(),
-                    status:      LintCommandStatus::Passed,
-                    duration_ms: LintCommandDuration::MeasuredMilliseconds(3_000),
-                    exit_code:   LintCommandExitCode::Recorded(0),
-                    log_file:    "clippy-latest.log".to_string(),
-                },
-                LintCommand {
-                    name:        "mend".to_string(),
-                    command:     "cargo mend".to_string(),
-                    status:      LintCommandStatus::Passed,
-                    duration_ms: LintCommandDuration::MeasuredMilliseconds(2_000),
-                    exit_code:   LintCommandExitCode::Recorded(0),
-                    log_file:    "mend-latest.log".to_string(),
-                },
-            ],
-            archive_bytes: 0,
-        }
-    }
+    use crate::lint::run::run_with_commands;
 
     pub(in crate::lint::history) fn write_fake_logs(
         cache_root: &Path,

@@ -15,9 +15,11 @@ pub(crate) use self::qualified::declaration_sites;
 use crate::finding_source::FindingSource;
 use crate::finding_source::FindingSourceFailure;
 use crate::finding_source::TreeFile;
+use crate::ledger_read::FindingEdit;
 use crate::rename_admission::MissingPolicyFlag;
 use crate::rename_admission::OuterBinding;
 use crate::rename_admission::RenameRefusal;
+use crate::rename_classifiers::RenameIntent;
 
 #[derive(Clone, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -65,6 +67,17 @@ pub(crate) enum AppliedError {
     MissingPolicy(#[from] MissingPolicyFlag),
 }
 
+pub(crate) fn checkpoint_edit(
+    edit: &FindingEdit,
+    path: &str,
+    bytes: &[u8],
+) -> Option<RenameApplied> {
+    let RenameIntent::Qualified(rename) = RenameIntent::read(path, edit) else {
+        return None;
+    };
+    Some(qualified::check(&rename, path, &TreeFile::Bytes(bytes)))
+}
+
 fn read_source<'a>(
     source: &'a mut FindingSource<'_>,
     commit: &str,
@@ -78,3 +91,6 @@ fn read_source<'a>(
             source,
         })
 }
+
+#[cfg(test)]
+mod qualified_tests;

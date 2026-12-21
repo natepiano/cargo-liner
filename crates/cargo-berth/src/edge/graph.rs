@@ -44,6 +44,7 @@ use crate::ledger::JournalEvent;
 use crate::ledger::JournalOperation;
 use crate::ledger::OrderingDirection;
 use crate::reservation::Reservation;
+use crate::reservation::ReservationFacts;
 use crate::reservation::ReservationLifecycle;
 use crate::reservation::ReservationReplayError;
 use crate::reservation::RetainedReservationSet;
@@ -151,12 +152,16 @@ pub(crate) enum OrderingReplayRecord<'a> {
 
 impl OrderingGraph {
     /// Rebuild vertices, unresolved deferrals, edges, and adjacency in append order.
-    pub(crate) fn replay(events: &[JournalEvent]) -> Result<Self, EdgeReplayError> {
-        Self::replay_records(events.iter().map(OrderingReplayRecord::Event))
+    pub(crate) fn replay(
+        events: &[JournalEvent],
+        reservations: &ReservationFacts,
+    ) -> Result<Self, EdgeReplayError> {
+        Self::replay_records(events.iter().map(OrderingReplayRecord::Event), reservations)
     }
 
     pub(crate) fn replay_records<'a>(
         records: impl IntoIterator<Item = OrderingReplayRecord<'a>>,
+        reservations: &ReservationFacts,
     ) -> Result<Self, EdgeReplayError> {
         #[cfg(test)]
         ORDERING_WORK.update(|mut work| {
@@ -164,7 +169,9 @@ impl OrderingGraph {
             work
         });
         let graph = Self::replay_allowing_cycle(records)?;
-        if cycle::contains_cycle(&graph.adjacency) {
+        if cycle::contains_cycle(&graph.adjacency)
+            && cycle::contains_cycle(&graph.live_adjacency(&graph.adjacency, reservations))
+        {
             return Err(EdgeReplayError::Cycle);
         }
         Ok(graph)
@@ -174,10 +181,15 @@ impl OrderingGraph {
     /// Historical cycles already retired by a later fact require no further repair.
     pub(crate) fn cycle_repair_plan(
         events: &[JournalEvent],
+        reservations: &ReservationFacts,
     ) -> Result<OrderingCycleRepairPlan, EdgeReplayError> {
         let graph = Self::replay_allowing_cycle(events.iter().map(OrderingReplayRecord::Event))?;
         let mut adjacency: HashMap<ReservationId, Vec<ReservationId>> = HashMap::new();
-        for edge in graph.edges {
+        let permanently_ended = graph.permanently_ended(reservations);
+        for edge in &graph.edges {
+            if permanently_ended(&edge.before) || permanently_ended(&edge.after) {
+                continue;
+            }
             if cycle::would_create_cycle(&adjacency, edge.before, edge.after) {
                 return Ok(OrderingCycleRepairPlan::Retire(CycleClosingEdge {
                     edge_id:              edge.edge_id,
@@ -218,30 +230,86 @@ impl OrderingGraph {
         Ok(graph)
     }
 
+    /// Use the vertices from before the transaction. New claims have no reservation row yet.
+    fn ended_endpoints(
+        &self,
+        reservations: &ReservationFacts,
+        ended: impl Fn(&Reservation) -> bool,
+    ) -> impl Fn(&ReservationId) -> bool {
+        let live = reservations
+            .iter()
+            .filter(|reservation| !ended(reservation))
+            .map(Reservation::id)
+            .collect::<HashSet<_>>();
+        move |id| self.vertices.contains(id) && !live.contains(id)
+    }
+
+    /// A later observation can change an outstanding reservation's empty merge extent.
+    fn permanently_ended(
+        &self,
+        reservations: &ReservationFacts,
+    ) -> impl Fn(&ReservationId) -> bool {
+        self.ended_endpoints(reservations, |reservation| {
+            matches!(
+                reservation.lifecycle(),
+                ReservationLifecycle::Released { .. }
+            )
+        })
+    }
+
+    fn live_adjacency(
+        &self,
+        adjacency: &HashMap<ReservationId, Vec<ReservationId>>,
+        reservations: &ReservationFacts,
+    ) -> HashMap<ReservationId, Vec<ReservationId>> {
+        let permanently_ended = self.permanently_ended(reservations);
+        let mut live = adjacency.clone();
+        live.retain(|id, successors| {
+            successors.retain(|successor| !permanently_ended(successor));
+            !permanently_ended(id)
+        });
+        live
+    }
+
+    fn ensure_live_acyclic(
+        &self,
+        adjacency: &HashMap<ReservationId, Vec<ReservationId>>,
+        reservations: &ReservationFacts,
+    ) -> Result<(), super::OrderingCycle> {
+        if cycle::ensure_acyclic(adjacency).is_ok() {
+            return Ok(());
+        }
+        cycle::ensure_acyclic(&self.live_adjacency(adjacency, reservations))
+    }
+
     /// Check the graph after applying one complete declaration, including replacements.
     pub(super) fn check_acyclic(
         &self,
         declaration: EventId,
+        original: &Self,
+        reservations: &ReservationFacts,
     ) -> Result<(), OrderingDeclarationError> {
         #[cfg(test)]
         ORDERING_WORK.update(|mut work| {
             work.cycle_checks += 1;
             work
         });
-        cycle::ensure_acyclic(&self.adjacency).map_err(|cycle| {
-            // The graph was acyclic before this declaration.
-            let Some(proposed) = self.edges.iter().rev().find(|edge| {
-                edge.declaration_event_id == declaration
-                    && cycle.contains_edge(edge.before, edge.after)
-            }) else {
-                return OrderingDeclarationError::Replay(EdgeReplayError::Cycle);
-            };
-            OrderingDeclarationError::Cycle {
-                cycle,
-                before: proposed.before,
-                after: proposed.after,
-            }
-        })
+        original
+            .ensure_live_acyclic(&self.adjacency, reservations)
+            .map_err(|cycle| {
+                // The live graph was acyclic before this declaration.
+                let Some(proposed) = self.edges.iter().rev().find(|edge| {
+                    edge.declaration_event_id == declaration
+                        && cycle.contains_edge(edge.before, edge.after)
+                }) else {
+                    return OrderingDeclarationError::Replay(EdgeReplayError::Cycle);
+                };
+                OrderingDeclarationError::Cycle {
+                    cycle,
+                    before: proposed.before,
+                    after: proposed.after,
+                }
+            })
     }
 
     pub(super) fn apply_operation(
@@ -401,16 +469,9 @@ impl OrderingGraph {
         replaced: &[ContradictedOrdering],
         maximum: u32,
     ) -> bool {
-        let live = reservations
-            .iter()
-            .filter(|reservation| !reservation.is_terminal())
-            .map(Reservation::id)
-            .collect::<HashSet<_>>();
-        // A new claim has no graph vertex yet. Pruned reservations still have vertices.
-        let is_live_endpoint =
-            |id: &ReservationId| live.contains(id) || !self.vertices.contains(id);
+        let terminal = self.ended_endpoints(reservations.checkpoint(), Reservation::is_terminal);
         let is_live = |(before, after): &(ReservationId, ReservationId)| {
-            is_live_endpoint(before) && is_live_endpoint(after)
+            !terminal(before) && !terminal(after)
         };
         let mut added = added.iter().copied().filter(&is_live).peekable();
         if added.peek().is_none() {
@@ -559,7 +620,8 @@ impl OrderingGraph {
         }
         let mut proposed = self.adjacency.clone();
         proposed.entry(before).or_default().push(after);
-        cycle::ensure_acyclic(&proposed).map_err(EdgeDeclarationRejection::Cycle)?;
+        self.ensure_live_acyclic(&proposed, retained_reservation_set.checkpoint())
+            .map_err(EdgeDeclarationRejection::Cycle)?;
         let (scopes, declaration) = if let Some(deferred_overlap_resolution) =
             self.deferred_overlap_between(before, after)?
         {
@@ -1212,7 +1274,9 @@ pub(crate) enum EdgeReplayError {
         /// The successor endpoint.
         after:  ReservationId,
     },
-    /// The complete replayed graph contains a directed cycle.
+    /// Reservation replay could not establish which ordering endpoints remain live.
+    Reservation(Box<ReservationReplayError>),
+    /// The live graph contains a directed cycle.
     Cycle,
     /// An authorization did not retain scopes for its named blocker.
     MissingAuthorizedScopes(ReservationId),
@@ -1234,6 +1298,7 @@ pub(crate) enum EdgeReplayError {
 impl Display for EdgeReplayError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Reservation(error) => Display::fmt(error, formatter),
             Self::InvalidExistingEdge(edge_id) => write!(
                 formatter,
                 "scope authorization names an invalid existing edge {edge_id}"
@@ -1337,6 +1402,9 @@ const fn directed_endpoints(
 }
 
 #[cfg(test)]
+pub(crate) use tests::released_cycle_events;
+
+#[cfg(test)]
 mod tests {
     use std::collections::HashSet;
     use std::error::Error;
@@ -1344,6 +1412,7 @@ mod tests {
 
     use super::DeferralResolution;
     use super::EdgeReplayError;
+    use super::OrderingDeclarationError;
     use super::OrderingGraph;
     use crate::answer::AuthorizedOverlap;
     use crate::answer::AuthorizedOverlapSet;
@@ -1370,6 +1439,201 @@ mod tests {
     use crate::ledger::ScopeKind;
     use crate::reservation::RetainedReservationSet;
 
+    fn replay_graph(events: &[JournalEvent]) -> Result<OrderingGraph, EdgeReplayError> {
+        let reservations = RetainedReservationSet::replay(events)
+            .map_err(|error| EdgeReplayError::Reservation(Box::new(error)))?;
+        OrderingGraph::replay(events, reservations.checkpoint())
+    }
+
+    #[derive(Clone, Copy)]
+    enum MiddleReservation {
+        Active,
+        EmptyOutstanding,
+        Released,
+        Pruned,
+    }
+
+    struct OrderingChain {
+        first:  ReservationId,
+        middle: ReservationId,
+        last:   ReservationId,
+        events: Vec<JournalEvent>,
+    }
+
+    impl OrderingChain {
+        fn new(state: MiddleReservation) -> Result<Self, Box<dyn Error>> {
+            let first = ReservationId::new();
+            let middle = ReservationId::new();
+            let last = ReservationId::new();
+            let mut events = vec![
+                enrolled_claim(first, &ConflictAuthorization::NoConflict)?,
+                Self::ordered_claim(middle, &[first])?,
+            ];
+            let operations = match state {
+                MiddleReservation::Active => vec![],
+                MiddleReservation::Released | MiddleReservation::Pruned => {
+                    vec![serde_json::json!({"op":"release", "reservation_id":middle,
+                        "disposition":{"kind":"retired_orphan","evidence":"ended fixture"}})]
+                },
+                MiddleReservation::EmptyOutstanding => vec![
+                    serde_json::json!({"op":"checkpoint","reservation_id":middle,
+                        "protected_tip":"2222222222222222222222222222222222222222",
+                        "trunk_snapshot":"1111111111111111111111111111111111111111"}),
+                    serde_json::json!({"op":"merge_extent_observed","reservation_id":middle,
+                        "run_status":"ended","extent":{"status":"empty","key":{
+                            "trunk":"1111111111111111111111111111111111111111",
+                            "head":"2222222222222222222222222222222222222222",
+                            "working_tree":{"tracked_paths":[],"untracked_paths":[]}}}}),
+                ],
+            };
+            for operation in operations {
+                let mut event = enrolled_claim(middle, &ConflictAuthorization::NoConflict)?;
+                event.actor = events[1].actor.clone();
+                event.operation = serde_json::from_value(operation)?;
+                events.push(event);
+            }
+            Ok(Self {
+                first,
+                middle,
+                last,
+                events,
+            })
+        }
+
+        fn ordered_claim(
+            id: ReservationId,
+            blockers: &[ReservationId],
+        ) -> Result<JournalEvent, Box<dyn Error>> {
+            let holders = blockers
+                .iter()
+                .enumerate()
+                .map(|(index, blocker)| SequencedHolder {
+                    blocker:   *blocker,
+                    direction: if index == 0 {
+                        OrderingDirection::HolderBeforeRequester
+                    } else {
+                        OrderingDirection::RequesterBeforeHolder
+                    },
+                    edge_id:   EdgeId::new(),
+                })
+                .collect();
+            enrolled_claim(
+                id,
+                &ConflictAuthorization::SequencePerHolder {
+                    overlaps: overlaps_with(blockers)?,
+                    holders,
+                    reason: "order shared work".parse()?,
+                    replaced: Vec::new(),
+                },
+            )
+        }
+
+        fn closing_claim(&self) -> Result<JournalEvent, Box<dyn Error>> {
+            Self::ordered_claim(self.last, &[self.middle, self.first])
+        }
+    }
+
+    pub(crate) fn released_cycle_events() -> Result<Vec<JournalEvent>, Box<dyn Error>> {
+        let mut chain = OrderingChain::new(MiddleReservation::Released)?;
+        chain.events.push(chain.closing_claim()?);
+        Ok(chain.events)
+    }
+
+    #[test]
+    fn ordering_cycle_sequence_ignores_only_permanent_ends() -> Result<(), Box<dyn Error>> {
+        for state in [
+            MiddleReservation::Active,
+            MiddleReservation::EmptyOutstanding,
+            MiddleReservation::Released,
+            MiddleReservation::Pruned,
+        ] {
+            let mut chain = OrderingChain::new(state)?;
+            chain
+                .events
+                .push(OrderingChain::ordered_claim(chain.last, &[chain.middle])?);
+            let reservations = if matches!(state, MiddleReservation::Pruned) {
+                RetainedReservationSet::replay(&[
+                    chain.events[0].clone(),
+                    chain.events.last().ok_or("missing claim")?.clone(),
+                ])?
+            } else {
+                RetainedReservationSet::replay(&chain.events)?
+            };
+            let graph = OrderingGraph::replay(&chain.events, reservations.checkpoint())?;
+            let result = graph.prepare_edge(
+                chain.last,
+                chain.first,
+                "order shared work".parse()?,
+                &reservations,
+            );
+            match state {
+                MiddleReservation::Released | MiddleReservation::Pruned => {
+                    result.map_err(|error| error.to_string())?;
+                },
+                MiddleReservation::Active | MiddleReservation::EmptyOutstanding => {
+                    let Err(super::EdgeDeclarationRejection::Cycle(cycle)) = result else {
+                        return Err("expected a named cycle".into());
+                    };
+                    assert!(cycle.contains_edge(chain.last, chain.first));
+                },
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ordering_cycle_new_claim_counts_as_live() -> Result<(), Box<dyn Error>> {
+        for state in [
+            MiddleReservation::Active,
+            MiddleReservation::EmptyOutstanding,
+            MiddleReservation::Released,
+        ] {
+            let chain = OrderingChain::new(state)?;
+            let reservations = RetainedReservationSet::replay(&chain.events)?;
+            let original = OrderingGraph::replay(&chain.events, reservations.checkpoint())?;
+            let mut graph = original.clone();
+            let claim = chain.closing_claim()?;
+            graph.apply_operation(&claim.operation, claim.event_id())?;
+            let result =
+                graph.check_acyclic(claim.event_id(), &original, reservations.checkpoint());
+            if matches!(state, MiddleReservation::Released) {
+                assert!(result.is_ok(), "{result:?}");
+            } else {
+                let Err(OrderingDeclarationError::Cycle { cycle, .. }) = result else {
+                    return Err("expected a named cycle".into());
+                };
+                assert!(cycle.contains_edge(chain.last, chain.first));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ordering_cycle_replay_keeps_released_edges() -> Result<(), Box<dyn Error>> {
+        let events = released_cycle_events()?;
+        assert_eq!(replay_graph(&events)?.edge_count(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn ordering_cycle_repair_ignores_released_edges() -> Result<(), Box<dyn Error>> {
+        let events = released_cycle_events()?;
+        assert!(matches!(
+            OrderingGraph::cycle_repair_plan(
+                &events,
+                RetainedReservationSet::replay(&events)?.checkpoint()
+            )?,
+            super::OrderingCycleRepairPlan::Acyclic
+        ));
+        let mut chain = OrderingChain::new(MiddleReservation::Active)?;
+        chain.events.push(chain.closing_claim()?);
+        let reservations = RetainedReservationSet::replay(&chain.events)?;
+        let plan = OrderingGraph::cycle_repair_plan(&chain.events, reservations.checkpoint())?;
+        assert!(matches!(plan, super::OrderingCycleRepairPlan::Retire(edge)
+            if edge.predecessor == chain.last && edge.successor == chain.first));
+        Ok(())
+    }
+
     #[test]
     fn existing_edge_scope_bindings_preserve_identity_and_reject_changed_relationships()
     -> Result<(), Box<dyn Error>> {
@@ -1391,7 +1655,7 @@ mod tests {
                 },
             )?,
         ];
-        let mut graph = OrderingGraph::replay(&events)?;
+        let mut graph = replay_graph(&events)?;
         let binding = graph.bind_claim_sequence(
             requester,
             SequencedBlocker {
@@ -1471,7 +1735,7 @@ mod tests {
             enrolled_claim(third, &enrollment(&[first, second])?)?,
         ];
 
-        let graph = OrderingGraph::replay(&events)?;
+        let graph = replay_graph(&events)?;
 
         assert_eq!(graph.edge_count(), 0);
         assert_eq!(graph.vertices.len(), 3);
@@ -1509,7 +1773,7 @@ mod tests {
         ];
         let retained_reservation_set = RetainedReservationSet::replay(&events)?;
         for (before, after) in [(enrolled, counterpart), (counterpart, enrolled)] {
-            let mut graph = OrderingGraph::replay(&events)?;
+            let mut graph = replay_graph(&events)?;
             let prepared_ordering_edge = graph
                 .prepare_edge(
                     before,
@@ -1582,7 +1846,7 @@ mod tests {
                 &ConflictAuthorization::NoConflict,
             )?,
         ];
-        let graph = OrderingGraph::replay(&events)?;
+        let graph = replay_graph(&events)?;
         let retained_reservation_set = RetainedReservationSet::replay(&events)?;
 
         for (before, after, expected_scopes) in [
@@ -1666,7 +1930,7 @@ mod tests {
             direction: OrderingDirection::RequesterBeforeHolder,
         };
 
-        let graph = OrderingGraph::replay(&[holder_claim.clone(), earlier_claim.clone()])?;
+        let graph = replay_graph(&[holder_claim.clone(), earlier_claim.clone()])?;
         let earlier_requester = HashSet::from([earlier]);
         assert_eq!(
             graph.contradicted_orderings(after_holder, &earlier_requester),
@@ -1677,8 +1941,7 @@ mod tests {
             Vec::new()
         );
 
-        let graph =
-            OrderingGraph::replay(&[holder_claim.clone(), earlier_claim, reruled_claim.clone()])?;
+        let graph = replay_graph(&[holder_claim.clone(), earlier_claim, reruled_claim.clone()])?;
         assert_eq!(graph.edge_count(), 1);
         assert_eq!(
             graph.contradicted_orderings(after_holder, &HashSet::from([earlier, reruled])),
@@ -1686,7 +1949,7 @@ mod tests {
         );
 
         assert!(matches!(
-            OrderingGraph::replay(&[holder_claim, reruled_claim]),
+            replay_graph(&[holder_claim, reruled_claim]),
             Err(EdgeReplayError::UnknownReplacedEdge(edge_id)) if edge_id == earlier_edge
         ));
         Ok(())

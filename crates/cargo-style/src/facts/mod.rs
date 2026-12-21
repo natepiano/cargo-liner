@@ -347,7 +347,7 @@ unsafe extern "C" {
     unsafe_code,
     reason = "The C iswalnum function preserves the host POSIX word class."
 )]
-fn names(text: &str) -> BTreeSet<String> {
+pub(crate) fn names(text: &str) -> BTreeSet<String> {
     text.split(|character| {
         // SAFETY: Each Rust character is a valid code point for the host wide-character classifier.
         character != '_' && unsafe { iswalnum(u32::from(character)) } == 0
@@ -358,7 +358,7 @@ fn names(text: &str) -> BTreeSet<String> {
 }
 
 /// ASCII words remain readable when other bytes are not UTF-8.
-fn ascii_names(data: &[u8]) -> BTreeSet<String> {
+pub(crate) fn ascii_names(data: &[u8]) -> BTreeSet<String> {
     data.split(|byte| !byte.is_ascii_alphanumeric() && *byte != b'_')
         .filter(|word| !word.is_empty())
         .map(|word| String::from_utf8_lossy(word).into_owned())

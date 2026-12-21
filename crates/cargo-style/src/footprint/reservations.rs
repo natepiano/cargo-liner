@@ -18,6 +18,10 @@ use crate::finding_source::SearchFiles;
 use crate::ledger_read;
 use crate::ledger_read::LedgerReadFailure;
 
+#[path = "reservation_plan.rs"]
+mod reservation_plan;
+pub(crate) use self::reservation_plan::ReservationRequest;
+
 #[cfg(test)]
 #[path = "reservations_tests.rs"]
 mod tests;
@@ -66,7 +70,7 @@ impl Serialize for ReservationBase {
 }
 
 /// A path and its role in the reservation.
-#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 struct ReservedPath(String, ReservationRole);
 
 /// The source and destination of a move in the reservation.
@@ -90,22 +94,23 @@ impl From<PathAttributes> for bool {
     fn from(attributes: PathAttributes) -> Self { matches!(attributes, PathAttributes::Scan) }
 }
 
-#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+// Python sorts paths by the serialized role when two entries share a path.
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]
 enum ReservationRole {
-    Source,
+    #[serde(rename = "checkpoint edit")]
+    CheckpointEdit,
     #[serde(rename = "existing destination")]
     ExistingDestination,
     #[serde(rename = "new destination")]
     NewDestination,
-    #[serde(rename = "reference update")]
-    ReferenceUpdate,
     #[serde(rename = "recorded need")]
     RecordedNeed,
+    #[serde(rename = "reference update")]
+    ReferenceUpdate,
+    Source,
     #[serde(rename = "widened path")]
     WidenedPath,
-    #[serde(rename = "checkpoint edit")]
-    CheckpointEdit,
 }
 
 impl OpenTicketReservations {
@@ -192,17 +197,7 @@ impl TicketReservation {
         own_paths: &'a HashSet<String>,
         other_paths: &'a HashSet<String>,
     ) -> impl Iterator<Item = String> + 'a {
-        own_paths
-            .iter()
-            .chain(&self.roots)
-            .filter(move |path| paths::covers_crate(path, &other.roots))
-            .chain(
-                other_paths
-                    .iter()
-                    .chain(&other.roots)
-                    .filter(move |path| paths::covers_crate(path, &self.roots)),
-            )
-            .cloned()
+        crate_overlaps(own_paths, &self.roots, other_paths, &other.roots)
     }
 
     pub(crate) fn add_references<'a>(
@@ -211,13 +206,23 @@ impl TicketReservation {
         commits: impl IntoIterator<Item = &'a str>,
         paths: &mut HashSet<String>,
     ) -> Result<(), FindingSourceFailure> {
+        Self::extend_paths(source, commits, &self.names, self.attributes.into(), paths)
+    }
+
+    pub(crate) fn extend_paths<'a>(
+        source: &mut FindingSource<'_>,
+        commits: impl IntoIterator<Item = &'a str>,
+        reference_names: &[String],
+        scan_attributes: bool,
+        paths: &mut impl Extend<String>,
+    ) -> Result<(), FindingSourceFailure> {
         let names = NamingSearch::Footprint(SearchFiles::RustAndMarkdown);
         let attributes = NamingSearch::Footprint(SearchFiles::Rust);
         for commit in commits {
-            for name in &self.names {
+            for name in reference_names {
                 paths.extend(source.paths_naming(commit, name, names)?.iter().cloned());
             }
-            if matches!(self.attributes, PathAttributes::Scan) {
+            if scan_attributes {
                 paths.extend(
                     source
                         .paths_naming(commit, "path", attributes)?
@@ -228,4 +233,22 @@ impl TicketReservation {
         }
         Ok(())
     }
+}
+
+fn crate_overlaps<'a>(
+    own: &'a HashSet<String>,
+    roots: &'a [String],
+    other: &'a HashSet<String>,
+    other_roots: &'a [String],
+) -> impl Iterator<Item = String> + 'a {
+    own.iter()
+        .chain(roots)
+        .filter(move |path| paths::covers_crate(path, other_roots))
+        .chain(
+            other
+                .iter()
+                .chain(other_roots)
+                .filter(move |path| paths::covers_crate(path, roots)),
+        )
+        .cloned()
 }

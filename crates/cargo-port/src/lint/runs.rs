@@ -1,5 +1,5 @@
-use std::collections::HashMap;
-
+use super::archive_sizes::ArchiveSizeLookup;
+use super::archive_sizes::ArchiveSizes;
 use super::cached_status::CachedLintOutcome;
 use super::cached_status::CachedLintStatus;
 use super::run::LintRun;
@@ -14,12 +14,6 @@ use super::status::LintStatus;
 pub enum CachedLintAvailability<'a> {
     SupersededByLiveOrPending,
     Available(&'a CachedLintStatus),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ArchiveSizeLookup {
-    UnknownRun,
-    KnownBytes(u64),
 }
 
 /// The effect of a live status update on the historical cache.
@@ -38,9 +32,7 @@ pub struct LintRuns {
     status:        LintStatus,
     /// Historical outcome and validated same-run start used by the startup sweep.
     cached_status: CachedLintStatus,
-    /// Archive byte size per run, keyed by `run_id`. Populated eagerly on
-    /// `set_runs` so UI reads never touch the filesystem.
-    archive_bytes: HashMap<String, u64>,
+    archive_sizes: ArchiveSizes,
 }
 
 impl LintRuns {
@@ -70,11 +62,7 @@ impl LintRuns {
     /// Renderers distinguish the missing archive from the empty archive to expose watcher or
     /// archive errors.
     pub fn archive_bytes(&self, run_id: &str) -> ArchiveSizeLookup {
-        self.archive_bytes
-            .get(run_id)
-            .map_or(ArchiveSizeLookup::UnknownRun, |bytes| {
-                ArchiveSizeLookup::KnownBytes(*bytes)
-            })
+        self.archive_sizes.lookup(run_id)
     }
 
     /// Replace run history and derive status from the latest run. Archive
@@ -87,10 +75,7 @@ impl LintRuns {
             .first()
             .and_then(|run| CachedLintStatus::try_from(run).ok())
             .unwrap_or_default();
-        self.archive_bytes = runs
-            .iter()
-            .map(|run| (run.run_id.clone(), run.archive_bytes))
-            .collect();
+        self.archive_sizes.replace(&runs);
         self.runs = runs;
     }
 
@@ -117,7 +102,7 @@ impl LintRuns {
 
     pub fn clear_runs(&mut self) {
         self.runs.clear();
-        self.archive_bytes.clear();
+        self.archive_sizes.clear();
         self.status = LintStatus::NoLog;
         self.cached_status = CachedLintStatus::NoLog;
     }
@@ -154,38 +139,6 @@ mod tests {
     }
 
     #[test]
-    fn set_runs_populates_archive_entry_per_run() {
-        let mut lr = LintRuns::default();
-        lr.set_runs(vec![make_run("a"), make_run("b")]);
-
-        assert_eq!(lr.archive_bytes("a"), ArchiveSizeLookup::KnownBytes(0));
-        assert_eq!(lr.archive_bytes("b"), ArchiveSizeLookup::KnownBytes(0));
-        assert_eq!(lr.archive_bytes("c"), ArchiveSizeLookup::UnknownRun);
-    }
-
-    #[test]
-    fn archive_bytes_returns_unknown_for_unknown_run_id() {
-        let lr = LintRuns::default();
-        assert_eq!(
-            lr.archive_bytes("nonexistent"),
-            ArchiveSizeLookup::UnknownRun
-        );
-    }
-
-    #[test]
-    fn archive_bytes_returns_the_size_persisted_on_the_run() {
-        // `LintRuns::archive_bytes` stores each run's `LintRun::archive_bytes` value.
-        // `ArchiveSizeLookup` distinguishes an indexed archive from an unknown run.
-        let mut lr = LintRuns::default();
-        lr.set_runs(vec![make_run("a")]);
-        assert_eq!(lr.archive_bytes("a"), ArchiveSizeLookup::KnownBytes(0));
-        assert_eq!(
-            lr.archive_bytes("not-a-real-run"),
-            ArchiveSizeLookup::UnknownRun
-        );
-    }
-
-    #[test]
     fn clear_runs_empties_archive_entries() {
         let mut lr = LintRuns::default();
         lr.set_runs(vec![make_run("a")]);
@@ -194,16 +147,6 @@ mod tests {
         lr.clear_runs();
         assert_eq!(lr.archive_bytes("a"), ArchiveSizeLookup::UnknownRun);
         assert_eq!(lr.runs(), []);
-    }
-
-    #[test]
-    fn set_runs_replaces_previous_archive_entries() {
-        let mut lr = LintRuns::default();
-        lr.set_runs(vec![make_run("a")]);
-        lr.set_runs(vec![make_run("b")]);
-
-        assert_eq!(lr.archive_bytes("a"), ArchiveSizeLookup::UnknownRun);
-        assert_eq!(lr.archive_bytes("b"), ArchiveSizeLookup::KnownBytes(0));
     }
 
     #[test]

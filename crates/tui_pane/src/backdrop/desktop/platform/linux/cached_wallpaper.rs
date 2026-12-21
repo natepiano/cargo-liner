@@ -10,7 +10,15 @@ use crate::backdrop::desktop::Metrics;
 use crate::backdrop::desktop::reduction;
 
 /// The last reduced wallpaper grid, reused while its inputs remain unchanged.
-static WALLPAPER_CACHE: Mutex<Option<CachedWallpaper>> = Mutex::new(None);
+static WALLPAPER_CACHE: Mutex<WallpaperCacheState> = Mutex::new(WallpaperCacheState::Empty);
+
+/// The cache keeps the last successful reduction when a refresh fails.
+enum WallpaperCacheState {
+    /// No reduction has populated the cache.
+    Empty,
+    /// The grid is available for reuse with matching inputs.
+    Ready(CachedWallpaper),
+}
 
 /// Inputs that determine the reduced wallpaper grid.
 #[derive(Clone, Eq, PartialEq)]
@@ -59,7 +67,7 @@ fn reduced_wallpaper(
         wallpaper,
     };
     if let Ok(cache) = WALLPAPER_CACHE.lock()
-        && let Some(cached) = cache.as_ref()
+        && let WallpaperCacheState::Ready(cached) = &*cache
         && cached.key == wallpaper_cache_key
     {
         return Ok((cached.grid.0, cached.grid.1, cached.colors.clone()));
@@ -70,7 +78,7 @@ fn reduced_wallpaper(
         .map_err(|_| CaptureFailure::DisplayCaptureFailed)?;
     let reduced = reduction::reduce_capture(rgba_image.as_raw(), wallpaper_cache_key.output, cell)?;
     if let Ok(mut cache) = WALLPAPER_CACHE.lock() {
-        *cache = Some(CachedWallpaper {
+        *cache = WallpaperCacheState::Ready(CachedWallpaper {
             key:    wallpaper_cache_key,
             grid:   (reduced.0, reduced.1),
             colors: reduced.2.clone(),

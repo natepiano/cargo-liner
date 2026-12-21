@@ -3,10 +3,14 @@
 #[path = "../assignment.rs"]
 mod assignment;
 mod berth;
+mod build_inputs;
+#[path = "../build_marks.rs"]
+mod build_marks;
 mod candidates;
-mod checkpoint;
 #[path = "../../coverage/refill.rs"]
 mod cells;
+mod checkpoint;
+mod coverage;
 #[path = "../create.rs"]
 mod create;
 mod decisions;
@@ -14,18 +18,18 @@ mod decisions;
 mod edits;
 #[path = "../../facts/python_json.rs"]
 mod facts;
+mod findings;
 #[path = "../fold.rs"]
 mod fold;
 #[path = "../../footprint/refill.rs"]
 mod footprints;
 mod handoff;
-mod history;
-mod coverage;
-mod findings;
-mod record;
 #[path = "../held.rs"]
 mod held;
+mod history;
 mod judgment;
+#[path = "../listing.rs"]
+mod listing;
 #[path = "../maintenance.rs"]
 mod maintenance;
 #[path = "../merge.rs"]
@@ -35,9 +39,11 @@ mod paths;
 #[path = "../../ledger_read/peers.rs"]
 mod peers;
 mod pins;
+mod pipeline;
 mod publication_check;
 #[path = "../publication.rs"]
 mod publication;
+mod record;
 #[path = "../../fact_store/refill.rs"]
 mod refill;
 mod reservation;
@@ -47,6 +53,9 @@ mod status;
 #[path = "../store.rs"]
 mod store;
 mod sync;
+#[path = "../unfold.rs"]
+mod unfold;
+mod withdrawal;
 
 use std::ffi::c_char;
 use std::ffi::c_int;
@@ -106,8 +115,8 @@ fn write(context: &Context<'_>) -> rusqlite::Result<String> {
         ));
     }
     if action.starts_with("save-") {
-        refill::write(&connection, &action, &request).map_err(sql_error)?;
-        return Ok(r#"{"result":null}"#.into());
+        let result = refill::write(&connection, &action, &request).map_err(sql_error)?;
+        return Ok(serde_json::json!({"result": result}).to_string());
     }
     if action == "drop-candidates" {
         let [idea]: [String; 1] = serde_json::from_str(&request)

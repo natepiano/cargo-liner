@@ -74,6 +74,7 @@ use crate::same_declaration::RelocationFailure;
 use crate::same_declaration::RelocationReader;
 use crate::same_declaration::SameDeclaration;
 use crate::sites::CatalogFailure;
+use crate::stage_times;
 
 /// The repository, ledger, and ordered IDs requested by `cargo style finding`.
 pub(crate) struct FindingRequest {
@@ -308,6 +309,27 @@ impl FindingRequest {
         }
     }
 
+    pub(crate) fn rename_proofs(
+        source: &mut FindingSource<'_>,
+        db: &Connection,
+        ids: Vec<String>,
+        policy: Option<PathBuf>,
+        commit: Option<String>,
+    ) -> Result<impl Serialize + use<>, FindingFailure> {
+        let policy = policy.map_or(PolicyInput::ErrorOnMissingFlag, PolicyInput::from);
+        let target = match commit {
+            Some(revision) => {
+                RequestedRenameTarget::Revision(revision_argument(Some(revision.into()))?)
+            },
+            None => RequestedRenameTarget::SyncedTip,
+        };
+        let target = target.resolve(source)?;
+        let snapshot = stage_times::proof("snapshot", || {
+            LedgerSnapshot::read_renames_in(db, &ids, &target)
+        })?;
+        rename_reply(source, ids, snapshot, &target, &policy)
+    }
+
     pub(crate) fn answer(self) -> Result<(), FindingFailure> {
         let proof = match self.scope {
             FindingScope::Withdraw => {
@@ -355,6 +377,25 @@ enum FindingProof {
     WithSite(SiteReader, ApprovalSnapshot),
 }
 
+fn rename_reply(
+    source: &mut FindingSource<'_>,
+    ids: Vec<String>,
+    snapshot: LedgerSnapshot<HeldRename, (), FindingSync>,
+    target: &RenameProofTarget,
+    policy: &PolicyInput,
+) -> Result<FindingReply, FindingFailure> {
+    let commit = target
+        .commit(snapshot.synced_tip.context(target)?)
+        .to_owned();
+    let mut renames = RenameProofReader::new(policy);
+    reply(FINDING_REPLY_SCHEMA, ids, snapshot, |id, finding| {
+        let anchor =
+            stage_times::proof("anchor", || FindingAnchor::prove(&finding.anchor, source))?;
+        let rename = renames.prove(&id, &finding, &anchor, &commit, source)?;
+        Ok(FindingAnswer::RenameOnly { id, anchor, rename })
+    })
+}
+
 impl FindingProof {
     fn read(
         self,
@@ -370,15 +411,7 @@ impl FindingProof {
         match self {
             Self::RenameOnly => {
                 let snapshot = LedgerSnapshot::read_renames(ledger, &ids, &target)?;
-                let commit = target
-                    .commit(snapshot.synced_tip.context(&target)?)
-                    .to_owned();
-                let mut renames = RenameProofReader::new(policy);
-                reply(FINDING_REPLY_SCHEMA, ids, snapshot, |id, finding| {
-                    let anchor = FindingAnchor::prove(&finding.anchor, &mut source)?;
-                    let rename = renames.prove(&id, &finding, &anchor, &commit, &mut source)?;
-                    Ok(FindingAnswer::RenameOnly { id, anchor, rename })
-                })
+                rename_reply(&mut source, ids, snapshot, &target, policy)
             },
             Self::Anchor => {
                 let snapshot = LedgerSnapshot::read_renames(ledger, &ids, &target)?;
@@ -534,6 +567,21 @@ impl RuleFindingReader {
         }
     }
 
+    pub(crate) fn outside_proof(
+        &mut self,
+        held: &HeldSite,
+        tip: &str,
+        source: &mut FindingSource<'_>,
+    ) -> Result<impl Serialize + use<>, FindingFailure> {
+        let (anchor, proof) = self.prove(held, tip, source)?;
+        Ok(OutsideProof {
+            anchor,
+            original_site: proof.original_site,
+            same_declaration: proof.same_declaration,
+            outside_rename: proof.outside_rename,
+        })
+    }
+
     pub(crate) fn declaration(
         &mut self,
         held: &HeldSite,
@@ -678,16 +726,20 @@ impl<'a> RenameProofReader<'a> {
         target: &str,
         source: &mut FindingSource<'_>,
     ) -> Result<RenameAnswers, FindingFailure> {
-        let applied = prove_applied(&mut self.applied, id, finding, target, source, self.policy)?;
-        let admission = prove_rename(
-            id,
-            finding,
-            anchor,
-            target,
-            source,
-            self.policy,
-            &applied.companions,
-        )?;
+        let applied = stage_times::proof("applied", || {
+            prove_applied(&mut self.applied, id, finding, target, source, self.policy)
+        })?;
+        let admission = stage_times::proof("admission", || {
+            prove_rename(
+                id,
+                finding,
+                anchor,
+                target,
+                source,
+                self.policy,
+                &applied.companions,
+            )
+        })?;
         Ok(RenameAnswers {
             rename_admission: admission,
             rename_applied:   applied.outcome,
@@ -802,6 +854,15 @@ enum FindingAnswer {
         id:     String,
         status: UnknownStatus,
     },
+}
+
+#[derive(Serialize)]
+struct OutsideProof {
+    #[serde(flatten)]
+    anchor:           FindingAnchor,
+    original_site:    OriginalSite,
+    same_declaration: Box<SameDeclaration>,
+    outside_rename:   OutsideRename,
 }
 
 #[derive(Serialize)]

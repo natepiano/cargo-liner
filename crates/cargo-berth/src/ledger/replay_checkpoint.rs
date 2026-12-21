@@ -323,6 +323,11 @@ impl DeferredReplay {
             records
                 .into_iter()
                 .chain(tail.map(OrderingReplayRecord::Event)),
+            self.reservation_replay()
+                .reservations
+                .as_ref()
+                .ok()?
+                .edit_facts(),
         ))
     }
 
@@ -1317,6 +1322,62 @@ mod tests {
     }
 
     #[test]
+    fn ordering_cycle_checkpoint_uses_releases_in_the_tail() -> Result<(), Box<dyn Error>> {
+        let fixture = CheckpointFixture::new()?;
+        let mut events = crate::edge::released_cycle_events()?;
+        let mut later = events[0].clone();
+        if let JournalOperation::Claim { reservation_id, .. } = &mut later.operation {
+            *reservation_id = ReservationId::new();
+        }
+        events.push(later);
+        let mut observed = events[0].clone();
+        let JournalOperation::Claim { reservation_id, .. } = &observed.operation else {
+            return Err("expected the first claim".into());
+        };
+        observed.operation = serde_json::from_value(json!({
+            "op": "merge_extent_observed", "reservation_id": reservation_id,
+            "run_status": "editing", "extent": {"status":"empty","key":{
+                "trunk":"1111111111111111111111111111111111111111",
+                "head":"2222222222222222222222222222222222222222",
+                "working_tree":{"tracked_paths":[],"untracked_paths":[]}}}
+        }))?;
+        events.push(observed);
+        let repository = events[0].actor.repository;
+        for (index, event) in events.iter_mut().enumerate() {
+            event.actor.repository = repository;
+            *event = JournalEvent::for_operation(
+                event.actor.clone(),
+                ProjectionGeneration::from(u64::try_from(index)? + 1),
+                event.operation.clone(),
+            );
+        }
+        fixture.journal.append_events(&events[..2])?;
+        fixture.write_checkpoint()?;
+        fixture.journal.append_events(&events[2..])?;
+        let read_graph = || -> Result<_, Box<dyn Error>> {
+            let (mut deferred, _) = fixture
+                .kept_checkpoint()
+                .deferred_edit_start(&fixture.journal_path)?
+                .ok_or("expected deferred replay")?;
+            Ok(deferred
+                .read_ordering_graph()
+                .ok_or("missing ordering records")??)
+        };
+        let from_tail = read_graph()?;
+        let whole = fixture.write_checkpoint()?;
+        assert_eq!(
+            from_tail,
+            crate::edge::OrderingGraph::replay(
+                &whole.coordination_events,
+                whole.reservations?.checkpoint()
+            )?
+        );
+        assert_eq!(from_tail.edge_count(), 3);
+        assert_eq!(from_tail, read_graph()?);
+        Ok(())
+    }
+
+    #[test]
     fn scoped_ordering_replay_skips_the_other_coordination_records() -> Result<(), Box<dyn Error>> {
         let fixture = CheckpointFixture::new()?;
         let events = journal::fold_sequence_events()?;
@@ -1383,7 +1444,10 @@ mod tests {
             deferred
                 .read_ordering_graph()
                 .ok_or("expected a readable ordering part")??,
-            crate::edge::OrderingGraph::replay(&whole.coordination_events)?
+            crate::edge::OrderingGraph::replay(
+                &whole.coordination_events,
+                whole.reservations?.checkpoint()
+            )?
         );
         assert!(deferred.complete().is_none());
         Ok(())

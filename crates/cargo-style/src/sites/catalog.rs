@@ -321,7 +321,7 @@ impl Catalog {
 
     pub(crate) fn rules(&self) -> impl Iterator<Item = &Rule> { self.rules.iter() }
 
-    pub(super) fn listing_pins(&self) -> impl Iterator<Item = (&str, &str)> {
+    pub(crate) fn listing_pins(&self) -> impl Iterator<Item = (&str, &str)> {
         self.rules
             .iter()
             .filter(|rule| !matches!(rule.listing, Listing::NoSites))

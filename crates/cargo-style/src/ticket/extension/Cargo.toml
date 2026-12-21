@@ -13,6 +13,7 @@ path       = "extension.rs"
 
 [dependencies]
 gix-hash = { version = "=0.28.0", features = ["sha1"] }
+regex = "=1.13.1"
 rusqlite = { version = "=0.40.2", default-features = false, features = [
   "functions",
   "loadable_extension",

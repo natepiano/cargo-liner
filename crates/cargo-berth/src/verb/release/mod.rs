@@ -563,7 +563,7 @@ fn validate_release_transaction(
         Ok(reservations) => reservations,
         Err(error) => return CommittedActionValidation::Reject(ReleaseRejection::Replay(error)),
     };
-    let ordering_graph = match OrderingGraph::replay(state.coordination_events()) {
+    let ordering_graph = match state.ordering_graph() {
         Ok(ordering_graph) => ordering_graph,
         Err(error) => {
             return CommittedActionValidation::Reject(ReleaseRejection::EdgeReplay(error));
@@ -589,7 +589,7 @@ fn validate_release_transaction(
     };
     let retention_deletions = match release_retention_deletions(
         &release_append.operation,
-        &ordering_graph,
+        ordering_graph,
         context.reservation_id,
         reservations,
     ) {

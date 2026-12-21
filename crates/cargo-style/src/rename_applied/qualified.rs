@@ -336,3 +336,88 @@ fn direct_items(words: &[String], body: Range<usize>, starts: &BTreeSet<usize>) 
     }
     sites
 }
+
+#[cfg(test)]
+mod tests {
+    use super::QualifiedParent;
+    use super::UncertainParent;
+    use super::check;
+    use crate::finding_source::TreeFile;
+    use crate::rename_applied::RenameApplied;
+    use crate::rename_classifiers::QualifiedRename;
+    use crate::tokenizer;
+
+    fn sites(
+        parent: &str,
+        path: &str,
+        source: &str,
+        name: &str,
+    ) -> Result<Vec<usize>, UncertainParent> {
+        let words = tokenizer::read_with_comments(&source.chars().collect::<Vec<_>>())
+            .tokens
+            .into_iter()
+            .map(|token| token.value)
+            .collect::<Vec<_>>();
+        let owner = QualifiedParent {
+            qualifier: Vec::new(),
+            parent,
+        };
+        Ok(owner
+            .declarations(&words, path)?
+            .sites
+            .into_iter()
+            .filter(|&i| words[i] == name)
+            .collect())
+    }
+
+    #[test]
+    fn only_item_starts_define_names() -> Result<(), &'static str> {
+        let grid = "pub struct Grid;\nimpl Grid { pub const SIZE: usize = 4; pub fn fill<const N: usize>(&self) {} }\n";
+        let config = "use std::io::Error;\npub enum ConfigError { Io }\npub fn last() -> &'static Error { todo!() }\n";
+        for (owner, path, source, name, expected) in [
+            ("Grid", "src/grid.rs", grid, "N", &[][..]),
+            ("Grid", "src/grid.rs", grid, "SIZE", &[9][..]),
+            ("config", "src/config.rs", config, "Error", &[][..]),
+        ] {
+            let found = sites(owner, path, source, name).map_err(|_| "uncertain item owner")?;
+            assert_eq!(found, expected, "{name}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn impls_outside_the_home_module_make_the_scan_uncertain() {
+        for (owner, old, new, path, source) in [
+            (
+                "Write",
+                "flush",
+                "sync",
+                "src/write.rs",
+                "pub trait Write { fn sync(&self); }\nimpl io::Write for Buf { fn write(&mut self) {} fn flush(&mut self) {} }\n",
+            ),
+            (
+                "Kind",
+                "old",
+                "new",
+                "src/kind.rs",
+                "pub struct Kind;\nimpl Kind { pub fn new() {} }\nmod other { use crate::legacy::Kind; impl Kind { pub fn old() {} } }\n",
+            ),
+        ] {
+            assert!(sites(owner, path, source, old).is_err(), "{source}");
+            let rename = QualifiedRename { owner, old, new };
+            let result = check(&rename, path, &TreeFile::Bytes(source.as_bytes()));
+            assert!(matches!(result,RenameApplied::NoAppliedCheck {kind} if kind == "rename"));
+        }
+        for block in [
+            "fn other() { use crate::legacy::Kind; impl Kind { pub fn old() {} } }",
+            "const _: () = { use crate::legacy::Kind; impl Kind { pub fn old() {} } };",
+            "macro_rules! m { () => { impl Kind { pub fn old() {} } } }",
+        ] {
+            let source = format!("pub struct Kind;\nimpl Kind {{ pub fn old() {{}} }}\n{block}\n");
+            assert!(
+                sites("Kind", "src/kind.rs", &source, "old").is_err(),
+                "{source}"
+            );
+        }
+    }
+}

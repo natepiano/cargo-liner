@@ -1,14 +1,26 @@
-//! Write tickets in an existing style ledger.
+//! Read and write tickets in an existing style ledger.
 
 mod assignment;
+mod build;
+mod build_marks;
+mod bulk;
+mod candidates;
 mod create;
 mod edits;
 mod fold;
 mod held;
+mod listing;
 mod maintenance;
 mod merge;
 mod publication;
+mod quiet;
+mod reads;
+mod recheck;
 mod store;
+mod test_files;
+mod unfold;
+mod yield_couplings;
+mod yields;
 
 use std::ffi::OsString;
 use std::io;
@@ -51,6 +63,13 @@ fn answer(arguments: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
     } else {
         io::read_to_string(io::stdin().lock())?
     };
+    if matches!(action, "yield-path" | "yield-findings" | "checkpoint") && reads::requested(&input)?
+    {
+        let reply = reads::read(&PathBuf::from(ledger), &PathBuf::from(repo), action, &input)
+            .map_err(|error| crate::error_chain(error.as_ref()).replace(['\r', '\n'], " "))?;
+        println!("{}", serde_json::to_string(&reply)?);
+        return Ok(());
+    }
     let mut connection = Connection::open_with_flags(ledger, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     connection.busy_timeout(WRITE_TIMEOUT)?;
     connection.pragma_update(None, "foreign_keys", true)?;

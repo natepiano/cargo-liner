@@ -2,7 +2,11 @@
 
 #[path = "support/ledger_revision.rs"]
 mod ledger_revision;
+#[path = "support/rename_proofs.rs"]
+mod rename_proofs;
 mod support;
+#[path = "support/ticket_proofs.rs"]
+mod ticket_proofs;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -270,6 +274,13 @@ fn finding(
             .arg(root.join("rename_policy.toml"));
     }
     let output = output_with_input(command.args(flags).args(ids), &[])?;
+    let commit = flags
+        .windows(2)
+        .find(|pair| pair[0] == "--rename-target")
+        .map(|pair| pair[1]);
+    let path = matches!(policy, RenamePolicy::Supplied).then(|| root.join("rename_policy.toml"));
+    let request = json!({"operation":"rename_proofs","policy":path,"commit":commit,"ids":ids});
+    rename_proofs::compare(root, &ledger, &request, &output)?;
     assert_eq!(std::fs::read(ledger)?, before, "the ledger bytes changed");
     Ok(output)
 }

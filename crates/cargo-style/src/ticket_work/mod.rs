@@ -11,6 +11,7 @@ mod lint_supervision;
 mod migration;
 mod paths;
 mod phase;
+mod pipeline;
 mod proofs;
 mod proposals;
 mod renames;
@@ -35,6 +36,7 @@ use self::migration::Duplicates;
 use self::migration::Migration;
 use self::paths::TicketPaths;
 use self::phase::Phase;
+use self::pipeline::Pipeline;
 use self::proposals::Candidates;
 use self::proposals::Completion;
 use self::proposals::Decisions;
@@ -78,6 +80,7 @@ enum Request {
     GatePlan(Box<GateInput>),
     Migration(Box<Migration>),
     Phase(Box<Phase>),
+    Pipeline(Pipeline),
     ProposalSites(ProposalSites),
     Priority(Priority),
     Ranking(Box<Ranking>),
@@ -164,6 +167,7 @@ fn answer(argument: Option<&OsString>) -> Result<(), RequestError> {
         Request::GatePlan(input) => reply(&input.plan()?),
         Request::Migration(input) => reply(&input.plan()),
         Request::Phase(input) => reply(&input.prepare()),
+        Request::Pipeline(input) => reply(&input.check()?),
         Request::ProposalSites(input) => reply(&input.read()?),
         Request::Priority(input) => reply(&input.line()),
         Request::Ranking(input) => reply(

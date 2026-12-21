@@ -14,11 +14,13 @@ use super::checkout_crates::CheckoutCrates;
 use super::checkout_crates::CrateRoot;
 use super::constants::MODULE_SYNTAX_BYTES;
 use super::constants::UNREAD_PATH_STRING;
+use super::name_search::NameSearch;
 use super::paths::FootprintPaths;
 use crate::finding_source::FindingSource;
 use crate::finding_source::FindingSourceFailure;
 use crate::finding_source::NamingSearch;
 use crate::finding_source::SearchFiles;
+use crate::ledger_read::FindingEdit;
 use crate::ledger_read::HeldRename;
 use crate::module_scan;
 use crate::module_scan::ModuleScanReading;
@@ -33,6 +35,7 @@ use crate::rename_classifiers;
 use crate::rename_classifiers::FileRename;
 use crate::rename_classifiers::FindingChange;
 use crate::rename_classifiers::RenameClassifiers;
+use crate::request::NameWordClass;
 use crate::retained_reads::RetainedReads;
 use crate::source_sites;
 use crate::tokenizer;
@@ -155,18 +158,99 @@ impl<'a> FootprintReader<'a> {
         })
     }
 
+    /// Collect all ticket names before reading any commit. Keep the same word boundaries as Git.
+    pub(crate) fn prepare_edits<'b>(
+        &mut self,
+        edits: impl Iterator<Item = (&'b str, &'b FindingEdit)>,
+        source: &mut FindingSource<'_>,
+    ) -> Result<(), FootprintError> {
+        for (path, edit) in edits {
+            match self
+                .classifiers
+                .classify(path, edit)
+                .map_err(FootprintError::classify_finding)?
+            {
+                FindingChange::FileMoves(plan) => {
+                    for moved in plan.moves() {
+                        self.names
+                            .entry(rename_classifiers::stem(&moved.old).to_owned())
+                            .or_default();
+                    }
+                },
+                FindingChange::QualifiedRename { old } => {
+                    self.qualified.entry(old.to_owned()).or_default();
+                },
+                FindingChange::ModuleOwners => {
+                    self.names
+                        .entry(rename_classifiers::module_name(path).to_owned())
+                        .or_default();
+                },
+                FindingChange::RecordedPaths => {},
+            }
+        }
+        if !self.names.is_empty() {
+            self.names.entry("path".to_owned()).or_default();
+        }
+        if self.names.is_empty() && self.qualified.is_empty() {
+            return Ok(());
+        }
+        let names = self
+            .names
+            .keys()
+            .map(|name| (name.clone(), SearchFiles::Rust))
+            .chain(
+                self.qualified
+                    .keys()
+                    .map(|name| (name.clone(), SearchFiles::RustAndMarkdown)),
+            )
+            .collect();
+        let mut search = NameSearch::new(names, NameWordClass::Ascii)?;
+        let rust_count = self.names.len();
+        let mut seen = HashSet::new();
+        let mut matched_paths = HashSet::new();
+        for commit in self.commits.iter() {
+            search.scan(source, commit, |index, name, path, blob| {
+                if index < rust_count
+                    && let Some(versions) = self.names.get_mut(name)
+                    && seen.insert((index, path.to_owned(), blob.to_owned()))
+                {
+                    versions.push(NamedVersion {
+                        path: path.to_owned(),
+                        blob: blob.to_owned(),
+                    });
+                }
+                if index >= rust_count
+                    && let Some(paths) = self.qualified.get_mut(name)
+                    && matched_paths.insert((index, path.to_owned()))
+                {
+                    paths.push(path.to_owned());
+                }
+            })?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn read(
         &mut self,
         finding: &HeldRename,
         source: &mut FindingSource<'_>,
     ) -> Result<Footprint, FootprintError> {
-        let path = &finding.anchor.path;
+        self.edit_paths(&finding.anchor.path, &finding.edit, &finding.needs, source)
+    }
+
+    pub(crate) fn edit_paths(
+        &mut self,
+        path: &str,
+        edit: &FindingEdit,
+        needs: &[String],
+        source: &mut FindingSource<'_>,
+    ) -> Result<Footprint, FootprintError> {
         let mut files = FootprintPaths::default();
         let mut uncertain = FootprintPaths::default();
         files.add(path);
         match self
             .classifiers
-            .classify(path, &finding.edit)
+            .classify(path, edit)
             .map_err(FootprintError::classify_finding)?
         {
             FindingChange::FileMoves(plan) => {
@@ -183,11 +267,11 @@ impl<'a> FootprintReader<'a> {
             },
             FindingChange::ModuleOwners => {
                 self.add_owners(source, path, &mut files)?;
-                self.add_split_destinations(source, finding, &mut files)?;
+                self.add_split_destinations(source, path, edit, &mut files)?;
             },
             FindingChange::RecordedPaths => {},
         }
-        for need in &finding.needs {
+        for need in needs {
             files.add(need);
         }
         Ok(Footprint {
@@ -199,14 +283,15 @@ impl<'a> FootprintReader<'a> {
     fn add_split_destinations(
         &self,
         source: &mut FindingSource<'_>,
-        finding: &HeldRename,
+        path: &str,
+        edit: &FindingEdit,
         files: &mut FootprintPaths,
     ) -> Result<(), FootprintError> {
         let base = self.commits.last();
         let mut existing = Vec::new();
         for path in self
             .classifiers
-            .split_destinations(&finding.anchor.path, &finding.edit)
+            .split_destinations(path, edit)
             .map_err(FootprintError::classify_finding)?
         {
             if source.blob(base, &path)?.is_some() {

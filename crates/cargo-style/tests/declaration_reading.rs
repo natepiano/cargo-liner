@@ -1,6 +1,8 @@
 //! Compare declaration readings, site evidence and approvals with the pinned Python ledger.
 
 mod support;
+#[path = "support/ticket_proofs.rs"]
+mod ticket_proofs;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -296,6 +298,7 @@ fn reading_mismatches(root: &Path, cases: &[ReadingCase]) -> TestResult<Vec<Stri
     assert_eq!(output.stderr.as_slice(), b"");
     let reply: Value = serde_json::from_slice(&output.stdout)?;
     assert_eq!(reply["schema"], 7);
+    compare_follow(root, &ids, &reply)?;
     let findings = reply["findings"]
         .as_array()
         .ok_or("missing finding replies")?;
@@ -316,4 +319,70 @@ fn reading_mismatches(root: &Path, cases: &[ReadingCase]) -> TestResult<Vec<Stri
         }
     }
     Ok(mismatches)
+}
+
+fn compare_follow(root: &Path, ids: &[&str], reply: &Value) -> TestResult<()> {
+    let ledger = root.join("ledger.sqlite");
+    let tip = &reply["observed"]["synced_tip"];
+    let mut request = serde_json::json!({"operation":"follow","tip":tip,"ids":ids,
+        "rules":root.join("rules.json"),"approvals":root.join("approvals.json")});
+    for compact in [false, true] {
+        request["outcomes_only"] = Value::Bool(compact);
+        let output = ticket_proofs::read(root, &ledger, &request)?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let plan: Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(plan["observed"], reply["observed"]);
+        let rows = plan["findings"]
+            .as_array()
+            .ok_or("missing follow outcomes")?;
+        assert_eq!(rows.len(), ids.len());
+        let mut removed = Vec::new();
+        let mut renamed = Vec::new();
+        let mut moved = Vec::new();
+        for (index, row) in rows.iter().enumerate() {
+            let expected = &reply["findings"][index];
+            for field in ["id", "status", "declaration", "site_evidence", "approvals"] {
+                assert_eq!(row[field], expected[field], "{} {field}", ids[index]);
+            }
+            if !compact && row.get("outside_rename").is_some() {
+                assert_eq!(row["outside_rename"], expected["outside_rename"]);
+            }
+            match expected["declaration"]["status"].as_str() {
+                Some("declaration_removed") => removed.push(ids[index]),
+                Some("declaration_renamed") => renamed.push(ids[index]),
+                Some("declaration_moved") => moved.push(ids[index]),
+                _ => {},
+            }
+        }
+        assert_eq!(plan["removals"], serde_json::json!(removed));
+        assert_eq!(
+            plan["renames"].as_array().map(Vec::len),
+            Some(renamed.len())
+        );
+        for (i, id) in renamed.iter().enumerate() {
+            assert_eq!(plan["renames"][i]["identity"], *id);
+        }
+        for (i, id) in moved.iter().enumerate() {
+            assert_eq!(plan["moves"][i]["identity"], *id);
+        }
+    }
+    request["ids"] = serde_json::json!(["unknown"]);
+    let unknown = ticket_proofs::read(root, &ledger, &request)?;
+    assert!(!unknown.status.success());
+    assert_eq!(
+        String::from_utf8(unknown.stderr)?.trim(),
+        "unknown held finding unknown"
+    );
+    request["tip"] = Value::from("prior");
+    let stale = ticket_proofs::read(root, &ledger, &request)?;
+    assert!(!stale.status.success());
+    assert_eq!(
+        String::from_utf8(stale.stderr)?.trim(),
+        "the synced tip moved from prior since the declarations were read; rerun"
+    );
+    Ok(())
 }

@@ -18,8 +18,8 @@ mod tests {
 
     #[test]
     fn legacy_toast_tui_keys_do_not_break_config_load() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("config.toml");
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let path = temp_dir.path().join("config.toml");
         std::fs::write(
             &path,
             "[tui]\nstatus_flash_secs = 5.0\ntask_linger_secs = 1.0\n",

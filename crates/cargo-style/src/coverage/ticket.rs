@@ -346,7 +346,7 @@ impl TicketCoverage {
         if let Some(reply) = self.workspace_report(selection, &native, &mut source)? {
             return Ok(reply);
         }
-        self.read_snapshot(&mut source, &native, selection)
+        self.read_snapshot(source, &native, selection)
     }
 
     fn workspace_report(
@@ -390,7 +390,7 @@ impl TicketCoverage {
 
     fn read_snapshot(
         &self,
-        source: &mut FindingSource<'_>,
+        source: FindingSource<'_>,
         native: &Catalog,
         selection: &LedgerSelection,
     ) -> Result<TicketReply, CoverageError> {

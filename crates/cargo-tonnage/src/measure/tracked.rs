@@ -47,16 +47,27 @@ struct TrackedFolder {
     refusals: Vec<MeasureReadError>,
 }
 
+pub(super) enum WalkWork {
+    UnreadThisWalk,
+    PendingUpdates,
+    AllCurrent,
+}
+
 enum FolderWork {
+    UnreadThisWalk,
     Current,
     Due,
     Refused,
 }
 
 impl FolderWork {
-    const fn dirty(&mut self) { *self = Self::Due; }
+    const fn dirty(&mut self) {
+        if !matches!(self, Self::UnreadThisWalk) {
+            *self = Self::Due;
+        }
+    }
 
-    const fn needs_read(&self) -> bool { matches!(self, Self::Due) }
+    const fn needs_read(&self) -> bool { matches!(self, Self::UnreadThisWalk | Self::Due) }
 }
 
 impl TrackedFolder {
@@ -140,7 +151,7 @@ impl TrackedFolders {
                 TrackedFolder {
                     handle,
                     window: self.absent_windows.remove(&handle).unwrap_or_default(),
-                    work: FolderWork::Due,
+                    work: FolderWork::UnreadThisWalk,
                     last: SizeSample::Unread,
                     refusals: Vec::new(),
                 }
@@ -179,8 +190,20 @@ impl TrackedFolders {
     pub(super) fn dirty_all(&mut self) {
         self.directories.clear();
         for folder in self.folders.values_mut() {
-            folder.work.dirty();
+            folder.work = FolderWork::UnreadThisWalk;
         }
+    }
+
+    pub(super) fn walk_work(&self) -> WalkWork {
+        let mut work = WalkWork::AllCurrent;
+        for folder in self.folders.values() {
+            match folder.work {
+                FolderWork::UnreadThisWalk => return WalkWork::UnreadThisWalk,
+                FolderWork::Due => work = WalkWork::PendingUpdates,
+                FolderWork::Current | FolderWork::Refused => (),
+            }
+        }
+        work
     }
 
     pub(super) fn invalidate_boundaries(

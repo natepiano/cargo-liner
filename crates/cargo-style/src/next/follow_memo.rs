@@ -37,7 +37,7 @@ use crate::tip_view;
 /// The inputs that every finding of this run shares.
 enum RunInputs {
     Digest(String),
-    /// The rule pins cannot be encoded, so no memo is read or kept.
+    /// The proof skips memos or cannot encode the rule pins.
     Unreadable,
 }
 
@@ -74,6 +74,13 @@ pub(super) struct FollowMemos {
 }
 
 impl FollowMemos {
+    pub(super) fn disabled() -> Self {
+        Self {
+            inputs:  RunInputs::Unreadable,
+            changes: HashMap::new(),
+        }
+    }
+
     pub(super) fn load(
         pins: &RuleSnapshot,
         approvals: &ApprovalSnapshot,
@@ -131,10 +138,12 @@ impl FollowMemos {
         {
             return Err(Miss::GitChanged);
         }
-        source.keep_follow_memo(MemoUpdate::Store(FollowMemo {
-            tip: tip.to_owned(),
-            ..stored
-        }));
+        if stored.tip != tip {
+            source.keep_follow_memo(MemoUpdate::Store(FollowMemo {
+                tip: tip.to_owned(),
+                ..stored
+            }));
+        }
         Ok(Box::new(result))
     }
 

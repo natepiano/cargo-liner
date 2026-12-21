@@ -9,6 +9,7 @@ use ratatui::style::Color;
 use ratatui::style::Style;
 
 use super::backdrop_notice::BackdropNotice;
+use super::backdrop_notice::BackdropNoticeText;
 use crate::FrameProbe;
 use crate::blend_color;
 use crate::label_color;
@@ -68,7 +69,7 @@ pub fn attract_ground() -> Color {
 /// [`BackdropNotice::CaptureUnavailable`] is written in `P`'s
 /// [`FrameProbe::BACKDROP_UNAVAILABLE_NOTICE`].
 pub fn draw_backdrop_notice<P: FrameProbe>(frame: &mut Frame, notice: BackdropNotice, body: Rect) {
-    let Some(notice) = notice.text::<P>() else {
+    let BackdropNoticeText::Line(notice) = notice.text::<P>() else {
         return;
     };
     let Some(row) = body.bottom().checked_sub(1) else {

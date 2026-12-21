@@ -334,6 +334,47 @@ Limits: total memory 200 MB as the service cgroup peak (the NixOS `MemoryMax = "
 - `crates/cargo-tonnage/src/output/publisher.rs` — clock seam and tests
 - `crates/cargo-tonnage/tests/follow/index.rs` — setup limit for the first walk
 
+### Phase 12 — l5802-tempfile: tempfile only in the dev-dependencies  · status: done
+
+#### As-built
+
+`tempfile` is in `[target.'cfg(target_os = "linux")'.dev-dependencies]` of `crates/cargo-tonnage/Cargo.toml`; only tests and `#[cfg(test)]` code use it. The release build of cargo-tonnage gives no warning. `Cargo.lock` did not change.
+
+**Files:**
+- `crates/cargo-tonnage/Cargo.toml` — `tempfile` as a Linux dev-dependency
+
+### Phase 13 — Live publication test without a wall-clock window  · status: done
+
+#### As-built
+
+- `steady_index_changes_meet_the_publication_bound_with_a_scaled_settle` (`tests/follow/index.rs`) checks only order and content: it waits for the measure publication, starts steady write traffic, writes the probe after the first traffic pair, then requires an index size equal to `du` with `walked_at` unchanged. No assertion compares a test-thread `Instant` with a bound; the 5 s setup limit stays as a hang guard.
+- The helper `matching_publication(...) -> (Instant, Value)` returns the publication time with the report. `publication()` keeps its deadline assertion for the other live index tests.
+- The timing claim is a fixed-clock row in `a_due_measure_or_refresh_includes_a_queued_index_size` (`src/output/publisher.rs`): for `PublicationWake::{Index, Measure, Refresh}`, a queued index size is due at `first_write + settle` and no later than `batch_end + settle`.
+
+**Files:**
+- `crates/cargo-tonnage/tests/follow/index.rs` — live publication tests without wall-clock windows
+- `crates/cargo-tonnage/src/output/publisher.rs` — fixed-clock schedule rows
+
+**Gotchas:** live write traffic must start before the probe; otherwise the test does not prove publication under steady writes.
+
+**Ruled out:** removing the 5 s setup limit — it guards a hang, not a timing claim.
+
+### Phase 14 — A measure root is ready after its first pass  · status: done
+
+#### As-built
+
+- `FolderWork` (`src/measure/tracked.rs`) has `UnreadThisWalk`, `Current`, `Due` and `Refused`. New folders and `dirty_all` set `UnreadThisWalk`; `dirty()` keeps `UnreadThisWalk` and sets `Due` otherwise. `needs_read` is true for `UnreadThisWalk` and `Due`.
+- `TrackedFolders::walk_work() -> WalkWork { UnreadThisWalk, PendingUpdates, AllCurrent }` summarizes the folders; one unread folder gives `UnreadThisWalk`.
+- The measure worker (`src/measure/worker.rs`) sets `MeasureProgress::Following` (state `ready`) when no folder is `UnreadThisWalk` and no refusal is open. A due folder from a later change does not hold back ready. It drains and applies watch changes only when the work is `AllCurrent`, so a refusal keeps unsettled changes queued with their settle time. First-walk completion passes run while passes remain and work is not `AllCurrent` after the changes are applied.
+- Live test `a_measure_root_becomes_ready_and_stays_ready_under_steady_writes` holds a file under 2 ms writes with an 8 ms `getdents64` delay; the root reaches `ready` and stays `ready` while growth publishes. Unit test `a_refusal_keeps_the_settle_time_while_a_sibling_waits` covers the refusal rule.
+
+**Files:**
+- `crates/cargo-tonnage/src/measure/tracked.rs` — folder work states and `WalkWork`
+- `crates/cargo-tonnage/src/measure/worker.rs` — the ready rule and the refusal test
+- `crates/cargo-tonnage/tests/follow/measure.rs` — the steady-write live test
+
+**Gotchas:** `note_changes` can add a folder as `UnreadThisWalk` after `scan_due`; read `walk_work()` again after it. The root set needs no change: `RootLayout` places `/session` inside `/home/natepiano` by file handle across the bind mount.
+
 ### natedev roots
 
 | Root | Depth | Follow | Tracked folders now |

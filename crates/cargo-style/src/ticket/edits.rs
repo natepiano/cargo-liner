@@ -8,6 +8,7 @@ use rusqlite::Connection;
 use rusqlite::OptionalExtension as _;
 use rusqlite::params;
 use serde::Deserialize;
+use serde::Serialize;
 
 use super::assignment;
 use super::store::Reply;
@@ -60,7 +61,7 @@ struct Refusal {
     disposition: Option<Disposition>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Disposition {
     name:   String,
@@ -283,7 +284,11 @@ fn yield_findings(
     if pending.is_empty() {
         return Ok(released);
     }
-    for (identity, reason) in closure(kept, pending, paths)? {
+    for (identity, reason) in closure(
+        kept.iter().map(|member| member.identity.as_str()),
+        pending,
+        paths,
+    )? {
         db.execute(
             "INSERT INTO main.ticket_finding_yields VALUES(?,?,?,?)",
             [id, &identity, &reason, now],
@@ -362,24 +367,26 @@ fn check_decisions(
     Ok(())
 }
 
-fn closure(
-    members: &[Member],
+pub(super) fn closure<'a>(
+    members: impl Iterator<Item = &'a str>,
     named: Vec<String>,
     paths: &BTreeMap<String, Vec<String>>,
 ) -> Result<Vec<(String, String)>, WriteError> {
     let mut index: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut members_by_id = BTreeSet::new();
     for member in members {
+        members_by_id.insert(member);
         for path in paths
-            .get(&member.identity)
+            .get(member)
             .ok_or_else(|| Refused("missing edit paths".into()))?
         {
-            index.entry(path).or_default().push(&member.identity);
+            index.entry(path).or_default().push(member);
         }
     }
     let mut queue = VecDeque::new();
     let mut seen = BTreeSet::new();
     for identity in named {
-        if !members.iter().any(|m| m.identity == identity) {
+        if !members_by_id.contains(identity.as_str()) {
             return Err(Refused(format!("unknown finding {identity}")));
         }
         if seen.insert(identity.clone()) {

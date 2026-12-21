@@ -262,7 +262,7 @@ impl CoverageRequest {
     fn answer(self) -> Result<(), CoverageError> {
         let rules = CoverageCatalog::read(&self.rules)?;
         let native = Catalog::read(self.checkout.path(&self.repo))?;
-        let mut source = FindingSource::open(&self.repo)?;
+        let source = FindingSource::open(&self.repo)?;
         let json = source.read_ledger(&self.ledger, |source, connection| {
             let synced_tip = ledger_read::read_synced_tip(connection)?;
             let ledger = CoverageLedger::read(connection, &synced_tip)?;

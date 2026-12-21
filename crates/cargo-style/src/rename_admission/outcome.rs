@@ -230,7 +230,7 @@ fn serialize_reason<S: Serializer>(
     serializer.collect_str(reason)
 }
 
-pub(super) fn python_repr(text: &str) -> String {
+pub(crate) fn python_repr(text: &str) -> String {
     let quote = if text.contains('\'') && !text.contains('"') {
         '"'
     } else {
