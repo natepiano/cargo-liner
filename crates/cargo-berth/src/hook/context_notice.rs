@@ -8,12 +8,16 @@ use std::io::Write;
 
 use serde::Serialize;
 
+use crate::output::FeedbackEffect;
 use crate::presentation::RenderedOutputBlock;
 
 /// Whether one hook event's response object states that the harness continues.
 pub(super) enum HarnessContinuationStatement {
     /// The event can stop the harness, so its response says outright that it does not.
-    Stated,
+    ///
+    /// The response also states in `berth.stop` whether its feedback tells the run to stop,
+    /// so a front end that can stop a run reads a field instead of matching the prose.
+    Stated(FeedbackEffect),
     /// The event can stop nothing, so its response omits a field whose only value is
     /// the default the harness already applies.
     Omitted,
@@ -39,6 +43,16 @@ struct HookContextNotice<'notice> {
 struct HookContextNoticeDetail<'notice> {
     hook_event_name:    &'static str,
     additional_context: &'notice str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    berth:              Option<BerthVerdict>,
+}
+
+/// The machine-readable verdict a front end reads to decide whether the run stops.
+///
+/// The field is serde-only: [`FeedbackEffect`] is what callers name it by.
+#[derive(Serialize)]
+struct BerthVerdict {
+    stop: bool,
 }
 
 /// Publish one hook response that states context to read and lets the harness continue.
@@ -52,15 +66,22 @@ pub(super) fn write_context_notice(
     system_message: &str,
     additional_context: &str,
 ) {
+    let (harness_continues, berth) = match continuation {
+        HarnessContinuationStatement::Stated(effect) => (
+            Some(true),
+            Some(BerthVerdict {
+                stop: matches!(effect, FeedbackEffect::Stop),
+            }),
+        ),
+        HarnessContinuationStatement::Omitted => (None, None),
+    };
     let notice = HookContextNotice {
-        harness_continues: match continuation {
-            HarnessContinuationStatement::Stated => Some(true),
-            HarnessContinuationStatement::Omitted => None,
-        },
+        harness_continues,
         system_message,
         hook_specific_output: HookContextNoticeDetail {
             hook_event_name,
             additional_context,
+            berth,
         },
     };
     let mut standard_output = std::io::stdout().lock();

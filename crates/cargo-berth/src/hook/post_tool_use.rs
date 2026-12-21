@@ -32,6 +32,7 @@ use crate::drift::DriftReservationSelection;
 use crate::drift::PostCommitWideningSelection;
 use crate::exit::BerthExit;
 use crate::output::EngineAnswerOccasion;
+use crate::output::FeedbackEffect;
 use crate::output::OutputEnvelope;
 use crate::output::PostToolUseRendering;
 use crate::presentation;
@@ -110,7 +111,11 @@ enum PostToolUseAnswer {
     /// The engine considered this Bash call and has nothing to report.
     Silent,
     /// The engine states this summary and detail for the user to read.
-    Stated { summary: String, detail: String },
+    Stated {
+        summary: String,
+        detail:  String,
+        effect:  FeedbackEffect,
+    },
 }
 
 /// Whether a board read could establish the current state of the reported incursions.
@@ -217,6 +222,7 @@ impl PostToolUseObservationError {
         PostToolUseAnswer::Stated {
             summary: summary.to_owned(),
             detail,
+            effect: FeedbackEffect::Stop,
         }
     }
 }
@@ -230,7 +236,15 @@ impl PostToolUseAnswer {
     fn from_rendering(rendering: PostToolUseRendering) -> Self {
         match rendering {
             PostToolUseRendering::NoFeedback => Self::Silent,
-            PostToolUseRendering::Feedback { summary, detail } => Self::Stated { summary, detail },
+            PostToolUseRendering::Feedback {
+                summary,
+                detail,
+                effect,
+            } => Self::Stated {
+                summary,
+                detail,
+                effect,
+            },
             PostToolUseRendering::FeedbackDecidedByLiveIncursionState => Self::unverifiable(),
         }
     }
@@ -240,6 +254,7 @@ impl PostToolUseAnswer {
         Self::Stated {
             summary: block.summary,
             detail:  block.detail,
+            effect:  FeedbackEffect::Stop,
         }
     }
 
@@ -249,9 +264,17 @@ impl PostToolUseAnswer {
     fn told_once_to(self, hook_reader: &HookReader) -> Self {
         match self {
             Self::Silent => Self::Silent,
-            Self::Stated { summary, detail } => match hook_reader.tell_once(&detail) {
+            Self::Stated {
+                summary,
+                detail,
+                effect,
+            } => match hook_reader.tell_once(&detail) {
                 UntoldDetail::NothingNew => Self::Silent,
-                UntoldDetail::Untold(detail) => Self::Stated { summary, detail },
+                UntoldDetail::Untold(detail) => Self::Stated {
+                    summary,
+                    detail,
+                    effect,
+                },
             },
         }
     }
@@ -259,10 +282,14 @@ impl PostToolUseAnswer {
     fn publish(&self) {
         match self {
             Self::Silent => {},
-            Self::Stated { summary, detail } => {
+            Self::Stated {
+                summary,
+                detail,
+                effect,
+            } => {
                 context_notice::write_context_notice(
                     HOOK_EVENT_NAME,
-                    &HarnessContinuationStatement::Stated,
+                    &HarnessContinuationStatement::Stated(*effect),
                     summary,
                     detail,
                 );
@@ -303,8 +330,14 @@ fn read_observed_bash_call() -> Result<BashLaunch, PostToolUseObservationError> 
 fn answer_for(drift_output_envelope: &OutputEnvelope) -> PostToolUseAnswer {
     match drift_output_envelope.post_tool_use_rendering() {
         PostToolUseRendering::NoFeedback => PostToolUseAnswer::Silent,
-        PostToolUseRendering::Feedback { summary, detail } => {
-            PostToolUseAnswer::Stated { summary, detail }
+        PostToolUseRendering::Feedback {
+            summary,
+            detail,
+            effect,
+        } => PostToolUseAnswer::Stated {
+            summary,
+            detail,
+            effect,
         },
         PostToolUseRendering::FeedbackDecidedByLiveIncursionState => match live_incursion_state() {
             LiveIncursionState::Read(board_envelope) => PostToolUseAnswer::from_rendering(
