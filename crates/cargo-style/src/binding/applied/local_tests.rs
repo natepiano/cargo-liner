@@ -167,6 +167,11 @@ fn guards_and_parameters_bind_only_their_own_names() -> TestResult<()> {
             true,
         )?;
     }
+    let source = "/// Keep the old value.\nfn f(old: T) { inspect(record.old); consume(Record { old: old }); }\n";
+    let edited = source
+        .replace("f(old:", "f(fresh:")
+        .replace("old: old", "old: fresh");
+    check(source, &edited, PatternKind::FunctionParameter, true)?;
     let field = "struct Foo {\n    old: T,\n}\n";
     assert!(
         BindingScan::read(field.to_owned())?

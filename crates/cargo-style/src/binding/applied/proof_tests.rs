@@ -103,6 +103,7 @@ fn items_and_types_prevent_a_local_proof() -> TestResult<()> {
             "type old = u8; type wide = u16;",
             "let value: old = 0; consume(old);",
         ),
+        ("struct Record { field: old }", "consume(old);"),
         ("struct old;", "consume(old);"),
         ("fn old() {}", "consume(old);"),
         ("use provider::old;", "consume(old);"),
@@ -359,6 +360,23 @@ fn a_shadowing_initializer_uses_the_outer_name() -> TestResult<()> {
 fn partial_edits_differ_from_an_unchanged_binding() -> TestResult<()> {
     let source = "fn f() {\n    let old = input;\n    consume(old);\n}\n";
     compare(source, source, 2, "unchanged")?;
+    let missed = source.replace("let old", "let fresh");
+    let rename = BindingRename {
+        line: 2,
+        text: "    let old = input;",
+        old:  "old",
+        new:  "fresh",
+    };
+    let results = edits::compare(
+        &ComparedSource::from(ComparisonSource::Text(source.to_owned())),
+        &ComparedSource::from(ComparisonSource::Text(missed)),
+        std::slice::from_ref(&rename),
+        &RenamePairs::from(std::slice::from_ref(&rename)),
+    );
+    assert!(matches!(
+        results.get(&OwnedRename::from(&rename)),
+        Some(Err(super::EditRefusal::MissedUse))
+    ));
     for edited in [
         source.replace("consume(old)", "consume(fresh)"),
         source.replace("old", "fresh").replace("input", "other"),

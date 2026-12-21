@@ -57,7 +57,7 @@ impl AppliedCompanions<'_> {
 pub(crate) enum BindingOutcome {
     Applied,
     InlineModule { parent_modules: Vec<String> },
-    Unchanged,
+    NotApplied,
     Unchecked,
     Blocked(OuterBinding),
     Unproved(RenameRefusal),
@@ -73,7 +73,10 @@ enum ComparedSource {
     Absent,
 }
 
-struct EditRefusal;
+enum EditRefusal {
+    Unproved,
+    MissedUse,
+}
 
 impl BindingScan {
     /// Prove a local binding on the nearest finding line that the whole-file name checks admit.
@@ -132,7 +135,9 @@ impl BindingProof {
                                 parent_modules: parent_modules.clone(),
                             }
                         },
-                        Some(Ok(EditProof::Unchanged)) => BindingOutcome::Unchanged,
+                        Some(Ok(EditProof::Unchanged) | Err(EditRefusal::MissedUse)) => {
+                            BindingOutcome::NotApplied
+                        },
                         _ => BindingOutcome::Unchecked,
                     },
                 };
