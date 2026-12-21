@@ -7,7 +7,6 @@ use rusqlite::OptionalExtension;
 use serde_json::Value;
 use serde_json::json;
 
-use super::checkpoint::Request;
 use super::peers;
 use super::store::WriteError;
 use super::store::WriteError::Refused;
@@ -15,38 +14,17 @@ use super::sync::git_read;
 
 pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     match action {
-        "decide-pipeline-state" => {
-            let (id, target, commit, branch, (run, phase)): (
-                String,
-                String,
-                String,
-                String,
-                (String, String),
-            ) = serde_json::from_str(request)?;
-            if target == "checkpointed" {
-                return Request::Arrived(id, commit, [run, phase]).read(db);
+        "decide-pipeline-merged" => {
+            let [id]: [String; 1] = serde_json::from_str(request)?;
+            let state: String =
+                db.query_row("SELECT state FROM tickets WHERE id=?", [&id], |row| {
+                    row.get(0)
+                })?;
+            match state.as_str() {
+                "merged" => Ok(json!(true)),
+                "checkpointed" => Ok(json!(false)),
+                _ => Err(Refused(format!("{id}: cannot become merged from {state}"))),
             }
-            let (state, assigned): (String, String) = db.query_row(
-                "SELECT state,branch FROM tickets WHERE id=?",
-                [&id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?;
-            if state == target {
-                if target == "assigned" && assigned != branch {
-                    return Err(Refused(format!("{id}: assigned to branch {assigned}")));
-                }
-                return Ok(json!(true));
-            }
-            if !matches!(
-                (state.as_str(), target.as_str()),
-                ("queued", "assigned") | ("checkpointed", "merged")
-            ) && (target != "dropped" || state == "merged")
-            {
-                return Err(Refused(format!(
-                    "{id}: cannot become {target} from {state}"
-                )));
-            }
-            Ok(json!(false))
         },
         "decide-pipeline-base" => {
             let (id, locked, repo): (String, bool, String) = serde_json::from_str(request)?;
