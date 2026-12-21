@@ -8,7 +8,7 @@ with the binary; `output_contract_version` names its generation and rises
 whenever a field or section is renamed or removed.
 
 The machine-readable contract is
-[`generated/output-contract.json`](../generated/output-contract.json). It is
+[`crates/cargo-berth/generated/output-contract.json`](../../../crates/cargo-berth/generated/output-contract.json). It is
 generated in the `cargo-berth` test binary from the serialized DTO schemas.
 Ordinary tests regenerate it in memory and require an exact byte match.
 

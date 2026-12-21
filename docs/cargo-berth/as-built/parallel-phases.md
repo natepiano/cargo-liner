@@ -106,7 +106,7 @@ Callers:
 | `Resnapshotted` | `resnapshotted` | `outstanding` | yes, possibly `[]` | "Reservation <id> now retains protected tip <tip>." plus "; pending paths: a, b." when the list is non-empty. The message ends with "The checkpoint still needs integration. Run `cargo-berth integrate <id>`." |
 | `ResnapshottedPendingPathsUnavailable` | `resnapshotted_pending_paths_unavailable` | `outstanding` | member absent | "Reservation <id> now retains protected tip <tip>. Cannot list pending paths for worktree <path> because <cause>. Restore access to the worktree. Run `cargo-berth release <id>`." |
 
-On both checkpoint variants, `message_with_session_mapping_publication` appends the session-mapping note after the pending-path clause. `docs/cargo-berth/generated/output-contract.json` is generated from the DTO schemas in the test binary (`src/output_contract.rs`), and tests require an exact byte match, so any payload change means regenerating it.
+On both checkpoint variants, `message_with_session_mapping_publication` appends the session-mapping note after the pending-path clause. `crates/cargo-berth/generated/output-contract.json` is generated from the DTO schemas in the test binary (`src/output_contract.rs`), and tests require an exact byte match, so any payload change means regenerating it.
 
 ### Board Overview Reservations table (`crates/cargo-berth/src/board/rows.rs`, `crates/cargo-berth/src/board/tui.rs`)
 
