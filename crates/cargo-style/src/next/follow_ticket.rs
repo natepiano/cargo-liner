@@ -99,6 +99,8 @@ impl TicketFollow {
                 }
                 rows[index] = row;
                 if let Some(change) = change(id, &held, &item) {
+                    // The change invalidates the site in the memo key.
+                    source.discard_follow_memo(id);
                     changes.push((index, change));
                 }
             }

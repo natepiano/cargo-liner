@@ -662,6 +662,12 @@ impl<'a> FindingSource<'a> {
         })
     }
 
+    pub(crate) fn discard_follow_memo(&mut self, id: &str) {
+        if let FollowMemoWrites::Collecting { rows, .. } = &mut self.follow_memos {
+            rows.discard(id);
+        }
+    }
+
     pub(crate) fn keep_follow_memo(&mut self, memo: MemoUpdate) {
         if let FollowMemoWrites::Collecting { rows, .. } = &mut self.follow_memos
             && rows.keep(memo).is_err()
@@ -735,9 +741,9 @@ impl<'a> FindingSource<'a> {
         let follow_memos = std::mem::replace(&mut self.follow_memos, FollowMemoWrites::Inactive);
         let store_history = result.is_ok() && self.can_memo_history();
         let store_cells = store_history && !self.pending_cells.is_empty();
-        // Opening the writer also removes the old next_answers table.
-        let store_memos =
-            store_history && matches!(follow_memos, FollowMemoWrites::Collecting { .. });
+        let store_memos = store_history
+            && matches!(&follow_memos, FollowMemoWrites::Collecting { rows, .. }
+                if !rows.is_empty() || stage_times::during!(Stage::Cache, || self.fact_cache.has_old_answers()));
         if store_cells || store_memos || !self.pending_code.is_empty() {
             stage_times::during!(Stage::Cache, || {
                 let mut writer = self.blob_reader.writable_fact_cache();

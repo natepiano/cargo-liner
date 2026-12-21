@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use rusqlite::Connection;
 use rusqlite::ErrorCode;
-use rusqlite::OptionalExtension;
+use rusqlite::TransactionBehavior;
 use tempfile::TempDir;
 
 use super::follow_memos;
@@ -25,7 +25,7 @@ use crate::constants::CREATE_MEMBERSHIP;
 use crate::constants::DROP_OLD_ANSWERS;
 use crate::constants::HISTORY_TABLE;
 use crate::constants::MEMBERSHIP_TABLE;
-use crate::constants::SELECT_TABLE;
+use crate::constants::SELECT_TABLES;
 use crate::constants::WAL_RETRY_INTERVAL;
 use crate::home_path;
 use crate::home_path::HomePathError;
@@ -40,51 +40,54 @@ pub(crate) struct FactStore {
 }
 
 /// Whether the database holds a table. An older cache lacks it.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum StoreTable {
     Present,
     Absent,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct StoreTables {
     pub(super) membership: StoreTable,
     pub(super) cells:      StoreTable,
     pub(super) memos:      StoreTable,
+    old_answers:           StoreTable,
     pub(super) histories:  StoreTable,
     pub(super) identities: StoreTable,
 }
 
 impl StoreTables {
     const CREATED: Self = Self {
-        membership: StoreTable::Present,
-        cells:      StoreTable::Present,
-        memos:      StoreTable::Present,
-        histories:  StoreTable::Present,
-        identities: StoreTable::Present,
+        membership:  StoreTable::Present,
+        cells:       StoreTable::Present,
+        memos:       StoreTable::Present,
+        old_answers: StoreTable::Absent,
+        histories:   StoreTable::Present,
+        identities:  StoreTable::Present,
     };
 
     fn read(database: &Connection) -> Result<Self, CacheFailure> {
-        let state = |name: &str| -> Result<StoreTable, CacheFailure> {
-            Ok(
-                if database
-                    .query_row(SELECT_TABLE, [name], |_| Ok(()))
-                    .optional()?
-                    .is_some()
-                {
-                    StoreTable::Present
-                } else {
-                    StoreTable::Absent
-                },
-            )
+        let mut tables = Self {
+            membership:  StoreTable::Absent,
+            cells:       StoreTable::Absent,
+            memos:       follow_memos::memo_schema(database)?,
+            histories:   StoreTable::Absent,
+            identities:  StoreTable::Absent,
+            old_answers: StoreTable::Absent,
         };
-        Ok(Self {
-            membership: state(MEMBERSHIP_TABLE)?,
-            cells:      state(CELL_TABLE)?,
-            memos:      follow_memos::memo_schema(database)?,
-            histories:  state(HISTORY_TABLE)?,
-            identities: state(CODE_IDENTITY_TABLE)?,
-        })
+        let mut statement = database.prepare(SELECT_TABLES)?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            match row.get::<_, String>(0)?.as_str() {
+                MEMBERSHIP_TABLE => tables.membership = StoreTable::Present,
+                CELL_TABLE => tables.cells = StoreTable::Present,
+                HISTORY_TABLE => tables.histories = StoreTable::Present,
+                CODE_IDENTITY_TABLE => tables.identities = StoreTable::Present,
+                "next_answers" => tables.old_answers = StoreTable::Present,
+                _ => {},
+            }
+        }
+        Ok(tables)
     }
 }
 
@@ -252,6 +255,12 @@ impl FactCache {
         }
     }
 
+    pub(crate) fn has_old_answers(&mut self) -> bool {
+        self.lookup(false, |store| {
+            Ok(matches!(store.tables.old_answers, StoreTable::Present))
+        })
+    }
+
     pub(crate) fn finish(self) {
         if let Self::Unavailable(reason) = self {
             eprintln!("cargo-style: fact cache unavailable: {reason}");
@@ -268,12 +277,17 @@ impl FactStore {
         let mut database = Connection::open(path)?;
         database.busy_timeout(BUSY_TIMEOUT)?;
         enable_wal(&database)?;
-        database.execute_batch(CREATE_MEMBERSHIP)?;
-        database.execute_batch(CREATE_CELLS)?;
-        database.execute_batch(DROP_OLD_ANSWERS)?;
-        follow_memos::prepare_memos(&mut database)?;
-        database.execute_batch(CREATE_HISTORIES)?;
-        database.execute_batch(CREATE_CODE_IDENTITIES)?;
+        let tables = StoreTables::read(&database)?;
+        if tables != StoreTables::CREATED {
+            let transaction = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            transaction.execute_batch(CREATE_MEMBERSHIP)?;
+            transaction.execute_batch(CREATE_CELLS)?;
+            transaction.execute_batch(DROP_OLD_ANSWERS)?;
+            follow_memos::prepare_memos(&transaction)?;
+            transaction.execute_batch(CREATE_HISTORIES)?;
+            transaction.execute_batch(CREATE_CODE_IDENTITIES)?;
+            transaction.commit()?;
+        }
         Ok(Self {
             database,
             tables: StoreTables::CREATED,

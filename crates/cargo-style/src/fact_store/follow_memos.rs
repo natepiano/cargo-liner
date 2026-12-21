@@ -109,6 +109,10 @@ struct PendingMemo {
 }
 
 impl PendingMemos {
+    pub(crate) fn is_empty(&self) -> bool { self.rows.is_empty() && self.removals.is_empty() }
+
+    pub(crate) fn discard(&mut self, id: &str) { let _ = self.rows.remove(id); }
+
     pub(crate) fn keep(&mut self, memo: MemoUpdate) -> Result<(), FollowSpoolFailure> {
         let memo = match memo {
             MemoUpdate::Store(memo) => memo,
@@ -178,7 +182,7 @@ impl FactStore {
     }
 
     fn insert_memos(&mut self, unit: &str, pending: &PendingMemos) -> Result<(), CacheFailure> {
-        if pending.rows.is_empty() && pending.removals.is_empty() {
+        if pending.is_empty() {
             return Ok(());
         }
         let transaction = self
@@ -228,14 +232,10 @@ pub(super) fn memo_schema(database: &Connection) -> Result<StoreTable, CacheFail
     )
 }
 
-pub(super) fn prepare_memos(database: &mut Connection) -> Result<(), CacheFailure> {
+pub(super) fn prepare_memos(database: &Connection) -> Result<(), CacheFailure> {
     if matches!(memo_schema(database)?, StoreTable::Absent) {
-        let transaction = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if matches!(memo_schema(&transaction)?, StoreTable::Absent) {
-            transaction.execute_batch(DROP_OLD_MEMO_TABLE)?;
-            transaction.execute_batch(CREATE_MEMOS)?;
-        }
-        transaction.commit()?;
+        database.execute_batch(DROP_OLD_MEMO_TABLE)?;
+        database.execute_batch(CREATE_MEMOS)?;
     }
     Ok(())
 }
