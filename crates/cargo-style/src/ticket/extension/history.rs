@@ -28,8 +28,15 @@ impl From<Error> for Failure {
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Request {
-    Surviving { tip: String, rows: Vec<(String, bool)> },
-    Ancestor { store: String, commit: String, tip: String },
+    Surviving {
+        tip:  String,
+        rows: Vec<(String, bool)>,
+    },
+    Ancestor {
+        store:  String,
+        commit: String,
+        tip:    String,
+    },
     Changed {
         ticket: String,
         base:   String,
@@ -41,7 +48,6 @@ enum Request {
         base:   String,
         end:    String,
         path:   String,
-        absent: bool,
     },
     Carry {
         base:      String,
@@ -97,7 +103,9 @@ fn read(db: &Connection, repo: &str, request: Request) -> Result<Value, Failure>
             style,
         } => {
             if base.is_empty() {
-                return Err(Refused(format!("{ticket}: changed paths require a ticket base")));
+                return Err(Refused(format!(
+                    "{ticket}: changed paths require a ticket base"
+                )));
             }
             let style = match style {
                 StyleTip::Resolved(commit) => commit,
@@ -146,8 +154,27 @@ fn read(db: &Connection, repo: &str, request: Request) -> Result<Value, Failure>
             base,
             end,
             path,
-            absent,
         } => {
+            if !history.check_ancestor(&base, &end)? {
+                return Err(Refused(format!(
+                    "{ticket}: {:.7} is not under the ticket's start {:.7}",
+                    end, base
+                )));
+            }
+            let start =
+                history.git(&["--literal-pathspecs", "ls-tree", "-z", &base, "--", &path])?;
+            if start.starts_with(b"040000 tree ") {
+                return Err(Refused(format!(
+                    "{path}: not a file at the ticket's start {:.7}",
+                    base
+                )));
+            }
+            let absent = start.is_empty() || start.starts_with(b"160000 commit ");
+            let final_entry =
+                history.git(&["--literal-pathspecs", "ls-tree", "-z", &end, "--", &path])?;
+            if !final_entry.is_empty() && !final_entry.starts_with(b"160000 commit ") {
+                return Err(Refused(format!("{path}: still in the tree at {:.7}", end)));
+            }
             let output = history.git(&[
                 "log",
                 "--first-parent",
@@ -230,7 +257,13 @@ impl History<'_> {
         Ok(json!(retained))
     }
 
-    fn ancestor(&self, db: &Connection, store: &str, commit: &str, tip: &str) -> Result<Value, Failure> {
+    fn ancestor(
+        &self,
+        db: &Connection,
+        store: &str,
+        commit: &str,
+        tip: &str,
+    ) -> Result<Value, Failure> {
         let witness = db.query_row(
             "SELECT witness FROM refill_cell_ancestors WHERE object_store=? AND judgment_commit=?",
             [store, commit], |row| row.get::<_, String>(0),
@@ -251,7 +284,11 @@ impl History<'_> {
     }
 
     fn style_tip(&self, db: &Connection) -> Result<String, Failure> {
-        let branch: String = db.query_row("SELECT coalesce((SELECT style_branch FROM sync WHERE id=1),'')", [], |row| row.get(0))?;
+        let branch: String = db.query_row(
+            "SELECT coalesce((SELECT style_branch FROM sync WHERE id=1),'')",
+            [],
+            |row| row.get(0),
+        )?;
         if branch.is_empty() {
             return Ok(branch);
         }
@@ -358,9 +395,10 @@ impl History<'_> {
             if commit == base
                 && current == base
                 && own.len() + boundary.len() == self.parents.len()
-                && rows.iter().flat_map(|row| &row.paths).all(|path| {
-                    !path.is_empty() && !path.starts_with(':') && !path.contains("..")
-                })
+                && rows
+                    .iter()
+                    .flat_map(|row| &row.paths)
+                    .all(|path| !path.is_empty() && !path.starts_with(':') && !path.contains(".."))
             {
                 carried.extend(rows.iter().map(|row| row.id));
             } else {
