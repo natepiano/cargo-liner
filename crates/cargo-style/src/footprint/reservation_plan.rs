@@ -37,7 +37,24 @@ pub(crate) type ReservationRequest = PlanRequest<NameWordClass>;
 impl ReservationRequest {
     pub(crate) fn read(self, db: &Connection, repo: &Path) -> Result<Value, Box<dyn Error>> {
         let revision = LedgerRevision::read(db)?;
-        self.report(db, revision, repo_proposal(repo, db))
+        self.report(
+            db,
+            revision,
+            |plan, id, row, base, commits, freed, word_class| {
+                plan.search(
+                    db,
+                    repo,
+                    row,
+                    ProposalSearch {
+                        id,
+                        base,
+                        commits,
+                        freed,
+                        word_class,
+                    },
+                )
+            },
+        )
     }
 
     pub(crate) fn widen_overlap(
@@ -83,7 +100,21 @@ impl ReservationRequest {
                     actual:     Vec::new(),
                     word_class: NameWordClass::Ascii,
                 };
-                let mut plan = request.plan(db, repo_proposal(repo, db))?;
+                let mut plan =
+                    request.plan(db, |plan, id, row, base, commits, freed, word_class| {
+                        plan.search(
+                            db,
+                            repo,
+                            row,
+                            ProposalSearch {
+                                id,
+                                base,
+                                commits,
+                                freed,
+                                word_class,
+                            },
+                        )
+                    })?;
                 plan.paths
                     .retain(|path| path.1 != ReservationRole::RecordedNeed);
                 plan
@@ -102,32 +133,33 @@ impl ReservationRequest {
     }
 }
 
-fn repo_proposal(
-    repo: &Path,
-    db: &Connection,
-) -> impl FnOnce(
-    &mut TicketReservation,
-    &str,
-    &Row<'_>,
-    &str,
-    BTreeSet<String>,
-    HashSet<String>,
-    NameWordClass,
-) -> Result<(), Box<dyn Error>> {
-    move |plan, id, row, base, commits, freed, word_class| {
-        let mut source = FindingSource::open(repo)?;
-        let mut ids: String = row.get(6)?;
-        if !freed.is_empty() {
-            let mut kept: Vec<String> = serde_json::from_str(&ids)?;
-            kept.retain(|finding| !freed.contains(finding));
-            ids = serde_json::to_string(&kept)?;
-        }
-        plan.proposal(db, &mut source, id, &ids, row.get(7)?, base)?;
-        plan.references(&mut source, &commits, word_class)
-    }
+struct ProposalSearch<'a> {
+    id:         &'a str,
+    base:       &'a str,
+    commits:    BTreeSet<String>,
+    freed:      HashSet<String>,
+    word_class: NameWordClass,
 }
 
 impl TicketReservation {
+    fn search(
+        &mut self,
+        db: &Connection,
+        repo: &Path,
+        row: &Row<'_>,
+        search: ProposalSearch<'_>,
+    ) -> Result<(), Box<dyn Error>> {
+        let mut source = FindingSource::open(repo)?;
+        let mut ids: String = row.get(6)?;
+        if !search.freed.is_empty() {
+            let mut kept: Vec<String> = serde_json::from_str(&ids)?;
+            kept.retain(|finding| !search.freed.contains(finding));
+            ids = serde_json::to_string(&kept)?;
+        }
+        self.proposal(db, &mut source, search.id, &ids, row.get(7)?, search.base)?;
+        self.references(&mut source, &search.commits, search.word_class)
+    }
+
     fn proposal(
         &mut self,
         db: &Connection,
