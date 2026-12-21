@@ -45,6 +45,7 @@ impl TicketFollow {
         let mut source = FindingSource::open(repo)?;
         if self.revalidate {
             // The write changes the memo key. Read the proof without collecting derived writes.
+            source.index_follow_tip(&self.tip);
             return LedgerSnapshot::read_projection(ledger, |db| self.plan(&mut source, db));
         }
         source.start_follow_memos("ticket-follow");
