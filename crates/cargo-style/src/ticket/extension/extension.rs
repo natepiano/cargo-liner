@@ -35,6 +35,7 @@ mod paths;
 #[path = "../../ledger_read/peers.rs"]
 mod peers;
 mod pins;
+mod publication_check;
 #[path = "../publication.rs"]
 mod publication;
 #[path = "../../fact_store/refill.rs"]
