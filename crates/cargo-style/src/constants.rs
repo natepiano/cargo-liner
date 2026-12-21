@@ -127,8 +127,7 @@ pub(crate) const CREATE_MEMBERSHIP: &str = "CREATE TABLE IF NOT EXISTS membershi
     PRIMARY KEY (summary_key, program_version)
 ) WITHOUT ROWID";
 pub(crate) const MEMBERSHIP_TABLE: &str = "membership_summaries";
-pub(crate) const SELECT_TABLE: &str =
-    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1";
+pub(crate) const SELECT_TABLES: &str = "SELECT name FROM sqlite_master WHERE type = 'table'";
 pub(crate) const SELECT_MEMBERSHIP: &str = "SELECT membership FROM membership_summaries \
      WHERE summary_key = ?1 AND program_version = ?2";
 // A stored membership is a function of its key, so a new row may replace a damaged one.

@@ -31,6 +31,8 @@ use crate::rule_snapshot::RuleSnapshot;
 use crate::sites::Catalog;
 use crate::sites::RuleInputScope;
 use crate::sites::Tier;
+use crate::stage_times;
+use crate::stage_times::Stage;
 
 pub(super) const FINDING_WITHDRAW_FLAG: &str = "--withdraw";
 const WITHDRAWAL_REPLY_SCHEMA: u32 = 1;
@@ -236,7 +238,12 @@ pub(crate) fn withdrawal_plan(db: &Connection, repo: &Path) -> Result<Value, Box
         pins.dedup();
     }
     let pins = RuleSnapshot::from_catalog(&catalog, &history);
-    let proof = WithdrawalReply::prove(db, &mut FindingSource::open(repo)?, &catalog, &pins)?;
+    let proof = stage_times::during!(Stage::Selection, || WithdrawalReply::prove(
+        db,
+        &mut FindingSource::open(repo)?,
+        &catalog,
+        &pins
+    ))?;
     let mut obsolete = HashSet::new();
     let mut owner = db.prepare("SELECT build_ticket FROM held_findings WHERE finding_id=?")?;
     for item in &proof.withdrawn {

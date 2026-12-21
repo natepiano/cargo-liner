@@ -9,16 +9,19 @@ use serde_json::Value;
 use serde_json::json;
 
 use super::bulk;
+use super::reads;
+use super::reads::LedgerChanged;
 use crate::finding::FindingRequest;
-use crate::ledger_read::LedgerRevision;
+use crate::finding_source::FindingSource;
+use crate::stage_times;
+use crate::stage_times::Stage;
 
 pub(super) fn merged(
     db: &Connection,
     repo: &Path,
-    ledger: &Path,
     policy: Option<&Path>,
 ) -> Result<Value, Box<dyn Error>> {
-    let revision = json!(LedgerRevision::read(db)?);
+    let revision = reads::revision(db)?;
     let mut statement = db.prepare(
         "SELECT h.finding_id,t.checkpoint FROM held_findings h
         JOIN tickets t ON t.id=h.build_ticket
@@ -30,13 +33,16 @@ pub(super) fn merged(
         batches.entry(row.get(1)?).or_default().push(row.get(0)?);
     }
     let mut evidence = BTreeMap::new();
-    for (commit, ids) in batches {
-        for row in proofs(repo, ledger, policy, &revision, commit, ids)? {
-            let id = row["id"]
-                .as_str()
-                .ok_or("missing finding identity")?
-                .to_owned();
-            evidence.insert(id, row);
+    if !batches.is_empty() {
+        let mut source = FindingSource::open(repo)?;
+        for (commit, ids) in batches {
+            for row in proofs(&mut source, db, policy, revision, commit, ids)? {
+                let id = row["id"]
+                    .as_str()
+                    .ok_or("missing finding identity")?
+                    .to_owned();
+                evidence.insert(id, row);
+            }
         }
     }
     let mut checks = Vec::new();
@@ -59,28 +65,34 @@ pub(super) fn merged(
 }
 
 pub(super) fn proofs(
-    repo: &Path,
-    ledger: &Path,
+    source: &mut FindingSource<'_>,
+    db: &Connection,
     policy: Option<&Path>,
-    revision: &Value,
+    revision: u64,
     commit: String,
     ids: Vec<String>,
 ) -> Result<Vec<Value>, Box<dyn Error>> {
-    let reply = serde_json::to_value(FindingRequest::rename_proofs(
-        repo,
-        ledger,
+    let proof = stage_times::during!(Stage::Selection, || FindingRequest::rename_proofs(
+        source,
+        db,
         ids,
         policy.map(Path::to_owned),
         Some(commit),
-    )?)?;
-    checked_findings(reply, revision)
+    ))?;
+    stage_times::during!(Stage::Reply, || checked_findings(
+        serde_json::to_value(proof)?,
+        &json!({"revision":revision})
+    ))
 }
 
 fn checked_findings(mut reply: Value, revision: &Value) -> Result<Vec<Value>, Box<dyn Error>> {
     if &reply["observed"]["ledger_revision"] != revision {
-        return Err("ledger changed during build checks".into());
+        return Err(LedgerChanged("build checks").into());
     }
-    Ok(serde_json::from_value(reply["findings"].take())?)
+    match reply["findings"].take() {
+        Value::Array(rows) => Ok(rows),
+        _ => Err("missing build checks".into()),
+    }
 }
 
 pub(super) fn outcome(row: &Value) -> Result<&Value, Box<dyn Error>> {
@@ -96,12 +108,18 @@ pub(super) fn outcome(row: &Value) -> Result<&Value, Box<dyn Error>> {
 mod tests {
     use serde_json::json;
 
+    use super::LedgerChanged;
     use super::checked_findings;
 
     #[test]
     fn changed_revision_rejects_the_entire_batch() {
         let reply = json!({"observed":{"ledger_revision":2},"findings":[{"id":"a"},{"id":"b"}]});
         let result = checked_findings(reply, &json!(1));
+        assert!(
+            result
+                .as_ref()
+                .is_err_and(|error| error.is::<LedgerChanged>())
+        );
         assert_eq!(
             result.err().map(|error| error.to_string()).as_deref(),
             Some("ledger changed during build checks")

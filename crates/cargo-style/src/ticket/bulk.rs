@@ -15,11 +15,13 @@ use serde_json::json;
 
 use super::edits::Disposition;
 use super::merge;
+use super::reads;
+use super::reads::LedgerChanged;
 use super::yields;
 use crate::binding::NameChangePolicy;
 use crate::binding::SingleNameChange;
 use crate::finding::FindingRequest;
-use crate::ledger_read::LedgerRevision;
+use crate::finding_source::FindingSource;
 use crate::outside_reads;
 use crate::queue::proposal_header::ProposalHeader;
 use crate::rule_snapshot;
@@ -43,7 +45,7 @@ pub(super) fn share(db: &Connection, mut ids: Vec<String>) -> Result<Value, Box<
         )?,
     };
     Ok(
-        json!({"revision":LedgerRevision::read(db)?,"members":ids,"status":if matching{"matching"}else{"ready"}}),
+        json!({"revision":reads::revision(db)?,"members":ids,"status":if matching{"matching"}else{"ready"}}),
     )
 }
 
@@ -121,7 +123,6 @@ impl Release {
         mut self,
         db: &Connection,
         repo: &Path,
-        ledger: &Path,
         keep: bool,
     ) -> Result<Value, Box<dyn Error>> {
         if self
@@ -192,14 +193,14 @@ impl Release {
         };
         if !renames.is_empty() {
             let proof = serde_json::to_value(FindingRequest::rename_proofs(
-                repo,
-                ledger,
+                &mut FindingSource::open(repo)?,
+                db,
                 renames,
                 self.policy,
                 Some("HEAD".into()),
             )?)?;
             if proof["observed"]["ledger_revision"] != json!({"revision":ticket.revision}) {
-                return Err("ledger changed during bulk release".into());
+                return Err(LedgerChanged("bulk release").into());
             }
             let mut answers = proof["findings"]
                 .as_array()

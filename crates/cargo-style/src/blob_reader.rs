@@ -94,6 +94,19 @@ impl BlobReader {
     /// Whether object ids name their contents: no replacement ref can change a tree or blob.
     pub(crate) fn has_stable_objects(&self) -> bool { !self.replacements.can_change_tree() }
 
+    /// Git must resolve names, tags and replacement refs.
+    pub(crate) fn is_commit_id(&self, revision: &str) -> bool {
+        let Ok(id) = ObjectId::from_hex(revision.as_bytes()) else {
+            return false;
+        };
+        self.has_stable_objects()
+            && !revision.bytes().any(|byte| byte.is_ascii_uppercase())
+            && during!(Stage::Git, || {
+                let repo = self.repository.to_thread_local();
+                id.kind() == repo.object_hash() && repo.find_commit(id).is_ok()
+            })
+    }
+
     pub(crate) fn history_reader(&self) -> HistoryReader {
         HistoryReader::open(
             self.repository.to_thread_local(),

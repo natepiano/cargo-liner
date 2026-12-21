@@ -131,7 +131,7 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
     Ok(answer)
 }
 
-pub(super) fn write(db: &Connection, action: &str, request: &str) -> Result<(), WriteError> {
+pub(super) fn write(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     match action {
         "save-fact" => {
             let (store, object, version, kind, key, text): (
@@ -230,8 +230,8 @@ pub(super) fn write(db: &Connection, action: &str, request: &str) -> Result<(), 
                 }
             }
         },
-        "save-footprint" => return footprints::save(db, request),
+        "save-footprint" => footprints::save(db, request)?,
         _ => return cells::write(db, action, request),
     }
-    Ok(())
+    Ok(Value::Null)
 }

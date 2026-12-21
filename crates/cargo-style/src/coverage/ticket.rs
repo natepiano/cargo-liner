@@ -125,7 +125,7 @@ impl TicketCoverage {
             &self.global_root,
             Some(&self.checkout)
         ))?;
-        let mut source = stage_times::during!(Stage::Git, || FindingSource::open(&self.repo))?;
+        let source = stage_times::during!(Stage::Git, || FindingSource::open(&self.repo))?;
         source.read_ledger(&self.ledger, |source, connection| {
             stage_times::during!(Stage::Selection, || {
                 let synced = ledger_read::read_synced_tip(connection)?;

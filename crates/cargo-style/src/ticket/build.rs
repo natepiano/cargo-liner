@@ -14,10 +14,10 @@ use serde_json::Value;
 use serde_json::json;
 
 use super::bulk;
+use super::reads;
 use super::recheck;
 use crate::finding_source::CommitResolution;
 use crate::finding_source::FindingSource;
-use crate::ledger_read::LedgerRevision;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
@@ -43,24 +43,23 @@ pub(super) enum Decision {
 pub(super) fn read(
     db: &Connection,
     repo: &Path,
-    ledger: &Path,
     decision: Decision,
 ) -> Result<Value, Box<dyn Error>> {
-    let revision = json!(LedgerRevision::read(db)?);
+    let revision = reads::revision(db)?;
     let mut effects = Vec::new();
     match decision {
         Decision::MarkBuilt { id, policy } => {
             if state(db, &id)? != "built" {
                 let (ticket, checkpoint) = merged(db, &id, false)?;
                 let rows = recheck::proofs(
-                    repo,
-                    ledger,
+                    &mut FindingSource::open(repo)?,
+                    db,
                     policy.as_deref(),
-                    &revision,
+                    revision,
                     checkpoint,
                     vec![id],
                 )?;
-                return results(&revision, &rows, &format!("{ticket} checkpoint"), Some(""));
+                return results(revision, &rows, &format!("{ticket} checkpoint"), Some(""));
             }
         },
         Decision::MarkUnbuilt { names, by } => {
@@ -76,24 +75,25 @@ pub(super) fn read(
             by,
             policy,
         } => {
+            let mut source = FindingSource::open(repo)?;
             let MergePlan {
                 commit,
                 ids,
                 refusal,
-            } = at_merge(db, repo, &merge, &names)?;
+            } = at_merge(db, &mut source, &merge, &names)?;
             let rows = if ids.is_empty() {
                 Vec::new()
             } else {
                 recheck::proofs(
-                    repo,
-                    ledger,
+                    &mut source,
+                    db,
                     policy.as_deref(),
-                    &revision,
+                    revision,
                     commit.clone(),
                     ids,
                 )?
             };
-            let mut reply = results(&revision, &rows, &merge, by.as_deref())?;
+            let mut reply = results(revision, &rows, &merge, by.as_deref())?;
             if let Some(reason) = refusal
                 && reply.get("refusal").is_none()
             {
@@ -120,7 +120,7 @@ pub(super) fn read(
 }
 
 fn results(
-    revision: &Value,
+    revision: u64,
     rows: &[Value],
     target: &str,
     by: Option<&str>,
@@ -238,11 +238,10 @@ struct MergePlan {
 
 fn at_merge(
     db: &Connection,
-    repo: &Path,
+    source: &mut FindingSource<'_>,
     merge: &str,
     names: &[String],
 ) -> Result<MergePlan, Box<dyn Error>> {
-    let mut source = FindingSource::open(repo)?;
     let CommitResolution::Resolved(commit) = source.resolve_commit(merge)? else {
         return Err(format!("{merge}: no such commit").into());
     };

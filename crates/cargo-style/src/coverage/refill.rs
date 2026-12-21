@@ -12,6 +12,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
 
+use super::lines;
 use super::store::WriteError;
 
 pub(super) fn versions(db: &Connection) -> Result<Vec<(String, i64)>, WriteError> {
@@ -277,7 +278,7 @@ fn finish(db: &Connection, domain: Domain) -> Result<(), WriteError> {
     Ok(())
 }
 
-pub(super) fn write(db: &Connection, action: &str, request: &str) -> Result<(), WriteError> {
+pub(super) fn write(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     match action {
         "save-cell" => {
             let [publication]: [Publication; 1] = serde_json::from_str(request)?;
@@ -304,12 +305,19 @@ pub(super) fn write(db: &Connection, action: &str, request: &str) -> Result<(), 
             db.execute(sql, values)?;
         },
         "save-counts" => {
-            let (store, counts): (String, Vec<(String, i64)>) = serde_json::from_str(request)?;
+            let (store, texts): (String, BTreeMap<String, String>) = serde_json::from_str(request)?;
+            let mut counts = BTreeMap::new();
             let mut insert = db.prepare("INSERT OR IGNORE INTO refill_objects
                 (object_store,object_id,reader_version,fact_kind,fact_key,line_count) VALUES (?,?,1,'line_count','',?)")?;
-            for (blob, count) in counts {
+            for (blob, text) in texts {
+                let count = i64::try_from(lines::line_count(&text.chars().collect::<Vec<_>>()))
+                    .map_err(|_| {
+                        WriteError::Refused("line count exceeds the SQLite limit".into())
+                    })?;
                 insert.execute(params![store, blob, count])?;
+                counts.insert(blob, count);
             }
+            return Ok(json!(counts));
         },
         "save-result" => {
             let values: [String; 3] = serde_json::from_str(request)?;
@@ -321,5 +329,5 @@ pub(super) fn write(db: &Connection, action: &str, request: &str) -> Result<(), 
         },
         _ => return Err(WriteError::Refused("unknown refill operation".into())),
     }
-    Ok(())
+    Ok(Value::Null)
 }

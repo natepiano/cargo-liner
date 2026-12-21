@@ -24,6 +24,8 @@ use crate::ledger_read::HeldSite;
 use crate::ledger_read::LedgerRevision;
 use crate::ledger_read::LedgerSnapshot;
 use crate::rule_snapshot::RuleSnapshot;
+use crate::stage_times;
+use crate::stage_times::Stage;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -63,60 +65,66 @@ impl TicketFollow {
             Some(path) => ApprovalSnapshot::read(path)?,
             None => ApprovalSnapshot::default(),
         };
-        let mut reader = FollowReader::new(&pins, approvals, built);
-        let mut grouped = Vec::with_capacity(sites.len());
-        for (index, site) in sites.into_iter().enumerate() {
-            let FindingLookup::Held(held) = site else {
-                return Err(format!("unknown held finding {}", self.ids[index]).into());
-            };
-            grouped.push((index, held));
-        }
-        grouped.sort_by(|(_, a), (_, b)| {
-            a.finding
-                .history
-                .anchor_commit()
-                .cmp(b.finding.history.anchor_commit())
-        });
-        let mut rows = vec![Value::Null; self.ids.len()];
-        let mut changes = Vec::new();
-        for (index, held) in grouped {
-            let id = &self.ids[index];
-            let (item, ()) = reader.prove(source, id, &held, &tip, |_| Ok(()))?;
-            let mut row = serde_json::to_value(Reading {
-                id,
-                anchor: &item.anchor,
-                answer: &item.answer,
-            })?;
-            if let FollowOutsideRefusal::Refused { proof } = &item.outside_refusal {
-                row["outside_rename"] = if self.outcomes_only {
-                    serde_json::to_value(proof.evidence_line())?
-                } else {
-                    serde_json::to_value(proof)?
+        stage_times::during!(Stage::Selection, || {
+            let mut reader = FollowReader::new(&pins, approvals, built);
+            let mut grouped = Vec::with_capacity(sites.len());
+            for (index, site) in sites.into_iter().enumerate() {
+                let FindingLookup::Held(held) = site else {
+                    return Err(format!("unknown held finding {}", self.ids[index]).into());
                 };
+                grouped.push((index, held));
             }
-            rows[index] = row;
-            if let Some(change) = change(id, &held, &item) {
-                changes.push((index, change));
+            grouped.sort_by(|(_, a), (_, b)| {
+                a.finding
+                    .history
+                    .anchor_commit()
+                    .cmp(b.finding.history.anchor_commit())
+            });
+            let mut rows = vec![Value::Null; self.ids.len()];
+            let mut changes = Vec::new();
+            for (index, held) in grouped {
+                let id = &self.ids[index];
+                let (item, ()) = reader.prove(source, id, &held, &tip, |_| Ok(()))?;
+                let mut row = serde_json::to_value(Reading {
+                    id,
+                    anchor: &item.anchor,
+                    answer: &item.answer,
+                })?;
+                if let FollowOutsideRefusal::Refused { proof } = &item.outside_refusal {
+                    row["outside_rename"] = if self.outcomes_only {
+                        serde_json::to_value(proof.evidence_line())?
+                    } else {
+                        serde_json::to_value(proof)?
+                    };
+                }
+                rows[index] = row;
+                if let Some(change) = change(id, &held, &item) {
+                    // The change invalidates the site in the memo key.
+                    source.discard_follow_memo(id);
+                    changes.push((index, change));
+                }
             }
-        }
-        changes.sort_by_key(|(index, _)| *index);
-        let mut moves = Vec::new();
-        let mut follows = Vec::new();
-        let mut renames = Vec::new();
-        let mut removals = Vec::new();
-        for (_, change) in changes {
-            match change {
-                Change::Move(row) => moves.push(row),
-                Change::Follow(row) => follows.push(row),
-                Change::Rename(row) => renames.push(row),
-                Change::Remove(id) => removals.push(id),
+            changes.sort_by_key(|(index, _)| *index);
+            let mut moves = Vec::new();
+            let mut follows = Vec::new();
+            let mut renames = Vec::new();
+            let mut removals = Vec::new();
+            for (_, change) in changes {
+                match change {
+                    Change::Move(row) => moves.push(row),
+                    Change::Follow(row) => follows.push(row),
+                    Change::Rename(row) => renames.push(row),
+                    Change::Remove(id) => removals.push(id),
+                }
             }
-        }
-        moves.extend(follows);
-        Ok(
-            json!({"observed":{"synced_tip":tip,"ledger_revision":revision},"findings":rows,
-            "moves":moves,"renames":renames,"removals":removals}),
-        )
+            moves.extend(follows);
+            stage_times::during!(Stage::Reply, || {
+                Ok(
+                    json!({"observed":{"synced_tip":tip,"ledger_revision":revision},"findings":rows,
+                    "moves":moves,"renames":renames,"removals":removals}),
+                )
+            })
+        })
     }
 }
 

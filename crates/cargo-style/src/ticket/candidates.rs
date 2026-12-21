@@ -84,7 +84,10 @@ impl Candidates {
                 previous,
             } => current.refresh(db, repo, &checkout, previous.as_ref())?,
         };
-        reply["revision"] = json!(revision);
+        // Older listing ledgers have no revision table.
+        if let LedgerRevision::Revision(number) = revision {
+            reply["revision"] = json!(number);
+        }
         Ok(reply)
     }
 }

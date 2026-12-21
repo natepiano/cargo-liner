@@ -26,7 +26,7 @@ pub(super) struct Ticket {
     base:                String,
     files:               String,
     pub(super) ids:      Vec<String>,
-    pub(super) revision: i64,
+    pub(super) revision: u64,
 }
 
 pub(super) fn ticket(db: &Connection, id: &str) -> Result<Ticket, Box<dyn Error>> {
@@ -45,7 +45,7 @@ pub(super) fn ticket(db: &Connection, id: &str) -> Result<Ticket, Box<dyn Error>
         base:     row.get(2)?,
         files:    row.get(3)?,
         ids:      serde_json::from_str(&row.get::<_, String>(4)?)?,
-        revision: row.get(5)?,
+        revision: row.get::<_, i64>(5)?.try_into()?,
     })
 }
 

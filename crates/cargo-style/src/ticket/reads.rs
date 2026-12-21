@@ -38,6 +38,8 @@ use crate::ledger_read::LedgerSnapshot;
 use crate::next::TicketFollow;
 use crate::request::NameWordClass;
 use crate::rule_snapshot::RuleSnapshot;
+use crate::stage_times;
+use crate::stage_times::Stage;
 
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
@@ -108,11 +110,22 @@ enum Request {
     },
 }
 
+pub(super) fn revision(db: &Connection) -> Result<u64, Box<dyn Error>> {
+    match LedgerRevision::read(db)? {
+        LedgerRevision::Revision(number) => Ok(number),
+        LedgerRevision::Absent => Err("the ledger has no revision".into()),
+    }
+}
+
 pub(super) fn requested(input: &str) -> Result<bool, serde_json::Error> {
     Ok(serde_json::from_str::<Value>(input)?
         .get("operation")
         .is_some())
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error("ledger changed during {0}")]
+pub(super) struct LedgerChanged(pub(super) &'static str);
 
 pub(super) fn read(
     ledger: &Path,
@@ -120,6 +133,15 @@ pub(super) fn read(
     action: &str,
     input: &str,
 ) -> Result<Value, Box<dyn Error>> {
+    match stage_times::record(|| decide(ledger, repo, action, input)) {
+        Err(error) if error.is::<LedgerChanged>() => {
+            Ok(json!({"status":"changed","message":error.to_string()}))
+        },
+        result => result,
+    }
+}
+
+fn decide(ledger: &Path, repo: &Path, action: &str, input: &str) -> Result<Value, Box<dyn Error>> {
     let request = serde_json::from_str(input)?;
     if matches!(request, Request::Reservation(_)) {
         select_search_locale();
@@ -139,8 +161,17 @@ pub(super) fn read(
         if action != "checkpoint" {
             return Err("ticket action does not match read operation".into());
         }
-        let proof = FindingRequest::rename_proofs(repo, ledger, ids, policy, commit)?;
-        return Ok(serde_json::to_value(proof)?);
+        let mut source = FindingSource::open(repo)?;
+        return LedgerSnapshot::read_projection(ledger, |db| {
+            let proof = FindingRequest::rename_proofs(
+                &mut source,
+                db,
+                ids.clone(),
+                policy.clone(),
+                commit.clone(),
+            )?;
+            Ok(serde_json::to_value(proof)?)
+        });
     }
     if let Request::FilesNaming {
         commit,
@@ -161,6 +192,17 @@ pub(super) fn read(
         // The writer checks the proposed identity against its own uncommitted rows.
         return test_files::from_members(repo, members, |_| Ok(true));
     }
+    stage_times::during!(Stage::Ledger, || read_snapshot(
+        ledger, repo, action, request
+    ))
+}
+
+fn read_snapshot(
+    ledger: &Path,
+    repo: &Path,
+    action: &str,
+    request: Request,
+) -> Result<Value, Box<dyn Error>> {
     let mut db = Connection::open_with_flags(ledger, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     db.busy_timeout(super::WRITE_TIMEOUT)?;
     let tx = db.transaction()?;
@@ -170,17 +212,17 @@ pub(super) fn read(
         },
         ("checkpoint", Request::Reservation(plan)) => plan.read(&tx, repo)?,
         ("checkpoint", Request::Candidates { decision }) => decision.read(&tx, repo)?,
-        ("checkpoint", Request::Build { decision }) => build::read(&tx, repo, ledger, decision)?,
+        ("checkpoint", Request::Build { decision }) => build::read(&tx, repo, decision)?,
         ("checkpoint", Request::RecheckMerged { policy }) => {
-            recheck::merged(&tx, repo, ledger, policy.as_deref())?
+            recheck::merged(&tx, repo, policy.as_deref())?
         },
         ("checkpoint", Request::ShareCheckpoint { ids }) => bulk::share(&tx, ids)?,
         ("checkpoint", Request::BindingRenames { id, paths, commit }) => {
-            json!({"revision":LedgerRevision::read(&tx)?,"renames":AppliedTickets::new(&tx,&commit).binding_renames(&id,&paths)?})
+            json!({"revision":revision(&tx)?,"renames":AppliedTickets::new(&tx,&commit).binding_renames(&id,&paths)?})
         },
-        ("checkpoint", Request::BulkRelease(request)) => request.read(&tx, repo, ledger, false)?,
+        ("checkpoint", Request::BulkRelease(request)) => request.read(&tx, repo, false)?,
         ("checkpoint", Request::TicketRefuse(request)) => {
-            request.release()?.read(&tx, repo, ledger, true)?
+            request.release()?.read(&tx, repo, true)?
         },
         ("checkpoint", Request::Withdrawal) => finding::withdrawal_plan(&tx, repo)?,
         ("checkpoint", Request::Fold { id }) => test_files::fold(&tx, repo, id.as_deref())?,

@@ -309,8 +309,8 @@ impl FindingRequest {
     }
 
     pub(crate) fn rename_proofs(
-        repo: &Path,
-        ledger: &Path,
+        source: &mut FindingSource<'_>,
+        db: &Connection,
         ids: Vec<String>,
         policy: Option<PathBuf>,
         commit: Option<String>,
@@ -322,14 +322,9 @@ impl FindingRequest {
             },
             None => RequestedRenameTarget::SyncedTip,
         };
-        FindingProof::RenameOnly.read(
-            repo,
-            ledger,
-            ids,
-            &policy,
-            RequestedBase::SyncedOnly,
-            target,
-        )
+        let target = target.resolve(source)?;
+        let snapshot = LedgerSnapshot::read_renames_in(db, &ids, &target)?;
+        rename_reply(source, ids, snapshot, &target, &policy)
     }
 
     pub(crate) fn answer(self) -> Result<(), FindingFailure> {
@@ -379,6 +374,24 @@ enum FindingProof {
     WithSite(SiteReader, ApprovalSnapshot),
 }
 
+fn rename_reply(
+    source: &mut FindingSource<'_>,
+    ids: Vec<String>,
+    snapshot: LedgerSnapshot<HeldRename, (), FindingSync>,
+    target: &RenameProofTarget,
+    policy: &PolicyInput,
+) -> Result<FindingReply, FindingFailure> {
+    let commit = target
+        .commit(snapshot.synced_tip.context(target)?)
+        .to_owned();
+    let mut renames = RenameProofReader::new(policy);
+    reply(FINDING_REPLY_SCHEMA, ids, snapshot, |id, finding| {
+        let anchor = FindingAnchor::prove(&finding.anchor, source)?;
+        let rename = renames.prove(&id, &finding, &anchor, &commit, source)?;
+        Ok(FindingAnswer::RenameOnly { id, anchor, rename })
+    })
+}
+
 impl FindingProof {
     fn read(
         self,
@@ -394,15 +407,7 @@ impl FindingProof {
         match self {
             Self::RenameOnly => {
                 let snapshot = LedgerSnapshot::read_renames(ledger, &ids, &target)?;
-                let commit = target
-                    .commit(snapshot.synced_tip.context(&target)?)
-                    .to_owned();
-                let mut renames = RenameProofReader::new(policy);
-                reply(FINDING_REPLY_SCHEMA, ids, snapshot, |id, finding| {
-                    let anchor = FindingAnchor::prove(&finding.anchor, &mut source)?;
-                    let rename = renames.prove(&id, &finding, &anchor, &commit, &mut source)?;
-                    Ok(FindingAnswer::RenameOnly { id, anchor, rename })
-                })
+                rename_reply(&mut source, ids, snapshot, &target, policy)
             },
             Self::Anchor => {
                 let snapshot = LedgerSnapshot::read_renames(ledger, &ids, &target)?;

@@ -131,10 +131,12 @@ impl FollowMemos {
         {
             return Err(Miss::GitChanged);
         }
-        source.keep_follow_memo(MemoUpdate::Store(FollowMemo {
-            tip: tip.to_owned(),
-            ..stored
-        }));
+        if stored.tip != tip {
+            source.keep_follow_memo(MemoUpdate::Store(FollowMemo {
+                tip: tip.to_owned(),
+                ..stored
+            }));
+        }
         Ok(Box::new(result))
     }
 
