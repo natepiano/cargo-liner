@@ -35,6 +35,21 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(json!(links))
         },
+        "decide-finding-origin" => {
+            let [id]: [String; 1] = serde_json::from_str(input)?;
+            let origin = db
+                .query_row(
+                    "SELECT checkpoint,base FROM main.tickets WHERE id=?",
+                    [id],
+                    |row| Ok([row.get::<_, String>(0)?, row.get(1)?]),
+                )
+                .optional()?;
+            Ok(json!(origin))
+        },
+        "decide-finding-row" => {
+            let [id]: [String; 1] = serde_json::from_str(input)?;
+            held_rows(db, HeldSelection::Identity(id))
+        },
         "decide-finding-hold" => hold(db, input),
         "decide-finding-newest" => newest(db, input),
         "decide-finding-remaining" | "decide-finding-decline" => decline(db, action, input),
@@ -129,6 +144,7 @@ fn cell(db: &Connection, input: &str) -> Result<Value, WriteError> {
 }
 
 pub(super) enum HeldSelection {
+    Identity(String),
     Proposal(String),
     Reservation(Vec<String>),
 }
@@ -136,6 +152,7 @@ pub(super) enum HeldSelection {
 // Keep the projection in HeldFindingRow order.
 pub(super) fn held_rows(db: &Connection, selection: HeldSelection) -> Result<Value, WriteError> {
     let (filter, key) = match selection {
+        HeldSelection::Identity(id) => ("WHERE h.finding_id=?", id),
         HeldSelection::Proposal(path) => (
             "WHERE h.proposal=? ORDER BY h.created_at,h.finding_id",
             path,
