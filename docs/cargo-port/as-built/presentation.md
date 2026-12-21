@@ -45,18 +45,12 @@ Its fallback is secondary text.
 Built-in theme constructors and shipped theme files must agree.
 Tests restore temporary themes through the `ThemeOverride` Drop fixture.
 
-## Finder and sccache
+## Finder
 
 `tui/finder/dispatch.rs` cuts the widest finder column first.
 Dir values use `render::cut_path_from_left` and a leading `…`.
 Selected Type cells use the selection foreground.
 Every shortened value has a visible cut mark.
-
-`tui/sccache/render.rs` measures the widest popup row and gives it equal side padding.
-Its selection reaches the right border and its scroll readout names the actual position.
-Reason rows use plain explanatory text.
-The popup chooses `PopupBorder::Thick` in both color modes.
-Other popups keep `PopupFrame`'s default border behavior.
 
 Settings paths wrap at slash boundaries inside the popup margin.
 Selected Settings rows use one readable foreground.

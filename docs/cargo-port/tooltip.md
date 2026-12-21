@@ -182,7 +182,7 @@ Resolution algorithm:
 ```rust
 let visible_tooltip_layers = if app.confirm().is_some() {
     VisibleTooltipLayers::only(cargo_port_tooltips::CONFIRM_LAYER)
-} else if app.overlays.is_finder_open() || app.overlays.is_sccache_open() {
+} else if app.overlays.is_finder_open() {
     VisibleTooltipLayers::only(TooltipLayer::APP_MODAL)
 } else if app.framework.overlay().is_some() {
     VisibleTooltipLayers::only(TooltipLayer::FRAMEWORK_OVERLAY)
@@ -452,7 +452,6 @@ Render paths needing sink coverage:
 - Keymap overlay render methods.
 - Global Shortcuts overlay render method.
 - Finder popup manual `PaneRenderCtx`.
-- Sccache popup renderer.
 - Confirm popup renderer.
 - Toast renderer. Active toast card blockers are mandatory even before toast tooltip payloads exist.
 - Status bar renderer after final slot layout.
@@ -713,7 +712,7 @@ Work:
 Tests:
 
 - base tiled tooltip appears after dwell.
-- Settings, Keymap, Finder, Sccache, and Confirm block tiled tooltips on blank modal space.
+- Settings, Keymap, Finder, and Confirm block tiled tooltips on blank modal space.
 - active toast cards block tiled tooltips over their full card, body, and close-button area.
 - popup blockers cover the outer rect including border, title row, and cleared padding.
 - modal-registered tooltip can resolve while that modal is active.

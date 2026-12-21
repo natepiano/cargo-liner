@@ -1,12 +1,9 @@
-//! Starting the grid: load its configuration, build the app, and run it
-//! under [`tui_pane::run_terminal`] with appearance changes, scans and
-//! sccache reads as the work the loop polls.
+//! Run the grid and poll the process scans and appearance changes.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::mpsc;
 use std::sync::mpsc::Receiver;
-use std::sync::mpsc::Sender;
 use std::time::Instant;
 
 use tui_pane::Appearance;
@@ -37,19 +34,9 @@ use crate::render::SummaryDiskSpace;
 use crate::root_scan::SharedCaptureDirectory;
 use crate::roster::MemorySharesChange;
 use crate::roster::RosterScanTime;
-use crate::sccache;
-use crate::sccache::SccacheServer;
-use crate::sccache::SccacheSummary;
 use crate::theme;
 
-/// One scan's account of the machine: the cargo commands running, and
-/// whether an sccache server is up behind them.
-///
-/// The two travel together because they are read together. Phase one
-/// already names every process to find the compilers under each cargo,
-/// and a running server is one more name in that same pass -- which is
-/// what makes the answer free, and what keeps the summary's stats read
-/// from having to start a server to discover whether one is running.
+/// The latest process scan.
 pub(crate) struct Scan {
     /// The native scan that supplied this test snapshot.
     #[cfg(test)]
@@ -58,8 +45,6 @@ pub(crate) struct Scan {
     pub(crate) groups:               Vec<CargoGroup>,
     /// Compiler memory published beside the cargo rows.
     pub(crate) memory_shares:        CompileMemoryShares,
-    /// Whether a process named [`crate::constants::SCCACHE_BINARY`] was among them.
-    pub(crate) sccache:              SccacheServer,
     /// Available disk bytes read with this census.
     pub(crate) free_disk_space:      FreeDiskSpace,
     /// Settings reads these observations without reopening any capture path.
@@ -166,36 +151,25 @@ fn run_with_scanner(
     })
 }
 
-/// What the loop folds in on every pass besides input: the process
-/// scans, the sccache reads, the favorites overlay's removal fade, the
-/// roster's fades, the grid's motion and the attract screen's frames.
+/// The terminal loop checks scans, appearance changes and animation deadlines.
 struct Workers {
     /// System appearance changes waiting to be applied on the terminal thread.
-    appearances:     Receiver<Appearance>,
+    appearances: Receiver<Appearance>,
     /// Process scans from the census worker.
-    scans:           Receiver<Scan>,
-    /// Each due read runs on a worker of its own and replies here, so a
-    /// server that has wedged parks that one thread rather than the loop.
-    sccache_reads:   Sender<SccacheSummary>,
-    /// Where those reads reply.
-    sccache_replies: Receiver<SccacheSummary>,
+    scans:       Receiver<Scan>,
     /// PTY regressions settle motion so their assertions wait on data, not presentation time.
-    grid_motion:     GridMotion,
+    grid_motion: GridMotion,
 }
 
 impl Workers {
-    /// Hold the watcher channels, with a fresh channel for the sccache reads.
-    fn new(
+    const fn new(
         scans: Receiver<Scan>,
         appearances: Receiver<Appearance>,
         grid_motion: GridMotion,
     ) -> Self {
-        let (sccache_reads, sccache_replies) = mpsc::channel();
         Self {
             appearances,
             scans,
-            sccache_reads,
-            sccache_replies,
             grid_motion,
         }
     }
@@ -210,7 +184,7 @@ impl PollWork<App> for Workers {
         dirty |= drain_appearances(app, &self.appearances);
         // Discard scans while paused. The first accepted scan after resume is current.
         if app.updates == Updates::Paused {
-            discard_scans(&self.scans, &self.sccache_replies);
+            discard_scans(&self.scans);
         } else {
             let display_time = app.sample_display_time(now);
             let scan_time = RosterScanTime {
@@ -220,15 +194,6 @@ impl PollWork<App> for Workers {
             if drain_scans(app, &self.scans, scan_time) {
                 dirty = true;
             }
-            // The scan above is what says whether a server is up, so
-            // the read is claimed after it rather than before: on the
-            // first pass that ordering is the difference between the
-            // border filling in straight away and waiting out an
-            // interval for the next tick.
-            if drain_sccache(app, &self.sccache_replies) {
-                dirty = true;
-            }
-            sccache::refresh_if_due(&mut app.sccache, &self.sccache_reads, now);
             // A finished row walks its grey toward the ground it is
             // drawn on for the configured spell and then goes, taking
             // its cell with it. Nothing external announces either the
@@ -276,11 +241,7 @@ fn drain_appearances(app: &mut App, appearances: &Receiver<Appearance>) -> bool 
     true
 }
 
-/// Empty the worker channels while keeping the displayed observations.
-fn discard_scans(scans: &Receiver<Scan>, sccache_replies: &Receiver<SccacheSummary>) {
-    while scans.try_recv().is_ok() {}
-    while sccache_replies.try_recv().is_ok() {}
-}
+fn discard_scans(scans: &Receiver<Scan>) { while scans.try_recv().is_ok() {} }
 
 /// Take the newest process scan, reporting whether it changed anything.
 ///
@@ -294,7 +255,6 @@ fn drain_scans(app: &mut App, scans: &Receiver<Scan>, scan_time: RosterScanTime)
     let Some(scan) = latest else {
         return false;
     };
-    app.sccache.observe_server(scan.sccache);
     let memory_changed = app.roster.observe_memory_shares(scan.memory_shares);
     let disk_changed =
         SummaryDiskSpace::from(app.free_disk_space) != SummaryDiskSpace::from(scan.free_disk_space);
@@ -311,18 +271,6 @@ fn drain_scans(app: &mut App, scans: &Receiver<Scan>, scan_time: RosterScanTime)
         || memory_changed == MemorySharesChange::Changed
 }
 
-/// Take whatever the sccache workers have replied, reporting whether the
-/// summary's border changed.
-///
-/// Only the newest matters, for the same reason a scan's does.
-fn drain_sccache(app: &mut App, replies: &Receiver<SccacheSummary>) -> bool {
-    let mut latest: Option<SccacheSummary> = None;
-    while let Ok(summary) = replies.try_recv() {
-        latest = Some(summary);
-    }
-    latest.is_some_and(|summary| sccache::apply(&mut app.sccache, summary))
-}
-
 #[cfg(test)]
 #[expect(
     clippy::expect_used,
@@ -330,6 +278,7 @@ fn drain_sccache(app: &mut App, replies: &Receiver<SccacheSummary>) -> bool {
 )]
 mod tests {
     use std::fs;
+    use std::sync::mpsc::Sender;
     use std::time::Duration;
 
     use crossterm::event::KeyCode;
@@ -389,7 +338,6 @@ mod tests {
     use crate::progress::capture_roots::AccountName;
     use crate::progress::capture_roots::CaptureRoots;
     use crate::registration::WorkingDirectoryIdentity;
-    use crate::sccache::SccacheServer;
     use crate::settings::AssociationSelection;
     use crate::settings::CaptureAssociation;
 
@@ -449,7 +397,6 @@ fraying = "leading"
                 free_disk_space:      FreeDiskSpace::Unavailable,
                 cpu_scan_publication: CpuScanPublication::Unobserved,
                 groups:               Vec::new(),
-                sccache:              SccacheServer::Stopped,
                 root_status:          capture.root_status,
                 shared_directory:     capture.shared_directory,
             })
@@ -564,7 +511,6 @@ fraying = "leading"
                         rest:     Vec::new(),
                         ancestry: crate::census::scan::AncestryWalk::Ended(Vec::new()),
                     }],
-                    sccache:              SccacheServer::Stopped,
                     root_status:          Vec::new(),
                     shared_directory:     crate::root_scan::SharedCaptureDirectory::default(),
                 })
@@ -607,7 +553,6 @@ fraying = "leading"
                     free_disk_space,
                     cpu_scan_publication: CpuScanPublication::Unobserved,
                     groups: Vec::new(),
-                    sccache: SccacheServer::Stopped,
                     root_status: app.root_status.clone(),
                     shared_directory: app.shared_directory.clone(),
                 })
@@ -677,7 +622,6 @@ fraying = "leading"
                     free_disk_space,
                     cpu_scan_publication: CpuScanPublication::Unobserved,
                     groups: vec![group],
-                    sccache: SccacheServer::Stopped,
                     root_status: self.app.root_status.clone(),
                     shared_directory: self.app.shared_directory.clone(),
                 })
@@ -934,7 +878,6 @@ fraying = "leading"
                     free_disk_space,
                     cpu_scan_publication: CpuScanPublication::Unobserved,
                     groups: Vec::new(),
-                    sccache: SccacheServer::Stopped,
                     root_status: app.root_status.clone(),
                     shared_directory: app.shared_directory.clone(),
                 })
@@ -985,7 +928,6 @@ fraying = "leading"
                         rest:     Vec::new(),
                         ancestry: crate::census::scan::AncestryWalk::Ended(Vec::new()),
                     }],
-                    sccache:              SccacheServer::Stopped,
                     root_status:          Vec::new(),
                     shared_directory:     crate::root_scan::SharedCaptureDirectory::default(),
                 })
@@ -1172,7 +1114,6 @@ fraying = "leading"
                     rest:     Vec::new(),
                     ancestry: crate::census::scan::AncestryWalk::Ended(Vec::new()),
                 }],
-                sccache:              SccacheServer::Stopped,
                 root_status:          capture.root_status,
                 shared_directory:     capture.shared_directory,
             })

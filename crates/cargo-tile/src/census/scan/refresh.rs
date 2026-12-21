@@ -442,7 +442,6 @@ impl ScanWorker {
             #[cfg(test)]
             cpu_scan_publication: attributed.cpu_scan_publication,
             memory_shares: attributed.memory_shares,
-            sccache: census.sccache(),
             free_disk_space: FreeDiskSpace::read(Path::new(".")),
             groups,
             root_status: capture.root_status,

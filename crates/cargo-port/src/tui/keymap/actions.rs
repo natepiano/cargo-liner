@@ -61,10 +61,3 @@ tui_pane::action_enum! {
 pub(super) fn action_toml_key<A: Action>(action: A) -> &'static str { action.toml_key() }
 
 pub(super) fn action_from_toml_key<A: Action>(key: &str) -> Option<A> { A::from_toml_key(key) }
-
-tui_pane::action_enum! {
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub enum SccacheAction {
-        Cancel => ("cancel", "close", "Close sccache stats");
-    }
-}

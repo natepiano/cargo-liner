@@ -428,7 +428,6 @@ mod prepared_tables_tests {
     use crate::render::tests::CONTINUATION_PROBES;
     use crate::render::tests::TABLE_COLUMN_SOLVES;
     use crate::render::tests::TABLE_LAYOUT_PREPARATIONS;
-    use crate::sccache::SccacheStats;
 
     #[test]
     fn disk_labels_use_whole_gibibytes_from_ten_and_tenths_below() -> Result<(), &'static str> {
@@ -451,7 +450,6 @@ mod prepared_tables_tests {
     #[test]
     fn disk_text_changes_reuse_table_preparation_and_update_only_the_foot() {
         let mut roster = tests::memory_roster(&[(4100, Measurement::Reading(BYTES_PER_GIBIBYTE))]);
-        let stats = SccacheStats::new();
         let mut preparation = PreparedTables::default();
         let mut previous: Option<PreparedPaneFrame> = None;
         for (bytes, expected) in [
@@ -486,7 +484,7 @@ mod prepared_tables_tests {
                     bytes == BYTES_PER_GIBIBYTE + 1
                 );
             }
-            let cells = render::Cells::from_prepared(prepared.clone(), &stats);
+            let cells = render::Cells::from_prepared(prepared.clone());
             assert_eq!(tests::summary_foot_text(cells.summary_foot()), expected);
             let (_, buffer) = tests::settled_buffer_with_cells(&cells, Rect::new(0, 0, 160, 40));
             assert!(

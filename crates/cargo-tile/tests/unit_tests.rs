@@ -41,8 +41,6 @@ mod render;
 mod root_scan;
 #[path = "../src/roster.rs"]
 mod roster;
-#[path = "../src/sccache.rs"]
-mod sccache;
 #[path = "../src/settings.rs"]
 mod settings;
 #[path = "../src/shim_registration/mod.rs"]

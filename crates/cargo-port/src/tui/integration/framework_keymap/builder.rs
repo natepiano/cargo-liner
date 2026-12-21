@@ -15,7 +15,6 @@ use super::LangPane;
 use super::OutputPane;
 use super::OwnerRepo;
 use super::PackagePane;
-use super::SccachePane;
 use super::TrackedItemKey;
 use super::lints_pane::LintsPane;
 use super::project_list_pane::ProjectListPane;
@@ -60,8 +59,6 @@ pub fn build_framework_keymap(
         .register::<OutputPane>(OutputPane)
         .register_copy_selection::<OutputPane>()
         .register::<FinderPane>(FinderPane)
-        .register::<SccachePane>(SccachePane)
-        .register_copy_selection::<SccachePane>()
         .build_into(framework)
 }
 
@@ -113,17 +110,17 @@ mod tests {
         clippy::expect_used,
         reason = "tests should panic on unexpected values"
     )]
-    fn sccache_scope_template_bar_and_conflicts_use_the_registered_keymap() {
+    fn output_scope_template_bar_and_conflicts_use_the_registered_keymap() {
         let mut app = test_support::make_app(&[]);
         let keymap = build_framework_keymap(
             Keymap::builder().vim_mode(VimMode::Disabled),
             &mut app.framework,
         )
         .expect("default keymap");
-        let slots = keymap.render_app_pane_bar_slots(AppPaneId::Sccache, &app);
-        assert_eq!(slots.len(), 1);
-        assert_eq!(slots[0].label, "close");
-        assert_eq!(slots[0].key.display_short(), "Esc");
+        let slots = keymap.render_app_pane_bar_slots(AppPaneId::Output, &app);
+        assert_eq!(slots.len(), 2);
+        assert_eq!(slots[1].label, "close");
+        assert_eq!(slots[1].key.display_short(), "Esc");
         let toml = tui_pane::keymap_toml(&app, &keymap);
         assert_eq!(
             toml,
@@ -131,7 +128,7 @@ mod tests {
         );
         let directory = tempfile::tempdir().expect("fixture directory");
         let path = directory.path().join("keymap.toml");
-        std::fs::write(&path, "[sccache]\ncancel = \"down\"").expect("write cross-scope fixture");
+        std::fs::write(&path, "[output]\ncancel = \"down\"").expect("write cross-scope fixture");
         let builder = Keymap::builder()
             .vim_mode(VimMode::Disabled)
             .load_toml(path.clone())
@@ -140,7 +137,7 @@ mod tests {
             .expect("cross-scope overlap allowed");
         assert_eq!(
             cross_scope
-                .key_for_toml_key(AppPaneId::Sccache, "cancel")
+                .key_for_toml_key(AppPaneId::Output, "cancel")
                 .expect("cancel")
                 .display_short(),
             "↓"

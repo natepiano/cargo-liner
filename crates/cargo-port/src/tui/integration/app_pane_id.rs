@@ -14,7 +14,6 @@ pub enum AppPaneId {
     CiRuns,
     Output,
     Finder,
-    Sccache,
 }
 
 impl AppPaneId {
@@ -34,7 +33,6 @@ impl AppPaneId {
             Self::CiRuns => PaneId::CiRuns,
             Self::Output => PaneId::Output,
             Self::Finder => PaneId::Finder,
-            Self::Sccache => PaneId::Sccache,
         }
     }
 
@@ -50,7 +48,6 @@ impl AppPaneId {
             PaneId::CiRuns => Some(Self::CiRuns),
             PaneId::Output => Some(Self::Output),
             PaneId::Finder => Some(Self::Finder),
-            PaneId::Sccache => Some(Self::Sccache),
             PaneId::Settings | PaneId::Keymap | PaneId::Toasts => None,
         }
     }
@@ -68,7 +65,6 @@ mod tests {
             (AppPaneId::Git, PaneId::Git),
             (AppPaneId::Output, PaneId::Output),
             (AppPaneId::Finder, PaneId::Finder),
-            (AppPaneId::Sccache, PaneId::Sccache),
         ] {
             assert_eq!(app_pane_id.to_legacy(), legacy);
             assert_eq!(AppPaneId::from_legacy(legacy), Some(app_pane_id));

@@ -10,7 +10,6 @@ use tui_pane::PaneFocusState;
 
 use crate::project::RootItem;
 use crate::project::Visibility;
-use crate::sccache::StatsResult;
 use crate::tui::panes::DescriptionState;
 use crate::tui::panes::GitData;
 use crate::tui::panes::PackageContent;
@@ -251,12 +250,7 @@ fn no_color_focus_uses_heavy_borders_and_one_active_selection() -> anyhow::Resul
             .contains(ratatui::style::Modifier::REVERSED)
     );
     app.set_focus_to_pane(PaneId::ProjectList);
-    app.overlays.open_sccache();
-    let request = app.overlays.sccache_pane.start_loading();
-    app.overlays.sccache_pane.apply_result(
-        request,
-        StatsResult::Ready(vec!["Cache hits  7".to_string()]),
-    );
+    app.overlays.open_finder();
     terminal.draw(|frame| render::ui(frame, &mut app))?;
     assert!(
         !terminal.backend().buffer()[selected]
@@ -333,38 +327,5 @@ fn selected_description_reverses_every_inner_cell_without_color() -> anyhow::Res
             );
         }
     }
-    Ok(())
-}
-
-#[test]
-fn sccache_popup_has_a_focused_border_without_color() -> anyhow::Result<()> {
-    const TEST: &str = "sccache_popup_has_a_focused_border_without_color";
-    if std::env::var_os(CHILD_ENV).is_none() {
-        let module = module_path!()
-            .split_once("::")
-            .context("the test module path")?
-            .1;
-        let output = Command::new(std::env::current_exe()?)
-            .args(["--exact", &format!("{module}::{TEST}")])
-            .env(CHILD_ENV, "1")
-            .env("NO_COLOR", "1")
-            .output()?;
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stdout)
-        );
-        return Ok(());
-    }
-    let mut app = test_support::stats_app(vec!["Cache hits  7".to_string()]);
-    app.framework.color_mode = ColorMode::NoColor;
-    let buffer = test_support::draw_stats(&mut app, TERMINAL_HEIGHT)?;
-    let inner = app.overlays.sccache_pane.viewport.content_area();
-    assert_eq!(buffer[(inner.x - 1, inner.y)].symbol(), "┃");
-    assert!(
-        buffer[(inner.x - 1, inner.y)]
-            .modifier
-            .contains(ratatui::style::Modifier::BOLD)
-    );
     Ok(())
 }
