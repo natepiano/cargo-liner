@@ -105,7 +105,6 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
                 .collect::<Vec<_>>();
             Ok(json!(indices))
         },
-        "decide-finding-withdrawal" => withdrawal(input),
         "decide-finding-decline-cells" => decline_cells(db, input),
         "decide-finding-newest" => newest(db, input),
         "decide-finding-decline" => decline(db, input),
@@ -481,24 +480,6 @@ fn site_keys(input: &str) -> Result<Value, WriteError> {
     Ok(site.keys(""))
 }
 
-fn withdrawal(input: &str) -> Result<Value, WriteError> {
-    let (body, unfolded, duplicate, gone, proposal): (i64, String, String, String, String) =
-        serde_json::from_str(input)?;
-    Ok(json!(if body != 0 {
-        "body"
-    } else if !unfolded.is_empty() {
-        "unfolded"
-    } else if !duplicate.is_empty() {
-        "duplicate"
-    } else if !gone.is_empty() {
-        "gone"
-    } else if !proposal.is_empty() {
-        "exception"
-    } else {
-        "judged"
-    }))
-}
-
 fn hold(db: &Connection, input: &str) -> Result<Value, WriteError> {
     let (ids, site, ticket): ([String; 2], HoldSite, String) = serde_json::from_str(input)?;
     let anchor = db
@@ -607,7 +588,14 @@ pub(super) fn held_rows(db: &Connection, selection: HeldSelection) -> Result<Val
     };
     let mut query = db.prepare(&format!("SELECT json_array(h.finding_id,h.rule,h.path,h.line,h.text,h.kind,h.before,h.after,h.rule_blob,h.ticket,h.state,h.proposal,
  h.build_ticket,h.withdrawn_by,h.person_read_by,h.duplicate_of,h.unwaived_by,h.followed_from,h.followed_from_line,h.followed_at,h.declaration_gone_at,h.waive_provenance,h.waived_by,
- coalesce(w.rule_blob,''),coalesce(r.name,''),coalesce(r.line,0),coalesce(r.text,''),coalesce(r.kind,''),coalesce(r.reason,''),coalesce(t.state,''),w.finding_id IS NOT NULL,coalesce(u.unfolded_at,''))
+ coalesce(w.rule_blob,''),coalesce(r.name,''),coalesce(r.line,0),coalesce(r.text,''),coalesce(r.kind,''),coalesce(r.reason,''),coalesce(t.state,''),
+ CASE WHEN h.state!='withdrawn' THEN w.finding_id IS NOT NULL
+      WHEN w.finding_id IS NOT NULL THEN 'body'
+      WHEN u.unfolded_at!='' THEN 'unfolded'
+      WHEN h.duplicate_of!='' THEN 'duplicate'
+      WHEN h.declaration_gone_at!='' THEN 'gone'
+      WHEN h.proposal!='' THEN 'exception'
+      ELSE 'judged' END,coalesce(u.unfolded_at,''))
  FROM held_findings h LEFT JOIN rule_body_withdrawals w ON w.finding_id=h.finding_id LEFT JOIN fold_withdrawals u ON u.finding_id=h.finding_id
  LEFT JOIN rename_dispositions r ON r.finding_id=h.finding_id LEFT JOIN tickets t ON t.id=h.ticket {filter}"))?;
     let mut rows = if query.parameter_count() == 0 {
