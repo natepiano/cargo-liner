@@ -13,6 +13,7 @@ mod held;
 mod listing;
 mod maintenance;
 mod merge;
+mod proof_rows;
 mod publication;
 mod quiet;
 mod reads;

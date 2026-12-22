@@ -46,6 +46,9 @@ mod paths;
 mod peers;
 mod pins;
 mod pipeline;
+mod proof_inputs;
+#[path = "../proof_rows.rs"]
+mod proof_rows;
 #[path = "../publication.rs"]
 mod publication;
 mod publication_check;
@@ -109,6 +112,8 @@ fn write(context: &Context<'_>) -> rusqlite::Result<String> {
     let connection = unsafe { context.get_connection()? };
     if action.starts_with("decide-") {
         let decision = match action.as_str() {
+            "decide-proof-rows" => proof_inputs::read(&connection, &request),
+            "decide-proof-share" => proof_inputs::share(&connection, &request),
             "decide-shared" => status::read(&connection, &request),
             _ => decisions::decide(&connection, &action, &request),
         };
