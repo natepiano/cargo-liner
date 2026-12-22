@@ -59,6 +59,32 @@ fn edges(request: &str) -> Result<Value, WriteError> {
 
 pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     match action {
+        "decide-search-maintain" => {
+            let (enabled, locked, depth): (bool, bool, usize) = serde_json::from_str(request)?;
+            Ok(json!(enabled && !locked && depth == 0))
+        },
+        "decide-search-identity" => {
+            let ([finding, path, kind, before, after, inputs], locale): ([String; 6], [String; 3]) =
+                serde_json::from_str(request)?;
+            let mut query = db.prepare(
+                "SELECT path FROM finding_needs WHERE finding_id=?1
+                UNION SELECT path FROM blocked_finding_needs WHERE finding_id=?1 ORDER BY path",
+            )?;
+            let paths = query.query_map([finding], |row| row.get::<_, String>(0))?;
+            let needs = paths.collect::<Result<Vec<_>, _>>()?;
+            Ok(json!([path, kind, before, after, needs, inputs, locale]))
+        },
+        "lookup-footprint-dependencies" => {
+            let [objects]: [Vec<(String, bool)>; 1] = serde_json::from_str(request)?;
+            if objects.iter().any(|(_, available)| !available) {
+                return Ok(Value::Null);
+            }
+            Ok(json!(objects.into_iter().map(|(id, _)| id).collect::<BTreeSet<_>>()))
+        },
+        "lookup-footprint-valid" => {
+            let (available, approvals): (bool, Vec<[bool; 2]>) = serde_json::from_str(request)?;
+            Ok(json!(available && approvals.iter().all(|[old, new]| old == new)))
+        },
         "lookup-footprint-edges" => edges(request),
         "lookup-footprint-paths" => {
             let (finding, computed): (String, Vec<String>) = serde_json::from_str(request)?;
@@ -84,13 +110,22 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
             let objects = query.query_map([catalog], |row| row.get::<_, String>(0))?;
             Ok(json!(objects.collect::<Result<Vec<_>, _>>()?))
         },
-        "lookup-footprint" => {
+        "lookup-footprint" | "lookup-footprint-follow-outcome" => {
             let key: [String; 2] = serde_json::from_str(request)?;
+            // The stored proofs use the original Python type names.
+            let projection = if action == "lookup-footprint-follow-outcome" {
+                "CASE json_extract(r.result,'$.tuple[0].type')
+                 WHEN 'scripts.style.style_ledger.DeclarationInPlace' THEN 'in_place'
+                 WHEN 'scripts.style.style_ledger.DeclarationNotRead' THEN 'not_read'
+                 ELSE json_extract(r.result,'$.tuple[0]') END"
+            } else {
+                "r.result"
+            };
             let proof = db
                 .query_row(
-                    "SELECT r.result,f.objects,f.approvals FROM refill_findings f
+                    &format!("SELECT {projection},f.objects,f.approvals FROM refill_findings f
                 JOIN refill_finding_results r ON r.digest=f.result
-                WHERE f.consumer_key=? AND f.input_identity=? AND f.dirty_version=0",
+                WHERE f.consumer_key=? AND f.input_identity=? AND f.dirty_version=0"),
                     key,
                     |row| Ok([row.get::<_, String>(0)?, row.get(1)?, row.get(2)?]),
                 )
