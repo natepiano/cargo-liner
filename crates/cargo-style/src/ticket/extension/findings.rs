@@ -120,19 +120,18 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
                 HashMap<String, (String, HashMap<String, String>)>,
             ) = serde_json::from_str(input)?;
             for (id, name, pin) in rows {
-                let args = serde_json::to_string(&[&id])?;
-                waiver(db, "decide-finding-unwaive", &args)?;
+                let args = std::slice::from_ref(&id);
+                waiver(db, "decide-finding-unwaive", args)?;
                 let base = name.strip_suffix("#uncovered").unwrap_or(&name);
                 let valid = if let Some((current, identities)) = history.get(base) {
-                    let request = serde_json::to_string(&(pin, "", current, identities))?;
-                    super::schema::decide(db, "decide-rule-pin", &request)? == true
+                    super::schema::pin_matches(&pin, current, identities)
                 } else {
                     false
                 };
                 if !valid {
                     return Err(Refused(format!("{id}: rule changed since judged")));
                 }
-                waiver(db, "decide-finding-release", &args)?;
+                waiver(db, "decide-finding-release", args)?;
             }
             Ok(Value::Null)
         },
@@ -170,7 +169,9 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
         "decide-finding-replace"
         | "decide-finding-waive"
         | "decide-finding-unwaive"
-        | "decide-finding-release" => waiver(db, action, input),
+        | "decide-finding-release" => {
+            waiver(db, action, &serde_json::from_str::<Vec<String>>(input)?)
+        },
         "decide-finding-inputs" => holding_inputs(db, input),
         "decide-finding-cell" => cell(db, input),
         "decide-finding-live" => {
@@ -918,13 +919,12 @@ fn decline(db: &Connection, input: &str) -> Result<Value, WriteError> {
     Ok(json!({"findings": findings, "judgments": judgments, "remaining": remaining}))
 }
 
-fn waiver(db: &Connection, action: &str, input: &str) -> Result<Value, WriteError> {
-    let args: Vec<String> = serde_json::from_str(input)?;
+fn waiver(db: &Connection, action: &str, args: &[String]) -> Result<Value, WriteError> {
     let Some(id) = args.first() else {
         return Err(Refused("missing finding".into()));
     };
     let (state,ticket,build,provenance)=db.query_row("SELECT state,ticket,build_ticket,waive_provenance FROM held_findings WHERE finding_id=?",[id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?))).optional()?.ok_or_else(||Refused(format!("unknown held finding {id}")))?;
-    match (action, args.as_slice()) {
+    match (action, args) {
         ("decide-finding-waive", [_, actor, by]) => {
             if actor == "unit" && by != &ticket {
                 return Err(Refused(format!(

@@ -7,6 +7,7 @@ use serde_json::Value;
 use serde_json::json;
 
 use super::paths;
+use super::schema::RuleCatalog;
 use super::store::WriteError;
 use super::store::WriteError::Refused;
 
@@ -81,21 +82,23 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
             ));
         },
         "decide-record-components" => {
-            let (names, catalog, metadata): (Vec<String>, Value, Vec<(String, String, bool)>) =
-                serde_json::from_str(input)?;
+            let (names, catalog, metadata): (
+                Vec<String>,
+                RuleCatalog,
+                Vec<(String, String, bool)>,
+            ) = serde_json::from_str(input)?;
             let mut refresh = false;
             let mut components = Vec::new();
             for name in names {
-                let selected = match component(db, &name, &catalog) {
+                let (index, tier) = match catalog.select(&name, true) {
                     Ok(selected) => selected,
                     Err(Refused(_)) => continue,
                     Err(error) => return Err(error),
                 };
-                let (index, tier): (usize, String) = serde_json::from_value(selected)?;
                 let (scope, reach, has) = metadata
                     .get(index)
                     .ok_or_else(|| Refused(format!("{name}: missing rule metadata")))?;
-                let listed = super::candidates::listed(&tier, *has);
+                let listed = super::candidates::listed(tier, *has);
                 refresh |= listed;
                 components.push(json!([name, tier, scope, reach, listed]));
             }
@@ -187,12 +190,12 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
             return Ok(Value::Null);
         },
         "decide-record-rules" => {
-            let (names, catalog): (Vec<String>, Value) = serde_json::from_str(input)?;
+            let (names, catalog): (Vec<String>, RuleCatalog) = serde_json::from_str(input)?;
             let mut selected = Vec::new();
             for name in names {
-                selected.push(component(db, &name, &catalog)?);
+                selected.push(catalog.select(&name, true)?);
             }
-            return Ok(Value::Array(selected));
+            return Ok(json!(selected));
         },
         "decide-record-pins" => {
             let [pins]: [Vec<(String, String, String)>; 1] = serde_json::from_str(input)?;
@@ -285,11 +288,6 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
         },
         _ => Err(Refused("unknown record decision".into())),
     }
-}
-
-fn component(db: &Connection, name: &str, catalog: &Value) -> Result<Value, WriteError> {
-    let request = serde_json::to_string(&(name, true, catalog))?;
-    super::schema::decide(db, "decide-rule-select", &request)
 }
 
 fn yielded(db: &Connection, ticket: &str, path: &str) -> rusqlite::Result<bool> {

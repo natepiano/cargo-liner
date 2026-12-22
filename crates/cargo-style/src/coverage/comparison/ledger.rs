@@ -11,6 +11,12 @@ use super::WriteError;
 type Entry = (String, String, String);
 type Row = (String, String);
 
+pub(crate) fn pin_matches(pin: &str, target: &str, identities: &HashMap<String, String>) -> bool {
+    identities
+        .get(pin)
+        .is_some_and(|id| !id.is_empty() && Some(id) == identities.get(target))
+}
+
 pub(super) fn decide(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     match action {
         "decide-rule-pin" => {
@@ -21,9 +27,7 @@ pub(super) fn decide(db: &Connection, action: &str, request: &str) -> Result<Val
                 HashMap<String, String>,
             ) = serde_json::from_str(request)?;
             let target = if other.is_empty() { current } else { other };
-            Ok(json!(identities.get(&pin).is_some_and(
-                |id| !id.is_empty() && Some(id) == identities.get(&target)
-            )))
+            Ok(json!(pin_matches(&pin, &target, &identities)))
         },
         "decide-rule-missing" => {
             let [status]: [i32; 1] = serde_json::from_str(request)?;
