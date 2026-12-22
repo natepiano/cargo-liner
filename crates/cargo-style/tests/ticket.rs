@@ -18,7 +18,6 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Output;
 use std::time::Duration;
-use std::time::Instant;
 
 use cargo_berth_test_support::FixtureCommand;
 use cargo_berth_test_support::fixture_output_with_deadline;
@@ -188,9 +187,7 @@ fn ticket_writer_uses_the_callers_savepoint() -> TestResult<()> {
             "--target-dir",
         ])
         .arg(extension_target());
-    let start = Instant::now();
     let build_output = fixture_output_with_deadline(&mut build, Duration::from_secs(180))?;
-    eprintln!("extension build took {:?}", start.elapsed());
     assert!(
         build_output.status.success(),
         "{}",
@@ -210,9 +207,7 @@ fn ticket_writer_uses_the_callers_savepoint() -> TestResult<()> {
         .arg(&database)
         .arg(draft().to_string())
         .env("PYTHONDONTWRITEBYTECODE", "1");
-    let start = Instant::now();
     let installed = fixture_output_with_deadline(&mut install, Duration::from_secs(60))?;
-    eprintln!("installer took {:?}", start.elapsed());
     println!("{}", String::from_utf8_lossy(&installed.stdout));
     assert!(
         installed.status.success(),
@@ -229,10 +224,7 @@ fn ticket_writer_uses_the_callers_savepoint() -> TestResult<()> {
         .arg(root.path().join("cargo/bin").join(filename))
         .arg(database)
         .arg(draft().to_string());
-    let start = Instant::now();
     let output = fixture_output_with_deadline(&mut python, Duration::from_secs(120))?;
-    eprintln!("host proof took {:?}", start.elapsed());
-    eprintln!("{}", String::from_utf8_lossy(&output.stderr));
     assert!(
         output.status.success(),
         "{}",
@@ -250,9 +242,7 @@ fn check_extension_format() -> TestResult<()> {
         "--check",
         "src/ticket/extension/extension.rs",
     ]);
-    let start = Instant::now();
     let formatted = format.output()?;
-    eprintln!("format took {:?}", start.elapsed());
     assert!(
         formatted.status.success(),
         "{}{}",
@@ -278,9 +268,7 @@ fn ticket_extension_clippy() -> TestResult<()> {
         ])
         .arg(extension_target())
         .args(["--", "-D", "warnings"]);
-    let start = Instant::now();
     let checked = fixture_output_with_deadline(&mut lint, Duration::from_secs(180))?;
-    eprintln!("extension lint took {:?}", start.elapsed());
     assert!(
         checked.status.success(),
         "{}",
@@ -699,7 +687,7 @@ if __name__ == "__main__":
     else:
         print(f"Python {sys.version.split()[0]} at {sys.executable}, SQLite {sqlite3.sqlite_version}", flush=True)
         SharedConnectionTests.extension = extension
-        unittest.main(verbosity=2)
+        unittest.main()
 
 "#;
 
