@@ -18,6 +18,20 @@ use std::collections::BTreeSet;
 
 pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value, WriteError> {
     match action {
+        "decide-finding-reopen-check" => {
+            let (state, read): (String, bool) = serde_json::from_str(input)?;
+            Ok(json!(state == "built" && !read))
+        },
+        "decide-finding-reopen-hint" => {
+            let (proof, tip, proposal): (String, String, String) = serde_json::from_str(input)?;
+            if proof == "not_applied" {
+                Ok(json!(format!(
+                    "built, but not in the code at {tip:.7}: run style_proposals.py reopen --all (issue {proposal})"
+                )))
+            } else {
+                Ok(Value::Null)
+            }
+        },
         "decide-finding-recheck" => {
             let mut query = db.prepare(
                 "SELECT h.finding_id FROM main.held_findings h JOIN main.tickets t ON t.id=h.build_ticket
