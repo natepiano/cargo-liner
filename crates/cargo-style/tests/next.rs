@@ -722,6 +722,26 @@ fn next_keeps_a_queued_proposal_when_another_unit_holds_its_need() -> TestResult
 }
 
 #[test]
+fn next_keeps_a_queued_rename_when_another_unit_holds_its_destination() -> TestResult<()> {
+    let fixture = next_directory("cargo-style-queued-rename-");
+    let root = fixture.path();
+    let [case] = oracle_cases(root, "queued-proposal-blocked-need")?
+        .try_into()
+        .map_err(|_: Vec<NextCase>| "expected one queued proposal")?;
+    // Replace the explicit need with a move to the same path. The peer still holds that path.
+    let ledger = Connection::open(root.join(&case.name).join("ledger.sqlite"))?;
+    assert_eq!(ledger.execute("DELETE FROM blocked_finding_needs", [])?, 1);
+    let changed = ledger.execute(
+        "UPDATE held_findings SET before='module',after='Rename keep.rs to other.rs.',kind='rename'
+         WHERE build_ticket='7'",
+        [],
+    )?;
+    assert_eq!(changed, 1);
+    drop(ledger);
+    compare_case(root, case)
+}
+
+#[test]
 fn next_reports_rank_waits_at_a_followed_path() -> TestResult<()> {
     compare_group("rank-notes-after-follow")
 }

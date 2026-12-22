@@ -127,7 +127,7 @@ pub(in crate::next) struct DecisionLoop {
 }
 
 pub(in crate::next) enum QueuedRenamePlan {
-    Valid,
+    Valid(Vec<FileRenamePlan>),
     Refused { reason: String },
     ReadFailure(QueueError),
 }
@@ -732,7 +732,7 @@ impl DecisionSelection<'_, '_> {
             .into_iter()
             .collect::<Vec<_>>();
         if reused.is_empty() {
-            QueuedRenamePlan::Valid
+            QueuedRenamePlan::Valid(plans)
         } else {
             QueuedRenamePlan::Refused {
                 reason: format!(
@@ -1141,7 +1141,7 @@ impl DecisionSelection<'_, '_> {
     /// finding.
     fn single_rename_refusal(&self, id: &str) -> Result<Option<String>, QueueError> {
         match self.queued_rename_plan(&BTreeSet::from([id.to_owned()])) {
-            QueuedRenamePlan::Valid => Ok(None),
+            QueuedRenamePlan::Valid(_) => Ok(None),
             QueuedRenamePlan::Refused { reason } => Ok(Some(reason)),
             QueuedRenamePlan::ReadFailure(error) => Err(error),
         }
