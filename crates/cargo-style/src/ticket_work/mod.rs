@@ -61,6 +61,7 @@ use crate::rule_snapshot::RuleCatalog;
 use crate::sites::Evaluation;
 use crate::stage_times;
 use crate::stage_times::Stage;
+use crate::ticket::ReaderRequirements;
 
 pub(crate) const SUBCOMMAND: &str = "ticket-work";
 
@@ -87,6 +88,7 @@ enum Request {
     Recover(Recovery),
     Reopen(Reopen),
     RepositorySetup,
+    CheckedSetup { requirements: ReaderRequirements },
     RuleChange(Box<RuleChange>),
     TicketCoverage(Box<TicketCoverage>),
     TicketPaths(TicketPaths),
@@ -148,7 +150,10 @@ fn answer(argument: Option<&OsString>) -> Result<(), RequestError> {
     let mut input = io::stdin().lock();
     let request = Request::deserialize(&mut serde_json::Deserializer::from_reader(&mut input))
         .map_err(RequestError::Decode)?;
-    if !matches!(request, Request::RepositorySetup) {
+    if !matches!(
+        request,
+        Request::RepositorySetup | Request::CheckedSetup { .. }
+    ) {
         serde_json::Deserializer::from_reader(&mut input)
             .end()
             .map_err(RequestError::Decode)?;
@@ -177,6 +182,11 @@ fn answer(argument: Option<&OsString>) -> Result<(), RequestError> {
         ),
         Request::Recover(input) => reply(&input.plan()),
         Request::RepositorySetup => setup::serve(input),
+        Request::CheckedSetup { requirements } => {
+            requirements.check().map_err(RequestError::Format)?;
+            println!("ready");
+            setup::serve(input)
+        },
         Request::RuleEvaluation(input) => reply(&input.evaluate()),
         Request::RuleChange(input) => reply(&input.plan()),
         Request::TicketCoverage(input) => reply(&input.read()),
