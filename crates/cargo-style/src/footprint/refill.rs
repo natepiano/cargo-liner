@@ -99,6 +99,146 @@ fn outside_result(request: &str) -> Result<Value, WriteError> {
     Ok(json!(failures))
 }
 
+#[derive(Deserialize)]
+struct Competition {
+    filed:       bool,
+    present:     bool,
+    home:        String,
+    module:      String,
+    membership:  String,
+    declaration: Declaration,
+    targets:     Vec<(Declaration, Vec<String>)>,
+    renames:     Vec<(String, String, String, Value)>,
+    proven:      bool,
+    reasons:     Vec<String>,
+}
+
+fn outside_outcome(request: &str) -> Result<Value, WriteError> {
+    let [plan]: [Competition; 1] = serde_json::from_str(request)?;
+    let keep = plan.filed && plan.present;
+    let mut approvals = Vec::new();
+    if keep {
+        let old = &plan.declaration;
+        for (index, (home, before, after, scope)) in plan.renames.iter().enumerate() {
+            if home == &plan.home && before == &old.name
+                && (scope.get("module").is_some() || scope.get("type_name").is_some())
+            {
+                let competes = plan.targets.iter().any(|(target, failures)| {
+                    target.keyword == old.keyword && target.owner == old.owner && target.name == *after
+                        && !failures.iter().any(|failure| failure == "declaration not gained")
+                });
+                approvals.push((index, competes));
+            }
+        }
+        if plan.proven {
+            for (index, (home, before, after, scope)) in plan.renames.iter().enumerate() {
+                if home == &plan.home {
+                    continue;
+                }
+                let qualified = if let Some(module) = scope.get("module") {
+                    module == &plan.module
+                } else if let Some(name) = scope.get("type_name") {
+                    old.owner.get("name").is_some_and(|owner| owner == name || name == &plan.membership)
+                } else {
+                    true
+                };
+                let competes = qualified && before == &old.name
+                    && plan.targets.first().is_some_and(|(target, _)| after == &target.name);
+                approvals.push((index, competes));
+            }
+        }
+    }
+    let outcome = if plan.proven {
+        "moved"
+    } else if !plan.reasons.iter().any(|reason| reason == "old name still declared in crate") {
+        "unresolved"
+    } else if keep {
+        "gone"
+    } else {
+        "removed"
+    };
+    Ok(json!([outcome, approvals]))
+}
+
+fn original_scope(request: &str) -> Result<Value, WriteError> {
+    let (rule, file, inactive, local, rows): (String, String, bool, bool, Vec<[String; 3]>) =
+        serde_json::from_str(request)?;
+    let contextual = matches!(
+        rule.as_str(),
+        "global:rust/no-duplicate-implementations.md"
+            | "global:rust/one-mechanism-per-behavior.md"
+            | "global:rust/crate-apis-expose-behavior.md"
+            | "global:rust/behavior-lives-in-its-most-cohesive-crate.md"
+    );
+    let mut longest = 0;
+    let mut result = json!(["missing", 0, "file", !inactive && local && !contextual]);
+    for (index, [path, declared, input]) in rows.iter().enumerate() {
+        let prefix = path.trim_end_matches('/');
+        if path != "." && path != &file && !file.strip_prefix(prefix).is_some_and(|s| s.starts_with('/')) {
+            continue;
+        }
+        let length = path.chars().count();
+        if length <= longest {
+            continue;
+        }
+        longest = length;
+        let scope = if declared == "file" { "file" } else { input.as_str() };
+        let whole = contextual || matches!(input.as_str(), "crate" | "manifest");
+        let mode = if whole { "whole" } else if local { "line" } else { "context" };
+        result = json!([mode, index, scope, false]);
+    }
+    Ok(result)
+}
+
+fn declaration_unread(db: &Connection, request: &str) -> Result<Value, WriteError> {
+    let [state, path, ticket]: [String; 3] = serde_json::from_str(request)?;
+    let file = path.rsplit('/').next().unwrap_or_default();
+    if !file.ends_with(".rs") || file == ".rs" {
+        return Ok(json!(true));
+    }
+    match state.as_str() {
+        "Filed" => Ok(json!(false)),
+        "Unfiled" => {
+            let active = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM tickets WHERE id=? AND state IN ('assigned','checkpointed'))",
+                [ticket],
+                |row| row.get::<_, bool>(0),
+            )?;
+            Ok(json!(active))
+        },
+        _ => Ok(json!(true)),
+    }
+}
+
+fn site_line(request: &str) -> Result<Value, WriteError> {
+    let ([before, after], number, count, line, text, kind): ([String; 2], i64, i64, String, String, String) =
+        serde_json::from_str(request)?;
+    Ok(json!(if !after.is_empty() && before == after {
+        "unchanged"
+    } else if !(1..=count).contains(&number) {
+        "old source coordinate unreadable"
+    } else if line.is_empty() || line != text {
+        "finding text is not its old source line"
+    } else if kind == "type" {
+        "subject"
+    } else {
+        "map"
+    }))
+}
+
+fn evidence(request: &str) -> Result<Value, WriteError> {
+    let (outcome, summary, history): (String, bool, bool) = serde_json::from_str(request)?;
+    Ok(json!(match outcome.as_str() {
+        "DeclarationNotRead" | "DeclarationInPlace" if summary => "publish",
+        "FindingSite" => "site",
+        "DeclarationMoved" => "moved",
+        "DeclarationRemoved" => "no source site after proved declaration removal",
+        "DeclarationNotRead" if !history => "filing",
+        "DeclarationNotRead" | "DeclarationInPlace" => "proof",
+        _ => "existing declaration proof refused this transition",
+    }))
+}
+
 fn word(name: &str) -> bool {
     !name.is_empty() && name.chars().all(|character| character == '_' || character.is_alphanumeric())
 }
@@ -229,6 +369,110 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
         "decide-search-binding" => {
             let (owners, original, bindings): (usize, Value, Vec<Value>) = serde_json::from_str(request)?;
             Ok(json!(owners == 1 && bindings == [original]))
+        },
+        "decide-search-scope" => original_scope(request),
+        "decide-search-unread" => declaration_unread(db, request),
+        "decide-search-line" => site_line(request),
+        "decide-search-evidence" => evidence(request),
+        "decide-search-reader" => {
+            let (operation, locked, publishing, reader, maintain, depth):
+                (String, bool, bool, bool, bool, usize) = serde_json::from_str(request)?;
+            let enabled = match operation.as_str() {
+                "sites" => reader,
+                "outside" => !maintain,
+                _ => reader || !maintain || depth != 0,
+            };
+            Ok(json!(!locked && !publishing && enabled))
+        },
+        "decide-search-open" => {
+            let (state, path, inactive, holding): (String, String, bool, bool) = serde_json::from_str(request)?;
+            Ok(json!(if !matches!(state.as_str(), "Filed" | "Unfiled") || !path.ends_with(".rs") {
+                "not an open Rust finding"
+            } else if inactive && !holding {
+                "judgment belongs to an inactive rule generation"
+            } else {
+                ""
+            }))
+        },
+        "decide-search-family" => {
+            let (family, modes): (String, Vec<String>) = serde_json::from_str(request)?;
+            if modes.iter().any(|mode| !matches!(mode.as_str(), "100644" | "100755")) {
+                return Ok(json!("not a regular source file"));
+            }
+            Ok(json!(match family.as_str() {
+                "names" | "values" => "line",
+                "types" | "modules" => "item",
+                _ => "pinned rule family unreadable",
+            }))
+        },
+        "decide-search-context" => {
+            let (mode, path, mut old, mut new): (String, String, Value, Value) = serde_json::from_str(request)?;
+            if mode == "context" {
+                for inputs in [&mut old, &mut new] {
+                    if let Value::Object(map) = inputs {
+                        map.remove(&path);
+                    }
+                }
+            }
+            Ok(json!(old == new))
+        },
+        "decide-search-mapped" => {
+            let (line, mapped, owner, local, item): (String, String, bool, bool, bool) =
+                serde_json::from_str(request)?;
+            Ok(json!(if !owner || line != mapped {
+                "unchanged source site not proved"
+            } else if local || item {
+                "unchanged"
+            } else {
+                "enclosing item, owner, imports or original inputs changed"
+            }))
+        },
+        "decide-search-gained" => {
+            let (filed, home, gains): (bool, String, Vec<(String, usize)>) = serde_json::from_str(request)?;
+            Ok(json!(match gains.as_slice() {
+                [] => "rename",
+                [(destination, 1)] if filed && destination != &home => "crate",
+                [(_, 1)] => "moved",
+                _ => "several",
+            }))
+        },
+        "decide-search-build" => {
+            let [state]: [String; 1] = serde_json::from_str(request)?;
+            Ok(json!(!matches!(state.as_str(), "merged" | "dropped")))
+        },
+        "decide-search-outcome" => outside_outcome(request),
+        "decide-search-destinations" => {
+            let (source, names): (String, Vec<(String, bool, bool)>) = serde_json::from_str(request)?;
+            let paths = names.into_iter().filter_map(|(name, rust, changed)| {
+                (name != source && rust && changed).then_some(name)
+            });
+            Ok(json!(paths.collect::<Vec<_>>()))
+        },
+        "decide-search-after-build" => {
+            let (filed, present, rust, kind, declaration, invalid, missing):
+                (bool, bool, bool, String, [String; 2], Vec<[String; 2]>, bool) = serde_json::from_str(request)?;
+            let keep = filed && present;
+            let blocked = matches!(kind.as_str(), "RenamedByBuilds" | "RefusedBuiltRename")
+                || invalid.contains(&declaration);
+            Ok(json!(if keep && (!rust || blocked) {
+                "gone"
+            } else if blocked {
+                "removed"
+            } else if missing {
+                "missing"
+            } else {
+                "outside"
+            }))
+        },
+        "decide-search-source" => {
+            let (kind, paths): (String, Vec<(String, bool)>) = serde_json::from_str(request)?;
+            Ok(json!(paths.into_iter().find_map(|(path, present)| {
+                (kind == "rename" && !present).then_some(path)
+            })))
+        },
+        "decide-search-ancestry" => {
+            let [original, current, active, retained]: [bool; 4] = serde_json::from_str(request)?;
+            Ok(json!(original && current && active && retained))
         },
         "decide-search-maintain" => {
             let (enabled, locked, depth): (bool, bool, usize) = serde_json::from_str(request)?;
