@@ -186,7 +186,8 @@ impl<'repo> TicketSelection<'_, 'repo> {
         self.notes.extend(
             rank_notes
                 .into_iter()
-                .map(|(path, higher_family)| Note::RankWait {
+                .map(|(path, (family, higher_family))| Note::RankWait {
+                    family,
                     path,
                     higher_family,
                 }),

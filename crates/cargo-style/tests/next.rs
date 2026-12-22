@@ -2088,13 +2088,26 @@ fn compare_case_with_work_tree(
             before,
             after,
             effects: expected,
-            notes: expected_notes,
+            notes: mut expected_notes,
         } => {
             assert_eq!(Value::Object(reply), outcome, "{name} outcome");
             expected_observed["ledger_revision"] =
                 observed_revision(&directory.join("ledger.sqlite"))?;
             assert_eq!(observed, expected_observed, "{name} observed data");
             assert_eq!(effects, Value::Array(expected), "{name} effects");
+            // The saved notes omit the waiting family. Read it from the unit's ordered ranks.
+            for note in &mut expected_notes {
+                if note["kind"] == "rank_wait" {
+                    let state: Value =
+                        serde_json::from_slice(&fs::read(directory.join("state.json"))?)?;
+                    let families = state["families"].as_array().ok_or("missing families")?;
+                    let family = ["types", "values", "names", "modules"]
+                        .into_iter()
+                        .find(|name| families.contains(&json!(name)))
+                        .ok_or("missing waiting family")?;
+                    note["family"] = json!(family);
+                }
+            }
             assert_eq!(notes, Value::Array(expected_notes), "{name} notes");
             before.assert_decision_files()?;
             let effects = serde_json::from_value::<Vec<Effect>>(effects)?;

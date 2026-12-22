@@ -833,7 +833,7 @@ impl DecisionSelection<'_, '_> {
     pub(in crate::next) fn decision_rank_notes(
         &self,
         work: &DecisionWork,
-        notes: &mut BTreeMap<String, Family>,
+        notes: &mut BTreeMap<String, (Family, Family)>,
     ) {
         let Some(family) = self
             .state
@@ -847,7 +847,7 @@ impl DecisionSelection<'_, '_> {
         };
         for path in &work.rank_paths {
             if let RankAdmission::WaitFor(higher) = self.work.ranked.admits(family, path) {
-                let _ = notes.insert(path.clone(), higher);
+                let _ = notes.insert(path.clone(), (family, higher));
             }
         }
     }
