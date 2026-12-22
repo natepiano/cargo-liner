@@ -11,6 +11,10 @@ use super::WriteError;
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Request {
+    Reopen {
+        state: String,
+        person_read: bool,
+    },
     Merge(MergeOutcome),
     Released {
         pending: String,
@@ -47,6 +51,14 @@ enum Action {
 impl Request {
     pub(super) fn read(self, db: &Connection) -> Result<Value, WriteError> {
         match self {
+            Self::Reopen { state, person_read } => {
+                // The add already succeeded. Only a Git failure makes this check fatal.
+                if state == "built" && !person_read {
+                    Ok(json!({"RenameNotApplied": "hint", "GitReadFailed": "fail", "LedgerError": "omit"}))
+                } else {
+                    Ok(Value::Null)
+                }
+            },
             Self::Merge(MergeOutcome::Deferred(line)) => Ok(json!([Action::RetryMerge(line)])),
             Self::Merge(MergeOutcome::Saved) => Ok(json!([Action::ReportFindings, Action::Release])),
             Self::Released { pending, releases } => {
