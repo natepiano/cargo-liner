@@ -152,7 +152,7 @@ fn approve_widening(
     Ok(json!([plan, overlap]))
 }
 
-pub(super) fn conflict(pub(super) fn conflict(
+pub(super) fn conflict(
     db: &Connection,
     id: &str,
     unit: &str,
@@ -380,6 +380,14 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
             let [id]: [String; 1] = serde_json::from_str(request)?;
             let mut statement = db.prepare(peers::CHECKPOINTS)?;
             Ok(json!(peers::checkpoints(&mut statement, &id)?))
+        },
+        "decide-reservation-base" => {
+            let [base, branch, saved]: [String; 3] = serde_json::from_str(request)?;
+            if !base.is_empty() {
+                return Ok(json!(["saved", base]));
+            }
+            let branch = if branch.is_empty() { saved } else { branch };
+            Ok(if branch.is_empty() { json!(["head", ""]) } else { json!(["branch", branch]) })
         },
         "decide-reservation-commits" => {
             let [base, checkpoint]: [String; 2] = serde_json::from_str(request)?;
