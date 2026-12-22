@@ -65,6 +65,32 @@ pub(crate) enum CommandError {
 }
 
 impl CargoCommand {
+    pub(crate) fn line(&self) -> String {
+        let mut words = vec!["+".to_owned()];
+        if self
+            .env
+            .iter()
+            .any(|item| !matches!(item, EnvironmentChange::Artifact(_)))
+        {
+            words.push("env".into());
+            for item in &self.env {
+                if let EnvironmentChange::Remove(name) = item {
+                    words.extend(["-u".into(), name.clone()]);
+                }
+            }
+            for item in &self.env {
+                if let EnvironmentChange::Set(name, value) = item {
+                    words.push(format!("{name}={value}"));
+                }
+            }
+        }
+        words.push(self.program.into());
+        words.extend_from_slice(&self.args);
+        let mut line = words.join(" ");
+        line.push('\n');
+        line
+    }
+
     pub(super) fn cargo(facts: &WorkspaceFacts, words: &[&str]) -> Self {
         Self::in_folder(CARGO, facts.metadata().workspace_root.as_std_path(), words)
     }

@@ -160,7 +160,7 @@ fn features() -> TestResult {
         ),
     ] {
         let example = CargoCommand {
-            binaries: vec![PathBuf::from("/out/release/examples/demo")],
+            binaries: vec![PathBuf::from("release/examples/demo")],
             ..cargo(release)
         };
         compare(
@@ -190,27 +190,27 @@ fn build() -> TestResult {
         (
             "build",
             "build --workspace --bin one --bin two --bin other --features trace,b/log",
-            &["/out/debug/one", "/out/debug/two", "/out/debug/other"][..],
+            &["debug/one", "debug/two", "debug/other"][..],
         ),
         (
             "build a",
             "build --workspace --bin one --bin two --features a/trace,b/log",
-            &["/out/debug/one", "/out/debug/two"],
+            &["debug/one", "debug/two"],
         ),
         (
             "build a --release --bin two --features fast",
             "build --workspace --bin two --release --features a/fast",
-            &["/out/release/two"],
+            &["release/two"],
         ),
         (
             "build --example demo --release --features fast",
             "build --workspace --example demo --release --features fast,a/ui,b/log",
-            &["/out/release/examples/demo"],
+            &["release/examples/demo"],
         ),
         (
             "build a --example demo --features fast",
             "build --workspace --example demo --features a/fast,a/ui,b/log,a/trace",
-            &["/out/debug/examples/demo"],
+            &["debug/examples/demo"],
         ),
     ] {
         let mut expected = cargo(args);
@@ -604,6 +604,7 @@ fn lint_repairs() -> TestResult {
     let options = inputs()?;
     let dev = DevTable::parse(DEV, DevUse::Features)?;
     let jobs = NonZeroUsize::try_from(3_usize)?;
+    let changed = [tests::package("a")?, tests::package("b")?];
     for (line, fmt) in [
         ("lint", "+nightly fmt --all"),
         ("lint a", "+nightly fmt -p a -p b"),
@@ -620,7 +621,7 @@ fn lint_repairs() -> TestResult {
         let tree = WorkingTree {
             git_root:        Path::new("/"),
             tracked_toml:    TRACKED,
-            changed_members: &["a", "b"],
+            changed_members: &changed,
         };
         let judgment =
             || cargo("clippy --workspace --all-targets --all-features --keep-going -- -D warnings");
@@ -639,4 +640,38 @@ fn lint_repairs() -> TestResult {
         );
     }
     Ok(())
+}
+
+#[test]
+fn command_lines() {
+    let mut doc = private_jobs("doc --no-deps --jobs 8 --workspace");
+    doc.env
+        .push(Set("RUSTDOCFLAGS".into(), "-D warnings".into()));
+    let prebuild = CargoCommand {
+        env: vec![Artifact("A_BIN".into())],
+        ..cargo("build --release -p a --target guest")
+    };
+    for (command, expected) in [
+        (
+            cargo("check --workspace --all-targets"),
+            "+ cargo check --workspace --all-targets\n",
+        ),
+        (
+            private_jobs(
+                "clippy --jobs 3 --fix --allow-dirty --allow-staged --allow-no-vcs --workspace --all-targets --all-features --keep-going -- -D warnings",
+            ),
+            "+ env -u CARGO_MAKEFLAGS -u MAKEFLAGS -u MFLAGS cargo clippy --jobs 3 --fix --allow-dirty --allow-staged --allow-no-vcs --workspace --all-targets --all-features --keep-going -- -D warnings\n",
+        ),
+        (
+            mend("mend --all-targets --workspace --fix --fail-on-warn"),
+            "+ env RUSTC_WRAPPER= cargo mend --all-targets --workspace --fix --fail-on-warn\n",
+        ),
+        (
+            doc,
+            "+ env -u CARGO_MAKEFLAGS -u MAKEFLAGS -u MFLAGS RUSTDOCFLAGS=-D warnings cargo doc --no-deps --jobs 8 --workspace\n",
+        ),
+        (prebuild, "+ cargo build --release -p a --target guest\n"),
+    ] {
+        assert_eq!(command.line(), expected);
+    }
 }

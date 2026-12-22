@@ -7,6 +7,7 @@ use super::EnvironmentChange;
 use super::WorkspaceFacts;
 use crate::call::Lint;
 use crate::call::LintMode;
+use crate::call::Package;
 use crate::call::Scope;
 use crate::constants::CARGO;
 use crate::constants::TAPLO;
@@ -14,7 +15,7 @@ use crate::constants::TAPLO;
 pub(crate) struct WorkingTree<'a> {
     pub(super) git_root:        &'a Path,
     pub(super) tracked_toml:    &'a [&'a str],
-    pub(super) changed_members: &'a [&'a str],
+    pub(super) changed_members: &'a [Package],
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -93,8 +94,9 @@ impl LintPlan {
             (LintMode::RepairAndJudge, FormatScope::All) => fmt.add(&["--all"]),
             (LintMode::RepairAndJudge, FormatScope::ChangedAnd(package)) => {
                 fmt.add(&["-p", package]);
-                for &name in tree.changed_members {
-                    if !name.is_empty() && name != package {
+                for member in tree.changed_members {
+                    let name = member.as_ref();
+                    if name != package {
                         fmt.add(&["-p", name]);
                     }
                 }

@@ -20,6 +20,7 @@ use crate::call::FeatureName;
 use crate::call::Features;
 use crate::call::Final;
 use crate::call::GpuTests;
+use crate::call::HelpTopic;
 use crate::call::Lint;
 use crate::call::LintMode;
 use crate::call::ListItem;
@@ -47,7 +48,9 @@ fn members() -> Vec<PackageName> {
     vec![PackageName::new("a".into()), PackageName::new("b".into())]
 }
 
-fn package(name: &str) -> Result<Package, Refusal> { Ok(Package::new(name, &members())?) }
+pub(crate) fn package(name: &str) -> Result<Package, Refusal> {
+    Ok(Package::new(name, &members())?)
+}
 
 fn parsed(line: &str) -> Result<Call, Refusal> {
     let words: Vec<_> = line.split_whitespace().collect();
@@ -523,6 +526,45 @@ fn context_words_work_in_their_positions() -> Result<(), Refusal> {
         "--session-dir run check a --item L12",
     ] {
         assert_eq!(parsed(line)?, expected, "{line}");
+    }
+    Ok(())
+}
+
+#[test]
+fn empty_words() -> Result<(), Refusal> {
+    assert_eq!(parsed_words(&["test", ""])?, parsed("test")?);
+    assert_eq!(parsed_words(&["test", "", "a"])?, parsed("test a")?);
+    assert!(matches!(
+        parsed_words(&["test", "a", ""]),
+        Err(Refusal::Help(HelpTopic::Test))
+    ));
+    for (flag, refusal) in [
+        ("--env", Refusal::Variable(String::new())),
+        ("--fetch", Refusal::Fetch),
+        ("--gpu-tests", Refusal::Gpu),
+        ("--test", Refusal::Help(HelpTopic::Test)),
+        ("--run-ignored", Refusal::Ignored),
+    ] {
+        for words in [&["test", flag][..], &["test", flag, ""]] {
+            assert_eq!(
+                parsed_words(words).map_err(|error| error.to_string()),
+                Err(refusal.to_string()),
+                "{words:?}"
+            );
+        }
+    }
+    for flag in ["--features", "--filter"] {
+        assert!(
+            matches!(
+                parsed_words(&["test", flag]),
+                Err(Refusal::Help(HelpTopic::Test))
+            ),
+            "{flag}"
+        );
+        assert!(
+            matches!(parsed_words(&["test", flag, ""]), Err(Refusal::Usage)),
+            "{flag}"
+        );
     }
     Ok(())
 }

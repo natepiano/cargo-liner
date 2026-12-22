@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use cargo_metadata::Package;
 use cargo_metadata::Target;
 
@@ -56,7 +58,7 @@ pub(super) fn build(
         Profile::Debug => "debug",
         Profile::Release => "release",
     };
-    let folder = facts.metadata().target_directory.join(profile);
+    let folder = Path::new(profile);
     let mut required = Vec::new();
     for (package, target) in targets(facts, &step.scope) {
         let name = &target.name;
@@ -79,7 +81,7 @@ pub(super) fn build(
             },
             name,
         ]);
-        command.binaries.push(path.into_std_path_buf());
+        command.binaries.push(path);
     }
     if command.binaries.is_empty() {
         let what = match &step.target {

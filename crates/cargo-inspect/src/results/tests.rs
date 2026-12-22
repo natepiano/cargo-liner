@@ -6,6 +6,7 @@ use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
+use std::rc::Rc;
 use std::time::Duration;
 
 use cargo_metadata::Metadata;
@@ -25,15 +26,18 @@ use super::key::Checkout;
 use super::key::EnvironmentPolicy;
 use super::key::GpuTestSelection;
 use super::key::KeyInputs;
+use super::key::Membership;
 use super::key::OutputFolders;
 use super::key::Step;
 use super::key::StepKeys;
 use super::key::VerdictKey;
 use super::saved::Activity;
+use super::saved::Author;
 use super::saved::Claim;
 use super::saved::DisplayMode;
 use super::saved::Execution;
 use super::saved::Host;
+use super::saved::HostName;
 use super::saved::Judgment;
 use super::saved::Lookup;
 use super::saved::LookupFacts;
@@ -47,12 +51,18 @@ use super::saved::SavedTime;
 use super::saved::Source;
 use super::saved::Transfer;
 use super::saved::Zone;
+use super::session::SessionVariables;
 use super::tools;
+use super::tools::LintTool;
 use super::tools::LintVersions;
+use super::tools::ToolError;
 use super::tree;
 use super::tree::Tree;
+use super::watch::Check;
+use super::watch::Watch;
 use crate::call::Command as StepCommand;
 use crate::call::GpuTests;
+use crate::call::SavedResults;
 use crate::cli::tests;
 use crate::constants::CARGO;
 use crate::constants::GIT;
@@ -60,11 +70,19 @@ use crate::constants::PREFIX;
 use crate::constants::TAPLO;
 use crate::workspace::WorkspaceFacts;
 
+const REMOTE: HostName<'static> = HostName {
+    word:  "mac",
+    label: "the Mac",
+};
+const VARIABLES: SessionVariables<'static> = SessionVariables {
+    results:  &["UNIT_RUN_DIR", "UNIT_SESSION_DIR"],
+    activity: "UNIT_SESSION_DIR",
+};
 const LIMIT: Duration = Duration::from_millis(500);
 
 type ResultOf<T> = Result<T, Box<dyn Error>>;
 
-fn git(root: &Path, args: &[&str]) -> ResultOf<()> {
+pub(super) fn git(root: &Path, args: &[&str]) -> ResultOf<()> {
     let result = Command::new(GIT)
         .env_clear()
         .env("PATH", env!("PATH"))
@@ -80,7 +98,11 @@ fn git(root: &Path, args: &[&str]) -> ResultOf<()> {
         .args(args)
         .output()?;
     if !result.status.success() {
-        return Err(format!("git {args:?}: {}", String::from_utf8_lossy(&result.stderr)).into());
+        return Err(format!(
+            "{GIT} {args:?}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        )
+        .into());
     }
     Ok(())
 }
@@ -90,7 +112,7 @@ fn commit(root: &Path) -> ResultOf<()> {
     git(root, &["commit", "-qm", "Save the test inputs"])
 }
 
-fn repository() -> ResultOf<TempDir> {
+pub(super) fn repository() -> ResultOf<TempDir> {
     let dir = TempDir::new()?;
     let root = dir.path();
     git(root, &["init", "-q"])?;
@@ -118,7 +140,7 @@ fn repository() -> ResultOf<TempDir> {
     Ok(dir)
 }
 
-fn workspace(root: &Path) -> ResultOf<WorkspaceFacts> {
+pub(super) fn workspace(root: &Path) -> ResultOf<WorkspaceFacts> {
     let mut packages = ["a", "b", "c"].map(|name| {
         json!({
             "id":name, "name":name, "version":"1.0.0", "targets":[], "features":{},
@@ -136,7 +158,7 @@ fn workspace(root: &Path) -> ResultOf<WorkspaceFacts> {
     Ok(WorkspaceFacts::from(metadata))
 }
 
-fn executable(path: &Path, script: &str) -> ResultOf<()> {
+pub(super) fn executable(path: &Path, script: &str) -> ResultOf<()> {
     fs::write(path, format!("#!/bin/sh\n{script}\n"))?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
     Ok(())
@@ -179,11 +201,12 @@ while IFS= read -r line; do printf '%s\n' "$line"; done < "$0.d/version"
 }
 
 struct Project {
-    dir:    TempDir,
-    env:    Environment,
-    facts:  WorkspaceFacts,
-    inputs: KeyInputs,
-    tree:   Tree,
+    dir:      TempDir,
+    env:      Environment,
+    facts:    WorkspaceFacts,
+    versions: LintVersions,
+    inputs:   KeyInputs,
+    tree:     Tree,
 }
 
 impl Project {
@@ -209,7 +232,6 @@ impl Project {
             rustc:         "rustc 1".into(),
             lint_settings: Hash::file(&bin.join("cargo.d/mend"))?,
             program:       Hash::file(&bin.join(CARGO))?,
-            tools:         tools::versions(&env, LIMIT),
             policy:        EnvironmentPolicy {
                 names:    vec!["COLOR".into()],
                 prefixes: vec!["DEMO_".into()],
@@ -227,9 +249,10 @@ impl Project {
                 BuildFolder::Target,
             ),
         };
-        let tree = tree::read(&root, &env)?;
+        let tree = tree::read(&root, &env, &VARIABLES.read(&env))?;
         Ok(Self {
             dir,
+            versions: tools::versions(&env, LIMIT),
             env,
             facts: workspace(&root)?,
             inputs,
@@ -243,10 +266,11 @@ impl Project {
         let call = tests::command(line)?;
         let step = match &call {
             StepCommand::Test(test) => Step::Test(test),
-            StepCommand::Lint(request) => Step::Lint(request),
+            StepCommand::Lint(request) => Step::Lint(request, &self.versions),
             _ => return Err(line.into()),
         };
-        Ok(key::keys(tree, step, &self.facts, inputs))
+        let scope = step.scope(&self.facts)?;
+        Ok(key::keys(tree, step, &scope, inputs))
     }
 
     fn pair(&self, tree: &Tree, inputs: &KeyInputs) -> ResultOf<Keys> {
@@ -298,7 +322,7 @@ fn key_parts() -> ResultOf<()> {
     let project = Project::new()?;
     let baseline = project.pair(&project.tree, &project.inputs)?;
     assert!(matches!(baseline.test.build, BuildIdentity::Known(_)));
-    assert!(matches!(baseline.lint.verdict, VerdictKey::Lint(_)));
+    assert!(matches!(baseline.lint.verdict, VerdictKey::Lint(_, _)));
     for verdict in [&baseline.test.verdict, &baseline.lint.verdict] {
         let text = verdict.to_string();
         assert_eq!(text.len(), 64);
@@ -455,7 +479,12 @@ fn environment_keys() -> ResultOf<()> {
 fn source_scope() -> ResultOf<()> {
     let project = Project::new()?;
     let root = project.dir.path();
-    let read = || project.pair(&tree::read(root, &project.env)?, &project.inputs);
+    let read = || {
+        project.pair(
+            &tree::read(root, &project.env, &VARIABLES.read(&project.env))?,
+            &project.inputs,
+        )
+    };
     let mut previous = project.pair(&project.tree, &project.inputs)?;
     let index = root.join(".git/index");
     let original = fs::read(&index)?;
@@ -488,7 +517,12 @@ fn source_scope() -> ResultOf<()> {
 fn changed_entries_and_commit() -> ResultOf<()> {
     let project = Project::new()?;
     let root = project.dir.path();
-    let read = || project.pair(&tree::read(root, &project.env)?, &project.inputs);
+    let read = || {
+        project.pair(
+            &tree::read(root, &project.env, &VARIABLES.read(&project.env))?,
+            &project.inputs,
+        )
+    };
     let original = project.pair(&project.tree, &project.inputs)?;
     fs::remove_file(root.join("link"))?;
     symlink("b/src/lib.rs", root.join("link"))?;
@@ -666,7 +700,7 @@ fn run(words: &str) -> ResultOf<Run<'_>> {
         claim: Claim::Returned,
         source: Source::Same,
         words,
-        role: "tester",
+        role: Author::try_from("tester")?,
         seconds: 42,
         zone: Zone::Unavailable,
         time: "2025-01-01T00:00:00Z".parse()?,
@@ -690,8 +724,23 @@ impl Project {
     fn record(&self, start: &StepKeys, end: &StepKeys, result: &Run<'_>) -> ResultOf<Record> {
         let log = self.dir.path().join("ignored/output");
         fs::write(&log, LOG)?;
-        let saved = ResultStore::new(&self.env, Transfer::Plain);
+        let saved = ResultStore::new(&VARIABLES.read(&self.env), Transfer::Plain);
         Ok(saved.record(start, end, &log, result, &self.env, LIMIT)?)
+    }
+}
+
+#[test]
+fn empty_author() {
+    for (text, reason) in [
+        ("", "the author is empty"),
+        ("name\nstatus=0", "the author contains a line break"),
+        ("name\rhost=mac", "the author contains a line break"),
+    ] {
+        assert_eq!(
+            Author::try_from(text).map_err(|error| error.to_string()),
+            Err(reason.to_owned()),
+            "{text:?}"
+        );
     }
 }
 
@@ -703,22 +752,42 @@ fn session_folders() -> ResultOf<()> {
         ("UNIT_RUN_DIR".into(), "/unit/run".into()),
     ]);
     assert_eq!(
-        ResultStore::activity(&env),
+        Activity::from(&VARIABLES.read(&env)),
         Activity::Session(session.clone())
     );
     for (name, expected) in [
         ("UNIT_RUN_DIR", PathBuf::from("/unit/run/verify_cache")),
         ("UNIT_SESSION_DIR", session.join("verify_cache")),
     ] {
-        let ResultStore::Folder(folder) = ResultStore::new(&env, Transfer::Plain) else {
+        let ResultStore::Folder(folder) = ResultStore::new(&VARIABLES.read(&env), Transfer::Plain)
+        else {
             return Err(name.into());
         };
         assert_eq!(folder, expected);
         env.remove(name);
     }
-    assert_eq!(ResultStore::activity(&env), Activity::OutsideSession);
+    assert_eq!(
+        Activity::from(&VARIABLES.read(&env)),
+        Activity::OutsideSession
+    );
+    let names = SessionVariables {
+        results:  &["FIRST", "SECOND"],
+        activity: "ACTIVE",
+    };
+    let empty = Environment::from([
+        ("FIRST".into(), String::new()),
+        ("SECOND".into(), "/second".into()),
+        ("ACTIVE".into(), String::new()),
+    ]);
+    let folders = names.read(&empty);
+    assert_eq!(folders.named, [PathBuf::from("/second")]);
+    assert_eq!(Activity::from(&folders), Activity::OutsideSession);
+    let ResultStore::Folder(folder) = ResultStore::new(&folders, Transfer::Plain) else {
+        return Err("empty first folder".into());
+    };
+    assert_eq!(folder, Path::new("/second/verify_cache"));
     assert!(matches!(
-        ResultStore::new(&env, Transfer::Plain),
+        ResultStore::new(&VARIABLES.read(&env), Transfer::Plain),
         ResultStore::Disabled
     ));
     Ok(())
@@ -748,7 +817,7 @@ fn record_replaces_the_opposite_verdict() -> ResultOf<()> {
     fs::remove_file(&log)?;
     fs::create_dir(log)?;
     assert!(project.record(&lint, &lint, &pass).is_err());
-    let store = ResultStore::new(&project.env, Transfer::Plain);
+    let store = ResultStore::new(&VARIABLES.read(&project.env), Transfer::Plain);
     assert_eq!(
         store.lookup(&lint, Machine::Any, &lookup_facts("lint", &project.env)),
         Lookup::Miss(Miss::Missing)
@@ -761,8 +830,14 @@ fn record_test_despite_no_cache() -> ResultOf<()> {
     let project = Project::new()?;
     let keys = project.keys("test a --no-cache")?;
     let offset = FixedOffset::east_opt(19_800).ok_or("invalid offset")?;
+    let word = String::from("mac");
+    let label = String::from("the Mac");
+    let host = HostName {
+        word:  &word,
+        label: &label,
+    };
     let mac = Run {
-        execution: Execution::Single(Host::Mac),
+        execution: Execution::Single(Host::Named(&host)),
         zone: Zone::User(offset, "IST"),
         ..run("test a")?
     };
@@ -863,6 +938,33 @@ fn record_requires_a_judgment() -> ResultOf<()> {
 }
 
 #[test]
+fn watch_and_end_keys_share_the_step_scope() -> ResultOf<()> {
+    let project = Project::new()?;
+    let root = project.dir.path();
+    let StepCommand::Test(test) = tests::command("test a")? else {
+        return Err("expected test".into());
+    };
+    let step = Step::Test(&test);
+    let scope = Rc::new(step.scope(&project.facts)?);
+    let start = key::keys(&project.tree, step, &scope, &project.inputs);
+    drop(project.facts);
+    let folders = VARIABLES.read(&project.env);
+    let mut watch = Watch::start(root, &project.env, &folders, Rc::clone(&scope))?;
+    fs::write(root.join("c/src/lib.rs"), "unrelated")?;
+    assert_eq!(watch.check(), Check::Same);
+    let end = tree::read(root, &project.env, &folders)?;
+    assert_eq!(key::keys(&end, step, &scope, &project.inputs), start);
+    fs::write(root.join("b/src/lib.rs"), "dependency")?;
+    assert_eq!(watch.check(), Check::Changed("b/src/lib.rs".into()));
+    let edited = tree::read(root, &project.env, &folders)?;
+    assert_ne!(
+        key::keys(&edited, step, &scope, &project.inputs).content,
+        start.content
+    );
+    Ok(())
+}
+
+#[test]
 fn record_requires_stable_keys() -> ResultOf<()> {
     let project = Project::new()?;
     fs::create_dir_all(project.cache())?;
@@ -872,7 +974,7 @@ fn record_requires_stable_keys() -> ResultOf<()> {
         ..project.inputs.clone()
     };
     fs::write(root.join("a/src/lib.rs"), "edited")?;
-    let edited = tree::read(root, &project.env)?;
+    let edited = tree::read(root, &project.env, &VARIABLES.read(&project.env))?;
     for (line, expected) in [
         (
             "test a",
@@ -900,6 +1002,9 @@ fn record_requires_stable_keys() -> ResultOf<()> {
 fn lookup_facts<'a>(words: &'a str, env: &'a Environment) -> LookupFacts<'a> {
     LookupFacts {
         words,
+        host: &REMOTE,
+        saved: SavedResults::ByRule,
+        membership: Membership::Valid,
         environment: env,
         limit: LIMIT,
         stage: LookupStage::First,
@@ -909,34 +1014,41 @@ fn lookup_facts<'a>(words: &'a str, env: &'a Environment) -> LookupFacts<'a> {
 
 #[test]
 fn lint_tool_versions() -> ResultOf<()> {
-    let project = Project::new()?;
-    let saved = ResultStore::new(&project.env, Transfer::Plain);
+    let mut project = Project::new()?;
+    let saved = ResultStore::new(&VARIABLES.read(&project.env), Transfer::Plain);
     let baseline = project.pair(&project.tree, &project.inputs)?;
     let facts = lookup_facts("lint", &project.env);
     let result = run("lint")?;
     fs::create_dir_all(project.cache())?;
-    for (file, version) in [
-        ("cargo.d/mend", "git_hash: abc123\nbuild_id: second\n"),
-        ("cargo.d/rustfmt", "fmt 2\n"),
-        ("cargo.d/clippy", "clippy 2\n"),
-        ("taplo.d/version", "taplo 2\n"),
+    for (file, version, expected) in [
+        (
+            "cargo.d/mend",
+            "git_hash: abc123\nbuild_id: second\n",
+            LintTool::Mend,
+        ),
+        ("cargo.d/rustfmt", "fmt 2\n", LintTool::Rustfmt),
+        ("cargo.d/clippy", "clippy 2\n", LintTool::Clippy),
+        ("taplo.d/version", "taplo 2\n", LintTool::Taplo),
     ] {
         let path = project.dir.path().join("ignored").join(file);
         let original = fs::read(&path)?;
         fs::write(&path, version)?;
-        let updated = KeyInputs {
-            tools: tools::versions(&project.env, LIMIT),
-            ..project.inputs.clone()
-        };
-        let current = project.pair(&project.tree, &updated)?;
-        assert!(matches!(current.lint.verdict, VerdictKey::Lint(_)));
+        project.versions = tools::versions(&project.env, LIMIT);
+        let current = project.pair(&project.tree, &project.inputs)?;
+        assert!(matches!(current.lint.verdict, VerdictKey::Lint(_, _)));
+        assert_ne!(
+            baseline.lint.verdict.to_string(),
+            current.lint.verdict.to_string(),
+            "{file}"
+        );
         baseline.compare(&current, LINT_ONLY, file);
         fs::write(&path, "")?;
-        let missing = KeyInputs {
-            tools: tools::versions(&project.env, LIMIT),
-            ..project.inputs.clone()
-        };
-        let unavailable = project.pair(&project.tree, &missing)?;
+        project.versions = tools::versions(&project.env, LIMIT);
+        assert!(
+            matches!(project.versions, LintVersions::Unknown(ToolError::NoVersion { tool }) if tool == expected),
+            "{file}"
+        );
+        let unavailable = project.pair(&project.tree, &project.inputs)?;
         assert_eq!(unavailable.lint.verdict, VerdictKey::UnknownTools, "{file}");
         baseline.compare(&unavailable, LINT_ONLY, file);
         assert!(matches!(
@@ -960,19 +1072,59 @@ fn lint_tool_versions() -> ResultOf<()> {
         assert!(
             matches!(
                 tools::versions(&project.env, LIMIT),
-                LintVersions::Unknown(_)
+                LintVersions::Unknown(ToolError::BadField {
+                    tool: LintTool::Mend,
+                    ..
+                })
             ),
             "{identity}"
         );
     }
     executable(&project.dir.path().join("ignored/cargo"), "kill -STOP $$")?;
-    let timed = KeyInputs {
-        tools: tools::versions(&project.env, Duration::from_millis(20)),
-        ..project.inputs.clone()
-    };
-    let unavailable = project.pair(&project.tree, &timed)?;
+    project.versions = tools::versions(&project.env, Duration::from_millis(20));
+    assert!(matches!(
+        project.versions,
+        LintVersions::Unknown(ToolError::Timeout {
+            tool: LintTool::Mend,
+        })
+    ));
+    let unavailable = project.pair(&project.tree, &project.inputs)?;
     assert_eq!(unavailable.lint.verdict, VerdictKey::UnknownTools);
     baseline.compare(&unavailable, LINT_ONLY, "mend timeout");
+    Ok(())
+}
+
+#[test]
+fn tool_errors() -> ResultOf<()> {
+    let dir = TempDir::new()?;
+    let mut env = Environment::new();
+    assert!(matches!(
+        tools::versions(&env, LIMIT),
+        LintVersions::Unknown(ToolError::MissingPath {
+            tool: LintTool::Mend,
+        })
+    ));
+    env.insert("PATH".into(), dir.path().display().to_string());
+    assert!(matches!(
+        tools::versions(&env, LIMIT),
+        LintVersions::Unknown(ToolError::Start {
+            tool: LintTool::Mend,
+            ..
+        })
+    ));
+    fake_tools(dir.path())?;
+    fs::write(dir.path().join("taplo.d/version"), b"\xff\n")?;
+    assert!(matches!(
+        tools::versions(&env, LIMIT),
+        LintVersions::Unknown(ToolError::BadText {
+            tool: LintTool::Taplo,
+        })
+    ));
+    let read = ToolError::Read {
+        tool:   LintTool::Clippy,
+        source: std::io::Error::other("output"),
+    };
+    assert!(read.to_string().to_ascii_lowercase().contains("clippy"));
     Ok(())
 }
 
@@ -990,7 +1142,7 @@ fn mend_after_wait() -> ResultOf<()> {
     let project = Project::new()?;
     let lint = project.keys("lint")?;
     seed(&project, &lint, &[("pass", PASS), ("log", LOG)])?;
-    let saved = ResultStore::new(&project.env, Transfer::Plain);
+    let saved = ResultStore::new(&VARIABLES.read(&project.env), Transfer::Plain);
     let mut facts = lookup_facts("lint", &project.env);
     assert!(matches!(
         saved.lookup(&lint, Machine::Any, &facts),
@@ -1020,7 +1172,7 @@ fn mend_after_wait() -> ResultOf<()> {
 #[test]
 fn lookup() -> ResultOf<()> {
     let project = Project::new()?;
-    let saved = ResultStore::new(&project.env, Transfer::Plain);
+    let saved = ResultStore::new(&VARIABLES.read(&project.env), Transfer::Plain);
     let lint = project.keys("lint")?;
     let package = project.keys("lint a")?;
     let mac = project.keys("test a")?;
@@ -1051,7 +1203,7 @@ fn lookup() -> ResultOf<()> {
         ),
         (
             &mac,
-            Machine::Mac,
+            Machine::Named(&REMOTE),
             "test a",
             "`verify.sh test a` passed on the Mac 2025-01-01 05:30:00 IST, run by tester",
             "",
@@ -1170,10 +1322,8 @@ fn check_log_bytes(
     Ok(())
 }
 
-#[test]
-fn lookup_refusals() -> ResultOf<()> {
+fn saved_passes() -> ResultOf<Project> {
     let project = Project::new()?;
-    let saved = ResultStore::new(&project.env, Transfer::Plain);
     let lint = project.keys("lint")?;
     let mac = project.keys("test a")?;
     let local = project.keys("test b")?;
@@ -1184,25 +1334,64 @@ fn lookup_refusals() -> ResultOf<()> {
         &local,
         &[("pass", "`verify.sh test b` passed earlier\nstatus=0\n")],
     )?;
+    Ok(project)
+}
+
+#[test]
+fn lookup_rejects_an_unknown_lint_package() -> ResultOf<()> {
+    let project = saved_passes()?;
+    let saved = ResultStore::new(&VARIABLES.read(&project.env), Transfer::Plain);
     let mut metadata = project.facts.metadata().clone();
     metadata.workspace_members.retain(|id| id.repr != "b");
     let StepCommand::Lint(step) = tests::command("lint b")? else {
         return Err("expected lint".into());
     };
+    let incomplete = WorkspaceFacts::from(metadata);
+    let lint = Step::Lint(&step, &project.versions);
     let missing = key::keys(
         &project.tree,
-        Step::Lint(&step),
-        &WorkspaceFacts::from(metadata),
+        lint,
+        &lint.scope(&incomplete)?,
         &project.inputs,
     );
     assert_eq!(
         saved.lookup(
             &missing,
             Machine::Any,
-            &lookup_facts("lint b", &project.env)
+            &LookupFacts {
+                membership: key::membership(&step.scope, &incomplete),
+                ..lookup_facts("lint b", &project.env)
+            }
         ),
         Lookup::UnknownPackage("b".into())
     );
+    Ok(())
+}
+
+#[test]
+fn lookup_treats_an_unrecognized_host_as_damage() -> ResultOf<()> {
+    let project = saved_passes()?;
+    let saved = ResultStore::new(&VARIABLES.read(&project.env), Transfer::Plain);
+    let mac = project.keys("test a")?;
+    let other_host = HostName {
+        word:  "builder",
+        label: "the builder",
+    };
+    let other = LookupFacts {
+        host: &other_host,
+        ..lookup_facts("test a", &project.env)
+    };
+    assert_eq!(
+        saved.lookup(&mac, Machine::Any, &other),
+        Lookup::Miss(Miss::Damaged)
+    );
+    Ok(())
+}
+
+#[test]
+fn test_lookup_ignores_a_failure_record() -> ResultOf<()> {
+    let project = saved_passes()?;
+    let saved = ResultStore::new(&VARIABLES.read(&project.env), Transfer::Plain);
     let only_failure = project.keys("test")?;
     seed(&project, &only_failure, &[("fail", FAIL)])?;
     assert_eq!(
@@ -1213,31 +1402,61 @@ fn lookup_refusals() -> ResultOf<()> {
         ),
         Lookup::Miss(Miss::Missing)
     );
+    Ok(())
+}
+
+#[test]
+fn lookup_respects_machine_and_cache_policy() -> ResultOf<()> {
+    let project = saved_passes()?;
+    let saved = ResultStore::new(&VARIABLES.read(&project.env), Transfer::Plain);
+    let lint = project.keys("lint")?;
+    let mac = project.keys("test a")?;
+    let local = project.keys("test b")?;
     let ignored = project.keys("test a --no-cache")?;
     let initial = files(&project.cache())?;
-    for (keys, words, machine, expected) in [
-        (&mac, "test a", Machine::Local, Miss::Machine),
-        (&local, "test b", Machine::Mac, Miss::Machine),
-        (&lint, "lint", Machine::Mac, Miss::Machine),
-        (&mac, "test a", Machine::Other, Miss::Machine),
-        (&ignored, "test a", Machine::Any, Miss::Disabled),
+    let normal = SavedResults::ByRule;
+    let named = Machine::Named(&REMOTE);
+    for (keys, words, machine, policy, expected) in [
+        (&mac, "test a", Machine::Local, normal, Miss::Machine),
+        (&local, "test b", named, normal, Miss::Machine),
+        (&lint, "lint", named, normal, Miss::Machine),
+        (&mac, "test a", Machine::Other, normal, Miss::Machine),
+        (
+            &ignored,
+            "test a",
+            Machine::Any,
+            SavedResults::Ignore,
+            Miss::Disabled,
+        ),
     ] {
-        let facts = lookup_facts(words, &project.env);
+        let facts = LookupFacts {
+            saved: policy,
+            ..lookup_facts(words, &project.env)
+        };
         let response = saved.lookup(keys, machine, &facts);
         let Lookup::Miss(reason) = response else {
             return Err(format!("{words}: {response:?}").into());
         };
         assert_eq!(reason, expected, "{words} {machine:?}");
     }
+    assert_eq!(files(&project.cache())?, initial);
+    Ok(())
+}
+
+#[test]
+fn disabled_store_neither_reads_nor_records() -> ResultOf<()> {
+    let project = saved_passes()?;
+    let mac = project.keys("test a")?;
+    let initial = files(&project.cache())?;
     for (env, transfer) in [
         (&project.env, Transfer::Env),
         (&project.env, Transfer::Fetch),
         (&Environment::new(), Transfer::Plain),
     ] {
-        let disabled = ResultStore::new(env, transfer);
+        let disabled = ResultStore::new(&VARIABLES.read(env), transfer);
         let facts = lookup_facts("test a", &project.env);
         assert!(matches!(
-            disabled.lookup(&mac, Machine::Mac, &facts),
+            disabled.lookup(&mac, Machine::Named(&REMOTE), &facts),
             Lookup::Miss(Miss::Disabled)
         ));
         let log = project.dir.path().join("ignored/not-saved");
@@ -1248,6 +1467,14 @@ fn lookup_refusals() -> ResultOf<()> {
         );
     }
     assert_eq!(files(&project.cache())?, initial);
+    Ok(())
+}
+
+#[test]
+fn lookup_rejects_damaged_verdict_files() -> ResultOf<()> {
+    let project = saved_passes()?;
+    let saved = ResultStore::new(&VARIABLES.read(&project.env), Transfer::Plain);
+    let lint = project.keys("lint")?;
     for text in [
         "",
         "saved\nstatus=\n",
@@ -1275,7 +1502,7 @@ fn test_second_lookup_misses_when_the_selected_failure_is_removed() -> ResultOf<
     project
         .env
         .insert("REMOVE".into(), path.display().to_string());
-    let store = ResultStore::new(&project.env, Transfer::Plain);
+    let store = ResultStore::new(&VARIABLES.read(&project.env), Transfer::Plain);
     let mut facts = lookup_facts("lint", &project.env);
     assert!(matches!(
         store.lookup(&lint, Machine::Any, &facts),
@@ -1301,25 +1528,27 @@ while IFS= read -r line; do printf '%s\n' "$line"; done < "$0.d/mend"
 fn commit_during_status_uses_the_new_head() -> ResultOf<()> {
     let mut project = Project::new()?;
     let root = project.dir.path();
-    let wrapper = root.join("ignored/git");
+    let wrapper = root.join("ignored").join(GIT);
     project
         .env
         .insert("ORIGINAL_PATH".into(), env!("PATH").into());
     executable(
         &wrapper,
-        r#"
+        &format!(
+            r#"
 export PATH="$ORIGINAL_PATH"
 if [ "$2" = status ]; then
-    git "$@" || exit 1
+    {GIT} "$@" || exit 1
     printf 'new content\n' > a/src/lib.rs
-    exec git -c user.name=Tester -c user.email=test@example.invalid commit -qam updated
+    exec {GIT} -c user.name=Tester -c user.email=test@example.invalid commit -qam updated
 fi
-exec git "$@"
-"#,
+exec {GIT} "$@"
+"#
+        ),
     )?;
-    let during = tree::read(root, &project.env)?;
+    let during = tree::read(root, &project.env, &VARIABLES.read(&project.env))?;
     fs::remove_file(wrapper)?;
-    let after = tree::read(root, &project.env)?;
+    let after = tree::read(root, &project.env, &VARIABLES.read(&project.env))?;
     let actual = project.pair(&during, &project.inputs)?;
     project
         .pair(&project.tree, &project.inputs)?
