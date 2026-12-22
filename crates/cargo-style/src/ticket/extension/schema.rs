@@ -1,12 +1,34 @@
 //! Apply the ledger migrations inside the host's write transaction.
 
 use rusqlite::Connection;
+use serde_json::Value;
 
 use super::store::Reply;
 use super::store::WriteError;
 
 const VERSION: i64 = 54;
 const TIP_READS: &str = "ALTER TABLE refill_cells ADD COLUMN tip_reads TEXT NOT NULL DEFAULT '';";
+
+pub(super) fn decide(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
+    match action {
+        "decide-rule-schema" => {
+            let [preview]: [bool; 1] = serde_json::from_str(request)?;
+            let minimum = if preview { 32 } else { VERSION };
+            let supported: bool = db.query_row(
+                "SELECT count(*)=1 AND min(version) BETWEEN ? AND ? AND min(version)=cast(min(version) AS INTEGER) FROM main.schema_version",
+                [minimum, VERSION],
+                |row| row.get(0),
+            )?;
+            if !supported {
+                return Err(WriteError::Refused(
+                    "read-only admission requires the current ledger schema; migrate separately".into(),
+                ));
+            }
+            Ok(Value::Null)
+        },
+        _ => Err(WriteError::Refused("unknown rule operation".into())),
+    }
+}
 
 pub(super) fn open(db: &Connection) -> Result<Reply, WriteError> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)")?;
