@@ -487,6 +487,25 @@ fn next_records_sync_waits_and_rechecks_the_board() -> TestResult<()> {
 }
 
 #[test]
+fn next_does_not_register_the_same_wait_after_the_board_read() -> TestResult<()> {
+    let fixture = next_directory("cargo-style-board-");
+    let root = fixture.path();
+    let case = oracle_cases(root, "sync-second-board")?
+        .pop()
+        .ok_or("missing board case")?;
+    let directory = root.join(case.name);
+    let path = directory.join("state.json");
+    let mut state: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    state["wait_registered"] = json!(true);
+    fs::write(path, serde_json::to_vec(&state)?)?;
+    let output = run_next(root, &directory, &case.unit, case.staff_source)?;
+    let reply: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(reply["status"], "selected");
+    assert_eq!(reply["effects"][0]["kind"], "advance_ticket_counter");
+    Ok(())
+}
+
+#[test]
 fn next_reports_structure_style_branch_and_family_waits() -> TestResult<()> {
     compare_groups([
         "idle-structure",

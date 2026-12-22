@@ -201,6 +201,7 @@ impl<'a> Refill<'a> {
         for (index, board) in [&state.queue.board, state.refreshed_board()]
             .into_iter()
             .enumerate()
+            .skip(usize::from(state.wait_registered))
         {
             let reservations = match board {
                 Board::Available { reservations } => reservations,
