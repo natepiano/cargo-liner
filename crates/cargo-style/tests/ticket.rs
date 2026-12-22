@@ -257,6 +257,9 @@ assert db.execute("SELECT idea FROM rule_candidates").fetchall() == [("test",)]
 listing = dict(tip="tip", pins=[["rule", "pin"]], sites=[["rule", "pin", "a.rs", 1, "text"]])
 write("listed-sites", json.dumps(listing))
 assert db.execute("SELECT text FROM listed_sites").fetchall() == [("text",)]
+paths = [(path, path, True) for path in ("src/a.rs", "src/generated/b.rs", "src/vendor/c.rs", "src/d.rs")]
+sites = write("decide-record-site-paths", json.dumps([paths, ["src/generated"], ["src"], "."]))
+assert sites == {"result": ["src", None, None, "src"]}
 other = sqlite3.connect(ledger, timeout=0)
 try:
     other.execute("BEGIN IMMEDIATE")

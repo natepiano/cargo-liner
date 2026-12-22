@@ -4,6 +4,7 @@ use rusqlite::Connection;
 use serde_json::Value;
 use serde_json::json;
 
+pub(super) use self::inventory::Ignore;
 pub(super) use self::inventory::owner;
 use super::store::Reply;
 use super::store::WriteError;

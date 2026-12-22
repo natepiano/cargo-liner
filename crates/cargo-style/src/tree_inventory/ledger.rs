@@ -100,9 +100,9 @@ fn strings(value: &Value) -> impl Iterator<Item = &str> {
         .filter_map(Value::as_str)
 }
 
-struct Ignore(Vec<(String, FilePattern)>);
+pub(crate) struct Ignore(Vec<(String, FilePattern)>);
 impl Ignore {
-    fn new(patterns: Vec<String>) -> Result<Self, WriteError> {
+    pub(crate) fn new(patterns: Vec<String>) -> Result<Self, WriteError> {
         let mut rules = Vec::new();
         for pattern in patterns {
             let compile =
@@ -115,7 +115,7 @@ impl Ignore {
         }
         Ok(Self(rules))
     }
-    fn matches(&self, path: &str) -> bool {
+    pub(crate) fn matches(&self, path: &str) -> bool {
         path.rsplit_once('/')
             .is_some_and(|(dir, _)| dir.split('/').any(|part| part == "vendor"))
             || self

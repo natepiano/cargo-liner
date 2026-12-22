@@ -13,7 +13,8 @@ use super::store::WriteError::Refused;
 pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value, WriteError> {
     match action {
         "decide-record-candidate" => {
-            let (ticket,path,line,idea): (String,String,i64,String) = serde_json::from_str(input)?;
+            let (ticket, path, line, idea): (String, String, i64, String) =
+                serde_json::from_str(input)?;
             return super::candidate::record(db, &ticket, &path, line, &idea);
         },
         "decide-record-latest-held" => {
@@ -153,22 +154,27 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
             )?));
         },
         "decide-record-site-paths" => {
-            let (paths, patterns, dirs, reach): (
+            let (paths, mut patterns, dirs, reach): (
                 Vec<(String, String, bool)>,
                 Vec<String>,
                 Vec<String>,
                 String,
             ) = serde_json::from_str(input)?;
             let mut owners = Vec::with_capacity(paths.len());
+            let mut ignored = None;
             for (raw, path, exists) in paths {
                 super::create::check_path(&raw)?;
-                let include = exists
-                    && super::schema::decide(
-                        db,
-                        "decide-rule-tree-ignored",
-                        &serde_json::to_string(&(&path, &patterns))?,
-                    )? == Value::Bool(false)
-                    && paths::under(&path, &reach);
+                if !exists {
+                    owners.push(None);
+                    continue;
+                }
+                let filters = match &ignored {
+                    Some(filters) => filters,
+                    None => {
+                        ignored.insert(super::schema::Ignore::new(std::mem::take(&mut patterns))?)
+                    },
+                };
+                let include = !filters.matches(&path) && paths::under(&path, &reach);
                 owners.push(include.then(|| super::schema::owner(&dirs, &path).to_owned()));
             }
             return Ok(json!(owners));
