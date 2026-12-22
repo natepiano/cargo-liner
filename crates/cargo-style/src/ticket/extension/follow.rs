@@ -16,6 +16,85 @@ mod follow_effects;
 
 pub(super) fn decide(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     match action {
+        "decide-follow-cache" => cache(db, request),
+        "decide-follow-reuse" => reuse(request),
+        "decide-follow-publication" => publication(db, request),
+        "decide-follow-lock" => {
+            let [revision]: [Value; 1] = serde_json::from_str(request)?;
+            if revision.is_null() {
+                return Ok(json!(false));
+            }
+            let live = super::decide(db, "decide-revision", "[false]")?;
+            Ok(json!(revision == live))
+        },
+        "decide-follow-equal" => {
+            let [expected, actual]: [Value; 2] = serde_json::from_str(request)?;
+            Ok(json!(expected == actual))
+        },
+        "decide-follow-approvals" => {
+            let [checks]: [Vec<[bool; 2]>; 1] = serde_json::from_str(request)?;
+            Ok(json!(checks.iter().all(|[before, after]| before == after)))
+        },
+        "decide-follow-reservations" => {
+            let [ids]: [Vec<String>; 1] = serde_json::from_str(request)?;
+            let mut query = db.prepare("SELECT state FROM tickets WHERE id=?1")?;
+            let mut active = Vec::new();
+            for id in ids {
+                let mut rows = query.query([&id])?;
+                let row = rows
+                    .next()?
+                    .ok_or_else(|| Refused(format!("unknown ticket {id}")))?;
+                if matches!(
+                    row.get::<_, String>(0)?.as_str(),
+                    "assigned" | "checkpointed"
+                ) {
+                    active.push(id);
+                }
+            }
+            Ok(json!(active))
+        },
+        "decide-follow-counter" => {
+            let (expected, taken): (i64, String) = serde_json::from_str(request)?;
+            if taken != expected.to_string() {
+                return Ok(
+                    json!({"stale":format!("the next ticket id is {taken}, but cargo style read {expected}")}),
+                );
+            }
+            Ok(json!({}))
+        },
+        "decide-follow-pins" => {
+            let (expected, pinned, message): (Value, Value, String) =
+                serde_json::from_str(request)?;
+            Ok(if expected == pinned {
+                json!({})
+            } else {
+                json!({"stale":message})
+            })
+        },
+        "decide-follow-legacy" => {
+            let (tip, current, folders): (String, String, Vec<String>) =
+                serde_json::from_str(request)?;
+            if tip != current {
+                return Ok(
+                    json!({"stale":format!("the synced tip moved from {tip} before follow")}),
+                );
+            }
+            Ok(json!({"folder":folders.first()}))
+        },
+        "decide-follow-result" => {
+            let (tip, actual, ids, followed, message): (
+                String,
+                String,
+                Vec<String>,
+                Vec<String>,
+                String,
+            ) = serde_json::from_str(request)?;
+            Ok(if tip == actual && ids == followed {
+                json!({})
+            } else {
+                json!({"stale":message})
+            })
+        },
         "decide-follow-current" => {
             let [observed, live]: [Value; 2] = serde_json::from_str(request)?;
             for field in [
@@ -246,4 +325,93 @@ fn matches_claim(claim: &Value, outcome: &Value) -> Result<bool, WriteError> {
             _ => false,
         },
     )
+}
+
+#[derive(serde::Deserialize)]
+struct CachedView {
+    id: String,
+    key: String,
+    fingerprint: String,
+    presence: Vec<bool>,
+}
+
+fn cache(db: &Connection, request: &str) -> Result<Value, WriteError> {
+    let (summary, views): (bool, Vec<CachedView>) = serde_json::from_str(request)?;
+    let mut query = db.prepare(
+        "SELECT CASE WHEN ?3 AND f.view='synced' THEN
+           CASE json_extract(r.result,'$.tuple[0].type')
+           WHEN 'scripts.style.style_ledger.DeclarationInPlace' THEN 'in_place'
+           WHEN 'scripts.style.style_ledger.DeclarationNotRead' THEN 'not_read'
+           ELSE json_extract(r.result,'$.tuple[0]') END
+           WHEN f.view='follow_outcome' THEN json_extract(r.result,'$')
+           ELSE r.result END, f.objects, f.approvals
+         FROM refill_findings f JOIN refill_finding_results r ON r.digest=f.result
+         WHERE f.consumer_key=?1 AND f.input_identity=?2 AND f.dirty_version=0",
+    )?;
+    let mut found = serde_json::Map::new();
+    for view in views {
+        if view.presence.contains(&false) {
+            continue;
+        }
+        let mut rows = query.query(rusqlite::params![view.key, view.fingerprint, summary])?;
+        if let Some(row) = rows.next()? {
+            let result: String = row.get(0)?;
+            let objects: Vec<String> = serde_json::from_str(&row.get::<_, String>(1)?)?;
+            let approvals: Vec<(String, bool)> = serde_json::from_str(&row.get::<_, String>(2)?)?;
+            found.insert(
+                view.id,
+                json!({"result":result,"objects":objects,"approvals":approvals}),
+            );
+        }
+    }
+    Ok(Value::Object(found))
+}
+
+#[derive(serde::Deserialize)]
+struct Reuse {
+    id: String,
+    available: bool,
+    approvals: Vec<[bool; 2]>,
+    witness: bool,
+    inputs: [Value; 2],
+}
+
+fn reuse(request: &str) -> Result<Value, WriteError> {
+    let [checks]: [Vec<Reuse>; 1] = serde_json::from_str(request)?;
+    let accepted = checks
+        .into_iter()
+        .filter(|check| {
+            check.available
+                && check.witness
+                && check.inputs[0] == check.inputs[1]
+                && check.approvals.iter().all(|[old, new]| old == new)
+        })
+        .map(|check| check.id)
+        .collect::<Vec<_>>();
+    Ok(json!(accepted))
+}
+
+fn publication(db: &Connection, request: &str) -> Result<Value, WriteError> {
+    let [inputs]: [Vec<Value>; 1] = serde_json::from_str(request)?;
+    let mut rows = serde_json::Map::new();
+    for item in inputs {
+        if item["available"] != true {
+            continue;
+        }
+        let source = &item["source"];
+        let id = source["finding"]
+            .as_str()
+            .ok_or_else(|| Refused("missing finding id".into()))?;
+        let edges = if item["unchanged"] == true && item["save_synced"] == false {
+            Value::Null
+        } else {
+            super::super::footprints::read(
+                db,
+                "lookup-footprint-edges",
+                &json!([[source], item["searches"]]).to_string(),
+            )?
+        };
+        rows.insert(id.to_owned(), edges);
+    }
+    Ok(Value::Object(rows))
 }
