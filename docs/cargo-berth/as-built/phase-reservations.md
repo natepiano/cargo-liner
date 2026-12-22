@@ -120,7 +120,13 @@ Release refuses when Git cannot replay the merge, conflict evidence is incomplet
 
 `CheckpointRefusal` distinguishes `UnsupportedGit`, `UnavailableEvidence`, and `Ownership`. Each refusal leaves the reservation active. An ownership refusal reports its findings in `payload.checkpoint_ownership`. Each path entry names the commit, the check, the path, and a recovery command. Different checks can report the same path. A `foreign_work` entry names the other reservation and one shared unlanded commit.
 
-A `protected_by_other_work` entry names the protecting reservation in `reservation_id`. Its command releases that reservation with `--keep-work`. The release clears the path protection and preserves the record of the work. Other path entries give a command to request scope under the normal overlap rules. A path that starts with a hyphen uses `--path=<path>`.
+A `protected_by_other_work` entry names the protecting reservation in `reservation_id`. For a renewed claim in the same phase group, `--keep-work` clears the path protection. The group excludes its own members from the shared commit check. Outside the group, `--keep-work` can record the same commit that the next checkpoint must exclude. In that case, the command shows the commit with `git show --stat`. Other path entries give a command to request scope under the normal overlap rules. A path that starts with a hyphen uses `--path=<path>`.
+
+The steps name the branch that judges the checkpoint. If the target branch is missing, the steps name the repository trunk. Automatic recovery requires one nonempty ordinary commit at HEAD directly above the checkpoint start. The new branch keeps the same tree. The original branch keeps its tip.
+
+- When two active claims share a start, each changed path must belong to exactly one side for a split. The steps use `git restore` with literal pathspecs and `git commit -C` to create two commits in claim order. The other claim stays active.
+- When the split cannot work, the steps use `git cherry-pick -x` only if the phase group permits the replay. A group with other members must own every path. For an active protecting claim, the steps first record the original work with `--keep-work`. For a closed claim, the steps start with the branch switch.
+- For a merge or another range that the steps cannot isolate, the message asks the user to review ownership and rebuild the changes.
 
 An ownership proof accepts a range of empty commits. An exclusion-only proof needs at least one changed path when the start differs from the tip. Both proofs accept a range whose start is its tip.
 
@@ -134,7 +140,9 @@ An ownership refusal reports any path findings from the scope proof together wit
 | --- | --- |
 | `Live`, `Unavailable` | the head that Git reports for the checkout; no head refuses |
 | `OrphanCandidate`, `Orphaned` | `recorded_claim_tip`: the head of the last successful merge extent observation (`MergeExtent::last_observed_key`), else the claim start |
-| `Unknown` | `recorded_claim_tip` if Git proves the exact registration was replaced. Without that proof, the first checkpoint can proceed if no unlanded commit touches the holder's reserved files or folders. An overlap or a failed path check still causes refusal. |
+| `Unknown` | `recorded_claim_tip` if Git proves the exact registration was replaced. Without that proof, the first checkpoint can proceed if no unlanded commit touches the holder's reserved files or folders. An overlap or a failed path check causes refusal. |
+
+For an unknown holder, the first checkpoint refusal names the first overlapping path and the commit that changes it. A later commit that restores the path does not remove the overlap. The user can restore access to the holder’s worktree. With the holder’s agreement, the user can instead remove the changes to that path from each unlanded commit. If the path check fails, the refusal gives the cause. A live or unavailable holder without a resolved HEAD retains the instruction to restore the checkpoint evidence.
 
 A claim without a checkout adds no commits, so its recorded tip is its last work. A claim start as tip has no work in the range.
 

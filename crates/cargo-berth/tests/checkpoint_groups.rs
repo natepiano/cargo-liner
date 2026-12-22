@@ -84,7 +84,8 @@ fn checkpoint_groups_keep_unrelated_units_separate() {
         assert_eq!(
             response["message"],
             format!(
-                "Cannot prove a separate checkpoint for reservation {id}. The reservation remains active. Cannot prove ownership of path {path:?} in commit {commit}. Reservation {owner} protects this path. For {path:?}, review ownership before you run `cargo-berth release {owner} --keep-work --why 'Preserve the work on its branch'`."
+                "Cannot prove a separate checkpoint for reservation {id}. The reservation remains active. Cannot prove ownership of path {path:?} in commit {commit}. Reservation {owner} protects this path. The target is `main`. Separate the changes in {commit} in claim order. Use a clean worktree. Replace <new-branch> with an unused branch name. Stop if any command fails.\n1. `git switch -c <new-branch> {base}`\n2. `git restore --source={commit} --staged --worktree -- ':(top,literal)a.rs'`\n3. `git commit -C {commit}`\n4. `git restore --source={commit} --staged --worktree -- :/`\n5. `git commit -C {commit}`\n6. `cargo-berth release {id}`",
+                base = GIT.stdout(root, ["rev-parse", "HEAD^"]),
             )
         );
     }
