@@ -24,11 +24,15 @@ use crate::rule_snapshot::RuleCatalog;
 use crate::sites::Evaluation;
 use crate::source_lines;
 use crate::ticket;
+use crate::ticket::ReaderRequirements;
 use crate::tip_view;
 
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 enum Setup {
+    CheckReader {
+        requirements: ReaderRequirements,
+    },
     ApprovedEdits(ApprovedEdits),
     BindingEdits(BindingEdits),
     LintCleanup(Cleanup),
@@ -38,7 +42,7 @@ enum Setup {
     TicketSnapshot {
         repo:    PathBuf,
         ledger:  PathBuf,
-        request: String,
+        request: Value,
     },
     TicketPaths(TicketPaths),
     LineCounts(LineCounts),
@@ -247,6 +251,10 @@ impl LineCounts {
 impl Setup {
     fn decide(self) -> Result<Value, String> {
         match self {
+            Self::CheckReader { requirements } => Ok(match requirements.check() {
+                Ok(()) => json!({"ready": true}),
+                Err(reason) => json!({"error": reason.to_string()}),
+            }),
             Self::ApprovedEdits(edits) => Ok(edits.plan()),
             Self::BindingEdits(edits) => edits.check(),
             Self::LintCleanup(input) => input.decide(),
@@ -265,7 +273,7 @@ impl Setup {
                         json!({"error":"ticket requires --repo <worktree> --ledger <file>"}),
                     );
                 }
-                Ok(ticket::read_snapshot(&ledger, &repo, "checkpoint", &request).unwrap_or_else(
+                Ok(ticket::read_snapshot(&ledger, &repo, "checkpoint", request).unwrap_or_else(
                     |error| json!({"error":crate::error_chain(error.as_ref()).replace(['\r', '\n'], " ")}),
                 ))
             },

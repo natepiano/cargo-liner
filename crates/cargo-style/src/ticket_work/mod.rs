@@ -61,6 +61,7 @@ use crate::rule_snapshot::RuleCatalog;
 use crate::sites::Evaluation;
 use crate::stage_times;
 use crate::stage_times::Stage;
+use crate::ticket::ReaderRefusal;
 use crate::ticket::ReaderRequirements;
 
 pub(crate) const SUBCOMMAND: &str = "ticket-work";
@@ -115,6 +116,8 @@ enum RequestError {
     MissingFinding(String),
     #[error("git status returned an incomplete path record")]
     Status,
+    #[error(transparent)]
+    Reader(#[from] ReaderRefusal),
     #[error("{0}")]
     Format(String),
     #[error("cannot read formatting inputs")]
@@ -183,7 +186,7 @@ fn answer(argument: Option<&OsString>) -> Result<(), RequestError> {
         Request::Recover(input) => reply(&input.plan()),
         Request::RepositorySetup => setup::serve(input),
         Request::CheckedSetup { requirements } => {
-            requirements.check().map_err(RequestError::Format)?;
+            requirements.check()?;
             println!("ready");
             setup::serve(input)
         },
