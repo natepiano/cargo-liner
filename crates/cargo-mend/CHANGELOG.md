@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Keep modules visible when a re-export needs them, including glob imports and feature-gated paths.
+
 ## [0.23.0] - 2026-12-01
 
 ### Added
