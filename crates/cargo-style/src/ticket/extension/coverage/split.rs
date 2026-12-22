@@ -9,7 +9,6 @@ use serde_json::json;
 
 use super::base;
 use super::schema;
-use super::WriteError;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -31,19 +30,6 @@ pub(super) enum Decision {
         unsynced: BTreeSet<String>,
         skipped: BTreeSet<String>,
     },
-    Repair(Vec<String>),
-    Assigned(Vec<(String, String)>, usize),
-    Capacity(usize, usize),
-    Result {
-        limit: usize,
-        resumed: usize,
-        issued: Vec<usize>,
-        last: String,
-        remaining: usize,
-    },
-    Staff(String, String, bool),
-    PlanPath(String, String),
-    Board(Option<String>),
 }
 
 #[derive(Deserialize)]
@@ -113,7 +99,7 @@ impl Candidate {
 }
 
 impl Decision {
-    pub(super) fn read(self) -> Result<Value, WriteError> {
+    pub(super) fn read(self) -> Value {
         match self {
             Self::Population { families, rules, approved, selected, opened, filed } => {
                 let mut ready = 0;
@@ -135,7 +121,7 @@ impl Decision {
                         other += 1;
                     }
                 }
-                Ok(json!([ready, other, pending]))
+                json!([ready, other, pending])
             },
             Self::Classify { ready, other, candidates, crates, scope, unsynced, skipped } => {
                 let mut counts = Partition { ready, other, ..Partition::default() };
@@ -146,41 +132,8 @@ impl Decision {
                         requests.entry(key).or_default().push((&item.id, member));
                     }
                 }
-                Ok(json!([requests, counts.ready, counts.changed, counts.structure, counts.other]))
+                json!([requests, counts.ready, counts.changed, counts.structure, counts.other])
             },
-            Self::Repair(plan) => {
-                let todo = regex::Regex::new(r"status:\s*todo")
-                    .map_err(|error| WriteError::Refused(error.to_string()))?;
-                Ok(json!(plan.iter().any(|line| line.starts_with("### Phase ")
-                    && line.to_lowercase().contains("repair") && todo.is_match(line))))
-            },
-            Self::Assigned(tickets, limit) => {
-                let ids = tickets.into_iter().filter(|(_, state)| state == "assigned")
-                    .map(|(id, _)| id).collect::<Vec<_>>();
-                Ok(json!([ids, ids.len() >= limit]))
-            },
-            Self::Capacity(assigned, limit) => Ok(json!(assigned >= limit)),
-            Self::Result { limit, resumed, issued, last, remaining } => {
-                let written = issued.len();
-                let mut unknown = issued.into_iter().max().unwrap_or_default();
-                let answer = if limit == 1 && resumed <= 1 {
-                    if written == 0 { "last" } else { "single" }
-                } else if written > 0 || (resumed > 0 && last == "Resumed") {
-                    "batch"
-                } else {
-                    "last"
-                };
-                if answer == "batch" && matches!(last.as_str(),
-                    "PhaseWritten" | "PhasesReady" | "WaitingForSync" | "WaitingForStructure") {
-                    unknown = unknown.max(remaining);
-                }
-                Ok(json!([answer, unknown]))
-            },
-            Self::Staff(unit, doc, false) => Err(WriteError::Refused(format!("{unit}: no staff row under {doc}"))),
-            Self::PlanPath(plan, expected) if plan != expected =>
-                Err(WriteError::Refused(format!("--plan must be the unit worktree's own copy: {expected}"))),
-            Self::Board(Some(reason)) => Err(WriteError::Refused(format!("board unavailable: {reason}"))),
-            Self::Staff(..) | Self::PlanPath(..) | Self::Board(None) => Ok(Value::Null),
         }
     }
 }

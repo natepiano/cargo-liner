@@ -20,7 +20,7 @@ use super::store::WriteError;
 mod split;
 
 pub(super) fn plan(input: &str) -> Result<Value, WriteError> {
-    serde_json::from_str::<split::Decision>(input)?.read()
+    Ok(serde_json::from_str::<split::Decision>(input)?.read())
 }
 
 #[derive(Deserialize)]
@@ -30,8 +30,6 @@ pub(super) enum Request {
     Lint(String, String, String),
     History(Vec<[String; 2]>),
     Counts(Vec<(String, String, String)>, Vec<[String; 3]>),
-    Progress(Vec<ParentCounts>),
-    Status(String),
     Tools(Vec<Vec<String>>),
     Members {
         requested: Option<String>,
@@ -48,11 +46,6 @@ impl Request {
         match self {
             Self::Workspace(tree, roots) => workspace(db, &tree, roots),
             Self::Counts(rules, cells) => counts(rules, cells),
-            Self::Status(rule) => Ok(json!(base(&rule))),
-            Self::Progress(rows) => Ok(json!(rows.into_iter().map(|row| {
-                let total = row.current + row.stale + row.open + row.awaiting_merge;
-                (total, total == row.current)
-            }).collect::<Vec<_>>())),
             Self::Tools(mechanisms) => {
                 let tools = mechanisms.into_iter().map(|values| {
                     values.into_iter().next().ok_or_else(|| WriteError::Refused("missing lint mechanism".into()))
@@ -254,14 +247,6 @@ fn workspace(
 }
 
 fn base(id: &str) -> &str { id.strip_suffix("#uncovered").unwrap_or(id) }
-
-#[derive(Deserialize)]
-pub(super) struct ParentCounts {
-    current: usize,
-    stale: usize,
-    open: usize,
-    awaiting_merge: usize,
-}
 
 fn counts(rules: Vec<(String, String, String)>, cells: Vec<[String; 3]>) -> Result<Value, WriteError> {
     let mut totals = BTreeMap::<String, [usize; 5]>::new();
