@@ -8,8 +8,6 @@ use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
 
-mod command;
-
 use super::berth;
 use super::create::TicketDraft;
 use super::pins;
@@ -26,7 +24,6 @@ fn argument<'a, T: Deserialize<'a>>(request: &'a str) -> Result<T, WriteError> {
 
 pub(super) fn decide(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     match action {
-        "decide-command" => argument::<command::Request>(request)?.read(db),
         "decide-proof-rows" => super::proof_inputs::read(db, request),
         "decide-proof-share" => super::proof_inputs::share(db, request),
         "decide-shared" => super::status::read(db, request),
