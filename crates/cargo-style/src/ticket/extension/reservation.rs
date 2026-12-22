@@ -163,6 +163,14 @@ pub(super) fn conflict(
     Ok(Value::Null)
 }
 
+fn relative(path: &str) -> Result<String, WriteError> {
+    if path.starts_with('/') || path.split('/').any(|part| part == "..") {
+        return Err(Refused(format!("path must be relative to the repository: {path}")));
+    }
+    let parts = path.split('/').filter(|part| !matches!(*part, "" | ".")).collect::<Vec<_>>();
+    Ok(if parts.is_empty() { ".".to_owned() } else { parts.join("/") })
+}
+
 fn need(db: &Connection, identity: &str, path: &str) -> Result<Value, WriteError> {
     let (ticket, state, unit, pending, acquired): (
         String,
@@ -208,11 +216,15 @@ fn need(db: &Connection, identity: &str, path: &str) -> Result<Value, WriteError
         return Ok(Value::Null);
     }
     let plan = if !blocked && matches!(state.as_deref(), Some("assigned" | "checkpointed")) {
-        Some(saved(db, &ticket)?)
+        let mut plan: Value = serde_json::from_str(&saved(db, &ticket)?)?;
+        let mut entries: HashSet<(String, String)> = serde_json::from_value(plan["paths"].take())?;
+        entries.insert((path.to_owned(), "recorded need".to_owned()));
+        plan["paths"] = json!(entries);
+        Some(plan)
     } else {
         None
     };
-    Ok(json!([blocked, unit, plan]))
+    Ok(json!([path, blocked, unit.filter(|_| !blocked), plan]))
 }
 
 // At the style tip the ticket has no private edits. Reuse only an exact source plan.
@@ -274,7 +286,22 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
         },
         "decide-reservation-need" => {
             let [identity, path]: [String; 2] = serde_json::from_str(request)?;
-            need(db, &identity, &path)
+            need(db, &identity, &relative(&path)?)
+        },
+        "decide-reservation-finding-paths" => {
+            let (id, acquired, computed): (String, bool, Vec<String>) = serde_json::from_str(request)?;
+            let mut files = super::paths::FootprintPaths::default();
+            for path in computed {
+                files.add(&path);
+            }
+            let mut query = db.prepare(
+                "SELECT path FROM finding_needs WHERE finding_id=?1
+                 UNION SELECT path FROM blocked_finding_needs WHERE finding_id=?1 AND NOT ?2 ORDER BY path",
+            )?;
+            for path in query.query_map((id, acquired), |row| row.get::<_, String>(0))? {
+                files.add(&path?);
+            }
+            Ok(json!(files.paths))
         },
         "decide-reservation-blocked" => {
             let (id, ids): (String, Vec<String>) = serde_json::from_str(request)?;
