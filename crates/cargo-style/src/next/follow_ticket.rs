@@ -11,6 +11,7 @@ use serde::Serialize;
 use serde_json::Value;
 use serde_json::json;
 
+use self::follow_effects::Change;
 use super::follow::FollowReader;
 use super::reply::FollowOutsideRefusal;
 use super::reply::FollowResult;
@@ -28,6 +29,8 @@ use crate::rule_snapshot::RuleSnapshot;
 use crate::stage_times;
 use crate::stage_times::Stage;
 
+#[path = "follow_effects.rs"]
+mod follow_effects;
 #[path = "follow_rows.rs"]
 mod follow_rows;
 
@@ -174,37 +177,11 @@ impl TicketFollow {
                 }
             }
             changes.sort_by_key(|(index, _)| *index);
-            let mut moves = Vec::new();
-            let mut follows = Vec::new();
-            let mut renames = Vec::new();
-            let mut removals = Vec::new();
-            for (_, change) in changes {
-                match change {
-                    Change::Move(row) => moves.push(row),
-                    Change::Follow(row) => follows.push(row),
-                    Change::Rename(row) => renames.push(row),
-                    Change::Remove(id) => removals.push(id),
-                }
-            }
-            moves.extend(follows);
-            let mut reservations = Vec::new();
-            if !moves.is_empty() {
-                let mut statement = db.prepare(
-                    "SELECT DISTINCT h.build_ticket FROM json_each(?) m
-                     JOIN held_findings h ON h.finding_id=json_extract(m.value,'$.identity')
-                     LEFT JOIN tickets t ON t.id=h.build_ticket
-                     WHERE h.build_ticket!='' AND (t.state IN ('assigned','checkpointed') OR t.id IS NULL)
-                     ORDER BY h.build_ticket")?;
-                let mut affected = statement.query([serde_json::to_string(&moves)?])?;
-                while let Some(row) = affected.next()? {
-                    reservations.push(row.get::<_, String>(0)?);
-                }
-            }
+            let mut reply = follow_effects::effects(db, changes)?;
             stage_times::during!(Stage::Reply, || {
-                Ok(
-                    json!({"observed":{"synced_tip":tip,"ledger_revision":revision},"findings":rows,
-                    "reservations":reservations,"moves":moves,"renames":renames,"removals":removals}),
-                )
+                reply["observed"] = json!({"synced_tip":tip,"ledger_revision":revision});
+                reply["findings"] = Value::Array(rows);
+                Ok(reply)
             })
         })
     }
@@ -217,13 +194,6 @@ struct Reading<'a> {
     anchor: &'a FindingAnchor,
     #[serde(flatten)]
     answer: &'a DeclarationAnswer,
-}
-
-enum Change {
-    Move(Value),
-    Follow(Value),
-    Rename(Value),
-    Remove(String),
 }
 
 fn change(id: &str, held: &HeldSite, item: &FollowResult) -> Option<Change> {

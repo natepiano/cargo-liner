@@ -17,8 +17,12 @@ use super::reservation;
 use super::staff;
 use super::store::WriteError;
 
+#[path = "follow.rs"]
+mod follow;
+
 pub(super) fn decide(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     match action {
+        name if name.starts_with("decide-follow-") => follow::decide(db, name, request),
         name if name.starts_with("decide-search-") => super::footprints::read(db, name, request),
         name if name.starts_with("decide-rule-") => super::schema::decide(db, name, request),
         "decide-publication" => super::publication_check::read(db, request),
