@@ -333,7 +333,8 @@ fn read(db: &Connection, repo: &str, request: Request) -> Result<Value, Failure>
                     commit: row.commit.clone(),
                     paths,
                     removals: boundaries
-                        .remove(&(row.rule.clone(), row.path.clone()))
+                        .get(&(row.rule.clone(), row.path.clone()))
+                        .cloned()
                         .unwrap_or_default(),
                 });
             }
