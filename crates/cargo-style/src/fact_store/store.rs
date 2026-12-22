@@ -357,8 +357,8 @@ mod tests {
     use std::env;
     use std::error::Error;
     use std::path::Path;
+    use std::process::Command;
 
-    use cargo_berth_test_support::FixtureCommand;
     use rusqlite::Connection;
 
     use super::CachedFact;
@@ -366,6 +366,7 @@ mod tests {
     use super::FactReader;
     use super::expand_home;
     use crate::state_directory::STATE_DIRECTORY;
+    use crate::test_process;
 
     #[test]
     fn cache_survives_a_writer_commit() -> Result<(), Box<dyn Error>> {
@@ -403,15 +404,16 @@ mod tests {
             return Ok(());
         }
 
-        let directory = cargo_berth_test_support::fixture_tempdir("live-writer-");
-        let output = FixtureCommand::new(env::current_exe()?)
-            .args([
-                "--exact",
-                "fact_store::store::tests::cache_survives_a_writer_commit",
-            ])
-            .env(PROBE, directory.path())
-            .env(STATE_DIRECTORY, directory.path().join("state"))
-            .output()?;
+        let directory = test_process::private_directory("live-writer-");
+        let output = test_process::output(
+            Command::new(env::current_exe()?)
+                .args([
+                    "--exact",
+                    "fact_store::store::tests::cache_survives_a_writer_commit",
+                ])
+                .env(PROBE, directory.path())
+                .env(STATE_DIRECTORY, directory.path().join("state")),
+        )?;
         assert!(
             output.status.success(),
             "{}\n{}",
@@ -423,7 +425,7 @@ mod tests {
 
     #[test]
     fn cache_hits_during_continuous_wal_appends() -> Result<(), Box<dyn Error>> {
-        let directory = cargo_berth_test_support::fixture_tempdir("wal-appends-");
+        let directory = test_process::private_directory("wal-appends-");
         let path = directory.path().join("facts.sqlite");
         let writer = Connection::open(&path)?;
         super::enable_wal(&writer)?;
@@ -455,7 +457,7 @@ mod tests {
 
     #[test]
     fn retry_a_wal_restart_after_a_completed_checkpoint() -> Result<(), Box<dyn Error>> {
-        let directory = cargo_berth_test_support::fixture_tempdir("wal-restart-");
+        let directory = test_process::private_directory("wal-restart-");
         let path = directory.path().join("facts.sqlite");
         let writer = Connection::open(&path)?;
         super::enable_wal(&writer)?;
@@ -537,14 +539,15 @@ mod tests {
             return Ok(());
         }
 
-        let output = FixtureCommand::new(env::current_exe()?)
-            .args([
-                "--exact",
-                "fact_store::store::tests::an_empty_home_expands_a_tilde_from_the_root",
-            ])
-            .env(EMPTY_HOME_PROBE, "1")
-            .env("HOME", "")
-            .output()?;
+        let output = test_process::output(
+            Command::new(env::current_exe()?)
+                .args([
+                    "--exact",
+                    "fact_store::store::tests::an_empty_home_expands_a_tilde_from_the_root",
+                ])
+                .env(EMPTY_HOME_PROBE, "1")
+                .env("HOME", ""),
+        )?;
         assert!(
             output.status.success(),
             "{}\n{}",

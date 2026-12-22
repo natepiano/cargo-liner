@@ -2,13 +2,11 @@ use std::error::Error;
 use std::fs;
 use std::path::Path;
 
-use cargo_berth_test_support::FixtureCommand;
-use cargo_berth_test_support::fixture_tempdir;
-
 use super::MainChanges;
 use crate::finding_source::CommitResolution;
 use crate::finding_source::FindingSource;
 use crate::queue::reply::TicketKind;
+use crate::test_process;
 
 const SOURCE: &str = "crates/alpha/src/lib.rs";
 const OTHER: &str = "crates/alpha/src/other.rs";
@@ -16,7 +14,7 @@ const CONTENT: &str = "fn fixture() {}\n";
 
 #[test]
 fn ticket_sync_waits_for_the_copy_destination_only() -> Result<(), Box<dyn Error>> {
-    let fixture = fixture_tempdir("cargo-style-copy-sync-");
+    let fixture = test_process::private_directory("cargo-style-copy-sync-");
     let repo = fixture.path();
     let synced = init(repo)?;
     let copied = "crates/alpha/src/copied.rs";
@@ -31,7 +29,7 @@ fn ticket_sync_waits_for_the_copy_destination_only() -> Result<(), Box<dyn Error
 
 #[test]
 fn ticket_sync_waits_for_either_rename_endpoint() -> Result<(), Box<dyn Error>> {
-    let fixture = fixture_tempdir("cargo-style-rename-sync-");
+    let fixture = test_process::private_directory("cargo-style-rename-sync-");
     let repo = fixture.path();
     let synced = init(repo)?;
     let moved = "crates/alpha/src/moved.rs";
@@ -47,7 +45,7 @@ fn ticket_sync_waits_for_either_rename_endpoint() -> Result<(), Box<dyn Error>> 
 #[test]
 fn ticket_sync_waits_only_for_listed_build_inputs_after_copies_and_renames()
 -> Result<(), Box<dyn Error>> {
-    let fixture = fixture_tempdir("cargo-style-build-input-sync-");
+    let fixture = test_process::private_directory("cargo-style-build-input-sync-");
     let repo = fixture.path();
     let synced = init(repo)?;
     let copied = ["Cargo.lock", "crates/alpha/build.rs"];
@@ -111,24 +109,21 @@ fn commit(repo: &Path) -> Result<String, Box<dyn Error>> {
 }
 
 fn git(repo: &Path, args: &[&str]) -> Result<String, Box<dyn Error>> {
-    let output = FixtureCommand::new("git")
-        .current_dir(repo)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .args([
-            "-c",
-            "user.name=Sync Fixture",
-            "-c",
-            "user.email=sync@example.invalid",
-            "-c",
-            "commit.gpgSign=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "maintenance.auto=false",
-        ])
-        .args(args)
-        .output()?;
+    let output = test_process::output(
+        test_process::git_command()
+            .current_dir(repo)
+            .args([
+                "-c",
+                "user.name=Sync Fixture",
+                "-c",
+                "user.email=sync@example.invalid",
+                "-c",
+                "commit.gpgSign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
+            .args(args),
+    )?;
     assert!(
         output.status.success(),
         "git {args:?}: {}",
