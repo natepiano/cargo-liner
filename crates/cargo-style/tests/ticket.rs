@@ -257,9 +257,9 @@ def refused(action, request, reason):
 
 cell = dict(path="a.rs", tier="C", family=None, state="open", **{"crate": "alpha"})
 entry = dict(cell=cell, pin="", judgment="", blob=None)
-refused("save-history", ["store", "tip", ["ancestor"], "catalog",
+refused("save-history", ["store", "tip", ["ancestor"], "catalog", 7,
         [dict(entry, scope="file", ids=[], verdict="")]], "missing field `rule`")
-refused("lookup-lint", ["catalog", "store", [dict(entry, tool="clippy", run=None)]], "missing field `rule`")
+refused("lookup-lint", ["catalog", "store", 7, [dict(entry, tool="clippy", run=None)]], "missing field `rule`")
 proof = [{"mark_built_at_merge": {"names": ["absent"], "merge": "tip"}}]
 db.execute("SAVEPOINT proof_errors")
 db.execute("ALTER TABLE ledger_revision ADD COLUMN id INTEGER DEFAULT 1")

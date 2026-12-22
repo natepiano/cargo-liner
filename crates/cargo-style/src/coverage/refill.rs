@@ -60,8 +60,8 @@ fn count_plan(db: &Connection, request: &str) -> Result<Value, WriteError> {
 pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     match action {
         "lookup-lint" => {
-            let (catalog, store, cells): (String, String, Vec<LintCell>) = serde_json::from_str(request)?;
-            lint_misses(db, &catalog, &store, cells)
+            let (catalog, store, version, cells): (String, String, u64, Vec<LintCell>) = serde_json::from_str(request)?;
+            lint_misses(db, &catalog, &store, version, cells)
         },
         "lookup-versions" => Ok(json!(versions(db)?)),
         "lookup-counts" => count_plan(db, request),
@@ -324,7 +324,7 @@ struct LockedCell {
 }
 
 impl LockedCell {
-    fn publish(self, db: &Connection, catalog: &str, tip: &str, store: &str) -> Result<(), WriteError> {
+    fn publish(self, db: &Connection, catalog: &str, tip: &str, store: &str, version: u64) -> Result<(), WriteError> {
         let cell = self.cell;
         let key = facts::python_ascii_json(&serde_json::to_string(&(
             catalog,
@@ -334,7 +334,7 @@ impl LockedCell {
         ))?)?;
         // Cells without judgments have no other inputs. History needs a separate proof.
         let identity = if self.ids.is_empty() {
-            identity(json!([store, cell.rule, self.pin, self.judgment, cell.tier,
+            identity(version, json!([store, cell.rule, self.pin, self.judgment, cell.tier,
                 cell.family, self.scope, cell.path, cell.owner, self.blob]))?
         } else {
             format!("locked:{tip}")
@@ -382,11 +382,12 @@ pub(super) fn write(db: &Connection, action: &str, request: &str) -> Result<Valu
             }
         },
         "save-history" => {
-            let (store, tip, ancestors, catalog, cells): (
+            let (store, tip, ancestors, catalog, version, cells): (
                 String,
                 String,
                 Vec<String>,
                 String,
+                u64,
                 Vec<LockedCell>,
             ) = serde_json::from_str(request)?;
             let mut insert = db.prepare(
@@ -398,7 +399,7 @@ pub(super) fn write(db: &Connection, action: &str, request: &str) -> Result<Valu
                 insert.execute([&store, &commit, &tip])?;
             }
             for cell in cells {
-                cell.publish(db, &catalog, &tip, &store)?;
+                cell.publish(db, &catalog, &tip, &store, version)?;
             }
         },
         "save-cell" => {
@@ -454,8 +455,8 @@ pub(super) fn write(db: &Connection, action: &str, request: &str) -> Result<Valu
 }
 
 // Match cell_identity and JUDGMENT_READER_VERSION in refill_cells.py.
-fn identity(inputs: Value) -> Result<String, WriteError> {
-    let encoded = facts::python_ascii_json(&serde_json::to_string(&(2, inputs))?)?;
+fn identity(version: u64, inputs: Value) -> Result<String, WriteError> {
+    let encoded = facts::python_ascii_json(&serde_json::to_string(&(version, inputs))?)?;
     let mut digest = String::with_capacity(64);
     for byte in Sha256::digest(encoded.as_bytes()) {
         write!(digest, "{byte:02x}").map_err(|error| WriteError::Refused(error.to_string()))?;
@@ -473,7 +474,7 @@ struct LintCell {
     cell: Cell,
 }
 
-fn lint_misses(db: &Connection, catalog: &str, store: &str, cells: Vec<LintCell>) -> Result<Value, WriteError> {
+fn lint_misses(db: &Connection, catalog: &str, store: &str, version: u64, cells: Vec<LintCell>) -> Result<Value, WriteError> {
     let mut lookup = db.prepare(
         "SELECT 1 FROM refill_cells WHERE consumer_key=? AND input_identity=? AND dirty_version=0
          AND objects='[]' AND tip_reads='' AND state=? AND verdict=''"
@@ -484,7 +485,7 @@ fn lint_misses(db: &Connection, catalog: &str, store: &str, cells: Vec<LintCell>
         let key = facts::python_ascii_json(&serde_json::to_string(&(
             catalog, &cell.rule, &cell.path, "synced",
         ))?)?;
-        let digest = identity(json!([entry.tool, entry.run, cell.state, entry.pin,
+        let digest = identity(version, json!([entry.tool, entry.run, cell.state, entry.pin,
             entry.judgment, store, entry.blob, cell.owner, cell.family]))?;
         if lookup.exists(params![key, digest, cell.state.as_str()])? {
             continue;
