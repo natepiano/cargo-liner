@@ -528,6 +528,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "cargo-inspect"
+version = "0.1.0-dev"
+dependencies = [
+ "cargo_metadata",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.18",
+ "toml 1.1.6+spec-1.1.0",
+]
+
+[[package]]
 name = "cargo-mend"
 version = "0.24.0-dev"
 dependencies = [
