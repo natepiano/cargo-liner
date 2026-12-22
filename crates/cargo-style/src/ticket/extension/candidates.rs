@@ -17,6 +17,26 @@ use super::store::WriteError;
 // Include the crate in equality even though the comparison log omits it.
 type Site = (String, String, String, i64, String);
 
+pub(super) fn listed(tier:&str,candidates:bool)->bool{
+    tier=="B" || (tier=="D" && candidates)
+}
+
+pub(super) fn plan(request:&str)->Result<Value,WriteError>{
+    let [rules]:[Vec<(String,String,String,String,bool)>;1]=serde_json::from_str(request)?;
+    let mut indices=Vec::new();
+    let mut pins=Vec::new();
+    let mut regex=false;
+    for (index,(name,blob,tier,kind,filter)) in rules.into_iter().enumerate(){
+        if listed(&tier,!kind.is_empty()) && (filter || !kind.is_empty()){
+            indices.push(index);
+            pins.push((name,blob));
+            regex |= kind=="regex";
+        }
+    }
+    pins.sort();
+    Ok(json!([indices,pins,regex]))
+}
+
 pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     match action {
         "decide-candidate-owner" => {

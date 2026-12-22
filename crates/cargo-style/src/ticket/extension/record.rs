@@ -12,6 +12,11 @@ use super::store::WriteError::Refused;
 
 pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value, WriteError> {
     match action {
+        "decide-record-listing"=>return super::candidates::plan(input),
+        "decide-record-listed"=>{
+            let (tier,has):(String,bool)=serde_json::from_str(input)?;
+            return Ok(json!(super::candidates::listed(&tier,has)))
+        }
         "decide-record-draft"=>{
             let (draft,showrunner):(super::create::TicketDraft,bool)=serde_json::from_str(input)?;
             return Ok(json!(draft.check_fields(&serde_json::from_str::<Vec<String>>(&draft.files)?, &serde_json::from_str::<Vec<String>>(&draft.rules)?,showrunner)?))
