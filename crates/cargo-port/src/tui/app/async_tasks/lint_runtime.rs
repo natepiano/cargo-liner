@@ -16,6 +16,7 @@ use crate::project;
 use crate::project::AbsolutePath;
 use crate::project::RootItem;
 use crate::project::RustProject;
+use crate::project::RustProjectLinkage;
 use crate::scan;
 use crate::scan::BackgroundMsg;
 use crate::tui::app::App;
@@ -237,11 +238,11 @@ impl App {
         let linked_primary_root = match item {
             RootItem::Rust(project) => project.linked_primary_root(),
             RootItem::Worktrees(group) => group.primary.linked_primary_root(),
-            RootItem::NonRust(_) => None,
+            RootItem::NonRust(_) => RustProjectLinkage::NoPrimaryLink,
         };
         runtime_handle.register_project(
             RegisterProjectRequest::new(item.display_path().into_string(), path.clone())
-                .with_linked_primary_root(linked_primary_root),
+                .with_linked_primary_root(linked_primary_root.into()),
         );
     }
     pub(in crate::tui::app) fn register_lint_for_path(&self, path: &Path) {
