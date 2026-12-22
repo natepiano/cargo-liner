@@ -23,9 +23,11 @@ use super::told_record::HookReader;
 use super::told_record::UntoldDetail;
 use crate::cli::CliOutputFormat;
 use crate::coordination_identity::RecoveryCommandLine;
+use crate::drift;
 use crate::drift::DriftComparisonChoice;
 use crate::drift::DriftRequest;
 use crate::drift::DriftReservationSelection;
+use crate::drift::ForeignHeldFiles;
 use crate::drift::PostCommitWideningSelection;
 use crate::exit::BerthExit;
 use crate::output::EngineAnswerOccasion;
@@ -36,7 +38,6 @@ use crate::presentation;
 use crate::verb::board;
 use crate::verb::board::BoardDisplayOutcome;
 use crate::verb::board::BoardOutputSelection;
-use crate::verb::drift;
 
 const HOOK_EVENT_NAME: &str = "PostToolUse";
 const INVALID_PAYLOAD_SUMMARY: &str = "cargo-berth rejected an invalid PostToolUse payload.";
@@ -183,7 +184,10 @@ impl ObservedBashCall {
     }
 
     /// A completed foreground call delegates observation and Git settlement to drift.
-    fn answer(self) -> Result<PostToolUseAnswer, PostToolUseObservationError> {
+    fn answer(
+        self,
+        foreign_held_files: &mut ForeignHeldFiles,
+    ) -> Result<PostToolUseAnswer, PostToolUseObservationError> {
         let reader = self.enter_current_process()?;
         let request = DriftRequest {
             comparison:  DriftComparisonChoice::CheapDelta,
@@ -191,7 +195,8 @@ impl ObservedBashCall {
                 widening: PostCommitWideningSelection::SoleRunCandidate,
             },
         };
-        Ok(answer_for(&drift::execute(request, &drift_recovery())).told_once_to(&reader))
+        let output = drift::execute(request, &drift_recovery(), foreign_held_files);
+        Ok(answer_for(&output).told_once_to(&reader))
     }
 }
 
@@ -272,9 +277,9 @@ impl PostToolUseAnswer {
         }
     }
 
-    fn publish(&self) {
+    fn publish(&self, foreign_held_files: &ForeignHeldFiles) {
         match self {
-            Self::Silent => {},
+            Self::Silent => context_notice::write_quiet_answer(HOOK_EVENT_NAME, foreign_held_files),
             Self::Stated {
                 summary,
                 detail,
@@ -282,7 +287,7 @@ impl PostToolUseAnswer {
             } => {
                 context_notice::write_context_notice(
                     HOOK_EVENT_NAME,
-                    &HarnessContinuationStatement::Stated(*effect),
+                    &HarnessContinuationStatement::Stated(*effect, foreign_held_files),
                     summary,
                     detail,
                 );
@@ -298,14 +303,15 @@ impl PostToolUseAnswer {
 /// response object alone. A drift answer states each line once to each reader; a payload this
 /// verb cannot read has no reader to record against, so its refusal is always stated.
 pub(crate) fn execute() -> ExitCode {
-    let answer = match read_observed_bash_call().and_then(|launch| match launch {
-        BashLaunch::Foreground(call) => call.answer(),
-        BashLaunch::Background => Ok(PostToolUseAnswer::Silent),
-    }) {
-        Ok(answer) => answer,
-        Err(post_tool_use_observation_error) => post_tool_use_observation_error.answer(),
+    let mut foreign_held_files = ForeignHeldFiles::Unavailable;
+    let answer = match read_observed_bash_call() {
+        Ok(BashLaunch::Background) => return ExitCode::SUCCESS,
+        Ok(BashLaunch::Foreground(call)) => call
+            .answer(&mut foreign_held_files)
+            .unwrap_or_else(|error| error.answer()),
+        Err(error) => error.answer(),
     };
-    answer.publish();
+    answer.publish(&foreign_held_files);
     ExitCode::SUCCESS
 }
 

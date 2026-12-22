@@ -2,7 +2,15 @@
 
 ## What it is
 
-`cargo-berth hook post-tool-use` runs the drift check after every Bash call in every session. Its cost grows with the ledger and with the history of each worktree. The design below keeps each step close to linear and does each piece of work once per request. It changes cost only. Every answer stays identical: the same conflicts, the same scopes in the same order, the same JSON. The measured cost is in [Calibration and gotchas](#calibration-and-gotchas).
+`cargo-berth hook post-tool-use` runs drift after each completed foreground Bash call.
+The hook uses the reservations and dirty paths from drift to report `foreign_held_files`.
+The hook checks for foreign overlap before it asks Git about containment.
+It builds one probe for the list only when a foreign reservation overlaps a dirty path.
+On a read, the containment check covers only holders that protect dirty files.
+When drift also classifies changes, it reuses the full containment check.
+Reconciliation creates a missing worktree identity before drift observes the files.
+The snapshot also keeps the status if a parallel history read fails.
+The list needs no additional board read or journal replay.
 
 ## Check under load
 

@@ -958,8 +958,9 @@ directory holds `index.lock`, drift compares nothing: the envelope has
 `status = "git_operation_in_progress"`, `exit_code = 0`, empty `reservations`
 and `blocked_by`, and `presentation` `not_provided`, and `payload.data` is
 `{ "not_checked": "git_operation_in_progress" }`. That response writes no
-journal record, fingerprint, or told-once record. The `PostToolUse` hook shows
-nothing for it, and the post-commit hook prints its message as a warning.
+journal record, fingerprint, or told-once record. The `PostToolUse` hook returns
+a quiet answer with `stop: false` and omits `foreign_held_files`.
+The post-commit hook prints its message as a warning.
 
 A checked drift response has the report below. Each
 `payload.data.results[]` entry uses `status = "unchanged"`, `changed`, or

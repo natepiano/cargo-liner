@@ -1755,7 +1755,7 @@ fn a_tool_call_outside_any_repository_states_nothing_to_the_hook() -> TestResult
         &AmbientHarnessSession::Absent,
         ceiling,
     )?;
-    assert_hook_output(&hook, 0, b"", b"")?;
+    assert_quiet_post_tool_use(&hook)?;
 
     let by_hand = berth_command(BERTH_EXECUTABLE)
         .args(["drift", "--json"])
@@ -3179,7 +3179,39 @@ fn assert_hook_stayed_silent(output: &Output, corpus_entry_name: &str) -> TestRe
             "{corpus_entry_name} is not a silent corpus entry: {frozen_stdout:?}"
         )));
     }
-    assert_hook_output(output, 0, b"", b"")
+    assert_quiet_post_tool_use(output)
+}
+
+fn assert_quiet_post_tool_use(output: &Output) -> TestResult {
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let response = json_output(output)?;
+    let detail = &response["hookSpecificOutput"];
+    assert_eq!(response["continue"], true);
+    assert_eq!(detail["hookEventName"], "PostToolUse");
+    assert_eq!(detail["berth"]["stop"], false);
+    assert!(response.get("systemMessage").is_none(), "{response}");
+    assert!(detail.get("additionalContext").is_none(), "{response}");
+    Ok(())
+}
+
+fn assert_foreign_files_unavailable(output: &Output) -> TestResult {
+    let response = json_output(output)?;
+    let berth = &response["hookSpecificOutput"]["berth"];
+    assert!(
+        berth.is_object() && berth.get("foreign_held_files").is_none(),
+        "{response}"
+    );
+    Ok(())
+}
+
+fn assert_foreign_files(output: &Output, paths: &[&str]) -> TestResult {
+    let response = json_output(output)?;
+    assert_eq!(
+        response["hookSpecificOutput"]["berth"]["foreign_held_files"],
+        serde_json::json!(paths)
+    );
+    Ok(())
 }
 
 fn corpus_expected_hook_feedback(corpus_entry_name: &str) -> TestResult<HookFeedback> {
@@ -3252,6 +3284,7 @@ fn post_tool_use_with_nothing_to_report_emits_nothing() -> TestResult {
         &begin_bash(repository.path(), QUIET_DRIFT_SESSION)?,
     )?;
 
+    assert_foreign_files(&output, &[])?;
     assert_hook_stayed_silent(&output, POST_TOOL_USE_SILENT_CLEAR_ENTRY)?;
     assert_hook_stayed_silent(&output, POST_TOOL_USE_SILENT_INCURSION_FREE_ENTRY)
 }
@@ -3823,7 +3856,7 @@ fn post_tool_use_under_an_unmapped_session_states_parallel_attribution_once() ->
             .any(|event| event["op"] == "widen" || event["op"] == "claim")
     );
     let repeated = run_post_tool_use(root, &bash_payload(root, "another-reader"))?;
-    assert_hook_output(&repeated, 0, b"", b"")?;
+    assert_quiet_post_tool_use(&repeated)?;
     assert_eq!(journal_events(root)?, events);
     Ok(())
 }
@@ -3981,7 +4014,12 @@ fn assert_index_lock_defers_first_touch(repository: &Path, holder: &Path) -> Tes
     let payload = bash_payload(holder, WIDENING_SESSION);
     let output = run_post_tool_use(holder, &payload)?;
     require_success(&output, "unsettled index")?;
-    assert!(output.stdout.is_empty(), "{output:?}");
+    assert_quiet_post_tool_use(&output)?;
+    assert!(
+        json_output(&output)?["hookSpecificOutput"]["berth"]
+            .get("foreign_held_files")
+            .is_none()
+    );
     assert_eq!(journal_events(repository)?, before);
 
     fs::remove_file(index_lock)?;
@@ -4160,7 +4198,8 @@ fn post_tool_use_states_each_line_once_to_each_reader() -> TestResult {
     subagent["agent_id"] = Value::String("unreadable-subagent".to_owned());
     let stated = |payload: &Value| -> TestResult<Vec<String>> {
         let output = run_post_tool_use(repository.path(), payload)?;
-        if output.stdout.is_empty() {
+        if json_output(&output)?.get("systemMessage").is_none() {
+            assert_quiet_post_tool_use(&output)?;
             return Ok(Vec::new());
         }
         let feedback = hook_feedback(&output, HookResponseEvent::PostToolUse, "told once")?;
@@ -4214,7 +4253,8 @@ fn post_tool_use_stays_silent_when_the_ledger_lock_is_held() -> TestResult {
         &bash_payload(repository.path(), QUIET_DRIFT_SESSION),
     )?;
     drop(competing_lock);
-    assert_hook_output(&output, 0, b"", b"")
+    assert_quiet_post_tool_use(&output)?;
+    assert_foreign_files_unavailable(&output)
 }
 
 /// Claim uncommitted work in a new holder worktree and observe its merge extent once.
@@ -4289,6 +4329,7 @@ fn post_tool_use_states_the_incursion_resolve_instruction() -> TestResult {
 #[test]
 fn post_tool_use_states_its_stop_verdict_as_a_field() -> TestResult {
     let incursion = incursion_after_bash(1)?;
+    assert_foreign_files(&incursion.output, &["path-0.rs"])?;
     assert_eq!(
         post_tool_use_stop_verdict(&incursion.output)?,
         Value::Bool(true),
@@ -4303,11 +4344,13 @@ fn post_tool_use_states_its_stop_verdict_as_a_field() -> TestResult {
     )?;
     require_success(&claimed, "verdict widening claim")?;
     begin_bash(repository.path(), WIDENING_SESSION)?;
+    fs::write(repository.path().join("seed.rs"), "// own file\n")?;
     fs::write(repository.path().join("widened.rs"), "// widened\n")?;
     let widening = run_post_tool_use(
         repository.path(),
         &bash_payload(repository.path(), WIDENING_SESSION),
     )?;
+    assert_foreign_files(&widening, &[])?;
     assert_eq!(
         post_tool_use_stop_verdict(&widening)?,
         Value::Bool(false),
@@ -4547,7 +4590,20 @@ fn post_tool_use_on_an_unconfigured_repository_says_nothing() -> TestResult {
         &bash_payload(repository.path(), UNCONFIGURED_DRIFT_SESSION),
     )?;
 
-    assert_hook_output(&output, 0, b"", b"")
+    assert_foreign_files(&output, &[])?;
+    assert_quiet_post_tool_use(&output)?;
+
+    let configured = INITIALIZED_REPOSITORY.instantiate();
+    let root = configured.path();
+    let ledger = root.join(".git/cargo-berth");
+    fs::rename(&ledger, root.join(".git/saved-ledger"))?;
+    let payload = bash_payload(root, UNCONFIGURED_DRIFT_SESSION);
+    let absent = run_post_tool_use(root, &payload)?;
+    assert_foreign_files(&absent, &[])?;
+    symlink("missing-ledger", ledger)?;
+    let broken = run_post_tool_use(root, &payload)?;
+    require_success(&broken, "broken ledger link")?;
+    assert_foreign_files_unavailable(&broken)
 }
 
 /// Check the summary and detail of each `PostToolUse` refusal.
@@ -5080,7 +5136,7 @@ fn post_commit_judges_a_completed_peer_merge_after_a_cached_clean_check() -> Tes
     let trial = PendingPeerOperation::new(&PeerOperationSetup::Merge)?;
     let subject_id = trial.claim_subject()?;
     begin_bash(&trial.subject_root, INCURSION_SESSION)?;
-    assert_hook_output(&trial.check()?, 0, b"", b"")?;
+    assert_quiet_post_tool_use(&trial.check()?)?;
     let before = journal_events(trial.repository.path())?;
     begin_bash(&trial.subject_root, INCURSION_SESSION)?;
     trial.start_trial_merge()?;
@@ -5241,7 +5297,7 @@ impl PendingPeerOperation {
     }
 
     fn assert_silent_without_edit_records(&self, before: &[Value]) -> TestResult {
-        assert_hook_output(&self.check()?, 0, b"", b"")?;
+        assert_quiet_post_tool_use(&self.check()?)?;
         let events = journal_events(self.repository.path())?;
         let edit_records = events[before.len()..]
             .iter()
@@ -6098,7 +6154,7 @@ fn assert_bash_read(root: &Path, ledger_root: &Path) -> TestResult {
     require_success(&output, "Bash read")?;
     assert_only_merge_observations(ledger_root, before.len())?;
     assert_eq!(fs::read(ledger_root.join(SESSION_MAPPING_PATH))?, mappings);
-    assert!(output.stdout.is_empty(), "{output:?}");
+    assert_quiet_post_tool_use(&output)?;
     Ok(())
 }
 
@@ -6181,6 +6237,40 @@ fn bash_read_with_an_old_drift_fingerprint_preserves_dirty_work() -> TestResult 
     fs::write(root.join("other.rs"), "existing edit")?;
     begin_bash(root, HOLDER_SESSION)?;
     assert_bash_read(root, root)
+}
+
+#[test]
+fn post_tool_use_reports_foreign_files_without_a_local_reservation() -> TestResult {
+    let repository = INITIALIZED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let worktrees = TempDir::new()?;
+    let holder = worktrees.path().join("holder");
+    hook_repository::add_named_worktree(root, "holder", &holder)?;
+    dirty_source(&holder, "held.rs")?;
+    let claim = run_berth_with_session(
+        &holder,
+        &["claim", "file:held.rs", "--json"],
+        HOLDER_SESSION,
+    )?;
+    require_success(&claim, "foreign claim")?;
+    let fresh = worktrees.path().join("fresh");
+    hook_repository::add_named_worktree(root, "fresh", &fresh)?;
+    fs::write(fresh.join("held.rs"), "foreign")?;
+    let unseen = run_post_tool_use(&fresh, &bash_payload(&fresh, "fresh-reader"))?;
+    assert_quiet_post_tool_use(&unseen)?;
+    assert_foreign_files(&unseen, &["held.rs"])?;
+    let payload = begin_bash(root, "reader")?;
+    fs::write(root.join("held.rs"), "foreign")?;
+    fs::write(root.join("free.rs"), "free")?;
+    let first = run_post_tool_use(root, &payload)?;
+    require_success(&first, "first Bash write")?;
+    let feedback = hook_feedback(&first, HookResponseEvent::PostToolUse, "first Bash write")?;
+    assert!(feedback.additional_context.contains("free.rs"), "{first:?}");
+    assert_foreign_files(&first, &["held.rs"])?;
+    fs::write(root.join("free.rs"), "another write")?;
+    let repeated = run_post_tool_use(root, &payload)?;
+    assert_quiet_post_tool_use(&repeated)?;
+    assert_foreign_files(&repeated, &["held.rs"])
 }
 
 #[test]
@@ -6418,7 +6508,7 @@ fn assert_unchanged_bash_ledger(root: &Path, payload: &Value) -> TestResult {
         assert_only_merge_observations(root, start)?;
     }
     assert_eq!(fs::read(root.join(SESSION_MAPPING_PATH)).ok(), mappings);
-    assert!(output.stdout.is_empty(), "{output:?}");
+    assert_quiet_post_tool_use(&output)?;
     Ok(())
 }
 
@@ -7274,7 +7364,17 @@ fn table_review3_11_ledger_read_failure_discards_the_observation() -> TestResult
     let output = run_post_tool_use(root, &payload)?;
     fs::write(path, original)?;
     require_success(&output, "unreadable journal")?;
-    assert!(!output.stdout.is_empty(), "{output:?}");
+    let feedback = hook_feedback(
+        &output,
+        HookResponseEvent::PostToolUse,
+        "unreadable journal",
+    )?;
+    assert!(
+        feedback
+            .additional_context
+            .contains("cargo-berth drift failed. journal replay failed:"),
+        "{feedback:?}"
+    );
     assert_discarded_baseline(root)?;
     // The first successful call after the failure uses the original drift comparison.
     require_success(&run_post_tool_use(root, &payload)?, "writer retry")?;
@@ -7852,7 +7952,7 @@ fn first_clean_bash_call_saves_a_baseline_with_or_without_a_reservation() -> Tes
         let before = journal_events(root)?;
         let output = run_post_tool_use(root, &bash_payload(root, HOLDER_SESSION))?;
         require_success(&output, "first clean Bash call")?;
-        assert!(output.stdout.is_empty(), "{output:?}");
+        assert_quiet_post_tool_use(&output)?;
         assert_only_merge_observations(root, before.len())?;
         assert_eq!(bash_fingerprint(root)?["files"], serde_json::json!({}));
     }
@@ -7877,7 +7977,7 @@ fn bash_metadata_changes_do_not_report_a_write() -> TestResult {
         let payload = bash_payload(root, WIDENING_SESSION);
         let output = spawn_tool_use_with_run(root, &payload, SECOND_RUN, "post-tool-use")?;
         assert_no_reported_incursion(root, &output)?;
-        assert!(output.stdout.is_empty(), "{output:?}");
+        assert_quiet_post_tool_use(&output)?;
     }
     Ok(())
 }
