@@ -271,7 +271,6 @@ use crate::lint::PersistedLintPause;
 use crate::lint::ProjectPause;
 use crate::project;
 use crate::project::AbsolutePath;
-use crate::project::DiskMeasurement;
 #[cfg(test)]
 use crate::project::GitStatus;
 use crate::project::LanguageStats;
@@ -2129,11 +2128,11 @@ impl App {
     fn apply_disk_usage_breakdown(&mut self, path: &Path, sizes: DirSizes) {
         self.apply_disk_usage(path, sizes.total);
         if let Found(project) = self.project_list.at_path_mut(path) {
-            project.disk = DiskMeasurement::Measured {
-                total:  sizes.total,
-                target: sizes.in_project_target,
-                other:  sizes.in_project_non_target,
-            };
+            project.disk.update_breakdown(
+                sizes.total,
+                sizes.in_project_target,
+                sizes.in_project_non_target,
+            );
         }
     }
     fn apply_disk_usage(&mut self, path: &Path, bytes: u64) {
@@ -2142,11 +2141,7 @@ impl App {
         let mut lint_runtime_changed = false;
         match self.project_list.at_path_mut(path) {
             Found(project) => {
-                if !matches!(project.disk, DiskMeasurement::Measured { .. })
-                    || (bytes == 0 && !path.exists())
-                {
-                    project.disk = DiskMeasurement::TotalOnly(bytes);
-                }
+                project.disk.update_total(path, bytes);
                 // Periodic probes also include dismissed roots. Their result must
                 // not undo the user's explicit dismissal of a deleted project.
                 if project.visibility == Dismissed {

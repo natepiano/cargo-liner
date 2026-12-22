@@ -49,8 +49,6 @@ use crate::project::CratesIoReleaseState;
 use crate::project::DiskMeasurement;
 use crate::project::DisplayPath;
 use crate::project::EntryRepository;
-use crate::project::GitHubInfo;
-use crate::project::GitHubMetadata;
 use crate::project::GitRepo;
 use crate::project::GitStatus;
 use crate::project::HeadBranch;
@@ -65,7 +63,6 @@ use crate::project::ProjectFields;
 use crate::project::ProjectInfo;
 use crate::project::ProjectPrData;
 use crate::project::ProjectPrInfo;
-use crate::project::ProjectTestCountScan;
 use crate::project::PullRequestInfoAccess;
 use crate::project::RepoInfo;
 use crate::project::RootItem;
@@ -2881,7 +2878,7 @@ impl ProjectList {
         for (path, counts) in entries {
             match self.at_path_mut(path.as_path()) {
                 ProjectPathLookup::Found(project) => {
-                    project.test_counts = ProjectTestCountScan::Counted(counts);
+                    project.test_counts.store(counts);
                 },
                 ProjectPathLookup::UnknownPath | ProjectPathLookup::StaleRoute => {},
             }
@@ -2908,7 +2905,7 @@ impl ProjectList {
         description: Option<String>,
     ) {
         if let Some(repo) = self.ensure_git_repo_for(path) {
-            repo.github_info = GitHubMetadata::Loaded(GitHubInfo { stars, description });
+            repo.github_info.store(stars, description);
         }
     }
 

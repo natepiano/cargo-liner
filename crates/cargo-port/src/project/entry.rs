@@ -3,7 +3,7 @@ use std::ops::DerefMut;
 
 use super::git;
 use super::git::GitRepositoryRoot;
-use super::nodes::GitRepo;
+use super::git_repo::GitRepo;
 use super::root_item::RootItem;
 
 /// Whether an entry carries repository data.

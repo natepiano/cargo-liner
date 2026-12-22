@@ -3,7 +3,6 @@ use std::path::Path;
 
 use serde::Serialize;
 
-use super::GitHubInfo;
 use super::constants::NOT_GIT;
 use super::git;
 use super::git::CheckoutInfo;
@@ -18,86 +17,22 @@ use super::git::GIT_TREE_SUBMODULE_MODE;
 use super::git::GIT_VERIFY_ARG;
 use super::git::GitAnswer;
 use super::git::LocalGitState;
-use super::git::RepoInfo;
+use super::git::WorktreeHealth;
 use super::git::WorktreeStatus;
-use super::info::DiskMeasurement;
-use super::info::LanguageStats;
-use super::info::ProjectCiData;
-use super::info::ProjectPrData;
-use super::info::ProjectTestCountScan;
-use super::info::Visibility;
-use super::info::WorktreeHealth;
+use super::git_repo::GitRepo;
 use super::paths;
 use super::paths::AbsolutePath;
 use super::paths::DisplayPath;
 use super::paths::RootDirectoryName;
-
-/// The Git probe distinguishes pending data from a completed probe outside Git.
-#[derive(Clone, Default)]
-pub(crate) enum RepositoryProbe {
-    #[default]
-    Awaiting,
-    NoRepository,
-    Repository(RepoInfo),
-}
-
-impl RepositoryProbe {
-    pub(crate) const fn as_ref(&self) -> Option<&RepoInfo> {
-        match self {
-            Self::Repository(info) => Some(info),
-            Self::Awaiting | Self::NoRepository => None,
-        }
-    }
-
-    pub(crate) const fn as_mut(&mut self) -> Option<&mut RepoInfo> {
-        match self {
-            Self::Repository(info) => Some(info),
-            Self::Awaiting | Self::NoRepository => None,
-        }
-    }
-}
-
-/// GitHub metadata stays `NotLoaded` until a repository metadata fetch stores it.
-/// Zero stars or an absent description are loaded values.
-#[derive(Clone, Default)]
-pub(crate) enum GitHubMetadata {
-    #[default]
-    NotLoaded,
-    Loaded(GitHubInfo),
-}
-
-impl GitHubMetadata {
-    pub(crate) const fn as_ref(&self) -> Option<&GitHubInfo> {
-        match self {
-            Self::Loaded(info) => Some(info),
-            Self::NotLoaded => None,
-        }
-    }
-}
-
-/// Store the repository probe and shared metadata on the containing entry.
-#[derive(Clone, Default)]
-pub(crate) struct GitRepo {
-    pub repo_info:   RepositoryProbe,
-    pub github_info: GitHubMetadata,
-    pub ci_data:     ProjectCiData,
-    pub pr_data:     ProjectPrData,
-}
-
-impl GitRepo {
-    pub(crate) fn without_repository() -> Self {
-        Self {
-            repo_info: RepositoryProbe::NoRepository,
-            ..Self::default()
-        }
-    }
-}
+use super::status::DiskMeasurement;
+use super::status::LanguageStats;
+use super::status::ProjectTestCountScan;
+use super::status::Visibility;
 
 /// Shared metadata for all project types (Rust and non-Rust).
 ///
-/// Identity fields (`path`, `name`) live on each project struct directly —
-/// they must not be exposed through `info_mut()` to prevent accidental
-/// mutation of lookup keys.
+/// Each project stores `path` and `name` outside `ProjectInfo`.
+/// This prevents changes to lookup keys through `RootItem::at_path_mut`.
 #[derive(Clone, Default)]
 pub(crate) struct ProjectInfo {
     pub disk:            DiskMeasurement,
