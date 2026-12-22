@@ -82,7 +82,7 @@ pub(super) fn read(
                 {
                     let mut reason = serde_json::to_value(judgment)?;
                     reason["kind"] = json!("superseding_judgment");
-                    checked.insert(finding.id, reason);
+                    let _ = checked.insert(finding.id, reason);
                 }
             }
             return Ok(json!({"revision":revision,"checked":checked}));
@@ -105,8 +105,20 @@ pub(super) fn read(
                 (rows, false)
             };
             for row in &mut findings {
-                let outcome = recheck::outcome(row)?.clone();
-                row["outcome"] = outcome;
+                let cause = recheck::outcome(row)?;
+                let effect = match cause["status"].as_str() {
+                    Some("applied_in_code") => {
+                        row["outcome"] = json!("applied");
+                        continue;
+                    },
+                    Some("not_applied") => json!("not_applied"),
+                    Some("no_applied_check") => json!("unchecked"),
+                    Some("blocked" | "unproved") => json!({"blocked":bulk::disposition(cause)?}),
+                    _ => return Err("unknown applied evidence".into()),
+                };
+                let failure = cause.clone();
+                row["failure"] = failure;
+                row["outcome"] = effect;
             }
             return Ok(json!({"revision":revision,"findings":findings,"at_checkpoint":at_checkpoint}));
         },

@@ -12,6 +12,8 @@ use super::build_marks;
 use super::build_marks::BuildEdit;
 use super::build_marks::BuildInputs;
 use super::findings;
+use super::store;
+use super::store::Reply;
 use super::store::WriteError;
 
 #[derive(Deserialize)]
@@ -110,4 +112,23 @@ impl Build {
             edits,
         })?)
     }
+}
+
+
+// Keep the write protocol for a single mark. All marks share the caller's transaction.
+pub(super) fn write(db: &Connection, input: &str) -> Result<Reply, WriteError> {
+    let mut request: Value = serde_json::from_str(input)?;
+    let Some(effects) = request.as_object_mut().and_then(|row| row.remove("effects")) else {
+        return store::write(db, "build-change", input);
+    };
+    let effects: Vec<Value> = serde_json::from_value(effects)?;
+    let mut revision = db.prepare("SELECT revision FROM main.ledger_revision WHERE id=1")?;
+    for (index, effect) in effects.into_iter().enumerate() {
+        if index > 0 {
+            request["revision"] = json!(revision.query_row([], |row| row.get::<_, i64>(0))?);
+        }
+        request["effect"] = effect;
+        let _ = store::write(db, "build-change", &serde_json::to_string(&request)?)?;
+    }
+    Ok(Reply::Applied)
 }
