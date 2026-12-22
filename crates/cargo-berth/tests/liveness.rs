@@ -1859,6 +1859,7 @@ fn reconciliation_discards_an_interrupted_head_update() {
 #[test]
 fn first_release_accepts_separate_work_beside_an_unknown_holder() {
     check_unknown_holder_release(CheckpointChange::Separate);
+    check_unknown_holder_release(CheckpointChange::Locked);
 }
 
 #[test]
@@ -1879,6 +1880,7 @@ fn first_release_refuses_a_path_that_cannot_form_a_file_scope() {
 #[derive(Clone, Copy)]
 enum CheckpointChange {
     Separate,
+    Locked,
     RestoredFile,
     InFolder,
     InvalidScope,
@@ -1910,7 +1912,7 @@ fn check_unknown_holder_release(change: CheckpointChange) {
     // reservations.
     fs::write(other.join("other"), "own work\n").expect("write the separate file");
     match change {
-        CheckpointChange::Separate => {},
+        CheckpointChange::Separate | CheckpointChange::Locked => {},
         CheckpointChange::RestoredFile => {
             fs::write(other.join("held"), "shared\n").expect("write the reserved file");
         },
@@ -1924,6 +1926,7 @@ fn check_unknown_holder_release(change: CheckpointChange) {
     }
     GIT.run_without_hooks(&other, ["add", "-A"]);
     GIT.run_without_hooks(&other, ["commit", "--quiet", "-m", "record the work"]);
+    let commit = git_stdout(&other, &["rev-parse", "HEAD"]);
     if matches!(
         change,
         CheckpointChange::RestoredFile | CheckpointChange::InvalidScope
@@ -1940,11 +1943,20 @@ fn check_unknown_holder_release(change: CheckpointChange) {
     let admin = linked_worktree_administrative_directory(&holder);
     fs::write(admin.join(WORKTREE_ID_FILE_NAME), "invalid")
         .expect("invalidate the holder identity");
+    let expected = if matches!(change, CheckpointChange::Locked) {
+        git(
+            root,
+            &["worktree", "lock", holder.to_str().expect("holder path")],
+        );
+        "unavailable"
+    } else {
+        "unknown"
+    };
     let board = run_berth(root, &["board", "--json"]);
     assert_success(&board);
     assert_eq!(
         board_reservation_snapshot(&json_output(&board)["payload"]["data"], &foreign)["holder"]["liveness"],
-        "unknown"
+        expected
     );
     let journal = root.join(JOURNAL_PATH);
     let before = fs::read(&journal).expect("read the journal before release");
@@ -1956,11 +1968,50 @@ fn check_unknown_holder_release(change: CheckpointChange) {
     } else {
         assert_eq!(release.status.code(), Some(5), "{response}");
         let message = response["message"].as_str().expect("read the refusal");
-        assert!(message.contains(&format!("(holder of reservation {foreign}) for reservation {id}: cannot verify the worktree identity")), "{message}");
+        assert_holder_diagnostic(change, message, &foreign, &id, &commit);
         assert_eq!(
             fs::read(journal).expect("read the journal after release"),
             before
         );
+    }
+}
+
+fn assert_holder_diagnostic(
+    change: CheckpointChange,
+    message: &str,
+    foreign: &str,
+    id: &str,
+    commit: &str,
+) {
+    if matches!(change, CheckpointChange::Locked) {
+        assert!(message.contains(&format!("(holder of reservation {foreign}) for reservation {id}: the worktree registry has no resolved HEAD. The reservation remains active. Restore the checkpoint evidence. Run `cargo-berth release {id}`.")), "{message}");
+    } else {
+        assert!(message.contains(&format!("(holder of reservation {foreign}) for reservation {id}: cannot verify the worktree identity")), "{message}");
+    }
+    assert_eq!(message.matches(foreign).count(), 1, "{message}");
+    match change {
+        CheckpointChange::RestoredFile | CheckpointChange::InFolder => {
+            let path = if matches!(change, CheckpointChange::RestoredFile) {
+                "held"
+            } else {
+                "held/child"
+            };
+            assert!(
+                message.contains(&format!(
+                    "Commit {commit} changes {path:?}. The holder's reservation protects this path."
+                )),
+                "{message}"
+            );
+            assert!(message.contains("with the holder's agreement"), "{message}");
+        },
+        CheckpointChange::InvalidScope => {
+            assert!(
+                message.contains(r"invalid repository-relative reservation scope path: bad\name"),
+                "{message}"
+            );
+            assert!(!message.contains("protects this path"), "{message}");
+        },
+        CheckpointChange::Locked | CheckpointChange::Separate => {},
     }
 }
 
