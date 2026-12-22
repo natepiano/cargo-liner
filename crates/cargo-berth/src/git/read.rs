@@ -1264,6 +1264,48 @@ mod tests {
     }
 
     #[test]
+    fn dirty_file_comparisons_match_full_merges_for_foreign_changes() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        let base = &fixture.phase_start_head;
+        fixture.remove(PRIMARY_PATH)?;
+        let deletion = fixture.commit("delete the file")?;
+        fixture.reset_to(base)?;
+        fixture.set_executable(PRIMARY_PATH)?;
+        let executable = fixture.commit("change the mode")?;
+        fixture.reset_to(base)?;
+        fixture.remove(PRIMARY_PATH)?;
+        std::os::unix::fs::symlink("secondary.rs", fixture.root().join(PRIMARY_PATH))?;
+        let link = fixture.commit("replace the file with a symlink")?;
+        fixture.reset_to(base)?;
+        fixture.write("other.rs", "other work")?;
+        let other = fixture.commit("other work")?;
+        fixture.git(&["merge", "--no-edit", &executable.to_string()])?;
+        let left = crate::git::refs::head_object_id(fixture.root())?;
+        fixture.reset_to(&executable)?;
+        fixture.git(&["merge", "--no-edit", &other.to_string()])?;
+        fixture.write(PRIMARY_PATH, "after both merges")?;
+        let right = fixture.commit("change the file after the merge")?;
+        let path = PRIMARY_PATH.parse()?;
+        for (acting, holder) in [
+            (&other, &deletion),
+            (&other, &executable),
+            (&other, &link),
+            (&left, &right),
+        ] {
+            let shortcut = RepositorySnapshot::discover(fixture.root())?;
+            let (dirty, _) = shortcut.dirty_file_remainders(acting, holder, &[&path])?;
+            let full = RepositorySnapshot::discover(fixture.root())?;
+            let (merged, _) = full.unmerged_branch_paths(fixture.root(), acting, holder)?;
+            assert_eq!(
+                dirty.contains(&path),
+                merged.contains(&path),
+                "{acting} and {holder}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn merge_result_paths_match_git_for_renames_and_file_directory_transitions() -> FixtureResult {
         let fixture = PatchEquivalenceFixture::new()?;
         fixture.write("was-file", "file\n")?;

@@ -3581,6 +3581,66 @@ fn the_next_phase_check_acquires_a_path_from_a_checkpoint_gap_hold() -> TestResu
 }
 
 #[test]
+fn explicit_check_updates_the_session_index_when_it_releases_a_plan_hold() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let (_directory, holder) = add_worktree_without_configuration(&repository, "hold-selection")?;
+    checkpoint_phase(&holder, &["check", "file:finished.rs", "--json"])?;
+    let edit = run_pre_tool_use(
+        &holder,
+        &edit_payload(&holder, "README.md", Some("director")),
+    )?;
+    require_success(&edit, "the plan shrink edit")?;
+    let events = journal_events(root)?;
+    let hold = events
+        .iter()
+        .find(|event| event["source"]["kind"] == "plan_shrink")
+        .ok_or_else(|| failure("the edit should create a plan shrink hold"))?;
+    let hold_id = required_string(hold, "/reservation_id", "plan hold")?;
+    let session = "director.phase-2";
+    let first = run_berth_with_session(&holder, &["claim", "file:README.md", "--json"], session)?;
+    require_success(&first, "claim the plan")?;
+    let first_id = claimed_reservation_id(&first)?;
+    let clear = run_berth_with_session(&holder, &["identity", "clear-session", "--json"], session)?;
+    require_success(&clear, "clear the first selection")?;
+    let second = run_berth_with_session(&holder, &["claim", "file:other.rs", "--json"], session)?;
+    require_success(&second, "select the second reservation")?;
+    let second_id = claimed_reservation_id(&second)?;
+    assert_ne!(first_id, second_id);
+    let index = root.join(SESSION_MAPPING_PATH);
+    let before: Value = serde_json::from_slice(&fs::read(&index)?)?;
+    assert_eq!(before["identities"][session]["reservation_id"], second_id);
+    let count = journal_events(root)?.len();
+    let check = run_berth_with_session(
+        &holder,
+        &[
+            "check",
+            "--reservation",
+            &first_id,
+            "file:README.md",
+            "--json",
+        ],
+        session,
+    )?;
+    require_success(&check, "check the held plan")?;
+    let response = json_output(&check)?;
+    assert_eq!(
+        response["payload"]["data"]["acquisition"]["kind"], "already_held",
+        "{response}"
+    );
+    let events = journal_events(root)?;
+    assert!(
+        events[count..]
+            .iter()
+            .any(|event| event["op"] == "release" && event["reservation_id"] == hold_id),
+        "{events:?}"
+    );
+    let after: Value = serde_json::from_slice(&fs::read(&index)?)?;
+    assert_eq!(after["identities"][session]["reservation_id"], first_id);
+    Ok(())
+}
+
+#[test]
 fn a_transferred_plan_hold_does_not_block_the_next_phase_checkpoint() -> TestResult {
     assert_checkpoint_after_hold_transfer(HoldTransferJournal::Recorded)
 }
@@ -6384,6 +6444,60 @@ fn post_tool_use_omits_foreign_files_when_containment_fails() -> TestResult {
     require_success(&output, "unrelated histories")?;
     assert_quiet_post_tool_use(&output)?;
     assert_foreign_files_unavailable(&output)
+}
+
+#[test]
+fn foreign_comparison_failures_keep_the_drift_stop_for_a_new_write() -> TestResult {
+    enum FailedComparison {
+        Holder,
+        Target,
+    }
+    for failure in [FailedComparison::Holder, FailedComparison::Target] {
+        let repository = CONFIGURED_REPOSITORY.instantiate();
+        let (_holder_directory, holder) = add_worktree(&repository, "holder")?;
+        let claim =
+            run_berth_with_session(&holder, &["claim", "foreign.rs", "--json"], HOLDER_SESSION)?;
+        require_success(&claim, "foreign claim")?;
+        commit_fixture_file(&holder, "foreign.rs")?;
+        let (_directory, acting) = add_worktree(&repository, "acting")?;
+        GIT.run_without_hooks(&acting, ["checkout", "--orphan", "unrelated"]);
+        commit_fixture_file(&acting, "local.rs")?;
+        if matches!(failure, FailedComparison::Target) {
+            GIT.run_without_hooks(&acting, ["checkout", "acting"]);
+        }
+        GIT.run_without_hooks(&acting, ["branch", "integration", "HEAD"]);
+        let local = run_berth_with_session(
+            &acting,
+            &["claim", "seed.rs", "--target", "integration", "--json"],
+            "reader",
+        )?;
+        require_success(&local, "local claim")?;
+        let payload = begin_bash(&acting, "reader")?;
+        if matches!(failure, FailedComparison::Target) {
+            GIT.run_without_hooks(&acting, ["branch", "-f", "integration", "unrelated"]);
+        }
+        dirty_source(&acting, "foreign.rs")?;
+        let output = run_post_tool_use(&acting, &payload)?;
+        require_success(&output, "Bash write during a failed comparison")?;
+        assert_foreign_files_unavailable(&output)?;
+        let response = json_output(&output)?;
+        assert_eq!(
+            response["hookSpecificOutput"]["berth"]["stop"], true,
+            "{response}"
+        );
+        assert_eq!(
+            response["systemMessage"],
+            "cargo-berth detected drift that requires an immediate stop."
+        );
+        let detail = &response["hookSpecificOutput"]["additionalContext"];
+        assert!(
+            detail
+                .as_str()
+                .is_some_and(|message| message.contains("entered foreign.rs")),
+            "{response}"
+        );
+    }
+    Ok(())
 }
 
 #[test]

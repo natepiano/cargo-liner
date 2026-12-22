@@ -101,7 +101,13 @@ enum PreparedDriftExecution {
     Observed(Box<ObservedDriftExecution>),
 }
 
+enum DriftContainment {
+    Required,
+    FromBash(ActingHeadContainment),
+}
+
 struct ObservedDriftExecution {
+    containment:                 DriftContainment,
     initial_reservations:        RetainedReservationSet,
     initial_subjects:            ResolvedDriftSubjects,
     cache_path:                  PathBuf,
@@ -231,12 +237,13 @@ pub(crate) fn execute(
         repository,
         report: reconciliation_report,
         ledger,
-        observation,
+        mut observation,
     } = reconciled_drift_preflight;
     *foreign_held_files = check_bash_files(
         &repository,
         &reconciliation_report.journal_snapshot,
         &bash_observation,
+        &mut observation,
     );
     let mut capacity_recovery = claim::ClaimCapacityRecovery::default();
     let result = observation.and_then(|prepared| {
@@ -342,6 +349,7 @@ fn check_bash_files(
     repository: &crate::git::RepositorySnapshot,
     snapshot: &ReconciledJournalSnapshot,
     bash_observation: &BashObservation,
+    prepared: &mut Result<PreparedDriftExecution, DriftExecutionError>,
 ) -> ForeignHeldFiles {
     let BashObservation::Observed {
         authorization,
@@ -377,15 +385,24 @@ fn check_bash_files(
             ActingHeadContainment::observe_for_actor(reservations, repository, *authorization)
         },
     };
-    let Ok(probe) = reservations.foreign_file_probe(
-        *authorization,
-        snapshot.coordination_events(),
-        &containment,
-        path_case,
-    ) else {
-        return ForeignHeldFiles::Unavailable;
-    };
-    ForeignHeldFiles::Checked(classification::foreign_held_files(&probe, paths))
+    let result = reservations
+        .foreign_file_probe(
+            *authorization,
+            snapshot.coordination_events(),
+            &containment,
+            path_case,
+        )
+        .map_or(ForeignHeldFiles::Unavailable, |probe| {
+            ForeignHeldFiles::Checked(classification::foreign_held_files(&probe, paths))
+        });
+    if matches!(scope, ProtectionScope::AllChanges)
+        && let Ok(PreparedDriftExecution::Observed(drift)) = prepared
+        && drift.resolved_edit_authorization == *authorization
+        && drift.initial_reservations.checkpoint() == reservations.checkpoint()
+    {
+        drift.containment = DriftContainment::FromBash(containment);
+    }
+    result
 }
 
 fn filter_bash_writes(
@@ -549,6 +566,7 @@ fn prepare_drift_execution(
     }
     Ok(PreparedDriftExecution::Observed(Box::new(
         ObservedDriftExecution {
+            containment: DriftContainment::Required,
             initial_reservations,
             initial_subjects,
             cache_path,
@@ -605,6 +623,7 @@ fn execute_inner(
 ) -> Result<Enrollment<DriftReport>, DriftExecutionError> {
     let worktree_context = repository.context();
     let ObservedDriftExecution {
+        containment,
         initial_reservations,
         initial_subjects,
         cache_path,
@@ -670,6 +689,7 @@ fn execute_inner(
     }
     let path_case = PathCase::read(repository.context().common_git_directory())?;
     let (initial_reservations, acting_head_containment) = prepared_acting_head_containment(
+        containment,
         initial_reservations,
         repository,
         resolved_edit_authorization,
@@ -777,15 +797,19 @@ fn publish_drift_fingerprint(
 
 /// Read acting-head containment before the lock and carry it into the replay.
 fn prepared_acting_head_containment(
+    prepared: DriftContainment,
     reservations: RetainedReservationSet,
     repository: &crate::git::RepositorySnapshot,
     resolved_edit_authorization: ResolvedEditAuthorization,
 ) -> (RetainedReservationSet, ActingHeadContainment) {
-    let containment = ActingHeadContainment::observe_for_actor(
-        &reservations,
-        repository,
-        resolved_edit_authorization,
-    );
+    let containment = match prepared {
+        DriftContainment::FromBash(observed) => observed,
+        DriftContainment::Required => ActingHeadContainment::observe_for_actor(
+            &reservations,
+            repository,
+            resolved_edit_authorization,
+        ),
+    };
     let reservations = reservations.with_acting_head_containment(containment.clone());
     (reservations, containment)
 }

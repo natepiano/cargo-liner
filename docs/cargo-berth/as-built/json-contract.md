@@ -961,6 +961,11 @@ The hook returns `hookSpecificOutput.berth` for each completed foreground Bash c
 The hook excludes the caller’s journal claims in every worktree, including plan-shrink claims and claims that still protect work after a checkpoint.
 It uses the session key on each claim even without a session index or run marker.
 Enrollment and cover claims do not belong to the caller.
+A claim that records only `CARGO_BERTH_RUN` has no session key.
+The hook lists its protected dirty files as foreign in another worktree.
+A stop can accompany an empty list.
+For example, a session writes a file in one worktree that its own claim protects in another worktree.
+Drift tells the caller to stop. The list excludes that session’s claim.
 A shared path stays in the list if another unit also protects it.
 The list has no length limit. Each repository-relative path appears once in sorted order.
 An empty list means that the check found no such files. A configured repository with no ledger directory has an empty list.
@@ -969,8 +974,10 @@ The hook omits the field when it cannot check protection. Examples include a mis
 ## Drift outcomes
 
 When a session selects a reservation in another worktree, drift checks for an active local claim by the same session key.
-Exactly one such claim lets drift use that reservation. Otherwise, the command returns `session_worktree_mismatch` with exit code 5.
-This rule applies to active session selections only. It leaves explicit `--reservation` selections and runs that `CARGO_BERTH_RUN` selects unchanged.
+Exactly one such claim lets drift use that reservation without changing the session selection. Otherwise, the command returns `session_worktree_mismatch` with exit code 5.
+This substitution applies only to active session selections.
+It does not override `--reservation` or a run that `CARGO_BERTH_RUN` selects.
+A drift widening preserves an existing session selection, even for `drift --reservation`.
 
 A drift response carries `payload.kind = "drift"`. When the worktree's own git
 directory holds `index.lock`, drift compares nothing: the envelope has

@@ -482,13 +482,26 @@ pub(crate) enum EditAuthorization {
 }
 ```
 
-`resolve_from_sources` consults the harness session mapping first, then `CARGO_BERTH_RUN`, then the on-disk coordination-run marker, and falls back to `Unidentified`. `session/mod.rs` keeps `session-identities.json` current: `apply_journal_event` publishes a mapping on `Claim` (except a `ClaimSource::PlanShrink` claim, a `ClaimSource::Enrolled` claim, which `init` makes for other worktrees, and a `ClaimSource::Cover` claim, which reconciliation makes for the covered checkout) and `Widen`, and retires every entry pointing at the reservation on `Checkpoint` and `Release`. Marker removal reports `CoordinationRunMarkerRemoval::{Removed, AlreadyAbsent, PreservedDifferentRun, PreservedMalformed}` — a marker belonging to another run or one that cannot be parsed is left in place rather than deleted.
+`resolve_from_sources` checks the session mapping, `CARGO_BERTH_RUN` and the worktree run marker in that order.
+It returns `Unidentified` if none supplies an identity.
+`SessionIdentityStore` maintains `session-identities.json`.
+A session claim selects its reservation unless the source is `PlanShrink`, `Enrolled` or `Cover`.
+A widening can select its reservation under the rules below.
+`Checkpoint` and `Release` remove all selections for the reservation.
+Marker removal reports `Removed`, `AlreadyAbsent`, `PreservedDifferentRun` or `PreservedMalformed`.
+It keeps a marker that names another run or has invalid contents.
 
 `ledger::resolve_identity(&WorktreeContext)` returns a `ResolvedEditAuthorization` with the worktree ID, coordination run ID and source of authorization.
 For drift selection, the engine reads the index again only when the session selects an active reservation in another worktree.
 It reads `owned_reservations` from `session-identities.json` for the same session key.
 If that key claimed exactly one active reservation in the current worktree, drift uses its reservation ID and run ID.
 The initial check and the check under the ledger lock use this same identity.
+Drift never replaces an existing selection, even when the caller supplies `drift --reservation`.
+When a session has no selection, a direct drift or check selects the reservation it widens.
+This applies even when `CARGO_BERTH_RUN` supplies the run and another session owns the reservation.
+For an unmapped session, the Bash hook and journal replay select only a reservation that the session owns.
+Journal replay preserves that selection when it rebuilds the session index.
+An explicit drift selection still requires an active reservation in the acting run and worktree.
 A missing ownership record, no local claim or several active local claims leave the mismatch refusal in effect.
 This rule also applies to the Bash hook. It does not override an explicit `--reservation` or a run that `CARGO_BERTH_RUN` selects.
 
@@ -922,7 +935,13 @@ Drift's stand-aside is narrow by construction. `comparable_worktree` stands asid
 - The six frozen envelope fields and the `kind`/`data` tagging of `OutputFacts` are wire contract.
 - `Enrollment` keeps "not configured" as a reported state, never an error.
 - Git is reached only through `git/`. This module runs Git commands with `std::process::Command`. It uses gix for reads and recorded HEAD edits.
-- The session identity mapping moves through `apply_journal_event` — `Claim` and `Widen` publish, `Checkpoint`, `Release` and an ended empty merge extent retire — and through two direct publications of an invocation's explicit choice: an explicit or mapped `check` that reports `already_held`, and a named `claim --reservation` that records `Answer`, for which `apply_journal_event` publishes nothing. An enrolled claim or a cover claim requires no mapping. A plan shrink claim with a harness session reports `left_unmapped` and writes no mapping.
+- `SessionMappingChange` records a session selection for a regular claim.
+  A plan shrink with a session reports `left_unmapped`. Enrollment and cover claims leave the selection unchanged.
+- A named claim can select its reservation through a widening or an answer.
+  A widening with `WidenCause::Drift` preserves any existing selection.
+- An explicit `check --reservation` selects the reservation in the live index when it widens a free path or reports `already_held`.
+  A full index rebuild can lose either choice when the journal has no separate selection record.
+- A checkpoint, a release or an empty merge extent for an ended run retires the mapping.
 - A coordination-run marker belonging to a different run, or one that cannot be parsed, is preserved rather than removed.
 - The engine writes every byte of a harness hook response. A front end may decide whether the engine can be reached; it may not rebuild, reformat, or supplement what the engine said.
 - Every hook process binds its repository and harness session from the payload before any repository work starts. An absent or invalid payload session id publishes a no-session selection rather than falling through to `CARGO_BERTH_SESSION_ID` or `CLAUDE_CODE_SESSION_ID`.

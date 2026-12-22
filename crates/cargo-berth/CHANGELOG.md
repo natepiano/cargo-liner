@@ -118,7 +118,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- When a session selects a reservation in another worktree, `drift` uses the session's own claim in the current worktree if there is exactly one. The Bash hook lists a changed file that another unit also holds, and never lists the session's own claims as foreign. It omits `berth.foreign_held_files` when it cannot check protection (List 5975).
+- When a session selects a reservation in another worktree, `drift` uses the session's own claim in the current worktree if there is exactly one. A drift never replaces the reservation that the session selects, also with `drift --reservation`. The Bash hook lists a changed file that another unit also holds, and never lists the session's own claims as foreign. It omits `berth.foreign_held_files` when it cannot check protection (List 5975).
 
 - `release` gives numbered recovery steps for shared commits. The steps keep pushed branches and separate changes in claim order when possible. If `release` cannot identify a holder, the refusal names the conflicting path and commit or the path check error (List 6025).
 

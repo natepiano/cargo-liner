@@ -43,6 +43,7 @@ use crate::ledger::JournalOperation;
 use crate::ledger::LedgerError;
 use crate::ledger::SessionJournalAppend;
 use crate::ledger::SessionJournalPosition;
+use crate::ledger::WidenCause;
 use crate::ledger::publication;
 use crate::output::EngineAnswerOccasion;
 use crate::reservation::MergeExtent;
@@ -498,8 +499,12 @@ enum SessionReplay {
 impl SessionIdentityStore {
     /// Direct commands retain their selection rules. Replay cannot assume a direct command.
     fn apply_command(&mut self, mut change: SessionMappingChange) {
-        if let SessionMappingChange::Select { origin, .. } = &mut change
-            && matches!(origin, SelectionOrigin::Widen)
+        if let SessionMappingChange::Select {
+            origin, session, ..
+        } = &mut change
+            && (matches!(origin, SelectionOrigin::Widen)
+                || (matches!(origin, SelectionOrigin::Drift)
+                    && !self.identities.contains_key(session)))
             && matches!(
                 EngineAnswerOccasion::current(),
                 EngineAnswerOccasion::DirectInvocation
@@ -519,7 +524,12 @@ impl SessionIdentityStore {
                 identity,
                 origin,
             } => {
-                if matches!(origin, SelectionOrigin::Widen)
+                if matches!(origin, SelectionOrigin::Drift)
+                    && self.identities.contains_key(&session)
+                {
+                    return;
+                }
+                if matches!(origin, SelectionOrigin::Widen | SelectionOrigin::Drift)
                     && !self.identities.get(&session).is_some_and(|current| {
                         current.coordination_run_id == identity.coordination_run_id
                     })
@@ -836,6 +846,7 @@ enum SelectionOrigin {
     /// The session claimed the reservation, so the session owns it.
     Claim,
     Widen,
+    Drift,
     /// The session selected a reservation. Its owner stays the same.
     Selection,
 }
@@ -904,6 +915,11 @@ impl SessionMappingChange {
             JournalOperation::Claim { reservation_id, .. } => {
                 Self::select(session, run, *reservation_id, SelectionOrigin::Claim)
             },
+            JournalOperation::Widen {
+                reservation_id,
+                cause: WidenCause::Drift,
+                ..
+            } => Self::select(session, run, *reservation_id, SelectionOrigin::Drift),
             JournalOperation::Widen { reservation_id, .. } => {
                 Self::select(session, run, *reservation_id, SelectionOrigin::Widen)
             },
