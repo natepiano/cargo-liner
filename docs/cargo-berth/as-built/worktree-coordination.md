@@ -284,10 +284,19 @@ This includes a repeated stop instruction. The quiet response has this form when
 
 The Codex shell hook compares `berth.foreign_held_files` across calls.
 The list includes all files that are dirty now and that another unit protects against this worktree.
-It uses the drift rules for foreign reservations and excludes work that the acting HEAD already contains.
+The hook uses the reservations from this call’s reconciliation and excludes work that the acting HEAD already contains.
+The hook checks the session key on each journal claim across all worktrees.
+A checkpoint or a missing session index or run marker does not change ownership.
+The hook counts a plan-shrink claim for its caller. It excludes enrollment and cover claims from the caller’s claims.
+A local claim does not hide a second holder from another unit.
+On a Bash read, the hook keeps paths with uncommitted work in the other checkout.
+For committed work, it compares the file IDs and modes at both heads and their unique merge base.
+It asks Git to merge the trees when those entries cannot establish the result.
+A different target needs a comparison only for dirty paths that the acting HEAD does not contain.
 Each path appears once in sorted order relative to the repository root.
 The list stays current even when the reader already received the message.
-A repository without a ledger has an empty list.
+A configured repository without a ledger directory has an empty list.
+The hook omits the key without a configuration or when a Git comparison fails.
 The hook omits the key when it cannot check the state, including during a Git operation or a ledger lock timeout.
 If a later step fails, the hook keeps the list from the completed check.
 
@@ -473,9 +482,17 @@ pub(crate) enum EditAuthorization {
 }
 ```
 
-`resolve_from_sources` consults the harness session mapping first, then `CARGO_BERTH_RUN`, then the on-disk coordination-run marker, and falls back to `Unidentified`. `session/mod.rs` keeps `session-identities.json` current: `apply_journal_event` publishes a mapping on `Claim` (except a `ClaimSource::Enrolled` claim, which `init` makes for other worktrees, and a `ClaimSource::Cover` claim, which reconciliation makes for the covered checkout) and `Widen`, and retires every entry pointing at the reservation on `Checkpoint` and `Release`. Marker removal reports `CoordinationRunMarkerRemoval::{Removed, AlreadyAbsent, PreservedDifferentRun, PreservedMalformed}` — a marker belonging to another run or one that cannot be parsed is left in place rather than deleted.
+`resolve_from_sources` consults the harness session mapping first, then `CARGO_BERTH_RUN`, then the on-disk coordination-run marker, and falls back to `Unidentified`. `session/mod.rs` keeps `session-identities.json` current: `apply_journal_event` publishes a mapping on `Claim` (except a `ClaimSource::PlanShrink` claim, a `ClaimSource::Enrolled` claim, which `init` makes for other worktrees, and a `ClaimSource::Cover` claim, which reconciliation makes for the covered checkout) and `Widen`, and retires every entry pointing at the reservation on `Checkpoint` and `Release`. Marker removal reports `CoordinationRunMarkerRemoval::{Removed, AlreadyAbsent, PreservedDifferentRun, PreservedMalformed}` — a marker belonging to another run or one that cannot be parsed is left in place rather than deleted.
 
-`ledger::resolve_identity(&WorktreeContext)` is the single entry point for actor identity. It returns a `ResolvedJournalMutationActor` carrying the worktree id, the coordination run id, and the `EditAuthorization` resolved in that same read, and every journal-mutating path routes through it — claim, check, release, sequence, gate, permit, recovery, reconcile, and drift. Identity is resolved exactly once per invocation, because a second read can disagree with the first when a concurrent release retires the session mapping and marker in between. `WorktreeContext` distinguishes its two directories by type: `WorktreeAdministrativeDirectory` owns the worktree and run identity markers, `SharedLedgerDirectory` owns the journal and session mappings.
+`ledger::resolve_identity(&WorktreeContext)` returns a `ResolvedEditAuthorization` with the worktree ID, coordination run ID and source of authorization.
+For drift selection, the engine reads the index again only when the session selects an active reservation in another worktree.
+It reads `owned_reservations` from `session-identities.json` for the same session key.
+If that key claimed exactly one active reservation in the current worktree, drift uses its reservation ID and run ID.
+The initial check and the check under the ledger lock use this same identity.
+A missing ownership record, no local claim or several active local claims leave the mismatch refusal in effect.
+This rule also applies to the Bash hook. It does not override an explicit `--reservation` or a run that `CARGO_BERTH_RUN` selects.
+
+`WorktreeContext` distinguishes its two directories by type: `WorktreeAdministrativeDirectory` owns the worktree and run identity markers, `SharedLedgerDirectory` owns the journal and session mappings.
 
 Worktree identity is persistent, not derived from the environment. Every identified `EditAuthorization` variant therefore carries the worktree id alongside the run, created on first use by `create_or_read_worktree_id` so an invocation that precedes any claim still resolves it.
 
@@ -532,7 +549,7 @@ If the answer is blocked, `reconcile_and_retry` runs reconciliation once and che
 
 A bare `check` uses a valid harness-session mapping when one exists. A usable session id with no mapping opens a new reservation in the acting run; without a usable session id, it reuses the run's only active reservation in the worktree, opens one when none exists, or reports ambiguity when several exist. `check --reservation` selects that explicit reservation. A clear check protects only paths no active reservation of that run in that worktree declares (`partition_first_touch_protected_scopes`). When every path is already covered, an explicit or mapped selection reports `already_held` under the selected reservation and publishes that selected reservation to the harness-session mapping. A fresh, unmapped session instead reports `already_held` under the sibling holding the first path, leaves the session unmapped, and reports `session_mapping_publication.status = "left_unmapped"`; a later bare check under that session can open new work.
 
-The post-tool-use hook widens only the acting run's sole active reservation in the worktree. With several, it leaves unheld paths unattributed and reports the candidate reservations, even when the hook session maps to one of them. Explicit drift and post-commit drift still honor the session mapping.
+The post-tool-use hook widens only the acting run's sole active reservation in the worktree. With several, it leaves unheld paths unattributed and reports the candidate reservations, even when the hook session maps to one of them. Direct drift and post-commit drift use the session selection or the unique local claim described above. An explicit reservation takes precedence.
 
 A mixed check under a fresh phase session reports the paths already protected by siblings in `acquisition.already_held`, with each sibling's reservation id and its requested scopes; the new reservation holds only the remaining paths. At `maximum_reservations`, opening another phase returns `reservation_limit_reached` without appending a claim or publishing that phase's mapping.
 

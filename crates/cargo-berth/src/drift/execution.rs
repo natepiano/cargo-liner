@@ -35,6 +35,7 @@ use super::selection::DriftComparisonChoice;
 use super::selection::DriftRequest;
 use super::selection::DriftReservationSelection;
 use super::selection::DriftSelectionError;
+use super::selection::PostCommitWideningSelection;
 use super::selection::PostWriteFirstTouchRequirement;
 use super::selection::ResolvedDriftSubjects;
 use crate::config::Enrollment;
@@ -53,6 +54,7 @@ use crate::ids::ReservationId;
 use crate::ids::ReservationScopePath;
 use crate::ids::WorktreeId;
 use crate::ledger;
+use crate::ledger::EditAuthorization;
 use crate::ledger::Ledger;
 use crate::ledger::LedgerCommittedActionError;
 use crate::ledger::LedgerError;
@@ -68,6 +70,7 @@ use crate::output::OutputEnvelope;
 use crate::reconcile;
 use crate::reconcile::ReconcileError;
 use crate::reconcile::ReconciledDriftPreflight;
+use crate::reconcile::ReconciledJournalSnapshot;
 use crate::reconcile::ReconciliationReport;
 use crate::reservation::ActingHeadContainment;
 use crate::reservation::ReservationReplayError;
@@ -77,6 +80,8 @@ use crate::scope::DeclaredReservationScopeSetError;
 use crate::scope::PathCase;
 use crate::scope::PathCaseError;
 use crate::session;
+use crate::session::LocalSessionClaim;
+use crate::session::SessionClaims;
 use crate::verb::claim;
 use crate::verb::claim::ClaimCapacityRecovery;
 use crate::verb::claim::ClaimError;
@@ -97,7 +102,6 @@ enum PreparedDriftExecution {
 }
 
 struct ObservedDriftExecution {
-    protection:                  DriftProtection,
     initial_reservations:        RetainedReservationSet,
     initial_subjects:            ResolvedDriftSubjects,
     cache_path:                  PathBuf,
@@ -115,29 +119,36 @@ pub(crate) enum ForeignHeldFiles {
     Checked(Vec<ReservationScopePath>),
 }
 
-/// `check_bash_observation` calls `filter_bash_writes` before `check_bash_files`.
-/// Classification reuses the containment result for the remaining writes to avoid repeated Git
-/// calls.
-enum DriftProtection {
-    Deferred,
-    Prepared(PathCase, ActingHeadContainment),
+/// Keep the dirty paths for `check_bash_files` until `ReconciledJournalSnapshot` supplies the
+/// current protection.
+#[derive(Default)]
+enum BashObservation {
+    #[default]
+    Unavailable,
+    Observed {
+        authorization: ResolvedEditAuthorization,
+        paths:         Vec<ReservationScopePath>,
+        scope:         ProtectionScope,
+    },
 }
 
-impl DriftProtection {
-    fn for_classification(
-        self,
-        reservations: RetainedReservationSet,
+impl BashObservation {
+    /// `RepositorySnapshot::working_tree_status` caches status even when the parallel history read
+    /// fails.
+    fn from_status(
         repository: &crate::git::RepositorySnapshot,
         authorization: ResolvedEditAuthorization,
-    ) -> Result<(RetainedReservationSet, PathCase, ActingHeadContainment), PathCaseError> {
-        match self {
-            Self::Prepared(path_case, containment) => Ok((reservations, path_case, containment)),
-            Self::Deferred => {
-                let path_case = PathCase::read(repository.context().common_git_directory())?;
-                let (reservations, containment) =
-                    prepared_acting_head_containment(reservations, repository, authorization);
-                Ok((reservations, path_case, containment))
-            },
+    ) -> Self {
+        if let Ok(status) = repository.working_tree_status()
+            && let Ok(paths) = observation::working_tree_changed_paths(status)
+        {
+            Self::Observed {
+                authorization,
+                paths,
+                scope: ProtectionScope::DirtyFiles,
+            }
+        } else {
+            Self::Unavailable
         }
     }
 }
@@ -193,6 +204,7 @@ pub(crate) fn execute(
             not_checked: DriftNotCheckedReason::GitOperationInProgress,
         });
     }
+    let mut bash_observation = BashObservation::default();
     let reconciled_drift_preflight = match reconcile::reconcile_for_drift(
         &invocation_directory,
         |repository, _, reservations| {
@@ -201,7 +213,7 @@ pub(crate) fn execute(
                 repository,
                 reservations,
                 recovery_command_line,
-                foreign_held_files,
+                &mut bash_observation,
             )
         },
     ) {
@@ -209,7 +221,6 @@ pub(crate) fn execute(
         Ok(Enrollment::Unconfigured {
             expected_configuration_path,
         }) => {
-            *foreign_held_files = ForeignHeldFiles::Checked(Vec::new());
             return OutputEnvelope::unconfigured(CommandVerb::Drift, &expected_configuration_path);
         },
         Err(error) => {
@@ -222,6 +233,11 @@ pub(crate) fn execute(
         ledger,
         observation,
     } = reconciled_drift_preflight;
+    *foreign_held_files = check_bash_files(
+        &repository,
+        &reconciliation_report.journal_snapshot,
+        &bash_observation,
+    );
     let mut capacity_recovery = claim::ClaimCapacityRecovery::default();
     let result = observation.and_then(|prepared| {
         execute_inner(
@@ -272,6 +288,14 @@ pub(crate) fn execute(
     // `alert_routing` uses `EngineAnswerOccasion::current`: hook-driven drift answers one
     // worktree's session, so it carries only that worktree's alerts; drift run by hand carries
     // every alert.
+    finish_drift_output(output_envelope, reconciliation_report, capacity_recovery)
+}
+
+fn finish_drift_output(
+    output_envelope: OutputEnvelope,
+    reconciliation_report: ReconciliationReport,
+    capacity_recovery: ClaimCapacityRecovery,
+) -> OutputEnvelope {
     let alert_routing = reconciliation_report.alert_routing(EngineAnswerOccasion::current());
     let output_envelope = output_envelope
         .with_alerts(alert_routing.route(reconciliation_report.alerts))
@@ -316,77 +340,52 @@ enum ProtectionScope {
 /// Check all dirty files, including paths that the Bash baseline excludes from drift.
 fn check_bash_files(
     repository: &crate::git::RepositorySnapshot,
-    reservations: RetainedReservationSet,
-    authorization: ResolvedEditAuthorization,
-    paths: Vec<ReservationScopePath>,
-    scope: ProtectionScope,
-    foreign_held_files: &mut ForeignHeldFiles,
-) -> (RetainedReservationSet, DriftProtection) {
+    snapshot: &ReconciledJournalSnapshot,
+    bash_observation: &BashObservation,
+) -> ForeignHeldFiles {
+    let BashObservation::Observed {
+        authorization,
+        paths,
+        scope,
+    } = bash_observation
+    else {
+        return ForeignHeldFiles::Unavailable;
+    };
+    let reservations = snapshot.reservations();
     if paths.is_empty() || reservations.iter().next().is_none() {
-        *foreign_held_files = ForeignHeldFiles::Checked(Vec::new());
-        return (reservations, DriftProtection::Deferred);
+        return ForeignHeldFiles::Checked(Vec::new());
     }
     let Ok(path_case) = PathCase::read(repository.context().common_git_directory()) else {
-        return (reservations, DriftProtection::Deferred);
+        return ForeignHeldFiles::Unavailable;
     };
     let Ok(dirty) = DeclaredReservationScopeSet::from_file_paths(paths.clone()) else {
-        return (reservations, DriftProtection::Deferred);
+        return ForeignHeldFiles::Unavailable;
     };
     let dirty = dirty.into_exact_file_antichain(path_case);
-    if !reservations.has_foreign_drift_overlap(&dirty, authorization, path_case) {
-        *foreign_held_files = ForeignHeldFiles::Checked(Vec::new());
-        return (reservations, DriftProtection::Deferred);
+    if !reservations.has_foreign_drift_overlap(&dirty, *authorization, path_case) {
+        return ForeignHeldFiles::Checked(Vec::new());
     }
-    let (reservations, containment) = match scope {
-        ProtectionScope::DirtyFiles => {
-            let containment = ActingHeadContainment::observe_for_edit(
-                &reservations,
-                repository,
-                authorization,
-                &dirty,
-                path_case,
-            );
-            (
-                reservations.with_acting_head_containment(containment.clone()),
-                containment,
-            )
-        },
+    let containment = match scope {
+        ProtectionScope::DirtyFiles => ActingHeadContainment::observe_for_dirty_files(
+            reservations,
+            repository,
+            *authorization,
+            &dirty,
+            path_case,
+        ),
         ProtectionScope::AllChanges => {
-            prepared_acting_head_containment(reservations, repository, authorization)
+            ActingHeadContainment::observe_for_actor(reservations, repository, *authorization)
         },
     };
-    let probe = reservations.drift_coverage_probe(
-        authorization.worktree_id,
-        authorization.coordination_run_id,
+    let Ok(probe) = reservations.foreign_file_probe(
+        *authorization,
+        snapshot.coordination_events(),
+        &containment,
         path_case,
-    );
-    *foreign_held_files =
-        ForeignHeldFiles::Checked(classification::foreign_held_files(&probe, paths));
-    (
-        reservations,
-        DriftProtection::Prepared(path_case, containment),
-    )
-}
-
-/// A worktree without a drift fingerprint observation can still have dirty files.
-fn check_without_observation(
-    repository: &crate::git::RepositorySnapshot,
-    reservations: RetainedReservationSet,
-    authorization: ResolvedEditAuthorization,
-    foreign_held_files: &mut ForeignHeldFiles,
-) {
-    if let Ok(status) = repository.working_tree_status()
-        && let Ok(paths) = observation::working_tree_changed_paths(status)
-    {
-        let _ = check_bash_files(
-            repository,
-            reservations,
-            authorization,
-            paths,
-            ProtectionScope::DirtyFiles,
-            foreign_held_files,
-        );
-    }
+    ) else {
+        return ForeignHeldFiles::Unavailable;
+    };
+    ForeignHeldFiles::Checked(classification::foreign_held_files(&probe, paths))
 }
 
 fn filter_bash_writes(
@@ -409,43 +408,56 @@ fn filter_bash_writes(
     })
 }
 
-fn check_bash_observation(
-    observation: &mut FingerprintObservation,
-    repository: &crate::git::RepositorySnapshot,
-    reservations: RetainedReservationSet,
-    reporting: &[ReservationId],
-    acting_identity: DriftActingIdentity,
+/// Leave explicit selections and stale identities for `validated_drift_identity`.
+fn drift_authorization(
+    selection: DriftReservationSelection,
     authorization: ResolvedEditAuthorization,
-    foreign_held_files: &mut ForeignHeldFiles,
-) -> Result<(RetainedReservationSet, DriftProtection), DriftFingerprintError> {
-    let filtered = filter_bash_writes(
-        observation,
-        repository,
-        &reservations,
-        reporting,
-        acting_identity,
-    );
-    let scope = if reporting.is_empty() || !observation.changes.has_changes_for(reporting) {
-        ProtectionScope::DirtyFiles
-    } else {
-        ProtectionScope::AllChanges
+    worktree: &WorktreeContext,
+    reservations: &RetainedReservationSet,
+) -> ResolvedEditAuthorization {
+    let EditAuthorization::Session {
+        coordination_run_id,
+        reservation_id,
+        worktree_id,
+    } = authorization.edit_authorization()
+    else {
+        return authorization;
     };
-    let paths = observation
-        .cache_value
-        .modified_paths()
-        .into_iter()
-        .cloned()
-        .collect();
-    let checked = check_bash_files(
-        repository,
+    if matches!(
+        selection,
+        DriftReservationSelection::Explicit(_)
+            | DriftReservationSelection::EveryActiveForPostCommit {
+                widening: PostCommitWideningSelection::Explicit(_),
+            }
+    ) {
+        return authorization;
+    }
+    let Ok(selected) = reservations.reservation(reservation_id) else {
+        return authorization;
+    };
+    if selected.actor().worktree == worktree_id
+        || !selected.is_active_for_coordination_run(coordination_run_id)
+    {
+        return authorization;
+    }
+    let Ok(claims) = SessionClaims::read(&worktree.ledger_directory()) else {
+        return authorization;
+    };
+    match claims.local_session_claim(
+        session::SessionReservationIdentity::new(coordination_run_id, reservation_id),
+        worktree_id,
         reservations,
-        authorization,
-        paths,
-        scope,
-        foreign_held_files,
-    );
-    filtered?;
-    Ok(checked)
+    ) {
+        LocalSessionClaim::Unique(local) => ResolvedEditAuthorization::for_edit_authorization(
+            worktree_id,
+            EditAuthorization::Session {
+                coordination_run_id: local.coordination_run_id(),
+                reservation_id: local.reservation_id(),
+                worktree_id,
+            },
+        ),
+        LocalSessionClaim::Unproved => authorization,
+    }
 }
 
 fn prepare_drift_execution(
@@ -453,19 +465,20 @@ fn prepare_drift_execution(
     repository: &crate::git::RepositorySnapshot,
     initial_reservations: RetainedReservationSet,
     recovery_command_line: &RecoveryCommandLine,
-    foreign_held_files: &mut ForeignHeldFiles,
+    bash_observation: &mut BashObservation,
 ) -> Result<PreparedDriftExecution, DriftExecutionError> {
     let worktree_context = repository.context();
     let bash = matches!(
         EngineAnswerOccasion::current(),
         EngineAnswerOccasion::CompletedBashCall
     );
+    let comparison = || {
+        comparable_worktree(worktree_context, &request)
+            .map(|state| prepare_worktree_comparison(state, request.comparison))
+    };
     let (resolved_edit_authorization, worktree_id) = match request.reservation {
         DriftReservationSelection::EveryActiveForPostCommit { .. } => {
-            let worktree_id = match prepare_worktree_comparison(
-                comparable_worktree(worktree_context, &request)?,
-                request.comparison,
-            ) {
+            let worktree_id = match comparison()? {
                 WorktreeComparisonReadiness::Ready(worktree_id) => worktree_id,
                 WorktreeComparisonReadiness::CompletedUnchanged(report) => {
                     return Ok(PreparedDriftExecution::CompletedUnchanged(report));
@@ -476,10 +489,7 @@ fn prepare_drift_execution(
         DriftReservationSelection::Explicit(_)
         | DriftReservationSelection::SessionMappingOrSingleActive => {
             let resolved_edit_authorization = ledger::resolve_identity(worktree_context)?;
-            let worktree_id = match prepare_worktree_comparison(
-                comparable_worktree(worktree_context, &request)?,
-                request.comparison,
-            ) {
+            let worktree_id = match comparison()? {
                 WorktreeComparisonReadiness::Ready(worktree_id) => worktree_id,
                 WorktreeComparisonReadiness::CompletedUnchanged(report) => {
                     return Ok(PreparedDriftExecution::CompletedUnchanged(report));
@@ -488,6 +498,12 @@ fn prepare_drift_execution(
             (resolved_edit_authorization, worktree_id)
         },
     };
+    let resolved_edit_authorization = drift_authorization(
+        request.reservation,
+        resolved_edit_authorization,
+        worktree_context,
+        &initial_reservations,
+    );
     let identity_validation = CoordinationIdentityValidationContext::for_user_command(
         resolved_edit_authorization,
         worktree_context,
@@ -513,34 +529,26 @@ fn prepare_drift_execution(
     ) {
         Ok(observation) => observation,
         Err(error) => {
-            // The snapshot caches status even when the parallel history read fails.
             if bash {
-                check_without_observation(
-                    repository,
-                    initial_reservations,
-                    resolved_edit_authorization,
-                    foreign_held_files,
-                );
+                *bash_observation =
+                    BashObservation::from_status(repository, resolved_edit_authorization);
             }
             return Err(error.into());
         },
     };
-    let (initial_reservations, protection) = if bash {
-        check_bash_observation(
+    if bash {
+        record_bash_observation(
             &mut observation,
             repository,
-            initial_reservations,
+            &initial_reservations,
             initial_subjects.reporting.as_slice(),
             acting_identity,
             resolved_edit_authorization,
-            foreign_held_files,
-        )?
-    } else {
-        (initial_reservations, DriftProtection::Deferred)
-    };
+            bash_observation,
+        )?;
+    }
     Ok(PreparedDriftExecution::Observed(Box::new(
         ObservedDriftExecution {
-            protection,
             initial_reservations,
             initial_subjects,
             cache_path,
@@ -550,6 +558,40 @@ fn prepare_drift_execution(
             identity_validation,
         },
     )))
+}
+
+/// Keep all dirty paths even when the Bash filter excludes an old write from drift.
+fn record_bash_observation(
+    observation: &mut FingerprintObservation,
+    repository: &crate::git::RepositorySnapshot,
+    reservations: &RetainedReservationSet,
+    reporting: &[ReservationId],
+    acting_identity: DriftActingIdentity,
+    authorization: ResolvedEditAuthorization,
+    bash_observation: &mut BashObservation,
+) -> Result<(), DriftFingerprintError> {
+    let filtered = filter_bash_writes(
+        observation,
+        repository,
+        reservations,
+        reporting,
+        acting_identity,
+    );
+    *bash_observation = BashObservation::Observed {
+        authorization,
+        paths: observation
+            .cache_value
+            .modified_paths()
+            .into_iter()
+            .cloned()
+            .collect(),
+        scope: if reporting.is_empty() || !observation.changes.has_changes_for(reporting) {
+            ProtectionScope::DirtyFiles
+        } else {
+            ProtectionScope::AllChanges
+        },
+    };
+    filtered
 }
 
 fn execute_inner(
@@ -563,7 +605,6 @@ fn execute_inner(
 ) -> Result<Enrollment<DriftReport>, DriftExecutionError> {
     let worktree_context = repository.context();
     let ObservedDriftExecution {
-        protection,
         initial_reservations,
         initial_subjects,
         cache_path,
@@ -627,12 +668,12 @@ fn execute_inner(
         finish_drift_fingerprint(repository, &report, &cache_path, &observation);
         return Ok(Enrollment::Enrolled(report));
     }
-    let (initial_reservations, path_case, acting_head_containment) = protection
-        .for_classification(
-            initial_reservations,
-            repository,
-            resolved_edit_authorization,
-        )?;
+    let path_case = PathCase::read(repository.context().common_git_directory())?;
+    let (initial_reservations, acting_head_containment) = prepared_acting_head_containment(
+        initial_reservations,
+        repository,
+        resolved_edit_authorization,
+    );
     let pre_lock_foreign_path_classification = classify_foreign_paths_before_lock(
         repository,
         &initial_reservations,
@@ -1263,12 +1304,12 @@ mod tests {
     use tempfile::TempDir;
     use tempfile::tempdir;
 
+    use super::BashObservation;
     use super::DriftSelectionError;
     use super::PostWriteClaimRejection;
     use super::PreparedDriftExecution;
     use super::prepare_drift_execution;
     use crate::coordination_identity::RecoveryCommandLine;
-    use crate::drift::ForeignHeldFiles;
     use crate::drift::constants::DRIFT_CACHE_FILE_PREFIX;
     use crate::drift::identity::DriftScopeAcquisition;
     use crate::drift::report::DriftComparisonMode;
@@ -1380,7 +1421,7 @@ mod tests {
             ),
             RetainedReservationSet::default(),
             &RecoveryCommandLine::current_process(),
-            &mut ForeignHeldFiles::Unavailable,
+            &mut BashObservation::default(),
         )
         .expect("missing post-commit identity should be accepted");
 
@@ -1421,7 +1462,7 @@ mod tests {
                 ),
                 RetainedReservationSet::default(),
                 &RecoveryCommandLine::current_process(),
-                &mut ForeignHeldFiles::Unavailable,
+                &mut BashObservation::default(),
             )
             .expect("pending operation should defer comparison");
 

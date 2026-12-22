@@ -15,7 +15,9 @@ use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::Arc;
 
+use gix::ObjectId;
 use gix::Repository;
+use gix::Tree;
 use gix::config::File;
 use gix::config::Source;
 use gix::diff::index::Change;
@@ -66,6 +68,8 @@ use super::error::GitText;
 use super::installation;
 use super::object::BranchUpstream;
 use super::object::CommitObjectResolution;
+use super::reachability;
+use super::reachability::MergeRequired;
 use super::refs::GIT_SHOW_REF_COMMAND;
 use super::refs::HeadAttachment;
 use super::refs::ReferenceLookup;
@@ -725,6 +729,82 @@ impl<'root> CommitRepositoryReader<'root> {
         };
         Ok(RepositoryRead::InProcess(resolution))
     }
+}
+
+/// Stop at the first merge on either side. A meeting before that boundary proves a unique base.
+fn linear_merge_base(
+    repository: &Repository,
+    acting: ObjectId,
+    holder: ObjectId,
+) -> Result<ObjectId, MergeRequired> {
+    let mut tips = [Some(acting), Some(holder)];
+    let mut visited = std::collections::HashSet::new();
+    while tips.iter().any(Option::is_some) {
+        for tip in &mut tips {
+            let Some(id) = *tip else { continue };
+            if !visited.insert(id) {
+                return Ok(id);
+            }
+            let commit = repository.find_commit(id).map_err(|_| MergeRequired)?;
+            let mut parents = commit.parent_ids();
+            *tip = match (parents.next(), parents.next()) {
+                (Some(parent), None) => Some(parent.detach()),
+                _ => None,
+            };
+        }
+    }
+    Err(MergeRequired)
+}
+
+/// Compare only regular files with one base. Git resolves missing paths and conflicting edits.
+pub(super) fn dirty_file_changes(
+    root: &Path,
+    acting: &GitObjectId,
+    holder: &GitObjectId,
+    requested: &[&ReservationScopePath],
+) -> Result<Vec<ReservationScopePath>, MergeRequired> {
+    let RepositoryRead::InProcess(repository) = open(root).map_err(|_| MergeRequired)? else {
+        return Err(MergeRequired);
+    };
+    if repository.is_shallow().map_err(|_| MergeRequired)?
+        || repository.common_dir().join("info/grafts").exists()
+    {
+        return Err(MergeRequired);
+    }
+    let oid = |id: &GitObjectId| {
+        gix::ObjectId::from_hex(id.to_string().as_bytes()).map_err(|_| MergeRequired)
+    };
+    let local = oid(acting)?;
+    let foreign = oid(holder)?;
+    let base = linear_merge_base(&repository, local, foreign)
+        .or_else(|_| oid(&reachability::unique_merge_base(root, acting, holder)?))?;
+    let tree = |id: ObjectId| {
+        repository
+            .find_commit(id)
+            .and_then(|commit| commit.tree())
+            .map_err(|_| MergeRequired)
+    };
+    let [base, acting, holder] = [tree(base)?, tree(local)?, tree(foreign)?];
+    let mut changes = Vec::new();
+    for &path in requested {
+        let entry = |tree: &Tree<'_>| {
+            let file = tree
+                .lookup_entry_by_path(path.as_str())
+                .map_err(|_| MergeRequired)?
+                .filter(|entry| entry.mode().is_blob())
+                .ok_or(MergeRequired)?;
+            Ok::<_, MergeRequired>((file.object_id(), file.mode()))
+        };
+        let original = entry(&base)?;
+        let local = entry(&acting)?;
+        if entry(&holder)? != local {
+            if local != original {
+                return Err(MergeRequired);
+            }
+            changes.push(path.clone());
+        }
+    }
+    Ok(changes)
 }
 
 /// Compare a commit tree with a merge-result tree, retaining both sides of a rename.

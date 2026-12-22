@@ -88,16 +88,17 @@ impl ForeignPathWriteOrigin {
 /// Check current protection without the commit time filter.
 pub(super) fn foreign_held_files(
     probe: &DriftCoverageProbe<'_>,
-    paths: Vec<ReservationScopePath>,
+    paths: &[ReservationScopePath],
 ) -> Vec<ReservationScopePath> {
     let mut held = paths
-        .into_iter()
+        .iter()
         .filter(|path| {
             matches!(
                 blocking_coverage(probe, None, path),
                 DriftBlockingCoverage::Foreign(_)
             )
         })
+        .cloned()
         .collect();
     ordering::normalize_paths(&mut held);
     held

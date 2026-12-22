@@ -951,7 +951,26 @@ declared it. On an acyclic ledger the message says the journal is unchanged.
 When the graph still has a cycle with that edge retired, the command appends
 nothing and reports the ledger error.
 
+## PostToolUse answers
+
+The hook returns `hookSpecificOutput.berth` for each completed foreground Bash call.
+`stop: true` gives the reader a new stop instruction. The hook does not repeat a line that the reader already received.
+**`stop: false` does not clear an earlier stop.**
+
+`foreign_held_files` lists dirty files that another unit protects after reconciliation in this call.
+The hook excludes the caller’s journal claims in every worktree, including plan-shrink claims and claims that still protect work after a checkpoint.
+It uses the session key on each claim even without a session index or run marker.
+Enrollment and cover claims do not belong to the caller.
+A shared path stays in the list if another unit also protects it.
+The list has no length limit. Each repository-relative path appears once in sorted order.
+An empty list means that the check found no such files. A configured repository with no ledger directory has an empty list.
+The hook omits the field when it cannot check protection. Examples include a missing configuration, an invalid UTF-8 path and a failed Git comparison.
+
 ## Drift outcomes
+
+When a session selects a reservation in another worktree, drift checks for an active local claim by the same session key.
+Exactly one such claim lets drift use that reservation. Otherwise, the command returns `session_worktree_mismatch` with exit code 5.
+This rule applies to active session selections only. It leaves explicit `--reservation` selections and runs that `CARGO_BERTH_RUN` selects unchanged.
 
 A drift response carries `payload.kind = "drift"`. When the worktree's own git
 directory holds `index.lock`, drift compares nothing: the envelope has

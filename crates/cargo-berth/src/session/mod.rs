@@ -30,6 +30,7 @@ pub(crate) use reservation_command::select_owned_reservation;
 
 use crate::ids::CoordinationRunId;
 use crate::ids::ReservationId;
+use crate::ids::WorktreeId;
 use crate::ledger;
 use crate::ledger::AnswerSubject;
 use crate::ledger::CLAUDE_CODE_SESSION_ENVIRONMENT;
@@ -46,6 +47,7 @@ use crate::ledger::publication;
 use crate::output::EngineAnswerOccasion;
 use crate::reservation::MergeExtent;
 use crate::reservation::ReservationRunStatus;
+use crate::reservation::RetainedReservationSet;
 
 static CURRENT_PROCESS_HARNESS_SESSION: OnceLock<HookHarnessSessionSelection> = OnceLock::new();
 
@@ -650,6 +652,67 @@ pub(crate) fn claim_handoff(
     } else {
         ClaimHandoff::Unproved
     })
+}
+
+/// Evidence that the current session claimed exactly one active reservation here.
+pub(crate) enum LocalSessionClaim {
+    Unique(SessionReservationIdentity),
+    Unproved,
+}
+
+/// The session index entries for drift selection across worktrees.
+pub(crate) struct SessionClaims {
+    selected: SessionIdentityLookup,
+    owned:    BTreeMap<ReservationId, CoordinationRunId>,
+}
+
+impl SessionClaims {
+    pub(crate) fn read(ledger_directory: &Path) -> Result<Self, SessionIdentityStoreError> {
+        let HarnessSessionIdentity::Available {
+            harness_session_id, ..
+        } = HarnessSessionId::from_current_process()
+        else {
+            return Ok(Self {
+                selected: SessionIdentityLookup::Unavailable,
+                owned:    BTreeMap::new(),
+            });
+        };
+        let mut store =
+            SessionIdentityStore::read_for_removal(&identity_mapping_path(ledger_directory))?;
+        Ok(Self {
+            selected: store.identities.remove(&harness_session_id).map_or(
+                SessionIdentityLookup::Unavailable,
+                SessionIdentityLookup::Mapped,
+            ),
+            owned:    store
+                .owned_reservations
+                .remove(&harness_session_id)
+                .unwrap_or_default(),
+        })
+    }
+
+    pub(crate) fn local_session_claim(
+        &self,
+        selected: SessionReservationIdentity,
+        worktree_id: WorktreeId,
+        reservations: &RetainedReservationSet,
+    ) -> LocalSessionClaim {
+        if !matches!(self.selected, SessionIdentityLookup::Mapped(current) if current == selected) {
+            return LocalSessionClaim::Unproved;
+        }
+        let mut local = reservations.iter().filter(|reservation| {
+            self.owned.get(&reservation.id()).is_some_and(|run| {
+                reservation.is_active_for_coordination_run_and_worktree(*run, worktree_id)
+            })
+        });
+        match (local.next(), local.next()) {
+            (Some(claim), None) => LocalSessionClaim::Unique(SessionReservationIdentity::new(
+                claim.actor().run,
+                claim.id(),
+            )),
+            _ => LocalSessionClaim::Unproved,
+        }
+    }
 }
 
 /// Resolve the current process's harness session from the mapping beside the journal.

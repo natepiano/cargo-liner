@@ -1455,6 +1455,85 @@ fn mismatch_names_the_session_key_and_the_work_start_command() {
 }
 
 #[test]
+fn drift_widens_the_sessions_own_claim_in_each_worktree() {
+    let repository = initialized_repository();
+    let root = repository.path();
+    let (_directory, other) = foreign_worktree(&repository, "second");
+    let session = "shared-key";
+    let first = reservation_id(&run_berth_with_session(
+        root,
+        &["claim", "first.rs", "--run", FIRST_RUN, "--json"],
+        session,
+    ));
+    let clear = run_berth_with_session(root, &["identity", "clear-session", "--json"], session);
+    assert!(clear.status.success(), "{clear:?}");
+    let second = reservation_id(&run_berth_with_session(
+        &other,
+        &["claim", "second.rs", "--run", SECOND_RUN, "--json"],
+        session,
+    ));
+    for (folder, path, id) in [
+        (root, "added.rs", first),
+        (other.as_path(), "next.rs", second),
+    ] {
+        fs::write(folder.join(path), "new work").expect("write a free path");
+        let output = run_berth_with_session(folder, &["drift", "--full", "--json"], session);
+        let envelope = json_output(&output);
+        assert!(output.status.success(), "{envelope}");
+        assert_eq!(envelope["status"], "widened", "{envelope}");
+        assert_eq!(
+            envelope["payload"]["data"]["results"][0]["reservation_id"],
+            id
+        );
+    }
+}
+
+#[test]
+fn drift_refuses_a_foreign_selection_without_one_owned_worktree_claim() {
+    let session = "shared-key";
+    for owners in [vec!["other-key"], vec![session, session]] {
+        let repository = initialized_repository();
+        let root = repository.path();
+        let (_directory, other) = foreign_worktree(&repository, "selected");
+        for (owner, path) in owners.into_iter().zip(["one.rs", "two.rs"]) {
+            let claim =
+                run_berth_with_session(root, &["claim", path, "--run", FIRST_RUN, "--json"], owner);
+            assert!(claim.status.success(), "{claim:?}");
+            let clear =
+                run_berth_with_session(root, &["identity", "clear-session", "--json"], owner);
+            assert!(clear.status.success(), "{clear:?}");
+        }
+        let selected = reservation_id(&run_berth_with_session(
+            &other,
+            &["claim", "selected.rs", "--run", SECOND_RUN, "--json"],
+            session,
+        ));
+        let refused = run_berth_with_session(root, &["drift", "--json"], session);
+        assert_eq!(refused.status.code(), Some(5), "{refused:?}");
+        let envelope = json_output(&refused);
+        assert_coordination_identity_rejection(
+            &envelope,
+            "session_worktree_mismatch",
+            &["rerun_from_holding_worktree"],
+        );
+        let message = envelope["message"].as_str().expect("read the refusal");
+        assert!(
+            message.starts_with(&format!(
+                "Reservation {selected} for coordination run {SECOND_RUN} is active in "
+            )),
+            "{message}"
+        );
+        assert!(
+            message.contains(&format!(
+                "Session key {session:?} selects this reservation."
+            )),
+            "{message}"
+        );
+        assert!(message.ends_with("No state changed."), "{message}");
+    }
+}
+
+#[test]
 fn identity_refusal_output_has_no_manual_session_assignment() {
     let repository = initialized_repository();
     let (_worktree_directory, issuing_root) = foreign_worktree(&repository, "issuing");

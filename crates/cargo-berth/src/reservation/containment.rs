@@ -6,6 +6,7 @@
 //! uncommitted paths.
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
@@ -15,6 +16,7 @@ use super::lifecycle::ReservationLifecycle;
 use super::merge_extent::MergeExtent;
 use super::merge_extent::ReservationProtection;
 use super::merge_extent::RetainedMergeEvidence;
+use super::record::RecordedTarget;
 use super::record::Reservation;
 use super::retention::ReservationFacts;
 use crate::config::BerthConfig;
@@ -34,12 +36,19 @@ use crate::ledger::WorktreeContext;
 use crate::scope::PathCase;
 use crate::verb::claim;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ContainmentEvidence {
+    Complete,
+    Incomplete,
+}
+
 /// What each observed foreign holder head would still bring to the acting checkout's HEAD.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct ActingHeadContainment {
     acting_worktree: WorktreeId,
     target:          ContainmentTarget,
     holder_heads:    Vec<HolderHeadRemainder>,
+    evidence:        ContainmentEvidence,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -66,7 +75,109 @@ enum CrossTargetRemainder {
     Paths(HashSet<ReservationScopePath>),
 }
 
+enum ContainmentPaths<'a> {
+    All,
+    Dirty(Vec<&'a ReservationScopePath>),
+}
+
+struct HolderComparison<'a> {
+    head:    &'a GitObjectId,
+    targets: Vec<&'a RecordedTarget>,
+    paths:   ContainmentPaths<'a>,
+}
+
+enum ComparisonScope<'a> {
+    All,
+    Dirty(&'a ReservationScopeSet, PathCase),
+}
+
+struct HolderSelection<'a> {
+    holders: &'a [&'a Reservation],
+    scope:   ComparisonScope<'a>,
+}
+
+impl<'a> HolderSelection<'a> {
+    const fn all(holders: &'a [&'a Reservation]) -> Self {
+        Self {
+            holders,
+            scope: ComparisonScope::All,
+        }
+    }
+
+    fn comparisons(&self, worktree: WorktreeId) -> Vec<HolderComparison<'a>> {
+        let mut heads = HashMap::new();
+        let mut comparisons: Vec<HolderComparison<'a>> = Vec::new();
+        for &holder in self.holders {
+            if holder.actor().worktree == worktree {
+                continue;
+            }
+            let (MergeExtent::Protected { key, .. }
+            | MergeExtent::Unavailable {
+                retained_evidence: RetainedMergeEvidence::Protected { key, .. },
+                ..
+            }) = holder.merge_extent()
+            else {
+                continue;
+            };
+            let index = heads.entry(&key.head).or_insert_with(|| {
+                comparisons.push(HolderComparison {
+                    head:    &key.head,
+                    targets: Vec::new(),
+                    paths:   match self.scope {
+                        ComparisonScope::All => ContainmentPaths::All,
+                        ComparisonScope::Dirty(..) => ContainmentPaths::Dirty(Vec::new()),
+                    },
+                });
+                comparisons.len() - 1
+            });
+            let comparison = &mut comparisons[*index];
+            comparison.targets.push(holder.target());
+            if let ComparisonScope::Dirty(requested, path_case) = self.scope
+                && let ContainmentPaths::Dirty(paths) = &mut comparison.paths
+                && let ReservationProtection::Protected(scopes) =
+                    holder.protection_in_worktree(worktree)
+            {
+                for scope in scopes.as_slice() {
+                    if !key.working_tree.tracked_paths.contains(&scope.path)
+                        && !key.working_tree.untracked_paths.contains(&scope.path)
+                        && requested
+                            .as_slice()
+                            .iter()
+                            .any(|path| scope.overlaps(path, path_case))
+                    {
+                        paths.push(&scope.path);
+                    }
+                }
+            }
+        }
+        comparisons
+    }
+}
+
 impl ActingHeadContainment {
+    pub(crate) const fn evidence(&self) -> ContainmentEvidence { self.evidence }
+
+    /// Only the Bash list can use a partial comparison. Working tree paths always remain.
+    pub(crate) fn observe_for_dirty_files(
+        reservations: &ReservationFacts,
+        repository: &RepositorySnapshot,
+        authorization: ResolvedEditAuthorization,
+        requested: &ReservationScopeSet,
+        path_case: PathCase,
+    ) -> Self {
+        let worktree = authorization.worktree_id;
+        let holders = requested_holders(reservations, worktree, requested, path_case);
+        Self::observe_for_actor_holders(
+            reservations,
+            repository,
+            authorization,
+            &HolderSelection {
+                holders: &holders,
+                scope:   ComparisonScope::Dirty(requested, path_case),
+            },
+        )
+    }
+
     /// Select the current checkout's recorded target, or its automatic branch target.
     pub(crate) fn observe_for_actor(
         retained_reservation_set: &ReservationFacts,
@@ -77,7 +188,7 @@ impl ActingHeadContainment {
             retained_reservation_set,
             repository_snapshot,
             resolved_edit_authorization,
-            &retained_reservation_set.iter().collect::<Vec<_>>(),
+            &HolderSelection::all(&retained_reservation_set.iter().collect::<Vec<_>>()),
         )
     }
 
@@ -96,14 +207,19 @@ impl ActingHeadContainment {
             requested,
             path_case,
         );
-        Self::observe_for_actor_holders(reservations, repository, authorization, &holders)
+        Self::observe_for_actor_holders(
+            reservations,
+            repository,
+            authorization,
+            &HolderSelection::all(&holders),
+        )
     }
 
     fn observe_for_actor_holders(
         reservations: &ReservationFacts,
         repository: &RepositorySnapshot,
         authorization: ResolvedEditAuthorization,
-        holders: &[&Reservation],
+        holders: &HolderSelection<'_>,
     ) -> Self {
         let context = repository.context();
         let acting_worktree = authorization.worktree_id;
@@ -155,6 +271,7 @@ impl ActingHeadContainment {
             acting_worktree,
             target: ContainmentTarget::Unavailable,
             holder_heads: Vec::new(),
+            evidence: ContainmentEvidence::Incomplete,
         }
     }
     /// Apply the same candidate-first rule during locked acquisition validation.
@@ -169,7 +286,7 @@ impl ActingHeadContainment {
     ) -> Self {
         let holders = requested_holders(reservations, acting_worktree, requested, path_case);
         Self::observe_holders(
-            &holders,
+            &HolderSelection::all(&holders),
             repository,
             acting_worktree,
             acting_target,
@@ -178,28 +295,15 @@ impl ActingHeadContainment {
     }
 
     fn observe_holders(
-        holders: &[&Reservation],
+        holders: &HolderSelection<'_>,
         repository: &RepositorySnapshot,
         acting_worktree: WorktreeId,
         acting_target: &IntegrationTarget,
         repository_trunk: &IntegrationTarget,
     ) -> Self {
-        let mut keys = holders
-            .iter()
-            .filter(|holder| holder.actor().worktree != acting_worktree)
-            .filter_map(|holder| match holder.merge_extent() {
-                MergeExtent::Protected { key, .. }
-                | MergeExtent::Unavailable {
-                    retained_evidence: RetainedMergeEvidence::Protected { key, .. },
-                    ..
-                } => Some(key),
-                MergeExtent::NotDerived { .. }
-                | MergeExtent::Empty { .. }
-                | MergeExtent::Unavailable { .. } => None,
-            })
-            .peekable();
+        let comparisons = holders.comparisons(acting_worktree);
         let holder_heads = Vec::new();
-        if keys.peek().is_none() {
+        if comparisons.is_empty() {
             return Self {
                 acting_worktree,
                 target: ContainmentTarget::Known {
@@ -207,6 +311,7 @@ impl ActingHeadContainment {
                     repository_trunk: repository_trunk.clone(),
                 },
                 holder_heads,
+                evidence: ContainmentEvidence::Complete,
             };
         }
         let Ok(acting_head) = repository.head_object_id() else {
@@ -217,10 +322,11 @@ impl ActingHeadContainment {
                     repository_trunk: repository_trunk.clone(),
                 },
                 holder_heads,
+                evidence: ContainmentEvidence::Incomplete,
             };
         };
         Self::observe_holders_at_head(
-            holders,
+            comparisons,
             repository,
             repository.context(),
             acting_worktree,
@@ -241,7 +347,8 @@ impl ActingHeadContainment {
         acting_head: &GitObjectId,
     ) -> Self {
         Self::observe_holders_at_head(
-            &reservations.iter().collect::<Vec<_>>(),
+            HolderSelection::all(&reservations.iter().collect::<Vec<_>>())
+                .comparisons(acting_worktree),
             repository,
             context,
             acting_worktree,
@@ -252,7 +359,7 @@ impl ActingHeadContainment {
     }
 
     fn observe_holders_at_head(
-        holders: &[&Reservation],
+        comparisons: Vec<HolderComparison<'_>>,
         repository: &RepositorySnapshot,
         context: &WorktreeContext,
         acting_worktree: WorktreeId,
@@ -260,23 +367,6 @@ impl ActingHeadContainment {
         repository_trunk: &IntegrationTarget,
         acting_head: &GitObjectId,
     ) -> Self {
-        let keys: Vec<_> = holders
-            .iter()
-            .filter(|holder| holder.actor().worktree != acting_worktree)
-            .filter_map(|holder| {
-                let holder_target = holder.target().or_trunk(repository_trunk);
-                match holder.merge_extent() {
-                    MergeExtent::Protected { key, .. }
-                    | MergeExtent::Unavailable {
-                        retained_evidence: RetainedMergeEvidence::Protected { key, .. },
-                        ..
-                    } => Some((&key.head, holder_target)),
-                    MergeExtent::NotDerived { .. }
-                    | MergeExtent::Empty { .. }
-                    | MergeExtent::Unavailable { .. } => None,
-                }
-            })
-            .collect();
         let mut holder_heads: Vec<HolderHeadRemainder> = Vec::new();
         let effective_target = match claim::reference_tip_from_files(
             context.common_git_directory(),
@@ -295,33 +385,53 @@ impl ActingHeadContainment {
             Ok(None) => None,
             Err(()) => return Self::unavailable(acting_worktree),
         };
-        for &(head, _) in &keys {
-            if holder_heads.iter().any(|observed| observed.head == *head) {
+        let mut evidence = ContainmentEvidence::Complete;
+        for HolderComparison {
+            head,
+            targets,
+            paths,
+        } in comparisons
+        {
+            let compare = |base, requested: &[&ReservationScopePath]| match &paths {
+                ContainmentPaths::All => {
+                    repository.unmerged_branch_paths(context.repository_root(), base, head)
+                },
+                ContainmentPaths::Dirty(_) => {
+                    repository.dirty_file_remainders(base, head, requested)
+                },
+            };
+            let requested = match &paths {
+                ContainmentPaths::All => &[][..],
+                ContainmentPaths::Dirty(files) => files.as_slice(),
+            };
+            let Ok((remaining, _)) = compare(acting_head, requested) else {
+                evidence = ContainmentEvidence::Incomplete;
                 continue;
-            }
-            let committed_paths = match repository.unmerged_branch_paths(
-                context.repository_root(),
-                acting_head,
-                head,
-            ) {
-                Ok((paths, _)) => paths.into_iter().collect(),
-                Err(_) => continue,
             };
             let outside_target = match effective_target.as_ref() {
                 Some((target, tip))
-                    if keys.iter().any(|(candidate_head, holder_target)| {
-                        *candidate_head == head && *holder_target != target
-                    }) =>
+                    if targets
+                        .iter()
+                        .any(|recorded| recorded.or_trunk(repository_trunk) != target) =>
                 {
-                    repository
-                        .unmerged_branch_paths(context.repository_root(), tip, head)
-                        .map_or_else(
-                            |_| CrossTargetRemainder::Unavailable,
-                            |(paths, _)| CrossTargetRemainder::Paths(paths.into_iter().collect()),
-                        )
+                    let result = match paths {
+                        ContainmentPaths::All => compare(tip, &[]),
+                        ContainmentPaths::Dirty(_) if remaining.is_empty() => Ok((Vec::new(), 0)),
+                        ContainmentPaths::Dirty(_) => {
+                            compare(tip, &remaining.iter().collect::<Vec<_>>())
+                        },
+                    };
+                    result.map_or_else(
+                        |_| {
+                            evidence = ContainmentEvidence::Incomplete;
+                            CrossTargetRemainder::Unavailable
+                        },
+                        |(paths, _)| CrossTargetRemainder::Paths(paths.into_iter().collect()),
+                    )
                 },
                 Some(_) | None => CrossTargetRemainder::NotApplicable,
             };
+            let committed_paths = remaining.into_iter().collect();
             holder_heads.push(HolderHeadRemainder {
                 head: head.clone(),
                 committed_paths,
@@ -336,6 +446,7 @@ impl ActingHeadContainment {
                 repository_trunk: repository_trunk.clone(),
             },
             holder_heads,
+            evidence,
         }
     }
 
@@ -504,9 +615,11 @@ mod tests {
     use tempfile::tempdir;
 
     use super::ActingHeadContainment;
+    use super::ComparisonScope;
     use super::ContainmentTarget;
     use super::CrossTargetRemainder;
     use super::HolderHeadRemainder;
+    use super::HolderSelection;
     use super::HolderTargetRelation;
     use super::automatically_selected_target;
     use super::committed_path_remains;
@@ -771,6 +884,30 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let (root, reservations, authorization) = containment_fixture(HolderLayout::Siblings)?;
         let repository = RepositorySnapshot::discover(root.path())?;
+        // The acting branch contains first. The second target lacks its file.
+        let dirty = requested_scopes("src/first.rs")?;
+        let holders = reservations.iter().collect::<Vec<_>>();
+        let selection = HolderSelection {
+            holders: &holders,
+            scope:   ComparisonScope::Dirty(&dirty, PathCase::Sensitive),
+        };
+        let first = repository.object_reader().commit("first")?;
+        let second = repository.object_reader().commit("second")?;
+        let observed = ActingHeadContainment::observe_holders(
+            &selection,
+            &repository,
+            authorization.worktree_id,
+            &IntegrationTarget::from_branch_argument("second")?,
+            &IntegrationTarget::from_branch_argument("main")?,
+        );
+        let contained = observed
+            .holder_heads
+            .iter()
+            .find(|entry| entry.head == first)
+            .ok_or("first head")?;
+        assert!(contained.committed_paths.is_empty());
+        assert!(!repository.merge_pair_was_observed(root.path(), &second, &first)?);
+
         let requested = requested_scopes("src/second.rs")?;
         let containment = ActingHeadContainment::observe_for_edit(
             &reservations,
