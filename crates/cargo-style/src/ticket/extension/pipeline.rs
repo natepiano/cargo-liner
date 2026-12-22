@@ -14,6 +14,7 @@ use super::sync::git_read;
 
 pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     match action {
+        "decide-pipeline-merge-output" => merge_output(request),
         "decide-pipeline-cleanup" => {
             let (id, queued): (String, bool) = serde_json::from_str(request)?;
             Ok(json!(
@@ -136,6 +137,30 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
         },
         _ => Err(Refused("unknown pipeline decision".into())),
     }
+}
+
+fn merge_output(request: &str) -> Result<Value, WriteError> {
+    type Release = (String, bool, bool);
+    let (blocked, pending, releases, waiters): (Option<String>, String, Vec<Release>, usize) =
+        serde_json::from_str(request)?;
+    if let Some(line) = blocked {
+        return Ok(json!([false, [], format!("{line}; rerun ticket merge")]));
+    }
+    let mut lines = Vec::new();
+    let mut errors = Vec::new();
+    if !pending.is_empty() && releases.iter().all(|(line, ..)| *line != pending) {
+        lines.push(("stderr", format!("style_ledger: {pending}")));
+    }
+    for (line, held, holder) in releases {
+        if !held {
+            lines.push(("stdout", line));
+        } else if holder {
+            lines.push(("stderr", format!("style_ledger: {line}")));
+        } else {
+            errors.push(format!("{line}; rerun ticket merge"));
+        }
+    }
+    Ok(json!([waiters > 0, lines, errors.join("\n")]))
 }
 
 fn pairs(db: &Connection, repo: &str, mut unit: String, resume: &str) -> Result<Value, WriteError> {
