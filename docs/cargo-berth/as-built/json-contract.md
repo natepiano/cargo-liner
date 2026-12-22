@@ -1086,9 +1086,12 @@ contain both types of entry.
   The `merge_conflict` check also covers unowned paths that conflict in the
   inherited replay.
   For `protected_by_other_work`, `reservation_id` names the protecting
-  reservation and the command releases it with `--keep-work`. Other path
-  entries give a command to request scope. Several entries can name the same
-  path.
+  reservation. For a renewed claim in the same phase group, `command`
+  gives the release command with `--keep-work`. When the checkpoint needs
+  separate work, `command` gives `git show --stat <commit>`. This command
+  leaves both reservations unchanged. The message gives the recovery steps.
+  Other path entries give a command to request scope. Several entries can
+  name the same path.
 - A `foreign_work` entry has `check = "foreign_work"`, `reservation_id` for the
   blocking reservation, and `commit` for the shared unlanded commit.
 
@@ -1098,10 +1101,28 @@ scope proof returns unavailable evidence, sharing an unlanded commit with an
 open reservation still causes an ownership refusal. This case requires a shared
 commit that the releasing reservation's target does not reach.
 
-The message gives the other open reservation's ID and tip. It gives the unit if
+If cargo-berth cannot verify a holder’s identity, the first checkpoint checks the holder’s reserved paths unless Git proves a replacement.
+An overlap or a failed path check gives a holder HEAD refusal.
+The `message` names the holder’s reservation and the worktree.
+It gives the first overlapping path and commit or the path check error.
+The message ends with `cargo-berth release <id>` for the retry.
+This refusal adds no `checkpoint_ownership` findings.
+
+When no finding names an open owner, the steps use the branch that judges
+the checkpoint. This branch can be the repository trunk if the target is missing.
+For a single ordinary commit above the checkpoint start, active claims with
+the same start can split the work by path in claim order.
+Otherwise the steps use `git cherry-pick -x` on a new branch if the phase
+group permits the replay. For other ranges, the steps call for a review.
+
+An open owner that also protects a path gets a read-only
+`git show --stat <commit>` command for that path.
+For an open reservation, the message gives its ID and tip. It gives the unit if
 the claim records one. The tip can be later than the shared commit. The message
-tells the user to create a new branch from the releasing reservation's target
-with their own commits. It also gives the command to abandon the old claim.
+tells the user to create a new branch from the branch that judges the checkpoint.
+If the target is missing, this branch is the repository trunk.
+The user takes only their own commits to the new branch.
+The message also gives the command to abandon the old claim.
 
 ## The journal record
 

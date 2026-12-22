@@ -818,6 +818,14 @@ struct OutputPayload {
     checkpoint_ownership: Vec<CheckpointOwnershipFinding>,
 }
 
+/// Where the refusal explains how to recover a protected path.
+#[derive(Clone, Copy)]
+pub(crate) enum ProtectedPathAdvice {
+    PerPath,
+    OpenOwner,
+    Numbered,
+}
+
 /// Evidence that prevents a release checkpoint.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[schemars(rename = "checkpoint_ownership_finding")]
@@ -3454,19 +3462,34 @@ impl OutputEnvelope {
     pub(crate) fn with_checkpoint_ownership(
         mut self,
         findings: Vec<CheckpointOwnershipFinding>,
+        advice: ProtectedPathAdvice,
+        instructions: &str,
     ) -> Self {
         for finding in &findings {
             if let CheckpointOwnershipFinding::Path(path) = finding
                 && !matches!(path.check, CheckpointOwnershipCheck::LaterClaimSuffix)
+                && (!matches!(advice, ProtectedPathAdvice::Numbered)
+                    || !matches!(
+                        path.check,
+                        CheckpointOwnershipCheck::ProtectedByOtherWork { .. }
+                    ))
             {
+                let action = match (advice, &path.check) {
+                    (
+                        ProtectedPathAdvice::OpenOwner,
+                        CheckpointOwnershipCheck::ProtectedByOtherWork { .. },
+                    ) => "with",
+                    _ => "before you run",
+                };
                 let _ = write!(
                     self.message,
-                    " For {:?}, review ownership before you run `{}`.",
+                    " For {:?}, review ownership {action} `{}`.",
                     path.path.as_str(),
                     path.command
                 );
             }
         }
+        self.message.push_str(instructions);
         self.payload.checkpoint_ownership = findings;
         self
     }

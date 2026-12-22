@@ -13,6 +13,7 @@ use cargo_berth_test_support::fixture_git_command;
 use serde_json::Value;
 use serde_json::json;
 
+use super::CheckpointRecovery;
 use super::ReleaseError;
 use super::ReleaseLifecycleAdmission;
 use super::ReleaseRejection;
@@ -47,8 +48,9 @@ fn release_message_names_the_later_claims_actual_start() -> Result<(), Box<dyn E
             .err()
             .ok_or("expected a different claim boundary")?;
     let response = serde_json::to_value(release_error_output(ReleaseError::Checkpoint {
+        recovery: CheckpointRecovery::Standard,
         reservation_id: HOLDER.parse()?,
-        target: IntegrationTarget::from_branch_argument("main")?,
+        target: Box::new(IntegrationTarget::from_branch_argument("main")?),
         refusal,
     }))?;
     assert_eq!(
@@ -146,12 +148,18 @@ fn check_release_refusal(
     )
     .err()
     .ok_or_else(|| io::Error::other("release accepted foreign work"))?;
-    let ReleaseRejection::Checkpoint { target, refusal } = rejection else {
+    let ReleaseRejection::Checkpoint {
+        target,
+        refusal,
+        recovery,
+    } = rejection
+    else {
         return Err(io::Error::other("expected a checkpoint rejection").into());
     };
     let response = serde_json::to_value(release_error_output(ReleaseError::Checkpoint {
+        recovery,
         reservation_id: holder_id,
-        target,
+        target: Box::new(target),
         refusal,
     }))?;
     assert_eq!(response["status"], "invalid_input");
