@@ -1,12 +1,88 @@
 //! Apply the ledger migrations inside the host's write transaction.
 
 use rusqlite::Connection;
+use serde_json::Value;
+use serde_json::json;
 
+pub(super) use self::inventory::owner;
 use super::store::Reply;
 use super::store::WriteError;
 
+#[path = "../../tree_inventory/ledger.rs"]
+mod inventory;
+#[path = "../../coverage/comparison/ledger.rs"]
+mod ledger;
+
 const VERSION: i64 = 54;
 const TIP_READS: &str = "ALTER TABLE refill_cells ADD COLUMN tip_reads TEXT NOT NULL DEFAULT '';";
+
+pub(super) fn has_table(db: &Connection, table: &str) -> Result<bool, WriteError> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?)",
+        [table],
+        |row| row.get(0),
+    )?)
+}
+
+pub(super) fn decide(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
+    match action {
+        "decide-rule-checkout" => {
+            let (repo, mut stack): (String, Vec<String>) = serde_json::from_str(request)?;
+            Ok(Value::String(stack.pop().unwrap_or(repo)))
+        },
+        "decide-rule-unclassified" => {
+            let [rules]: [Vec<(String, String)>; 1] = serde_json::from_str(request)?;
+            Ok(json!(
+                rules
+                    .into_iter()
+                    .filter_map(|(id, tier)| { (tier == "unclassified").then_some(id) })
+                    .collect::<Vec<_>>()
+            ))
+        },
+        "decide-rule-select" => {
+            let (id, component, rules): (String, bool, Vec<(String, String, String)>) =
+                serde_json::from_str(request)?;
+            let base = if component {
+                id.strip_suffix("#uncovered").unwrap_or(&id)
+            } else {
+                &id
+            };
+            let (index, (_, tier, surface)) = rules
+                .iter()
+                .enumerate()
+                .find(|(_, (name, _, _))| name == base)
+                .ok_or_else(|| WriteError::Refused(format!("unknown rule {base}")))?;
+            if tier == "unclassified" {
+                return Err(WriteError::Refused(format!("unclassified rule {base}")));
+            }
+            if base == id {
+                return Ok(json!([index, tier]));
+            }
+            if tier != "B" || surface != "partial" {
+                return Err(WriteError::Refused(format!("unknown rule {id}")));
+            }
+            Ok(json!([index, "C"]))
+        },
+        "decide-rule-schema" => {
+            let [preview]: [bool; 1] = serde_json::from_str(request)?;
+            let minimum = if preview { 32 } else { VERSION };
+            let supported: bool = db.query_row(
+                "SELECT count(*)=1 AND min(version) BETWEEN ? AND ? AND min(version)=cast(min(version) AS INTEGER) FROM main.schema_version",
+                [minimum, VERSION],
+                |row| row.get(0),
+            )?;
+            if !supported {
+                return Err(WriteError::Refused(
+                    "read-only admission requires the current ledger schema; migrate separately"
+                        .into(),
+                ));
+            }
+            Ok(Value::Null)
+        },
+        name if name.starts_with("decide-rule-tree-") => inventory::decide(name, request),
+        _ => ledger::decide(db, action, request),
+    }
+}
 
 pub(super) fn open(db: &Connection) -> Result<Reply, WriteError> {
     db.execute_batch("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)")?;
