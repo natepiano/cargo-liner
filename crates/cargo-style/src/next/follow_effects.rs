@@ -16,15 +16,15 @@ pub(super) fn effects(db: &Connection, changes: Vec<(usize, Change)>) -> rusqlit
     let mut follows = Vec::new();
     let mut renames = Vec::new();
     let mut removals = Vec::new();
-    let mut changed = Vec::new();
-    let mut renamed = Vec::new();
+    let mut indices = Vec::new();
+    let mut rename_indices = Vec::new();
     for (index, change) in changes {
-        changed.push(index);
+        indices.push(index);
         match change {
             Change::Move(row) => moves.push(row),
             Change::Follow(row) => follows.push(row),
             Change::Rename(row) => {
-                renamed.push(index);
+                rename_indices.push(index);
                 renames.push(row);
             },
             Change::Remove(id) => removals.push(id),
@@ -46,7 +46,7 @@ pub(super) fn effects(db: &Connection, changes: Vec<(usize, Change)>) -> rusqlit
         }
     }
     Ok(
-        json!({"changed":changed,"renamed":renamed,"reservations":reservations,
+        json!({"changed":indices,"renamed":rename_indices,"reservations":reservations,
               "moves":moves,"renames":renames,"removals":removals}),
     )
 }

@@ -611,12 +611,12 @@ fn comment_edits_must_match_even_outside_the_scope() -> TestResult<()> {
             old:  "old",
             new:  "fresh",
         };
-        let renames = std::slice::from_ref(&rename);
+        let bindings = std::slice::from_ref(&rename);
         let proof = edits::compare(
             &ComparedSource::from(ComparisonSource::Text(plain.to_owned())),
             &ComparedSource::from(ComparisonSource::Text(target)),
-            renames,
-            &RenamePairs::from(renames),
+            bindings,
+            &RenamePairs::from(bindings),
         );
         assert_eq!(proof.explained, expected);
     }

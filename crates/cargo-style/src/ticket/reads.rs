@@ -86,7 +86,7 @@ enum Request {
     },
     ProofRows {
         groups:  Vec<ProofRows>,
-        request: Box<Request>,
+        request: Box<Self>,
     },
     CheckedRead {
         requirements: super::ReaderRequirements,

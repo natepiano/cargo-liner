@@ -444,8 +444,8 @@ impl<T, B> LedgerSnapshot<T, B> {
 
 impl LedgerRevision {
     pub(crate) fn read(connection: &Connection) -> Result<Self, LedgerReadFailure> {
-        if !has_table(connection, "ledger_revision")?
-            && !(connection.path().unwrap_or_default().is_empty() && connection.query_row(
+        if !(has_table(connection, "ledger_revision")?
+            || connection.path().unwrap_or_default().is_empty() && connection.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='view' AND name='ledger_revision')",
                 [], |row| row.get::<_, bool>(0),
             )?)

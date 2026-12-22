@@ -116,7 +116,7 @@ impl DeclarationReader {
     }
 
     pub(crate) fn prepare_endpoints(
-        &mut self,
+        &self,
         source: &mut FindingSource<'_>,
         relocation: &mut RelocationReader,
         tip: &str,
@@ -134,7 +134,7 @@ impl DeclarationReader {
                 tip:    tip.to_owned(),
                 source: Box::new(failure.source),
             })?;
-            endpoints.insert(row.id.clone(), refill::endpoints(reads, &items));
+            endpoints.insert(row.id.clone(), refill::endpoints(&reads, &items));
             renames.extend(items);
         }
         self.renames

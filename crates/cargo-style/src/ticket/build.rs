@@ -76,24 +76,7 @@ pub(super) fn read(
             pins,
             candidates,
         } => {
-            let tip: String =
-                db.query_row("SELECT tip FROM sync WHERE id=1", [], |row| row.get(0))?;
-            let rows = DecisionRows::read_for_withdrawal(db, &serde_json::to_string(&candidates)?)?;
-            let catalog = Catalog::read(&checkout)?;
-            let mut source = FindingSource::open(repo)?;
-            let mut reader = SupersedingJudgments::read(db, &tip)?;
-            let mut checked = BTreeMap::new();
-            for finding in rows.findings {
-                let rule = catalog.rule(rule_snapshot::base_rule(&finding.rule))?;
-                if let NewerJudgment::Settled(judgment) =
-                    reader.judge(&mut source, &pins, &finding, rule)?
-                {
-                    let mut reason = serde_json::to_value(judgment)?;
-                    reason["kind"] = json!("superseding_judgment");
-                    let _ = checked.insert(finding.id, reason);
-                }
-            }
-            return Ok(json!({"revision":revision,"checked":checked}));
+            return superseding(db, repo, &checkout, &pins, &candidates, revision);
         },
         Decision::Checkpoint {
             ids,
@@ -118,22 +101,7 @@ pub(super) fn read(
                 )?;
                 (rows, false)
             };
-            for row in &mut findings {
-                let cause = recheck::outcome(row)?;
-                let effect = match cause["status"].as_str() {
-                    Some("applied_in_code") => {
-                        row["outcome"] = json!("applied");
-                        continue;
-                    },
-                    Some("not_applied") => json!("not_applied"),
-                    Some("no_applied_check") => json!("unchecked"),
-                    Some("blocked" | "unproved") => json!({"blocked":bulk::disposition(cause)?}),
-                    _ => return Err("unknown applied evidence".into()),
-                };
-                let failure = cause.clone();
-                row["failure"] = failure;
-                row["outcome"] = effect;
-            }
+            classify_findings(&mut findings)?;
             return Ok(
                 json!({"revision":revision,"findings":findings,"at_checkpoint":at_checkpoint}),
             );
@@ -464,4 +432,50 @@ pub(super) fn prove(repo: &Path, inputs: BuildInputs) -> Result<Value, Box<dyn E
     }
     reply["commit"] = json!(commit);
     Ok(reply)
+}
+
+fn superseding(
+    db: &Connection,
+    repo: &Path,
+    checkout: &Path,
+    pins: &RuleSnapshot,
+    candidates: &[[String; 3]],
+    revision: u64,
+) -> Result<Value, Box<dyn Error>> {
+    let tip: String = db.query_row("SELECT tip FROM sync WHERE id=1", [], |row| row.get(0))?;
+    let rows = DecisionRows::read_for_withdrawal(db, &serde_json::to_string(candidates)?)?;
+    let catalog = Catalog::read(checkout)?;
+    let mut source = FindingSource::open(repo)?;
+    let mut reader = SupersedingJudgments::read(db, &tip)?;
+    let mut checked = BTreeMap::new();
+    for finding in rows.findings {
+        let rule = catalog.rule(rule_snapshot::base_rule(&finding.rule))?;
+        if let NewerJudgment::Settled(judgment) = reader.judge(&mut source, pins, &finding, rule)? {
+            let mut reason = serde_json::to_value(judgment)?;
+            reason["kind"] = json!("superseding_judgment");
+            let _ = checked.insert(finding.id, reason);
+        }
+    }
+    Ok(json!({"revision":revision,"checked":checked}))
+}
+
+fn classify_findings(findings: &mut [Value]) -> Result<(), Box<dyn Error>> {
+    for row in findings {
+        let cause = recheck::outcome(row)?;
+        let effect = match cause["status"].as_str() {
+            Some("applied_in_code") => {
+                row["outcome"] = json!("applied");
+                continue;
+            },
+            Some("not_applied") => json!("not_applied"),
+            Some("no_applied_check") => json!("unchecked"),
+            Some("blocked" | "unproved") => json!({"blocked":bulk::disposition(cause)?}),
+            _ => return Err("unknown applied evidence".into()),
+        };
+        let failure = cause.clone();
+        row["failure"] = failure;
+        row["outcome"] = effect;
+    }
+
+    Ok(())
 }

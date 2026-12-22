@@ -59,10 +59,7 @@ pub(crate) fn capture<T>(tip: &str, read: impl FnOnce() -> T) -> (T, Dependencie
         reads: Dependencies::default(),
     }));
     let result = read();
-    let reads = CURRENT
-        .replace(previous)
-        .map(|run| run.reads)
-        .unwrap_or_default();
+    let reads = CURRENT.replace(previous).map_or_default(|run| run.reads);
     (result, reads)
 }
 
@@ -195,15 +192,16 @@ impl Dependencies {
             self.trees.insert(commit);
         }
         let mut changed = BTreeSet::new();
-        let mut unchanged = false;
-        if let FindingAnchor::Anchored(at) = anchor
+        let unchanged = if let FindingAnchor::Anchored(at) = anchor
             && self.ancestry.get(&at.commit) == Some(&true)
         {
             let paths = source.changed_paths(&at.commit, tip)?;
             changed.extend(paths.iter().cloned());
-            unchanged = matches!(answer.declaration, DeclarationOutcome::InPlace)
-                && !changed.contains(&finding.anchor.path);
-        }
+            matches!(answer.declaration, DeclarationOutcome::InPlace)
+                && !changed.contains(&finding.anchor.path)
+        } else {
+            false
+        };
         let quiet = matches!(
             answer.declaration,
             DeclarationOutcome::InPlace | DeclarationOutcome::NotRead
@@ -224,7 +222,7 @@ pub(super) fn revision(commit: &str) {
     });
 }
 
-pub(super) fn endpoints(reads: Dependencies, renames: &[BuiltRename]) -> Value {
+pub(super) fn endpoints(reads: &Dependencies, renames: &[BuiltRename]) -> Value {
     fn position(site: &SitePosition) -> Value {
         match site {
             SitePosition::Proved(ImportPosition::BlockScoped(index)) => json!(index),
