@@ -1,7 +1,6 @@
 //! Check supplied readings and select the effects of stored follow proofs.
 
 use std::collections::BTreeMap;
-use std::collections::BTreeSet;
 
 use rusqlite::Connection;
 use serde_json::Value;
@@ -19,22 +18,6 @@ pub(super) fn decide(db: &Connection, action: &str, request: &str) -> Result<Val
         "decide-follow-cache" => cache(db, request),
         "decide-follow-reuse" => reuse(request),
         "decide-follow-publication" => publication(db, request),
-        "decide-follow-lock" => {
-            let [revision]: [Value; 1] = serde_json::from_str(request)?;
-            if revision.is_null() {
-                return Ok(json!(false));
-            }
-            let live = super::decide(db, "decide-revision", "[false]")?;
-            Ok(json!(revision == live))
-        },
-        "decide-follow-equal" => {
-            let [expected, actual]: [Value; 2] = serde_json::from_str(request)?;
-            Ok(json!(expected == actual))
-        },
-        "decide-follow-approvals" => {
-            let [checks]: [Vec<[bool; 2]>; 1] = serde_json::from_str(request)?;
-            Ok(json!(checks.iter().all(|[before, after]| before == after)))
-        },
         "decide-follow-reservations" => {
             let [ids]: [Vec<String>; 1] = serde_json::from_str(request)?;
             let mut query = db.prepare("SELECT state FROM tickets WHERE id=?1")?;
@@ -44,73 +27,12 @@ pub(super) fn decide(db: &Connection, action: &str, request: &str) -> Result<Val
                 let row = rows
                     .next()?
                     .ok_or_else(|| Refused(format!("unknown ticket {id}")))?;
-                if matches!(
-                    row.get::<_, String>(0)?.as_str(),
-                    "assigned" | "checkpointed"
-                ) {
-                    active.push(id);
+                let state: String = row.get(0)?;
+                if matches!(state.as_str(), "assigned" | "checkpointed") {
+                    active.push((id, state));
                 }
             }
             Ok(json!(active))
-        },
-        "decide-follow-counter" => {
-            let (expected, taken): (i64, String) = serde_json::from_str(request)?;
-            if taken != expected.to_string() {
-                return Ok(
-                    json!({"stale":format!("the next ticket id is {taken}, but cargo style read {expected}")}),
-                );
-            }
-            Ok(json!({}))
-        },
-        "decide-follow-pins" => {
-            let (expected, pinned, message): (Value, Value, String) =
-                serde_json::from_str(request)?;
-            Ok(if expected == pinned {
-                json!({})
-            } else {
-                json!({"stale":message})
-            })
-        },
-        "decide-follow-legacy" => {
-            let (tip, current, folders): (String, String, Vec<String>) =
-                serde_json::from_str(request)?;
-            if tip != current {
-                return Ok(
-                    json!({"stale":format!("the synced tip moved from {tip} before follow")}),
-                );
-            }
-            Ok(json!({"folder":folders.first()}))
-        },
-        "decide-follow-result" => {
-            let (tip, actual, ids, followed, message): (
-                String,
-                String,
-                Vec<String>,
-                Vec<String>,
-                String,
-            ) = serde_json::from_str(request)?;
-            Ok(if tip == actual && ids == followed {
-                json!({})
-            } else {
-                json!({"stale":message})
-            })
-        },
-        "decide-follow-current" => {
-            let [observed, live]: [Value; 2] = serde_json::from_str(request)?;
-            for field in [
-                "main tip",
-                "synced tip",
-                "unit tip",
-                "rule pins",
-                "ledger revision",
-            ] {
-                if observed[field] != live[field] {
-                    return Ok(
-                        json!({"stale":format!("the {field} changed after cargo style read it")}),
-                    );
-                }
-            }
-            Ok(json!({}))
         },
         "decide-follow-proof" => {
             let (tip, claims, proof, anchors): (String, Vec<Value>, String, Value) =
@@ -158,16 +80,6 @@ pub(super) fn decide(db: &Connection, action: &str, request: &str) -> Result<Val
             }
             Ok(json!({"issues":issues}))
         },
-        "decide-follow-reading" => {
-            let (tip, ids, observed, findings): (String, Vec<String>, String, Vec<String>) =
-                serde_json::from_str(request)?;
-            if tip != observed || ids != findings {
-                return Err(Refused(
-                    "the follow reading does not match the requested findings and tip".into(),
-                ));
-            }
-            Ok(Value::Null)
-        },
         "decide-follow-effects" => {
             let (proof, anchors): (String, BTreeMap<String, String>) =
                 serde_json::from_str(request)?;
@@ -210,21 +122,7 @@ pub(super) fn decide(db: &Connection, action: &str, request: &str) -> Result<Val
             Ok(follow_effects::effects(db, changes)?)
         },
         "decide-follow-candidates" => {
-            let (ids, tip, current, claims): (Vec<String>, String, String, Vec<Value>) =
-                serde_json::from_str(request)?;
-            if ids.iter().collect::<BTreeSet<_>>().len() != ids.len()
-                || claims
-                    .iter()
-                    .map(|row| row["finding_id"].as_str())
-                    .ne(ids.iter().map(|id| Some(id.as_str())))
-            {
-                return Ok(json!({"stale":"the follow outcomes do not match the candidate IDs"}));
-            }
-            if tip != current {
-                return Ok(
-                    json!({"stale":format!("the synced tip moved from {tip} before follow")}),
-                );
-            }
+            let [claims]: [Vec<Value>; 1] = serde_json::from_str(request)?;
             let mut mutations = Vec::new();
             for (index, claim) in claims.iter().enumerate() {
                 match claim["declaration"]["status"].as_str() {
