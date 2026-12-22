@@ -16,9 +16,9 @@ use crate::finding_source;
 use crate::finding_source::FindingSource;
 use crate::footprint::FootprintBase;
 use crate::footprint::FootprintReader;
+use crate::footprint::TicketReservation;
 use crate::ledger_read;
 use crate::ledger_read::FindingEdit;
-use crate::tip_view;
 
 pub(super) struct Ticket {
     pub(super) state:    String,
@@ -61,13 +61,7 @@ pub(super) fn path(
     id: &str,
     path: &str,
 ) -> Result<Value, Box<dyn Error>> {
-    if path.starts_with('/') || tip_view::path_parts(path).any(|part| part == "..") {
-        return Err(format!("path must be relative to the repository: {path}").into());
-    }
-    let mut path = tip_view::path_parts(path).collect::<Vec<_>>().join("/");
-    if path.is_empty() {
-        path.push('.');
-    }
+    let path = TicketReservation::relative(path)?;
     let ticket = ticket(db, id)?;
     if ticket.state != "assigned" {
         return Err(format!("{id}: cannot yield from {}", ticket.state).into());

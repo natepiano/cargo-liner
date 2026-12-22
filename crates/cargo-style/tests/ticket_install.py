@@ -37,11 +37,23 @@ if [[ $FAIL == yes && ${@: -2:1} == */cargo-style ]]; then
     echo 'Injected publication failure' >&2
     exit 1
 fi
-exec "$MOVE" "$@"
+"$MOVE" "$@" || exit 1
+if [[ ${@: -2:1} == */cargo-style ]]; then
+    library=$CARGO_HOME/bin/${LIBRARY##*/}
+    case "$FAIL" in
+        missing) rm "$library" ;;
+        mismatch) cp "$OTHER_LIBRARY" "$library" ;;
+    esac
+fi
 """)
     move.chmod(0o755)
+    # Simulate another build without compiling a second library.
+    build = subprocess.check_output([binary, "ticket", "--protocol", "--version"]).split()[1]
+    other_library = tools / library.name
+    other_library.write_bytes(library.read_bytes().replace(build, b"0" * 64))
     env = dict(os.environ, CARGO_HOME=str(home), PATH=f"{tools}:{directory}:{os.environ['PATH']}",
-               BINARY=str(binary), LIBRARY=str(library), MOVE=shutil.which("mv"))
+               BINARY=str(binary), LIBRARY=str(library), OTHER_LIBRARY=str(other_library),
+               MOVE=shutil.which("mv"))
     command = ["bash", repo / "scripts/install-cargo-style.sh", repo]
     program = directory / "cargo-style"
     extension = directory / library.name
@@ -49,13 +61,18 @@ exec "$MOVE" "$@"
         if previous:
             program.write_bytes(b"previous binary")
             extension.write_bytes(b"previous extension")
-        failed = subprocess.run(command, env=dict(env, FAIL="yes"), capture_output=True)
-        assert failed.returncode and b"Injected publication failure" in failed.stderr, failed
-        if previous:
-            assert program.read_bytes() == b"previous binary"
-            assert extension.read_bytes() == b"previous extension"
-        else:
-            assert not list(directory.iterdir())
+        for fault, cause in (
+            ("yes", b"Injected publication failure"),
+            ("missing", f"Missing ticket library {extension}".encode()),
+            ("mismatch", f"{extension} does not contain the build ID of {program}".encode()),
+        ):
+            failed = subprocess.run(command, env=dict(env, FAIL=fault), capture_output=True)
+            assert failed.returncode and cause in failed.stderr, failed
+            if previous:
+                assert program.read_bytes() == b"previous binary"
+                assert extension.read_bytes() == b"previous extension"
+            else:
+                assert not list(directory.iterdir())
     subprocess.run(command, env=dict(env, FAIL="no"), check=True)
     assert subprocess.check_output([program, "ticket", "--protocol"]).strip() == b"1"
     return extension

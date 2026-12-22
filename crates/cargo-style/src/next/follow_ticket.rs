@@ -1,5 +1,6 @@
 //! Read declarations and plan the ticket changes at the requested tip.
 
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::path::Path;
 use std::path::PathBuf;
@@ -27,6 +28,52 @@ use crate::rule_snapshot::RuleSnapshot;
 use crate::stage_times;
 use crate::stage_times::Stage;
 
+#[path = "follow_rows.rs"]
+mod follow_rows;
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum FollowSource {
+    #[default]
+    Ledger,
+    Transaction(BTreeMap<String, Value>),
+}
+
+// The existing site reader uses SQL joins. Recreate only its input rows in memory.
+// The caller supplies values. The reader owns all table and column names.
+fn transaction_rows(rows: &BTreeMap<String, Value>) -> Result<Connection, Box<dyn Error>> {
+    let db = Connection::open_in_memory()?;
+    for &(table, columns) in follow_rows::TABLES {
+        let Some(values) = rows.get(table) else {
+            if table == "ledger_revision" {
+                continue;
+            }
+            return Err(format!("missing follow input {table}").into());
+        };
+        let fields = columns.split_whitespace().enumerate().map(|(index, column)| {
+            let field = format!("json_extract(value,'$[{index}]')");
+            if table == "rule_texts" && column == "text" {
+                format!("unhex({field}) AS text")
+            } else {
+                format!(r#"{field} AS "{column}""#)
+            }
+        }).collect::<Vec<_>>().join(",");
+        db.execute(
+            &format!("CREATE TABLE {table} AS SELECT {fields} FROM json_each(?1)"),
+            [serde_json::to_string(values)?],
+        )?;
+    }
+    db.execute_batch(
+        "CREATE INDEX held_id ON held_findings(finding_id);
+         CREATE INDEX ticket_id ON tickets(id);
+         CREATE INDEX holder ON active_judgments(rule,ticket);
+         CREATE INDEX cell ON active_judgments(rule,path);
+         CREATE INDEX active_id ON active_judgments(id);
+         CREATE INDEX history ON judgments(rule,ticket);"
+    )?;
+    Ok(db)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct TicketFollow {
@@ -38,11 +85,18 @@ pub(crate) struct TicketFollow {
     outcomes_only: bool,
     #[serde(default)]
     revalidate:    bool,
+    #[serde(default)]
+    source:        FollowSource,
 }
 
 impl TicketFollow {
     pub(crate) fn read(&self, repo: &Path, ledger: &Path) -> Result<Value, Box<dyn Error>> {
         let mut source = FindingSource::open(repo)?;
+        if let FollowSource::Transaction(rows) = &self.source {
+            source.index_follow_tip(&self.tip);
+            let db = transaction_rows(rows)?;
+            return self.plan(&mut source, &db);
+        }
         if self.revalidate {
             // The write changes the memo key. Read the proof without collecting derived writes.
             source.index_follow_tip(&self.tip);

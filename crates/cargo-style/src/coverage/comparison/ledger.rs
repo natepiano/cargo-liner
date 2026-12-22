@@ -11,6 +11,12 @@ use super::WriteError;
 type Entry = (String, String, String);
 type Row = (String, String);
 
+pub(crate) fn pin_matches(pin: &str, target: &str, identities: &HashMap<String, String>) -> bool {
+    identities
+        .get(pin)
+        .is_some_and(|id| !id.is_empty() && Some(id) == identities.get(target))
+}
+
 pub(super) fn decide(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     match action {
         "decide-rule-pin" => {
@@ -21,9 +27,7 @@ pub(super) fn decide(db: &Connection, action: &str, request: &str) -> Result<Val
                 HashMap<String, String>,
             ) = serde_json::from_str(request)?;
             let target = if other.is_empty() { current } else { other };
-            Ok(json!(identities.get(&pin).is_some_and(
-                |id| !id.is_empty() && Some(id) == identities.get(&target)
-            )))
+            Ok(json!(pin_matches(&pin, &target, &identities)))
         },
         "decide-rule-missing" => {
             let [status]: [i32; 1] = serde_json::from_str(request)?;
@@ -173,23 +177,21 @@ struct State {
     scope:       String,
 }
 
+pub(crate) fn cell_scope<'a>(tier: &str, scope: &'a str, path: &str, member: &str) -> &'a str {
+    match tier {
+        "D" if path.ends_with(".rs") && path != member && scope != "manifest" => "module",
+        "D" if scope == "file" && path == member => "crate",
+        _ => scope,
+    }
+}
+
 impl State {
     fn evaluate(&self) -> Value {
         if !self.filtered && self.rows.iter().any(|row| row.verdict == "removed") {
             return json!(["survivors", 0, ""]);
         }
         let directory = super::inventory::owner(&self.directories, &self.path);
-        let scope = if self.tier == "D"
-            && self.path.ends_with(".rs")
-            && self.path != directory
-            && self.scope != "manifest"
-        {
-            "module"
-        } else if self.tier == "D" && self.scope == "file" && self.path == directory {
-            "crate"
-        } else {
-            &self.scope
-        };
+        let scope = cell_scope(&self.tier, &self.scope, &self.path, directory);
         let declared = self
             .rows
             .iter()

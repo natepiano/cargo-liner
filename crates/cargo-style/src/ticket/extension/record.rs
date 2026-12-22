@@ -7,10 +7,207 @@ use serde_json::Value;
 use serde_json::json;
 
 use super::paths;
+use super::schema::RuleCatalog;
+use super::schema::cell_scope;
 use super::store::WriteError;
 use super::store::WriteError::Refused;
 
 pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value, WriteError> {
+    match action {
+        "decide-record-candidate" => {
+            let (ticket, path, line, idea): (String, String, i64, String) =
+                serde_json::from_str(input)?;
+            return super::candidate::record(db, &ticket, &path, line, &idea);
+        },
+        "decide-record-latest-held" => {
+            let mut query=db.prepare(r#"SELECT j.rule,j.path,j."commit" FROM active_judgments j WHERE j.verdict='held'
+                AND j.id=(SELECT latest.id FROM active_judgments latest WHERE latest.rule=j.rule AND latest.path=j.path
+                ORDER BY latest.recorded_at DESC,latest.id DESC LIMIT 1)"#)?;
+            let rows = query
+                .query_map([], |r| Ok([r.get::<_, String>(0)?, r.get(1)?, r.get(2)?]))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            return Ok(json!(rows));
+        },
+        "decide-record-source" => {
+            let (rule, repo, stack): (String, String, Vec<String>) = serde_json::from_str(input)?;
+            if rule.starts_with("global:") {
+                return Ok(Value::Null);
+            }
+            return super::schema::decide(
+                db,
+                "decide-rule-checkout",
+                &serde_json::to_string(&(repo, stack))?,
+            );
+        },
+        "decide-record-begin" => {
+            let (verdict, file, reads): (String, bool, bool) = serde_json::from_str(input)?;
+            if file && !scoped(&verdict) {
+                return Err(Refused(format!(
+                    "{verdict}: file input scope requires clean, exception or held"
+                )));
+            }
+            if verdict == "removed" && reads {
+                return Err(Refused(
+                    "removed: --reads requires clean, exception or held".into(),
+                ));
+            }
+            return Ok(json!(verdict == "removed"));
+        },
+        "decide-record-deletion-scope" => {
+            let (tier, scope, path, dirs): (String, String, String, Vec<String>) =
+                serde_json::from_str(input)?;
+            return Ok(json!(cell_scope(
+                &tier,
+                &scope,
+                &path,
+                super::schema::owner(&dirs, &path)
+            )));
+        },
+        "decide-record-proposal" => {
+            let (id, kind, files, yielded): (
+                String,
+                String,
+                Vec<String>,
+                std::collections::HashSet<String>,
+            ) = serde_json::from_str(input)?;
+            if kind != "proposal" {
+                return Err(Refused(format!(
+                    "{id}: cells are for proposal tickets only"
+                )));
+            }
+            return Ok(json!(
+                files
+                    .into_iter()
+                    .filter(|file| !yielded.contains(file))
+                    .collect::<Vec<_>>()
+            ));
+        },
+        "decide-record-components" => {
+            let (names, catalog, metadata): (
+                Vec<String>,
+                RuleCatalog,
+                Vec<(String, String, bool)>,
+            ) = serde_json::from_str(input)?;
+            let mut refresh = false;
+            let mut components = Vec::new();
+            for name in names {
+                let (index, tier) = match catalog.select(&name, true) {
+                    Ok(selected) => selected,
+                    Err(Refused(_)) => continue,
+                    Err(error) => return Err(error),
+                };
+                let (scope, reach, has) = metadata
+                    .get(index)
+                    .ok_or_else(|| Refused(format!("{name}: missing rule metadata")))?;
+                let listed = super::candidates::listed(tier, *has);
+                refresh |= listed;
+                components.push(json!([name, tier, scope, reach, listed]));
+            }
+            return Ok(json!([refresh, components]));
+        },
+        "decide-record-proposal-cells" => {
+            let (components, mut request): (
+                Vec<(String, String, String, String, bool)>,
+                RecordInputs,
+            ) = serde_json::from_str(input)?;
+            let mut accepted = Vec::new();
+            for (name, tier, scope, reach, listed) in components {
+                request.rule = name;
+                request.tier = tier;
+                request.scope = scope;
+                request.reach = reach;
+                request.listed = listed;
+                let paths: Vec<String> = serde_json::from_value(request.select(db)?)?;
+                accepted.extend(paths.into_iter().map(|path| (request.rule.clone(), path)));
+            }
+            accepted.sort();
+            return Ok(json!(accepted));
+        },
+        "decide-record-conflicts" => {
+            let (rule, path, ids): (String, String, Vec<String>) = serde_json::from_str(input)?;
+            if !ids.is_empty() {
+                return Err(Refused(format!(
+                    "{rule}: {path}: cannot record clean with open held rows: {}",
+                    ids.join(", ")
+                )));
+            }
+            return Ok(Value::Null);
+        },
+        "decide-record-correctable" => {
+            let (ticket, rule, path, ids): (String, String, String, Vec<String>) =
+                serde_json::from_str(input)?;
+            if ids.is_empty() {
+                return Err(Refused(format!(
+                    "{ticket}: {rule} {path}: cannot correct clean to held without open held rows"
+                )));
+            }
+            return Ok(Value::Null);
+        },
+        "decide-record-listing" => return super::candidates::plan(input),
+        "decide-record-listed" => {
+            let (tier, has): (String, bool) = serde_json::from_str(input)?;
+            return Ok(json!(super::candidates::listed(&tier, has)));
+        },
+        "decide-record-draft" => {
+            let (draft, showrunner): (super::create::TicketDraft, bool) =
+                serde_json::from_str(input)?;
+            return Ok(json!(draft.check_fields(
+                &serde_json::from_str::<Vec<String>>(&draft.files)?,
+                &serde_json::from_str::<Vec<String>>(&draft.rules)?,
+                showrunner
+            )?));
+        },
+        "decide-record-site-paths" => {
+            let (paths, mut patterns, dirs, reach): (
+                Vec<(String, String, bool)>,
+                Vec<String>,
+                Vec<String>,
+                String,
+            ) = serde_json::from_str(input)?;
+            let mut owners = Vec::with_capacity(paths.len());
+            let mut ignored = None;
+            for (raw, path, exists) in paths {
+                super::create::check_path(&raw)?;
+                if !exists {
+                    owners.push(None);
+                    continue;
+                }
+                let filters = match &ignored {
+                    Some(filters) => filters,
+                    None => {
+                        ignored.insert(super::schema::Ignore::new(std::mem::take(&mut patterns))?)
+                    },
+                };
+                let include = !filters.matches(&path) && paths::under(&path, &reach);
+                owners.push(include.then(|| super::schema::owner(&dirs, &path).to_owned()));
+            }
+            return Ok(json!(owners));
+        },
+        "decide-record-paths" => {
+            let [paths]: [Vec<String>; 1] = serde_json::from_str(input)?;
+            for path in &paths {
+                super::create::check_path(path)?;
+            }
+            return Ok(Value::Null);
+        },
+        "decide-record-rules" => {
+            let (names, catalog): (Vec<String>, RuleCatalog) = serde_json::from_str(input)?;
+            let mut selected = Vec::new();
+            for name in names {
+                selected.push(catalog.select(&name, true)?);
+            }
+            return Ok(json!(selected));
+        },
+        "decide-record-pins" => {
+            let [pins]: [Vec<(String, String, String)>; 1] = serde_json::from_str(input)?;
+            return Ok(json!(
+                pins.into_iter()
+                    .find(|(_, expected, actual)| expected != actual)
+                    .map(|(id, _, _)| format!("{id}: rule changed while pinning; rerun"))
+            ));
+        },
+        _ => {},
+    }
     if action == "decide-record-inputs" {
         let [request]: [RecordInputs; 1] = serde_json::from_str(input)?;
         return request.select(db);
@@ -141,13 +338,18 @@ struct RecordInputs {
     reads:    Option<Vec<String>>,
 }
 
-impl RecordInputs {
-    fn member<'a>(&'a self, path: &str) -> &'a str {
-        self.crates
-            .iter()
-            .find(|dir| paths::under(path, dir))
-            .map_or(".", String::as_str)
+fn verdict_check(verdict: &str) -> &str {
+    match verdict {
+        "clean" => "conflicts",
+        "held" => "live",
+        _ => "none",
     }
+}
+
+fn scoped(verdict: &str) -> bool { matches!(verdict, "clean" | "exception" | "held") }
+
+impl RecordInputs {
+    fn member<'a>(&'a self, path: &str) -> &'a str { super::schema::owner(&self.crates, path) }
 
     fn select(&self, db: &Connection) -> Result<Value, WriteError> {
         let mut sites = Vec::new();
@@ -224,20 +426,14 @@ impl RecordInputs {
     fn inputs(&self, path: &str) -> Result<Value, WriteError> {
         let rule = &self.rule;
         let verdict = &self.verdict;
-        let mut scope: &str = match self.tier.as_str() {
-            "B" if !path.ends_with(".rs") => "file",
-            "D" if path.ends_with(".rs")
-                && path != self.member(path)
-                && self.scope != "manifest" =>
-            {
-                "module"
-            },
-            "D" if self.scope == "file" && path == self.member(path) => "crate",
-            _ => &self.scope,
+        let mut scope = if self.tier == "B" && !path.ends_with(".rs") {
+            "file"
+        } else {
+            cell_scope(&self.tier, &self.scope, path, self.member(path))
         };
         let allowed =
             matches!(scope, "crate" | "module") && self.rust.iter().any(|file| file == path);
-        let scoped = matches!(verdict.as_str(), "clean" | "exception" | "held");
+        let scoped = scoped(verdict);
         if let Some(reads) = &self.reads {
             if self.declared != "rule" {
                 return Err(Refused("--reads requires --input-scope rule".into()));
@@ -252,9 +448,31 @@ impl RecordInputs {
                     "{rule}: {path}: --reads requires a crate or module cell of an included Rust file"
                 )));
             }
-            if let Some(name) = reads.iter().find(|name| !self.files.contains(name)) {
+            for name in reads {
+                super::create::check_path(name)?;
+            }
+            if reads.is_empty() {
+                return Err(Refused("--reads requires at least one file".into()));
+            }
+            let names = reads
+                .iter()
+                .map(|name| {
+                    let normalized = name
+                        .split('/')
+                        .filter(|part| !matches!(*part, "" | "."))
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    if normalized.is_empty() {
+                        ".".to_owned()
+                    } else {
+                        normalized
+                    }
+                })
+                .collect::<std::collections::BTreeSet<_>>();
+            if let Some(name) = names.iter().find(|name| !self.files.contains(name)) {
                 return Err(Refused(format!("{name}: no file at {}", self.commit)));
             }
+            return Ok(json!([scope, "rule", names, verdict_check(verdict)]));
         }
         if self.declared.is_empty() && allowed && scoped {
             return Err(Refused(format!(
@@ -271,7 +489,7 @@ impl RecordInputs {
             scope = "file";
             declared = "file";
         }
-        Ok(json!([scope, declared]))
+        Ok(json!([scope, declared, null, verdict_check(verdict)]))
     }
 }
 

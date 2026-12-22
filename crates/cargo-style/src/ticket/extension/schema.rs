@@ -4,7 +4,10 @@ use rusqlite::Connection;
 use serde_json::Value;
 use serde_json::json;
 
+pub(super) use self::inventory::Ignore;
 pub(super) use self::inventory::owner;
+pub(super) use self::ledger::cell_scope;
+pub(super) use self::ledger::pin_matches;
 use super::store::Reply;
 use super::store::WriteError;
 
@@ -24,6 +27,35 @@ pub(super) fn has_table(db: &Connection, table: &str) -> Result<bool, WriteError
     )?)
 }
 
+#[derive(serde::Deserialize)]
+pub(super) struct RuleCatalog(Vec<(String, String, String)>);
+
+impl RuleCatalog {
+    pub(super) fn select(&self, id: &str, component: bool) -> Result<(usize, &str), WriteError> {
+        let base = if component {
+            id.strip_suffix("#uncovered").unwrap_or(id)
+        } else {
+            id
+        };
+        let (index, (_, tier, surface)) = self
+            .0
+            .iter()
+            .enumerate()
+            .find(|(_, (name, _, _))| name == base)
+            .ok_or_else(|| WriteError::Refused(format!("unknown rule {base}")))?;
+        if tier == "unclassified" {
+            return Err(WriteError::Refused(format!("unclassified rule {base}")));
+        }
+        if base == id {
+            return Ok((index, tier));
+        }
+        if tier != "B" || surface != "partial" {
+            return Err(WriteError::Refused(format!("unknown rule {id}")));
+        }
+        Ok((index, "C"))
+    }
+}
+
 pub(super) fn decide(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     match action {
         "decide-rule-checkout" => {
@@ -40,28 +72,9 @@ pub(super) fn decide(db: &Connection, action: &str, request: &str) -> Result<Val
             ))
         },
         "decide-rule-select" => {
-            let (id, component, rules): (String, bool, Vec<(String, String, String)>) =
+            let (id, component, rules): (String, bool, RuleCatalog) =
                 serde_json::from_str(request)?;
-            let base = if component {
-                id.strip_suffix("#uncovered").unwrap_or(&id)
-            } else {
-                &id
-            };
-            let (index, (_, tier, surface)) = rules
-                .iter()
-                .enumerate()
-                .find(|(_, (name, _, _))| name == base)
-                .ok_or_else(|| WriteError::Refused(format!("unknown rule {base}")))?;
-            if tier == "unclassified" {
-                return Err(WriteError::Refused(format!("unclassified rule {base}")));
-            }
-            if base == id {
-                return Ok(json!([index, tier]));
-            }
-            if tier != "B" || surface != "partial" {
-                return Err(WriteError::Refused(format!("unknown rule {id}")));
-            }
-            Ok(json!([index, "C"]))
+            Ok(json!(rules.select(&id, component)?))
         },
         "decide-rule-schema" => {
             let [preview]: [bool; 1] = serde_json::from_str(request)?;

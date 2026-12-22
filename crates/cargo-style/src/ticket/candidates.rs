@@ -6,7 +6,6 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use rusqlite::Connection;
-use rusqlite::OptionalExtension;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
@@ -18,8 +17,6 @@ use crate::ledger_read::LedgerRevision;
 use crate::rename_admission;
 use crate::sites::Catalog;
 use crate::sites::SiteProjection;
-use crate::source_lines;
-use crate::tokenizer;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
@@ -52,7 +49,7 @@ impl Candidates {
                 path,
                 line,
                 idea,
-            } => record(db, &ticket, &path, line, &idea)?,
+            } => super::candidate::record(db, &ticket, &path, line, &idea)?,
             Self::Drop { idea } => {
                 let count: i64 = db.query_row(
                     "SELECT count(*) FROM rule_candidates WHERE idea=?",
@@ -81,41 +78,6 @@ impl Candidates {
         }
         Ok(reply)
     }
-}
-
-fn record(
-    db: &Connection,
-    ticket: &str,
-    path: &str,
-    line: i64,
-    idea: &str,
-) -> Result<Value, Box<dyn Error>> {
-    if path.starts_with('/') || path.split('/').any(|part| part == "..") {
-        return Err(format!("path must be relative to the repository: {path}").into());
-    }
-    if line < 1
-        || idea.chars().all(tokenizer::python_space)
-        || source_lines::split_lines(idea).count() != 1
-    {
-        return Err("candidate requires a positive line and one line of text".into());
-    }
-    let unit: String = db
-        .query_row("SELECT unit FROM tickets WHERE id=?", [ticket], |row| {
-            row.get(0)
-        })
-        .optional()?
-        .ok_or_else(|| format!("unknown ticket {ticket}"))?;
-    let normalized = path
-        .split('/')
-        .filter(|part| !matches!(*part, "" | "."))
-        .collect::<Vec<_>>()
-        .join("/");
-    let path = if normalized.is_empty() {
-        "."
-    } else {
-        &normalized
-    };
-    Ok(json!({"candidate":{"ticket":ticket,"unit":unit,"path":path,"line":line,"idea":idea}}))
 }
 
 fn listed(
