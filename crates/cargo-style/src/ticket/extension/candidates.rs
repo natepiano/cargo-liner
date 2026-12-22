@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 use std::collections::HashSet;
 
 use rusqlite::Connection;
-use rusqlite::OptionalExtension;
 use rusqlite::params;
 use serde::Deserialize;
 use serde_json::Value;
@@ -41,14 +40,7 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
     match action {
         "decide-candidate-owner" => {
             let [ticket]: [String; 1] = serde_json::from_str(request)?;
-            let unit: String = db
-                .query_row(
-                    "SELECT unit FROM main.tickets WHERE id=?",
-                    [&ticket],
-                    |row| row.get(0),
-                )
-                .optional()?
-                .ok_or_else(|| WriteError::Refused(format!("unknown ticket {ticket}")))?;
+            let unit = super::candidate::owner(db, &ticket)?;
             Ok(json!(unit))
         },
         "decide-listing" => {

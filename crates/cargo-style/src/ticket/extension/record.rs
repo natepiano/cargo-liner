@@ -12,6 +12,10 @@ use super::store::WriteError::Refused;
 
 pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value, WriteError> {
     match action {
+        "decide-record-candidate" => {
+            let (ticket,path,line,idea): (String,String,i64,String) = serde_json::from_str(input)?;
+            return super::candidate::record(db, &ticket, &path, line, &idea);
+        },
         "decide-record-latest-held" => {
             let mut query=db.prepare(r#"SELECT j.rule,j.path,j."commit" FROM active_judgments j WHERE j.verdict='held'
                 AND j.id=(SELECT latest.id FROM active_judgments latest WHERE latest.rule=j.rule AND latest.path=j.path

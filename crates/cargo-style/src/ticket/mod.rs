@@ -4,6 +4,7 @@ mod assignment;
 mod build;
 mod build_marks;
 mod bulk;
+mod candidate;
 mod candidates;
 mod create;
 mod edits;
@@ -38,6 +39,7 @@ use serde_json::Value;
 pub(crate) use self::reads::read as read_snapshot;
 pub(crate) use self::reads::select_search_locale;
 use crate::constants::PROTOCOL_VERSION;
+use crate::facts::line_count;
 
 pub(crate) const SUBCOMMAND: &str = "ticket";
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
