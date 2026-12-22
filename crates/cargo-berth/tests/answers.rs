@@ -1487,7 +1487,7 @@ fn drift_widens_the_sessions_own_claim_in_each_worktree() {
     );
     assert_session_maps_to_owner(root, session, &second);
     for (folder, path, id) in [
-        (root, "added.rs", first),
+        (root, "added.rs", first.clone()),
         (other.as_path(), "next.rs", second.clone()),
     ] {
         fs::write(folder.join(path), "new work").expect("write a free path");
@@ -1502,10 +1502,35 @@ fn drift_widens_the_sessions_own_claim_in_each_worktree() {
         assert_session_maps_to_owner(root, session, &second);
     }
     assert_selected_checkout_accepts_work(&other, session);
+
+    let gate = run_selection_gate(root, session, "refs/heads/second");
+    assert_eq!(gate.status.code(), Some(5), "{gate:?}");
+    let gate_text = String::from_utf8_lossy(&gate.stderr);
+    let select = format!("cargo-berth check --reservation {first} --path");
+    assert!(
+        gate_text.contains(&format!("`{select} <path>`")),
+        "{gate_text}"
+    );
+
+    let path = "first file.rs";
+    let edit = run_edit_hook(root, path, session);
+    assert_eq!(edit.status.code(), Some(2), "{edit:?}");
+    let refusal = String::from_utf8_lossy(&edit.stderr);
+    assert!(refusal.contains("session_worktree_mismatch"), "{refusal}");
+    assert!(!refusal.contains("phase_reservation.py"), "{refusal}");
+    let command = refusal
+        .split('`')
+        .find(|part| part.starts_with(&select))
+        .expect("find the command that selects the local reservation");
+    assert_eq!(command, format!("{select} 'file:{path}'"));
+    let check = run_printed_berth(root, command, Some(session));
+    assert!(check.status.success(), "{check:?}");
+    assert_session_maps_to_owner(root, session, &first);
+    assert_edit_authorized(root, path, session);
 }
 
-fn assert_selected_checkout_accepts_work(root: &Path, session: &str) {
-    let edit = run_edit_hook(root, "second.rs", session);
+fn assert_edit_authorized(root: &Path, path: &str, session: &str) {
+    let edit = run_edit_hook(root, path, session);
     assert!(edit.status.success(), "{edit:?}");
     assert!(edit.stderr.is_empty(), "{edit:?}");
     if !edit.stdout.is_empty() {
@@ -1514,13 +1539,22 @@ fn assert_selected_checkout_accepts_work(root: &Path, session: &str) {
             "cargo-berth authorized this edit and stated the detail below itself."
         );
     }
+}
+
+fn assert_selected_checkout_accepts_work(root: &Path, session: &str) {
+    assert_edit_authorized(root, "second.rs", session);
     let claim = run_berth_with_session(root, &["claim", "more.rs", "--json"], session);
     assert!(claim.status.success(), "{claim:?}");
     fs::write(root.join("second.rs"), "selected work").expect("write the selected file");
     GIT.run_without_hooks(root, ["add", "second.rs"]);
     GIT.run_without_hooks(root, ["commit", "-qm", "selected work"]);
+    let result = run_selection_gate(root, session, "HEAD");
+    assert!(result.status.success(), "{result:?}");
+}
+
+fn run_selection_gate(root: &Path, session: &str, proposed: &str) -> Output {
     let tips = Command::new(GIT_BINARY)
-        .args(["rev-parse", "refs/heads/main", "HEAD"])
+        .args(["rev-parse", "refs/heads/main", proposed])
         .current_dir(root)
         .output()
         .expect("read the gate tips");
@@ -1543,8 +1577,7 @@ fn assert_selected_checkout_accepts_work(root: &Path, session: &str) {
         tips.trim().replace('\n', " ")
     )
     .expect("send the proposed commit");
-    let result = gate.wait_with_output().expect("run the commit gate");
-    assert!(result.status.success(), "{result:?}");
+    gate.wait_with_output().expect("run the commit gate")
 }
 
 #[test]
