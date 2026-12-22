@@ -276,6 +276,19 @@ mod tests {
     fn toasts() -> Toasts<TestApp> { Toasts::new() }
 
     #[test]
+    fn select_active_card_preserves_selection_when_a_card_expires() {
+        let mut toasts = toasts();
+        let _ = toasts.push("first", "body");
+        let second = toasts.push("second", "body");
+        let _ = toasts.push("third", "body");
+        assert_eq!(toasts.select_active_card(second), Some(1));
+        assert_eq!(toasts.viewport.pos(), 1);
+        let expired = toasts.push_timed("expired", "body", Duration::ZERO, 1);
+        assert_eq!(toasts.select_active_card(expired), None);
+        assert_eq!(toasts.viewport.pos(), 1);
+    }
+
+    #[test]
     fn timed_toast_expires_at_timeout() {
         let mut toasts = toasts();
         let id = toasts.push_timed("done", "body", Duration::ZERO, 1);
