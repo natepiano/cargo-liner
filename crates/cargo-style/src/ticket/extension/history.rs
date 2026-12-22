@@ -28,6 +28,11 @@ impl From<Error> for Failure {
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Request {
+    Gaps {
+        tip:     String,
+        cells:   Vec<(String, String, usize, usize, Vec<(String, u8, u8)>)>,
+        present: HashSet<String>,
+    },
     Surviving {
         tip:  String,
         rows: Vec<(String, bool)>,
@@ -94,7 +99,41 @@ fn read(db: &Connection, repo: &str, request: Request) -> Result<Value, Failure>
         parents: HashMap::new(),
     };
     match request {
-        Request::Surviving { tip, rows } => history.surviving(&tip, &rows),
+        Request::Surviving { tip, rows } => Ok(json!(history.surviving(&tip, &rows)?)),
+        Request::Gaps {
+            tip,
+            cells,
+            present,
+        } => {
+            let mut gaps = Vec::new();
+            let mut commit = String::new();
+            for (rule, path, owned, removed, rows) in cells {
+                let judged = if removed > 0 && present.contains(&path) {
+                    if commit.is_empty() {
+                        let resolved = history.git(&[
+                            "rev-parse",
+                            "--verify",
+                            &format!("{tip}^{{commit}}"),
+                        ])?;
+                        commit = String::from_utf8_lossy(&resolved).trim().to_owned();
+                    }
+                    let evidence = rows
+                        .iter()
+                        .map(|(hash, gone, _)| (hash.clone(), *gone != 0))
+                        .collect::<Vec<_>>();
+                    history
+                        .surviving(&commit, &evidence)?
+                        .into_iter()
+                        .any(|i| rows[i].1 == 0 && rows[i].2 != 0)
+                } else {
+                    owned != 0
+                };
+                if !judged {
+                    gaps.push((rule, path));
+                }
+            }
+            Ok(json!(gaps))
+        },
         Request::Ancestor { store, commit, tip } => history.ancestor(db, &store, &commit, &tip),
         Request::Changed {
             ticket,
@@ -243,7 +282,7 @@ fn read(db: &Connection, repo: &str, request: Request) -> Result<Value, Failure>
 }
 
 impl History<'_> {
-    fn surviving(&self, tip: &str, rows: &[(String, bool)]) -> Result<Value, Failure> {
+    fn surviving(&self, tip: &str, rows: &[(String, bool)]) -> Result<Vec<usize>, Failure> {
         let mut removals = BTreeSet::new();
         for (commit, removed) in rows {
             if *removed && self.check_ancestor(commit, tip)? {
@@ -262,7 +301,7 @@ impl History<'_> {
             }
             retained.push(index);
         }
-        Ok(json!(retained))
+        Ok(retained)
     }
 
     fn ancestor(

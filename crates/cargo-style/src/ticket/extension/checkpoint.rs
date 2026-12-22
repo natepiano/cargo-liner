@@ -13,6 +13,7 @@ use super::store::WriteError::Refused;
 pub(super) enum Request {
     Arrived(String, String, [String; 2]),
     Missing(String),
+    Require(String, Vec<(String, String)>),
     Latest(String),
     Removals(Vec<[String; 2]>),
     Bindings(Vec<String>),
@@ -40,6 +41,19 @@ impl Request {
                     ))),
                 }
             },
+            Self::Require(id, gaps) => {
+                if !gaps.is_empty() {
+                    let names = gaps
+                        .into_iter()
+                        .map(|(rule, path)| format!("{rule} {path}"))
+                        .collect::<Vec<_>>();
+                    return Err(Refused(format!(
+                        "{id}: unjudged cells: {}",
+                        names.join(", ")
+                    )));
+                }
+                Ok(Value::Null)
+            },
             Self::Missing(id) => rows(
                 db,
                 r#"
@@ -53,7 +67,9 @@ impl Request {
                     WHERE json_array_length(t.cells)=0
                 )
                 SELECT json_array(o.rule,o.path,count(j.id) FILTER(WHERE j.ticket=?1),
-                                  count(j.id) FILTER(WHERE j.verdict='removed'))
+                                  count(j.id) FILTER(WHERE j.verdict='removed'),
+                                  json_group_array(json_array(j."commit",j.verdict='removed',j.ticket=?1))
+                                  FILTER(WHERE j.id IS NOT NULL))
                 FROM owned o LEFT JOIN active_judgments j ON j.rule=o.rule AND j.path=o.path
                 WHERE NOT EXISTS(SELECT 1 FROM ticket_yields y WHERE y.ticket=?1 AND y.path=o.path)
                 GROUP BY o.rule,o.path HAVING count(j.id) FILTER(WHERE j.ticket=?1)=0
@@ -62,11 +78,15 @@ impl Request {
                 &id,
             ),
             // Skip the view when the ticket index has no matching row.
-            Self::Latest(id) if !db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM judgments WHERE ticket=?)",
-                [&id],
-                |row| row.get::<_, bool>(0),
-            )? => Ok(json!([])),
+            Self::Latest(id)
+                if !db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM judgments WHERE ticket=?)",
+                    [&id],
+                    |row| row.get::<_, bool>(0),
+                )? =>
+            {
+                Ok(json!([]))
+            },
             Self::Latest(id) => rows(
                 db,
                 r#"
