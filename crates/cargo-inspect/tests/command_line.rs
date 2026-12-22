@@ -504,3 +504,89 @@ fn a_wrong_setting_names_the_cause() -> io::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn faults_before_the_first_step_give_the_status_of_today() -> io::Result<()> {
+    let dir = tool_directory()?;
+    let root = dir.path();
+    let missing = root.join("missing.toml");
+    let invalid = root.join("invalid.toml");
+    let directory = root.join("directory.toml");
+    let settings = root.join("settings.toml");
+    fs::write(&invalid, "[broken")?;
+    fs::write(
+        &directory,
+        format!("verify_script = '{}'\n", root.display()),
+    )?;
+    fs::remove_file(root.join("bash"))?;
+    let absent = io::Error::from_raw_os_error(2);
+    for (path, status, message) in [
+        (
+            None,
+            2,
+            format!("verify.sh: set {SETTINGS} to the settings file\n"),
+        ),
+        (
+            Some(&missing),
+            2,
+            format!("verify.sh: {}: {absent}\n", missing.display()),
+        ),
+        (
+            Some(&invalid),
+            2,
+            format!("verify.sh: {}: TOML parse error", invalid.display()),
+        ),
+        (
+            Some(&directory),
+            2,
+            format!(
+                "verify.sh: verify_script is not a file: {}\n",
+                root.display()
+            ),
+        ),
+        (
+            Some(&settings),
+            1,
+            format!("verify.sh: cannot start bash for verify_script: {absent}\n"),
+        ),
+    ] {
+        let mut command = inspect(&dir);
+        if let Some(file) = path {
+            command.env(SETTINGS, file);
+        }
+        let output = command.arg("check").output()?;
+        assert_eq!(output.status.code(), Some(status), "{path:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{path:?}: {output:?}");
+        let stderr = String::from_utf8(output.stderr).map_err(io::Error::other)?;
+        if path == Some(&invalid) {
+            assert!(stderr.starts_with(&message), "{stderr}");
+        } else {
+            assert_eq!(stderr, message, "{path:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn metadata_runs_in_the_present_folder() -> io::Result<()> {
+    let dir = tool_directory()?;
+    let root = dir.path().canonicalize()?;
+    let child = root.join("member");
+    fs::create_dir(&child)?;
+    std::os::unix::fs::symlink("/bin/sh", root.join("git"))?;
+    fs::write(child.join("rev-parse"), "cd .. && pwd -P\n")?;
+    fs::write(
+        child.join("metadata"),
+        "pwd -P > metadata-folder\n. ../metadata\n",
+    )?;
+    let output = with_tools(&dir)?
+        .current_dir(&child)
+        .args(["test", "a"])
+        .output()?;
+    assert_eq!(output.status.code(), Some(37), "{output:?}");
+    assert_eq!(
+        fs::read_to_string(child.join("metadata-folder"))?,
+        format!("{}\n", child.display())
+    );
+    Ok(())
+}

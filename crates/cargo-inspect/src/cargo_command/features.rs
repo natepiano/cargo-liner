@@ -3,22 +3,30 @@ use std::collections::HashSet;
 use crate::call::Features;
 use crate::call::Scope;
 
-pub(super) fn qualified(package: &str, name: &str) -> String {
-    if package.is_empty() || name.contains('/') {
-        name.into()
-    } else {
-        format!("{package}/{name}")
+#[derive(Clone, Copy)]
+pub(super) enum FeatureScope<'a> {
+    Package(&'a str),
+    Unchanged,
+}
+
+impl<'a> From<&'a Scope> for FeatureScope<'a> {
+    fn from(scope: &'a Scope) -> Self {
+        match scope {
+            Scope::Workspace => Self::Unchanged,
+            Scope::Package(package) => Self::Package(package.as_ref()),
+        }
     }
 }
 
-pub(super) fn package_name(scope: &Scope) -> &str {
-    match scope {
-        Scope::Workspace => "",
-        Scope::Package(package) => package.as_ref(),
+impl FeatureScope<'_> {
+    pub(super) fn qualified(self, name: &str) -> String {
+        match self {
+            Self::Package(package) if !name.contains('/') => format!("{package}/{name}"),
+            _ => name.into(),
+        }
     }
 }
 
-// A pinned test uses the dev features to select targets only.
 pub(super) struct FeatureSelection {
     names:      Vec<String>,
     before_dev: usize,
@@ -26,7 +34,7 @@ pub(super) struct FeatureSelection {
 
 impl FeatureSelection {
     pub(super) fn new(
-        package: &str,
+        scope: FeatureScope<'_>,
         requested: &Features,
         required: Vec<String>,
         dev: &[String],
@@ -50,7 +58,7 @@ impl FeatureSelection {
             dev.iter()
                 .flat_map(|name| name.split(','))
                 .filter(|name| !name.is_empty())
-                .map(|name| qualified(package, name))
+                .map(|name| scope.qualified(name))
                 .filter(|name| seen.insert(name.clone())),
         );
         Self { names, before_dev }

@@ -2,25 +2,17 @@ use std::collections::BTreeMap;
 use std::io;
 use std::io::Error;
 use std::io::ErrorKind;
-use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::path::PathBuf;
-use std::process::Child;
 use std::process::Command;
-use std::process::ExitStatus;
-use std::process::Stdio;
-use std::sync::mpsc;
-use std::sync::mpsc::RecvTimeoutError;
-use std::sync::mpsc::Sender;
 use std::time::Duration;
-use std::time::Instant;
 
 use serde_json::Value;
 
+use crate::child_output;
+use crate::child_output::ChildError;
 use crate::constants::DIRENV;
-
-const EXIT_CHECK_INTERVAL: Duration = Duration::from_millis(1);
 
 type Environment = BTreeMap<String, String>;
 
@@ -45,11 +37,6 @@ enum DirenvError {
     Failed(String),
     #[error(transparent)]
     Pipe(#[from] Error),
-}
-
-enum PipeOutput {
-    Stdout(Vec<u8>),
-    Stderr(Vec<u8>),
 }
 
 struct Direnv<'a> {
@@ -87,92 +74,42 @@ impl Direnv<'_> {
     }
 
     fn run(&self, args: &[&str]) -> Result<Vec<u8>, DirenvError> {
-        let started = Instant::now();
         if !self.base.contains_key("PATH") {
             return Err(DirenvError::Failed(format!(
                 "[Errno 2] No such file or directory: '{DIRENV}'"
             )));
         }
-        let mut child = Command::new(DIRENV)
-            .args(args)
-            .current_dir(self.folder)
-            .env_clear()
-            .envs(self.base)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|error| {
-                DirenvError::Failed(match error.kind() {
-                    ErrorKind::NotFound => {
-                        format!("[Errno 2] No such file or directory: '{DIRENV}'")
-                    },
-                    ErrorKind::PermissionDenied => {
-                        format!("[Errno 13] Permission denied: '{DIRENV}'")
-                    },
-                    _ => error.to_string(),
-                })
-            })?;
-        let mut stderr = Vec::new();
-        let result = self.collect(&mut child, started, &mut stderr);
-        if result.is_err() {
-            let _ = child.kill();
-            let _ = child.wait();
+        let result = child_output::run(
+            Command::new(DIRENV)
+                .args(args)
+                .current_dir(self.folder)
+                .env_clear()
+                .envs(self.base),
+            self.limit,
+        )
+        .map_err(|error| match error {
+            ChildError::Timeout(stderr) => self.timeout(&stderr),
+            ChildError::Read(error) => DirenvError::Pipe(error),
+            ChildError::Start(error) => DirenvError::Failed(match error.kind() {
+                ErrorKind::NotFound => {
+                    format!("[Errno 2] No such file or directory: '{DIRENV}'")
+                },
+                ErrorKind::PermissionDenied => {
+                    format!("[Errno 13] Permission denied: '{DIRENV}'")
+                },
+                _ => error.to_string(),
+            }),
+        })?;
+        if result.status.success() {
+            return Ok(result.stdout);
         }
-        let (status, stdout) = result?;
-        if status.success() {
-            return Ok(stdout);
-        }
-        let detail = String::from_utf8_lossy(&stderr);
+        let detail = String::from_utf8_lossy(&result.stderr);
         let reason = if detail.trim().is_empty() {
-            format!("direnv exit {}", status.code().unwrap_or(1))
+            format!("direnv exit {}", result.status.code().unwrap_or(1))
         } else {
             detail.trim().to_owned()
         };
         Err(DirenvError::Failed(reason))
-    }
-
-    fn collect(
-        &self,
-        child: &mut Child,
-        started: Instant,
-        stderr: &mut Vec<u8>,
-    ) -> Result<(ExitStatus, Vec<u8>), DirenvError> {
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| io::Error::other("missing direnv stdout"))?;
-        let errors = child
-            .stderr
-            .take()
-            .ok_or_else(|| io::Error::other("missing direnv stderr"))?;
-        let (send, receive) = mpsc::channel();
-        let output = send.clone();
-        std::thread::spawn(move || read_pipe(stdout, PipeOutput::Stdout, &output));
-        std::thread::spawn(move || read_pipe(errors, PipeOutput::Stderr, &send));
-        let mut bytes = Vec::new();
-        loop {
-            let remaining = self.limit.saturating_sub(started.elapsed());
-            if remaining.is_zero() {
-                return Err(self.timeout(stderr));
-            }
-            match receive.recv_timeout(remaining) {
-                Ok(Ok(PipeOutput::Stdout(chunk))) => bytes.extend(chunk),
-                Ok(Ok(PipeOutput::Stderr(chunk))) => stderr.extend(chunk),
-                Ok(Err(error)) => return Err(error.into()),
-                Err(RecvTimeoutError::Timeout) => return Err(self.timeout(stderr)),
-                Err(RecvTimeoutError::Disconnected) => break,
-            }
-        }
-        loop {
-            if let Some(status) = child.try_wait()? {
-                return Ok((status, bytes));
-            }
-            if started.elapsed() >= self.limit {
-                return Err(self.timeout(stderr));
-            }
-            std::thread::sleep(EXIT_CHECK_INTERVAL);
-        }
     }
 
     fn timeout(&self, stderr: &[u8]) -> DirenvError {
@@ -206,30 +143,6 @@ impl DirenvError {
             reason.push_str(&shell_word(envrc));
         }
         Self::Failed(reason)
-    }
-}
-
-// Send each chunk before EOF. A descendant can keep the pipe open after the deadline.
-fn read_pipe(
-    mut pipe: impl Read,
-    chunk: fn(Vec<u8>) -> PipeOutput,
-    send: &Sender<io::Result<PipeOutput>>,
-) {
-    let mut buffer = [0; 8192];
-    loop {
-        match pipe.read(&mut buffer) {
-            Ok(0) => return,
-            Ok(count) => {
-                if send.send(Ok(chunk(buffer[..count].to_vec()))).is_err() {
-                    return;
-                }
-            },
-            Err(error) if error.kind() == ErrorKind::Interrupted => {},
-            Err(error) => {
-                let _ = send.send(Err(error));
-                return;
-            },
-        }
     }
 }
 

@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use super::Refusal;
 use super::routing;
 use super::routing::Operation;
@@ -179,13 +181,19 @@ fn package_names<'a>(verb: &str, word: &'a str) -> Result<Packages<'a>, Refusal>
     if word.contains(char::is_whitespace) {
         return Err(Refusal::PackageSpace);
     }
+    let mut seen = HashSet::new();
+    for name in word.split(',') {
+        if !seen.insert(name) {
+            return Err(Refusal::RepeatedPackage(name.into()));
+        }
+    }
     let mut names = rest.split(',');
     let second = names.next().ok_or(Refusal::EmptyPackage)?;
     Ok(Packages::Several(TwoOrMore::new(
         first,
         second,
         names.collect(),
-    )?))
+    )))
 }
 
 fn features(packages: &Packages<'_>, value: &str) -> Result<Features, Refusal> {

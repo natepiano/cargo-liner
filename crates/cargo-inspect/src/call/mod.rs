@@ -17,7 +17,6 @@ pub(crate) use values::TreeWord;
 #[derive(Debug)]
 pub(crate) enum ValueError {
     UnknownPackage(String),
-    RepeatedPackage(String),
     TestName,
     Item,
     EmptyTree,
@@ -41,7 +40,7 @@ pub(crate) enum ListItemChoice {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Request {
     One(Command),
-    Steps(Steps),
+    Steps(TwoOrMore<ListableStep>),
     SavedFinalQuery(SavedFinalQuery),
     Help(HelpTopic),
 }
@@ -58,13 +57,6 @@ pub(crate) enum HelpTopic {
     Final,
     ExampleTest,
     Help,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Steps {
-    pub(crate) first:  ListableStep,
-    pub(crate) second: ListableStep,
-    pub(crate) more:   Vec<ListableStep>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -256,4 +248,15 @@ pub(crate) struct CallContext {
 pub(crate) struct Call {
     pub(crate) context: CallContext,
     pub(crate) request: Request,
+}
+
+#[cfg(test)]
+impl TestScope {
+    pub(crate) fn packages(&self) -> Vec<&str> {
+        match self {
+            Self::Workspace => Vec::new(),
+            Self::Package(name) => vec![name.as_ref()],
+            Self::Packages(names) => names.iter().map(AsRef::as_ref).collect(),
+        }
+    }
 }

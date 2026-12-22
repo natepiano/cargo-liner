@@ -18,13 +18,11 @@ use crate::call::SessionFolderChoice;
 use crate::workspace::DevUse;
 use crate::workspace::WorkspaceError;
 
-pub(crate) fn parse<Reader>(
+pub(crate) fn parse<Workspace>(
     words: &[&str],
-    open: impl FnOnce(DevUse) -> Result<Reader, WorkspaceError>,
-) -> Result<Call, Refusal>
-where
-    Reader: FnOnce() -> Result<Vec<PackageName>, WorkspaceError>,
-{
+    open: impl FnOnce(DevUse) -> Result<Workspace, WorkspaceError>,
+    members: impl FnOnce(&Workspace) -> Result<Vec<PackageName>, WorkspaceError>,
+) -> Result<Call, Refusal> {
     let (context, words) = step_list::context(words)?;
     let mut steps = step_list::split(&words)?;
     let request = match words.as_slice() {
@@ -75,8 +73,8 @@ where
             ) {
                 resolve::request(pending, || Ok(Vec::new()))?
             } else {
-                let reader = open(usage)?;
-                resolve::request(pending, || reader().map_err(Refusal::from))?
+                let workspace = open(usage)?;
+                resolve::request(pending, || members(&workspace).map_err(Refusal::from))?
             }
         },
     };

@@ -9,12 +9,12 @@ use serde_json::json;
 
 use super::CargoCommand;
 use super::CommandPlan;
+use super::DevFeatureUse;
 use super::EnvironmentChange::Artifact;
 use super::EnvironmentChange::Remove;
 use super::EnvironmentChange::Set;
 use super::Inputs;
 use super::TestOptions;
-use super::TestPlacement;
 use super::WorkingTree;
 use super::commands;
 use crate::cli::tests;
@@ -33,9 +33,9 @@ fn inputs() -> Result<Inputs<'static>, Box<dyn Error>> {
     Ok(Inputs {
         doc_jobs: NonZeroUsize::try_from(8_usize)?,
         tests:    TestOptions {
-            gpu_filter:     "test(draw) | test(render)",
-            platform:       Platform::Linux,
-            test_placement: TestPlacement::Normal,
+            gpu_filter:   "test(draw) | test(render)",
+            platform:     Platform::Linux,
+            dev_features: DevFeatureUse::CommandAndTargets,
         },
     })
 }
@@ -146,7 +146,7 @@ fn features() -> TestResult {
         compare(&facts, manifest, &options, [(line, vec![cargo(expected)])])?;
     }
     let mut pinned = inputs()?;
-    pinned.tests.test_placement = TestPlacement::HanaGpu;
+    pinned.tests.dev_features = DevFeatureUse::TargetsOnly;
     for (manifest, release, test) in [
         (
             DEV,
@@ -345,7 +345,7 @@ fn test_filters() -> TestResult {
             ),
         ],
     )?;
-    options.tests.test_placement = TestPlacement::HanaGpu;
+    options.tests.dev_features = DevFeatureUse::TargetsOnly;
     compare(
         &facts,
         DEV,
@@ -409,7 +409,7 @@ fn test_targets() -> TestResult {
         &json!([]),
     )?;
     let mut pinned = inputs()?;
-    pinned.tests.test_placement = TestPlacement::HanaGpu;
+    pinned.tests.dev_features = DevFeatureUse::TargetsOnly;
     compare(
         &gated,
         "[workspace.metadata.dev]\nfeatures = ['net']",

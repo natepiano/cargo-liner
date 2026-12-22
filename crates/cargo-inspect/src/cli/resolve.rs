@@ -16,9 +16,9 @@ use crate::call::ListableStep;
 use crate::call::Package;
 use crate::call::Request;
 use crate::call::Scope;
-use crate::call::Steps;
 use crate::call::Test;
 use crate::call::TestScope;
+use crate::call::TwoOrMore;
 
 pub(super) fn request(
     pending: Vec<PendingStep<'_>>,
@@ -37,11 +37,11 @@ pub(super) fn request(
     let Some(second) = requests.next() else {
         return Ok(first);
     };
-    Ok(Request::Steps(Steps {
-        first:  listable(first)?,
-        second: listable(second?)?,
-        more:   requests.map(|r| listable(r?)).collect::<Result<_, _>>()?,
-    }))
+    Ok(Request::Steps(TwoOrMore::new(
+        listable(first)?,
+        listable(second?)?,
+        requests.map(|r| listable(r?)).collect::<Result<_, _>>()?,
+    )))
 }
 
 fn listable(request: Request) -> Result<ListableStep, Refusal> {
@@ -59,7 +59,9 @@ impl PendingStep<'_> {
         let scope = match self.packages {
             Packages::Workspace => TestScope::Workspace,
             Packages::One(name) => TestScope::Package(Package::new(name, members)?),
-            Packages::Several(names) => TestScope::Packages(names.resolve(members)?),
+            Packages::Several(names) => {
+                TestScope::Packages(names.try_map(|name| Package::new(name, members))?)
+            },
         };
         let command = match self.action {
             Action::Check(failure, features) => Command::Check(Check {
