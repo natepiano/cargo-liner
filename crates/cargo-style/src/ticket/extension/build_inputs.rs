@@ -123,10 +123,14 @@ pub(super) fn write(db: &Connection, input: &str) -> Result<Reply, WriteError> {
         return store::write(db, "build-change", input);
     };
     let effects: Vec<Value> = serde_json::from_value(effects)?;
-    let mut revision = db.prepare("SELECT revision FROM main.ledger_revision WHERE id=1")?;
+    if effects.is_empty() {
+        // An empty recheck validates the schema and revision without changing a row.
+        request["effect"] = json!({"recheck":[]});
+        return store::write(db, "build-change", &serde_json::to_string(&request)?);
+    }
     for (index, effect) in effects.into_iter().enumerate() {
         if index > 0 {
-            request["revision"] = json!(revision.query_row([], |row| row.get::<_, i64>(0))?);
+            request["revision"] = json!(db.query_row("SELECT revision FROM main.ledger_revision WHERE id=1", [], |row| row.get::<_, i64>(0))?);
         }
         request["effect"] = effect;
         let _ = store::write(db, "build-change", &serde_json::to_string(&request)?)?;

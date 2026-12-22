@@ -260,6 +260,13 @@ entry = dict(cell=cell, pin="", judgment="", blob=None)
 refused("save-history", ["store", "tip", ["ancestor"], "catalog",
         [dict(entry, scope="file", ids=[], verdict="")]], "missing field `rule`")
 refused("lookup-lint", ["catalog", "store", [dict(entry, tool="clippy", run=None)]], "missing field `rule`")
+empty = dict(revision=0, recorded_at="now", effects=[])
+assert write("build-change", json.dumps(empty)) == {"status": "applied"}
+refused("build-change", dict(empty, revision=1), "ledger changed during verification")
+refused("build-change", dict(empty, revision=1, effects=[{"recheck": []}]), "ledger changed during verification")
+db.execute("UPDATE schema_version SET version=53")
+refused("build-change", empty, "ticket writes require ledger schema 54")
+db.execute("UPDATE schema_version SET version=54")
 assert write("reserve-id", "{}")["id"] == "1"
 db.execute("SAVEPOINT add_ticket")
 assert write("add", draft)["status"] == "queued"
