@@ -458,14 +458,14 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
         "decide-reservation-base" => {
             let [base, branch, saved]: [String; 3] = serde_json::from_str(request)?;
             if !base.is_empty() {
-                return Ok(json!(["saved", base]));
+                return Ok(json!({"commit":base}));
             }
             let branch = if branch.is_empty() { saved } else { branch };
-            Ok(if branch.is_empty() {
-                json!(["head", ""])
-            } else {
-                json!(["branch", branch])
-            })
+            let candidates = [branch]
+                .into_iter()
+                .filter(|name| !name.is_empty())
+                .collect::<Vec<_>>();
+            Ok(json!({"candidates":candidates,"required":"HEAD"}))
         },
         "decide-reservation-commits" => {
             let [base, checkpoint]: [String; 2] = serde_json::from_str(request)?;
