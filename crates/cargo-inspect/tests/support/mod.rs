@@ -26,6 +26,10 @@ pub(super) fn refusal(command: &mut Command, words: &[&str]) -> io::Result<Strin
 pub(super) fn tool_directory() -> io::Result<TempDir> {
     let dir = TempDir::new()?;
     let root = dir.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = ['a', 'b']\n",
+    )?;
     // The shell reads Cargo's first argument as the script name.
     symlink("/bin/sh", root.join("cargo"))?;
     fs::write(

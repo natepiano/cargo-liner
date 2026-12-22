@@ -51,3 +51,16 @@ impl TwoOrMore<&str> {
         })
     }
 }
+
+#[cfg(test)]
+impl<T> OneOrMore<T> {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &T> {
+        std::iter::once(&self.first).chain(&self.more)
+    }
+}
+#[cfg(test)]
+impl<T> TwoOrMore<T> {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &T> {
+        [&self.first, &self.second].into_iter().chain(&self.more)
+    }
+}

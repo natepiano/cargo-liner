@@ -126,3 +126,28 @@ impl TryFrom<&str> for ExampleName {
 
     fn try_from(name: &str) -> Result<Self, Self::Error> { checked_name(name).map(Self) }
 }
+
+#[cfg(test)]
+impl AsRef<str> for TargetName {
+    fn as_ref(&self) -> &str { &self.0 }
+}
+
+#[cfg(test)]
+impl AsRef<str> for ExampleName {
+    fn as_ref(&self) -> &str { &self.0 }
+}
+
+#[cfg(test)]
+impl AsRef<str> for ProgramName {
+    fn as_ref(&self) -> &str { &self.0 }
+}
+
+#[cfg(test)]
+impl AsRef<str> for FeatureName {
+    fn as_ref(&self) -> &str { &self.0 }
+}
+
+#[cfg(test)]
+impl AsRef<str> for TestName {
+    fn as_ref(&self) -> &str { &self.0 }
+}

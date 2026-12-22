@@ -1,9 +1,12 @@
 use crate::call::HelpTopic;
 use crate::call::ValueError;
 use crate::constants::PREFIX;
+use crate::workspace::WorkspaceError;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Refusal {
+    #[error(transparent)]
+    Workspace(#[from] WorkspaceError),
     #[error("{}", HelpTopic::Usage.text())]
     Usage,
     #[error("{}", .0.text())]
@@ -58,8 +61,6 @@ pub(crate) enum Refusal {
     Unexpected(String),
     #[error("{PREFIX} package {0} not found in workspace")]
     UnknownPackage(String),
-    #[error("{PREFIX} cargo metadata: {0}")]
-    Metadata(String),
 }
 
 impl From<ValueError> for Refusal {
