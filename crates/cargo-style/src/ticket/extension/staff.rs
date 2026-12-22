@@ -218,7 +218,7 @@ fn migration_owners(db: &Connection, input: &str) -> Result<Value, WriteError> {
             let matches = names
                 .get(&(key, "unit"))
                 .or_else(|| names.get(&(key, "test_unit")));
-            match matches.map(Vec::as_slice).unwrap_or_default() {
+            match matches.map_or(&[][..], Vec::as_slice) {
                 [row] => *row,
                 [] if bulk => {
                     owners.push(json!([key, "bulk", key]));

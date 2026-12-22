@@ -40,14 +40,13 @@ struct PublicationPlan {
 fn missing(id: &str) -> WriteError { Refused(format!("{id}: missing saved reservation")) }
 
 pub(super) fn saved(db: &Connection, id: &str) -> Result<String, WriteError> {
-    Ok(db
-        .query_row(
-            "SELECT plan FROM ticket_reservations WHERE ticket=?",
-            [id],
-            |row| row.get(0),
-        )
-        .optional()?
-        .ok_or_else(|| missing(id))?)
+    db.query_row(
+        "SELECT plan FROM ticket_reservations WHERE ticket=?",
+        [id],
+        |row| row.get(0),
+    )
+    .optional()?
+    .ok_or_else(|| missing(id))
 }
 
 fn overlap(
@@ -338,60 +337,13 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
             let [plan]: [PlanRequest<()>; 1] = serde_json::from_str(request)?;
             prepare(db, plan)
         },
-        "decide-reservation-finish" => {
-            let (id, unit, change, mut plan): (String, String, Change, TicketReservation) =
-                serde_json::from_str(request)?;
-            match plan.validate(db, &id, &unit, change) {
-                Ok(()) => {
-                    let mut value = json!(plan);
-                    value["editable"] = json!(permissions(&plan));
-                    Ok(json!({"plan":value}))
-                },
-                Err(error) => match error.downcast_ref::<Refusal>() {
-                    Some(Refusal::Overlap { paths, holder }) => {
-                        Ok(json!({"overlap":paths,"holder":holder}))
-                    },
-                    _ => Err(Refused(error.to_string())),
-                },
-            }
-        },
+        "decide-reservation-finish" => finish(db, request),
         "decide-reservation-at-tip" => {
             let [id]: [String; 1] = serde_json::from_str(request)?;
             at_style_tip(db, &id)
         },
-        "decide-reservation-authorize" => {
-            let (id, paths, reason, by): (String, Vec<String>, String, String) =
-                serde_json::from_str(request)?;
-            if reason.is_empty() {
-                return Err(Refused(format!("{id}: widen requires a reason")));
-            }
-            if by.is_empty() {
-                return Err(Refused(format!("{id}: widen requires --by")));
-            }
-            let mut seen = HashSet::new();
-            let mut normalized = Vec::new();
-            for path in paths {
-                let path = TicketReservation::relative(&path).map_err(Refused)?;
-                if seen.insert(path.clone()) {
-                    normalized.push(path);
-                }
-            }
-            Ok(json!(normalized))
-        },
-        "decide-reservation-widen" => {
-            let (id, paths, reason, root): (String, Vec<[String; 3]>, String, String) =
-                serde_json::from_str(request)?;
-            let mut valid = Vec::new();
-            for [path, resolved, display] in paths {
-                if path.contains(['\n', '\r'])
-                    || !std::path::Path::new(&resolved).starts_with(&root)
-                {
-                    return Err(Refused(format!("{id}: invalid authorized path: {display}")));
-                }
-                valid.push(path);
-            }
-            widen(db, &id, valid, &reason)
-        },
+        "decide-reservation-authorize" => authorize(request),
+        "decide-reservation-widen" => widen_paths(db, request),
         "decide-reservation-widened-plan" => {
             let (id, added): (String, Vec<String>) = serde_json::from_str(request)?;
             widened_plan(db, &id, &added)
@@ -409,82 +361,11 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
                 &TicketReservation::relative(&path).map_err(Refused)?,
             )
         },
-        "decide-reservation-finding-paths" => {
-            let (id, acquired, computed): (String, bool, Vec<String>) =
-                serde_json::from_str(request)?;
-            let mut files = super::paths::FootprintPaths::default();
-            for path in computed {
-                files.add(&path);
-            }
-            let mut query = db.prepare(
-                "SELECT path FROM finding_needs WHERE finding_id=?1
-                 UNION SELECT path FROM blocked_finding_needs WHERE finding_id=?1 AND NOT ?2 ORDER BY path",
-            )?;
-            for path in query.query_map((id, acquired), |row| row.get::<_, String>(0))? {
-                files.add(&path?);
-            }
-            Ok(json!(files.paths))
-        },
-        "decide-reservation-blocked" => {
-            let (id, ids): (String, Vec<String>) = serde_json::from_str(request)?;
-            let mut query = db.prepare(
-                "SELECT DISTINCT path FROM blocked_finding_needs
-                WHERE finding_id IN (SELECT value FROM json_each(?)) ORDER BY path",
-            )?;
-            let paths = query
-                .query_map([serde_json::to_string(&ids)?], |row| {
-                    row.get::<_, String>(0)
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            if !paths.is_empty() {
-                return Err(Refused(format!("{id}: blocked need: {}", paths.join(", "))));
-            }
-            Ok(Value::Null)
-        },
-        "decide-reservation-overlap" => {
-            let (id, unit, same, paths, roots): (
-                String,
-                String,
-                bool,
-                HashSet<String>,
-                Vec<String>,
-            ) = serde_json::from_str(request)?;
-            conflict(
-                db,
-                &id,
-                &unit,
-                same,
-                &paths,
-                &roots.iter().map(String::as_str).collect::<Vec<_>>(),
-            )
-        },
-        "decide-reservation-base" => {
-            let [base, branch, saved]: [String; 3] = serde_json::from_str(request)?;
-            if !base.is_empty() {
-                return Ok(json!({"commit":base}));
-            }
-            let branch = if branch.is_empty() { saved } else { branch };
-            let candidates = [branch]
-                .into_iter()
-                .filter(|name| !name.is_empty())
-                .collect::<Vec<_>>();
-            Ok(json!({"candidates":candidates,"required":"HEAD"}))
-        },
-        "decide-reservation-commits" => {
-            let [base, checkpoint]: [String; 2] = serde_json::from_str(request)?;
-            let tip = db
-                .query_row("SELECT tip FROM sync WHERE id=1", [], |row| {
-                    row.get::<_, String>(0)
-                })
-                .optional()?
-                .unwrap_or_default();
-            Ok(json!(
-                [base, checkpoint, tip]
-                    .into_iter()
-                    .filter(|id| !id.is_empty())
-                    .collect::<HashSet<_>>()
-            ))
-        },
+        "decide-reservation-finding-paths" => finding_paths(db, request),
+        "decide-reservation-blocked" => blocked(db, request),
+        "decide-reservation-overlap" => check_overlap(db, request),
+        "decide-reservation-base" => base_candidates(request),
+        "decide-reservation-commits" => commit_candidates(db, request),
         "decide-reservation-publication" => {
             let [id]: [String; 1] = serde_json::from_str(request)?;
             match super::assignment::check_publication(db, &id) {
@@ -493,40 +374,168 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
                 Err(error) => Err(error),
             }
         },
-        "decide-reservation-prepare" => {
-            let [id, branch, plan]: [String; 3] = serde_json::from_str(request)?;
-            let assigned = db.query_row(
-                "SELECT state='assigned' AND branch=? FROM tickets WHERE id=?",
-                [&branch, &id],
-                |row| row.get::<_, bool>(0),
-            )?;
-            Ok(json!(
-                assigned
-                    && serde_json::from_str::<PublicationPlan>(&saved(db, &id)?)?
-                        == serde_json::from_str::<PublicationPlan>(&plan)?
-            ))
-        },
-        "decide-reservation-open" => {
-            let (id, state, base, commits): (String, String, String, Vec<String>) =
-                serde_json::from_str(request)?;
-            if state == "queued" {
-                return Ok(if base.is_empty() {
-                    json!({"resolve":true})
-                } else {
-                    json!({"queued":base})
-                });
-            }
-            let plan: TicketReservation = serde_json::from_str(&saved(db, &id)?)?;
-            let mut value = json!(plan);
-            value["editable"] = json!(permissions(&plan));
-            let search =
-                !commits.is_empty() && (!plan.names.is_empty() || bool::from(plan.attributes));
-            Ok(json!({"plan":value,"search":search}))
-        },
+        "decide-reservation-prepare" => prepare_plan(db, request),
+        "decide-reservation-open" => open_paths(db, request),
         "decide-reservation-findings" => {
             let [ids]: [Vec<String>; 1] = serde_json::from_str(request)?;
             super::findings::held_rows(db, HeldSelection::Reservation(ids))
         },
         _ => Err(Refused("unknown reservation decision".into())),
     }
+}
+
+fn finish(db: &Connection, request: &str) -> Result<Value, WriteError> {
+    let (id, unit, change, mut plan): (String, String, Change, TicketReservation) =
+        serde_json::from_str(request)?;
+    match plan.validate(db, &id, &unit, change) {
+        Ok(()) => {
+            let mut value = json!(plan);
+            value["editable"] = json!(permissions(&plan));
+            Ok(json!({"plan":value}))
+        },
+        Err(error) => match error.downcast_ref::<Refusal>() {
+            Some(Refusal::Overlap { paths, holder }) => {
+                Ok(json!({"overlap":paths,"holder":holder}))
+            },
+            _ => Err(Refused(error.to_string())),
+        },
+    }
+}
+
+fn authorize(request: &str) -> Result<Value, WriteError> {
+    let (id, paths, reason, by): (String, Vec<String>, String, String) =
+        serde_json::from_str(request)?;
+    if reason.is_empty() {
+        return Err(Refused(format!("{id}: widen requires a reason")));
+    }
+    if by.is_empty() {
+        return Err(Refused(format!("{id}: widen requires --by")));
+    }
+    let mut seen = HashSet::new();
+    let mut normalized = Vec::new();
+    for path in paths {
+        let path = TicketReservation::relative(&path).map_err(Refused)?;
+        if seen.insert(path.clone()) {
+            normalized.push(path);
+        }
+    }
+    Ok(json!(normalized))
+}
+
+fn widen_paths(db: &Connection, request: &str) -> Result<Value, WriteError> {
+    let (id, paths, reason, root): (String, Vec<[String; 3]>, String, String) =
+        serde_json::from_str(request)?;
+    let mut valid = Vec::new();
+    for [path, resolved, display] in paths {
+        if path.contains(['\n', '\r']) || !std::path::Path::new(&resolved).starts_with(&root) {
+            return Err(Refused(format!("{id}: invalid authorized path: {display}")));
+        }
+        valid.push(path);
+    }
+    widen(db, &id, valid, &reason)
+}
+
+fn finding_paths(db: &Connection, request: &str) -> Result<Value, WriteError> {
+    let (id, acquired, computed): (String, bool, Vec<String>) = serde_json::from_str(request)?;
+    let mut files = super::paths::FootprintPaths::default();
+    for path in computed {
+        files.add(&path);
+    }
+    let mut query = db.prepare(
+                "SELECT path FROM finding_needs WHERE finding_id=?1
+                 UNION SELECT path FROM blocked_finding_needs WHERE finding_id=?1 AND NOT ?2 ORDER BY path",
+            )?;
+    for path in query.query_map((id, acquired), |row| row.get::<_, String>(0))? {
+        files.add(&path?);
+    }
+    Ok(json!(files.paths))
+}
+
+fn blocked(db: &Connection, request: &str) -> Result<Value, WriteError> {
+    let (id, ids): (String, Vec<String>) = serde_json::from_str(request)?;
+    let mut query = db.prepare(
+        "SELECT DISTINCT path FROM blocked_finding_needs
+                WHERE finding_id IN (SELECT value FROM json_each(?)) ORDER BY path",
+    )?;
+    let paths = query
+        .query_map([serde_json::to_string(&ids)?], |row| {
+            row.get::<_, String>(0)
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    if !paths.is_empty() {
+        return Err(Refused(format!("{id}: blocked need: {}", paths.join(", "))));
+    }
+    Ok(Value::Null)
+}
+
+fn check_overlap(db: &Connection, request: &str) -> Result<Value, WriteError> {
+    let (id, unit, same, paths, roots): (String, String, bool, HashSet<String>, Vec<String>) =
+        serde_json::from_str(request)?;
+    conflict(
+        db,
+        &id,
+        &unit,
+        same,
+        &paths,
+        &roots.iter().map(String::as_str).collect::<Vec<_>>(),
+    )
+}
+
+fn base_candidates(request: &str) -> Result<Value, WriteError> {
+    let [base, branch, saved]: [String; 3] = serde_json::from_str(request)?;
+    if !base.is_empty() {
+        return Ok(json!({"commit":base}));
+    }
+    let candidates = std::iter::once(branch)
+        .into_iter()
+        .filter(|name| !name.is_empty())
+        .collect::<Vec<_>>();
+    Ok(json!({"candidates":candidates,"required":"HEAD"}))
+}
+
+fn commit_candidates(db: &Connection, request: &str) -> Result<Value, WriteError> {
+    let [base, checkpoint]: [String; 2] = serde_json::from_str(request)?;
+    let tip = db
+        .query_row("SELECT tip FROM sync WHERE id=1", [], |row| {
+            row.get::<_, String>(0)
+        })
+        .optional()?
+        .unwrap_or_default();
+    Ok(json!(
+        [base, checkpoint, tip]
+            .into_iter()
+            .filter(|id| !id.is_empty())
+            .collect::<HashSet<_>>()
+    ))
+}
+
+fn prepare_plan(db: &Connection, request: &str) -> Result<Value, WriteError> {
+    let [id, branch, plan]: [String; 3] = serde_json::from_str(request)?;
+    let assigned = db.query_row(
+        "SELECT state='assigned' AND branch=? FROM tickets WHERE id=?",
+        [&branch, &id],
+        |row| row.get::<_, bool>(0),
+    )?;
+    Ok(json!(
+        assigned
+            && serde_json::from_str::<PublicationPlan>(&saved(db, &id)?)?
+                == serde_json::from_str::<PublicationPlan>(&plan)?
+    ))
+}
+
+fn open_paths(db: &Connection, request: &str) -> Result<Value, WriteError> {
+    let (id, state, base, commits): (String, String, String, Vec<String>) =
+        serde_json::from_str(request)?;
+    if state == "queued" {
+        return Ok(if base.is_empty() {
+            json!({"resolve":true})
+        } else {
+            json!({"queued":base})
+        });
+    }
+    let plan: TicketReservation = serde_json::from_str(&saved(db, &id)?)?;
+    let mut value = json!(plan);
+    value["editable"] = json!(permissions(&plan));
+    let search = !commits.is_empty() && (!plan.names.is_empty() || bool::from(plan.attributes));
+    Ok(json!({"plan":value,"search":search}))
 }
