@@ -239,7 +239,7 @@ enum Command {
     /// Inspect reservations and integration constraints.
     #[command(long_about = BOARD_LONG_ABOUT)]
     Board(BoardArguments),
-    /// Check exact files or explicitly prefixed trees for foreign reservations.
+    /// Check paths for conflicts and acquire them for this session if all are clear.
     #[command(long_about = CHECK_LONG_ABOUT)]
     Check(CheckArguments),
     /// Run one public harness hook entry point.
