@@ -913,6 +913,7 @@ impl<'repo> TicketSelection<'_, 'repo> {
         }
         .read()?;
         Ok(NextOutcome::Selected {
+            count:  self.unclassified,
             ticket: Box::new(SelectedTicket {
                 id: id.to_owned(),
                 selection: TicketWithSiteRules(ticket),

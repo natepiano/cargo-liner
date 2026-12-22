@@ -2048,6 +2048,10 @@ fn compare_case_with_work_tree(
     assert!(diagnostic.is_empty(), "{name}: {diagnostic}");
     assert_eq!(reply.remove("schema"), Some(json!(1)), "{name}");
     check_decisions_read(&name, &mut reply, decisions_read)?;
+    // The saved selection cases contain only classified rules.
+    if reply.get("status") == Some(&json!("selected")) {
+        assert_eq!(reply.remove("count"), Some(json!(0)), "{name}");
+    }
     let observed = reply
         .remove("observed")
         .ok_or_else(|| format!("{name}: missing observed data"))?;

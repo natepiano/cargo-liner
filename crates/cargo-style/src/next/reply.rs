@@ -76,6 +76,7 @@ pub(super) enum NextOutcome {
         families: Vec<FamilyReason>,
     },
     Selected {
+        count:  usize,
         ticket: Box<SelectedTicket>,
     },
 }
