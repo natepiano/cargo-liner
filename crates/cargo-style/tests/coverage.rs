@@ -4,26 +4,28 @@
 mod cache_constants;
 #[path = "support/cell_summary.rs"]
 mod cell_summary;
+#[path = "../src/child_wait.rs"]
+mod child_wait;
 #[path = "support/fixed.rs"]
 mod fixed;
 #[path = "support/search.rs"]
 mod search;
 #[path = "../src/state_directory.rs"]
 mod state_directory;
+#[path = "../src/test_process.rs"]
+#[expect(dead_code, reason = "This test uses only part of the process runner.")]
+mod test_process;
 #[path = "support/wal.rs"]
 mod wal;
 
 use std::fs;
 use std::path::Path;
+use std::process::Command;
 use std::process::Output;
 use std::time::Duration;
 
 use cache_constants::FACT_DATABASE_NAME;
 use cache_constants::PARSE_COUNT_ENV;
-use cargo_berth_test_support::FixtureCommand;
-use cargo_berth_test_support::fixture_git_command;
-use cargo_berth_test_support::fixture_output_with_deadline;
-use cargo_berth_test_support::fixture_tempdir;
 use cell_summary::clear_summaries;
 use cell_summary::drop_ledger_revision;
 use cell_summary::set_commits;
@@ -39,6 +41,10 @@ use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
 use state_directory::STATE_DIRECTORY;
+use test_process::git_command;
+use test_process::output;
+use test_process::output_within;
+use test_process::private_directory;
 use wal::read_wal;
 
 const CASE_WORKERS: usize = 4;
@@ -103,7 +109,7 @@ fn coverage_membership_matches_python() -> TestResult<()> {
 fn coverage_refresh_matches_python() -> TestResult<()> { compare_group(CoverageGroup::Refresh) }
 
 fn compare_group(group: CoverageGroup) -> TestResult<()> {
-    let fixture = fixture_tempdir("cargo-style-coverage-");
+    let fixture = private_directory("cargo-style-coverage-");
     let home = fixture.path().join("home");
     fs::create_dir(&home)?;
     let cases = oracle_cases(fixture.path(), group)?;
@@ -113,7 +119,7 @@ fn compare_group(group: CoverageGroup) -> TestResult<()> {
         .build_scoped(ThreadBuilder::run, |workers| {
             workers.install(|| {
                 cases.par_iter().try_for_each(|case| {
-                    let state = fixture_tempdir("cargo-style-coverage-state-");
+                    let state = private_directory("cargo-style-coverage-state-");
                     compare_case(fixture.path(), state.path(), case)
                         .map_err(|error| format!("{}: {error}", case.name))
                 })
@@ -126,7 +132,7 @@ fn compare_group(group: CoverageGroup) -> TestResult<()> {
 /// ledger without `ledger_revision` stores no reply.
 #[test]
 fn coverage_summaries_serve_and_replace_stored_replies() -> TestResult<()> {
-    let fixture = fixture_tempdir("cargo-style-coverage-summary-");
+    let fixture = private_directory("cargo-style-coverage-summary-");
     let root = fixture.path();
     fs::create_dir(root.join("home"))?;
     let state = root.join("state");
@@ -235,7 +241,7 @@ enum ComparisonCache {
 }
 
 fn check_comparison_blob_availability(cache: ComparisonCache) -> TestResult<()> {
-    let fixture = fixture_tempdir("cargo-style-identity-availability-");
+    let fixture = private_directory("cargo-style-identity-availability-");
     let root = fixture.path();
     fs::create_dir(root.join("home"))?;
     let case = repository_coverage_case(root)?;
@@ -285,7 +291,7 @@ fn check_comparison_blob_availability(cache: ComparisonCache) -> TestResult<()> 
     let (prefix, suffix) = blob.split_at(2);
     fs::remove_file(repo.join(".git/objects").join(prefix).join(suffix))?;
     let warm = run_case(root, &state, &case)?;
-    let fresh_store = fixture_tempdir("cargo-style-fresh-coverage-");
+    let fresh_store = private_directory("cargo-style-fresh-coverage-");
     let fresh = run_case(root, fresh_store.path(), &case)?;
     assert!(!fresh.status.success());
     let diagnostic = String::from_utf8(fresh.stderr)?;
@@ -323,7 +329,7 @@ fn comparison_history(repo: &Path) -> TestResult<(String, String, String)> {
 
 #[test]
 fn cell_summary_tracks_only_its_commit_reads() -> TestResult<()> {
-    let fixture = fixture_tempdir("cargo-style-cell-commits-");
+    let fixture = private_directory("cargo-style-cell-commits-");
     let root = fixture.path();
     fs::create_dir(root.join("home"))?;
     let case = repository_coverage_case(root)?;
@@ -364,7 +370,7 @@ fn cell_summary_tracks_only_its_commit_reads() -> TestResult<()> {
          CREATE TRIGGER count_cell_replacements AFTER INSERT ON cell_summaries
          BEGIN INSERT INTO summary_replacements VALUES (NEW.request); END;",
     )?;
-    let fresh_store = fixture_tempdir("cargo-style-fresh-coverage-");
+    let fresh_store = private_directory("cargo-style-fresh-coverage-");
     let warm = run_case(root, &state, &case)?;
     let fresh = run_case(root, fresh_store.path(), &case)?;
     assert_eq!(warm.status, fresh.status);
@@ -379,7 +385,7 @@ fn cell_summary_tracks_only_its_commit_reads() -> TestResult<()> {
     assert_eq!(writes, 0);
 
     let _ = coverage_git(&repo, &["update-ref", reference, &moved])?;
-    let fresh_store = fixture_tempdir("cargo-style-fresh-coverage-");
+    let fresh_store = private_directory("cargo-style-fresh-coverage-");
     let warm = run_case(root, &state, &case)?;
     let fresh = run_case(root, fresh_store.path(), &case)?;
     assert_eq!(warm.status, fresh.status);
@@ -406,11 +412,7 @@ fn repository_coverage_case(root: &Path) -> TestResult<CoverageCase> {
 }
 
 fn coverage_git(repo: &Path, arguments: &[&str]) -> TestResult<String> {
-    let output = fixture_git_command()
-        .arg("-C")
-        .arg(repo)
-        .args(arguments)
-        .output()?;
+    let output = output(git_command().arg("-C").arg(repo).args(arguments))?;
     assert!(
         output.status.success(),
         "git {arguments:?}: {}",
@@ -460,7 +462,7 @@ fn run_case(root: &Path, state: &Path, case: &CoverageCase) -> TestResult<Output
     let ledger = root.join(&case.ledger);
     let before = fs::read(&ledger)?;
     let wal_before = read_wal(&ledger)?;
-    let mut command = FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-style"));
     command
         .env("PATH", search::path()?)
         .env("HOME", root.join("home"))
@@ -484,8 +486,7 @@ fn run_case(root: &Path, state: &Path, case: &CoverageCase) -> TestResult<Output
     if matches!(case.command, OracleCommand::Coverage) {
         command.arg("--rules").arg(root.join(&case.rules));
     }
-    let output =
-        fixture_output_with_deadline(command.args(&case.flags), CARGO_STYLE_CASE_DEADLINE)?;
+    let output = output_within(command.args(&case.flags), CARGO_STYLE_CASE_DEADLINE)?;
     assert_eq!(
         fs::read(&ledger)?,
         before,

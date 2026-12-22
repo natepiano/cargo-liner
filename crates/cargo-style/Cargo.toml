@@ -34,3 +34,4 @@ sha2 = { workspace = true }
 
 [dev-dependencies]
 cargo-berth-test-support = { workspace = true }
+nix                      = { workspace = true, features = ["signal"] }

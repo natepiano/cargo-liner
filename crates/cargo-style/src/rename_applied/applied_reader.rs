@@ -186,8 +186,6 @@ mod tests {
     use std::fs;
     use std::path::Path;
 
-    use cargo_berth_test_support::fixture_git_command;
-    use cargo_berth_test_support::fixture_tempdir;
     use serde_json::json;
 
     use super::AppliedReader;
@@ -200,6 +198,7 @@ mod tests {
     use crate::rename_admission::BindingRename;
     use crate::rename_admission::OwnedRename;
     use crate::rename_admission::PolicyInput;
+    use crate::test_process;
 
     const PATH: &str = "crates_io.rs";
     const MODULE: &str = "#[cfg(test)]\nmod crates_io_tests { pub fn run() {} }\n\
@@ -213,7 +212,7 @@ mod tests {
 
     #[test]
     fn unqualified_edits_have_no_qualified_check() -> Result<(), Box<dyn Error>> {
-        let fixture = fixture_tempdir("cargo-style-unqualified-");
+        let fixture = test_process::private_directory("cargo-style-unqualified-");
         let repo = fixture.path();
         let _ = git(repo, &["init", "-q"])?;
         fs::create_dir(repo.join("src"))?;
@@ -246,7 +245,7 @@ mod tests {
 
     #[test]
     fn applied_reader_returns_inline_module_rename_detail() -> Result<(), Box<dyn Error>> {
-        let fixture = fixture_tempdir("cargo-style-inline-module-proof-");
+        let fixture = test_process::private_directory("cargo-style-inline-module-proof-");
         let repo = fixture.path();
         let _ = git(repo, &["init", "-q"])?;
         let base = commit(repo, MODULE)?;
@@ -298,20 +297,19 @@ mod tests {
     }
 
     fn git(repo: &Path, arguments: &[&str]) -> Result<String, Box<dyn Error>> {
-        let output = fixture_git_command()
-            .current_dir(repo)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .args([
-                "-c",
-                "user.name=Style Fixture",
-                "-c",
-                "user.email=style@example.invalid",
-                "-c",
-                "core.hooksPath=/dev/null",
-            ])
-            .args(arguments)
-            .output()?;
+        let output = test_process::output(
+            test_process::git_command()
+                .current_dir(repo)
+                .args([
+                    "-c",
+                    "user.name=Style Fixture",
+                    "-c",
+                    "user.email=style@example.invalid",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                ])
+                .args(arguments),
+        )?;
         assert!(
             output.status.success(),
             "git {arguments:?}: {}",
