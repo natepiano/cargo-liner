@@ -1,4 +1,4 @@
-//! Save reservation progress. The caller runs Berth and checks phase ownership.
+//! Save reservation progress. The caller supplies staff and phase facts and runs Berth.
 
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
@@ -6,9 +6,12 @@ use rusqlite::params_from_iter;
 use serde_json::Value;
 use serde_json::json;
 
+use super::schema::has_table;
 use super::store::Reply;
 use super::store::WriteError;
 use super::store::WriteError::Refused;
+use std::collections::HashSet;
+use std::collections::HashMap;
 
 pub(super) fn write(db: &Connection, action: &str, input: &str) -> Result<Reply, WriteError> {
     let sql = match action {
@@ -71,14 +74,6 @@ pub(super) fn write(db: &Connection, action: &str, input: &str) -> Result<Reply,
     Ok(Reply::Applied)
 }
 
-fn has(db: &Connection, table: &str) -> Result<bool, WriteError> {
-    Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?)",
-        [table],
-        |row| row.get(0),
-    )?)
-}
-
 fn rows(db: &Connection, sql: &str, id: &str) -> Result<Value, WriteError> {
     let mut query = db.prepare(sql)?;
     let mut found = Vec::new();
@@ -90,6 +85,49 @@ fn rows(db: &Connection, sql: &str, id: &str) -> Result<Value, WriteError> {
 
 pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value, WriteError> {
     match action {
+        name if name.starts_with("decide-claim-release-") => release_plan(name, input),
+        "decide-claim-id" => {
+            let [id]: [String; 1] = serde_json::from_str(input)?;
+            Ok(json!(valid_claim_id(&id)))
+        },
+        "decide-claim-owner" => {
+            let [id, owner]: [String; 2] = serde_json::from_str(input)?;
+            let unit = db
+                .query_row("SELECT unit FROM tickets WHERE id=?", [&id], |row| {
+                    row.get::<_, String>(0)
+                })
+                .optional()?
+                .ok_or_else(|| Refused(format!("unknown ticket {id}")))?;
+            if unit != owner {
+                return Err(Refused(format!("ticket {id} belongs to another unit")));
+            }
+            Ok(Value::Null)
+        },
+        "decide-claim-repository" => {
+            let [id, root, repo]: [String; 3] = serde_json::from_str(input)?;
+            if root != repo {
+                return Err(Refused(format!(
+                    "ticket {id}: Berth claim needs a worktree in this repository"
+                )));
+            }
+            Ok(Value::Null)
+        },
+        "decide-claim-branch" => {
+            let (branch, refs): (String, Vec<(String, String)>) = serde_json::from_str(input)?;
+            let path = refs
+                .into_iter()
+                .find(|(name, path)| *name == branch && !path.is_empty());
+            Ok(json!(path.map(|(_, path)| path)))
+        },
+        "decide-claim-staff-tree" => {
+            let (legacy, present, removed): (bool, String, String) = serde_json::from_str(input)?;
+            Ok(json!(if legacy && present.is_empty() {
+                removed
+            } else {
+                present
+            }))
+        },
+        name if name.starts_with("decide-claim-drop-") => drop_phase(name, input),
         "decide-claim-reference" => {
             let [id]: [String; 1] = serde_json::from_str(input)?;
             let reference = db.query_row(
@@ -101,7 +139,7 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
         },
         "decide-claim-holder" => {
             let [ticket]: [String; 1] = serde_json::from_str(input)?;
-            if !has(db, "ticket_berth_worktrees")? {
+            if !has_table(db, "ticket_berth_worktrees")? {
                 return Ok(Value::Null);
             }
             let path = db
@@ -181,7 +219,7 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
         },
         "decide-claim-live" => {
             let [id]: [String; 1] = serde_json::from_str(input)?;
-            let sql = if has(db, "ticket_berth_worktrees")? {
+            let sql = if has_table(db, "ticket_berth_worktrees")? {
                 "SELECT DISTINCT json_array(t.unit,w.worktree) FROM tickets t LEFT JOIN ticket_berth_worktrees w ON w.ticket=t.id
                  WHERE t.id<>? AND t.state IN ('assigned','checkpointed')"
             } else {
@@ -208,7 +246,7 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
             Ok(json!(phases))
         },
         "decide-claim-exact" => {
-            if !has(db, "ticket_berth_claims")? {
+            if !has_table(db, "ticket_berth_claims")? {
                 return Ok(json!([]));
             }
             let mut query=db.prepare("SELECT c.reservation,c.worktree,t.state FROM ticket_berth_claims c LEFT JOIN tickets t ON t.id=c.ticket
@@ -225,11 +263,11 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
             Ok(json!(claims))
         },
         "decide-claim-merged" | "decide-claim-dropped" => {
-            if !has(db, "ticket_berth_claims")? {
+            if !has_table(db, "ticket_berth_claims")? {
                 return Ok(json!([]));
             }
             let [id]: [String; 1] = serde_json::from_str(input)?;
-            let (work, join) = if has(db, "ticket_berth_claim_work")? {
+            let (work, join) = if has_table(db, "ticket_berth_claim_work")? {
                 (
                     "COALESCE(w.directory,''),COALESCE(w.work_name,'')",
                     "LEFT JOIN ticket_berth_claim_work w ON w.reservation=c.reservation",
@@ -253,7 +291,7 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
                  AND (?1='' OR id=?1) ORDER BY id",&id)
         },
         "decide-claim-holders" => {
-            if !has(db, "ticket_berth_releases")? {
+            if !has_table(db, "ticket_berth_releases")? {
                 return Ok(json!([]));
             }
             let [id]: [String; 1] = serde_json::from_str(input)?;
@@ -278,4 +316,285 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
         },
         _ => Err(Refused("unknown claim decision".into())),
     }
+}
+
+fn drop_phase(action: &str, input: &str) -> Result<Value, WriteError> {
+    match action {
+        "decide-claim-drop-queue" => {
+            let [branch]: [String; 1] = serde_json::from_str(input)?;
+            Ok(json!(!branch.is_empty()))
+        },
+        "decide-claim-drop-runs" => {
+            let (saved, pending, phase, mut runs): (String, String, String, Vec<String>) =
+                serde_json::from_str(input)?;
+            if !saved.is_empty() {
+                runs.push(saved);
+            }
+            let retry = (!phase.is_empty()).then_some((pending, phase));
+            Ok(json!([runs, retry]))
+        },
+        "decide-claim-drop-checkpoint" => {
+            let [session, phase]: [String; 2] = serde_json::from_str(input)?;
+            Ok(json!([
+                !session.is_empty() && !phase.is_empty(),
+                !session.is_empty() || !phase.is_empty()
+            ]))
+        },
+        "decide-claim-drop-phases" => {
+            let (id, unit, run, owner, phases, retry): (
+                String,
+                String,
+                String,
+                Value,
+                Vec<Value>,
+                Option<String>,
+            ) = serde_json::from_str(input)?;
+            if let Some(phase) = retry {
+                if owner != unit
+                    || phases
+                        .iter()
+                        .any(|row| row["id"] == phase && row["title"] != id)
+                {
+                    return Err(Refused(format!(
+                        "ticket {id}: cannot confirm the owner of phase {phase} in {run}"
+                    )));
+                }
+                return Ok(Value::Null);
+            }
+            if owner != unit {
+                return Err(Refused(format!(
+                    "ticket {id}: cannot confirm the phase owner in {run}"
+                )));
+            }
+            // Preserve recorder order. Earlier drops must survive a later malformed phase.
+            let ids = phases
+                .iter()
+                .filter(|row| row["title"] == id)
+                .map(|row| row["id"].as_str().unwrap_or_default())
+                .collect::<Vec<_>>();
+            Ok(json!(ids))
+        },
+        "decide-claim-drop-id" => {
+            let [id, run, phase]: [String; 3] = serde_json::from_str(input)?;
+            if phase.is_empty() {
+                return Err(Refused(format!("ticket {id}: missing phase ID in {run}")));
+            }
+            Ok(json!(phase))
+        },
+        "decide-claim-drop-recover" => {
+            let (claim, saved): (Option<String>, Vec<(String, String)>) =
+                serde_json::from_str(input)?;
+            Ok(json!(claim.filter(|name| {
+                !name.is_empty()
+                    && !saved
+                        .iter()
+                        .any(|(id, folder)| id == name && !folder.is_empty())
+            })))
+        },
+        "decide-claim-drop-open" => {
+            let (id, directory, name, phases): (String, String, String, Vec<String>) =
+                serde_json::from_str(input)?;
+            if phases.contains(&name) {
+                return Err(Refused(format!(
+                    "ticket {id}: phase {directory} is still open"
+                )));
+            }
+            Ok(Value::Null)
+        },
+        "decide-claim-drop-release" => {
+            let (held, line): (bool, String) = serde_json::from_str(input)?;
+            if held {
+                return Err(Refused(format!("{line}. Retry ticket drop.")));
+            }
+            Ok(Value::Null)
+        },
+        _ => Err(Refused("unknown phase drop decision".into())),
+    }
+}
+
+// The caller resolves paths in recorder order. A missing peer can block a release,
+// but it must not mask an earlier live holder or a board with no claims.
+fn release_plan(action: &str, input: &str) -> Result<Value, WriteError> {
+    match action {
+        "decide-claim-release-confirmed" => {
+            let [held]: [bool; 1] = serde_json::from_str(input)?;
+            Ok(json!(if held { "retry" } else { "finish" }))
+        },
+        "decide-claim-release-peer" => {
+            let (unit, owner, path): (String, String, Option<String>) =
+                serde_json::from_str(input)?;
+            Ok(json!(match path {
+                Some(_) => "recorded",
+                None if owner == unit => "live",
+                None => "legacy",
+            }))
+        },
+        "decide-claim-release-match" => {
+            let (checkout, holder): (Option<String>, String) = serde_json::from_str(input)?;
+            let checkout = checkout
+                .ok_or_else(|| Refused("the live ticket has no recorded holder worktree".into()))?;
+            Ok(json!(checkout == holder))
+        },
+        "decide-claim-release-reference" => {
+            let [session, phase]: [String; 2] = serde_json::from_str(input)?;
+            if !std::path::Path::new(&session).is_absolute() || phase.is_empty() {
+                return Err(Refused(
+                    "the phase reference needs a run path and a phase".into(),
+                ));
+            }
+            Ok(Value::Null)
+        },
+        "decide-claim-release-ticket" => {
+            let (reservation, state): (String, Option<String>) = serde_json::from_str(input)?;
+            if state.is_none() {
+                return Err(Refused(format!(
+                    "saved Berth claim {reservation} has no ticket"
+                )));
+            }
+            Ok(Value::Null)
+        },
+        "decide-claim-release-exact" => {
+            let (reservation, holder, saved): (String, String, Option<String>) =
+                serde_json::from_str(input)?;
+            if saved.is_some_and(|path| path != holder) {
+                return Err(Refused(format!(
+                    "the saved claim and phase record disagree about the holder of {reservation}"
+                )));
+            }
+            Ok(Value::Null)
+        },
+        "decide-claim-release-exclusions" => {
+            let (worktree, candidates, holders, mut named): (
+                String,
+                Vec<String>,
+                HashMap<String, String>,
+                Vec<String>,
+            ) = serde_json::from_str(input)?;
+            for reservation in candidates {
+                if holders
+                    .get(&reservation)
+                    .is_some_and(|path| path != &worktree)
+                {
+                    return Err(Refused(format!(
+                        "the holder release and phase or ticket record disagree about the holder of {reservation}"
+                    )));
+                }
+            }
+            named.extend(holders.into_keys());
+            Ok(json!(named))
+        },
+        "decide-claim-release-root" => {
+            let [tree, common, repo]: [String; 3] = serde_json::from_str(input)?;
+            if common != repo {
+                return Err(Refused(format!("{tree}: the holder changed repositories")));
+            }
+            Ok(Value::Null)
+        },
+        "decide-claim-release-board" => {
+            let (configured, claims): (bool, Vec<(String, String)>) = serde_json::from_str(input)?;
+            if !configured {
+                return Err(Refused(
+                    "the Berth journal exists but the repository is unconfigured".into(),
+                ));
+            }
+            Ok(json!(
+                claims
+                    .into_iter()
+                    .map(|(id, state)| {
+                        if !valid_claim_id(&id) {
+                            "invalid"
+                        } else if matches!(state.as_str(), "active" | "outstanding") {
+                            "resolve"
+                        } else {
+                            "skip"
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            ))
+        },
+        "decide-claim-release-group" => {
+            let (tree, claims): (String, Vec<(String, Option<String>)>) =
+                serde_json::from_str(input)?;
+            Ok(json!(
+                claims
+                    .into_iter()
+                    .filter_map(|(id, path)| (path.as_ref() == Some(&tree)).then_some(id))
+                    .collect::<Vec<_>>()
+            ))
+        },
+        "decide-claim-release-save" => {
+            let (claims, excluded): (Vec<String>, HashSet<String>) =
+                serde_json::from_str(input)?;
+            Ok(json!(
+                claims
+                    .into_iter()
+                    .filter(|id| !excluded.contains(id))
+                    .collect::<Vec<_>>()
+            ))
+        },
+        "decide-claim-release-current" => {
+            let [current, expected]: [[String; 2]; 2] = serde_json::from_str(input)?;
+            if current != expected {
+                return Err(Refused(
+                    "the saved holder changed during the release check".into(),
+                ));
+            }
+            Ok(Value::Null)
+        },
+        "decide-claim-release-path" => {
+            let [saved, current]: [String; 2] = serde_json::from_str(input)?;
+            if saved != current {
+                return Err(Refused(format!("{saved}: the saved holder path changed")));
+            }
+            Ok(Value::Null)
+        },
+        "decide-claim-release-next" => {
+            let (live, id, excluded): (bool, String, Vec<String>) = serde_json::from_str(input)?;
+            Ok(json!(if live {
+                "retain"
+            } else if excluded.contains(&id) {
+                "phase"
+            } else {
+                "release"
+            }))
+        },
+        "decide-claim-release-folder" => {
+            let [directory, session]: [String; 2] = serde_json::from_str(input)?;
+            Ok(json!(directory.is_empty() && !session.is_empty()))
+        },
+        "decide-claim-release-clear" => {
+            let (cleared, directory, checkpoint): (bool, String, String) =
+                serde_json::from_str(input)?;
+            Ok(json!(
+                cleared && !checkpoint.is_empty() && directory == checkpoint
+            ))
+        },
+        "decide-claim-release-worktree" => {
+            let [tree, common, repo]: [String; 3] = serde_json::from_str(input)?;
+            Ok(json!(
+                std::path::Path::new(&tree).is_absolute() && common == repo
+            ))
+        },
+        "decide-claim-release-retry" => {
+            let [state]: [String; 1] = serde_json::from_str(input)?;
+            Ok(json!(matches!(
+                state.as_str(),
+                "released_after_checkpoint"
+                    | "released_without_checkpoint"
+                    | "integration_verified_without_checkpoint"
+            )))
+        },
+        _ => Err(Refused("unknown holder release decision".into())),
+    }
+}
+
+// Berth writes canonical, lower-case UUIDv7 identifiers.
+fn valid_claim_id(id: &str) -> bool {
+    id.len() == 36
+        && id.bytes().enumerate().all(|(index, byte)| match index {
+            8 | 13 | 18 | 23 => byte == b'-',
+            14 => byte == b'7',
+            19 => matches!(byte, b'8' | b'9' | b'a' | b'b'),
+            _ => byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte),
+        })
 }

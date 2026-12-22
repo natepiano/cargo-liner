@@ -5,7 +5,6 @@ mod parity_checkout;
 
 use std::error::Error;
 
-use cargo_berth_test_support::fixture_tempdir;
 use rusqlite::Connection;
 use rusqlite::OpenFlags;
 
@@ -25,13 +24,14 @@ use super::TicketReservation;
 use crate::ledger_read::tickets::StoredTicket;
 use crate::ledger_read::tickets::TicketState;
 use crate::ledger_read::tickets::UnitTickets;
+use crate::test_process;
 
 const PYTHON_LEDGER: &str = include_str!("../../tests/ledger_read/oracle.py");
 
 #[test]
 fn reads_each_python_ticket_state_and_round_trips_the_full_reservation()
 -> Result<(), Box<dyn Error>> {
-    let fixture = fixture_tempdir("cargo-style-ticket-reservation-");
+    let fixture = test_process::private_directory("cargo-style-ticket-reservation-");
     let database = fixture.path().join("ledger.sqlite");
     let output = parity_checkout::parity_checkout()?
         .args(["-B", "-s", "-c", PYTHON_LEDGER])

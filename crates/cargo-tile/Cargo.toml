@@ -49,5 +49,4 @@ tui_pane = { workspace = true }
 libc = { workspace = true }
 
 [dev-dependencies]
-census-test-support = { workspace = true }
-tui_pane            = { workspace = true, features = ["contrast-test"] }
+tui_pane = { workspace = true, features = ["census-test", "contrast-test"] }

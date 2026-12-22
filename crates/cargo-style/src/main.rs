@@ -10,6 +10,7 @@ mod applied_tickets;
 mod binding;
 mod blob_reader;
 mod cache_constants;
+mod child_wait;
 mod commit_ancestry;
 mod constants;
 mod coverage;
@@ -56,6 +57,10 @@ mod sqlite_read;
 mod stage_times;
 mod stage_times_constants;
 mod state_directory;
+#[cfg(test)]
+mod test_process;
+#[cfg(test)]
+mod test_process_tests;
 mod ticket;
 mod ticket_work;
 mod tip_reads;
