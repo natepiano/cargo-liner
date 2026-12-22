@@ -1,10 +1,3 @@
-use std::collections::HashSet;
-
-use cargo_metadata::PackageName;
-
-use super::Package;
-use super::ValueError;
-
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct OneOrMore<T> {
     first: T,
@@ -22,33 +15,24 @@ pub(crate) struct TwoOrMore<T> {
     more:   Vec<T>,
 }
 
-impl<T: AsRef<str>> TwoOrMore<T> {
-    pub(crate) fn new(first: T, second: T, more: Vec<T>) -> Result<Self, ValueError> {
-        let mut seen = HashSet::new();
-        for name in [&first, &second].into_iter().chain(&more) {
-            if !seen.insert(name.as_ref()) {
-                return Err(ValueError::RepeatedPackage(name.as_ref().into()));
-            }
-        }
-        Ok(Self {
+impl<T> TwoOrMore<T> {
+    pub(crate) const fn new(first: T, second: T, more: Vec<T>) -> Self {
+        Self {
             first,
             second,
             more,
-        })
+        }
     }
-}
 
-impl TwoOrMore<&str> {
-    pub(crate) fn resolve(self, members: &[PackageName]) -> Result<TwoOrMore<Package>, ValueError> {
-        Ok(TwoOrMore {
-            first:  Package::new(self.first, members)?,
-            second: Package::new(self.second, members)?,
-            more:   self
-                .more
-                .into_iter()
-                .map(|name| Package::new(name, members))
-                .collect::<Result<_, _>>()?,
-        })
+    pub(crate) fn try_map<U, E>(
+        self,
+        mut map: impl FnMut(T) -> Result<U, E>,
+    ) -> Result<TwoOrMore<U>, E> {
+        Ok(TwoOrMore::new(
+            map(self.first)?,
+            map(self.second)?,
+            self.more.into_iter().map(map).collect::<Result<_, _>>()?,
+        ))
     }
 }
 

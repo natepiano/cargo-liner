@@ -17,4 +17,5 @@ pub(crate) use manifest::DevTable;
 pub(crate) use manifest::DevUse;
 #[cfg(test)]
 pub(crate) use manifest::Platform;
+pub(crate) use root::OpenedWorkspace;
 pub(crate) use root::open;

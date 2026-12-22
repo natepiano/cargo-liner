@@ -35,7 +35,6 @@ use crate::call::SavedFinalQuery;
 use crate::call::SavedResults;
 use crate::call::Scope;
 use crate::call::SessionFolderChoice;
-use crate::call::Steps;
 use crate::call::System;
 use crate::call::TargetName;
 use crate::call::Test;
@@ -55,7 +54,9 @@ fn parsed(line: &str) -> Result<Call, Refusal> {
     parsed_words(&words)
 }
 
-fn parsed_words(words: &[&str]) -> Result<Call, Refusal> { parse(words, |_| Ok(|| Ok(members()))) }
+fn parsed_words(words: &[&str]) -> Result<Call, Refusal> {
+    parse(words, |_| Ok(()), |()| Ok(members()))
+}
 
 pub(crate) fn command(line: &str) -> Result<Command, Box<dyn Error>> {
     let Request::One(step) = parsed(line)?.request else {
@@ -120,7 +121,7 @@ fn pair() -> Result<TestScope, Refusal> {
         package("a")?,
         package("b")?,
         vec![],
-    )?))
+    )))
 }
 
 fn test_commands() -> Result<(), Refusal> {
@@ -422,31 +423,20 @@ fn both_list_forms_make_the_same_steps() -> Result<(), Refusal> {
     ];
     for (comma, plus, first, second) in cases {
         assert_eq!(parsed(comma)?, parsed(plus)?, "{comma}");
-        check_calls([(
-            comma,
-            Request::Steps(Steps {
-                first,
-                second,
-                more: vec![],
-            }),
-        )])?;
+        check_calls([(comma, Request::Steps(TwoOrMore::new(first, second, vec![])))])?;
     }
     check_calls([
         (
             "test a + test b",
-            Request::Steps(Steps {
-                first:  tests("a", gpu)?,
-                second: tests("b", gpu)?,
-                more:   vec![],
-            }),
+            Request::Steps(TwoOrMore::new(tests("a", gpu)?, tests("b", gpu)?, vec![])),
         ),
         (
             "doc a --features + + test b",
-            Request::Steps(Steps {
-                first:  doc(feature("a/+")?)?,
-                second: tests("b", gpu)?,
-                more:   vec![],
-            }),
+            Request::Steps(TwoOrMore::new(
+                doc(feature("a/+")?)?,
+                tests("b", gpu)?,
+                vec![],
+            )),
         ),
     ])
 }

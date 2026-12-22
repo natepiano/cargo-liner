@@ -5,7 +5,7 @@ use super::CargoCommand;
 use super::CommandError;
 use super::DevTable;
 use super::WorkspaceFacts;
-use super::features;
+use super::features::FeatureScope;
 use super::features::FeatureSelection;
 use crate::call::Build;
 use crate::call::BuildTarget;
@@ -30,9 +30,9 @@ fn targets<'a>(
         .metadata()
         .workspace_packages()
         .into_iter()
-        .filter(move |package| {
-            matches!(scope, Scope::Workspace)
-                || package.name.as_str() == features::package_name(scope)
+        .filter(move |package| match scope {
+            Scope::Workspace => true,
+            Scope::Package(selected) => package.name.as_str() == selected.as_ref(),
         })
         .flat_map(|package| package.targets.iter().map(move |target| (package, target)))
 }
@@ -42,7 +42,7 @@ fn required_features(package: &Package, target: &Target) -> Vec<String> {
         .required_features
         .iter()
         .filter(|name| !name.is_empty())
-        .map(|name| features::qualified(package.name.as_str(), name))
+        .map(|name| FeatureScope::Package(package.name.as_str()).qualified(name))
         .collect()
 }
 
@@ -87,13 +87,16 @@ pub(super) fn build(
             BuildTarget::Program(name) => format!("bin {}", name.as_ref()),
             BuildTarget::Example(name) => format!("example {}", name.as_ref()),
         };
-        return Err(CommandError::Build(selection(&step.scope), what));
+        return Err(CommandError::Build {
+            scope:  selection(&step.scope),
+            target: what,
+        });
     }
     if step.profile == Profile::Release {
         command.args.push("--release".into());
     }
     let names = FeatureSelection::new(
-        features::package_name(&step.scope),
+        FeatureScope::from(&step.scope),
         &step.features,
         required,
         &dev.features,
@@ -120,10 +123,13 @@ pub(super) fn example(
             let name = name.as_ref();
             let (package, target) = targets(facts, &step.scope)
                 .find(|(_, target)| target.is_example() && target.name == name)
-                .ok_or_else(|| CommandError::Example(name.into(), selection(&step.scope)))?;
+                .ok_or_else(|| CommandError::Example {
+                    name:  name.into(),
+                    scope: selection(&step.scope),
+                })?;
             command.add(&["--workspace", "--example", name]);
             let names = FeatureSelection::new(
-                "",
+                FeatureScope::Unchanged,
                 &Features::Default,
                 required_features(package, target),
                 &dev.features,

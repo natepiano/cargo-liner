@@ -67,7 +67,6 @@ impl From<ValueError> for Refusal {
     fn from(error: ValueError) -> Self {
         match error {
             ValueError::UnknownPackage(name) => Self::UnknownPackage(name),
-            ValueError::RepeatedPackage(name) => Self::RepeatedPackage(name),
             ValueError::Item => Self::Item,
             ValueError::TestName
             | ValueError::EmptyTree

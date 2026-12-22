@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use super::LintPlan;
 use super::build;
-use super::features;
+use super::features::FeatureScope;
 use super::features::FeatureSelection;
 use super::nextest;
 use crate::call::Command;
@@ -16,9 +16,9 @@ use crate::workspace::Platform;
 use crate::workspace::WorkspaceFacts;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TestPlacement {
-    Normal,
-    HanaGpu,
+pub(crate) enum DevFeatureUse {
+    CommandAndTargets,
+    TargetsOnly,
 }
 
 pub(crate) struct Inputs<'a> {
@@ -27,9 +27,9 @@ pub(crate) struct Inputs<'a> {
 }
 
 pub(crate) struct TestOptions<'a> {
-    pub(crate) gpu_filter:     &'a str,
-    pub(crate) platform:       Platform,
-    pub(crate) test_placement: TestPlacement,
+    pub(crate) gpu_filter:   &'a str,
+    pub(crate) platform:     Platform,
+    pub(crate) dev_features: DevFeatureUse,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -56,10 +56,10 @@ pub(crate) struct CargoCommand {
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum CommandError {
-    #[error("{PREFIX} example {0} not found in {1}")]
-    Example(String, String),
-    #[error("{PREFIX} {0} has no {1}")]
-    Build(String, String),
+    #[error("{PREFIX} example {name} not found in {scope}")]
+    Example { name: String, scope: String },
+    #[error("{PREFIX} {scope} has no {target}")]
+    Build { scope: String, target: String },
     #[error("{PREFIX} package {0} not found in workspace")]
     Package(String),
 }
@@ -117,7 +117,7 @@ pub(super) fn commands(
             facts,
             step.failure,
             FeatureSelection::new(
-                features::package_name(&step.scope),
+                FeatureScope::from(&step.scope),
                 &step.features,
                 Vec::new(),
                 &dev.features,
@@ -137,7 +137,7 @@ pub(super) fn commands(
             doc.args.push("--workspace".into());
             doc.features(
                 FeatureSelection::new(
-                    features::package_name(&step.scope),
+                    FeatureScope::from(&step.scope),
                     &step.features,
                     Vec::new(),
                     &dev.features,

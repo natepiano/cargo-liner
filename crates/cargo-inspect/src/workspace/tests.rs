@@ -7,6 +7,9 @@ use std::path::Path;
 use std::time::Duration;
 
 use cargo_metadata::Metadata;
+use rustix::fs::CWD;
+use rustix::fs::Mode;
+use rustix::fs::mkfifoat;
 use serde_json::json;
 use tempfile::TempDir;
 
@@ -18,12 +21,24 @@ use super::environment;
 use super::manifest::Checkout;
 use crate::call::OneOrMore;
 use crate::cargo_command;
+use crate::cargo_command::DevFeatureUse;
 use crate::cargo_command::Inputs;
 use crate::cargo_command::TestOptions;
-use crate::cargo_command::TestPlacement;
 use crate::cli::tests;
 
 type TestResult = Result<(), Box<dyn Error>>;
+
+#[test]
+fn opened_workspace_keeps_the_manifest_values() -> TestResult {
+    let dir = TempDir::new()?;
+    let root = dir.path();
+    let manifest = root.join("Cargo.toml");
+    fs::write(&manifest, "workspace.metadata.dev.features=['trace']")?;
+    let opened = super::OpenedWorkspace::read(root, root.to_owned(), DevUse::Features)?;
+    fs::write(manifest, "workspace.metadata.dev.features=['log']")?;
+    assert_eq!(opened.dev.features, ["trace"]);
+    Ok(())
+}
 
 #[test]
 fn manifest_values() -> TestResult {
@@ -248,9 +263,9 @@ fn unknown_examples_and_build_targets() -> TestResult {
     let options = Inputs {
         doc_jobs: NonZeroUsize::MIN,
         tests:    TestOptions {
-            gpu_filter:     "test(draw)",
-            platform:       Platform::Linux,
-            test_placement: TestPlacement::Normal,
+            gpu_filter:   "test(draw)",
+            platform:     Platform::Linux,
+            dev_features: DevFeatureUse::CommandAndTargets,
         },
     };
     for (line, expected) in [
@@ -516,8 +531,21 @@ fn direnv_errors() -> TestResult {
             "{diff}"
         );
     }
+    let fifo = folder.join("gate");
+    mkfifoat(CWD, &fifo, Mode::RUSR | Mode::WUSR)?;
+    let gate = fs::OpenOptions::new().read(true).write(true).open(&fifo)?;
     for (script, limit, reason) in [
         ("exit 7\n", LIMIT, "direnv exit 7"),
+        (
+            "exec 1>&- 2>&-\nkill -STOP $$\n",
+            Duration::from_millis(20),
+            "direnv timed out after 0.02 s",
+        ),
+        (
+            "exec 3<gate\nread -r line <&3 &\nexit 0\n",
+            Duration::from_millis(20),
+            "direnv timed out after 0.02 s",
+        ),
         (
             "kill -STOP $$\n",
             Duration::from_millis(20),
@@ -536,6 +564,8 @@ fn direnv_errors() -> TestResult {
             "{script}"
         );
     }
+    fs::remove_file(fifo)?;
+    drop(gate);
     fs::write(folder.join("calls"), "")?;
     fs::write(
         folder.join("export"),

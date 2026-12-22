@@ -9,10 +9,10 @@ mod tests;
 pub(crate) use command::CargoCommand;
 pub(crate) use command::CommandError;
 pub(crate) use command::CommandPlan;
+pub(crate) use command::DevFeatureUse;
 pub(crate) use command::EnvironmentChange;
 pub(crate) use command::Inputs;
 pub(crate) use command::TestOptions;
-pub(crate) use command::TestPlacement;
 pub(crate) use lint::LintPlan;
 pub(crate) use lint::WorkingTree;
 

@@ -5,12 +5,13 @@ use cargo_metadata::TargetKind;
 
 use super::CargoCommand;
 use super::CommandError;
+use super::DevFeatureUse;
 use super::DevTable;
 use super::EnvironmentChange;
 use super::TestOptions;
-use super::TestPlacement;
 use super::WorkspaceFacts;
 use super::command;
+use super::features::FeatureScope;
 use super::features::FeatureSelection;
 use crate::call::FailureMode;
 use crate::call::Features;
@@ -18,7 +19,6 @@ use crate::call::Final;
 use crate::call::GpuTests;
 use crate::call::Scope;
 use crate::call::Test;
-use crate::call::TestScope;
 
 fn has_library(package: &Package) -> bool {
     package.targets.iter().any(|target| {
@@ -209,14 +209,6 @@ fn prebuilds(
         .collect()
 }
 
-fn selected(scope: &TestScope) -> Vec<&str> {
-    match scope {
-        TestScope::Workspace => Vec::new(),
-        TestScope::Package(name) => vec![name.as_ref()],
-        TestScope::Packages(names) => names.iter().map(AsRef::as_ref).collect(),
-    }
-}
-
 pub(super) fn test(
     step: &Test,
     facts: &WorkspaceFacts,
@@ -231,7 +223,7 @@ pub(super) fn test(
             features,
             gpu,
             ..
-        } => (selected(scope), Vec::new(), features, *gpu),
+        } => (scope.packages(), Vec::new(), features, *gpu),
         Test::IntegrationTarget {
             scope,
             target,
@@ -249,7 +241,7 @@ pub(super) fn test(
             gpu,
             ..
         } => (
-            selected(scope),
+            scope.packages(),
             names.iter().map(AsRef::as_ref).collect(),
             features,
             *gpu,
@@ -261,24 +253,24 @@ pub(super) fn test(
             gpu,
             ..
         } => (
-            selected(scope),
+            scope.packages(),
             names.iter().map(AsRef::as_ref).collect(),
             features,
             *gpu,
         ),
     };
-    let package = match packages.as_slice() {
-        [single] => *single,
-        _ => "",
+    let scope = match packages.as_slice() {
+        [single] => FeatureScope::Package(single),
+        _ => FeatureScope::Unchanged,
     };
-    let names = FeatureSelection::new(package, requested, Vec::new(), &dev.features);
+    let names = FeatureSelection::new(scope, requested, Vec::new(), &dev.features);
     if !matches!(step, Test::IntegrationTarget { .. }) {
         add_targets(&mut command, facts, &packages, names.with_dev())?;
     }
     add_filter(&mut command, &packages, &tests, gpu, inputs);
-    command.features(match inputs.test_placement {
-        TestPlacement::Normal => names.with_dev(),
-        TestPlacement::HanaGpu => names.without_dev(),
+    command.features(match inputs.dev_features {
+        DevFeatureUse::CommandAndTargets => names.with_dev(),
+        DevFeatureUse::TargetsOnly => names.without_dev(),
     });
     match step {
         Test::All { .. } => command.args.push("--no-tests=warn".into()),
@@ -296,7 +288,12 @@ pub(super) fn final_step(
     dev: &DevTable,
     inputs: &TestOptions<'_>,
 ) -> Vec<CargoCommand> {
-    let names = FeatureSelection::new("", &Features::Default, Vec::new(), &dev.features);
+    let names = FeatureSelection::new(
+        FeatureScope::Unchanged,
+        &Features::Default,
+        Vec::new(),
+        &dev.features,
+    );
     let mut commands = vec![command::check(facts, FailureMode::Stop, names.with_dev())];
     commands.extend(prebuilds(facts, dev, inputs));
     let mut command = CargoCommand::cargo(facts, &["nextest", "run", "--workspace", "--tests"]);
