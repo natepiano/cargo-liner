@@ -442,9 +442,10 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
         },
         "decide-search-outcome" => outside_outcome(request),
         "decide-search-destinations" => {
-            let (source, names): (String, Vec<(String, bool, bool)>) = serde_json::from_str(request)?;
+            let (source, include, names): (String, bool, Vec<(String, bool, bool)>) = serde_json::from_str(request)?;
             let paths = names.into_iter().filter_map(|(name, rust, changed)| {
-                (name != source && rust && changed).then_some(name)
+                let eligible = if name == source { include } else { rust && changed };
+                eligible.then_some(name)
             });
             Ok(json!(paths.collect::<Vec<_>>()))
         },
@@ -486,6 +487,47 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
                 }
             }
             Ok(json!(roots))
+        },
+        "decide-search-filed" => {
+            let (filed, kind, old, new, declaration): (bool, String, String, String, String) =
+                serde_json::from_str(request)?;
+            let mut bytes = new.strip_prefix("r#").unwrap_or(&new).bytes();
+            let identifier = bytes.next().is_some_and(|first| first.is_ascii_alphabetic() || first == b'_')
+                && bytes.all(|next| next.is_ascii_alphanumeric() || next == b'_');
+            Ok(json!(filed && kind == "rename" && old == declaration && old != new && identifier))
+        },
+        "decide-search-body" => {
+            let (count, old, new): (usize, Vec<String>, Vec<String>) = serde_json::from_str(request)?;
+            let mut lengths = vec![0usize; new.len() + 1];
+            for line in old {
+                let mut previous = 0;
+                for (index, other) in new.iter().enumerate() {
+                    let saved = lengths[index + 1];
+                    lengths[index + 1] = if &line == other {
+                        previous + 1
+                    } else {
+                        lengths[index].max(saved)
+                    };
+                    previous = saved;
+                }
+            }
+            let unchanged = lengths[new.len()];
+            let failure = if count == 0 || new.is_empty() {
+                "body unreadable or empty"
+            } else if unchanged * 2 < count {
+                "body check failed"
+            } else {
+                ""
+            };
+            Ok(json!([unchanged, failure]))
+        },
+        "decide-search-chain" => {
+            let (names, proposals): (Vec<String>, BTreeSet<String>) = serde_json::from_str(request)?;
+            Ok(json!(proposals.first().filter(|name| proposals.len() == 1 && !names.contains(name))))
+        },
+        "decide-search-qualifier" => {
+            let [scope, module, home]: [String; 3] = serde_json::from_str(request)?;
+            Ok(json!(scope == "UnqualifiedName" || (scope == "ModuleQualified" && module == home)))
         },
         "decide-search-maintain" => {
             let (enabled, locked, depth): (bool, bool, usize) = serde_json::from_str(request)?;
