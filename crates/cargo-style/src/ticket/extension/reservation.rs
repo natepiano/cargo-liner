@@ -127,7 +127,6 @@ fn approve_widening(
             )));
         }
     }
-    let mut plan = Value::Null;
     let queued: bool = db.query_row(
         "SELECT EXISTS(SELECT 1 FROM tickets WHERE state='queued' AND id<>?)",
         [id],
@@ -138,6 +137,11 @@ fn approve_widening(
     } else {
         conflict(db, id, "", true, &added.iter().cloned().collect(), &[])?
     };
+    Ok(overlap)
+}
+
+fn widened_plan(db: &Connection, id: &str, added: &[String]) -> Result<Value, WriteError> {
+    let mut plan = Value::Null;
     let assigned: bool = db.query_row(
         "SELECT state IN ('assigned','checkpointed') FROM tickets WHERE id=?",
         [id],
@@ -157,7 +161,7 @@ fn approve_widening(
         );
         plan["paths"] = json!(entries);
     }
-    Ok(json!([plan, overlap]))
+    Ok(plan)
 }
 
 pub(super) fn conflict(
@@ -380,6 +384,10 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
             }
             widen(db, &id, valid, &reason)
         },
+        "decide-reservation-widened-plan" => {
+            let (id, added): (String, Vec<String>) = serde_json::from_str(request)?;
+            widened_plan(db, &id, &added)
+        },
         "decide-reservation-approved" => {
             let (id, added, allowed): (String, Vec<String>, HashSet<String>) =
                 serde_json::from_str(request)?;
@@ -495,9 +503,22 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
                         == serde_json::from_str::<PublicationPlan>(&plan)?
             ))
         },
-        "decide-reservation-saved" => {
-            let [id]: [String; 1] = serde_json::from_str(request)?;
-            Ok(Value::String(saved(db, &id)?))
+        "decide-reservation-open" => {
+            let (id, state, base, commits): (String, String, String, Vec<String>) =
+                serde_json::from_str(request)?;
+            if state == "queued" {
+                return Ok(if base.is_empty() {
+                    json!({"resolve":true})
+                } else {
+                    json!({"queued":base})
+                });
+            }
+            let plan: TicketReservation = serde_json::from_str(&saved(db, &id)?)?;
+            let mut value = json!(plan);
+            value["editable"] = json!(permissions(&plan));
+            let search =
+                !commits.is_empty() && (!plan.names.is_empty() || bool::from(plan.attributes));
+            Ok(json!({"plan":value,"search":search}))
         },
         "decide-reservation-findings" => {
             let [ids]: [Vec<String>; 1] = serde_json::from_str(request)?;

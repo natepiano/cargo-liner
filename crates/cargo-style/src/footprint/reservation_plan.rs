@@ -194,6 +194,28 @@ impl TicketReservation {
         self.references(&mut source, &search.commits, search.word_class)
     }
 
+    pub(crate) fn with_references(
+        mut self,
+        repo: &Path,
+        commits: &[String],
+    ) -> Result<Value, Box<dyn Error>> {
+        if !commits.is_empty()
+            && (!self.names.is_empty() || self.attributes == PathAttributes::Scan)
+        {
+            let mut source = FindingSource::open(repo)?;
+            let mut paths = HashSet::new();
+            self.add_references(&mut source, commits.iter().map(String::as_str), &mut paths)?;
+            self.paths.extend(
+                paths
+                    .into_iter()
+                    .map(|path| ReservedPath(path, ReservationRole::ReferenceUpdate)),
+            );
+            self.paths.sort_unstable();
+            self.paths.dedup();
+        }
+        Ok(json!({"plan":self}))
+    }
+
     pub(crate) fn complete_proposal(
         repo: &Path,
         input: Value,

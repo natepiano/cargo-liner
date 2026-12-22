@@ -25,6 +25,10 @@ pub(super) struct TicketPaths {
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Selection {
+    Expand {
+        plan:    TicketReservation,
+        commits: Vec<String>,
+    },
     Proposal {
         input:      Value,
         word_class: crate::request::NameWordClass,
@@ -59,6 +63,11 @@ impl TicketPaths {
 
     fn select(self) -> Result<Value, String> {
         let (base, paths) = match self.selection {
+            Selection::Expand { plan, commits } => {
+                return plan
+                    .with_references(&self.repo, &commits)
+                    .map_err(|error| error.to_string());
+            },
             Selection::Proposal { input, word_class } => {
                 return TicketReservation::complete_proposal(&self.repo, input, word_class)
                     .map_err(|error| error.to_string());
@@ -113,6 +122,11 @@ impl TicketPaths {
             return Ok(json!({"new":[],"existing":[]}));
         }
         let mut source = FindingSource::open(&self.repo).map_err(|error| error.to_string())?;
+        let base = if base.is_empty() {
+            "HEAD".to_owned()
+        } else {
+            base
+        };
         let base = if base.len() == 40 && base.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             base
         } else {
