@@ -27,6 +27,8 @@ pub(super) struct NextState {
     pub(super) mechanical_rules: BTreeSet<String>,
     #[serde(default)]
     second_board:                SecondBoard,
+    #[serde(default)]
+    pub(super) wait_registered:  bool,
 }
 
 #[derive(Default, Deserialize)]

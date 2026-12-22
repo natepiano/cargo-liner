@@ -237,7 +237,7 @@ finally:
 def write(action, request):
     return json.loads(db.execute("SELECT style_ticket_write(?,?)", (action, request)).fetchone()[0])
 
-assert db.execute("SELECT style_ticket_protocol()").fetchone() == (1,)
+assert db.execute("SELECT style_ticket_protocol()").fetchone() == (2,)
 try:
     write("reserve-id", "{}")
 except sqlite3.OperationalError as error:

@@ -10,7 +10,8 @@ import subprocess
 import sys
 from time import perf_counter_ns
 from types import SimpleNamespace
-from unittest.mock import patch
+from typing import cast
+from unittest.mock import Mock, patch
 
 
 def install(repo: Path, root: Path, binary: Path, library: Path) -> Path:
@@ -21,7 +22,7 @@ def install(repo: Path, root: Path, binary: Path, library: Path) -> Path:
     tools.mkdir()
     # Use the test builds instead of compiling the workspace a second time.
     cargo = tools / "cargo"
-    cargo.write_text("""#!/bin/bash
+    _ = cargo.write_text("""#!/bin/bash
 set -eu
 mkdir -p "$CARGO_TARGET_DIR/release"
 case "$*" in
@@ -32,7 +33,7 @@ esac
 """)
     cargo.chmod(0o755)
     move = tools / "mv"
-    move.write_text("""#!/bin/bash
+    _ = move.write_text("""#!/bin/bash
 if [[ $FAIL == yes && ${@: -2:1} == */cargo-style ]]; then
     echo 'Injected publication failure' >&2
     exit 1
@@ -50,17 +51,19 @@ fi
     # Simulate another build without compiling a second library.
     build = subprocess.check_output([binary, "ticket", "--protocol", "--version"]).split()[1]
     other_library = tools / library.name
-    other_library.write_bytes(library.read_bytes().replace(build, b"0" * 64))
+    _ = other_library.write_bytes(library.read_bytes().replace(build, b"0" * 64))
+    original_move = shutil.which("mv")
+    assert original_move is not None
     env = dict(os.environ, CARGO_HOME=str(home), PATH=f"{tools}:{directory}:{os.environ['PATH']}",
                BINARY=str(binary), LIBRARY=str(library), OTHER_LIBRARY=str(other_library),
-               MOVE=shutil.which("mv"))
+               MOVE=original_move)
     command = ["bash", repo / "scripts/install-cargo-style.sh", repo]
     program = directory / "cargo-style"
     extension = directory / library.name
     for previous in (False, True):
         if previous:
-            program.write_bytes(b"previous binary")
-            extension.write_bytes(b"previous extension")
+            _ = program.write_bytes(b"previous binary")
+            _ = extension.write_bytes(b"previous extension")
         for fault, cause in (
             ("yes", b"Injected publication failure"),
             ("missing", f"Missing ticket library {extension}".encode()),
@@ -73,41 +76,53 @@ fi
                 assert extension.read_bytes() == b"previous extension"
             else:
                 assert not list(directory.iterdir())
-    subprocess.run(command, env=dict(env, FAIL="no"), check=True)
-    assert subprocess.check_output([program, "ticket", "--protocol"]).strip() == b"1"
+    _ = subprocess.run(command, env=dict(env, FAIL="no"), check=True)
+    assert subprocess.check_output([program, "ticket", "--protocol"]).strip() == b"2"
     return extension
 
 
-def compare(database: Path, extension: Path, request: dict) -> None:
+def compare(database: Path, extension: Path, request: dict[str, object]) -> None:
     checkout = Path(os.environ.get("STYLE_PARITY_CHECKOUT", Path.home() / ".claude"))
     sys.path.insert(0, str(checkout))
-    from scripts.style import style_config, style_ledger
+    from scripts.style import style_config, style_ledger, style_reader
 
     pin = database.parent / "rule"
-    pin.write_bytes(b"")
-    definition = SimpleNamespace(path=pin, blob=request["pins"][0]["blob"])
+    _ = pin.write_bytes(b"")
+    pins = cast(list[dict[str, str]], request["pins"])
+    definition = SimpleNamespace(path=pin, blob=pins[0]["blob"])
     request.update(kind="read", proposal="", finding_ids="[]", decisions=[])
     tables = ("ticket_counter", "tickets", "ticket_batch_owners", "ticket_proposals",
               "rule_texts", "held_findings", "ledger_revision")
-    snapshots = []
+    snapshots: list[list[list[tuple[object, ...]]]] = []
     for source in ("python", "rust"):
         with closing(sqlite3.connect(database)) as db, patch.dict(
             os.environ, STYLE_TEST_TICKET_SOURCE=source,
             STYLE_READER_BINARY=str(extension.with_name("cargo-style")),
         ):
             ledger = object.__new__(style_ledger.Ledger)
-            ledger._connection = db
-            ledger._publishing_selection = True
-            ledger._ticket_source = style_config.ReaderSource(source)
-            ledger._ticket_writer = None
-            ledger.git_operation = lambda _: nullcontext()
-            ledger.unit_row = lambda unit: SimpleNamespace(kind="unit", id=unit)
-            ledger._load_rules = lambda: {}
-            ledger._component_rule = lambda _: definition
-            # Older Python checkouts supply only the Python reference implementation.
+            source_kind = style_config.ReaderSource(source)
+
+            def unit_row(unit: str) -> SimpleNamespace:
+                return SimpleNamespace(kind="unit", id=unit)
+
+            vars(ledger).update(_connection=db, _publishing_selection=True, _ticket_source=source_kind,
+                                _ticket_writer=None, git_operation=Mock(return_value=nullcontext()), unit_row=unit_row,
+                                _load_rules=dict, _component_rule=Mock(return_value=definition))
             adapter = hasattr(style_config, "ticket_source")
             if adapter:
-                assert style_config.ticket_source() == ledger._ticket_source
+                assert style_config.ticket_source() == source_kind
+            if source == "rust" and adapter and int(style_reader.TICKET_PROTOCOL) == 1:
+                # An older adapter must refuse the library before it tries a migration.
+                with patch.object(style_reader.TicketWriter, "_execute", side_effect=AssertionError("unexpected write")):
+                    try:
+                        _ = style_reader.TicketWriter(db, migrate=True)
+                    except style_reader.ReaderError as error:
+                        assert "does not support ticket protocol 1" in str(error), error
+                        print(error)
+                    else:
+                        raise AssertionError("protocol 1 accepted protocol 2")
+                assert db.total_changes == 0
+                adapter = False
             if source == "rust" and not adapter:
                 db.enable_load_extension(True)
                 try:
@@ -115,11 +130,11 @@ def compare(database: Path, extension: Path, request: dict) -> None:
                 finally:
                     db.enable_load_extension(False)
 
-            def write(action, payload):
-                row = db.execute("SELECT style_ticket_write(?,?)", (action, json.dumps(payload))).fetchone()
-                return json.loads(row[0])
+            def write(action: str, payload: dict[str, object]) -> dict[str, str]:
+                row = cast(tuple[str], db.execute("SELECT style_ticket_write(?,?)", (action, json.dumps(payload))).fetchone())
+                return cast(dict[str, str], json.loads(row[0]))
 
-            db.execute("BEGIN IMMEDIATE")
+            _ = db.execute("BEGIN IMMEDIATE")
             with patch.object(style_ledger, "_now", return_value="stamp"):
                 start = perf_counter_ns()
                 if source == "python" or adapter:
@@ -127,7 +142,7 @@ def compare(database: Path, extension: Path, request: dict) -> None:
                     ledger.ticket_add(identity, "names", "read", "names", ".", ["src/lib.rs"],
                                       ["rule"], batch_owner=style_ledger.BatchOwner("batch"))
                     if source == "rust":
-                        assert ledger._ticket_writer is not None
+                        assert vars(ledger)["_ticket_writer"] is not None
                 else:
                     identity = write("reserve-id", {})["id"]
                     assert write("add", request)["status"] == "queued"
@@ -142,5 +157,5 @@ def compare(database: Path, extension: Path, request: dict) -> None:
 if __name__ == "__main__":
     repo, binary, library, database = map(Path, sys.argv[1:5])
     installed = install(repo, database.parent, binary, library)
-    compare(database, installed, json.loads(sys.argv[5]))
+    compare(database, installed, cast(dict[str, object], json.loads(sys.argv[5])))
     print(installed)

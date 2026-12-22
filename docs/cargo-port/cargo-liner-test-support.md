@@ -28,100 +28,43 @@
 
 ### Phase 1 — The census helper lives in tui_pane behind census-test  · status: done
 
-#### Work Order
+#### As-built
 
-**Goal:** cargo-handler and cargo-tile tests use `tui_pane::StdinEchoExecutable`, and `census-test-support` is gone.
-
-**Spec:**
-- Move `crates/census-test-support/src/lib.rs` with `git mv` to `crates/tui_pane/src/support/stdin_echo_executable.rs`. Keep the type, its three methods and their behavior.
-- Add the feature `census-test = []` to `crates/tui_pane/Cargo.toml`. It is not in `default`.
-- Gate `mod support` in `lib.rs` with `any(test, feature = "contrast-test", feature = "census-test")`. In `support/mod.rs`, gate `contrast` with `any(test, feature = "contrast-test")` and the new module with `feature = "census-test"`.
-- In `lib.rs`, add `#[cfg(feature = "census-test")] #[doc(hidden)] pub use support::StdinEchoExecutable;`. `support/mod.rs` keeps the module private and re-exports the type. This is the one new public name.
-- In cargo-handler and cargo-tile, change the `[dev-dependencies]` line of `tui_pane` to `features = ["census-test", "contrast-test"]` and remove the `census-test-support` line. Leave the `[dependencies]` lines of `tui_pane` as they are.
-- Remove the workspace dependency and the package. Update `Cargo.lock` through the build.
+- `tui_pane::StdinEchoExecutable` is the shared test helper for a process that changes its program and keeps its process ID. It is behind the feature `census-test` and hidden from the docs.
+- The feature is not in `default`. Only the `[dev-dependencies]` lines of cargo-handler and cargo-tile turn it on, so no shipped program holds the helper.
+- `support/mod.rs` keeps the module private and re-exports the type.
+- The package `census-test-support` is gone.
 
 **Files:**
-- `crates/census-test-support/Cargo.toml` — deleted
-- `crates/census-test-support/src/lib.rs` — moved
-- `crates/tui_pane/src/support/stdin_echo_executable.rs` — the moved helper
-- `crates/tui_pane/src/support/mod.rs` — module gates
-- `crates/tui_pane/src/lib.rs` — gate and hidden export
+- `crates/tui_pane/src/support/stdin_echo_executable.rs` — the helper
+- `crates/tui_pane/src/support/mod.rs`, `crates/tui_pane/src/lib.rs` — the gates and the re-export
 - `crates/tui_pane/Cargo.toml` — the feature
-- `crates/cargo-handler/Cargo.toml` — dev-dependency lines
-- `crates/cargo-handler/src/census/scan.rs` — two paths
-- `crates/cargo-tile/Cargo.toml` — dev-dependency lines
-- `crates/cargo-tile/src/census/refresh_worker_tests.rs` — one path
-- `Cargo.toml` — workspace dependency removed
-- `Cargo.lock` — package removed
-- `docs/cargo-handler/as-built/startup.md` — the new location of the helper
+- `docs/cargo-handler/as-built/startup.md` — the location of the helper
 
-**Workers:** 1 writer — the move is one small change and nothing splits
-- `impl` — all files; hub: `crates/tui_pane/src/lib.rs`
-
-**State:** none
-
-**Constraints from prior phases:**
-
-**Acceptance gate:**
-- `verify.sh check tui_pane --features census-test` and `verify.sh check tui_pane` pass, so the feature builds alone and the crate builds without it.
-- `verify.sh test tui_pane,cargo-handler,cargo-tile` passes on natedev and on the Mac. The Mac run proves the signed copy of `/bin/cat`.
-- Test-only proof, on the checkpoint commit:
-  1. `git grep -n census-test -- '*.toml'` shows the definition in tui_pane and two lines, both under `[dev-dependencies]`.
-  2. `cargo tree --workspace -e features,no-dev` has no `census-test` line. `cargo tree -p cargo-handler -e features` and `cargo tree -p cargo-tile -e features` each have one, so the search can find it.
-  3. The programs from `verify.sh build cargo-handler` and `verify.sh build cargo-tile` do not hold the text `census exec fixture`. The test programs of both crates hold it.
+**Gotchas:** On macOS the helper runs a signed copy of `/bin/cat`, so a change of the helper needs a Mac test run.
 
 ### Phase 2 — cargo-style has its own test runner  · status: done
 
-#### Work Order
+#### As-built
 
-**Goal:** A small runner in cargo-style starts, feeds, limits and stops test children, and the free test files use it.
-
-**Spec:**
-- Move the wait loop of `decision_staff.rs` (`StaffChild`, `wait_for_staff`) to `crates/cargo-style/src/child_wait.rs` with general names. `decision_staff.rs` calls it. Behavior does not change. This is the one shared wait loop, so the runner needs no second one.
-- Write `crates/cargo-style/src/test_process.rs`, about 165 lines. `main.rs` mounts it under `#[cfg(test)]`; an integration root mounts it and `child_wait.rs` with `#[path]`. Its interface:
-  - `TestProcess::start(&mut std::process::Command) -> io::Result<TestProcess>`: a new process group, stdin as a pipe, stdout and stderr to two `tempfile::tempfile()` files, one mutex around the spawn.
-  - `id(&self) -> u32`, `wait_with_output(self)`, `output_with_input(self, &[u8])`, each with the 30 s limit.
-  - `output(&mut Command)` and `output_within(&mut Command, Duration)`: start and collect in one call.
-  - `git_command() -> Command`: `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`, `gc.auto=0` and `maintenance.auto=false` through `GIT_CONFIG_COUNT`.
-  - `private_directory(prefix: &str) -> TempDir`: mode 0700, removed on drop, in the system temporary folder. The path is canonical, because the macOS temporary folder is behind a link.
-- After the child exits or reaches its limit, stop the group with `nix::sys::signal::killpg`, reap the direct child, then read both files. A normal exit reaps the child before the signal. This is accepted: a group with a live member keeps its ID, and the system gives out process IDs in sequence, so an empty group's ID does not return in that interval. `nix` has no `waitid` on macOS, and cargo-style gets no `rustix` line. A limit returns an `io::ErrorKind::TimedOut` error that names the program. Drop does the same stop and reap.
-- Write the input on a detached thread. Nothing joins it, because a descendant in another process group can hold stdin past the limit. A closed input pipe is not an error: a child can exit before it reads all input.
-- Add `nix = { workspace = true, features = ["signal"] }` under `[dev-dependencies]`. cargo-style has `nix` today, so no new crate enters.
-- Tests use `std::process::Command` as the builder and never call its `output`, `status` or `spawn` directly.
-- Write the checks in `crates/cargo-style/src/test_process_tests.rs`, mounted from `main.rs` only, so each check registers once. No check sleeps for more than a fraction of a second.
-- Write the code from this Spec. Do not take lines from `cargo-berth` or `cargo-berth-test-support`.
-- Keep the `cargo-berth-test-support` dev-dependency. The files of Phase 3 still use it.
+- `child_wait.rs` holds the one timed wait loop: `wait_for_exit`, `read_output` and `ChildWait`. The staff snapshot in `decision_staff.rs` and the test runner both use it.
+- `test_process.rs` is the test runner: `TestProcess` with `start`, `id` and `output_with_input`, and the functions `output`, `output_within`, `git_command` and `private_directory`.
+- Each test child has its own process group and writes its output to files. The default limit is 30 s. At the limit, the runner stops the group and returns a `TimedOut` error that names the program. Drop also stops the group.
+- `test_process_tests.rs` holds the checks. Only `main.rs` mounts it, so each check registers once.
 
 **Files:**
-- `crates/cargo-style/src/child_wait.rs` — the wait loop, moved
-- `crates/cargo-style/src/next/decision_staff.rs` — calls the moved loop
+- `crates/cargo-style/src/child_wait.rs` — the wait loop
 - `crates/cargo-style/src/test_process.rs` — the runner
 - `crates/cargo-style/src/test_process_tests.rs` — its checks
-- `crates/cargo-style/src/main.rs` — three module lines
-- `crates/cargo-style/Cargo.toml` — one dev-dependency line
-- `crates/cargo-style/src/binding/scope_tests.rs` — uses the runner
-- `crates/cargo-style/src/fact_store/store.rs` — uses the runner
-- `crates/cargo-style/src/footprint/reservations_tests.rs` — uses the runner
-- `crates/cargo-style/src/history_reader.rs` — uses the runner
-- `crates/cargo-style/src/next/sync_tests.rs` — uses the runner
-- `crates/cargo-style/src/proposal_withdrawal.rs` — uses the runner
-- `crates/cargo-style/src/rename_applied/applied_reader.rs` — uses the runner
-- `crates/cargo-style/tests/coverage.rs` — uses the runner
-- `crates/cargo-style/tests/ticket_extension.rs` — uses the runner
-- `crates/cargo-style/tests/version.rs` — uses the runner
 
-**Workers:** 1 writer + 1 tester — the runner and its callers are one chain; the checks come from the Spec
-- `impl` — all files except the checks; hub: `crates/cargo-style/src/main.rs`
-- `test` — `crates/cargo-style/src/test_process_tests.rs`: a limit stops the group and names the program; a descendant that holds the output does not block; 1 MiB of input with both outputs; an early exit with unread input; two children started before either is collected; drop stops the group; the folder has mode 0700 and goes on drop
+**Binds later work:** An integration root mounts `child_wait.rs` and `test_process.rs` with `#[path]`. Tests build a `std::process::Command` and never call its `output`, `status` or `spawn`.
 
-**State:** none
+**Gotchas:**
+- Nothing joins the input thread, because a descendant in another process group can hold stdin open past the limit.
+- A normal exit reaps the child before the group signal. A group with a live member keeps its ID, and process IDs are given in sequence, so the ID does not return in that interval.
+- `private_directory` returns a canonical path, because the macOS temporary folder is behind a link.
 
-**Constraints from prior phases:** None. This phase and Phase 1 share no file.
-
-**Acceptance gate:**
-- `verify.sh test cargo-style` passes on natedev and on the Mac.
-- `git grep -n rustix -- crates/cargo-style` is empty, and `Cargo.lock` gains no package.
-- The test count of cargo-style falls by none, and the new checks register once each.
+**Ruled out:** A signal before the reap: `nix` has no `waitid` on macOS, and cargo-style gets no `rustix` line.
 
 ### Phase 3 — The last cargo-style tests leave cargo-berth-test-support  · status: todo
 
@@ -171,7 +114,7 @@
 - `crates/cargo-style/tests/support/git_command.rs` — uses the runner
 - `crates/cargo-style/tests/support/parity.rs` — uses the runner
 - `crates/cargo-style/tests/support/parity_checkout.rs` — uses the runner
-- `crates/cargo-style/tests/support/process.rs` — uses the runner
+- `crates/cargo-style/tests/support/process.rs` — deleted
 - `crates/cargo-style/tests/support/test_files.rs` — uses the runner
 - `crates/cargo-style/tests/support/ticket_proofs.rs` — uses the runner
 - `crates/cargo-style/tests/support/yield_couplings.rs` — uses the runner
@@ -184,7 +127,12 @@
 
 **State:** none
 
-**Constraints from prior phases:** The runner is `crates/cargo-style/src/test_process.rs`. It needs `child_wait.rs` mounted beside it.
+**Constraints from prior phases:**
+- The runner is `crates/cargo-style/src/test_process.rs`. An integration root mounts `child_wait.rs` and `test_process.rs` with `#[path]`, and puts `#[expect(dead_code, reason = "…")]` on the runner when it uses only part of it. `tests/version.rs` shows the form.
+- Interface: `output(&mut Command)`, `output_within(&mut Command, Duration)`, `TestProcess::start(&mut Command)` with `id()` and `output_with_input(&[u8])`, `git_command()`, `private_directory(prefix)`. All commands are `std::process::Command`.
+- The default limit is 30 s. A caller that needs a different limit uses `output_within`.
+- `git_command` sets `GIT_CONFIG_COUNT=2`. A caller that adds config through the environment must raise the count and keep both entries.
+- `private_directory` returns a canonical path.
 
 **Acceptance gate:**
 - `verify.sh test cargo-style` passes on natedev and on the Mac, with the same test names as before the phase.

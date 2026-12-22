@@ -3,6 +3,7 @@
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
 use rusqlite::params_from_iter;
+use rusqlite::types::ValueRef;
 use serde_json::Value;
 use serde_json::json;
 
@@ -254,7 +255,12 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
             let claims = query
                 .query_map([], |r| {
                     Ok((
-                        r.get::<_, String>(0)?,
+                        // Keep a blob distinct from text, even if its bytes spell a valid claim ID.
+                        match r.get_ref(0)? {
+                            ValueRef::Blob(bytes) => json!(bytes),
+                            ValueRef::Null => Value::Null,
+                            _ => Value::String(r.get(0)?),
+                        },
                         r.get::<_, String>(1)?,
                         r.get::<_, Option<String>>(2)?,
                     ))

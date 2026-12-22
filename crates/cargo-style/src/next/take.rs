@@ -49,6 +49,7 @@ use crate::queue::request::QueueError;
 use crate::queue::selection::Selection;
 use crate::queue::selection::SelectionInputs;
 use crate::queue::selection::SelectionWork;
+use crate::rename_classifiers::FileRenamePlan;
 use crate::rule_snapshot;
 use crate::rule_snapshot::Family;
 use crate::rule_snapshot::RuleFamily;
@@ -185,7 +186,8 @@ impl<'repo> TicketSelection<'_, 'repo> {
         self.notes.extend(
             rank_notes
                 .into_iter()
-                .map(|(path, higher_family)| Note::RankWait {
+                .map(|(path, (family, higher_family))| Note::RankWait {
+                    family,
                     path,
                     higher_family,
                 }),
@@ -505,7 +507,7 @@ impl<'repo> TicketSelection<'_, 'repo> {
             let scoped = self.state.queue.in_pilot_scope(&ticket.member);
             let ids = self.decision_selection().queued_names(ticket)?;
             let mut files = ticket.files.clone();
-            let edits = if scoped && ticket.kind == TicketKind::Proposal {
+            let (edits, plans) = if scoped && ticket.kind == TicketKind::Proposal {
                 let base = self.unit;
                 let edits = self.decision_selection().queued_edit_paths(&ids, base)?;
                 files.extend(ticket.assignment_paths(self.connection)?);
@@ -513,12 +515,12 @@ impl<'repo> TicketSelection<'_, 'repo> {
                 if files.iter().any(|path| work.structure.contains(path)) {
                     continue;
                 }
-                if self.refuse_queued_rename_plan(ticket, &ids)? {
+                let Some(plans) = self.queued_moves(ticket, &ids)? else {
                     continue;
-                }
-                edits
+                };
+                (edits, plans)
             } else {
-                QueuedEditPaths::default()
+                (QueuedEditPaths::default(), Vec::new())
             };
             let main = self.main;
             let main_edits =
@@ -562,7 +564,7 @@ impl<'repo> TicketSelection<'_, 'repo> {
                 }
                 continue;
             }
-            if scoped && self.wait_for_destination(ticket)? {
+            if scoped && self.wait_for_destination(ticket, &plans)? {
                 continue;
             }
             let reason = if !scoped {
@@ -634,13 +636,16 @@ impl<'repo> TicketSelection<'_, 'repo> {
                 {
                     continue;
                 }
-                if extra.kind == TicketKind::Proposal {
+                let plans = if extra.kind == TicketKind::Proposal {
                     let ids = self.decision_selection().queued_names(extra)?;
-                    if self.refuse_queued_rename_plan(extra, &ids)? {
+                    let Some(plans) = self.queued_moves(extra, &ids)? else {
                         continue;
-                    }
-                }
-                if !self.wait_for_destination(extra)? {
+                    };
+                    plans
+                } else {
+                    Vec::new()
+                };
+                if !self.wait_for_destination(extra, &plans)? {
                     self.drop_ticket(extra, "files busy".to_owned());
                 }
             }
@@ -770,23 +775,27 @@ impl<'repo> TicketSelection<'_, 'repo> {
         }
     }
 
-    fn refuse_queued_rename_plan(
+    fn queued_moves(
         &mut self,
         ticket: &StoredTicket,
         ids: &BTreeSet<String>,
-    ) -> Result<bool, QueueError> {
+    ) -> Result<Option<Vec<FileRenamePlan>>, QueueError> {
         match self.decision_selection().queued_rename_plan(ids) {
-            QueuedRenamePlan::Valid => Ok(false),
+            QueuedRenamePlan::Valid(plans) => Ok(Some(plans)),
             QueuedRenamePlan::Refused { reason } => {
                 self.drop_ticket(ticket, reason);
-                Ok(true)
+                Ok(None)
             },
             QueuedRenamePlan::ReadFailure(error) => Err(error),
         }
     }
 
-    fn wait_for_destination(&mut self, ticket: &StoredTicket) -> Result<bool, QueueError> {
-        let Some(reason) = self.assignment_overlap(ticket)? else {
+    fn wait_for_destination(
+        &mut self,
+        ticket: &StoredTicket,
+        plans: &[FileRenamePlan],
+    ) -> Result<bool, QueueError> {
+        let Some(reason) = self.assignment_overlap(ticket, plans)? else {
             return Ok(false);
         };
         self.notes.push(Note::AssignmentWait {
@@ -797,14 +806,24 @@ impl<'repo> TicketSelection<'_, 'repo> {
     }
 
     fn check_assignment(&self, ticket: &StoredTicket) -> Result<(), QueueError> {
-        self.assignment_overlap(ticket)?
+        self.assignment_overlap(ticket, &[])?
             .map_or(Ok(()), |reason| Err(QueueError::Assignment(reason)))
     }
 
-    fn assignment_overlap(&self, ticket: &StoredTicket) -> Result<Option<String>, QueueError> {
+    fn assignment_overlap(
+        &self,
+        ticket: &StoredTicket,
+        plans: &[FileRenamePlan],
+    ) -> Result<Option<String>, QueueError> {
         let mut paths = ticket.assignment_paths(self.connection)?;
         let needs = self.decisions.assignment_needs(self.connection, ticket)?;
         paths.extend(needs.iter().cloned());
+        paths.extend(
+            plans
+                .iter()
+                .flat_map(FileRenamePlan::moves)
+                .map(|movement| movement.new.clone()),
+        );
         let roots = if ticket.kind == TicketKind::Structure && ticket.files.is_empty() {
             vec![ticket.member.as_str()]
         } else {
@@ -895,6 +914,7 @@ impl<'repo> TicketSelection<'_, 'repo> {
         }
         .read()?;
         Ok(NextOutcome::Selected {
+            count:  self.unclassified,
             ticket: Box::new(SelectedTicket {
                 id: id.to_owned(),
                 selection: TicketWithSiteRules(ticket),

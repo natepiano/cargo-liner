@@ -8,12 +8,12 @@ use crate::lint::LintRuns;
 use crate::project::ProjectFields;
 use crate::project::ProjectInfo;
 use crate::project::git::CheckoutInfo;
+use crate::project::git::WorktreeHealth;
 use crate::project::git::WorktreeStatus;
-use crate::project::info::Visibility;
-use crate::project::info::WorktreeHealth;
 use crate::project::paths::AbsolutePath;
 use crate::project::paths::DisplayPath;
 use crate::project::paths::RootDirectoryName;
+use crate::project::status::Visibility;
 
 /// A Rust project — either a workspace or a standalone package.
 ///
