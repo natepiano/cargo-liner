@@ -61,12 +61,16 @@ pub(crate) fn build_ci_run(gh_run: &GhRun, check_runs: Vec<GqlCheckRun>, repo_ur
 
     let ci_jobs: Vec<CiJob> = check_runs
         .into_iter()
-        .map(|job| {
-            if let Some(start) = job.started_at.as_ref().and_then(|s| parse_iso8601(s).ok()) {
+        .map(|gql_check_run| {
+            if let Some(start) = gql_check_run
+                .started_at
+                .as_ref()
+                .and_then(|s| parse_iso8601(s).ok())
+            {
                 earliest_start =
                     Some(earliest_start.map_or(start, |current: u64| current.min(start)));
             }
-            if let Some(end) = job
+            if let Some(end) = gql_check_run
                 .completed_at
                 .as_ref()
                 .and_then(|s| parse_iso8601(s).ok())
@@ -74,11 +78,13 @@ pub(crate) fn build_ci_run(gh_run: &GhRun, check_runs: Vec<GqlCheckRun>, repo_ur
                 latest_completion =
                     Some(latest_completion.map_or(end, |current: u64| current.max(end)));
             }
-            let conclusion = parse_gql_conclusion(job.conclusion.as_deref());
-            let duration_secs =
-                compute_duration_secs(job.started_at.as_ref(), job.completed_at.as_ref());
+            let conclusion = parse_gql_conclusion(gql_check_run.conclusion.as_deref());
+            let duration_secs = compute_duration_secs(
+                gql_check_run.started_at.as_ref(),
+                gql_check_run.completed_at.as_ref(),
+            );
             CiJob {
-                name:      job.name,
+                name:      gql_check_run.name,
                 ci_status: conclusion,
                 timing:    duration_secs.map_or(CiJobTiming::Unavailable, CiJobTiming::Measured),
             }
