@@ -15,6 +15,7 @@ mod selection;
 mod widening;
 mod writes;
 
+pub(crate) use execution::ForeignHeldFiles;
 pub(crate) use execution::execute;
 pub(crate) use fingerprint::WorkingTreeFingerprint;
 pub(crate) use git_output::unparsed_working_tree_changed_paths;

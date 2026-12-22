@@ -78,7 +78,8 @@ An append advances the transaction's replay instead of replaying the journal aga
 ### The replay checkpoint
 
 The journal is the source of truth. The checkpoint and projection are disposable caches.
-Deleting a valid checkpoint leaves the result unchanged. If the next full replay publishes a replacement, deletion costs one replay from byte 0.
+Deleting a valid checkpoint changes only one result. A checkpoint from an older version keeps the old activity time for past releases.
+After deletion, a full replay from byte 0 sets `last_activity_at` to the time of each release.
 `ledger/replay_checkpoint.rs` stores the state of `JournalReplay` through `end_offset` in `replay-checkpoint.json`.
 That offset follows the newline of the last complete record in the checkpoint. The gate decodes only records after that offset.
 
@@ -264,9 +265,9 @@ The hook refuses an `Unresolved` target.
 
 **`hook post-tool-use`** reports a completed Bash call and exits with code 0.
 It runs drift and reads the live incursion board when the answer needs that evidence.
-A response keeps `continue` true.
-A front end reads `hookSpecificOutput.berth.stop` to decide whether to stop the run.
-Drift stops, replay stops, unverifiable incursions and invalid payloads set the field to true.
+Each foreground call returns one JSON object with `continue` true.
+The Codex shell hook reads `hookSpecificOutput.berth.stop` to decide whether to stop the run.
+New stop instructions set the field to true.
 An unavailable working directory gives a separate notice.
 SessionStart omits the `berth` field.
 
@@ -274,9 +275,24 @@ The hook states each detail line once per reader.
 The payload identifies the reader by `session_id` and optional `agent_id`.
 The ledger file `hook-told-<FNV-1a of session_id NUL agent_id>.json` lists the lines that reader received.
 The hook sends the original summary with new lines only.
-It stays silent when no new lines remain or the ledger lock times out.
+When no new lines remain, the hook omits `systemMessage` and `additionalContext`.
+This includes a repeated stop instruction. The quiet response has this form when no other unit protects a dirty file.
+
+```json
+{"continue":true,"hookSpecificOutput":{"hookEventName":"PostToolUse","berth":{"stop":false,"foreign_held_files":[]}}}
+```
+
+The Codex shell hook compares `berth.foreign_held_files` across calls.
+The list includes all files that are dirty now and that another unit protects against this worktree.
+It uses the drift rules for foreign reservations and excludes work that the acting HEAD already contains.
+Each path appears once in sorted order relative to the repository root.
+The list stays current even when the reader already received the message.
+A repository without a ledger has an empty list.
+The hook omits the key when it cannot check the state, including during a Git operation or a ledger lock timeout.
+If a later step fails, the hook keeps the list from the completed check.
+
 SessionStart removes the main agent's record for that session and records older than seven days.
-The hook skips background launches with `tool_input.run_in_background` or a nonempty `tool_response.backgroundTaskId`.
+The hook emits nothing for background launches with `tool_input.run_in_background` or a nonempty `tool_response.backgroundTaskId`.
 
 **Form C and dirty files**
 
@@ -697,7 +713,7 @@ A resolve reports what it accomplished rather than that it ran: `recorded_now` w
 
 Drift selects only `Active` reservations. An `Outstanding` reservation is past the point where widening its scope is meaningful.
 
-**A git lock stops drift.** Drift is the only place that checks `index.lock`. It reads the worktree's own git dir, a linked worktree's included, before reconciliation, journal work or fingerprint reads. With the lock present it answers `DriftOutcome::NotChecked { not_checked: DriftNotCheckedReason::GitOperationInProgress }`, status `git_operation_in_progress`, and writes no journal event, fingerprint or told record. The post-tool-use hook says nothing for it; an explicit `drift` reports it, so a stale lock stays visible. Berth never deletes or ages the lock.
+**A git lock stops drift.** Drift is the only place that checks `index.lock`. It reads the worktree's own git dir, a linked worktree's included, before reconciliation, journal work or fingerprint reads. With the lock present it answers `DriftOutcome::NotChecked { not_checked: DriftNotCheckedReason::GitOperationInProgress }`, status `git_operation_in_progress`, and writes no journal event, fingerprint or told record. The `PostToolUse` hook returns a quiet answer with `stop: false` and omits `foreign_held_files`. An explicit `drift` reports the lock. Berth never deletes or ages the lock.
 
 **Pending Git operations defer drift.** `git::WorktreeOperation::observe` reads one shared marker set: `rebase-merge` and `rebase-apply` name `Rebase`, `MERGE_HEAD` names `Merge`, `CHERRY_PICK_HEAD` names `CherryPick`, and `REVERT_HEAD` names `Revert`; no marker means `Idle`. `comparable_worktree`, inside `prepare_drift_execution`, returns the unchanged empty report for every pending operation before fingerprint observation, upstream lookup, committed-history attribution, or first-touch acquisition. Enrollment reads the same type. Rewrite reconciliation defers only for `Rebase`. After an abort, a clean tree reports nothing; after a completed merge, committed-origin classification applies. A cherry-pick or revert with `--no-commit` that completes leaves no pending marker, so its dirty paths read as this worktree's edits.
 
@@ -841,7 +857,7 @@ Drift's stand-aside is narrow by construction. `comparable_worktree` stands asid
 - Live reservation state is derived only by the journal replay's record-by-record fold through `RetainedReservationSet::apply`; `RetainedReservationSet::replay` is test-only.
 - Coordination readers receive only `coordination_events()`. A reader that needs an operation `is_coordination_record` excludes moves that operation into the predicate, whose match has no wildcard arm, so a new operation is placed on one side at compile time.
 - A transaction replays the journal once. An append advances the held replay over the appended bytes; only a journal found shorter than the replay's end offset is replayed again.
-- `replay-checkpoint.json` is a cache like the projection: a checkpoint that fails any header check or does not decode is ignored, never an error, and deleting it changes no result. `FOLD_FORMAT_VERSION` changes with any change to the serialized form of `JournalReplay` or a type it holds.
+- Berth ignores `replay-checkpoint.json` if a header check or decoding fails. Deleting an older checkpoint lets replay replace old activity times for past releases. This is the only change to the result. `FOLD_FORMAT_VERSION` changes with any change to the serialized form of `JournalReplay` or a type it holds.
 - `lifecycle.rs` and `evidence.rs` carry no `Option`. A new state is a new variant.
 - The four lifecycle types stay orthogonal. Fusing them into one stage enum is not an available simplification.
 - Integration evidence is derived from git, never a stored boolean: ancestry against the retention ref, scoped patch equivalence when ancestry fails, or witness ancestry for a rewritten integration. `trunk_oid` is always the evaluated tip of the reservation's judging branch, and the integration commit always comes from `witness.resolve(trunk_oid)`.
@@ -940,7 +956,12 @@ During deletion, gix reads `packed-refs` before it acquires the lock and can ove
 | `JOURNAL_COMPACTION_THRESHOLD_BYTES` | 16 MiB of superseded merge extent observations before a transaction compacts the journal, and 16 MiB appended past a failed automatic attempt before the next |
 | `MAXIMUM_RECORDED_IDENTITY_INPUT_VALUE_BYTES` | 256 JSON-content bytes |
 
-- Reservation freshness is computed from owner activity events only. Unrelated journal traffic from other worktrees does not refresh a reservation, so a busy repository does not mask an abandoned claim.
+- A claim, checkpoint, widen, renew or release sets `last_activity_at` to the journal event time.
+  This includes a release through `IntegrateAbsentHolder`. A later correction to the release disposition leaves the time unchanged.
+  A refused release leaves the time unchanged. Unrelated journal events do not refresh a reservation.
+  The board excludes released reservations from stale alerts.
+  An older replay checkpoint keeps its saved activity time for past releases.
+  A full journal replay uses the release time.
 - `check` runs without the lock, and its only git processes are the containment reads; target settings and tips are read from files. Adding a git call to `decide` changes the cost of the most frequent operation in the system.
 - `DriftPathAttributionOutcome::Ambiguous` exists only in the command payload and is never journalled — it describes a question the run could not answer, not a fact about the repository.
 - The cheap drift comparison detects that something moved; it cannot attribute which reservation moved it. Attribution needs the full comparison.

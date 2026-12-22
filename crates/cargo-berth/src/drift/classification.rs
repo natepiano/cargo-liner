@@ -85,6 +85,24 @@ impl ForeignPathWriteOrigin {
     }
 }
 
+/// Check current protection without the commit time filter.
+pub(super) fn foreign_held_files(
+    probe: &DriftCoverageProbe<'_>,
+    paths: Vec<ReservationScopePath>,
+) -> Vec<ReservationScopePath> {
+    let mut held = paths
+        .into_iter()
+        .filter(|path| {
+            matches!(
+                blocking_coverage(probe, None, path),
+                DriftBlockingCoverage::Foreign(_)
+            )
+        })
+        .collect();
+    ordering::normalize_paths(&mut held);
+    held
+}
+
 /// What the pre-lock pass established about each subject's observed paths.
 ///
 /// Two things are settled here and read again under the lock. Which paths already had a
