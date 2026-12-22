@@ -15,8 +15,6 @@ pub(super) enum Request {
     Probe(String, String, [String; 2]),
     Base(String, String, String, bool),
     Publication(String, String, String, [String; 2]),
-    Published(String),
-    Source(String, String),
     Missing(String),
     Require(String, Vec<(String, String)>),
     Latest(String),
@@ -28,15 +26,6 @@ pub(super) enum Request {
 impl Request {
     pub(super) fn read(self, db: &Connection) -> Result<Value, WriteError> {
         match self {
-            Self::Published(state) => Ok(json!(state == "checkpointed")),
-            Self::Source(expected, current) => {
-                if current != expected {
-                    return Err(Refused(
-                        "ticket source changed during verification; repeat checkpoint".into(),
-                    ));
-                }
-                Ok(Value::Null)
-            },
             Self::Base(ticket, saved, end, publish) => {
                 let base = if ticket.is_empty() { saved } else { ticket };
                 Ok(json!([base, publish || base != end]))

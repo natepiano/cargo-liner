@@ -23,10 +23,6 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
                             .get::<_, bool>(0))?
             ))
         },
-        "decide-pipeline-refill" => {
-            let (id, reason): (String, String) = serde_json::from_str(request)?;
-            Ok(json!({"queued_only":true,"message":format!("skipped {id}: {reason}")}))
-        },
         "decide-pipeline-release" => {
             let (id, held, error): (String, bool, Option<String>) = serde_json::from_str(request)?;
             Ok(match error {
@@ -36,13 +32,6 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
                 ]),
                 None if held => json!(["defer", ""]),
                 None => json!(["merge", ""]),
-            })
-        },
-        "decide-pipeline-capacity" => {
-            let (name, path): (String, Option<String>) = serde_json::from_str(request)?;
-            Ok(match path {
-                Some(path) => json!({"path":path}),
-                None => json!({"error":format!("{name}: no parent production document")}),
             })
         },
         "decide-pipeline-snapshots" => {
@@ -73,15 +62,6 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
                 }
             }
             Ok(Value::Array(selected))
-        },
-        "decide-pipeline-predecessors" => {
-            let (id, waiting): (String, Vec<String>) = serde_json::from_str(request)?;
-            if let Some(first) = waiting.first() {
-                return Err(Refused(format!(
-                    "{id}: waiting for predecessor {first} to merge"
-                )));
-            }
-            Ok(json!(false))
         },
         "decide-pipeline-merged" => {
             let [id]: [String; 1] = serde_json::from_str(request)?;
