@@ -37,6 +37,17 @@ impl<Ctx: AppContext> Toasts<Ctx> {
             })
     }
 
+    /// Select the active card and return its row. Keep the current selection if the card expired.
+    #[must_use]
+    pub fn select_active_card(&mut self, toast_id: ToastId) -> Option<usize> {
+        let row = self
+            .active_now()
+            .iter()
+            .position(|toast| toast.id() == toast_id)?;
+        self.viewport.set_pos(row);
+        Some(row)
+    }
+
     /// Move the toast viewport to the first toast when one exists.
     pub fn reset_to_first(&mut self) {
         if self.has_active() {

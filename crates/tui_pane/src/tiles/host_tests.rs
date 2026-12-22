@@ -9,6 +9,7 @@ use ratatui::layout::Rect;
 
 use super::*;
 use crate::FocusedPane;
+use crate::Framework;
 use crate::HitTestRegistry;
 use crate::ModalHit;
 use crate::TileAction;

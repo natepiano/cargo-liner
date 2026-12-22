@@ -60,7 +60,7 @@ The backdrop feature is optional and is not enabled by cargo-port itself.
 | `tui/app/render_registry.rs` | Supplies the framework's pane registry. |
 | `tui/terminal/` | Owns terminal setup, event processing, child commands, and tree persistence. |
 | `tui/input/` | Routes keys and launches editors or terminals. |
-| `tui/interaction.rs` | Routes clicks, focus, and hover interactions. |
+| `tui/interaction/` | `hit_resolution.rs` identifies the target. `click_mode.rs` routes clicks and focus. `viewport.rs` updates cursor and hover positions. |
 | `tui/hit_test.rs` | Defines `HoverTarget` and hit-test order. |
 | `tui/integration/` | Adapts application actions and panes to framework interfaces. |
 | `tui/keymap/` | Loads defaults, migrations, overrides, and resolved actions. |
