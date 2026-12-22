@@ -22,6 +22,7 @@ mod store;
 mod test_files;
 mod unfold;
 mod yield_couplings;
+mod yield_path;
 mod yields;
 
 use std::ffi::OsString;

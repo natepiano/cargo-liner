@@ -49,16 +49,15 @@ pub(super) fn read(
 ) -> Result<Vec<String>, Box<dyn Error>> {
     let freed = findings(db, freed)?;
     let kept = findings(db, kept)?;
-    reasons(repo, commit, &freed, &kept)
+    reasons(&mut FindingSource::open(repo)?, commit, &freed, &kept)
 }
 
 pub(super) fn reasons(
-    repo: &Path,
+    source: &mut FindingSource<'_>,
     commit: &str,
     freed: &[Finding],
     kept: &[Finding],
 ) -> Result<Vec<String>, Box<dyn Error>> {
-    let mut source = FindingSource::open(repo)?;
     let CommitResolution::Resolved(commit) = source.resolve_commit(commit)?.clone() else {
         return Err(format!("cannot resolve commit {commit}").into());
     };

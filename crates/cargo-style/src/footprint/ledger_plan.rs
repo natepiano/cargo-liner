@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::error::Error;
 
 use rusqlite::Connection;
+use rusqlite::OptionalExtension as _;
 use rusqlite::Row;
 use serde::Deserialize;
 use serde::Serialize;
@@ -210,6 +211,40 @@ pub(crate) struct PlanRequest<W> {
 }
 
 impl<W> PlanRequest<W> {
+    pub(crate) fn after_yield(
+        db: &Connection,
+        id: String,
+        path: String,
+        freed: HashSet<String>,
+        word_class: W,
+    ) -> Result<Self, Box<dyn Error>> {
+        let saved: String = db
+            .query_row(
+                "SELECT plan FROM ticket_reservations WHERE ticket=?",
+                [&id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| format!("{id}: missing saved reservation"))?;
+        let previous = serde_json::from_str(&saved)?;
+        Ok(Self {
+            id,
+            change: Change::Update {
+                previous,
+                release: true,
+            },
+            report: true,
+            trees: None,
+            checkpoint: None,
+            freed,
+            yielded: vec![path],
+            branch_tip: String::new(),
+            head: String::new(),
+            actual: Vec::new(),
+            word_class,
+        })
+    }
+
     pub(super) fn report(
         self,
         db: &Connection,

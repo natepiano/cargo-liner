@@ -17,6 +17,7 @@ pub(super) enum Evidence {
     Revision,
     Sync,
     Findings,
+    YieldFindings,
     Tickets,
     Companions,
     Needs,
@@ -33,6 +34,7 @@ impl Evidence {
         match self {
             Self::Revision => ("ledger_revision", "id,revision"),
             Self::Sync => ("sync", "id,tip,style_branch"),
+            Self::YieldFindings => ("held_findings", "finding_id,path,kind,after"),
             Self::Findings => (
                 "held_findings",
                 "finding_id,path,line,text,kind,before,after,rule,rule_blob,ticket,build_ticket,state,proposal,anchor_commit,followed_at,followed_from,followed_from_line,followed_from_commit,created_at,updated_at,withdrawn_by,duplicate_of,declaration_gone_at",

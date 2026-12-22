@@ -12,107 +12,33 @@ use serde_json::json;
 
 use super::edits;
 use super::yield_couplings;
+use super::yield_path::ProposalYield;
+use super::yield_path::Ticket;
+use super::yield_path::synced;
+pub(super) use super::yield_path::ticket;
 use crate::finding_source;
 use crate::finding_source::FindingSource;
 use crate::footprint::FootprintBase;
 use crate::footprint::FootprintReader;
-use crate::footprint::TicketReservation;
 use crate::ledger_read;
 use crate::ledger_read::FindingEdit;
 
-pub(super) struct Ticket {
-    pub(super) state:    String,
-    pub(super) kind:     String,
-    base:                String,
-    files:               String,
-    pub(super) ids:      Vec<String>,
-    pub(super) revision: u64,
-}
-
-pub(super) fn ticket(db: &Connection, id: &str) -> Result<Ticket, Box<dyn Error>> {
-    let mut query = db.prepare(
-        "SELECT state,kind,base,files,finding_ids,(SELECT revision FROM ledger_revision),
-        EXISTS(SELECT 1 FROM ticket_publications WHERE ticket=?1) FROM tickets WHERE id=?1",
-    )?;
-    let mut rows = query.query([id])?;
-    let row = rows.next()?.ok_or_else(|| format!("unknown ticket {id}"))?;
-    if row.get::<_, bool>(6)? {
-        return Err(format!("{id}: publication is pending").into());
-    }
-    Ok(Ticket {
-        state:    row.get(0)?,
-        kind:     row.get(1)?,
-        base:     row.get(2)?,
-        files:    row.get(3)?,
-        ids:      serde_json::from_str(&row.get::<_, String>(4)?)?,
-        revision: row.get::<_, i64>(5)?.try_into()?,
-    })
-}
-
-fn synced(db: &Connection) -> Result<String, Box<dyn Error>> {
-    db.query_row("SELECT tip FROM sync WHERE id=1", [], |row| row.get(0))
-        .optional()?
-        .ok_or_else(|| "no synced tip; run set-tip first".into())
-}
-
-pub(super) fn path(
+pub(super) fn check_couplings(
     db: &Connection,
-    repo: &Path,
+    source: &mut FindingSource<'_>,
     id: &str,
-    path: &str,
+    proposal: ProposalYield,
 ) -> Result<Value, Box<dyn Error>> {
-    let path = TicketReservation::relative(path)?;
-    let ticket = ticket(db, id)?;
-    if ticket.state != "assigned" {
-        return Err(format!("{id}: cannot yield from {}", ticket.state).into());
-    }
-    if ticket.kind == "structure" {
-        return Err(format!("{id}: cannot yield a structure ticket").into());
-    }
-    if db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM ticket_yields WHERE ticket=? AND path=?)",
-        [id, &path],
-        |row| row.get::<_, bool>(0),
-    )? {
-        return Ok(json!({"status":"matching","freed":[],"kept":ticket.ids}));
-    }
-    if ticket.kind != "proposal" {
-        if !serde_json::from_str::<Vec<String>>(&ticket.files)?.contains(&path) {
-            return Err(format!("{id}: {path} is not in ticket files").into());
-        }
-        return Ok(
-            json!({"status":"ready","revision":ticket.revision,"path":path,"freed":[],"kept":ticket.ids}),
-        );
-    }
-    let (freed, kept): (Vec<_>, Vec<_>) = yield_couplings::findings(db, &ticket.ids)?
-        .into_iter()
-        .partition(|finding| finding.path == path);
-    if freed.is_empty() {
-        return Err(format!("{id}: no finding of the ticket is at {path}").into());
-    }
-    if kept.is_empty() {
-        return Err(format!("{id}: {path} holds every finding the ticket has left; drop the ticket with style_ledger.py ticket drop").into());
-    }
-    let commit = if ticket.base.is_empty() {
-        synced(db)?
-    } else {
-        ticket.base
-    };
-    let reasons = yield_couplings::reasons(repo, &commit, &freed, &kept)?;
+    let freed = yield_couplings::findings(db, &proposal.freed)?;
+    let kept = yield_couplings::findings(db, &proposal.kept)?;
+    let reasons = yield_couplings::reasons(source, &proposal.commit, &freed, &kept)?;
+    let path = &proposal.path;
     if !reasons.is_empty() {
         return Err(format!("{id}: a kept finding can need a finding at {path}, so the ticket cannot yield it; drop the ticket instead: {}",reasons.join(" | ")).into());
     }
-    let freed = freed
-        .into_iter()
-        .map(|finding| finding.id)
-        .collect::<Vec<_>>();
-    let kept = kept
-        .into_iter()
-        .map(|finding| finding.id)
-        .collect::<Vec<_>>();
-    Ok(
-        json!({"status":"ready","revision":ticket.revision,"path":path,"freed":freed,"kept":kept,"commit":commit}),
-    )
+    let mut reply = serde_json::to_value(proposal)?;
+    reply["status"] = json!("ready");
+    Ok(reply)
 }
 
 pub(super) fn findings(

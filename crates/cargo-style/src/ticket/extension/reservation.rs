@@ -298,36 +298,40 @@ fn permissions(plan: &TicketReservation) -> Vec<&str> {
 #[error("proposal requires a repository search")]
 struct RepositorySearch(Value);
 
+pub(super) fn prepare(db: &Connection, plan: PlanRequest<()>) -> Result<Value, WriteError> {
+    let revision = db.query_row(
+        "SELECT revision FROM ledger_revision WHERE id=1",
+        [],
+        |row| row.get::<_, i64>(0),
+    )?;
+    let result = plan.report(
+        db,
+        json!({"revision":revision}),
+        |partial, id, row, base, commits, freed, ()| {
+            let edits = ProposalEdits::read(db, id, row, &freed)?;
+            Err(RepositorySearch(json!([partial, edits, base, commits])).into())
+        },
+    );
+    match result {
+        Ok(mut reply) => {
+            if let Some(value) = reply.get_mut("plan") {
+                let plan = serde_json::from_value::<TicketReservation>(value.clone())?;
+                value["editable"] = json!(permissions(&plan));
+            }
+            Ok(reply)
+        },
+        Err(error) => match error.downcast::<RepositorySearch>() {
+            Ok(search) => Ok(json!({"search":search.0,"revision":{"revision":revision}})),
+            Err(error) => Err(Refused(error.to_string())),
+        },
+    }
+}
+
 pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     match action {
         "decide-reservation-plan" => {
             let [plan]: [PlanRequest<()>; 1] = serde_json::from_str(request)?;
-            let revision = db.query_row(
-                "SELECT revision FROM ledger_revision WHERE id=1",
-                [],
-                |row| row.get::<_, i64>(0),
-            )?;
-            let result = plan.report(
-                db,
-                json!({"revision":revision}),
-                |partial, id, row, base, commits, freed, ()| {
-                    let edits = ProposalEdits::read(db, id, row, &freed)?;
-                    Err(RepositorySearch(json!([partial, edits, base, commits])).into())
-                },
-            );
-            match result {
-                Ok(mut reply) => {
-                    if let Some(value) = reply.get_mut("plan") {
-                        let plan = serde_json::from_value::<TicketReservation>(value.clone())?;
-                        value["editable"] = json!(permissions(&plan));
-                    }
-                    Ok(reply)
-                },
-                Err(error) => match error.downcast::<RepositorySearch>() {
-                    Ok(search) => Ok(json!({"search":search.0,"revision":{"revision":revision}})),
-                    Err(error) => Err(Refused(error.to_string())),
-                },
-            }
+            prepare(db, plan)
         },
         "decide-reservation-finish" => {
             let (id, unit, change, mut plan): (String, String, Change, TicketReservation) =

@@ -7,14 +7,20 @@ use serde_json::Value;
 use serde_json::json;
 
 use super::build_marks;
+use super::ledger_plan::PlanRequest;
+use super::ledger_plan::TicketReservation;
 use super::proof_rows;
 use super::proof_rows::Evidence;
 use super::proof_rows::ProofRows;
+use super::reservation;
 use super::store::WriteError;
+use super::yield_path;
+use super::yield_path::PathYield;
 
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 enum Proof {
+    YieldPath { id: String, path: String, reservation: String },
     BindingRenames { id: String, paths: Vec<String> },
     TicketRefuse { id: String, findings: Vec<String> },
     BulkRelease { id: String, entries: Vec<ReleaseEntry> },
@@ -49,6 +55,36 @@ impl Selection<'_> {
         let rows = self.db.query_row(&sql, keys, |row| row.get(0))?;
         self.groups.push(ProofRows { evidence, rows });
         Ok(())
+    }
+
+    fn yield_path(&mut self, id: String, path: String, words: String) -> Result<Value, WriteError> {
+        let path = TicketReservation::relative(&path).map_err(WriteError::Refused)?;
+        let decision = yield_path::select(self.db, &id, path.clone())
+            .map_err(|error| WriteError::Refused(error.to_string()))?;
+        let prepare = |freed| {
+            let plan = PlanRequest::after_yield(self.db, id.clone(), path, freed, ())
+                .map_err(|error| WriteError::Refused(error.to_string()))?;
+            reservation::prepare(self.db, plan)
+        };
+        match decision {
+            PathYield::Local(mut reply) => {
+                if reply["status"] == "ready" {
+                    reply["reservation"] = prepare(Default::default())?;
+                }
+                Ok(reply)
+            },
+            PathYield::Proposal(proposal) => {
+                self.select(Evidence::YieldFindings,
+                    "WHERE finding_id IN (SELECT value FROM json_each((SELECT finding_ids FROM tickets WHERE id=?)))",
+                    [&id])?;
+                // Coupling refusals precede errors in the saved reservation.
+                let reservation = prepare(proposal.freed.iter().cloned().collect())
+                    .unwrap_or_else(|error| json!({"error":error.to_string()}));
+                let request = json!({"operation":"yield_proof","id":id,"proposal":proposal,
+                                     "reservation":reservation,"word_class":words});
+                Ok(json!({"operation":"proof_rows","request":request,"groups":self.groups}))
+            },
+        }
     }
 
     fn withdrawal(&mut self, candidates: Vec<[String; 3]>) -> Result<(), WriteError> {
@@ -131,6 +167,9 @@ pub(super) fn read(db: &Connection, input: &str) -> Result<Value, WriteError> {
     let [mut request]: [Value; 1] = serde_json::from_str(input)?;
     let proof: Proof = serde_json::from_value(request.clone())?;
     let mut selection = Selection { db, groups: Vec::new() };
+    if let Proof::YieldPath { id, path, reservation } = proof {
+        return selection.yield_path(id, path, reservation);
+    }
     selection.select(Evidence::Revision, "WHERE id=1", [])?;
     selection.select(Evidence::Sync, "WHERE id=1", [])?;
     match proof {

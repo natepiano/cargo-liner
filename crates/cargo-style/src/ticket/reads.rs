@@ -26,6 +26,8 @@ use super::quiet::FollowInputs;
 use super::recheck;
 use super::test_files;
 use super::yield_couplings;
+use super::yield_path;
+use super::yield_path::PathYield;
 use super::yields;
 use crate::applied_tickets::AppliedTickets;
 use crate::binding;
@@ -45,6 +47,7 @@ use crate::finding_source::TreeBlobs;
 use crate::finding_source::TreeFile;
 use crate::footprint::NameSearch;
 use crate::footprint::ReservationRequest;
+use crate::footprint::TicketReservation;
 use crate::ledger_read;
 use crate::ledger_read::FindingEdit;
 use crate::ledger_read::FindingLookup;
@@ -73,6 +76,12 @@ pub(super) struct AppliedEdit {
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    YieldProof {
+        id:          String,
+        proposal:    yield_path::ProposalYield,
+        reservation: Value,
+        word_class:  NameWordClass,
+    },
     ProofRows {
         groups:  Vec<ProofRows>,
         request: Box<Request>,
@@ -292,7 +301,31 @@ fn decide(
         if action != "checkpoint" {
             return Err("ticket action does not match read operation".into());
         }
-        return read_inputs(proof_connection(groups)?, repo, action, *request);
+        let db = proof_connection(groups)?;
+        if let Request::YieldProof {
+            id,
+            proposal,
+            mut reservation,
+            word_class,
+        } = *request
+        {
+            let mut source = FindingSource::open(repo)?;
+            let mut reply = yields::check_couplings(&db, &mut source, &id, proposal)?;
+            if let Some(error) = reservation["error"].as_str() {
+                return Err(error.to_owned().into());
+            }
+            if let Some(input) = reservation.as_object_mut().and_then(|row| row.remove("search")) {
+                let result = TicketReservation::complete_with_source(&mut source, input, word_class)?;
+                if let Some(plan) = result.get("plan") {
+                    reply["candidate"] = plan.clone();
+                } else {
+                    reservation["refused"] = result["refused"].clone();
+                }
+            }
+            reply["reservation"] = reservation;
+            return Ok(reply);
+        }
+        return read_inputs(db, repo, action, *request);
     }
     if let Request::BuildProof { inputs } = request {
         if action != "checkpoint" {
@@ -436,18 +469,24 @@ fn read_inputs(
                 reservation,
             },
         ) => {
-            let mut reply = yields::path(&tx, repo, &id, &path)?;
+            let path = TicketReservation::relative(&path)?;
+            let mut reply = match yield_path::select(&tx, &id, path.clone())? {
+                PathYield::Local(reply) => reply,
+                PathYield::Proposal(proposal) => {
+                    yields::check_couplings(&tx, &mut FindingSource::open(repo)?, &id, proposal)?
+                },
+            };
             if let Some(word_class) = reservation
                 && reply["status"] == "ready"
             {
                 reply["reservation"] = ReservationRequest::after_yield(
                     &tx,
-                    repo,
                     id,
-                    &path,
+                    path,
                     serde_json::from_value(reply["freed"].clone())?,
                     word_class,
-                )?;
+                )?
+                .read(&tx, repo)?;
             }
             reply
         },
