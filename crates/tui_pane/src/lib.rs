@@ -57,7 +57,7 @@ mod shell_command;
 mod shimmer_text;
 mod source_file_measurements;
 mod streaming_text_selection;
-#[cfg(any(test, feature = "contrast-test"))]
+#[cfg(any(test, feature = "contrast-test", feature = "census-test"))]
 mod support;
 mod table_cell;
 mod table_footer_layout;
@@ -591,6 +591,9 @@ pub use streaming_text_selection::OutputSelection;
 pub use streaming_text_selection::OutputSelectionRange;
 pub use streaming_text_selection::StreamingTextSelection;
 pub use streaming_text_selection::VisualSelectionSource;
+#[cfg(feature = "census-test")]
+#[doc(hidden)]
+pub use support::StdinEchoExecutable;
 #[cfg(feature = "contrast-test")]
 pub use support::contrast::covered_contrast_ratio;
 pub use table_cell::CellAlignment;

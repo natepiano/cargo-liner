@@ -9,8 +9,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- The Bash post hook compares worktree fingerprints and skips paths that edit checks authorized. A worktree marker alone cannot select a session reservation (List 5866).
-
 - Refused `check` and `claim` requests append an `overlap_refused` journal
   record naming the requester, the refused paths and each overlapping holder.
   Recording is best effort and leaves the blocked envelope unchanged if the
@@ -120,7 +118,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- The Bash hook excludes incoming HEAD moves from commit attribution. It checks HEAD again under the ledger lock before it claims paths (List 5866).
+- The Bash post hook saves the contents of dirty files after each call. The next call removes unchanged files from the comparison, so a Bash read does not claim or widen a reservation over them. Without a saved comparison, the hook uses the earlier drift comparison (List 5866).
 
 - `release` names an unavailable holder worktree and recommends object recovery only when Git confirms a missing object ID. When an absent holder lacks a clean recorded HEAD, `release` and `resolve --integrated-as` give recovery and retirement commands.
 
@@ -138,6 +136,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Every command that reads the repository trunk names the configuration file if the branch name is invalid.
 
 - Session mapping errors name the failed operation and the file. A failed replacement names the destination.
+
+- `resolve --rehome` no longer refuses when an unrelated checkout has no worktree identity. It still refuses when that checkout is at the recorded holder path or on the recorded holder branch, or when an identity file is not valid (List 5903). For a prunable worktree, `release` and `resolve --rehome` now check the identity in its Git directory. Both commands name each registration that prevents them from confirming that the holder is absent.
 
 - The nextest wrapper and template builder set `GIT_CONFIG_SYSTEM=/dev/null`. The in-process hook reader passes this path directly to gix because it blocks `GIT_` variables.
 

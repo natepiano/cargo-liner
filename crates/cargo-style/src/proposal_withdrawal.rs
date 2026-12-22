@@ -180,11 +180,11 @@ mod tests {
     use std::error::Error;
     use std::fs;
 
-    use cargo_berth_test_support::fixture_tempdir;
     use rusqlite::Connection;
     use serde_json::json;
 
     use super::WithdrawalPlan;
+    use crate::test_process;
 
     const DECISION: &str = "---\nstatus: open\ntags: [proposal, style]\n\
         style_rule: names\nstyle_crate: demo\nstyle_rule_blob: pin\n---\n";
@@ -206,7 +206,7 @@ mod tests {
     #[test]
     fn plans_pending_withdrawals_and_recovers_after_the_ledger_write() -> Result<(), Box<dyn Error>>
     {
-        let directory = fixture_tempdir("cargo-style-proposal-withdrawal-");
+        let directory = test_process::private_directory("cargo-style-proposal-withdrawal-");
         let close = directory.path().join("close.md");
         let refresh = directory.path().join("refresh.md");
         let closed = directory.path().join("closed.md");

@@ -1,24 +1,22 @@
 //! Check the public version command with both invocation forms.
 
-use std::error::Error;
-use std::process::Stdio;
+#[path = "../src/child_wait.rs"]
+mod child_wait;
+#[path = "../src/test_process.rs"]
+#[expect(dead_code, reason = "This test uses only part of the process runner.")]
+mod test_process;
 
-use cargo_berth_test_support::FixtureCommand;
-use cargo_berth_test_support::TestProcessGroup;
+use std::error::Error;
+use std::process::Command;
+
+use test_process::output;
 
 #[test]
 fn version_names_the_package_and_protocol_with_both_invocation_forms() -> Result<(), Box<dyn Error>>
 {
     let mut outputs = Vec::new();
     for arguments in [vec!["--version"], vec!["style", "--version"]] {
-        let output = TestProcessGroup::spawn(
-            FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"))
-                .args(arguments)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped()),
-        )?
-        .wait_with_output()?;
+        let output = output(Command::new(env!("CARGO_BIN_EXE_cargo-style")).args(arguments))?;
         assert!(
             output.status.success(),
             "{}",

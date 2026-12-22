@@ -204,7 +204,7 @@ fn unaligned_idle_requests_discover_within_two_seconds() {
 fn a_shell_execing_cargo_enters_the_retained_discoverys_census()
 -> Result<(), Box<dyn std::error::Error>> {
     let directory = tempfile::tempdir()?;
-    let executable = census_test_support::StdinEchoExecutable::copy_to(directory.path(), "cargo")?;
+    let executable = tui_pane::StdinEchoExecutable::copy_to(directory.path(), "cargo")?;
     let mut child = std::process::Command::new("/bin/sh")
         .args([
             "-c",

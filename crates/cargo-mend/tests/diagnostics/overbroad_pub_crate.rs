@@ -1784,3 +1784,125 @@ pub_in_path = "permitted"
         assert_case(&reports[member]);
     }
 }
+
+#[test]
+fn feature_reexport_keeps_module_visible_after_fix() {
+    let temp = tempdir().expect("create re-export fixture");
+    let root = temp.path();
+    fs::create_dir_all(root.join("src/support")).expect("create support directory");
+    for (path, source) in [
+        (
+            "Cargo.toml",
+            r#"[package]
+name = "feature_reexport"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+default = ["census-test"]
+census-test = []
+"#,
+        ),
+        ("mend.toml", MODULE_IMPORT_FIXTURE_CONFIG),
+        (
+            "src/lib.rs",
+            "mod support;\n#[cfg(feature = \"census-test\")]\npub use support::echo::Echo;\n",
+        ),
+        (
+            "src/support/mod.rs",
+            "#[cfg(feature = \"census-test\")]\npub(crate) mod echo;\npub(crate) mod local;\n",
+        ),
+        ("src/support/echo.rs", "pub struct Echo;\n"),
+        ("src/support/local.rs", ""),
+    ] {
+        fs::write(root.join(path), source).expect("write re-export fixture");
+    }
+
+    let output = mend_command_for(&root.join("Cargo.toml"))
+        .args(["--fix", "--lib"])
+        .output()
+        .expect("fix re-export fixture");
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    let support = fs::read_to_string(root.join("src/support/mod.rs")).expect("read fixed modules");
+    assert!(support.contains("pub(crate) mod echo;"), "{support}");
+    assert!(
+        support.lines().any(|line| line == "mod local;"),
+        "{support}"
+    );
+    for features in ["--all-features", "--no-default-features"] {
+        let check = std::process::Command::new(env!("CARGO"))
+            .current_dir(root)
+            .args(["check", "--lib", features])
+            .output()
+            .expect("check fixed fixture");
+        assert!(
+            check.status.success(),
+            "{features}: {}",
+            String::from_utf8_lossy(&check.stderr)
+        );
+    }
+}
+
+#[test]
+fn reexports_follow_resolved_modules() {
+    let temp = tempdir().expect("create resolved import fixture");
+    let root = temp.path();
+    fs::create_dir(root.join("src")).expect("create source directory");
+    for (path, source) in [
+        (
+            "Cargo.toml",
+            "[package]\nname = \"resolved_imports\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        ),
+        ("mend.toml", MODULE_IMPORT_FIXTURE_CONFIG),
+        (
+            "src/support.rs",
+            r"fn echo() {}
+pub(crate) mod echo { pub struct Echo; }
+pub(crate) mod io {}
+pub(crate) mod glob { pub struct Glob; }
+pub(crate) mod empty {}
+pub(crate) mod generated { pub struct Generated; }
+",
+        ),
+        (
+            "src/lib.rs",
+            r"mod support;
+pub use support::echo::Echo;
+const _: () = {
+    use std as support;
+    pub use support::io::Read;
+    let _: Option<&dyn Read> = None;
+};
+pub(crate) use support::glob::*;
+pub use support::empty::{};
+macro_rules! expose {
+    () => { pub use $crate::support::generated::Generated; };
+}
+expose!();
+",
+        ),
+    ] {
+        fs::write(root.join(path), source).expect("write resolved import fixture");
+    }
+    let output = mend_command_for(&root.join("Cargo.toml"))
+        .args(["--json", "--lib"])
+        .output()
+        .expect("check resolved imports");
+    let report = report_from_mend_output(&output);
+    let narrowed: BTreeSet<_> = report
+        .findings
+        .iter()
+        .filter(|finding| {
+            finding.code == DiagnosticCode::OverbroadPubCrate
+                && finding.path.ends_with("src/support.rs")
+        })
+        .map(|finding| finding.line_start)
+        .collect();
+    // Only the local io module has no caller outside support.
+    assert_eq!(narrowed, BTreeSet::from([3]), "{report:#?}");
+}

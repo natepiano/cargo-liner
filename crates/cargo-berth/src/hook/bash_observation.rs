@@ -14,27 +14,16 @@ use std::time::SystemTime;
 use serde::Deserialize;
 use serde::Serialize;
 
-use crate::config::BerthConfig;
-use crate::config::Enrollment;
-use crate::drift;
-use crate::drift::BashChanges;
+use crate::drift::WorkingTreeFingerprint;
 use crate::git::RepositorySnapshot;
-use crate::git::WorktreeSettlement;
-use crate::ids::GitObjectId;
+use crate::ids::CoordinationRunId;
 use crate::ids::ReservationScopePath;
 use crate::scope::DeclaredReservationScopeSet;
 use crate::scope::PathCase;
 
-pub(super) enum Outcome {
-    Skipped,
-    Unchanged,
-    Changed(BashChanges),
-}
-
 #[derive(Deserialize, Serialize)]
 struct Observation {
-    head:   Option<GitObjectId>,
-    hooked: HashSet<ReservationScopePath>,
+    hooked: HashMap<ReservationScopePath, CoordinationRunId>,
     files:  Files,
 }
 
@@ -45,10 +34,13 @@ struct FileKey {
     size:     u64,
     modified: SystemTime,
     inode:    u64,
+    symlink:  bool,
+    changed:  (i64, i64),
 }
 
 #[derive(Deserialize, Serialize)]
 enum Content {
+    Unknown,
     Absent,
     Present { key: FileKey, blob: String },
 }
@@ -60,10 +52,15 @@ impl Content {
             Err(error) if error.kind() == ErrorKind::NotFound => return Some(Self::Absent),
             Err(_) => return None,
         };
+        if !metadata.is_file() && !metadata.is_symlink() {
+            return None;
+        }
         let key = FileKey {
             size:     metadata.len(),
             modified: metadata.modified().ok()?,
             inode:    metadata.ino(),
+            symlink:  metadata.is_symlink(),
+            changed:  (metadata.ctime(), metadata.ctime_nsec()),
         };
         if let Some(Self::Present { key: old, blob }) = previous
             && *old == key
@@ -73,15 +70,13 @@ impl Content {
                 blob: blob.clone(),
             });
         }
-        let bytes = if metadata.is_symlink() {
+        let bytes = if key.symlink {
             fs::read_link(path)
                 .ok()?
                 .into_os_string()
                 .into_encoded_bytes()
-        } else if metadata.is_file() {
-            fs::read(path).ok()?
         } else {
-            return None;
+            fs::read(path).ok()?
         };
         let blob = gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, &bytes)
             .ok()?
@@ -92,7 +87,13 @@ impl Content {
     fn same_content(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Absent, Self::Absent) => true,
-            (Self::Present { blob, .. }, Self::Present { blob: previous, .. }) => blob == previous,
+            (
+                Self::Present { key, blob },
+                Self::Present {
+                    key: old,
+                    blob: previous,
+                },
+            ) => key.symlink == old.symlink && blob == previous,
             _ => false,
         }
     }
@@ -114,7 +115,7 @@ impl Storage {
             .truncate(false)
             .open(path)
             .ok()?;
-        file.lock().ok()?;
+        file.try_lock().ok()?;
         Some(Self(file))
     }
 
@@ -128,8 +129,21 @@ impl Storage {
     }
 }
 
-/// A missing baseline already excludes every path from the next comparison.
-pub(crate) fn mark_hooked(repository: &RepositorySnapshot, scopes: DeclaredReservationScopeSet) {
+/// Let the next call retry a failed observation or claim.
+pub(crate) fn discard_baseline(directory: &Path) {
+    if let Ok(repository) = RepositorySnapshot::discover(directory)
+        && let Some(storage) = Storage::open(&repository, false)
+    {
+        let _ = storage.0.set_len(0);
+    }
+}
+
+/// Record a successful check until the next Bash observation.
+pub(crate) fn mark_hooked(
+    repository: &RepositorySnapshot,
+    scopes: DeclaredReservationScopeSet,
+    run: CoordinationRunId,
+) {
     let Some(mut storage) = Storage::open(repository, false) else {
         return;
     };
@@ -137,122 +151,69 @@ pub(crate) fn mark_hooked(repository: &RepositorySnapshot, scopes: DeclaredReser
         return;
     };
     let paths = scopes.into_exact_file_antichain(PathCase::Sensitive);
-    saved
-        .hooked
-        .extend(paths.as_slice().iter().map(|scope| scope.path.clone()));
+    saved.hooked.extend(
+        paths
+            .as_slice()
+            .iter()
+            .map(|scope| (scope.path.clone(), run)),
+    );
     let _ = storage.save(&saved);
 }
 
-pub(super) fn observe() -> Outcome {
-    let Ok(directory) = std::env::current_dir() else {
-        return Outcome::Skipped;
-    };
-    let Ok(repository) = RepositorySnapshot::discover(&directory) else {
-        return Outcome::Skipped;
-    };
-    let context = repository.context();
-    if matches!(
-        BerthConfig::read(&context.configuration_lookup()),
-        Ok(Enrollment::Unconfigured { .. })
-    ) || matches!(
-        WorktreeSettlement::observe(context.administrative_directory()),
-        WorktreeSettlement::GitOperationInProgress
-    ) {
-        return Outcome::Skipped;
-    }
-    compare(&repository).unwrap_or(Outcome::Skipped)
-}
-
-fn compare(repository: &RepositorySnapshot) -> Option<Outcome> {
+/// Publish the new baseline before excluding any paths from drift.
+pub(crate) fn unchanged_files(
+    repository: &RepositorySnapshot,
+    current: &WorkingTreeFingerprint,
+    checked_and_held: impl Fn(&ReservationScopePath, CoordinationRunId) -> bool,
+) -> Option<HashSet<ReservationScopePath>> {
     let mut storage = Storage::open(repository, true)?;
     let saved = storage.read();
-    let head = repository.head_object_id().ok().cloned();
-    let current = drift::bash_fingerprint(repository)?;
-    let mut files = Files::new();
-    let mut changed = Vec::new();
-    for path in current.tracked_paths.iter().chain(&current.untracked_paths) {
-        let previous = saved.as_ref().and_then(|before| before.files.get(path));
-        let content = Content::read(&repository.repository_root().join(path.as_str()), previous)?;
-        if saved
-            .as_ref()
-            .is_some_and(|before| !before.hooked.contains(path))
-            && !previous.is_some_and(|old| content.same_content(old))
-        {
-            changed.push(path.clone());
-        }
-        files.insert(path.clone(), content);
-    }
-    // Advance even if drift later refuses the write. The next caller must not inherit it.
-    let next = Observation {
-        head,
-        files,
-        hooked: HashSet::new(),
-    };
+    let next = snapshot(repository, current, saved.as_ref(), HashMap::new());
     storage.save(&next)?;
     let before = saved?;
-    let commits = if before.head == next.head {
-        changed.extend(
-            before
-                .files
-                .into_keys()
-                .filter(|path| !next.files.contains_key(path) && !before.hooked.contains(path)),
-        );
-        Vec::new()
-    } else {
-        bash_commits(repository, before.head.as_ref(), next.head.as_ref()).unwrap_or_default()
-    };
-    if changed.is_empty() && commits.is_empty() {
-        return Some(Outcome::Unchanged);
-    }
-    Some(Outcome::Changed(BashChanges {
-        head: next.head,
-        commits,
-        changed,
-        current,
-    }))
+    Some(
+        next.files
+            .into_iter()
+            .filter_map(|(path, content)| {
+                let same = before
+                    .files
+                    .get(&path)
+                    .is_some_and(|old| content.same_content(old));
+                let checked = before
+                    .hooked
+                    .get(&path)
+                    .is_some_and(|run| checked_and_held(&path, *run));
+                (same || checked).then_some(path)
+            })
+            .collect(),
+    )
 }
 
-// Require a continuous chain. A missing or expired entry cannot prove a commit.
-fn bash_commits(
+/// Direct drift can refresh an existing baseline after it publishes the drift fingerprint.
+pub(crate) fn refresh_baseline(repository: &RepositorySnapshot, current: &WorkingTreeFingerprint) {
+    let Some(mut storage) = Storage::open(repository, false) else {
+        return;
+    };
+    let Some(mut saved) = storage.read() else {
+        return;
+    };
+    let hooked = std::mem::take(&mut saved.hooked);
+    let next = snapshot(repository, current, Some(&saved), hooked);
+    let _ = storage.save(&next);
+}
+
+fn snapshot(
     repository: &RepositorySnapshot,
-    before: Option<&GitObjectId>,
-    now: Option<&GitObjectId>,
-) -> Option<Vec<GitObjectId>> {
-    let mut expected = now?.to_string();
-    let start = before.map_or_else(|| "0".repeat(expected.len()), ToString::to_string);
-    let log = fs::read(
-        repository
-            .context()
-            .administrative_directory()
-            .join("logs/HEAD"),
-    )
-    .ok()?;
-    let mut commits = Vec::new();
-    for line in log
-        .split(|byte| *byte == b'\n')
-        .rev()
-        .filter(|line| !line.is_empty())
-    {
-        let mut fields = line.splitn(3, |byte| *byte == b' ');
-        let old = std::str::from_utf8(fields.next()?).ok()?;
-        if fields.next()? != expected.as_bytes() {
-            return None;
-        }
-        let message = fields
-            .next()?
-            .splitn(2, |byte| *byte == b'\t')
-            .nth(1)
-            .unwrap_or_default();
-        if message.starts_with(b"commit:")
-            || message.starts_with(b"commit (amend):")
-            || message.starts_with(b"commit (initial):")
-        {
-            commits.push(expected.parse().ok()?);
-        }
-        if old == start {
-            return Some(commits);
-        }
-        old.clone_into(&mut expected);
+    current: &WorkingTreeFingerprint,
+    saved: Option<&Observation>,
+    hooked: HashMap<ReservationScopePath, CoordinationRunId>,
+) -> Observation {
+    let mut files = Files::new();
+    for path in current.tracked_paths.iter().chain(&current.untracked_paths) {
+        let previous = saved.and_then(|before| before.files.get(path));
+        let content = Content::read(&repository.repository_root().join(path.as_str()), previous)
+            .unwrap_or(Content::Unknown);
+        files.insert(path.clone(), content);
     }
-    None
+    Observation { hooked, files }
 }

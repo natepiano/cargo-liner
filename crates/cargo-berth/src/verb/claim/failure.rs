@@ -62,7 +62,6 @@ pub(super) enum ClaimRejection {
 
 #[derive(Debug)]
 pub(crate) enum ClaimError {
-    BashHeadChanged,
     FullReconciliationRequired(PathBuf),
     CapacityRecovery(Box<ReconcileError>),
     InvalidTarget(TargetRefusal),
@@ -96,7 +95,6 @@ pub(crate) enum ClaimError {
 impl Display for ClaimError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
-            Self::BashHeadChanged => formatter.write_str("HEAD changed during the Bash claim"),
             Self::FullReconciliationRequired(root) => {
                 write!(
                     formatter,

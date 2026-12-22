@@ -69,8 +69,8 @@ use crate::reservation::RetainedReservationSet;
 use crate::reservation::RewrittenIntegrationTrunkCommit;
 use crate::reservation::WorktreeRecoveryReason;
 use crate::session::SessionIdentityMappingPublication;
-use crate::worktree::HolderIdentityPresence;
 use crate::worktree::WorktreeRegistry;
+use crate::worktree::liveness::ReservationHolderPresence;
 use crate::worktree::liveness::WorktreeRegistryError;
 
 /// A parsed resolution request whose variant contains exactly its required evidence.
@@ -711,8 +711,11 @@ fn validate_absent_holder_integration(
                         RecordedWorkHead::Unverified
                     )
                     && matches!(
-                        registry.release_holder_presence(reservation),
-                        HolderIdentityPresence::Absent
+                        registry.reservation_holder_presence(
+                            holder_observation.context().common_git_directory(),
+                            reservation,
+                        ),
+                        ReservationHolderPresence::Absent
                     )
                 {
                     RecoveryRejection::AbsentHolderWithoutCleanHead(
@@ -935,7 +938,7 @@ fn rewritten_integration_operation(
     ))
 }
 
-/// Validate the recorded path and search every registration before changing its holder.
+/// Check the recorded path and the reservation holder before rehome.
 fn validate_recreated_holder(
     repository_root: &Path,
     reservation: &Reservation,
@@ -947,16 +950,21 @@ fn validate_recreated_holder(
         ));
     }
     let context = WorktreeContext::discover(repository_root).map_err(RecoveryRejection::Ledger)?;
-    let registry = WorktreeRegistry::read(&RepositorySnapshot::new(context))
-        .map_err(RecoveryRejection::Registry)?;
-    match registry.holder_identity_presence(reservation.actor().worktree) {
-        HolderIdentityPresence::Live => Err(RecoveryRejection::OldHolderStillLive(
+    let snapshot = RepositorySnapshot::new(context);
+    let registry = WorktreeRegistry::read(&snapshot).map_err(RecoveryRejection::Registry)?;
+    match registry
+        .reservation_holder_presence(snapshot.context().common_git_directory(), reservation)
+    {
+        ReservationHolderPresence::Live => Err(RecoveryRejection::OldHolderStillLive(
             reservation.actor().worktree,
         )),
-        HolderIdentityPresence::Unverifiable => Err(RecoveryRejection::OldHolderUnverifiable(
-            reservation.actor().worktree,
-        )),
-        HolderIdentityPresence::Absent => Ok(()),
+        ReservationHolderPresence::Unverifiable(blockers) => {
+            Err(RecoveryRejection::OldHolderUnverifiable {
+                holder: reservation.actor().worktree,
+                blockers,
+            })
+        },
+        ReservationHolderPresence::Absent => Ok(()),
     }
 }
 
@@ -1206,7 +1214,10 @@ enum RecoveryRejection {
     SameWorktreeRecovery,
     RecoveryPathMismatch(CanonicalWorktreeRoot),
     OldHolderStillLive(WorktreeId),
-    OldHolderUnverifiable(WorktreeId),
+    OldHolderUnverifiable {
+        holder:   WorktreeId,
+        blockers: String,
+    },
     Registry(WorktreeRegistryError),
     Ledger(LedgerError),
     UnreachableIntegrationEvidence {
@@ -1324,8 +1335,8 @@ impl RecoveryRejection {
             Self::OldHolderStillLive(holder) => format!(
                 "Cannot rehome reservation {reservation} because old holder identity {holder} is still live. Run `git worktree list` to find its current worktree."
             ),
-            Self::OldHolderUnverifiable(holder) => format!(
-                "Cannot rehome reservation {reservation} because cargo-berth could not verify holder identity {holder}. Repair the worktree registration. Run `git worktree list` to verify it."
+            Self::OldHolderUnverifiable { holder, blockers } => format!(
+                "Cannot rehome reservation {reservation} because cargo-berth could not verify holder identity {holder}. {blockers}"
             ),
             Self::Registry(error) => {
                 format!(
@@ -1472,9 +1483,14 @@ mod tests {
                 ),
             ),
             (
-                RecoveryRejection::OldHolderUnverifiable(holder),
+                RecoveryRejection::OldHolderUnverifiable {
+                    holder,
+                    blockers:
+                        "/git/worktrees/a (worktree /a): cannot read the cargo-berth identity."
+                            .to_owned(),
+                },
                 format!(
-                    "Cannot rehome reservation {reservation} because cargo-berth could not verify holder identity {holder}. Repair the worktree registration. Run `git worktree list` to verify it."
+                    "Cannot rehome reservation {reservation} because cargo-berth could not verify holder identity {holder}. /git/worktrees/a (worktree /a): cannot read the cargo-berth identity."
                 ),
             ),
             (
