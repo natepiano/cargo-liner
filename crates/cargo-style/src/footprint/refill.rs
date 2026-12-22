@@ -474,6 +474,19 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
             let [original, current, active, retained]: [bool; 4] = serde_json::from_str(request)?;
             Ok(json!(original && current && active && retained))
         },
+        "decide-search-roots" => {
+            let [paths]: [Vec<String>; 1] = serde_json::from_str(request)?;
+            let mut roots = BTreeSet::new();
+            for path in paths {
+                if path.ends_with(".rs") {
+                    roots.insert(".".to_owned());
+                    for (index, _) in path.match_indices('/') {
+                        roots.insert(path[..index].to_owned());
+                    }
+                }
+            }
+            Ok(json!(roots))
+        },
         "decide-search-maintain" => {
             let (enabled, locked, depth): (bool, bool, usize) = serde_json::from_str(request)?;
             Ok(json!(enabled && !locked && depth == 0))
