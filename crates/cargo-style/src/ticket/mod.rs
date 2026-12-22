@@ -52,15 +52,12 @@ pub(crate) struct ReaderRequirements {
 
 impl ReaderRequirements {
     pub(crate) fn check(&self) -> Result<(), String> {
+        let number = |part: &str| part.parse::<u64>().map_err(|error| error.to_string());
         let version = [
-            env!("CARGO_PKG_VERSION_MAJOR"),
-            env!("CARGO_PKG_VERSION_MINOR"),
-            env!("CARGO_PKG_VERSION_PATCH"),
-        ]
-        .map(|part| {
-            part.parse::<u64>()
-                .expect("Cargo supplies numeric version parts")
-        });
+            number(env!("CARGO_PKG_VERSION_MAJOR"))?,
+            number(env!("CARGO_PKG_VERSION_MINOR"))?,
+            number(env!("CARGO_PKG_VERSION_PATCH"))?,
+        ];
         if self.protocol != PROTOCOL_VERSION || self.ticket != store::PROTOCOL {
             return Err("cargo-style protocol mismatch".into());
         }
