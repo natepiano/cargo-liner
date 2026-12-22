@@ -19,6 +19,7 @@ use super::store::WriteError;
 
 pub(super) fn decide(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     match action {
+        name if name.starts_with("decide-rule-") => super::schema::decide(db, name, request),
         "decide-publication" => super::publication_check::read(db, request),
         "decide-history" => super::history::decide(db, request),
         "decide-build-inputs" => super::build_inputs::read(db, request),
