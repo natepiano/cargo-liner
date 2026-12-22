@@ -56,10 +56,14 @@ enum Request {
         end:    String,
         path:   String,
     },
+    Restamp(String, String),
     Carry {
         base:      String,
         end:       String,
-        judgments: Vec<Candidate>,
+        judgments: Vec<Latest>,
+        removals:  Vec<(i64, String, String, String, String)>,
+        state:     String,
+        kind:      String,
     },
 }
 
@@ -71,6 +75,16 @@ enum StyleTip {
 }
 
 #[derive(Deserialize)]
+struct Latest {
+    id:       i64,
+    rule:     String,
+    path:     String,
+    commit:   String,
+    verdict:  String,
+    declared: String,
+    reads:    Option<Vec<String>>,
+}
+
 struct Candidate {
     id:       i64,
     commit:   String,
@@ -290,11 +304,51 @@ fn read(db: &Connection, repo: &str, request: Request) -> Result<Value, Failure>
             }
             Ok(json!(String::from_utf8_lossy(&prior).trim()))
         },
+        Request::Restamp(base, end) => Ok(json!(
+            !base.is_empty() && history.check_ancestor(&base, &end)?
+        )),
         Request::Carry {
             base,
             end,
             judgments,
-        } => history.carry(&base, &end, judgments),
+            removals,
+            state,
+            kind,
+        } => {
+            let mut boundaries = HashMap::<_, Vec<String>>::new();
+            for (_, _, rule, path, commit) in removals {
+                boundaries.entry((rule, path)).or_default().push(commit);
+            }
+            let mut candidates = Vec::new();
+            for row in &judgments {
+                if row.verdict == "removed" || row.commit == end {
+                    continue;
+                }
+                let mut paths = vec![row.path.clone()];
+                if let Some(reads) = &row.reads {
+                    paths.extend_from_slice(reads);
+                }
+                candidates.push(Candidate {
+                    id: row.id,
+                    commit: row.commit.clone(),
+                    paths,
+                    removals: boundaries
+                        .remove(&(row.rule.clone(), row.path.clone()))
+                        .unwrap_or_default(),
+                });
+            }
+            let selected: HashSet<i64> = history
+                .carry(&base, &end, candidates)?
+                .into_iter()
+                .collect();
+            let inputs=judgments.iter().filter(|row|selected.contains(&row.id)).map(|row|
+                json!({"id":row.id,"rule":row.rule,"path":row.path,"file":row.declared=="file","reads":row.reads})
+            ).collect::<Vec<_>>();
+            Ok(json!([
+                inputs,
+                state == "assigned" && matches!(kind.as_str(), "read" | "listed")
+            ]))
+        },
     }
 }
 
@@ -444,9 +498,9 @@ impl History<'_> {
         base: &str,
         end: &str,
         judgments: Vec<Candidate>,
-    ) -> Result<Value, Failure> {
+    ) -> Result<Vec<i64>, Failure> {
         if judgments.is_empty() {
-            return Ok(json!([]));
+            return Ok(Vec::new());
         }
         let boundary = self.load(end, base)?;
         let mut own = HashSet::new();
@@ -492,7 +546,7 @@ impl History<'_> {
                 self.select(&own, end, commit, &rows, &mut carried)?;
             }
         }
-        Ok(json!(carried))
+        Ok(carried)
     }
 
     fn reaches(&self, commit: &str, ancestor: &str) -> Result<bool, Failure> {
