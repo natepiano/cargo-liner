@@ -19,6 +19,7 @@ pub(super) enum Request {
     Require(String, Vec<(String, String)>),
     Latest(String),
     Removals(Vec<[String; 2]>),
+    BindingStart(String, Vec<String>),
     Bindings(Vec<String>),
 }
 
@@ -135,16 +136,36 @@ impl Request {
                     (SELECT value->>0,value->>1 FROM json_each(?))"#,
                 &serde_json::to_string(&cells)?,
             ),
-            Self::Bindings(paths) => rows(
-                db,
-                r#"
-                SELECT json_array(j.path,j.id,j.rule,j.rule_blob,j.input_fingerprint,j."commit",j.verdict,
-                                  j.input_scope,j.declared_scope,j.read_files,j.ticket)
+            Self::BindingStart(base, ids) => Ok(json!(!base.is_empty() && !ids.is_empty())),
+            Self::Bindings(paths) => {
+                let paths = serde_json::to_string(&paths)?;
+                let judgments = rows(
+                    db,
+                    r#"
+                SELECT json_array(j.path,j.rule,
+                    json_object('id',j.id,'ticket',j.ticket,'recorded_at',j.recorded_at,'pin',j.rule_blob,
+                                'commit',j."commit",'fingerprint',j.input_fingerprint,'scope',j.input_scope,
+                                'declared',j.declared_scope,'reads',json(j.read_files),'verdict',j.verdict),
+                    (SELECT json_group_array(d."commit") FROM active_judgments d
+                     WHERE d.rule=j.rule AND d.path=j.path AND d.verdict='removed'))
                 FROM active_judgments j WHERE j.path IN (SELECT value FROM json_each(?)) AND j.id=(
                     SELECT id FROM active_judgments WHERE rule=j.rule AND path=j.path
                     ORDER BY recorded_at DESC,id DESC LIMIT 1) ORDER BY j.id"#,
-                &serde_json::to_string(&paths)?,
-            ),
+                    &paths,
+                )?;
+                let findings = rows(
+                    db,
+                    r#"
+                SELECT json_array(h.rule,json_object('id',h.finding_id,'path',h.path,'line',h.line,'text',h.text,
+                    'pin',h.rule_blob,'followed',h.followed_at,'anchor',h.anchor_commit,
+                    'checkpoint',coalesce(t.checkpoint,''),'base',coalesce(t.base,''),'rows',json_array()))
+                FROM held_findings h LEFT JOIN tickets t ON t.id=h.ticket
+                WHERE h.state IN ('unfiled','filed') AND h.path IN (SELECT value FROM json_each(?))
+                ORDER BY h.created_at,h.finding_id"#,
+                    &paths,
+                )?;
+                Ok(json!([judgments, findings]))
+            },
         }
     }
 }
