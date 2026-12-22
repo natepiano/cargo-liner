@@ -1,4 +1,4 @@
-//! Save reservation progress. The caller runs Berth and checks phase ownership.
+//! Save reservation progress. The caller supplies staff and phase facts and runs Berth.
 
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
@@ -90,6 +90,44 @@ fn rows(db: &Connection, sql: &str, id: &str) -> Result<Value, WriteError> {
 
 pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value, WriteError> {
     match action {
+        "decide-claim-owner" => {
+            let [id, owner]: [String; 2] = serde_json::from_str(input)?;
+            let unit = db
+                .query_row("SELECT unit FROM tickets WHERE id=?", [&id], |row| {
+                    row.get::<_, String>(0)
+                })
+                .optional()?
+                .ok_or_else(|| Refused(format!("unknown ticket {id}")))?;
+            if unit != owner {
+                return Err(Refused(format!("ticket {id} belongs to another unit")));
+            }
+            Ok(Value::Null)
+        },
+        "decide-claim-repository" => {
+            let [id, root, repo]: [String; 3] = serde_json::from_str(input)?;
+            if root != repo {
+                return Err(Refused(format!(
+                    "ticket {id}: Berth claim needs a worktree in this repository"
+                )));
+            }
+            Ok(Value::Null)
+        },
+        "decide-claim-branch" => {
+            let (branch, refs): (String, Vec<(String, String)>) = serde_json::from_str(input)?;
+            let path = refs
+                .into_iter()
+                .find(|(name, path)| *name == branch && !path.is_empty());
+            Ok(json!(path.map(|(_, path)| path)))
+        },
+        "decide-claim-staff-tree" => {
+            let (legacy, present, removed): (bool, String, String) = serde_json::from_str(input)?;
+            Ok(json!(if legacy && present.is_empty() {
+                removed
+            } else {
+                present
+            }))
+        },
+        name if name.starts_with("decide-claim-drop-") => drop_phase(name, input),
         "decide-claim-reference" => {
             let [id]: [String; 1] = serde_json::from_str(input)?;
             let reference = db.query_row(
@@ -277,5 +315,99 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
             Ok(json!([worktree, unit, claims]))
         },
         _ => Err(Refused("unknown claim decision".into())),
+    }
+}
+
+fn drop_phase(action: &str, input: &str) -> Result<Value, WriteError> {
+    match action {
+        "decide-claim-drop-queue" => {
+            let [branch]: [String; 1] = serde_json::from_str(input)?;
+            Ok(json!(!branch.is_empty()))
+        },
+        "decide-claim-drop-runs" => {
+            let (saved, pending, phase, mut runs): (String, String, String, Vec<String>) =
+                serde_json::from_str(input)?;
+            if !saved.is_empty() {
+                runs.push(saved);
+            }
+            let retry = (!phase.is_empty()).then_some((pending, phase));
+            Ok(json!([runs, retry]))
+        },
+        "decide-claim-drop-checkpoint" => {
+            let [session, phase]: [String; 2] = serde_json::from_str(input)?;
+            Ok(json!([
+                !session.is_empty() && !phase.is_empty(),
+                !session.is_empty() || !phase.is_empty()
+            ]))
+        },
+        "decide-claim-drop-phases" => {
+            let (id, unit, run, owner, phases, retry): (
+                String,
+                String,
+                String,
+                Value,
+                Vec<Value>,
+                Option<String>,
+            ) = serde_json::from_str(input)?;
+            if let Some(phase) = retry {
+                if owner != unit
+                    || phases
+                        .iter()
+                        .any(|row| row["id"] == phase && row["title"] != id)
+                {
+                    return Err(Refused(format!(
+                        "ticket {id}: cannot confirm the owner of phase {phase} in {run}"
+                    )));
+                }
+                return Ok(Value::Null);
+            }
+            if owner != unit {
+                return Err(Refused(format!(
+                    "ticket {id}: cannot confirm the phase owner in {run}"
+                )));
+            }
+            // Preserve recorder order. Earlier drops must survive a later malformed phase.
+            let ids = phases
+                .iter()
+                .filter(|row| row["title"] == id)
+                .map(|row| row["id"].as_str().unwrap_or_default())
+                .collect::<Vec<_>>();
+            Ok(json!(ids))
+        },
+        "decide-claim-drop-id" => {
+            let [id, run, phase]: [String; 3] = serde_json::from_str(input)?;
+            if phase.is_empty() {
+                return Err(Refused(format!("ticket {id}: missing phase ID in {run}")));
+            }
+            Ok(json!(phase))
+        },
+        "decide-claim-drop-recover" => {
+            let (claim, saved): (Option<String>, Vec<(String, String)>) =
+                serde_json::from_str(input)?;
+            Ok(json!(claim.filter(|name| {
+                !name.is_empty()
+                    && !saved
+                        .iter()
+                        .any(|(id, folder)| id == name && !folder.is_empty())
+            })))
+        },
+        "decide-claim-drop-open" => {
+            let (id, directory, name, phases): (String, String, String, Vec<String>) =
+                serde_json::from_str(input)?;
+            if phases.contains(&name) {
+                return Err(Refused(format!(
+                    "ticket {id}: phase {directory} is still open"
+                )));
+            }
+            Ok(Value::Null)
+        },
+        "decide-claim-drop-release" => {
+            let (held, line): (bool, String) = serde_json::from_str(input)?;
+            if held {
+                return Err(Refused(format!("{line}. Retry ticket drop.")));
+            }
+            Ok(Value::Null)
+        },
+        _ => Err(Refused("unknown phase drop decision".into())),
     }
 }
