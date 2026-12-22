@@ -70,11 +70,11 @@ struct Entry {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Release {
-    id:      String,
-    entries: Vec<Entry>,
+    id:             String,
+    entries:        Vec<Entry>,
     #[serde(default)]
     keep_decisions: bool,
-    policy:  Option<PathBuf>,
+    policy:         Option<PathBuf>,
 }
 
 impl Release {

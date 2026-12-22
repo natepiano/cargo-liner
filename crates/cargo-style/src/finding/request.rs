@@ -555,9 +555,12 @@ pub(crate) fn eligible_filing_sites(
 
 impl RuleFindingReader {
     pub(crate) fn prepare_endpoints(
-        &mut self, source: &mut FindingSource<'_>, tip: &str,
+        &mut self,
+        source: &mut FindingSource<'_>,
+        tip: &str,
     ) -> Result<serde_json::Value, DeclarationFailure> {
-        self.declarations.prepare_endpoints(source, &mut self.relocation, tip)
+        self.declarations
+            .prepare_endpoints(source, &mut self.relocation, tip)
     }
 
     pub(crate) fn new(
@@ -632,7 +635,8 @@ impl RuleFindingReader {
         let finding = &held.finding.anchor;
         let anchor = Self::prove_anchor(finding, source)?;
         let (site, site_reads) = crate::declaration_reading::refill::site(|| {
-            self.site.prove(source, &synced, finding, &anchor, &held.site)
+            self.site
+                .prove(source, &synced, finding, &anchor, &held.site)
         });
         let original_site = site?;
         let read = match &anchor {
@@ -689,10 +693,12 @@ impl RuleFindingReader {
                     }
                 },
             })?;
-        if matches!(declaration.declaration, crate::declaration_reading::DeclarationOutcome::FindingSite
-            | crate::declaration_reading::DeclarationOutcome::InPlace
-            | crate::declaration_reading::DeclarationOutcome::NotRead)
-        {
+        if matches!(
+            declaration.declaration,
+            crate::declaration_reading::DeclarationOutcome::FindingSite
+                | crate::declaration_reading::DeclarationOutcome::InPlace
+                | crate::declaration_reading::DeclarationOutcome::NotRead
+        ) {
             crate::declaration_reading::refill::include_site(site_reads);
         }
         let answers = RuleFindingAnswers {

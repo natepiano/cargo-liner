@@ -33,8 +33,14 @@ impl Evidence {
         match self {
             Self::Revision => ("ledger_revision", "id,revision"),
             Self::Sync => ("sync", "id,tip,style_branch"),
-            Self::Findings => ("held_findings", "finding_id,path,line,text,kind,before,after,rule,rule_blob,ticket,build_ticket,state,proposal,anchor_commit,followed_at,followed_from,followed_from_line,followed_from_commit,created_at,updated_at,withdrawn_by,duplicate_of,declaration_gone_at"),
-            Self::Tickets => ("tickets", "id,kind,state,base,branch,checkpoint,rules,finding_ids,files,proposal"),
+            Self::Findings => (
+                "held_findings",
+                "finding_id,path,line,text,kind,before,after,rule,rule_blob,ticket,build_ticket,state,proposal,anchor_commit,followed_at,followed_from,followed_from_line,followed_from_commit,created_at,updated_at,withdrawn_by,duplicate_of,declaration_gone_at",
+            ),
+            Self::Tickets => (
+                "tickets",
+                "id,kind,state,base,branch,checkpoint,rules,finding_ids,files,proposal",
+            ),
             Self::Companions => ("bulk_workspace_tickets", "ticket,batch"),
             Self::Needs => ("finding_needs", "finding_id,path"),
             Self::Refusals => ("bulk_refusals", "ticket,finding_id,reason,at"),
@@ -42,7 +48,10 @@ impl Evidence {
             Self::Proposals => ("ticket_proposals", "ticket,proposal"),
             Self::RuleWithdrawals => ("rule_body_withdrawals", "finding_id,rule_blob"),
             Self::FoldWithdrawals => ("fold_withdrawals", "finding_id,unfolded_at"),
-            Self::Judgments => ("active_judgments", "id,rule,path,ticket,recorded_at,rule_blob,input_fingerprint,\"commit\",verdict,input_scope,declared_scope,read_files"),
+            Self::Judgments => (
+                "active_judgments",
+                "id,rule,path,ticket,recorded_at,rule_blob,input_fingerprint,\"commit\",verdict,input_scope,declared_scope,read_files",
+            ),
         }
     }
 }
@@ -51,10 +60,14 @@ impl Evidence {
 #[derive(Serialize, Deserialize)]
 pub(super) struct ProofRows {
     pub(super) evidence: Evidence,
-    pub(super) rows: String,
+    pub(super) rows:     String,
 }
 
-pub(super) fn share(db: &Connection, mut ids: Vec<String>, revision: u64) -> Result<Value, Box<dyn Error>> {
+pub(super) fn share(
+    db: &Connection,
+    mut ids: Vec<String>,
+    revision: u64,
+) -> Result<Value, Box<dyn Error>> {
     ids.sort();
     ids.dedup();
     let members = serde_json::to_string(&ids)?;
@@ -76,7 +89,5 @@ pub(super) fn share(db: &Connection, mut ids: Vec<String>, revision: u64) -> Res
             "workspace proof requires one rule, base, branch and checkpoint on same-family names or values proposal tickets",
         )?,
     };
-    Ok(
-        json!({"revision":revision,"members":ids,"status":if matching{"matching"}else{"ready"}}),
-    )
+    Ok(json!({"revision":revision,"members":ids,"status":if matching{"matching"}else{"ready"}}))
 }

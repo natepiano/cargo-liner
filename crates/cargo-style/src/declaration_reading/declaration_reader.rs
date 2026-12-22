@@ -127,12 +127,16 @@ impl DeclarationReader {
                 built::read_renames(std::slice::from_ref(row), source, declarations)
             });
             let items = result.map_err(|failure| DeclarationFailure::Built {
-                id: failure.id, path: failure.path, tip: tip.to_owned(), source: Box::new(failure.source),
+                id:     failure.id,
+                path:   failure.path,
+                tip:    tip.to_owned(),
+                source: Box::new(failure.source),
             })?;
             endpoints.insert(row.id.clone(), super::refill::endpoints(reads, &items));
             renames.extend(items);
         }
-        self.renames.get_or_init(|| (renames, CapturedReads::Unknown));
+        self.renames
+            .get_or_init(|| (renames, CapturedReads::Unknown));
         Ok(serde_json::Value::Object(endpoints))
     }
 
@@ -330,7 +334,9 @@ fn read_renames<'r>(
         return Ok(read);
     }
     let (declarations, _) = relocation.source_readers();
-    let (read, reads) = tip_reads::capture(|| super::refill::separate(|| built::read_renames(rows, source, declarations)));
+    let (read, reads) = tip_reads::capture(|| {
+        super::refill::separate(|| built::read_renames(rows, source, declarations))
+    });
     let read = read.map_err(Stop::Built)?;
     Ok(&renames.get_or_init(|| (read, reads)).0)
 }

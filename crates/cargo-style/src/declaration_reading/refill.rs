@@ -21,19 +21,19 @@ use crate::site_ledger::ReadScope;
 
 #[derive(Default)]
 pub(crate) struct Dependencies {
-    objects: BTreeSet<String>,
-    trees: BTreeSet<String>,
-    metadata: BTreeMap<String, String>,
-    searches: BTreeSet<(String, String)>,
-    ancestry: BTreeMap<String, bool>,
-    approvals: Vec<(String, bool)>,
-    explicit: BTreeSet<String>,
-    scope: Value,
+    objects:       BTreeSet<String>,
+    trees:         BTreeSet<String>,
+    metadata:      BTreeMap<String, String>,
+    searches:      BTreeSet<(String, String)>,
+    ancestry:      BTreeMap<String, bool>,
+    approvals:     Vec<(String, bool)>,
+    explicit:      BTreeSet<String>,
+    scope:         Value,
     complex_trait: bool,
 }
 
 struct Recording {
-    tip: String,
+    tip:   String,
     reads: Dependencies,
 }
 
@@ -51,7 +51,7 @@ fn record(add: impl FnOnce(&mut Dependencies, &str)) {
 
 pub(crate) fn capture<T>(tip: &str, read: impl FnOnce() -> T) -> (T, Dependencies) {
     let previous = CURRENT.replace(Some(Recording {
-        tip: tip.to_owned(),
+        tip:   tip.to_owned(),
         reads: Dependencies::default(),
     }));
     let result = read();
@@ -116,9 +116,7 @@ pub(crate) fn context(commit: &str, path: &str, scope: InputScope, files: &ReadS
     });
 }
 
-pub(crate) fn complex_trait() {
-    record(|reads, _| reads.complex_trait = true);
-}
+pub(crate) fn complex_trait() { record(|reads, _| reads.complex_trait = true); }
 
 // The site proof precedes relocation in the reader. Only a site outcome uses its inputs.
 pub(crate) fn site<T>(read: impl FnOnce() -> T) -> (T, Dependencies) {

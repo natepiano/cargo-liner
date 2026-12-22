@@ -185,7 +185,9 @@ impl LintStates {
             .iter()
             .flat_map(|run| {
                 run.paths.keys().filter_map(|rule| {
-                    run.pins.get(rule).map(|pin| (rule.clone(), vec![pin.clone()]))
+                    run.pins
+                        .get(rule)
+                        .map(|pin| (rule.clone(), vec![pin.clone()]))
                 })
             })
             .collect();

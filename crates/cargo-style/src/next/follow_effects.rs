@@ -38,12 +38,15 @@ pub(super) fn effects(db: &Connection, changes: Vec<(usize, Change)>) -> rusqlit
              JOIN held_findings h ON h.finding_id=json_extract(m.value,'$.identity')
              LEFT JOIN tickets t ON t.id=h.build_ticket
              WHERE h.build_ticket!='' AND (t.state IN ('assigned','checkpointed') OR t.id IS NULL)
-             ORDER BY h.build_ticket")?;
+             ORDER BY h.build_ticket",
+        )?;
         let mut affected = statement.query([json!(moves).to_string()])?;
         while let Some(row) = affected.next()? {
             reservations.push(row.get::<_, String>(0)?);
         }
     }
-    Ok(json!({"changed":changed,"renamed":renamed,"reservations":reservations,
-              "moves":moves,"renames":renames,"removals":removals}))
+    Ok(
+        json!({"changed":changed,"renamed":renamed,"reservations":reservations,
+              "moves":moves,"renames":renames,"removals":removals}),
+    )
 }

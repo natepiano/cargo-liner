@@ -206,9 +206,15 @@ impl Branches<'_, '_> {
         {
             return Ok(removed(declaration, file, OutsideEvidence::None));
         }
-        let proof = reader.prove_relocated(
-            self.source, self.relocation, self.tip_commit, &self.finding.anchor, original,
-        ).map_err(Stop::Outside)?;
+        let proof = reader
+            .prove_relocated(
+                self.source,
+                self.relocation,
+                self.tip_commit,
+                &self.finding.anchor,
+                original,
+            )
+            .map_err(Stop::Outside)?;
         let result = self.outside_outcome(old, declaration, file, &proof);
         *evidence = OutsideRename::Read(Box::new(proof));
         result

@@ -53,10 +53,10 @@ pub(super) enum Decision {
     MarkBuiltAtMerge {
         #[serde(default)]
         name_error: String,
-        names:  Vec<String>,
-        merge:  String,
-        by:     Option<String>,
-        policy: Option<PathBuf>,
+        names:      Vec<String>,
+        merge:      String,
+        by:         Option<String>,
+        policy:     Option<PathBuf>,
     },
     #[serde(untagged)]
     Marks(Marks),
@@ -70,8 +70,13 @@ pub(super) fn read(
     let revision = reads::revision(db)?;
     let mut effects = Vec::new();
     match decision {
-        Decision::Superseding { checkout, pins, candidates } => {
-            let tip: String = db.query_row("SELECT tip FROM sync WHERE id=1", [], |row| row.get(0))?;
+        Decision::Superseding {
+            checkout,
+            pins,
+            candidates,
+        } => {
+            let tip: String =
+                db.query_row("SELECT tip FROM sync WHERE id=1", [], |row| row.get(0))?;
             let rows = DecisionRows::read_for_withdrawal(db, &serde_json::to_string(&candidates)?)?;
             let catalog = Catalog::read(&checkout)?;
             let mut source = FindingSource::open(repo)?;
@@ -89,7 +94,13 @@ pub(super) fn read(
             }
             return Ok(json!({"revision":revision,"checked":checked}));
         },
-        Decision::Checkpoint { ids, edits, checkpoint, branch, policy } => {
+        Decision::Checkpoint {
+            ids,
+            edits,
+            checkpoint,
+            branch,
+            policy,
+        } => {
             let (mut findings, at_checkpoint) = if let Some(checked) =
                 reads::checkpoint_proofs(repo, &ids, &edits, &checkpoint, &branch)?
             {
@@ -122,7 +133,9 @@ pub(super) fn read(
                 row["failure"] = failure;
                 row["outcome"] = effect;
             }
-            return Ok(json!({"revision":revision,"findings":findings,"at_checkpoint":at_checkpoint}));
+            return Ok(
+                json!({"revision":revision,"findings":findings,"at_checkpoint":at_checkpoint}),
+            );
         },
         Decision::MarkBuilt { id, policy } => {
             if build_marks::state(db, &id)? != "built" {

@@ -74,7 +74,7 @@ pub(super) struct AppliedEdit {
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
     ProofRows {
-        groups: Vec<ProofRows>,
+        groups:  Vec<ProofRows>,
         request: Box<Request>,
     },
     CheckedRead {
@@ -353,7 +353,8 @@ fn proof_connection(groups: Vec<ProofRows>) -> Result<Connection, Box<dyn Error>
     use rusqlite::functions::FunctionFlags;
 
     let db = Connection::open_in_memory()?;
-    let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC
+    let flags = FunctionFlags::SQLITE_UTF8
+        | FunctionFlags::SQLITE_DETERMINISTIC
         | FunctionFlags::SQLITE_INNOCUOUS;
     for ProofRows { evidence, rows } in groups {
         let (table, columns) = evidence.columns();
@@ -361,10 +362,15 @@ fn proof_connection(groups: Vec<ProofRows>) -> Result<Connection, Box<dyn Error>
             // Coverage prepares both queries. Superseding uses only active judgments.
             db.execute_batch("CREATE VIEW judgments AS SELECT * FROM active_judgments")?;
         }
-        let fields = columns.split(',').enumerate()
+        let fields = columns
+            .split(',')
+            .enumerate()
             .map(|(index, name)| format!("value->>{index} AS {name}"))
-            .collect::<Vec<_>>().join(",");
-        db.create_scalar_function(format!("proof_{table}").as_str(), 0, flags, move |_| Ok(rows.clone()))?;
+            .collect::<Vec<_>>()
+            .join(",");
+        db.create_scalar_function(format!("proof_{table}").as_str(), 0, flags, move |_| {
+            Ok(rows.clone())
+        })?;
         db.execute_batch(&format!(
             "CREATE VIEW {table} AS SELECT key AS rowid,{fields} FROM json_each(proof_{table}())"
         ))?;
@@ -400,7 +406,9 @@ fn read_inputs(
         ("checkpoint", Request::RecheckMerged { policy }) => {
             recheck::merged(&tx, repo, policy.as_deref())?
         },
-        ("checkpoint", Request::ShareCheckpoint { ids }) => proof_rows::share(&tx, ids, revision(&tx)?)?,
+        ("checkpoint", Request::ShareCheckpoint { ids }) => {
+            proof_rows::share(&tx, ids, revision(&tx)?)?
+        },
         ("checkpoint", Request::BindingRenames { id, paths, commit }) => {
             json!({"revision":revision(&tx)?,"renames":AppliedTickets::new(&tx,&commit).binding_renames(&id,&paths)?})
         },

@@ -53,14 +53,19 @@ fn transaction_rows(rows: &BTreeMap<String, Value>) -> Result<Connection, Box<dy
             }
             return Err(format!("missing follow input {table}").into());
         };
-        let fields = columns.split_whitespace().enumerate().map(|(index, column)| {
-            let field = format!("json_extract(value,'$[{index}]')");
-            if table == "rule_texts" && column == "text" {
-                format!("unhex({field}) AS text")
-            } else {
-                format!(r#"{field} AS "{column}""#)
-            }
-        }).collect::<Vec<_>>().join(",");
+        let fields = columns
+            .split_whitespace()
+            .enumerate()
+            .map(|(index, column)| {
+                let field = format!("json_extract(value,'$[{index}]')");
+                if table == "rule_texts" && column == "text" {
+                    format!("unhex({field}) AS text")
+                } else {
+                    format!(r#"{field} AS "{column}""#)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(",");
         db.execute(
             &format!("CREATE TABLE {table} AS SELECT {fields} FROM json_each(?1)"),
             [serde_json::to_string(values)?],
@@ -72,7 +77,7 @@ fn transaction_rows(rows: &BTreeMap<String, Value>) -> Result<Connection, Box<dy
          CREATE INDEX holder ON active_judgments(rule,ticket);
          CREATE INDEX cell ON active_judgments(rule,path);
          CREATE INDEX active_id ON active_judgments(id);
-         CREATE INDEX history ON judgments(rule,ticket);"
+         CREATE INDEX history ON judgments(rule,ticket);",
     )?;
     Ok(db)
 }
@@ -164,12 +169,22 @@ impl TicketFollow {
                         reader.revalidate(source, &held, &tip)
                     });
                     let item = result?;
-                    let dependencies = reads.reply(source, &held, &tip, &item.anchor, &item.answer, self.outcomes_only)?;
+                    let dependencies = reads.reply(
+                        source,
+                        &held,
+                        &tip,
+                        &item.anchor,
+                        &item.answer,
+                        self.outcomes_only,
+                    )?;
                     (item, dependencies)
                 } else if self.revalidate {
                     (reader.revalidate(source, &held, &tip)?, Value::Null)
                 } else {
-                    (reader.prove(source, id, &held, &tip, |_| Ok(()))?.0, Value::Null)
+                    (
+                        reader.prove(source, id, &held, &tip, |_| Ok(()))?.0,
+                        Value::Null,
+                    )
                 };
                 let mut row = serde_json::to_value(Reading {
                     id,
