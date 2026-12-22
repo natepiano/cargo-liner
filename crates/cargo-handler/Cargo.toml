@@ -39,9 +39,8 @@ unicode-width        = { workspace = true }
 tui_pane = { workspace = true, features = ["backdrop"] }
 
 [dev-dependencies]
-census-test-support = { workspace = true }
-tempfile            = { workspace = true }
-tui_pane            = { workspace = true, features = ["contrast-test"] }
+tempfile = { workspace = true }
+tui_pane = { workspace = true, features = ["census-test", "contrast-test"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Watch the config file and its directory without changing the shared notify backend.

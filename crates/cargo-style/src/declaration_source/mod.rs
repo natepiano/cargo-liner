@@ -22,6 +22,7 @@ pub(crate) use self::statement_location::StatementLocation;
 pub(crate) use self::statement_location::StatementRefusal;
 use self::statement_location::StatementTokens;
 use crate::constants::DECLARATION_SOURCE_BYTES;
+use crate::declaration_reading::refill;
 use crate::declarations;
 use crate::declarations::DeclarationAt;
 use crate::declarations::DeclarationIndexAt;
@@ -112,6 +113,7 @@ impl DeclarationSource {
                     .get_or_init(|| Rc::new(DeclarationFile::read(""))),
             ));
         };
+        refill::declaration(location.commit, location.path, &blob);
         let file = self.files.read(blob, |blob| {
             let text = source
                 .source(blob)

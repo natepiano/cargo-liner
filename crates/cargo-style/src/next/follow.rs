@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use rusqlite::Connection;
+use serde_json::Value;
 
 use super::constants::GITHUB_HTTPS_PREFIX;
 use super::constants::GITHUB_SSH_PREFIX;
@@ -25,6 +26,7 @@ use super::reply::Note;
 use crate::declaration_reading::Answer;
 use crate::declaration_reading::ApprovalSnapshot;
 use crate::declaration_reading::DeclarationAnswer;
+use crate::declaration_reading::DeclarationFailure;
 use crate::declaration_reading::DeclarationOutcome;
 use crate::declaration_reading::OutsideEvidence;
 use crate::declaration_source::StatementRefusal;
@@ -156,6 +158,14 @@ pub(super) struct FollowReader {
 }
 
 impl FollowReader {
+    pub(super) fn prepare_endpoints(
+        &mut self,
+        source: &mut FindingSource<'_>,
+        tip: &str,
+    ) -> Result<Value, DeclarationFailure> {
+        self.reader.prepare_endpoints(source, tip)
+    }
+
     pub(super) fn locked(
         pins: RuleSnapshot,
         approvals: ApprovalSnapshot,

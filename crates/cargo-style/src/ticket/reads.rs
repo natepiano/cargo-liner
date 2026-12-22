@@ -9,6 +9,7 @@ use std::sync::Once;
 
 use rusqlite::Connection;
 use rusqlite::OpenFlags;
+use rusqlite::functions::FunctionFlags;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
@@ -16,15 +17,19 @@ use serde_json::json;
 use super::build;
 use super::build::Decision;
 use super::build_marks::BuildInputs;
-use super::bulk;
 use super::bulk::Person;
 use super::bulk::Release;
 use super::candidates::Candidates;
 use super::fold::Member;
+use super::proof_rows;
+use super::proof_rows::ProofRows;
 use super::quiet::FollowInputs;
 use super::recheck;
 use super::test_files;
 use super::yield_couplings;
+use super::yield_path;
+use super::yield_path::PathYield;
+use super::yield_path::ProposalYield;
 use super::yields;
 use crate::applied_tickets::AppliedTickets;
 use crate::binding;
@@ -44,6 +49,7 @@ use crate::finding_source::TreeBlobs;
 use crate::finding_source::TreeFile;
 use crate::footprint::NameSearch;
 use crate::footprint::ReservationRequest;
+use crate::footprint::TicketReservation;
 use crate::ledger_read;
 use crate::ledger_read::FindingEdit;
 use crate::ledger_read::FindingLookup;
@@ -72,6 +78,20 @@ pub(super) struct AppliedEdit {
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    YieldProof {
+        id:          String,
+        proposal:    ProposalYield,
+        reservation: Value,
+        word_class:  NameWordClass,
+    },
+    ProofRows {
+        groups:  Vec<ProofRows>,
+        request: Box<Self>,
+    },
+    CheckedRead {
+        requirements: super::ReaderRequirements,
+        request:      PendingRead,
+    },
     Reservation(ReservationRequest),
     WidenOverlap {
         id:    String,
@@ -157,10 +177,33 @@ pub(super) fn revision(db: &Connection) -> Result<u64, Box<dyn Error>> {
     }
 }
 
-pub(super) fn requested(input: &str) -> Result<bool, serde_json::Error> {
-    Ok(serde_json::from_str::<Value>(input)?
-        .get("operation")
-        .is_some())
+// Report a reader mismatch first, even when the two versions use different request fields.
+struct PendingRead(Result<Box<Request>, String>);
+
+impl<'de> Deserialize<'de> for PendingRead {
+    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        Ok(Self(
+            Box::<Request>::deserialize(input).map_err(|error| error.to_string()),
+        ))
+    }
+}
+
+pub(super) fn requested(input: &str) -> Result<Option<Value>, serde_json::Error> {
+    let value: Value = serde_json::from_str(input)?;
+    Ok(value.get("operation").is_some().then_some(value))
+}
+
+fn checked_request(input: Value) -> Result<Request, Box<dyn Error>> {
+    match serde_json::from_value(input)? {
+        Request::CheckedRead {
+            requirements,
+            request,
+        } => {
+            requirements.check()?;
+            Ok(*request.0?)
+        },
+        request => Ok(request),
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -171,10 +214,11 @@ pub(crate) fn read(
     ledger: &Path,
     repo: &Path,
     action: &str,
-    input: &str,
+    input: Value,
 ) -> Result<Value, Box<dyn Error>> {
+    let request = checked_request(input)?;
     select_search_locale();
-    match stage_times::record(|| decide(ledger, repo, action, input)) {
+    match stage_times::record(|| decide(ledger, repo, action, request)) {
         Err(error) if error.is::<LedgerChanged>() => {
             Ok(json!({"status":"changed","message":error.to_string()}))
         },
@@ -228,8 +272,12 @@ pub(super) fn checkpoint_proofs(
     }))
 }
 
-fn decide(ledger: &Path, repo: &Path, action: &str, input: &str) -> Result<Value, Box<dyn Error>> {
-    let request = serde_json::from_str(input)?;
+fn decide(
+    ledger: &Path,
+    repo: &Path,
+    action: &str,
+    request: Request,
+) -> Result<Value, Box<dyn Error>> {
     if action == "checkpoint"
         && let Request::RenameProofs {
             merge_edits: Some(edits),
@@ -250,6 +298,40 @@ fn decide(ledger: &Path, repo: &Path, action: &str, input: &str) -> Result<Value
         )?
     {
         return Ok(json!({"findings":findings,"at_checkpoint":at_checkpoint}));
+    }
+    if let Request::ProofRows { groups, request } = request {
+        if action != "checkpoint" {
+            return Err("ticket action does not match read operation".into());
+        }
+        let db = proof_connection(groups)?;
+        if let Request::YieldProof {
+            id,
+            proposal,
+            mut reservation,
+            word_class,
+        } = *request
+        {
+            let mut source = FindingSource::open(repo)?;
+            let mut reply = yields::check_couplings(&db, &mut source, &id, proposal)?;
+            if let Some(error) = reservation["error"].as_str() {
+                return Err(error.to_owned().into());
+            }
+            if let Some(input) = reservation
+                .as_object_mut()
+                .and_then(|row| row.remove("search"))
+            {
+                let result =
+                    TicketReservation::complete_with_source(&mut source, input, word_class)?;
+                if let Some(plan) = result.get("plan") {
+                    reply["candidate"] = plan.clone();
+                } else {
+                    reservation["refused"] = result["refused"].clone();
+                }
+            }
+            reply["reservation"] = reservation;
+            return Ok(reply);
+        }
+        return read_inputs(db, repo, action, *request);
     }
     if let Request::BuildProof { inputs } = request {
         if action != "checkpoint" {
@@ -299,8 +381,47 @@ fn read_snapshot(
     action: &str,
     request: Request,
 ) -> Result<Value, Box<dyn Error>> {
-    let mut db = Connection::open_with_flags(ledger, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let db = Connection::open_with_flags(ledger, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     db.busy_timeout(super::WRITE_TIMEOUT)?;
+    read_inputs(db, repo, action, request)
+}
+
+// Expose only request data to the existing proof queries. Views store no rows.
+// All identifiers come from Evidence. The SQL never includes ledger values.
+fn proof_connection(groups: Vec<ProofRows>) -> Result<Connection, Box<dyn Error>> {
+    let db = Connection::open_in_memory()?;
+    let flags = FunctionFlags::SQLITE_UTF8
+        | FunctionFlags::SQLITE_DETERMINISTIC
+        | FunctionFlags::SQLITE_INNOCUOUS;
+    for ProofRows { evidence, rows } in groups {
+        let (table, columns) = evidence.columns();
+        if table == "active_judgments" {
+            // Coverage prepares both queries. Superseding uses only active judgments.
+            db.execute_batch("CREATE VIEW judgments AS SELECT * FROM active_judgments")?;
+        }
+        let fields = columns
+            .split(',')
+            .enumerate()
+            .map(|(index, name)| format!("value->>{index} AS {name}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        db.create_scalar_function(format!("proof_{table}").as_str(), 0, flags, move |_| {
+            Ok(rows.clone())
+        })?;
+        db.execute_batch(&format!(
+            "CREATE VIEW {table} AS SELECT key AS rowid,{fields} FROM json_each(proof_{table}())"
+        ))?;
+    }
+    db.execute_batch("PRAGMA query_only=ON")?;
+    Ok(db)
+}
+
+fn read_inputs(
+    mut db: Connection,
+    repo: &Path,
+    action: &str,
+    request: Request,
+) -> Result<Value, Box<dyn Error>> {
     let tx = db.transaction()?;
     let reply = match (action, request) {
         (
@@ -322,7 +443,9 @@ fn read_snapshot(
         ("checkpoint", Request::RecheckMerged { policy }) => {
             recheck::merged(&tx, repo, policy.as_deref())?
         },
-        ("checkpoint", Request::ShareCheckpoint { ids }) => bulk::share(&tx, ids)?,
+        ("checkpoint", Request::ShareCheckpoint { ids }) => {
+            proof_rows::share(&tx, ids, revision(&tx)?)?
+        },
         ("checkpoint", Request::BindingRenames { id, paths, commit }) => {
             json!({"revision":revision(&tx)?,"renames":AppliedTickets::new(&tx,&commit).binding_renames(&id,&paths)?})
         },
@@ -350,18 +473,24 @@ fn read_snapshot(
                 reservation,
             },
         ) => {
-            let mut reply = yields::path(&tx, repo, &id, &path)?;
+            let path = TicketReservation::relative(&path)?;
+            let mut reply = match yield_path::select(&tx, &id, path.clone())? {
+                PathYield::Local(reply) => reply,
+                PathYield::Proposal(proposal) => {
+                    yields::check_couplings(&tx, &mut FindingSource::open(repo)?, &id, proposal)?
+                },
+            };
             if let Some(word_class) = reservation
                 && reply["status"] == "ready"
             {
                 reply["reservation"] = ReservationRequest::after_yield(
                     &tx,
-                    repo,
                     id,
                     path,
                     serde_json::from_value(reply["freed"].clone())?,
                     word_class,
-                )?;
+                )?
+                .read(&tx, repo)?;
             }
             reply
         },
@@ -512,4 +641,22 @@ pub(crate) fn select_search_locale() {
             libc::setlocale(libc::LC_CTYPE, c"".as_ptr());
         }
     });
+}
+
+#[test]
+fn checked_read_accepts_a_ticket_object() -> Result<(), Box<dyn Error>> {
+    let input = json!({
+        "operation": "checked_read",
+        "requirements": {
+            "build": env!("CARGO_STYLE_PROGRAM_VERSION"),
+            "protocol": crate::constants::PROTOCOL_VERSION,
+            "ticket": super::store::PROTOCOL,
+            "minimum": [0, 0, 0]
+        },
+        "request": {"operation": "yield_path", "id": "7", "path": "src/lib.rs"}
+    });
+    assert!(
+        matches!(checked_request(input)?, Request::Path { id, path, .. } if id == "7" && path == "src/lib.rs")
+    );
+    Ok(())
 }

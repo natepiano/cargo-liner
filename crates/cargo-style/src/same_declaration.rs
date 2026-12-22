@@ -8,6 +8,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use serde::Serializer;
 
+use crate::declaration_reading::refill;
 use crate::declaration_source::DeclarationFile;
 use crate::declaration_source::DeclarationSource;
 use crate::declaration_source::SourceLocation;
@@ -383,6 +384,9 @@ impl RelocationReader {
         }
 
         let declaration = Declaration::from(old);
+        if matches!(old.implemented_trait(), ImplMembership::Path(_)) {
+            refill::complex_trait();
+        }
         let requirement = TraitRequirement::of(old, old_location);
         let new_location = SourceLocation {
             commit: synced_tip,

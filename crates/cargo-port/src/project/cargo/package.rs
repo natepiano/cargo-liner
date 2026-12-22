@@ -1,7 +1,10 @@
 use std::ops::Deref;
 use std::ops::DerefMut;
+use std::path::Path;
 
 use super::rust_info::RustInfo;
+use super::vendored_package::VendoredPackage;
+use crate::lint::LintRuns;
 use crate::project::ProjectFields;
 use crate::project::ProjectInfo;
 use crate::project::git::CheckoutInfo;
@@ -77,4 +80,93 @@ impl Deref for Package {
 
 impl DerefMut for Package {
     fn deref_mut(&mut self) -> &mut RustInfo { &mut self.rust }
+}
+
+impl Package {
+    pub(super) fn info_at_path(&self, path: &Path) -> Option<&ProjectInfo> {
+        if self.path() == path {
+            return Some(&self.rust.project_info);
+        }
+        for vendored in self.vendored() {
+            if vendored.path() == path {
+                return Some(&vendored.project_info);
+            }
+        }
+        None
+    }
+
+    pub(super) fn info_at_path_mut(&mut self, path: &Path) -> Option<&mut ProjectInfo> {
+        if self.path() == path {
+            return Some(&mut self.rust.project_info);
+        }
+        for vendored in self.vendored_mut() {
+            if vendored.path() == path {
+                return Some(&mut vendored.project_info);
+            }
+        }
+        None
+    }
+
+    pub(super) fn rust_info_at_path(&self, path: &Path) -> Option<&RustInfo> {
+        if self.path() == path {
+            return Some(&self.rust);
+        }
+        None
+    }
+
+    pub(super) fn rust_info_at_path_mut(&mut self, path: &Path) -> Option<&mut RustInfo> {
+        if self.path() == path {
+            return Some(&mut self.rust);
+        }
+        None
+    }
+
+    pub(super) fn vendored_at_path(&self, path: &Path) -> Option<&VendoredPackage> {
+        self.vendored().iter().find(|v| v.path() == path)
+    }
+
+    pub(super) fn vendored_at_path_mut(&mut self, path: &Path) -> Option<&mut VendoredPackage> {
+        self.vendored_mut().iter_mut().find(|v| v.path() == path)
+    }
+
+    pub(super) fn lint_at_path(&self, path: &Path) -> Option<&LintRuns> {
+        (self.path() == path).then_some(&self.rust.lint_runs)
+    }
+
+    pub(super) fn lint_at_path_mut(&mut self, path: &Path) -> Option<&mut LintRuns> {
+        if self.path() == path {
+            Some(&mut self.rust.lint_runs)
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn collect_project_info(&self, out: &mut Vec<(AbsolutePath, ProjectInfo)>) {
+        out.push((self.path().clone(), self.rust.project_info.clone()));
+        for vendored in self.vendored() {
+            out.push((vendored.path().clone(), vendored.project_info.clone()));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vendored_package_has_metadata_without_lint_history() {
+        let mut package = Package {
+            path: AbsolutePath::from("/package"),
+            ..Package::default()
+        };
+        let path = AbsolutePath::from("/package/vendor");
+        package.vendored_mut().push(VendoredPackage {
+            path: path.clone(),
+            ..VendoredPackage::default()
+        });
+        assert!(package.info_at_path_mut(&path).is_some());
+        assert!(package.vendored_at_path(&path).is_some());
+        assert!(package.rust_info_at_path(&path).is_none());
+        assert!(package.lint_at_path_mut(&path).is_none());
+    }
 }

@@ -1,5 +1,6 @@
 //! Select workspace lint runs in the ledger snapshot.
 
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::ErrorKind;
@@ -13,7 +14,15 @@ use serde_json::Value;
 use serde_json::json;
 
 use super::paths;
+use super::schema;
 use super::store::WriteError;
+use super::schema::RuleCatalog;
+
+mod split;
+
+pub(super) fn plan(input: &str) -> Result<Value, WriteError> {
+    Ok(serde_json::from_str::<split::Decision>(input)?.read())
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -21,7 +30,10 @@ pub(super) enum Request {
     Workspace(String, Option<[PathBuf; 2]>),
     Lint(String, String, String),
     History(Vec<[String; 2]>),
+    Counts(Vec<(String, String, String)>, Vec<[String; 3]>),
+    Tools(Vec<Vec<String>>),
     Members {
+        requested: Option<String>,
         tip:    String,
         rust:   Vec<String>,
         crates: Vec<String>,
@@ -34,32 +46,46 @@ impl Request {
     pub(super) fn read(self, db: &Connection) -> Result<Value, WriteError> {
         match self {
             Self::Workspace(tree, roots) => workspace(db, &tree, roots),
-            Self::Members {
-                tip,
-                rust,
-                crates,
-                member,
-                rules,
-            } => {
-                let mut listed =
-                    db.prepare("SELECT DISTINCT path FROM listed_sites WHERE rule=? AND tip=?")?;
-                let mut groups = Vec::new();
-                for rule in rules {
-                    let sites = if matches!(rule.tier.as_str(), "B" | "D") {
-                        listed
-                            .query_map([&rule.id, &tip], |row| row.get::<_, String>(0))?
-                            .collect::<Result<Vec<_>, _>>()?
-                    } else {
-                        Vec::new()
-                    };
-                    groups.push(json!(rule.select(
-                        &rust,
-                        &crates,
-                        &sites,
-                        member.as_deref()
-                    )));
+            Self::Counts(rules, cells) => counts(rules, cells),
+            Self::Tools(mechanisms) => {
+                let tools = mechanisms.into_iter().map(|values| {
+                    values.into_iter().next().ok_or_else(|| WriteError::Refused("missing lint mechanism".into()))
+                }).collect::<Result<Vec<_>, _>>()?;
+                Ok(json!(tools))
+            },
+            Self::Members { tip, rust, crates, member, rules, requested } => {
+                let catalog: RuleCatalog = serde_json::from_value(json!(rules.iter()
+                    .map(|rule| (&rule.id, &rule.tier, &rule.surface)).collect::<Vec<_>>()))?;
+                if let Some(id) = &requested {
+                    if id.ends_with("#uncovered") {
+                        catalog.select(id, true)?;
+                    } else if !rules.iter().any(|rule| rule.id == *id) {
+                        return Err(WriteError::Refused(format!("unknown rule {id}")));
+                    }
                 }
-                Ok(json!(groups))
+                let mut listed = db.prepare("SELECT DISTINCT path FROM listed_sites WHERE rule=? AND tip=?")?;
+                let mut groups = Vec::new();
+                for (index, rule) in rules.iter().enumerate() {
+                    if matches!(rule.tier.as_str(), "E" | "unclassified")
+                        || requested.as_deref().is_some_and(|id| base(id) != rule.id) {
+                        continue;
+                    }
+                    if requested.as_deref().is_none_or(|id| id == rule.id) {
+                        let sites = if matches!(rule.tier.as_str(), "B" | "D") {
+                            listed.query_map([&rule.id, &tip], |row| row.get::<_, String>(0))?
+                                .collect::<Result<Vec<_>, _>>()?
+                        } else {
+                            Vec::new()
+                        };
+                        let paths = rule.select(&rule.tier, &rust, &crates, &sites, member.as_deref());
+                        groups.push(json!([index, rule.id, rule.tier, rule.tier == "A", paths]));
+                    }
+                    if rule.tier == "B" && rule.surface == "partial" {
+                        let paths = rule.select("C", &rust, &crates, &[], member.as_deref());
+                        groups.push(json!([index, format!("{}#uncovered", rule.id), "C", false, paths]));
+                    }
+                }
+                Ok(Value::Array(groups))
             },
             Self::History(keys) => history(db, keys),
             Self::Lint(tool, tree, config) => {
@@ -129,33 +155,40 @@ pub(super) struct Membership {
     id:       String,
     tier:     String,
     reach:    String,
-    manifest: bool,
+    scope:    String,
+    surface:  String,
 }
 
 impl Membership {
     fn select<'a>(
         &self,
+        tier: &str,
         rust: &'a [String],
         crates: &'a [String],
         sites: &'a [String],
         member: Option<&str>,
-    ) -> Vec<(&'a str, &'a str)> {
+    ) -> Vec<(&'a str, &'a str, String)> {
         let mut selected = BTreeSet::new();
         let files = rust
             .iter()
-            .filter(|file| self.tier != "B" && paths::under(file, &self.reach));
+            .filter(|file| tier != "B" && paths::under(file, &self.reach));
         for file in files.chain(sites) {
             let owner = crates
                 .iter()
                 .find(|dir| paths::under(file, dir))
                 .map_or(".", String::as_str);
             if member.is_none_or(|name| name == owner) {
-                let path = if self.tier == "D" && self.manifest {
+                let path = if tier == "D" && self.scope == "manifest" {
                     owner
                 } else {
                     file.as_str()
                 };
-                selected.insert((path, owner));
+                let scope = if tier == "B" && !path.ends_with(".rs") {
+                    "file"
+                } else {
+                    schema::cell_scope(tier, &self.scope, path, owner)
+                };
+                selected.insert((path, owner, scope.to_owned()));
             }
         }
         selected.into_iter().collect()
@@ -212,4 +245,31 @@ fn workspace(
         );
     }
     Ok(json!({"revision":revision,"commit":tip,"tree":tree,"seen":seen,"runs":runs}))
+}
+
+fn base(id: &str) -> &str { id.strip_suffix("#uncovered").unwrap_or(id) }
+
+fn counts(rules: Vec<(String, String, String)>, cells: Vec<[String; 3]>) -> Result<Value, WriteError> {
+    let mut totals = BTreeMap::<String, [usize; 5]>::new();
+    for [rule, state, verdict] in cells {
+        let row = totals.entry(base(&rule).to_owned()).or_default();
+        match state.as_str() {
+            "current" => {
+                row[0] += 1;
+                row[4] += usize::from(verdict == "held");
+            },
+            "stale" => row[1] += 1,
+            "open" => row[2] += 1,
+            "awaiting merge" => row[3] += 1,
+            _ => return Err(WriteError::Refused(format!("unknown cell state {state}"))),
+        }
+    }
+    let mut rows = Vec::new();
+    for (id, tier, scope) in rules {
+        if tier != "unclassified" {
+            let [current, stale, open, awaiting, held] = totals.remove(&id).unwrap_or_default();
+            rows.push(json!([id, tier, current, stale, open, awaiting, held, scope]));
+        }
+    }
+    Ok(Value::Array(rows))
 }

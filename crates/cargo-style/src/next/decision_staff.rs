@@ -1,19 +1,11 @@
 //! Read the staff records that identify proposal owners.
 
-use std::fs::File;
-use std::io;
 use std::io::ErrorKind;
-use std::io::Read as _;
-use std::io::Seek as _;
 use std::path::Path;
 use std::path::PathBuf;
-use std::process::Child;
 use std::process::Command;
-use std::process::ExitStatus;
 use std::process::Stdio;
-use std::thread;
 use std::time::Duration;
-use std::time::Instant;
 
 use serde::Deserialize;
 use serde::de::value::StrDeserializer;
@@ -26,6 +18,8 @@ use super::constants::STAFF_CONFIG_ENV;
 use super::constants::STAFF_FILE_ENV;
 use super::constants::STAFF_POLL_MILLIS;
 use super::constants::STAFF_SNAPSHOT_COMMAND;
+use crate::child_wait;
+use crate::child_wait::ChildWait;
 use crate::home_path;
 use crate::machine_config;
 use crate::outside_reads;
@@ -221,50 +215,26 @@ fn read_natedev() -> Result<Vec<u8>, QueueError> {
         .stderr(errors)
         .spawn()
         .map_err(|_| QueueError::StaffAuthorityUnavailable)?;
-    let Ok(StaffChild::Exited(status)) = wait_for_staff(&mut child, timeout) else {
+    let poll_interval = Duration::from_millis(STAFF_POLL_MILLIS);
+    let Ok(ChildWait::Exited(status)) =
+        child_wait::wait_for_exit(&mut child, timeout, poll_interval)
+    else {
         let _ = child.kill();
         let _ = child.wait();
         return Err(QueueError::StaffAuthorityUnavailable);
     };
     if status.success() {
-        return read_output(&mut stdout);
+        return child_wait::read_output(&mut stdout)
+            .map_err(|_| QueueError::StaffAuthorityUnavailable);
     }
-    let errors = read_output(&mut stderr)?;
+    let errors =
+        child_wait::read_output(&mut stderr).map_err(|_| QueueError::StaffAuthorityUnavailable)?;
     let detail = String::from_utf8_lossy(&errors);
     let detail = detail.trim();
     if status.code() == Some(SSH_UNREACHABLE) || detail.is_empty() {
         return Err(QueueError::StaffAuthorityUnavailable);
     }
     Err(QueueError::StaffAuthority(detail.to_owned()))
-}
-
-enum StaffChild {
-    Exited(ExitStatus),
-    TimedOut,
-}
-
-fn wait_for_staff(child: &mut Child, timeout: Duration) -> io::Result<StaffChild> {
-    let start = Instant::now();
-    loop {
-        if let Some(status) = child.try_wait()? {
-            return Ok(StaffChild::Exited(status));
-        }
-        let remaining = timeout.saturating_sub(start.elapsed());
-        if remaining.is_zero() {
-            return Ok(StaffChild::TimedOut);
-        }
-        thread::sleep(remaining.min(Duration::from_millis(STAFF_POLL_MILLIS)));
-    }
-}
-
-fn read_output(file: &mut File) -> Result<Vec<u8>, QueueError> {
-    let mut read = || -> io::Result<Vec<u8>> {
-        file.rewind()?;
-        let mut content = Vec::new();
-        let _ = file.read_to_end(&mut content)?;
-        Ok(content)
-    };
-    read().map_err(|_| QueueError::StaffAuthorityUnavailable)
 }
 
 fn remote_seconds() -> Result<Duration, QueueError> {

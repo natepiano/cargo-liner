@@ -2,7 +2,6 @@
 
 use std::error::Error;
 
-use cargo_berth_test_support::fixture_tempdir;
 use serde_json::Value;
 
 use super::AppliedCompanions;
@@ -19,11 +18,12 @@ use crate::rename_admission::OwnedRename;
 use crate::rename_admission::PolicyInput;
 use crate::rename_admission::RenameAdmission;
 use crate::rename_admission::RenameRefusal;
+use crate::test_process;
 
 type TestResult<T> = Result<T, Box<dyn Error>>;
 
 fn admission(source: &str, current: &str, old: &str, new: &str, line: usize) -> TestResult<Value> {
-    let directory = fixture_tempdir("rename-scope-");
+    let directory = test_process::private_directory("rename-scope-");
     let path = directory.path().join("policy.toml");
     std::fs::write(
         &path,
@@ -392,7 +392,7 @@ fn unresolved_outer_names_report_their_origin() -> TestResult<()> {
 #[test]
 fn shared_proof_reports_the_visible_outer_binding() -> TestResult<()> {
     let source = "fn label(checkout_info: usize) -> usize {\n    map(|g| g + 1)\n}\n";
-    let directory = fixture_tempdir("shared-proof-");
+    let directory = test_process::private_directory("shared-proof-");
     let path = directory.path().join("policy.toml");
     std::fs::write(&path, "inert_attributes = []\nstd_macros = []\n")?;
     let policy = PolicyInput::from(path);

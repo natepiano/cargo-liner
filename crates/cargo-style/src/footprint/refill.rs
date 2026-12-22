@@ -57,8 +57,173 @@ fn edges(request: &str) -> Result<Value, WriteError> {
     Ok(result)
 }
 
+#[path = "../next/follow_rows.rs"]
+mod follow_rows;
+
+fn follow_inputs(db: &Connection, request: &str) -> Result<Value, WriteError> {
+    let [ids]: [Vec<String>; 1] = serde_json::from_str(request)?;
+    let ids = serde_json::to_string(&ids)?;
+    let mut tables = serde_json::Map::new();
+    for &(table, columns) in follow_rows::TABLES {
+        let predicate = match table {
+            "ledger_revision" => {
+                if !db.table_exists(None, table)? {
+                    continue;
+                }
+                "1"
+            },
+            "held_findings" => "state='built' OR path IN (SELECT path FROM wanted)",
+            "tickets" => "id IN (SELECT ticket FROM wanted UNION SELECT build_ticket FROM wanted
+                        UNION SELECT ticket FROM held_findings WHERE state='built')
+                        OR (state IN ('merged','checkpointed') AND checkpoint=(SELECT tip FROM sync WHERE id=1))",
+            "finding_needs" | "blocked_finding_needs" => "finding_id IN (SELECT finding_id FROM wanted)",
+            "rule_texts" => "blob IN (SELECT rule_blob FROM wanted)",
+            "judgments" => "(rule,ticket) IN (SELECT rule,ticket FROM wanted)",
+            "active_judgments" => "(rule,path) IN (
+                SELECT rule,path FROM wanted
+                UNION SELECT rule,path FROM active_judgments
+                WHERE (rule,ticket) IN (SELECT rule,ticket FROM wanted))",
+            _ => "1",
+        };
+        let fields = columns
+            .split_whitespace()
+            .map(|column| {
+                if table == "rule_texts" && column == "text" {
+                    "hex(text)".to_owned()
+                } else {
+                    format!(r#""{column}""#)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "WITH wanted AS (SELECT * FROM held_findings WHERE finding_id IN (SELECT value FROM json_each(?1)))
+             SELECT json_group_array(json_array({fields})) FROM {table} WHERE {predicate}"
+        );
+        let rows: String = db.query_row(&sql, [&ids], |row| row.get(0))?;
+        tables.insert(table.to_owned(), serde_json::from_str(&rows)?);
+    }
+    Ok(Value::Object(tables))
+}
+
+fn word(name: &str) -> bool {
+    !name.is_empty() && name.chars().all(|character| character == '_' || character.is_alphanumeric())
+}
+
+fn inventory(patterns: &[String]) -> &'static str {
+    match patterns {
+        [rust] if rust == "*.rs" => "rust",
+        [rust, markdown] if rust == "*.rs" && markdown == "*.md" => "rust_and_markdown",
+        [markdown] if markdown == "*.md" => "markdown",
+        _ => "custom",
+    }
+}
+
+fn search_plan(request: &str) -> Result<Value, WriteError> {
+    let (name, patterns, maintain, cached, reader): (String, Vec<String>, bool, bool, bool) =
+        serde_json::from_str(request)?;
+    let files = inventory(&patterns);
+    if files == "custom" {
+        return Err(WriteError::Refused("unsupported ticket search patterns".into()));
+    }
+    let indexed = files != "markdown" && word(&name);
+    let action = if cached {
+        "cached"
+    } else if maintain && indexed && !reader {
+        "refill"
+    } else if indexed && (maintain || name.is_ascii()) {
+        "reader"
+    } else {
+        "grep"
+    };
+    Ok(json!([action, maintain]))
+}
+
+fn domain_paths(request: &str) -> Result<Value, WriteError> {
+    let (files, entries): (String, Vec<(String, String)>) = serde_json::from_str(request)?;
+    let mut selected = BTreeSet::new();
+    for (path, mode) in entries {
+        if !matches!(mode.as_str(), "100644" | "100755") {
+            continue;
+        }
+        let include = match files.as_str() {
+            "rust" => path.ends_with(".rs"),
+            "rust_and_markdown" => path.ends_with(".rs") || path.ends_with(".md"),
+            "markdown" => path.ends_with(".md"),
+            _ => return Err(WriteError::Refused("unsupported ticket search patterns".into())),
+        };
+        if include {
+            selected.insert(path);
+        }
+    }
+    Ok(json!(selected))
+}
+
 pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     match action {
+        "decide-search-plan" => search_plan(request),
+        "decide-search-references" => {
+            let [names]: [Vec<(String, bool)>; 1] = serde_json::from_str(request)?;
+            let missing = names.into_iter().filter_map(|(name, cached)| {
+                (!cached && name.is_ascii() && word(&name)).then_some(name)
+            });
+            Ok(json!(missing.collect::<BTreeSet<_>>()))
+        },
+        "decide-search-domain" => {
+            let (patterns, locked, publishing, maintain, follow): (Vec<String>, bool, bool, bool, bool) =
+                serde_json::from_str(request)?;
+            let files = inventory(&patterns);
+            let snapshot = !locked && !publishing && !maintain && !follow && matches!(files, "rust" | "rust_and_markdown");
+            Ok(json!([files, snapshot]))
+        },
+        "decide-search-paths" => domain_paths(request),
+        "decide-search-matches" => {
+            let (paths, missing): (BTreeSet<String>, BTreeSet<String>) = serde_json::from_str(request)?;
+            if paths.is_empty() && let Some(blob) = missing.first() {
+                return Ok(json!([blob, paths]));
+            }
+            Ok(json!(["", paths]))
+        },
+        "decide-search-follow" => follow_inputs(db, request),
+        "decide-search-roots" => {
+            let [paths]: [Vec<String>; 1] = serde_json::from_str(request)?;
+            let mut roots = BTreeSet::new();
+            for path in paths {
+                if path.ends_with(".rs") {
+                    roots.insert(".".to_owned());
+                    for (index, _) in path.match_indices('/') {
+                        roots.insert(path[..index].to_owned());
+                    }
+                }
+            }
+            Ok(json!(roots))
+        },
+        "decide-search-maintain" => {
+            let (enabled, locked, depth): (bool, bool, usize) = serde_json::from_str(request)?;
+            Ok(json!(enabled && !locked && depth == 0))
+        },
+        "decide-search-identity" => {
+            let ([finding, path, kind, before, after, inputs], locale): ([String; 6], [String; 3]) =
+                serde_json::from_str(request)?;
+            let mut query = db.prepare(
+                "SELECT path FROM finding_needs WHERE finding_id=?1
+                UNION SELECT path FROM blocked_finding_needs WHERE finding_id=?1 ORDER BY path",
+            )?;
+            let paths = query.query_map([finding], |row| row.get::<_, String>(0))?;
+            let needs = paths.collect::<Result<Vec<_>, _>>()?;
+            Ok(json!([path, kind, before, after, needs, inputs, locale]))
+        },
+        "lookup-footprint-dependencies" => {
+            let [objects]: [Vec<(String, bool)>; 1] = serde_json::from_str(request)?;
+            if objects.iter().any(|(_, available)| !available) {
+                return Ok(Value::Null);
+            }
+            Ok(json!(objects.into_iter().map(|(id, _)| id).collect::<BTreeSet<_>>()))
+        },
+        "lookup-footprint-valid" => {
+            let (available, approvals): (bool, Vec<[bool; 2]>) = serde_json::from_str(request)?;
+            Ok(json!(available && approvals.iter().all(|[old, new]| old == new)))
+        },
         "lookup-footprint-edges" => edges(request),
         "lookup-footprint-paths" => {
             let (finding, computed): (String, Vec<String>) = serde_json::from_str(request)?;
@@ -84,13 +249,22 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
             let objects = query.query_map([catalog], |row| row.get::<_, String>(0))?;
             Ok(json!(objects.collect::<Result<Vec<_>, _>>()?))
         },
-        "lookup-footprint" => {
+        "lookup-footprint" | "lookup-footprint-follow-outcome" => {
             let key: [String; 2] = serde_json::from_str(request)?;
+            // The stored proofs use the original Python type names.
+            let projection = if action == "lookup-footprint-follow-outcome" {
+                "CASE json_extract(r.result,'$.tuple[0].type')
+                 WHEN 'scripts.style.style_ledger.DeclarationInPlace' THEN 'in_place'
+                 WHEN 'scripts.style.style_ledger.DeclarationNotRead' THEN 'not_read'
+                 ELSE json_extract(r.result,'$.tuple[0]') END"
+            } else {
+                "r.result"
+            };
             let proof = db
                 .query_row(
-                    "SELECT r.result,f.objects,f.approvals FROM refill_findings f
+                    &format!("SELECT {projection},f.objects,f.approvals FROM refill_findings f
                 JOIN refill_finding_results r ON r.digest=f.result
-                WHERE f.consumer_key=? AND f.input_identity=? AND f.dirty_version=0",
+                WHERE f.consumer_key=? AND f.input_identity=? AND f.dirty_version=0"),
                     key,
                     |row| Ok([row.get::<_, String>(0)?, row.get(1)?, row.get(2)?]),
                 )

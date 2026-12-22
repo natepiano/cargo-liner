@@ -4,6 +4,7 @@ mod assignment;
 mod build;
 mod build_marks;
 mod bulk;
+mod candidate;
 mod candidates;
 mod create;
 mod edits;
@@ -12,6 +13,7 @@ mod held;
 mod listing;
 mod maintenance;
 mod merge;
+mod proof_rows;
 mod publication;
 mod quiet;
 mod reads;
@@ -20,6 +22,7 @@ mod store;
 mod test_files;
 mod unfold;
 mod yield_couplings;
+mod yield_path;
 mod yields;
 
 use std::ffi::OsString;
@@ -33,11 +36,11 @@ use rusqlite::Connection;
 use rusqlite::OpenFlags;
 use rusqlite::TransactionBehavior;
 use serde::Deserialize;
-use serde_json::Value;
 
 pub(crate) use self::reads::read as read_snapshot;
 pub(crate) use self::reads::select_search_locale;
 use crate::constants::PROTOCOL_VERSION;
+use crate::facts::line_count;
 
 pub(crate) const SUBCOMMAND: &str = "ticket";
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -50,22 +53,34 @@ pub(crate) struct ReaderRequirements {
     minimum:  [u64; 3],
 }
 
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum ReaderRefusal {
+    #[error("cargo-style protocol mismatch")]
+    Protocol,
+    #[error("cargo-style is older than the minimum version")]
+    OlderThanMinimum,
+    #[error("cargo-style and the ticket extension come from different builds")]
+    OtherBuild,
+}
+
 impl ReaderRequirements {
-    pub(crate) fn check(&self) -> Result<(), String> {
-        let number = |part: &str| part.parse::<u64>().map_err(|error| error.to_string());
-        let version = [
-            number(env!("CARGO_PKG_VERSION_MAJOR"))?,
-            number(env!("CARGO_PKG_VERSION_MINOR"))?,
-            number(env!("CARGO_PKG_VERSION_PATCH"))?,
-        ];
+    pub(crate) fn check(&self) -> Result<(), ReaderRefusal> {
         if self.protocol != PROTOCOL_VERSION || self.ticket != store::PROTOCOL {
-            return Err("cargo-style protocol mismatch".into());
+            return Err(ReaderRefusal::Protocol);
         }
-        if version < self.minimum {
-            return Err("cargo-style is older than the minimum version".into());
+        let [Ok(major), Ok(minor), Ok(patch)] = [
+            env!("CARGO_PKG_VERSION_MAJOR"),
+            env!("CARGO_PKG_VERSION_MINOR"),
+            env!("CARGO_PKG_VERSION_PATCH"),
+        ]
+        .map(str::parse::<u64>) else {
+            return Err(ReaderRefusal::OlderThanMinimum);
+        };
+        if [major, minor, patch] < self.minimum {
+            return Err(ReaderRefusal::OlderThanMinimum);
         }
         if self.build != env!("CARGO_STYLE_PROGRAM_VERSION") {
-            return Err("cargo-style and the ticket extension come from different builds".into());
+            return Err(ReaderRefusal::OtherBuild);
         }
         Ok(())
     }
@@ -106,17 +121,9 @@ fn answer(arguments: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
     } else {
         io::read_to_string(io::stdin().lock())?
     };
-    if matches!(action, "yield-path" | "yield-findings" | "checkpoint") && reads::requested(&input)?
+    if matches!(action, "yield-path" | "yield-findings" | "checkpoint")
+        && let Some(input) = reads::requested(&input)?
     {
-        let request: Value = serde_json::from_str(&input)?;
-        let input = if request["operation"] == "checked_read" {
-            let requirements: ReaderRequirements =
-                serde_json::from_value(request["requirements"].clone())?;
-            requirements.check()?;
-            request["request"].as_str().ok_or("missing ticket read")?
-        } else {
-            input.as_str()
-        };
         let reply = read_snapshot(&PathBuf::from(ledger), &PathBuf::from(repo), action, input)
             .map_err(|error| crate::error_chain(error.as_ref()).replace(['\r', '\n'], " "))?;
         println!("{}", serde_json::to_string(&reply)?);
@@ -131,4 +138,56 @@ fn answer(arguments: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
     transaction.commit()?;
     println!("{output}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PROTOCOL_VERSION;
+    use super::ReaderRefusal;
+    use super::ReaderRequirements;
+    use super::store::PROTOCOL;
+
+    #[test]
+    fn reader_requirements_identify_the_refusal() {
+        let build = env!("CARGO_STYLE_PROGRAM_VERSION");
+        for (protocol, ticket, minimum, identity, expected) in [
+            (PROTOCOL_VERSION, PROTOCOL, [0; 3], build, Ok(())),
+            (
+                PROTOCOL_VERSION ^ 1,
+                PROTOCOL,
+                [0; 3],
+                build,
+                Err(ReaderRefusal::Protocol),
+            ),
+            (
+                PROTOCOL_VERSION,
+                PROTOCOL ^ 1,
+                [0; 3],
+                build,
+                Err(ReaderRefusal::Protocol),
+            ),
+            (
+                PROTOCOL_VERSION,
+                PROTOCOL,
+                [u64::MAX; 3],
+                build,
+                Err(ReaderRefusal::OlderThanMinimum),
+            ),
+            (
+                PROTOCOL_VERSION,
+                PROTOCOL,
+                [0; 3],
+                "another build",
+                Err(ReaderRefusal::OtherBuild),
+            ),
+        ] {
+            let requirements = ReaderRequirements {
+                build: identity.to_owned(),
+                protocol,
+                ticket,
+                minimum,
+            };
+            assert_eq!(requirements.check(), expected);
+        }
+    }
 }

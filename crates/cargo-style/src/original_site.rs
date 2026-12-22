@@ -8,6 +8,7 @@ use serde::Serializer;
 use serde_json::Error as JsonError;
 
 use crate::constants::SITE_PROOF_BYTES;
+use crate::declaration_reading::refill;
 use crate::enclosing_items::UnreadableItems;
 use crate::finding_anchor::FindingAnchor;
 use crate::finding_anchor::NeedsJudgmentReason;
@@ -366,6 +367,7 @@ impl SiteReader {
                 return Ok(false);
             }
         }
+        refill::context(&row.commit, &row.path, scope, &row.reads);
         let mut new = after.inputs(scope, &row.path, &row.reads)?;
         if !whole {
             old.remove(anchor.path.as_str());
