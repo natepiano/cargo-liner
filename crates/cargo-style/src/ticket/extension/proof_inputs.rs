@@ -204,6 +204,11 @@ pub(super) fn read(db: &Connection, input: &str) -> Result<Value, WriteError> {
 
 pub(super) fn share(db: &Connection, input: &str) -> Result<Value, WriteError> {
     let [ids]: [Vec<String>; 1] = serde_json::from_str(input)?;
-    let revision = db.query_row("SELECT revision FROM ledger_revision WHERE id=1", [], |row| row.get(0))?;
+    let revision: i64 = db.query_row(
+        "SELECT revision FROM ledger_revision WHERE id=1",
+        [],
+        |row| row.get(0),
+    )?;
+    let revision = u64::try_from(revision).map_err(|error| WriteError::Refused(error.to_string()))?;
     proof_rows::share(db, ids, revision).map_err(|error| WriteError::Refused(error.to_string()))
 }
