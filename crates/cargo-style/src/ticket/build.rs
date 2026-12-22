@@ -18,16 +18,27 @@ use super::bulk;
 use super::reads;
 use super::recheck;
 use crate::blob_reader::BlobReader;
+use crate::coverage::NewerJudgment;
+use crate::coverage::SupersedingJudgments;
 use crate::finding::FindingFailure;
 use crate::finding_source::CommitResolution;
 use crate::finding_source::FindingSource;
 use crate::ledger_read::FindingEdit;
+use crate::ledger_read::decisions::DecisionRows;
 use crate::rename_admission;
 use crate::rename_applied;
+use crate::rule_snapshot;
+use crate::rule_snapshot::RuleSnapshot;
+use crate::sites::Catalog;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Decision {
+    Superseding {
+        checkout:   PathBuf,
+        pins:       RuleSnapshot,
+        candidates: Vec<[String; 3]>,
+    },
     Checkpoint {
         ids:        Vec<String>,
         edits:      Vec<reads::AppliedEdit>,
@@ -57,6 +68,25 @@ pub(super) fn read(
     let revision = reads::revision(db)?;
     let mut effects = Vec::new();
     match decision {
+        Decision::Superseding { checkout, pins, candidates } => {
+            let tip: String = db.query_row("SELECT tip FROM sync WHERE id=1", [], |row| row.get(0))?;
+            let rows = DecisionRows::read_for_withdrawal(db, &serde_json::to_string(&candidates)?)?;
+            let catalog = Catalog::read(&checkout)?;
+            let mut source = FindingSource::open(repo)?;
+            let mut reader = SupersedingJudgments::read(db, &tip)?;
+            let mut checked = BTreeMap::new();
+            for finding in rows.findings {
+                let rule = catalog.rule(rule_snapshot::base_rule(&finding.rule))?;
+                if let NewerJudgment::Settled(judgment) =
+                    reader.judge(&mut source, &pins, &finding, rule)?
+                {
+                    let mut reason = serde_json::to_value(judgment)?;
+                    reason["kind"] = json!("superseding_judgment");
+                    checked.insert(finding.id, reason);
+                }
+            }
+            return Ok(json!({"revision":revision,"checked":checked}));
+        },
         Decision::Checkpoint { ids, edits, checkpoint, branch, policy } => {
             let (mut findings, at_checkpoint) = if let Some(checked) =
                 reads::checkpoint_proofs(repo, &ids, &edits, &checkpoint, &branch)?
