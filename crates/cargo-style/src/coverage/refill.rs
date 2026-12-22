@@ -289,32 +289,57 @@ fn finish(db: &Connection, domain: Domain) -> Result<(), WriteError> {
 }
 
 #[derive(Deserialize)]
+struct Cell {
+    rule: String,
+    path: String,
+    tier: String,
+    family: Value,
+    #[serde(rename = "crate")]
+    owner: String,
+    state: String,
+}
+
+impl Cell {
+    fn values(self) -> BTreeMap<String, Value> {
+        BTreeMap::from([
+            ("rule".into(), Value::String(self.rule)),
+            ("path".into(), Value::String(self.path)),
+            ("tier".into(), Value::String(self.tier)),
+            ("family".into(), self.family),
+            ("crate".into(), Value::String(self.owner)),
+            ("state".into(), Value::String(self.state)),
+        ])
+    }
+}
+
+#[derive(Deserialize)]
 struct LockedCell {
     scope: String,
     blob: Value,
     pin: String,
     judgment: String,
-    cell:    BTreeMap<String, Value>,
+    cell:    Cell,
     ids:     Vec<i64>,
     verdict: String,
 }
 
 impl LockedCell {
     fn publish(self, db: &Connection, catalog: &str, tip: &str, store: &str) -> Result<(), WriteError> {
-        let mut values = self.cell;
+        let cell = self.cell;
         let key = facts::python_ascii_json(&serde_json::to_string(&(
             catalog,
-            &values["rule"],
-            &values["path"],
+            &cell.rule,
+            &cell.path,
             "synced",
         ))?)?;
         // Cells without judgments have no other inputs. History needs a separate proof.
         let identity = if self.ids.is_empty() {
-            identity(json!([store, values["rule"], self.pin, self.judgment, values["tier"],
-                values["family"], self.scope, values["path"], values["crate"], self.blob]))?
+            identity(json!([store, cell.rule, self.pin, self.judgment, cell.tier,
+                cell.family, self.scope, cell.path, cell.owner, self.blob]))?
         } else {
             format!("locked:{tip}")
         };
+        let mut values = cell.values();
         values.insert("consumer_key".into(), json!(key));
         values.insert("catalog".into(), json!(catalog));
         values.insert("view".into(), json!("synced"));
@@ -445,7 +470,7 @@ struct LintCell {
     pin: String,
     judgment: String,
     blob: Value,
-    cell: BTreeMap<String, Value>,
+    cell: Cell,
 }
 
 fn lint_misses(db: &Connection, catalog: &str, store: &str, cells: Vec<LintCell>) -> Result<Value, WriteError> {
@@ -455,15 +480,16 @@ fn lint_misses(db: &Connection, catalog: &str, store: &str, cells: Vec<LintCell>
     )?;
     let mut misses = Vec::new();
     for entry in cells {
-        let mut values = entry.cell;
+        let cell = entry.cell;
         let key = facts::python_ascii_json(&serde_json::to_string(&(
-            catalog, &values["rule"], &values["path"], "synced",
+            catalog, &cell.rule, &cell.path, "synced",
         ))?)?;
-        let digest = identity(json!([entry.tool, entry.run, values["state"], entry.pin,
-            entry.judgment, store, entry.blob, values["crate"], values["family"]]))?;
-        if lookup.exists(params![key, digest, values["state"].as_str()])? {
+        let digest = identity(json!([entry.tool, entry.run, cell.state, entry.pin,
+            entry.judgment, store, entry.blob, cell.owner, cell.family]))?;
+        if lookup.exists(params![key, digest, cell.state.as_str()])? {
             continue;
         }
+        let mut values = cell.values();
         values.insert("tool".into(), json!(entry.tool));
         values.insert("consumer_key".into(), json!(key));
         values.insert("catalog".into(), json!(catalog));

@@ -139,28 +139,33 @@ fn approve_widening(
     Ok(overlap)
 }
 
+#[derive(Deserialize, serde::Serialize)]
+struct SavedPaths {
+    paths: HashSet<(String, String)>,
+    #[serde(flatten)]
+    other: serde_json::Map<String, Value>,
+}
+
 fn widened_plan(db: &Connection, id: &str, added: &[String]) -> Result<Value, WriteError> {
-    let mut plan = Value::Null;
     let assigned: bool = db.query_row(
         "SELECT state IN ('assigned','checkpointed') FROM tickets WHERE id=?",
         [id],
         |row| row.get(0),
     )?;
     if assigned {
-        plan = serde_json::from_str(&saved(db, id)?)?;
-        let mut entries: HashSet<(String, String)> = serde_json::from_value(plan["paths"].take())?;
+        let mut plan: SavedPaths = serde_json::from_str(&saved(db, id)?)?;
         let mut query = db.prepare("SELECT path FROM ticket_widened_paths WHERE ticket=?")?;
         for path in query.query_map([id], |row| row.get::<_, String>(0))? {
-            entries.insert((path?, "widened path".to_owned()));
+            plan.paths.insert((path?, "widened path".to_owned()));
         }
-        entries.extend(
+        plan.paths.extend(
             added
                 .iter()
                 .map(|path| (path.clone(), "widened path".to_owned())),
         );
-        plan["paths"] = json!(entries);
+        return Ok(serde_json::to_value(plan)?);
     }
-    Ok(plan)
+    Ok(Value::Null)
 }
 
 pub(super) fn conflict(
@@ -235,10 +240,8 @@ fn need(db: &Connection, identity: &str, path: &str) -> Result<Value, WriteError
         return Ok(Value::Null);
     }
     let plan = if !blocked && matches!(state.as_deref(), Some("assigned" | "checkpointed")) {
-        let mut plan: Value = serde_json::from_str(&saved(db, &ticket)?)?;
-        let mut entries: HashSet<(String, String)> = serde_json::from_value(plan["paths"].take())?;
-        entries.insert((path.to_owned(), "recorded need".to_owned()));
-        plan["paths"] = json!(entries);
+        let mut plan: SavedPaths = serde_json::from_str(&saved(db, &ticket)?)?;
+        plan.paths.insert((path.to_owned(), "recorded need".to_owned()));
         Some(plan)
     } else {
         None

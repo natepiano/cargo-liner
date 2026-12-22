@@ -245,6 +245,21 @@ except sqlite3.OperationalError as error:
 else:
     raise AssertionError("The extension accepted a write outside the caller's transaction")
 db.execute("BEGIN IMMEDIATE")
+def refused(action, request, reason):
+    before = tuple(db.iterdump())
+    try:
+        write(action, json.dumps(request))
+    except sqlite3.Error as error:
+        assert reason in str(error), error
+    else:
+        raise AssertionError((action, request))
+    assert tuple(db.iterdump()) == before
+
+cell = dict(path="a.rs", tier="C", family=None, state="open", **{"crate": "alpha"})
+entry = dict(cell=cell, pin="", judgment="", blob=None)
+refused("save-history", ["store", "tip", ["ancestor"], "catalog",
+        [dict(entry, scope="file", ids=[], verdict="")]], "missing field `rule`")
+refused("lookup-lint", ["catalog", "store", [dict(entry, tool="clippy", run=None)]], "missing field `rule`")
 assert write("reserve-id", "{}")["id"] == "1"
 db.execute("SAVEPOINT add_ticket")
 assert write("add", draft)["status"] == "queued"
