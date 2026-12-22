@@ -104,6 +104,8 @@ enum Selection {
         family:    String,
         judgments: Vec<CheckpointInput>,
         #[serde(default)]
+        bindings:  BindingTask,
+        #[serde(default)]
         branch:    String,
     },
     #[serde(untagged)]
@@ -240,6 +242,13 @@ enum TicketResult {
         carried:      Vec<(i64, InputScope, String)>,
         at_style_tip: bool,
     },
+    BindingPaths {
+        paths: Vec<String>,
+    },
+    BindingCarry {
+        carried: Vec<(i64, InputScope, String)>,
+        moves:   Vec<(String, usize, String, String)>,
+    },
     Coverage(Box<RawValue>),
     Decline {
         decisions: Vec<Value>,
@@ -337,17 +346,51 @@ impl TicketCoverage {
                 family,
                 judgments,
                 branch,
+                bindings,
             } => {
                 return stage_times::during!(Stage::Selection, || {
                     Ok(TicketReply::Inputs {
-                        result: checkpoint(
-                            &mut source,
-                            &native,
-                            commit,
-                            family,
-                            judgments,
-                            branch,
-                        )?,
+                        result: match bindings {
+                            BindingTask::Ordinary => {
+                                checkpoint(&mut source, &native, commit, family, judgments, branch)?
+                            },
+                            BindingTask::Paths { base, files, edits } => {
+                                let names = edits
+                                    .iter()
+                                    .filter_map(|(path, kind, before, after, line, text)| {
+                                        matches!(
+                                            crate::binding::read_pair(
+                                                kind, before, after, *line, text
+                                            ),
+                                            crate::binding::Pair::Local(_)
+                                        )
+                                        .then_some(path)
+                                    })
+                                    .collect::<HashSet<_>>();
+                                let mut paths = Vec::new();
+                                if !names.is_empty()
+                                    && native.rules().any(|r| {
+                                        CoverageRule::from_native(r).family_name() == Some("types")
+                                    })
+                                {
+                                    let old = source.tip(base)?;
+                                    let new = source.tip(commit)?;
+                                    for path in files {
+                                        if names.contains(path)
+                                            && old.blob(path).is_some()
+                                            && new.blob(path).is_some()
+                                            && old.blob(path) != new.blob(path)
+                                        {
+                                            paths.push(path.clone());
+                                        }
+                                    }
+                                }
+                                TicketResult::BindingPaths { paths }
+                            },
+                            BindingTask::Carry(batch) => {
+                                batch.evaluate(&mut source, &native, commit)?
+                            },
+                        },
                         rules:  native.rules().map(Rule::catalog_entry).collect(),
                     })
                 });
@@ -669,6 +712,208 @@ fn decline(
         decisions.push(json!([cell.rule, cell.path, cell.ids, outcome]));
     }
     Ok(TicketResult::Decline { decisions, unknown })
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum BindingTask {
+    #[default]
+    Ordinary,
+    Paths {
+        base:  String,
+        files: Vec<String>,
+        edits: Vec<(String, String, String, String, usize, String)>,
+    },
+    Carry(BindingBatch),
+}
+
+#[derive(Deserialize)]
+struct BindingBatch {
+    base:      String,
+    policy:    PathBuf,
+    paths:     Vec<BindingEdit>,
+    judgments: Vec<(String, String, Judgment, Vec<String>)>,
+    findings:  Vec<(String, LiveFinding)>,
+}
+
+#[derive(Deserialize)]
+struct BindingEdit {
+    path:  String,
+    pairs: Vec<(usize, String, String, String)>,
+}
+
+impl BindingEdit {
+    fn proof(
+        &self,
+        before: String,
+        after: String,
+        policy: &crate::rename_admission::PolicyInput,
+    ) -> Result<crate::binding::BindingProof, crate::rename_admission::MissingPolicyFlag> {
+        use crate::binding::BindingProof;
+        use crate::binding::ComparisonSource;
+        use crate::rename_admission::BindingRename;
+        let pairs = self
+            .pairs
+            .iter()
+            .map(|(line, text, old, new)| BindingRename {
+                line: *line,
+                text,
+                old,
+                new,
+            })
+            .collect::<Vec<_>>();
+        BindingProof::read(
+            ComparisonSource::Text(before),
+            ComparisonSource::Text(after),
+            &pairs,
+            policy,
+        )
+    }
+}
+
+impl BindingBatch {
+    fn evaluate(
+        &self,
+        source: &mut FindingSource<'_>,
+        catalog: &Catalog,
+        commit: &str,
+    ) -> Result<TicketResult, CoverageError> {
+        let policy = crate::rename_admission::PolicyInput::from(self.policy.clone());
+        let before = source.tip(&self.base)?;
+        let after = source.tip(commit)?;
+        let mut history = HashMap::<String, Vec<String>>::new();
+        for (_, rule, row, _) in &self.judgments {
+            history
+                .entry(rule_snapshot::base_rule(rule).to_owned())
+                .or_default()
+                .push(row.pin.clone());
+        }
+        for (rule, finding) in &self.findings {
+            history
+                .entry(rule_snapshot::base_rule(rule).to_owned())
+                .or_default()
+                .push(finding.pin.clone());
+        }
+        let pins = RuleSnapshot::from_catalog(catalog, &history);
+        let mut carried = Vec::new();
+        let mut moves = Vec::new();
+        let mut comparison = InputComparison::default();
+        for edit in &self.paths {
+            let path = &edit.path;
+            let (Some(old), Some(new)) = (before.blob(path), after.blob(path)) else {
+                continue;
+            };
+            if edit.pairs.is_empty() {
+                continue;
+            }
+            let original = source.text(old)?.to_owned();
+            let edited = source.text(new)?.to_owned();
+            let Ok(proof) = edit.proof(original, edited, &policy) else {
+                continue;
+            };
+            if !proof.explained || !proof.has_applied_binding() {
+                continue;
+            }
+            let mut blocked = HashSet::new();
+            for (site, name, row, removals) in &self.judgments {
+                if site != path {
+                    continue;
+                }
+                let Some(rule) = component(catalog, rule_snapshot::base_rule(name)) else {
+                    continue;
+                };
+                if rule.family_name() != Some("types") {
+                    continue;
+                }
+                let scope = row.declared.comparison(cell_scope(&rule, path, &after));
+                let fingerprint = (|| -> Result<InputFingerprint, CoverageError> {
+                    if !source.is_ancestor(&row.commit, &self.base)?
+                        || row.verdict == Verdict::Removed
+                        || !pins.current_text_matches(name, &row.pin)?
+                    {
+                        return Ok(InputFingerprint::MissingInput);
+                    }
+                    for removal in removals {
+                        if source.is_ancestor(removal, &self.base)?
+                            && !source.is_ancestor(removal, &row.commit)?
+                        {
+                            return Ok(InputFingerprint::MissingInput);
+                        }
+                    }
+                    let judged = source.tip(&row.commit)?;
+                    let (Ok(mut old), Ok(mut new)) = (
+                        judged.inputs(scope, path, &row.reads),
+                        after.inputs(scope, path, &row.reads),
+                    ) else {
+                        return Ok(InputFingerprint::MissingInput);
+                    };
+                    old.remove(path.as_str());
+                    new.remove(path.as_str());
+                    if old != new
+                        || judged.blob(path) != before.blob(path)
+                        || !comparison.matches(
+                            source,
+                            path,
+                            JudgmentComparison {
+                                judgment: row,
+                                historical_commit: &row.commit,
+                                covered_commit: &row.commit,
+                                tip: &judged,
+                                scope,
+                                family: RuleFamily::Unspecified,
+                            },
+                        )?
+                    {
+                        return Ok(InputFingerprint::MissingInput);
+                    }
+                    comparison.checkpoint(commit, &after, path, scope, &row.reads)
+                })();
+                match fingerprint {
+                    Ok(InputFingerprint::Read(value)) => carried.push((row.id, scope, value)),
+                    Err(error @ CoverageError::Source(FindingSourceFailure::GitExit { .. })) => {
+                        return Err(error);
+                    },
+                    _ => {
+                        blocked.insert(name);
+                    },
+                }
+            }
+            let mut sites = Vec::new();
+            for (name, finding) in &self.findings {
+                if finding.path != *path
+                    || blocked.contains(name)
+                    || !component(catalog, rule_snapshot::base_rule(name))
+                        .is_some_and(|rule| rule.family_name() == Some("types"))
+                    || !pins.current_text_matches(name, &finding.pin)?
+                {
+                    continue;
+                }
+                let FindingAnchor::Anchored(anchor) =
+                    FindingAnchor::prove(&finding.coordinate(), source)?
+                else {
+                    continue;
+                };
+                if source.tip(&anchor.commit)?.blob(path) != before.blob(path) {
+                    continue;
+                }
+                if let Some(&line) = proof.line_map.get(&finding.line) {
+                    sites.push((finding, line, anchor.commit));
+                }
+            }
+            if !sites.is_empty() {
+                let lines = crate::source_lines::split_lines(source.text(new)?).collect::<Vec<_>>();
+                for (finding, line, anchor) in sites {
+                    if let Some(text) = line.checked_sub(1).and_then(|index| lines.get(index)) {
+                        let text = text.trim_end_matches(|c| {
+                            crate::tokenizer::in_table(crate::unicode_tables::LINE_BOUNDARIES, c)
+                        });
+                        moves.push((finding.id.clone(), line, text.to_owned(), anchor));
+                    }
+                }
+            }
+        }
+        Ok(TicketResult::BindingCarry { carried, moves })
+    }
 }
 
 fn checkpoint(

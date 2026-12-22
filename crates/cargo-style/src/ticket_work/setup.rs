@@ -31,6 +31,7 @@ use crate::tip_view;
 enum Setup {
     ApprovedEdits(ApprovedEdits),
     BindingEdits(BindingEdits),
+    Pipeline(super::pipeline::Pipeline),
     LintCleanup(Cleanup),
     LintSupervision(Supervision),
     LintRecords(Verification),
@@ -249,6 +250,10 @@ impl Setup {
         match self {
             Self::ApprovedEdits(edits) => Ok(edits.plan()),
             Self::BindingEdits(edits) => edits.check(),
+            Self::Pipeline(input) => input
+                .check()
+                .map(|result| json!({"result": result}))
+                .map_err(|error| format!("cargo-style: {}", crate::error_chain(&error))),
             Self::LintCleanup(input) => input.decide(),
             Self::LintSupervision(input) => input.decide(),
             Self::LintRecords(input) => Ok(input.result()),

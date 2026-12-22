@@ -25,7 +25,9 @@ use crate::rename_admission::PolicyInput;
 use crate::rename_admission::RenameRefusal;
 
 pub(crate) struct BindingProof {
-    checks: BTreeMap<OwnedRename, BindingOutcome>,
+    pub(crate) explained: bool,
+    pub(crate) line_map:  BTreeMap<usize, usize>,
+    checks:               BTreeMap<OwnedRename, BindingOutcome>,
 }
 
 pub(crate) enum AppliedCompanions<'a> {
@@ -128,7 +130,7 @@ impl BindingProof {
                     Presence::Refused(PresenceRefusal::MissingPolicyFlag) => {
                         BindingOutcome::Unproved(policy.missing_flag()?)
                     },
-                    Presence::Clear => match edits.get(&key) {
+                    Presence::Clear => match edits.checks.get(&key) {
                         Some(Ok(EditProof::Applied(_))) => BindingOutcome::Applied,
                         Some(Ok(EditProof::InlineModule { parent_modules })) => {
                             BindingOutcome::InlineModule {
@@ -143,7 +145,23 @@ impl BindingProof {
                 };
             checks.insert(key, outcome);
         }
-        Ok(Self { checks })
+        Ok(Self {
+            explained: edits.explained
+                && !checks.values().any(|outcome| {
+                    matches!(
+                        outcome,
+                        BindingOutcome::Blocked(_) | BindingOutcome::Unproved(_)
+                    )
+                }),
+            line_map: edits.line_map,
+            checks,
+        })
+    }
+
+    pub(crate) fn has_applied_binding(&self) -> bool {
+        self.checks
+            .values()
+            .any(|outcome| matches!(outcome, BindingOutcome::Applied))
     }
 
     pub(crate) fn check(&self, rename: &OwnedRename) -> BindingOutcome {
