@@ -6,6 +6,8 @@ mod berth;
 mod build_inputs;
 #[path = "../build_marks.rs"]
 mod build_marks;
+#[path = "../candidate.rs"]
+mod candidate;
 mod candidates;
 #[path = "../../coverage/refill.rs"]
 mod cells;
@@ -32,6 +34,8 @@ mod judgment;
 mod ledger_plan;
 #[path = "../listing.rs"]
 mod listing;
+#[path = "../../facts/lines.rs"]
+mod lines;
 #[path = "../maintenance.rs"]
 mod maintenance;
 #[path = "../merge.rs"]
@@ -42,6 +46,9 @@ mod paths;
 mod peers;
 mod pins;
 mod pipeline;
+mod proof_inputs;
+#[path = "../proof_rows.rs"]
+mod proof_rows;
 #[path = "../publication.rs"]
 mod publication;
 mod publication_check;
@@ -57,7 +64,11 @@ mod store;
 mod sync;
 #[path = "../unfold.rs"]
 mod unfold;
+#[path = "../../line_boundaries.rs"]
+mod unicode_tables;
 mod withdrawal;
+#[path = "../yield_path.rs"]
+mod yield_path;
 
 use std::ffi::c_char;
 use std::ffi::c_int;
@@ -68,6 +79,7 @@ use rusqlite::Error;
 use rusqlite::ffi;
 use rusqlite::functions::Context;
 use rusqlite::functions::FunctionFlags;
+use lines::line_count;
 use store::WriteError;
 
 /// SQLite calls this entry point when the adapter loads the extension.
@@ -132,6 +144,7 @@ fn write(context: &Context<'_>) -> rusqlite::Result<String> {
     let reply = match action.as_str() {
         name if name.starts_with("berth-") => berth::write(&connection, name, &request),
         "schema" => schema::open(&connection),
+        "build-change" => build_inputs::write(&connection, &request),
         "tip-done" | "split" => status::write(&connection, &action, &request),
         "set-tip" | "wait-sync" | "clear-sync" | "ack-sync" => {
             sync::write(&connection, &action, &request)

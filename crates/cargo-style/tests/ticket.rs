@@ -257,6 +257,21 @@ assert db.execute("SELECT idea FROM rule_candidates").fetchall() == [("test",)]
 listing = dict(tip="tip", pins=[["rule", "pin"]], sites=[["rule", "pin", "a.rs", 1, "text"]])
 write("listed-sites", json.dumps(listing))
 assert db.execute("SELECT text FROM listed_sites").fetchall() == [("text",)]
+paths = [(path, path, True) for path in ("src/a.rs", "src/generated/b.rs", "src/vendor/c.rs", "src/d.rs")]
+sites = write("decide-record-site-paths", json.dumps([paths, ["src/generated"], ["src"], "."]))
+assert sites == {"result": ["src", None, None, "src"]}
+catalog = [["listed", "B", "partial"], ["module", "D", ""]]
+names = ["module", "listed#uncovered", "listed"]
+assert write("decide-record-rules", json.dumps([names, catalog])) == {"result": [[1, "D"], [0, "C"], [0, "B"]]}
+metadata = [["file", ".", True], ["module", ".", False]]
+components = write("decide-record-components", json.dumps([names + ["missing"], catalog, metadata]))
+assert components == {"result": [True, [["module", "D", "module", ".", False],
+                                       ["listed#uncovered", "C", "file", ".", False],
+                                       ["listed", "B", "file", ".", True]]]}
+for declared, path, expected in (("file", "src/a.rs", "module"), ("file", "src", "crate"),
+                                 ("manifest", "src/a.rs", "manifest"), ("file", "src/a.txt", "file")):
+    scope = write("decide-record-deletion-scope", json.dumps(["D", declared, path, ["src"]]))
+    assert scope == {"result": expected}
 other = sqlite3.connect(ledger, timeout=0)
 try:
     other.execute("BEGIN IMMEDIATE")

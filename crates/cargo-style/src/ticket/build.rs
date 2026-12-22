@@ -16,27 +16,48 @@ use super::build_marks::BuildInputs;
 use super::build_marks::Marks;
 use super::bulk;
 use super::reads;
+use super::reads::AppliedEdit;
 use super::recheck;
 use crate::blob_reader::BlobReader;
+use crate::coverage::NewerJudgment;
+use crate::coverage::SupersedingJudgments;
 use crate::finding::FindingFailure;
 use crate::finding_source::CommitResolution;
 use crate::finding_source::FindingSource;
 use crate::ledger_read::FindingEdit;
+use crate::ledger_read::decisions::DecisionRows;
 use crate::rename_admission;
 use crate::rename_applied;
+use crate::rule_snapshot;
+use crate::rule_snapshot::RuleSnapshot;
+use crate::sites::Catalog;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Decision {
+    Superseding {
+        checkout:   PathBuf,
+        pins:       RuleSnapshot,
+        candidates: Vec<[String; 3]>,
+    },
+    Checkpoint {
+        ids:        Vec<String>,
+        edits:      Vec<AppliedEdit>,
+        checkpoint: String,
+        branch:     String,
+        policy:     PathBuf,
+    },
     MarkBuilt {
         id:     String,
         policy: Option<PathBuf>,
     },
     MarkBuiltAtMerge {
-        names:  Vec<String>,
-        merge:  String,
-        by:     Option<String>,
-        policy: Option<PathBuf>,
+        #[serde(default)]
+        name_error: String,
+        names:      Vec<String>,
+        merge:      String,
+        by:         Option<String>,
+        policy:     Option<PathBuf>,
     },
     #[serde(untagged)]
     Marks(Marks),
@@ -50,6 +71,41 @@ pub(super) fn read(
     let revision = reads::revision(db)?;
     let mut effects = Vec::new();
     match decision {
+        Decision::Superseding {
+            checkout,
+            pins,
+            candidates,
+        } => {
+            return superseding(db, repo, &checkout, &pins, &candidates, revision);
+        },
+        Decision::Checkpoint {
+            ids,
+            edits,
+            checkpoint,
+            branch,
+            policy,
+        } => {
+            let (mut findings, at_checkpoint) = if let Some(checked) =
+                reads::checkpoint_proofs(repo, &ids, &edits, &checkpoint, &branch)?
+            {
+                let at_tip = BlobReader::open(repo)?.branch_at_checkpoint(&branch, &checkpoint);
+                (checked.findings, at_tip)
+            } else {
+                let rows = recheck::proofs(
+                    &mut FindingSource::open(repo)?,
+                    db,
+                    Some(&policy),
+                    revision,
+                    checkpoint,
+                    ids,
+                )?;
+                (rows, false)
+            };
+            classify_findings(&mut findings)?;
+            return Ok(
+                json!({"revision":revision,"findings":findings,"at_checkpoint":at_checkpoint}),
+            );
+        },
         Decision::MarkBuilt { id, policy } => {
             if build_marks::state(db, &id)? != "built" {
                 let (ticket, checkpoint) = build_marks::merged(db, &id, false)?;
@@ -65,6 +121,7 @@ pub(super) fn read(
             }
         },
         Decision::MarkBuiltAtMerge {
+            name_error,
             names,
             merge,
             by,
@@ -75,7 +132,7 @@ pub(super) fn read(
                 commit,
                 ids,
                 refusal,
-            } = at_merge(db, &mut source, &merge, &names)?;
+            } = at_merge(db, &mut source, &merge, &names, &name_error)?;
             let rows = if ids.is_empty() {
                 Vec::new()
             } else {
@@ -148,6 +205,7 @@ fn at_merge(
     source: &mut FindingSource<'_>,
     merge: &str,
     names: &[String],
+    name_error: &str,
 ) -> Result<MergePlan, Box<dyn Error>> {
     let CommitResolution::Resolved(commit) = source.resolve_commit(merge)? else {
         return Err(format!("{merge}: no such commit").into());
@@ -159,6 +217,9 @@ fn at_merge(
         .ok_or("no synced tip; run set-tip first")?;
     if !source.is_ancestor(&commit, &tip)? {
         return Err(format!("{merge} is not on the synced branch at {tip:.7}").into());
+    }
+    if !name_error.is_empty() {
+        return Err(name_error.to_owned().into());
     }
     let ids = build_marks::named(db, names)?;
     let mut links = BTreeMap::<String, BTreeMap<String, String>>::new();
@@ -371,4 +432,50 @@ pub(super) fn prove(repo: &Path, inputs: BuildInputs) -> Result<Value, Box<dyn E
     }
     reply["commit"] = json!(commit);
     Ok(reply)
+}
+
+fn superseding(
+    db: &Connection,
+    repo: &Path,
+    checkout: &Path,
+    pins: &RuleSnapshot,
+    candidates: &[[String; 3]],
+    revision: u64,
+) -> Result<Value, Box<dyn Error>> {
+    let tip: String = db.query_row("SELECT tip FROM sync WHERE id=1", [], |row| row.get(0))?;
+    let rows = DecisionRows::read_for_withdrawal(db, &serde_json::to_string(candidates)?)?;
+    let catalog = Catalog::read(checkout)?;
+    let mut source = FindingSource::open(repo)?;
+    let mut reader = SupersedingJudgments::read(db, &tip)?;
+    let mut checked = BTreeMap::new();
+    for finding in rows.findings {
+        let rule = catalog.rule(rule_snapshot::base_rule(&finding.rule))?;
+        if let NewerJudgment::Settled(judgment) = reader.judge(&mut source, pins, &finding, rule)? {
+            let mut reason = serde_json::to_value(judgment)?;
+            reason["kind"] = json!("superseding_judgment");
+            let _ = checked.insert(finding.id, reason);
+        }
+    }
+    Ok(json!({"revision":revision,"checked":checked}))
+}
+
+fn classify_findings(findings: &mut [Value]) -> Result<(), Box<dyn Error>> {
+    for row in findings {
+        let cause = recheck::outcome(row)?;
+        let effect = match cause["status"].as_str() {
+            Some("applied_in_code") => {
+                row["outcome"] = json!("applied");
+                continue;
+            },
+            Some("not_applied") => json!("not_applied"),
+            Some("no_applied_check") => json!("unchecked"),
+            Some("blocked" | "unproved") => json!({"blocked":bulk::disposition(cause)?}),
+            _ => return Err("unknown applied evidence".into()),
+        };
+        let failure = cause.clone();
+        row["failure"] = failure;
+        row["outcome"] = effect;
+    }
+
+    Ok(())
 }

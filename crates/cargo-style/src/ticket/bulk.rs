@@ -7,17 +7,14 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use rusqlite::Connection;
-use rusqlite::OptionalExtension as _;
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
 use serde_json::json;
 
 use super::edits::Disposition;
-use super::merge;
-use super::reads;
 use super::reads::LedgerChanged;
-use super::yields;
+use super::yield_path;
 use crate::binding::NameChangePolicy;
 use crate::binding::SingleNameChange;
 use crate::finding::FindingRequest;
@@ -25,29 +22,6 @@ use crate::finding_source::FindingSource;
 use crate::outside_reads;
 use crate::queue::proposal_header::ProposalHeader;
 use crate::rule_snapshot;
-
-pub(super) fn share(db: &Connection, mut ids: Vec<String>) -> Result<Value, Box<dyn Error>> {
-    ids.sort();
-    ids.dedup();
-    let members = serde_json::to_string(&ids)?;
-    let missing:Option<String>=db.query_row("SELECT value FROM json_each(?) WHERE NOT EXISTS(SELECT 1 FROM tickets WHERE id=value) LIMIT 1",[&members],|row|row.get(0)).optional()?;
-    if let Some(id) = missing {
-        return Err(format!("unknown ticket {id}").into());
-    }
-    let matching = match ids.first() {
-        None => true,
-        Some(batch) => merge::shared(
-            db,
-            batch,
-            &members,
-            ids.len(),
-            "workspace proof requires one rule, base, branch and checkpoint on same-family names or values proposal tickets",
-        )?,
-    };
-    Ok(
-        json!({"revision":reads::revision(db)?,"members":ids,"status":if matching{"matching"}else{"ready"}}),
-    )
-}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -80,6 +54,7 @@ impl Person {
             id: self.id,
             entries,
             policy: self.policy,
+            keep_decisions: false,
         })
     }
 }
@@ -95,9 +70,11 @@ struct Entry {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Release {
-    id:      String,
-    entries: Vec<Entry>,
-    policy:  Option<PathBuf>,
+    id:             String,
+    entries:        Vec<Entry>,
+    #[serde(default)]
+    keep_decisions: bool,
+    policy:         Option<PathBuf>,
 }
 
 impl Release {
@@ -164,7 +141,7 @@ impl Release {
                 owned.insert(identity.as_str());
             }
         }
-        let ticket = yields::ticket(db, id)?;
+        let ticket = yield_path::ticket(db, id)?;
         if ticket.kind != "proposal"
             || !matches!(ticket.state.as_str(), "assigned" | "checkpointed")
         {
@@ -186,7 +163,7 @@ impl Release {
             .iter()
             .filter(|name| !owned.contains(name.as_str()))
             .collect::<Vec<_>>();
-        let rules = if keep && !self.entries.is_empty() {
+        let rules = if (keep || self.keep_decisions) && !self.entries.is_empty() {
             Some(decision_rules(db, id, &kept)?)
         } else {
             None

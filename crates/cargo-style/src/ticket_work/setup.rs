@@ -16,6 +16,7 @@ use super::lint_cleanup::Cleanup;
 use super::lint_records::Verification;
 use super::lint_supervision::Supervision;
 use super::paths::TicketPaths;
+use super::pipeline::Pipeline;
 use super::renames::ApprovedEdits;
 use super::renames::BindingEdits;
 use crate::coverage::TicketCoverage;
@@ -35,6 +36,7 @@ enum Setup {
     },
     ApprovedEdits(ApprovedEdits),
     BindingEdits(BindingEdits),
+    Pipeline(Pipeline),
     LintCleanup(Cleanup),
     LintSupervision(Supervision),
     LintRecords(Verification),
@@ -257,6 +259,10 @@ impl Setup {
             }),
             Self::ApprovedEdits(edits) => Ok(edits.plan()),
             Self::BindingEdits(edits) => edits.check(),
+            Self::Pipeline(input) => input
+                .check()
+                .map(|result| json!({"result": result}))
+                .map_err(|error| format!("cargo-style: {}", crate::error_chain(&error))),
             Self::LintCleanup(input) => input.decide(),
             Self::LintSupervision(input) => input.decide(),
             Self::LintRecords(input) => Ok(input.result()),
