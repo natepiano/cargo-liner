@@ -253,7 +253,6 @@ fn check_extension_format() -> TestResult<()> {
 }
 
 #[test]
-#[ignore = "requires Clippy and the offline Cargo cache for the separate extension workspace"]
 fn ticket_extension_clippy() -> TestResult<()> {
     let mut lint = FixtureCommand::new(env!("CARGO"));
     lint.current_dir(env!("CARGO_MANIFEST_DIR"))
@@ -271,7 +270,7 @@ fn ticket_extension_clippy() -> TestResult<()> {
     let checked = fixture_output_with_deadline(&mut lint, Duration::from_secs(180))?;
     assert!(
         checked.status.success(),
-        "{}",
+        "Clippy runs offline. Cache all packages in src/ticket/extension/Cargo.lock before this test.\n{}",
         String::from_utf8_lossy(&checked.stderr)
     );
     Ok(())
