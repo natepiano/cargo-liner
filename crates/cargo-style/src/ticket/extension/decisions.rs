@@ -9,6 +9,7 @@ use serde_json::Value;
 use serde_json::json;
 
 use super::berth;
+use super::completion;
 use super::create::TicketDraft;
 use super::pins;
 use super::pipeline;
@@ -91,14 +92,14 @@ pub(super) fn decide(db: &Connection, action: &str, request: &str) -> Result<Val
                  FROM main.sync CROSS JOIN (SELECT COUNT(*) AS total, MIN(created_at) AS oldest
                      FROM main.handoffs WHERE state!='merged') AS pending WHERE sync.id=1", [], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)))
                 .optional()?.ok_or_else(|| WriteError::Refused("no synced tip; run set-tip first".to_owned()))?;
-            type Counts = (String, i64, i64, i64, i64);
+            type Counts = (String, usize, usize, usize, usize);
             let (rules, tiers): (Vec<Counts>, Vec<String>) = serde_json::from_str(request)?;
             let (mut done, mut progress, mut current, mut total, mut stale) = (0, 0, 0, 0, 0);
             for (tier, fresh, old, open, awaiting) in rules {
                 let cells = fresh + old + open + awaiting;
                 if matches!(tier.as_str(), "A" | "B" | "C" | "D") {
                     progress += 1;
-                    done += i64::from(cells == fresh);
+                    done += i64::from(completion::complete(old, open, awaiting));
                 }
                 current += fresh;
                 total += cells;

@@ -12,6 +12,8 @@ mod candidates;
 #[path = "../../coverage/refill.rs"]
 mod cells;
 mod checkpoint;
+#[path = "../../coverage/completion.rs"]
+mod completion;
 mod coverage;
 #[path = "../create.rs"]
 mod create;
