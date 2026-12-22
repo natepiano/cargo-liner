@@ -416,16 +416,6 @@ pub(super) fn write(db: &Connection, action: &str, request: &str) -> Result<Valu
                 [],
             )?;
         },
-        "save-ancestor" | "save-removal" => {
-            let values: [String; 3] = serde_json::from_str(request)?;
-            let sql = if action == "save-ancestor" {
-                "INSERT INTO refill_cell_ancestors VALUES (?,?,?)
-                 ON CONFLICT(object_store,judgment_commit) DO UPDATE SET witness=excluded.witness"
-            } else {
-                "DELETE FROM refill_cell_ancestors WHERE object_store=? AND judgment_commit=? AND witness=?"
-            };
-            db.execute(sql, values)?;
-        },
         "save-counts" => {
             let (store, counts): (String, Vec<(String, i64)>) = serde_json::from_str(request)?;
             let mut insert = db.prepare("INSERT OR IGNORE INTO refill_objects

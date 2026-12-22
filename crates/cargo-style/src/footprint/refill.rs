@@ -162,13 +162,6 @@ fn domain_paths(request: &str) -> Result<Value, WriteError> {
 pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     match action {
         "decide-search-plan" => search_plan(request),
-        "decide-search-references" => {
-            let [names]: [Vec<(String, bool)>; 1] = serde_json::from_str(request)?;
-            let missing = names.into_iter().filter_map(|(name, cached)| {
-                (!cached && name.is_ascii() && word(&name)).then_some(name)
-            });
-            Ok(json!(missing.collect::<BTreeSet<_>>()))
-        },
         "decide-search-domain" => {
             let (patterns, locked, publishing, maintain, follow): (Vec<String>, bool, bool, bool, bool) =
                 serde_json::from_str(request)?;

@@ -49,22 +49,6 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
                 .map_err(|error| Refused(error.to_string()))?;
             Ok(json!({"effects":effects}))
         },
-        "decide-finding-open-build" => {
-            let [id, ticket]: [String; 2] = serde_json::from_str(input)?;
-            refuse_build(db, &id, &ticket)?;
-            Ok(Value::Null)
-        },
-        "decide-finding-links" => {
-            let [id, ticket]: [String; 2] = serde_json::from_str(input)?;
-            let mut query = db.prepare("SELECT id,state,checkpoint FROM main.tickets
-                WHERE id=? OR EXISTS(SELECT 1 FROM json_each(finding_ids) WHERE value=?) ORDER BY id")?;
-            let links = query
-                .query_map([ticket, id], |row| {
-                    Ok([row.get::<_, String>(0)?, row.get(1)?, row.get(2)?])
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(json!(links))
-        },
         "decide-finding-origin" => {
             let [id]: [String; 1] = serde_json::from_str(input)?;
             let origin = db
@@ -223,7 +207,6 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
 #[serde(rename_all = "snake_case")]
 enum AnchorRead {
     Judgment,
-    Candidates,
     Proof,
 }
 
@@ -282,7 +265,6 @@ fn anchor(input: &str) -> Result<Value, WriteError> {
     }
     match proof.read {
         AnchorRead::Judgment => return Ok(json!({"commit":""})),
-        AnchorRead::Candidates => return Ok(json!({"candidates":candidates})),
         AnchorRead::Proof => {},
     }
     if !missing.is_empty() {
