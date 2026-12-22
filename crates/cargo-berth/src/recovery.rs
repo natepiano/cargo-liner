@@ -711,7 +711,7 @@ fn validate_absent_holder_integration(
                         RecordedWorkHead::Unverified
                     )
                     && matches!(
-                        registry.release_holder_presence(reservation),
+                        registry.reservation_holder_presence(reservation),
                         HolderIdentityPresence::Absent
                     )
                 {
@@ -935,7 +935,7 @@ fn rewritten_integration_operation(
     ))
 }
 
-/// Validate the recorded path and search every registration before changing its holder.
+/// Check the recorded path and the reservation holder before rehome.
 fn validate_recreated_holder(
     repository_root: &Path,
     reservation: &Reservation,
@@ -949,7 +949,7 @@ fn validate_recreated_holder(
     let context = WorktreeContext::discover(repository_root).map_err(RecoveryRejection::Ledger)?;
     let registry = WorktreeRegistry::read(&RepositorySnapshot::new(context))
         .map_err(RecoveryRejection::Registry)?;
-    match registry.holder_identity_presence(reservation.actor().worktree) {
+    match registry.reservation_holder_presence(reservation) {
         HolderIdentityPresence::Live => Err(RecoveryRejection::OldHolderStillLive(
             reservation.actor().worktree,
         )),
