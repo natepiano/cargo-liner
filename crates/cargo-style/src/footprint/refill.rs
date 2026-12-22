@@ -57,8 +57,179 @@ fn edges(request: &str) -> Result<Value, WriteError> {
     Ok(result)
 }
 
+#[derive(Deserialize)]
+struct Declaration {
+    keyword: String,
+    name:    String,
+    owner:   Value,
+}
+
+fn candidates(request: &str) -> Result<Value, WriteError> {
+    let (target, old, items): (Declaration, Declaration, Vec<Declaration>) =
+        serde_json::from_str(request)?;
+    let mut rows = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        if item.keyword != target.keyword || item.name == old.name {
+            continue;
+        }
+        if item.owner == target.owner {
+            rows.push((index, if target.owner == old.owner { "type" } else { "trait" }));
+        } else if item.owner == old.owner {
+            rows.push((index, "wrong"));
+        }
+    }
+    Ok(json!(rows))
+}
+
+fn outside_result(request: &str) -> Result<Value, WriteError> {
+    let (paths, checks): (Vec<String>, Vec<Vec<String>>) = serde_json::from_str(request)?;
+    let mut failures = Vec::new();
+    if paths.iter().collect::<HashSet<_>>().len() > 1 {
+        failures.push("several passing files".to_owned());
+    } else if paths.len() > 1 {
+        failures.push("ambiguous destination items".to_owned());
+    } else if paths.is_empty() {
+        failures.push("zero passing files".to_owned());
+        for check in checks.into_iter().flatten() {
+            if !failures.contains(&check) {
+                failures.push(check);
+            }
+        }
+    }
+    Ok(json!(failures))
+}
+
+fn word(name: &str) -> bool {
+    !name.is_empty() && name.chars().all(|character| character == '_' || character.is_alphanumeric())
+}
+
+fn inventory(patterns: &[String]) -> &'static str {
+    match patterns {
+        [rust] if rust == "*.rs" => "rust",
+        [rust, markdown] if rust == "*.rs" && markdown == "*.md" => "rust_and_markdown",
+        _ => "custom",
+    }
+}
+
+fn search_plan(request: &str) -> Result<Value, WriteError> {
+    let (name, patterns, maintain, cached, reader): (String, Vec<String>, bool, bool, bool) =
+        serde_json::from_str(request)?;
+    let indexed = inventory(&patterns) != "custom" && word(&name);
+    let action = if cached {
+        "cached"
+    } else if maintain && indexed && !reader {
+        "refill"
+    } else if indexed && (maintain || name.is_ascii()) {
+        "reader"
+    } else {
+        "grep"
+    };
+    Ok(json!([action, maintain]))
+}
+
+fn domain_paths(request: &str) -> Result<Value, WriteError> {
+    let (files, entries): (String, Vec<(String, String, bool)>) = serde_json::from_str(request)?;
+    let mut selected = BTreeSet::new();
+    for (path, mode, custom_match) in entries {
+        if !matches!(mode.as_str(), "100644" | "100755") {
+            continue;
+        }
+        let include = match files.as_str() {
+            "rust" => path.ends_with(".rs"),
+            "rust_and_markdown" => path.ends_with(".rs") || path.ends_with(".md"),
+            _ => custom_match,
+        };
+        if include {
+            selected.insert(path);
+        }
+    }
+    Ok(json!(selected))
+}
+
 pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     match action {
+        "decide-search-plan" => search_plan(request),
+        "decide-search-references" => {
+            let [names]: [Vec<(String, bool)>; 1] = serde_json::from_str(request)?;
+            let missing = names.into_iter().filter_map(|(name, cached)| {
+                (!cached && name.is_ascii() && word(&name)).then_some(name)
+            });
+            Ok(json!(missing.collect::<BTreeSet<_>>()))
+        },
+        "decide-search-domain" => {
+            let (patterns, locked, publishing, maintain, follow): (Vec<String>, bool, bool, bool, bool) =
+                serde_json::from_str(request)?;
+            let files = inventory(&patterns);
+            let snapshot = !locked && !publishing && !maintain && !follow && files != "custom";
+            Ok(json!([files, snapshot]))
+        },
+        "decide-search-paths" => domain_paths(request),
+        "decide-search-matches" => {
+            let (paths, missing): (BTreeSet<String>, BTreeSet<String>) = serde_json::from_str(request)?;
+            if paths.is_empty() && let Some(blob) = missing.first() {
+                return Ok(json!([blob, paths]));
+            }
+            Ok(json!(["", paths]))
+        },
+        "decide-search-declarations" => {
+            let (expected, items): (Value, Vec<Value>) = serde_json::from_str(request)?;
+            let matches = items.iter().enumerate().filter_map(|(index, item)| {
+                (item == &expected).then_some(index)
+            });
+            Ok(json!(matches.collect::<Vec<_>>()))
+        },
+        "decide-search-traits" => {
+            let ([left, right], [first, second]): ([Vec<String>; 2], [Vec<String>; 2]) =
+                serde_json::from_str(request)?;
+            Ok(json!(if left.is_empty() || right.is_empty() {
+                "uncertain"
+            } else if first != second || left.last() != right.last() {
+                "different"
+            } else if left == right {
+                "same"
+            } else {
+                "modules"
+            }))
+        },
+        "decide-search-modules" => {
+            let [(left, count), (right, other)]: [(String, i64); 2] = serde_json::from_str(request)?;
+            Ok(json!(if count < 0 || other < 0 {
+                "uncertain"
+            } else if left != right {
+                "different"
+            } else if count == 1 && other == 1 {
+                "same"
+            } else {
+                "uncertain"
+            }))
+        },
+        "decide-search-owner" => {
+            let (name, items): (String, Vec<[String; 2]>) = serde_json::from_str(request)?;
+            let mut owners = items.iter().enumerate().filter_map(|(index, [keyword, item])| {
+                (name == *item && matches!(keyword.as_str(), "struct" | "enum" | "union" | "trait"))
+                    .then_some(index)
+            });
+            let first = owners.next();
+            Ok(json!(first.filter(|_| owners.next().is_none())))
+        },
+        "decide-search-candidates" => candidates(request),
+        "decide-search-outside" => outside_result(request),
+        "decide-search-membership" => {
+            let [left, right]: [String; 2] = serde_json::from_str(request)?;
+            Ok(json!(if left == "unknown" || right == "unknown" {
+                "uncertain"
+            } else if left != right {
+                "different"
+            } else if left == "none" {
+                "same"
+            } else {
+                "imports"
+            }))
+        },
+        "decide-search-binding" => {
+            let (owners, original, bindings): (usize, Value, Vec<Value>) = serde_json::from_str(request)?;
+            Ok(json!(owners == 1 && bindings == [original]))
+        },
         "decide-search-maintain" => {
             let (enabled, locked, depth): (bool, bool, usize) = serde_json::from_str(request)?;
             Ok(json!(enabled && !locked && depth == 0))
