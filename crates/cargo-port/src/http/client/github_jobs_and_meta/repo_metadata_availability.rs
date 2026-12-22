@@ -20,13 +20,10 @@ pub(super) fn decode_repo_metadata(data: &Value) -> RepoMetadataAvailability {
     data.get(GITHUB_GRAPHQL_REPO_KEY)
         .and_then(|r| {
             let stars = r.get(GITHUB_GRAPHQL_STARGAZER_COUNT_KEY)?.as_u64()?;
-            let description = r
-                .get(GITHUB_GRAPHQL_DESCRIPTION_KEY)
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map_or(RepositoryDescription::NotProvided, |text| {
-                    RepositoryDescription::Text(text.to_string())
-                });
+            let description = RepositoryDescription::from(
+                r.get(GITHUB_GRAPHQL_DESCRIPTION_KEY)
+                    .and_then(Value::as_str),
+            );
             Some(RepoMetadataAvailability::Loaded { stars, description })
         })
         .unwrap_or_default()
