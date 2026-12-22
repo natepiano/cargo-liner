@@ -170,3 +170,33 @@ fn backlink_matches(candidate: &WorktreeContext) -> Result<bool, LedgerError> {
         },
     }
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::fs;
+    use std::io;
+    use std::os::unix::fs::symlink;
+
+    use tempfile::tempdir;
+
+    use super::RegisteredWorktreeIdentity;
+    use crate::ledger::WORKTREE_ID_FILE_NAME;
+
+    #[test]
+    fn a_broken_identity_link_or_a_lost_git_directory_prevents_verification() -> io::Result<()> {
+        let parent = tempdir()?;
+        let directory = parent.path().join("registration");
+        fs::create_dir(&directory)?;
+        symlink("missing", directory.join(WORKTREE_ID_FILE_NAME))?;
+        assert!(matches!(
+            RegisteredWorktreeIdentity::prunable(&directory),
+            RegisteredWorktreeIdentity::Unavailable
+        ));
+        fs::remove_dir_all(&directory)?;
+        assert!(matches!(
+            RegisteredWorktreeIdentity::prunable(&directory),
+            RegisteredWorktreeIdentity::Unavailable
+        ));
+        Ok(())
+    }
+}
