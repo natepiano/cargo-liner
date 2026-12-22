@@ -314,8 +314,12 @@ fn decide(
             if let Some(error) = reservation["error"].as_str() {
                 return Err(error.to_owned().into());
             }
-            if let Some(input) = reservation.as_object_mut().and_then(|row| row.remove("search")) {
-                let result = TicketReservation::complete_with_source(&mut source, input, word_class)?;
+            if let Some(input) = reservation
+                .as_object_mut()
+                .and_then(|row| row.remove("search"))
+            {
+                let result =
+                    TicketReservation::complete_with_source(&mut source, input, word_class)?;
                 if let Some(plan) = result.get("plan") {
                     reply["candidate"] = plan.clone();
                 } else {

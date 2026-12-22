@@ -58,11 +58,7 @@ pub(super) struct ProposalYield {
     pub(super) revision: u64,
 }
 
-pub(super) fn select(
-    db: &Connection,
-    id: &str,
-    path: String,
-) -> Result<PathYield, Box<dyn Error>> {
+pub(super) fn select(db: &Connection, id: &str, path: String) -> Result<PathYield, Box<dyn Error>> {
     let ticket = ticket(db, id)?;
     if ticket.state != "assigned" {
         return Err(format!("{id}: cannot yield from {}", ticket.state).into());
@@ -75,7 +71,9 @@ pub(super) fn select(
         [id, &path],
         |row| row.get::<_, bool>(0),
     )? {
-        return Ok(PathYield::Local(json!({"status":"matching","freed":[],"kept":ticket.ids})));
+        return Ok(PathYield::Local(
+            json!({"status":"matching","freed":[],"kept":ticket.ids}),
+        ));
     }
     if ticket.kind != "proposal" {
         if !serde_json::from_str::<Vec<String>>(&ticket.files)?.contains(&path) {
