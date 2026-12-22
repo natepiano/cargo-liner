@@ -8,6 +8,7 @@ use serde_json::json;
 
 use super::paths;
 use super::schema::RuleCatalog;
+use super::schema::cell_scope;
 use super::store::WriteError;
 use super::store::WriteError::Refused;
 
@@ -346,14 +347,6 @@ fn verdict_check(verdict: &str) -> &str {
 }
 
 fn scoped(verdict: &str) -> bool { matches!(verdict, "clean" | "exception" | "held") }
-
-fn cell_scope<'a>(tier: &str, scope: &'a str, path: &str, member: &str) -> &'a str {
-    match tier {
-        "D" if path.ends_with(".rs") && path != member && scope != "manifest" => "module",
-        "D" if scope == "file" && path == member => "crate",
-        _ => scope,
-    }
-}
 
 impl RecordInputs {
     fn member<'a>(&'a self, path: &str) -> &'a str { super::schema::owner(&self.crates, path) }

@@ -6,6 +6,7 @@ use serde_json::json;
 
 pub(super) use self::inventory::Ignore;
 pub(super) use self::inventory::owner;
+pub(super) use self::ledger::cell_scope;
 pub(super) use self::ledger::pin_matches;
 use super::store::Reply;
 use super::store::WriteError;

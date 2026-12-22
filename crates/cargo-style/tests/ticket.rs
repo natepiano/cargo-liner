@@ -268,6 +268,10 @@ components = write("decide-record-components", json.dumps([names + ["missing"], 
 assert components == {"result": [True, [["module", "D", "module", ".", False],
                                        ["listed#uncovered", "C", "file", ".", False],
                                        ["listed", "B", "file", ".", True]]]}
+for declared, path, expected in (("file", "src/a.rs", "module"), ("file", "src", "crate"),
+                                 ("manifest", "src/a.rs", "manifest"), ("file", "src/a.txt", "file")):
+    scope = write("decide-record-deletion-scope", json.dumps(["D", declared, path, ["src"]]))
+    assert scope == {"result": expected}
 other = sqlite3.connect(ledger, timeout=0)
 try:
     other.execute("BEGIN IMMEDIATE")

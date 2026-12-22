@@ -177,23 +177,21 @@ struct State {
     scope:       String,
 }
 
+pub(crate) fn cell_scope<'a>(tier: &str, scope: &'a str, path: &str, member: &str) -> &'a str {
+    match tier {
+        "D" if path.ends_with(".rs") && path != member && scope != "manifest" => "module",
+        "D" if scope == "file" && path == member => "crate",
+        _ => scope,
+    }
+}
+
 impl State {
     fn evaluate(&self) -> Value {
         if !self.filtered && self.rows.iter().any(|row| row.verdict == "removed") {
             return json!(["survivors", 0, ""]);
         }
         let directory = super::inventory::owner(&self.directories, &self.path);
-        let scope = if self.tier == "D"
-            && self.path.ends_with(".rs")
-            && self.path != directory
-            && self.scope != "manifest"
-        {
-            "module"
-        } else if self.tier == "D" && self.scope == "file" && self.path == directory {
-            "crate"
-        } else {
-            &self.scope
-        };
+        let scope = cell_scope(&self.tier, &self.scope, &self.path, directory);
         let declared = self
             .rows
             .iter()
