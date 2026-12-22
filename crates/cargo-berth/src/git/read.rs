@@ -15,7 +15,9 @@ use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::Arc;
 
+use gix::ObjectId;
 use gix::Repository;
+use gix::Tree;
 use gix::config::File;
 use gix::config::Source;
 use gix::diff::index::Change;
@@ -66,6 +68,8 @@ use super::error::GitText;
 use super::installation;
 use super::object::BranchUpstream;
 use super::object::CommitObjectResolution;
+use super::reachability;
+use super::reachability::MergeRequired;
 use super::refs::GIT_SHOW_REF_COMMAND;
 use super::refs::HeadAttachment;
 use super::refs::ReferenceLookup;
@@ -727,6 +731,82 @@ impl<'root> CommitRepositoryReader<'root> {
     }
 }
 
+/// Stop at the first merge on either side. A meeting before that boundary proves a unique base.
+fn linear_merge_base(
+    repository: &Repository,
+    acting: ObjectId,
+    holder: ObjectId,
+) -> Result<ObjectId, MergeRequired> {
+    let mut tips = [Some(acting), Some(holder)];
+    let mut visited = std::collections::HashSet::new();
+    while tips.iter().any(Option::is_some) {
+        for tip in &mut tips {
+            let Some(id) = *tip else { continue };
+            if !visited.insert(id) {
+                return Ok(id);
+            }
+            let commit = repository.find_commit(id).map_err(|_| MergeRequired)?;
+            let mut parents = commit.parent_ids();
+            *tip = match (parents.next(), parents.next()) {
+                (Some(parent), None) => Some(parent.detach()),
+                _ => None,
+            };
+        }
+    }
+    Err(MergeRequired)
+}
+
+/// Compare only regular files with one base. Git resolves missing paths and conflicting edits.
+pub(super) fn dirty_file_changes(
+    root: &Path,
+    acting: &GitObjectId,
+    holder: &GitObjectId,
+    requested: &[&ReservationScopePath],
+) -> Result<Vec<ReservationScopePath>, MergeRequired> {
+    let RepositoryRead::InProcess(repository) = open(root).map_err(|_| MergeRequired)? else {
+        return Err(MergeRequired);
+    };
+    if repository.is_shallow().map_err(|_| MergeRequired)?
+        || repository.common_dir().join("info/grafts").exists()
+    {
+        return Err(MergeRequired);
+    }
+    let oid = |id: &GitObjectId| {
+        gix::ObjectId::from_hex(id.to_string().as_bytes()).map_err(|_| MergeRequired)
+    };
+    let local = oid(acting)?;
+    let foreign = oid(holder)?;
+    let base = linear_merge_base(&repository, local, foreign)
+        .or_else(|_| oid(&reachability::unique_merge_base(root, acting, holder)?))?;
+    let tree = |id: ObjectId| {
+        repository
+            .find_commit(id)
+            .and_then(|commit| commit.tree())
+            .map_err(|_| MergeRequired)
+    };
+    let [base, acting, holder] = [tree(base)?, tree(local)?, tree(foreign)?];
+    let mut changes = Vec::new();
+    for &path in requested {
+        let entry = |tree: &Tree<'_>| {
+            let file = tree
+                .lookup_entry_by_path(path.as_str())
+                .map_err(|_| MergeRequired)?
+                .filter(|entry| entry.mode().is_blob())
+                .ok_or(MergeRequired)?;
+            Ok::<_, MergeRequired>((file.object_id(), file.mode()))
+        };
+        let original = entry(&base)?;
+        let local = entry(&acting)?;
+        if entry(&holder)? != local {
+            if local != original {
+                return Err(MergeRequired);
+            }
+            changes.push(path.clone());
+        }
+    }
+    Ok(changes)
+}
+
 /// Compare a commit tree with a merge-result tree, retaining both sides of a rename.
 pub(super) fn merge_result_paths(
     root: &Path,
@@ -1180,6 +1260,48 @@ mod tests {
         fixture.write(".gitignore", "ignored.txt\n")?;
         fixture.write("ignored.txt", "ignored\n")?;
         assert_eq!(in_process(status(fixture.root())?)?, git_status(&fixture)?);
+        Ok(())
+    }
+
+    #[test]
+    fn dirty_file_comparisons_match_full_merges_for_foreign_changes() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        let base = &fixture.phase_start_head;
+        fixture.remove(PRIMARY_PATH)?;
+        let deletion = fixture.commit("delete the file")?;
+        fixture.reset_to(base)?;
+        fixture.set_executable(PRIMARY_PATH)?;
+        let executable = fixture.commit("change the mode")?;
+        fixture.reset_to(base)?;
+        fixture.remove(PRIMARY_PATH)?;
+        std::os::unix::fs::symlink("secondary.rs", fixture.root().join(PRIMARY_PATH))?;
+        let link = fixture.commit("replace the file with a symlink")?;
+        fixture.reset_to(base)?;
+        fixture.write("other.rs", "other work")?;
+        let other = fixture.commit("other work")?;
+        fixture.git(&["merge", "--no-edit", &executable.to_string()])?;
+        let left = crate::git::refs::head_object_id(fixture.root())?;
+        fixture.reset_to(&executable)?;
+        fixture.git(&["merge", "--no-edit", &other.to_string()])?;
+        fixture.write(PRIMARY_PATH, "after both merges")?;
+        let right = fixture.commit("change the file after the merge")?;
+        let path = PRIMARY_PATH.parse()?;
+        for (acting, holder) in [
+            (&other, &deletion),
+            (&other, &executable),
+            (&other, &link),
+            (&left, &right),
+        ] {
+            let shortcut = RepositorySnapshot::discover(fixture.root())?;
+            let (dirty, _) = shortcut.dirty_file_remainders(acting, holder, &[&path])?;
+            let full = RepositorySnapshot::discover(fixture.root())?;
+            let (merged, _) = full.unmerged_branch_paths(fixture.root(), acting, holder)?;
+            assert_eq!(
+                dirty.contains(&path),
+                merged.contains(&path),
+                "{acting} and {holder}"
+            );
+        }
         Ok(())
     }
 

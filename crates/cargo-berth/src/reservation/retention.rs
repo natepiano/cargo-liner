@@ -19,6 +19,7 @@ use super::absent_holder::HolderIntegrationRecord;
 use super::absent_holder::RecordedWorkHead;
 use super::conflict::ReservationConflict;
 use super::containment::ActingHeadContainment;
+use super::containment::ContainmentEvidence;
 use super::evidence::ProtectedReservationTip;
 use super::lifecycle::EditBlockingStatus;
 use super::lifecycle::IntegrationEvidenceStatus;
@@ -66,6 +67,7 @@ use crate::ledger::BlockedIncursionPath;
 use crate::ledger::BlockedIncursionPathSet;
 use crate::ledger::CanonicalWorktreeRoot;
 use crate::ledger::CheckpointReservationParts;
+use crate::ledger::ClaimSource;
 use crate::ledger::EditAuthorization;
 use crate::ledger::EnteringWriteProgress;
 use crate::ledger::IncursionCoverageEvidence;
@@ -87,10 +89,58 @@ use crate::ledger::TargetSource;
 use crate::ledger::TrunkObservationAtClaim;
 use crate::ledger::WorktreeAdministrativeLocator;
 use crate::scope::PathCase;
+use crate::session;
+use crate::session::HarnessSessionIdentity;
 #[cfg(test)]
 use crate::test_work;
 #[cfg(test)]
 use crate::test_work::Work;
+
+enum ClaimOwnership {
+    Caller,
+    Unproved,
+}
+
+struct CallerClaims(HashSet<ReservationId>);
+
+impl CallerClaims {
+    fn from_events(events: &[JournalEvent]) -> Self {
+        let HarnessSessionIdentity::Available {
+            harness_session_id, ..
+        } = session::current_process_harness_session()
+        else {
+            return Self(HashSet::new());
+        };
+        Self(
+            events
+                .iter()
+                .filter_map(|event| {
+                    let JournalOperation::Claim {
+                        reservation_id,
+                        source,
+                        ..
+                    } = &event.operation
+                    else {
+                        return None;
+                    };
+                    if matches!(source, ClaimSource::Enrolled | ClaimSource::Cover { .. }) {
+                        return None;
+                    }
+                    (event.harness_session() == Some(&harness_session_id))
+                        .then_some(*reservation_id)
+                })
+                .collect(),
+        )
+    }
+
+    fn ownership(&self, id: ReservationId) -> ClaimOwnership {
+        if self.0.contains(&id) {
+            ClaimOwnership::Caller
+        } else {
+            ClaimOwnership::Unproved
+        }
+    }
+}
 
 /// Overlap answers one [`JournalOperation::Answer`] recorded without acquiring a reservation.
 ///
@@ -714,6 +764,61 @@ impl ReservationFacts {
                 )
             })
             .is_empty()
+    }
+
+    /// Apply `CallerClaims::ownership` to each reservation so a local claim cannot hide another
+    /// holder.
+    pub(crate) fn foreign_file_probe(
+        &self,
+        authorization: ResolvedEditAuthorization,
+        events: &[JournalEvent],
+        containment: &ActingHeadContainment,
+        path_case: PathCase,
+    ) -> Result<DriftCoverageProbe<'_>, ContainmentEvidence> {
+        if containment.evidence() == ContainmentEvidence::Incomplete {
+            return Err(ContainmentEvidence::Incomplete);
+        }
+        let claims = CallerClaims::from_events(events);
+        let worktree = authorization.worktree_id;
+        let foreign_holders = self
+            .iter()
+            .filter(|holder| {
+                holder.edit_blocking_status() == EditBlockingStatus::Blocking
+                    && holder.is_foreign_to_coordination_run_in_worktree(
+                        authorization.coordination_run_id,
+                        worktree,
+                    )
+                    && matches!(claims.ownership(holder.id()), ClaimOwnership::Unproved)
+            })
+            .filter_map(|holder| {
+                let ReservationProtection::Protected(scopes) =
+                    holder.protection_in_worktree(worktree)
+                else {
+                    return None;
+                };
+                let scopes = if holder.actor().worktree == worktree {
+                    scopes.clone()
+                } else {
+                    ReservationScopeSet::try_from(
+                        containment.remaining_protection(holder, worktree, scopes),
+                    )
+                    .ok()?
+                };
+                Some(KeyedConflictProtection::new(
+                    ProtectedConflictHolder {
+                        representative: holder,
+                        scopes,
+                    },
+                    path_case,
+                ))
+            })
+            .collect();
+        Ok(DriftCoverageProbe {
+            standing_holders: Vec::new(),
+            foreign_holders,
+            path_case,
+            observed_at: RecordedAt::now(),
+        })
     }
 
     /// Build the subject's `DriftCoverageProbe` once, so every changed path it reports is
