@@ -118,6 +118,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- If `release` cannot identify another holder, the first checkpoint can proceed when no unlanded commit touches that holder's reserved files or folders. An unreadable path still blocks the checkpoint (List 5922).
+
 - `hook post-tool-use` returns a JSON object for each completed foreground Bash call, also when it has nothing to report. That answer sets `berth.stop` to false and shows no line. The new field `berth.foreign_held_files` lists the changed files of the worktree that another unit protects. The hook omits the field if it cannot check protection. Background calls stay silent (List 5974).
 
 - Each release of a reservation sets `last_activity_at` to the time of the release, as `claim`, `renew` and `checkpoint` do (List 5974).
@@ -141,7 +143,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Session mapping errors name the failed operation and the file. A failed replacement names the destination.
 
-- `resolve --rehome` no longer refuses when an unrelated checkout has no worktree identity. It still refuses when that checkout is at the recorded holder path or on the recorded holder branch, or when an identity file is not valid (List 5903).
+- `resolve --rehome` no longer refuses when an unrelated checkout has no worktree identity. It still refuses when that checkout is at the recorded holder path or on the recorded holder branch, or when an identity file is not valid (List 5903). For a prunable registration, `release` and `resolve --rehome` first confirm that the checkout folder is gone. If the folder exists or the check fails, both commands refuse. Otherwise, they check the identity in the Git directory. Both commands name each registration that prevents them from confirming that the holder is absent.
 
 - The nextest wrapper and template builder set `GIT_CONFIG_SYSTEM=/dev/null`. The in-process hook reader passes this path directly to gix because it blocks `GIT_` variables.
 

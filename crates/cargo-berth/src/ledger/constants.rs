@@ -16,7 +16,7 @@ pub(super) const PROJECTION_FILE_NAME: &str = "reservations.json";
 pub(super) const PROJECTION_TEMPORARY_FILE_NAME: &str = "reservations.json.tmp";
 pub(super) const REPLAY_CHECKPOINT_FILE_NAME: &str = "replay-checkpoint.json";
 pub(super) const REPO_INSTANCE_ID_FILE_NAME: &str = "repo-instance-id";
-pub(super) const WORKTREE_ID_FILE_NAME: &str = "cargo-berth-worktree-id";
+pub(crate) const WORKTREE_ID_FILE_NAME: &str = "cargo-berth-worktree-id";
 
 // file operations
 pub(super) const ACQUIRE_LEDGER_MUTATION_LOCK: &str = "acquire the ledger mutation lock";

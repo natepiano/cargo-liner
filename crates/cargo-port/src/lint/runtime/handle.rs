@@ -27,9 +27,9 @@ impl DispatchedTrigger {
     /// change it reports, so the send time never predates the change. The
     /// stamp is taken before the worker dequeues the trigger: a worker busy
     /// with a run leaves triggers queued behind it.
-    pub(super) fn now(event: LintTriggerEvent) -> Self {
+    pub(super) fn now(lint_trigger_event: LintTriggerEvent) -> Self {
         Self {
-            event,
+            event:        lint_trigger_event,
             requested_at: Local::now().fixed_offset(),
         }
     }
