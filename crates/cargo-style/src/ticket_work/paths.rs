@@ -78,7 +78,7 @@ impl TicketPaths {
                     &ledger,
                     &self.repo,
                     "yield-findings",
-                    &request.to_string(),
+                    request,
                 )
                 .map_err(|error| crate::error_chain(error.as_ref()).replace(['\r', '\n'], " "));
             },
