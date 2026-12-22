@@ -159,7 +159,7 @@ pub(super) struct FollowReader {
 
 impl FollowReader {
     pub(super) fn prepare_endpoints(
-        &self,
+        &mut self,
         source: &mut FindingSource<'_>,
         tip: &str,
     ) -> Result<Value, DeclarationFailure> {
