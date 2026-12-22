@@ -7,6 +7,9 @@ use serde_json::json;
 use super::store::Reply;
 use super::store::WriteError;
 
+#[path = "../../coverage/comparison/ledger.rs"]
+mod ledger;
+
 const VERSION: i64 = 54;
 const TIP_READS: &str = "ALTER TABLE refill_cells ADD COLUMN tip_reads TEXT NOT NULL DEFAULT '';";
 
@@ -65,7 +68,7 @@ pub(super) fn decide(db: &Connection, action: &str, request: &str) -> Result<Val
             }
             Ok(Value::Null)
         },
-        _ => Err(WriteError::Refused("unknown rule operation".into())),
+        _ => ledger::decide(action, request),
     }
 }
 
