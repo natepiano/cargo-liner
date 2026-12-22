@@ -26,7 +26,12 @@ def install(repo: Path, root: Path, binary: Path, library: Path) -> Path:
 set -eu
 mkdir -p "$CARGO_TARGET_DIR/release"
 case "$*" in
-    *src/ticket/extension/Cargo.toml*) cp "$LIBRARY" "$CARGO_TARGET_DIR/release/" ;;
+    *src/ticket/extension/Cargo.toml*)
+        if [[ $FAIL == staged ]]; then
+            printf '%s' "$BUILD_ID" > "$CARGO_TARGET_DIR/release/${LIBRARY##*/}"
+        else
+            cp "$LIBRARY" "$CARGO_TARGET_DIR/release/"
+        fi ;;
     *"-p cargo-style"*) cp "$BINARY" "$CARGO_TARGET_DIR/release/cargo-style" ;;
     *) exit 2 ;;
 esac
@@ -34,6 +39,10 @@ esac
     cargo.chmod(0o755)
     move = tools / "mv"
     _ = move.write_text("""#!/bin/bash
+if [[ $FAIL == staged ]]; then
+    echo 'Unexpected publication' >&2
+    exit 1
+fi
 if [[ $FAIL == yes && ${@: -2:1} == */cargo-style ]]; then
     echo 'Injected publication failure' >&2
     exit 1
@@ -56,7 +65,7 @@ fi
     assert original_move is not None
     env = dict(os.environ, CARGO_HOME=str(home), PATH=f"{tools}:{directory}:{os.environ['PATH']}",
                BINARY=str(binary), LIBRARY=str(library), OTHER_LIBRARY=str(other_library),
-               MOVE=original_move)
+               MOVE=original_move, BUILD_ID=build.decode())
     command = ["bash", repo / "scripts/install-cargo-style.sh", repo]
     program = directory / "cargo-style"
     extension = directory / library.name
@@ -65,12 +74,14 @@ fi
             _ = program.write_bytes(b"previous binary")
             _ = extension.write_bytes(b"previous extension")
         for fault, cause in (
+            ("staged", b"sqlite3.OperationalError"),
             ("yes", b"Injected publication failure"),
             ("missing", f"Missing ticket library {extension}".encode()),
             ("mismatch", f"{extension} does not contain the build ID of {program}".encode()),
         ):
             failed = subprocess.run(command, env=dict(env, FAIL=fault), capture_output=True)
             assert failed.returncode and cause in failed.stderr, failed
+            assert b"Unexpected publication" not in failed.stderr, failed
             if previous:
                 assert program.read_bytes() == b"previous binary"
                 assert extension.read_bytes() == b"previous extension"
