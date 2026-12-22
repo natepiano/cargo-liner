@@ -222,6 +222,7 @@ fn ticket_writer_uses_the_callers_savepoint() -> TestResult<()> {
     python
         .env("PYTHONDONTWRITEBYTECODE", "1")
         .arg(script)
+        .arg("--prepare")
         .arg(root.path().join("cargo/bin").join(filename))
         .arg(database)
         .arg(draft().to_string());
@@ -300,13 +301,16 @@ import unittest
 from unittest import mock
 
 root = Path(__file__).resolve().parent
-checkout = Path(os.environ.get("STYLE_PARITY_CHECKOUT", root / "python"))
-if "STYLE_PARITY_CHECKOUT" not in os.environ and "--crash" not in sys.argv:
-    subprocess.run(["git", "clone", "--quiet", "--shared", "--config", "core.hooksPath=/dev/null",
-                    "--", Path.home() / ".claude", checkout], check=True)
-os.chdir(checkout)
-os.environ.update(PYTHONPATH=str(checkout), TMPDIR=str(root))
-sys.path.insert(0, str(checkout))
+if sys.argv[1] == "--prepare":
+    checkout = Path(os.environ.get("STYLE_PARITY_CHECKOUT", Path.home() / ".claude")).resolve()
+    if checkout == (Path.home() / ".claude").resolve():
+        checkout = root / "python"
+        subprocess.run(["git", "clone", "--quiet", "--shared", "--config", "core.hooksPath=/dev/null",
+                        "--", Path.home() / ".claude", checkout], check=True)
+    os.chdir(checkout)
+    os.environ.update(PYTHONPATH=str(checkout), TMPDIR=str(root))
+    launcher = str(checkout / "scripts/lib/py")
+    os.execv(launcher, [launcher, __file__, *sys.argv[2:]])
 
 from scripts.production import staff
 from scripts.style import style_config, style_ledger, style_next_adapter, style_plan, unit_files
@@ -576,6 +580,9 @@ def check_ledger():
         return json.loads(db.execute("SELECT style_ticket_write(?,?)", (action, request)).fetchone()[0])
 
     assert db.execute("SELECT style_ticket_protocol()").fetchone() == (2,)
+    assert write("decide-reservation-base", json.dumps(["", "", "saved"])) == {
+        "result": {"candidates": ["saved"], "required": "HEAD"}}
+
     try:
         write("reserve-id", "{}")
     except sqlite3.OperationalError as error:
