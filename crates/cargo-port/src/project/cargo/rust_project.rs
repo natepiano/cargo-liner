@@ -8,7 +8,6 @@ use crate::lint::LintRuns;
 use crate::project::ProjectFields;
 use crate::project::ProjectInfo;
 use crate::project::git::CheckoutInfo;
-use crate::project::git::PrimaryWorktreeIdentity;
 use crate::project::git::WorktreeStatus;
 use crate::project::info::Visibility;
 use crate::project::info::WorktreeHealth;
@@ -56,13 +55,9 @@ impl RustProject {
     }
 
     pub(crate) fn linked_primary_root(&self) -> Option<AbsolutePath> {
-        let status = self.worktree_status();
-        if !status.is_linked_worktree() {
-            return None;
-        }
-        match status.primary_root() {
-            PrimaryWorktreeIdentity::At(root) => Some(root.clone()),
-            PrimaryWorktreeIdentity::NotDetected => None,
+        match self.worktree_status() {
+            WorktreeStatus::Linked { primary } => Some(primary.clone()),
+            WorktreeStatus::NotGit | WorktreeStatus::Primary { .. } => None,
         }
     }
 
@@ -117,68 +112,67 @@ impl RustProject {
 
     pub(crate) fn at_path(&self, path: &Path) -> Option<&ProjectInfo> {
         match self {
-            Self::Workspace(ws) => info_in_workspace(ws, path),
-            Self::Package(pkg) => info_in_package(pkg, path),
+            Self::Workspace(ws) => ws.info_at_path(path),
+            Self::Package(pkg) => pkg.info_at_path(path),
         }
     }
 
     pub(crate) fn rust_info_at_path(&self, path: &Path) -> Option<&RustInfo> {
         match self {
-            Self::Workspace(ws) => rust_info_in_workspace(ws, path),
-            Self::Package(pkg) => rust_info_in_package(pkg, path),
+            Self::Workspace(ws) => ws.rust_info_at_path(path),
+            Self::Package(pkg) => pkg.rust_info_at_path(path),
         }
     }
 
     pub(crate) fn at_path_mut(&mut self, path: &Path) -> Option<&mut ProjectInfo> {
         match self {
-            Self::Workspace(ws) => info_in_workspace_mut(ws, path),
-            Self::Package(pkg) => info_in_package_mut(pkg, path),
+            Self::Workspace(ws) => ws.info_at_path_mut(path),
+            Self::Package(pkg) => pkg.info_at_path_mut(path),
         }
     }
 
     pub(crate) fn rust_info_at_path_mut(&mut self, path: &Path) -> Option<&mut RustInfo> {
         match self {
-            Self::Workspace(ws) => rust_info_in_workspace_mut(ws, path),
-            Self::Package(pkg) => rust_info_in_package_mut(pkg, path),
+            Self::Workspace(ws) => ws.rust_info_at_path_mut(path),
+            Self::Package(pkg) => pkg.rust_info_at_path_mut(path),
         }
     }
 
-    /// Returns the `LintRuns` for the lint-owning node that contains `path`.
-    ///
-    /// Lint runs at the workspace/package level. Members and vendored packages
-    /// resolve to their owning parent's `LintRuns`.
+    /// Workspace roots and members share `Workspace::rust.lint_runs`.
+    /// Only the standalone package root owns `Package::rust.lint_runs`.
+    /// A `VendoredPackage` has `ProjectInfo` but no `RustInfo` or `LintRuns`.
     pub(crate) fn lint_at_path(&self, path: &Path) -> Option<&LintRuns> {
         match self {
-            Self::Workspace(ws) => lint_in_workspace(ws, path),
-            Self::Package(pkg) => lint_in_package(pkg, path),
+            Self::Workspace(ws) => ws.lint_at_path(path),
+            Self::Package(pkg) => pkg.lint_at_path(path),
         }
     }
 
     pub(crate) fn lint_at_path_mut(&mut self, path: &Path) -> Option<&mut LintRuns> {
         match self {
-            Self::Workspace(ws) => lint_in_workspace_mut(ws, path),
-            Self::Package(pkg) => lint_in_package_mut(pkg, path),
+            Self::Workspace(ws) => ws.lint_at_path_mut(path),
+            Self::Package(pkg) => pkg.lint_at_path_mut(path),
         }
     }
 
     pub(crate) fn vendored_at_path(&self, path: &Path) -> Option<&VendoredPackage> {
         match self {
-            Self::Workspace(ws) => vendored_in_workspace(ws, path),
-            Self::Package(pkg) => vendored_in_package(pkg, path),
+            Self::Workspace(ws) => ws.vendored_at_path(path),
+            Self::Package(pkg) => pkg.vendored_at_path(path),
         }
     }
 
     pub(crate) fn vendored_at_path_mut(&mut self, path: &Path) -> Option<&mut VendoredPackage> {
         match self {
-            Self::Workspace(ws) => vendored_in_workspace_mut(ws, path),
-            Self::Package(pkg) => vendored_in_package_mut(pkg, path),
+            Self::Workspace(ws) => ws.vendored_at_path_mut(path),
+            Self::Package(pkg) => pkg.vendored_at_path_mut(path),
         }
     }
 
     pub(crate) fn collect_project_info(&self, out: &mut Vec<(AbsolutePath, ProjectInfo)>) {
         match self {
-            Self::Workspace(ws) => collect_project_info_from_workspace(ws, out),
-            Self::Package(pkg) => collect_project_info_from_package(pkg, out),
+            Self::Workspace(ws) => ws.collect_project_info(out),
+            Self::Package(pkg) => pkg.collect_project_info(out),
         }
     }
 }
@@ -217,340 +211,26 @@ impl ProjectFields for RustProject {
     }
 }
 
-// `info_in_workspace`, `info_in_package` and related helpers resolve metadata
-// and lint ownership within concrete Rust project types.
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-pub(super) fn info_in_workspace<'a>(ws: &'a Workspace, path: &Path) -> Option<&'a ProjectInfo> {
-    if ws.path() == path {
-        return Some(&ws.rust.project_info);
-    }
-    for member_group in ws.groups() {
-        for member in member_group.members() {
-            if member.path() == path {
-                return Some(&member.rust.project_info);
-            }
-            for vendored in member.vendored() {
-                if vendored.path() == path {
-                    return Some(&vendored.project_info);
-                }
-            }
-        }
-    }
-    for vendored in ws.vendored() {
-        if vendored.path() == path {
-            return Some(&vendored.project_info);
-        }
-    }
-    None
-}
-
-pub(super) fn info_in_package<'a>(pkg: &'a Package, path: &Path) -> Option<&'a ProjectInfo> {
-    if pkg.path() == path {
-        return Some(&pkg.rust.project_info);
-    }
-    for vendored in pkg.vendored() {
-        if vendored.path() == path {
-            return Some(&vendored.project_info);
-        }
-    }
-    None
-}
-
-pub(super) fn info_in_workspace_mut<'a>(
-    ws: &'a mut Workspace,
-    path: &Path,
-) -> Option<&'a mut ProjectInfo> {
-    if ws.path() == path {
-        return Some(&mut ws.rust.project_info);
-    }
-    match workspace_info_target(ws, path)? {
-        WorkspaceInfoTarget::Member {
-            group_index,
-            member_index,
-        } => Some(
-            &mut ws.groups_mut()[group_index].members_mut()[member_index]
-                .rust
-                .project_info,
-        ),
-        WorkspaceInfoTarget::MemberVendored {
-            group_index,
-            member_index,
-            vendored_index,
-        } => Some(
-            &mut ws.groups_mut()[group_index].members_mut()[member_index].vendored_mut()
-                [vendored_index]
-                .project_info,
-        ),
-        WorkspaceInfoTarget::RootVendored { vendored_index } => {
-            Some(&mut ws.vendored_mut()[vendored_index].project_info)
-        },
-    }
-}
-
-enum WorkspaceInfoTarget {
-    Member {
-        group_index:  usize,
-        member_index: usize,
-    },
-    MemberVendored {
-        group_index:    usize,
-        member_index:   usize,
-        vendored_index: usize,
-    },
-    RootVendored {
-        vendored_index: usize,
-    },
-}
-
-fn workspace_info_target(ws: &Workspace, path: &Path) -> Option<WorkspaceInfoTarget> {
-    for (group_index, member_group) in ws.groups().iter().enumerate() {
-        for (member_index, member) in member_group.members().iter().enumerate() {
-            if member.path() == path {
-                return Some(WorkspaceInfoTarget::Member {
-                    group_index,
-                    member_index,
-                });
-            }
-            if let Some(vendored_index) = member
-                .vendored()
-                .iter()
-                .position(|vendored| vendored.path() == path)
-            {
-                return Some(WorkspaceInfoTarget::MemberVendored {
-                    group_index,
-                    member_index,
-                    vendored_index,
-                });
-            }
-        }
-    }
-    ws.vendored()
-        .iter()
-        .position(|vendored| vendored.path() == path)
-        .map(|vendored_index| WorkspaceInfoTarget::RootVendored { vendored_index })
-}
-
-pub(super) fn info_in_package_mut<'a>(
-    pkg: &'a mut Package,
-    path: &Path,
-) -> Option<&'a mut ProjectInfo> {
-    if pkg.path() == path {
-        return Some(&mut pkg.rust.project_info);
-    }
-    for vendored in pkg.vendored_mut() {
-        if vendored.path() == path {
-            return Some(&mut vendored.project_info);
-        }
-    }
-    None
-}
-
-// `rust_info_in_workspace` and `rust_info_in_package`, plus their mutable forms,
-// locate the owning `RustInfo`.
-
-pub(super) fn rust_info_in_workspace<'a>(ws: &'a Workspace, path: &Path) -> Option<&'a RustInfo> {
-    if ws.path() == path {
-        return Some(&ws.rust);
-    }
-    for member_group in ws.groups() {
-        for member in member_group.members() {
-            if member.path() == path {
-                return Some(&member.rust);
-            }
-        }
-    }
-    None
-}
-
-pub(super) fn rust_info_in_package<'a>(pkg: &'a Package, path: &Path) -> Option<&'a RustInfo> {
-    if pkg.path() == path {
-        return Some(&pkg.rust);
-    }
-    None
-}
-
-pub(super) fn rust_info_in_workspace_mut<'a>(
-    ws: &'a mut Workspace,
-    path: &Path,
-) -> Option<&'a mut RustInfo> {
-    if ws.path() == path {
-        return Some(&mut ws.rust);
-    }
-    let member_index = ws
-        .groups()
-        .iter()
-        .enumerate()
-        .find_map(|(group_index, member_group)| {
-            member_group
-                .members()
-                .iter()
-                .position(|member| member.path() == path)
-                .map(|member_index| (group_index, member_index))
+    #[test]
+    fn only_linked_projects_return_a_primary_root() {
+        let primary = AbsolutePath::from("/primary");
+        let project = RustProject::Package(Package {
+            worktree_status: WorktreeStatus::Primary {
+                root: primary.clone(),
+            },
+            ..Package::default()
         });
-    if let Some((group_index, member_index)) = member_index {
-        return Some(&mut ws.groups_mut()[group_index].members_mut()[member_index].rust);
-    }
-    None
-}
-
-pub(super) fn rust_info_in_package_mut<'a>(
-    pkg: &'a mut Package,
-    path: &Path,
-) -> Option<&'a mut RustInfo> {
-    if pkg.path() == path {
-        return Some(&mut pkg.rust);
-    }
-    None
-}
-
-// `vendored_in_workspace` and `vendored_in_package`, plus their mutable forms,
-// locate a `VendoredPackage`.
-
-pub(super) fn vendored_in_workspace<'a>(
-    ws: &'a Workspace,
-    path: &Path,
-) -> Option<&'a VendoredPackage> {
-    for member_group in ws.groups() {
-        for member in member_group.members() {
-            if let Some(vendored) = vendored_in_package(member, path) {
-                return Some(vendored);
-            }
-        }
-    }
-    ws.vendored().iter().find(|v| v.path() == path)
-}
-
-pub(super) fn vendored_in_package<'a>(
-    pkg: &'a Package,
-    path: &Path,
-) -> Option<&'a VendoredPackage> {
-    pkg.vendored().iter().find(|v| v.path() == path)
-}
-
-pub(super) fn vendored_in_workspace_mut<'a>(
-    ws: &'a mut Workspace,
-    path: &Path,
-) -> Option<&'a mut VendoredPackage> {
-    match workspace_vendored_target(ws, path)? {
-        WorkspaceVendoredTarget::Member {
-            group_index,
-            member_index,
-            vendored_index,
-        } => Some(
-            &mut ws.groups_mut()[group_index].members_mut()[member_index].vendored_mut()
-                [vendored_index],
-        ),
-        WorkspaceVendoredTarget::Root { vendored_index } => {
-            Some(&mut ws.vendored_mut()[vendored_index])
-        },
-    }
-}
-
-enum WorkspaceVendoredTarget {
-    Member {
-        group_index:    usize,
-        member_index:   usize,
-        vendored_index: usize,
-    },
-    Root {
-        vendored_index: usize,
-    },
-}
-
-fn workspace_vendored_target(ws: &Workspace, path: &Path) -> Option<WorkspaceVendoredTarget> {
-    for (group_index, member_group) in ws.groups().iter().enumerate() {
-        for (member_index, member) in member_group.members().iter().enumerate() {
-            if let Some(vendored_index) = member
-                .vendored()
-                .iter()
-                .position(|vendored| vendored.path() == path)
-            {
-                return Some(WorkspaceVendoredTarget::Member {
-                    group_index,
-                    member_index,
-                    vendored_index,
-                });
-            }
-        }
-    }
-    ws.vendored()
-        .iter()
-        .position(|vendored| vendored.path() == path)
-        .map(|vendored_index| WorkspaceVendoredTarget::Root { vendored_index })
-}
-
-pub(super) fn vendored_in_package_mut<'a>(
-    pkg: &'a mut Package,
-    path: &Path,
-) -> Option<&'a mut VendoredPackage> {
-    pkg.vendored_mut().iter_mut().find(|v| v.path() == path)
-}
-
-// `lint_in_workspace` and `lint_in_package` locate the owning `LintRuns`.
-//
-// `lint_in_workspace` maps workspace members to the root's `Workspace::rust.lint_runs`;
-// `lint_in_package` returns `Package::rust.lint_runs` only for its root.
-// `VendoredPackage` has `ProjectInfo` but no `RustInfo` or `LintRuns`, so its type
-// cannot own lint history and neither helper returns lint runs for vendored crates.
-
-pub(super) fn lint_in_workspace<'a>(ws: &'a Workspace, path: &Path) -> Option<&'a LintRuns> {
-    if ws.path() == path {
-        return Some(&ws.rust.lint_runs);
-    }
-    let is_member = ws
-        .groups()
-        .iter()
-        .any(|member_group| member_group.members().iter().any(|m| m.path() == path));
-    is_member.then_some(&ws.rust.lint_runs)
-}
-
-pub(super) fn lint_in_package<'a>(pkg: &'a Package, path: &Path) -> Option<&'a LintRuns> {
-    (pkg.path() == path).then_some(&pkg.rust.lint_runs)
-}
-
-pub(super) fn lint_in_workspace_mut<'a>(
-    ws: &'a mut Workspace,
-    path: &Path,
-) -> Option<&'a mut LintRuns> {
-    let is_member = ws
-        .groups()
-        .iter()
-        .any(|member_group| member_group.members().iter().any(|m| m.path() == path));
-    if ws.path() == path || is_member {
-        return Some(&mut ws.rust.lint_runs);
-    }
-    None
-}
-
-pub(super) fn lint_in_package_mut<'a>(
-    pkg: &'a mut Package,
-    path: &Path,
-) -> Option<&'a mut LintRuns> {
-    if pkg.path() == path {
-        Some(&mut pkg.rust.lint_runs)
-    } else {
-        None
-    }
-}
-
-fn collect_project_info_from_workspace(ws: &Workspace, out: &mut Vec<(AbsolutePath, ProjectInfo)>) {
-    out.push((ws.path().clone(), ws.rust.project_info.clone()));
-    for member_group in ws.groups() {
-        for member in member_group.members() {
-            out.push((member.path().clone(), member.rust.project_info.clone()));
-            for vendored in member.vendored() {
-                out.push((vendored.path().clone(), vendored.project_info.clone()));
-            }
-        }
-    }
-    for vendored in ws.vendored() {
-        out.push((vendored.path().clone(), vendored.project_info.clone()));
-    }
-}
-
-fn collect_project_info_from_package(pkg: &Package, out: &mut Vec<(AbsolutePath, ProjectInfo)>) {
-    out.push((pkg.path().clone(), pkg.rust.project_info.clone()));
-    for vendored in pkg.vendored() {
-        out.push((vendored.path().clone(), vendored.project_info.clone()));
+        assert!(project.linked_primary_root().is_none());
+        let linked = RustProject::Workspace(Workspace {
+            worktree_status: WorktreeStatus::Linked {
+                primary: primary.clone(),
+            },
+            ..Workspace::default()
+        });
+        assert_eq!(linked.linked_primary_root(), Some(primary));
     }
 }

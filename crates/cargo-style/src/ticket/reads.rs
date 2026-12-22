@@ -72,6 +72,10 @@ pub(super) struct AppliedEdit {
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    CheckedRead {
+        requirements: super::ReaderRequirements,
+        request:      PendingRead,
+    },
     Reservation(ReservationRequest),
     WidenOverlap {
         id:    String,
@@ -157,10 +161,33 @@ pub(super) fn revision(db: &Connection) -> Result<u64, Box<dyn Error>> {
     }
 }
 
-pub(super) fn requested(input: &str) -> Result<bool, serde_json::Error> {
-    Ok(serde_json::from_str::<Value>(input)?
-        .get("operation")
-        .is_some())
+// Report a reader mismatch first, even when the two versions use different request fields.
+struct PendingRead(Result<Box<Request>, String>);
+
+impl<'de> Deserialize<'de> for PendingRead {
+    fn deserialize<D: serde::Deserializer<'de>>(input: D) -> Result<Self, D::Error> {
+        Ok(Self(
+            Box::<Request>::deserialize(input).map_err(|error| error.to_string()),
+        ))
+    }
+}
+
+pub(super) fn requested(input: &str) -> Result<Option<Value>, serde_json::Error> {
+    let value: Value = serde_json::from_str(input)?;
+    Ok(value.get("operation").is_some().then_some(value))
+}
+
+fn checked_request(input: Value) -> Result<Request, Box<dyn Error>> {
+    match serde_json::from_value(input)? {
+        Request::CheckedRead {
+            requirements,
+            request,
+        } => {
+            requirements.check()?;
+            Ok(*request.0?)
+        },
+        request => Ok(request),
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -171,10 +198,11 @@ pub(crate) fn read(
     ledger: &Path,
     repo: &Path,
     action: &str,
-    input: &str,
+    input: Value,
 ) -> Result<Value, Box<dyn Error>> {
+    let request = checked_request(input)?;
     select_search_locale();
-    match stage_times::record(|| decide(ledger, repo, action, input)) {
+    match stage_times::record(|| decide(ledger, repo, action, request)) {
         Err(error) if error.is::<LedgerChanged>() => {
             Ok(json!({"status":"changed","message":error.to_string()}))
         },
@@ -228,8 +256,12 @@ pub(super) fn checkpoint_proofs(
     }))
 }
 
-fn decide(ledger: &Path, repo: &Path, action: &str, input: &str) -> Result<Value, Box<dyn Error>> {
-    let request = serde_json::from_str(input)?;
+fn decide(
+    ledger: &Path,
+    repo: &Path,
+    action: &str,
+    request: Request,
+) -> Result<Value, Box<dyn Error>> {
     if action == "checkpoint"
         && let Request::RenameProofs {
             merge_edits: Some(edits),
@@ -512,4 +544,22 @@ pub(crate) fn select_search_locale() {
             libc::setlocale(libc::LC_CTYPE, c"".as_ptr());
         }
     });
+}
+
+#[test]
+fn checked_read_accepts_a_ticket_object() -> Result<(), Box<dyn Error>> {
+    let input = json!({
+        "operation": "checked_read",
+        "requirements": {
+            "build": env!("CARGO_STYLE_PROGRAM_VERSION"),
+            "protocol": crate::constants::PROTOCOL_VERSION,
+            "ticket": super::store::PROTOCOL,
+            "minimum": [0, 0, 0]
+        },
+        "request": {"operation": "yield_path", "id": "7", "path": "src/lib.rs"}
+    });
+    assert!(
+        matches!(checked_request(input)?, Request::Path { id, path, .. } if id == "7" && path == "src/lib.rs")
+    );
+    Ok(())
 }

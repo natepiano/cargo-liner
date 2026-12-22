@@ -16,6 +16,9 @@ Indirections that count as reachability — each has a regression test; keep the
 
 - **Re-exports** (`pub use` / `pub(crate) use`) —
   `narrow_pub_crate::re_exported_item_is_not_flagged`
+- **Modules in a re-export path** must stay visible to the module that declares the re-export.
+  See `overbroad_pub_crate::feature_reexport_keeps_module_visible_after_fix` and
+  `overbroad_pub_crate::reexports_follow_resolved_modules`.
 - **A `pub use` outside the item's ancestors** — rustc's E0364 is syntactic: a
   `pub use` requires a `pub` declaration even when the re-export itself is
   unreachable from outside. Only a parent facade is rewritten together with the

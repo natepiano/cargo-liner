@@ -35,6 +35,8 @@ use rustc_hir::TraitItem;
 use rustc_hir::TraitRef;
 use rustc_hir::Ty;
 use rustc_hir::TyKind;
+use rustc_hir::UseKind;
+use rustc_hir::UseTree;
 use rustc_hir::def::CtorOf;
 use rustc_hir::def::DefKind;
 use rustc_hir::def::Res;
@@ -50,6 +52,7 @@ use rustc_hir::intravisit::walk_impl_item;
 use rustc_hir::intravisit::walk_item;
 use rustc_hir::intravisit::walk_trait_item;
 use rustc_hir::intravisit::walk_trait_ref;
+use rustc_hir::intravisit::walk_use;
 use rustc_middle::hir::nested_filter::All;
 use rustc_middle::middle::privacy::EffectiveVisibilities;
 use rustc_middle::middle::privacy::Level;
@@ -981,57 +984,20 @@ impl<'tcx> UseSiteCollector<'_, 'tcx> {
         }
     }
 
-    /// Record every local module named on an import path as reached from
-    /// the importing scope.
-    ///
-    /// Every module a path names has to be visible from where the path is
-    /// written, whatever sits at the end of it, so recording them is
-    /// always sound. It is also the only thing that records them when the
-    /// item at the end is foreign: [`record_import_target`] reaches the
-    /// modules by walking up from the target, and a target in another
-    /// crate has no local parents to walk. A module whose whole content
-    /// is `pub(crate) use other_crate::THING;` is exactly that case --
-    /// nothing recorded it, so it read as reached only from its own
-    /// parent, and the overbroad-`pub(crate)` check took its visibility
-    /// away and left the crate not compiling.
-    ///
-    /// [`record_import_target`]: Self::record_import_target
-    fn record_path_modules<Resolution>(
-        &mut self,
-        path: &Path<'_, Resolution>,
-        visibility_scope: DefId,
-        reference: UseSiteReference,
-    ) {
-        let Some(owner) = self.current_module.as_local() else {
-            return;
+    /// A target in another crate has no local parents that `record_import_target` can visit.
+    fn record_path_modules(&mut self, tree: &UseTree<'_>) {
+        let segments = tree.prefix.segments;
+        // A named import ends with the target. Groups and globs contain only the prefix.
+        let modules = match (tree.kind, segments) {
+            (UseKind::Single(_), [prefix @ .., _]) => prefix,
+            _ => segments,
         };
-        let mut module = owner;
-        // The last segment is the item itself rather than a module on the
-        // way to it, and `record_import_target` has it already.
-        for segment in path.segments.iter().rev().skip(1).rev() {
-            match segment.ident.name.as_str() {
-                "self" => {},
-                "super" => module = self.tcx.parent_module_from_def_id(module).into(),
-                "crate" => module = CRATE_DEF_ID,
-                _ => {
-                    let Some(child) = self
-                        .tcx
-                        .module_children_local(module)
-                        .iter()
-                        .find(|child| child.ident.name == segment.ident.name)
-                    else {
-                        return;
-                    };
-                    let Res::Def(DefKind::Mod, def_id) = child.res else {
-                        return;
-                    };
-                    let Some(local) = def_id.as_local() else {
-                        return;
-                    };
-                    module = local;
-                },
+        for segment in modules {
+            if let Res::Def(DefKind::Mod, module) = segment.res
+                && module.is_local()
+            {
+                self.push_site(module, UseSiteReference::Named);
             }
-            self.push_site_from(module.to_def_id(), visibility_scope, reference);
         }
     }
 
@@ -1545,32 +1511,31 @@ impl<'tcx> Visitor<'tcx> for UseSiteCollector<'_, 'tcx> {
                 .parent_module_from_def_id(item.owner_id.def_id)
                 .to_def_id();
         }
-        if let ItemKind::Use(tree) = item.kind {
-            for import in import::bindings(tree, item.owner_id.def_id, item.span) {
-                if let Visibility::Restricted(scope) = self.tcx.local_visibility(import.def_id)
-                    && matches!(import.kind, ImportKind::Named(_))
-                {
-                    let visibility_scope = scope.to_def_id();
-                    let reference = if visibility_scope == self.current_module {
-                        UseSiteReference::PrivateImport
-                    } else {
-                        UseSiteReference::RestrictedImport
-                    };
-                    let path = import.path();
-                    self.record_path_modules(&path, visibility_scope, reference);
-                    for resolution in path.res.present_items() {
-                        if let Res::Def(_, target) = resolution {
-                            self.record_import_target(target, visibility_scope, reference);
-                        }
-                    }
-                }
-            }
-        }
         if matches!(item.kind, ItemKind::Impl(..)) {
             self.record_trait_impl_interface(item.owner_id.def_id);
         }
         walk_item(self, item);
         self.current_module = prev;
+    }
+
+    fn visit_use(&mut self, tree: &'tcx UseTree<'tcx>, hir_id: HirId, def_id: LocalDefId) {
+        self.record_path_modules(tree);
+        if matches!(tree.kind, UseKind::Single(_))
+            && let Visibility::Restricted(scope) = self.tcx.local_visibility(def_id)
+        {
+            let visibility_scope = scope.to_def_id();
+            let reference = if visibility_scope == self.current_module {
+                UseSiteReference::PrivateImport
+            } else {
+                UseSiteReference::RestrictedImport
+            };
+            for resolution in tree.prefix.res.present_items() {
+                if let Res::Def(_, target) = resolution {
+                    self.record_import_target(target, visibility_scope, reference);
+                }
+            }
+        }
+        walk_use(self, tree, hir_id);
     }
 
     fn visit_impl_item(&mut self, item: &'tcx ImplItem<'tcx>) {
