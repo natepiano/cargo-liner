@@ -1,10 +1,8 @@
 use std::path::Path;
 
-use super::package;
 use super::package::Package;
 use super::rust_info::RustInfo;
 use super::vendored_package::VendoredPackage;
-use super::workspace;
 use super::workspace::Workspace;
 use crate::lint::LintRuns;
 use crate::project::ProjectFields;
@@ -16,76 +14,6 @@ use crate::project::info::WorktreeHealth;
 use crate::project::paths::AbsolutePath;
 use crate::project::paths::DisplayPath;
 use crate::project::paths::RootDirectoryName;
-
-pub(crate) enum ProjectInfoLookup<T> {
-    Unmatched,
-    Found(T),
-}
-
-impl<T> From<ProjectInfoLookup<T>> for Option<T> {
-    fn from(result: ProjectInfoLookup<T>) -> Self {
-        match result {
-            ProjectInfoLookup::Found(value) => Some(value),
-            ProjectInfoLookup::Unmatched => None,
-        }
-    }
-}
-
-pub(crate) enum RustInfoLookup<T> {
-    Unavailable,
-    Found(T),
-}
-
-impl<T> From<RustInfoLookup<T>> for Option<T> {
-    fn from(result: RustInfoLookup<T>) -> Self {
-        match result {
-            RustInfoLookup::Found(value) => Some(value),
-            RustInfoLookup::Unavailable => None,
-        }
-    }
-}
-
-pub(crate) enum RustLintOwnership<T> {
-    NotOwnedForPath,
-    Owned(T),
-}
-
-impl<T> From<RustLintOwnership<T>> for Option<T> {
-    fn from(result: RustLintOwnership<T>) -> Self {
-        match result {
-            RustLintOwnership::Owned(value) => Some(value),
-            RustLintOwnership::NotOwnedForPath => None,
-        }
-    }
-}
-
-pub(crate) enum VendoredPackageLookup<T> {
-    Unmatched,
-    Found(T),
-}
-
-impl<T> From<VendoredPackageLookup<T>> for Option<T> {
-    fn from(result: VendoredPackageLookup<T>) -> Self {
-        match result {
-            VendoredPackageLookup::Found(value) => Some(value),
-            VendoredPackageLookup::Unmatched => None,
-        }
-    }
-}
-
-pub(crate) enum RustProjectLinkage {
-    NoPrimaryLink,
-    LinkedToPrimary(AbsolutePath),
-}
-
-impl From<RustProjectLinkage> for Option<AbsolutePath> {
-    fn from(linkage: RustProjectLinkage) -> Self {
-        match linkage {
-            RustProjectLinkage::NoPrimaryLink => None,
-            RustProjectLinkage::LinkedToPrimary(primary) => Some(primary),
-        }
-    }
-}
 
 /// A Rust project — either a workspace or a standalone package.
 ///
@@ -126,14 +54,10 @@ impl RustProject {
         }
     }
 
-    pub(crate) fn linked_primary_root(&self) -> RustProjectLinkage {
+    pub(crate) fn linked_primary_root(&self) -> Option<AbsolutePath> {
         match self.worktree_status() {
-            WorktreeStatus::Linked { primary } => {
-                RustProjectLinkage::LinkedToPrimary(primary.clone())
-            },
-            WorktreeStatus::NotGit | WorktreeStatus::Primary { .. } => {
-                RustProjectLinkage::NoPrimaryLink
-            },
+            WorktreeStatus::Linked { primary } => Some(primary.clone()),
+            WorktreeStatus::NotGit | WorktreeStatus::Primary { .. } => None,
         }
     }
 
@@ -186,72 +110,69 @@ impl RustProject {
         }
     }
 
-    pub(crate) fn at_path(&self, path: &Path) -> ProjectInfoLookup<&ProjectInfo> {
+    pub(crate) fn at_path(&self, path: &Path) -> Option<&ProjectInfo> {
         match self {
-            Self::Workspace(ws) => workspace::info_in_workspace(ws, path),
-            Self::Package(pkg) => package::info_in_package(pkg, path),
+            Self::Workspace(ws) => ws.info_at_path(path),
+            Self::Package(pkg) => pkg.info_at_path(path),
         }
     }
 
-    pub(crate) fn rust_info_at_path(&self, path: &Path) -> RustInfoLookup<&RustInfo> {
+    pub(crate) fn rust_info_at_path(&self, path: &Path) -> Option<&RustInfo> {
         match self {
-            Self::Workspace(ws) => workspace::rust_info_in_workspace(ws, path),
-            Self::Package(pkg) => package::rust_info_in_package(pkg, path),
+            Self::Workspace(ws) => ws.rust_info_at_path(path),
+            Self::Package(pkg) => pkg.rust_info_at_path(path),
         }
     }
 
-    pub(crate) fn at_path_mut(&mut self, path: &Path) -> ProjectInfoLookup<&mut ProjectInfo> {
+    pub(crate) fn at_path_mut(&mut self, path: &Path) -> Option<&mut ProjectInfo> {
         match self {
-            Self::Workspace(ws) => workspace::info_in_workspace_mut(ws, path),
-            Self::Package(pkg) => package::info_in_package_mut(pkg, path),
+            Self::Workspace(ws) => ws.info_at_path_mut(path),
+            Self::Package(pkg) => pkg.info_at_path_mut(path),
         }
     }
 
-    pub(crate) fn rust_info_at_path_mut(&mut self, path: &Path) -> RustInfoLookup<&mut RustInfo> {
+    pub(crate) fn rust_info_at_path_mut(&mut self, path: &Path) -> Option<&mut RustInfo> {
         match self {
-            Self::Workspace(ws) => workspace::rust_info_in_workspace_mut(ws, path),
-            Self::Package(pkg) => package::rust_info_in_package_mut(pkg, path),
+            Self::Workspace(ws) => ws.rust_info_at_path_mut(path),
+            Self::Package(pkg) => pkg.rust_info_at_path_mut(path),
         }
     }
 
     /// Workspace roots and members share `Workspace::rust.lint_runs`.
     /// Only the standalone package root owns `Package::rust.lint_runs`.
     /// A `VendoredPackage` has `ProjectInfo` but no `RustInfo` or `LintRuns`.
-    pub(crate) fn lint_at_path(&self, path: &Path) -> RustLintOwnership<&LintRuns> {
+    pub(crate) fn lint_at_path(&self, path: &Path) -> Option<&LintRuns> {
         match self {
-            Self::Workspace(ws) => workspace::lint_in_workspace(ws, path),
-            Self::Package(pkg) => package::lint_in_package(pkg, path),
+            Self::Workspace(ws) => ws.lint_at_path(path),
+            Self::Package(pkg) => pkg.lint_at_path(path),
         }
     }
 
-    pub(crate) fn lint_at_path_mut(&mut self, path: &Path) -> RustLintOwnership<&mut LintRuns> {
+    pub(crate) fn lint_at_path_mut(&mut self, path: &Path) -> Option<&mut LintRuns> {
         match self {
-            Self::Workspace(ws) => workspace::lint_in_workspace_mut(ws, path),
-            Self::Package(pkg) => package::lint_in_package_mut(pkg, path),
+            Self::Workspace(ws) => ws.lint_at_path_mut(path),
+            Self::Package(pkg) => pkg.lint_at_path_mut(path),
         }
     }
 
-    pub(crate) fn vendored_at_path(&self, path: &Path) -> VendoredPackageLookup<&VendoredPackage> {
+    pub(crate) fn vendored_at_path(&self, path: &Path) -> Option<&VendoredPackage> {
         match self {
-            Self::Workspace(ws) => workspace::vendored_in_workspace(ws, path),
-            Self::Package(pkg) => package::vendored_in_package(pkg, path),
+            Self::Workspace(ws) => ws.vendored_at_path(path),
+            Self::Package(pkg) => pkg.vendored_at_path(path),
         }
     }
 
-    pub(crate) fn vendored_at_path_mut(
-        &mut self,
-        path: &Path,
-    ) -> VendoredPackageLookup<&mut VendoredPackage> {
+    pub(crate) fn vendored_at_path_mut(&mut self, path: &Path) -> Option<&mut VendoredPackage> {
         match self {
-            Self::Workspace(ws) => workspace::vendored_in_workspace_mut(ws, path),
-            Self::Package(pkg) => package::vendored_in_package_mut(pkg, path),
+            Self::Workspace(ws) => ws.vendored_at_path_mut(path),
+            Self::Package(pkg) => pkg.vendored_at_path_mut(path),
         }
     }
 
     pub(crate) fn collect_project_info(&self, out: &mut Vec<(AbsolutePath, ProjectInfo)>) {
         match self {
-            Self::Workspace(ws) => workspace::collect_project_info_from_workspace(ws, out),
-            Self::Package(pkg) => package::collect_project_info_from_package(pkg, out),
+            Self::Workspace(ws) => ws.collect_project_info(out),
+            Self::Package(pkg) => pkg.collect_project_info(out),
         }
     }
 }
@@ -303,18 +224,13 @@ mod tests {
             },
             ..Package::default()
         });
-        assert!(matches!(
-            project.linked_primary_root(),
-            RustProjectLinkage::NoPrimaryLink
-        ));
+        assert!(project.linked_primary_root().is_none());
         let linked = RustProject::Workspace(Workspace {
             worktree_status: WorktreeStatus::Linked {
                 primary: primary.clone(),
             },
             ..Workspace::default()
         });
-        assert!(
-            matches!(linked.linked_primary_root(), RustProjectLinkage::LinkedToPrimary(path) if path == primary)
-        );
+        assert_eq!(linked.linked_primary_root(), Some(primary));
     }
 }

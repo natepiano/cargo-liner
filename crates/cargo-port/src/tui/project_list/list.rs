@@ -70,7 +70,6 @@ use crate::project::PullRequestInfoAccess;
 use crate::project::RepoInfo;
 use crate::project::RootItem;
 use crate::project::RustInfo;
-use crate::project::RustLintOwnership;
 use crate::project::RustProject;
 use crate::project::TestCounts;
 use crate::project::VendoredPackage;
@@ -110,8 +109,8 @@ use crate::tui::state::RepoBranchProbe;
 fn project_lint_is_running(project: &RustProject) -> bool {
     project.visibility() == Visibility::Visible
         && matches!(
-            project.lint_at_path(project.path()),
-            RustLintOwnership::Owned(runs) if matches!(runs.status(), crate::lint::LintStatus::Running(..))
+            project.lint_at_path(project.path()).map(LintRuns::status),
+            Some(crate::lint::LintStatus::Running(..))
         )
 }
 
@@ -2923,12 +2922,12 @@ impl ProjectList {
                     .iter_entries()
                     .map(|project| LintRuntimeRootEntry {
                         path:                project.path().clone(),
-                        linked_primary_root: project.linked_primary_root().into(),
+                        linked_primary_root: project.linked_primary_root(),
                     })
                     .collect(),
                 RootItem::Rust(project) => vec![LintRuntimeRootEntry {
                     path:                project.path().clone(),
-                    linked_primary_root: project.linked_primary_root().into(),
+                    linked_primary_root: project.linked_primary_root(),
                 }],
                 RootItem::NonRust(_) => Vec::new(),
             };

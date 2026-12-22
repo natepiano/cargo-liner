@@ -32,21 +32,16 @@ pub(crate) use cargo::MemberGroup;
 pub(crate) use cargo::Package;
 pub(crate) use cargo::PackageMetadataLookup;
 pub(crate) use cargo::PackageRecord;
-pub(crate) use cargo::ProjectInfoLookup;
 pub(crate) use cargo::ProjectType;
 #[cfg(test)]
 pub(crate) use cargo::PublishPolicy;
 #[cfg(test)]
 pub(crate) use cargo::PublishStatus;
 pub(crate) use cargo::RustInfo;
-pub(crate) use cargo::RustInfoLookup;
-pub(crate) use cargo::RustLintOwnership;
 pub(crate) use cargo::RustProject;
-pub(crate) use cargo::RustProjectLinkage;
 #[cfg(test)]
 pub(crate) use cargo::TargetRecord;
 pub(crate) use cargo::VendoredPackage;
-pub(crate) use cargo::VendoredPackageLookup;
 pub(crate) use cargo::Workspace;
 pub(crate) use cargo::WorkspaceMetadata;
 pub(crate) use cargo::WorkspaceMetadataStore;
