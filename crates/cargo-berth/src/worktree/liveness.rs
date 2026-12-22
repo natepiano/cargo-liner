@@ -186,23 +186,26 @@ impl WorktreeRegistry {
         Ok(registry)
     }
 
-    /// Search every registration, including a moved or locked holder.
+    /// Integration without a checkpoint counts every registration, including one with
+    /// `RegisteredWorktreeIdentity::Missing`.
     pub(crate) fn holder_identity_presence(&self, holder: WorktreeId) -> HolderIdentityPresence {
         Self::identity_presence(self.registrations.iter(), holder)
     }
 
-    /// Only release can exclude unrelated registrations with no identity file.
-    pub(crate) fn release_holder_presence(
+    /// Release and rehome read only `holder_candidates`. This filter excludes a registration
+    /// with `RegisteredWorktreeIdentity::Missing` unless it matches the recorded holder path
+    /// or the recorded holder branch.
+    pub(crate) fn reservation_holder_presence(
         &self,
         reservation: &Reservation,
     ) -> HolderIdentityPresence {
         Self::identity_presence(
-            self.release_candidates(reservation),
+            self.holder_candidates(reservation),
             reservation.actor().worktree,
         )
     }
 
-    fn release_candidates<'a>(
+    fn holder_candidates<'a>(
         &'a self,
         reservation: &'a Reservation,
     ) -> impl Iterator<Item = &'a WorktreeRegistration> {
@@ -250,7 +253,7 @@ impl WorktreeRegistry {
 
     /// Describe each registration that prevents proof of holder absence.
     pub(crate) fn identity_blockers(&self, common: &Path, reservation: &Reservation) -> String {
-        self.release_candidates(reservation)
+        self.holder_candidates(reservation)
             .filter_map(|registration| {
                 let root = &registration.root;
                 let (directory, reason) = match &registration.location {

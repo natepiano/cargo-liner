@@ -898,7 +898,7 @@ fn require_absent_holder(
     let registry = WorktreeRegistry::read(repository).map_err(|error| {
         refuse(format!("Cannot verify the holder of reservation {id} at {}. Cannot read the Git worktree registry. {error}. Restore registry access. Run `cargo-berth release {id}`.", holder.display()))
     })?;
-    match registry.release_holder_presence(reservation) {
+    match registry.reservation_holder_presence(reservation) {
         HolderIdentityPresence::Live => Err(refuse(format!(
             "reservation {id} is active in another worktree and must be checkpointed from its holder. In {}, run `cargo-berth release {id}`.",
             holder.display()

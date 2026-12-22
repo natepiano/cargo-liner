@@ -122,6 +122,8 @@ use serde_json::Value;
 pub use tempfile::tempdir;
 use timing::POLL_INTERVAL;
 
+const HOLDER_BRANCH: &str = "old-holder";
+
 const JOURNAL_PATH: &str = ".git/cargo-berth/journal.ndjson";
 
 const REPOSITORY_IDENTITY_PATH: &str = ".git/cargo-berth/repo-instance-id";
@@ -1045,26 +1047,86 @@ fn prunable_and_pruned_worktrees_keep_blocking_and_pruned_work_reports_recovery(
     );
 }
 
-/// The old identity can remain live at a different path after a move.
+/// The state of the registrations when rehome runs.
 #[derive(Clone, Copy, Debug)]
-enum PreviousHolder {
+enum RehomeScenario {
     Removed,
     Moved,
+    UnrelatedBranch,
+    Detached,
+    HolderBranch,
+    InvalidIdentity,
 }
 
 #[test]
 fn recreated_holder_recovers_only_after_the_old_identity_is_gone() {
-    for previous_holder in [PreviousHolder::Removed, PreviousHolder::Moved] {
-        assert_recreated_holder_recovery(previous_holder);
+    for scenario in [RehomeScenario::Removed, RehomeScenario::Moved] {
+        assert_recreated_holder_recovery(scenario);
     }
 }
 
-fn assert_recreated_holder_recovery(previous_holder: PreviousHolder) {
+#[test]
+fn recreated_holder_ignores_unrelated_checkouts_without_an_identity() {
+    for scenario in [RehomeScenario::UnrelatedBranch, RehomeScenario::Detached] {
+        assert_recreated_holder_recovery(scenario);
+    }
+}
+
+#[test]
+fn recreated_holder_refuses_when_a_registration_prevents_verification() {
+    for scenario in [
+        RehomeScenario::HolderBranch,
+        RehomeScenario::InvalidIdentity,
+    ] {
+        assert_recreated_holder_recovery(scenario);
+    }
+}
+
+fn prepare_holder_registration(root: &Path, other: &Path, scenario: RehomeScenario) {
+    let path = other.to_str().expect("read the checkout path");
+    match scenario {
+        RehomeScenario::Removed | RehomeScenario::Moved => {},
+        RehomeScenario::UnrelatedBranch | RehomeScenario::InvalidIdentity => {
+            GIT.add_worktree_without_hooks(root, other, "other", "HEAD");
+            if matches!(scenario, RehomeScenario::InvalidIdentity) {
+                let admin = linked_worktree_administrative_directory(other);
+                fs::write(admin.join("cargo-berth-worktree-id"), "invalid")
+                    .expect("write an invalid identity");
+            }
+        },
+        RehomeScenario::Detached => {
+            GIT.run_without_hooks(root, ["worktree", "add", "--detach", path, "HEAD"]);
+        },
+        RehomeScenario::HolderBranch => {
+            GIT.run_without_hooks(root, ["worktree", "add", path, HOLDER_BRANCH]);
+        },
+    }
+}
+
+fn replace_holder(root: &Path, holder: &Path, scenario: RehomeScenario) {
+    let path = holder.to_str().expect("read the holder path");
+    if matches!(scenario, RehomeScenario::Moved) {
+        let moved = holder.with_file_name("moved");
+        git(
+            root,
+            &[
+                "worktree",
+                "move",
+                path,
+                moved.to_str().expect("read the new path"),
+            ],
+        );
+    } else {
+        git(root, &["worktree", "remove", "--force", path]);
+    }
+    GIT.add_worktree_without_hooks(root, holder, "replacement-holder", "HEAD");
+}
+
+fn assert_recreated_holder_recovery(scenario: RehomeScenario) {
     let repository = initialized_repository();
     let parent = tempdir().expect("worktree parent should exist");
     let holder = parent.path().join("holder");
-    let moved = parent.path().join("moved");
-    GIT.add_worktree_without_hooks(repository.path(), &holder, "old-holder", "HEAD");
+    GIT.add_worktree_without_hooks(repository.path(), &holder, HOLDER_BRANCH, "HEAD");
     let session = "recreated-holder-session";
     let claim = run_berth_with_session(
         &holder,
@@ -1074,23 +1136,7 @@ fn assert_recreated_holder_recovery(previous_holder: PreviousHolder) {
     assert_success(&claim);
     let reservation = reservation_id(&claim);
     let old_id = Value::String(worktree_identity_and_marker_run(&holder).0);
-    let holder_path = holder.to_str().expect("holder path should be UTF-8");
-    match previous_holder {
-        PreviousHolder::Removed => git(
-            repository.path(),
-            &["worktree", "remove", "--force", holder_path],
-        ),
-        PreviousHolder::Moved => git(
-            repository.path(),
-            &[
-                "worktree",
-                "move",
-                holder_path,
-                moved.to_str().expect("moved path should be UTF-8"),
-            ],
-        ),
-    }
-    GIT.add_worktree_without_hooks(repository.path(), &holder, "replacement-holder", "HEAD");
+    replace_holder(repository.path(), &holder, scenario);
     let mismatch = run_berth_with_session(&holder, &["check", "file:surviving", "--json"], session);
     assert_eq!(mismatch.status.code(), Some(5));
     assert_coordination_identity_rejection(
@@ -1117,9 +1163,10 @@ fn assert_recreated_holder_recovery(previous_holder: PreviousHolder) {
         fs::read(repository.path().join(JOURNAL_PATH)).expect("journal should read"),
         before
     );
+    prepare_holder_registration(repository.path(), &parent.path().join("other"), scenario);
     let recovered = run_berth_with_session(&holder, &arguments, session);
-    match previous_holder {
-        PreviousHolder::Moved => {
+    match scenario {
+        RehomeScenario::Moved => {
             assert!(!recovered.status.success());
             assert!(
                 json_output(&recovered)["message"]
@@ -1134,7 +1181,20 @@ fn assert_recreated_holder_recovery(previous_holder: PreviousHolder) {
                 before
             );
         },
-        PreviousHolder::Removed => {
+        RehomeScenario::HolderBranch | RehomeScenario::InvalidIdentity => {
+            assert_eq!(recovered.status.code(), Some(5), "{scenario:?}");
+            let response = json_output(&recovered);
+            let message = response["message"].as_str().expect("read the refusal");
+            assert!(
+                message.contains("could not verify holder identity"),
+                "{message}"
+            );
+            assert_eq!(
+                fs::read(repository.path().join(JOURNAL_PATH)).expect("read the journal"),
+                before
+            );
+        },
+        RehomeScenario::Removed | RehomeScenario::UnrelatedBranch | RehomeScenario::Detached => {
             assert_recovered_holder(
                 repository.path(),
                 &holder,
@@ -1159,6 +1219,10 @@ fn assert_recovered_holder(
     let response = json_output(recovered);
     assert_eq!(response["status"], "recovered");
     assert_ne!(&response["payload"]["data"]["worktree_id"], old_id);
+    assert_eq!(
+        response["payload"]["data"]["worktree_id"],
+        worktree_identity_and_marker_run(holder).0
+    );
     assert_holder_recovery_audit(repository, reservation, old_id, &response);
     let checked = run_berth_with_session(holder, &["check", "file:surviving", "--json"], session);
     assert_success(&checked);
