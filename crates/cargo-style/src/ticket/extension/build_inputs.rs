@@ -1,6 +1,9 @@
 //! Read the build and its linked checkpoints before the repository proof.
 
+use std::collections::BTreeMap;
+
 use rusqlite::Connection;
+use rusqlite::Error;
 use rusqlite::OptionalExtension;
 use serde::Deserialize;
 use serde_json::Value;
@@ -46,12 +49,12 @@ impl Build {
             db.query_row("SELECT revision FROM ledger_revision WHERE id=1", [], |r| {
                 r.get::<_, i64>(0)
             })?;
-        let revision = u64::try_from(revision)
-            .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, revision))?;
+        let revision =
+            u64::try_from(revision).map_err(|_| Error::IntegralValueOutOfRange(0, revision))?;
         let (ids, ticket, target, tip, by) = match self {
             Self::Named(names) => {
                 let ids = build_marks::named(db, &names)?;
-                return Ok(findings::held_rows(db, HeldSelection::Reservation(ids))?);
+                return findings::held_rows(db, HeldSelection::Reservation(ids));
             },
             Self::MarkBuilt { id } => {
                 if build_marks::state(db, &id)? == "built" {
@@ -90,7 +93,7 @@ impl Build {
                     before:  r.get(2)?,
                     after:   r.get(3)?,
                     judging: [r.get(4)?, r.get(5)?],
-                    links:   Default::default(),
+                    links:   BTreeMap::default(),
                 })
             })?);
         }

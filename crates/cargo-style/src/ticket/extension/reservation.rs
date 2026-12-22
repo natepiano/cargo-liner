@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use rusqlite::Connection;
 use rusqlite::OptionalExtension as _;
 use serde::Deserialize;
+use serde_json::Map;
 use serde_json::Value;
 use serde_json::json;
 
@@ -143,7 +144,7 @@ fn approve_widening(
 struct SavedPaths {
     paths: HashSet<(String, String)>,
     #[serde(flatten)]
-    other: serde_json::Map<String, Value>,
+    other: Map<String, Value>,
 }
 
 fn widened_plan(db: &Connection, id: &str, added: &[String]) -> Result<Value, WriteError> {

@@ -88,6 +88,10 @@ use store::WriteError;
 ///
 /// # Safety
 /// SQLite must supply a live connection, error slot, and its own API table.
+#[allow(
+    unsafe_code,
+    reason = "SQLite requires the exported C entry point and its raw arguments"
+)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_styleticket_init(
     database: *mut ffi::sqlite3,
@@ -109,6 +113,10 @@ fn register(connection: Connection) -> rusqlite::Result<bool> {
     Ok(false)
 }
 
+#[allow(
+    unsafe_code,
+    reason = "SQLite owns the callback connection and transaction handle"
+)]
 fn write(context: &Context<'_>) -> rusqlite::Result<String> {
     let action: String = context.get(0)?;
     let request: String = context.get(1)?;

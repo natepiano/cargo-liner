@@ -221,6 +221,51 @@ fn ticket_writer_uses_the_callers_savepoint() -> TestResult<()> {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    check_extension_format()
+}
+
+fn check_extension_format() -> TestResult<()> {
+    let mut format = FixtureCommand::new("rustfmt");
+    format.current_dir(env!("CARGO_MANIFEST_DIR")).args([
+        "+nightly",
+        "--edition",
+        "2024",
+        "--check",
+        "src/ticket/extension/extension.rs",
+    ]);
+    let formatted = format.output()?;
+    assert!(
+        formatted.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&formatted.stdout),
+        String::from_utf8_lossy(&formatted.stderr)
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Clippy and the offline Cargo cache for the separate extension workspace"]
+fn ticket_extension_clippy() -> TestResult<()> {
+    let root = fixture_tempdir("ticket-lint-");
+    let mut lint = FixtureCommand::new(env!("CARGO"));
+    lint.current_dir(env!("CARGO_MANIFEST_DIR"))
+        .args([
+            "clippy",
+            "--offline",
+            "--locked",
+            "--message-format=short",
+            "--manifest-path",
+            "src/ticket/extension/Cargo.toml",
+            "--target-dir",
+        ])
+        .arg(root.path())
+        .args(["--", "-D", "warnings"]);
+    let checked = fixture_output_with_deadline(&mut lint, Duration::from_secs(180))?;
+    assert!(
+        checked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&checked.stderr)
+    );
     Ok(())
 }
 
