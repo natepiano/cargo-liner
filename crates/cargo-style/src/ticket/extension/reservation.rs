@@ -107,37 +107,52 @@ fn widen(db: &Connection, id: &str, paths: Vec<String>, reason: &str) -> Result<
             None => added.push(path),
         }
     }
-    let mut plan = Value::Null;
-    let mut overlap = Value::Null;
-    if !added.is_empty() {
-        let queued: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM tickets WHERE state='queued' AND id<>?)",
-            [id],
-            |row| row.get(0),
-        )?;
-        overlap = if queued {
-            json!("queued")
-        } else {
-            conflict(db, id, &unit, true, &added.iter().cloned().collect(), &[])?
-        };
-        if state != "queued" {
-            plan = serde_json::from_str(&saved(db, id)?)?;
-            let mut entries: HashSet<(String, String)> =
-                serde_json::from_value(plan["paths"].clone())?;
-            entries.extend(
-                current
-                    .iter()
-                    .map(|row| &row[0])
-                    .chain(&added)
-                    .map(|path| (path.clone(), "widened path".to_owned())),
-            );
-            plan["paths"] = json!(entries);
-        }
-    }
-    Ok(json!([revision, unit, current, added, plan, overlap]))
+    Ok(json!([revision, unit, current, added]))
 }
 
-pub(super) fn conflict(
+fn approve_widening(
+    db: &Connection,
+    id: &str,
+    added: &[String],
+    allowed: &HashSet<String>,
+) -> Result<Value, WriteError> {
+    for path in added {
+        if allowed.contains(path) {
+            return Err(Refused(format!(
+                "{id}: {path} is already allowed by the approved findings"
+            )));
+        }
+    }
+    let mut plan = Value::Null;
+    let queued: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM tickets WHERE state='queued' AND id<>?)",
+        [id],
+        |row| row.get(0),
+    )?;
+    let overlap = if queued {
+        json!("queued")
+    } else {
+        conflict(db, id, "", true, &added.iter().cloned().collect(), &[])?
+    };
+    let assigned: bool = db.query_row(
+        "SELECT state IN ('assigned','checkpointed') FROM tickets WHERE id=?",
+        [id],
+        |row| row.get(0),
+    )?;
+    if assigned {
+        plan = serde_json::from_str(&saved(db, id)?)?;
+        let mut entries: HashSet<(String, String)> = serde_json::from_value(plan["paths"].take())?;
+        let mut query = db.prepare("SELECT path FROM ticket_widened_paths WHERE ticket=?")?;
+        for path in query.query_map([id], |row| row.get::<_, String>(0))? {
+            entries.insert((path?, "widened path".to_owned()));
+        }
+        entries.extend(added.iter().map(|path| (path.clone(), "widened path".to_owned())));
+        plan["paths"] = json!(entries);
+    }
+    Ok(json!([plan, overlap]))
+}
+
+pub(super) fn conflict(pub(super) fn conflict(
     db: &Connection,
     id: &str,
     unit: &str,
@@ -273,9 +288,41 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
             let [id]: [String; 1] = serde_json::from_str(request)?;
             at_style_tip(db, &id)
         },
+        "decide-reservation-authorize" => {
+            let (id, paths, reason, by): (String, Vec<String>, String, String) =
+                serde_json::from_str(request)?;
+            if reason.is_empty() {
+                return Err(Refused(format!("{id}: widen requires a reason")));
+            }
+            if by.is_empty() {
+                return Err(Refused(format!("{id}: widen requires --by")));
+            }
+            let mut seen = HashSet::new();
+            let mut normalized = Vec::new();
+            for path in paths {
+                let path = TicketReservation::relative(&path).map_err(Refused)?;
+                if seen.insert(path.clone()) {
+                    normalized.push(path);
+                }
+            }
+            Ok(json!(normalized))
+        },
         "decide-reservation-widen" => {
-            let (id, paths, reason): (String, Vec<String>, String) = serde_json::from_str(request)?;
-            widen(db, &id, paths, &reason)
+            let (id, paths, reason, root): (String, Vec<[String; 3]>, String, String) =
+                serde_json::from_str(request)?;
+            let mut valid = Vec::new();
+            for [path, resolved, display] in paths {
+                if path.contains(['\n', '\r']) || !std::path::Path::new(&resolved).starts_with(&root) {
+                    return Err(Refused(format!("{id}: invalid authorized path: {display}")));
+                }
+                valid.push(path);
+            }
+            widen(db, &id, valid, &reason)
+        },
+        "decide-reservation-approved" => {
+            let (id, added, allowed): (String, Vec<String>, HashSet<String>) =
+                serde_json::from_str(request)?;
+            approve_widening(db, &id, &added, &allowed)
         },
         "decide-reservation-need" => {
             let [identity, path]: [String; 2] = serde_json::from_str(request)?;
