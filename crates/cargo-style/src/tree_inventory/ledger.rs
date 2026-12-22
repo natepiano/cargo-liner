@@ -13,7 +13,7 @@ use crate::paths::under;
 
 const CONFIG: [&str; 3] = [".claude/config/berth.toml", "rustfmt.toml", ".rustfmt.toml"];
 
-pub(super) fn owner<'a>(dirs: &'a [String], path: &str) -> &'a str {
+pub(crate) fn owner<'a>(dirs: &'a [String], path: &str) -> &'a str {
     dirs.iter()
         .find(|d| under(path, d))
         .map_or(".", String::as_str)

@@ -9,6 +9,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
 
+use super::schema::has_table;
 use super::store::Reply;
 use super::store::WriteError;
 
@@ -283,14 +284,6 @@ fn origin(db: &Connection, id: &str) -> Result<Value, WriteError> {
     Ok(
         json!({"proposal":primary,"unit":unit,"findings":findings,"paths":paths,"base":base,"others":others}),
     )
-}
-
-fn has_table(db: &Connection, table: &str) -> Result<bool, WriteError> {
-    Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?)",
-        [table],
-        |row| row.get(0),
-    )?)
 }
 
 // A move must include every outstanding phase, even on older ledgers.

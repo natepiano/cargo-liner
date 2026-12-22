@@ -4,6 +4,7 @@ use rusqlite::Connection;
 use serde_json::Value;
 use serde_json::json;
 
+pub(super) use self::inventory::owner;
 use super::store::Reply;
 use super::store::WriteError;
 
@@ -14,6 +15,14 @@ mod ledger;
 
 const VERSION: i64 = 54;
 const TIP_READS: &str = "ALTER TABLE refill_cells ADD COLUMN tip_reads TEXT NOT NULL DEFAULT '';";
+
+pub(super) fn has_table(db: &Connection, table: &str) -> Result<bool, WriteError> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?)",
+        [table],
+        |row| row.get(0),
+    )?)
+}
 
 pub(super) fn decide(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     match action {

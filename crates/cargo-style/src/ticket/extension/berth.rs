@@ -6,6 +6,7 @@ use rusqlite::params_from_iter;
 use serde_json::Value;
 use serde_json::json;
 
+use super::schema::has_table;
 use super::store::Reply;
 use super::store::WriteError;
 use super::store::WriteError::Refused;
@@ -69,14 +70,6 @@ pub(super) fn write(db: &Connection, action: &str, input: &str) -> Result<Reply,
     let values: Vec<String> = serde_json::from_str(input)?;
     db.execute(sql, params_from_iter(values))?;
     Ok(Reply::Applied)
-}
-
-fn has(db: &Connection, table: &str) -> Result<bool, WriteError> {
-    Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?)",
-        [table],
-        |row| row.get(0),
-    )?)
 }
 
 fn rows(db: &Connection, sql: &str, id: &str) -> Result<Value, WriteError> {
@@ -144,7 +137,7 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
         },
         "decide-claim-holder" => {
             let [ticket]: [String; 1] = serde_json::from_str(input)?;
-            if !has(db, "ticket_berth_worktrees")? {
+            if !has_table(db, "ticket_berth_worktrees")? {
                 return Ok(Value::Null);
             }
             let path = db
@@ -224,7 +217,7 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
         },
         "decide-claim-live" => {
             let [id]: [String; 1] = serde_json::from_str(input)?;
-            let sql = if has(db, "ticket_berth_worktrees")? {
+            let sql = if has_table(db, "ticket_berth_worktrees")? {
                 "SELECT DISTINCT json_array(t.unit,w.worktree) FROM tickets t LEFT JOIN ticket_berth_worktrees w ON w.ticket=t.id
                  WHERE t.id<>? AND t.state IN ('assigned','checkpointed')"
             } else {
@@ -251,7 +244,7 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
             Ok(json!(phases))
         },
         "decide-claim-exact" => {
-            if !has(db, "ticket_berth_claims")? {
+            if !has_table(db, "ticket_berth_claims")? {
                 return Ok(json!([]));
             }
             let mut query=db.prepare("SELECT c.reservation,c.worktree,t.state FROM ticket_berth_claims c LEFT JOIN tickets t ON t.id=c.ticket
@@ -268,11 +261,11 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
             Ok(json!(claims))
         },
         "decide-claim-merged" | "decide-claim-dropped" => {
-            if !has(db, "ticket_berth_claims")? {
+            if !has_table(db, "ticket_berth_claims")? {
                 return Ok(json!([]));
             }
             let [id]: [String; 1] = serde_json::from_str(input)?;
-            let (work, join) = if has(db, "ticket_berth_claim_work")? {
+            let (work, join) = if has_table(db, "ticket_berth_claim_work")? {
                 (
                     "COALESCE(w.directory,''),COALESCE(w.work_name,'')",
                     "LEFT JOIN ticket_berth_claim_work w ON w.reservation=c.reservation",
@@ -296,7 +289,7 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
                  AND (?1='' OR id=?1) ORDER BY id",&id)
         },
         "decide-claim-holders" => {
-            if !has(db, "ticket_berth_releases")? {
+            if !has_table(db, "ticket_berth_releases")? {
                 return Ok(json!([]));
             }
             let [id]: [String; 1] = serde_json::from_str(input)?;

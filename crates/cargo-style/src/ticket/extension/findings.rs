@@ -959,10 +959,5 @@ fn holding_inputs(db: &Connection, input: &str) -> Result<Value, WriteError> {
 }
 
 fn owner<'a>(site: &'a str, crates: Option<&'a [String]>) -> &'a str {
-    crates.map_or(site, |dirs| {
-        dirs.iter()
-            .map(String::as_str)
-            .find(|dir| super::paths::under(site, dir))
-            .unwrap_or(".")
-    })
+    crates.map_or(site, |dirs| super::schema::owner(dirs, site))
 }
