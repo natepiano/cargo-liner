@@ -71,11 +71,22 @@ enum SharedRead {
     Waits,
     Pending,
     Seen(String),
+    RunReferences(String),
+    RequireSplitTable,
 }
 
 pub(super) fn read(db: &Connection, request: &str) -> Result<Value, WriteError> {
     let [selection]: [SharedRead; 1] = serde_json::from_str(request)?;
     match selection {
+        SharedRead::RunReferences(run) => run_references(db, &run),
+        SharedRead::RequireSplitTable => {
+            if !has_table(db, "refill_results")? {
+                return Err(WriteError::Refused(
+                    "ledger has no refill_results (schema below 25)".into(),
+                ));
+            }
+            Ok(Value::Null)
+        },
         SharedRead::Queued(unit) => tickets(db, "t.unit=? AND t.state='queued'", [unit]),
         SharedRead::Open { include_queued } => tickets(
             db,
@@ -270,4 +281,43 @@ fn origin(db: &Connection, id: &str) -> Result<Value, WriteError> {
     Ok(
         json!({"proposal":primary,"unit":unit,"findings":findings,"paths":paths,"base":base,"others":others}),
     )
+}
+
+fn has_table(db: &Connection, table: &str) -> Result<bool, WriteError> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?)",
+        [table],
+        |row| row.get(0),
+    )?)
+}
+
+// A move must include every outstanding phase, even on older ledgers.
+fn run_references(db: &Connection, run: &str) -> Result<Value, WriteError> {
+    let mut sources = Vec::new();
+    if has_table(db, "tickets")? {
+        sources.push("SELECT id AS ticket,reservation_session_dir AS folder FROM tickets WHERE reservation_session_dir!=''");
+    }
+    if has_table(db, "ticket_publications")? {
+        sources.push(
+            "SELECT ticket,session_dir AS folder FROM ticket_publications WHERE session_dir!=''",
+        );
+    }
+    if has_table(db, "pending_ticket_drops")? {
+        sources.push("SELECT ticket,run AS folder FROM pending_ticket_drops");
+        sources.push("SELECT ticket,phase_run AS folder FROM pending_ticket_drops");
+    }
+    if has_table(db, "ticket_berth_claims")? && has_table(db, "ticket_berth_claim_work")? {
+        sources.push(
+            "SELECT c.ticket,w.directory AS folder FROM ticket_berth_claims c
+                      JOIN ticket_berth_claim_work w USING(reservation) WHERE c.released=0",
+        );
+    }
+    if sources.is_empty() {
+        return Ok(json!([]));
+    }
+    let sql = format!(
+        "SELECT DISTINCT ticket FROM ({}) WHERE instr(folder || '/', ?1)=1 ORDER BY ticket",
+        sources.join(" UNION ALL ")
+    );
+    Ok(json!(strings(db, &sql, [format!("{run}/")])?))
 }
