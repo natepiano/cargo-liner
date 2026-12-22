@@ -291,6 +291,14 @@ impl<W> PlanRequest<W> {
 }
 
 impl TicketReservation {
+    pub(crate) fn relative(path: &str) -> Result<String, String> {
+        if path.starts_with('/') || path.split('/').any(|part| part == "..") {
+            return Err(format!("path must be relative to the repository: {path}"));
+        }
+        let parts = path.split('/').filter(|part| !matches!(*part, "" | ".")).collect::<Vec<_>>();
+        Ok(if parts.is_empty() { ".".to_owned() } else { parts.join("/") })
+    }
+
     fn validate(
         &mut self,
         db: &Connection,

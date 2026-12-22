@@ -11,6 +11,7 @@ use serde_json::json;
 
 use super::findings::HeldSelection;
 use super::ledger_plan::PlanRequest;
+use super::ledger_plan::TicketReservation;
 use super::paths::OpenTicketReservations;
 use super::peers;
 use super::store::WriteError;
@@ -163,14 +164,6 @@ pub(super) fn conflict(
     Ok(Value::Null)
 }
 
-fn relative(path: &str) -> Result<String, WriteError> {
-    if path.starts_with('/') || path.split('/').any(|part| part == "..") {
-        return Err(Refused(format!("path must be relative to the repository: {path}")));
-    }
-    let parts = path.split('/').filter(|part| !matches!(*part, "" | ".")).collect::<Vec<_>>();
-    Ok(if parts.is_empty() { ".".to_owned() } else { parts.join("/") })
-}
-
 fn need(db: &Connection, identity: &str, path: &str) -> Result<Value, WriteError> {
     let (ticket, state, unit, pending, acquired): (
         String,
@@ -286,7 +279,7 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
         },
         "decide-reservation-need" => {
             let [identity, path]: [String; 2] = serde_json::from_str(request)?;
-            need(db, &identity, &relative(&path)?)
+            need(db, &identity, &TicketReservation::relative(&path).map_err(Refused)?)
         },
         "decide-reservation-finding-paths" => {
             let (id, acquired, computed): (String, bool, Vec<String>) = serde_json::from_str(request)?;

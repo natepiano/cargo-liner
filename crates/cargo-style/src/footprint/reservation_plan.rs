@@ -86,7 +86,7 @@ impl ReservationRequest {
             trees: None,
             checkpoint: None,
             freed,
-            yielded: vec![path],
+            yielded: vec![TicketReservation::relative(&path)?],
             branch_tip: String::new(),
             head: String::new(),
             actual: Vec::new(),
