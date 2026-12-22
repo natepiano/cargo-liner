@@ -13,6 +13,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
 
+use super::completion;
 use super::paths;
 use super::schema;
 use super::store::WriteError;
@@ -268,7 +269,8 @@ fn counts(rules: Vec<(String, String, String)>, cells: Vec<[String; 3]>) -> Resu
     for (id, tier, scope) in rules {
         if tier != "unclassified" {
             let [current, stale, open, awaiting, held] = totals.remove(&id).unwrap_or_default();
-            rows.push(json!([id, tier, current, stale, open, awaiting, held, scope]));
+            let complete = completion::complete(stale, open, awaiting);
+            rows.push(json!([id, tier, current, stale, open, awaiting, held, scope, complete]));
         }
     }
     Ok(Value::Array(rows))
