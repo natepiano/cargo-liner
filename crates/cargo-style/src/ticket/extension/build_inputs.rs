@@ -30,9 +30,13 @@ enum Build {
 
 pub(super) fn read(db: &Connection, input: &str) -> Result<Value, WriteError> {
     let [request]: [Build; 1] = serde_json::from_str(input)?;
-    request
-        .read(db)
-        .map_err(|error| WriteError::Refused(error.to_string()))
+    let merge = matches!(request, Build::MarkBuiltAtMerge { .. });
+    match request.read(db) {
+        Ok(reply) => Ok(reply),
+        // The full reader resolves the merge before it checks the finding names and states.
+        Err(_) if merge => Ok(json!({"status":"full_proof"})),
+        Err(error) => Err(WriteError::Refused(error.to_string())),
+    }
 }
 
 impl Build {

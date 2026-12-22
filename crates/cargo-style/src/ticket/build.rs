@@ -28,6 +28,13 @@ use crate::rename_applied;
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Decision {
+    Checkpoint {
+        ids:        Vec<String>,
+        edits:      Vec<reads::AppliedEdit>,
+        checkpoint: String,
+        branch:     String,
+        policy:     PathBuf,
+    },
     MarkBuilt {
         id:     String,
         policy: Option<PathBuf>,
@@ -50,6 +57,29 @@ pub(super) fn read(
     let revision = reads::revision(db)?;
     let mut effects = Vec::new();
     match decision {
+        Decision::Checkpoint { ids, edits, checkpoint, branch, policy } => {
+            let (mut findings, at_checkpoint) = if let Some(checked) =
+                reads::checkpoint_proofs(repo, &ids, &edits, &checkpoint, &branch)?
+            {
+                let at_tip = BlobReader::open(repo)?.branch_at_checkpoint(&branch, &checkpoint);
+                (checked.findings, at_tip)
+            } else {
+                let rows = recheck::proofs(
+                    &mut FindingSource::open(repo)?,
+                    db,
+                    Some(&policy),
+                    revision,
+                    checkpoint,
+                    ids,
+                )?;
+                (rows, false)
+            };
+            for row in &mut findings {
+                let outcome = recheck::outcome(row)?.clone();
+                row["outcome"] = outcome;
+            }
+            return Ok(json!({"revision":revision,"findings":findings,"at_checkpoint":at_checkpoint}));
+        },
         Decision::MarkBuilt { id, policy } => {
             if build_marks::state(db, &id)? != "built" {
                 let (ticket, checkpoint) = build_marks::merged(db, &id, false)?;
