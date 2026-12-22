@@ -11,6 +11,8 @@ use rusqlite::types::Value as SqlValue;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
+use sha2::Digest;
+use sha2::Sha256;
 
 use super::facts;
 use super::store::WriteError;
@@ -56,6 +58,10 @@ fn count_plan(db: &Connection, request: &str) -> Result<Value, WriteError> {
 
 pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     match action {
+        "lookup-lint" => {
+            let (catalog, store, cells): (String, String, Vec<LintCell>) = serde_json::from_str(request)?;
+            lint_misses(db, &catalog, &store, cells)
+        },
         "lookup-versions" => Ok(json!(versions(db)?)),
         "lookup-counts" => count_plan(db, request),
         "lookup-cell" => {
@@ -283,14 +289,17 @@ fn finish(db: &Connection, domain: Domain) -> Result<(), WriteError> {
 
 #[derive(Deserialize)]
 struct LockedCell {
-    base:    String,
+    scope: String,
+    blob: Value,
+    pin: String,
+    judgment: String,
     cell:    BTreeMap<String, Value>,
     ids:     Vec<i64>,
     verdict: String,
 }
 
 impl LockedCell {
-    fn publish(self, db: &Connection, catalog: &str, tip: &str) -> Result<(), WriteError> {
+    fn publish(self, db: &Connection, catalog: &str, tip: &str, store: &str) -> Result<(), WriteError> {
         let mut values = self.cell;
         let key = facts::python_ascii_json(&serde_json::to_string(&(
             catalog,
@@ -300,7 +309,8 @@ impl LockedCell {
         ))?)?;
         // Cells without judgments have no other inputs. History needs a separate proof.
         let identity = if self.ids.is_empty() {
-            self.base
+            identity(json!([store, values["rule"], self.pin, self.judgment, values["tier"],
+                values["family"], self.scope, values["path"], values["crate"], self.blob]))?
         } else {
             format!("locked:{tip}")
         };
@@ -331,6 +341,20 @@ impl LockedCell {
 
 pub(super) fn write(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     match action {
+        "save-lint" => {
+            let (observed, misses): (Vec<(String, i64)>, Vec<BTreeMap<String, Value>>) =
+                serde_json::from_str(request)?;
+            if versions(db)? == observed {
+                for mut values in misses {
+                    let tool = values.remove("tool").ok_or_else(|| WriteError::Refused("missing lint tool".into()))?;
+                    let tool = serde_json::from_value::<String>(tool)?;
+                    replace(db, "refill_cells", Publication {
+                        versions: Vec::new(), values,
+                        edges: vec![["lint_tool".into(), tool, String::new()]],
+                    })?;
+                }
+            }
+        },
         "save-history" => {
             let (store, tip, ancestors, catalog, cells): (
                 String,
@@ -348,7 +372,7 @@ pub(super) fn write(db: &Connection, action: &str, request: &str) -> Result<Valu
                 insert.execute([&store, &commit, &tip])?;
             }
             for cell in cells {
-                cell.publish(db, &catalog, &tip)?;
+                cell.publish(db, &catalog, &tip, &store)?;
             }
         },
         "save-cell" => {
@@ -401,4 +425,50 @@ pub(super) fn write(db: &Connection, action: &str, request: &str) -> Result<Valu
         _ => return Err(WriteError::Refused("unknown refill operation".into())),
     }
     Ok(Value::Null)
+}
+
+// Match cell_identity and JUDGMENT_READER_VERSION in refill_cells.py.
+fn identity(inputs: Value) -> Result<String, WriteError> {
+    let encoded = facts::python_ascii_json(&serde_json::to_string(&(2, inputs))?)?;
+    Ok(format!("{:x}", Sha256::digest(encoded.as_bytes())))
+}
+
+#[derive(Deserialize)]
+struct LintCell {
+    tool: String,
+    run: Value,
+    pin: String,
+    judgment: String,
+    blob: Value,
+    cell: BTreeMap<String, Value>,
+}
+
+fn lint_misses(db: &Connection, catalog: &str, store: &str, cells: Vec<LintCell>) -> Result<Value, WriteError> {
+    let mut lookup = db.prepare(
+        "SELECT 1 FROM refill_cells WHERE consumer_key=? AND input_identity=? AND dirty_version=0
+         AND objects='[]' AND tip_reads='' AND state=? AND verdict=''"
+    )?;
+    let mut misses = Vec::new();
+    for entry in cells {
+        let mut values = entry.cell;
+        let key = facts::python_ascii_json(&serde_json::to_string(&(
+            catalog, &values["rule"], &values["path"], "synced",
+        ))?)?;
+        let digest = identity(json!([entry.tool, entry.run, values["state"], entry.pin,
+            entry.judgment, store, entry.blob, values["crate"], values["family"]]))?;
+        if lookup.exists(params![key, digest, values["state"].as_str()])? {
+            continue;
+        }
+        values.insert("tool".into(), json!(entry.tool));
+        values.insert("consumer_key".into(), json!(key));
+        values.insert("catalog".into(), json!(catalog));
+        values.insert("view".into(), json!("synced"));
+        values.insert("input_identity".into(), json!(digest));
+        values.insert("objects".into(), json!("[]"));
+        values.insert("tip_reads".into(), json!(""));
+        values.insert("dirty_version".into(), json!(0));
+        values.insert("verdict".into(), json!(""));
+        misses.push(values);
+    }
+    Ok(json!(misses))
 }
