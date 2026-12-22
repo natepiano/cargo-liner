@@ -2,6 +2,7 @@
 
 const READ_LINKED_WORKTREE_REGISTRATION: &str = "read the linked worktree registration";
 
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::path::Path;
 use std::path::PathBuf;
@@ -92,16 +93,76 @@ pub(super) fn worktrees(root: &Path) -> Result<RepositoryRead<Vec<u8>>, GitError
     Ok(RepositoryRead::InProcess(bytes))
 }
 
-/// Find the Git directory for a diagnostic when the checkout is unavailable.
-pub(crate) fn registration_directory(common: &Path, root: &Path) -> Option<PathBuf> {
-    if common == root.join(".git") {
-        return Some(common.to_path_buf());
+/// Keep all matches so a duplicate registration cannot prove absence.
+#[derive(Default)]
+pub(crate) struct RegistrationDirectories {
+    by_root: BTreeMap<PathBuf, Vec<PathBuf>>,
+}
+
+impl RegistrationDirectories {
+    pub(crate) fn lookup(&self, common: &Path, root: &Path) -> Result<PathBuf, String> {
+        if common == root.join(".git") {
+            return Ok(common.to_path_buf());
+        }
+        match self.by_root.get(root).map_or(&[][..], Vec::as_slice) {
+            [directory] => Ok(directory.clone()),
+            [] => Err("unknown Git directory".to_owned()),
+            matches => {
+                let mut names = matches
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>();
+                names.sort();
+                Err(format!("multiple Git directories: {}", names.join(", ")))
+            },
+        }
     }
-    std::fs::read_dir(common.join("worktrees"))
-        .ok()?
-        .flatten()
-        .map(|entry| entry.path())
-        .find(|directory| LinkedWorktree::read(directory).is_ok_and(|entry| entry.root == root))
+}
+
+/// Record each read error once. Other registrations can still identify their own blockers.
+pub(crate) fn registration_directory(
+    common: &Path,
+    blockers: &mut Vec<String>,
+) -> RegistrationDirectories {
+    let worktrees = common.join("worktrees");
+    let mut directories = RegistrationDirectories::default();
+    let entries = match std::fs::read_dir(&worktrees) {
+        Ok(entries) => entries,
+        Err(error) => {
+            blockers.push(format!("cannot read {}: {error}.", worktrees.display()));
+            return directories;
+        },
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                blockers.push(format!("cannot read {}: {error}.", worktrees.display()));
+                continue;
+            },
+        };
+        let directory = entry.path();
+        match entry.file_type() {
+            Ok(kind) if kind.is_file() => continue,
+            Ok(_) => {},
+            Err(error) => {
+                blockers.push(format!(
+                    "cannot read the file type of {}: {error}.",
+                    directory.display()
+                ));
+                continue;
+            },
+        }
+        match LinkedWorktree::read(&directory) {
+            Ok(registration) => directories
+                .by_root
+                .entry(registration.root)
+                .or_default()
+                .push(directory),
+            Err(error) => blockers.push(format!("{error}.")),
+        }
+    }
+    directories
 }
 
 struct LinkedWorktree {

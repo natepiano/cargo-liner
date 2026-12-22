@@ -87,10 +87,10 @@ use crate::reservation::RetainedReservationSet;
 use crate::reservation::RewrittenIntegrationTrunkCommit;
 use crate::scope::PathCase;
 use crate::session::SessionIdentityMappingPublication;
-use crate::worktree::HolderIdentityPresence;
 use crate::worktree::WorktreeHead;
 use crate::worktree::WorktreeLiveness;
 use crate::worktree::WorktreeRegistry;
+use crate::worktree::liveness::ReservationHolderPresence;
 
 /// A parsed request to checkpoint or explicitly end one reservation.
 pub(crate) struct ReleaseRequest {
@@ -898,29 +898,28 @@ fn require_absent_holder(
     let registry = WorktreeRegistry::read(repository).map_err(|error| {
         refuse(format!("Cannot verify the holder of reservation {id} at {}. Cannot read the Git worktree registry. {error}. Restore registry access. Run `cargo-berth release {id}`.", holder.display()))
     })?;
-    match registry.reservation_holder_presence(reservation) {
-        HolderIdentityPresence::Live => Err(refuse(format!(
+    match registry
+        .reservation_holder_presence(repository.context().common_git_directory(), reservation)
+    {
+        ReservationHolderPresence::Live => Err(refuse(format!(
             "reservation {id} is active in another worktree and must be checkpointed from its holder. In {}, run `cargo-berth release {id}`.",
             holder.display()
         ))),
-        HolderIdentityPresence::Unverifiable => {
+        ReservationHolderPresence::Unverifiable(blockers) => {
             let path_state = match holder.try_exists() {
                 Ok(false) => "was not found".to_owned(),
                 Ok(true) => "still exists".to_owned(),
                 Err(error) => format!("could not be checked ({error})"),
             };
-            let blockers = registry
-                .identity_blockers(repository.context().common_git_directory(), reservation);
             Err(refuse(format!(
                 "The recorded holder path {} for reservation {id} {path_state}. \
                  Cannot confirm that the holder is absent. {blockers} \
                  Remove unused registrations with `git worktree remove` or `git worktree prune`. \
-                 For each worktree in use, run `cargo-berth board` there to create a missing identity. \
                  Run `cargo-berth release {id}` again.",
                 holder.display()
             )))
         },
-        HolderIdentityPresence::Absent => Ok(registry),
+        ReservationHolderPresence::Absent => Ok(registry),
     }
 }
 
