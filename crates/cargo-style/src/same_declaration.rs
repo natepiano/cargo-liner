@@ -383,6 +383,9 @@ impl RelocationReader {
         }
 
         let declaration = Declaration::from(old);
+        if matches!(old.implemented_trait(), ImplMembership::Path(_)) {
+            crate::declaration_reading::refill::complex_trait();
+        }
         let requirement = TraitRequirement::of(old, old_location);
         let new_location = SourceLocation {
             commit: synced_tip,

@@ -89,6 +89,8 @@ pub(crate) struct TicketFollow {
     #[serde(default)]
     revalidate:    bool,
     #[serde(default)]
+    maintain:      bool,
+    #[serde(default)]
     source:        FollowSource,
 }
 
@@ -100,7 +102,7 @@ impl TicketFollow {
             let db = transaction_rows(rows)?;
             return self.plan(&mut source, &db);
         }
-        if self.revalidate {
+        if self.revalidate || self.maintain {
             // The write changes the memo key. Read the proof without collecting derived writes.
             source.index_follow_tip(&self.tip);
             return LedgerSnapshot::read_projection(ledger, |db| self.plan(&mut source, db));
@@ -130,10 +132,15 @@ impl TicketFollow {
             None => ApprovalSnapshot::default(),
         };
         stage_times::during!(Stage::Selection, || {
-            let mut reader = if self.revalidate {
+            let mut reader = if self.revalidate || self.maintain {
                 FollowReader::locked(pins, approvals, built)
             } else {
                 FollowReader::new(&pins, approvals, built)
+            };
+            let endpoints = if self.maintain {
+                reader.prepare_endpoints(source, &tip)?
+            } else {
+                Value::Null
             };
             let mut grouped = Vec::with_capacity(sites.len());
             for (index, site) in sites.into_iter().enumerate() {
@@ -152,10 +159,17 @@ impl TicketFollow {
             let mut changes = Vec::new();
             for (index, held) in grouped {
                 let id = &self.ids[index];
-                let item = if self.revalidate {
-                    reader.revalidate(source, &held, &tip)?
+                let (item, dependencies) = if self.maintain {
+                    let (result, reads) = crate::declaration_reading::refill::capture(&tip, || {
+                        reader.revalidate(source, &held, &tip)
+                    });
+                    let item = result?;
+                    let dependencies = reads.reply(source, &held, &tip, &item.anchor, &item.answer, self.outcomes_only)?;
+                    (item, dependencies)
+                } else if self.revalidate {
+                    (reader.revalidate(source, &held, &tip)?, Value::Null)
                 } else {
-                    reader.prove(source, id, &held, &tip, |_| Ok(()))?.0
+                    (reader.prove(source, id, &held, &tip, |_| Ok(()))?.0, Value::Null)
                 };
                 let mut row = serde_json::to_value(Reading {
                     id,
@@ -169,6 +183,9 @@ impl TicketFollow {
                         serde_json::to_value(proof)?
                     };
                 }
+                if self.maintain {
+                    row["dependencies"] = dependencies;
+                }
                 rows[index] = row;
                 if let Some(change) = change(id, &held, &item) {
                     // The change invalidates the site in the memo key.
@@ -181,6 +198,9 @@ impl TicketFollow {
             stage_times::during!(Stage::Reply, || {
                 reply["observed"] = json!({"synced_tip":tip,"ledger_revision":revision});
                 reply["findings"] = Value::Array(rows);
+                if self.maintain {
+                    reply["built"] = endpoints;
+                }
                 Ok(reply)
             })
         })

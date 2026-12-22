@@ -529,6 +529,9 @@ impl<'a> FindingSource<'a> {
             NamingSearch::DeclarationProof => SearchFiles::Rust,
             NamingSearch::Footprint(files) => files,
         };
+        if matches!(search, NamingSearch::DeclarationProof) {
+            crate::declaration_reading::refill::search(commit, name);
+        }
         tip_reads::name(commit, name, files);
         if matches!(search, NamingSearch::DeclarationProof)
             && !name.is_empty()
@@ -1291,12 +1294,14 @@ impl<'a> FindingSource<'a> {
         tip: &str,
     ) -> Result<bool, FindingSourceFailure> {
         let key = (base.to_owned(), tip.to_owned());
-        if let Some(&answer) = self.ancestors.get(&key) {
-            tip_reads::ancestor(base, tip, answer);
-            return Ok(answer);
-        }
-        let answer = self.read_ancestry(base, tip)?;
-        self.ancestors.insert(key, answer);
+        let answer = if let Some(&answer) = self.ancestors.get(&key) {
+            answer
+        } else {
+            let answer = self.read_ancestry(base, tip)?;
+            self.ancestors.insert(key, answer);
+            answer
+        };
+        crate::declaration_reading::refill::ancestor(base, tip, answer);
         tip_reads::ancestor(base, tip, answer);
         Ok(answer)
     }

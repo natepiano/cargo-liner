@@ -112,6 +112,7 @@ impl DeclarationSource {
                     .get_or_init(|| Rc::new(DeclarationFile::read(""))),
             ));
         };
+        crate::declaration_reading::refill::declaration(location.commit, location.path, &blob);
         let file = self.files.read(blob, |blob| {
             let text = source
                 .source(blob)

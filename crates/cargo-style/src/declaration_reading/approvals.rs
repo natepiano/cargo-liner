@@ -133,6 +133,7 @@ impl ApprovalSnapshot {
         let Some(&answer) = self.decisions.get(&path) else {
             return Err(Unobserved(path));
         };
+        super::refill::approval(&path, answer == Answer::Approved);
         read.answers.insert(path, answer);
         Ok(answer == Answer::Approved)
     }
