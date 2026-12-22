@@ -64,7 +64,7 @@ impl ReservationRequest {
         db: &Connection,
         repo: &Path,
         id: String,
-        path: String,
+        path: &str,
         freed: HashSet<String>,
         word_class: NameWordClass,
     ) -> Result<Value, Box<dyn Error>> {
@@ -87,7 +87,7 @@ impl ReservationRequest {
             trees: None,
             checkpoint: None,
             freed,
-            yielded: vec![TicketReservation::relative(&path)?],
+            yielded: vec![TicketReservation::relative(path)?],
             branch_tip: String::new(),
             head: String::new(),
             actual: Vec::new(),

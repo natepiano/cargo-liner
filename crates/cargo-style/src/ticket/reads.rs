@@ -444,7 +444,7 @@ fn read_inputs(
                     &tx,
                     repo,
                     id,
-                    path,
+                    &path,
                     serde_json::from_value(reply["freed"].clone())?,
                     word_class,
                 )?;
