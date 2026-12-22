@@ -2,6 +2,7 @@
 
 use rusqlite::Connection;
 use serde_json::Value;
+use serde_json::json;
 
 use super::store::Reply;
 use super::store::WriteError;
@@ -11,6 +12,43 @@ const TIP_READS: &str = "ALTER TABLE refill_cells ADD COLUMN tip_reads TEXT NOT 
 
 pub(super) fn decide(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     match action {
+        "decide-rule-checkout" => {
+            let (repo, mut stack): (String, Vec<String>) = serde_json::from_str(request)?;
+            Ok(Value::String(stack.pop().unwrap_or(repo)))
+        },
+        "decide-rule-unclassified" => {
+            let [rules]: [Vec<(String, String)>; 1] = serde_json::from_str(request)?;
+            Ok(json!(
+                rules
+                    .into_iter()
+                    .filter_map(|(id, tier)| { (tier == "unclassified").then_some(id) })
+                    .collect::<Vec<_>>()
+            ))
+        },
+        "decide-rule-select" => {
+            let (id, component, rules): (String, bool, Vec<(String, String, String)>) =
+                serde_json::from_str(request)?;
+            let base = if component {
+                id.strip_suffix("#uncovered").unwrap_or(&id)
+            } else {
+                &id
+            };
+            let (index, (_, tier, surface)) = rules
+                .iter()
+                .enumerate()
+                .find(|(_, (name, _, _))| name == base)
+                .ok_or_else(|| WriteError::Refused(format!("unknown rule {base}")))?;
+            if tier == "unclassified" {
+                return Err(WriteError::Refused(format!("unclassified rule {base}")));
+            }
+            if base == id {
+                return Ok(json!([index, tier]));
+            }
+            if tier != "B" || surface != "partial" {
+                return Err(WriteError::Refused(format!("unknown rule {id}")));
+            }
+            Ok(json!([index, "C"]))
+        },
         "decide-rule-schema" => {
             let [preview]: [bool; 1] = serde_json::from_str(request)?;
             let minimum = if preview { 32 } else { VERSION };
@@ -21,7 +59,8 @@ pub(super) fn decide(db: &Connection, action: &str, request: &str) -> Result<Val
             )?;
             if !supported {
                 return Err(WriteError::Refused(
-                    "read-only admission requires the current ledger schema; migrate separately".into(),
+                    "read-only admission requires the current ledger schema; migrate separately"
+                        .into(),
                 ));
             }
             Ok(Value::Null)
