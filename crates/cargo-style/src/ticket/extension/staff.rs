@@ -12,6 +12,7 @@ use serde_json::json;
 use super::publication;
 use super::store::Reply;
 use super::store::WriteError;
+use std::cmp::Reverse;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -220,15 +221,15 @@ fn migration_owners(db: &Connection, input: &str) -> Result<Value, WriteError> {
             match matches.map(Vec::as_slice).unwrap_or_default() {
                 [row] => *row,
                 [] if bulk => {
-                    owners.push(json!([key, "bulk", ""]));
+                    owners.push(json!([key, "bulk", key]));
                     continue;
                 },
                 [] => {
-                    owners.push(json!([key, "missing", ""]));
+                    owners.push(json!([key, "missing", key]));
                     continue;
                 },
                 _ => {
-                    owners.push(json!([key, "ambiguous", ""]));
+                    owners.push(json!([key, "ambiguous", key]));
                     continue;
                 },
             }
@@ -238,7 +239,15 @@ fn migration_owners(db: &Connection, input: &str) -> Result<Value, WriteError> {
         } else {
             "unavailable"
         };
-        owners.push(json!([key, kind, selected.id]));
+        owners.push(json!([
+            key,
+            kind,
+            if kind == "owner" {
+                selected.id.as_str()
+            } else {
+                key
+            }
+        ]));
     }
     Ok(json!(owners))
 }
@@ -246,6 +255,59 @@ fn migration_owners(db: &Connection, input: &str) -> Result<Value, WriteError> {
 pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value, WriteError> {
     match action {
         "decide-staff-owners" => migration_owners(db, input),
+        "decide-staff-sources" => {
+            let (legacy, explicit, owners): (bool, bool, Vec<String>) =
+                serde_json::from_str(input)?;
+            let mut targets = owners;
+            if !legacy || explicit {
+                targets.clear();
+            }
+            targets.sort();
+            targets.dedup();
+            Ok(json!([legacy, targets]))
+        },
+        "decide-staff-kind" => {
+            let [kind]: [String; 1] = serde_json::from_str(input)?;
+            Ok(json!(if kind == "showrunner" {
+                "production"
+            } else {
+                "unit"
+            }))
+        },
+        "decide-staff-location" => {
+            let [name, local, machine, problem]: [String; 4] = serde_json::from_str(input)?;
+            if !machine.is_empty() && machine != local {
+                return Err(WriteError::Refused(format!(
+                    "{name}: migrate references on {machine}"
+                )));
+            }
+            if !problem.is_empty() {
+                return Err(WriteError::Refused(format!(
+                    "{name}: migration references unavailable: {problem}"
+                )));
+            }
+            Ok(Value::Null)
+        },
+        "decide-staff-reference" => rewrite_reference(input),
+        "decide-staff-ownership" => {
+            let [before, now]: [HashMap<String, String>; 2] = serde_json::from_str(input)?;
+            if before != now {
+                return Err(WriteError::Refused(
+                    "staff ownership changed; rerun the migration".into(),
+                ));
+            }
+            Ok(Value::Null)
+        },
+        "decide-staff-target" => {
+            let (path, content, existing, renamed): (String, String, Option<String>, bool) =
+                serde_json::from_str(input)?;
+            if renamed && existing.as_ref().is_some_and(|old| old != &content) {
+                return Err(WriteError::Refused(format!(
+                    "{path}: migration target has different content"
+                )));
+            }
+            Ok(json!(existing.as_ref() != Some(&content)))
+        },
         "decide-staff-plan" => plan(db, input),
         "decide-staff-bulk" => {
             let (common, candidates): (String, Vec<(String, String, String)>) =
@@ -273,4 +335,40 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
 
         _ => Err(WriteError::Refused("unknown staff decision".into())),
     }
+}
+
+// A ticket name cannot start or end inside another word or a hyphenated name.
+fn rewrite_reference(input: &str) -> Result<Value, WriteError> {
+    let (ids, original, review, stem): (HashMap<String, String>, String, bool, String) =
+        serde_json::from_str(input)?;
+    let mut keys = ids.keys().collect::<Vec<_>>();
+    keys.sort_by_key(|key| Reverse(key.len()));
+    let mut content = String::new();
+    let mut start = 0;
+    let word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-');
+    for (index, _) in original.char_indices() {
+        if index < start || original[..index].chars().next_back().is_some_and(word) {
+            continue;
+        }
+        if let Some(key) = keys.iter().copied().find(|key| {
+            original[index..]
+                .strip_prefix(key.as_str())
+                .is_some_and(|tail| !tail.chars().next().is_some_and(word))
+        }) {
+            content.push_str(&original[start..index]);
+            content.push_str(&ids[key]);
+            start = index + key.len();
+        }
+    }
+    content.push_str(&original[start..]);
+    let target = if review {
+        ids.get(&stem).unwrap_or(&stem)
+    } else {
+        &stem
+    };
+    Ok(json!([
+        content != original || target != &stem,
+        content,
+        target
+    ]))
 }

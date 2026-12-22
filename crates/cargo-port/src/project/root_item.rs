@@ -2,13 +2,9 @@ use std::cmp::Ordering;
 use std::path::Path;
 
 use super::CratesIoReleaseState;
-use super::ProjectInfoLookup;
-use super::RustInfoLookup;
-use super::VendoredPackageLookup;
 use super::cargo::CargoParseResult;
 use super::cargo::Package;
 use super::cargo::RustInfo;
-use super::cargo::RustLintOwnership;
 use super::cargo::RustProject;
 use super::cargo::VendoredPackage;
 use super::git;
@@ -230,12 +226,9 @@ impl RootItem {
 
     pub(crate) fn at_path(&self, path: &Path) -> Option<&ProjectInfo> {
         let result = match self {
-            Self::Rust(p) => match p.at_path(path) {
-                ProjectInfoLookup::Found(value) => Some(value),
-                ProjectInfoLookup::Unmatched => None,
-            },
+            Self::Rust(p) => p.at_path(path),
             Self::NonRust(p) => (p.path() == path).then_some(&p.project_info),
-            Self::Worktrees(g) => g.iter_entries().find_map(|p| p.at_path(path).into()),
+            Self::Worktrees(g) => g.iter_entries().find_map(|p| p.at_path(path)),
         };
         result.or_else(|| {
             self.submodules()
@@ -247,14 +240,9 @@ impl RootItem {
 
     pub(crate) fn rust_info_at_path(&self, path: &Path) -> Option<&RustInfo> {
         match self {
-            Self::Rust(p) => match p.rust_info_at_path(path) {
-                RustInfoLookup::Found(value) => Some(value),
-                RustInfoLookup::Unavailable => None,
-            },
+            Self::Rust(p) => p.rust_info_at_path(path),
             Self::NonRust(_) => None,
-            Self::Worktrees(g) => g
-                .iter_entries()
-                .find_map(|p| p.rust_info_at_path(path).into()),
+            Self::Worktrees(g) => g.iter_entries().find_map(|p| p.rust_info_at_path(path)),
         }
     }
 
@@ -266,63 +254,50 @@ impl RootItem {
             return submodule_info_mut(self, path);
         }
         match self {
-            Self::Rust(p) => p.at_path_mut(path).into(),
+            Self::Rust(p) => p.at_path_mut(path),
             Self::NonRust(p) => (p.path() == path).then_some(&mut p.project_info),
-            Self::Worktrees(g) => {
-                find_in_group_mut(g, path, |project, path| project.at_path_mut(path).into())
-            },
+            Self::Worktrees(g) => find_in_group_mut(g, path, RustProject::at_path_mut),
         }
     }
 
     pub(crate) fn rust_info_at_path_mut(&mut self, path: &Path) -> Option<&mut RustInfo> {
         match self {
-            Self::Rust(p) => p.rust_info_at_path_mut(path).into(),
+            Self::Rust(p) => p.rust_info_at_path_mut(path),
             Self::NonRust(_) => None,
-            Self::Worktrees(g) => find_in_group_mut(g, path, |project, path| {
-                project.rust_info_at_path_mut(path).into()
-            }),
+            Self::Worktrees(g) => find_in_group_mut(g, path, RustProject::rust_info_at_path_mut),
         }
     }
 
     /// Returns the `LintRuns` for the lint-owning node that contains `path`.
     pub(crate) fn lint_at_path(&self, path: &Path) -> Option<&LintRuns> {
         match self {
-            Self::Rust(p) => p.lint_at_path(path).into(),
+            Self::Rust(p) => p.lint_at_path(path),
             Self::NonRust(_) => None,
-            Self::Worktrees(g) => g.iter_entries().find_map(|p| p.lint_at_path(path).into()),
+            Self::Worktrees(g) => g.iter_entries().find_map(|p| p.lint_at_path(path)),
         }
     }
 
     pub(crate) fn vendored_at_path(&self, path: &Path) -> Option<&VendoredPackage> {
         match self {
-            Self::Rust(p) => match p.vendored_at_path(path) {
-                VendoredPackageLookup::Found(value) => Some(value),
-                VendoredPackageLookup::Unmatched => None,
-            },
+            Self::Rust(p) => p.vendored_at_path(path),
             Self::NonRust(_) => None,
-            Self::Worktrees(g) => g
-                .iter_entries()
-                .find_map(|p| p.vendored_at_path(path).into()),
+            Self::Worktrees(g) => g.iter_entries().find_map(|p| p.vendored_at_path(path)),
         }
     }
 
     pub(crate) fn vendored_at_path_mut(&mut self, path: &Path) -> Option<&mut VendoredPackage> {
         match self {
-            Self::Rust(p) => p.vendored_at_path_mut(path).into(),
+            Self::Rust(p) => p.vendored_at_path_mut(path),
             Self::NonRust(_) => None,
-            Self::Worktrees(g) => find_in_group_mut(g, path, |project, path| {
-                project.vendored_at_path_mut(path).into()
-            }),
+            Self::Worktrees(g) => find_in_group_mut(g, path, RustProject::vendored_at_path_mut),
         }
     }
 
     pub(crate) fn lint_at_path_mut(&mut self, path: &Path) -> Option<&mut LintRuns> {
         match self {
-            Self::Rust(p) => p.lint_at_path_mut(path).into(),
+            Self::Rust(p) => p.lint_at_path_mut(path),
             Self::NonRust(_) => None,
-            Self::Worktrees(g) => find_in_group_mut(g, path, |project, path| {
-                project.lint_at_path_mut(path).into()
-            }),
+            Self::Worktrees(g) => find_in_group_mut(g, path, RustProject::lint_at_path_mut),
         }
     }
 
@@ -333,10 +308,9 @@ impl RootItem {
     /// For `NonRust`, returns `NoLog`.
     pub(crate) fn lint_rollup_status(&self) -> LintStatus {
         match self {
-            Self::Rust(p) => match p.lint_at_path(p.path()) {
-                RustLintOwnership::Owned(runs) => runs.status().clone(),
-                RustLintOwnership::NotOwnedForPath => LintStatus::NoLog,
-            },
+            Self::Rust(p) => p
+                .lint_at_path(p.path())
+                .map_or(LintStatus::NoLog, |lr| lr.status().clone()),
             Self::NonRust(_) => LintStatus::NoLog,
             Self::Worktrees(g) => g.lint_rollup_status(),
         }

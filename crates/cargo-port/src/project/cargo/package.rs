@@ -3,10 +3,6 @@ use std::ops::DerefMut;
 use std::path::Path;
 
 use super::rust_info::RustInfo;
-use super::rust_project::ProjectInfoLookup;
-use super::rust_project::RustInfoLookup;
-use super::rust_project::RustLintOwnership;
-use super::rust_project::VendoredPackageLookup;
 use super::vendored_package::VendoredPackage;
 use crate::lint::LintRuns;
 use crate::project::ProjectFields;
@@ -86,108 +82,70 @@ impl DerefMut for Package {
     fn deref_mut(&mut self) -> &mut RustInfo { &mut self.rust }
 }
 
-pub(super) fn info_in_package<'a>(
-    pkg: &'a Package,
-    path: &Path,
-) -> ProjectInfoLookup<&'a ProjectInfo> {
-    if pkg.path() == path {
-        return ProjectInfoLookup::Found(&pkg.rust.project_info);
+impl Package {
+    pub(super) fn info_at_path(&self, path: &Path) -> Option<&ProjectInfo> {
+        if self.path() == path {
+            return Some(&self.rust.project_info);
+        }
+        for vendored in self.vendored() {
+            if vendored.path() == path {
+                return Some(&vendored.project_info);
+            }
+        }
+        None
     }
-    for vendored in pkg.vendored() {
-        if vendored.path() == path {
-            return ProjectInfoLookup::Found(&vendored.project_info);
+
+    pub(super) fn info_at_path_mut(&mut self, path: &Path) -> Option<&mut ProjectInfo> {
+        if self.path() == path {
+            return Some(&mut self.rust.project_info);
+        }
+        for vendored in self.vendored_mut() {
+            if vendored.path() == path {
+                return Some(&mut vendored.project_info);
+            }
+        }
+        None
+    }
+
+    pub(super) fn rust_info_at_path(&self, path: &Path) -> Option<&RustInfo> {
+        if self.path() == path {
+            return Some(&self.rust);
+        }
+        None
+    }
+
+    pub(super) fn rust_info_at_path_mut(&mut self, path: &Path) -> Option<&mut RustInfo> {
+        if self.path() == path {
+            return Some(&mut self.rust);
+        }
+        None
+    }
+
+    pub(super) fn vendored_at_path(&self, path: &Path) -> Option<&VendoredPackage> {
+        self.vendored().iter().find(|v| v.path() == path)
+    }
+
+    pub(super) fn vendored_at_path_mut(&mut self, path: &Path) -> Option<&mut VendoredPackage> {
+        self.vendored_mut().iter_mut().find(|v| v.path() == path)
+    }
+
+    pub(super) fn lint_at_path(&self, path: &Path) -> Option<&LintRuns> {
+        (self.path() == path).then_some(&self.rust.lint_runs)
+    }
+
+    pub(super) fn lint_at_path_mut(&mut self, path: &Path) -> Option<&mut LintRuns> {
+        if self.path() == path {
+            Some(&mut self.rust.lint_runs)
+        } else {
+            None
         }
     }
-    ProjectInfoLookup::Unmatched
-}
 
-pub(super) fn info_in_package_mut<'a>(
-    pkg: &'a mut Package,
-    path: &Path,
-) -> ProjectInfoLookup<&'a mut ProjectInfo> {
-    if pkg.path() == path {
-        return ProjectInfoLookup::Found(&mut pkg.rust.project_info);
-    }
-    for vendored in pkg.vendored_mut() {
-        if vendored.path() == path {
-            return ProjectInfoLookup::Found(&mut vendored.project_info);
+    pub(super) fn collect_project_info(&self, out: &mut Vec<(AbsolutePath, ProjectInfo)>) {
+        out.push((self.path().clone(), self.rust.project_info.clone()));
+        for vendored in self.vendored() {
+            out.push((vendored.path().clone(), vendored.project_info.clone()));
         }
-    }
-    ProjectInfoLookup::Unmatched
-}
-
-pub(super) fn rust_info_in_package<'a>(
-    pkg: &'a Package,
-    path: &Path,
-) -> RustInfoLookup<&'a RustInfo> {
-    if pkg.path() == path {
-        return RustInfoLookup::Found(&pkg.rust);
-    }
-    RustInfoLookup::Unavailable
-}
-
-pub(super) fn rust_info_in_package_mut<'a>(
-    pkg: &'a mut Package,
-    path: &Path,
-) -> RustInfoLookup<&'a mut RustInfo> {
-    if pkg.path() == path {
-        return RustInfoLookup::Found(&mut pkg.rust);
-    }
-    RustInfoLookup::Unavailable
-}
-
-pub(super) fn vendored_in_package<'a>(
-    pkg: &'a Package,
-    path: &Path,
-) -> VendoredPackageLookup<&'a VendoredPackage> {
-    pkg.vendored().iter().find(|v| v.path() == path).map_or(
-        VendoredPackageLookup::Unmatched,
-        VendoredPackageLookup::Found,
-    )
-}
-
-pub(super) fn vendored_in_package_mut<'a>(
-    pkg: &'a mut Package,
-    path: &Path,
-) -> VendoredPackageLookup<&'a mut VendoredPackage> {
-    pkg.vendored_mut()
-        .iter_mut()
-        .find(|v| v.path() == path)
-        .map_or(
-            VendoredPackageLookup::Unmatched,
-            VendoredPackageLookup::Found,
-        )
-}
-
-pub(super) fn lint_in_package<'a>(
-    pkg: &'a Package,
-    path: &Path,
-) -> RustLintOwnership<&'a LintRuns> {
-    if pkg.path() == path {
-        RustLintOwnership::Owned(&pkg.rust.lint_runs)
-    } else {
-        RustLintOwnership::NotOwnedForPath
-    }
-}
-
-pub(super) fn lint_in_package_mut<'a>(
-    pkg: &'a mut Package,
-    path: &Path,
-) -> RustLintOwnership<&'a mut LintRuns> {
-    if pkg.path() == path {
-        RustLintOwnership::Owned(&mut pkg.rust.lint_runs)
-    } else {
-        RustLintOwnership::NotOwnedForPath
-    }
-}
-
-pub(super) fn collect_project_info_from_package(
-    pkg: &Package,
-    out: &mut Vec<(AbsolutePath, ProjectInfo)>,
-) {
-    out.push((pkg.path().clone(), pkg.rust.project_info.clone()));
-    for vendored in pkg.vendored() {
-        out.push((vendored.path().clone(), vendored.project_info.clone()));
     }
 }
 
@@ -206,21 +164,9 @@ mod tests {
             path: path.clone(),
             ..VendoredPackage::default()
         });
-        assert!(matches!(
-            info_in_package_mut(&mut package, &path),
-            ProjectInfoLookup::Found(_)
-        ));
-        assert!(matches!(
-            vendored_in_package(&package, &path),
-            VendoredPackageLookup::Found(_)
-        ));
-        assert!(matches!(
-            rust_info_in_package(&package, &path),
-            RustInfoLookup::Unavailable
-        ));
-        assert!(matches!(
-            lint_in_package_mut(&mut package, &path),
-            RustLintOwnership::NotOwnedForPath
-        ));
+        assert!(package.info_at_path_mut(&path).is_some());
+        assert!(package.vendored_at_path(&path).is_some());
+        assert!(package.rust_info_at_path(&path).is_none());
+        assert!(package.lint_at_path_mut(&path).is_none());
     }
 }

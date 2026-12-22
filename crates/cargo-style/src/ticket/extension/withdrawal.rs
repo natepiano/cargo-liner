@@ -14,6 +14,8 @@ use super::store::WriteError;
 #[derive(Deserialize)]
 struct Rule {
     blob:       String,
+    tier:       String,
+    input_scope: String,
     identities: BTreeMap<String, String>,
 }
 
@@ -31,7 +33,7 @@ pub(super) fn pins(db: &Connection) -> Result<Value, WriteError> {
     let mut query = db.prepare("SELECT rule,rule_blob FROM held_findings WHERE state IN ('filed','unfiled')
         UNION SELECT p.key,p.value FROM tickets t,json_each(t.rule_blobs) p WHERE t.state IN ('queued','assigned')
         UNION SELECT rule,rule_blob FROM rule_generations WHERE rule_blob!=''
-        UNION SELECT j.rule,j.rule_blob FROM active_judgments j WHERE j.verdict!='removed'")?;
+        UNION SELECT j.rule,j.rule_blob FROM active_judgments j")?;
     let mut pins = BTreeMap::<String, BTreeSet<String>>::new();
     let mut rows = query.query([])?;
     while let Some(row) = rows.next()? {
@@ -43,8 +45,16 @@ pub(super) fn pins(db: &Connection) -> Result<Value, WriteError> {
     Ok(json!(pins))
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SourceProof {
+    Select,
+    Checked(BTreeMap<String, Value>),
+}
+
 pub(super) fn plan(db: &Connection, input: &str) -> Result<Value, WriteError> {
-    let [rules]: [BTreeMap<String, Rule>; 1] = serde_json::from_str(input)?;
+    let (rules, proof): (BTreeMap<String, Rule>, SourceProof) = serde_json::from_str(input)?;
+    let mut candidates = BTreeSet::new();
     let revision: i64 = db.query_row(
         "SELECT revision FROM ledger_revision WHERE id=1",
         [],
@@ -66,27 +76,55 @@ pub(super) fn plan(db: &Connection, input: &str) -> Result<Value, WriteError> {
         let Some(rule) = rules.get(base(&name)) else {
             continue;
         };
-        if rule.matches(&row.get::<_, String>(2)?) {
-            if row.get::<_, bool>(5)? {
-                return Ok(json!({"status":"source_proof"}));
-            }
-            continue;
-        }
+        let pin: String = row.get(2)?;
         let id: String = row.get(0)?;
+        let changed = !rule.matches(&pin);
+        let reason = if changed {
+            json!({"kind":"rule_body_changed","rule_blob":rule.blob})
+        } else if row.get::<_, bool>(5)? {
+            match &proof {
+                SourceProof::Select => {
+                    let scope = if rule.tier == "D" && rule.input_scope == "manifest" {
+                        "manifest"
+                    } else {
+                        "file"
+                    };
+                    candidates.insert((name, pin, scope));
+                    continue;
+                },
+                SourceProof::Checked(judgments) => {
+                    let Some(judgment) = judgments.get(&id) else {
+                        continue;
+                    };
+                    judgment.clone()
+                },
+            }
+        } else {
+            continue;
+        };
         let ticket: String = row.get(3)?;
-        let mut item =
-            json!({"finding_id":id,"reason":{"kind":"rule_body_changed","rule_blob":rule.blob}});
+        let mut item = json!({"finding_id":id,"reason":reason});
         let state: Option<String> = row.get(4)?;
         if !ticket.is_empty() && state.is_none() {
             return Err(WriteError::Refused(format!("unknown ticket {ticket}")));
         }
-        if matches!(state.as_deref(), Some("checkpointed" | "merged")) {
+        let protected = if changed {
+            matches!(state.as_deref(), Some("checkpointed" | "merged"))
+        } else {
+            !ticket.is_empty() && state.as_deref() != Some("dropped")
+        };
+        if protected {
             item["ticket"] = json!(ticket);
             kept.push(item);
         } else {
-            obsolete.insert(ticket);
+            if changed {
+                obsolete.insert(ticket);
+            }
             withdrawn.push(item);
         }
+    }
+    if !candidates.is_empty() {
+        return Ok(json!({"status":"source_proof","candidates":candidates,"revision":revision}));
     }
     let mut cancelled = Vec::new();
     let mut owners = BTreeMap::new();

@@ -14,6 +14,55 @@ use super::sync::git_read;
 
 pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     match action {
+        "decide-pipeline-cleanup" => {
+            let (id, queued): (String, bool) = serde_json::from_str(request)?;
+            Ok(json!(
+                !queued
+                    && db
+                        .query_row("SELECT branch<>'' FROM tickets WHERE id=?", [id], |r| r
+                            .get::<_, bool>(0))?
+            ))
+        },
+        "decide-pipeline-release" => {
+            let (id, held, error): (String, bool, Option<String>) = serde_json::from_str(request)?;
+            Ok(match error {
+                Some(error) => json!([
+                    "merge",
+                    format!("ticket {id}: holder releases stay pending: {error}")
+                ]),
+                None if held => json!(["defer", ""]),
+                None => json!(["merge", ""]),
+            })
+        },
+        "decide-pipeline-snapshots" => {
+            let (repo, local, locations, branches): (
+                String,
+                String,
+                BTreeMap<String, (String, String)>,
+                Vec<(String, String)>,
+            ) = serde_json::from_str(request)?;
+            let mut heads = BTreeMap::new();
+            let mut selected = Vec::new();
+            for (unit, branch) in branches {
+                let tree = locations
+                    .get(&unit)
+                    .filter(|(machine, _)| machine == &local)
+                    .map_or(&repo, |(_, path)| path);
+                if !std::path::Path::new(tree).is_dir() {
+                    selected.push(Value::Null);
+                    continue;
+                }
+                let head = heads.entry(tree).or_insert_with(|| {
+                    git_read(tree, &["rev-parse", "--symbolic-full-name", "HEAD"])
+                });
+                match head {
+                    Ok(current) if *current == branch => selected.push(json!(tree)),
+                    Ok(_) => selected.push(Value::Null),
+                    Err(error) => selected.push(json!({"repo":tree,"failure":error})),
+                }
+            }
+            Ok(Value::Array(selected))
+        },
         "decide-pipeline-merged" => {
             let [id]: [String; 1] = serde_json::from_str(request)?;
             let state: String =
@@ -70,7 +119,11 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
             pairs(db, &repo, unit, &resume)
         },
         "decide-pipeline-merge" => {
-            let [unit, id, tip]: [String; 3] = serde_json::from_str(request)?;
+            let (unit, id, tip, showrunner): (String, String, String, bool) =
+                serde_json::from_str(request)?;
+            if tip.is_empty() || showrunner {
+                return Ok(json!([]));
+            }
             let mut query=db.prepare("SELECT id,checkpoint FROM tickets WHERE unit=?1 AND id<>?2 AND state='checkpointed'
                 AND (checkpoint<>?3 OR id IN (SELECT predecessor FROM ticket_predecessors WHERE ticket=?2))
                 ORDER BY length(id),id")?;
@@ -187,7 +240,7 @@ fn pair(
         commits.extend([base.clone(), end.clone()]);
         let plan: Value = serde_json::from_str(&super::reservation::saved(db, id)?)?;
         let peers = peers::checkpoints(&mut checkpoints, id)?;
-        tickets.push(json!({"unit":unit,"branch":branch,"assigned":state=="assigned","plan":plan,"base":base,"end":end,"peers":peers}));
+        tickets.push(json!({"unit":unit,"branch":branch,"snapshot":(state=="assigned").then_some((&unit,&branch)),"plan":plan,"base":base,"end":end,"peers":peers}));
     }
     commits.sort_unstable();
     commits.dedup();

@@ -207,7 +207,8 @@ They do not retain temporary folders in statics.
 6. Fix both grid time and status uptime in paired frame tests.
 
 `draw_at_for_test` fixes both clocks for frame comparisons.
-The shared `census-test-support` fixture provides portable same-pid exec evidence.
+The `census-test` feature of `tui_pane` provides `tui_pane::StdinEchoExecutable`.
+Tests use it to observe a process that keeps its PID across `exec`.
 Render fixtures use controlled desktop sources to avoid real desktop queries.
 Large metadata fixtures must exceed the asserted byte budget without needing multi-megabyte padding.
 Temporary Astra databases disable SQLite synchronous durability in their test fixture.

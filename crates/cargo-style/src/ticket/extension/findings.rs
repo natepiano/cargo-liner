@@ -12,6 +12,9 @@ use serde_json::json;
 use super::build_marks::Marks;
 use super::store::WriteError;
 use super::store::WriteError::Refused;
+use super::fold::Member;
+use std::collections::HashSet;
+use std::collections::BTreeSet;
 
 pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value, WriteError> {
     match action {
@@ -68,15 +71,126 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
             held_rows(db, HeldSelection::Identity(id))
         },
         "decide-finding-hold" => hold(db, input),
+        "decide-finding-site" => site_keys(input),
+        "decide-finding-fold" => fold_candidates(db, input),
+        "decide-finding-destination" => fold_destination(input),
+        "decide-finding-moves" => fold_moves(db, input),
+        "decide-finding-anchor" => anchor(input),
+        "decide-finding-later" => later(db, input),
+        "decide-finding-current" => {
+            let (judgment, ancestor, matched): (Value, bool, bool) = serde_json::from_str(input)?;
+            Ok(if ancestor && matched {
+                judgment
+            } else {
+                Value::Null
+            })
+        },
+        "decide-finding-list" => {
+            let [selection]: [HeldSelection; 1] = serde_json::from_str(input)?;
+            held_rows(db, selection)
+        },
+        "decide-finding-indices" => {
+            let (selection, rows): (HeldSelection, Vec<[String; 2]>) = serde_json::from_str(input)?;
+            let indices = rows
+                .iter()
+                .enumerate()
+                .filter_map(|(index, [state, ticket])| match &selection {
+                    HeldSelection::All => Some(index),
+                    HeldSelection::State(wanted) if wanted == state => Some(index),
+                    HeldSelection::Open
+                        if state == "unfiled"
+                            && matches!(ticket.as_str(), "assigned" | "checkpointed") =>
+                    {
+                        Some(index)
+                    },
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            Ok(json!(indices))
+        },
+        "decide-finding-restore-cells" => {
+            let (rows, dirs): (Vec<(String, String, String, String)>, Vec<String>) =
+                serde_json::from_str(input)?;
+            let cells = rows
+                .iter()
+                .map(|(rule, path, tier, scope)| (rule, cell_owner(path, tier, scope, &dirs)))
+                .collect::<BTreeSet<_>>();
+            Ok(json!(cells))
+        },
+        "decide-finding-restore-check" => {
+            let (rows, history): (
+                Vec<(String, String, String)>,
+                HashMap<String, (String, HashMap<String, String>)>,
+            ) = serde_json::from_str(input)?;
+            for (id, name, pin) in rows {
+                let args = std::slice::from_ref(&id);
+                waiver(db, "decide-finding-unwaive", args)?;
+                let base = name.strip_suffix("#uncovered").unwrap_or(&name);
+                let valid = if let Some((current, identities)) = history.get(base) {
+                    super::schema::pin_matches(&pin, current, identities)
+                } else {
+                    false
+                };
+                if !valid {
+                    return Err(Refused(format!("{id}: rule changed since judged")));
+                }
+                waiver(db, "decide-finding-release", args)?;
+            }
+            Ok(Value::Null)
+        },
+        "decide-finding-actor" => {
+            let (kind, by, decline, ids): (String, String, bool, Vec<String>) =
+                serde_json::from_str(input)?;
+            let blank = by
+                .trim_matches(|c: char| c.is_whitespace() || matches!(c, '\u{1c}'..='\u{1f}'))
+                .is_empty();
+            match kind.as_str() {
+                "person" if blank => {
+                    return Err(Refused("held waive --person requires a name".into()));
+                },
+                "unit" if !decline && blank => {
+                    return Err(Refused("held waive --ticket requires a ticket".into()));
+                },
+                "person" | "ledger" => (),
+                "unit" if !decline => (),
+                _ => return Err(Refused("decline requires a person or the ledger".into())),
+            }
+            let mut seen = std::collections::HashSet::new();
+            let ids = ids
+                .into_iter()
+                .filter(|id| seen.insert(id.clone()))
+                .collect::<Vec<_>>();
+            Ok(json!([
+                kind,
+                if kind == "ledger" { "ledger" } else { &by },
+                ids
+            ]))
+        },
         "decide-finding-decline-cells" => decline_cells(db, input),
         "decide-finding-newest" => newest(db, input),
         "decide-finding-decline" => decline(db, input),
-        "decide-finding-replace"
-        | "decide-finding-waive"
-        | "decide-finding-unwaive"
-        | "decide-finding-release" => waiver(db, action, input),
+        "decide-finding-replace" | "decide-finding-waive" => {
+            waiver(db, action, &serde_json::from_str::<Vec<String>>(input)?)
+        },
         "decide-finding-inputs" => holding_inputs(db, input),
         "decide-finding-cell" => cell(db, input),
+        "decide-finding-live" => {
+            let (rule, path, dirs, tier, scope): (String, String, Vec<String>, String, String) =
+                serde_json::from_str(input)?;
+            let request = serde_json::to_string(&(&rule, &path, &dirs, true, &tier, &scope))?;
+            if cell(db, &request)? == json!([]) {
+                let request = serde_json::to_string(&(&rule, &path, &dirs, false, &tier, &scope))?;
+                let rows: Vec<[String; 2]> = serde_json::from_value(cell(db, &request)?)?;
+                let inactive = rows
+                    .iter()
+                    .map(|[id, state]| format!("\n{id}: {state}"))
+                    .collect::<String>();
+                return Err(Refused(format!(
+                    "{rule}: {path}: cannot record held without a live held finding.{inactive}\nA waived finding is the user's decision and does not make a cell held; hold a new finding with held add first, or record waived when only waived findings remain."
+                )));
+            }
+            Ok(Value::Null)
+        },
         "decide-finding-paths" | "decide-finding-builds" | "decide-finding-proposal" => {
             proposals(db, action, input)
         },
@@ -91,16 +205,374 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
     }
 }
 
-fn hold(db: &Connection, input: &str) -> Result<Value, WriteError> {
-    let (ids, rule, path, line, text, blob, change): (
-        [String; 2],
-        String,
-        String,
-        i64,
-        String,
-        String,
-        [String; 3],
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum AnchorRead {
+    Judgment,
+    Candidates,
+    Proof,
+}
+
+#[derive(Deserialize)]
+struct AnchorEvidence {
+    read:       AnchorRead,
+    #[serde(default)]
+    follow:     Option<String>,
+    #[serde(default)]
+    recorded:   String,
+    judging:    Vec<[String; 2]>,
+    #[serde(default)]
+    resolved:   HashMap<String, String>,
+    #[serde(default)]
+    blobs:      HashMap<String, String>,
+    #[serde(default)]
+    lines:      HashMap<String, String>,
+    #[serde(default)]
+    expected:   String,
+    #[serde(default)]
+    continuity: Option<bool>,
+}
+
+fn trimmed(line: &str) -> &str {
+    line.trim_matches(|c: char| c.is_whitespace() || matches!(c, '\u{1c}'..='\u{1f}'))
+}
+
+fn anchor(input: &str) -> Result<Value, WriteError> {
+    let [proof]: [AnchorEvidence; 1] = serde_json::from_str(input)?;
+    let (revisions, missing): (&[String], &str) = if let Some(commit) = &proof.follow {
+        (
+            std::slice::from_ref(commit),
+            "last follow commit is missing",
+        )
+    } else if !proof.recorded.is_empty() {
+        (
+            std::slice::from_ref(&proof.recorded),
+            "recorded anchor commit is missing",
+        )
+    } else if let Some(pair) = proof.judging.first() {
+        (pair, "")
+    } else {
+        (&[], "no judging ticket for source anchor")
+    };
+    let mut candidates = Vec::new();
+    for revision in revisions.iter().filter(|value| !value.is_empty()) {
+        let Some(commit) = proof.resolved.get(revision) else {
+            return Ok(json!({"resolve":revision}));
+        };
+        if !commit.is_empty() && !candidates.contains(&commit) {
+            if matches!(proof.read, AnchorRead::Judgment) {
+                return Ok(json!({"commit":commit}));
+            }
+            candidates.push(commit);
+        }
+    }
+    match proof.read {
+        AnchorRead::Judgment => return Ok(json!({"commit":""})),
+        AnchorRead::Candidates => return Ok(json!({"candidates":candidates})),
+        AnchorRead::Proof => {},
+    }
+    if !missing.is_empty() {
+        return Ok(match candidates.first() {
+            Some(commit) => json!({"commit":commit}),
+            None => json!({"reason":missing}),
+        });
+    }
+    if let [checkpoint, base] = candidates.as_slice() {
+        let Some(blob) = proof.blobs.get(*base) else {
+            return Ok(json!({"blobs":[base,checkpoint]}));
+        };
+        if !blob.is_empty() && proof.blobs.get(*checkpoint) == Some(blob) {
+            return Ok(json!({"commit":base}));
+        }
+    }
+    let expected = trimmed(&proof.expected);
+    let mut matches = Vec::new();
+    for commit in &candidates {
+        let Some(line) = proof.lines.get(*commit) else {
+            return Ok(json!({"lines":candidates}));
+        };
+        if !expected.is_empty() && trimmed(line) == expected {
+            matches.push(*commit);
+        }
+    }
+    Ok(match matches.as_slice() {
+        [] => json!({"reason":"no source anchor matches the stored coordinate"}),
+        [commit] => json!({"commit":commit}),
+        [checkpoint, base, ..] => match proof.continuity {
+            None => json!({"continuity":[base,checkpoint]}),
+            Some(true) => json!({"commit":base}),
+            Some(false) => {
+                json!({"reason":"source anchor is ambiguous between base and checkpoint"})
+            },
+        },
+    })
+}
+
+#[derive(Deserialize)]
+struct LaterJudgment {
+    id:         String,
+    rule:       String,
+    path:       String,
+    ticket:     String,
+    pin:        String,
+    current:    String,
+    tier:       String,
+    scope:      String,
+    crates:     Vec<String>,
+    identities: HashMap<String, String>,
+}
+
+fn later(db: &Connection, input: &str) -> Result<Value, WriteError> {
+    let [request]: [LaterJudgment; 1] = serde_json::from_str(input)?;
+    let cell = if request.tier == "D" && request.scope == "manifest" {
+        owner(&request.path, Some(&request.crates))
+    } else {
+        &request.path
+    };
+    let pin = if request.pin.is_empty() {
+        &request.current
+    } else {
+        &request.pin
+    };
+    let (cutoff, followed) = db.query_row(
+        "SELECT CASE WHEN followed_at='' THEN created_at ELSE updated_at END,followed_at!=''
+        FROM held_findings WHERE finding_id=?",
+        [&request.id],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)),
+    )?;
+    let mut query=db.prepare(r#"SELECT json_array(id,verdict,ticket,input_fingerprint,"commit",input_scope,declared_scope,read_files,rule_blob),
+        verdict!='removed' AND recorded_at>?3 FROM active_judgments
+        WHERE rule=?1 AND path=?2 AND (ticket=?4 OR (verdict!='removed' AND recorded_at>?3))
+        ORDER BY recorded_at DESC,id DESC"#)?;
+    let mut rows = query.query(params![request.rule, cell, cutoff, request.ticket])?;
+    let mut missing = std::collections::BTreeSet::new();
+    let mut latest = Value::Null;
+    let mut holder = Vec::new();
+    while let Some(row) = rows.next()? {
+        let data: Value = serde_json::from_str(&row.get::<_, String>(0)?)?;
+        let blob = data[8].as_str().unwrap_or_default();
+        let (Some(old), Some(target)) = (request.identities.get(blob), request.identities.get(pin))
+        else {
+            missing.insert(blob.to_owned());
+            missing.insert(pin.clone());
+            continue;
+        };
+        if old.is_empty() || old != target {
+            continue;
+        }
+        if data[2] == request.ticket {
+            holder.push(data[3].clone());
+        }
+        if latest.is_null() && row.get::<_, bool>(1)? {
+            latest = data;
+        }
+    }
+    if !missing.is_empty() {
+        return Ok(json!({"pins":missing}));
+    }
+    if latest.is_null()
+        || latest[2] == request.ticket
+        || holder.contains(&latest[3])
+        || (holder.is_empty() && !followed)
+    {
+        return Ok(Value::Null);
+    }
+    Ok(json!({"row":latest,"cell":cell}))
+}
+
+fn fold_candidates(db: &Connection, input: &str) -> Result<Value, WriteError> {
+    let (id, filing, families): (
+        Option<String>,
+        bool,
+        Option<HashMap<String, Option<String>>>,
     ) = serde_json::from_str(input)?;
+    if let Some(key) = &id {
+        let eligible = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM held_findings WHERE finding_id=? AND build_ticket=''
+             AND substr(path,-9)='_tests.rs' AND (? OR state IN ('unfiled','filed')))",
+            params![key, filing],
+            |row| row.get::<_, bool>(0),
+        )?;
+        if !eligible {
+            return Ok(json!([]));
+        }
+    }
+    let rows = super::fold::members(db, id.as_deref())?;
+    let Some(families) = families else {
+        return Ok(json!(rows));
+    };
+    let mut indices = HashMap::new();
+    let mut groups: Vec<Vec<Member>> = Vec::new();
+    for row in rows {
+        let rule = row.rule.strip_suffix("#uncovered").unwrap_or(&row.rule);
+        if families.get(rule).and_then(|family| family.as_deref()) != Some("modules") {
+            continue;
+        }
+        let index = *indices
+            .entry((row.rule.clone(), row.path.clone()))
+            .or_insert_with(|| {
+                groups.push(Vec::new());
+                groups.len() - 1
+            });
+        groups[index].push(row);
+    }
+    Ok(json!(groups))
+}
+
+fn lead(rows: &[Member]) -> Option<&Member> {
+    rows.iter().find(|row| row.filed).or_else(|| rows.first())
+}
+
+// An execution checkout can supply a different catalog from the repository.
+fn fold_destination(input: &str) -> Result<Value, WriteError> {
+    let (mut rows, evidence): (Vec<Member>, Value) = serde_json::from_str(input)?;
+    let Some(first) = lead(&rows) else {
+        return Ok(Value::Null);
+    };
+    if evidence.is_null() {
+        return Ok(
+            json!({"tree":if first.anchor.is_empty(){"HEAD"}else{&first.anchor},"path":first.path}),
+        );
+    }
+    let Some(owner) = evidence["path"].as_str() else {
+        return Ok(Value::Null);
+    };
+    let module = evidence["module"].as_str().unwrap_or_default();
+    let files = super::unfold::file_names().map_err(|error| Refused(error.to_string()))?;
+    rows.retain(|row| super::unfold::moves(&files, &row.description, &row.path, owner));
+    let Some(first) = lead(&rows) else {
+        return Ok(Value::Null);
+    };
+    let anchor = if first.anchor.is_empty() {
+        let Some(head) = evidence["head"].as_str() else {
+            return Ok(json!({"head":true}));
+        };
+        head
+    } else {
+        &first.anchor
+    };
+    let path = &first.path;
+    let text = format!("Move the whole file {path} into the inline {module} module in {owner}.");
+    Ok(
+        json!({"key":[first.rule,path,"test-file-move",owner,module,first.pin,anchor],
+        "first":first.id,"anchor":anchor,"text":text,"before":format!("The whole test file {path} is a separate sibling module."),
+        "after":format!("{text} Replace its external module declaration. Keep all items, imports, attributes and comments. Remove the sibling file."),
+        "members":rows.iter().map(|row|&row.id).collect::<Vec<_>>() }),
+    )
+}
+
+fn fold_moves(db: &Connection, input: &str) -> Result<Value, WriteError> {
+    let [plans]: [Vec<Value>; 1] = serde_json::from_str(input)?;
+    let mut moves = Vec::new();
+    let pattern =
+        regex::Regex::new(r"^Move the whole file \S+ into the inline \S+ module in (\S+)\.$")
+            .map_err(|error| Refused(error.to_string()))?;
+    for plan in plans {
+        let identity = plan["identity"].as_str().unwrap_or_default();
+        if !super::fold::available(db, identity)? || plan["members"] == json!([identity]) {
+            continue;
+        }
+        let first = plan["first"].as_str().unwrap_or_default();
+        let (rule, path) = db.query_row(
+            "SELECT rule,path FROM held_findings WHERE finding_id=?",
+            [first],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )?;
+        let captures = pattern
+            .captures(plan["text"].as_str().unwrap_or_default())
+            .ok_or_else(|| Refused(format!("{identity}: invalid whole file move")))?;
+        moves.push(json!([rule, path, &captures[1], plan]));
+    }
+    Ok(json!(moves))
+}
+
+fn split_span(text: &str) -> Vec<&str> {
+    text.split_terminator([
+        '\n', '\r', '\x0b', '\x0c', '\x1c', '\x1d', '\x1e', '\u{85}', '\u{2028}', '\u{2029}',
+    ])
+    .collect()
+}
+
+#[derive(Deserialize)]
+struct HoldSite {
+    rule:   String,
+    path:   String,
+    line:   i64,
+    text:   String,
+    blob:   String,
+    change: [String; 3],
+}
+
+impl HoldSite {
+    fn keys(&self, replaced: &str) -> Value {
+        let mut fields = vec![
+            json!(self.rule),
+            json!(self.path),
+            json!(self.line),
+            json!(self.text),
+            json!(self.blob),
+        ];
+        let site = fields.clone();
+        fields.extend(self.change.iter().map(|part| json!(part)));
+        if replaced.is_empty() {
+            return json!([site, fields]);
+        }
+        fields.push(json!(replaced));
+        let first = fields.clone();
+        fields.push(json!("replacement"));
+        json!([first, fields])
+    }
+}
+
+fn site_keys(input: &str) -> Result<Value, WriteError> {
+    let (site, reach): (HoldSite, String) = serde_json::from_str(input)?;
+    let HoldSite {
+        rule,
+        path,
+        line,
+        change,
+        ..
+    } = &site;
+    if !super::paths::under(path, &reach) {
+        return Err(Refused(format!("{rule}: {path} is outside rule reach")));
+    }
+    let [kind, before, after] = change;
+    if !matches!(kind.as_str(), "rename" | "type" | "restructure") || *line < 1 {
+        return Err(Refused(
+            "held finding requires a valid kind and positive line".into(),
+        ));
+    }
+    let before = before.replace("\r\n", "\n");
+    let after = after.replace("\r\n", "\n");
+    let span = split_span(&before);
+    let proposed = split_span(&after);
+    if !span.is_empty()
+        && proposed.len() > span.len()
+        && proposed.windows(span.len()).any(|window| window == span)
+    {
+        return Err(Refused(format!(
+            "{rule}: after text must replace the whole before span, not keep it with added lines"
+        )));
+    }
+    Ok(site.keys(""))
+}
+
+fn hold(db: &Connection, input: &str) -> Result<Value, WriteError> {
+    let (ids, site, ticket): ([String; 2], HoldSite, String) = serde_json::from_str(input)?;
+    let anchor = db
+        .query_row("SELECT base FROM tickets WHERE id=?", [ticket], |r| {
+            r.get::<_, String>(0)
+        })
+        .optional()?
+        .unwrap_or_default();
+    let HoldSite {
+        rule,
+        path,
+        line,
+        text,
+        blob,
+        change,
+    } = &site;
     let [kind, before, after] = change;
     let mut free = Vec::new();
     let mut query = db.prepare(
@@ -110,45 +582,69 @@ fn hold(db: &Connection, input: &str) -> Result<Value, WriteError> {
     )?;
     for id in &ids {
         match query
-            .query_row([&kind, &before, &after, id], |r| {
+            .query_row([kind, before, after, id], |r| {
                 Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?))
             })
             .optional()?
         {
-            Some((true, true)) => return Ok(json!(["replacement", id])),
-            Some((true, false)) => return Ok(json!(["take_over", id])),
+            Some((true, true)) => return Ok(json!({"keys":site.keys(id)})),
+            Some((true, false)) => {
+                return Ok(json!({"identity":id,"anchor":anchor,"change":"take_over"}));
+            },
             Some((false, _)) => {},
             None => free.push(id),
         }
     }
     let followed=db.query_row("SELECT finding_id FROM held_findings WHERE rule=? AND path=? AND text=? AND kind=? AND before=? AND after=? AND rule_blob=? AND followed_at!='' AND state IN ('unfiled','filed') ORDER BY abs(line-?),finding_id LIMIT 1",params![rule,path,text,kind,before,after,blob,line],|r|r.get::<_,String>(0)).optional()?;
     if let Some(id) = followed {
-        return Ok(json!(["take_over", id]));
+        return Ok(json!({"identity":id,"anchor":anchor,"change":"take_over"}));
     }
     let first = free.first().ok_or_else(|| {
         Refused(format!(
             "{rule}: other changes hold both finding ids of {path}:{line}"
         ))
     })?;
-    Ok(json!(["new", first]))
+    Ok(
+        json!({"identity":first,"anchor":anchor,"change":{"new":{"rule":rule,"rule_blob":blob,"kind":kind,"before":before,"after":after}}}),
+    )
+}
+
+fn cell_owner<'a>(path: &'a str, tier: &str, scope: &str, dirs: &'a [String]) -> &'a str {
+    if tier == "D" && scope == "manifest" {
+        super::schema::owner(dirs, path)
+    } else {
+        path
+    }
 }
 
 fn cell(db: &Connection, input: &str) -> Result<Value, WriteError> {
-    let (rule, path, crates, open): (String, String, Option<Vec<String>>, bool) =
-        serde_json::from_str(input)?;
+    let (rule, path, crates, open, tier, scope): (
+        String,
+        String,
+        Vec<String>,
+        bool,
+        String,
+        String,
+    ) = serde_json::from_str(input)?;
     let mut q=db.prepare("SELECT finding_id,path,state FROM held_findings WHERE rule=? AND (NOT ? OR state IN ('unfiled','filed')) ORDER BY created_at,finding_id")?;
     let mut rows = q.query(params![rule, open])?;
     let mut selected = Vec::new();
     while let Some(row) = rows.next()? {
         let site: String = row.get(1)?;
-        if owner(&site, crates.as_deref()) == path {
+        if cell_owner(&site, &tier, &scope, &crates) == path {
             selected.push([row.get::<_, String>(0)?, row.get::<_, String>(2)?]);
         }
     }
     Ok(json!(selected))
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(super) enum HeldSelection {
+    All,
+    State(String),
+    Open,
+    Structure(Value),
     Identity(String),
     Build(String),
     Proposal(String),
@@ -158,6 +654,15 @@ pub(super) enum HeldSelection {
 // Keep the projection in HeldFindingRow order.
 pub(super) fn held_rows(db: &Connection, selection: HeldSelection) -> Result<Value, WriteError> {
     let (filter, key) = match selection {
+        HeldSelection::All => ("ORDER BY h.created_at,h.finding_id",String::new()),
+        HeldSelection::State(state) => ("WHERE h.state=? ORDER BY h.created_at,h.finding_id",state),
+        HeldSelection::Open => ("WHERE h.state='unfiled' AND t.state IN ('assigned','checkpointed') ORDER BY h.created_at,h.finding_id",String::new()),
+        HeldSelection::Structure(ticket) => (
+            "WHERE json_array_length(?1,'$.cells')>0 AND (
+            (h.state NOT IN ('waived','built','withdrawn') AND h.rule IN (SELECT value FROM json_each(?1,'$.rules'))
+            AND h.path IN (SELECT value FROM json_each(?1,'$.files')))
+            OR (h.state='waived' AND h.rule IN (SELECT json_extract(value,'$[0]') FROM json_each(?1,'$.cells'))))
+            ORDER BY h.created_at,h.finding_id",serde_json::to_string(&ticket)?),
         HeldSelection::Build(id) => (
             "WHERE h.build_ticket=? AND h.state='filed' ORDER BY h.finding_id",
             id,
@@ -174,10 +679,21 @@ pub(super) fn held_rows(db: &Connection, selection: HeldSelection) -> Result<Val
     };
     let mut query = db.prepare(&format!("SELECT json_array(h.finding_id,h.rule,h.path,h.line,h.text,h.kind,h.before,h.after,h.rule_blob,h.ticket,h.state,h.proposal,
  h.build_ticket,h.withdrawn_by,h.person_read_by,h.duplicate_of,h.unwaived_by,h.followed_from,h.followed_from_line,h.followed_at,h.declaration_gone_at,h.waive_provenance,h.waived_by,
- coalesce(w.rule_blob,''),coalesce(r.name,''),coalesce(r.line,0),coalesce(r.text,''),coalesce(r.kind,''),coalesce(r.reason,''),coalesce(t.state,''),w.finding_id IS NOT NULL,coalesce(u.unfolded_at,''))
+ coalesce(w.rule_blob,''),coalesce(r.name,''),coalesce(r.line,0),coalesce(r.text,''),coalesce(r.kind,''),coalesce(r.reason,''),coalesce(t.state,''),
+ CASE WHEN h.state!='withdrawn' THEN w.finding_id IS NOT NULL
+      WHEN w.finding_id IS NOT NULL THEN 'body'
+      WHEN u.unfolded_at!='' THEN 'unfolded'
+      WHEN h.duplicate_of!='' THEN 'duplicate'
+      WHEN h.declaration_gone_at!='' THEN 'gone'
+      WHEN h.proposal!='' THEN 'exception'
+      ELSE 'judged' END,coalesce(u.unfolded_at,''))
  FROM held_findings h LEFT JOIN rule_body_withdrawals w ON w.finding_id=h.finding_id LEFT JOIN fold_withdrawals u ON u.finding_id=h.finding_id
  LEFT JOIN rename_dispositions r ON r.finding_id=h.finding_id LEFT JOIN tickets t ON t.id=h.ticket {filter}"))?;
-    let mut rows = query.query([key])?;
+    let mut rows = if query.parameter_count() == 0 {
+        query.query([])?
+    } else {
+        query.query([key])?
+    };
     let mut findings = Vec::new();
     while let Some(row) = rows.next()? {
         findings.push(serde_json::from_str(&row.get::<_, String>(0)?)?);
@@ -306,20 +822,56 @@ fn newest(db: &Connection, input: &str) -> Result<Value, WriteError> {
 }
 
 fn decline_cells(db: &Connection, input: &str) -> Result<Value, WriteError> {
-    let [cells]: [Vec<[String; 2]>; 1] = serde_json::from_str(input)?;
-    let mut query = db.prepare(NEWEST)?;
-    let mut answers = Vec::with_capacity(cells.len());
-    for cell in cells {
-        let row = query
-            .query_row(cell, |r| r.get::<_, String>(0))
-            .optional()?;
-        answers.push(serde_json::from_str(row.as_deref().unwrap_or("null"))?);
+    let (groups, ids, unknown, revision, commit, findings): (
+        Vec<(String, String, Vec<String>, String)>,
+        Vec<String>,
+        Vec<String>,
+        i64,
+        String,
+        Value,
+    ) = serde_json::from_str(input)?;
+    let unchanged: bool = db.query_row(
+        "SELECT revision=? AND (SELECT tip FROM sync WHERE id=1)=? FROM ledger_revision WHERE id=1",
+        params![revision, commit],
+        |r| r.get(0),
+    )?;
+    if !unchanged || held_rows(db, HeldSelection::Reservation(ids.clone()))? != findings {
+        return Ok(
+            json!({"retry":"the findings or their judgments changed while they were declined; rerun"}),
+        );
     }
-    Ok(Value::Array(answers))
+    let mut seen = unknown
+        .into_iter()
+        .collect::<HashSet<_>>();
+    let mut query = db.prepare(NEWEST)?;
+    let mut answers = Vec::new();
+    let mut updates = Vec::new();
+    for (rule, path, members, answer) in groups {
+        seen.extend(members);
+        let row = query
+            .query_row([rule, path], |r| r.get::<_, String>(0))
+            .optional()?;
+        let value: Value = serde_json::from_str(row.as_deref().unwrap_or("null"))?;
+        if value.is_null() != (answer == "missing") {
+            return Ok(json!({"retry":"the held judgment changed during decline"}));
+        }
+        if answer == "waived" {
+            updates.push(value[0].clone())
+        }
+        answers.push(value);
+    }
+    if seen != ids.into_iter().collect() {
+        return Ok(json!({"retry":"the findings changed during decline"}));
+    }
+    Ok(json!({"rows":answers,"updates":updates}))
 }
 
 fn decline(db: &Connection, input: &str) -> Result<Value, WriteError> {
-    let [ids]: [Vec<String>; 1] = serde_json::from_str(input)?;
+    let (ids, found): (Vec<String>, HashSet<String>) =
+        serde_json::from_str(input)?;
+    if let Some(missing) = ids.iter().find(|id| !found.contains(*id)) {
+        return Err(Refused(format!("unknown held finding {missing}")));
+    }
     let mut query = db.prepare(
         "WITH chosen AS (SELECT value AS id,key AS position FROM json_each(?1))
          SELECT finding_id,rule,path,rule_blob,state,position FROM held_findings
@@ -367,13 +919,12 @@ fn decline(db: &Connection, input: &str) -> Result<Value, WriteError> {
     Ok(json!({"findings": findings, "judgments": judgments, "remaining": remaining}))
 }
 
-fn waiver(db: &Connection, action: &str, input: &str) -> Result<Value, WriteError> {
-    let args: Vec<String> = serde_json::from_str(input)?;
+fn waiver(db: &Connection, action: &str, args: &[String]) -> Result<Value, WriteError> {
     let Some(id) = args.first() else {
         return Err(Refused("missing finding".into()));
     };
     let (state,ticket,build,provenance)=db.query_row("SELECT state,ticket,build_ticket,waive_provenance FROM held_findings WHERE finding_id=?",[id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?))).optional()?.ok_or_else(||Refused(format!("unknown held finding {id}")))?;
-    match (action, args.as_slice()) {
+    match (action, args) {
         ("decide-finding-waive", [_, actor, by]) => {
             if actor == "unit" && by != &ticket {
                 return Err(Refused(format!(
@@ -447,7 +998,7 @@ fn waiver(db: &Connection, action: &str, input: &str) -> Result<Value, WriteErro
 struct HoldingCell {
     rule:    String,
     path:    String,
-    crates:  Option<Vec<String>>,
+    crates:  Vec<String>,
     pin:     String,
     current: String,
     valid:   bool,
@@ -478,7 +1029,7 @@ fn holding_inputs(db: &Connection, input: &str) -> Result<Value, WriteError> {
     while let Some(row) = rows.next()? {
         let text = |i: usize| row.get::<_, String>(i);
         let site = text(1)?;
-        if path != owner(&site, crates.as_deref()) {
+        if path != cell_owner(&site, &tier, &scope, &crates) {
             continue;
         }
         let followed = text(6)?;
@@ -534,10 +1085,5 @@ fn holding_inputs(db: &Connection, input: &str) -> Result<Value, WriteError> {
 }
 
 fn owner<'a>(site: &'a str, crates: Option<&'a [String]>) -> &'a str {
-    crates.map_or(site, |dirs| {
-        dirs.iter()
-            .map(String::as_str)
-            .find(|dir| super::paths::under(site, dir))
-            .unwrap_or(".")
-    })
+    crates.map_or(site, |dirs| super::schema::owner(dirs, site))
 }

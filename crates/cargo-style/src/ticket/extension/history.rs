@@ -28,10 +28,13 @@ impl From<Error> for Failure {
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Request {
-    Surviving {
-        tip:  String,
-        rows: Vec<(String, bool)>,
+    Gaps {
+        tip:     String,
+        cells:   Vec<(String, String, usize, usize, Vec<(String, u8, u8)>)>,
+        present: HashSet<String>,
     },
+    Progress(String, String, String, String, String),
+    MergeBranch(String, String, String, bool),
     Ancestor {
         store:  String,
         commit: String,
@@ -49,10 +52,14 @@ enum Request {
         end:    String,
         path:   String,
     },
+    Restamp(String, String),
     Carry {
         base:      String,
         end:       String,
-        judgments: Vec<Candidate>,
+        judgments: Vec<Latest>,
+        removals:  Vec<(i64, String, String, String, String)>,
+        state:     String,
+        kind:      String,
     },
 }
 
@@ -64,6 +71,16 @@ enum StyleTip {
 }
 
 #[derive(Deserialize)]
+struct Latest {
+    id:       i64,
+    rule:     String,
+    path:     String,
+    commit:   String,
+    verdict:  String,
+    declared: String,
+    reads:    Option<Vec<String>>,
+}
+
 struct Candidate {
     id:       i64,
     commit:   String,
@@ -94,7 +111,55 @@ fn read(db: &Connection, repo: &str, request: Request) -> Result<Value, Failure>
         parents: HashMap::new(),
     };
     match request {
-        Request::Surviving { tip, rows } => history.surviving(&tip, &rows),
+        Request::Progress(id, state, prior, commit, branch) => {
+            if state == "checkpointed" && prior != commit {
+                if !history.check_ancestor(&prior, &commit)? {
+                    return Err(Refused(format!("{id}: checkpointed at {prior}")));
+                }
+                history.require_branch(&id, &commit, &branch)?;
+            }
+            Ok(Value::Null)
+        },
+        Request::MergeBranch(id, commit, branch, proven) => {
+            if !proven {
+                history.require_branch(&id, &commit, &branch)?;
+            }
+            Ok(Value::Null)
+        },
+        Request::Gaps {
+            tip,
+            cells,
+            present,
+        } => {
+            let mut gaps = Vec::new();
+            let mut commit = String::new();
+            for (rule, path, owned, removed, rows) in cells {
+                let judged = if removed > 0 && present.contains(&path) {
+                    if commit.is_empty() {
+                        let resolved = history.git(&[
+                            "rev-parse",
+                            "--verify",
+                            &format!("{tip}^{{commit}}"),
+                        ])?;
+                        commit = String::from_utf8_lossy(&resolved).trim().to_owned();
+                    }
+                    let evidence = rows
+                        .iter()
+                        .map(|(hash, gone, _)| (hash.clone(), *gone != 0))
+                        .collect::<Vec<_>>();
+                    history
+                        .surviving(&commit, &evidence)?
+                        .into_iter()
+                        .any(|i| rows[i].1 == 0 && rows[i].2 != 0)
+                } else {
+                    owned != 0
+                };
+                if !judged {
+                    gaps.push((rule, path));
+                }
+            }
+            Ok(json!(gaps))
+        },
         Request::Ancestor { store, commit, tip } => history.ancestor(db, &store, &commit, &tip),
         Request::Changed {
             ticket,
@@ -234,16 +299,57 @@ fn read(db: &Connection, repo: &str, request: Request) -> Result<Value, Failure>
             }
             Ok(json!(String::from_utf8_lossy(&prior).trim()))
         },
+        Request::Restamp(base, end) => Ok(json!(
+            !base.is_empty() && history.check_ancestor(&base, &end)?
+        )),
         Request::Carry {
             base,
             end,
             judgments,
-        } => history.carry(&base, &end, judgments),
+            removals,
+            state,
+            kind,
+        } => {
+            let mut boundaries = HashMap::<_, Vec<String>>::new();
+            for (_, _, rule, path, commit) in removals {
+                boundaries.entry((rule, path)).or_default().push(commit);
+            }
+            let mut candidates = Vec::new();
+            for row in &judgments {
+                if row.verdict == "removed" || row.commit == end {
+                    continue;
+                }
+                let mut paths = vec![row.path.clone()];
+                if let Some(reads) = &row.reads {
+                    paths.extend_from_slice(reads);
+                }
+                candidates.push(Candidate {
+                    id: row.id,
+                    commit: row.commit.clone(),
+                    paths,
+                    removals: boundaries
+                        .get(&(row.rule.clone(), row.path.clone()))
+                        .cloned()
+                        .unwrap_or_default(),
+                });
+            }
+            let selected: HashSet<i64> = history
+                .carry(&base, &end, candidates)?
+                .into_iter()
+                .collect();
+            let inputs=judgments.iter().filter(|row|selected.contains(&row.id)).map(|row|
+                json!({"id":row.id,"rule":row.rule,"path":row.path,"file":row.declared=="file","reads":row.reads})
+            ).collect::<Vec<_>>();
+            Ok(json!([
+                inputs,
+                state == "assigned" && matches!(kind.as_str(), "read" | "listed")
+            ]))
+        },
     }
 }
 
 impl History<'_> {
-    fn surviving(&self, tip: &str, rows: &[(String, bool)]) -> Result<Value, Failure> {
+    fn surviving(&self, tip: &str, rows: &[(String, bool)]) -> Result<Vec<usize>, Failure> {
         let mut removals = BTreeSet::new();
         for (commit, removed) in rows {
             if *removed && self.check_ancestor(commit, tip)? {
@@ -262,7 +368,7 @@ impl History<'_> {
             }
             retained.push(index);
         }
-        Ok(json!(retained))
+        Ok(retained)
     }
 
     fn ancestor(
@@ -356,6 +462,25 @@ impl History<'_> {
         self.check_ancestor(id, end)
     }
 
+    fn require_branch(&self, id: &str, commit: &str, branch: &str) -> Result<(), Failure> {
+        if !branch.is_empty() {
+            let output = self.git(&["rev-parse", "--verify", &format!("{branch}^{{commit}}")])?;
+            let tip = String::from_utf8_lossy(&output);
+            if self.check_ancestor(commit, tip.trim_end())? {
+                return Ok(());
+            }
+        }
+        let name = if branch.is_empty() {
+            "the style branch"
+        } else {
+            branch
+        };
+        Err(Refused(format!(
+            "{id}: checkpoint {:.7} is not on {name}",
+            commit
+        )))
+    }
+
     fn check_ancestor(&self, id: &str, end: &str) -> Result<bool, Failure> {
         match self.git(&["merge-base", "--is-ancestor", id, end]) {
             Ok(_) => Ok(true),
@@ -369,9 +494,9 @@ impl History<'_> {
         base: &str,
         end: &str,
         judgments: Vec<Candidate>,
-    ) -> Result<Value, Failure> {
+    ) -> Result<Vec<i64>, Failure> {
         if judgments.is_empty() {
-            return Ok(json!([]));
+            return Ok(Vec::new());
         }
         let boundary = self.load(end, base)?;
         let mut own = HashSet::new();
@@ -417,7 +542,7 @@ impl History<'_> {
                 self.select(&own, end, commit, &rows, &mut carried)?;
             }
         }
-        Ok(json!(carried))
+        Ok(carried)
     }
 
     fn reaches(&self, commit: &str, ancestor: &str) -> Result<bool, Failure> {

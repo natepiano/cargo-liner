@@ -56,7 +56,7 @@ pub(super) fn check(
         &pairs,
     );
     let applied = matches!(
-        results.get(&OwnedRename::from(&rename)),
+        results.checks.get(&OwnedRename::from(&rename)),
         Some(Ok(EditProof::Applied(_)))
     );
     assert_eq!(applied && in_scope, explained, "{source} => {edited}");
@@ -81,6 +81,14 @@ fn reflow_maps_the_first_token_of_each_line() -> TestResult<()> {
         let target = index.ok_or("missing token")?;
         lines.entry(token.line).or_insert(after.tokens[target].line);
     }
+    let proof = edits::compare(
+        &ComparedSource::Present(Ok(Box::new(before))),
+        &ComparedSource::Present(Ok(Box::new(after))),
+        renames,
+        &pairs,
+    );
+    assert!(proof.explained);
+    assert_eq!(proof.line_map, lines);
     assert_eq!(lines, BTreeMap::from([(1, 1), (2, 3), (3, 5), (4, 6)]));
     Ok(())
 }
@@ -226,7 +234,10 @@ fn file_names_prevent_ambiguous_local_edits() -> TestResult<()> {
             &RenamePairs::from(renames),
         );
         assert!(
-            matches!(results.get(&OwnedRename::from(&rename)), Some(Err(_))),
+            matches!(
+                results.checks.get(&OwnedRename::from(&rename)),
+                Some(Err(_))
+            ),
             "{source}"
         );
     }
