@@ -116,7 +116,7 @@ pub(super) struct Publication {
     pub(super) edges:    Vec<[String; 3]>,
 }
 
-fn publish(db: &Connection, publication: Publication) -> Result<(), WriteError> {
+fn publish(db: &Connection, publication: &Publication) -> Result<(), WriteError> {
     if versions(db)? != publication.versions {
         return Ok(());
     }
@@ -126,7 +126,7 @@ fn publish(db: &Connection, publication: Publication) -> Result<(), WriteError> 
 pub(super) fn replace(
     db: &Connection,
     table: &str,
-    publication: Publication,
+    publication: &Publication,
 ) -> Result<(), WriteError> {
     let columns = match table {
         "refill_cells" => &[
@@ -216,6 +216,14 @@ pub(super) fn replace(
             params_from_iter(&values),
         )?;
     }
+    replace_dependencies(db, table, key, publication)
+}
+fn replace_dependencies(
+    db: &Connection,
+    table: &str,
+    key: &SqlValue,
+    publication: &Publication,
+) -> Result<(), WriteError> {
     let mut query = db.prepare(
         "SELECT source_kind,source_key,source_identity FROM refill_dependencies
         WHERE consumer_table=? AND consumer_key=?",
@@ -261,7 +269,7 @@ struct Domain {
     used:      HashSet<[String; 2]>,
 }
 
-fn finish(db: &Connection, domain: Domain) -> Result<(), WriteError> {
+fn finish(db: &Connection, domain: &Domain) -> Result<(), WriteError> {
     let mut query = db.prepare(
         "SELECT consumer_key,rule,path FROM refill_cells WHERE catalog=? AND view=?
         AND (? IS NULL OR crate=?)",
@@ -374,7 +382,7 @@ impl LockedCell {
         replace(
             db,
             "refill_cells",
-            Publication {
+            &Publication {
                 versions: Vec::new(),
                 values,
                 edges,
@@ -383,10 +391,11 @@ impl LockedCell {
     }
 }
 
+type LintMisses = Vec<BTreeMap<String, Value>>;
 pub(super) fn write(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     match action {
         "save-lint" => {
-            let (observed, misses): (Vec<(String, i64)>, Vec<BTreeMap<String, Value>>) =
+            let (observed, misses): (Vec<(String, i64)>, LintMisses) =
                 serde_json::from_str(request)?;
             if versions(db)? == observed {
                 for mut values in misses {
@@ -397,7 +406,7 @@ pub(super) fn write(db: &Connection, action: &str, request: &str) -> Result<Valu
                     replace(
                         db,
                         "refill_cells",
-                        Publication {
+                        &Publication {
                             versions: Vec::new(),
                             values,
                             edges: vec![["lint_tool".into(), tool, String::new()]],
@@ -429,11 +438,11 @@ pub(super) fn write(db: &Connection, action: &str, request: &str) -> Result<Valu
         },
         "save-cell" => {
             let [publication]: [Publication; 1] = serde_json::from_str(request)?;
-            publish(db, publication)?;
+            publish(db, &publication)?;
         },
         "save-domain" => {
             let [domain]: [Domain; 1] = serde_json::from_str(request)?;
-            finish(db, domain)?;
+            finish(db, &domain)?;
         },
         "save-versions" => {
             db.execute(
