@@ -8,8 +8,12 @@ mod child_output;
 mod cli;
 mod constants;
 #[cfg(test)]
+mod lint_result;
+#[cfg(test)]
 mod results;
 mod settings;
+#[cfg(test)]
+mod step_output;
 mod verify_script;
 mod workspace;
 

@@ -77,9 +77,30 @@ enum TestSet {
     Ignored,
 }
 
+#[derive(Clone, Copy)]
+enum PackageWord<'a> {
+    Workspace,
+    Named(&'a str),
+}
+enum RequestedFeatures<'a> {
+    Default,
+    Named(&'a str),
+}
+#[derive(Clone, Copy)]
+enum Flag<'a> {
+    Switch(&'a str),
+    Value(&'a str, &'a str),
+}
+impl<'a> Flag<'a> {
+    const fn word(self) -> &'a str {
+        match self {
+            Self::Switch(word) | Self::Value(word, _) => word,
+        }
+    }
+}
 struct CommandWords<'a> {
-    package:  &'a str,
-    flags:    Vec<(&'a str, &'a str)>,
+    package:  PackageWord<'a>,
+    flags:    Vec<Flag<'a>>,
     tests:    TestSet,
     targets:  Vec<TargetName>,
     examples: Examples,
@@ -109,7 +130,7 @@ pub(super) fn step<'a>(words: &[&'a str], mode: StepMode) -> Result<PendingStep<
 
 fn command_words<'a>(help: HelpTopic, words: &[&'a str]) -> Result<CommandWords<'a>, Refusal> {
     let mut command = CommandWords {
-        package:  "",
+        package:  PackageWord::Workspace,
         flags:    Vec::new(),
         tests:    TestSet::Regular,
         targets:  Vec::new(),
@@ -156,19 +177,23 @@ fn command_words<'a>(help: HelpTopic, words: &[&'a str]) -> Result<CommandWords<
             "--workspace" | "--test" | "--name" => return Err(Refusal::Help(help)),
             _ if routing::takes_value(word) => command
                 .flags
-                .push((word, iter.next().ok_or(Refusal::Help(help))?)),
-            _ if word.starts_with("--") => command.flags.push((word, "")),
-            _ if command.package.is_empty() => command.package = word,
+                .push(Flag::Value(word, iter.next().ok_or(Refusal::Help(help))?)),
+            _ if word.starts_with("--") => command.flags.push(Flag::Switch(word)),
+            _ if matches!(command.package, PackageWord::Workspace) => {
+                if !word.is_empty() {
+                    command.package = PackageWord::Named(word);
+                }
+            },
             _ => return Err(Refusal::Help(help)),
         }
     }
     Ok(command)
 }
 
-fn package_names<'a>(verb: &str, word: &'a str) -> Result<Packages<'a>, Refusal> {
-    if word.is_empty() {
+fn package_names<'a>(verb: &str, package: PackageWord<'a>) -> Result<Packages<'a>, Refusal> {
+    let PackageWord::Named(word) = package else {
         return Ok(Packages::Workspace);
-    }
+    };
     if verb != "test" {
         return Ok(Packages::One(word));
     }
@@ -229,7 +254,7 @@ fn features(packages: &Packages<'_>, value: &str) -> Result<Features, Refusal> {
 }
 
 fn selection(
-    flags: &[(&str, &str)],
+    flags: &[Flag<'_>],
     tests: TestSet,
     mut targets: Vec<TargetName>,
 ) -> Result<Selection, Refusal> {
@@ -240,10 +265,10 @@ fn selection(
         return Ok(Selection::Integration(target));
     }
     let mut names = Vec::new();
-    for &(flag, value) in flags {
-        if flag != "--filter" {
+    for &flag in flags {
+        let Flag::Value("--filter", value) = flag else {
             return Err(Refusal::Usage);
-        }
+        };
         names.push(TestName::try_from(value)?);
     }
     match tests {
@@ -257,20 +282,16 @@ fn selection(
     }
 }
 
-fn build(
-    flags: &[(&str, &str)],
-    features: Features,
-    routed: &Routed<'_>,
-) -> Result<Action, Refusal> {
+fn build(flags: &[Flag<'_>], features: Features, routed: &Routed<'_>) -> Result<Action, Refusal> {
     let mut target = BuildTarget::All;
     let mut profile = Profile::Debug;
-    for &(flag, value) in flags {
+    for &flag in flags {
         match flag {
-            "--release" => profile = Profile::Release,
-            "--bin" if target == BuildTarget::All => {
+            Flag::Switch("--release") => profile = Profile::Release,
+            Flag::Value("--bin", value) if target == BuildTarget::All => {
                 target = BuildTarget::Program(ProgramName::try_from(value)?);
             },
-            "--example" if target == BuildTarget::All => {
+            Flag::Value("--example", value) if target == BuildTarget::All => {
                 target = BuildTarget::Example(ExampleName::try_from(value)?);
             },
             _ => return Err(Refusal::Usage),
@@ -292,36 +313,48 @@ fn verb_action(
     routed: &Routed<'_>,
     mode: StepMode,
 ) -> Result<Action, Refusal> {
-    let mut requested = "";
+    let mut requested = RequestedFeatures::Default;
     let mut flags = Vec::new();
-    for (word, value) in command.flags {
-        if word == "--features" && matches!(verb, "test" | "check" | "doc" | "build") {
-            if !requested.is_empty() && verb == "build" {
-                return Err(Refusal::Unexpected(word.into()));
+    for flag in command.flags {
+        if let Flag::Value("--features", value) = flag
+            && matches!(verb, "test" | "check" | "doc" | "build")
+        {
+            if matches!(requested, RequestedFeatures::Named(_)) {
+                return Err(if verb == "build" {
+                    Refusal::Unexpected(flag.word().into())
+                } else {
+                    Refusal::Usage
+                });
             }
-            if value.is_empty()
-                || (verb != "build" && value.starts_with("--"))
-                || !requested.is_empty()
-            {
+            if value.is_empty() || (verb != "build" && value.starts_with("--")) {
                 return Err(Refusal::Usage);
             }
-            requested = value;
+            requested = RequestedFeatures::Named(value);
         } else {
-            flags.push((word, value));
+            flags.push(flag);
         }
     }
-    let features = features(packages, requested)?;
+    let features = match requested {
+        RequestedFeatures::Default => Features::Default,
+        RequestedFeatures::Named(value) => features(packages, value)?,
+    };
     let action = match (verb, flags.as_slice()) {
-        ("check", rest) if rest.iter().all(|f| f.0 == "--keep-going") => Action::Check(
-            if rest.is_empty() {
-                FailureMode::Stop
-            } else {
-                FailureMode::KeepGoing
-            },
-            features,
-        ),
+        ("check", rest)
+            if rest
+                .iter()
+                .all(|f| matches!(f, Flag::Switch("--keep-going"))) =>
+        {
+            Action::Check(
+                if rest.is_empty() {
+                    FailureMode::Stop
+                } else {
+                    FailureMode::KeepGoing
+                },
+                features,
+            )
+        },
         ("lint", []) => Action::Lint(LintMode::RepairAndJudge, routed.saved),
-        ("lint", [("--check", _)]) => Action::Lint(LintMode::JudgeOnly, routed.saved),
+        ("lint", [Flag::Switch("--check")]) => Action::Lint(LintMode::JudgeOnly, routed.saved),
         ("doc", []) => Action::Doc(features),
         ("build", rest) => build(rest, features, routed)?,
         ("test", rest) => Action::Test(
@@ -331,7 +364,7 @@ fn verb_action(
             routed.saved,
         ),
         ("example", []) => Action::Example(command.examples),
-        ("example", [(flag, _), ..]) => return Err(Refusal::Unexpected((*flag).into())),
+        ("example", [flag, ..]) => return Err(Refusal::Unexpected(flag.word().into())),
         ("final", []) => final_action(mode, command.package, command.tree)?,
         ("final", _) => return Err(Refusal::Help(HelpTopic::Final)),
         _ => return Err(Refusal::Usage),
@@ -339,16 +372,24 @@ fn verb_action(
     Ok(action)
 }
 
-fn final_action(mode: StepMode, package: &str, tree: QueryTree) -> Result<Action, Refusal> {
-    match mode.operation {
-        Operation::SavedFinalQuery if !package.is_empty() => {
+fn final_action(
+    mode: StepMode,
+    package: PackageWord<'_>,
+    tree: QueryTree,
+) -> Result<Action, Refusal> {
+    match (mode.operation, package) {
+        (Operation::SavedFinalQuery, PackageWord::Named(package)) => {
             Err(Refusal::Unexpected(package.into()))
         },
-        Operation::SavedFinalQuery => Ok(Action::Query(SavedFinalQuery {
-            tree,
-            gpu: mode.gpu,
-        })),
-        Operation::Run if tree == QueryTree::CleanTreeOfTheWorktree => Ok(Action::Final(mode.gpu)),
-        Operation::Run => Err(Refusal::Help(HelpTopic::Final)),
+        (Operation::SavedFinalQuery, PackageWord::Workspace) => {
+            Ok(Action::Query(SavedFinalQuery {
+                tree,
+                gpu: mode.gpu,
+            }))
+        },
+        (Operation::Run, _) if tree == QueryTree::CleanTreeOfTheWorktree => {
+            Ok(Action::Final(mode.gpu))
+        },
+        (Operation::Run, _) => Err(Refusal::Help(HelpTopic::Final)),
     }
 }

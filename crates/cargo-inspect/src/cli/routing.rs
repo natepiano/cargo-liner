@@ -51,7 +51,26 @@ pub(super) struct Routed<'a> {
     pub(super) system:     System,
 }
 
-fn validate_route_flag(flag: &str, value: &str, fetched: &mut Fetch) -> Result<(), Refusal> {
+#[derive(Clone, Copy)]
+enum FlagValue<'a> {
+    Absent,
+    Given(&'a str),
+}
+
+fn validate_route_flag(
+    flag: &str,
+    value: FlagValue<'_>,
+    fetched: &mut Fetch,
+) -> Result<(), Refusal> {
+    let FlagValue::Given(value) = value else {
+        return Err(match flag {
+            "--env" => Refusal::Variable(String::new()),
+            "--fetch" if matches!(fetched, Fetch::Given) => Refusal::RepeatedFetch,
+            "--fetch" => Refusal::Fetch,
+            "--outside-daily-limit" => Refusal::DailyLimit,
+            _ => Refusal::Machine(flag.into()),
+        });
+    };
     match flag {
         "--env" => {
             if value.is_empty()
@@ -75,13 +94,18 @@ fn validate_route_flag(flag: &str, value: &str, fetched: &mut Fetch) -> Result<(
     Ok(())
 }
 
-fn gpu_mode(verb: &str, flag: &str, value: &str, current: GpuTests) -> Result<GpuTests, Refusal> {
+fn gpu_mode(
+    verb: &str,
+    flag: &str,
+    value: FlagValue<'_>,
+    current: GpuTests,
+) -> Result<GpuTests, Refusal> {
     if !matches!(verb, "test" | "final") {
         return Err(Refusal::GpuScope);
     }
     match (current, flag, value) {
-        (GpuTests::WithTheOthers, "--gpu-tests", "only") => Ok(GpuTests::Only),
-        (GpuTests::WithTheOthers, "--gpu-tests", "none") => Ok(GpuTests::None),
+        (GpuTests::WithTheOthers, "--gpu-tests", FlagValue::Given("only")) => Ok(GpuTests::Only),
+        (GpuTests::WithTheOthers, "--gpu-tests", FlagValue::Given("none")) => Ok(GpuTests::None),
         _ => Err(Refusal::Gpu),
     }
 }
@@ -93,9 +117,9 @@ pub(super) fn gpu_options(words: &[&str]) -> Result<StepMode, Refusal> {
     let mut iter = args.iter().copied();
     while let Some(word) = iter.next() {
         let value = if takes_value(word) {
-            iter.next().unwrap_or_default()
+            iter.next().map_or(FlagValue::Absent, FlagValue::Given)
         } else {
-            ""
+            FlagValue::Absent
         };
         if verb == "final" && word == "--saved" {
             operation = Operation::SavedFinalQuery;
@@ -131,7 +155,11 @@ pub(super) fn route<'a>(
     while let Some(word) = iter.next() {
         match word {
             "--mac" | "--local" | "--target" | "--env" | "--fetch" | "--outside-daily-limit" => {
-                validate_route_flag(word, iter.next().unwrap_or_default(), &mut fetched)?;
+                validate_route_flag(
+                    word,
+                    iter.next().map_or(FlagValue::Absent, FlagValue::Given),
+                    &mut fetched,
+                )?;
             },
             "--attached" | "--linux-only" if verb != "build" => {
                 return Err(Refusal::BuildFlag(word.into()));

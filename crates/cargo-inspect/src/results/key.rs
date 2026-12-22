@@ -11,13 +11,15 @@ use super::Environment;
 use super::hash::Hash;
 use super::hash::Parts;
 use super::tools::LintVersions;
+use super::tools::Versions;
 use super::tree;
 use super::tree::Tree;
+use super::tree::UnknownPackage;
+use super::tree::WatchScope;
 use crate::call::Features;
 use crate::call::GpuTests;
 use crate::call::Lint;
 use crate::call::LintMode;
-use crate::call::SavedResults;
 use crate::call::Scope;
 use crate::call::Test;
 use crate::workspace::WorkspaceFacts;
@@ -34,7 +36,7 @@ pub(super) struct BuildKey(Hash);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum VerdictKey {
     Test(TestKey),
-    Lint(LintKey),
+    Lint(LintKey, Versions),
     UnknownTools,
 }
 
@@ -47,12 +49,9 @@ pub(super) enum BuildIdentity {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct StepKeys {
-    pub(super) verdict:    VerdictKey,
-    pub(super) content:    TreeContentKey,
-    pub(super) build:      BuildIdentity,
-    pub(super) saved:      SavedResults,
-    pub(super) membership: Membership,
-    pub(super) tools:      LintVersions,
+    pub(super) verdict: VerdictKey,
+    pub(super) content: TreeContentKey,
+    pub(super) build:   BuildIdentity,
 }
 
 #[derive(Debug, Clone)]
@@ -113,7 +112,6 @@ pub(super) struct KeyInputs {
     pub(super) rustc:         String,
     pub(super) lint_settings: Hash,
     pub(super) program:       Hash,
-    pub(super) tools:         LintVersions,
     pub(super) policy:        EnvironmentPolicy,
     pub(super) forwarded:     Environment,
     pub(super) gpu:           GpuTestSelection,
@@ -124,17 +122,23 @@ pub(super) struct KeyInputs {
 #[derive(Clone, Copy)]
 pub(super) enum Step<'a> {
     Test(&'a Test),
-    Lint(&'a Lint),
+    Lint(&'a Lint, &'a LintVersions),
+}
+
+impl Step<'_> {
+    pub(super) fn scope(self, workspace: &WorkspaceFacts) -> Result<WatchScope, UnknownPackage> {
+        WatchScope::new(workspace, &Words::from(self).packages)
+    }
 }
 
 pub(super) fn keys(
     tree: &Tree,
     step: Step<'_>,
-    workspace: &WorkspaceFacts,
+    scope: &WatchScope,
     inputs: &KeyInputs,
 ) -> StepKeys {
     let words = Words::from(step);
-    let mut base = tree.source(workspace, &words.packages);
+    let mut base = tree.source(scope);
     base.add("rustc", &inputs.rustc);
     words.common(&mut base, inputs);
     for (name, value) in &tree.env {
@@ -170,50 +174,46 @@ pub(super) fn keys(
         parts.add("lint-settings", inputs.lint_settings.to_string());
         (content, parts)
     };
-    let (content, verdict, membership) = match words.command {
+    let (content, verdict) = match words.command {
         CommandWords::Test(..) => {
             inputs.test_variables(&mut base, &tree.env);
             for name in words.filters {
                 base.add("filter", name);
             }
             let (content, parts) = finish(base);
-            (
-                content,
-                VerdictKey::Test(TestKey(parts.finish())),
-                Membership::Valid,
-            )
+            (content, VerdictKey::Test(TestKey(parts.finish())))
         },
-        CommandWords::Lint(scope) => {
+        CommandWords::Lint(_, tools) => {
             let (content, mut parts) = finish(base);
-            let verdict = match &inputs.tools {
+            let verdict = match tools {
                 LintVersions::Known(versions) => {
                     versions.add(&mut parts);
-                    VerdictKey::Lint(LintKey(parts.finish()))
+                    VerdictKey::Lint(LintKey(parts.finish()), versions.clone())
                 },
                 LintVersions::Unknown(_) => VerdictKey::UnknownTools,
             };
-            let membership = match scope {
-                Scope::Package(package)
-                    if !workspace
-                        .metadata()
-                        .workspace_packages()
-                        .iter()
-                        .any(|p| p.name.as_str() == package.as_ref()) =>
-                {
-                    Membership::Unknown(package.as_ref().into())
-                },
-                _ => Membership::Valid,
-            };
-            (content, verdict, membership)
+            (content, verdict)
         },
     };
     StepKeys {
         verdict,
         content,
         build,
-        saved: words.saved,
-        tools: inputs.tools.clone(),
-        membership,
+    }
+}
+
+pub(super) fn membership(scope: &Scope, workspace: &WorkspaceFacts) -> Membership {
+    match scope {
+        Scope::Package(package)
+            if !workspace
+                .metadata()
+                .workspace_packages()
+                .iter()
+                .any(|p| p.name.as_str() == package.as_ref()) =>
+        {
+            Membership::Unknown(package.as_ref().into())
+        },
+        _ => Membership::Valid,
     }
 }
 
@@ -226,7 +226,7 @@ pub(super) enum Membership {
 impl Display for VerdictKey {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Test(TestKey(hash)) | Self::Lint(LintKey(hash)) => hash.fmt(f),
+            Self::Test(TestKey(hash)) | Self::Lint(LintKey(hash), _) => hash.fmt(f),
             Self::UnknownTools => f.write_str("unknown"),
         }
     }
@@ -256,32 +256,36 @@ impl KeyInputs {
 }
 
 enum CommandWords<'a> {
-    Test(&'a Features, GpuTests),
-    Lint(&'a Scope),
+    Test(TestKind<'a>, &'a Features, GpuTests),
+    Lint(LintMode, &'a LintVersions),
 }
+enum TestKind<'a> {
+    Test,
+    Ignored,
+    Integration(&'a str),
+}
+
 struct Words<'a> {
     packages: Vec<&'a str>,
     command:  CommandWords<'a>,
-    kind:     &'static str,
-    target:   &'a str,
-    saved:    SavedResults,
     filters:  BTreeSet<&'a str>,
 }
 
 impl<'a> From<Step<'a>> for Words<'a> {
     fn from(step: Step<'a>) -> Self {
         let mut filters = BTreeSet::new();
-        let (kind, scope, features, gpu, saved, target) = match step {
-            Step::Lint(Lint { scope, mode, saved }) => {
+        let (kind, scope, features, gpu) = match step {
+            Step::Lint(
+                Lint {
+                    scope: _,
+                    mode,
+                    saved: _,
+                },
+                tools,
+            ) => {
                 return Self {
                     packages: Vec::new(),
-                    command: CommandWords::Lint(scope),
-                    kind: match mode {
-                        LintMode::JudgeOnly => "judge",
-                        LintMode::RepairAndJudge => "repair",
-                    },
-                    target: "",
-                    saved: *saved,
+                    command: CommandWords::Lint(*mode, tools),
                     filters,
                 };
             },
@@ -289,48 +293,45 @@ impl<'a> From<Step<'a>> for Words<'a> {
                 scope,
                 features,
                 gpu,
-                saved,
-            }) => ("test", scope.packages(), features, gpu, saved, ""),
+                saved: _,
+            }) => (TestKind::Test, scope.packages(), features, gpu),
             Step::Test(Test::Names {
                 scope,
                 names,
                 features,
                 gpu,
-                saved,
+                saved: _,
             }) => {
                 filters.extend(names.iter().map(AsRef::as_ref));
-                ("test", scope.packages(), features, gpu, saved, "")
+                (TestKind::Test, scope.packages(), features, gpu)
             },
             Step::Test(Test::Ignored {
                 scope,
                 names,
                 features,
                 gpu,
-                saved,
+                saved: _,
             }) => {
                 filters.extend(names.iter().map(AsRef::as_ref));
-                ("ignored", scope.packages(), features, gpu, saved, "")
+                (TestKind::Ignored, scope.packages(), features, gpu)
             },
             Step::Test(Test::IntegrationTarget {
                 scope,
                 target,
                 features,
                 gpu,
-                saved,
+                saved: _,
             }) => {
                 let names = match scope {
                     Scope::Workspace => Vec::new(),
                     Scope::Package(p) => vec![p.as_ref()],
                 };
-                ("integration", names, features, gpu, saved, target.as_ref())
+                (TestKind::Integration(target.as_ref()), names, features, gpu)
             },
         };
         Self {
             packages: scope,
-            command: CommandWords::Test(features, *gpu),
-            kind,
-            target,
-            saved: *saved,
+            command: CommandWords::Test(kind, features, *gpu),
             filters,
         }
     }
@@ -338,14 +339,25 @@ impl<'a> From<Step<'a>> for Words<'a> {
 
 impl Words<'_> {
     fn common(&self, parts: &mut Parts, inputs: &KeyInputs) {
-        parts.add("step", self.kind);
+        parts.add(
+            "step",
+            match self.command {
+                CommandWords::Test(TestKind::Test, ..) => "test",
+                CommandWords::Test(TestKind::Ignored, ..) => "ignored",
+                CommandWords::Test(TestKind::Integration(_), ..) => "integration",
+                CommandWords::Lint(LintMode::JudgeOnly, _) => "judge",
+                CommandWords::Lint(LintMode::RepairAndJudge, _) => "repair",
+            },
+        );
         for name in &self.packages {
             parts.add("package", name);
         }
-        let CommandWords::Test(features, gpu) = self.command else {
+        let CommandWords::Test(ref kind, features, gpu) = self.command else {
             return;
         };
-        parts.add("target", self.target);
+        if let TestKind::Integration(target) = kind {
+            parts.add("target", *target);
+        }
         if let Features::Named(names) = features {
             for feature in names.iter() {
                 parts.add("feature", feature.as_ref());

@@ -18,19 +18,20 @@ use super::Environment;
 use super::key::Membership;
 use super::key::StepKeys;
 use super::key::VerdictKey;
+use super::session::Folder;
+use super::session::SessionFolders;
 use crate::call::SavedResults;
+use crate::constants::LOST_TOKEN;
 use crate::constants::PREFIX;
+use crate::constants::REFUSAL_STATUS;
+use crate::constants::SANDBOX_ERROR;
+use crate::constants::SIGNAL_STATUS;
 
 const CACHE_FOLDER: &str = "verify_cache";
-const LOST_TOKEN: u8 = 125;
-const USAGE_ERROR: u8 = 2;
-const SANDBOX_ERROR: u8 = 3;
-const SIGNAL_STATUS: u8 = 128;
-
 const fn lint_failure(status: u8) -> bool {
     !matches!(
         status,
-        0 | USAGE_ERROR | SANDBOX_ERROR | LOST_TOKEN | SIGNAL_STATUS..
+        0 | REFUSAL_STATUS | SANDBOX_ERROR | LOST_TOKEN | SIGNAL_STATUS..
     )
 }
 
@@ -47,18 +48,48 @@ pub(super) enum Transfer {
     Fetch,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct HostName<'a> {
+    pub(super) word:  &'a str,
+    pub(super) label: &'a str,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Machine {
+pub(super) struct Author<'a>(&'a str);
+
+#[derive(Debug, thiserror::Error)]
+pub(super) enum AuthorError {
+    #[error("the author is empty")]
+    Empty,
+    #[error("the author contains a line break")]
+    LineBreak,
+}
+
+impl<'a> TryFrom<&'a str> for Author<'a> {
+    type Error = AuthorError;
+    fn try_from(text: &'a str) -> Result<Self, AuthorError> {
+        if text.is_empty() {
+            Err(AuthorError::Empty)
+        } else if text.contains(['\r', '\n']) {
+            Err(AuthorError::LineBreak)
+        } else {
+            Ok(Self(text))
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Machine<'a> {
     Any,
     Local,
-    Mac,
+    Named(&'a HostName<'a>),
     Other,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Host {
+pub(super) enum Host<'a> {
     Local,
-    Mac,
+    Named(&'a HostName<'a>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +104,9 @@ pub(super) enum DisplayMode {
     Filter,
 }
 pub(super) struct LookupFacts<'a> {
+    pub(super) host:        &'a HostName<'a>,
+    pub(super) saved:       SavedResults,
+    pub(super) membership:  Membership,
     pub(super) words:       &'a str,
     pub(super) stage:       LookupStage,
     pub(super) display:     DisplayMode,
@@ -121,8 +155,8 @@ pub(super) enum Judgment {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Execution {
-    Single(Host),
+pub(super) enum Execution<'a> {
+    Single(Host<'a>),
     Dual,
     RemoteMend,
 }
@@ -149,11 +183,11 @@ pub(super) enum Zone<'a> {
 pub(super) struct Run<'a> {
     pub(super) status:    u8,
     pub(super) judgment:  Judgment,
-    pub(super) execution: Execution,
+    pub(super) execution: Execution<'a>,
     pub(super) claim:     Claim,
     pub(super) source:    Source,
     pub(super) words:     &'a str,
-    pub(super) role:      &'a str,
+    pub(super) role:      Author<'a>,
     pub(super) seconds:   u64,
     pub(super) zone:      Zone<'a>,
     pub(super) time:      DateTime<Utc>,
@@ -172,43 +206,41 @@ pub(super) enum Activity {
     Session(PathBuf),
 }
 
-impl ResultStore {
-    pub(super) fn activity(env: &Environment) -> Activity {
-        env.get("UNIT_SESSION_DIR")
-            .filter(|s| !s.is_empty())
-            .map_or(Activity::OutsideSession, |s| Activity::Session(s.into()))
-    }
-
-    pub(super) fn new(env: &Environment, transfer: Transfer) -> Self {
-        if transfer != Transfer::Plain {
-            return Self::Disabled;
+impl From<&SessionFolders> for Activity {
+    fn from(folders: &SessionFolders) -> Self {
+        match &folders.activity {
+            Folder::Absent => Self::OutsideSession,
+            Folder::Path(path) => Self::Session(path.clone()),
         }
-        ["UNIT_RUN_DIR", "UNIT_SESSION_DIR"]
-            .iter()
-            .find_map(|name| env.get(*name).filter(|value| !value.is_empty()))
-            .map_or(Self::Disabled, |path| {
-                Self::Folder(Path::new(path).join(CACHE_FOLDER))
-            })
+    }
+}
+
+impl ResultStore {
+    pub(super) fn new(folders: &SessionFolders, transfer: Transfer) -> Self {
+        match (&folders.results, transfer) {
+            (Folder::Path(path), Transfer::Plain) => Self::Folder(path.join(CACHE_FOLDER)),
+            _ => Self::Disabled,
+        }
     }
 
     pub(super) fn lookup(
         &self,
         keys: &StepKeys,
-        machine: Machine,
+        machine: Machine<'_>,
         facts: &LookupFacts<'_>,
     ) -> Lookup {
         let Self::Folder(folder) = self else {
             return Lookup::Miss(Miss::Disabled);
         };
-        if keys.saved == SavedResults::Ignore {
+        if facts.saved == SavedResults::Ignore {
             return Lookup::Miss(Miss::Disabled);
         }
         let lint = match keys.verdict {
             VerdictKey::UnknownTools => return Lookup::Miss(Miss::Tools),
-            VerdictKey::Lint(_) => true,
+            VerdictKey::Lint(..) => true,
             VerdictKey::Test(_) => false,
         };
-        if machine == Machine::Other || (lint && machine == Machine::Mac) {
+        if machine == Machine::Other || (lint && matches!(machine, Machine::Named(_))) {
             return Lookup::Miss(Miss::Machine);
         }
         let base = folder.join(keys.verdict.to_string());
@@ -223,7 +255,9 @@ impl ResultStore {
                 continue;
             }
             if recheck {
-                if !keys.tools.current(facts.environment, facts.limit) {
+                if let VerdictKey::Lint(_, versions) = &keys.verdict
+                    && !versions.current(facts.environment, facts.limit)
+                {
                     return Lookup::Miss(Miss::Tools);
                 }
                 recheck = false;
@@ -235,19 +269,20 @@ impl ResultStore {
                 },
                 Err(_) => return Lookup::Miss(Miss::Damaged),
             };
-            let Ok(record) = Entry::parse(kind, &text) else {
+            let Ok(record) = Entry::parse(kind, &text, facts.host) else {
                 return Lookup::Miss(Miss::Damaged);
             };
             if kind == Kind::Pass
-                && matches!(
-                    (machine, record.host),
-                    (Machine::Mac, Host::Local) | (Machine::Local, Host::Mac)
-                )
+                && match machine {
+                    Machine::Named(name) => record.host != Host::Named(name),
+                    Machine::Local => record.host != Host::Local,
+                    Machine::Any | Machine::Other => false,
+                }
             {
                 reason = Miss::Machine;
                 continue;
             }
-            if let Membership::Unknown(name) = &keys.membership {
+            if let Membership::Unknown(name) = &facts.membership {
                 return Lookup::UnknownPackage(name.clone());
             }
             return record.answer(facts, &base.with_extension("log"));
@@ -272,11 +307,11 @@ impl ResultStore {
         }
         let command = match (&start.verdict, &end.verdict) {
             (VerdictKey::Test(_), VerdictKey::Test(_)) if run.status == 0 => "test",
-            (VerdictKey::Lint(_), VerdictKey::Lint(_))
+            (VerdictKey::Lint(_, versions), VerdictKey::Lint(..))
                 if matches!(run.execution, Execution::Single(_))
                     && (run.status == 0
                         || (lint_failure(run.status) && run.judgment == Judgment::Complete))
-                    && start.tools.current(env, limit) =>
+                    && versions.current(env, limit) =>
             {
                 "lint"
             },
@@ -318,11 +353,10 @@ impl ResultStore {
 
 impl Run<'_> {
     fn write(&self, file: &mut NamedTempFile) -> io::Result<()> {
-        let mac = self.execution == Execution::Single(Host::Mac);
-        let verb = match self.status {
-            0 if mac => "passed on the Mac".to_owned(),
-            0 => "passed".to_owned(),
-            code => format!("failed with status {code}"),
+        let verb = match (self.status, self.execution) {
+            (0, Execution::Single(Host::Named(host))) => format!("passed on {}", host.label),
+            (0, _) => "passed".to_owned(),
+            (code, _) => format!("failed with status {code}"),
         };
         let clock = match self.zone {
             Zone::User(offset, label) => format!(
@@ -331,19 +365,15 @@ impl Run<'_> {
             ),
             Zone::Unavailable => self.time.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
         };
-        let role = if self.role.is_empty() {
-            "the unit director"
-        } else {
-            self.role
-        };
+        let role = self.role.0;
         writeln!(
             file,
             "`verify.sh {}` {verb} {clock}, run by {role}",
             self.words
         )?;
         writeln!(file, "saved_s={}\nstatus={}", self.seconds, self.status)?;
-        if mac {
-            writeln!(file, "host=mac")?;
+        if let Execution::Single(Host::Named(host)) = self.execution {
+            writeln!(file, "host={}", host.word)?;
         }
         Ok(())
     }
@@ -365,13 +395,13 @@ impl Kind {
 }
 struct Entry<'a> {
     first:  &'a str,
-    host:   Host,
+    host:   Host<'a>,
     status: u8,
     saved:  SavedTime,
 }
 
 impl<'a> Entry<'a> {
-    fn parse(kind: Kind, text: &'a str) -> Result<Self, Miss> {
+    fn parse(kind: Kind, text: &'a str, named: &'a HostName<'a>) -> Result<Self, Miss> {
         let mut lines = text.lines();
         let first = lines
             .next()
@@ -387,10 +417,10 @@ impl<'a> Entry<'a> {
                 }
                 status = Some(value.parse::<u8>().map_err(|_| Miss::Damaged)?);
             } else if let Some(value) = line.strip_prefix("host=") {
-                if value != "mac" {
+                if value != named.word {
                     return Err(Miss::Damaged);
                 }
-                host = Host::Mac;
+                host = Host::Named(named);
             } else if let Some(value) = line.strip_prefix("saved_s=") {
                 saved = value.parse().map_or(SavedTime::Invalid, SavedTime::Seconds);
             }
