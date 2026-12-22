@@ -1,11 +1,12 @@
 //! Select the manifests, workspace members and Rust paths of a ledger tip.
-use std::cmp::Reverse;
+#[path = "workspace.rs"]
+mod workspace;
 use std::collections::HashMap;
-use std::collections::HashSet;
 
-use regex::Regex;
 use serde_json::Value;
 use serde_json::json;
+use workspace::FilePattern;
+use workspace::Manifest;
 
 use super::WriteError;
 use crate::paths::under;
@@ -76,7 +77,7 @@ pub(super) fn decide(action: &str, request: &str) -> Result<Value, WriteError> {
         "decide-rule-tree-members" => {
             let (paths, tables): (Vec<String>, HashMap<String, Value>) =
                 serde_json::from_str(request)?;
-            members(&paths, &tables)
+            members(&paths, tables)
         },
         _ => Err(WriteError::Refused("unknown inventory request".into())),
     }
@@ -90,22 +91,18 @@ fn strings(value: &Value) -> impl Iterator<Item = &str> {
         .filter_map(Value::as_str)
 }
 
-struct Ignore(Vec<(String, Regex)>);
+struct Ignore(Vec<(String, FilePattern)>);
 impl Ignore {
     fn new(patterns: Vec<String>) -> Result<Self, WriteError> {
         let mut rules = Vec::new();
         for pattern in patterns {
-            let mut expression = String::from(r"(?s)\A(?:");
-            push_fnmatch(&mut expression, &pattern);
+            let compile =
+                |raw| FilePattern::new(raw).map_err(|error| WriteError::Refused(error.to_string()));
+            let prefix = pattern.trim_end_matches('/').to_owned();
             if let Some(short) = pattern.strip_prefix("**/") {
-                expression.push('|');
-                push_fnmatch(&mut expression, short);
+                rules.push((prefix.clone(), compile(short)?));
             }
-            expression.push_str(r")\z");
-            rules.push((
-                pattern.trim_end_matches('/').to_owned(),
-                compile(&expression)?,
-            ));
+            rules.push((prefix, compile(&pattern)?));
         }
         Ok(Self(rules))
     }
@@ -115,232 +112,59 @@ impl Ignore {
             || self
                 .0
                 .iter()
-                .any(|(dir, pattern)| under(path, dir) || pattern.is_match(path))
+                .any(|(dir, pattern)| under(path, dir) || pattern.matches(path))
     }
 }
 
-fn compile(pattern: &str) -> Result<Regex, WriteError> {
-    Regex::new(pattern).map_err(|error| WriteError::Refused(error.to_string()))
-}
-
-enum Part {
-    Recursive,
-    Name(Regex),
-}
-fn patterns(value: &Value) -> Result<Vec<Vec<Part>>, WriteError> {
-    strings(value)
-        .filter(|pattern| !pattern.starts_with('/'))
-        .map(|pattern| {
-            parts(pattern)
-                .map(|part| {
-                    if part == "**" {
-                        return Ok(Part::Recursive);
-                    }
-                    let mut expression = String::from(r"(?s)\A");
-                    push_fnmatch(&mut expression, part);
-                    expression.push_str(r"\z");
-                    compile(&expression).map(Part::Name)
-                })
-                .collect()
-        })
-        .collect()
-}
-
-fn parts(path: &str) -> impl Iterator<Item = &str> {
-    path.split('/').filter(|part| !matches!(*part, "" | "."))
-}
-fn matches(path: &[&str], pattern: &[Part]) -> bool {
-    match pattern.split_first() {
-        None => path.is_empty(),
-        Some((Part::Recursive, rest)) => {
-            matches(path, rest) || !path.is_empty() && matches(&path[1..], pattern)
-        },
-        Some((Part::Name(name), rest)) => path
-            .split_first()
-            .is_some_and(|(first, tail)| name.is_match(first) && matches(tail, rest)),
+impl Manifest for Value {
+    fn child(&self, key: &str) -> Option<&Self> { self.get(key).filter(|item| item.is_object()) }
+    fn text(&self, key: &str) -> Option<&str> { self[key].as_str() }
+    fn inherited(&self) -> bool { self["workspace"] == true }
+    fn tables(&self) -> impl Iterator<Item = (&str, &Self)> {
+        self.as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(_, value)| value.is_object())
+            .map(|(name, table)| (name.as_str(), table))
     }
+    fn patterns(&self, key: &str) -> impl Iterator<Item = &str> { strings(&self[key]) }
 }
 
-fn dependency(base: &str, path: &str) -> Option<String> {
-    if path.starts_with('/') {
-        return None;
-    }
-    let mut stack: Vec<_> = parts(base).collect();
-    for part in parts(path) {
-        if part == ".." {
-            stack.pop()?;
-        } else {
-            stack.push(part)
-        }
-    }
-    Some(if stack.is_empty() {
-        ".".into()
-    } else {
-        stack.join("/")
-    })
-}
-
-fn members(paths: &[String], tables: &HashMap<String, Value>) -> Result<Value, WriteError> {
-    let available: HashMap<_, _> = paths
+fn members(paths: &[String], mut tables: HashMap<String, Value>) -> Result<Value, WriteError> {
+    let directories = paths
         .iter()
-        .filter(|p| !CONFIG.contains(&p.as_str()))
-        .map(|p| (p.rsplit_once('/').map_or(".", |(dir, _)| dir), p))
-        .collect();
-    if available.contains_key(".") && !tables.contains_key("Cargo.toml") {
+        .filter(|path| !CONFIG.contains(&path.as_str()))
+        .map(|path| path.rsplit_once('/').map_or(".", |(dir, _)| dir));
+    if paths.iter().any(|path| path == "Cargo.toml") && !tables.contains_key("Cargo.toml") {
         return Ok(json!({"read":["Cargo.toml"]}));
     }
-    let root = tables.get("Cargo.toml").unwrap_or(&Value::Null);
-    let workspace = &root["workspace"];
-    let include = patterns(&workspace["members"])?;
-    let exclude = patterns(&workspace["exclude"])?;
-    let mut pending = Vec::new();
-    for path in paths {
-        let dir = path.rsplit_once('/').map_or(".", |(dir, _)| dir);
-        let components: Vec<_> = parts(dir).collect();
-        if !CONFIG.contains(&path.as_str())
-            && (dir == "." || include.iter().any(|pattern| matches(&components, pattern)))
-        {
-            pending.push(dir.to_owned());
-        }
-    }
-    let mut seen = HashSet::new();
-    let mut dirs = Vec::new();
+    let root = tables.remove("Cargo.toml").unwrap_or(Value::Null);
     let mut read = Vec::new();
-    while let Some(dir) = pending.pop() {
-        let Some(&path) = available.get(dir.as_str()) else {
-            continue;
-        };
-        if !seen.insert(dir.clone()) {
-            continue;
-        }
-        let components: Vec<_> = parts(&dir).collect();
-        if exclude
-            .iter()
-            .any(|pattern| (0..=components.len()).any(|n| matches(&components[..n], pattern)))
-        {
-            continue;
-        }
-        let Some(table) = tables.get(path) else {
-            read.push(path);
-            continue;
-        };
-        if !table["package"]["name"].is_string() {
-            continue;
-        }
-        let targets = table["target"]
-            .as_object()
-            .into_iter()
-            .flat_map(|map| map.values());
-        for owner in std::iter::once(table).chain(targets) {
-            for key in ["dependencies", "dev-dependencies", "build-dependencies"] {
-                for (name, spec) in owner[key].as_object().into_iter().flatten() {
-                    let (base, source) = if spec["workspace"] == true {
-                        (".", &workspace["dependencies"][name.as_str()])
-                    } else {
-                        (dir.as_str(), spec)
-                    };
-                    if let Some(dep) = source["path"].as_str().and_then(|p| dependency(base, p)) {
-                        pending.push(dep)
-                    }
-                }
+    let members = workspace::members(
+        &root,
+        directories,
+        |dir| {
+            let path = format!("{dir}/Cargo.toml");
+            match tables.remove(&path) {
+                Some(table) => Ok(table),
+                None => {
+                    read.push(path);
+                    Ok(Value::Null)
+                },
             }
-        }
-        dirs.push(dir);
-    }
+        },
+        |_, error| WriteError::Refused(error.to_string()),
+    )?;
     if !read.is_empty() {
         return Ok(json!({"read":read}));
     }
-    dirs.sort_by_key(|dir| (Reverse(parts(dir).count()), dir.clone()));
-    Ok(
-        json!({"directories":dirs,"configs":CONFIG.iter().filter(|config|paths.iter().any(|p|p==**config)).collect::<Vec<_>>()}),
-    )
-}
-
-// The ticket extension compiles without the executable's Git and TOML modules.
-fn push_fnmatch(regex: &mut String, pattern: &str) {
-    let words: Vec<_> = pattern.chars().collect();
-    let mut cursor = 0;
-    while let Some(&word) = words.get(cursor) {
-        cursor += 1;
-        match word {
-            '*' if cursor > 1 && words[cursor - 2] == '*' => {},
-            '*' => regex.push_str(".*"),
-            '?' => regex.push('.'),
-            '[' if let Some(end) = class_end(&words, cursor) => {
-                write_class(&words[cursor..end], regex);
-                cursor = end + 1;
-            },
-            _ => regex.push_str(&regex::escape(word.encode_utf8(&mut [0; 4]))),
-        }
-    }
-}
-
-fn class_end(chars: &[char], mut cursor: usize) -> Option<usize> {
-    if chars.get(cursor) == Some(&'!') {
-        cursor += 1;
-    }
-    if chars.get(cursor) == Some(&']') {
-        cursor += 1;
-    }
-    (cursor..chars.len()).find(|&index| chars[index] == ']')
-}
-
-fn write_class(chars: &[char], regex: &mut String) {
-    let chunks = class_chunks(chars);
-    let mut class = String::new();
-    for (index, members) in chunks.iter().enumerate() {
-        if index != 0 {
-            class.push('-');
-        }
-        write_class_members(members, &mut class);
-    }
-    match class.as_str() {
-        "" => regex.push_str(r"[^\s\S]"),
-        "!" => regex.push('.'),
-        _ => {
-            regex.push('[');
-            if let Some(members) = class.strip_prefix('!') {
-                regex.push('^');
-                regex.push_str(members);
-            } else {
-                regex.push_str(&class);
-            }
-            regex.push(']');
-        },
-    }
-}
-
-fn class_chunks(chars: &[char]) -> Vec<Vec<char>> {
-    let mut chunks = Vec::new();
-    let mut start = 0;
-    let mut next = 1 + usize::from(chars.first() == Some(&'!'));
-    while let Some(range) = (next..chars.len()).find(|&index| chars[index] == '-') {
-        chunks.push(chars[start..range].to_vec());
-        start = range + 1;
-        next = range + 3;
-    }
-    if start < chars.len() {
-        chunks.push(chars[start..].to_vec());
-    } else if let Some(last) = chunks.last_mut() {
-        last.push('-');
-    }
-    // Python removes reversed ranges from right to left and joins the remaining members.
-    for index in (1..chunks.len()).rev() {
-        if chunks[index - 1].last() > chunks[index].first() {
-            let right = chunks.remove(index);
-            let left = &mut chunks[index - 1];
-            left.pop();
-            left.extend_from_slice(&right[1..]);
-        }
-    }
-    chunks
-}
-
-fn write_class_members(members: &[char], regex: &mut String) {
-    for &character in members {
-        if matches!(character, '\\' | '[' | ']' | '^' | '&' | '~' | '|' | '-') {
-            regex.push('\\');
-        }
-        regex.push(character);
-    }
+    let dirs = members
+        .into_iter()
+        .map(|(directory, _)| directory)
+        .collect::<Vec<_>>();
+    let configs = CONFIG
+        .into_iter()
+        .filter(|config| paths.iter().any(|p| p == config))
+        .collect::<Vec<_>>();
+    Ok(json!({"directories":dirs,"configs":configs}))
 }
