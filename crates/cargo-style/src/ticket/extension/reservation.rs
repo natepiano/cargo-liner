@@ -486,8 +486,8 @@ fn base_candidates(request: &str) -> Result<Value, WriteError> {
     if !base.is_empty() {
         return Ok(json!({"commit":base}));
     }
+    let branch = if branch.is_empty() { saved } else { branch };
     let candidates = std::iter::once(branch)
-        .into_iter()
         .filter(|name| !name.is_empty())
         .collect::<Vec<_>>();
     Ok(json!({"candidates":candidates,"required":"HEAD"}))
