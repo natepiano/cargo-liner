@@ -101,5 +101,26 @@ done
 publication=Started
 mv -f -- "$publication_directory/$extension" "$binary_directory/$extension"
 mv -f -- "$publication_directory/cargo-style" "$binary_path"
+
+if ! identity=$("$binary_path" ticket --protocol --version 2>/dev/null); then
+    printf 'Cannot read the ticket protocol and build ID from %s\n' "$binary_path" >&2
+    exit 1
+fi
+ticket_identity='^1 ([0-9a-fA-F]{64})$'
+if [[ ! $identity =~ $ticket_identity ]]; then
+    printf '%s returned an invalid ticket protocol or build ID\n' "$binary_path" >&2
+    exit 1
+fi
+build=${BASH_REMATCH[1]}
+library=$binary_directory/$extension
+if [[ ! -f $library ]]; then
+    printf 'Missing ticket library %s\n' "$library" >&2
+    exit 1
+fi
+if ! LC_ALL=C grep -aqF -- "$build" "$library" 2>/dev/null; then
+    printf '%s does not contain the build ID of %s\n' "$library" "$binary_path" >&2
+    exit 1
+fi
+
 publication=Complete
 printf 'Installed cargo-style from %s\n' "$repository_path"

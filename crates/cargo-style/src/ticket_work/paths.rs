@@ -25,6 +25,19 @@ pub(super) struct TicketPaths {
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Selection {
+    Expand {
+        plan:    TicketReservation,
+        commits: Vec<String>,
+    },
+    Proposal {
+        input:      Value,
+        word_class: crate::request::NameWordClass,
+    },
+    YieldFindings {
+        ledger: PathBuf,
+        id:     String,
+        named:  Vec<String>,
+    },
     Split {
         base:  String,
         path:  String,
@@ -50,6 +63,25 @@ impl TicketPaths {
 
     fn select(self) -> Result<Value, String> {
         let (base, paths) = match self.selection {
+            Selection::Expand { plan, commits } => {
+                return plan
+                    .with_references(&self.repo, &commits)
+                    .map_err(|error| error.to_string());
+            },
+            Selection::Proposal { input, word_class } => {
+                return TicketReservation::complete_proposal(&self.repo, input, word_class)
+                    .map_err(|error| error.to_string());
+            },
+            Selection::YieldFindings { ledger, id, named } => {
+                let request = json!({"operation":"yield_findings","id":id,"named":named});
+                return crate::ticket::read_snapshot(
+                    &ledger,
+                    &self.repo,
+                    "yield-findings",
+                    &request.to_string(),
+                )
+                .map_err(|error| crate::error_chain(error.as_ref()).replace(['\r', '\n'], " "));
+            },
             Selection::Split {
                 base,
                 path,
@@ -90,6 +122,11 @@ impl TicketPaths {
             return Ok(json!({"new":[],"existing":[]}));
         }
         let mut source = FindingSource::open(&self.repo).map_err(|error| error.to_string())?;
+        let base = if base.is_empty() {
+            "HEAD".to_owned()
+        } else {
+            base
+        };
         let base = if base.len() == 40 && base.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             base
         } else {
