@@ -101,7 +101,11 @@ fn write(context: &Context<'_>) -> rusqlite::Result<String> {
     // SAFETY: The callback owns the connection reference until it returns to SQLite.
     let connection = unsafe { context.get_connection()? };
     if action.starts_with("decide-") {
-        let answer = match decisions::decide(&connection, &action, &request) {
+        let decision = match action.as_str() {
+            "decide-shared" => status::read(&connection, &request),
+            _ => decisions::decide(&connection, &action, &request),
+        };
+        let answer = match decision {
             Ok(result) => serde_json::json!({"result": result}),
             Err(WriteError::Refused(reason)) => serde_json::json!({"refused": reason}),
             Err(error) => return Err(sql_error(error)),
