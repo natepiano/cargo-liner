@@ -24,12 +24,13 @@ impl From<Error> for Failure {
     fn from(error: Error) -> Self { Self::Database(error) }
 }
 
+type GapCell = (String, String, usize, usize, Vec<(String, u8, u8)>);
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Request {
     Gaps {
         tip:     String,
-        cells:   Vec<(String, String, usize, usize, Vec<(String, u8, u8)>)>,
+        cells:   Vec<GapCell>,
         present: HashSet<String>,
     },
     Progress(String, String, String, String, String),
@@ -124,174 +125,19 @@ fn read(db: &Connection, repo: &str, request: Request) -> Result<Value, Failure>
             tip,
             cells,
             present,
-        } => {
-            let mut gaps = Vec::new();
-            let mut commit = String::new();
-            for (rule, path, owned, removed, rows) in cells {
-                let judged = if removed > 0 && present.contains(&path) {
-                    if commit.is_empty() {
-                        let resolved = history.git(&[
-                            "rev-parse",
-                            "--verify",
-                            &format!("{tip}^{{commit}}"),
-                        ])?;
-                        commit = String::from_utf8_lossy(&resolved).trim().to_owned();
-                    }
-                    let evidence = rows
-                        .iter()
-                        .map(|(hash, gone, _)| (hash.clone(), *gone != 0))
-                        .collect::<Vec<_>>();
-                    history
-                        .surviving(&commit, &evidence)?
-                        .into_iter()
-                        .any(|i| rows[i].1 == 0 && rows[i].2 != 0)
-                } else {
-                    owned != 0
-                };
-                if !judged {
-                    gaps.push((rule, path));
-                }
-            }
-            Ok(json!(gaps))
-        },
+        } => missing_cells(&history, &tip, cells, &present),
         Request::Changed {
             ticket,
             base,
             end,
             style,
-        } => {
-            if base.is_empty() {
-                return Err(Refused(format!(
-                    "{ticket}: changed paths require a ticket base"
-                )));
-            }
-            let linked = peers::checkpoints(&mut db.prepare(peers::CHECKPOINTS)?, &ticket)?;
-            let style = match style {
-                StyleTip::Resolved(commit) => commit,
-                StyleTip::Synced => history.style_tip(db, linked.is_empty())?,
-            };
-            if !linked.is_empty() {
-                let _ = history.load(&end, &base)?;
-            }
-            let mut excluded = BTreeSet::new();
-            for peer in linked {
-                if history.contains(&peer, &end)? {
-                    excluded.insert(format!("^{peer}"));
-                }
-            }
-            let start = format!("^{base}");
-            let mut args = vec![
-                "log",
-                "--no-merges",
-                "--name-only",
-                "--no-renames",
-                "-z",
-                "--format=",
-                &end,
-                &start,
-            ];
-            args.extend(excluded.iter().map(String::as_str));
-            let branch = format!("^{style}");
-            if !style.is_empty() {
-                args.push(&branch);
-            }
-            args.push("--");
-            let paths = history.git(&args).map_err(|failure| {
-                if style.ends_with("^{commit}") {
-                    // Keep the Git diagnostic for a missing style branch.
-                    if let Err(error) = history.git(&["rev-parse", "--verify", &style]) {
-                        return error;
-                    }
-                }
-                failure
-            })?;
-            if !paths.is_empty() && paths.last() != Some(&0) {
-                return Err(Refused("unreadable changed paths".into()));
-            }
-            Ok(json!(
-                paths
-                    .split(|byte| *byte == 0)
-                    .filter(|path| !path.is_empty())
-                    .collect::<BTreeSet<_>>()
-            ))
-        },
+        } => changed_paths(&mut history, db, &ticket, &base, &end, style),
         Request::Deleted {
             ticket,
             base,
             end,
             path,
-        } => {
-            if !history.check_ancestor(&base, &end)? {
-                return Err(Refused(format!(
-                    "{ticket}: {:.7} is not under the ticket's start {:.7}",
-                    end, base
-                )));
-            }
-            let start =
-                history.git(&["--literal-pathspecs", "ls-tree", "-z", &base, "--", &path])?;
-            if start.starts_with(b"040000 tree ") {
-                return Err(Refused(format!(
-                    "{path}: not a file at the ticket's start {:.7}",
-                    base
-                )));
-            }
-            let absent = start.is_empty() || start.starts_with(b"160000 commit ");
-            let final_entry =
-                history.git(&["--literal-pathspecs", "ls-tree", "-z", &end, "--", &path])?;
-            if !final_entry.is_empty() && !final_entry.starts_with(b"160000 commit ") {
-                return Err(Refused(format!("{path}: still in the tree at {:.7}", end)));
-            }
-            let output = history.git(&[
-                "log",
-                "--first-parent",
-                "--diff-merges=first-parent",
-                "--diff-filter=D",
-                "--no-renames",
-                "--no-patch",
-                "--format=%H %P",
-                "-n",
-                "1",
-                &end,
-                &format!("^{base}"),
-                "--",
-                &path,
-            ])?;
-            let text = String::from_utf8_lossy(&output);
-            let mut ids = text.split_whitespace();
-            if let Some(id) = ids.next() {
-                if ids.count() > 1 {
-                    return Err(Refused(format!(
-                        "{path}: merge {:.7} deletes it, not a commit of {ticket}'s own",
-                        id
-                    )));
-                }
-                return Ok(json!(id));
-            }
-            if !absent {
-                return Err(Refused(format!(
-                    "{path}: no commit of {ticket}'s own deletes it"
-                )));
-            }
-            let prior = history.git(&[
-                "log",
-                "--diff-filter=D",
-                "--no-renames",
-                "--no-patch",
-                "--format=%H",
-                "-n",
-                "1",
-                &base,
-                "--",
-                &path,
-            ])?;
-            if prior.is_empty() {
-                return Err(Refused(format!(
-                    "{path}: not a file at the ticket's start {:.7}, and no commit deletes it",
-                    base
-                )));
-            }
-            Ok(json!(String::from_utf8_lossy(&prior).trim()))
-        },
+        } => deleted_path(&history, &ticket, &base, &end, &path),
         Request::Restamp(base, end) => Ok(json!(
             !base.is_empty() && history.check_ancestor(&base, &end)?
         )),
@@ -327,7 +173,7 @@ fn read(db: &Connection, repo: &str, request: Request) -> Result<Value, Failure>
                 });
             }
             let selected: HashSet<i64> = history
-                .carry(&base, &end, candidates)?
+                .carry(&base, &end, &candidates)?
                 .into_iter()
                 .collect();
             let inputs=judgments.iter().filter(|row|selected.contains(&row.id)).map(|row|
@@ -443,8 +289,7 @@ impl History<'_> {
             branch
         };
         Err(Refused(format!(
-            "{id}: checkpoint {:.7} is not on {name}",
-            commit
+            "{id}: checkpoint {commit:.7} is not on {name}",
         )))
     }
 
@@ -460,7 +305,7 @@ impl History<'_> {
         &mut self,
         base: &str,
         end: &str,
-        judgments: Vec<Candidate>,
+        judgments: &[Candidate],
     ) -> Result<Vec<i64>, Failure> {
         if judgments.is_empty() {
             return Ok(Vec::new());
@@ -479,7 +324,7 @@ impl History<'_> {
             current = first;
         }
         let mut groups: HashMap<&str, Vec<&Candidate>> = HashMap::new();
-        for row in &judgments {
+        for row in judgments {
             if !self.contains(&row.commit, end)? {
                 continue;
             }
@@ -548,11 +393,11 @@ impl History<'_> {
         }
         let excluded = format!("^{commit}");
         let mut args = vec!["rev-list", "--full-history", end, &excluded, "--"];
-        args.extend(
-            rows.iter()
-                .flat_map(|row| row.paths.iter().map(String::as_str))
-                .collect::<BTreeSet<_>>(),
-        );
+        let paths = rows
+            .iter()
+            .flat_map(|row| row.paths.iter().map(String::as_str))
+            .collect::<BTreeSet<_>>();
+        args.extend(paths);
         let changes = self.git(&args)?;
         if String::from_utf8_lossy(&changes)
             .lines()
@@ -567,4 +412,176 @@ impl History<'_> {
         }
         Ok(())
     }
+}
+
+fn changed_paths(
+    history: &mut History<'_>,
+    db: &Connection,
+    ticket: &str,
+    base: &str,
+    end: &str,
+    style: StyleTip,
+) -> Result<Value, Failure> {
+    if base.is_empty() {
+        return Err(Refused(format!(
+            "{ticket}: changed paths require a ticket base"
+        )));
+    }
+    let linked = peers::checkpoints(&mut db.prepare(peers::CHECKPOINTS)?, ticket)?;
+    let style = match style {
+        StyleTip::Resolved(commit) => commit,
+        StyleTip::Synced => history.style_tip(db, linked.is_empty())?,
+    };
+    if !linked.is_empty() {
+        let _ = history.load(end, base)?;
+    }
+    let mut excluded = BTreeSet::new();
+    for peer in linked {
+        if history.contains(&peer, end)? {
+            excluded.insert(format!("^{peer}"));
+        }
+    }
+    let start = format!("^{base}");
+    let mut args = vec![
+        "log",
+        "--no-merges",
+        "--name-only",
+        "--no-renames",
+        "-z",
+        "--format=",
+        end,
+        &start,
+    ];
+    args.extend(excluded.iter().map(String::as_str));
+    let branch = format!("^{style}");
+    if !style.is_empty() {
+        args.push(&branch);
+    }
+    args.push("--");
+    let paths = history.git(&args).map_err(|failure| {
+        if style.ends_with("^{commit}") {
+            // Keep the Git diagnostic for a missing style branch.
+            if let Err(error) = history.git(&["rev-parse", "--verify", &style]) {
+                return error;
+            }
+        }
+        failure
+    })?;
+    if !paths.is_empty() && paths.last() != Some(&0) {
+        return Err(Refused("unreadable changed paths".into()));
+    }
+    Ok(json!(
+        paths
+            .split(|byte| *byte == 0)
+            .filter(|path| !path.is_empty())
+            .collect::<BTreeSet<_>>()
+    ))
+}
+
+fn deleted_path(
+    history: &History<'_>,
+    ticket: &str,
+    base: &str,
+    end: &str,
+    path: &str,
+) -> Result<Value, Failure> {
+    if !history.check_ancestor(base, end)? {
+        return Err(Refused(format!(
+            "{ticket}: {end:.7} is not under the ticket's start {base:.7}",
+        )));
+    }
+    let start = history.git(&["--literal-pathspecs", "ls-tree", "-z", base, "--", path])?;
+    if start.starts_with(b"040000 tree ") {
+        return Err(Refused(format!(
+            "{path}: not a file at the ticket's start {base:.7}",
+        )));
+    }
+    let absent = start.is_empty() || start.starts_with(b"160000 commit ");
+    let final_entry = history.git(&["--literal-pathspecs", "ls-tree", "-z", end, "--", path])?;
+    if !final_entry.is_empty() && !final_entry.starts_with(b"160000 commit ") {
+        return Err(Refused(format!("{path}: still in the tree at {end:.7}")));
+    }
+    let output = history.git(&[
+        "log",
+        "--first-parent",
+        "--diff-merges=first-parent",
+        "--diff-filter=D",
+        "--no-renames",
+        "--no-patch",
+        "--format=%H %P",
+        "-n",
+        "1",
+        end,
+        &format!("^{base}"),
+        "--",
+        path,
+    ])?;
+    let text = String::from_utf8_lossy(&output);
+    let mut ids = text.split_whitespace();
+    if let Some(id) = ids.next() {
+        if ids.count() > 1 {
+            return Err(Refused(format!(
+                "{path}: merge {id:.7} deletes it, not a commit of {ticket}'s own",
+            )));
+        }
+        return Ok(json!(id));
+    }
+    if !absent {
+        return Err(Refused(format!(
+            "{path}: no commit of {ticket}'s own deletes it"
+        )));
+    }
+    let prior = history.git(&[
+        "log",
+        "--diff-filter=D",
+        "--no-renames",
+        "--no-patch",
+        "--format=%H",
+        "-n",
+        "1",
+        base,
+        "--",
+        path,
+    ])?;
+    if prior.is_empty() {
+        return Err(Refused(format!(
+            "{path}: not a file at the ticket's start {base:.7}, and no commit deletes it",
+        )));
+    }
+    Ok(json!(String::from_utf8_lossy(&prior).trim()))
+}
+
+fn missing_cells(
+    history: &History<'_>,
+    tip: &str,
+    cells: Vec<GapCell>,
+    present: &HashSet<String>,
+) -> Result<Value, Failure> {
+    let mut gaps = Vec::new();
+    let mut commit = String::new();
+    for (rule, path, owned, removed, rows) in cells {
+        let judged = if removed > 0 && present.contains(&path) {
+            if commit.is_empty() {
+                let resolved =
+                    history.git(&["rev-parse", "--verify", &format!("{tip}^{{commit}}")])?;
+                String::from_utf8_lossy(&resolved)
+                    .trim()
+                    .clone_into(&mut commit);
+            }
+            let evidence = rows
+                .iter()
+                .map(|(hash, gone, _)| (hash.clone(), *gone != 0))
+                .collect::<Vec<_>>();
+            history
+                .surviving(&commit, &evidence)?
+                .into_iter()
+                .any(|i| rows[i].1 == 0 && rows[i].2 != 0)
+        } else {
+            owned != 0
+        };
+        if !judged {
+            gaps.push((rule, path));
+        }
+    }
+    Ok(json!(gaps))
 }

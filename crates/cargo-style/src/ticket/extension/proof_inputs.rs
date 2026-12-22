@@ -1,5 +1,7 @@
 //! Select the inputs for one repository proof on the caller's connection.
 
+use std::collections::HashSet;
+
 use rusqlite::Connection;
 use rusqlite::Params;
 use serde::Deserialize;
@@ -79,26 +81,26 @@ impl Selection<'_> {
         Ok(())
     }
 
-    fn yield_path(&mut self, id: String, path: String, words: String) -> Result<Value, WriteError> {
-        let path = TicketReservation::relative(&path).map_err(WriteError::Refused)?;
-        let decision = yield_path::select(self.db, &id, path.clone())
+    fn yield_path(&mut self, id: &str, path: &str, words: &str) -> Result<Value, WriteError> {
+        let path = TicketReservation::relative(path).map_err(WriteError::Refused)?;
+        let decision = yield_path::select(self.db, id, path.clone())
             .map_err(|error| WriteError::Refused(error.to_string()))?;
         let prepare = |freed| {
-            let plan = PlanRequest::after_yield(self.db, id.clone(), path, freed, ())
+            let plan = PlanRequest::after_yield(self.db, id.to_owned(), path, freed, ())
                 .map_err(|error| WriteError::Refused(error.to_string()))?;
             reservation::prepare(self.db, plan)
         };
         match decision {
             PathYield::Local(mut reply) => {
                 if reply["status"] == "ready" {
-                    reply["reservation"] = prepare(Default::default())?;
+                    reply["reservation"] = prepare(HashSet::new())?;
                 }
                 Ok(reply)
             },
             PathYield::Proposal(proposal) => {
                 self.select(Evidence::YieldFindings,
                     "WHERE finding_id IN (SELECT value FROM json_each((SELECT finding_ids FROM tickets WHERE id=?)))",
-                    [&id])?;
+                    [id])?;
                 // Coupling refusals precede errors in the saved reservation.
                 let reservation = prepare(proposal.freed.iter().cloned().collect())
                     .unwrap_or_else(|error| json!({"error":error.to_string()}));
@@ -109,8 +111,8 @@ impl Selection<'_> {
         }
     }
 
-    fn withdrawal(&mut self, candidates: Vec<[String; 3]>) -> Result<(), WriteError> {
-        let pins = serde_json::to_string(&candidates)?;
+    fn withdrawal(&mut self, candidates: &[[String; 3]]) -> Result<(), WriteError> {
+        let pins = serde_json::to_string(candidates)?;
         let ids: String = self.db.query_row(
             "SELECT json_group_array(h.finding_id) FROM json_each(?) p JOIN held_findings h
              ON h.rule=p.value->>0 AND h.rule_blob=p.value->>1
@@ -137,7 +139,7 @@ impl Selection<'_> {
         )
     }
 
-    fn release(&mut self, ticket: &str, ids: Vec<String>) -> Result<(), WriteError> {
+    fn release(&mut self, ticket: &str, ids: &[String]) -> Result<(), WriteError> {
         self.select(Evidence::Publications, "WHERE ticket=?", [ticket])?;
         self.select(Evidence::Proposals, "WHERE ticket=?", [ticket])?;
         self.select(Evidence::Refusals, "WHERE ticket=?", [ticket])?;
@@ -146,12 +148,12 @@ impl Selection<'_> {
 
     fn renames(
         &mut self,
-        ids: Vec<String>,
+        ids: &[String],
         ticket: &str,
         paths: &[String],
         release: bool,
     ) -> Result<(), WriteError> {
-        let ids = serde_json::to_string(&ids)?;
+        let ids = serde_json::to_string(ids)?;
         let paths = serde_json::to_string(paths)?;
         // Symbolic targets resolve in the reader. Include each possible linked checkpoint.
         let owners = if ids == "[]" {
@@ -212,19 +214,22 @@ pub(super) fn read(db: &Connection, input: &str) -> Result<Value, WriteError> {
         reservation,
     } = proof
     {
-        return selection.yield_path(id, path, reservation);
+        return selection.yield_path(&id, &path, &reservation);
     }
     selection.select(Evidence::Revision, "WHERE id=1", [])?;
     selection.select(Evidence::Sync, "WHERE id=1", [])?;
     match proof {
-        Proof::BindingRenames { id, paths } => selection.renames(Vec::new(), &id, &paths, false)?,
-        Proof::TicketRefuse { id, findings } => selection.release(&id, findings)?,
+        Proof::BindingRenames { id, paths } => selection.renames(&[], &id, &paths, false)?,
+        Proof::TicketRefuse { id, findings } => selection.release(&id, &findings)?,
         Proof::BulkRelease { id, entries } => {
-            selection.release(&id, entries.into_iter().map(|e| e.identity).collect())?
+            selection.release(
+                &id,
+                &entries.into_iter().map(|e| e.identity).collect::<Vec<_>>(),
+            )?;
         },
         Proof::Build {
             decision: Build::Superseding { candidates },
-        } => selection.withdrawal(candidates)?,
+        } => selection.withdrawal(&candidates)?,
         other => {
             let ids = match other {
                 Proof::RenameProofs { ids }
@@ -239,8 +244,7 @@ pub(super) fn read(db: &Connection, input: &str) -> Result<Value, WriteError> {
                 } => match build_marks::named(db, &names) {
                     Ok(ids) => ids,
                     Err(WriteError::Refused(error)) => {
-                        request["decision"]["mark_built_at_merge"]["name_error"] =
-                            json!(error.to_string());
+                        request["decision"]["mark_built_at_merge"]["name_error"] = json!(error);
                         Vec::new()
                     },
                     Err(error) => return Err(error),
@@ -253,7 +257,7 @@ pub(super) fn read(db: &Connection, input: &str) -> Result<Value, WriteError> {
                 },
                 _ => return Err(WriteError::Refused("unknown proof".into())),
             };
-            selection.renames(ids, "", &[], false)?;
+            selection.renames(&ids, "", &[], false)?;
         },
     }
     Ok(json!({"operation":"proof_rows","request":request,"groups":selection.groups}))
