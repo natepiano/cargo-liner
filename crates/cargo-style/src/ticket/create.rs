@@ -31,7 +31,7 @@ pub(super) struct TicketDraft {
     recorded_at:            String,
     pins:                   Vec<RulePin>,
     // Keep the adapter's ASCII escapes, separators and order in each stored JSON column.
-    pub(super) files: String,
+    pub(super) files:       String,
     pub(super) rules:       String,
     sites:                  String,
     cells:                  String,
@@ -134,9 +134,16 @@ impl TicketDraft {
         Ok(false)
     }
 
-    pub(super) fn check_fields(&self, files: &[String], rules: &[String], showrunner:bool) -> Result<bool, WriteError> {
-        if showrunner && (self.kind!=Kind::Proposal || self.batch.is_none()){
-            return Err(WriteError::Refused("a showrunner holds only bulk proposal tickets".into()));
+    pub(super) fn check_fields(
+        &self,
+        files: &[String],
+        rules: &[String],
+        showrunner: bool,
+    ) -> Result<bool, WriteError> {
+        if showrunner && (self.kind != Kind::Proposal || self.batch.is_none()) {
+            return Err(WriteError::Refused(
+                "a showrunner holds only bulk proposal tickets".into(),
+            ));
         }
         let sites: Vec<Value> = serde_json::from_str(&self.sites)?;
         let cells: Vec<(String, String)> = serde_json::from_str(&self.cells)?;
@@ -159,7 +166,9 @@ impl TicketDraft {
         if !cells.is_empty() && self.kind != Kind::Structure {
             return Err(self.refuse("explicit cells are for structure tickets only"));
         }
-        for (_,path) in &cells {check_path(path)?;}
+        for (_, path) in &cells {
+            check_path(path)?;
+        }
         for (rule, _) in cells {
             if !rules.contains(&rule) {
                 return Err(self.refuse("cell rule is outside ticket rules"));
@@ -169,7 +178,7 @@ impl TicketDraft {
             check_path(path)?;
         }
         check_path(&self.member)?;
-        Ok(self.kind==Kind::Proposal && self.decisions.len()>1)
+        Ok(self.kind == Kind::Proposal && self.decisions.len() > 1)
     }
 
     fn matches_existing(&self, connection: &Connection) -> Result<bool, WriteError> {

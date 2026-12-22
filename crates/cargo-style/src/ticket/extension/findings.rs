@@ -173,6 +173,23 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
         | "decide-finding-release" => waiver(db, action, input),
         "decide-finding-inputs" => holding_inputs(db, input),
         "decide-finding-cell" => cell(db, input),
+        "decide-finding-live" => {
+            let (rule, path, dirs, tier, scope): (String, String, Vec<String>, String, String) =
+                serde_json::from_str(input)?;
+            let request = serde_json::to_string(&(&rule, &path, &dirs, true, &tier, &scope))?;
+            if cell(db, &request)? == json!([]) {
+                let request = serde_json::to_string(&(&rule, &path, &dirs, false, &tier, &scope))?;
+                let rows: Vec<[String; 2]> = serde_json::from_value(cell(db, &request)?)?;
+                let inactive = rows
+                    .iter()
+                    .map(|[id, state]| format!("\n{id}: {state}"))
+                    .collect::<String>();
+                return Err(Refused(format!(
+                    "{rule}: {path}: cannot record held without a live held finding.{inactive}\nA waived finding is the user's decision and does not make a cell held; hold a new finding with held add first, or record waived when only waived findings remain."
+                )));
+            }
+            Ok(Value::Null)
+        },
         "decide-finding-paths" | "decide-finding-builds" | "decide-finding-proposal" => {
             proposals(db, action, input)
         },
