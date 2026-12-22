@@ -47,8 +47,8 @@ use crate::ledger::WidenCause;
 use crate::ledger::publication;
 use crate::output::EngineAnswerOccasion;
 use crate::reservation::MergeExtent;
+use crate::reservation::ReservationFacts;
 use crate::reservation::ReservationRunStatus;
-use crate::reservation::RetainedReservationSet;
 
 static CURRENT_PROCESS_HARNESS_SESSION: OnceLock<HookHarnessSessionSelection> = OnceLock::new();
 
@@ -670,7 +670,7 @@ pub(crate) enum LocalSessionClaim {
     Unproved,
 }
 
-/// The session index entries for drift selection across worktrees.
+/// The session index entries for selection across worktrees.
 pub(crate) struct SessionClaims {
     selected: SessionIdentityLookup,
     owned:    BTreeMap<ReservationId, CoordinationRunId>,
@@ -705,7 +705,7 @@ impl SessionClaims {
         &self,
         selected: SessionReservationIdentity,
         worktree_id: WorktreeId,
-        reservations: &RetainedReservationSet,
+        reservations: &ReservationFacts,
     ) -> LocalSessionClaim {
         if !matches!(self.selected, SessionIdentityLookup::Mapped(current) if current == selected) {
             return LocalSessionClaim::Unproved;
