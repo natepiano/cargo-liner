@@ -164,40 +164,50 @@ enum Outcome {
 
 #[derive(Deserialize)]
 struct LintStates {
-    rule:        String,
-    paths:       Vec<String>,
+    runs: Vec<LintRun>,
+}
+
+#[derive(Deserialize)]
+struct LintRun {
+    paths:       BTreeMap<String, Vec<String>>,
     has_runs:    bool,
     passed:      bool,
     diagnostics: BTreeMap<String, usize>,
     pins:        BTreeMap<String, String>,
 }
+
 impl LintStates {
     fn evaluate(&self, native: &Catalog) -> Result<TicketReply, CoverageError> {
-        let Self {
-            rule,
-            paths,
-            has_runs,
-            passed,
-            diagnostics,
-            pins,
-        } = self;
-        let history =
-            HashMap::from([(rule.clone(), pins.get(rule).cloned().into_iter().collect())]);
-        let rules = RuleSnapshot::from_catalog(native, &history);
-        let coverage = if !has_runs {
-            LintCoverage::NeverRun
-        } else if *passed {
-            LintCoverage::Passed {
-                diagnostics: diagnostics.clone(),
-                pins:        pins.clone(),
-            }
-        } else {
-            LintCoverage::Stale
-        };
-        let lint_states = paths
+        let history = self
+            .runs
             .iter()
-            .map(|path| super::lint_cell(&coverage, path, rule, &rules))
-            .collect::<Result<_, _>>()?;
+            .flat_map(|run| {
+                run.paths.keys().filter_map(|rule| {
+                    run.pins.get(rule).map(|pin| (rule.clone(), vec![pin.clone()]))
+                })
+            })
+            .collect();
+        let rules = RuleSnapshot::from_catalog(native, &history);
+        let mut lint_states = BTreeMap::new();
+        for run in &self.runs {
+            let coverage = if !run.has_runs {
+                LintCoverage::NeverRun
+            } else if run.passed {
+                LintCoverage::Passed {
+                    diagnostics: run.diagnostics.clone(),
+                    pins:        run.pins.clone(),
+                }
+            } else {
+                LintCoverage::Stale
+            };
+            for (rule, paths) in &run.paths {
+                let states = paths
+                    .iter()
+                    .map(|path| super::lint_cell(&coverage, path, rule, &rules))
+                    .collect::<Result<_, _>>()?;
+                let _ = lint_states.insert(rule.clone(), states);
+            }
+        }
         Ok(TicketReply::Inputs {
             result: TicketResult::LintStates { lint_states },
             rules:  native.rules().map(Rule::catalog_entry).collect(),
@@ -209,7 +219,7 @@ impl LintStates {
 #[serde(untagged)]
 enum TicketResult {
     LintStates {
-        lint_states: Vec<CellState>,
+        lint_states: BTreeMap<String, Vec<CellState>>,
     },
     Lint {
         config_hash: String,
