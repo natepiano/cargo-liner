@@ -75,6 +75,8 @@ use crate::same_declaration::RelocationReader;
 use crate::same_declaration::SameDeclaration;
 use crate::sites::CatalogFailure;
 use crate::stage_times;
+use serde_json::Value;
+use crate::declaration_reading::refill;
 
 /// The repository, ledger, and ordered IDs requested by `cargo style finding`.
 pub(crate) struct FindingRequest {
@@ -558,7 +560,7 @@ impl RuleFindingReader {
         &mut self,
         source: &mut FindingSource<'_>,
         tip: &str,
-    ) -> Result<serde_json::Value, DeclarationFailure> {
+    ) -> Result<Value, DeclarationFailure> {
         self.declarations
             .prepare_endpoints(source, &mut self.relocation, tip)
     }
@@ -634,7 +636,7 @@ impl RuleFindingReader {
         let synced = SiteReader::read_synced_tip(source, tip)?;
         let finding = &held.finding.anchor;
         let anchor = Self::prove_anchor(finding, source)?;
-        let (site, site_reads) = crate::declaration_reading::refill::site(|| {
+        let (site, site_reads) = refill::site(|| {
             self.site
                 .prove(source, &synced, finding, &anchor, &held.site)
         });
@@ -699,7 +701,7 @@ impl RuleFindingReader {
                 | crate::declaration_reading::DeclarationOutcome::InPlace
                 | crate::declaration_reading::DeclarationOutcome::NotRead
         ) {
-            crate::declaration_reading::refill::include_site(site_reads);
+            refill::include_site(site_reads);
         }
         let answers = RuleFindingAnswers {
             original_site,

@@ -30,6 +30,7 @@ use crate::rename_applied;
 use crate::rule_snapshot;
 use crate::rule_snapshot::RuleSnapshot;
 use crate::sites::Catalog;
+use super::reads::AppliedEdit;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
@@ -41,7 +42,7 @@ pub(super) enum Decision {
     },
     Checkpoint {
         ids:        Vec<String>,
-        edits:      Vec<reads::AppliedEdit>,
+        edits:      Vec<AppliedEdit>,
         checkpoint: String,
         branch:     String,
         policy:     PathBuf,

@@ -43,6 +43,7 @@ use crate::source_lines::SourceLines;
 use crate::tip_reads::CapturedReads;
 use crate::tokenizer;
 use crate::tokenizer::Token;
+use crate::declaration_reading::refill;
 
 pub(crate) struct DeclarationSource {
     files:   RetainedReads<String, Rc<DeclarationFile>>,
@@ -112,7 +113,7 @@ impl DeclarationSource {
                     .get_or_init(|| Rc::new(DeclarationFile::read(""))),
             ));
         };
-        crate::declaration_reading::refill::declaration(location.commit, location.path, &blob);
+        refill::declaration(location.commit, location.path, &blob);
         let file = self.files.read(blob, |blob| {
             let text = source
                 .source(blob)

@@ -7,6 +7,7 @@ use serde_json::json;
 
 use super::line_count;
 use super::store::WriteError;
+use super::create;
 
 pub(super) fn owner(db: &Connection, ticket: &str) -> Result<String, WriteError> {
     db.query_row("SELECT unit FROM tickets WHERE id=?", [ticket], |row| {
@@ -23,7 +24,7 @@ pub(super) fn record(
     line: i64,
     idea: &str,
 ) -> Result<Value, WriteError> {
-    super::create::check_path(path)?;
+    create::check_path(path)?;
     if line < 1
         || idea
             .chars()

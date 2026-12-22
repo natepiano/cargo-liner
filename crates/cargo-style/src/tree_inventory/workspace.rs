@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use regex::Regex;
+use regex::Error;
 
 pub(super) trait Manifest: Sized {
     fn child(&self, key: &str) -> Option<&Self>;
@@ -17,7 +18,7 @@ pub(super) fn members<'a, M: Manifest, E>(
     root: &M,
     directories: impl Iterator<Item = &'a str>,
     mut read: impl FnMut(&str) -> Result<M, E>,
-    pattern_error: impl Fn(String, regex::Error) -> E,
+    pattern_error: impl Fn(String, Error) -> E,
 ) -> Result<Vec<(String, String)>, E> {
     let workspace = root.child("workspace");
     let patterns = |key: &str| {
@@ -128,7 +129,7 @@ enum WorkspacePart {
 }
 
 impl WorkspacePattern {
-    fn new(pattern: &str) -> Result<Self, regex::Error> {
+    fn new(pattern: &str) -> Result<Self, Error> {
         path_parts(pattern)
             .map(|part| match part {
                 "**" => Ok(WorkspacePart::AnyDepth),
@@ -164,7 +165,7 @@ pub(super) enum FilePattern {
 }
 
 impl FilePattern {
-    pub(super) fn new(pattern: &str) -> Result<Self, regex::Error> {
+    pub(super) fn new(pattern: &str) -> Result<Self, Error> {
         if !pattern.contains(['*', '?', '[']) {
             return Ok(Self::Literal(pattern.to_owned()));
         }

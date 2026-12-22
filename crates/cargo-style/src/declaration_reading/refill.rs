@@ -18,6 +18,10 @@ use crate::ledger_read::FindingFollow;
 use crate::ledger_read::HeldSite;
 use crate::site_ledger::InputScope;
 use crate::site_ledger::ReadScope;
+use super::built::BuiltScope;
+use super::built::BuiltRename;
+use crate::trait_identity::SitePosition;
+use crate::declarations::ImportPosition;
 
 #[derive(Default)]
 pub(crate) struct Dependencies {
@@ -62,7 +66,7 @@ pub(crate) fn capture<T>(tip: &str, read: impl FnOnce() -> T) -> (T, Dependencie
     (result, reads)
 }
 
-pub(crate) fn separate<T>(read: impl FnOnce() -> T) -> T {
+pub(super) fn separate<T>(read: impl FnOnce() -> T) -> T {
     let previous = CURRENT.take();
     let result = read();
     CURRENT.set(previous);
@@ -95,7 +99,7 @@ pub(crate) fn ancestor(base: &str, end: &str, answer: bool) {
     });
 }
 
-pub(crate) fn approval(path: &str, answer: bool) {
+pub(super) fn approval(path: &str, answer: bool) {
     record(|reads, _| {
         if !reads.approvals.iter().any(|(seen, _)| seen == path) {
             reads.approvals.push((path.to_owned(), answer));
@@ -214,16 +218,13 @@ impl Dependencies {
     }
 }
 
-pub(crate) fn revision(commit: &str) {
+pub(super) fn revision(commit: &str) {
     record(|reads, _| {
         reads.objects.insert(commit.to_owned());
     });
 }
 
-pub(super) fn endpoints(reads: Dependencies, renames: &[super::built::BuiltRename]) -> Value {
-    use super::built::BuiltScope;
-    use crate::declarations::ImportPosition;
-    use crate::trait_identity::SitePosition;
+pub(super) fn endpoints(reads: Dependencies, renames: &[BuiltRename]) -> Value {
 
     fn position(site: &SitePosition) -> Value {
         match site {

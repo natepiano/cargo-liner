@@ -11,6 +11,9 @@ use super::schema::RuleCatalog;
 use super::schema::cell_scope;
 use super::store::WriteError;
 use super::store::WriteError::Refused;
+use super::create::TicketDraft;
+use std::collections::HashSet;
+use std::collections::BTreeSet;
 
 pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value, WriteError> {
     match action {
@@ -68,7 +71,7 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
                 String,
                 String,
                 Vec<String>,
-                std::collections::HashSet<String>,
+                HashSet<String>,
             ) = serde_json::from_str(input)?;
             if kind != "proposal" {
                 return Err(Refused(format!(
@@ -149,7 +152,7 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
             return Ok(json!(super::candidates::listed(&tier, has)));
         },
         "decide-record-draft" => {
-            let (draft, showrunner): (super::create::TicketDraft, bool) =
+            let (draft, showrunner): (TicketDraft, bool) =
                 serde_json::from_str(input)?;
             return Ok(json!(draft.check_fields(
                 &serde_json::from_str::<Vec<String>>(&draft.files)?,
@@ -468,7 +471,7 @@ impl RecordInputs {
                         normalized
                     }
                 })
-                .collect::<std::collections::BTreeSet<_>>();
+                .collect::<BTreeSet<_>>();
             if let Some(name) = names.iter().find(|name| !self.files.contains(name)) {
                 return Err(Refused(format!("{name}: no file at {}", self.commit)));
             }

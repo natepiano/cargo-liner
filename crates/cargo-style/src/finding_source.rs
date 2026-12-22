@@ -70,6 +70,7 @@ use crate::tip_view::WorkspaceReadFailure;
 use crate::tokenizer;
 use crate::tokenizer::Token;
 use crate::tree_changes::TreeChanges;
+use crate::declaration_reading::refill;
 
 enum FollowWords {
     Git,
@@ -530,7 +531,7 @@ impl<'a> FindingSource<'a> {
             NamingSearch::Footprint(files) => files,
         };
         if matches!(search, NamingSearch::DeclarationProof) {
-            crate::declaration_reading::refill::search(commit, name);
+            refill::search(commit, name);
         }
         tip_reads::name(commit, name, files);
         if matches!(search, NamingSearch::DeclarationProof)
@@ -1301,7 +1302,7 @@ impl<'a> FindingSource<'a> {
             self.ancestors.insert(key, answer);
             answer
         };
-        crate::declaration_reading::refill::ancestor(base, tip, answer);
+        refill::ancestor(base, tip, answer);
         tip_reads::ancestor(base, tip, answer);
         Ok(answer)
     }

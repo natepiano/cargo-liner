@@ -32,6 +32,7 @@ use crate::trait_identity::TraitIdentity;
 use crate::trait_identity::TraitReader;
 use crate::trait_identity::TraitRequirement;
 use crate::trait_identity::TraitSite;
+use crate::declaration_reading::refill;
 
 pub(crate) enum SameDeclaration {
     NotRead {
@@ -384,7 +385,7 @@ impl RelocationReader {
 
         let declaration = Declaration::from(old);
         if matches!(old.implemented_trait(), ImplMembership::Path(_)) {
-            crate::declaration_reading::refill::complex_trait();
+            refill::complex_trait();
         }
         let requirement = TraitRequirement::of(old, old_location);
         let new_location = SourceLocation {

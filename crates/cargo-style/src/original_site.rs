@@ -41,6 +41,7 @@ use crate::tip_view;
 use crate::tip_view::FingerprintSource;
 use crate::tip_view::MissingInput;
 use crate::tip_view::RepositoryTip;
+use crate::declaration_reading::refill;
 
 #[derive(Clone)]
 pub(crate) enum OriginalSite {
@@ -366,7 +367,7 @@ impl SiteReader {
                 return Ok(false);
             }
         }
-        crate::declaration_reading::refill::context(&row.commit, &row.path, scope, &row.reads);
+        refill::context(&row.commit, &row.path, scope, &row.reads);
         let mut new = after.inputs(scope, &row.path, &row.reads)?;
         if !whole {
             old.remove(anchor.path.as_str());

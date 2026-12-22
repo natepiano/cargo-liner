@@ -61,6 +61,8 @@ use crate::rule_snapshot::RuleSnapshot;
 use crate::stage_times;
 use crate::stage_times::Stage;
 use crate::tip_view;
+use super::yield_path::ProposalYield;
+use rusqlite::functions::FunctionFlags;
 
 /// The caller checks the finding and revision again after this repository read.
 #[derive(Deserialize)]
@@ -78,7 +80,7 @@ pub(super) struct AppliedEdit {
 enum Request {
     YieldProof {
         id:          String,
-        proposal:    yield_path::ProposalYield,
+        proposal:    ProposalYield,
         reservation: Value,
         word_class:  NameWordClass,
     },
@@ -387,7 +389,6 @@ fn read_snapshot(
 // Expose only request data to the existing proof queries. Views store no rows.
 // All identifiers come from Evidence. The SQL never includes ledger values.
 fn proof_connection(groups: Vec<ProofRows>) -> Result<Connection, Box<dyn Error>> {
-    use rusqlite::functions::FunctionFlags;
 
     let db = Connection::open_in_memory()?;
     let flags = FunctionFlags::SQLITE_UTF8

@@ -49,6 +49,7 @@ use crate::source_sites;
 use crate::tip_view::RepositoryTip;
 use crate::trait_identity::TraitRequirement;
 use crate::word_syntax;
+use crate::same_declaration::AnchoredItem;
 
 /// One finding whose declaration no destination gained.
 pub(super) struct Branches<'a, 's> {
@@ -138,7 +139,7 @@ impl Branches<'_, '_> {
     /// The outcome of a declaration that no destination gained.
     pub(super) fn outcome(
         mut self,
-        original: &same_declaration::AnchoredItem,
+        original: &AnchoredItem,
         declaration: &Declaration,
         reader: &mut OutsideReader,
         evidence: &mut OutsideRename,

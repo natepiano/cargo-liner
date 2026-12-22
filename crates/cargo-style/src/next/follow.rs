@@ -54,6 +54,8 @@ use crate::site_ledger::SiteRows;
 use crate::stage_times::Reuse;
 use crate::tip_reads;
 use crate::tokenizer;
+use serde_json::Value;
+use crate::declaration_reading::DeclarationFailure;
 
 #[derive(Default)]
 pub(super) struct FollowRun {
@@ -160,7 +162,7 @@ impl FollowReader {
         &mut self,
         source: &mut FindingSource<'_>,
         tip: &str,
-    ) -> Result<serde_json::Value, crate::declaration_reading::DeclarationFailure> {
+    ) -> Result<Value, DeclarationFailure> {
         self.reader.prepare_endpoints(source, tip)
     }
 

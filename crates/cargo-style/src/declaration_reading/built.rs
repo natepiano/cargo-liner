@@ -20,6 +20,7 @@ use crate::tip_view;
 use crate::tokenizer;
 use crate::trait_identity::SitePosition;
 use crate::word_syntax;
+use super::refill;
 
 /// The path segment before a renamed name.
 #[derive(Clone, PartialEq, Eq)]
@@ -192,7 +193,7 @@ fn judged_commit<'a>(
     source: &mut FindingSource<'_>,
 ) -> Result<JudgedCommit, FindingSourceFailure> {
     for commit in judging {
-        super::refill::revision(commit);
+        refill::revision(commit);
         if let CommitResolution::Resolved(resolved) = source.resolve_commit(commit)? {
             return Ok(JudgedCommit::Resolved(resolved.clone()));
         }

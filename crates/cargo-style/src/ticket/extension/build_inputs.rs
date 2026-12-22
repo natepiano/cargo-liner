@@ -15,6 +15,7 @@ use super::findings;
 use super::store;
 use super::store::Reply;
 use super::store::WriteError;
+use super::findings::HeldSelection;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -51,7 +52,7 @@ impl Build {
         let (ids, ticket, target, tip, by) = match self {
             Self::Named(names) => {
                 let ids = build_marks::named(db, &names)?;
-                return Ok(findings::held_rows(db, findings::HeldSelection::Reservation(ids))?);
+                return Ok(findings::held_rows(db, HeldSelection::Reservation(ids))?);
             },
             Self::MarkBuilt { id } => {
                 if build_marks::state(db, &id)? == "built" {

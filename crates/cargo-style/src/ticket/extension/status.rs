@@ -12,6 +12,7 @@ use serde_json::json;
 use super::schema::has_table;
 use super::store::Reply;
 use super::store::WriteError;
+use std::path::PathBuf;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -242,7 +243,7 @@ fn issue_path(value: &str) -> String {
     let mut normalized = path
         .components()
         .filter(|part| !matches!(part, std::path::Component::CurDir))
-        .collect::<std::path::PathBuf>();
+        .collect::<PathBuf>();
     if normalized.as_os_str().is_empty() {
         normalized.push(".");
     }

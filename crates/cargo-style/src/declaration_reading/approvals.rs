@@ -19,6 +19,7 @@ use serde::de::Visitor;
 
 use crate::outside_reads;
 use crate::tip_view;
+use super::refill;
 
 /// The user's answer on one decision file.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
@@ -133,7 +134,7 @@ impl ApprovalSnapshot {
         let Some(&answer) = self.decisions.get(&path) else {
             return Err(Unobserved(path));
         };
-        super::refill::approval(&path, answer == Answer::Approved);
+        refill::approval(&path, answer == Answer::Approved);
         read.answers.insert(path, answer);
         Ok(answer == Answer::Approved)
     }

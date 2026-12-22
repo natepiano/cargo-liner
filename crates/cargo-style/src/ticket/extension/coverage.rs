@@ -16,6 +16,7 @@ use serde_json::json;
 use super::paths;
 use super::schema;
 use super::store::WriteError;
+use super::schema::RuleCatalog;
 
 mod split;
 
@@ -53,7 +54,7 @@ impl Request {
                 Ok(json!(tools))
             },
             Self::Members { tip, rust, crates, member, rules, requested } => {
-                let catalog: schema::RuleCatalog = serde_json::from_value(json!(rules.iter()
+                let catalog: RuleCatalog = serde_json::from_value(json!(rules.iter()
                     .map(|rule| (&rule.id, &rule.tier, &rule.surface)).collect::<Vec<_>>()))?;
                 if let Some(id) = &requested {
                     if id.ends_with("#uncovered") {

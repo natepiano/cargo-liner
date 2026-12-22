@@ -74,6 +74,13 @@ use crate::sites::Tier;
 use crate::stage_times;
 use crate::stage_times::Stage;
 use crate::tip_view::RepositoryTip;
+use crate::tokenizer;
+use crate::source_lines;
+use crate::rename_admission::PolicyInput;
+use crate::rename_admission::MissingPolicyFlag;
+use crate::rename_admission::BindingRename;
+use crate::binding::ComparisonSource;
+use crate::binding::BindingProof;
 
 #[derive(Deserialize)]
 pub(crate) struct TicketCoverage {
@@ -749,11 +756,8 @@ impl BindingEdit {
         &self,
         before: String,
         after: String,
-        policy: &crate::rename_admission::PolicyInput,
-    ) -> Result<crate::binding::BindingProof, crate::rename_admission::MissingPolicyFlag> {
-        use crate::binding::BindingProof;
-        use crate::binding::ComparisonSource;
-        use crate::rename_admission::BindingRename;
+        policy: &PolicyInput,
+    ) -> Result<BindingProof, MissingPolicyFlag> {
         let pairs = self
             .pairs
             .iter()
@@ -903,11 +907,11 @@ impl BindingBatch {
                 }
             }
             if !sites.is_empty() {
-                let lines = crate::source_lines::split_lines(source.text(new)?).collect::<Vec<_>>();
+                let lines = source_lines::split_lines(source.text(new)?).collect::<Vec<_>>();
                 for (finding, line, anchor) in sites {
                     if let Some(text) = line.checked_sub(1).and_then(|index| lines.get(index)) {
                         let text = text.trim_end_matches(|c| {
-                            crate::tokenizer::in_table(crate::unicode_tables::LINE_BOUNDARIES, c)
+                            tokenizer::in_table(crate::unicode_tables::LINE_BOUNDARIES, c)
                         });
                         moves.push((finding.id.clone(), line, text.to_owned(), anchor));
                     }

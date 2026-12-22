@@ -26,6 +26,7 @@ use crate::source_lines;
 use crate::ticket;
 use crate::ticket::ReaderRequirements;
 use crate::tip_view;
+use super::pipeline::Pipeline;
 
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
@@ -35,7 +36,7 @@ enum Setup {
     },
     ApprovedEdits(ApprovedEdits),
     BindingEdits(BindingEdits),
-    Pipeline(super::pipeline::Pipeline),
+    Pipeline(Pipeline),
     LintCleanup(Cleanup),
     LintSupervision(Supervision),
     LintRecords(Verification),

@@ -14,8 +14,8 @@ use super::edits;
 use super::yield_couplings;
 use super::yield_path::ProposalYield;
 use super::yield_path::Ticket;
-use super::yield_path::synced;
-pub(super) use super::yield_path::ticket;
+use super::yield_path;
+use super::yield_path::ticket;
 use crate::finding_source;
 use crate::finding_source::FindingSource;
 use crate::footprint::FootprintBase;
@@ -72,7 +72,7 @@ pub(super) fn findings(
             return Err(format!("{identity}: finding does not belong to ticket {id}").into());
         }
     }
-    let tip = synced(db)?;
+    let tip = yield_path::synced(db)?;
     let tree = format!("{tip}^{{tree}}");
     let status = finding_source::git(repo, "cat-file", &["-e", &tree])?.status;
     if !status.success() {

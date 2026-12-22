@@ -12,6 +12,7 @@ use serde_json::json;
 use super::publication;
 use super::store::Reply;
 use super::store::WriteError;
+use std::cmp::Reverse;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -341,7 +342,7 @@ fn rewrite_reference(input: &str) -> Result<Value, WriteError> {
     let (ids, original, review, stem): (HashMap<String, String>, String, bool, String) =
         serde_json::from_str(input)?;
     let mut keys = ids.keys().collect::<Vec<_>>();
-    keys.sort_by_key(|key| std::cmp::Reverse(key.len()));
+    keys.sort_by_key(|key| Reverse(key.len()));
     let mut content = String::new();
     let mut start = 0;
     let word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '-');

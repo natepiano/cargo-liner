@@ -41,6 +41,8 @@ use crate::same_declaration::RelocationReader;
 use crate::same_declaration::SameDeclaration;
 use crate::tip_reads;
 use crate::tip_reads::CapturedReads;
+use super::refill;
+use serde_json::Value;
 
 /// One reply's approvals and built findings.
 pub(crate) struct DeclarationReader {
@@ -118,12 +120,12 @@ impl DeclarationReader {
         source: &mut FindingSource<'_>,
         relocation: &mut RelocationReader,
         tip: &str,
-    ) -> Result<serde_json::Value, DeclarationFailure> {
+    ) -> Result<Value, DeclarationFailure> {
         let (declarations, _) = relocation.source_readers();
         let mut endpoints = serde_json::Map::new();
         let mut renames = Vec::new();
         for row in &self.rows {
-            let (result, reads) = super::refill::capture(tip, || {
+            let (result, reads) = refill::capture(tip, || {
                 built::read_renames(std::slice::from_ref(row), source, declarations)
             });
             let items = result.map_err(|failure| DeclarationFailure::Built {
@@ -132,12 +134,12 @@ impl DeclarationReader {
                 tip:    tip.to_owned(),
                 source: Box::new(failure.source),
             })?;
-            endpoints.insert(row.id.clone(), super::refill::endpoints(reads, &items));
+            endpoints.insert(row.id.clone(), refill::endpoints(reads, &items));
             renames.extend(items);
         }
         self.renames
             .get_or_init(|| (renames, CapturedReads::Unknown));
-        Ok(serde_json::Value::Object(endpoints))
+        Ok(Value::Object(endpoints))
     }
 
     pub(crate) fn missing_rename_source(
@@ -335,7 +337,7 @@ fn read_renames<'r>(
     }
     let (declarations, _) = relocation.source_readers();
     let (read, reads) = tip_reads::capture(|| {
-        super::refill::separate(|| built::read_renames(rows, source, declarations))
+        refill::separate(|| built::read_renames(rows, source, declarations))
     });
     let read = read.map_err(Stop::Built)?;
     Ok(&renames.get_or_init(|| (read, reads)).0)

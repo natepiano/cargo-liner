@@ -12,6 +12,9 @@ use serde_json::json;
 use super::build_marks::Marks;
 use super::store::WriteError;
 use super::store::WriteError::Refused;
+use super::fold::Member;
+use std::collections::HashSet;
+use std::collections::BTreeSet;
 
 pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value, WriteError> {
     match action {
@@ -111,7 +114,7 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
             let cells = rows
                 .iter()
                 .map(|(rule, path, tier, scope)| (rule, cell_owner(path, tier, scope, &dirs)))
-                .collect::<std::collections::BTreeSet<_>>();
+                .collect::<BTreeSet<_>>();
             Ok(json!(cells))
         },
         "decide-finding-restore-check" => {
@@ -399,7 +402,7 @@ fn fold_candidates(db: &Connection, input: &str) -> Result<Value, WriteError> {
         return Ok(json!(rows));
     };
     let mut indices = HashMap::new();
-    let mut groups: Vec<Vec<super::fold::Member>> = Vec::new();
+    let mut groups: Vec<Vec<Member>> = Vec::new();
     for row in rows {
         let rule = row.rule.strip_suffix("#uncovered").unwrap_or(&row.rule);
         if families.get(rule).and_then(|family| family.as_deref()) != Some("modules") {
@@ -416,13 +419,13 @@ fn fold_candidates(db: &Connection, input: &str) -> Result<Value, WriteError> {
     Ok(json!(groups))
 }
 
-fn lead(rows: &[super::fold::Member]) -> Option<&super::fold::Member> {
+fn lead(rows: &[Member]) -> Option<&Member> {
     rows.iter().find(|row| row.filed).or_else(|| rows.first())
 }
 
 // An execution checkout can supply a different catalog from the repository.
 fn fold_destination(input: &str) -> Result<Value, WriteError> {
-    let (mut rows, evidence): (Vec<super::fold::Member>, Value) = serde_json::from_str(input)?;
+    let (mut rows, evidence): (Vec<Member>, Value) = serde_json::from_str(input)?;
     let Some(first) = lead(&rows) else {
         return Ok(Value::Null);
     };
@@ -839,7 +842,7 @@ fn decline_cells(db: &Connection, input: &str) -> Result<Value, WriteError> {
     }
     let mut seen = unknown
         .into_iter()
-        .collect::<std::collections::HashSet<_>>();
+        .collect::<HashSet<_>>();
     let mut query = db.prepare(NEWEST)?;
     let mut answers = Vec::new();
     let mut updates = Vec::new();
@@ -864,7 +867,7 @@ fn decline_cells(db: &Connection, input: &str) -> Result<Value, WriteError> {
 }
 
 fn decline(db: &Connection, input: &str) -> Result<Value, WriteError> {
-    let (ids, found): (Vec<String>, std::collections::HashSet<String>) =
+    let (ids, found): (Vec<String>, HashSet<String>) =
         serde_json::from_str(input)?;
     if let Some(missing) = ids.iter().find(|id| !found.contains(*id)) {
         return Err(Refused(format!("unknown held finding {missing}")));

@@ -10,6 +10,8 @@ use super::schema::has_table;
 use super::store::Reply;
 use super::store::WriteError;
 use super::store::WriteError::Refused;
+use std::collections::HashSet;
+use std::collections::HashMap;
 
 pub(super) fn write(db: &Connection, action: &str, input: &str) -> Result<Reply, WriteError> {
     let sql = match action {
@@ -465,7 +467,7 @@ fn release_plan(action: &str, input: &str) -> Result<Value, WriteError> {
             let (worktree, candidates, holders, mut named): (
                 String,
                 Vec<String>,
-                std::collections::HashMap<String, String>,
+                HashMap<String, String>,
                 Vec<String>,
             ) = serde_json::from_str(input)?;
             for reservation in candidates {
@@ -521,7 +523,7 @@ fn release_plan(action: &str, input: &str) -> Result<Value, WriteError> {
             ))
         },
         "decide-claim-release-save" => {
-            let (claims, excluded): (Vec<String>, std::collections::HashSet<String>) =
+            let (claims, excluded): (Vec<String>, HashSet<String>) =
                 serde_json::from_str(input)?;
             Ok(json!(
                 claims

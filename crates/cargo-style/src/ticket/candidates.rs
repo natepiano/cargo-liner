@@ -17,6 +17,7 @@ use crate::ledger_read::LedgerRevision;
 use crate::rename_admission;
 use crate::sites::Catalog;
 use crate::sites::SiteProjection;
+use super::candidate;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
@@ -49,7 +50,7 @@ impl Candidates {
                 path,
                 line,
                 idea,
-            } => super::candidate::record(db, &ticket, &path, line, &idea)?,
+            } => candidate::record(db, &ticket, &path, line, &idea)?,
             Self::Drop { idea } => {
                 let count: i64 = db.query_row(
                     "SELECT count(*) FROM rule_candidates WHERE idea=?",

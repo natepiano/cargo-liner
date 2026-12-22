@@ -15,6 +15,8 @@ use crate::ledger_read::FindingEdit;
 use crate::rename_classifiers::RenameClassifiers;
 use crate::stage_times;
 use crate::stage_times::Stage;
+use crate::ticket;
+use crate::request::NameWordClass;
 
 #[derive(Deserialize)]
 pub(super) struct TicketPaths {
@@ -31,7 +33,7 @@ enum Selection {
     },
     Proposal {
         input:      Value,
-        word_class: crate::request::NameWordClass,
+        word_class: NameWordClass,
     },
     YieldFindings {
         ledger: PathBuf,
@@ -74,7 +76,7 @@ impl TicketPaths {
             },
             Selection::YieldFindings { ledger, id, named } => {
                 let request = json!({"operation":"yield_findings","id":id,"named":named});
-                return crate::ticket::read_snapshot(
+                return ticket::read_snapshot(
                     &ledger,
                     &self.repo,
                     "yield-findings",
