@@ -728,25 +728,20 @@ struct BindingBatch {
 
 #[derive(Deserialize)]
 struct BindingEdit {
-    path:      String,
-    before:    String,
-    after:     String,
-    pairs:     Vec<(usize, String, String, String)>,
-    explained: bool,
-    line_map:  HashMap<usize, usize>,
-    lines:     Vec<String>,
+    path:  String,
+    pairs: Vec<(usize, String, String, String)>,
 }
 
 impl BindingEdit {
-    fn proven(&self, policy: &crate::rename_admission::PolicyInput) -> bool {
-        use crate::binding::BindingOutcome;
+    fn proof(
+        &self,
+        before: String,
+        after: String,
+        policy: &crate::rename_admission::PolicyInput,
+    ) -> Result<crate::binding::BindingProof, crate::rename_admission::MissingPolicyFlag> {
         use crate::binding::BindingProof;
         use crate::binding::ComparisonSource;
         use crate::rename_admission::BindingRename;
-        use crate::rename_admission::OwnedRename;
-        if !self.explained || self.pairs.is_empty() {
-            return false;
-        }
         let pairs = self
             .pairs
             .iter()
@@ -757,23 +752,12 @@ impl BindingEdit {
                 new,
             })
             .collect::<Vec<_>>();
-        let Ok(proof) = BindingProof::read(
-            ComparisonSource::Text(self.before.clone()),
-            ComparisonSource::Text(self.after.clone()),
+        BindingProof::read(
+            ComparisonSource::Text(before),
+            ComparisonSource::Text(after),
             &pairs,
             policy,
-        ) else {
-            return false;
-        };
-        let mut applied = false;
-        for pair in &pairs {
-            match proof.check(&OwnedRename::from(pair)) {
-                BindingOutcome::Applied => applied = true,
-                BindingOutcome::Blocked(_) | BindingOutcome::Unproved(_) => return false,
-                _ => {},
-            }
-        }
-        applied
+        )
     }
 }
 
@@ -805,10 +789,21 @@ impl BindingBatch {
         let mut moves = Vec::new();
         let mut comparison = InputComparison::default();
         for edit in &self.paths {
-            if !edit.proven(&policy) {
+            let path = &edit.path;
+            let (Some(old), Some(new)) = (before.blob(path), after.blob(path)) else {
+                continue;
+            };
+            if edit.pairs.is_empty() {
                 continue;
             }
-            let path = &edit.path;
+            let original = source.text(old)?.to_owned();
+            let edited = source.text(new)?.to_owned();
+            let Ok(proof) = edit.proof(original, edited, &policy) else {
+                continue;
+            };
+            if !proof.explained || !proof.has_applied_binding() {
+                continue;
+            }
             let mut blocked = HashSet::new();
             for (site, name, row, removals) in &self.judgments {
                 if site != path {
@@ -873,6 +868,7 @@ impl BindingBatch {
                     },
                 }
             }
+            let mut sites = Vec::new();
             for (name, finding) in &self.findings {
                 if finding.path != *path
                     || blocked.contains(name)
@@ -890,10 +886,19 @@ impl BindingBatch {
                 if source.tip(&anchor.commit)?.blob(path) != before.blob(path) {
                     continue;
                 }
-                if let Some(&line) = edit.line_map.get(&finding.line)
-                    && let Some(text) = line.checked_sub(1).and_then(|index| edit.lines.get(index))
-                {
-                    moves.push((finding.id.clone(), line, text.clone(), anchor.commit));
+                if let Some(&line) = proof.line_map.get(&finding.line) {
+                    sites.push((finding, line, anchor.commit));
+                }
+            }
+            if !sites.is_empty() {
+                let lines = crate::source_lines::split_lines(source.text(new)?).collect::<Vec<_>>();
+                for (finding, line, anchor) in sites {
+                    if let Some(text) = line.checked_sub(1).and_then(|index| lines.get(index)) {
+                        let text = text.trim_end_matches(|c| {
+                            crate::tokenizer::in_table(crate::unicode_tables::LINE_BOUNDARIES, c)
+                        });
+                        moves.push((finding.id.clone(), line, text.to_owned(), anchor));
+                    }
                 }
             }
         }

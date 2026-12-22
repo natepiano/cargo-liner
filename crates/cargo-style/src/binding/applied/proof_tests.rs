@@ -48,6 +48,7 @@ fn compare_name(
         &RenamePairs::from(renames),
     );
     let actual = match results
+        .checks
         .get(&OwnedRename::from(&rename))
         .ok_or("missing proof")?
     {
@@ -90,7 +91,7 @@ fn ambiguous_locations_have_no_scope() -> TestResult<()> {
             &RenamePairs::from(renames),
         );
         assert!(matches!(
-            results.get(&OwnedRename::from(&rename)),
+            results.checks.get(&OwnedRename::from(&rename)),
             Some(Err(_))
         ));
     }
@@ -374,7 +375,7 @@ fn partial_edits_differ_from_an_unchanged_binding() -> TestResult<()> {
         &RenamePairs::from(std::slice::from_ref(&rename)),
     );
     assert!(matches!(
-        results.get(&OwnedRename::from(&rename)),
+        results.checks.get(&OwnedRename::from(&rename)),
         Some(Err(super::EditRefusal::MissedUse))
     ));
     for edited in [
@@ -415,17 +416,19 @@ fn each_match_arm_requires_its_own_rename() {
         &renames,
         &RenamePairs::from(renames.as_slice()),
     );
-    assert_eq!(results.len(), 2);
+    assert!(results.explained);
+    assert_eq!(results.checks.len(), 2);
     for rename in &renames {
         assert!(matches!(
-            results.get(&OwnedRename::from(rename)),
+            results.checks.get(&OwnedRename::from(rename)),
             Some(Ok(EditProof::Applied(_)))
         ));
     }
     let first = &renames[..1];
     let partial = edits::compare(&before, &after, first, &RenamePairs::from(first));
+    assert!(!partial.explained);
     assert!(matches!(
-        partial.get(&OwnedRename::from(&first[0])),
+        partial.checks.get(&OwnedRename::from(&first[0])),
         Some(Err(_))
     ));
 }
@@ -580,6 +583,13 @@ fn check_comments(source: &str, edited: &str, line: usize, expected: bool) -> Te
     };
     let bad = comment_plan::mismatches(&before, &after, &map.locations, std::iter::once(&plan));
     assert_eq!(bad.is_empty(), expected, "{edited}");
+    let proof = edits::compare(
+        &ComparedSource::Present(Ok(Box::new(before))),
+        &ComparedSource::Present(Ok(Box::new(after))),
+        std::slice::from_ref(&rename),
+        &pairs,
+    );
+    assert_eq!(proof.explained, expected, "{edited}");
     Ok(())
 }
 
@@ -589,6 +599,27 @@ fn comment_edits_must_match_even_outside_the_scope() -> TestResult<()> {
         "// unrelated\nfn f() {\n let old = 1;\n // `old` stays useful.\n consume(old);\n}\n";
     let edited = source.replace("old", "fresh");
     check_comments(source, &edited, 3, true)?;
+    let plain = "fn f() { let old = 1; consume(old); }";
+    let renamed = plain.replace("old", "fresh");
+    for (target, expected) in [
+        (renamed.clone(), true),
+        (format!("{renamed} // added"), false),
+    ] {
+        let rename = BindingRename {
+            line: 1,
+            text: plain,
+            old:  "old",
+            new:  "fresh",
+        };
+        let renames = std::slice::from_ref(&rename);
+        let proof = edits::compare(
+            &ComparedSource::from(ComparisonSource::Text(plain.to_owned())),
+            &ComparedSource::from(ComparisonSource::Text(target)),
+            renames,
+            &RenamePairs::from(renames),
+        );
+        assert_eq!(proof.explained, expected);
+    }
     for wrong in [
         edited.replace("unrelated", "changed"),
         edited.replace("stays useful", "is better"),
