@@ -181,7 +181,7 @@ fn strings(
     sql: &str,
     params: impl rusqlite::Params,
 ) -> Result<Vec<String>, WriteError> {
-    let mut statement = db.prepare_cached(sql)?;
+    let mut statement = db.prepare(sql)?;
     Ok(statement
         .query_map(params, |row| row.get(0))?
         .collect::<Result<_, _>>()?)
