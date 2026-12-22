@@ -487,6 +487,25 @@ fn next_records_sync_waits_and_rechecks_the_board() -> TestResult<()> {
 }
 
 #[test]
+fn next_does_not_register_the_same_wait_after_the_board_read() -> TestResult<()> {
+    let fixture = next_directory("cargo-style-board-");
+    let root = fixture.path();
+    let case = oracle_cases(root, "sync-second-board")?
+        .pop()
+        .ok_or("missing board case")?;
+    let directory = root.join(case.name);
+    let path = directory.join("state.json");
+    let mut state: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    state["wait_registered"] = json!(true);
+    fs::write(path, serde_json::to_vec(&state)?)?;
+    let output = run_next(root, &directory, &case.unit, case.staff_source)?;
+    let reply: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(reply["status"], "selected");
+    assert_eq!(reply["effects"][0]["kind"], "advance_ticket_counter");
+    Ok(())
+}
+
+#[test]
 fn next_reports_structure_style_branch_and_family_waits() -> TestResult<()> {
     compare_groups([
         "idle-structure",
@@ -719,6 +738,26 @@ fn next_checks_the_followed_site_before_taking_a_queued_proposal() -> TestResult
 #[test]
 fn next_keeps_a_queued_proposal_when_another_unit_holds_its_need() -> TestResult<()> {
     compare_group("queued-proposal-blocked-need")
+}
+
+#[test]
+fn next_keeps_a_queued_rename_when_another_unit_holds_its_destination() -> TestResult<()> {
+    let fixture = next_directory("cargo-style-queued-rename-");
+    let root = fixture.path();
+    let [case] = oracle_cases(root, "queued-proposal-blocked-need")?
+        .try_into()
+        .map_err(|_: Vec<NextCase>| "expected one queued proposal")?;
+    // Replace the explicit need with a move to the same path. The peer still holds that path.
+    let ledger = Connection::open(root.join(&case.name).join("ledger.sqlite"))?;
+    assert_eq!(ledger.execute("DELETE FROM blocked_finding_needs", [])?, 1);
+    let changed = ledger.execute(
+        "UPDATE held_findings SET before='module',after='Rename keep.rs to other.rs.',kind='rename'
+         WHERE build_ticket='7'",
+        [],
+    )?;
+    assert_eq!(changed, 1);
+    drop(ledger);
+    compare_case(root, case)
 }
 
 #[test]
@@ -1972,6 +2011,23 @@ fn compare_case(root: &Path, case: NextCase) -> TestResult<()> {
     compare_case_with_work_tree(root, case, None)
 }
 
+// The saved notes omit the waiting family. Read it once from the unit's ordered ranks.
+fn add_waiting_family(directory: &Path, notes: &mut [Value]) -> TestResult<()> {
+    if !notes.iter().any(|note| note["kind"] == "rank_wait") {
+        return Ok(());
+    }
+    let state: Value = serde_json::from_slice(&fs::read(directory.join("state.json"))?)?;
+    let families = state["families"].as_array().ok_or("missing families")?;
+    let family = ["types", "values", "names", "modules"]
+        .into_iter()
+        .find(|name| families.contains(&json!(name)))
+        .ok_or("missing waiting family")?;
+    for note in notes.iter_mut().filter(|note| note["kind"] == "rank_wait") {
+        note["family"] = json!(family);
+    }
+    Ok(())
+}
+
 fn compare_case_with_work_tree(
     root: &Path,
     case: NextCase,
@@ -2028,6 +2084,10 @@ fn compare_case_with_work_tree(
     assert!(diagnostic.is_empty(), "{name}: {diagnostic}");
     assert_eq!(reply.remove("schema"), Some(json!(1)), "{name}");
     check_decisions_read(&name, &mut reply, decisions_read)?;
+    // The saved selection cases contain only classified rules.
+    if reply.get("status") == Some(&json!("selected")) {
+        assert_eq!(reply.remove("count"), Some(json!(0)), "{name}");
+    }
     let observed = reply
         .remove("observed")
         .ok_or_else(|| format!("{name}: missing observed data"))?;
@@ -2045,13 +2105,14 @@ fn compare_case_with_work_tree(
             before,
             after,
             effects: expected,
-            notes: expected_notes,
+            notes: mut expected_notes,
         } => {
             assert_eq!(Value::Object(reply), outcome, "{name} outcome");
             expected_observed["ledger_revision"] =
                 observed_revision(&directory.join("ledger.sqlite"))?;
             assert_eq!(observed, expected_observed, "{name} observed data");
             assert_eq!(effects, Value::Array(expected), "{name} effects");
+            add_waiting_family(&directory, &mut expected_notes)?;
             assert_eq!(notes, Value::Array(expected_notes), "{name} notes");
             before.assert_decision_files()?;
             let effects = serde_json::from_value::<Vec<Effect>>(effects)?;

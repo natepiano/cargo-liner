@@ -40,6 +40,7 @@ pub(crate) use constants::GATE_TARGETS_FILE_NAME;
 pub(crate) use constants::HARNESS_SESSION_ENVIRONMENT;
 pub(crate) use constants::JOURNAL_FILE_NAME;
 pub(crate) use constants::MUTATING_VERB_CONTENTION_TOLERANCE;
+pub(crate) use constants::WORKTREE_ID_FILE_NAME;
 pub(crate) use constants::shortened_by_environment;
 pub(crate) use coordination_run_marker::CoordinationRunMarkerRemoval;
 pub(crate) use error::FileOperationError;

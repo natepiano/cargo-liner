@@ -106,7 +106,7 @@ if ! identity=$("$binary_path" ticket --protocol --version 2>/dev/null); then
     printf 'Cannot read the ticket protocol and build ID from %s\n' "$binary_path" >&2
     exit 1
 fi
-ticket_identity='^1 ([0-9a-fA-F]{64})$'
+ticket_identity='^2 ([0-9a-fA-F]{64})$'
 if [[ ! $identity =~ $ticket_identity ]]; then
     printf '%s returned an invalid ticket protocol or build ID\n' "$binary_path" >&2
     exit 1

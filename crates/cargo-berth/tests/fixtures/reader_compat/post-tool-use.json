@@ -5,7 +5,8 @@
     "hookEventName": "PostToolUse",
     "additionalContext": "cargo-berth added additional.txt to reservation 01a092bc-ee51-7eb3-86dd-efd1c7f3af92",
     "berth": {
-      "stop": false
+      "stop": false,
+      "foreign_held_files": []
     }
   }
 }

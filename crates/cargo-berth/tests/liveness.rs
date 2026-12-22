@@ -1056,6 +1056,160 @@ enum RehomeScenario {
     Detached,
     HolderBranch,
     InvalidIdentity,
+    Prunable(PrunableIdentity),
+    Checkout(CheckoutFault),
+    SeveralRegistrations,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum PrunableIdentity {
+    Missing,
+    Different,
+    Invalid,
+    Holder,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum CheckoutFault {
+    MissingGitFile,
+    InaccessibleParent,
+}
+
+impl CheckoutFault {
+    fn check_refusal(self, root: &Path, command: impl FnOnce() -> Output) -> Output {
+        let parent = tempdir().expect("create the checkout parent");
+        let checkout = parent.path().join("blocked");
+        GIT.run_without_hooks(
+            root,
+            [
+                "worktree",
+                "add",
+                "--detach",
+                checkout.to_str().expect("checkout path"),
+                "HEAD",
+            ],
+        );
+        let admin = linked_worktree_administrative_directory(&checkout);
+        let permissions = parent
+            .path()
+            .metadata()
+            .expect("read the parent")
+            .permissions();
+        let reason = match self {
+            Self::MissingGitFile => {
+                fs::remove_file(checkout.join(".git")).expect("remove only the Git file");
+                "the checkout path still exists"
+            },
+            Self::InaccessibleParent => {
+                fs::write(
+                    admin.join(WORKTREE_ID_FILE_NAME),
+                    "00000000-0000-7000-8000-000000000123",
+                )
+                .expect("record a different identity");
+                fs::set_permissions(parent.path(), fs::Permissions::from_mode(0o000))
+                    .expect("deny access to the parent");
+                "cannot check the checkout folder: Permission denied"
+            },
+        };
+        let result = command();
+        fs::set_permissions(parent.path(), permissions).expect("restore access to the parent");
+        let response = json_output(&result);
+        let message = response["message"].as_str().expect("read the refusal");
+        let detail = format!(
+            "{} (worktree {}): {reason}",
+            admin.display(),
+            checkout.display()
+        );
+        assert!(message.contains(&detail), "{message}");
+        result
+    }
+}
+
+const WORKTREE_ID_FILE_NAME: &str = "cargo-berth-worktree-id";
+
+impl PrunableIdentity {
+    fn assert_reason(self, message: &str) {
+        let correct_reason = match self {
+            Self::Invalid => message.contains("cannot read the cargo-berth identity"),
+            Self::Holder => {
+                message.contains("the registration retains the recorded holder identity")
+            },
+            Self::Missing | Self::Different => false,
+        };
+        assert!(correct_reason, "{message}");
+    }
+}
+
+fn leave_registration(root: &Path, checkout: &Path, identity: PrunableIdentity, holder: &str) {
+    GIT.run_without_hooks(
+        root,
+        [
+            "worktree",
+            "add",
+            "--detach",
+            checkout.to_str().expect("checkout path"),
+            "HEAD",
+        ],
+    );
+    let admin = linked_worktree_administrative_directory(checkout);
+    let file = admin.join(WORKTREE_ID_FILE_NAME);
+    let write = |contents: &str| fs::write(&file, contents).expect("write the identity");
+    match identity {
+        PrunableIdentity::Missing => {
+            fs::write(root.join(".git/worktrees/.DS_Store"), "metadata")
+                .expect("write a regular file beside the registrations");
+        },
+        PrunableIdentity::Different => write("00000000-0000-7000-8000-000000000123"),
+        PrunableIdentity::Invalid => write("invalid"),
+        PrunableIdentity::Holder => write(holder),
+    }
+    let path = checkout.canonicalize().expect("resolve the checkout");
+    fs::remove_dir_all(checkout).expect("remove only the checkout");
+    let listing = git_stdout(root, &["worktree", "list", "--porcelain"]);
+    let header = format!("worktree {}", path.display());
+    assert!(
+        listing.split("\n\n").any(|record| {
+            let mut lines = record.lines();
+            lines.next() == Some(header.as_str())
+                && lines.any(|line| line.split_whitespace().next() == Some("prunable"))
+        }),
+        "{listing}"
+    );
+}
+
+#[test]
+fn recreated_holder_ignores_a_prunable_registration_without_identity() {
+    assert_recreated_holder_recovery(RehomeScenario::Prunable(PrunableIdentity::Missing));
+}
+
+#[test]
+fn recreated_holder_ignores_a_prunable_registration_with_another_identity() {
+    assert_recreated_holder_recovery(RehomeScenario::Prunable(PrunableIdentity::Different));
+}
+
+#[test]
+fn recreated_holder_refuses_an_invalid_prunable_identity() {
+    assert_recreated_holder_recovery(RehomeScenario::Prunable(PrunableIdentity::Invalid));
+}
+
+#[test]
+fn recreated_holder_refuses_a_prunable_holder_identity() {
+    assert_recreated_holder_recovery(RehomeScenario::Prunable(PrunableIdentity::Holder));
+}
+
+#[test]
+fn recreated_holder_refuses_a_checkout_without_its_git_file() {
+    assert_recreated_holder_recovery(RehomeScenario::Checkout(CheckoutFault::MissingGitFile));
+}
+
+#[test]
+fn recreated_holder_refuses_an_inaccessible_checkout() {
+    assert_recreated_holder_recovery(RehomeScenario::Checkout(CheckoutFault::InaccessibleParent));
+}
+
+#[test]
+fn recreated_holder_names_only_the_blocking_registrations() {
+    assert_recreated_holder_recovery(RehomeScenario::SeveralRegistrations);
 }
 
 #[test]
@@ -1085,12 +1239,30 @@ fn recreated_holder_refuses_when_a_registration_prevents_verification() {
 fn prepare_holder_registration(root: &Path, other: &Path, scenario: RehomeScenario) {
     let path = other.to_str().expect("read the checkout path");
     match scenario {
-        RehomeScenario::Removed | RehomeScenario::Moved => {},
+        RehomeScenario::Removed
+        | RehomeScenario::Moved
+        | RehomeScenario::Prunable(_)
+        | RehomeScenario::Checkout(_) => {},
+        RehomeScenario::SeveralRegistrations => {
+            GIT.run_without_hooks(root, ["worktree", "add", path, HOLDER_BRANCH]);
+            leave_registration(
+                root,
+                &other.with_file_name("broken"),
+                PrunableIdentity::Invalid,
+                "",
+            );
+            leave_registration(
+                root,
+                &other.with_file_name("ignored"),
+                PrunableIdentity::Missing,
+                "",
+            );
+        },
         RehomeScenario::UnrelatedBranch | RehomeScenario::InvalidIdentity => {
             GIT.add_worktree_without_hooks(root, other, "other", "HEAD");
             if matches!(scenario, RehomeScenario::InvalidIdentity) {
                 let admin = linked_worktree_administrative_directory(other);
-                fs::write(admin.join("cargo-berth-worktree-id"), "invalid")
+                fs::write(admin.join(WORKTREE_ID_FILE_NAME), "invalid")
                     .expect("write an invalid identity");
             }
         },
@@ -1164,7 +1336,19 @@ fn assert_recreated_holder_recovery(scenario: RehomeScenario) {
         before
     );
     prepare_holder_registration(repository.path(), &parent.path().join("other"), scenario);
-    let recovered = run_berth_with_session(&holder, &arguments, session);
+    if let RehomeScenario::Prunable(identity) = scenario {
+        leave_registration(
+            repository.path(),
+            &parent.path().join("gone"),
+            identity,
+            old_id.as_str().expect("holder identity"),
+        );
+    }
+    let rehome = || run_berth_with_session(&holder, &arguments, session);
+    let recovered = match scenario {
+        RehomeScenario::Checkout(fault) => fault.check_refusal(repository.path(), rehome),
+        _ => rehome(),
+    };
     match scenario {
         RehomeScenario::Moved => {
             assert!(!recovered.status.success());
@@ -1181,20 +1365,21 @@ fn assert_recreated_holder_recovery(scenario: RehomeScenario) {
                 before
             );
         },
-        RehomeScenario::HolderBranch | RehomeScenario::InvalidIdentity => {
-            assert_eq!(recovered.status.code(), Some(5), "{scenario:?}");
-            let response = json_output(&recovered);
-            let message = response["message"].as_str().expect("read the refusal");
-            assert!(
-                message.contains("could not verify holder identity"),
-                "{message}"
-            );
+        RehomeScenario::HolderBranch
+        | RehomeScenario::InvalidIdentity
+        | RehomeScenario::Checkout(_)
+        | RehomeScenario::SeveralRegistrations
+        | RehomeScenario::Prunable(PrunableIdentity::Invalid | PrunableIdentity::Holder) => {
+            assert_rehome_refusal(repository.path(), parent.path(), scenario, &recovered);
             assert_eq!(
                 fs::read(repository.path().join(JOURNAL_PATH)).expect("read the journal"),
                 before
             );
         },
-        RehomeScenario::Removed | RehomeScenario::UnrelatedBranch | RehomeScenario::Detached => {
+        RehomeScenario::Removed
+        | RehomeScenario::UnrelatedBranch
+        | RehomeScenario::Detached
+        | RehomeScenario::Prunable(PrunableIdentity::Missing | PrunableIdentity::Different) => {
             assert_recovered_holder(
                 repository.path(),
                 &holder,
@@ -1205,6 +1390,51 @@ fn assert_recreated_holder_recovery(scenario: RehomeScenario) {
             );
         },
     }
+}
+
+fn assert_rehome_refusal(root: &Path, parent: &Path, scenario: RehomeScenario, recovered: &Output) {
+    assert_eq!(recovered.status.code(), Some(5), "{scenario:?}");
+    let response = json_output(recovered);
+    let message = response["message"].as_str().expect("read the refusal");
+    match scenario {
+        RehomeScenario::SeveralRegistrations => {
+            assert_rehome_blockers(root, parent, message);
+        },
+        RehomeScenario::Prunable(identity) => identity.assert_reason(message),
+        RehomeScenario::HolderBranch => assert!(
+            message.contains("no cargo-berth identity on the recorded holder branch"),
+            "{message}"
+        ),
+        RehomeScenario::InvalidIdentity => assert!(
+            message.contains("cannot read the cargo-berth identity"),
+            "{message}"
+        ),
+        _ => {},
+    }
+    assert!(
+        message.contains("could not verify holder identity"),
+        "{message}"
+    );
+}
+
+fn assert_rehome_blockers(root: &Path, parent: &Path, message: &str) {
+    for (name, reason) in [
+        (
+            "other",
+            "no cargo-berth identity on the recorded holder branch",
+        ),
+        ("broken", "cannot read the cargo-berth identity"),
+    ] {
+        let admin = root.join(".git/worktrees").join(name);
+        let path = parent.join(name);
+        let detail = format!(
+            "{} (worktree {}): {reason}",
+            admin.display(),
+            path.display()
+        );
+        assert!(message.contains(&detail), "{message}");
+    }
+    assert!(!message.contains("ignored"), "{message}");
 }
 
 fn assert_recovered_holder(
@@ -1624,6 +1854,114 @@ fn reconciliation_discards_an_interrupted_head_update() {
         git_stdout(root, &["for-each-ref", "--format=%(refname)", &prefix]),
         format!("{prefix}/{tip}")
     );
+}
+
+#[test]
+fn first_release_accepts_separate_work_beside_an_unknown_holder() {
+    check_unknown_holder_release(CheckpointChange::Separate);
+}
+
+#[test]
+fn first_release_refuses_a_restored_file_of_an_unknown_holder() {
+    check_unknown_holder_release(CheckpointChange::RestoredFile);
+}
+
+#[test]
+fn first_release_refuses_a_file_in_an_unknown_holders_folder() {
+    check_unknown_holder_release(CheckpointChange::InFolder);
+}
+
+#[test]
+fn first_release_refuses_a_path_that_cannot_form_a_file_scope() {
+    check_unknown_holder_release(CheckpointChange::InvalidScope);
+}
+
+#[derive(Clone, Copy)]
+enum CheckpointChange {
+    Separate,
+    RestoredFile,
+    InFolder,
+    InvalidScope,
+}
+
+fn check_unknown_holder_release(change: CheckpointChange) {
+    let repository = initialized_repository();
+    let root = repository.path();
+    let parent = tempdir().expect("create the worktree parent");
+    let holder = parent.path().join("holder");
+    let other = parent.path().join("other");
+    GIT.add_worktree_without_hooks(root, &holder, "holder", "HEAD");
+    GIT.add_worktree_without_hooks(root, &other, "other", "HEAD");
+    let scope = if matches!(change, CheckpointChange::InFolder) {
+        "tree:held"
+    } else {
+        "file:held"
+    };
+    let foreign = reservation_id(&run_berth(
+        &holder,
+        &["claim", scope, "--run", FIRST_RUN, "--json"],
+    ));
+    let id = reservation_id(&run_berth(
+        &other,
+        &["claim", "file:other", "--run", SECOND_RUN, "--json"],
+    ));
+
+    // `GIT.run_without_hooks` disables the hooks so the fixture commits do not change the
+    // reservations.
+    fs::write(other.join("other"), "own work\n").expect("write the separate file");
+    match change {
+        CheckpointChange::Separate => {},
+        CheckpointChange::RestoredFile => {
+            fs::write(other.join("held"), "shared\n").expect("write the reserved file");
+        },
+        CheckpointChange::InFolder => {
+            fs::create_dir(other.join("held")).expect("create the reserved folder");
+            fs::write(other.join("held/child"), "shared\n").expect("write the child");
+        },
+        CheckpointChange::InvalidScope => {
+            fs::write(other.join(r"bad\name"), "invalid scope\n").expect("write the Git path");
+        },
+    }
+    GIT.run_without_hooks(&other, ["add", "-A"]);
+    GIT.run_without_hooks(&other, ["commit", "--quiet", "-m", "record the work"]);
+    if matches!(
+        change,
+        CheckpointChange::RestoredFile | CheckpointChange::InvalidScope
+    ) {
+        let path = if matches!(change, CheckpointChange::RestoredFile) {
+            "held"
+        } else {
+            r"bad\name"
+        };
+        fs::remove_file(other.join(path)).expect("restore the original tree entry");
+        GIT.run_without_hooks(&other, ["commit", "-am", "restore the path"]);
+    }
+
+    let admin = linked_worktree_administrative_directory(&holder);
+    fs::write(admin.join(WORKTREE_ID_FILE_NAME), "invalid")
+        .expect("invalidate the holder identity");
+    let board = run_berth(root, &["board", "--json"]);
+    assert_success(&board);
+    assert_eq!(
+        board_reservation_snapshot(&json_output(&board)["payload"]["data"], &foreign)["holder"]["liveness"],
+        "unknown"
+    );
+    let journal = root.join(JOURNAL_PATH);
+    let before = fs::read(&journal).expect("read the journal before release");
+    let release = run_berth(&other, &["release", &id, "--json"]);
+    let response = json_output(&release);
+    if matches!(change, CheckpointChange::Separate) {
+        assert_success(&release);
+        assert_eq!(response["payload"]["data"]["status"], "checkpointed");
+    } else {
+        assert_eq!(release.status.code(), Some(5), "{response}");
+        let message = response["message"].as_str().expect("read the refusal");
+        assert!(message.contains(&format!("(holder of reservation {foreign}) for reservation {id}: cannot verify the worktree identity")), "{message}");
+        assert_eq!(
+            fs::read(journal).expect("read the journal after release"),
+            before
+        );
+    }
 }
 
 #[test]
@@ -2560,6 +2898,123 @@ fn remove_clean_holder(root: &Path) -> AbsentHolderHistory {
 }
 
 #[test]
+fn release_refuses_a_checkout_without_its_git_file() {
+    check_checkout_release(CheckoutFault::MissingGitFile);
+}
+
+#[test]
+fn release_refuses_an_inaccessible_checkout() {
+    check_checkout_release(CheckoutFault::InaccessibleParent);
+}
+
+fn check_checkout_release(fault: CheckoutFault) {
+    let repository = CLEAN_MERGED_HOLDER.instantiate();
+    let root = repository.path();
+    let history = remove_clean_holder(root);
+    assert_success(&run_berth(root, &["board", "--json"]));
+    let journal = root.join(JOURNAL_PATH);
+    let before = fs::read(&journal).expect("read the journal");
+    let release = fault.check_refusal(root, || {
+        run_berth(root, &["release", &history.reservation_id, "--json"])
+    });
+    assert_eq!(release.status.code(), Some(5));
+    assert_eq!(fs::read(journal).expect("read the journal"), before);
+}
+
+#[test]
+fn release_ignores_a_prunable_registration_without_identity() {
+    check_prunable_release(PrunableIdentity::Missing);
+}
+
+#[test]
+fn release_ignores_a_prunable_registration_with_another_identity() {
+    check_prunable_release(PrunableIdentity::Different);
+}
+
+#[test]
+fn release_refuses_a_prunable_registration_with_an_invalid_identity() {
+    check_prunable_release(PrunableIdentity::Invalid);
+}
+
+#[test]
+fn release_refuses_a_prunable_holder_identity() {
+    check_prunable_release(PrunableIdentity::Holder);
+}
+
+fn check_prunable_release(identity: PrunableIdentity) {
+    let repository = CLEAN_MERGED_HOLDER.instantiate();
+    let root = repository.path();
+    let history: AbsentHolderHistory = recorded_history::read(root);
+    let holder = worktree_identity_and_marker_run(&history.holder).0;
+    let history = remove_clean_holder(root);
+    let parent = tempdir().expect("create the worktree parent");
+    // Record the removal before we compare the journal across the release command.
+    assert_success(&run_berth(root, &["board", "--json"]));
+    leave_registration(root, &parent.path().join("gone"), identity, &holder);
+    let journal = root.join(JOURNAL_PATH);
+    let before = fs::read(&journal).expect("read the journal");
+    let release = run_berth(root, &["release", &history.reservation_id, "--json"]);
+    match identity {
+        PrunableIdentity::Missing | PrunableIdentity::Different => {
+            assert_success(&release);
+            assert_eq!(json_output(&release)["status"], "integrated");
+        },
+        PrunableIdentity::Invalid | PrunableIdentity::Holder => {
+            assert_eq!(release.status.code(), Some(5));
+            let response = json_output(&release);
+            let message = response["message"].as_str().expect("read the refusal");
+            identity.assert_reason(message);
+            if matches!(identity, PrunableIdentity::Invalid) {
+                check_registration_errors(root, parent.path(), &history.reservation_id, &holder);
+            }
+            assert!(!message.contains("cargo-berth board"), "{message}");
+            assert_eq!(fs::read(journal).expect("read the journal"), before);
+        },
+    }
+}
+
+fn check_registration_errors(root: &Path, parent: &Path, reservation: &str, holder: &str) {
+    leave_registration(
+        root,
+        &parent.join("second"),
+        PrunableIdentity::Invalid,
+        holder,
+    );
+    let registrations = root.join(".git/worktrees");
+    let broken = registrations.join("broken");
+    fs::create_dir(&broken).expect("create a registration without gitdir");
+    let retry = run_berth(root, &["release", reservation, "--json"]);
+    assert_eq!(retry.status.code(), Some(5));
+    let response = json_output(&retry);
+    let message = response["message"].as_str().expect("read the refusal");
+    for name in ["gone", "second"] {
+        let admin = registrations.join(name);
+        let checkout = parent.join(name);
+        assert!(
+            message.contains(&format!(
+                "{} (worktree {}): cannot read the cargo-berth identity",
+                admin.display(),
+                checkout.display()
+            )),
+            "{message}"
+        );
+    }
+    assert_eq!(
+        message.matches(&broken.display().to_string()).count(),
+        1,
+        "{message}"
+    );
+    assert!(
+        message.contains(&broken.join("gitdir").display().to_string()),
+        "{message}"
+    );
+    assert!(
+        message.contains("read the linked worktree registration"),
+        "{message}"
+    );
+}
+
+#[test]
 fn release_ignores_a_detached_build_among_153_registrations() {
     let repository = CLEAN_MERGED_HOLDER.instantiate();
     let root = repository.path();
@@ -2588,7 +3043,7 @@ fn release_ignores_a_detached_build_among_153_registrations() {
         fs::write(admin.join("HEAD"), format!("{}\n", history.work_head)).expect("detach HEAD");
         if index != 3 {
             fs::write(
-                admin.join("cargo-berth-worktree-id"),
+                admin.join(WORKTREE_ID_FILE_NAME),
                 format!("00000000-0000-7000-8000-{index:012}"),
             )
             .expect("write the identity");
@@ -2609,7 +3064,7 @@ fn release_names_the_replacement_checkout_and_recorded_holder() {
     GIT.add_worktree_without_hooks(root, &history.holder, "replacement", "HEAD");
     let admin = linked_worktree_administrative_directory(&history.holder);
     let replacement = "00000000-0000-7000-8000-000000000123";
-    fs::write(admin.join("cargo-berth-worktree-id"), replacement).expect("write the identity");
+    fs::write(admin.join(WORKTREE_ID_FILE_NAME), replacement).expect("write the identity");
 
     let release = run_berth(root, &["release", &history.reservation_id, "--json"]);
     assert_eq!(release.status.code(), Some(5));
@@ -2648,6 +3103,16 @@ fn release_blocks_a_missing_identity_at_the_holder_path() {
         message.contains(&history.holder.display().to_string()),
         "{message}"
     );
+
+    fs::remove_dir_all(&history.holder).expect("leave the registration without a checkout");
+    let release = run_berth(root, &["release", &history.reservation_id, "--json"]);
+    assert_eq!(release.status.code(), Some(5));
+    let response = json_output(&release);
+    let message = response["message"].as_str().expect("read the refusal");
+    assert!(
+        message.contains("no cargo-berth identity at the recorded holder path"),
+        "{message}"
+    );
 }
 
 #[test]
@@ -2673,6 +3138,18 @@ fn release_blocks_a_missing_identity_on_the_holder_branch() {
     let message = envelope["message"].as_str().expect("release message");
     assert!(message.contains("no cargo-berth identity"), "{message}");
     assert!(message.contains("refs/heads/absent-holder"), "{message}");
+
+    fs::remove_dir_all(&replacement).expect("leave the registration without a checkout");
+    let release = run_berth(root, &["release", &history.reservation_id, "--json"]);
+    assert_eq!(release.status.code(), Some(5));
+    let response = json_output(&release);
+    let message = response["message"].as_str().expect("read the refusal");
+    assert!(
+        message.contains(
+            "no cargo-berth identity on the recorded holder branch refs/heads/absent-holder"
+        ),
+        "{message}"
+    );
 }
 
 #[test]
@@ -2695,7 +3172,7 @@ fn release_names_each_registration_that_blocks_proof_of_holder_absence() {
     GIT.add_worktree_without_hooks(root, &invalid, "invalid", "HEAD");
     let missing_admin = linked_worktree_administrative_directory(&missing);
     let invalid_admin = linked_worktree_administrative_directory(&invalid);
-    fs::write(invalid_admin.join("cargo-berth-worktree-id"), "invalid")
+    fs::write(invalid_admin.join(WORKTREE_ID_FILE_NAME), "invalid")
         .expect("write an invalid identity");
 
     let release = run_berth(root, &["release", &history.reservation_id, "--json"]);
@@ -2726,7 +3203,7 @@ fn release_names_each_registration_that_blocks_proof_of_holder_absence() {
     );
     assert!(message.contains("cargo-berth board"), "{message}");
     assert_success(&run_berth(&missing, &["board", "--json"]));
-    assert!(missing_admin.join("cargo-berth-worktree-id").is_file());
+    assert!(missing_admin.join(WORKTREE_ID_FILE_NAME).is_file());
 }
 
 #[test]

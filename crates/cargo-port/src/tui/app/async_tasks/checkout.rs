@@ -24,7 +24,6 @@ use crate::project::LocalGitState;
 use crate::project::ProjectPrData;
 use crate::project::ProjectPrUnavailable;
 use crate::project::PullRequestInfoAccess;
-use crate::project::PullRequestObservationTime;
 use crate::project::PullRequestUnavailableReason;
 use crate::project::RepoInfo;
 use crate::project::RepositoryProbe;
@@ -124,16 +123,13 @@ impl App {
                 }
                 data.pr_data = match pull_request_fetch {
                     Some(Ok(project_pr_info)) => ProjectPrData::Loaded(project_pr_info),
-                    Some(Err(reason)) => ProjectPrData::Unavailable(ProjectPrUnavailable {
-                        reason,
+                    Some(Err(reason)) => {
+                        ProjectPrData::Unavailable(ProjectPrUnavailable::new(reason, stale))
+                    },
+                    None => ProjectPrData::Unavailable(ProjectPrUnavailable::new(
+                        PullRequestUnavailableReason::Network,
                         stale,
-                        fetched_at: PullRequestObservationTime::Unrecorded,
-                    }),
-                    None => ProjectPrData::Unavailable(ProjectPrUnavailable {
-                        reason: PullRequestUnavailableReason::Network,
-                        stale,
-                        fetched_at: PullRequestObservationTime::Unrecorded,
-                    }),
+                    )),
                 };
                 scan::store_cached_repo_data(&repo_cache, &owner_repo, data.clone());
             }

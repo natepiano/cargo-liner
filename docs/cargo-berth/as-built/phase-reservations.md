@@ -134,7 +134,7 @@ An ownership refusal reports any path findings from the scope proof together wit
 | --- | --- |
 | `Live`, `Unavailable` | the head that Git reports for the checkout; no head refuses |
 | `OrphanCandidate`, `Orphaned` | `recorded_claim_tip`: the head of the last successful merge extent observation (`MergeExtent::last_observed_key`), else the claim start |
-| `Unknown` | `recorded_claim_tip` if Git proves the exact registration was replaced. Release refuses without that proof. |
+| `Unknown` | `recorded_claim_tip` if Git proves the exact registration was replaced. Without that proof, the first checkpoint can proceed if no unlanded commit touches the holder's reserved files or folders. An overlap or a failed path check still causes refusal. |
 
 A claim without a checkout adds no commits, so its recorded tip is its last work. A claim start as tip has no work in the range.
 

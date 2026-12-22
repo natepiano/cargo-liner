@@ -1,15 +1,15 @@
 use std::path::Path;
 
+use super::discovery::WorktreeHealth;
 use crate::lint::LintStatus;
 use crate::project::ProjectFields;
 use crate::project::cargo::Package;
 use crate::project::cargo::RustProject;
 use crate::project::cargo::VendoredPackage;
 use crate::project::cargo::Workspace;
-use crate::project::info::Visibility;
-use crate::project::info::WorktreeHealth;
 use crate::project::paths::AbsolutePath;
 use crate::project::paths::DisplayPath;
+use crate::project::status::Visibility;
 
 /// A worktree group: primary checkout + linked worktree checkouts.
 ///

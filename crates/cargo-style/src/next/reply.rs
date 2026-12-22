@@ -76,6 +76,7 @@ pub(super) enum NextOutcome {
         families: Vec<FamilyReason>,
     },
     Selected {
+        count:  usize,
         ticket: Box<SelectedTicket>,
     },
 }
@@ -267,6 +268,7 @@ pub(super) struct NewTicket {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(super) enum Note {
     RankWait {
+        family:        Family,
         path:          String,
         higher_family: Family,
     },

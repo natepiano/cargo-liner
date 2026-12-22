@@ -797,6 +797,12 @@ impl ForeignCheckpointComparison<'_> {
             {
                 (recorded_claim_tip(claim), vec![self.history.target])
             },
+            (WorktreeLiveness::Unknown, _)
+                if matches!(self.checkpoint_range, CheckpointRange::First(_))
+                    && self.prove_no_reserved_path_changed(claim).is_ok() =>
+            {
+                return Ok(None);
+            },
             (WorktreeLiveness::Live | WorktreeLiveness::Unavailable, WorktreeHead::Unavailable)
             | (WorktreeLiveness::Unknown, _) => {
                 let diagnostic = if observed.liveness == WorktreeLiveness::Unknown {
@@ -832,6 +838,30 @@ impl ForeignCheckpointComparison<'_> {
             return Ok(None);
         }
         Ok(intersection)
+    }
+
+    /// Check each unlanded commit, including changes that a later commit restores.
+    /// Exclude commits that `self.history.tips()` can reach.
+    /// An overlap or a read error keeps the `CheckpointEvidenceStep::HolderHead` refusal.
+    fn prove_no_reserved_path_changed(&self, claim: &Reservation) -> Result<(), CheckpointRefusal> {
+        let path_case = read_checkpoint_path_case(self.repository)?;
+        git::unlanded_commit_paths_fit(
+            self.repository.repository_root(),
+            self.range.start,
+            self.range.tip,
+            &self.history.tips(),
+            |path| {
+                let scope = file_scope(path)?;
+                Ok(if overlaps_scope(claim, &scope, path_case) {
+                    CheckpointPathOwnership::ProtectedByOtherWork {
+                        path:           scope.path,
+                        reservation_id: claim.id(),
+                    }
+                } else {
+                    CheckpointPathOwnership::Owned
+                })
+            },
+        )
     }
 }
 

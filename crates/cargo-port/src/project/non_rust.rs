@@ -4,15 +4,15 @@ use std::path::Path;
 
 use super::git;
 use super::git::CheckoutInfo;
+use super::git::WorktreeHealth;
 use super::git::WorktreeStatus;
-use super::info::Visibility;
-use super::info::WorktreeHealth;
 use super::nodes::ProjectFields;
 use super::nodes::ProjectInfo;
 use super::paths;
 use super::paths::AbsolutePath;
 use super::paths::DisplayPath;
 use super::paths::RootDirectoryName;
+use super::status::Visibility;
 
 /// A non-Rust project (git repo without `Cargo.toml`).
 /// Derefs to `ProjectInfo` for uniform metadata access.

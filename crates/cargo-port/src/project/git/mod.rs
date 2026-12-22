@@ -37,6 +37,7 @@ pub(crate) use discovery::CommonGitDirectory;
 pub(crate) use discovery::GitRepoPresence;
 pub(crate) use discovery::GitRepositoryRoot;
 pub(crate) use discovery::PrimaryWorktreeIdentity;
+pub(crate) use discovery::WorktreeHealth;
 pub(crate) use discovery::WorktreeStatus;
 pub(crate) use discovery::get_worktree_health;
 pub(crate) use discovery::get_worktree_status;
