@@ -9,6 +9,9 @@ use serde_json::json;
 
 use super::DeclarationAnswer;
 use super::DeclarationOutcome;
+use super::built::BuiltRename;
+use super::built::BuiltScope;
+use crate::declarations::ImportPosition;
 use crate::finding_anchor::FindingAnchor;
 use crate::finding_source::CommitResolution;
 use crate::finding_source::FindingSource;
@@ -18,10 +21,7 @@ use crate::ledger_read::FindingFollow;
 use crate::ledger_read::HeldSite;
 use crate::site_ledger::InputScope;
 use crate::site_ledger::ReadScope;
-use super::built::BuiltScope;
-use super::built::BuiltRename;
 use crate::trait_identity::SitePosition;
-use crate::declarations::ImportPosition;
 
 #[derive(Default)]
 pub(crate) struct Dependencies {
@@ -225,7 +225,6 @@ pub(super) fn revision(commit: &str) {
 }
 
 pub(super) fn endpoints(reads: Dependencies, renames: &[BuiltRename]) -> Value {
-
     fn position(site: &SitePosition) -> Value {
         match site {
             SitePosition::Proved(ImportPosition::BlockScoped(index)) => json!(index),

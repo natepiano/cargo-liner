@@ -9,6 +9,7 @@ use std::sync::Once;
 
 use rusqlite::Connection;
 use rusqlite::OpenFlags;
+use rusqlite::functions::FunctionFlags;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
@@ -28,6 +29,7 @@ use super::test_files;
 use super::yield_couplings;
 use super::yield_path;
 use super::yield_path::PathYield;
+use super::yield_path::ProposalYield;
 use super::yields;
 use crate::applied_tickets::AppliedTickets;
 use crate::binding;
@@ -61,8 +63,6 @@ use crate::rule_snapshot::RuleSnapshot;
 use crate::stage_times;
 use crate::stage_times::Stage;
 use crate::tip_view;
-use super::yield_path::ProposalYield;
-use rusqlite::functions::FunctionFlags;
 
 /// The caller checks the finding and revision again after this repository read.
 #[derive(Deserialize)]
@@ -389,7 +389,6 @@ fn read_snapshot(
 // Expose only request data to the existing proof queries. Views store no rows.
 // All identifiers come from Evidence. The SQL never includes ledger values.
 fn proof_connection(groups: Vec<ProofRows>) -> Result<Connection, Box<dyn Error>> {
-
     let db = Connection::open_in_memory()?;
     let flags = FunctionFlags::SQLITE_UTF8
         | FunctionFlags::SQLITE_DETERMINISTIC

@@ -40,6 +40,7 @@ use crate::rename_applied;
 use crate::rename_applied::AppliedError;
 use crate::rename_applied::RenameApplied;
 use crate::same_declaration;
+use crate::same_declaration::AnchoredItem;
 use crate::same_declaration::Declaration;
 use crate::same_declaration::MatchingItems;
 use crate::same_declaration::MovedSite;
@@ -49,7 +50,6 @@ use crate::source_sites;
 use crate::tip_view::RepositoryTip;
 use crate::trait_identity::TraitRequirement;
 use crate::word_syntax;
-use crate::same_declaration::AnchoredItem;
 
 /// One finding whose declaration no destination gained.
 pub(super) struct Branches<'a, 's> {

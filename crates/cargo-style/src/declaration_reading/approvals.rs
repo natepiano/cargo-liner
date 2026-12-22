@@ -17,9 +17,9 @@ use serde::Serialize;
 use serde::de::MapAccess;
 use serde::de::Visitor;
 
+use super::refill;
 use crate::outside_reads;
 use crate::tip_view;
-use super::refill;
 
 /// The user's answer on one decision file.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]

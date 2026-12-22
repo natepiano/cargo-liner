@@ -10,6 +10,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
 
+use super::candidate;
 use super::listing::Observation;
 use crate::finding_source::CommitResolution;
 use crate::finding_source::FindingSource;
@@ -17,7 +18,6 @@ use crate::ledger_read::LedgerRevision;
 use crate::rename_admission;
 use crate::sites::Catalog;
 use crate::sites::SiteProjection;
-use super::candidate;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]

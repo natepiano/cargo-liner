@@ -5,6 +5,7 @@ use std::path::Path;
 
 use serde::Deserialize;
 use serde::Serialize;
+use serde_json::Value;
 
 use super::approvals::ApprovalSnapshot;
 use super::approvals::ReadAnswer;
@@ -19,6 +20,7 @@ use super::outcome::FilingEligibility;
 use super::outcome::FilingEvidence;
 use super::outcome::OutsideEvidence;
 use super::outcome::RemovedDeclaration;
+use super::refill;
 use crate::finding_anchor::FindingAnchor;
 use crate::finding_source::FindingSource;
 use crate::finding_source::FindingSourceFailure;
@@ -41,8 +43,6 @@ use crate::same_declaration::RelocationReader;
 use crate::same_declaration::SameDeclaration;
 use crate::tip_reads;
 use crate::tip_reads::CapturedReads;
-use super::refill;
-use serde_json::Value;
 
 /// One reply's approvals and built findings.
 pub(crate) struct DeclarationReader {
@@ -336,9 +336,8 @@ fn read_renames<'r>(
         return Ok(read);
     }
     let (declarations, _) = relocation.source_readers();
-    let (read, reads) = tip_reads::capture(|| {
-        refill::separate(|| built::read_renames(rows, source, declarations))
-    });
+    let (read, reads) =
+        tip_reads::capture(|| refill::separate(|| built::read_renames(rows, source, declarations)));
     let read = read.map_err(Stop::Built)?;
     Ok(&renames.get_or_init(|| (read, reads)).0)
 }

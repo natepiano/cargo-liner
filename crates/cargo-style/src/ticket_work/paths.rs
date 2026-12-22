@@ -13,10 +13,10 @@ use crate::finding_source::TreeBlobs;
 use crate::footprint::TicketReservation;
 use crate::ledger_read::FindingEdit;
 use crate::rename_classifiers::RenameClassifiers;
+use crate::request::NameWordClass;
 use crate::stage_times;
 use crate::stage_times::Stage;
 use crate::ticket;
-use crate::request::NameWordClass;
 
 #[derive(Deserialize)]
 pub(super) struct TicketPaths {
@@ -76,13 +76,10 @@ impl TicketPaths {
             },
             Selection::YieldFindings { ledger, id, named } => {
                 let request = json!({"operation":"yield_findings","id":id,"named":named});
-                return ticket::read_snapshot(
-                    &ledger,
-                    &self.repo,
-                    "yield-findings",
-                    request,
-                )
-                .map_err(|error| crate::error_chain(error.as_ref()).replace(['\r', '\n'], " "));
+                return ticket::read_snapshot(&ledger, &self.repo, "yield-findings", request)
+                    .map_err(|error| {
+                        crate::error_chain(error.as_ref()).replace(['\r', '\n'], " ")
+                    });
             },
             Selection::Split {
                 base,

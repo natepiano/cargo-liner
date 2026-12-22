@@ -1,5 +1,6 @@
 //! Read the item renames that findings name, and the endpoints of each built rename.
 
+use super::refill;
 use crate::constants::ITEM_HEAD_KEYWORDS;
 use crate::declaration_source::DeclarationFile;
 use crate::declaration_source::DeclarationSource;
@@ -20,7 +21,6 @@ use crate::tip_view;
 use crate::tokenizer;
 use crate::trait_identity::SitePosition;
 use crate::word_syntax;
-use super::refill;
 
 /// The path segment before a renamed name.
 #[derive(Clone, PartialEq, Eq)]

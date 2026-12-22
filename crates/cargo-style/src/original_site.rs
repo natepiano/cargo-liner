@@ -8,6 +8,7 @@ use serde::Serializer;
 use serde_json::Error as JsonError;
 
 use crate::constants::SITE_PROOF_BYTES;
+use crate::declaration_reading::refill;
 use crate::enclosing_items::UnreadableItems;
 use crate::finding_anchor::FindingAnchor;
 use crate::finding_anchor::NeedsJudgmentReason;
@@ -41,7 +42,6 @@ use crate::tip_view;
 use crate::tip_view::FingerprintSource;
 use crate::tip_view::MissingInput;
 use crate::tip_view::RepositoryTip;
-use crate::declaration_reading::refill;
 
 #[derive(Clone)]
 pub(crate) enum OriginalSite {

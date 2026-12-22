@@ -16,6 +16,7 @@ use super::lint_cleanup::Cleanup;
 use super::lint_records::Verification;
 use super::lint_supervision::Supervision;
 use super::paths::TicketPaths;
+use super::pipeline::Pipeline;
 use super::renames::ApprovedEdits;
 use super::renames::BindingEdits;
 use crate::coverage::TicketCoverage;
@@ -26,7 +27,6 @@ use crate::source_lines;
 use crate::ticket;
 use crate::ticket::ReaderRequirements;
 use crate::tip_view;
-use super::pipeline::Pipeline;
 
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]

@@ -3,8 +3,8 @@ use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::path::Path;
 
-use regex::Regex;
 use regex::Error;
+use regex::Regex;
 
 pub(super) trait Manifest: Sized {
     fn child(&self, key: &str) -> Option<&Self>;

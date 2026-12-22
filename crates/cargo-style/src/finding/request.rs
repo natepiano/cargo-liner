@@ -11,6 +11,7 @@ use std::path::PathBuf;
 
 use rusqlite::Connection;
 use serde::Serialize;
+use serde_json::Value;
 
 use super::constants::FINDING_LEDGER_FLAG;
 use super::constants::FINDING_REPO_FLAG;
@@ -33,6 +34,7 @@ use crate::declaration_reading::DeclarationFailure;
 use crate::declaration_reading::DeclarationInput;
 use crate::declaration_reading::DeclarationReader;
 use crate::declaration_reading::FilingEligibility;
+use crate::declaration_reading::refill;
 use crate::finding_anchor::FindingAnchor;
 use crate::finding_anchor::NeedsJudgmentReason;
 use crate::finding_source::CommitResolution;
@@ -75,8 +77,6 @@ use crate::same_declaration::RelocationReader;
 use crate::same_declaration::SameDeclaration;
 use crate::sites::CatalogFailure;
 use crate::stage_times;
-use serde_json::Value;
-use crate::declaration_reading::refill;
 
 /// The repository, ledger, and ordered IDs requested by `cargo style finding`.
 pub(crate) struct FindingRequest {

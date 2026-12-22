@@ -12,9 +12,9 @@ use serde_json::json;
 
 use super::edits;
 use super::yield_couplings;
+use super::yield_path;
 use super::yield_path::ProposalYield;
 use super::yield_path::Ticket;
-use super::yield_path;
 use super::yield_path::ticket;
 use crate::finding_source;
 use crate::finding_source::FindingSource;

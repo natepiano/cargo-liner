@@ -51,6 +51,8 @@ use super::ledger::Judgment;
 use super::ledger::PriorGeneration;
 use super::ledger::StyleBranch;
 use super::ledger::Verdict;
+use crate::binding::BindingProof;
+use crate::binding::ComparisonSource;
 use crate::finding_anchor::FindingAnchor;
 use crate::finding_source::CommitResolution;
 use crate::finding_source::FindingSource;
@@ -60,6 +62,9 @@ use crate::ledger_read;
 use crate::ledger_read::AnchorEvidence;
 use crate::ledger_read::HeldAnchor;
 use crate::ledger_read::LedgerRevision;
+use crate::rename_admission::BindingRename;
+use crate::rename_admission::MissingPolicyFlag;
+use crate::rename_admission::PolicyInput;
 use crate::rule_snapshot;
 use crate::rule_snapshot::PinComparison;
 use crate::rule_snapshot::RuleFamily;
@@ -71,16 +76,11 @@ use crate::sites::Rule;
 use crate::sites::RuleInputScope;
 use crate::sites::SiteProjection;
 use crate::sites::Tier;
+use crate::source_lines;
 use crate::stage_times;
 use crate::stage_times::Stage;
 use crate::tip_view::RepositoryTip;
 use crate::tokenizer;
-use crate::source_lines;
-use crate::rename_admission::PolicyInput;
-use crate::rename_admission::MissingPolicyFlag;
-use crate::rename_admission::BindingRename;
-use crate::binding::ComparisonSource;
-use crate::binding::BindingProof;
 
 #[derive(Deserialize)]
 pub(crate) struct TicketCoverage {

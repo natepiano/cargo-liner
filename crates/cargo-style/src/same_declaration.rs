@@ -8,6 +8,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use serde::Serializer;
 
+use crate::declaration_reading::refill;
 use crate::declaration_source::DeclarationFile;
 use crate::declaration_source::DeclarationSource;
 use crate::declaration_source::SourceLocation;
@@ -32,7 +33,6 @@ use crate::trait_identity::TraitIdentity;
 use crate::trait_identity::TraitReader;
 use crate::trait_identity::TraitRequirement;
 use crate::trait_identity::TraitSite;
-use crate::declaration_reading::refill;
 
 pub(crate) enum SameDeclaration {
     NotRead {

@@ -16,6 +16,7 @@ use super::build_marks::BuildInputs;
 use super::build_marks::Marks;
 use super::bulk;
 use super::reads;
+use super::reads::AppliedEdit;
 use super::recheck;
 use crate::blob_reader::BlobReader;
 use crate::coverage::NewerJudgment;
@@ -30,7 +31,6 @@ use crate::rename_applied;
 use crate::rule_snapshot;
 use crate::rule_snapshot::RuleSnapshot;
 use crate::sites::Catalog;
-use super::reads::AppliedEdit;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]

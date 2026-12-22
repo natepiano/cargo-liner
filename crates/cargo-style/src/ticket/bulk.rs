@@ -14,6 +14,7 @@ use serde_json::json;
 
 use super::edits::Disposition;
 use super::reads::LedgerChanged;
+use super::yield_path;
 use crate::binding::NameChangePolicy;
 use crate::binding::SingleNameChange;
 use crate::finding::FindingRequest;
@@ -21,7 +22,6 @@ use crate::finding_source::FindingSource;
 use crate::outside_reads;
 use crate::queue::proposal_header::ProposalHeader;
 use crate::rule_snapshot;
-use super::yield_path;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

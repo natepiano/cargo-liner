@@ -22,6 +22,7 @@ pub(crate) use self::statement_location::StatementLocation;
 pub(crate) use self::statement_location::StatementRefusal;
 use self::statement_location::StatementTokens;
 use crate::constants::DECLARATION_SOURCE_BYTES;
+use crate::declaration_reading::refill;
 use crate::declarations;
 use crate::declarations::DeclarationAt;
 use crate::declarations::DeclarationIndexAt;
@@ -43,7 +44,6 @@ use crate::source_lines::SourceLines;
 use crate::tip_reads::CapturedReads;
 use crate::tokenizer;
 use crate::tokenizer::Token;
-use crate::declaration_reading::refill;
 
 pub(crate) struct DeclarationSource {
     files:   RetainedReads<String, Rc<DeclarationFile>>,

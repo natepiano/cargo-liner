@@ -28,6 +28,7 @@ use crate::commit_ancestry::Ancestry;
 use crate::constants::PROOF_SOURCE_BYTES;
 use crate::constants::RAW_BLOB_BYTES;
 use crate::constants::TREE_BYTES;
+use crate::declaration_reading::refill;
 use crate::declarations;
 use crate::declarations::DeclarationOwner;
 use crate::declarations::DeclaredFile;
@@ -70,7 +71,6 @@ use crate::tip_view::WorkspaceReadFailure;
 use crate::tokenizer;
 use crate::tokenizer::Token;
 use crate::tree_changes::TreeChanges;
-use crate::declaration_reading::refill;
 
 enum FollowWords {
     Git,
