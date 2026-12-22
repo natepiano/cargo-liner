@@ -166,6 +166,7 @@ impl DeclarationReader {
             Ok(outcome) => outcome,
             Err(Stop::Unobserved(path)) => DeclarationOutcome::ApprovalUnobserved { path },
             Err(Stop::Source(failure)) => return Err(DeclarationFailure::Source(failure)),
+            Err(Stop::Outside(failure)) => return Err(DeclarationFailure::Outside(failure)),
             Err(Stop::Applied(failure)) => return Err(DeclarationFailure::Applied(failure)),
             Err(Stop::Built(BuiltFailure { id, path, source })) => {
                 return Err(DeclarationFailure::Built {
@@ -255,8 +256,7 @@ impl DeclarationReader {
                 declaration,
                 original,
             } => {
-                let proof =
-                    outside.prove_relocated(source, relocation, tip, &finding.anchor, original)?;
+                let mut evidence = OutsideRename::NotApplicable;
                 let read = original.read();
                 let outcome = (|| {
                     let Self {
@@ -279,9 +279,9 @@ impl DeclarationReader {
                         read,
                         tip_commit: tip,
                     };
-                    branches.outcome(original.item(), declaration, &proof)
+                    branches.outcome(original, declaration, outside, &mut evidence)
                 })();
-                return Ok((OutsideRename::Read(Box::new(proof)), outcome));
+                return Ok((evidence, outcome));
             },
         };
         let proof = outside.prove(
