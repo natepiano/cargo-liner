@@ -120,6 +120,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - If `release` cannot identify another holder, the first checkpoint can proceed when no unlanded commit touches that holder's reserved files or folders. An unreadable path still blocks the checkpoint (List 5922).
 
+- `hook post-tool-use` returns a JSON object for each completed foreground Bash call, also when it has nothing to report. That answer sets `berth.stop` to false and shows no line. The new field `berth.foreign_held_files` lists the changed files of the worktree that another unit protects. The hook omits the field if it cannot check protection. Background calls stay silent (List 5974).
+
+- Each release of a reservation sets `last_activity_at` to the time of the release, as `claim`, `renew` and `checkpoint` do (List 5974).
+
 - The Bash post hook saves the contents of dirty files after each call. The next call removes unchanged files from the comparison, so a Bash read does not claim or widen a reservation over them. Without a saved comparison, the hook uses the earlier drift comparison (List 5866).
 
 - `release` names an unavailable holder worktree and recommends object recovery only when Git confirms a missing object ID. When an absent holder lacks a clean recorded HEAD, `release` and `resolve --integrated-as` give recovery and retirement commands.

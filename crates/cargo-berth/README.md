@@ -105,9 +105,9 @@ The full verb set is:
 - `check`: ask whether proposed file paths collide with a foreign reservation.
 - `hook pre-tool-use`: read a raw Claude Code `PreToolUse` payload from standard
   input and emit the complete edit-authorization hook response.
-- `hook post-tool-use`: read a raw Claude Code `PostToolUse` payload from
-  standard input, run the drift comparison and any live incursion board that
-  answer needs, and emit the complete post-Bash hook response.
+- `hook post-tool-use` reads a Claude Code `PostToolUse` payload from standard input.
+  It returns one JSON object for each completed foreground Bash call.
+  A background launch produces no output.
 - `hook session-start`: read a raw Claude Code `SessionStart` payload from
   standard input, reconcile the repository once, and emit the complete session
   response.
@@ -155,15 +155,16 @@ berth is advisory: reservations and answers record intent, and nothing stops the
 write. Git merges remain the real conflict check.
 
 Two further harness events are answered by the engine, one process each.
-`cargo berth hook post-tool-use` reads a `PostToolUse` payload for a Bash call
-that has already finished, performs the drift comparison, and reads the live
-incursion board only when the drift answer depends on it. `cargo berth hook
-session-start` reads a `SessionStart` payload and reconciles the repository
-once. Neither can stop anything — the Bash call is already done, and a session
-start begins no work — so both always exit 0 and speak only through their
-response object, emitting nothing at all when the engine has nothing to raise.
-Both publish the text the engine rendered, word for word; neither reclassifies
-the facts beside it.
+`cargo berth hook post-tool-use` runs drift and reads the live incursion board only when drift needs it.
+The Codex shell hook reads `hookSpecificOutput.berth.stop` and `hookSpecificOutput.berth.foreign_held_files`.
+The list contains each dirty path that another unit protects, once, in sorted order relative to the repository root.
+An empty list means no other unit protects a dirty path.
+The hook omits the list if it cannot check protection.
+When the reader has no new lines, the response keeps `continue` true and sets `stop` to false.
+It omits `systemMessage` and `additionalContext`.
+
+`cargo berth hook session-start` reads a `SessionStart` payload and reconciles the repository once.
+It emits nothing when it has no message. Both hooks exit 0.
 
 `hook session-start` takes one deliberate position on identity that is worth
 stating outright. It takes its harness session identity from the payload alone: a
@@ -507,7 +508,7 @@ The meanings in this table are the executable's public contract:
 that is already finished and block nothing, so their whole answer is in the
 response object and never in the process status.
 
-Every JSON response has the common envelope fields `output_contract_version`,
+Each command envelope has the common fields `output_contract_version`,
 `verb`, `status`, `exit_code`, `reservations`, `blocked_by`, `message`, and
 `presentation`, followed by a typed `payload`. The payload variants are in
 [JSON and journal contract](https://github.com/natepiano/cargo-liner/blob/main/docs/cargo-berth/as-built/json-contract.md).

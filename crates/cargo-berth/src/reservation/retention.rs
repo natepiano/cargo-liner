@@ -667,7 +667,10 @@ impl ReservationFacts {
                 JournalOperation::Release {
                     reservation_id,
                     release,
-                } => self.apply_release(*reservation_id, release)?,
+                } => {
+                    // A pending settlement has no journal time yet.
+                    self.apply_release(*reservation_id, release)?;
+                },
                 _ => {},
             }
         }
@@ -694,6 +697,23 @@ impl ReservationFacts {
         self.conflicts(candidate, path_case, acting_worktree_id, |holder| {
             holder.actor.worktree != acting_worktree_id
         })
+    }
+
+    /// Check full protection before asking Git which paths the acting HEAD contains.
+    pub(crate) fn has_foreign_drift_overlap(
+        &self,
+        dirty: &ReservationScopeSet,
+        authorization: ResolvedEditAuthorization,
+        path_case: PathCase,
+    ) -> bool {
+        !self
+            .conflicts(dirty, path_case, authorization.worktree_id, |holder| {
+                holder.is_foreign_to_coordination_run_in_worktree(
+                    authorization.coordination_run_id,
+                    authorization.worktree_id,
+                )
+            })
+            .is_empty()
     }
 
     /// Build the subject's `DriftCoverageProbe` once, so every changed path it reports is
@@ -1501,11 +1521,20 @@ impl ReservationFacts {
             JournalOperation::Release {
                 reservation_id,
                 release,
-            } => self.apply_release(*reservation_id, release),
+            } => {
+                let reservation = self.apply_release(*reservation_id, release)?;
+                reservation.last_activity_at = event.recorded_at().clone();
+                Ok(())
+            },
             JournalOperation::IntegrateAbsentHolder {
                 reservation_id,
                 evidence,
-            } => self.apply_absent_holder_integration(*reservation_id, evidence),
+            } => {
+                let reservation =
+                    self.apply_absent_holder_integration(*reservation_id, evidence)?;
+                reservation.last_activity_at = event.recorded_at().clone();
+                Ok(())
+            },
             JournalOperation::ReplaceReleaseDisposition {
                 reservation_id,
                 superseded,
@@ -1883,7 +1912,7 @@ impl ReservationFacts {
         &mut self,
         reservation_id: ReservationId,
         release: &JournalRelease,
-    ) -> Result<(), ReservationReplayError> {
+    ) -> Result<&mut Reservation, ReservationReplayError> {
         let reservation = self.find_mut(reservation_id)?;
         let disposition = release.replay_disposition(reservation.source());
         if matches!(disposition, ReleaseDisposition::Integrated)
@@ -1924,14 +1953,15 @@ impl ReservationFacts {
                     })?;
             },
         }
-        reservation.advance_revision()
+        reservation.advance_revision()?;
+        Ok(reservation)
     }
 
     fn apply_absent_holder_integration(
         &mut self,
         reservation_id: ReservationId,
         evidence: &HolderIntegration,
-    ) -> Result<(), ReservationReplayError> {
+    ) -> Result<&mut Reservation, ReservationReplayError> {
         let reservation = self.find_mut(reservation_id)?;
         evidence.validate_replayed_head(reservation)?;
         reservation
@@ -1943,7 +1973,8 @@ impl ReservationFacts {
         reservation.absent_holder_integration = HolderIntegrationRecord::Verified(evidence.clone());
         reservation.integration_status = evidence.target.integration_status();
         reservation.retain_integration_proof()?;
-        reservation.advance_revision()
+        reservation.advance_revision()?;
+        Ok(reservation)
     }
 
     fn apply_evidence(
@@ -2709,6 +2740,92 @@ mod tests {
             integration.target.as_ref(),
             &TRUNK_OID.parse::<GitObjectId>()?
         );
+        Ok(())
+    }
+
+    fn assert_release_activity(kind: &str) -> Result<(), Box<dyn std::error::Error>> {
+        let claim = claim_event("presented")?;
+        let release = journal_event(
+            2,
+            &json!({
+                "op": "release",
+                "at": "2026-08-25T12:00:00.000Z",
+                "reservation_id": RESERVATION_ID,
+                "disposition": {"kind": kind, "evidence": "review complete"},
+                "source": "command",
+            }),
+        )?;
+        let released_at = release.recorded_at().clone();
+        let reservations = RetainedReservationSet::replay(&[claim, release])?;
+        let reservation = reservations.reservation(RESERVATION_ID.parse()?)?;
+        assert_eq!(reservation.last_activity_at, released_at);
+        Ok(())
+    }
+
+    #[test]
+    fn keep_work_records_release_activity() -> Result<(), Box<dyn std::error::Error>> {
+        assert_release_activity("kept_on_branch")
+    }
+
+    #[test]
+    fn abandon_records_release_activity() -> Result<(), Box<dyn std::error::Error>> {
+        assert_release_activity("abandoned")
+    }
+
+    #[test]
+    fn retire_orphan_records_release_activity() -> Result<(), Box<dyn std::error::Error>> {
+        assert_release_activity("retired_orphan")
+    }
+
+    #[test]
+    fn absent_holder_integration_records_release_activity() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let integration = journal_event(
+            2,
+            &json!({
+                "op": "integrate_absent_holder",
+                "at": "2026-08-25T12:00:00.000Z",
+                "reservation_id": RESERVATION_ID,
+                "evidence": {
+                    "work_head": PROTECTED_TIP,
+                    "target": PROTECTED_TIP,
+                    "reason": "holder_head_integrated",
+                },
+            }),
+        )?;
+        let integrated_at = integration.recorded_at().clone();
+        let reservations =
+            RetainedReservationSet::replay(&[claim_event("presented")?, integration])?;
+        let reservation = reservations.reservation(RESERVATION_ID.parse()?)?;
+        assert_eq!(reservation.last_activity_at, integrated_at);
+        Ok(())
+    }
+
+    #[test]
+    fn older_settled_checkpoint_keeps_its_saved_activity() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let claim = claim_event("presented")?;
+        let prior_activity = claim.recorded_at().clone();
+        let release = journal_event(
+            2,
+            &json!({
+                "op": "release",
+                "at": "2026-08-25T12:00:00.000Z",
+                "reservation_id": RESERVATION_ID,
+                "disposition": {"kind": "kept_on_branch", "evidence": "continue tomorrow"},
+            }),
+        )?;
+        let reservations = RetainedReservationSet::replay(&[claim, release])?;
+        let (_, settled) = reservations.checkpoint_parts();
+        let mut saved = serde_json::to_value(settled)?;
+        // Older writers saved the activity time before release.
+        saved[0][1]["last_activity_at"] = json!(prior_activity);
+        let restored: Vec<(usize, Reservation)> = serde_json::from_value(saved)?;
+        let [(_, reservation)] = restored.as_slice() else {
+            return Err("expected one settled reservation".into());
+        };
+        assert!(reservation.is_terminal());
+        assert_eq!(reservation.last_activity_at, prior_activity);
         Ok(())
     }
 
