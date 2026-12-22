@@ -99,10 +99,12 @@ pub unsafe extern "C" fn sqlite3_styleticket_init(
     api: *mut ffi::sqlite3_api_routines,
 ) -> c_int {
     // SAFETY: SQLite owns the three arguments. The initializer only registers functions.
-    unsafe { Connection::extension_init2(database, message, api, register) }
+    unsafe {
+        Connection::extension_init2(database, message, api, |connection| register(&connection))
+    }
 }
 
-fn register(connection: Connection) -> rusqlite::Result<bool> {
+fn register(connection: &Connection) -> rusqlite::Result<bool> {
     let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DIRECTONLY;
     connection
         .create_scalar_function("style_ticket_protocol", 0, flags, |_| Ok(store::PROTOCOL))?;

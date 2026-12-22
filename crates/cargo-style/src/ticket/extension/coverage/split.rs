@@ -63,7 +63,7 @@ impl Candidate {
     fn classify(
         &self,
         member: &str,
-        scope: &Option<BTreeSet<String>>,
+        scope: Option<&BTreeSet<String>>,
         unsynced: &BTreeSet<String>,
         skipped: &BTreeSet<String>,
         counts: &mut Partition,
@@ -85,10 +85,7 @@ impl Candidate {
             }
         } else if unsynced.contains(&self.path) {
             counts.changed += 1;
-        } else if scope
-            .as_ref()
-            .is_some_and(|members| !members.contains(member))
-        {
+        } else if scope.is_some_and(|members| !members.contains(member)) {
             counts.other += 1;
         } else if fact("waits")? && !fact("exempt")? {
             counts.structure += 1;
@@ -156,7 +153,7 @@ impl Decision {
                 for item in &candidates {
                     let member = schema::owner(&crates, &item.path);
                     if let Err(key) =
-                        item.classify(member, &scope, &unsynced, &skipped, &mut counts)
+                        item.classify(member, scope.as_ref(), &unsynced, &skipped, &mut counts)
                     {
                         requests.entry(key).or_default().push((&item.id, member));
                     }

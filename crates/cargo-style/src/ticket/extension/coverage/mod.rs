@@ -211,7 +211,7 @@ impl Membership {
                 } else {
                     file.as_str()
                 };
-                let scope = if tier == "B" && !path.ends_with(".rs") {
+                let scope = if tier == "B" && !path.as_bytes().ends_with(b".rs") {
                     "file"
                 } else {
                     schema::cell_scope(tier, &self.scope, path, owner)
