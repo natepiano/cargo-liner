@@ -14,8 +14,6 @@ use std::process::ExitCode;
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::bash_observation;
-use super::bash_observation::Outcome;
 use super::context_notice;
 use super::context_notice::HarnessContinuationStatement;
 use super::process_binding::HarnessSessionIdentityAvailability;
@@ -25,7 +23,6 @@ use super::told_record::HookReader;
 use super::told_record::UntoldDetail;
 use crate::cli::CliOutputFormat;
 use crate::coordination_identity::RecoveryCommandLine;
-use crate::drift;
 use crate::drift::DriftComparisonChoice;
 use crate::drift::DriftRequest;
 use crate::drift::DriftReservationSelection;
@@ -39,6 +36,7 @@ use crate::presentation;
 use crate::verb::board;
 use crate::verb::board::BoardDisplayOutcome;
 use crate::verb::board::BoardOutputSelection;
+use crate::verb::drift;
 
 const HOOK_EVENT_NAME: &str = "PostToolUse";
 const INVALID_PAYLOAD_SUMMARY: &str = "cargo-berth rejected an invalid PostToolUse payload.";
@@ -193,12 +191,7 @@ impl ObservedBashCall {
                 widening: PostCommitWideningSelection::SoleRunCandidate,
             },
         };
-        let output = match bash_observation::observe() {
-            Outcome::Changed(changes) => drift::execute_bash(request, &drift_recovery(), changes),
-            Outcome::Skipped => return Ok(PostToolUseAnswer::Silent),
-            Outcome::Unchanged => drift::check_bash(&drift_recovery()),
-        };
-        Ok(answer_for(&output).told_once_to(&reader))
+        Ok(answer_for(&drift::execute(request, &drift_recovery())).told_once_to(&reader))
     }
 }
 

@@ -262,41 +262,171 @@ A local symlink to an external directory can still require a reservation under i
 If that name contains `..`, `WorktreeRelativeEditName` returns `NamesNoWorktreeFile` and the hook allows the external edit.
 The hook refuses an `Unresolved` target.
 
-**`hook post-tool-use`** compares each completed foreground Bash call with the last fingerprint for that worktree.
-The engine saves one `cargo-berth-bash.json` file in each worktree's Git directory.
-The fingerprint includes HEAD, dirty tracked paths and untracked paths.
-The engine reuses each Git blob hash while the file size, modification time and inode stay the same.
-If the fingerprint is missing or unreadable, the hook saves a baseline and stays silent.
+**`hook post-tool-use`** reports a completed Bash call and exits with code 0.
+It runs drift and reads the live incursion board when the answer needs that evidence.
+A response keeps `continue` true.
+A front end reads `hookSpecificOutput.berth.stop` to decide whether to stop the run.
+Drift stops, replay stops, unverifiable incursions and invalid payloads set the field to true.
+An unavailable working directory gives a separate notice.
+SessionStart omits the `berth` field.
 
-Only new paths, removed paths and paths with changed content enter drift.
-A successful `check` marks the authorized paths for Claude edits, Codex patches and Codex shell writes.
-The next comparison refreshes those paths and excludes them from the Bash changes.
-The hook saves the new fingerprint even when drift blocks the write.
-When HEAD moves, the hook reads the worktree HEAD reflog once.
-It follows the entries from the current HEAD to the saved HEAD.
-It counts only entries that start with `commit:`, `commit (amend):` or `commit (initial):`.
-It checks each such commit's own paths and the changed paths that remain dirty.
-A missing or incomplete reflog gives no commit evidence.
-A pull, rebase, switch, reset or merge alone gives no commit evidence.
+The hook states each detail line once per reader.
+The payload identifies the reader by `session_id` and optional `agent_id`.
+The ledger file `hook-told-<FNV-1a of session_id NUL agent_id>.json` lists the lines that reader received.
+The hook sends the original summary with new lines only.
+It stays silent when no new lines remain or the ledger lock times out.
+SessionStart removes the main agent's record for that session and records older than seven days.
+The hook skips background launches with `tool_input.run_in_background` or a nonempty `tool_response.backgroundTaskId`.
 
-The reflog cannot identify the process that made a commit.
-Another process can commit in this worktree with hooks off between two Bash calls.
-The hook can attribute that commit to the caller.
+**Form C and dirty files**
 
-The engine reads HEAD again under the ledger lock before first touch or widening.
-If HEAD changed, the engine repeats the observation and keeps only original candidates that remain dirty.
-If HEAD changes again during the retry, the engine skips the claim.
-A checkout mover can run `read-tree -m -u` before `update-ref`.
-If both HEAD reads occur between these commands, the engine can claim the incoming files.
-The index looks the same after a real `git add`.
-This gap remains until the mover fix in List 5889 reaches main.
-The comparison can include other writes in the same worktree since the last foreground call.
-Background calls skip the comparison.
-A read checks the ledger and the session identity without changing reservations.
-The engine reports errors with `continue: true` and exits with status 0.
-The hook reports each standing alert once per session and agent.
-A widening selects the reservation only if the session owns it or already maps to its run.
-The worktree marker alone cannot select a reservation for the session.
+Drift keeps the commit comparisons from `f828a9c82`.
+For foreground Bash calls, the hook filters only the dirty paths.
+It locks `cargo-berth-bash.json` in the worktree's Git directory.
+The hook records a missing file, unknown content or a Git blob hash of the file contents or symbolic link target.
+A content read failure affects only that path.
+The hook reuses the hash when file type, size, inode, modification time and status change time (`ctime`) match.
+A change to `ctime` forces a new hash.
+The hook compares the file type and hash to distinguish a symbolic link from a regular file with identical bytes.
+A change to permissions or timestamps alone does not change readable content.
+
+`init` does not create a Bash baseline.
+The first successful foreground Bash call without a baseline saves one if storage permits.
+On a clean worktree with no new commits, it leaves reservations unchanged, with or without an active reservation.
+With new free dirty paths, it can widen an active reservation or create a first reservation when none exists.
+
+The hook starts with the dirty paths that `f828a9c82` selects.
+It keeps that selection if it cannot read a valid baseline or save the next baseline.
+This rule also applies when the lock is busy or serialization fails.
+
+With a valid comparison, the hook removes paths with unchanged content.
+A successful `check` records the run for each path.
+Only that run can use the exclusion while its active local reservation covers the path.
+Unknown content alone cannot exclude a path.
+The hook never adds a path because its contents changed.
+The cheap comparison keeps restored paths for incursion checks.
+A restored path cannot widen a reservation.
+For a first claim with a valid comparison, the hook checks that the files remain dirty.
+
+Direct drift and post-commit drift refresh an existing Bash baseline only when they publish the drift fingerprint.
+The hook discards the Bash baseline after a failed reconciliation, classification or first claim when it can access the file.
+The next Bash call can then retry the write.
+A hook widening selects a reservation only if the session owns it or maps to its run.
+
+**Review tests**
+
+| Case | Before each repair | After three reviews |
+|---|---|---|
+| XRev 1. Another run reads a file after direct drift | False claim | Correct |
+| XRev 2. First Bash write after initialization | Miss | Correct |
+| XRev 3. Restore a file that a foreign reservation protects | Miss | Correct |
+| XRev 4. Write a readable file and an unreadable file | Miss | Correct |
+| XRev2 1. Another run reads after a second edit to a dirty file | False claim | Correct |
+| XRev2 2. The engine refuses another run's post-commit drift before the writer's hook | Miss | Correct |
+| XRev2 3. A file has a modification time before the Unix epoch | Miss | Correct |
+| XRev2 4. A writer edits a path after the previous holder releases it | Miss | Correct |
+| XRev3 1. Retry a first claim after the reservation limit blocks it | Miss | Correct |
+| XRev3 2. Another run writes a path after a successful check | Miss | Correct |
+| XRev3 3. A regular file replaces a symbolic link with identical bytes | Miss | Correct |
+| XRev3 4. A writer restores the modification time after a change of equal length | Miss | Correct |
+
+**Missing or unusable baselines**
+
+The next Bash write claims the new file or widens the reservation in all 11 cases.
+These results match `f828a9c82`.
+
+| Case | Test suffix after `baseline_` |
+|---|---|
+| Upgrade | `existing_repository_after_upgrade` |
+| New worktree | `new_linked_worktree` |
+| Other worktree at initialization | `linked_worktree_present_at_init` |
+| Explicit claim | `first_write_after_explicit_claim` |
+| Drift with an active reservation | `first_write_after_direct_drift`, `first_write_after_post_commit_drift` |
+| Deletion | `deleted_after_observation` |
+| Invalid JSON | `truncated_json` |
+| Invalid path at initialization | `unrepresentable_path_at_init` |
+| Storage failure | `creation_fails`, `lock_is_busy` |
+| Ledger failure | `reconciliation_fails_before_write` |
+| Permission failure | `file_inaccessible` |
+
+**Original comparison**
+
+| Case | f828a9c82 | Form C |
+|---|---|---|
+| Another session reads existing edits without either fingerprint | False claim | False claim |
+| Pull | Correct | Correct |
+| Rebase | Correct | Correct |
+| Switch | Correct | Correct |
+| Hard reset | Correct | Correct |
+| Merge | Correct | Correct |
+| Another process advances HEAD | Correct | Correct |
+| R1.1 HEAD advances during lock wait | Not run | Not run |
+| R1.2 Message-only amend after fast-forward, hooks off | Correct | Correct |
+| R1.3 Two commits after target advances, hooks off | Miss | Miss |
+| R1.4 Repeated HEAD hides a caller commit, hooks off | Miss | Miss |
+| R1.5 Unborn HEAD becomes valid before acquisition | Not run | Correct |
+| R1.6 Retry preserves a caller commit, hooks off | Not run | Not run |
+| R2.1 Import with a commit-like reflog message | Correct | Correct |
+| R2.2 Incoming descendant after a foreign claim | Not run | Not run |
+| R2.3 Failed HEAD read permits acquisition | False claim | False claim |
+| R2.4 Failed validation permits a retry | Not run | Not run |
+| R2.5 Identical commits after reset, hooks off | Miss | Miss |
+| R2.6 Message-only amend of a caller commit, hooks off | Miss | Miss |
+| R3.2 Reader enters the committer’s reservation | Correct | Correct |
+| R3.3 Managed amend after fast-forward | False claim | False claim |
+| R3.4 Reader after an index lock | False claim | False claim |
+| R3.5 Reader after a mixed reset | False claim | False claim |
+| R3.6 Reader between index and ref publication | False claim | False claim |
+| R3.7 Failed validation followed by a journal change | Not run | Not run |
+| R3.8 Missing HEAD | False claim | False claim |
+| R3.8 Inaccessible fingerprint | Correct | Correct |
+| R3.9 Reflog lacks timestamp and zone | False claim | False claim |
+| R3.10 Retry uses a replacement baseline | Not run | Not run |
+| R3.11 Ledger read fails during observation | Correct | Correct |
+| Cherry-pick, hooks on | Miss | Miss |
+| Cherry-pick, hooks off | Miss | Miss |
+| Revert, hooks on | Miss | Miss |
+| Revert, hooks off | Miss | Miss |
+| Conflict resolution with `commit (merge)`, hooks off | Correct | Correct |
+
+All 12 review cases and all 11 baseline cases give the correct result in both versions.
+
+| Version and cases | Correct | False claim | Miss | No run | Total |
+|---|---:|---:|---:|---:|---:|
+| `f828a9c82` original | 12 | 8 | 8 | 7 | 35 |
+| Form C original | 13 | 8 | 8 | 6 | 35 |
+| `f828a9c82` all cases | 35 | 8 | 8 | 7 | 58 |
+| Form C all cases | 36 | 8 | 8 | 6 | 58 |
+
+**Known gaps**
+
+A read can inherit an edit from another process between observations.
+Without either fingerprint, the first read can widen a reservation for existing dirty files, as in `f828a9c82`.
+The reader receives no session mapping.
+This risk also applies after a failed reconciliation, classification or first claim.
+A separate test with a valid Bash baseline confirms that the same read leaves the reservation unchanged.
+The totals count only the original case without either fingerprint.
+The cheap comparison can miss a second edit to an already dirty file.
+
+The following rows retain the results from `f828a9c82`.
+
+| Result | Rows | Conditions |
+|---|---|---|
+| Miss | R1.3, R1.4 | Two commits after the target advances or a repeated HEAD with hooks off |
+| Miss | R2.5, R2.6 | Identical commits after reset or a message-only amend of a caller commit with hooks off |
+| Miss | Cherry-pick, revert | Git hooks on or off |
+| False claim | R2.3, R3.8 | Failed HEAD read or missing HEAD |
+| False claim | R3.3 | Managed amend after fast-forward |
+| False claim | R3.4, R3.5, R3.6 | Index lock, mixed reset or a read between index and ref publication |
+| False claim | R3.9 | Reflog record without a timestamp or zone |
+
+In the `claude` repository, commit `f1d8918096` (List 5889 part 2) makes each managed checkout move hold the Git index lock throughout the move.
+This closes the R3.4 and R3.6 window only for the main move, showrunner fast-forward and gate rollback, leaving it open for manual Git commands.
+
+All Form A finding tests compile.
+Form C has no HEAD validation or retry for R1.1, R2.4, R3.7 or R3.10.
+R1.6 and R2.2 finish before the required `diff-tree` pause.
+The suite keeps these timing tests and the related R3.1 test disabled.
 
 **`hook session-start`** always exits with code 0. It omits the continuation field. It reads `BoardModel::envelope_presentation` to distinguish an unconfigured repository from an unreadable ledger. Only `EngineAnswerOccasion::OpeningSession` selects `BoardReportRendering::SessionOverview` in `src/board/overview.rs`. Other occasions select `PayloadAlone`. After the notices, the overview counts entries in `Ready now`, `Waiting` and `Unresolved overlaps`. It lists instructions for reservations in the invoking worktree. It gives a reservation query and a jq filter for `cargo-berth board --json`. The hook adds each missing commit warning once, even after a second pass for a cover claim. If only warnings remain, the summary reads “cargo-berth reported on this session in its own words.” The hook stays silent when no notices, overview entries or warnings remain.
 
@@ -306,16 +436,7 @@ The worktree marker alone cannot select a reservation for the session.
 
 ### The installed front end
 
-The front end has three shell wrappers.
-
-- `berth_pre_edit.sh` checks an edit.
-- `berth_post_bash.sh` checks a completed Bash call.
-- `berth_session_start.sh` reports the session state.
-
-Each wrapper executes `cargo-berth hook <event>` if the binary is on `PATH`.
-If the binary is missing, the edit wrapper refuses the edit with exit status 2.
-The other wrappers print a static JSON notice and exit with status 0.
-The Codex shell hook still sends paths directly to `cargo-berth check`.
+The installed front end is three shell wrappers — `berth_pre_edit.sh`, `berth_post_bash.sh`, and `berth_session_start.sh` — and each decides exactly one thing: whether `cargo-berth` is on `PATH`. If it is, the wrapper `exec`s `cargo-berth hook <event>`, so stdout, stderr, and exit status pass through byte for byte and the response is identical to invoking the engine directly. The one policy each wrapper states alone is its binary-absent failure mode: pre-edit refuses with exit 2 and a stderr notice; the other two state the problem and exit 0, since neither can refuse what it reports on. Both of those notices are static JSON written with `printf` rather than composed through `jq`, so they hold when nothing else on the path does.
 
 `tests/fixtures/front_end_corpus.json` records what the three installed hooks printed for real engine responses, and `tests/front_end_corpus.rs` is an independent oracle over it: nothing there regenerates the fixture, relaxes a comparison, or drops an entry because nothing drives it any more. Every entry is either driven by a named test or carries the measured reason it cannot be, asserted as a partition rather than a count, and `MINIMUM_FROZEN_CORPUS_ENTRIES` (50) is a ratchet so a deletion cannot balance the partition back to green.
 
