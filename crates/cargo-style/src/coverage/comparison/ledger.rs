@@ -1,6 +1,7 @@
 //! Ask the host for Git facts in the order that a judgment needs them.
 use std::collections::HashMap;
 
+use rusqlite::Connection;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
@@ -10,7 +11,7 @@ use super::WriteError;
 type Entry = (String, String, String);
 type Row = (String, String);
 
-pub(super) fn decide(action: &str, request: &str) -> Result<Value, WriteError> {
+pub(super) fn decide(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     match action {
         "decide-rule-pin" => {
             let (pin, other, current, identities): (
@@ -86,21 +87,23 @@ pub(super) fn decide(action: &str, request: &str) -> Result<Value, WriteError> {
                 json!(new == old)
             })
         },
-        "decide-rule-removals" => {
-            let [rows]: [Vec<Row>; 1] = serde_json::from_str(request)?;
-            Ok(json!(
-                rows.iter()
-                    .filter(|row| row.1 == "removed")
-                    .map(|row| &row.0)
-                    .collect::<Vec<_>>()
-            ))
-        },
         "decide-rule-survivors" => {
             let (rows, checks, known): (
                 Vec<Row>,
                 Vec<(String, bool)>,
                 HashMap<String, HashMap<String, bool>>,
             ) = serde_json::from_str(request)?;
+            if checks.is_empty() {
+                let removals = rows
+                    .iter()
+                    .filter(|row| row.1 == "removed")
+                    .map(|row| &row.0)
+                    .collect::<Vec<_>>();
+                if !removals.is_empty() {
+                    return Ok(json!({"removals":removals}));
+                }
+                return Ok(json!({"retained":(0..rows.len()).collect::<Vec<_>>()}));
+            }
             let mut retained = Vec::new();
             for (i, (commit, verdict)) in rows.iter().enumerate() {
                 if verdict == "removed"
@@ -130,6 +133,15 @@ pub(super) fn decide(action: &str, request: &str) -> Result<Value, WriteError> {
         },
         "decide-rule-state" => {
             let [state]: [State; 1] = serde_json::from_str(request)?;
+            if state.rows.is_empty() {
+                let inactive: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM judgments j WHERE j.rule=? AND j.path=? AND j.verdict!='removed'
+                     AND NOT EXISTS (SELECT 1 FROM active_judgments active WHERE active.id=j.id))",
+                    [&state.rule, &state.path],
+                    |row| row.get(0),
+                )?;
+                return Ok(json!(["done", if inactive { "stale" } else { "open" }, ""]));
+            }
             Ok(state.evaluate())
         },
         _ => Err(WriteError::Refused("unknown rule operation".into())),
@@ -137,25 +149,43 @@ pub(super) fn decide(action: &str, request: &str) -> Result<Value, WriteError> {
 }
 
 #[derive(Deserialize)]
+struct Judgment {
+    verdict:     String,
+    policy:      String,
+    pin:         String,
+    scope:       String,
+    files:       bool,
+    fingerprint: String,
+    facts:       HashMap<String, Value>,
+}
+
+#[derive(Deserialize)]
 struct State {
-    rows:      Vec<Row>,
-    inactive:  bool,
-    path:      String,
-    directory: String,
-    tier:      String,
-    scope:     String,
-    facts:     Vec<HashMap<String, Value>>,
+    rows:        Vec<Judgment>,
+    filtered:    bool,
+    rule:        String,
+    pin:         String,
+    identity:    String,
+    path:        String,
+    directories: Vec<String>,
+    blob:        Value,
+    tier:        String,
+    scope:       String,
 }
 
 impl State {
     fn evaluate(&self) -> Value {
+        if !self.filtered && self.rows.iter().any(|row| row.verdict == "removed") {
+            return json!(["survivors", 0, ""]);
+        }
+        let directory = super::inventory::owner(&self.directories, &self.path);
         let scope = if self.tier == "D"
             && self.path.ends_with(".rs")
-            && self.path != self.directory
+            && self.path != directory
             && self.scope != "manifest"
         {
             "module"
-        } else if self.tier == "D" && self.scope == "file" && self.path == self.directory {
+        } else if self.tier == "D" && self.scope == "file" && self.path == directory {
             "crate"
         } else {
             &self.scope
@@ -163,13 +193,12 @@ impl State {
         let declared = self
             .rows
             .iter()
-            .find(|row| row.0 != "removed")
-            .map(|row| &row.1);
+            .find(|row| row.verdict != "removed")
+            .map(|row| &row.policy);
         let mut pending = "";
-        for (index, (verdict, policy)) in self.rows.iter().enumerate() {
-            let Some(facts) = self.facts.get(index) else {
-                return json!(["done", "open", ""]);
-            };
+        for (index, row) in self.rows.iter().enumerate() {
+            let verdict = &row.verdict;
+            let facts = &row.facts;
             let ask = |kind: &str| json!([kind, index, scope]);
             if verdict == "removed" {
                 if pending.is_empty() {
@@ -188,19 +217,36 @@ impl State {
                 }
                 continue;
             }
-            if Some(policy) != declared {
+            if Some(&row.policy) != declared {
                 continue;
             }
-            let Some(pin) = facts.get("pin") else {
-                return ask("pin");
-            };
-            if pin != true {
-                continue;
+            if row.pin == self.pin {
+                if self.identity.is_empty() {
+                    continue;
+                }
+            } else {
+                let Some(pin) = facts.get("pin") else {
+                    return ask("pin");
+                };
+                if pin != true {
+                    continue;
+                }
             }
+            let same_file = !row.files
+                && row.scope == "file"
+                && (row.policy == "file" || scope == "file")
+                && self.blob == row.fingerprint;
             let Some(ancestor) = facts.get("ancestor") else {
-                return ask("ancestor");
+                return ask(if same_file {
+                    "file_ancestor"
+                } else {
+                    "ancestor"
+                });
             };
             if ancestor == true {
+                if same_file {
+                    return json!(["done", "current", verdict]);
+                }
                 let Some(current) = facts.get("inputs") else {
                     return ask("inputs");
                 };
@@ -224,7 +270,7 @@ impl State {
         }
         let state = if !pending.is_empty() {
             "awaiting merge"
-        } else if declared.is_some() || self.inactive {
+        } else if declared.is_some() {
             "stale"
         } else {
             "open"

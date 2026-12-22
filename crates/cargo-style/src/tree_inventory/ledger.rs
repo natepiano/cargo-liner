@@ -13,7 +13,7 @@ use crate::paths::under;
 
 const CONFIG: [&str; 3] = [".claude/config/berth.toml", "rustfmt.toml", ".rustfmt.toml"];
 
-fn owner<'a>(dirs: &'a [String], path: &str) -> &'a str {
+pub(super) fn owner<'a>(dirs: &'a [String], path: &str) -> &'a str {
     dirs.iter()
         .find(|d| under(path, d))
         .map_or(".", String::as_str)
@@ -21,6 +21,15 @@ fn owner<'a>(dirs: &'a [String], path: &str) -> &'a str {
 
 pub(super) fn decide(action: &str, request: &str) -> Result<Value, WriteError> {
     match action {
+        "decide-rule-tree-owners" => {
+            let (dirs, paths): (Vec<String>, Vec<String>) = serde_json::from_str(request)?;
+            Ok(json!(
+                paths
+                    .iter()
+                    .map(|path| owner(&dirs, path))
+                    .collect::<Vec<_>>()
+            ))
+        },
         "decide-rule-tree-owner" => {
             let (dirs, path): (Vec<String>, String) = serde_json::from_str(request)?;
             Ok(json!(owner(&dirs, &path)))
