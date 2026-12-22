@@ -73,11 +73,13 @@ enum SharedRead {
     Seen(String),
     RunReferences(String),
     RequireSplitTable,
+    UnitReport,
 }
 
 pub(super) fn read(db: &Connection, request: &str) -> Result<Value, WriteError> {
     let [selection]: [SharedRead; 1] = serde_json::from_str(request)?;
     match selection {
+        SharedRead::UnitReport => unit_report(db),
         SharedRead::RunReferences(run) => run_references(db, &run),
         SharedRead::RequireSplitTable => {
             if !has_table(db, "refill_results")? {
@@ -320,4 +322,65 @@ fn run_references(db: &Connection, run: &str) -> Result<Value, WriteError> {
         sources.join(" UNION ALL ")
     );
     Ok(json!(strings(db, &sql, [format!("{run}/")])?))
+}
+
+fn report_rows(db: &Connection, sql: &str) -> Result<Value, WriteError> {
+    let mut statement = db.prepare(sql)?;
+    let mut rows = statement.query([])?;
+    let mut report = Vec::new();
+    while let Some(row) = rows.next()? {
+        report.push(serde_json::from_str::<Value>(&row.get::<_, String>(0)?)?);
+    }
+    Ok(Value::Array(report))
+}
+
+// Reports also read ledgers that predate split records and separate build times.
+fn unit_report(db: &Connection) -> Result<Value, WriteError> {
+    let mut report = json!({"tickets":[], "refills":[], "splits":[], "families":[]});
+    let tickets = has_table(db, "tickets")?;
+    if tickets {
+        report["tickets"] = report_rows(db,
+            "SELECT json_array(id,unit,kind,rule,crate,files,sites,rules,finding_ids,state)
+             FROM (SELECT *, row_number() OVER (PARTITION BY unit ORDER BY created_at,id) AS position
+                   FROM tickets WHERE state IN ('assigned','checkpointed'))
+             WHERE position=1 ORDER BY created_at,id")?;
+    }
+    if has_table(db, "refill_results")? {
+        report["refills"] = report_rows(
+            db,
+            "SELECT json_array(unit,at,outcome) FROM refill_results WHERE outcome!=''",
+        )?;
+        report["splits"] = report_rows(
+            db,
+            "SELECT json_array(unit,ready,changed,structure,other,split_at) FROM refill_results WHERE split_at!=''",
+        )?;
+    }
+    let columns = strings(
+        db,
+        "SELECT name FROM pragma_table_info('held_findings')",
+        [],
+    )?;
+    if columns.is_empty() {
+        return Ok(report);
+    }
+    if tickets {
+        report["families"] = report_rows(db, "SELECT json_array(id,family) FROM tickets")?;
+    }
+    let linked = columns.iter().any(|name| name == "build_ticket");
+    let ticket = if linked { "h.build_ticket" } else { "''" };
+    let built = if columns.iter().any(|name| name == "built_at") {
+        "h.built_at"
+    } else if linked && tickets {
+        "coalesce((SELECT updated_at FROM tickets WHERE id=h.build_ticket AND state='merged'),h.updated_at)"
+    } else {
+        "h.updated_at"
+    };
+    report["findings"] = report_rows(
+        db,
+        &format!(
+            "SELECT json_array(h.proposal,h.state,{ticket},{built},count(*)) FROM held_findings h
+         WHERE h.state IN ('built','filed') GROUP BY h.proposal,h.state,{ticket},{built}"
+        ),
+    )?;
+    Ok(report)
 }
