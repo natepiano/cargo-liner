@@ -17,6 +17,12 @@ use super::paths;
 use super::schema;
 use super::store::WriteError;
 
+mod split;
+
+pub(super) fn plan(input: &str) -> Result<Value, WriteError> {
+    serde_json::from_str::<split::Decision>(input)?.read()
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Request {

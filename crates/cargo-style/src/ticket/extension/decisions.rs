@@ -39,6 +39,7 @@ pub(super) fn decide(db: &Connection, action: &str, request: &str) -> Result<Val
             let [request]: [super::handoff::Request; 1] = serde_json::from_str(request)?;
             request.read(db)
         },
+        "decide-plan" => super::coverage::plan(request),
         "decide-coverage" => {
             let [request]: [super::coverage::Request; 1] = serde_json::from_str(request)?;
             request.read(db)
