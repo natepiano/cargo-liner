@@ -7,6 +7,7 @@ use std::ffi::OsStr;
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
+use std::io::ErrorKind;
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
@@ -177,6 +178,14 @@ enum WorktreeRegistrationState {
 }
 
 impl WorktreeRegistration {
+    fn confirm_checkout_removal(&self) -> Result<(), String> {
+        match self.root.symlink_metadata() {
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!("cannot check the checkout folder: {error}")),
+            Ok(_) => Err("the checkout path still exists".to_owned()),
+        }
+    }
+
     fn holder_presence(
         &self,
         lookup: impl FnOnce(&Path) -> Result<PathBuf, String>,
@@ -198,6 +207,14 @@ impl WorktreeRegistration {
                     },
                 };
                 let identity = if matches!(self.state, WorktreeRegistrationState::Prunable) {
+                    // Git also marks a registration as prunable when it cannot read the checkout's
+                    // .git file.
+                    if let Err(reason) = self.confirm_checkout_removal() {
+                        return ReservationHolderPresence::Unverifiable(format!(
+                            "{} (worktree {root}): {reason}.",
+                            directory.display()
+                        ));
+                    }
                     RegisteredWorktreeIdentity::prunable(&directory)
                 } else {
                     RegisteredWorktreeIdentity::Unavailable
@@ -693,6 +710,34 @@ mod tests {
     use super::registered_worktree_location;
     use crate::ids::WorktreeKind;
     use crate::ledger::WorktreeContext;
+
+    #[test]
+    fn duplicate_registrations_name_both_git_directories() {
+        let common = tempdir().expect("create the common Git directory");
+        let root = common.path().join("checkout");
+        let entries = common.path().join("worktrees");
+        let first = entries.join("first");
+        let second = entries.join("second");
+        for directory in [&first, &second] {
+            fs::create_dir_all(directory).expect("create the registration");
+            fs::write(
+                directory.join("gitdir"),
+                root.join(".git").as_os_str().as_encoded_bytes(),
+            )
+            .expect("record the same checkout");
+        }
+        let mut blockers = Vec::new();
+        let directories = super::git::registration_directory(common.path(), &mut blockers);
+        assert!(blockers.is_empty(), "{blockers:?}");
+        assert_eq!(
+            directories.lookup(common.path(), &root),
+            Err(format!(
+                "multiple Git directories: {}, {}",
+                first.display(),
+                second.display()
+            ))
+        );
+    }
 
     #[test]
     fn registry_failures_name_the_repository() {
