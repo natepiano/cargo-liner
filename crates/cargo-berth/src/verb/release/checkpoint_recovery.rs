@@ -58,14 +58,21 @@ impl CheckpointRecovery {
                 " The target is `{branch}`. Confirm that all changes in {tip} belong in this checkpoint."
             )
         };
-        text.push_str(" Use a clean worktree. Replace <new-branch> with an unused branch name. Stop if any command fails.");
+        text.push_str(" Run the commands in this worktree. It must have no uncommitted changes. Replace <new-branch> with an unused branch name. Stop if any command fails.");
+        if matches!(shared.plan, ReplayPlan::Split(_)) {
+            text.push_str(" Check for changes with `git status --short`. The `git restore` steps overwrite uncommitted changes, even in files that this commit does not change.");
+        }
         let mut steps = Vec::new();
         if let ReplayPlan::KeepOriginal(owner) = shared.plan {
+            let _ = write!(
+                text,
+                " Only the holder of reservation {owner} can approve and run step 1. Do not run it for another holder. Wait until step 1 succeeds before you start step 2."
+            );
             steps.push(format!(
-                "cargo-berth release {owner} --keep-work --why 'Keep the original commit'"
+                "Only if the holder of {owner} agrees, that holder runs `cargo-berth release {owner} --keep-work --why 'Keep the original commit'`."
             ));
         }
-        steps.push(format!("git switch -c <new-branch> {base}"));
+        steps.push(format!("`git switch -c <new-branch> {base}`"));
         if let ReplayPlan::Split(paths) = &shared.plan {
             let specs = paths
                 .iter()
@@ -74,16 +81,16 @@ impl CheckpointRecovery {
                 .join(" ");
             for selection in [specs.as_str(), ":/"] {
                 steps.push(format!(
-                    "git restore --source={tip} --staged --worktree -- {selection}"
+                    "`git restore --source={tip} --staged --worktree -- {selection}`"
                 ));
-                steps.push(format!("git commit -C {tip}"));
+                steps.push(format!("`git commit -C {tip}`"));
             }
         } else {
-            steps.push(format!("git cherry-pick -x {tip}"));
+            steps.push(format!("`git cherry-pick -x {tip}`"));
         }
-        steps.push(format!("cargo-berth release {id}"));
+        steps.push(format!("`cargo-berth release {id}`"));
         for (index, command) in steps.iter().enumerate() {
-            let _ = write!(text, "\n{}. `{command}`", index + 1);
+            let _ = write!(text, "\n{}. {command}", index + 1);
         }
         text
     }

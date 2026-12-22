@@ -5658,7 +5658,7 @@ mod merge_extent {
                     &["rev-parse", "HEAD^"],
                 );
                 let expected = format!(
-                    "{} The target is `main`. Separate the changes in {checkpoint} in claim order. Use a clean worktree. Replace <new-branch> with an unused branch name. Stop if any command fails.\n1. `git switch -c <new-branch> {base}`\n2. `git restore --source={checkpoint} --staged --worktree -- ':(top,literal)phase.rs'`\n3. `git commit -C {checkpoint}`\n4. `git restore --source={checkpoint} --staged --worktree -- :/`\n5. `git commit -C {checkpoint}`\n6. `cargo-berth release {id}`",
+                    "{} The target is `main`. Separate the changes in {checkpoint} in claim order. Run the commands in this worktree. It must have no uncommitted changes. Replace <new-branch> with an unused branch name. Stop if any command fails. Check for changes with `git status --short`. The `git restore` steps overwrite uncommitted changes, even in files that this commit does not change.\n1. `git switch -c <new-branch> {base}`\n2. `git restore --source={checkpoint} --staged --worktree -- ':(top,literal)phase.rs'`\n3. `git commit -C {checkpoint}`\n4. `git restore --source={checkpoint} --staged --worktree -- :/`\n5. `git commit -C {checkpoint}`\n6. `cargo-berth release {id}`",
                     ambiguous_release_message(&id, &[("plan.md", &checkpoint, Some(owner))])
                 );
                 assert_ambiguous_first_release(&repo, &id, &expected);
@@ -5906,6 +5906,9 @@ mod merge_extent {
                 return;
             }
         }
+        if matches!(starts, ClaimStarts::Different) || matches!(owner, SharedCommitOwner::Kept) {
+            assert_replay_message(owner, &earlier, &id, &tip, &base, message);
+        }
         run_checkpoint_steps(&repo, &holder, &id, message);
         let new_tip = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
         assert_ne!(new_tip, tip);
@@ -5963,43 +5966,84 @@ mod merge_extent {
         ));
     }
 
+    fn assert_replay_message(
+        owner: SharedCommitOwner,
+        earlier: &str,
+        id: &str,
+        tip: &str,
+        base: &str,
+        message: &str,
+    ) {
+        let guidance = format!(
+            "The target is `main`. Confirm that all changes in {tip} belong in this checkpoint. Run the commands in this worktree. It must have no uncommitted changes. Replace <new-branch> with an unused branch name. Stop if any command fails."
+        );
+        let expected = match owner {
+            SharedCommitOwner::Active => format!(
+                "{} {guidance} Only the holder of reservation {earlier} can approve and run step 1. Do not run it for another holder. Wait until step 1 succeeds before you start step 2.\n1. Only if the holder of {earlier} agrees, that holder runs `cargo-berth release {earlier} --keep-work --why 'Keep the original commit'`.\n2. `git switch -c <new-branch> {base}`\n3. `git cherry-pick -x {tip}`\n4. `cargo-berth release {id}`",
+                ambiguous_release_message(id, &[("earlier.rs", tip, Some(earlier))])
+            ),
+            SharedCommitOwner::Kept => format!(
+                "{} The checkpoint range shares unlanded commit {tip} with reservation {earlier}. {guidance}\n1. `git switch -c <new-branch> {base}`\n2. `git cherry-pick -x {tip}`\n3. `cargo-berth release {id}`",
+                ambiguous_release_message(id, &[])
+            ),
+        };
+        assert_eq!(message, expected);
+    }
+
     fn run_checkpoint_steps(repo: &IntegrationRepository, holder: &Path, id: &str, message: &str) {
+        let bin = Path::new(BERTH).parent().expect("cargo-berth directory");
+        let path = std::env::var_os("PATH").expect("fixture PATH");
+        let search = std::env::join_paths(
+            std::iter::once(bin.to_owned()).chain(std::env::split_paths(&path)),
+        )
+        .expect("include cargo-berth in PATH");
+        let split = message.contains("git restore");
         let mut steps = message.lines().skip(1).enumerate().peekable();
-        let mut checkpoint = Value::Null;
         while let Some((index, line)) = steps.next() {
-            let command = line
-                .strip_prefix(&format!("{}. `", index + 1))
-                .and_then(|text| text.strip_suffix('`'))
-                .expect("read the numbered command")
+            let step = line
+                .strip_prefix(&format!("{}. ", index + 1))
+                .expect("numbered step");
+            let command = step
+                .split('`')
+                .nth(1)
+                .expect("printed command")
                 .replace("<new-branch>", "rebuilt");
-            let mut parts = command.split('\'');
-            let mut words: Vec<_> = parts
-                .next()
-                .expect("read the command")
-                .split_whitespace()
-                .collect();
-            if let Some(reason) = parts.next() {
-                words.push(reason);
-                assert_eq!(parts.next(), Some(""));
-            }
-            let (program, args) = words.split_first().expect("read the executable");
-            if *program == "git" {
-                repo.git(holder, args);
+            let mut shell = berth_command("sh");
+            shell
+                .current_dir(holder)
+                .env("PATH", &search)
+                .env("CARGO_BERTH_RUN", FIRST_RUN);
+            if command.contains("--keep-work") {
+                assert_eq!(index, 0);
+                shell.env("CARGO_BERTH_SESSION_ID", "alpha");
             } else {
-                assert_eq!(*program, "cargo-berth");
-                let mut arguments = args.to_vec();
-                arguments.push("--json");
-                let output = berth(holder, &arguments, FIRST_RUN);
-                succeed(&output);
-                if steps.peek().is_none() {
-                    assert_eq!(args, &["release", id]);
-                    checkpoint = json(&output);
+                shell.env("CARGO_BERTH_SESSION_ID", "beta.phase-1");
+            }
+            if steps.peek().is_none() {
+                assert_eq!(command, format!("cargo-berth release {id}"));
+                if !split {
+                    let output = shell
+                        .args(["-c", &format!("{command} --json")])
+                        .output()
+                        .expect("release");
+                    succeed(&output);
+                    assert_eq!(
+                        json(&output)["payload"]["data"]["status"],
+                        "checkpointed",
+                        "{message}"
+                    );
+                    continue;
                 }
             }
+            let output = shell
+                .args(["-c", &command])
+                .output()
+                .expect("run the printed command");
+            succeed(&output);
         }
         assert_eq!(
-            checkpoint["payload"]["data"]["status"], "checkpointed",
-            "{message}"
+            recorded_checkpoint_tip(repo.root(), id),
+            repo.git_stdout(holder, &["rev-parse", "HEAD"])
         );
     }
 
@@ -6093,6 +6137,16 @@ mod merge_extent {
             .find(|entry| entry["check"] == "protected_by_other_work")
             .expect("protected path");
         assert_eq!(path["command"], format!("git show --stat {tip}"));
+        let protected = path["path"].as_str().expect("protected path");
+        assert!(
+            response["message"]
+                .as_str()
+                .expect("refusal")
+                .contains(&format!(
+                    " For {protected:?}, review ownership with `git show --stat {tip}`."
+                )),
+            "{response}"
+        );
         assert!(findings.iter().any(|entry| entry["check"] == "foreign_work"
             && entry["reservation_id"] == path["reservation_id"]));
     }

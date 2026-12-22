@@ -1105,6 +1105,7 @@ If cargo-berth cannot verify a holder’s identity, the first checkpoint checks 
 An overlap or a failed path check gives a holder HEAD refusal.
 The `message` names the holder’s reservation and the worktree.
 It gives the first overlapping path and commit or the path check error.
+The message ends with `cargo-berth release <id>` for the retry.
 This refusal adds no `checkpoint_ownership` findings.
 
 When no finding names an open owner, the steps use the branch that judges
@@ -1118,8 +1119,10 @@ An open owner that also protects a path gets a read-only
 `git show --stat <commit>` command for that path.
 For an open reservation, the message gives its ID and tip. It gives the unit if
 the claim records one. The tip can be later than the shared commit. The message
-tells the user to create a new branch from the releasing reservation's target
-with their own commits. It also gives the command to abandon the old claim.
+tells the user to create a new branch from the branch that judges the checkpoint.
+If the target is missing, this branch is the repository trunk.
+The user takes only their own commits to the new branch.
+The message also gives the command to abandon the old claim.
 
 ## The journal record
 
