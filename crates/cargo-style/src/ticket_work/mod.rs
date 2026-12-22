@@ -115,6 +115,8 @@ enum RequestError {
     MissingFinding(String),
     #[error("git status returned an incomplete path record")]
     Status,
+    #[error(transparent)]
+    Reader(#[from] crate::ticket::ReaderRefusal),
     #[error("{0}")]
     Format(String),
     #[error("cannot read formatting inputs")]
@@ -183,7 +185,7 @@ fn answer(argument: Option<&OsString>) -> Result<(), RequestError> {
         Request::Recover(input) => reply(&input.plan()),
         Request::RepositorySetup => setup::serve(input),
         Request::CheckedSetup { requirements } => {
-            requirements.check().map_err(RequestError::Format)?;
+            requirements.check()?;
             println!("ready");
             setup::serve(input)
         },
