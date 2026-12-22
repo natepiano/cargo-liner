@@ -68,8 +68,20 @@ fn record(db: &Connection, row: Judgment) -> Result<(), WriteError> {
     db.execute(
         &sql,
         params![
-            row.rule, row.blob, row.scope, row.fingerprint, row.path, row.commit, row.verdict,
-            row.detail, row.ticket, row.worker, row.recorded_at, row.declared, row.reads, row.generation,
+            row.rule,
+            row.blob,
+            row.scope,
+            row.fingerprint,
+            row.path,
+            row.commit,
+            row.verdict,
+            row.detail,
+            row.ticket,
+            row.worker,
+            row.recorded_at,
+            row.declared,
+            row.reads,
+            row.generation,
         ],
     )?;
     Ok(())
@@ -86,7 +98,14 @@ fn correct(db: &Connection, row: Correction) -> Result<(), WriteError> {
         "INSERT INTO held_cell_corrections
          (judgment_id,ticket,rule,path,old_outcome,new_outcome,finding_ids,corrected_at)
          VALUES (?,?,?,?,'clean','held',?,?)",
-        params![row.judgment, row.ticket, row.rule, row.path, row.identities, row.now],
+        params![
+            row.judgment,
+            row.ticket,
+            row.rule,
+            row.path,
+            row.identities,
+            row.now
+        ],
     )?;
     Ok(())
 }

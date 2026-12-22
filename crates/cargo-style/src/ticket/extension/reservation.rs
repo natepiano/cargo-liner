@@ -241,7 +241,8 @@ fn need(db: &Connection, identity: &str, path: &str) -> Result<Value, WriteError
     }
     let plan = if !blocked && matches!(state.as_deref(), Some("assigned" | "checkpointed")) {
         let mut plan: SavedPaths = serde_json::from_str(&saved(db, &ticket)?)?;
-        plan.paths.insert((path.to_owned(), "recorded need".to_owned()));
+        plan.paths
+            .insert((path.to_owned(), "recorded need".to_owned()));
         Some(plan)
     } else {
         None

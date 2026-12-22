@@ -107,7 +107,10 @@ fn follow_inputs(db: &Connection, request: &str) -> Result<Value, WriteError> {
 }
 
 fn word(name: &str) -> bool {
-    !name.is_empty() && name.chars().all(|character| character == '_' || character.is_alphanumeric())
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|character| character == '_' || character.is_alphanumeric())
 }
 
 fn inventory(patterns: &[String]) -> &'static str {
@@ -124,7 +127,9 @@ fn search_plan(request: &str) -> Result<Value, WriteError> {
         serde_json::from_str(request)?;
     let files = inventory(&patterns);
     if files == "custom" {
-        return Err(WriteError::Refused("unsupported ticket search patterns".into()));
+        return Err(WriteError::Refused(
+            "unsupported ticket search patterns".into(),
+        ));
     }
     let indexed = files != "markdown" && word(&name);
     let action = if cached {
@@ -150,7 +155,11 @@ fn domain_paths(request: &str) -> Result<Value, WriteError> {
             "rust" => path.ends_with(".rs"),
             "rust_and_markdown" => path.ends_with(".rs") || path.ends_with(".md"),
             "markdown" => path.ends_with(".md"),
-            _ => return Err(WriteError::Refused("unsupported ticket search patterns".into())),
+            _ => {
+                return Err(WriteError::Refused(
+                    "unsupported ticket search patterns".into(),
+                ));
+            },
         };
         if include {
             selected.insert(path);
@@ -163,16 +172,28 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
     match action {
         "decide-search-plan" => search_plan(request),
         "decide-search-domain" => {
-            let (patterns, locked, publishing, maintain, follow): (Vec<String>, bool, bool, bool, bool) =
-                serde_json::from_str(request)?;
+            let (patterns, locked, publishing, maintain, follow): (
+                Vec<String>,
+                bool,
+                bool,
+                bool,
+                bool,
+            ) = serde_json::from_str(request)?;
             let files = inventory(&patterns);
-            let snapshot = !locked && !publishing && !maintain && !follow && matches!(files, "rust" | "rust_and_markdown");
+            let snapshot = !locked
+                && !publishing
+                && !maintain
+                && !follow
+                && matches!(files, "rust" | "rust_and_markdown");
             Ok(json!([files, snapshot]))
         },
         "decide-search-paths" => domain_paths(request),
         "decide-search-matches" => {
-            let (paths, missing): (BTreeSet<String>, BTreeSet<String>) = serde_json::from_str(request)?;
-            if paths.is_empty() && let Some(blob) = missing.first() {
+            let (paths, missing): (BTreeSet<String>, BTreeSet<String>) =
+                serde_json::from_str(request)?;
+            if paths.is_empty()
+                && let Some(blob) = missing.first()
+            {
                 return Ok(json!([blob, paths]));
             }
             Ok(json!(["", paths]))
@@ -211,11 +232,18 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
             if objects.iter().any(|(_, available)| !available) {
                 return Ok(Value::Null);
             }
-            Ok(json!(objects.into_iter().map(|(id, _)| id).collect::<BTreeSet<_>>()))
+            Ok(json!(
+                objects
+                    .into_iter()
+                    .map(|(id, _)| id)
+                    .collect::<BTreeSet<_>>()
+            ))
         },
         "lookup-footprint-valid" => {
             let (available, approvals): (bool, Vec<[bool; 2]>) = serde_json::from_str(request)?;
-            Ok(json!(available && approvals.iter().all(|[old, new]| old == new)))
+            Ok(json!(
+                available && approvals.iter().all(|[old, new]| old == new)
+            ))
         },
         "lookup-footprint-edges" => edges(request),
         "lookup-footprint-paths" => {
@@ -255,9 +283,11 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
             };
             let proof = db
                 .query_row(
-                    &format!("SELECT {projection},f.objects,f.approvals FROM refill_findings f
+                    &format!(
+                        "SELECT {projection},f.objects,f.approvals FROM refill_findings f
                 JOIN refill_finding_results r ON r.digest=f.result
-                WHERE f.consumer_key=? AND f.input_identity=? AND f.dirty_version=0"),
+                WHERE f.consumer_key=? AND f.input_identity=? AND f.dirty_version=0"
+                    ),
                     key,
                     |row| Ok([row.get::<_, String>(0)?, row.get(1)?, row.get(2)?]),
                 )

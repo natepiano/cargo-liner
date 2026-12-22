@@ -1,6 +1,8 @@
 //! Choose a finding from the rows visible to the ticket writer.
 
+use std::collections::BTreeSet;
 use std::collections::HashMap;
+use std::collections::HashSet;
 
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
@@ -10,11 +12,9 @@ use serde_json::Value;
 use serde_json::json;
 
 use super::build_marks::Marks;
+use super::fold::Member;
 use super::store::WriteError;
 use super::store::WriteError::Refused;
-use super::fold::Member;
-use std::collections::HashSet;
-use std::collections::BTreeSet;
 
 pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value, WriteError> {
     match action {
@@ -836,9 +836,7 @@ fn decline_cells(db: &Connection, input: &str) -> Result<Value, WriteError> {
             json!({"retry":"the findings or their judgments changed while they were declined; rerun"}),
         );
     }
-    let mut seen = unknown
-        .into_iter()
-        .collect::<HashSet<_>>();
+    let mut seen = unknown.into_iter().collect::<HashSet<_>>();
     let mut query = db.prepare(NEWEST)?;
     let mut answers = Vec::new();
     let mut updates = Vec::new();
@@ -863,8 +861,7 @@ fn decline_cells(db: &Connection, input: &str) -> Result<Value, WriteError> {
 }
 
 fn decline(db: &Connection, input: &str) -> Result<Value, WriteError> {
-    let (ids, found): (Vec<String>, HashSet<String>) =
-        serde_json::from_str(input)?;
+    let (ids, found): (Vec<String>, HashSet<String>) = serde_json::from_str(input)?;
     if let Some(missing) = ids.iter().find(|id| !found.contains(*id)) {
         return Err(Refused(format!("unknown held finding {missing}")));
     }

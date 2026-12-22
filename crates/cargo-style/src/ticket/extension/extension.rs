@@ -34,10 +34,10 @@ mod history;
 mod judgment;
 #[path = "../../footprint/ledger_plan.rs"]
 mod ledger_plan;
-#[path = "../listing.rs"]
-mod listing;
 #[path = "../../facts/lines.rs"]
 mod lines;
+#[path = "../listing.rs"]
+mod listing;
 #[path = "../maintenance.rs"]
 mod maintenance;
 #[path = "../merge.rs"]
@@ -76,12 +76,12 @@ use std::ffi::c_char;
 use std::ffi::c_int;
 
 use gix_hash as hash;
+use lines::line_count;
 use rusqlite::Connection;
 use rusqlite::Error;
 use rusqlite::ffi;
 use rusqlite::functions::Context;
 use rusqlite::functions::FunctionFlags;
-use lines::line_count;
 use store::WriteError;
 
 /// SQLite calls this entry point when the adapter loads the extension.

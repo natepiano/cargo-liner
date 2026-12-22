@@ -1,19 +1,20 @@
 //! Select the ticket cell and its latest correction under the caller's lock.
 
+use std::collections::BTreeSet;
+use std::collections::HashSet;
+
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
 
+use super::create::TicketDraft;
 use super::paths;
 use super::schema::RuleCatalog;
 use super::schema::cell_scope;
 use super::store::WriteError;
 use super::store::WriteError::Refused;
-use super::create::TicketDraft;
-use std::collections::HashSet;
-use std::collections::BTreeSet;
 
 pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value, WriteError> {
     match action {
@@ -67,12 +68,8 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
             )));
         },
         "decide-record-proposal" => {
-            let (id, kind, files, yielded): (
-                String,
-                String,
-                Vec<String>,
-                HashSet<String>,
-            ) = serde_json::from_str(input)?;
+            let (id, kind, files, yielded): (String, String, Vec<String>, HashSet<String>) =
+                serde_json::from_str(input)?;
             if kind != "proposal" {
                 return Err(Refused(format!(
                     "{id}: cells are for proposal tickets only"
@@ -152,8 +149,7 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
             return Ok(json!(super::candidates::listed(&tier, has)));
         },
         "decide-record-draft" => {
-            let (draft, showrunner): (TicketDraft, bool) =
-                serde_json::from_str(input)?;
+            let (draft, showrunner): (TicketDraft, bool) = serde_json::from_str(input)?;
             return Ok(json!(draft.check_fields(
                 &serde_json::from_str::<Vec<String>>(&draft.files)?,
                 &serde_json::from_str::<Vec<String>>(&draft.rules)?,

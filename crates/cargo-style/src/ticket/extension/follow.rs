@@ -227,10 +227,10 @@ fn matches_claim(claim: &Value, outcome: &Value) -> Result<bool, WriteError> {
 
 #[derive(serde::Deserialize)]
 struct CachedView {
-    id: String,
-    key: String,
+    id:          String,
+    key:         String,
     fingerprint: String,
-    presence: Vec<bool>,
+    presence:    Vec<bool>,
 }
 
 fn cache(db: &Connection, request: &str) -> Result<Value, WriteError> {
@@ -267,11 +267,11 @@ fn cache(db: &Connection, request: &str) -> Result<Value, WriteError> {
 
 #[derive(serde::Deserialize)]
 struct Reuse {
-    id: String,
+    id:        String,
     available: bool,
     approvals: Vec<[bool; 2]>,
-    witness: bool,
-    inputs: [Value; 2],
+    witness:   bool,
+    inputs:    [Value; 2],
 }
 
 fn reuse(request: &str) -> Result<Value, WriteError> {

@@ -60,7 +60,8 @@ fn count_plan(db: &Connection, request: &str) -> Result<Value, WriteError> {
 pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     match action {
         "lookup-lint" => {
-            let (catalog, store, version, cells): (String, String, u64, Vec<LintCell>) = serde_json::from_str(request)?;
+            let (catalog, store, version, cells): (String, String, u64, Vec<LintCell>) =
+                serde_json::from_str(request)?;
             lint_misses(db, &catalog, &store, version, cells)
         },
         "lookup-versions" => Ok(json!(versions(db)?)),
@@ -290,13 +291,13 @@ fn finish(db: &Connection, domain: Domain) -> Result<(), WriteError> {
 
 #[derive(Deserialize)]
 struct Cell {
-    rule: String,
-    path: String,
-    tier: String,
+    rule:   String,
+    path:   String,
+    tier:   String,
     family: Value,
     #[serde(rename = "crate")]
-    owner: String,
-    state: String,
+    owner:  String,
+    state:  String,
 }
 
 impl Cell {
@@ -314,28 +315,45 @@ impl Cell {
 
 #[derive(Deserialize)]
 struct LockedCell {
-    scope: String,
-    blob: Value,
-    pin: String,
+    scope:    String,
+    blob:     Value,
+    pin:      String,
     judgment: String,
-    cell:    Cell,
-    ids:     Vec<i64>,
-    verdict: String,
+    cell:     Cell,
+    ids:      Vec<i64>,
+    verdict:  String,
 }
 
 impl LockedCell {
-    fn publish(self, db: &Connection, catalog: &str, tip: &str, store: &str, version: u64) -> Result<(), WriteError> {
+    fn publish(
+        self,
+        db: &Connection,
+        catalog: &str,
+        tip: &str,
+        store: &str,
+        version: u64,
+    ) -> Result<(), WriteError> {
         let cell = self.cell;
         let key = facts::python_ascii_json(&serde_json::to_string(&(
-            catalog,
-            &cell.rule,
-            &cell.path,
-            "synced",
+            catalog, &cell.rule, &cell.path, "synced",
         ))?)?;
         // Cells without judgments have no other inputs. History needs a separate proof.
         let identity = if self.ids.is_empty() {
-            identity(version, json!([store, cell.rule, self.pin, self.judgment, cell.tier,
-                cell.family, self.scope, cell.path, cell.owner, self.blob]))?
+            identity(
+                version,
+                json!([
+                    store,
+                    cell.rule,
+                    self.pin,
+                    self.judgment,
+                    cell.tier,
+                    cell.family,
+                    self.scope,
+                    cell.path,
+                    cell.owner,
+                    self.blob
+                ]),
+            )?
         } else {
             format!("locked:{tip}")
         };
@@ -372,12 +390,19 @@ pub(super) fn write(db: &Connection, action: &str, request: &str) -> Result<Valu
                 serde_json::from_str(request)?;
             if versions(db)? == observed {
                 for mut values in misses {
-                    let tool = values.remove("tool").ok_or_else(|| WriteError::Refused("missing lint tool".into()))?;
+                    let tool = values
+                        .remove("tool")
+                        .ok_or_else(|| WriteError::Refused("missing lint tool".into()))?;
                     let tool = serde_json::from_value::<String>(tool)?;
-                    replace(db, "refill_cells", Publication {
-                        versions: Vec::new(), values,
-                        edges: vec![["lint_tool".into(), tool, String::new()]],
-                    })?;
+                    replace(
+                        db,
+                        "refill_cells",
+                        Publication {
+                            versions: Vec::new(),
+                            values,
+                            edges: vec![["lint_tool".into(), tool, String::new()]],
+                        },
+                    )?;
                 }
             }
         },
@@ -456,18 +481,24 @@ fn identity(version: u64, inputs: Value) -> Result<String, WriteError> {
 
 #[derive(Deserialize)]
 struct LintCell {
-    tool: String,
-    run: Value,
-    pin: String,
+    tool:     String,
+    run:      Value,
+    pin:      String,
     judgment: String,
-    blob: Value,
-    cell: Cell,
+    blob:     Value,
+    cell:     Cell,
 }
 
-fn lint_misses(db: &Connection, catalog: &str, store: &str, version: u64, cells: Vec<LintCell>) -> Result<Value, WriteError> {
+fn lint_misses(
+    db: &Connection,
+    catalog: &str,
+    store: &str,
+    version: u64,
+    cells: Vec<LintCell>,
+) -> Result<Value, WriteError> {
     let mut lookup = db.prepare(
         "SELECT 1 FROM refill_cells WHERE consumer_key=? AND input_identity=? AND dirty_version=0
-         AND objects='[]' AND tip_reads='' AND state=? AND verdict=''"
+         AND objects='[]' AND tip_reads='' AND state=? AND verdict=''",
     )?;
     let mut misses = Vec::new();
     for entry in cells {
@@ -475,8 +506,20 @@ fn lint_misses(db: &Connection, catalog: &str, store: &str, version: u64, cells:
         let key = facts::python_ascii_json(&serde_json::to_string(&(
             catalog, &cell.rule, &cell.path, "synced",
         ))?)?;
-        let digest = identity(version, json!([entry.tool, entry.run, cell.state, entry.pin,
-            entry.judgment, store, entry.blob, cell.owner, cell.family]))?;
+        let digest = identity(
+            version,
+            json!([
+                entry.tool,
+                entry.run,
+                cell.state,
+                entry.pin,
+                entry.judgment,
+                store,
+                entry.blob,
+                cell.owner,
+                cell.family
+            ]),
+        )?;
         if lookup.exists(params![key, digest, cell.state.as_str()])? {
             continue;
         }

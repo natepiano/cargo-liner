@@ -1,5 +1,6 @@
 //! Replace ledger keys after the caller publishes the corresponding file references.
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::collections::HashSet;
 
@@ -12,7 +13,6 @@ use serde_json::json;
 use super::publication;
 use super::store::Reply;
 use super::store::WriteError;
-use std::cmp::Reverse;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

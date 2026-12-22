@@ -106,12 +106,16 @@ pub(super) fn filed(db: &Connection, id: &str, unbuilt: bool) -> Result<String, 
         .ok_or_else(|| Refused(format!("unknown held finding {id}")))?;
     if current != "filed" {
         let target = if unbuilt { "unbuilt" } else { "built" };
-        return Err(Refused(format!("{id}: cannot mark a {current} finding {target}")));
+        return Err(Refused(format!(
+            "{id}: cannot mark a {current} finding {target}"
+        )));
     }
     if !ticket.is_empty() {
         let status = status.ok_or_else(|| Refused(format!("unknown ticket {ticket}")))?;
         if !matches!(status.as_str(), "merged" | "dropped") {
-            return Err(Refused(format!("{id}: build ticket {ticket} still holds the finding")));
+            return Err(Refused(format!(
+                "{id}: build ticket {ticket} still holds the finding"
+            )));
         }
     }
     Ok(ticket)

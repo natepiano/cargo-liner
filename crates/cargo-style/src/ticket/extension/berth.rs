@@ -1,5 +1,8 @@
 //! Save reservation progress. The caller supplies staff and phase facts and runs Berth.
 
+use std::collections::HashMap;
+use std::collections::HashSet;
+
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
 use rusqlite::params_from_iter;
@@ -11,8 +14,6 @@ use super::schema::has_table;
 use super::store::Reply;
 use super::store::WriteError;
 use super::store::WriteError::Refused;
-use std::collections::HashSet;
-use std::collections::HashMap;
 
 pub(super) fn write(db: &Connection, action: &str, input: &str) -> Result<Reply, WriteError> {
     let sql = match action {
@@ -255,7 +256,8 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
             let claims = query
                 .query_map([], |r| {
                     Ok((
-                        // Keep a blob distinct from text, even if its bytes spell a valid claim ID.
+                        // Keep a blob distinct from text, even if its bytes spell a valid claim
+                        // ID.
                         match r.get_ref(0)? {
                             ValueRef::Blob(bytes) => json!(bytes),
                             ValueRef::Null => Value::Null,
@@ -529,8 +531,7 @@ fn release_plan(action: &str, input: &str) -> Result<Value, WriteError> {
             ))
         },
         "decide-claim-release-save" => {
-            let (claims, excluded): (Vec<String>, HashSet<String>) =
-                serde_json::from_str(input)?;
+            let (claims, excluded): (Vec<String>, HashSet<String>) = serde_json::from_str(input)?;
             Ok(json!(
                 claims
                     .into_iter()

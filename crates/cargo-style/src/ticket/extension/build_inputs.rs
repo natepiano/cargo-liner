@@ -10,10 +10,10 @@ use super::build_marks;
 use super::build_marks::BuildEdit;
 use super::build_marks::BuildInputs;
 use super::findings;
+use super::findings::HeldSelection;
 use super::store;
 use super::store::Reply;
 use super::store::WriteError;
-use super::findings::HeldSelection;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -66,7 +66,9 @@ impl Build {
                         r.get::<_, String>(0)
                     })
                     .optional()?
-                    .ok_or_else(|| WriteError::Refused("no synced tip; run set-tip first".into()))?;
+                    .ok_or_else(|| {
+                        WriteError::Refused("no synced tip; run set-tip first".into())
+                    })?;
                 let ids = build_marks::named(db, &names)?;
                 for id in &ids {
                     build_marks::filed(db, id, false)?;
@@ -114,11 +116,13 @@ impl Build {
     }
 }
 
-
 // Keep the write protocol for a single mark. All marks share the caller's transaction.
 pub(super) fn write(db: &Connection, input: &str) -> Result<Reply, WriteError> {
     let mut request: Value = serde_json::from_str(input)?;
-    let Some(effects) = request.as_object_mut().and_then(|row| row.remove("effects")) else {
+    let Some(effects) = request
+        .as_object_mut()
+        .and_then(|row| row.remove("effects"))
+    else {
         return store::write(db, "build-change", input);
     };
     let effects: Vec<Value> = serde_json::from_value(effects)?;
@@ -129,7 +133,11 @@ pub(super) fn write(db: &Connection, input: &str) -> Result<Reply, WriteError> {
     }
     for (index, effect) in effects.into_iter().enumerate() {
         if index > 0 {
-            request["revision"] = json!(db.query_row("SELECT revision FROM main.ledger_revision WHERE id=1", [], |row| row.get::<_, i64>(0))?);
+            request["revision"] = json!(db.query_row(
+                "SELECT revision FROM main.ledger_revision WHERE id=1",
+                [],
+                |row| row.get::<_, i64>(0)
+            )?);
         }
         request["effect"] = effect;
         let _ = store::write(db, "build-change", &serde_json::to_string(&request)?)?;

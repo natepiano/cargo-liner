@@ -13,10 +13,10 @@ use super::store::WriteError;
 
 #[derive(Deserialize)]
 struct Rule {
-    blob:       String,
-    tier:       String,
+    blob:        String,
+    tier:        String,
     input_scope: String,
-    identities: BTreeMap<String, String>,
+    identities:  BTreeMap<String, String>,
 }
 
 impl Rule {
