@@ -137,7 +137,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Session mapping errors name the failed operation and the file. A failed replacement names the destination.
 
-- `resolve --rehome` no longer refuses when an unrelated checkout has no worktree identity. It still refuses when that checkout is at the recorded holder path or on the recorded holder branch, or when an identity file is not valid (List 5903).
+- `resolve --rehome` no longer refuses when an unrelated checkout has no worktree identity. It still refuses when that checkout is at the recorded holder path or on the recorded holder branch, or when an identity file is not valid (List 5903). For a prunable worktree, `release` and `resolve --rehome` now check the identity in its Git directory. Both commands name each registration that prevents them from confirming that the holder is absent.
 
 - The nextest wrapper and template builder set `GIT_CONFIG_SYSTEM=/dev/null`. The in-process hook reader passes this path directly to gix because it blocks `GIT_` variables.
 
