@@ -25,6 +25,7 @@ backdrop = [
   "dep:url",
   "dep:uuid",
 ]
+census-test = []
 clipboard = ["crossterm/osc52"]
 contrast-test = []
 default = ["clipboard"]
