@@ -51,6 +51,8 @@ pub(super) enum Decision {
         policy: Option<PathBuf>,
     },
     MarkBuiltAtMerge {
+        #[serde(default)]
+        name_error: String,
         names:  Vec<String>,
         merge:  String,
         by:     Option<String>,
@@ -137,6 +139,7 @@ pub(super) fn read(
             }
         },
         Decision::MarkBuiltAtMerge {
+            name_error,
             names,
             merge,
             by,
@@ -147,7 +150,7 @@ pub(super) fn read(
                 commit,
                 ids,
                 refusal,
-            } = at_merge(db, &mut source, &merge, &names)?;
+            } = at_merge(db, &mut source, &merge, &names, &name_error)?;
             let rows = if ids.is_empty() {
                 Vec::new()
             } else {
@@ -220,6 +223,7 @@ fn at_merge(
     source: &mut FindingSource<'_>,
     merge: &str,
     names: &[String],
+    name_error: &str,
 ) -> Result<MergePlan, Box<dyn Error>> {
     let CommitResolution::Resolved(commit) = source.resolve_commit(merge)? else {
         return Err(format!("{merge}: no such commit").into());
@@ -231,6 +235,9 @@ fn at_merge(
         .ok_or("no synced tip; run set-tip first")?;
     if !source.is_ancestor(&commit, &tip)? {
         return Err(format!("{merge} is not on the synced branch at {tip:.7}").into());
+    }
+    if !name_error.is_empty() {
+        return Err(name_error.to_owned().into());
     }
     let ids = build_marks::named(db, names)?;
     let mut links = BTreeMap::<String, BTreeMap<String, String>>::new();

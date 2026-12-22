@@ -16,11 +16,12 @@ use serde_json::json;
 use super::build;
 use super::build::Decision;
 use super::build_marks::BuildInputs;
-use super::bulk;
 use super::bulk::Person;
 use super::bulk::Release;
 use super::candidates::Candidates;
 use super::fold::Member;
+use super::proof_rows;
+use super::proof_rows::ProofRows;
 use super::quiet::FollowInputs;
 use super::recheck;
 use super::test_files;
@@ -72,6 +73,10 @@ pub(super) struct AppliedEdit {
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    ProofRows {
+        groups: Vec<ProofRows>,
+        request: Box<Request>,
+    },
     Reservation(ReservationRequest),
     WidenOverlap {
         id:    String,
@@ -251,6 +256,12 @@ fn decide(ledger: &Path, repo: &Path, action: &str, input: &str) -> Result<Value
     {
         return Ok(json!({"findings":findings,"at_checkpoint":at_checkpoint}));
     }
+    if let Request::ProofRows { groups, request } = request {
+        if action != "checkpoint" {
+            return Err("ticket action does not match read operation".into());
+        }
+        return read_inputs(proof_connection(groups)?, repo, action, *request);
+    }
     if let Request::BuildProof { inputs } = request {
         if action != "checkpoint" {
             return Err("ticket action does not match read operation".into());
@@ -299,8 +310,43 @@ fn read_snapshot(
     action: &str,
     request: Request,
 ) -> Result<Value, Box<dyn Error>> {
-    let mut db = Connection::open_with_flags(ledger, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let db = Connection::open_with_flags(ledger, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     db.busy_timeout(super::WRITE_TIMEOUT)?;
+    read_inputs(db, repo, action, request)
+}
+
+// Expose only request data to the existing proof queries. Views store no rows.
+// All identifiers come from Evidence. The SQL never includes ledger values.
+fn proof_connection(groups: Vec<ProofRows>) -> Result<Connection, Box<dyn Error>> {
+    use rusqlite::functions::FunctionFlags;
+
+    let db = Connection::open_in_memory()?;
+    let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC
+        | FunctionFlags::SQLITE_INNOCUOUS;
+    for ProofRows { evidence, rows } in groups {
+        let (table, columns) = evidence.columns();
+        if table == "active_judgments" {
+            // Coverage prepares both queries. Superseding uses only active judgments.
+            db.execute_batch("CREATE VIEW judgments AS SELECT * FROM active_judgments")?;
+        }
+        let fields = columns.split(',').enumerate()
+            .map(|(index, name)| format!("value->>{index} AS {name}"))
+            .collect::<Vec<_>>().join(",");
+        db.create_scalar_function(format!("proof_{table}").as_str(), 0, flags, move |_| Ok(rows.clone()))?;
+        db.execute_batch(&format!(
+            "CREATE VIEW {table} AS SELECT key AS rowid,{fields} FROM json_each(proof_{table}())"
+        ))?;
+    }
+    db.execute_batch("PRAGMA query_only=ON")?;
+    Ok(db)
+}
+
+fn read_inputs(
+    mut db: Connection,
+    repo: &Path,
+    action: &str,
+    request: Request,
+) -> Result<Value, Box<dyn Error>> {
     let tx = db.transaction()?;
     let reply = match (action, request) {
         (
@@ -322,7 +368,7 @@ fn read_snapshot(
         ("checkpoint", Request::RecheckMerged { policy }) => {
             recheck::merged(&tx, repo, policy.as_deref())?
         },
-        ("checkpoint", Request::ShareCheckpoint { ids }) => bulk::share(&tx, ids)?,
+        ("checkpoint", Request::ShareCheckpoint { ids }) => proof_rows::share(&tx, ids, revision(&tx)?)?,
         ("checkpoint", Request::BindingRenames { id, paths, commit }) => {
             json!({"revision":revision(&tx)?,"renames":AppliedTickets::new(&tx,&commit).binding_renames(&id,&paths)?})
         },
