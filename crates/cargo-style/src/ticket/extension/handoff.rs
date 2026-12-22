@@ -274,113 +274,19 @@ fn actions(rows: Vec<TicketEvidence>, held: &HashSet<String>) -> Value {
 }
 
 #[derive(Deserialize)]
-pub(super) struct WaitingUnit {
-    unit:    String,
-    failure: String,
-}
-
-#[derive(Deserialize)]
-pub(super) struct Production {
-    name:      String,
-    units:     HashSet<String>,
-    directors: Vec<(String, String)>,
-}
-
-fn wakes(waits: Vec<WaitingUnit>, productions: &[Production]) -> Value {
-    let mut addresses: HashMap<&str, Vec<&str>> = HashMap::new();
-    for production in productions {
-        for (unit, address) in &production.directors {
-            if production.units.contains(unit) {
-                addresses.entry(unit.as_str()).or_default().push(address);
-            }
-        }
-    }
-    Value::Array(
-        waits
-            .into_iter()
-            .map(|wait| {
-                if !wait.failure.is_empty() {
-                    return json!(["refuse", wait.failure, ""]);
-                }
-                match addresses
-                    .get(wait.unit.as_str())
-                    .map(Vec::as_slice)
-                    .unwrap_or_default()
-                {
-                    [] => json!(["refuse", "no live director", ""]),
-                    [address] => {
-                        let sender = productions
-                            .iter()
-                            .find(|p| p.units.contains(&wait.unit))
-                            .map(|p| &p.name);
-                        json!(["send", sender, address])
-                    },
-                    many => json!(["refuse", format!("{} directors", many.len()), ""]),
-                }
-            })
-            .collect(),
-    )
-}
-
-#[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Plan {
-    Evidence {
-        checkpoint: String,
-        branch:     String,
-        supplied:   String,
-        contained:  bool,
-    },
-    Verify(String, String, String, bool),
-    StyleTip(i32, String),
     FirstMerge(MergeHistory),
     Reconcile(Vec<(String, String, Containment)>),
     Open,
     Candidates(Vec<OpenTicket>, HashMap<String, String>),
     Order(Vec<OpenTicket>, Vec<String>),
     Actions(Vec<TicketEvidence>, HashSet<String>),
-    Delivery(String, Vec<(String, String, String)>),
-    Wake(Vec<WaitingUnit>, Vec<Production>),
-    Own(Vec<String>),
-    Changed(bool),
-    SameTree(String, String),
-    ClearPending(i32),
-    Replay(bool),
 }
 
 impl Plan {
     fn read(self, db: &Connection) -> Result<Value, WriteError> {
         match self {
-            Self::Evidence {
-                checkpoint,
-                branch,
-                supplied,
-                contained,
-            } => {
-                if !contained {
-                    return Err(Refused(format!(
-                        "{checkpoint}: hand-off is not merged into {branch}"
-                    )));
-                }
-                Ok(json!(if supplied.is_empty() {
-                    "first"
-                } else {
-                    "verify"
-                }))
-            },
-            Self::StyleTip(status, tip) => match status {
-                0 => Ok(Value::Null),
-                1 => Ok(json!(tip)),
-                _ => Err(Refused("cannot read the style branch".into())),
-            },
-            Self::Verify(checkpoint, branch, supplied, valid) => {
-                if !valid {
-                    return Err(Refused(format!(
-                        "{checkpoint}: {supplied} is not merge evidence on {branch}"
-                    )));
-                }
-                Ok(Value::Null)
-            },
             Self::FirstMerge(history) => Ok(json!(history.first())),
             Self::Reconcile(rows) => Ok(Value::Array(
                 rows.into_iter()
@@ -396,32 +302,6 @@ impl Plan {
             Self::Candidates(rows, kinds) => candidates(db, &rows, &kinds),
             Self::Order(rows, matches) => order(db, rows, matches),
             Self::Actions(rows, held) => Ok(actions(rows, &held)),
-            Self::Delivery(parent, rows) => Ok(Value::Array(
-                rows.into_iter()
-                    .map(|(id, state, to)| {
-                        let action = if parent.is_empty() {
-                            "root"
-                        } else if state == "pending" {
-                            "send"
-                        } else if to != parent {
-                            "reroute"
-                        } else {
-                            "notice"
-                        };
-                        json!([id, action])
-                    })
-                    .collect(),
-            )),
-            Self::Wake(waits, productions) => Ok(wakes(waits, &productions)),
-            Self::Own(states) => Ok(json!(if states.iter().any(|state| state == "assigned") {
-                "wait"
-            } else {
-                "inspect"
-            })),
-            Self::Changed(dirty) => Ok(json!(if dirty { "wait" } else { "merge" })),
-            Self::SameTree(tip, branch) => Ok(json!(tip == branch)),
-            Self::ClearPending(status) => Ok(json!(status == 0)),
-            Self::Replay(direct) => Ok(json!(!direct)),
         }
     }
 }
