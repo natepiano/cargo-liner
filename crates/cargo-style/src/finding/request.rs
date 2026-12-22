@@ -8,7 +8,6 @@ use std::io::Error;
 use std::io::Write as _;
 use std::path::Path;
 use std::path::PathBuf;
-use std::rc::Rc;
 
 use rusqlite::Connection;
 use serde::Serialize;
@@ -46,8 +45,6 @@ use crate::footprint::FootprintBase;
 use crate::footprint::FootprintError;
 use crate::footprint::FootprintReader;
 use crate::ledger_read::BuiltRow;
-use crate::ledger_read::FindingEdit;
-use crate::ledger_read::FindingKind;
 use crate::ledger_read::FindingLookup;
 use crate::ledger_read::FindingSync;
 use crate::ledger_read::HeldAnchor;
@@ -427,7 +424,7 @@ impl FindingProof {
                 reply(FINDING_REPLY_SCHEMA, ids, snapshot, |id, finding| {
                     let anchor = FindingAnchor::prove(&finding.anchor, &mut source)?;
                     let rename = renames.prove(&id, &finding, &anchor, &commit, &mut source)?;
-                    let footprint = Rc::new(footprints.read(&finding, &mut source)?);
+                    let footprint = footprints.read(&finding, &mut source)?;
                     Ok(FindingAnswer::Known {
                         id,
                         anchor,
@@ -443,7 +440,6 @@ impl FindingProof {
                     policy => policy,
                 };
                 let mut footprints = base.reader(repo, &snapshot.synced_tip, &mut source)?;
-                let mut repeated = RestructureFootprints::default();
                 let mut renames = RenameProofReader::new(policy);
                 let mut rules = RuleFindingReader {
                     site:         reader,
@@ -467,12 +463,7 @@ impl FindingProof {
                         site: Box::new(site),
                         edits: FindingEditAnswers {
                             rename,
-                            footprint: repeated.read(
-                                &finding.finding.anchor.path,
-                                &finding.finding.edit,
-                                &finding.finding.needs,
-                                || footprints.read(&finding.finding, &mut source),
-                            )?,
+                            footprint: footprints.read(&finding.finding, &mut source)?,
                         },
                     })
                 })
@@ -908,8 +899,7 @@ struct RuleFindingAnswers {
 struct FindingEditAnswers {
     #[serde(flatten)]
     rename:    RenameAnswers,
-    #[serde(serialize_with = "Footprint::serialize")]
-    footprint: Rc<Footprint>,
+    footprint: Footprint,
 }
 
 #[derive(Serialize)]
@@ -922,71 +912,4 @@ struct RenameAnswers {
 enum UnknownStatus {
     #[serde(rename = "unknown_finding")]
     Finding,
-}
-
-/// One request fixes the checkout, tip and base. For a restructure, only the
-/// path, split instructions and ordered needs affect the footprint.
-#[derive(Default)]
-struct RestructureFootprints {
-    paths: HashMap<(String, String, Vec<String>), Rc<Footprint>>,
-}
-
-impl RestructureFootprints {
-    fn read(
-        &mut self,
-        path: &str,
-        edit: &FindingEdit,
-        needs: &[String],
-        compute: impl FnOnce() -> Result<Footprint, FootprintError>,
-    ) -> Result<Rc<Footprint>, FootprintError> {
-        if !matches!(edit.kind, FindingKind::Restructure) {
-            return compute().map(Rc::new);
-        }
-        let key = (path.to_owned(), edit.after.clone(), needs.to_vec());
-        if let Some(found) = self.paths.get(&key) {
-            return Ok(Rc::clone(found));
-        }
-        let footprint = Rc::new(compute()?);
-        self.paths.insert(key, Rc::clone(&footprint));
-        Ok(footprint)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::error::Error;
-
-    use cargo_berth_test_support::fixture_tempdir;
-
-    use super::*;
-
-    #[test]
-    fn one_footprint_read_for_repeated_restructures() -> Result<(), Box<dyn Error>> {
-        let folder = fixture_tempdir("cargo-style-footprints-");
-        let _repository = gix::init(folder.path())?;
-        let mut source = FindingSource::open(folder.path())?;
-        let mut reader =
-            FootprintReader::new(folder.path(), String::new(), FootprintBase::SyncedOnly)?;
-        let mut footprints = RestructureFootprints::default();
-        let mut reads = 0;
-        let mut prove = |path: &str, before: &str, after: &str, needs: &[String]| {
-            let edit = FindingEdit {
-                kind:   FindingKind::Restructure,
-                before: before.to_owned(),
-                after:  after.to_owned(),
-            };
-            footprints.read(path, &edit, needs, || {
-                reads += 1;
-                reader.edit_paths(path, &edit, needs, &mut source)
-            })
-        };
-        let first = prove("a.md", "one", "move", &[])?;
-        let second = prove("a.md", "two", "move", &[])?;
-        assert!(Rc::ptr_eq(&first, &second));
-        let _ = prove("b.md", "one", "move", &[])?;
-        let _ = prove("a.md", "one", "split", &[])?;
-        let _ = prove("a.md", "one", "move", &["b.md".to_owned()])?;
-        assert_eq!(reads, 4);
-        Ok(())
-    }
 }
