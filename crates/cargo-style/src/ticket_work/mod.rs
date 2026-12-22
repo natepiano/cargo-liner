@@ -61,6 +61,7 @@ use crate::rule_snapshot::RuleCatalog;
 use crate::sites::Evaluation;
 use crate::stage_times;
 use crate::stage_times::Stage;
+use crate::ticket::ReaderRefusal;
 use crate::ticket::ReaderRequirements;
 
 pub(crate) const SUBCOMMAND: &str = "ticket-work";
@@ -116,7 +117,7 @@ enum RequestError {
     #[error("git status returned an incomplete path record")]
     Status,
     #[error(transparent)]
-    Reader(#[from] crate::ticket::ReaderRefusal),
+    Reader(#[from] ReaderRefusal),
     #[error("{0}")]
     Format(String),
     #[error("cannot read formatting inputs")]
