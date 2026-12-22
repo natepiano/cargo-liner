@@ -156,6 +156,12 @@ pub(super) struct FollowReader {
 }
 
 impl FollowReader {
+    pub(super) fn prepare_endpoints(
+        &mut self, source: &mut FindingSource<'_>, tip: &str,
+    ) -> Result<serde_json::Value, crate::declaration_reading::DeclarationFailure> {
+        self.reader.prepare_endpoints(source, tip)
+    }
+
     pub(super) fn locked(
         pins: RuleSnapshot,
         approvals: ApprovalSnapshot,

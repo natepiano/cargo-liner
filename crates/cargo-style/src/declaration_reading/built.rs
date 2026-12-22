@@ -192,6 +192,7 @@ fn judged_commit<'a>(
     source: &mut FindingSource<'_>,
 ) -> Result<JudgedCommit, FindingSourceFailure> {
     for commit in judging {
+        super::refill::revision(commit);
         if let CommitResolution::Resolved(resolved) = source.resolve_commit(commit)? {
             return Ok(JudgedCommit::Resolved(resolved.clone()));
         }

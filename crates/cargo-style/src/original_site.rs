@@ -366,6 +366,7 @@ impl SiteReader {
                 return Ok(false);
             }
         }
+        crate::declaration_reading::refill::context(&row.commit, &row.path, scope, &row.reads);
         let mut new = after.inputs(scope, &row.path, &row.reads)?;
         if !whole {
             old.remove(anchor.path.as_str());

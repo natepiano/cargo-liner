@@ -17,6 +17,9 @@ use super::reservation;
 use super::staff;
 use super::store::WriteError;
 
+#[path = "follow.rs"]
+mod follow;
+
 fn argument<'a, T: Deserialize<'a>>(request: &'a str) -> Result<T, WriteError> {
     let [value]: [T; 1] = serde_json::from_str(request)?;
     Ok(value)
@@ -27,6 +30,7 @@ pub(super) fn decide(db: &Connection, action: &str, request: &str) -> Result<Val
         "decide-proof-rows" => super::proof_inputs::read(db, request),
         "decide-proof-share" => super::proof_inputs::share(db, request),
         "decide-shared" => super::status::read(db, request),
+        name if name.starts_with("decide-follow-") => follow::decide(db, name, request),
         name if name.starts_with("decide-search-") => super::footprints::read(db, name, request),
         name if name.starts_with("decide-rule-") => super::schema::decide(db, name, request),
         "decide-publication" => super::publication_check::read(db, request),

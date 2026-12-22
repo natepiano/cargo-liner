@@ -31,6 +31,9 @@ use crate::finding_source::NamingSearch;
 use crate::ledger_read::BuiltRow;
 use crate::ledger_read::FindingKind;
 use crate::ledger_read::HeldRename;
+use crate::outside_rename::OutsideReader;
+use crate::outside_rename::OutsideRename;
+use crate::outside_rename::OutsideSourceFailure;
 use crate::outside_rename::RenameEvidence;
 use crate::relocation_ledger::RelocationFindingState;
 use crate::rename_applied;
@@ -69,6 +72,7 @@ pub(super) enum Stop {
     Source(FindingSourceFailure),
     Applied(AppliedError),
     Built(BuiltFailure),
+    Outside(OutsideSourceFailure),
 }
 
 impl From<FindingSourceFailure> for Stop {
@@ -134,10 +138,12 @@ impl Branches<'_, '_> {
     /// The outcome of a declaration that no destination gained.
     pub(super) fn outcome(
         mut self,
-        old: &DeclaredItem,
+        original: &same_declaration::AnchoredItem,
         declaration: &Declaration,
-        outside: &RenameEvidence,
+        reader: &mut OutsideReader,
+        evidence: &mut OutsideRename,
     ) -> Result<DeclarationOutcome, Stop> {
+        let old = original.item();
         let site = SourceLocation {
             commit: self.read,
             path:   &self.finding.anchor.path,
@@ -200,6 +206,21 @@ impl Branches<'_, '_> {
         {
             return Ok(removed(declaration, file, OutsideEvidence::None));
         }
+        let proof = reader.prove_relocated(
+            self.source, self.relocation, self.tip_commit, &self.finding.anchor, original,
+        ).map_err(Stop::Outside)?;
+        let result = self.outside_outcome(old, declaration, file, &proof);
+        *evidence = OutsideRename::Read(Box::new(proof));
+        result
+    }
+
+    fn outside_outcome(
+        &mut self,
+        old: &DeclaredItem,
+        declaration: &Declaration,
+        file: FiledFile,
+        outside: &RenameEvidence,
+    ) -> Result<DeclarationOutcome, Stop> {
         match outside {
             RenameEvidence::Proven(rename) => {
                 if matches!(file, FiledFile::Kept)
