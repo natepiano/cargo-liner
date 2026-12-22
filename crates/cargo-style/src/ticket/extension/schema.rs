@@ -7,6 +7,8 @@ use serde_json::json;
 use super::store::Reply;
 use super::store::WriteError;
 
+#[path = "../../tree_inventory/ledger.rs"]
+mod inventory;
 #[path = "../../coverage/comparison/ledger.rs"]
 mod ledger;
 
@@ -68,6 +70,7 @@ pub(super) fn decide(db: &Connection, action: &str, request: &str) -> Result<Val
             }
             Ok(Value::Null)
         },
+        name if name.starts_with("decide-rule-tree-") => inventory::decide(name, request),
         _ => ledger::decide(action, request),
     }
 }
