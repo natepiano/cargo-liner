@@ -11,11 +11,13 @@ use serde_json::json;
 use super::build_marks;
 use super::build_marks::BuildEdit;
 use super::build_marks::BuildInputs;
+use super::findings;
 use super::store::WriteError;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Build {
+    Named(Vec<String>),
     MarkBuilt {
         id: String,
     },
@@ -41,6 +43,10 @@ impl Build {
             })?;
         let revision = u64::try_from(revision)?;
         let (ids, ticket, target, tip, by) = match self {
+            Self::Named(names) => {
+                let ids = build_marks::named(db, &names)?;
+                return Ok(findings::held_rows(db, findings::HeldSelection::Reservation(ids))?);
+            },
             Self::MarkBuilt { id } => {
                 if build_marks::state(db, &id)? == "built" {
                     return Ok(json!({"revision":revision,"effects":[]}));
