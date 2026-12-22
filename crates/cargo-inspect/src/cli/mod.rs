@@ -6,7 +6,7 @@ mod step_list;
 mod usage;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use cargo_metadata::PackageName;
 pub(crate) use refusal::Refusal;
@@ -15,11 +15,16 @@ use crate::call::Call;
 use crate::call::HelpTopic;
 use crate::call::Request;
 use crate::call::SessionFolderChoice;
+use crate::workspace::DevUse;
+use crate::workspace::WorkspaceError;
 
-pub(crate) fn parse(
+pub(crate) fn parse<Reader>(
     words: &[&str],
-    members: impl FnOnce() -> Result<Vec<PackageName>, Refusal>,
-) -> Result<Call, Refusal> {
+    open: impl FnOnce(DevUse) -> Result<Reader, WorkspaceError>,
+) -> Result<Call, Refusal>
+where
+    Reader: FnOnce() -> Result<Vec<PackageName>, WorkspaceError>,
+{
     let (context, words) = step_list::context(words)?;
     let mut steps = step_list::split(&words)?;
     let request = match words.as_slice() {
@@ -51,7 +56,28 @@ pub(crate) fn parse(
                 .zip(modes)
                 .map(|(step, mode)| arguments::step(step, mode))
                 .collect::<Result<Vec<_>, _>>()?;
-            resolve::request(pending, members)?
+            let usage = if pending.iter().any(|step| {
+                matches!(
+                    step.action,
+                    arguments::Action::Test(..) | arguments::Action::Final(_)
+                )
+            }) {
+                DevUse::Tests
+            } else {
+                DevUse::Features
+            };
+            if matches!(
+                pending.as_slice(),
+                [arguments::PendingStep {
+                    action: arguments::Action::Query(_),
+                    ..
+                }]
+            ) {
+                resolve::request(pending, || Ok(Vec::new()))?
+            } else {
+                let reader = open(usage)?;
+                resolve::request(pending, || reader().map_err(Refusal::from))?
+            }
         },
     };
     Ok(Call { context, request })

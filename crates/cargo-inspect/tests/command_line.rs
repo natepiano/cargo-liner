@@ -335,6 +335,78 @@ fn words_that_verify_ignored_now_refuse() -> io::Result<()> {
 }
 
 #[test]
+fn a_missing_root_manifest_stops_before_metadata() -> io::Result<()> {
+    let dir = tool_directory()?;
+    let root = dir.path().canonicalize()?;
+    fs::remove_file(root.join("Cargo.toml"))?;
+    fs::create_dir_all(root.join("scripts/copies"))?;
+    fs::write(root.join("scripts/copies/copies.py"), "")?;
+    fs::write(root.join("flake.nix"), "")?;
+    let child = root.join("member");
+    fs::create_dir(&child)?;
+    fs::write(child.join("Cargo.toml"), "[package]")?;
+    std::os::unix::fs::symlink("/bin/sh", root.join("git"))?;
+    fs::write(child.join("rev-parse"), "cd .. && pwd -P\n")?;
+    fs::write(root.join("broken.toml"), "[broken")?;
+    for (folder, words, settings) in [
+        (&root, &["check"][..], "settings.toml"),
+        (&child, &["test", "a"], "settings.toml"),
+        (&root, &["test", "b"], "broken.toml"),
+    ] {
+        let mut command = with_tools(&dir)?;
+        command
+            .current_dir(folder)
+            .env(SETTINGS, root.join(settings));
+        let message = refusal(&mut command, words)?;
+        assert_eq!(
+            message,
+            format!(
+                "verify.sh: {} has no Cargo.toml; verify.sh checks Cargo repositories only\n",
+                root.display()
+            )
+        );
+        assert_eq!(fs::read_to_string(root.join("calls"))?, "");
+    }
+    Ok(())
+}
+
+#[test]
+fn manifest_errors_stop_before_the_first_step() -> io::Result<()> {
+    let dir = tool_directory()?;
+    let manifest = dir.path().canonicalize()?.join("Cargo.toml");
+    let prebuild = format!(
+        "prebuild: {}: workspace.metadata.dev.prebuild.tool.env must be a variable name\n",
+        manifest.display()
+    );
+    for (words, table, expected) in [
+        (
+            &["check", "a"][..],
+            "features = 4",
+            "verify.sh: workspace.metadata.dev.features must be a list of strings\n",
+        ),
+        (
+            &["final", "a"],
+            "claude_checkout = {}",
+            "verify.sh: workspace.metadata.dev.claude_checkout must be a table with a variable name and a list of package names\n",
+        ),
+        (
+            &["lint", "a", "+", "test", "b"],
+            "prebuild.tool.env = '1x'",
+            prebuild.as_str(),
+        ),
+    ] {
+        fs::write(&manifest, format!("[workspace.metadata.dev]\n{table}"))?;
+        assert_eq!(
+            refusal(&mut with_tools(&dir)?, words)?,
+            expected,
+            "{words:?}"
+        );
+        assert_eq!(fs::read_to_string(dir.path().join("calls"))?, "");
+    }
+    Ok(())
+}
+
+#[test]
 fn an_unknown_package_stops_before_the_first_step() -> io::Result<()> {
     let dir = tool_directory()?;
     for (words, package) in [
@@ -366,6 +438,8 @@ fn a_valid_call_goes_to_the_script_with_its_words() -> io::Result<()> {
     let dir = tool_directory()?;
     for (words, calls) in [
         (&["check"][..], workspace),
+        (&["check", "+", "test", "+", "doc"], workspace),
+        (&["check", "a", "+", "test", "b,a", "+", "doc", "b"], named),
         (
             &["test", "", "--outside-daily-limit", "approved run"],
             workspace,
@@ -375,25 +449,45 @@ fn a_valid_call_goes_to_the_script_with_its_words() -> io::Result<()> {
         (&["test", "a,b", "--features", "a/x , b/y"], named),
         (&["final", "--saved", "--tree", "HEAD"], workspace),
     ] {
-        let output = with_tools(&dir)?.args(words).output()?;
-        assert_eq!(output.status.code(), Some(37), "{words:?}: {output:?}");
-        assert_eq!(
-            output.stdout,
-            format!("{}\0", words.join("\0")).as_bytes(),
-            "{words:?}"
-        );
-        assert_eq!(
-            fs::read_to_string(dir.path().join("calls"))?,
-            calls,
-            "{words:?}"
-        );
+        assert_forwarded(&dir, words, calls)?;
     }
+    let manifest = dir.path().join("Cargo.toml");
+    fs::remove_file(&manifest)?;
+    let queries = [
+        &["final", "--saved"][..],
+        &["final", "--saved", "--gpu-tests", "only"],
+    ];
+    for words in queries {
+        assert_forwarded(&dir, words, workspace)?;
+    }
+    fs::write(manifest, "[broken")?;
+    for words in queries {
+        assert_forwarded(&dir, words, workspace)?;
+    }
+    Ok(())
+}
+
+fn assert_forwarded(dir: &TempDir, words: &[&str], calls: &str) -> io::Result<()> {
+    let output = with_tools(dir)?.args(words).output()?;
+    assert!(output.stderr.is_empty(), "{words:?}: {output:?}");
+    assert_eq!(output.status.code(), Some(37), "{words:?}: {output:?}");
+    assert_eq!(
+        output.stdout,
+        format!("{}\0", words.join("\0")).as_bytes(),
+        "{words:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("calls"))?,
+        calls,
+        "{words:?}"
+    );
     Ok(())
 }
 
 #[test]
 fn a_wrong_setting_names_the_cause() -> io::Result<()> {
     let dir = TempDir::new()?;
+    fs::write(dir.path().join("Cargo.toml"), "[workspace]\n")?;
     let mut command = inspect(&dir);
     command.arg("check");
     assert!(refusal(&mut command, &[])?.contains(SETTINGS));

@@ -1,3 +1,5 @@
+use std::error::Error;
+
 use cargo_metadata::PackageName;
 
 use super::Refusal;
@@ -53,7 +55,14 @@ fn parsed(line: &str) -> Result<Call, Refusal> {
     parsed_words(&words)
 }
 
-fn parsed_words(words: &[&str]) -> Result<Call, Refusal> { parse(words, || Ok(members())) }
+fn parsed_words(words: &[&str]) -> Result<Call, Refusal> { parse(words, |_| Ok(|| Ok(members()))) }
+
+pub(crate) fn command(line: &str) -> Result<Command, Box<dyn Error>> {
+    let Request::One(step) = parsed(line)?.request else {
+        return Err(line.into());
+    };
+    Ok(step)
+}
 
 const fn expected_call(request: Request) -> Call {
     Call {
