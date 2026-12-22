@@ -35,10 +35,6 @@ enum Request {
     },
     Progress(String, String, String, String, String),
     MergeBranch(String, String, String, bool),
-    Surviving {
-        tip:  String,
-        rows: Vec<(String, bool)>,
-    },
     Ancestor {
         store:  String,
         commit: String,
@@ -130,7 +126,6 @@ fn read(db: &Connection, repo: &str, request: Request) -> Result<Value, Failure>
             }
             Ok(Value::Null)
         },
-        Request::Surviving { tip, rows } => Ok(json!(history.surviving(&tip, &rows)?)),
         Request::Gaps {
             tip,
             cells,

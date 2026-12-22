@@ -17,7 +17,6 @@ use super::ledger_plan::Refusal;
 use super::ledger_plan::ReservationRole;
 use super::ledger_plan::TicketReservation;
 use super::paths::OpenTicketReservations;
-use super::peers;
 use super::store::WriteError;
 use super::store::WriteError::Refused;
 
@@ -449,11 +448,6 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
                 &paths,
                 &roots.iter().map(String::as_str).collect::<Vec<_>>(),
             )
-        },
-        "decide-reservation-peers" => {
-            let [id]: [String; 1] = serde_json::from_str(request)?;
-            let mut statement = db.prepare(peers::CHECKPOINTS)?;
-            Ok(json!(peers::checkpoints(&mut statement, &id)?))
         },
         "decide-reservation-base" => {
             let [base, branch, saved]: [String; 3] = serde_json::from_str(request)?;

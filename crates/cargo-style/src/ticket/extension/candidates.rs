@@ -38,11 +38,6 @@ pub(super) fn plan(request: &str) -> Result<Value, WriteError> {
 
 pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     match action {
-        "decide-candidate-owner" => {
-            let [ticket]: [String; 1] = serde_json::from_str(request)?;
-            let unit = super::candidate::owner(db, &ticket)?;
-            Ok(json!(unit))
-        },
         "decide-listing" => {
             let (current, previous): (Observation, Option<Observation>) =
                 serde_json::from_str(request)?;

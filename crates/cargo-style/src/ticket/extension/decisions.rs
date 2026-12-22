@@ -4,12 +4,12 @@ use std::collections::BTreeMap;
 
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
+use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
 
 use super::berth;
 use super::create::TicketDraft;
-use super::fold;
 use super::pins;
 use super::pipeline;
 use super::publication;
@@ -17,8 +17,16 @@ use super::reservation;
 use super::staff;
 use super::store::WriteError;
 
+fn argument<'a, T: Deserialize<'a>>(request: &'a str) -> Result<T, WriteError> {
+    let [value]: [T; 1] = serde_json::from_str(request)?;
+    Ok(value)
+}
+
 pub(super) fn decide(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     match action {
+        "decide-proof-rows" => super::proof_inputs::read(db, request),
+        "decide-proof-share" => super::proof_inputs::share(db, request),
+        "decide-shared" => super::status::read(db, request),
         name if name.starts_with("decide-search-") => super::footprints::read(db, name, request),
         name if name.starts_with("decide-rule-") => super::schema::decide(db, name, request),
         "decide-publication" => super::publication_check::read(db, request),
@@ -26,29 +34,20 @@ pub(super) fn decide(db: &Connection, action: &str, request: &str) -> Result<Val
         "decide-build-inputs" => super::build_inputs::read(db, request),
         "decide-withdrawal-pins" => super::withdrawal::pins(db),
         "decide-withdrawal" => super::withdrawal::plan(db, request),
-        "decide-candidate-owner" | "decide-listing" | "decide-listed-sites" => {
+        "decide-listing" | "decide-listed-sites" => {
             super::candidates::read(db, action, request)
         },
-        "decide-checkpoint" => {
-            let [request]: [super::checkpoint::Request; 1] = serde_json::from_str(request)?;
-            request.read(db)
-        },
+        "decide-checkpoint" => argument::<super::checkpoint::Request>(request)?.read(db),
         name if name.starts_with("decide-finding-") => super::findings::decide(db, name, request),
         name if name.starts_with("decide-record-") => super::record::decide(db, name, request),
-        "decide-handoff" => {
-            let [request]: [super::handoff::Request; 1] = serde_json::from_str(request)?;
-            request.read(db)
-        },
+        "decide-handoff" => argument::<super::handoff::Request>(request)?.read(db),
         "decide-plan" => super::coverage::plan(request),
-        "decide-coverage" => {
-            let [request]: [super::coverage::Request; 1] = serde_json::from_str(request)?;
-            request.read(db)
-        },
+        "decide-coverage" => argument::<super::coverage::Request>(request)?.read(db),
         name if name.starts_with("decide-claim-") => berth::decide(db, name, request),
         name if name.starts_with("decide-pipeline-") => pipeline::read(db, name, request),
         name if name.starts_with("decide-reservation-") => reservation::read(db, name, request),
         "decide-restore" => {
-            let [id]: [String; 1] = serde_json::from_str(request)?;
+            let id: String = argument(request)?;
             publication::restorable(db, &id)?;
             Ok(Value::Null)
         },
@@ -61,7 +60,7 @@ pub(super) fn decide(db: &Connection, action: &str, request: &str) -> Result<Val
             Ok(json!(branch.unwrap_or_default()))
         },
         "decide-merge-pending" => {
-            let [id]: [String; 1] = serde_json::from_str(request)?;
+            let id: String = argument(request)?;
             let merged: bool = db
                 .query_row(
                     "SELECT state='merged' FROM main.tickets WHERE id=?",
@@ -109,14 +108,6 @@ pub(super) fn decide(db: &Connection, action: &str, request: &str) -> Result<Val
             };
             Ok(json!([summary, done, progress, unknown, percent, stale]))
         },
-        "decide-fold-members" => {
-            let [id]: [String; 1] = serde_json::from_str(request)?;
-            Ok(json!(fold::members(db, Some(&id))?))
-        },
-        "decide-fold-available" => {
-            let [id]: [String; 1] = serde_json::from_str(request)?;
-            Ok(json!(fold::available(db, &id)?))
-        },
         "decide-add-scope" => check_scope(db, request),
         "decide-add" => {
             let (draft, extra): (TicketDraft, bool) = serde_json::from_str(request)?;
@@ -130,7 +121,7 @@ pub(super) fn decide(db: &Connection, action: &str, request: &str) -> Result<Val
         name if name.starts_with("decide-staff-") => staff::decide(db, name, request),
         "decide-texts" | "decide-pin" => pins::read(db, action, request),
         "decide-revision" => {
-            let [selection]: [bool; 1] = serde_json::from_str(request)?;
+            let selection: bool = argument(request)?;
             if selection && !db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='ledger_revision')",
                 [], |row| row.get::<_, bool>(0))? {
@@ -152,7 +143,6 @@ pub(super) fn decide(db: &Connection, action: &str, request: &str) -> Result<Val
                 .map(Value::from)
                 .ok_or_else(|| WriteError::Refused(missing.into()))
         },
-
         "decide-sync" => super::sync::plan(db, request),
         _ => Err(WriteError::Refused("unknown ledger decision".into())),
     }

@@ -166,10 +166,7 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
         "decide-finding-decline-cells" => decline_cells(db, input),
         "decide-finding-newest" => newest(db, input),
         "decide-finding-decline" => decline(db, input),
-        "decide-finding-replace"
-        | "decide-finding-waive"
-        | "decide-finding-unwaive"
-        | "decide-finding-release" => {
+        "decide-finding-replace" | "decide-finding-waive" => {
             waiver(db, action, &serde_json::from_str::<Vec<String>>(input)?)
         },
         "decide-finding-inputs" => holding_inputs(db, input),
