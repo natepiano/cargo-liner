@@ -184,10 +184,11 @@ pub(super) fn read(db: &Connection, input: &str) -> Result<Value, WriteError> {
                 Proof::Build { decision: Build::MarkBuiltAtMerge { names } } => {
                     match build_marks::named(db, &names) {
                         Ok(ids) => ids,
-                        Err(error) => {
+                        Err(WriteError::Refused(error)) => {
                             request["decision"]["mark_built_at_merge"]["name_error"] = json!(error.to_string());
                             Vec::new()
                         },
+                        Err(error) => return Err(error),
                     }
                 },
                 Proof::RecheckMerged => {

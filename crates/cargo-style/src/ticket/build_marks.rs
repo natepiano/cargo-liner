@@ -11,6 +11,9 @@ use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
 
+use super::store::WriteError;
+use super::store::WriteError::Refused;
+
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum Marks {
@@ -48,7 +51,7 @@ impl Marks {
     }
 }
 
-pub(super) fn named(db: &Connection, names: &[String]) -> Result<Vec<String>, Box<dyn Error>> {
+pub(super) fn named(db: &Connection, names: &[String]) -> Result<Vec<String>, WriteError> {
     let mut query = db.prepare("SELECT finding_id FROM held_findings ORDER BY finding_id")?;
     let ids = query
         .query_map([], |row| row.get::<_, String>(0))?
@@ -58,24 +61,24 @@ pub(super) fn named(db: &Connection, names: &[String]) -> Result<Vec<String>, Bo
         let start = ids.partition_point(|id| id < name);
         let count = ids[start..].partition_point(|id| id.starts_with(name));
         match count {
-            0 => return Err(format!("no finding {name}").into()),
+            0 => return Err(Refused(format!("no finding {name}"))),
             1 => {
                 found.insert(ids[start].clone());
             },
-            _ => return Err(format!("{name} matches {count} findings").into()),
+            _ => return Err(Refused(format!("{name} matches {count} findings"))),
         }
     }
     Ok(found.into_iter().collect())
 }
 
-pub(super) fn state(db: &Connection, id: &str) -> Result<String, Box<dyn Error>> {
+pub(super) fn state(db: &Connection, id: &str) -> Result<String, WriteError> {
     db.query_row(
         "SELECT state FROM held_findings WHERE finding_id=?",
         [id],
         |row| row.get(0),
     )
     .optional()?
-    .ok_or_else(|| format!("unknown held finding {id}").into())
+    .ok_or_else(|| Refused(format!("unknown held finding {id}")))
 }
 
 fn require_built(db: &Connection, id: &str) -> Result<(), Box<dyn Error>> {
@@ -85,7 +88,7 @@ fn require_built(db: &Connection, id: &str) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-pub(super) fn filed(db: &Connection, id: &str, unbuilt: bool) -> Result<String, Box<dyn Error>> {
+pub(super) fn filed(db: &Connection, id: &str, unbuilt: bool) -> Result<String, WriteError> {
     let (current, ticket, status) = db
         .query_row(
             "SELECT h.state,h.build_ticket,t.state FROM held_findings h
@@ -100,15 +103,15 @@ pub(super) fn filed(db: &Connection, id: &str, unbuilt: bool) -> Result<String, 
             },
         )
         .optional()?
-        .ok_or_else(|| format!("unknown held finding {id}"))?;
+        .ok_or_else(|| Refused(format!("unknown held finding {id}")))?;
     if current != "filed" {
         let target = if unbuilt { "unbuilt" } else { "built" };
-        return Err(format!("{id}: cannot mark a {current} finding {target}").into());
+        return Err(Refused(format!("{id}: cannot mark a {current} finding {target}")));
     }
     if !ticket.is_empty() {
-        let status = status.ok_or_else(|| format!("unknown ticket {ticket}"))?;
+        let status = status.ok_or_else(|| Refused(format!("unknown ticket {ticket}")))?;
         if !matches!(status.as_str(), "merged" | "dropped") {
-            return Err(format!("{id}: build ticket {ticket} still holds the finding").into());
+            return Err(Refused(format!("{id}: build ticket {ticket} still holds the finding")));
         }
     }
     Ok(ticket)
@@ -118,7 +121,7 @@ pub(super) fn merged(
     db: &Connection,
     id: &str,
     unbuilt: bool,
-) -> Result<(String, String), Box<dyn Error>> {
+) -> Result<(String, String), WriteError> {
     let ticket = filed(db, id, unbuilt)?;
     let checkpoint = db
         .query_row(
@@ -128,7 +131,7 @@ pub(super) fn merged(
             |row| row.get(0),
         )
         .optional()?
-        .ok_or_else(|| format!("{id}: no merged build ticket"))?;
+        .ok_or_else(|| Refused(format!("{id}: no merged build ticket")))?;
     Ok((ticket, checkpoint))
 }
 

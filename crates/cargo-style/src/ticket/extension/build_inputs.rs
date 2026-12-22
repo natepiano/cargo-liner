@@ -1,7 +1,5 @@
 //! Read the build and its linked checkpoints before the repository proof.
 
-use std::error::Error;
-
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
 use serde::Deserialize;
@@ -37,18 +35,19 @@ pub(super) fn read(db: &Connection, input: &str) -> Result<Value, WriteError> {
     match request.read(db) {
         Ok(reply) => Ok(reply),
         // The full reader resolves the merge before it checks the finding names and states.
-        Err(_) if merge => Ok(json!({"status":"full_proof"})),
-        Err(error) => Err(WriteError::Refused(error.to_string())),
+        Err(WriteError::Refused(_)) if merge => Ok(json!({"status":"full_proof"})),
+        Err(error) => Err(error),
     }
 }
 
 impl Build {
-    fn read(self, db: &Connection) -> Result<Value, Box<dyn Error>> {
+    fn read(self, db: &Connection) -> Result<Value, WriteError> {
         let revision =
             db.query_row("SELECT revision FROM ledger_revision WHERE id=1", [], |r| {
                 r.get::<_, i64>(0)
             })?;
-        let revision = u64::try_from(revision)?;
+        let revision = u64::try_from(revision)
+            .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, revision))?;
         let (ids, ticket, target, tip, by) = match self {
             Self::Named(names) => {
                 let ids = build_marks::named(db, &names)?;
@@ -67,7 +66,7 @@ impl Build {
                         r.get::<_, String>(0)
                     })
                     .optional()?
-                    .ok_or("no synced tip; run set-tip first")?;
+                    .ok_or_else(|| WriteError::Refused("no synced tip; run set-tip first".into()))?;
                 let ids = build_marks::named(db, &names)?;
                 for id in &ids {
                     build_marks::filed(db, id, false)?;

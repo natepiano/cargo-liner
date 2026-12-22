@@ -260,6 +260,17 @@ entry = dict(cell=cell, pin="", judgment="", blob=None)
 refused("save-history", ["store", "tip", ["ancestor"], "catalog",
         [dict(entry, scope="file", ids=[], verdict="")]], "missing field `rule`")
 refused("lookup-lint", ["catalog", "store", [dict(entry, tool="clippy", run=None)]], "missing field `rule`")
+proof = [{"mark_built_at_merge": {"names": ["absent"], "merge": "tip"}}]
+db.execute("SAVEPOINT proof_errors")
+db.execute("ALTER TABLE ledger_revision ADD COLUMN id INTEGER DEFAULT 1")
+db.execute("CREATE TABLE sync(id INTEGER, tip TEXT)")
+db.execute("INSERT INTO sync VALUES(1,'tip')")
+assert write("decide-build-inputs", json.dumps(proof)) == {"result": {"status": "full_proof"}}
+refused("decide-build-inputs", [{"mark_built_at_merge": {"merge": "tip"}}], "missing field")
+db.execute("DROP TABLE sync")
+refused("decide-build-inputs", proof, "no such table")
+db.execute("ROLLBACK TO proof_errors")
+db.execute("RELEASE proof_errors")
 empty = dict(revision=0, recorded_at="now", effects=[])
 assert write("build-change", json.dumps(empty)) == {"status": "applied"}
 refused("build-change", dict(empty, revision=1), "ledger changed during verification")
