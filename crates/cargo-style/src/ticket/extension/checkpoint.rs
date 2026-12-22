@@ -12,6 +12,9 @@ use super::store::WriteError::Refused;
 #[serde(rename_all = "snake_case")]
 pub(super) enum Request {
     Arrived(String, String, [String; 2]),
+    Probe(String, String, [String; 2]),
+    Base(String, String, String, bool),
+    Publication(String, String, String, [String; 2]),
     Missing(String),
     Require(String, Vec<(String, String)>),
     Latest(String),
@@ -22,6 +25,34 @@ pub(super) enum Request {
 impl Request {
     pub(super) fn read(self, db: &Connection) -> Result<Value, WriteError> {
         match self {
+            Self::Base(ticket, saved, end, publish) => {
+                let base = if ticket.is_empty() { saved } else { ticket };
+                Ok(json!([base, publish || base != end]))
+            },
+            Self::Probe(id, commit, reservation) => {
+                let (state, stored): (String, String) = db.query_row(
+                    "SELECT state,checkpoint FROM tickets WHERE id=?",
+                    [&id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                let previous = if state == "checkpointed" {
+                    &stored
+                } else {
+                    &commit
+                };
+                let arrived = Self::Arrived(id, previous.clone(), reservation).read(db)?;
+                Ok(json!([
+                    arrived == true && &commit == previous,
+                    stored.is_empty() || stored != commit
+                ]))
+            },
+            Self::Publication(id, branch, commit, [run, phase]) => {
+                if db.query_row("SELECT EXISTS(SELECT 1 FROM ticket_publications WHERE ticket=? AND branch=? AND (candidate<>? OR session_dir<>? OR phase<>?))",
+                    [&id,&branch,&commit,&run,&phase],|r|r.get::<_,bool>(0))? {
+                    return Err(Refused(format!("{id}: publication is pending")));
+                }
+                Ok(Value::Null)
+            },
             Self::Arrived(id, commit, reservation) => {
                 let (state, checkpoint, held) = db.query_row(
                     "SELECT state,checkpoint,reservation_session_dir,reservation_phase FROM tickets WHERE id=?",

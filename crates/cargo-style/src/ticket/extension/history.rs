@@ -33,6 +33,8 @@ enum Request {
         cells:   Vec<(String, String, usize, usize, Vec<(String, u8, u8)>)>,
         present: HashSet<String>,
     },
+    Progress(String, String, String, String, String),
+    MergeBranch(String, String, String, bool),
     Surviving {
         tip:  String,
         rows: Vec<(String, bool)>,
@@ -99,6 +101,21 @@ fn read(db: &Connection, repo: &str, request: Request) -> Result<Value, Failure>
         parents: HashMap::new(),
     };
     match request {
+        Request::Progress(id, state, prior, commit, branch) => {
+            if state == "checkpointed" && prior != commit {
+                if !history.check_ancestor(&prior, &commit)? {
+                    return Err(Refused(format!("{id}: checkpointed at {prior}")));
+                }
+                history.require_branch(&id, &commit, &branch)?;
+            }
+            Ok(Value::Null)
+        },
+        Request::MergeBranch(id, commit, branch, proven) => {
+            if !proven {
+                history.require_branch(&id, &commit, &branch)?;
+            }
+            Ok(Value::Null)
+        },
         Request::Surviving { tip, rows } => Ok(json!(history.surviving(&tip, &rows)?)),
         Request::Gaps {
             tip,
@@ -393,6 +410,25 @@ impl History<'_> {
             return Ok(true);
         }
         self.check_ancestor(id, end)
+    }
+
+    fn require_branch(&self, id: &str, commit: &str, branch: &str) -> Result<(), Failure> {
+        if !branch.is_empty() {
+            let output = self.git(&["rev-parse", "--verify", &format!("{branch}^{{commit}}")])?;
+            let tip = String::from_utf8_lossy(&output);
+            if self.check_ancestor(commit, tip.trim_end())? {
+                return Ok(());
+            }
+        }
+        let name = if branch.is_empty() {
+            "the style branch"
+        } else {
+            branch
+        };
+        Err(Refused(format!(
+            "{id}: checkpoint {:.7} is not on {name}",
+            commit
+        )))
     }
 
     fn check_ancestor(&self, id: &str, end: &str) -> Result<bool, Failure> {

@@ -14,6 +14,30 @@ use super::sync::git_read;
 
 pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     match action {
+        "decide-pipeline-cleanup" => {
+            let (id, queued): (String, bool) = serde_json::from_str(request)?;
+            Ok(json!(
+                !queued
+                    && db
+                        .query_row("SELECT branch<>'' FROM tickets WHERE id=?", [id], |r| r
+                            .get::<_, bool>(0))?
+            ))
+        },
+        "decide-pipeline-refill" => {
+            let (id, reason): (String, String) = serde_json::from_str(request)?;
+            Ok(json!({"queued_only":true,"message":format!("skipped {id}: {reason}")}))
+        },
+        "decide-pipeline-release" => {
+            let (id, held, error): (String, bool, Option<String>) = serde_json::from_str(request)?;
+            Ok(match error {
+                Some(error) => json!([
+                    "merge",
+                    format!("ticket {id}: holder releases stay pending: {error}")
+                ]),
+                None if held => json!(["defer", ""]),
+                None => json!(["merge", ""]),
+            })
+        },
         "decide-pipeline-capacity" => {
             let (name, path): (String, Option<String>) = serde_json::from_str(request)?;
             Ok(match path {
