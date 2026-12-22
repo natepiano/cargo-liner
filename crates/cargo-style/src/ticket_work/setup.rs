@@ -24,13 +24,14 @@ use crate::rule_snapshot::RuleCatalog;
 use crate::sites::Evaluation;
 use crate::source_lines;
 use crate::ticket;
+use crate::ticket::ReaderRequirements;
 use crate::tip_view;
 
 #[derive(Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 enum Setup {
     CheckReader {
-        requirements: ticket::ReaderRequirements,
+        requirements: ReaderRequirements,
     },
     ApprovedEdits(ApprovedEdits),
     BindingEdits(BindingEdits),
