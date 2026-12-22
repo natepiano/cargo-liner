@@ -24,7 +24,6 @@ use crate::coordination_identity::CoordinationIdentityValidationContext;
 use crate::coordination_identity::CoordinationIdentityValidationError;
 use crate::coordination_identity::PresentedCoordinationRun;
 use crate::coordination_identity::RecoveryCommandLine;
-use crate::exit::BerthExit;
 use crate::git::RepositorySnapshot;
 use crate::hook;
 use crate::ids::WorktreeId;
@@ -165,8 +164,8 @@ fn execute_at(
         &mut capacity_recovery,
     );
     let answer = capacity_recovery.into_output(output);
-    if answer.exit_code() == BerthExit::Clear {
-        hook::mark_hooked(&repository, scopes);
+    if let Some(run) = answer.checked_run() {
+        hook::mark_hooked(&repository, scopes, run);
     }
     answer
 }

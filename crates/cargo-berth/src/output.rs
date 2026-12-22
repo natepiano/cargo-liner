@@ -1951,6 +1951,16 @@ impl OutputEnvelope {
     /// Return the process exit status selected by the engine.
     pub(crate) const fn exit_code(&self) -> BerthExit { self.exit_code }
 
+    /// Return the run that acquired coverage for a successful check.
+    pub(crate) const fn checked_run(&self) -> Option<CoordinationRunId> {
+        match &self.payload.facts {
+            OutputFacts::Check(CheckPayload::Clear { acquisition, .. }) => {
+                Some(acquisition.coordination_run_id)
+            },
+            _ => None,
+        }
+    }
+
     /// Render the output selected by the engine, including deferred maintenance.
     pub(crate) fn presentation(&self) -> EnvelopePresentation { self.published_presentation() }
 

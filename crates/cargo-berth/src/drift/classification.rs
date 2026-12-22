@@ -875,7 +875,7 @@ fn subject_coverage_probe<'reservations>(
     reservations.drift_coverage_probe(subject.actor().worktree, subject.actor().run, path_case)
 }
 
-fn reservation_covers_path(
+pub(super) fn reservation_covers_path(
     reservation: &Reservation,
     path: &ReservationScopePath,
     path_case: PathCase,

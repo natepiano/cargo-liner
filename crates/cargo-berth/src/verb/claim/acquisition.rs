@@ -49,7 +49,6 @@ use crate::edge::OrderingDeclarationError;
 use crate::git;
 use crate::git::RepositorySnapshot;
 use crate::ids::CoordinationRunId;
-use crate::ids::GitObjectId;
 use crate::ids::ReservationId;
 use crate::ids::WireOrderedReservationIds;
 use crate::ids::WorktreeId;
@@ -387,7 +386,7 @@ pub(crate) struct ReservationAcquisition {
     /// The target retained by the acquired reservation.
     target:                                 Box<TargetView>,
     /// The coordination run that owns the reservation.
-    coordination_run_id:                    CoordinationRunId,
+    pub(crate) coordination_run_id:         CoordinationRunId,
     /// The original phase-start commit retained by the reservation.
     #[schemars(with = "String", length(min = 1))]
     phase_start_head:                       ProtectedPhaseStartHead,
@@ -754,7 +753,6 @@ pub(in crate::verb) enum FirstTouchObservation {
 }
 
 struct FirstTouchValidationContext {
-    bash_head:             Option<GitObjectId>,
     repository:            Arc<RepositorySnapshot>,
     run_validation:        ClaimRunValidation,
     edit_identity:         FirstTouchEditIdentity,
@@ -783,7 +781,6 @@ struct FirstTouchReservationReuseContext<'ledger> {
 }
 
 enum FirstTouchClaimRejection {
-    BashHeadChanged,
     FullReconciliationRequired,
     Blocked {
         scopes:    ReservationScopeSet,
@@ -1034,7 +1031,7 @@ fn normalized_claim_scopes(
 
 /// Whether first touch starts an operation or continues check's immutable object evidence.
 enum FirstTouchRepositoryObservation<'check> {
-    NewOperation(Option<GitObjectId>),
+    NewOperation,
     WithinCheck {
         repository:  &'check RepositorySnapshot,
         ledger:      &'check Ledger,
@@ -1092,7 +1089,7 @@ impl FirstTouchRepositoryObservation<'_> {
         run_validation: ClaimRunValidation,
     ) -> Result<ClaimRepositoryFacts, ClaimError> {
         match self {
-            Self::NewOperation(_) => ClaimRepositoryFacts::read(worktree_context, run_validation),
+            Self::NewOperation => ClaimRepositoryFacts::read(worktree_context, run_validation),
             Self::WithinCheck { repository, .. } => ClaimRepositoryFacts::read_from_repository(
                 repository.fresh_observation(),
                 run_validation,
@@ -1103,7 +1100,6 @@ impl FirstTouchRepositoryObservation<'_> {
 
 /// Acquire, widen, or reuse the acting run's one first-touch reservation.
 pub(crate) fn acquire_first_touch(
-    bash_head: Option<GitObjectId>,
     request: FirstTouchClaimRequest,
     recovery_command_line: &RecoveryCommandLine,
     capacity_recovery: &mut ClaimCapacityRecovery,
@@ -1111,7 +1107,7 @@ pub(crate) fn acquire_first_touch(
     acquire_first_touch_with_reservation_selection(
         request,
         CheckReservationSelection::SessionMappingOrSingleActive,
-        &FirstTouchRepositoryObservation::NewOperation(bash_head),
+        &FirstTouchRepositoryObservation::NewOperation,
         recovery_command_line,
         capacity_recovery,
     )
@@ -1151,15 +1147,14 @@ fn acquire_first_touch_with_reservation_selection(
         declared_scopes,
         conflict_handling,
     } = request;
-    let (worktree_context, check_ledger, bash_head) = match repository_observation {
-        FirstTouchRepositoryObservation::NewOperation(head) => (
+    let (worktree_context, check_ledger) = match repository_observation {
+        FirstTouchRepositoryObservation::NewOperation => (
             WorktreeContext::discover(&session::command_directory()?)?,
             None,
-            head.clone(),
         ),
         FirstTouchRepositoryObservation::WithinCheck {
             repository, ledger, ..
-        } => (repository.context().clone(), Some(*ledger), None),
+        } => (repository.context().clone(), Some(*ledger)),
     };
     let berth_config = match BerthConfig::read(&worktree_context.configuration_lookup())? {
         Enrollment::Enrolled(berth_config) => berth_config,
@@ -1221,7 +1216,6 @@ fn acquire_first_touch_with_reservation_selection(
         coordination_identity_provenance: run_validation.coordination_identity_provenance(),
     };
     let mut validation_context = FirstTouchValidationContext {
-        bash_head,
         repository: repository_facts.repository,
         run_validation,
         edit_identity,
@@ -1540,9 +1534,6 @@ fn first_touch_execution_from_outcome(
                 publish_coordination_run_marker(worktree_context, coordination_run_id),
                 session_mapping_publication,
             ))
-        },
-        LedgerCommittedActionOutcome::Rejected(FirstTouchClaimRejection::BashHeadChanged) => {
-            Err(ClaimError::BashHeadChanged)
         },
         LedgerCommittedActionOutcome::Rejected(FirstTouchClaimRejection::Blocked {
             scopes,
@@ -1919,14 +1910,6 @@ fn validate_first_touch_transaction(
     prepared_claim: PreparedClaim,
     context: &FirstTouchValidationContext,
 ) -> CommittedActionValidation<FirstTouchClaimRejection, CommittedReservationAcquisition> {
-    if let Some(head) = &context.bash_head
-        && git::head_object_id(context.worktree_context.repository_root())
-            .ok()
-            .as_ref()
-            != Some(head)
-    {
-        return CommittedActionValidation::Reject(FirstTouchClaimRejection::BashHeadChanged);
-    }
     let reservations = match state.reservations() {
         Ok(reservations) => reservations,
         Err(error) => {
