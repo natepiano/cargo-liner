@@ -11,6 +11,30 @@ use super::store::WriteError;
 use super::store::WriteError::Refused;
 
 pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value, WriteError> {
+    match action {
+        "decide-record-draft"=>{
+            let (draft,showrunner):(super::create::TicketDraft,bool)=serde_json::from_str(input)?;
+            return Ok(json!(draft.check_fields(&serde_json::from_str::<Vec<String>>(&draft.files)?, &serde_json::from_str::<Vec<String>>(&draft.rules)?,showrunner)?))
+        }
+        "decide-record-paths"=>{
+            let [paths]:[Vec<String>;1]=serde_json::from_str(input)?;
+            for path in &paths {super::create::check_path(path)?;}
+            return Ok(Value::Null)
+        }
+        "decide-record-rules"=>{
+            let (names,catalog):(Vec<String>,Value)=serde_json::from_str(input)?;
+            let mut selected=Vec::new();
+            for name in names {
+                selected.push(component(db,&name,&catalog)?);
+            }
+            return Ok(Value::Array(selected))
+        }
+        "decide-record-pins"=>{
+            let [pins]:[Vec<(String,String,String)>;1]=serde_json::from_str(input)?;
+            return Ok(json!(pins.into_iter().find(|(_,expected,actual)|expected!=actual).map(|(id,_,_)|format!("{id}: rule changed while pinning; rerun"))))
+        }
+        _=>{}
+    }
     if action == "decide-record-inputs" {
         let [request]: [RecordInputs; 1] = serde_json::from_str(input)?;
         return request.select(db);
@@ -92,6 +116,11 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
         },
         _ => Err(Refused("unknown record decision".into())),
     }
+}
+
+pub(super) fn component(db:&Connection,name:&str,catalog:&Value)->Result<Value,WriteError>{
+    let request=serde_json::to_string(&(name,true,catalog))?;
+    super::schema::decide(db,"decide-rule-select",&request)
 }
 
 fn yielded(db: &Connection, ticket: &str, path: &str) -> rusqlite::Result<bool> {

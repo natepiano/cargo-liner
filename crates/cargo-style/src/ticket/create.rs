@@ -31,7 +31,7 @@ pub(super) struct TicketDraft {
     recorded_at:            String,
     pins:                   Vec<RulePin>,
     // Keep the adapter's ASCII escapes, separators and order in each stored JSON column.
-    files:                  String,
+    pub(super) files: String,
     pub(super) rules:       String,
     sites:                  String,
     cells:                  String,
@@ -74,7 +74,7 @@ struct Finding {
     owner:    String,
 }
 
-fn check_path(path: &str) -> Result<(), WriteError> {
+pub(super) fn check_path(path: &str) -> Result<(), WriteError> {
     if Path::new(path)
         .components()
         .any(|part| matches!(part, Component::ParentDir | Component::RootDir))
@@ -111,7 +111,7 @@ impl TicketDraft {
         extra: bool,
     ) -> Result<bool, WriteError> {
         let files: Vec<String> = serde_json::from_str(&self.files)?;
-        self.check_fields(&files, rules)?;
+        self.check_fields(&files, rules, false)?;
         if self.matches_existing(connection)? {
             return Ok(true);
         }
@@ -134,7 +134,10 @@ impl TicketDraft {
         Ok(false)
     }
 
-    fn check_fields(&self, files: &[String], rules: &[String]) -> Result<(), WriteError> {
+    pub(super) fn check_fields(&self, files: &[String], rules: &[String], showrunner:bool) -> Result<bool, WriteError> {
+        if showrunner && (self.kind!=Kind::Proposal || self.batch.is_none()){
+            return Err(WriteError::Refused("a showrunner holds only bulk proposal tickets".into()));
+        }
         let sites: Vec<Value> = serde_json::from_str(&self.sites)?;
         let cells: Vec<(String, String)> = serde_json::from_str(&self.cells)?;
         if self.kind == Kind::Listed
@@ -156,8 +159,8 @@ impl TicketDraft {
         if !cells.is_empty() && self.kind != Kind::Structure {
             return Err(self.refuse("explicit cells are for structure tickets only"));
         }
-        for (rule, path) in cells {
-            check_path(&path)?;
+        for (_,path) in &cells {check_path(path)?;}
+        for (rule, _) in cells {
             if !rules.contains(&rule) {
                 return Err(self.refuse("cell rule is outside ticket rules"));
             }
@@ -165,7 +168,8 @@ impl TicketDraft {
         for path in files {
             check_path(path)?;
         }
-        check_path(&self.member)
+        check_path(&self.member)?;
+        Ok(self.kind==Kind::Proposal && self.decisions.len()>1)
     }
 
     fn matches_existing(&self, connection: &Connection) -> Result<bool, WriteError> {
