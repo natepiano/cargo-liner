@@ -67,6 +67,8 @@ mod unfold;
 #[path = "../../line_boundaries.rs"]
 mod unicode_tables;
 mod withdrawal;
+#[path = "../yield_path.rs"]
+mod yield_path;
 
 use std::ffi::c_char;
 use std::ffi::c_int;

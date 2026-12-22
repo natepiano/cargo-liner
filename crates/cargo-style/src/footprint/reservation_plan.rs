@@ -6,7 +6,6 @@ use std::error::Error;
 use std::path::Path;
 
 use rusqlite::Connection;
-use rusqlite::OptionalExtension as _;
 use rusqlite::Row;
 use serde_json::Value;
 use serde_json::json;
@@ -58,42 +57,6 @@ impl ReservationRequest {
                 )
             },
         )
-    }
-
-    pub(crate) fn after_yield(
-        db: &Connection,
-        repo: &Path,
-        id: String,
-        path: String,
-        freed: HashSet<String>,
-        word_class: NameWordClass,
-    ) -> Result<Value, Box<dyn Error>> {
-        let saved: String = db
-            .query_row(
-                "SELECT plan FROM ticket_reservations WHERE ticket=?",
-                [&id],
-                |row| row.get(0),
-            )
-            .optional()?
-            .ok_or_else(|| format!("{id}: missing saved reservation"))?;
-        let previous = serde_json::from_str(&saved)?;
-        Self {
-            id,
-            change: Change::Update {
-                previous,
-                release: true,
-            },
-            report: true,
-            trees: None,
-            checkpoint: None,
-            freed,
-            yielded: vec![TicketReservation::relative(&path)?],
-            branch_tip: String::new(),
-            head: String::new(),
-            actual: Vec::new(),
-            word_class,
-        }
-        .read(db, repo)
     }
 
     pub(crate) fn widen_overlap(
@@ -221,16 +184,23 @@ impl TicketReservation {
         input: Value,
         word_class: NameWordClass,
     ) -> Result<Value, Box<dyn Error>> {
+        Self::complete_with_source(&mut FindingSource::open(repo)?, input, word_class)
+    }
+
+    pub(crate) fn complete_with_source(
+        source: &mut FindingSource<'_>,
+        input: Value,
+        word_class: NameWordClass,
+    ) -> Result<Value, Box<dyn Error>> {
         let (mut plan, edits, base, commits): (Self, ProposalEdits, String, BTreeSet<String>) =
             serde_json::from_value(input)?;
-        let mut source = FindingSource::open(repo)?;
-        if let Err(error) = plan.proposal(&mut source, edits, &base) {
+        if let Err(error) = plan.proposal(source, edits, &base) {
             if let Some(Refusal::Invalid(reason)) = error.downcast_ref::<Refusal>() {
                 return Ok(json!({"refused":reason}));
             }
             return Err(error);
         }
-        plan.references(&mut source, &commits, word_class)?;
+        plan.references(source, &commits, word_class)?;
         plan.paths.sort_unstable();
         plan.paths.dedup();
         Ok(json!({"plan":plan}))
