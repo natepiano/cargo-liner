@@ -16,9 +16,9 @@ use crate::finding_source;
 use crate::finding_source::FindingSource;
 use crate::footprint::FootprintBase;
 use crate::footprint::FootprintReader;
+use crate::footprint::TicketReservation;
 use crate::ledger_read;
 use crate::ledger_read::FindingEdit;
-use crate::footprint::TicketReservation;
 
 pub(super) struct Ticket {
     pub(super) state:    String,

@@ -140,6 +140,52 @@ pub(super) enum Refusal {
     Overlap { paths: Vec<String>, holder: String },
 }
 
+/// The proposal edits visible to the transaction that owns the reservation.
+#[derive(Deserialize, Serialize)]
+pub(super) struct ProposalEdits {
+    pub(super) findings: Vec<[String; 5]>,
+    pub(super) needs:    Vec<String>,
+}
+
+impl ProposalEdits {
+    pub(super) fn read(
+        db: &Connection,
+        id: &str,
+        row: &Row<'_>,
+        freed: &HashSet<String>,
+    ) -> Result<Self, Box<dyn Error>> {
+        let mut ids: String = row.get(6)?;
+        if !freed.is_empty() {
+            let mut kept: Vec<String> = serde_json::from_str(&ids)?;
+            kept.retain(|finding| !freed.contains(finding));
+            ids = serde_json::to_string(&kept)?;
+        }
+        let mut query = db.prepare(
+            "SELECT j.value,h.path,h.kind,h.before,h.after FROM json_each(?) j
+             LEFT JOIN held_findings h ON h.finding_id=j.value ORDER BY j.key",
+        )?;
+        let mut rows = query.query([&ids])?;
+        let mut findings = Vec::new();
+        while let Some(item) = rows.next()? {
+            let Some(path) = item.get::<_, Option<String>>(1)? else {
+                return Err(Refusal::Invalid(format!("{id}: findings cannot be read")).into());
+            };
+            findings.push([item.get(0)?, path, item.get(2)?, item.get(3)?, item.get(4)?]);
+        }
+        if findings.is_empty() {
+            return Err(Refusal::Invalid(format!("{id}: findings cannot be read")).into());
+        }
+        let mut needs = db.prepare(
+            "SELECT path FROM finding_needs WHERE finding_id IN (SELECT value FROM json_each(?1))
+             UNION SELECT path FROM blocked_finding_needs WHERE ?2 AND finding_id IN (SELECT value FROM json_each(?1))",
+        )?;
+        let needs = needs
+            .query_map((ids, row.get::<_, bool>(7)?), |r| r.get(0))?
+            .collect::<Result<Vec<String>, _>>()?;
+        Ok(Self { findings, needs })
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PlanRequest<W> {
@@ -295,11 +341,18 @@ impl TicketReservation {
         if path.starts_with('/') || path.split('/').any(|part| part == "..") {
             return Err(format!("path must be relative to the repository: {path}"));
         }
-        let parts = path.split('/').filter(|part| !matches!(*part, "" | ".")).collect::<Vec<_>>();
-        Ok(if parts.is_empty() { ".".to_owned() } else { parts.join("/") })
+        let parts = path
+            .split('/')
+            .filter(|part| !matches!(*part, "" | "."))
+            .collect::<Vec<_>>();
+        Ok(if parts.is_empty() {
+            ".".to_owned()
+        } else {
+            parts.join("/")
+        })
     }
 
-    fn validate(
+    pub(super) fn validate(
         &mut self,
         db: &Connection,
         id: &str,

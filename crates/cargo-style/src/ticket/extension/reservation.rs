@@ -10,7 +10,11 @@ use serde_json::Value;
 use serde_json::json;
 
 use super::findings::HeldSelection;
+use super::ledger_plan::Change;
 use super::ledger_plan::PlanRequest;
+use super::ledger_plan::ProposalEdits;
+use super::ledger_plan::Refusal;
+use super::ledger_plan::ReservationRole;
 use super::ledger_plan::TicketReservation;
 use super::paths::OpenTicketReservations;
 use super::peers;
@@ -146,7 +150,11 @@ fn approve_widening(
         for path in query.query_map([id], |row| row.get::<_, String>(0))? {
             entries.insert((path?, "widened path".to_owned()));
         }
-        entries.extend(added.iter().map(|path| (path.clone(), "widened path".to_owned())));
+        entries.extend(
+            added
+                .iter()
+                .map(|path| (path.clone(), "widened path".to_owned())),
+        );
         plan["paths"] = json!(entries);
     }
     Ok(json!([plan, overlap]))
@@ -270,6 +278,23 @@ fn at_style_tip(db: &Connection, id: &str) -> Result<Value, WriteError> {
     Ok(Value::Null)
 }
 
+fn permissions(plan: &TicketReservation) -> Vec<&str> {
+    plan.paths
+        .iter()
+        .filter_map(|entry| {
+            (!matches!(
+                entry.1,
+                ReservationRole::ReferenceUpdate | ReservationRole::CheckpointEdit
+            ))
+            .then_some(entry.0.as_str())
+        })
+        .collect()
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("proposal requires a repository search")]
+struct RepositorySearch(Value);
+
 pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     match action {
         "decide-reservation-plan" => {
@@ -279,10 +304,44 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
                 [],
                 |row| row.get::<_, i64>(0),
             )?;
-            plan.report(db, json!({"revision":revision}), |_, _, _, _, _, _, _| {
-                Err("proposal needs repository data".into())
-            })
-            .map_err(|error| Refused(error.to_string()))
+            let result = plan.report(
+                db,
+                json!({"revision":revision}),
+                |partial, id, row, base, commits, freed, ()| {
+                    let edits = ProposalEdits::read(db, id, row, &freed)?;
+                    Err(RepositorySearch(json!([partial, edits, base, commits])).into())
+                },
+            );
+            match result {
+                Ok(mut reply) => {
+                    if let Some(value) = reply.get_mut("plan") {
+                        let plan = serde_json::from_value::<TicketReservation>(value.clone())?;
+                        value["editable"] = json!(permissions(&plan));
+                    }
+                    Ok(reply)
+                },
+                Err(error) => match error.downcast::<RepositorySearch>() {
+                    Ok(search) => Ok(json!({"search":search.0,"revision":{"revision":revision}})),
+                    Err(error) => Err(Refused(error.to_string())),
+                },
+            }
+        },
+        "decide-reservation-finish" => {
+            let (id, unit, change, mut plan): (String, String, Change, TicketReservation) =
+                serde_json::from_str(request)?;
+            match plan.validate(db, &id, &unit, change) {
+                Ok(()) => {
+                    let mut value = json!(plan);
+                    value["editable"] = json!(permissions(&plan));
+                    Ok(json!({"plan":value}))
+                },
+                Err(error) => match error.downcast_ref::<Refusal>() {
+                    Some(Refusal::Overlap { paths, holder }) => {
+                        Ok(json!({"overlap":paths,"holder":holder}))
+                    },
+                    _ => Err(Refused(error.to_string())),
+                },
+            }
         },
         "decide-reservation-at-tip" => {
             let [id]: [String; 1] = serde_json::from_str(request)?;
@@ -312,7 +371,9 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
                 serde_json::from_str(request)?;
             let mut valid = Vec::new();
             for [path, resolved, display] in paths {
-                if path.contains(['\n', '\r']) || !std::path::Path::new(&resolved).starts_with(&root) {
+                if path.contains(['\n', '\r'])
+                    || !std::path::Path::new(&resolved).starts_with(&root)
+                {
                     return Err(Refused(format!("{id}: invalid authorized path: {display}")));
                 }
                 valid.push(path);
@@ -326,10 +387,15 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
         },
         "decide-reservation-need" => {
             let [identity, path]: [String; 2] = serde_json::from_str(request)?;
-            need(db, &identity, &TicketReservation::relative(&path).map_err(Refused)?)
+            need(
+                db,
+                &identity,
+                &TicketReservation::relative(&path).map_err(Refused)?,
+            )
         },
         "decide-reservation-finding-paths" => {
-            let (id, acquired, computed): (String, bool, Vec<String>) = serde_json::from_str(request)?;
+            let (id, acquired, computed): (String, bool, Vec<String>) =
+                serde_json::from_str(request)?;
             let mut files = super::paths::FootprintPaths::default();
             for path in computed {
                 files.add(&path);
@@ -387,7 +453,11 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
                 return Ok(json!(["saved", base]));
             }
             let branch = if branch.is_empty() { saved } else { branch };
-            Ok(if branch.is_empty() { json!(["head", ""]) } else { json!(["branch", branch]) })
+            Ok(if branch.is_empty() {
+                json!(["head", ""])
+            } else {
+                json!(["branch", branch])
+            })
         },
         "decide-reservation-commits" => {
             let [base, checkpoint]: [String; 2] = serde_json::from_str(request)?;
@@ -432,18 +502,6 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
         "decide-reservation-findings" => {
             let [ids]: [Vec<String>; 1] = serde_json::from_str(request)?;
             super::findings::held_rows(db, HeldSelection::Reservation(ids))
-        },
-        "decide-reservation-needs" => {
-            let (ids, queued): (Vec<String>, bool) = serde_json::from_str(request)?;
-            let mut query=db.prepare("SELECT finding_id,path FROM finding_needs WHERE finding_id IN (SELECT value FROM json_each(?1))
-                UNION SELECT finding_id,path FROM blocked_finding_needs WHERE ?2 AND finding_id IN (SELECT value FROM json_each(?1))")?;
-            let rows = query
-                .query_map(
-                    rusqlite::params![serde_json::to_string(&ids)?, queued],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-                )?
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(json!(rows))
         },
         _ => Err(Refused("unknown reservation decision".into())),
     }

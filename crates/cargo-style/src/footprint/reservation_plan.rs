@@ -16,6 +16,7 @@ use super::TicketReservation;
 use super::ledger_plan::Change;
 use super::ledger_plan::PathAttributes;
 use super::ledger_plan::PlanRequest;
+use super::ledger_plan::ProposalEdits;
 use super::ledger_plan::Refusal;
 use super::ledger_plan::ReservationRole;
 use super::ledger_plan::ReservedMove;
@@ -188,45 +189,52 @@ impl TicketReservation {
         search: &ProposalSearch<'_>,
     ) -> Result<(), Box<dyn Error>> {
         let mut source = FindingSource::open(repo)?;
-        let mut ids: String = row.get(6)?;
-        if !search.freed.is_empty() {
-            let mut kept: Vec<String> = serde_json::from_str(&ids)?;
-            kept.retain(|finding| !search.freed.contains(finding));
-            ids = serde_json::to_string(&kept)?;
-        }
-        self.proposal(db, &mut source, search.id, &ids, row.get(7)?, search.base)?;
+        let edits = ProposalEdits::read(db, search.id, row, &search.freed)?;
+        self.proposal(&mut source, edits, search.base)?;
         self.references(&mut source, &search.commits, search.word_class)
+    }
+
+    pub(crate) fn complete_proposal(
+        repo: &Path,
+        input: Value,
+        word_class: NameWordClass,
+    ) -> Result<Value, Box<dyn Error>> {
+        let (mut plan, edits, base, commits): (Self, ProposalEdits, String, BTreeSet<String>) =
+            serde_json::from_value(input)?;
+        let mut source = FindingSource::open(repo)?;
+        if let Err(error) = plan.proposal(&mut source, edits, &base) {
+            if let Some(Refusal::Invalid(reason)) = error.downcast_ref::<Refusal>() {
+                return Ok(json!({"refused":reason}));
+            }
+            return Err(error);
+        }
+        plan.references(&mut source, &commits, word_class)?;
+        plan.paths.sort_unstable();
+        plan.paths.dedup();
+        Ok(json!({"plan":plan}))
     }
 
     fn proposal(
         &mut self,
-        db: &Connection,
         source: &mut FindingSource<'_>,
-        id: &str,
-        ids: &str,
-        queued: bool,
+        edits: ProposalEdits,
         base: &str,
     ) -> Result<(), Box<dyn Error>> {
-        let mut query=db.prepare("SELECT j.value,h.path,h.kind,h.before,h.after FROM json_each(?) j LEFT JOIN held_findings h ON h.finding_id=j.value ORDER BY j.key")?;
-        let mut rows = query.query([ids])?;
-        let mut findings = Vec::new();
-        while let Some(row) = rows.next()? {
-            let Some(path) = row.get::<_, Option<String>>(1)? else {
-                return Err(Refusal::Invalid(format!("{id}: findings cannot be read")).into());
-            };
-            findings.push((
-                row.get::<_, String>(0)?,
-                path,
-                FindingEdit {
-                    kind:   row.get::<_, String>(2)?.into(),
-                    before: row.get(3)?,
-                    after:  row.get(4)?,
-                },
-            ));
-        }
-        if findings.is_empty() {
-            return Err(Refusal::Invalid(format!("{id}: findings cannot be read")).into());
-        }
+        let findings = edits
+            .findings
+            .into_iter()
+            .map(|[id, path, kind, before, after]| {
+                (
+                    id,
+                    path,
+                    FindingEdit {
+                        kind: kind.into(),
+                        before,
+                        after,
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
         let mut moves = Vec::new();
         let mut destinations = Vec::new();
         let classifiers = findings
@@ -280,12 +288,12 @@ impl TicketReservation {
                 .push(ReservedMove(moved.old.clone(), moved.new.clone()));
             destinations.push(moved.new.clone());
         }
-        let mut needs=db.prepare("SELECT path FROM finding_needs WHERE finding_id IN (SELECT value FROM json_each(?1))
-          UNION SELECT path FROM blocked_finding_needs WHERE ?2 AND finding_id IN (SELECT value FROM json_each(?1))")?;
-        for path in needs.query_map((ids, queued), |r| r.get(0))? {
-            self.paths
-                .push(ReservedPath(path?, ReservationRole::RecordedNeed));
-        }
+        self.paths.extend(
+            edits
+                .needs
+                .into_iter()
+                .map(|path| ReservedPath(path, ReservationRole::RecordedNeed)),
+        );
         self.reserve_destinations(source, base, destinations)
     }
 

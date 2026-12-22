@@ -25,6 +25,10 @@ pub(super) struct TicketPaths {
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Selection {
+    Proposal {
+        input:      Value,
+        word_class: crate::request::NameWordClass,
+    },
     YieldFindings {
         ledger: PathBuf,
         id:     String,
@@ -55,10 +59,19 @@ impl TicketPaths {
 
     fn select(self) -> Result<Value, String> {
         let (base, paths) = match self.selection {
+            Selection::Proposal { input, word_class } => {
+                return TicketReservation::complete_proposal(&self.repo, input, word_class)
+                    .map_err(|error| error.to_string());
+            },
             Selection::YieldFindings { ledger, id, named } => {
                 let request = json!({"operation":"yield_findings","id":id,"named":named});
-                return crate::ticket::read_snapshot(&ledger, &self.repo, "yield-findings", &request.to_string())
-                    .map_err(|error| crate::error_chain(error.as_ref()).replace(['\r', '\n'], " "));
+                return crate::ticket::read_snapshot(
+                    &ledger,
+                    &self.repo,
+                    "yield-findings",
+                    &request.to_string(),
+                )
+                .map_err(|error| crate::error_chain(error.as_ref()).replace(['\r', '\n'], " "));
             },
             Selection::Split {
                 base,
