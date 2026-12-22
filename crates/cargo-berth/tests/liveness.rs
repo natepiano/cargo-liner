@@ -1988,6 +1988,15 @@ fn assert_holder_diagnostic(
     } else {
         assert!(message.contains(&format!("(holder of reservation {foreign}) for reservation {id}: cannot verify the worktree identity")), "{message}");
     }
+    let retry = if matches!(change, CheckpointChange::Locked) {
+        "Run"
+    } else {
+        "After that, run"
+    };
+    assert!(
+        message.ends_with(&format!(" {retry} `cargo-berth release {id}`.")),
+        "{message}"
+    );
     assert_eq!(message.matches(foreign).count(), 1, "{message}");
     match change {
         CheckpointChange::RestoredFile | CheckpointChange::InFolder => {

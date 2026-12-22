@@ -822,6 +822,7 @@ struct OutputPayload {
 #[derive(Clone, Copy)]
 pub(crate) enum ProtectedPathAdvice {
     PerPath,
+    OpenOwner,
     Numbered,
 }
 
@@ -3467,15 +3468,22 @@ impl OutputEnvelope {
         for finding in &findings {
             if let CheckpointOwnershipFinding::Path(path) = finding
                 && !matches!(path.check, CheckpointOwnershipCheck::LaterClaimSuffix)
-                && (matches!(advice, ProtectedPathAdvice::PerPath)
+                && (!matches!(advice, ProtectedPathAdvice::Numbered)
                     || !matches!(
                         path.check,
                         CheckpointOwnershipCheck::ProtectedByOtherWork { .. }
                     ))
             {
+                let action = match (advice, &path.check) {
+                    (
+                        ProtectedPathAdvice::OpenOwner,
+                        CheckpointOwnershipCheck::ProtectedByOtherWork { .. },
+                    ) => "with",
+                    _ => "before you run",
+                };
                 let _ = write!(
                     self.message,
-                    " For {:?}, review ownership before you run `{}`.",
+                    " For {:?}, review ownership {action} `{}`.",
                     path.path.as_str(),
                     path.command
                 );

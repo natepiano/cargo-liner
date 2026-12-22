@@ -348,9 +348,15 @@ fn release_error_output(error: ReleaseError) -> OutputEnvelope {
                 CheckpointRefusal::UnavailableEvidence(evidence) => match evidence.step {
                     Some(
                         CheckpointEvidenceStep::MissingHolderCommit { .. }
-                        | CheckpointEvidenceStep::UnknownHolderPaths
                         | CheckpointEvidenceStep::LaterClaimBoundary,
                     ) => None,
+                    Some(CheckpointEvidenceStep::UnknownHolderPaths) => {
+                        let _ = write!(
+                            message,
+                            " After that, run `cargo-berth release {reservation_id}`."
+                        );
+                        None
+                    },
                     Some(CheckpointEvidenceStep::ClaimBoundary) => {
                         Some("Verify the claim boundaries and separate the commits by owner.")
                     },
@@ -441,9 +447,8 @@ fn checkpoint_ownership_output(
         })
     }));
     let advice = match recovery {
-        CheckpointRecovery::Standard | CheckpointRecovery::OpenOwner => {
-            ProtectedPathAdvice::PerPath
-        },
+        CheckpointRecovery::Standard => ProtectedPathAdvice::PerPath,
+        CheckpointRecovery::OpenOwner => ProtectedPathAdvice::OpenOwner,
         CheckpointRecovery::Review | CheckpointRecovery::Replay(_) => ProtectedPathAdvice::Numbered,
     };
     output.with_checkpoint_ownership(
