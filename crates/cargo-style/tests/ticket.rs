@@ -18,6 +18,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Output;
 use std::time::Duration;
+use std::time::Instant;
 
 use cargo_berth_test_support::FixtureCommand;
 use cargo_berth_test_support::fixture_output_with_deadline;
@@ -156,9 +157,7 @@ fn ticket_counter_serializes_competing_writers_and_rejects_old_schemas() -> Test
 }
 
 // Cargo locks this directory while either test builds the separate workspace.
-fn extension_target() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/ticket-extension")
-}
+fn extension_target() -> PathBuf { Path::new(env!("CARGO_TARGET_TMPDIR")).join("ticket-extension") }
 
 #[test]
 #[ignore = "requires the host Python with SQLite extension support and the offline Cargo cache"]
@@ -189,7 +188,9 @@ fn ticket_writer_uses_the_callers_savepoint() -> TestResult<()> {
             "--target-dir",
         ])
         .arg(extension_target());
+    let start = Instant::now();
     let build_output = fixture_output_with_deadline(&mut build, Duration::from_secs(180))?;
+    eprintln!("extension build took {:?}", start.elapsed());
     assert!(
         build_output.status.success(),
         "{}",
@@ -209,7 +210,9 @@ fn ticket_writer_uses_the_callers_savepoint() -> TestResult<()> {
         .arg(&database)
         .arg(draft().to_string())
         .env("PYTHONDONTWRITEBYTECODE", "1");
+    let start = Instant::now();
     let installed = fixture_output_with_deadline(&mut install, Duration::from_secs(60))?;
+    eprintln!("installer took {:?}", start.elapsed());
     println!("{}", String::from_utf8_lossy(&installed.stdout));
     assert!(
         installed.status.success(),
@@ -226,7 +229,10 @@ fn ticket_writer_uses_the_callers_savepoint() -> TestResult<()> {
         .arg(root.path().join("cargo/bin").join(filename))
         .arg(database)
         .arg(draft().to_string());
+    let start = Instant::now();
     let output = fixture_output_with_deadline(&mut python, Duration::from_secs(120))?;
+    eprintln!("host proof took {:?}", start.elapsed());
+    eprintln!("{}", String::from_utf8_lossy(&output.stderr));
     assert!(
         output.status.success(),
         "{}",
@@ -244,7 +250,9 @@ fn check_extension_format() -> TestResult<()> {
         "--check",
         "src/ticket/extension/extension.rs",
     ]);
+    let start = Instant::now();
     let formatted = format.output()?;
+    eprintln!("format took {:?}", start.elapsed());
     assert!(
         formatted.status.success(),
         "{}{}",
@@ -270,7 +278,9 @@ fn ticket_extension_clippy() -> TestResult<()> {
         ])
         .arg(extension_target())
         .args(["--", "-D", "warnings"]);
+    let start = Instant::now();
     let checked = fixture_output_with_deadline(&mut lint, Duration::from_secs(180))?;
+    eprintln!("extension lint took {:?}", start.elapsed());
     assert!(
         checked.status.success(),
         "{}",
@@ -305,12 +315,18 @@ if sys.argv[1] == "--prepare":
     checkout = Path(os.environ.get("STYLE_PARITY_CHECKOUT", Path.home() / ".claude")).resolve()
     if checkout == (Path.home() / ".claude").resolve():
         checkout = root / "python"
-        subprocess.run(["git", "clone", "--quiet", "--shared", "--config", "core.hooksPath=/dev/null",
+        subprocess.run(["git", "clone", "--quiet", "--shared", "--single-branch", "--no-tags",
+                        "--config", "core.hooksPath=/dev/null", "--config", "maintenance.auto=false",
                         "--", Path.home() / ".claude", checkout], check=True)
     os.chdir(checkout)
     os.environ.update(PYTHONPATH=str(checkout), TMPDIR=str(root))
     launcher = str(checkout / "scripts/lib/py")
-    os.execv(launcher, [launcher, __file__, *sys.argv[2:]])
+    # The fixture can start child processes. Keep their output in the private directory.
+    with (root / "proof.log").open("w+b") as log:
+        result = subprocess.run([launcher, __file__, *sys.argv[2:]], stdout=log, stderr=subprocess.STDOUT)
+        log.seek(0)
+        sys.stderr.buffer.write(log.read())
+    sys.exit(result.returncode)
 
 from scripts.production import staff
 from scripts.style import style_config, style_ledger, style_next_adapter, style_plan, unit_files
@@ -683,7 +699,7 @@ if __name__ == "__main__":
     else:
         print(f"Python {sys.version.split()[0]} at {sys.executable}, SQLite {sqlite3.sqlite_version}", flush=True)
         SharedConnectionTests.extension = extension
-        unittest.main()
+        unittest.main(verbosity=2)
 
 "#;
 

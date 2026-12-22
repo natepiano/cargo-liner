@@ -25,14 +25,17 @@ def install(repo: Path, root: Path, binary: Path, library: Path) -> Path:
     _ = cargo.write_text("""#!/bin/bash
 set -eu
 mkdir -p "$CARGO_TARGET_DIR/release"
+stage_artifact() {
+    ln "$1" "$CARGO_TARGET_DIR/release/$2" 2>/dev/null || cp "$1" "$CARGO_TARGET_DIR/release/$2"
+}
 case "$*" in
     *src/ticket/extension/Cargo.toml*)
         if [[ $FAIL == staged ]]; then
             printf '%s' "$BUILD_ID" > "$CARGO_TARGET_DIR/release/${LIBRARY##*/}"
         else
-            cp "$LIBRARY" "$CARGO_TARGET_DIR/release/"
+            stage_artifact "$LIBRARY" "${LIBRARY##*/}"
         fi ;;
-    *"-p cargo-style"*) cp "$BINARY" "$CARGO_TARGET_DIR/release/cargo-style" ;;
+    *"-p cargo-style"*) stage_artifact "$BINARY" cargo-style ;;
     *) exit 2 ;;
 esac
 """)
