@@ -143,6 +143,7 @@ fn write(context: &Context<'_>) -> rusqlite::Result<String> {
     let reply = match action.as_str() {
         name if name.starts_with("berth-") => berth::write(&connection, name, &request),
         "schema" => schema::open(&connection),
+        "build-change" => build_inputs::write(&connection, &request),
         "tip-done" | "split" => status::write(&connection, &action, &request),
         "set-tip" | "wait-sync" | "clear-sync" | "ack-sync" => {
             sync::write(&connection, &action, &request)

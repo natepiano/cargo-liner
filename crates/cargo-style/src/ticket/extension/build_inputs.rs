@@ -11,11 +11,15 @@ use serde_json::json;
 use super::build_marks;
 use super::build_marks::BuildEdit;
 use super::build_marks::BuildInputs;
+use super::findings;
+use super::store;
+use super::store::Reply;
 use super::store::WriteError;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Build {
+    Named(Vec<String>),
     MarkBuilt {
         id: String,
     },
@@ -28,9 +32,13 @@ enum Build {
 
 pub(super) fn read(db: &Connection, input: &str) -> Result<Value, WriteError> {
     let [request]: [Build; 1] = serde_json::from_str(input)?;
-    request
-        .read(db)
-        .map_err(|error| WriteError::Refused(error.to_string()))
+    let merge = matches!(request, Build::MarkBuiltAtMerge { .. });
+    match request.read(db) {
+        Ok(reply) => Ok(reply),
+        // The full reader resolves the merge before it checks the finding names and states.
+        Err(_) if merge => Ok(json!({"status":"full_proof"})),
+        Err(error) => Err(WriteError::Refused(error.to_string())),
+    }
 }
 
 impl Build {
@@ -41,6 +49,10 @@ impl Build {
             })?;
         let revision = u64::try_from(revision)?;
         let (ids, ticket, target, tip, by) = match self {
+            Self::Named(names) => {
+                let ids = build_marks::named(db, &names)?;
+                return Ok(findings::held_rows(db, findings::HeldSelection::Reservation(ids))?);
+            },
             Self::MarkBuilt { id } => {
                 if build_marks::state(db, &id)? == "built" {
                     return Ok(json!({"revision":revision,"effects":[]}));
@@ -100,4 +112,23 @@ impl Build {
             edits,
         })?)
     }
+}
+
+
+// Keep the write protocol for a single mark. All marks share the caller's transaction.
+pub(super) fn write(db: &Connection, input: &str) -> Result<Reply, WriteError> {
+    let mut request: Value = serde_json::from_str(input)?;
+    let Some(effects) = request.as_object_mut().and_then(|row| row.remove("effects")) else {
+        return store::write(db, "build-change", input);
+    };
+    let effects: Vec<Value> = serde_json::from_value(effects)?;
+    let mut revision = db.prepare("SELECT revision FROM main.ledger_revision WHERE id=1")?;
+    for (index, effect) in effects.into_iter().enumerate() {
+        if index > 0 {
+            request["revision"] = json!(revision.query_row([], |row| row.get::<_, i64>(0))?);
+        }
+        request["effect"] = effect;
+        let _ = store::write(db, "build-change", &serde_json::to_string(&request)?)?;
+    }
+    Ok(Reply::Applied)
 }

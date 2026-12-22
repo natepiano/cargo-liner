@@ -80,6 +80,7 @@ impl Person {
             id: self.id,
             entries,
             policy: self.policy,
+            keep_decisions: false,
         })
     }
 }
@@ -97,6 +98,8 @@ struct Entry {
 pub(super) struct Release {
     id:      String,
     entries: Vec<Entry>,
+    #[serde(default)]
+    keep_decisions: bool,
     policy:  Option<PathBuf>,
 }
 
@@ -186,7 +189,7 @@ impl Release {
             .iter()
             .filter(|name| !owned.contains(name.as_str()))
             .collect::<Vec<_>>();
-        let rules = if keep && !self.entries.is_empty() {
+        let rules = if (keep || self.keep_decisions) && !self.entries.is_empty() {
             Some(decision_rules(db, id, &kept)?)
         } else {
             None
