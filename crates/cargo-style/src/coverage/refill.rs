@@ -179,6 +179,14 @@ pub(super) fn replace(
     }
     let key = &values[0];
     let names = columns.join(",");
+    // An UPDATE of dirty_version fires refill_built_endpoint_dirty and marks other views dirty.
+    if table == "refill_findings" && publication.values["view"] == "built" {
+        db.execute(
+            &format!("INSERT OR REPLACE INTO refill_findings ({names}) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)"),
+            params_from_iter(&values),
+        )?;
+        return replace_dependencies(db, table, key, publication);
+    }
     let old = db
         .query_row(
             &format!("SELECT {names} FROM {table} WHERE consumer_key=?"),

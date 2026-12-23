@@ -242,11 +242,13 @@ pub(super) fn save(db: &Connection, request: &str) -> Result<(), WriteError> {
     };
     let key = field("consumer_key")?;
     let digest = field("result")?;
-    let finding = field("finding_id")?;
-    publication.edges.insert(
-        0,
-        ["finding_needs_membership".into(), finding, String::new()],
-    );
+    if field("view")?.starts_with("footprint:") {
+        let finding = field("finding_id")?;
+        publication.edges.insert(
+            0,
+            ["finding_needs_membership".into(), finding, String::new()],
+        );
+    }
     let previous = db
         .query_row(
             "SELECT result FROM refill_findings WHERE consumer_key=?",
