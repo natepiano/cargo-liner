@@ -57,6 +57,9 @@ use crate::edge::OrderingCycle;
 use crate::edge::OrderingEdge;
 use crate::edge::UnintegratedPredecessorEvidence;
 use crate::exit::BerthExit;
+use crate::feedback_effect::FeedbackEffect;
+use crate::feedback_effect::FeedbackLines;
+use crate::feedback_effect::StopCause;
 use crate::gate::GateError;
 use crate::gate::IntegrationViolation;
 use crate::gate::install::ActiveManagedHookInstallation;
@@ -425,18 +428,6 @@ enum MaintenanceNotice {
     #[default]
     None,
     Deferred(Box<DeferredMaintenance>),
-}
-
-/// Whether one `PostToolUse` feedback tells the run to stop changing this worktree.
-///
-/// Front ends that can stop a run read this from the response instead of from the prose, so a
-/// change to the wording never changes which feedback stops the run.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum FeedbackEffect {
-    /// The feedback names a condition the run must resolve before it changes anything more.
-    Stop,
-    /// The feedback informs the run, and the run continues.
-    Notice,
 }
 
 /// How one drift check ended.
@@ -2970,19 +2961,13 @@ impl OutputEnvelope {
             },
         };
         let has_incursion = report.results.iter().any(|result| {
-            result_has_effect(result, |effect| {
-                matches!(effect, DriftEffect::Incursion { .. })
-            })
+            result.has_effect(|effect| matches!(effect, DriftEffect::Incursion { .. }))
         });
         let has_collision = report.results.iter().any(|result| {
-            result_has_effect(result, |effect| {
-                matches!(effect, DriftEffect::Collision { .. })
-            })
+            result.has_effect(|effect| matches!(effect, DriftEffect::Collision { .. }))
         });
         let has_widen = report.results.iter().any(|result| {
-            result_has_effect(result, |effect| {
-                matches!(effect, DriftEffect::Widened { .. })
-            })
+            result.has_effect(|effect| matches!(effect, DriftEffect::Widened { .. }))
         });
         let has_unknown_phase_start = report.results.iter().any(|result| {
             matches!(
@@ -4549,7 +4534,7 @@ impl OutputEnvelope {
                 PostToolUseRendering::Feedback {
                     summary: block.summary,
                     detail:  block.detail,
-                    effect:  FeedbackEffect::Stop,
+                    effect:  FeedbackEffect::stop(StopCause::HistoryUnreadable),
                 }
             },
             OutputFacts::CoordinationIdentity(rejection) => {
@@ -4570,7 +4555,7 @@ impl OutputEnvelope {
                 summary: "cargo-berth could not select one active reservation for first-touch attribution."
                     .to_owned(),
                 detail:  format!("DRIFT ATTRIBUTION REQUIRED: {}", self.message),
-                effect:  FeedbackEffect::Stop,
+                effect:  FeedbackEffect::stop(StopCause::AttributionRequired),
             },
             OutputFacts::NoFacts if matches!(self.status, OutputStatus::Unconfigured) => {
                 PostToolUseRendering::NoFeedback
@@ -4706,21 +4691,19 @@ impl OutputEnvelope {
         report: &DriftReport,
         incursion_statements: IncursionStatements<'_>,
     ) -> PostToolUseRendering {
-        let mut immediate_stop_messages = Vec::new();
-        let mut notice_messages = Vec::new();
-        append_live_path_attribution_rendering(
-            &report.path_attribution,
-            &mut immediate_stop_messages,
-            &mut notice_messages,
-        );
-        append_scope_acquisition_rendering(&report.scope_acquisition, &mut immediate_stop_messages);
+        let mut lines = FeedbackLines::default();
+        append_live_path_attribution_rendering(&report.path_attribution, &mut lines);
+        if let Some(refusal) = scope_acquisition_refusal_line(&report.scope_acquisition) {
+            lines.stop(StopCause::ScopeAcquisitionRefused, refusal);
+        }
         for result in &report.results {
-            let ReservationDriftResult::Changed {
-                reservation_id,
-                effects,
-            } = result
-            else {
-                continue;
+            let (reservation_id, effects) = match result {
+                ReservationDriftResult::Changed {
+                    reservation_id,
+                    effects,
+                } => (reservation_id, effects),
+                ReservationDriftResult::Unchanged { .. }
+                | ReservationDriftResult::PhaseStartObjectUnknown { .. } => continue,
             };
             for effect in effects.as_slice() {
                 match effect {
@@ -4765,12 +4748,17 @@ impl OutputEnvelope {
                                 commit_context,
                             )
                         };
-                        if !is_told_without_commits(told_lines, &block("")) {
-                            immediate_stop_messages.push(block(&render_incursion_commits(commits)));
+                        if is_told_without_commits(told_lines, &block("")) {
+                            lines.told_stop(StopCause::Incursion);
+                        } else {
+                            lines.stop(
+                                StopCause::Incursion,
+                                block(&render_incursion_commits(commits)),
+                            );
                         }
                     },
                     DriftEffect::Widened { added_scopes } => {
-                        notice_messages.push(presentation::automatic_widening_line(
+                        lines.notice(presentation::automatic_widening_line(
                             &reservation_id.to_string(),
                             &scope_paths(added_scopes.as_slice()),
                         ));
@@ -4778,11 +4766,10 @@ impl OutputEnvelope {
                     DriftEffect::Collision {
                         foreign_reservation_ids,
                         paths,
-                    } => immediate_stop_messages.push(collision_detail(
-                        *reservation_id,
-                        foreign_reservation_ids,
-                        paths,
-                    )),
+                    } => lines.stop(
+                        StopCause::ScopeOverlap,
+                        collision_detail(*reservation_id, foreign_reservation_ids, paths),
+                    ),
                 }
             }
         }
@@ -4791,39 +4778,28 @@ impl OutputEnvelope {
             told_lines,
         } = incursion_statements
         {
-            immediate_stop_messages.extend(untold_incursion_blocks(
-                report,
-                reservations,
-                told_lines,
-            ));
+            for block in untold_incursion_blocks(report, reservations, told_lines) {
+                lines.stop(StopCause::Incursion, block);
+            }
         }
-        post_tool_use_feedback(
-            immediate_stop_messages,
-            notice_messages,
-            &self.payload.alerts,
-        )
+        let (stop_causes, messages) = lines.into_causes_and_lines();
+        post_tool_use_feedback(stop_causes, &messages, &self.payload.alerts)
     }
 
     fn post_tool_use_drift_rendering(&self, report: &DriftReport) -> PostToolUseRendering {
         if report.results.iter().any(|result| {
-            result_has_effect(result, |effect| {
-                matches!(effect, DriftEffect::Incursion { .. })
-            })
+            result.has_effect(|effect| matches!(effect, DriftEffect::Incursion { .. }))
         }) {
             return PostToolUseRendering::FeedbackDecidedByLiveIncursionState;
         }
         let observed_effect = ObservedDriftEffect::from(report.results.as_slice());
         let condition = DriftCondition::observed(&report.path_attribution, observed_effect);
         // `DriftScopeAcquisition::RefusedToSecondRun` requires the run to stop acting in this
-        // worktree whatever else was observed, so it both earns a message and makes it a stop.
+        // worktree whatever else was observed, so it always earns a message.
         // The `DriftCondition` arms below that build their own lines never quote `self.message`,
         // so they add `refusal` as its own line.
-        let mut refusal = Vec::new();
-        append_scope_acquisition_rendering(&report.scope_acquisition, &mut refusal);
-        let refused = !refusal.is_empty();
-        let immediate_stop = condition.stops()
-            || refused
-            || matches!(observed_effect, ObservedDriftEffect::Collision);
+        let refusal = scope_acquisition_refusal_line(&report.scope_acquisition);
+        let refused = refusal.is_some();
         let messages = match &condition {
             DriftCondition::FirstTouch {
                 acquisition,
@@ -4854,11 +4830,11 @@ impl OutputEnvelope {
                 vec![format!("{}{}", condition.label(), self.message)]
             },
         };
-        if immediate_stop {
-            post_tool_use_feedback(messages, Vec::new(), &self.payload.alerts)
-        } else {
-            post_tool_use_feedback(Vec::new(), messages, &self.payload.alerts)
-        }
+        post_tool_use_feedback(
+            report.stop_causes_beside_incursion_effects(),
+            &messages,
+            &self.payload.alerts,
+        )
     }
 }
 
@@ -4965,8 +4941,6 @@ fn drift_non_incursion_presentation(
     report: &DriftReport,
     alerts: &[Alert],
 ) -> EnvelopePresentation {
-    let mut refusal_details = Vec::new();
-    append_scope_acquisition_rendering(&report.scope_acquisition, &mut refusal_details);
     let mut widening_details = automatic_widening_lines(report);
     let lost_evidence_details = alerts
         .iter()
@@ -4974,10 +4948,10 @@ fn drift_non_incursion_presentation(
         .map(ToString::to_string)
         .collect::<Vec<_>>();
     let mut blocks = Vec::new();
-    if !refusal_details.is_empty() {
+    if let Some(refusal) = scope_acquisition_refusal_line(&report.scope_acquisition) {
         blocks.push(presentation::engine_message_block(
             SCOPE_ACQUISITION_REFUSED_SUMMARY,
-            &refusal_details.join("\n"),
+            &refusal,
         ));
     }
     match (
@@ -5717,19 +5691,6 @@ fn session_mapping_publication_presentation(
     }
 }
 
-fn result_has_effect(
-    result: &ReservationDriftResult,
-    matches_effect: impl Fn(&DriftEffect) -> bool,
-) -> bool {
-    match result {
-        ReservationDriftResult::Unchanged { .. }
-        | ReservationDriftResult::PhaseStartObjectUnknown { .. } => false,
-        ReservationDriftResult::Changed { effects, .. } => {
-            effects.as_slice().iter().any(matches_effect)
-        },
-    }
-}
-
 /// The abbreviated object-name length a reader can paste into a git command.
 const SHORT_OBJECT_ID_CHARACTERS: usize = 8;
 
@@ -5887,25 +5848,30 @@ fn drift_effect_message(report: &DriftReport) -> String {
 
 fn append_live_path_attribution_rendering(
     attribution: &DriftPathAttributionOutcome,
-    immediate_stop_messages: &mut Vec<String>,
-    notice_messages: &mut Vec<String>,
+    lines: &mut FeedbackLines,
 ) {
     match attribution {
         DriftPathAttributionOutcome::FirstTouchReserved {
             acquisition,
             scopes,
-        } => notice_messages.push(first_touch_line(acquisition, scopes)),
+        } => lines.notice(first_touch_line(acquisition, scopes)),
         DriftPathAttributionOutcome::IncursionDetected { .. } => {
-            immediate_stop_messages.push(format!(
-                "POST-WRITE INCURSION: {}",
-                drift_path_attribution_message(attribution)
-            ));
+            lines.stop(
+                StopCause::Incursion,
+                format!(
+                    "POST-WRITE INCURSION: {}",
+                    drift_path_attribution_message(attribution)
+                ),
+            );
         },
         DriftPathAttributionOutcome::Ambiguous { .. } => {
-            immediate_stop_messages.push(format!(
-                "DRIFT ATTRIBUTION REQUIRED: {}",
-                drift_path_attribution_message(attribution)
-            ));
+            lines.stop(
+                StopCause::AttributionRequired,
+                format!(
+                    "DRIFT ATTRIBUTION REQUIRED: {}",
+                    drift_path_attribution_message(attribution)
+                ),
+            );
         },
         DriftPathAttributionOutcome::NotNeeded | DriftPathAttributionOutcome::Attributed { .. } => {
         },
@@ -5927,9 +5893,7 @@ impl From<&[ReservationDriftResult]> for ObservedDriftEffect {
     /// A collision outranks a widen, so it is the effect the prefix announces when both appear.
     fn from(results: &[ReservationDriftResult]) -> Self {
         let carries = |wanted: fn(&DriftEffect) -> bool| {
-            results
-                .iter()
-                .any(|result| result_has_effect(result, wanted))
+            results.iter().any(|result| result.has_effect(wanted))
         };
         if carries(|effect| matches!(effect, DriftEffect::Collision { .. })) {
             Self::Collision
@@ -5990,17 +5954,6 @@ impl<'report> DriftCondition<'report> {
         }
     }
 
-    /// Whether this condition stops the run that made the observation.
-    const fn stops(&self) -> bool {
-        matches!(
-            self,
-            Self::UnprotectedIncursion
-                | Self::ProtectedIncursion
-                | Self::AttributionRequired
-                | Self::Collision
-        )
-    }
-
     /// The label the engine message is stated under when no line of its own names the condition.
     const fn label(&self) -> &'static str {
         match self {
@@ -6013,27 +5966,25 @@ impl<'report> DriftCondition<'report> {
 }
 
 /// State a withheld scope acquisition as its own stop, wherever drift detail is assembled.
-fn append_scope_acquisition_rendering(
-    scope_acquisition: &DriftScopeAcquisition,
-    immediate_stop_messages: &mut Vec<String>,
-) {
+fn scope_acquisition_refusal_line(scope_acquisition: &DriftScopeAcquisition) -> Option<String> {
     match scope_acquisition {
-        DriftScopeAcquisition::Permitted => {},
+        DriftScopeAcquisition::Permitted => None,
         DriftScopeAcquisition::RefusedToSecondRun { rejection } => {
-            immediate_stop_messages.push(format!("SCOPE ACQUISITION REFUSED: {rejection}"));
+            Some(format!("SCOPE ACQUISITION REFUSED: {rejection}"))
         },
     }
 }
 
-/// Assemble `PostToolUse` feedback from the lines that stop the run, the lines that only inform
-/// it, and the protection alerts addressed to this worktree.
+/// Assemble `PostToolUse` feedback from the causes that stop the run, the lines to state, the
+/// lines of a stop first, and the protection alerts addressed to this worktree.
 ///
-/// A stop and lost integration evidence keep their fixed headings. Any other feedback gives the
-/// user the session's own lines, with each alert named by `Alert::summary` in place of its
-/// recovery line, so each reader is told each fact once.
+/// The causes come from the facts of the check, because one line can state more than one of them.
+/// An alert is no cause. A stop and lost integration evidence keep their fixed headings. Any other
+/// feedback gives the user the session's own lines, with each alert named by `Alert::summary` in
+/// place of its recovery line, so each reader is told each fact once.
 fn post_tool_use_feedback(
-    mut immediate_stop_messages: Vec<String>,
-    notice_messages: Vec<String>,
+    stop_causes: BTreeSet<StopCause>,
+    messages: &[String],
     alerts: &[Alert],
 ) -> PostToolUseRendering {
     let protection_alerts = alerts
@@ -6048,27 +5999,20 @@ fn post_tool_use_feedback(
             )
         })
         .collect::<Vec<_>>();
-    if immediate_stop_messages.is_empty()
-        && notice_messages.is_empty()
-        && protection_alerts.is_empty()
-    {
+    if messages.is_empty() && protection_alerts.is_empty() {
         return PostToolUseRendering::NoFeedback;
     }
-    let stated_lines = notice_messages
-        .iter()
-        .cloned()
-        .chain(protection_alerts.iter().map(|alert| alert.summary()))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let effect = if immediate_stop_messages.is_empty() {
-        FeedbackEffect::Notice
-    } else {
-        FeedbackEffect::Stop
+    let lines_with_alerts = |alert_line: fn(&Alert) -> String| {
+        messages
+            .iter()
+            .cloned()
+            .chain(protection_alerts.iter().map(|alert| alert_line(alert)))
+            .collect::<Vec<_>>()
+            .join("\n")
     };
-    immediate_stop_messages.extend(notice_messages);
-    immediate_stop_messages.extend(protection_alerts.iter().map(ToString::to_string));
-    let detail = immediate_stop_messages.join("\n");
-    let summary = if matches!(effect, FeedbackEffect::Stop) {
+    let detail = lines_with_alerts(ToString::to_string);
+    let effect = FeedbackEffect::from(stop_causes);
+    let summary = if matches!(effect, FeedbackEffect::Stop(_)) {
         "cargo-berth detected drift that requires an immediate stop.".to_owned()
     } else if protection_alerts
         .iter()
@@ -6076,7 +6020,7 @@ fn post_tool_use_feedback(
     {
         presentation::lost_integration_evidence_block(&detail).summary
     } else {
-        stated_lines
+        lines_with_alerts(Alert::summary)
     };
     PostToolUseRendering::Feedback {
         summary,

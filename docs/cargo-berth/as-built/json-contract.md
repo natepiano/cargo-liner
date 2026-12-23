@@ -965,8 +965,43 @@ nothing and reports the ledger error.
 
 The hook returns `hookSpecificOutput.berth` for each completed foreground Bash call that it checks.
 If it needs a lock that another process holds, it exits with code 0 and prints nothing. If the last store of the saved state failed, it states that. After its first journal record, it waits at most 20 seconds for the lock. Then it states what drift recorded, and that the check did not finish. These statements have `stop: false`. The next Bash call checks again.
-`stop: true` gives the reader a new stop instruction. The hook does not repeat a line that the reader already received. Three statements are exceptions: a check that did not finish, a failed store of the saved state, and the stop for incursions that the hook could not verify.
+`stop: true` means that this check found a cause for a stop and that the answer has a new line. The hook does not repeat a line that the reader already received.
+Three stops are different: `payload_unreadable`, `folder_unavailable` and `incursion_unverified`. The hook gives each of them with the same line on each call, so a caller must expect repeated stops.
+The hook also repeats two notices: a check that did not finish, and a failed store of the saved state.
 **`stop: false` does not clear an earlier stop.**
+
+`stop_causes` gives each cause of the stop one time. The field is present only with `stop: true`.
+A front end reads the cause from this field and not from the text. One text line can have more than one cause.
+
+| Value | Cause | Text line |
+| --- | --- | --- |
+| `incursion` | The command wrote a path that another holder protects. | `INCURSION`, `POST-WRITE INCURSION` |
+| `scope_overlap` | A reservation could not widen, because another run holds the path. | `COLLISION` |
+| `attribution_required` | More than one reservation can own the changed paths. | `DRIFT ATTRIBUTION REQUIRED` |
+| `scope_acquisition_refused` | A second run cannot take or widen a reservation in this worktree. | `SCOPE ACQUISITION REFUSED`, or the refusal inside a different line |
+| `incursion_unverified` | The hook could not confirm that a recorded incursion is still open. | the notice of an incursion that has no check |
+| `history_unreadable` | The reservation history is not valid. | the recovery text of the history |
+| `payload_unreadable` | The hook could not use its input: it is not valid JSON, it names no tool or a different tool, it has no usable `session_id`, or its `cwd` is not text. | the notice of the input |
+| `folder_unavailable` | The hook could not enter the folder of the command. | the notice of the folder |
+
+An alert, a widening or a different notice is no cause.
+If the check finds a cause again and the answer has a new line, the answer has `stop: true` and names each cause.
+The check finds an incursion again only when its file changes again or the check compares the complete phase.
+A stop from an incursion deletes the saved fingerprint, so the next check compares the complete phase.
+The check can then find an incursion that came through a commit again, without a file change.
+The line of a cause is then absent if the reader already received it.
+An answer with `incursion_unverified` shows each new line of the other results and then the notice of that cause. It does not show the incursion. The field names each cause, also when the reader already received its line.
+`incursion_unverified` occurs only in one of these conditions:
+
+- The hook cannot find the folder of the command.
+- The second reconciliation fails. For example, the wait for the mutation lock ends, the journal is not valid or a Git read fails.
+- The repository has no configuration.
+- The drift answer is not a checked report.
+- The reservations do not contain the incident.
+
+A board that cannot be read is not a cause. The hook does not read the board. If a busy lock stops the second reconciliation, the answer has no `incursion_unverified`, and the next Bash call states the incursion.
+
+If the answer has no new line, it has `stop: false` and no `stop_causes`.
 
 `foreign_held_files` lists dirty files that another unit protects.
 A complete check reads the protection after reconciliation in this call.

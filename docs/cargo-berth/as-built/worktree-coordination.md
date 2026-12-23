@@ -334,7 +334,8 @@ It runs drift. When drift reports an incursion it reconciles again and states ea
 Each foreground call that the hook checks returns one JSON object with `continue` true.
 If the hook needs a lock that another process holds, it exits with code 0 and prints nothing. If the last store of the saved state failed, it states that. After its first journal record, it waits at most 20 seconds for the lock. Then it states what drift recorded, and that the check did not finish. The next Bash call checks again.
 The Codex shell hook reads `hookSpecificOutput.berth.stop` to decide whether to stop the run.
-New stop instructions set the field to true.
+The field is true when the check found a cause for a stop and the answer has a new line.
+`hookSpecificOutput.berth.stop_causes` names each cause of the stop. [json-contract.md](json-contract.md) lists the values.
 An unavailable working directory gives a separate notice.
 SessionStart omits the `berth` field.
 
@@ -351,7 +352,7 @@ This includes a repeated stop instruction. The quiet response has this form when
 {"continue":true,"hookSpecificOutput":{"hookEventName":"PostToolUse","berth":{"stop":false,"foreign_held_files":[]}}}
 ```
 
-The Codex shell hook compares `berth.foreign_held_files` across calls.
+`berth.foreign_held_files` is a field for a front end. No hook reads it now.
 The list includes all files that are dirty now and that another unit protects against this worktree.
 In a complete check, the hook uses the reservations from this call’s reconciliation. A call with a quiet note gives the list of that note (see "The quiet note" below).
 The hook excludes work that the acting HEAD already contains.
