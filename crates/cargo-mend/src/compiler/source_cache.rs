@@ -28,12 +28,9 @@ use syn::Macro;
 use syn::Meta;
 use syn::MetaList;
 use syn::Path as SynPath;
-use syn::Token;
 use syn::UseTree;
 use syn::ext::IdentExt;
-use syn::parse::ParseStream;
 use syn::parse_file;
-use syn::punctuated::Punctuated;
 use syn::visit;
 use syn::visit::Visit;
 
@@ -549,12 +546,7 @@ fn cfg_predicates_all_features_coverage(list: &MetaList) -> AllFeaturesCoverage 
 }
 
 fn cfg_attr_all_features_coverage(list: &MetaList) -> AllFeaturesCoverage {
-    let Ok((predicate, attributes)) = list.parse_args_with(|input: ParseStream<'_>| {
-        let predicate = input.parse::<CfgPredicate>()?;
-        input.parse::<Option<Token![,]>>()?;
-        let attributes = Punctuated::<Meta, Token![,]>::parse_terminated(input)?;
-        Ok((predicate, attributes))
-    }) else {
+    let Ok((predicate, attributes)) = rust_syntax::parse_cfg_attr(list) else {
         return AllFeaturesCoverage::NotGuaranteed;
     };
     attributes.iter().fold(
@@ -574,11 +566,18 @@ fn cfg_predicate_all_features_coverage(
     predicate_polarity: PredicatePolarity,
 ) -> AllFeaturesCoverage {
     match (predicate, predicate_polarity) {
-        (CfgPredicate::Feature, PredicatePolarity::Negated) => AllFeaturesCoverage::NotGuaranteed,
-        (CfgPredicate::Feature, PredicatePolarity::Positive)
-        | (CfgPredicate::Always | CfgPredicate::Never | CfgPredicate::Condition, _) => {
-            AllFeaturesCoverage::Superset
+        (CfgPredicate::NameValue { name, .. }, PredicatePolarity::Negated) if name == "feature" => {
+            AllFeaturesCoverage::NotGuaranteed
         },
+        (CfgPredicate::Opaque(_), _) => AllFeaturesCoverage::NotGuaranteed,
+        (
+            CfgPredicate::Always
+            | CfgPredicate::Never
+            | CfgPredicate::Name(_)
+            | CfgPredicate::NameValue { .. }
+            | CfgPredicate::Function(_),
+            _,
+        ) => AllFeaturesCoverage::Superset,
         (CfgPredicate::All(operands) | CfgPredicate::Any(operands), _) => {
             operands_all_features_coverage(operands, predicate_polarity)
         },

@@ -1,15 +1,16 @@
 use std::collections::BTreeSet;
 
 use proc_macro2::Span;
+use proc_macro2::TokenStream;
+use proc_macro2::TokenTree;
 use syn::Attribute;
 use syn::Expr;
 use syn::Item;
 use syn::Meta;
-use syn::Token;
-use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 
 use super::path::ImportSource;
+use crate::rust_syntax;
 
 #[derive(Clone, Default, Eq, Ord, PartialEq, PartialOrd)]
 pub(in crate::fixes) struct ConditionalAttributes {
@@ -186,16 +187,18 @@ impl From<&Meta> for ConditionalMeta {
             Meta::List(list) => list,
             Meta::NameValue(_) | Meta::Path(_) => return Self::Ignored,
         };
-        let Ok(metas) = list.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
-        else {
+        let Ok((_, attributes)) = rust_syntax::parse_cfg_attr(list) else {
             return Self::Ignored;
         };
-        let Some(predicate) = metas.first() else {
-            return Self::Ignored;
-        };
+        let predicate = list
+            .tokens
+            .clone()
+            .into_iter()
+            .take_while(|token| !matches!(token, TokenTree::Punct(punct) if punct.as_char() == ','))
+            .collect::<TokenStream>();
         Self::CfgAttr {
             predicate: predicate.span(),
-            nested:    metas.iter().skip(1).map(Self::from).collect(),
+            nested:    attributes.iter().map(Self::from).collect(),
         }
     }
 }
@@ -282,6 +285,21 @@ mod tests {
         assert_eq!(
             gates("#[cfg( any(unix, windows) )]\nfn f() {}"),
             (true, "#[cfg( any(unix, windows) )]\n".to_string())
+        );
+    }
+
+    #[test]
+    fn constant_predicate_keeps_the_gates_it_applies() {
+        let attributes = [
+            "#[cfg(false)]",
+            "#[cfg_attr(true, cfg(unix))]",
+            "#[cfg_attr(false, cfg(unix))]",
+            "#[cfg_attr(all(unix, true), cfg(windows))]",
+            "#[cfg_attr(test, cfg_attr(true, cfg(unix)))]",
+        ];
+        assert_eq!(
+            attributes.map(|attribute| gates(&format!("{attribute}\nfn f() {{}}"))),
+            attributes.map(|attribute| (true, format!("{attribute}\n")))
         );
     }
 
