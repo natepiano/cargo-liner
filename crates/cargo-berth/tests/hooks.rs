@@ -9578,6 +9578,75 @@ fn an_edit_after_an_ended_hook_uses_its_claim() -> TestResult {
     Ok(())
 }
 
+/// Git moves the folder of a team, and a new worktree takes the old folder. The first call after
+/// the move comes from the new worktree.
+#[test]
+fn a_moved_worktree_keeps_its_files_when_a_new_worktree_takes_its_folder() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let (worktrees, team) = add_worktree(&repository, "team")?;
+    let edit = |folder: &Path, path: &str, session: &str| {
+        run_pre_tool_use(folder, &edit_payload(folder, path, Some(session)))
+    };
+    require_success(&edit(&team, "held.rs", "team-session")?, "the team edit")?;
+    fs::write(team.join("held.rs"), "work of the team")?;
+    let moved = worktrees.path().join("team-moved");
+    run_git(
+        root,
+        &[
+            "worktree",
+            "move",
+            &team.to_string_lossy(),
+            &moved.to_string_lossy(),
+        ],
+    )?;
+    add_named_worktree(&repository, "second", &team)?;
+
+    let second = edit(&team, "held.rs", "second-session")?;
+    assert_refused_for_scope(&second, "held.rs", "an edit in the old folder")?;
+    let main = edit(root, "held.rs", "main-session")?;
+    assert_refused_for_scope(&main, "held.rs", "an edit in the main folder")?;
+    require_success(
+        &edit(&team, "free.rs", "second-session")?,
+        "an edit of a free file in the old folder",
+    )?;
+
+    let events = journal_events(root)?;
+    let claims = events
+        .iter()
+        .filter(|event| event["op"] == "claim" && event["scopes"][0]["path"] == "held.rs")
+        .collect::<Vec<_>>();
+    assert_eq!(claims.len(), 1, "{claims:?}");
+    let board = run_berth_with_session(root, &["board", "--json"], "main-session")?;
+    require_success(&board, "the board")?;
+    let board = json_output(&board)?;
+    let holder = ["ready_now", "unconstrained_reservations"]
+        .into_iter()
+        .filter_map(|section| board["payload"]["data"][section]["entries"].as_array())
+        .flatten()
+        .map(|entry| entry.get("reservation").unwrap_or(entry))
+        .find(|entry| entry["reservation_id"] == claims[0]["reservation_id"])
+        .map(|entry| &entry["holder"])
+        .ok_or_else(|| failure("the board should show the team reservation"))?;
+    assert_eq!(holder["liveness"], "live", "{holder}");
+    let recorded = fs::canonicalize(&moved)?;
+    assert_eq!(holder["worktree_root"], recorded.to_string_lossy().as_ref());
+
+    // The team continues in its new folder with the same claim.
+    require_success(
+        &edit(&moved, "held.rs", "team-session")?,
+        "the next team edit",
+    )?;
+    let after = journal_events(root)?;
+    assert!(
+        after[events.len()..]
+            .iter()
+            .all(|event| event["op"] != "claim" && event["op"] != "widen"),
+        "{after:?}"
+    );
+    Ok(())
+}
+
 /// The small state leaves the settled work of the other worktree in the checkpoint. This call
 /// succeeds although neither the journal nor the maintenance part can be replayed.
 #[test]
