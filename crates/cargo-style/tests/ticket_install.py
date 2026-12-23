@@ -1,17 +1,10 @@
 """Exercise the installer with the artifacts from the enclosing Rust test."""
 
-from contextlib import closing, nullcontext
-import json
 import os
 from pathlib import Path
 import shutil
-import sqlite3
 import subprocess
 import sys
-from time import perf_counter_ns
-from types import SimpleNamespace
-from typing import cast
-from unittest.mock import Mock, patch
 
 
 def install(repo: Path, root: Path, binary: Path, library: Path) -> Path:
@@ -91,90 +84,10 @@ fi
             else:
                 assert not list(directory.iterdir())
     _ = subprocess.run(command, env=dict(env, FAIL="no"), check=True)
-    assert subprocess.check_output([program, "ticket", "--protocol"]).strip() == b"2"
+    assert subprocess.check_output([program, "ticket", "--protocol"]).strip() == b"3"
     return extension
 
 
-def compare(database: Path, extension: Path, request: dict[str, object]) -> None:
-    checkout = Path(os.environ.get("STYLE_PARITY_CHECKOUT", Path.home() / ".claude"))
-    sys.path.insert(0, str(checkout))
-    from scripts.style import rules, style_config, style_ledger, style_reader
-
-    pin = database.parent / "rule"
-    _ = pin.write_bytes(b"")
-    pins = cast(list[dict[str, str]], request["pins"])
-    catalog = rules.Catalog([{
-        "rule_id": pins[0]["rule"], "name": "rule", "path": str(pin), "blob": pins[0]["blob"],
-        "origin": "local", "member": None, "tier": "D", "family": "names", "input_scope": "file",
-        "classified": True, "uncovered": None, "approval": False, "mode_propose": False,
-        "metadata": {"fields": {}, "pre_filter": ""}, "body_identity": "", "judgment_identity": "",
-    }])
-    request.update(kind="read", proposal="", finding_ids="[]", decisions=[])
-    tables = ("ticket_counter", "tickets", "ticket_batch_owners", "ticket_proposals",
-              "rule_texts", "held_findings", "ledger_revision")
-    snapshots: list[list[list[tuple[object, ...]]]] = []
-    for source in ("python", "rust"):
-        with closing(sqlite3.connect(database)) as db, patch.dict(
-            os.environ, STYLE_TEST_TICKET_SOURCE=source,
-            STYLE_READER_BINARY=str(extension.with_name("cargo-style")),
-        ):
-            ledger = object.__new__(style_ledger.Ledger)
-            source_kind = style_config.ReaderSource(source)
-
-            def unit_row(unit: str) -> SimpleNamespace:
-                return SimpleNamespace(kind="unit", id=unit)
-
-            vars(ledger).update(_connection=db, _publishing_selection=True, _ticket_source=source_kind,
-                                _ticket_writer=None, git_operation=Mock(return_value=nullcontext()), unit_row=unit_row,
-                                _load_rules=Mock(return_value=catalog))
-            adapter = hasattr(style_config, "ticket_source")
-            if adapter:
-                assert style_config.ticket_source() == source_kind
-            if source == "rust" and adapter and int(style_reader.TICKET_PROTOCOL) == 1:
-                # An older adapter must refuse the library before it tries a migration.
-                with patch.object(style_reader.TicketWriter, "_execute", side_effect=AssertionError("unexpected write")):
-                    try:
-                        _ = style_reader.TicketWriter(db, migrate=True)
-                    except style_reader.ReaderError as error:
-                        assert "does not support ticket protocol 1" in str(error), error
-                        print(error)
-                    else:
-                        raise AssertionError("protocol 1 accepted protocol 2")
-                assert db.total_changes == 0
-                adapter = False
-            if source == "rust" and not adapter:
-                db.enable_load_extension(True)
-                try:
-                    db.load_extension(str(extension), entrypoint="sqlite3_styleticket_init")
-                finally:
-                    db.enable_load_extension(False)
-
-            def write(action: str, payload: dict[str, object]) -> dict[str, str]:
-                row = cast(tuple[str], db.execute("SELECT style_ticket_write(?,?)", (action, json.dumps(payload))).fetchone())
-                return cast(dict[str, str], json.loads(row[0]))
-
-            _ = db.execute("BEGIN IMMEDIATE")
-            with patch.object(style_ledger, "_now", return_value="stamp"):
-                start = perf_counter_ns()
-                if source == "python" or adapter:
-                    identity = ledger.next_ticket_id()
-                    ledger.ticket_add(identity, "names", "read", "names", ".", ["src/lib.rs"],
-                                      ["rule"], batch_owner=style_ledger.BatchOwner("batch"))
-                    if source == "rust":
-                        assert vars(ledger)["_ticket_writer"] is not None
-                else:
-                    identity = write("reserve-id", {})["id"]
-                    assert write("add", request)["status"] == "queued"
-                elapsed = perf_counter_ns() - start
-            assert identity == "1"
-            snapshots.append([db.execute(f"SELECT * FROM {table}").fetchall() for table in tables])
-            print(f"{source} reserve and add took {elapsed} ns inside the transaction")
-            db.rollback()
-    assert snapshots[0] == snapshots[1], snapshots
-
-
 if __name__ == "__main__":
-    repo, binary, library, database = map(Path, sys.argv[1:5])
-    installed = install(repo, database.parent, binary, library)
-    compare(database, installed, cast(dict[str, object], json.loads(sys.argv[5])))
-    print(installed)
+    repo, binary, library, database = map(Path, sys.argv[1:])
+    print(install(repo, database.parent, binary, library))

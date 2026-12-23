@@ -8,6 +8,8 @@ mod git_command;
 mod process;
 #[path = "support/test_files.rs"]
 mod test_files;
+#[path = "support/ticket_fixture.rs"]
+mod ticket_fixture;
 #[path = "support/yield_couplings.rs"]
 mod yield_couplings;
 #[path = "support/yield_decisions.rs"]
@@ -26,44 +28,8 @@ use process::TestResult;
 use rusqlite::Connection;
 use serde_json::Value;
 use serde_json::json;
-
-const SCHEMA: &str = "
-    CREATE TABLE schema_version(version INTEGER NOT NULL);
-    INSERT INTO schema_version VALUES(54);
-    CREATE TABLE ticket_counter(id INTEGER PRIMARY KEY, value INTEGER NOT NULL);
-    INSERT INTO ticket_counter VALUES(1, 0);
-    CREATE TABLE tickets(id TEXT PRIMARY KEY, unit TEXT, kind TEXT, family TEXT, rule TEXT,
-        crate TEXT, files TEXT, sites TEXT, rules TEXT, rule_blobs TEXT, state TEXT,
-        branch TEXT, checkpoint TEXT, created_at TEXT, updated_at TEXT, proposal TEXT,
-        cells TEXT, finding_ids TEXT, base TEXT DEFAULT '');
-    CREATE TABLE ticket_proposals(ticket TEXT, proposal TEXT, PRIMARY KEY(ticket, proposal));
-    CREATE TABLE ticket_reservations(ticket TEXT PRIMARY KEY, plan TEXT);
-    CREATE TABLE ticket_publications(ticket TEXT PRIMARY KEY);
-    CREATE TABLE ticket_predecessors(ticket TEXT, predecessor TEXT, PRIMARY KEY(ticket,predecessor));
-    CREATE TABLE blocked_finding_needs(finding_id TEXT, path TEXT, PRIMARY KEY(finding_id,path));
-    CREATE TABLE finding_needs(finding_id TEXT, path TEXT, recorded_at TEXT, PRIMARY KEY(finding_id,path));
-    CREATE TABLE ticket_batch_owners(ticket TEXT PRIMARY KEY, batch TEXT);
-    CREATE TABLE rule_texts(blob TEXT PRIMARY KEY, text BLOB);
-    CREATE TABLE held_findings(finding_id TEXT PRIMARY KEY, rule TEXT, path TEXT, state TEXT,
-        proposal TEXT, build_ticket TEXT, updated_at TEXT);
-    INSERT INTO held_findings VALUES('finding','rule','src/lib.rs','filed','proposal.md','','');
-    CREATE TABLE ledger_revision(revision INTEGER);
-    INSERT INTO ledger_revision VALUES(0);
-    CREATE TRIGGER ticket_revision AFTER INSERT ON tickets BEGIN
-        UPDATE ledger_revision SET revision=revision+1;
-    END;";
-
-fn draft() -> Value {
-    let blob = "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391";
-    json!({
-        "id": "1", "unit": "names", "kind": "proposal", "family": "names", "member": ".",
-        "files": "[\"src/lib.rs\"]", "rules": "[\"rule\"]", "rule": "", "sites": "[]",
-        "cells": "[]", "proposal": "proposal.md", "decisions": ["proposal.md"],
-        "batch": "batch", "recorded_at": "stamp", "finding_ids": "[\"finding\"]",
-        "pins": [{"rule": "rule", "text": [], "blob": blob}],
-        "rule_blobs": format!("{{\"rule\": \"{blob}\"}}")
-    })
-}
+use ticket_fixture::SCHEMA;
+use ticket_fixture::draft;
 
 fn call(database: &Path, action: &str, request: &Value) -> TestResult<Output> {
     let mut command = FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"));
@@ -155,17 +121,17 @@ fn ticket_counter_serializes_competing_writers_and_rejects_old_schemas() -> Test
     Ok(())
 }
 
-// Cargo locks this directory while either test builds the separate workspace.
 fn extension_target() -> PathBuf { Path::new(env!("CARGO_TARGET_TMPDIR")).join("ticket-extension") }
 
-// The merge test compares both ticket writers. Remove this test with the Python writer.
 #[test]
-fn ticket_writer_uses_the_callers_savepoint() -> TestResult<()> {
+fn installed_extension_respects_host_transactions() -> TestResult<()> {
     let launcher =
         Path::new(&std::env::var_os("HOME").ok_or("missing HOME")?).join(".claude/scripts/lib/py");
     if !launcher.try_exists()? {
         if std::env::var_os("GITHUB_ACTIONS").is_some() {
-            eprintln!("GitHub Actions lacks ~/.claude/scripts/lib/py. Skip the ticket writer proof.");
+            eprintln!(
+                "GitHub Actions lacks ~/.claude/scripts/lib/py. Skip the ticket writer proof."
+            );
             return Ok(());
         }
         return Err(format!("Missing Python launcher at {}", launcher.display()).into());
@@ -212,7 +178,6 @@ fn ticket_writer_uses_the_callers_savepoint() -> TestResult<()> {
         .arg(env!("CARGO_BIN_EXE_cargo-style"))
         .arg(&library)
         .arg(&database)
-        .arg(draft().to_string())
         .env("PYTHONDONTWRITEBYTECODE", "1");
     let installed = fixture_output_with_deadline(&mut install, Duration::from_secs(60))?;
     println!("{}", String::from_utf8_lossy(&installed.stdout));
@@ -291,7 +256,6 @@ from __future__ import annotations
 from collections.abc import Generator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime
 import hashlib
 import json
 from pathlib import Path
@@ -313,7 +277,10 @@ if sys.argv[1] == "--prepare":
                         "--config", "core.hooksPath=/dev/null", "--config", "maintenance.auto=false",
                         "--", Path.home() / ".claude", checkout], check=True)
     os.chdir(checkout)
-    os.environ.update(PYTHONPATH=str(checkout), TMPDIR=str(root))
+    binary = Path(sys.argv[2]).with_name("cargo-style")
+    os.environ.update(PYTHONPATH=str(checkout), TMPDIR=str(root), DEVTOOLS_TEST_RUN_FOLDER=str(root),
+                      STYLE_READER_BINARY=str(binary),
+                      PATH=str(binary.parent) + os.pathsep + os.environ["PATH"])
     launcher = str(checkout / "scripts/lib/py")
     # The fixture can start child processes. Keep their output in the private directory.
     with (root / "proof.log").open("w+b") as log:
@@ -324,16 +291,8 @@ if sys.argv[1] == "--prepare":
 
 from scripts.production import staff
 from scripts.style import style_config, style_ledger, style_next_adapter, style_plan, unit_files
-from scripts.style import rules
+from scripts.style import rules, style_reader
 from scripts.style.style_plan_test_support import PYTHON_LAUNCHER, REAL_RUN, StylePlanFixture
-
-
-def load_ticket_extension(connection: sqlite3.Connection, extension: Path) -> None:
-    connection.enable_load_extension(True)
-    try:
-        connection.load_extension(str(extension), entrypoint="sqlite3_styleticket_init")
-    finally:
-        connection.enable_load_extension(False)
 
 
 @dataclass(frozen=True)
@@ -343,21 +302,13 @@ class ProposalTicketDraft:
     unit: str
     crate_path: str
     rule_blob: str
-    rule_path: Path
 
-    def add(self, connection: sqlite3.Connection) -> None:
-        rule, path, proposal = connection.execute(
+    def add(self, ledger: style_ledger.Ledger) -> None:
+        rule, path, proposal = ledger._connection.execute(
             "SELECT rule,path,proposal FROM held_findings WHERE finding_id=?", (self.finding_id,)
         ).fetchone()
-        draft = dict(id=self.reserved_id, unit=self.unit, member=self.crate_path, family="names",
-                     kind="proposal", rule="", proposal=proposal, decisions=[proposal],
-                     files=json.dumps([path]), rules=json.dumps([rule]), sites="[]", cells="[]",
-                     finding_ids=json.dumps([self.finding_id]), recorded_at=datetime.now(UTC).isoformat(),
-                     pins=[dict(rule=rule, blob=self.rule_blob, text=list(self.rule_path.read_bytes()))],
-                     rule_blobs=json.dumps({rule: self.rule_blob}))
-        reply, = connection.execute("SELECT style_ticket_write('add',?)", (json.dumps(draft),)).fetchone()
-        assert json.loads(reply)["status"] == "queued", reply
-
+        ledger.ticket_add(self.reserved_id, self.unit, "proposal", "names", self.crate_path,
+                          [path], [rule], proposal=proposal, finding_ids=(self.finding_id,))
 
 
 @dataclass(frozen=True)
@@ -387,11 +338,10 @@ def competing_write(database: Path) -> None:
         writer.rollback()
 
 
-def crash_after_insert(extension: Path, repo: Path, earlier_issue: Path, draft: ProposalTicketDraft) -> None:
+def crash_after_insert(repo: Path, earlier_issue: Path, draft: ProposalTicketDraft) -> None:
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     with style_ledger.open_ledger(repo) as ledger:
         connection = ledger._connection
-        load_ticket_extension(connection, extension)
         context = style_next_adapter.EffectContext(ledger, repo)
         with ledger.selection_write():
             style_next_adapter.apply_effects(context, [
@@ -399,7 +349,7 @@ def crash_after_insert(extension: Path, repo: Path, earlier_issue: Path, draft: 
                 {"kind": "close", "issue": str(earlier_issue), "reason": "Earlier external effect"},
             ])
             with ledger.selection_effect():
-                draft.add(connection)
+                draft.add(ledger)
                 claim = connection.execute(
                     "SELECT build_ticket FROM held_findings WHERE finding_id=?", (draft.finding_id,),
                 ).fetchone()
@@ -429,7 +379,7 @@ class SharedConnectionTests(StylePlanFixture):
         definition = next(item for item in rules.load_rules(self.repo) if item.rule_id == rule)
         owner = next(row for row in unit_files.unit_worktrees(self.doc) if row.unit == "names")
         return ProposalTicketDraft(str(counter(ledger._connection) + 1), finding.finding_id,
-                                   str(owner.staff_id), "crates/alpha", definition.blob, definition.path), finding, issue
+                                   str(owner.staff_id), "crates/alpha", definition.blob), finding, issue
 
     def publish(self, ledger: style_ledger.Ledger, draft: ProposalTicketDraft, finding: style_ledger.HeldFinding,
                 issue: Path, expected_pin: str) -> style_plan.NextPhase:
@@ -442,7 +392,7 @@ class SharedConnectionTests(StylePlanFixture):
         style_plan._refill_decisions(style_config.proposals_folder(self.doc), ledger.unit_name(draft.unit), reads=reads)
         self.assertIn(issue, [decision.path for decision in reads])
         reply = {
-            "status": "selected",
+            "status": "selected", "unclassified": 0,
             "decisions_read": [
                 {"path": str(decision.path), "store": None if decision.store is None else str(decision.store),
                  "production": None if decision.production is None else str(decision.production),
@@ -466,8 +416,7 @@ class SharedConnectionTests(StylePlanFixture):
                 {"kind": "ticket_assign", "ticket": draft.reserved_id, "branch": owner.branch},
             ],
         }
-        with mock.patch.object(ledger, "ticket_add", side_effect=lambda *_args, **_kwargs: draft.add(ledger._connection)):
-            return style_plan._publish_rust_reply(refill, reply, observed)
+        return style_plan._publish_rust_reply(refill, reply, observed)
 
     def assert_writer_busy(self, database: Path) -> None:
         with self.assertRaises(sqlite3.OperationalError) as locked:
@@ -478,7 +427,6 @@ class SharedConnectionTests(StylePlanFixture):
         ledger = self.ledger()
         draft, finding, issue = self.prepare_draft(ledger)
         connection = ledger._connection
-        load_ticket_extension(connection, self.extension)
         self.assertEqual(connection.execute("PRAGMA journal_mode").fetchone(), ("delete",))
         self.assertEqual(connection.execute("PRAGMA foreign_keys").fetchone(), (1,))
         before = ticket_rows(connection)
@@ -550,7 +498,7 @@ class SharedConnectionTests(StylePlanFixture):
         result = REAL_RUN(
             [PYTHON_LAUNCHER, str(Path(__file__).resolve()), str(self.extension), "--crash",
              str(self.repo), str(earlier_issue), draft.reserved_id, draft.finding_id,
-             draft.unit, draft.crate_path, draft.rule_blob, str(draft.rule_path)],
+             draft.unit, draft.crate_path, draft.rule_blob],
             capture_output=True, text=True, check=False, timeout=30,
         )
         self.assertEqual(result.returncode, -signal.SIGABRT, result.stdout + result.stderr)
@@ -564,7 +512,6 @@ class SharedConnectionTests(StylePlanFixture):
         self.assertEqual(ticket_rows(restarted._connection), before)
         self.assertEqual(restarted.selection_revision(), revision_before)
         self.assertEqual(restarted._connection.execute("PRAGMA integrity_check").fetchall(), [("ok",)])
-        load_ticket_extension(restarted._connection, self.extension)
         self.assertEqual(self.publish(restarted, draft, finding, issue, draft.rule_blob),
                          style_plan.PhaseWritten(draft.reserved_id))
         self.assertNotEqual(self.plan.read_bytes(), plan_before)
@@ -589,7 +536,7 @@ def check_ledger():
     def write(action, request):
         return json.loads(db.execute("SELECT style_ticket_write(?,?)", (action, request)).fetchone()[0])
 
-    assert db.execute("SELECT style_ticket_protocol()").fetchone() == (2,)
+    assert db.execute("SELECT style_ticket_protocol()").fetchone() == (3,)
     assert write("decide-reservation-base", json.dumps(["", "", "saved"])) == {
         "result": {"candidates": ["saved"], "required": "HEAD"}}
 
@@ -684,12 +631,22 @@ def check_ledger():
 if __name__ == "__main__":
     if "--crash" not in sys.argv:
         check_ledger()
+        with closing(sqlite3.connect(":memory:")) as db:
+            with mock.patch.object(style_reader, "TICKET_PROTOCOL", 2):
+                try:
+                    style_reader.TicketWriter(db, migrate=True)
+                except style_reader.ReaderError as error:
+                    assert "does not support ticket protocol 2" in str(error), error
+                else:
+                    raise AssertionError("The adapter accepted the wrong protocol")
+                assert db.total_changes == 0
+            style_reader.TicketWriter(db, migrate=True)
         del sys.argv[2:]
     extension = Path(sys.argv.pop(1)).resolve(strict=True)
     if sys.argv[1:2] == ["--crash"]:
-        _, _, repo, earlier, ticket, finding_id, unit, crate_path, blob, path = sys.argv
-        crash_after_insert(extension, Path(repo), Path(earlier),
-                           ProposalTicketDraft(ticket, finding_id, unit, crate_path, blob, Path(path)))
+        _, _, repo, earlier, ticket, finding_id, unit, crate_path, blob = sys.argv
+        crash_after_insert(Path(repo), Path(earlier),
+                           ProposalTicketDraft(ticket, finding_id, unit, crate_path, blob))
     else:
         print(f"Python {sys.version.split()[0]} at {sys.executable}, SQLite {sqlite3.sqlite_version}", flush=True)
         SharedConnectionTests.extension = extension
