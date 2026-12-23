@@ -756,6 +756,7 @@ fn build_reference_fixes(
 mod tests {
     use std::cmp::Reverse;
     use std::collections::BTreeSet;
+    use std::path::Path;
 
     use anyhow::Context;
     use proc_macro2::LineColumn;
@@ -767,6 +768,12 @@ mod tests {
     use crate::fixes::imports::ImportSource;
     use crate::fixes::imports::ModuleImports;
     use crate::rust_syntax::ParsedSources;
+    use crate::selection::CARGO_TARGET_KIND_LIB;
+    use crate::selection::PackageMetadata;
+    use crate::selection::Selection;
+    use crate::selection::SelectionScope;
+    use crate::selection::TargetMetadata;
+    use crate::selection::TargetSupport;
 
     #[test]
     fn module_import_keeps_test_binding_reached_through_super() -> anyhow::Result<()> {
@@ -971,6 +978,82 @@ mod tests {
             "the child still imports the parent binding"
         );
         Ok(())
+    }
+
+    /// `tests/ticket.rs` mounts `src/ticket/child.rs` a second time, but no build compiles
+    /// that mount. The child still imports the parent binding, so the parent import stays.
+    /// `src/ticket/old.rs` has only a switched-off declaration, so the scan reports nothing in it.
+    #[test]
+    fn switched_off_modules_do_not_change_the_scan() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = std::fs::canonicalize(dir.path())?;
+        std::fs::create_dir_all(root.join("src/ticket"))?;
+        std::fs::create_dir(root.join("tests"))?;
+        for (file, text) in [
+            ("src/lib.rs", "mod facts;\nmod ticket;\n"),
+            ("src/facts.rs", "pub(crate) fn line_count() {}\n"),
+            (
+                "src/ticket/mod.rs",
+                "mod child;\n#[cfg(false)]\nmod old;\nuse crate::facts::line_count;\n\
+                 fn count() { line_count(); }\n",
+            ),
+            (
+                "src/ticket/child.rs",
+                "use super::line_count;\nfn count() { line_count(); }\n",
+            ),
+            (
+                "src/ticket/old.rs",
+                "use crate::facts::line_count;\nfn count() { line_count(); }\n",
+            ),
+            (
+                "tests/ticket.rs",
+                "#[cfg(false)]\n#[path = \"../src/ticket/child.rs\"]\nmod child;\n",
+            ),
+        ] {
+            std::fs::write(root.join(file), text)?;
+        }
+        let selection = selection_with_targets(&root, &["src/lib.rs", "tests/ticket.rs"]);
+        let sources = ParsedSources::for_selection(&selection);
+        let scan = super::scan_selection(&selection, &sources)?;
+        let reported = scan
+            .findings
+            .iter()
+            .map(|finding| finding.path.as_str())
+            .collect::<Vec<_>>();
+        assert!(reported.is_empty(), "{reported:?}");
+        Ok(())
+    }
+
+    fn selection_with_targets(root: &Path, crate_roots: &[&str]) -> Selection {
+        Selection {
+            manifest_path:    root.join("Cargo.toml"),
+            manifest_dir:     root.to_path_buf(),
+            workspace_root:   root.to_path_buf(),
+            target_directory: root.join("target"),
+            analysis_root:    root.to_path_buf(),
+            scope:            SelectionScope::SinglePackage,
+            package_roots:    vec![root.to_path_buf()],
+            packages:         vec![PackageMetadata {
+                id:               "switched_off_fixture".to_string(),
+                manifest_path:    root.join("Cargo.toml"),
+                root:             root.to_path_buf(),
+                dependency_names: BTreeSet::new(),
+                targets:          crate_roots
+                    .iter()
+                    .map(|crate_root| TargetMetadata {
+                        kind:              vec![CARGO_TARGET_KIND_LIB.to_string()],
+                        crate_types:       vec![CARGO_TARGET_KIND_LIB.to_string()],
+                        name:              (*crate_root).to_string(),
+                        src_path:          root.join(crate_root),
+                        edition:           "2024".to_string(),
+                        required_features: Vec::new(),
+                        doc:               TargetSupport::Enabled,
+                        doctest:           TargetSupport::Enabled,
+                        test:              TargetSupport::Enabled,
+                    })
+                    .collect(),
+            }],
+        }
     }
 
     #[test]

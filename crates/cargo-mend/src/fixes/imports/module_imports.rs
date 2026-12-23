@@ -249,6 +249,9 @@ impl ModuleImports {
         for package_root in package_roots {
             let source_root = package_root.join(SOURCE_DIR_SRC);
             let module_map = sources.module_map(&source_root);
+            if module_map.is_switched_off(path) {
+                continue;
+            }
             match module_map.file_module_path(&source_root, path) {
                 Some(FileModulePath::Known(module)) => match &context {
                     ModuleContext::Known(previous) if previous != &module => {
