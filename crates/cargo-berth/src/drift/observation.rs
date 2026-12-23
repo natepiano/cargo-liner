@@ -920,10 +920,23 @@ mod tests {
     #[cfg(target_os = "linux")]
     use std::os::unix::ffi::OsStrExt as _;
 
+    use super::CommittedHistoryAuthorship;
+    use super::CommittedPhaseChanges;
     use super::DriftComparisonMode;
+    use super::FullPhaseHistoryObservation;
+    use super::FullPhaseStartChanges;
+    use super::FullReservationPhaseHistory;
+    use super::HashMap;
+    use super::HeadCommitOwnAttribution;
+    use super::HeadCommitOwnChanges;
+    use super::ObservedDriftChanges;
     use super::RepositorySnapshot;
     use super::ReservationId;
+    use super::ReservationScopePath;
     use super::RetainedReservationSet;
+    use super::StagedWorkingTreeChanges;
+    use super::UnstagedWorkingTreeChanges;
+    use super::UntrackedWorkingTreeChanges;
     use crate::git;
 
     #[test]
@@ -959,6 +972,59 @@ mod tests {
                 "Cannot compare phase history at {}: HEAD did not resolve to an object",
                 root.display()
             )
+        );
+        Ok(())
+    }
+
+    /// Drift reads only the holders of these files, so a missing file could hide an incursion.
+    #[test]
+    fn changed_paths_hold_the_committed_files_of_each_phase()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let paths = |names: &[&str]| -> Result<Vec<ReservationScopePath>, _> {
+            names.iter().map(|name| name.parse()).collect()
+        };
+        let missing = "1111111111111111111111111111111111111111".parse()?;
+        let changes = ObservedDriftChanges::Full(FullPhaseStartChanges {
+            committed:   HashMap::from([
+                (
+                    ReservationId::new(),
+                    FullReservationPhaseHistory::Compared(CommittedPhaseChanges(paths(&[
+                        "first.rs", "head.rs",
+                    ])?)),
+                ),
+                (
+                    ReservationId::new(),
+                    FullReservationPhaseHistory::Compared(CommittedPhaseChanges(paths(&[
+                        "second.rs",
+                    ])?)),
+                ),
+                (
+                    ReservationId::new(),
+                    FullReservationPhaseHistory::PhaseStartObjectUnknown(missing),
+                ),
+            ]),
+            authorship:  CommittedHistoryAuthorship::Unclassified,
+            head_commit: HeadCommitOwnAttribution::Read(HeadCommitOwnChanges(paths(&["head.rs"])?)),
+            history:     FullPhaseHistoryObservation::NoReservationAnchor,
+            staged:      StagedWorkingTreeChanges(paths(&["staged.rs"])?),
+            unstaged:    UnstagedWorkingTreeChanges(paths(&["unstaged.rs"])?),
+            untracked:   UntrackedWorkingTreeChanges(paths(&["untracked.rs"])?),
+        });
+
+        assert_eq!(
+            changes.acting_run_attributable_paths(),
+            paths(&["head.rs", "staged.rs", "unstaged.rs", "untracked.rs"])?
+        );
+        assert_eq!(
+            changes.changed_paths(),
+            paths(&[
+                "first.rs",
+                "head.rs",
+                "second.rs",
+                "staged.rs",
+                "unstaged.rs",
+                "untracked.rs",
+            ])?
         );
         Ok(())
     }

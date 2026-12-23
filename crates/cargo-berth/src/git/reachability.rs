@@ -215,7 +215,8 @@ impl PhaseStartTargetFirstParentHistories {
     /// excludes no commit of the range, and Git leaves the range only at a named commit. Git
     /// ignores an excluded parent when it simplifies a merge, but not one that `^` names. The log
     /// thus selects the same commits of the range as the complete walk. To exclude only `starts`
-    /// is not sufficient: a merge can have an older parent.
+    /// is not sufficient: a merge can have an older parent. Above [`MAXIMUM_BOUNDARY_COMMITS`]
+    /// names, the log also reads the complete history.
     pub(crate) fn path_log_boundary(&self, starts: &[GitObjectId]) -> Vec<GitObjectId> {
         match &self.candidate_history {
             HistoricalCandidateHistory::Available(history) => history
@@ -317,6 +318,10 @@ struct CommitAncestryGraph {
     commit_numbers:    OnceLock<Arc<CommitNumbers>>,
     parents_by_commit: HashMap<GitObjectId, Vec<GitObjectId>>,
 }
+
+/// The most commits that one path log names with `^`. The system limits the length of a command
+/// line, so a longer list could stop the log with an error.
+const MAXIMUM_BOUNDARY_COMMITS: usize = 500;
 
 /// The number of commits that one word of an [`AncestorSet`] holds.
 const COMMITS_PER_WORD: usize = 64;
@@ -621,7 +626,9 @@ impl CommitAncestryGraph {
     }
 
     /// Every parent outside the commits that `starts` and the first parent of `target` do not all
-    /// contain. A missing link, as at the edge of a shallow history, gives no boundary.
+    /// contain. A commit without a parent entry gives no boundary, and more than
+    /// [`MAXIMUM_BOUNDARY_COMMITS`] commits give none. The edge commit of a shallow history has an
+    /// entry with no parents, as a root has, so the boundary stays.
     fn boundary_after(
         &self,
         target: &GitObjectId,
@@ -645,6 +652,9 @@ impl CommitAncestryGraph {
                     boundary.insert(parent.clone());
                 }
             }
+        }
+        if boundary.len() > MAXIMUM_BOUNDARY_COMMITS {
+            return None;
         }
         Some(boundary.into_iter().collect())
     }
@@ -2271,6 +2281,38 @@ mod tests {
                     expected.is_disjoint(&other_expected)
                 );
             }
+        }
+        Ok(())
+    }
+
+    /// Each new commit merges one more old commit, so the boundary names every old commit.
+    #[test]
+    fn a_long_boundary_gives_no_limit() -> FixtureResult {
+        let maximum = super::MAXIMUM_BOUNDARY_COMMITS;
+        for (count, named) in [(maximum, maximum), (maximum + 1, 0)] {
+            let ids = commit_ids(2 * count)?;
+            let (old, new) = ids.split_at(count);
+            let start = &old[count - 1];
+            let mut parents_by_commit = HashMap::from([
+                (old[0].clone(), Vec::new()),
+                (new[0].clone(), vec![start.clone(), old[0].clone()]),
+            ]);
+            for index in 1..count {
+                parents_by_commit.insert(old[index].clone(), vec![old[index - 1].clone()]);
+                parents_by_commit.insert(
+                    new[index].clone(),
+                    vec![new[index - 1].clone(), old[index].clone()],
+                );
+            }
+            let graph = super::CommitAncestryGraph {
+                parents_by_commit,
+                ..super::CommitAncestryGraph::default()
+            };
+            let boundary = graph
+                .boundary_after(&new[count - 1], std::slice::from_ref(start))
+                .unwrap_or_default();
+            assert_eq!(boundary.len(), named);
+            assert!(boundary.iter().all(|commit| old.contains(commit)));
         }
         Ok(())
     }
