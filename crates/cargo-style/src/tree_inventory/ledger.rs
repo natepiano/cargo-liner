@@ -9,13 +9,13 @@ use workspace::FilePattern;
 use workspace::Manifest;
 
 use super::WriteError;
-use crate::paths::under;
+use crate::paths;
 
 const CONFIG: [&str; 3] = [".claude/config/berth.toml", "rustfmt.toml", ".rustfmt.toml"];
 
 pub(crate) fn owner<'a>(dirs: &'a [String], path: &str) -> &'a str {
     dirs.iter()
-        .find(|d| under(path, d))
+        .find(|d| paths::under(path, d))
         .map_or(".", String::as_str)
 }
 
@@ -117,7 +117,7 @@ impl Ignore {
             || self
                 .0
                 .iter()
-                .any(|(dir, pattern)| under(path, dir) || pattern.matches(path))
+                .any(|(dir, pattern)| paths::under(path, dir) || pattern.matches(path))
     }
 }
 
