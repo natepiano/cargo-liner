@@ -35,6 +35,14 @@ const GIT: GitDriver = GitDriver {
     cleared_environment: &["CARGO_BERTH_RUN", "CARGO_BERTH_SESSION_ID"],
 };
 
+/// The work of the first claim when the second claim starts.
+#[derive(Clone, Copy)]
+enum FirstWork {
+    Pending,
+    OnTarget,
+    OnTargetWithNewEdit,
+}
+
 #[test]
 fn later_selection_preserves_checkpoint_group_from_claims() {
     let (repository, [first, second]) = shared_checkpoint_start(CLAIM_SESSION);
@@ -206,6 +214,47 @@ fn a_landed_commit_ends_the_first_claim_and_keeps_its_sibling_active() {
     );
 }
 
+/// The second claim starts at the first claim's commit, and a later commit changes the file of
+/// both.
+#[test]
+fn a_later_start_does_not_take_a_commit_from_the_first_claim() {
+    for first_work in [FirstWork::Pending, FirstWork::OnTargetWithNewEdit] {
+        let (repository, [first, _]) = different_starts(first_work);
+        let root = repository.path();
+        commit_both_files(root);
+        let shared_commit = GIT.stdout(root, ["rev-parse", "HEAD"]);
+
+        let release = berth(root, &["release", &first, "--json"], CLAIM_SESSION);
+
+        let response = json(&release);
+        assert_eq!(release.status.code(), Some(5), "{response:#}");
+        let message = response["message"].as_str().expect("read the refusal");
+        assert!(message.contains(&shared_commit), "{message}");
+        assert!(!has_ended(root, &first));
+    }
+}
+
+/// The first claim ends when the second one starts, so the later commit is work of only the second.
+#[test]
+fn a_finished_first_claim_leaves_a_later_commit_to_the_second() {
+    let (repository, [first, second]) = different_starts(FirstWork::OnTarget);
+    let root = repository.path();
+    assert!(has_ended(root, &first), "the claim ends before the commit");
+    commit_both_files(root);
+
+    let release = berth(
+        root,
+        &["release", &second, "--json"],
+        OVERLAPPING_CLAIMS[1].0,
+    );
+
+    assert_reservation_open(&release);
+    assert_eq!(
+        json(&release)["payload"]["data"]["protected_tip"],
+        GIT.stdout(root, ["rev-parse", "HEAD"])
+    );
+}
+
 #[test]
 fn one_claim_protects_a_commit_with_other_files() {
     let repository = phase_repository();
@@ -250,20 +299,53 @@ fn claim_and_commit<const CLAIMS: usize>(
     root: &Path,
     claims: [(&str, &[&str]); CLAIMS],
 ) -> [String; CLAIMS] {
-    let ids = claims.map(|(session, scopes)| {
-        let arguments = [&["claim"][..], scopes, &["--json"]].concat();
-        let claim = berth(root, &arguments, session);
-        assert_success(&claim);
-        json(&claim)["payload"]["data"]["reservation_id"]
-            .as_str()
-            .expect("read the reservation ID")
-            .to_owned()
-    });
+    let ids = claims.map(|selected| claim(root, selected));
+    commit_both_files(root);
+    ids
+}
+
+/// Start the second claim at the first claim's commit.
+fn different_starts(first_work: FirstWork) -> (TempDir, [String; 2]) {
+    let repository = phase_repository();
+    let root = repository.path();
+    let [first_claim, second_claim] = OVERLAPPING_CLAIMS;
+    let first = claim(root, first_claim);
+    fs::write(root.join("a.rs"), "// Work of the first claim.\n").expect("write a.rs");
+    GIT.run(root, ["add", "a.rs"]);
+    GIT.run_without_hooks(root, ["commit", "--quiet", "-m", "First claim"]);
+    if !matches!(first_work, FirstWork::Pending) {
+        GIT.run_without_hooks(root, ["branch", "--force", "main", "HEAD"]);
+    }
+    if matches!(first_work, FirstWork::OnTargetWithNewEdit) {
+        fs::write(root.join("a.rs"), "// New edit.\n").expect("write a.rs");
+    }
+    let second = claim(root, second_claim);
+    (repository, [first, second])
+}
+
+fn has_ended(root: &Path, reservation: &str) -> bool {
+    events(root).iter().any(|event| {
+        matches!(event["op"].as_str(), Some("checkpoint" | "release"))
+            && event["reservation_id"] == reservation
+    })
+}
+
+/// Claim the scopes under one session and return the reservation ID.
+fn claim(root: &Path, (session, scopes): (&str, &[&str])) -> String {
+    let arguments = [&["claim"][..], scopes, &["--json"]].concat();
+    let claim = berth(root, &arguments, session);
+    assert_success(&claim);
+    json(&claim)["payload"]["data"]["reservation_id"]
+        .as_str()
+        .expect("read the reservation ID")
+        .to_owned()
+}
+
+fn commit_both_files(root: &Path) {
     fs::write(root.join("a.rs"), "// First file.\n").expect("write a.rs");
     fs::write(root.join("b.rs"), "// Second file.\n").expect("write b.rs");
     GIT.run(root, ["add", "a.rs", "b.rs"]);
     GIT.run_without_hooks(root, ["commit", "--quiet", "-m", "Commit both paths"]);
-    ids
 }
 
 fn berth(root: &Path, arguments: &[&str], session: &str) -> Output {

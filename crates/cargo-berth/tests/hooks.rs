@@ -5280,10 +5280,10 @@ fn post_tool_use_states_its_stop_verdict_as_a_field() -> TestResult {
     assert_stop_causes(&widening, &[])
 }
 
-/// The reader gets each line one time, but a cause that the check finds again keeps its verdict
-/// beside a new line. An answer without a new line is quiet.
+/// A stop that the check finds again states its line beside a new line, so the reader finds the
+/// incident in that answer. An answer without a new line is quiet.
 #[test]
-fn a_stop_told_before_keeps_its_causes_beside_a_new_line() -> TestResult {
+fn a_stop_told_before_names_its_incident_beside_a_new_line() -> TestResult {
     let incursion = incursion_after_bash(1)?;
     let first = hook_feedback(
         &incursion.output,
@@ -5303,8 +5303,8 @@ fn a_stop_told_before_keeps_its_causes_beside_a_new_line() -> TestResult {
     );
     for told in first.additional_context.lines() {
         assert!(
-            !feedback.additional_context.contains(told),
-            "a line told before must stay absent: {feedback:?}"
+            feedback.additional_context.contains(told),
+            "the stop must name its incident again: {feedback:?}"
         );
     }
     assert_stop_causes(&second, &["incursion"])?;
