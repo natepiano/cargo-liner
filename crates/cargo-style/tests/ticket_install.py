@@ -13,7 +13,7 @@ from types import SimpleNamespace
 from typing import cast
 from unittest.mock import Mock, patch
 
-TICKET_PROTOCOL = 3
+TICKET_PROTOCOL = 4
 
 
 def install(repo: Path, root: Path, binary: Path, library: Path) -> Path:
