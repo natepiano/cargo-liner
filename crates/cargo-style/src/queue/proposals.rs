@@ -103,7 +103,7 @@ mod tests {
         assert_eq!(header.values("status"), ["open"]);
         assert_eq!(header.values("tags"), ["issue", "proposal", "style"]);
         assert_eq!(header.value("style_rule"), "names \"a, b\" [c]");
-        assert!(header.values("unit").is_empty());
+        assert_eq!(header.values("unit"), [""; 0]);
         assert_eq!(proposal.text(), "Parent: [[plan]]\n");
 
         // This file exists, but the adapter did not supply it.
