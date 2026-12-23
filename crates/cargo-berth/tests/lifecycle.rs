@@ -8106,6 +8106,138 @@ mod merge_extent {
         );
     }
 
+    /// The recorded extent is older than the last commit when no command ran between the commit and
+    /// the end of the worktree. The branch of the claim still holds that work.
+    #[test]
+    fn an_orphan_with_a_later_commit_on_its_branch_is_retained() {
+        let fixture = Repository::new();
+        let id = claim(&fixture.holder, "file:branch.rs", FIRST_RUN);
+        let observed = board(fixture.trunk());
+        assert_eq!(
+            snapshot(&observed, &id)["merge_extent"]["status"],
+            "empty",
+            "a holder with no unmerged work should observe an empty extent: {observed}"
+        );
+        commit(&fixture.holder, "branch.rs", "unmerged work\n");
+
+        orphan_holder(&fixture);
+
+        let retained = board(fixture.trunk());
+        assert_eq!(
+            snapshot(&retained, &id)["lifecycle"]["stage"],
+            "active",
+            "a claim whose branch holds unmerged work must not retire: {retained}"
+        );
+        assert_refused(&fixture.outsider, "file:branch.rs", SECOND_RUN, &id);
+        assert!(
+            retained["payload"]["data"]["alerts"]["entries"]
+                .as_array()
+                .expect("board should list alerts")
+                .iter()
+                .any(|alert| alert["kind"] == "merge_extent_unavailable"
+                    && alert["reservation_id"] == id
+                    && alert["failure"].as_str().is_some_and(|failure| failure
+                        .contains(&format!("cargo-berth resolve {id} --retire-orphan")))),
+            "the alert should tell a person how to end the reservation: {retained}"
+        );
+
+        GIT.run(fixture.trunk(), ["merge", "--quiet", "--ff-only", "holder"]);
+        succeed(&berth(
+            fixture.trunk(),
+            &["release", &id, "--json"],
+            THIRD_RUN,
+        ));
+        let released = board(fixture.trunk());
+        assert_eq!(
+            snapshot(&released, &id)["lifecycle"]["stage"],
+            "released",
+            "the named release should end the merged work: {released}"
+        );
+    }
+
+    /// People remove a merged branch together with its worktree.
+    #[test]
+    fn an_orphan_without_its_branch_retires_itself() {
+        let fixture = Repository::new();
+        let id = claim(&fixture.holder, "file:branch.rs", FIRST_RUN);
+        board(fixture.trunk());
+
+        orphan_holder(&fixture);
+        GIT.run(fixture.trunk(), ["branch", "-D", "holder"]);
+
+        let retired = board(fixture.trunk());
+        assert_eq!(
+            snapshot(&retired, &id)["lifecycle"]["disposition"]["kind"],
+            "retired_orphan",
+            "an orphan without a branch should retire: {retired}"
+        );
+    }
+
+    /// A detached claim names no branch, so there is no later work to find.
+    #[test]
+    fn an_orphan_with_a_detached_claim_retires_itself() {
+        let fixture = Repository::new();
+        GIT.run(&fixture.holder, ["checkout", "--quiet", "--detach"]);
+        let id = claim(&fixture.holder, "file:branch.rs", FIRST_RUN);
+        board(fixture.trunk());
+
+        orphan_holder(&fixture);
+
+        let retired = board(fixture.trunk());
+        assert_eq!(
+            snapshot(&retired, &id)["lifecycle"]["disposition"]["kind"],
+            "retired_orphan",
+            "an orphan with a detached claim should retire: {retired}"
+        );
+    }
+
+    /// A squash merge leaves the branch tip outside the target, but no path stays unmerged.
+    #[test]
+    fn an_orphan_with_a_squash_merged_branch_retires_itself() {
+        let fixture = Repository::new();
+        let id = claim(&fixture.holder, "file:branch.rs", FIRST_RUN);
+        board(fixture.trunk());
+        commit(&fixture.holder, "branch.rs", "merged work\n");
+        orphan_holder(&fixture);
+        GIT.run(fixture.trunk(), ["merge", "--quiet", "--squash", "holder"]);
+        GIT.run(fixture.trunk(), ["commit", "--quiet", "-m", "squash"]);
+
+        let retired = board(fixture.trunk());
+        assert_eq!(
+            snapshot(&retired, &id)["lifecycle"]["disposition"]["kind"],
+            "retired_orphan",
+            "an orphan with squash-merged work should retire: {retired}"
+        );
+    }
+
+    /// A branch that Git cannot read can hold work, so its orphan waits for an answer.
+    #[test]
+    fn an_orphan_with_an_unreadable_branch_is_retained() {
+        let fixture = Repository::new();
+        let id = claim(&fixture.holder, "file:branch.rs", FIRST_RUN);
+        board(fixture.trunk());
+        orphan_holder(&fixture);
+        let branch = fixture.trunk().join(".git/refs/heads/holder");
+        let tip = fs::read(&branch).expect("holder branch should be a loose ref");
+        fs::write(&branch, format!("{}\n", "1".repeat(40)))
+            .expect("holder branch should name a missing commit");
+
+        let retained = board(fixture.trunk());
+        assert_eq!(
+            snapshot(&retained, &id)["lifecycle"]["stage"],
+            "active",
+            "an unreadable branch must not retire its orphan: {retained}"
+        );
+
+        fs::write(&branch, tip).expect("holder branch should name its commit again");
+        let retired = board(fixture.trunk());
+        assert_eq!(
+            snapshot(&retired, &id)["lifecycle"]["disposition"]["kind"],
+            "retired_orphan",
+            "a readable merged branch should let its orphan retire: {retired}"
+        );
+    }
+
     /// Move the holder checkout away and prune its registration, which is what leaves
     /// `WorktreeRegistry::classify` with no record to match and makes it answer
     /// `WorktreeLiveness::Orphaned`. Renaming alone leaves the registration prunable, which

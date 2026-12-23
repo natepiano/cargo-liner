@@ -3681,7 +3681,7 @@ fn complete_reconciliation_plan(
         },
         MergedRunEndings::Defer => Vec::new(),
     };
-    append_orphan_retirements(reservations, plan);
+    append_orphan_retirements(context.repository, reservations, plan);
     if matches!(context.stale_scope_releases, StaleScopeReleases::Observe) {
         append_stale_unchanged_releases(
             context.repository,
@@ -6075,6 +6075,9 @@ fn append_merged_run_endings(
 /// End an `Active` run whose worktree git no longer registers and whose last completed observation
 /// proved its branch had nothing left to integrate.
 ///
+/// That observation can be older than the last commit, so [`orphan_branch_work`] reads the claim
+/// branch again. Unmerged work on it becomes the retained protection of the reservation.
+///
 /// `Reservation::is_terminal` cannot reach such a reservation: it requires `!is_active()`, and
 /// `ReservationLifecycle` leaves `Active` only at a checkpoint or a disposition, so an orphaned
 /// `Active` holder has no transition available and its row stays on the board permanently. The
@@ -6092,10 +6095,12 @@ fn append_merged_run_endings(
 /// `alert::for_orphaned_outstanding` reports it with a recoverability verdict, so retiring it here
 /// would end the reservation that alert exists to recover.
 fn append_orphan_retirements(
+    repository: &git::RepositorySnapshot,
     reservations: &RetainedReservationSet,
     reconciliation: &mut ReconciliationPlan,
 ) {
     let mut retired = Vec::new();
+    let mut retained = Vec::new();
     for reservation in reservations.iter() {
         if !matches!(reservation.lifecycle(), ReservationLifecycle::Active) {
             continue;
@@ -6121,13 +6126,39 @@ fn append_orphan_retirements(
         // `MergeExtent::Unavailable` that retains the proof.
         let extent = planned_merge_extent(reservation.id(), &reconciliation.operations)
             .unwrap_or_else(|| reservation.merge_extent());
-        if extent
+        let Some(key) = extent
             .proved_empty_key()
-            .is_some_and(MergeExtentKey::proves_nothing_outstanding)
-        {
-            retired.push(reservation.id());
+            .filter(|key| key.proves_nothing_outstanding())
+        else {
+            continue;
+        };
+        let work = orphan_branch_work(
+            repository,
+            reservation,
+            reconciliation
+                .action
+                .repository_snapshot
+                .target_for(reservation.id()),
+            key,
+            &mut reconciliation.action.merge_extent_git_cost,
+        );
+        match work {
+            OrphanBranchWork::Landed => retired.push(reservation.id()),
+            OrphanBranchWork::Unmerged(branch) => {
+                retained.push(JournalOperation::HolderMergeExtentObserved {
+                    extent:       branch
+                        .unavailable(MergeExtent::holder_unavailable(reservation.worktree_root())),
+                    reservations: ObservedReservation {
+                        reservation_id: reservation.id(),
+                        run_status:     reservation.run_status(),
+                    }
+                    .into(),
+                });
+            },
+            OrphanBranchWork::Unknown => {},
         }
     }
+    reconciliation.operations.extend(retained);
     for reservation_id in retired {
         let disposition = ReleaseDisposition::RetiredOrphan(OrphanRetirementReason::derived());
         reconciliation.operations.push(JournalOperation::Release {
@@ -6141,6 +6172,57 @@ fn append_orphan_retirements(
                 reservation_id,
                 disposition,
             });
+    }
+}
+
+/// The work that the claim branch of an orphan holds after its last observation.
+enum OrphanBranchWork {
+    /// The branch is gone, or the target has all its work.
+    Landed,
+    /// The branch has these paths and the target does not.
+    Unmerged(MergeExtent),
+    /// Git gave no answer, so the next pass asks again.
+    Unknown,
+}
+
+/// Compare the claim branch with the target, as for a holder that still has its worktree.
+///
+/// A holder that changed to another branch leaves that work on a branch that no record names.
+fn orphan_branch_work(
+    repository: &git::RepositorySnapshot,
+    reservation: &Reservation,
+    target: &JudgedTargetTip,
+    proved_empty: &MergeExtentKey,
+    git_cost: &mut MergeExtentGitCost,
+) -> OrphanBranchWork {
+    let root = repository.repository_root();
+    let tip = match reservation.claim_branch_tip(root) {
+        Ok(Some(tip)) => tip,
+        Ok(None) => return OrphanBranchWork::Landed,
+        Err(_) => return OrphanBranchWork::Unknown,
+    };
+    let JudgedTargetTip::Resolved(trunk) = target else {
+        return OrphanBranchWork::Unknown;
+    };
+    let Ok((paths, path_queries)) = repository.unmerged_branch_paths(root, trunk, &tip) else {
+        return OrphanBranchWork::Unknown;
+    };
+    git_cost.path_queries += path_queries;
+    let scopes = paths
+        .into_iter()
+        .map(|path| ReservationScope {
+            path,
+            kind: ScopeKind::File,
+        })
+        .collect();
+    let key = MergeExtentKey {
+        trunk: trunk.clone(),
+        head: tip,
+        ..proved_empty.clone()
+    };
+    match MergeExtent::derived(key, scopes) {
+        branch @ MergeExtent::Protected { .. } => OrphanBranchWork::Unmerged(branch),
+        _ => OrphanBranchWork::Landed,
     }
 }
 
@@ -6838,9 +6920,22 @@ fn reservation_alerts(
         if let MergeExtent::Unavailable { failure, .. } = merge_extent
             && merge_extent.retains_protection()
         {
+            let id = reservation.id();
+            // An outstanding orphan has its own alert, which names its recovery.
+            let failure = if matches!(reservation.lifecycle(), ReservationLifecycle::Active)
+                && repository_snapshot
+                    .reservation(id)
+                    .is_ok_and(|holder| holder.worktree_liveness == WorktreeLiveness::Orphaned)
+            {
+                format!(
+                    "{failure}. If the work is merged, run `cargo-berth release {id}`. If the work is not needed, run `cargo-berth resolve {id} --retire-orphan --why <reason>`. If the work must continue, run `cargo-berth resolve {id} --recovered` in a new worktree of its branch"
+                )
+            } else {
+                failure.clone()
+            };
             alerts.push(Alert::MergeExtentUnavailable {
-                reservation_id: reservation.id(),
-                failure:        failure.clone(),
+                reservation_id: id,
+                failure,
             });
         }
     }
