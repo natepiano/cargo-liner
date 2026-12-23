@@ -3192,9 +3192,19 @@ fn assert_quiet_post_tool_use(output: &Output) -> TestResult {
     let detail = &response["hookSpecificOutput"];
     assert_eq!(response["continue"], true);
     assert_eq!(detail["hookEventName"], "PostToolUse");
-    assert_eq!(detail["berth"]["stop"], false);
+    assert_stop_causes(output, &[])?;
     assert!(response.get("systemMessage").is_none(), "{response}");
     assert!(detail.get("additionalContext").is_none(), "{response}");
+    Ok(())
+}
+
+/// Check the stop verdict and its causes. A notice has no cause, so its answer omits the field.
+fn assert_stop_causes(output: &Output, causes: &[&str]) -> TestResult {
+    let response = json_output(output)?;
+    let berth = &response["hookSpecificOutput"]["berth"];
+    assert_eq!(berth["stop"], !causes.is_empty(), "{response}");
+    let expected = (!causes.is_empty()).then(|| serde_json::json!(causes));
+    assert_eq!(berth.get("stop_causes"), expected.as_ref(), "{response}");
     Ok(())
 }
 
@@ -4155,6 +4165,7 @@ fn post_tool_use_under_an_unmapped_session_states_parallel_attribution_once() ->
     );
     assert_eq!(feedback.additional_context, expected);
     assert_eq!(feedback.additional_context.lines().count(), 1);
+    assert_stop_causes(&output, &["attribution_required"])?;
     let events = journal_events(root)?;
     assert!(
         !events[before.len()..]
@@ -4636,11 +4647,7 @@ fn post_tool_use_states_the_incursion_resolve_instruction() -> TestResult {
 fn post_tool_use_states_its_stop_verdict_as_a_field() -> TestResult {
     let incursion = incursion_after_bash(1)?;
     assert_foreign_files(&incursion.output, &["path-0.rs"])?;
-    assert_eq!(
-        post_tool_use_stop_verdict(&incursion.output)?,
-        Value::Bool(true),
-        "an incursion should state a stop in its verdict field"
-    );
+    assert_stop_causes(&incursion.output, &["incursion"])?;
 
     let repository = CONFIGURED_REPOSITORY.instantiate();
     let claimed = run_berth_with_session(
@@ -4657,21 +4664,40 @@ fn post_tool_use_states_its_stop_verdict_as_a_field() -> TestResult {
         &bash_payload(repository.path(), WIDENING_SESSION),
     )?;
     assert_foreign_files(&widening, &[])?;
-    assert_eq!(
-        post_tool_use_stop_verdict(&widening)?,
-        Value::Bool(false),
-        "a widening should state no stop in its verdict field"
-    );
-    Ok(())
+    assert_stop_causes(&widening, &[])
 }
 
-/// Read the `berth.stop` verdict one `PostToolUse` response states.
-fn post_tool_use_stop_verdict(output: &Output) -> TestResult<Value> {
-    let response: Value = serde_json::from_slice(&output.stdout)?;
-    response
-        .pointer("/hookSpecificOutput/berth/stop")
-        .cloned()
-        .ok_or_else(|| failure(format!("the response should state berth.stop: {response}")))
+/// The reader gets each line one time, but a cause that the check finds again keeps its verdict
+/// beside a new line. An answer without a new line is quiet.
+#[test]
+fn a_stop_told_before_keeps_its_causes_beside_a_new_line() -> TestResult {
+    let incursion = incursion_after_bash(1)?;
+    let first = hook_feedback(
+        &incursion.output,
+        HookResponseEvent::PostToolUse,
+        "first incursion answer",
+    )?;
+    let entered = incursion.straying_root.join("path-0.rs");
+    fs::write(&entered, "// entered again\n")?;
+    fs::write(incursion.straying_root.join("free.rs"), "// free path\n")?;
+
+    let second = incursion.report_another_bash_call()?;
+
+    let feedback = hook_feedback(&second, HookResponseEvent::PostToolUse, "new widening")?;
+    assert!(
+        feedback.additional_context.contains("free.rs"),
+        "{feedback:?}"
+    );
+    for told in first.additional_context.lines() {
+        assert!(
+            !feedback.additional_context.contains(told),
+            "a line told before must stay absent: {feedback:?}"
+        );
+    }
+    assert_stop_causes(&second, &["incursion"])?;
+
+    fs::write(&entered, "// entered a third time\n")?;
+    assert_quiet_post_tool_use(&incursion.report_another_bash_call()?)
 }
 
 #[test]
@@ -4694,6 +4720,7 @@ fn post_tool_use_states_the_replay_failure_route() -> TestResult {
         &bash_payload(repository.path(), REPLAY_DRIFT_SESSION),
     )?;
 
+    assert_stop_causes(&output, &["history_unreadable"])?;
     assert_post_tool_use_feedback_matches_corpus(
         &output,
         POST_TOOL_USE_REPLAY_ENTRY,
@@ -5002,6 +5029,7 @@ fn post_tool_use_rejects_a_payload_it_cannot_read() -> TestResult {
             HookResponseEvent::PostToolUse,
             "malformed payload",
         )?;
+        assert_stop_causes(&malformed, &["payload_unreadable"])?;
         assert_eq!(
             malformed_feedback.system_message, POST_TOOL_USE_INVALID_PAYLOAD_SUMMARY,
             "a payload cargo-berth cannot read should state the invalid-payload summary"
@@ -5027,6 +5055,7 @@ fn post_tool_use_rejects_a_payload_it_cannot_read() -> TestResult {
             HookResponseEvent::PostToolUse,
             "absent working directory",
         )?;
+        assert_stop_causes(&absent_working_directory, &["folder_unavailable"])?;
         assert_eq!(
             absent_feedback.system_message, POST_TOOL_USE_UNAVAILABLE_WORKING_DIRECTORY_SUMMARY,
             "a working directory the hook cannot enter should state the unavailable-directory \
@@ -6469,6 +6498,7 @@ fn a_refused_target_runs_write_after_a_covered_merge_reports_the_cover_incursion
     require_success(&output, "refused run post-write hook")?;
     let text = String::from_utf8_lossy(&output.stdout);
     assert!(text.contains("SCOPE ACQUISITION REFUSED"), "{output:?}");
+    assert_stop_causes(&output, &["incursion", "scope_acquisition_refused"])?;
     fixture.assert_incursion(&output, &fixture.cover)
 }
 
@@ -6502,6 +6532,7 @@ fn a_refused_target_runs_outside_commit_still_reports_the_cover_incursion() -> T
     require_success(&output, "refused run post-write hook")?;
     let text = String::from_utf8_lossy(&output.stdout);
     assert!(text.contains("SCOPE ACQUISITION REFUSED"), "{output:?}");
+    assert_stop_causes(&output, &["incursion", "scope_acquisition_refused"])?;
     fixture.assert_incursion(&output, &fixture.cover)
 }
 
@@ -6524,6 +6555,7 @@ fn a_refused_target_run_without_covered_evidence_reports_the_cover_incursion() -
     require_success(&output, "refused run post-write hook")?;
     let text = String::from_utf8_lossy(&output.stdout);
     assert!(text.contains("SCOPE ACQUISITION REFUSED"), "{output:?}");
+    assert_stop_causes(&output, &["incursion", "scope_acquisition_refused"])?;
     fixture.assert_incursion(&output, &fixture.cover)
 }
 
@@ -8505,7 +8537,7 @@ fn assert_second_run_incursion(root: &Path, path: &str) -> TestResult {
             && message.contains(&format!("changed paths {path} inside foreign reservations")),
         "{output:?}"
     );
-    Ok(())
+    assert_stop_causes(&output, &["incursion", "scope_acquisition_refused"])
 }
 
 #[test]

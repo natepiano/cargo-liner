@@ -272,7 +272,8 @@ The hook refuses an `Unresolved` target.
 It runs drift and reads the live incursion board when the answer needs that evidence.
 Each foreground call returns one JSON object with `continue` true.
 The Codex shell hook reads `hookSpecificOutput.berth.stop` to decide whether to stop the run.
-New stop instructions set the field to true.
+The field is true when the check found a cause for a stop and the answer has a new line.
+`hookSpecificOutput.berth.stop_causes` names each cause of the stop. [json-contract.md](json-contract.md) lists the values.
 An unavailable working directory gives a separate notice.
 SessionStart omits the `berth` field.
 

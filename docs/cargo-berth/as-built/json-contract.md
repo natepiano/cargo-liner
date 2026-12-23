@@ -961,8 +961,29 @@ nothing and reports the ledger error.
 ## PostToolUse answers
 
 The hook returns `hookSpecificOutput.berth` for each completed foreground Bash call.
-`stop: true` gives the reader a new stop instruction. The hook does not repeat a line that the reader already received.
+`stop: true` means that this check found a cause for a stop and that the answer has a new line. The hook does not repeat a line that the reader already received.
 **`stop: false` does not clear an earlier stop.**
+
+`stop_causes` gives each cause of the stop one time. The field is present only with `stop: true`.
+A front end reads the cause from this field and not from the text. One text line can have more than one cause.
+
+| Value | Cause | Text line |
+| --- | --- | --- |
+| `incursion` | The command wrote a path that another holder protects. | `INCURSION`, `POST-WRITE INCURSION` |
+| `scope_overlap` | A reservation could not widen, because another run holds the path. | `COLLISION` |
+| `attribution_required` | More than one reservation can own the changed paths. | `DRIFT ATTRIBUTION REQUIRED` |
+| `scope_acquisition_refused` | A second run cannot take or widen a reservation in this worktree. | `SCOPE ACQUISITION REFUSED`, or the refusal inside a different line |
+| `incursion_unverified` | No current board confirms that a reported incursion still stands. | the notice of an incursion that has no check |
+| `history_unreadable` | The reservation history is not valid. | the recovery text of the history |
+| `payload_unreadable` | The hook could not read its input. | the notice of the input |
+| `folder_unavailable` | The hook could not enter the folder of the command. | the notice of the folder |
+
+An alert, a widening or a different notice is no cause.
+If the check finds a cause again and the answer has a new line, the answer has `stop: true` and names each cause.
+The check finds an incursion again only when its file changes again or the check compares the complete phase.
+The line of a cause is then absent if the reader already received it.
+An answer with `incursion_unverified` shows only the notice of that cause. The field still names the other causes.
+If the answer has no new line, it has `stop: false` and no `stop_causes`.
 
 `foreign_held_files` lists dirty files that another unit protects after reconciliation in this call.
 The hook excludes the caller’s journal claims in every worktree, including plan-shrink claims and claims that still protect work after a checkpoint.

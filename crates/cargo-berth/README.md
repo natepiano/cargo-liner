@@ -161,7 +161,8 @@ write. Git merges remain the real conflict check.
 Two further harness events are answered by the engine, one process each.
 `cargo berth hook post-tool-use` runs drift and reads the live incursion board only when drift needs it.
 The Codex shell hook reads `hookSpecificOutput.berth.stop` and `hookSpecificOutput.berth.foreign_held_files`.
-The list contains each dirty path that another unit protects, once, in sorted order relative to the repository root.
+When `stop` is true, `hookSpecificOutput.berth.stop_causes` names each cause of the stop, for example `incursion` or `scope_overlap`.
+`foreign_held_files` contains each dirty path that another unit protects, once, in sorted order relative to the repository root.
 An empty list means no other unit protects a dirty path.
 The hook ignores the session’s own claims across worktrees. A shared path stays in the list when another unit also protects it.
 The hook omits the list if it cannot check protection, including when the repository lacks a configuration or a Git comparison fails.

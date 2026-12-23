@@ -31,8 +31,9 @@ use crate::drift::DriftReservationSelection;
 use crate::drift::ForeignHeldFiles;
 use crate::drift::PostCommitWideningSelection;
 use crate::exit::BerthExit;
+use crate::feedback_effect::FeedbackEffect;
+use crate::feedback_effect::StopCause;
 use crate::output::EngineAnswerOccasion;
-use crate::output::FeedbackEffect;
 use crate::output::OutputEnvelope;
 use crate::output::PostToolUseRendering;
 use crate::presentation;
@@ -209,7 +210,7 @@ impl ObservedBashCall {
         let stops = matches!(
             stated,
             PostToolUseAnswer::Stated {
-                effect: FeedbackEffect::Stop,
+                effect: FeedbackEffect::Stop(_),
                 ..
             }
         );
@@ -233,8 +234,12 @@ impl PostToolUseObservationError {
     /// The Bash call already ran, so a payload this verb cannot read is still reported
     /// rather than swallowed: the user is owed the fact that no drift check covered it.
     fn answer(&self) -> PostToolUseAnswer {
-        let (summary, detail) = match self {
-            Self::InvalidPayload => (INVALID_PAYLOAD_SUMMARY, INVALID_PAYLOAD_DETAIL.to_owned()),
+        let (summary, detail, cause) = match self {
+            Self::InvalidPayload => (
+                INVALID_PAYLOAD_SUMMARY,
+                INVALID_PAYLOAD_DETAIL.to_owned(),
+                StopCause::PayloadUnreadable,
+            ),
             Self::WorkingDirectoryUnavailable(unavailable) => (
                 UNAVAILABLE_WORKING_DIRECTORY_SUMMARY,
                 format!(
@@ -242,12 +247,13 @@ impl PostToolUseObservationError {
                     unavailable.working_directory.display(),
                     unavailable.error,
                 ),
+                StopCause::FolderUnavailable,
             ),
         };
         PostToolUseAnswer::Stated {
             summary: summary.to_owned(),
             detail,
-            effect: FeedbackEffect::Stop,
+            effect: FeedbackEffect::stop(cause),
         }
     }
 }
@@ -279,7 +285,7 @@ impl PostToolUseAnswer {
         Self::Stated {
             summary: block.summary,
             detail:  block.detail,
-            effect:  FeedbackEffect::Stop,
+            effect:  FeedbackEffect::stop(StopCause::IncursionUnverified),
         }
     }
 
@@ -314,7 +320,7 @@ impl PostToolUseAnswer {
             } => {
                 context_notice::write_context_notice(
                     HOOK_EVENT_NAME,
-                    &HarnessContinuationStatement::Stated(*effect, foreign_held_files),
+                    &HarnessContinuationStatement::Stated(effect, foreign_held_files),
                     summary,
                     detail,
                 );
@@ -369,7 +375,9 @@ fn answer_for(drift_output_envelope: &OutputEnvelope) -> PostToolUseAnswer {
             LiveIncursionState::Read(board_envelope) => PostToolUseAnswer::from_rendering(
                 drift_output_envelope.post_tool_use_rendering_with_live_board(&board_envelope),
             ),
-            LiveIncursionState::Unverifiable => PostToolUseAnswer::unverifiable(),
+            LiveIncursionState::Unverifiable => PostToolUseAnswer::from_rendering(
+                drift_output_envelope.unverified_incursion_rendering(),
+            ),
         },
     }
 }
