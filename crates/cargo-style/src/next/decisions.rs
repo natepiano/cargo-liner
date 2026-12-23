@@ -254,12 +254,7 @@ impl<'a> DecisionStore<'a> {
         }
     }
 
-    fn read_decision(
-        &self,
-        path: &Path,
-        store: usize,
-        scan: &mut StoreScan,
-    ) {
+    fn read_decision(&self, path: &Path, store: usize, scan: &mut StoreScan) {
         let location = scan.documents.stores[store].location;
         if path
             .file_name()
@@ -386,11 +381,7 @@ impl DecisionFiles {
 }
 
 impl FileDocuments {
-    fn read(
-        &mut self,
-        path: &Path,
-        scanned_store: Option<usize>,
-    ) -> Option<&DecisionDocument> {
+    fn read(&mut self, path: &Path, scanned_store: Option<usize>) -> Option<&DecisionDocument> {
         let read = match self.files.entry(path.to_owned()) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {

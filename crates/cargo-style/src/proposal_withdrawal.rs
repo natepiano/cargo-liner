@@ -51,7 +51,9 @@ struct IssueClose {
 
 #[derive(Debug, thiserror::Error)]
 enum PlanFailure {
-    #[error("usage: cargo style proposal-withdrawal --ledger <ledger.sqlite> [--proposals <proposals.json>]")]
+    #[error(
+        "usage: cargo style proposal-withdrawal --ledger <ledger.sqlite> [--proposals <proposals.json>]"
+    )]
     Usage,
     #[error(transparent)]
     Ledger(#[from] LedgerReadFailure),
