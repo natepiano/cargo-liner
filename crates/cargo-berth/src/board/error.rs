@@ -11,7 +11,6 @@ use crate::edge::EdgeReplayError;
 use crate::edge::MissingReadinessFact;
 use crate::gate::permit::ForcedIntegrationPermitReplayError;
 use crate::ids::EdgeId;
-use crate::ids::ProjectionGeneration;
 use crate::reservation::ReservationReplayError;
 
 /// A coherent board could not be derived from retained journal and repository facts.
@@ -31,13 +30,8 @@ pub(crate) enum BoardError {
     ForcedPermitReplay(ForcedIntegrationPermitReplayError),
     /// An orphan alert retained a branch reference that no longer satisfies its type.
     InvalidBranchReference(String),
-    /// The projection and event replay did not describe the same committed generation.
-    MismatchedProjectionGeneration {
-        /// The generation carried by the retained event replay.
-        replay:      ProjectionGeneration,
-        /// The generation carried by the shared constraint projection.
-        constraints: ProjectionGeneration,
-    },
+    /// The reconciliation did not load the complete coordination records.
+    CoordinationEventsNotLoaded,
 }
 
 impl BoardError {
@@ -70,13 +64,9 @@ impl Display for BoardError {
                     "orphan alert retained invalid branch reference {reference}"
                 )
             },
-            Self::MismatchedProjectionGeneration {
-                replay,
-                constraints,
-            } => write!(
-                formatter,
-                "board replay generation {replay} does not match constraint generation {constraints}"
-            ),
+            Self::CoordinationEventsNotLoaded => {
+                formatter.write_str("the complete coordination records are not loaded")
+            },
         }
     }
 }
@@ -100,7 +90,6 @@ mod tests {
     use super::BoardError;
     use super::EdgeId;
     use super::Path;
-    use super::ProjectionGeneration;
 
     #[test]
     fn failed_reports_identify_the_directory_and_the_inconsistent_facts() {
@@ -115,11 +104,8 @@ mod tests {
                 "orphan alert retained invalid branch reference broken".into(),
             ),
             (
-                BoardError::MismatchedProjectionGeneration {
-                    replay:      ProjectionGeneration::from(1),
-                    constraints: ProjectionGeneration::from(2),
-                },
-                "board replay generation 1 does not match constraint generation 2".into(),
+                BoardError::CoordinationEventsNotLoaded,
+                "the complete coordination records are not loaded".into(),
             ),
         ] {
             assert_eq!(

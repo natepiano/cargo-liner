@@ -141,7 +141,10 @@ impl<'claim> PhaseGroup<'claim> {
             if matches!(proof, CheckpointScopeProof::RequireOwnership)
                 && !self.owns_scope(&scope, path_case)
             {
-                return Ok(CheckpointPathOwnership::OutsideGroup(scope.path));
+                return Ok(CheckpointPathOwnership::OutsideGroup {
+                    protecting_claim: protecting_claim(&scope),
+                    path:             scope.path,
+                });
             }
             let reservation_id = protecting_claim(&scope).or_else(|| {
                 self.resumed

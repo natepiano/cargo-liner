@@ -1310,12 +1310,53 @@ edition = "2024"
 
 #[test]
 fn fix_compiler_keeps_reexport_used_only_by_feature_gated_module() {
+    assert_fix_compiler_keeps_feature_gated_reexport("");
+}
+
+/// A feature can take code out of the build when its `cfg_attr` adds a gate.
+#[test]
+fn fix_compiler_keeps_reexport_used_only_without_a_feature() {
+    assert_fix_compiler_keeps_gated_reexport(
+        "#[cfg_attr(feature = \"hidden\", cfg(any()))]",
+        &["--tests"],
+        "",
+    );
+}
+
+/// A constant `cfg` predicate is no reason to run `cargo fix` without `--all-features`.
+#[test]
+fn fix_compiler_keeps_feature_gated_reexport_beside_switched_off_item() {
+    assert_fix_compiler_keeps_feature_gated_reexport("#[cfg(false)]\nfn switched_off() {}\n");
+}
+
+#[test]
+fn fix_compiler_keeps_feature_gated_reexport_beside_always_built_item() {
+    assert_fix_compiler_keeps_feature_gated_reexport(
+        "#[cfg(true)]\n#[allow(dead_code)]\nfn always_built() {}\n",
+    );
+}
+
+fn assert_fix_compiler_keeps_feature_gated_reexport(additional_item: &str) {
+    assert_fix_compiler_keeps_gated_reexport(
+        "#[cfg(feature = \"hidden\")]",
+        &["--tests", "--features", "hidden"],
+        additional_item,
+    );
+}
+
+/// `caller_gate` hides the only caller of the re-export from some builds.
+/// A build with `check_args` compiles that caller.
+fn assert_fix_compiler_keeps_gated_reexport(
+    caller_gate: &str,
+    check_args: &[&str],
+    additional_item: &str,
+) {
     // `cargo fix` starts an internal diagnostic server. Sandboxed runners
     // can reject its localhost socket, so skip this integration test when
     // the harness identifies that environment.
     if std::env::var_os("CARGO_MEND_SKIP_NETWORK_TESTS").is_some() {
         eprintln!(
-            "skipping fix_compiler_keeps_reexport_used_only_by_feature_gated_module: \
+            "skipping assert_fix_compiler_keeps_gated_reexport: \
              CARGO_MEND_SKIP_NETWORK_TESTS is set"
         );
         return;
@@ -1345,14 +1386,16 @@ hidden = []
     fs::create_dir_all(temp.path().join("src/a")).expect("create src/a");
     fs::write(
         temp.path().join("src/main.rs"),
-        "mod a;\n\
-         #[cfg(feature = \"hidden\")]\n\
-         mod hidden;\n\
-         \n\
-         fn main() {\n\
-             #[cfg(feature = \"hidden\")]\n\
-             hidden::use_it();\n\
-         }\n",
+        format!(
+            "mod a;\n\
+             {caller_gate}\n\
+             mod hidden;\n\
+             {additional_item}\n\
+             fn main() {{\n\
+                 {caller_gate}\n\
+                 hidden::use_it();\n\
+             }}\n"
+        ),
     )
     .expect("write main");
     fs::write(
@@ -1371,8 +1414,8 @@ hidden = []
 
     assert_feature_fixture_compiles(
         temp.path(),
-        &["--tests", "--features", "hidden"],
-        "hidden feature before --fix-compiler",
+        check_args,
+        "gated caller before --fix-compiler",
     );
 
     let output = mend_command_for(&temp.path().join("Cargo.toml"))
@@ -1389,14 +1432,10 @@ hidden = []
     let facade_after = fs::read_to_string(temp.path().join("src/a.rs")).expect("read a");
     assert!(
         facade_after.contains("pub use child::Thing"),
-        "the re-export used only by #[cfg(feature = \"hidden\")] must remain; a.rs after:\n{facade_after}",
+        "the re-export used only behind {caller_gate} must remain; a.rs after:\n{facade_after}",
     );
 
-    assert_feature_fixture_compiles(
-        temp.path(),
-        &["--tests", "--features", "hidden"],
-        "hidden feature after --fix-compiler",
-    );
+    assert_feature_fixture_compiles(temp.path(), check_args, "gated caller after --fix-compiler");
 }
 
 #[test]

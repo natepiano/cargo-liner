@@ -1,7 +1,10 @@
 //! The disposable replay checkpoint, so a replay decodes only the records appended after it.
 //!
-//! The checkpoint holds a header and seven JSON lines for the replay parts.
-//! The header records the byte length of each part. The parts describe the journal
+//! The checkpoint holds a header, six JSON lines for the replay parts, and the history part.
+//! The history part has one JSON line for the settled reservations and resolved incidents of each
+//! worktree. The core part holds the position of each line, so a drift call reads the history of
+//! its own worktree only. The dependencies part holds the settled facts that every drift call
+//! needs. The header records the byte length of each part. The parts describe the journal
 //! through the last complete record at [`CheckpointHeader::end_offset`]. The parts decode only when
 //! the header still describes the journal: this build's [`FOLD_FORMAT_VERSION`], this repository,
 //! the same journal file by device and inode, a journal at least `end_offset` bytes long, and an
@@ -13,14 +16,17 @@
 //! budget grows with the complete journal bytes appended since the checkpoint.
 //! One replay per journal file can publish at a time. The writer checks the current
 //! header before serialization. It publishes by rename. A failed write never fails
-//! the replay. Plain initialization also requires a usable checkpoint for a nonempty journal.
-//! Projection repair and reinitialization delete the checkpoint.
+//! the replay. One process at a time replays a large journal from byte 0. It holds the operating
+//! system lock on the journal file, and the other processes wait for its checkpoint. Plain
+//! initialization also requires a usable checkpoint for a nonempty journal. Projection repair and
+//! reinitialization delete the checkpoint.
 //!
 //! Only the last checkpointed record is compared with the journal. An edit to, or corruption of,
 //! an earlier record inside the checkpointed prefix goes undetected until the checkpoint is
 //! deleted or invalidated, and the replay's fingerprint continues from the checkpointed one
 //! instead of covering the edited bytes.
 
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fs;
 use std::fs::File;
@@ -35,6 +41,12 @@ use std::io::Seek;
 use std::io::SeekFrom;
 use std::io::Write;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::OnceLock;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+use std::time::Instant;
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -43,17 +55,22 @@ use uuid::Uuid;
 
 use super::FileOperationError;
 use super::compaction::SupersededExtents;
+use super::constants::CHECKPOINT_PART_COUNT;
 use super::constants::FOLD_FORMAT_VERSION;
+use super::constants::HISTORY_PART;
 use super::constants::INSPECT_JOURNAL;
+use super::constants::LOCK_JOURNAL_FOR_REBUILD;
 use super::constants::OPEN_JOURNAL;
 use super::constants::READ_JOURNAL;
 use super::constants::REPLAY_CHECKPOINT_INTERVAL_BYTES;
 use super::constants::REPLAY_CHECKPOINT_INTERVAL_RECORDS;
 use super::constants::REPLAY_CHECKPOINT_MAXIMUM_WRITE_RATIO;
+use super::constants::REPLAY_CHECKPOINT_STORE_FAILURE_FILE_NAME;
 use super::constants::SEEK_JOURNAL;
 use super::history::FinishedHistory;
 use super::journal::CheckpointCoordinationRecord;
 use super::journal::CheckpointOrderingRecord;
+use super::journal::DriftHistory;
 use super::journal::JournalError;
 use super::journal::JournalEvent;
 use super::journal::JournalFileIdentity;
@@ -62,7 +79,10 @@ use super::journal::JournalOperation;
 use super::journal::JournalReplay;
 use super::journal::JournalReplaySource;
 use super::journal::ReplayCore;
+use super::journal::ReplayHistory;
 use super::journal::ReservationReplay;
+use super::lock;
+use super::lock::FileLock;
 use crate::edge::EdgeReplayError;
 use crate::edge::OrderingGraph;
 use crate::edge::OrderingReplayRecord;
@@ -70,19 +90,126 @@ use crate::gate_timing::GateStep;
 use crate::ids::JournalByteOffset;
 use crate::ids::RepoInstanceId;
 use crate::ids::ReservationId;
+use crate::ids::WorktreeId;
 use crate::reservation::IncursionIncident;
+use crate::reservation::IncursionIncidentStatus;
 use crate::reservation::LiveReservationFacts;
 use crate::reservation::Reservation;
 use crate::reservation::ReservationReplayError;
 use crate::reservation::RetainedReservationSet;
-
-const CHECKPOINT_PART_COUNT: usize = 7;
 
 /// Plain initialization must leave a usable checkpoint for the next gate.
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum CheckpointPolicy {
     BestEffort,
     Required,
+}
+
+/// How long a process waits for a lock while another process prepares the ledger.
+///
+/// That process updates the engine, or it replays the journal from byte 0.
+#[derive(Clone, Copy)]
+pub(super) enum PreparationWait {
+    /// Stop the wait at this time. A time in the past still tries the lock one time.
+    Until(Instant),
+    Unlimited,
+}
+
+/// The one limit for each wait of a hook process while another process prepares the ledger.
+struct HookWait {
+    /// The end of each wait while this process has no journal record.
+    deadline:              Instant,
+    /// The end of each wait after this process appended a journal record.
+    deadline_after_record: Instant,
+    recorded:              AtomicBool,
+    /// The hook did not get a lock that it needed, so its answer is not complete.
+    stopped:               AtomicBool,
+}
+
+/// The limit of the current process, which is none until a hook records one.
+static HOOK_WAIT: OnceLock<HookWait> = OnceLock::new();
+
+impl PreparationWait {
+    /// Limit each later wait of this process to `limit` from now, and to `limit_after_record` from
+    /// now when the process appended a journal record.
+    pub(super) fn limit_hook(limit: Duration, limit_after_record: Duration) {
+        HOOK_WAIT.get_or_init(|| {
+            let start = Instant::now();
+            HookWait {
+                deadline:              start + limit,
+                deadline_after_record: start + limit_after_record,
+                recorded:              AtomicBool::new(false),
+                stopped:               AtomicBool::new(false),
+            }
+        });
+    }
+
+    /// The wait that the current process permits.
+    pub(super) fn for_this_process() -> Self {
+        HOOK_WAIT.get().map_or(Self::Unlimited, |wait| {
+            Self::Until(if wait.recorded.load(Ordering::Relaxed) {
+                wait.deadline_after_record
+            } else {
+                wait.deadline
+            })
+        })
+    }
+
+    /// Note that this process appended a journal record.
+    pub(super) fn note_record() {
+        if let Some(wait) = HOOK_WAIT.get() {
+            wait.recorded.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether this hook appended a journal record.
+    pub(super) fn hook_has_recorded() -> bool {
+        HOOK_WAIT
+            .get()
+            .is_some_and(|wait| wait.recorded.load(Ordering::Relaxed))
+    }
+
+    /// Lock `file`, which this process needs to continue.
+    ///
+    /// A hook that does not get the lock is stopped, for a lock error also.
+    pub(super) fn lock(self, file: File) -> io::Result<FileLock> {
+        let locked = match self {
+            Self::Until(deadline) => {
+                lock::lock_file_within(file, deadline.saturating_duration_since(Instant::now()))
+            },
+            Self::Unlimited => file.lock().map(|()| FileLock::Locked(file)),
+        };
+        if !matches!(locked, Ok(FileLock::Locked(_)))
+            && let Some(wait) = HOOK_WAIT.get()
+        {
+            wait.stopped.store(true, Ordering::Relaxed);
+        }
+        locked
+    }
+
+    /// Whether this hook did not get a lock that it needed.
+    pub(super) fn has_stopped_hook() -> bool {
+        HOOK_WAIT
+            .get()
+            .is_some_and(|wait| wait.stopped.load(Ordering::Relaxed))
+    }
+}
+
+/// The saved state after [`ReplayCheckpoint::prepare_saved_state`].
+pub(super) enum SavedState {
+    /// The checkpoint describes the journal, or the journal is too small to need one.
+    Ready,
+    /// This process replayed the journal from byte 0 and stored the checkpoint.
+    Built(Box<(JournalReplay, JournalReplaySource)>),
+    /// Another process still replays the journal from byte 0.
+    Rebuilding,
+}
+
+/// Whether the open journal file holds the lock that serializes checkpoint writers.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum JournalLock {
+    Free,
+    Held,
 }
 
 /// A ledger's replay checkpoint file and the repository it belongs to.
@@ -158,13 +285,16 @@ struct CheckpointHeader {
     last_record_offset:  JournalByteOffset,
     /// The FNV-1a digest of the last checkpointed record's bytes, newline included.
     last_record_digest:  JournalFingerprint,
-    /// Lengths of core, live, settled, incident, ordering, coordination, and maintenance parts.
+    /// Lengths of core, live, dependencies, ordering, coordination, maintenance, and history
+    /// parts. Only the history part can be empty.
     #[serde(default)]
     part_lengths:        [u64; CHECKPOINT_PART_COUNT],
 }
 
 struct CheckpointBody {
     reader:  BufReader<File>,
+    /// The offset of the first part.
+    start:   u64,
     lengths: [u64; CHECKPOINT_PART_COUNT],
 }
 
@@ -174,24 +304,115 @@ struct CheckpointCore {
     replay:    ReplayCore,
     /// The IDs of checkpointed claims, in the order of their ordering records.
     claim_ids: Vec<ReservationId>,
+    /// The lines of the history part, in file order.
+    history:   Vec<HistoryLine>,
 }
 
-/// The original reservation and incident parts from one open checkpoint.
+/// One worktree's line in the history part.
+#[derive(Deserialize, Serialize)]
+struct HistoryLine {
+    worktree: WorktreeId,
+    /// The offset from the start of the history part.
+    offset:   u64,
+    length:   u64,
+    /// The settled reservations of the line, with their positions in the complete fold.
+    settled:  Vec<(ReservationId, usize)>,
+}
+
+/// Settled reservations and incidents, each with its position in the complete fold.
+#[derive(Deserialize, Serialize)]
+struct SettledHistory<Settled, Incident> {
+    settled:   Vec<(usize, Settled)>,
+    incidents: Vec<(usize, Incident)>,
+}
+
+impl<Settled, Incident> Default for SettledHistory<Settled, Incident> {
+    fn default() -> Self {
+        Self {
+            settled:   Vec::new(),
+            incidents: Vec::new(),
+        }
+    }
+}
+
+/// The settled history of a fold, as the checkpoint stores it.
+#[derive(Default)]
+struct HistoryParts<'replay> {
+    /// The facts that a drift call in any worktree needs: each released predecessor of unreleased
+    /// work, each open incident, and each released subject of an open incident.
+    dependencies: SettledHistory<&'replay Reservation, &'replay IncursionIncident>,
+    worktrees:
+        BTreeMap<WorktreeId, SettledHistory<&'replay Reservation, &'replay IncursionIncident>>,
+}
+
+impl<'replay> HistoryParts<'replay> {
+    fn split(
+        reservations: &'replay RetainedReservationSet,
+        settled: Vec<(usize, &'replay Reservation)>,
+        coordination_events: &[JournalEvent],
+    ) -> Self {
+        let mut parts = Self::default();
+        let mut dependencies = BTreeSet::new();
+        for (position, incident) in reservations.incursion_incidents().enumerate() {
+            let subject = reservations.reservation(incident.reservation_id());
+            if let (IncursionIncidentStatus::Resolved { .. }, Ok(subject)) =
+                (incident.status(), subject)
+            {
+                parts
+                    .worktrees
+                    .entry(subject.actor().worktree)
+                    .or_default()
+                    .incidents
+                    .push((position, incident));
+            } else {
+                dependencies.insert(incident.reservation_id());
+                parts.dependencies.incidents.push((position, incident));
+            }
+        }
+        let graph = OrderingGraph::replay(coordination_events, reservations.checkpoint());
+        for (position, reservation) in settled {
+            // If the graph cannot answer, every drift call reads the reservation.
+            let has_dependent = graph.as_ref().map_or(true, |graph| {
+                graph
+                    .has_nonterminal_dependent(reservation.id(), reservations)
+                    .unwrap_or(true)
+            });
+            let history = if has_dependent || dependencies.contains(&reservation.id()) {
+                &mut parts.dependencies
+            } else {
+                parts
+                    .worktrees
+                    .entry(reservation.actor().worktree)
+                    .or_default()
+            };
+            history.settled.push((position, reservation));
+        }
+        parts
+    }
+}
+
+/// The reservations and incidents read from one open checkpoint. Each settled reservation and
+/// each incident has its position in the complete fold.
 pub(crate) struct CheckpointReservationParts {
-    live:      LiveReservationFacts,
-    settled:   Vec<(usize, Reservation)>,
-    incidents: Vec<IncursionIncident>,
+    pub(crate) live:      LiveReservationFacts,
+    pub(crate) settled:   Vec<(usize, Reservation)>,
+    pub(crate) incidents: Vec<(usize, IncursionIncident)>,
+    /// The settled reservations that stay in the checkpoint, by worktree.
+    pub(crate) unloaded:  Vec<(WorktreeId, Vec<(ReservationId, usize)>)>,
 }
 
-impl CheckpointReservationParts {
-    pub(crate) fn into_parts(
-        self,
-    ) -> (
-        LiveReservationFacts,
-        Vec<(usize, Reservation)>,
-        Vec<IncursionIncident>,
-    ) {
-        (self.live, self.settled, self.incidents)
+/// Which history lines a reader of the checkpoint loads.
+enum HistorySelection<'worktrees> {
+    All,
+    Worktrees(&'worktrees BTreeSet<WorktreeId>),
+}
+
+impl HistorySelection<'_> {
+    fn includes(&self, worktree: WorktreeId) -> bool {
+        match self {
+            Self::All => true,
+            Self::Worktrees(worktrees) => worktrees.contains(&worktree),
+        }
     }
 }
 
@@ -199,9 +420,26 @@ impl CheckpointReservationParts {
 pub(super) struct DeferredReplay {
     checkpoint: ReservationReplay,
     claim_ids:  Vec<ReservationId>,
+    history:    Vec<HistoryLine>,
     appended:   Option<Box<DeferredTail>>,
     ordering:   Option<Vec<CheckpointOrderingRecord>>,
     body:       CheckpointBody,
+}
+
+/// A current checkpoint with no part decoded, and the journal bytes after it.
+struct SmallStart {
+    body:       CheckpointBody,
+    end_offset: JournalByteOffset,
+    appended:   Vec<u8>,
+    source:     JournalReplaySource,
+    refresh:    CheckpointRefresh,
+}
+
+/// Whether the journal bytes after a checkpoint are enough to write it again.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum CheckpointRefresh {
+    Due,
+    NotDue,
 }
 
 struct DeferredTail {
@@ -226,11 +464,20 @@ impl CheckpointBody {
         Some(part)
     }
 
+    /// Read `length` bytes at `offset` from the start of the first part.
+    fn read_at<T: DeserializeOwned>(&mut self, offset: u64, length: u64) -> Option<T> {
+        self.reader
+            .seek(SeekFrom::Start(self.start.checked_add(offset)?))
+            .ok()?;
+        self.read_part(length)
+    }
+
     fn defer(mut self, end_offset: JournalByteOffset) -> Option<DeferredReplay> {
         let [core_length, reservations_length, ..] = self.lengths;
         let CheckpointCore {
             replay: core,
             claim_ids,
+            history,
         } = self.read_part(core_length)?;
         if core.end_offset != end_offset {
             return None;
@@ -242,6 +489,7 @@ impl CheckpointBody {
         Some(DeferredReplay {
             checkpoint: ReservationReplay { core, reservations },
             claim_ids,
+            history,
             appended: None,
             ordering: None,
             body: self,
@@ -291,33 +539,18 @@ impl DeferredReplay {
         Ok(Some(self))
     }
 
-    fn ordering_records(&mut self) -> Option<&[CheckpointOrderingRecord]> {
-        if self.ordering.is_none() {
-            let [_, _, settled_length, incidents_length, ordering_length, ..] = self.body.lengths;
-            let start = self.body.reader.stream_position().ok()?;
-            let offset = start
-                .checked_add(settled_length)?
-                .checked_add(incidents_length)?;
-            self.body.reader.seek(SeekFrom::Start(offset)).ok()?;
-            let ordering = self.body.read_part(ordering_length);
-            self.body.reader.seek(SeekFrom::Start(start)).ok()?;
-            self.ordering = Some(ordering?);
-        }
-        self.ordering.as_deref()
+    fn read_ordering_records(&mut self) -> Option<Vec<CheckpointOrderingRecord>> {
+        let [core, live, dependencies, ordering, ..] = self.body.lengths;
+        self.body.read_at(core + live + dependencies, ordering)
     }
 
     /// Read only the checkpoint part that supplies ordering facts.
     pub(super) fn read_ordering_graph(&mut self) -> Option<Result<OrderingGraph, EdgeReplayError>> {
-        self.ordering_records()?;
-        let ordering = self.ordering.as_deref()?;
-        let mut claim_ids = self.claim_ids.iter().copied();
-        let records = ordering
-            .iter()
-            .map(|record| record.replay_record(&mut claim_ids))
-            .collect::<Option<Vec<_>>>()?;
-        if claim_ids.next().is_some() {
-            return None;
+        if self.ordering.is_none() {
+            self.ordering = Some(self.read_ordering_records()?);
         }
+        let records =
+            CheckpointOrderingRecord::replay_records(self.ordering.as_deref()?, &self.claim_ids)?;
         let tail = self.appended.iter().flat_map(|tail| &tail.coordination);
         Some(OrderingGraph::replay_records(
             records
@@ -335,46 +568,83 @@ impl DeferredReplay {
         self.appended.map_or(self.checkpoint, |tail| tail.replay)
     }
 
+    /// Join the live facts with the dependencies and the selected history lines.
+    fn read_reservations(
+        &mut self,
+        live: LiveReservationFacts,
+        selection: &HistorySelection<'_>,
+    ) -> Option<RetainedReservationSet> {
+        let [
+            core,
+            live_length,
+            dependencies,
+            ordering,
+            coordination,
+            maintenance,
+            _,
+        ] = self.body.lengths;
+        let SettledHistory {
+            mut settled,
+            mut incidents,
+        } = self.body.read_at(core + live_length, dependencies)?;
+        let history_start =
+            core + live_length + dependencies + ordering + coordination + maintenance;
+        let mut unloaded = Vec::new();
+        for line in &self.history {
+            if selection.includes(line.worktree) {
+                let history: SettledHistory<Reservation, IncursionIncident> = self
+                    .body
+                    .read_at(history_start.checked_add(line.offset)?, line.length)?;
+                settled.extend(history.settled);
+                incidents.extend(history.incidents);
+            } else {
+                unloaded.push((line.worktree, line.settled.clone()));
+            }
+        }
+        let parts = CheckpointReservationParts {
+            live,
+            settled,
+            incidents,
+            unloaded,
+        };
+        match selection {
+            HistorySelection::All => RetainedReservationSet::from_checkpoint_parts(parts),
+            HistorySelection::Worktrees(_) => {
+                RetainedReservationSet::partial_from_checkpoint_parts(parts)
+            },
+        }
+    }
+
     pub(super) fn complete(mut self) -> Option<JournalReplay> {
         let [
+            core,
+            live,
+            dependencies,
+            ordering,
+            coordination,
+            maintenance,
             _,
-            _,
-            settled_length,
-            incidents_length,
-            ordering_length,
-            coordination_length,
-            maintenance_length,
         ] = self.body.lengths;
-        let settled: Vec<(usize, Reservation)> = self.body.read_part(settled_length)?;
-        let incidents: Vec<IncursionIncident> = self.body.read_part(incidents_length)?;
-        let ordering = match self.ordering {
-            Some(ordering) => {
-                let start = self.body.reader.stream_position().ok()?;
-                self.body
-                    .reader
-                    .seek(SeekFrom::Start(start.checked_add(ordering_length)?))
-                    .ok()?;
-                ordering
-            },
-            None => self.body.read_part(ordering_length)?,
-        };
-        let coordination: Vec<CheckpointCoordinationRecord> =
-            self.body.read_part(coordination_length)?;
-        let coordination_events =
-            CheckpointCoordinationRecord::restore(self.claim_ids, ordering, coordination)?;
-        let maintenance: Maintenance<SupersededExtents, FinishedHistory> =
-            self.body.read_part(maintenance_length)?;
-        let ReservationReplay { core, reservations } = self.checkpoint;
-        let reservations = match reservations {
-            Ok(live) => Ok(RetainedReservationSet::from_checkpoint_parts(
-                CheckpointReservationParts {
-                    live,
-                    settled,
-                    incidents,
-                },
-            )?),
+        let reservations = match self.checkpoint.reservations.clone() {
+            Ok(live) => Ok(self.read_reservations(live, &HistorySelection::All)?),
             Err(error) => Err(error),
         };
+        let ordering_records = match self.ordering.take() {
+            Some(ordering_records) => ordering_records,
+            None => self.read_ordering_records()?,
+        };
+        let coordination_start = core + live + dependencies + ordering;
+        let coordination_records: Vec<CheckpointCoordinationRecord> =
+            self.body.read_at(coordination_start, coordination)?;
+        let maintenance: Maintenance<SupersededExtents, FinishedHistory> = self
+            .body
+            .read_at(coordination_start + coordination, maintenance)?;
+        let coordination_events = CheckpointCoordinationRecord::restore(
+            self.claim_ids,
+            ordering_records,
+            coordination_records,
+        )?;
+        let core = self.checkpoint.core;
         let replay = JournalReplay {
             reservations,
             coordination_events,
@@ -385,6 +655,7 @@ impl DeferredReplay {
             generation: core.generation,
             superseded: maintenance.superseded,
             finished_history: maintenance.finished_history,
+            history: ReplayHistory::Complete,
         };
         match self.appended {
             Some(tail) => replay
@@ -393,6 +664,51 @@ impl DeferredReplay {
                 .map(|(replay, _)| replay),
             None => Some(replay),
         }
+    }
+
+    /// Read the state for one drift call: the live facts, the dependencies, the ordering records,
+    /// and the settled history of `worktrees`.
+    ///
+    /// Return nothing when the checkpoint has no valid reservation fold. Only the complete state
+    /// reports that failure.
+    fn into_drift_replay(
+        mut self,
+        worktrees: &BTreeSet<WorktreeId>,
+        appended: &[u8],
+    ) -> Result<Option<(JournalReplay, usize)>, JournalError> {
+        let Ok(live) = self.checkpoint.reservations.clone() else {
+            return Ok(None);
+        };
+        let Some(reservations) =
+            self.read_reservations(live, &HistorySelection::Worktrees(worktrees))
+        else {
+            return Ok(None);
+        };
+        let Some(ordering) = self.read_ordering_records() else {
+            return Ok(None);
+        };
+        if CheckpointOrderingRecord::replay_records(&ordering, &self.claim_ids).is_none() {
+            return Ok(None);
+        }
+        let core = self.checkpoint.core;
+        JournalReplay {
+            reservations:        Ok(reservations),
+            coordination_events: Vec::new(),
+            repositories:        core.repositories,
+            record_count:        core.record_count,
+            end_offset:          core.end_offset,
+            fingerprint:         core.fingerprint,
+            generation:          core.generation,
+            superseded:          SupersededExtents::default(),
+            finished_history:    FinishedHistory::default(),
+            history:             ReplayHistory::Drift(Arc::new(DriftHistory {
+                worktrees: worktrees.clone(),
+                claim_ids: self.claim_ids,
+                ordering,
+            })),
+        }
+        .extended_over(appended)
+        .map(Some)
     }
 }
 
@@ -427,14 +743,139 @@ impl<'a> ReplayCheckpoint<'a> {
         journal_path: &Path,
         policy: CheckpointPolicy,
     ) -> Result<(JournalReplay, JournalReplaySource), JournalError> {
-        let load = GateStep::CheckpointLoad.enter();
+        if let Some(built) = self.prepare_load(journal_path)?
+            && policy == CheckpointPolicy::BestEffort
+        {
+            return Ok(*built);
+        }
+        let journal_file =
+            File::open(journal_path).map_err(FileOperationError::at(OPEN_JOURNAL, journal_path))?;
+        self.replay_open_journal(journal_file, JournalLock::Free, journal_path, policy)
+    }
+
+    /// Make the checkpoint usable for a load. Return the replay if this process made one.
+    ///
+    /// In a hook, a rebuild that continues past the deadline is an error.
+    fn prepare_load(
+        &self,
+        journal_path: &Path,
+    ) -> Result<Option<Box<(JournalReplay, JournalReplaySource)>>, JournalError> {
+        match self.prepare_saved_state(journal_path, PreparationWait::for_this_process())? {
+            SavedState::Ready => Ok(None),
+            SavedState::Built(built) => Ok(Some(built)),
+            SavedState::Rebuilding => Err(FileOperationError::new(
+                LOCK_JOURNAL_FOR_REBUILD,
+                journal_path,
+                io::Error::from(ErrorKind::TimedOut),
+            )
+            .into()),
+        }
+    }
+
+    /// Whether a replay of the journal can start at this checkpoint.
+    pub(super) fn describes_journal(&self, journal_path: &Path) -> Result<bool, JournalError> {
         let mut journal_file =
             File::open(journal_path).map_err(FileOperationError::at(OPEN_JOURNAL, journal_path))?;
         let metadata = journal_file
             .metadata()
             .map_err(FileOperationError::at(INSPECT_JOURNAL, journal_path))?;
-        let journal = JournalFileIdentity::from(&metadata);
-        let (start, replay_start) = self.load(&mut journal_file, journal, metadata.len());
+        Ok(self.describes(&mut journal_file, &metadata))
+    }
+
+    /// Make the checkpoint usable, with at most one process at a time replaying from byte 0.
+    ///
+    /// The journal file lock elects that process. The operating system releases the lock when its
+    /// holder ends for any reason, and the next process then checks the checkpoint again. A small
+    /// journal needs no election: it can have no checkpoint, and its replay is fast.
+    pub(super) fn prepare_saved_state(
+        &self,
+        journal_path: &Path,
+        wait: PreparationWait,
+    ) -> Result<SavedState, JournalError> {
+        loop {
+            let mut journal_file = File::open(journal_path)
+                .map_err(FileOperationError::at(OPEN_JOURNAL, journal_path))?;
+            if !self.needs_rebuild(&mut journal_file, journal_path)? {
+                return Ok(SavedState::Ready);
+            }
+            let locked = wait.lock(journal_file).map_err(FileOperationError::at(
+                LOCK_JOURNAL_FOR_REBUILD,
+                journal_path,
+            ))?;
+            let FileLock::Locked(mut journal_file) = locked else {
+                return Ok(SavedState::Rebuilding);
+            };
+            if !self.needs_rebuild(&mut journal_file, journal_path)? {
+                return Ok(SavedState::Ready);
+            }
+            // A compaction can replace the journal during the wait. Then lock the new file.
+            if journal_identity(&journal_file, journal_path)?
+                == fs::metadata(journal_path)
+                    .map(|metadata| JournalFileIdentity::from(&metadata))
+                    .map_err(FileOperationError::at(INSPECT_JOURNAL, journal_path))?
+            {
+                return self
+                    .replay_open_journal(
+                        journal_file,
+                        JournalLock::Held,
+                        journal_path,
+                        CheckpointPolicy::BestEffort,
+                    )
+                    .map(|built| SavedState::Built(Box::new(built)));
+            }
+        }
+    }
+
+    /// Whether a replay of this large journal must start at byte 0.
+    fn needs_rebuild(
+        &self,
+        journal_file: &mut File,
+        journal_path: &Path,
+    ) -> Result<bool, JournalError> {
+        let metadata = journal_file
+            .metadata()
+            .map_err(FileOperationError::at(INSPECT_JOURNAL, journal_path))?;
+        Ok(metadata.len() >= self.interval.bytes && !self.describes(journal_file, &metadata))
+    }
+
+    fn describes(&self, journal_file: &mut File, metadata: &Metadata) -> bool {
+        matches!(
+            self.open_parts(
+                journal_file,
+                JournalFileIdentity::from(metadata),
+                metadata.len()
+            )
+            .1,
+            ReplayStart::Checkpoint { .. }
+        )
+    }
+
+    /// Replay the open journal. Release its lock, whether this call or its caller took it.
+    fn replay_open_journal(
+        &self,
+        mut journal_file: File,
+        mut journal_lock: JournalLock,
+        journal_path: &Path,
+        policy: CheckpointPolicy,
+    ) -> Result<(JournalReplay, JournalReplaySource), JournalError> {
+        let load = GateStep::CheckpointLoad.enter();
+        let (metadata, journal, start, replay_start) = loop {
+            let metadata = journal_file
+                .metadata()
+                .map_err(FileOperationError::at(INSPECT_JOURNAL, journal_path))?;
+            let journal = JournalFileIdentity::from(&metadata);
+            let (start, replay_start) = self.load(&mut journal_file, journal, metadata.len());
+            if journal_lock == JournalLock::Held
+                || metadata.len() < self.interval.bytes
+                || matches!(replay_start, ReplayStart::Checkpoint { .. })
+            {
+                break (metadata, journal, start, replay_start);
+            }
+            // The header describes the journal, but a part does not decode. The process that gets
+            // the lock first replays from byte 0, and the others load its checkpoint.
+            journal_file = lock_for_rebuild(journal_file, journal_path)?;
+            journal_lock = JournalLock::Held;
+        };
         drop(load);
         let read = GateStep::JournalRead.enter();
         let start_offset = u64::from(start.end_offset);
@@ -462,13 +903,13 @@ impl<'a> ReplayCheckpoint<'a> {
             && (growth >= self.interval.bytes
                 || replay.record_count - start_record_count >= self.interval.records);
         if rebuild || refresh {
-            if required {
-                journal_file.lock().map_err(FileOperationError::at(
-                    "lock the journal for checkpoint publication",
-                    journal_path,
-                ))?;
-            } else if journal_file.try_lock().is_err() {
-                return Ok((replay, JournalReplaySource::new(journal_file, journal)));
+            if journal_lock == JournalLock::Free {
+                if required {
+                    journal_file = lock_for_rebuild(journal_file, journal_path)?;
+                } else if journal_file.try_lock().is_err() {
+                    return Ok((replay, JournalReplaySource::new(journal_file, journal)));
+                }
+                journal_lock = JournalLock::Held;
             }
             if matches!(
                 self.publication_decision(
@@ -501,6 +942,8 @@ impl<'a> ReplayCheckpoint<'a> {
                 )
                 .into());
             }
+        }
+        if journal_lock == JournalLock::Held {
             journal_file
                 .unlock()
                 .map_err(FileOperationError::at("unlock the journal", journal_path))?;
@@ -508,7 +951,7 @@ impl<'a> ReplayCheckpoint<'a> {
         Ok((replay, JournalReplaySource::new(journal_file, journal)))
     }
 
-    /// Read the reservation fold. A refresh or an incursion in the tail needs every part.
+    /// Read the reservation fold. An incursion in the tail needs every part.
     pub(super) fn replay_reservations(
         &self,
         journal_path: &Path,
@@ -525,6 +968,70 @@ impl<'a> ReplayCheckpoint<'a> {
         &self,
         journal_path: &Path,
     ) -> Result<Option<(DeferredReplay, JournalReplaySource)>, JournalError> {
+        let Some(start) = self.small_start(journal_path)? else {
+            return Ok(None);
+        };
+        if start.appended.last().is_some_and(|byte| *byte != b'\n') {
+            return Ok(None);
+        }
+        let Some(replay) = start.body.defer(start.end_offset) else {
+            return Ok(None);
+        };
+        Ok(replay
+            .extend(start.appended)
+            .map_err(JournalError::at(journal_path))?
+            .map(|replay| (replay, start.source)))
+    }
+
+    /// Read the state that one drift call needs, with the settled history of `worktrees`.
+    pub(super) fn replay_for_drift(
+        &self,
+        journal_path: &Path,
+        worktrees: &BTreeSet<WorktreeId>,
+    ) -> Result<Option<(JournalReplay, JournalReplaySource)>, JournalError> {
+        let Some(start) = self.small_start(journal_path)? else {
+            return Ok(None);
+        };
+        let Some(replay) = start.body.defer(start.end_offset) else {
+            return Ok(None);
+        };
+        Ok(replay
+            .into_drift_replay(worktrees, &start.appended)
+            .map_err(JournalError::at(journal_path))?
+            .map(|(replay, _)| (replay, start.source)))
+    }
+
+    /// Open a current checkpoint, and refresh it first when that is due.
+    ///
+    /// The process that gets the journal lock does the refresh. The others continue with the
+    /// longer tail.
+    fn small_start(&self, journal_path: &Path) -> Result<Option<SmallStart>, JournalError> {
+        self.prepare_load(journal_path)?;
+        let start = self.read_small_start(journal_path)?;
+        if !is_refresh_due(start.as_ref()) {
+            return Ok(start);
+        }
+        let journal_file =
+            File::open(journal_path).map_err(FileOperationError::at(OPEN_JOURNAL, journal_path))?;
+        if journal_file.try_lock().is_err() {
+            return Ok(start);
+        }
+        // Another process can complete the refresh before this process gets the lock.
+        let current = self.read_small_start(journal_path)?;
+        if !is_refresh_due(current.as_ref()) {
+            return Ok(current);
+        }
+        self.replay_open_journal(
+            journal_file,
+            JournalLock::Held,
+            journal_path,
+            CheckpointPolicy::BestEffort,
+        )?;
+        self.read_small_start(journal_path)
+    }
+
+    /// Open a current checkpoint, and read the journal bytes after it.
+    fn read_small_start(&self, journal_path: &Path) -> Result<Option<SmallStart>, JournalError> {
         let mut file =
             File::open(journal_path).map_err(FileOperationError::at(OPEN_JOURNAL, journal_path))?;
         let metadata = file
@@ -536,26 +1043,26 @@ impl<'a> ReplayCheckpoint<'a> {
             return Ok(None);
         };
         let mut appended = Vec::new();
+        let mut refresh = CheckpointRefresh::NotDue;
         if metadata.len() > u64::from(header.end_offset) {
             file.seek(SeekFrom::Start(u64::from(header.end_offset)))
                 .map_err(FileOperationError::at(SEEK_JOURNAL, journal_path))?;
             file.read_to_end(&mut appended)
                 .map_err(FileOperationError::at(READ_JOURNAL, journal_path))?;
-            if appended.last() != Some(&b'\n')
-                || start
-                    .should_refresh(&appended, self.interval)
-                    .map_err(JournalError::at(journal_path))?
+            if start
+                .should_refresh(&appended, self.interval)
+                .map_err(JournalError::at(journal_path))?
             {
-                return Ok(None);
+                refresh = CheckpointRefresh::Due;
             }
         }
-        let Some(replay) = body.defer(header.end_offset) else {
-            return Ok(None);
-        };
-        Ok(replay
-            .extend(appended)
-            .map_err(JournalError::at(journal_path))?
-            .map(|replay| (replay, JournalReplaySource::new(file, identity))))
+        Ok(Some(SmallStart {
+            body,
+            end_offset: header.end_offset,
+            appended,
+            source: JournalReplaySource::new(file, identity),
+            refresh,
+        }))
     }
 
     fn load(
@@ -619,7 +1126,7 @@ impl<'a> ReplayCheckpoint<'a> {
             || header.journal != journal
             || journal_length < u64::from(header.end_offset)
             || total_length != Some(metadata.len())
-            || header.part_lengths.contains(&0)
+            || header.part_lengths[..HISTORY_PART].contains(&0)
             || !Self::last_record_matches(journal_file, &header)
         {
             return (
@@ -632,6 +1139,7 @@ impl<'a> ReplayCheckpoint<'a> {
         reader.consume(header_length);
         let body = CheckpointBody {
             reader,
+            start: u64::try_from(header_length).unwrap_or(u64::MAX),
             lengths: header.part_lengths,
         };
         (
@@ -703,16 +1211,16 @@ impl<'a> ReplayCheckpoint<'a> {
         journal: &Metadata,
         folded: &[u8],
     ) -> io::Result<()> {
-        self.store(
+        self.encode(
             replay,
             JournalFileIdentity::from(journal),
             folded,
             WriteBudget::Unlimited,
-        )
+        )?
+        .map_or(Ok(()), |contents| self.publish(&contents))
     }
 
-    /// Write `replay` as the checkpoint of the journal file `journal`, where `folded` holds the
-    /// complete records the replay just folded, ending at its end offset.
+    /// Write `replay` as the checkpoint of the ledger, and mark the result for the Bash hook.
     fn store(
         &self,
         replay: &JournalReplay,
@@ -720,8 +1228,27 @@ impl<'a> ReplayCheckpoint<'a> {
         folded: &[u8],
         write_budget: WriteBudget,
     ) -> io::Result<()> {
-        let Some((_, before_final_newline)) = folded.split_last() else {
+        let Some(contents) = self.encode(replay, journal, folded, write_budget)? else {
             return Ok(());
+        };
+        let publication = self.publish(&contents);
+        mark_store_result(self.path, &publication);
+        publication
+    }
+
+    /// The checkpoint file of `replay` for the journal file `journal`, where `folded` holds the
+    /// complete records the replay just folded, ending at its end offset.
+    ///
+    /// There is none without a folded record, or when the write is over `write_budget`.
+    fn encode(
+        &self,
+        replay: &JournalReplay,
+        journal: JournalFileIdentity,
+        folded: &[u8],
+        write_budget: WriteBudget,
+    ) -> io::Result<Option<Vec<u8>>> {
+        let Some((_, before_final_newline)) = folded.split_last() else {
+            return Ok(None);
         };
         let last_record_start = before_final_newline
             .iter()
@@ -729,30 +1256,42 @@ impl<'a> ReplayCheckpoint<'a> {
             .map_or(0, |index| index + 1);
         let last_record = &folded[last_record_start..];
         let last_record_length = u64::try_from(last_record.len()).map_err(io::Error::other)?;
-        let mut body = Vec::new();
-        let reservations = replay.reservations.as_ref();
-        let incidents = reservations.as_ref().map_or_else(
-            |_| Vec::new(),
-            |set| set.incursion_incidents().collect::<Vec<_>>(),
-        );
-        let (live, settled) = match reservations {
+        let (live, history) = match replay.reservations.as_ref() {
             Ok(reservations) => {
                 let (live, settled) = reservations.checkpoint_parts();
-                (Ok(live), settled)
+                (
+                    Ok(live),
+                    HistoryParts::split(reservations, settled, &replay.coordination_events),
+                )
             },
-            Err(error) => (Err(error), Vec::new()),
+            Err(error) => (Err(error), HistoryParts::default()),
         };
+        let mut history_part = Vec::new();
+        let mut history_lines = Vec::new();
+        for (worktree, settled_history) in &history.worktrees {
+            history_lines.push(HistoryLine {
+                worktree: *worktree,
+                offset:   u64::try_from(history_part.len()).map_err(io::Error::other)?,
+                length:   write_part(&mut history_part, settled_history)?,
+                settled:  settled_history
+                    .settled
+                    .iter()
+                    .map(|(position, reservation)| (reservation.id(), *position))
+                    .collect(),
+            });
+        }
         let (claim_ids, ordering, coordination) =
             CheckpointCoordinationRecord::split(&replay.coordination_events);
         let core = CheckpointCore {
             replay: ReplayCore::from(replay),
             claim_ids,
+            history: history_lines,
         };
+        let mut body = Vec::new();
         let lengths = [
             write_part(&mut body, &core)?,
             write_part(&mut body, &live)?,
-            write_part(&mut body, &settled)?,
-            write_part(&mut body, &incidents)?,
+            write_part(&mut body, &history.dependencies)?,
             write_part(&mut body, &ordering)?,
             write_part(&mut body, &coordination)?,
             write_part(
@@ -762,7 +1301,9 @@ impl<'a> ReplayCheckpoint<'a> {
                     finished_history: &replay.finished_history,
                 },
             )?,
+            u64::try_from(history_part.len()).map_err(io::Error::other)?,
         ];
+        body.extend(history_part);
         let header = CheckpointHeader {
             fold_format_version: FOLD_FORMAT_VERSION,
             repo_instance_id: self.repo_instance_id,
@@ -779,10 +1320,14 @@ impl<'a> ReplayCheckpoint<'a> {
         if !write_budget
             .admits(u64::try_from(contents.len() + body.len()).map_err(io::Error::other)?)
         {
-            return Ok(());
+            return Ok(None);
         }
         contents.extend(body);
+        Ok(Some(contents))
+    }
 
+    /// Replace the checkpoint file with `contents`.
+    fn publish(&self, contents: &[u8]) -> io::Result<()> {
         let mut temporary_path = self.path.as_os_str().to_owned();
         temporary_path.push(format!(".{}.tmp", Uuid::now_v7()));
         let mut temporary = OpenOptions::new()
@@ -790,7 +1335,7 @@ impl<'a> ReplayCheckpoint<'a> {
             .create_new(true)
             .open(&temporary_path)?;
         let publication = temporary.lock().and_then(|()| {
-            (self.write_temporary)(&mut temporary, &contents)?;
+            (self.write_temporary)(&mut temporary, contents)?;
             fs::rename(&temporary_path, self.path)
         });
         if publication.is_err() {
@@ -798,6 +1343,46 @@ impl<'a> ReplayCheckpoint<'a> {
         }
         publication
     }
+}
+
+/// Keep a marker file beside `checkpoint_path` while the last store is a failed one.
+///
+/// Without a checkpoint, each command replays the complete journal. A Bash hook that finds the
+/// journal lock busy reads the marker and states the cause.
+pub(super) fn mark_store_result(checkpoint_path: &Path, publication: &io::Result<()>) {
+    let marker = checkpoint_path.with_file_name(REPLAY_CHECKPOINT_STORE_FAILURE_FILE_NAME);
+    std::mem::drop(match publication {
+        Ok(()) => remove(&marker),
+        Err(_) => File::create(&marker).map(drop),
+    });
+}
+
+fn is_refresh_due(start: Option<&SmallStart>) -> bool {
+    start.is_some_and(|start| start.refresh == CheckpointRefresh::Due)
+}
+
+/// Wait for the lock of the process that replays the journal from byte 0. In a hook, the wait ends
+/// at the limit of the process.
+fn lock_for_rebuild(journal_file: File, journal_path: &Path) -> Result<File, JournalError> {
+    PreparationWait::for_this_process()
+        .lock(journal_file)
+        .and_then(|locked| match locked {
+            FileLock::Locked(journal_file) => Ok(journal_file),
+            FileLock::Busy => Err(ErrorKind::TimedOut.into()),
+        })
+        .map_err(|error| {
+            FileOperationError::new(LOCK_JOURNAL_FOR_REBUILD, journal_path, error).into()
+        })
+}
+
+fn journal_identity(
+    journal_file: &File,
+    journal_path: &Path,
+) -> Result<JournalFileIdentity, JournalError> {
+    let metadata = journal_file
+        .metadata()
+        .map_err(FileOperationError::at(INSPECT_JOURNAL, journal_path))?;
+    Ok(JournalFileIdentity::from(&metadata))
 }
 
 fn write_part(contents: &mut Vec<u8>, part: &impl Serialize) -> io::Result<u64> {
@@ -900,6 +1485,7 @@ pub(super) fn remove(path: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+    use std::collections::BTreeSet;
     use std::error::Error;
     use std::fs;
     use std::fs::File;
@@ -907,6 +1493,12 @@ mod tests {
     use std::io;
     use std::io::Write;
     use std::path::PathBuf;
+    use std::process::Command;
+    use std::sync::Barrier;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+    use std::thread;
+    use std::time::Instant;
 
     use serde_json::Value;
     use serde_json::json;
@@ -914,24 +1506,35 @@ mod tests {
     use tempfile::tempdir;
 
     use super::CHECKPOINT_PART_DECODES;
+    use super::CheckpointCore;
     use super::CheckpointHeader;
     use super::CheckpointInterval;
+    use super::HistoryLine;
     use super::JournalFileIdentity;
+    use super::PreparationWait;
     use super::ReplayCheckpoint;
     use super::ReplayStart;
+    use super::SavedState;
+    use crate::ids::EdgeId;
     use crate::ids::EventId;
     use crate::ids::ProjectionGeneration;
     use crate::ids::RepoInstanceId;
     use crate::ids::ReservationId;
+    use crate::ids::WorktreeId;
+    use crate::ledger::IncursionIncidentId;
     use crate::ledger::constants::FOLD_FORMAT_VERSION;
+    use crate::ledger::constants::HISTORY_PART;
     use crate::ledger::constants::JOURNAL_FILE_NAME;
     use crate::ledger::constants::REPLAY_CHECKPOINT_FILE_NAME;
     use crate::ledger::constants::REPLAY_CHECKPOINT_INTERVAL_BYTES;
     use crate::ledger::constants::REPLAY_CHECKPOINT_INTERVAL_RECORDS;
     use crate::ledger::constants::REPLAY_CHECKPOINT_MAXIMUM_WRITE_RATIO;
+    use crate::ledger::constants::REPLAY_CHECKPOINT_STORE_FAILURE_FILE_NAME;
     use crate::ledger::handle;
     use crate::ledger::journal;
+    use crate::ledger::journal::HistoryRequest;
     use crate::ledger::journal::Journal;
+    use crate::ledger::journal::JournalActor;
     use crate::ledger::journal::JournalEvent;
     use crate::ledger::journal::JournalOperation;
     use crate::ledger::journal::JournalReplay;
@@ -954,8 +1557,33 @@ mod tests {
     const PREVIOUS_FOLD_SECOND_TRUNK: &str = "4444444444444444444444444444444444444444";
     const PREVIOUS_FOLD_THIRD_TRUNK: &str = "5555555555555555555555555555555555555555";
 
+    /// An edit replay reads the core and live parts.
+    const EDIT_PARTS: usize = 2;
+    const CONCURRENT_STARTS: usize = 16;
+    const LIVE_PART: usize = 1;
+    const COORDINATION_PART: usize = 4;
+    /// A drift replay reads the core, live, dependencies, and ordering parts.
+    const DRIFT_PARTS: usize = COORDINATION_PART;
+    const MAINTENANCE_PART: usize = 5;
+
+    static REBUILD_WRITES: AtomicUsize = AtomicUsize::new(0);
+
     thread_local! {
         static TEMPORARY_BYTES_WRITTEN: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// Write `contents` to the temporary checkpoint file and count the writes of all threads.
+    fn counting_rebuild_write(file: &mut File, contents: &[u8]) -> io::Result<()> {
+        REBUILD_WRITES.fetch_add(1, Ordering::SeqCst);
+        file.write_all(contents)
+    }
+
+    /// The claim ID of a claim record.
+    fn claimed_id(event: &JournalEvent) -> Result<ReservationId, Box<dyn Error>> {
+        match event.operation {
+            JournalOperation::Claim { reservation_id, .. } => Ok(reservation_id),
+            _ => Err("expected a claim".into()),
+        }
     }
 
     /// Write `contents` to the temporary checkpoint file and count the bytes written.
@@ -1077,7 +1705,8 @@ mod tests {
         fixture.write_checkpoint()?;
         fixture.journal.append(&events[resolution])?;
         fixture.append_incomplete_record()?;
-        fixture.assert_reservation_replay_parts(super::CHECKPOINT_PART_COUNT)?;
+        let history_lines = fixture.history_lines()?.len();
+        fixture.assert_reservation_replay_parts(HISTORY_PART + history_lines)?;
         Ok(())
     }
 
@@ -1423,18 +2052,7 @@ mod tests {
             ordering,
         ])?;
         let whole = fixture.write_checkpoint()?;
-        let path = fixture.checkpoint().path;
-        let mut contents = std::fs::read(path)?;
-        let header_end = contents
-            .iter()
-            .position(|byte| *byte == b'\n')
-            .ok_or("expected a checkpoint header")?
-            + 1;
-        let lengths = fixture.header()?.part_lengths;
-        let coordination = lengths.len() - 2;
-        let offset = header_end + usize::try_from(lengths[..coordination].iter().sum::<u64>())?;
-        contents[offset] = b'!';
-        std::fs::write(path, contents)?;
+        fixture.corrupt_body_at(fixture.part_start(COORDINATION_PART)?)?;
 
         let (mut deferred, _) = fixture
             .checkpoint()
@@ -1876,11 +2494,42 @@ mod tests {
             "count the bytes before removing the temporary file"
         );
         assert!(fixture.checkpoint_path.is_dir());
+        let entries = fs::read_dir(fixture.directory.path())?
+            .map(|entry| Ok(entry?.path()))
+            .collect::<io::Result<BTreeSet<_>>>()?;
         assert_eq!(
-            fs::read_dir(fixture.directory.path())?.count(),
-            2,
-            "remove the temporary file"
+            entries,
+            BTreeSet::from([
+                fixture.journal_path.clone(),
+                fixture.checkpoint_path.clone(),
+                fixture.failure_marker(),
+            ]),
+            "remove the temporary file and keep the marker of the failed store"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_store_of_the_ledger_checkpoint_removes_the_failure_marker()
+    -> Result<(), Box<dyn Error>> {
+        let fixture = CheckpointFixture::new()?;
+        fixture
+            .journal
+            .append_events(&journal::fold_sequence_events()?)?;
+        let marker = fixture.failure_marker();
+        File::create(&marker)?;
+
+        let compacted_path = fixture.directory.path().join("compacted-checkpoint.json");
+        ReplayCheckpoint::new(&compacted_path, fixture.repo_instance_id).store_for_journal_file(
+            &Journal::replay_read_only(&fixture.journal_path)?,
+            &fs::metadata(&fixture.journal_path)?,
+            &fs::read(&fixture.journal_path)?,
+        )?;
+        assert!(compacted_path.is_file());
+        assert!(marker.is_file(), "the ledger has no new checkpoint");
+
+        fixture.write_checkpoint()?;
+        assert!(!marker.exists());
         Ok(())
     }
 
@@ -1917,19 +2566,343 @@ mod tests {
     fn a_checkpoint_writer_defers_to_a_held_journal_lock() -> Result<(), Box<dyn Error>> {
         let fixture = CheckpointFixture::new()?;
         let events = journal::fold_sequence_events()?;
-        fixture.journal.append_events(&events)?;
+        let (prefix, tail) = events.split_at(events.len() / 2);
+        fixture.journal.append_events(prefix)?;
+        let saved = fixture.write_checkpoint()?;
+        fixture.journal.append_events(tail)?;
         let holder = File::open(&fixture.journal_path)?;
         holder.try_lock()?;
 
         let checkpoint = fixture.rewritten_checkpoint();
         let replay = Journal::replay_read_only_from_checkpoint(&fixture.journal_path, &checkpoint)?;
-        assert!(!fixture.checkpoint_path.exists());
+        assert_eq!(fixture.header()?.end_offset, saved.end_offset);
         drop(holder);
 
         let refreshed =
             Journal::replay_read_only_from_checkpoint(&fixture.journal_path, &checkpoint)?;
         assert_eq!(replay, refreshed);
         assert_eq!(fixture.header()?.end_offset, replay.end_offset);
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_starts_after_a_version_change_replay_the_journal_once()
+    -> Result<(), Box<dyn Error>> {
+        let fixture = CheckpointFixture::new()?;
+        fixture
+            .journal
+            .append_events(&journal::settled_history_events()?)?;
+        let expected = fixture.write_checkpoint()?;
+        fixture.invalidate(Invalidation::FoldFormatVersion)?;
+        let checkpoint = ReplayCheckpoint {
+            write_temporary: counting_rebuild_write,
+            ..fixture.rewritten_checkpoint()
+        };
+        let journal_path = &fixture.journal_path;
+        let start = Barrier::new(CONCURRENT_STARTS);
+        let built = AtomicUsize::new(0);
+        let ready = AtomicUsize::new(0);
+        thread::scope(|scope| {
+            for _ in 0..CONCURRENT_STARTS {
+                scope.spawn(|| {
+                    start.wait();
+                    match checkpoint.prepare_saved_state(journal_path, PreparationWait::Unlimited) {
+                        Ok(SavedState::Built(_)) => built.fetch_add(1, Ordering::SeqCst),
+                        Ok(SavedState::Ready) => ready.fetch_add(1, Ordering::SeqCst),
+                        Ok(SavedState::Rebuilding) | Err(_) => 0,
+                    }
+                });
+            }
+        });
+
+        assert_eq!(built.into_inner(), 1, "one start replays from byte 0");
+        assert_eq!(ready.into_inner(), CONCURRENT_STARTS - 1);
+        assert_eq!(REBUILD_WRITES.load(Ordering::SeqCst), 1);
+        assert_eq!(fixture.load(&fixture.kept_checkpoint())?, Some(expected));
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_starts_with_a_due_refresh_load_the_complete_state_once()
+    -> Result<(), Box<dyn Error>> {
+        let fixture = CheckpointFixture::new()?;
+        let events = journal::settled_history_events()?;
+        fixture.journal.append_events(&events)?;
+        fixture.write_checkpoint()?;
+        fixture.append_claim(&events[0], ReservationId::new())?;
+        let checkpoint = fixture.rewritten_checkpoint();
+        let journal_path = &fixture.journal_path;
+        let start = Barrier::new(CONCURRENT_STARTS);
+        let small = AtomicUsize::new(0);
+        let complete = AtomicUsize::new(0);
+        thread::scope(|scope| {
+            for _ in 0..CONCURRENT_STARTS {
+                scope.spawn(|| {
+                    start.wait();
+                    let (replay, decodes) = super::count_checkpoint_part_decodes(|| {
+                        checkpoint.deferred_edit_start(journal_path)
+                    });
+                    if matches!(replay, Ok(Some(_))) {
+                        if decodes == EDIT_PARTS {
+                            small.fetch_add(1, Ordering::SeqCst);
+                        } else {
+                            complete.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                });
+            }
+        });
+
+        assert_eq!(complete.into_inner(), 1, "one start refreshes");
+        assert_eq!(small.into_inner(), CONCURRENT_STARTS - 1);
+        assert_eq!(
+            u64::from(fixture.header()?.end_offset),
+            fs::metadata(journal_path)?.len()
+        );
+        Ok(())
+    }
+
+    /// The header of this checkpoint is current, so only a load finds the damage.
+    #[test]
+    fn concurrent_starts_with_an_unreadable_part_replay_the_journal_once()
+    -> Result<(), Box<dyn Error>> {
+        let fixture = CheckpointFixture::new()?;
+        fixture
+            .journal
+            .append_events(&journal::settled_history_events()?)?;
+        let expected = fixture.write_checkpoint()?;
+        let complete_parts = HISTORY_PART + fixture.history_lines()?.len();
+        fixture.corrupt_body_at(fixture.part_start(LIVE_PART)?)?;
+        let checkpoint = fixture.rewritten_checkpoint();
+        let journal_path = &fixture.journal_path;
+        let start = Barrier::new(CONCURRENT_STARTS);
+        let from_journal = AtomicUsize::new(0);
+        let from_checkpoint = AtomicUsize::new(0);
+        thread::scope(|scope| {
+            for _ in 0..CONCURRENT_STARTS {
+                scope.spawn(|| {
+                    start.wait();
+                    let (replay, decodes) = super::count_checkpoint_part_decodes(|| {
+                        checkpoint.replay_journal(journal_path)
+                    });
+                    if replay.is_ok_and(|(replay, _)| replay == expected) {
+                        if decodes < complete_parts {
+                            from_journal.fetch_add(1, Ordering::SeqCst);
+                        } else {
+                            from_checkpoint.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                });
+            }
+        });
+
+        assert_eq!(
+            from_journal.into_inner(),
+            1,
+            "one start replays from byte 0"
+        );
+        assert_eq!(from_checkpoint.into_inner(), CONCURRENT_STARTS - 1);
+        assert_eq!(fixture.load(&fixture.kept_checkpoint())?, Some(expected));
+        Ok(())
+    }
+
+    #[test]
+    fn a_limited_wait_reports_a_rebuild_of_another_process() -> Result<(), Box<dyn Error>> {
+        let fixture = CheckpointFixture::new()?;
+        fixture
+            .journal
+            .append_events(&journal::settled_history_events()?)?;
+        let checkpoint = fixture.rewritten_checkpoint();
+        let prepare = || {
+            checkpoint.prepare_saved_state(
+                &fixture.journal_path,
+                PreparationWait::Until(Instant::now()),
+            )
+        };
+        let holder = File::open(&fixture.journal_path)?;
+        holder.try_lock()?;
+        assert!(matches!(prepare()?, SavedState::Rebuilding));
+        assert!(!fixture.checkpoint_path.exists());
+
+        drop(holder);
+        assert!(matches!(prepare()?, SavedState::Built(_)));
+        assert!(matches!(prepare()?, SavedState::Ready));
+        Ok(())
+    }
+
+    #[test]
+    fn a_rebuild_continues_after_its_process_dies() -> Result<(), Box<dyn Error>> {
+        let fixture = CheckpointFixture::new()?;
+        fixture
+            .journal
+            .append_events(&journal::settled_history_events()?)?;
+        let checkpoint = fixture.rewritten_checkpoint();
+        let lock = File::open(&fixture.journal_path)?;
+        lock.try_lock()?;
+        // The child holds the only descriptor of the locked file.
+        let mut builder = Command::new("sleep").arg("60").stdin(lock).spawn()?;
+        let during = checkpoint.prepare_saved_state(
+            &fixture.journal_path,
+            PreparationWait::Until(Instant::now()),
+        );
+        let stopped = builder.kill();
+        builder.wait()?;
+        stopped?;
+        assert!(matches!(during?, SavedState::Rebuilding));
+
+        assert!(matches!(
+            checkpoint.prepare_saved_state(&fixture.journal_path, PreparationWait::Unlimited)?,
+            SavedState::Built(_)
+        ));
+        assert_eq!(
+            fixture.load(&fixture.kept_checkpoint())?,
+            Some(Journal::replay_read_only(&fixture.journal_path)?)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_drift_replay_decodes_its_own_history_and_no_other() -> Result<(), Box<dyn Error>> {
+        let fixture = CheckpointFixture::new()?;
+        let events = journal::settled_history_events()?;
+        let (own, foreign) = (&events[0], &events[events.len() / 2]);
+        let (own_id, foreign_id) = (claimed_id(own)?, claimed_id(foreign)?);
+        let both = BTreeSet::from([own.actor.worktree, foreign.actor.worktree]);
+        fixture.journal.append_events(&events)?;
+        let whole = fixture.write_checkpoint()?.reservations?;
+
+        let (replay, decodes) =
+            super::count_checkpoint_part_decodes(|| fixture.drift_replay(&both));
+        let loaded = replay?.reservations?;
+        assert_eq!(decodes, DRIFT_PARTS + both.len());
+        assert_eq!(
+            loaded.reservation(foreign_id)?,
+            whole.reservation(foreign_id)?
+        );
+
+        let foreign_line = fixture
+            .history_lines()?
+            .into_iter()
+            .find(|line| line.worktree == foreign.actor.worktree)
+            .ok_or("expected a history line of the foreign worktree")?;
+        for offset in [
+            fixture.part_start(COORDINATION_PART)?,
+            fixture.part_start(MAINTENANCE_PART)?,
+            fixture.part_start(HISTORY_PART)? + foreign_line.offset,
+        ] {
+            fixture.corrupt_body_at(offset)?;
+        }
+        let own_worktree = BTreeSet::from([own.actor.worktree]);
+        let (replay, decodes) =
+            super::count_checkpoint_part_decodes(|| fixture.drift_replay(&own_worktree));
+        let replay = replay?;
+        assert_eq!(decodes, DRIFT_PARTS + own_worktree.len());
+        let small = replay.reservations.as_ref().map_err(ToString::to_string)?;
+        assert_eq!(small.reservation(own_id)?, whole.reservation(own_id)?);
+
+        assert!(small.reservation(ReservationId::new()).is_err());
+        assert_eq!(
+            replay.history_request(),
+            HistoryRequest::Satisfied,
+            "an absent reservation is not an unloaded one"
+        );
+        assert!(small.reservation(foreign_id).is_err());
+        assert_eq!(replay.history_request(), HistoryRequest::Worktrees(both));
+        Ok(())
+    }
+
+    #[test]
+    fn a_tail_record_that_names_unloaded_history_requests_it() -> Result<(), Box<dyn Error>> {
+        let events = journal::settled_history_events()?;
+        let (own, foreign) = (&events[0], &events[events.len() / 2]);
+        let foreign_id = claimed_id(foreign)?;
+        let own_worktree = BTreeSet::from([own.actor.worktree]);
+        let both = BTreeSet::from([own.actor.worktree, foreign.actor.worktree]);
+        let revalidation = events
+            .iter()
+            .rfind(|event| {
+                matches!(
+                    event.operation,
+                    JournalOperation::EvidenceRevalidated { .. }
+                )
+            })
+            .ok_or("expected an evidence revalidation")?;
+        // The second record reuses the ID of the unloaded reservation.
+        for named in [revalidation, foreign] {
+            let fixture = CheckpointFixture::new()?;
+            fixture.journal.append_events(&events)?;
+            fixture.write_checkpoint()?;
+            fixture.append_operation(&named.actor, named.operation.clone())?;
+
+            assert_eq!(
+                fixture.drift_replay(&own_worktree)?.history_request(),
+                HistoryRequest::Worktrees(both.clone())
+            );
+            let reservation_in = |replay: JournalReplay| {
+                replay
+                    .reservations
+                    .and_then(|reservations| reservations.reservation(foreign_id).cloned())
+            };
+            assert_eq!(
+                reservation_in(fixture.drift_replay(&both)?),
+                reservation_in(Journal::replay_read_only(&fixture.journal_path)?)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_drift_replay_in_any_worktree_holds_the_dependencies() -> Result<(), Box<dyn Error>> {
+        let events = journal::settled_history_events()?;
+        let (subject, dependent) = events.split_at(events.len() / 2);
+        let (subject_id, dependent_id) = (claimed_id(&subject[0])?, claimed_id(&dependent[0])?);
+        let mut live_claim = serde_json::to_value(&dependent[0].operation)?;
+        live_claim["scopes"] = json!([{"path": "docs", "kind": "tree"}]);
+        let edge = json!({
+            "op": "sequence",
+            "predecessor": subject_id,
+            "successor": dependent_id,
+            "edge_id": EdgeId::new(),
+            "scopes": [{"path": "src", "kind": "tree"}],
+            "reason": "The predecessor must integrate first.",
+        });
+        let incident = json!({
+            "op": "incursion",
+            "incident_id": IncursionIncidentId::new(),
+            "reservation_id": subject_id,
+            "blocked_paths": [{"path": "src/lib.rs", "holders": [dependent_id]}],
+        });
+        for dependency in [edge, incident] {
+            let fixture = CheckpointFixture::new()?;
+            fixture.journal.append(&subject[0])?;
+            for operation in [&live_claim, &dependency] {
+                fixture.append_operation(
+                    &dependent[0].actor,
+                    serde_json::from_value(operation.clone())?,
+                )?;
+            }
+            for settling in &subject[1..] {
+                fixture.append_operation(&settling.actor, settling.operation.clone())?;
+            }
+            let whole = fixture.write_checkpoint()?.reservations?;
+            assert!(matches!(
+                whole.reservation(subject_id)?.lifecycle(),
+                crate::reservation::ReservationLifecycle::Released { .. }
+            ));
+
+            let other_worktree = BTreeSet::from([dependent[0].actor.worktree]);
+            let (replay, decodes) =
+                super::count_checkpoint_part_decodes(|| fixture.drift_replay(&other_worktree));
+            let replay = replay?;
+            assert_eq!(decodes, DRIFT_PARTS);
+            let small = replay.reservations.as_ref().map_err(ToString::to_string)?;
+            assert_eq!(
+                small.reservation(subject_id)?,
+                whole.reservation(subject_id)?
+            );
+            assert!(small.incursion_incidents().eq(whole.incursion_incidents()));
+            assert_eq!(replay.history_request(), HistoryRequest::Satisfied);
+        }
         Ok(())
     }
 
@@ -1999,6 +2972,12 @@ mod tests {
         }
 
         /// The checkpoint with an interval every replay of one record reaches.
+        fn failure_marker(&self) -> PathBuf {
+            self.directory
+                .path()
+                .join(REPLAY_CHECKPOINT_STORE_FAILURE_FILE_NAME)
+        }
+
         fn rewritten_checkpoint(&self) -> ReplayCheckpoint<'_> {
             ReplayCheckpoint {
                 interval: CheckpointInterval {
@@ -2072,12 +3051,60 @@ mod tests {
                 return Err("expected a claim prototype".into());
             };
             *reservation_id = id;
+            self.append_operation(&claim.actor, operation)
+        }
+
+        /// Append `operation` with a new event id and the next generation.
+        fn append_operation(
+            &self,
+            actor: &JournalActor,
+            operation: JournalOperation,
+        ) -> Result<(), Box<dyn Error>> {
             let generation = Journal::replay_read_only(&self.journal_path)?.generation;
             self.journal.append(&JournalEvent::for_operation(
-                claim.actor.clone(),
+                actor.clone(),
                 handle::next_projection_generation(generation, self.directory.path())?,
                 operation,
             ))?;
+            Ok(())
+        }
+
+        /// The small state that a drift call in `worktrees` reads, without a refresh.
+        fn drift_replay(
+            &self,
+            worktrees: &BTreeSet<WorktreeId>,
+        ) -> Result<JournalReplay, Box<dyn Error>> {
+            self.kept_checkpoint()
+                .replay_for_drift(&self.journal_path, worktrees)?
+                .map(|(replay, _)| replay)
+                .ok_or_else(|| "expected a small state".into())
+        }
+
+        /// The lines of the history part, as the checkpoint core lists them.
+        fn history_lines(&self) -> Result<Vec<HistoryLine>, Box<dyn Error>> {
+            let contents = fs::read(&self.checkpoint_path)?;
+            let core = contents
+                .split(|byte| *byte == b'\n')
+                .nth(1)
+                .ok_or("expected the checkpoint core")?;
+            Ok(serde_json::from_slice::<CheckpointCore>(core)?.history)
+        }
+
+        /// The offset of a part from the start of the first part.
+        fn part_start(&self, part: usize) -> Result<u64, Box<dyn Error>> {
+            Ok(self.header()?.part_lengths[..part].iter().sum())
+        }
+
+        /// Make the byte at `offset` from the start of the first part invalid JSON.
+        fn corrupt_body_at(&self, offset: u64) -> Result<(), Box<dyn Error>> {
+            let mut contents = fs::read(&self.checkpoint_path)?;
+            let body_start = contents
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .ok_or("expected a checkpoint header")?
+                + 1;
+            contents[body_start + usize::try_from(offset)?] = b'!';
+            fs::write(&self.checkpoint_path, contents)?;
             Ok(())
         }
 

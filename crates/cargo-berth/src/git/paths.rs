@@ -141,10 +141,15 @@ impl CheckpointOwnershipCheck {
         commit: &GitObjectId,
         path: ReservationScopePath,
     ) -> UnownedCheckpointPath {
+        let protecting_claim = match self {
+            Self::ProtectedByOtherWork { reservation_id } => Some(reservation_id),
+            _ => None,
+        };
         UnownedCheckpointPath {
             commit: commit.clone(),
             path,
             check: self,
+            protecting_claim,
         }
     }
 }
@@ -152,9 +157,11 @@ impl CheckpointOwnershipCheck {
 /// A path that prevents the ownership proof at a checked commit.
 #[derive(Debug)]
 pub(crate) struct UnownedCheckpointPath {
-    pub(crate) commit: GitObjectId,
-    pub(crate) path:   ReservationScopePath,
-    pub(crate) check:  CheckpointOwnershipCheck,
+    pub(crate) commit:           GitObjectId,
+    pub(crate) path:             ReservationScopePath,
+    pub(crate) check:            CheckpointOwnershipCheck,
+    /// The other claim of this checkout that protects the path.
+    pub(crate) protecting_claim: Option<ReservationId>,
 }
 
 /// A shared unlanded commit that another reservation protects.
@@ -175,7 +182,10 @@ pub(crate) struct OpenCheckpointOwner {
 /// The scope proof for one repository path.
 pub(crate) enum CheckpointPathOwnership {
     Owned,
-    OutsideGroup(ReservationScopePath),
+    OutsideGroup {
+        path:             ReservationScopePath,
+        protecting_claim: Option<ReservationId>,
+    },
     OutsideLaterClaim(ReservationScopePath),
     ProtectedByOtherWork {
         path:           ReservationScopePath,
@@ -198,8 +208,14 @@ impl CheckpointPathProof<'_> {
         for path in paths {
             match (self.assess)(path.as_ref())? {
                 CheckpointPathOwnership::Owned => {},
-                CheckpointPathOwnership::OutsideGroup(path) => {
-                    self.unowned_paths.push(check.finding(commit, path));
+                CheckpointPathOwnership::OutsideGroup {
+                    path,
+                    protecting_claim,
+                } => {
+                    self.unowned_paths.push(UnownedCheckpointPath {
+                        protecting_claim,
+                        ..check.finding(commit, path)
+                    });
                 },
                 CheckpointPathOwnership::OutsideLaterClaim(path) => {
                     self.unowned_paths
@@ -1460,7 +1476,10 @@ mod tests {
         let path: ReservationScopePath = PRIMARY_PATH.parse()?;
         let assessment =
             unlanded_commit_paths_fit(fixture.root(), &start, &merge, &[&trunk], |_| {
-                Ok(CheckpointPathOwnership::OutsideGroup(path.clone()))
+                Ok(CheckpointPathOwnership::OutsideGroup {
+                    path:             path.clone(),
+                    protecting_claim: None,
+                })
             });
         let Err(CheckpointRefusal::Ownership { unowned_paths, .. }) = assessment else {
             return Err("expected an ownership refusal for the inherited conflict".into());

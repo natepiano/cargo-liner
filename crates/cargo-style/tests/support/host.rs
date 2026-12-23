@@ -29,7 +29,7 @@ fn load(root: &Path, db: &Connection) -> TestResult<()> {
         let _guard = LoadExtensionGuard::new(db)?;
         db.load_extension(library, Some("sqlite3_styleticket_init"))?;
     }
-    assert_eq!(number(db, "SELECT style_ticket_protocol()")?, 3);
+    assert_eq!(number(db, "SELECT style_ticket_protocol()")?, 5);
     Ok(())
 }
 

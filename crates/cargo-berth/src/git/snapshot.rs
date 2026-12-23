@@ -293,6 +293,27 @@ impl RepositorySnapshot {
         Ok((paths.clone(), queries))
     }
 
+    /// Return the requested dirty paths that remain after the merge and the Git query count.
+    pub(crate) fn dirty_file_remainders(
+        &self,
+        acting: &GitObjectId,
+        holder: &GitObjectId,
+        requested: &[&ReservationScopePath],
+    ) -> Result<(Vec<ReservationScopePath>, u64), GitError> {
+        if requested.is_empty() || acting == holder {
+            return Ok((Vec::new(), 0));
+        }
+        if let Ok(paths) =
+            read::dirty_file_changes(self.repository_root(), acting, holder, requested)
+        {
+            return Ok((paths, 0));
+        }
+        let (mut paths, queries) =
+            self.unmerged_branch_paths(self.repository_root(), acting, holder)?;
+        paths.retain(|path| requested.contains(&path));
+        Ok((paths, queries))
+    }
+
     /// Inspect pair evaluation independently of process reuse in candidate-pruning tests.
     #[cfg(test)]
     pub(crate) fn merge_pair_was_observed(
@@ -393,6 +414,51 @@ mod tests {
                 Error::from_raw_os_error(libc::ENOENT),
             )
         );
+        Ok(())
+    }
+
+    #[test]
+    fn dirty_file_remainders_match_the_merge_without_unnecessary_children() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        let base = &fixture.phase_start_head;
+        let file = "src/primary.rs";
+        fixture.write(file, "holder")?;
+        let holder = fixture.commit("holder")?;
+        fixture.reset_to(base)?;
+        fixture.write("other.txt", "acting")?;
+        let unchanged = fixture.commit("unrelated change")?;
+        fixture.write(file, "holder")?;
+        let same = fixture.commit("same file")?;
+        fixture.write(file, "acting")?;
+        let different = fixture.commit("different file")?;
+        fixture.reset_to(base)?;
+        fixture.write("added.rs", "added")?;
+        let addition = fixture.commit("added file")?;
+        fixture.reset_to(base)?;
+        fixture.git(&["mv", file, "renamed.rs"])?;
+        let rename = fixture.commit("renamed file")?;
+        let mut direct_queries = Vec::new();
+        for (acting, tip, name, direct) in [
+            (&unchanged, &holder, file, true),
+            (&same, &holder, file, true),
+            (&different, &holder, file, false),
+            (&unchanged, &addition, "added.rs", false),
+            (&unchanged, &rename, "renamed.rs", false),
+        ] {
+            let path = name.parse()?;
+            let snapshot = RepositorySnapshot::discover(fixture.root())?;
+            let (actual, queries) = snapshot.dirty_file_remainders(acting, tip, &[&path])?;
+            let (merged, _) = snapshot.unmerged_branch_paths(fixture.root(), acting, tip)?;
+            assert_eq!(
+                actual.contains(&path),
+                merged.contains(&path),
+                "{name} at {acting}"
+            );
+            if direct {
+                direct_queries.push(queries);
+            }
+        }
+        assert_eq!(direct_queries, [0, 0]);
         Ok(())
     }
 

@@ -13,6 +13,7 @@ use crate::config::ConfigError;
 use crate::config::Enrollment;
 use crate::coordination_identity;
 use crate::coordination_identity::RecoveryCommandLine;
+use crate::edge;
 use crate::edge::EdgeReplayError;
 use crate::edge::JudgedTargetTip;
 use crate::edge::OrderingGraph;
@@ -59,6 +60,7 @@ use crate::output::CommandVerb;
 use crate::output::CoordinationRunMarkerRetirement;
 use crate::output::OutputEnvelope;
 use crate::output::PendingPathsUnavailableCause;
+use crate::output::ProtectedPathAdvice;
 use crate::output::ReleaseDiagnostic;
 use crate::reconcile;
 use crate::reconcile::ReconciliationReport;
@@ -91,6 +93,11 @@ use crate::worktree::WorktreeHead;
 use crate::worktree::WorktreeLiveness;
 use crate::worktree::WorktreeRegistry;
 use crate::worktree::liveness::ReservationHolderPresence;
+
+mod checkpoint_recovery;
+
+use checkpoint_recovery::CheckpointRecovery;
+use checkpoint_recovery::checkpoint_recovery;
 
 /// A parsed request to checkpoint or explicitly end one reservation.
 pub(crate) struct ReleaseRequest {
@@ -191,22 +198,24 @@ fn release_reconciled_request(
         }
         return output.with_alerts(reconciliation_report.alerts);
     }
+    let evidence = match observed_evidence(
+        &reconciliation_report.repository_snapshot,
+        reconciliation_report.journal_snapshot.reservations(),
+        release_request.reservation_id,
+    ) {
+        Ok(evidence) => evidence,
+        Err(error) => return release_error_output(error).with_alerts(reconciliation_report.alerts),
+    };
     let target = reconciliation_report
         .repository_snapshot
         .recorded_target(release_request.reservation_id);
-    if reconciliation_report
-        .repository_snapshot
-        .reservation(release_request.reservation_id)
-        .is_ok_and(|snapshot| {
-            matches!(
-                snapshot.evidence,
-                RepositoryReservationEvidence::Outstanding {
-                    integration_status: IntegrationEvidenceStatus::Integrated { .. },
-                    ..
-                }
-            )
+    if matches!(
+        evidence,
+        Some(RepositoryReservationEvidence::Outstanding {
+            integration_status: IntegrationEvidenceStatus::Integrated { .. },
+            ..
         })
-        && reconciliation_report.cover_is_missing(release_request.reservation_id)
+    ) && reconciliation_report.cover_is_missing(release_request.reservation_id)
     {
         return OutputEnvelope::release_target_uncovered(
             release_request.reservation_id,
@@ -246,6 +255,24 @@ fn release_reconciled_request(
         Err(error) => release_error_output(error),
     };
     output_envelope.with_alerts(reconciliation_report.alerts)
+}
+
+/// Borrow the observed evidence of a retained reservation.
+///
+/// An unknown reservation has no evidence, and the release transaction reports it. A retained
+/// reservation without a row is an internal defect, so the release stops.
+fn observed_evidence<'snapshot>(
+    repository_snapshot: &'snapshot edge::RepositorySnapshot,
+    reservations: &RetainedReservationSet,
+    reservation_id: ReservationId,
+) -> Result<Option<&'snapshot RepositoryReservationEvidence>, ReleaseError> {
+    match repository_snapshot.reservation(reservation_id) {
+        Ok(observed) => Ok(Some(&observed.evidence)),
+        Err(_) if reservations.reservation(reservation_id).is_ok() => {
+            Err(ReleaseError::NotObserved(reservation_id))
+        },
+        Err(_) => Ok(None),
+    }
 }
 
 fn reconciled_release_output(
@@ -329,12 +356,13 @@ fn release_error_output(error: ReleaseError) -> OutputEnvelope {
             OutputEnvelope::invalid_with_recovery(CommandVerb::Release, &message)
         },
         ReleaseError::Checkpoint {
+            recovery,
             reservation_id,
             target,
             refusal,
         } => {
             let mut message = std::fmt::from_fn(|formatter| {
-                fmt_checkpoint_refusal(formatter, &reservation_id, &target, &refusal)
+                fmt_checkpoint_refusal(formatter, &reservation_id, &target, &refusal, &recovery)
             })
             .to_string();
             let action = match &refusal {
@@ -343,6 +371,13 @@ fn release_error_output(error: ReleaseError) -> OutputEnvelope {
                         CheckpointEvidenceStep::MissingHolderCommit { .. }
                         | CheckpointEvidenceStep::LaterClaimBoundary,
                     ) => None,
+                    Some(CheckpointEvidenceStep::UnknownHolderPaths) => {
+                        let _ = write!(
+                            message,
+                            " After that, run `cargo-berth release {reservation_id}`."
+                        );
+                        None
+                    },
                     Some(CheckpointEvidenceStep::ClaimBoundary) => {
                         Some("Verify the claim boundaries and separate the commits by owner.")
                     },
@@ -357,14 +392,6 @@ fn release_error_output(error: ReleaseError) -> OutputEnvelope {
                 CheckpointRefusal::UnsupportedGit { .. } => {
                     Some("Install Git with merge replay support.")
                 },
-                CheckpointRefusal::Ownership { foreign_work, .. }
-                    if !foreign_work.is_empty()
-                        && foreign_work
-                            .iter()
-                            .all(|finding| finding.open_owner.is_none()) =>
-                {
-                    Some("Separate the shared commits from this checkpoint.")
-                },
                 CheckpointRefusal::Ownership { .. } => None,
             };
             if let Some(action) = action {
@@ -374,7 +401,7 @@ fn release_error_output(error: ReleaseError) -> OutputEnvelope {
                 );
             }
             let output = OutputEnvelope::invalid_with_recovery(CommandVerb::Release, &message);
-            checkpoint_ownership_output(output, reservation_id, target, refusal)
+            checkpoint_ownership_output(output, reservation_id, *target, refusal, &recovery)
         },
         ReleaseError::Transaction(error) => {
             OutputEnvelope::transaction_error(CommandVerb::Release, &error)
@@ -395,6 +422,7 @@ fn checkpoint_ownership_output(
     reservation_id: ReservationId,
     target: IntegrationTarget,
     refusal: CheckpointRefusal,
+    recovery: &CheckpointRecovery,
 ) -> OutputEnvelope {
     let CheckpointRefusal::Ownership {
         unowned_paths,
@@ -405,9 +433,13 @@ fn checkpoint_ownership_output(
     };
     let mut findings = Vec::with_capacity(unowned_paths.len() + foreign_work.len());
     for finding in unowned_paths {
-        let Some(command) =
-            checkpoint_recovery_command(reservation_id, finding.check, &finding.path)
-        else {
+        let Some(command) = checkpoint_recovery_command(
+            reservation_id,
+            finding.check,
+            &finding.path,
+            &finding.commit,
+            recovery,
+        ) else {
             let refusal = CheckpointEvidenceStep::RecoveryCommand.refusal(
                 &finding.path,
                 format_args!(
@@ -416,8 +448,9 @@ fn checkpoint_ownership_output(
                 ),
             );
             return release_error_output(ReleaseError::Checkpoint {
+                recovery: CheckpointRecovery::Standard,
                 reservation_id,
-                target,
+                target: Box::new(target),
                 refusal,
             });
         };
@@ -434,15 +467,33 @@ fn checkpoint_ownership_output(
             reservation_id: finding.reservation_id,
         })
     }));
-    output.with_checkpoint_ownership(findings)
+    let advice = match recovery {
+        CheckpointRecovery::Standard => ProtectedPathAdvice::PerPath,
+        CheckpointRecovery::OpenOwner => ProtectedPathAdvice::OpenOwner,
+        CheckpointRecovery::Review | CheckpointRecovery::Replay(_) => ProtectedPathAdvice::Numbered,
+        CheckpointRecovery::OlderClaims(_) => ProtectedPathAdvice::Stated,
+    };
+    output.with_checkpoint_ownership(
+        findings,
+        advice,
+        &recovery.instructions(reservation_id, &target),
+    )
 }
 
 fn checkpoint_recovery_command(
     reservation_id: ReservationId,
     check: CheckpointOwnershipCheck,
     path: &ReservationScopePath,
+    commit: &GitObjectId,
+    recovery: &CheckpointRecovery,
 ) -> Option<String> {
+    if matches!(recovery, CheckpointRecovery::OlderClaims(_)) {
+        return Some(format!("cargo-berth release {reservation_id}"));
+    }
     if let CheckpointOwnershipCheck::ProtectedByOtherWork { reservation_id } = check {
+        if !matches!(recovery, CheckpointRecovery::Standard) {
+            return Some(format!("git show --stat {commit}"));
+        }
         return Some(format!(
             "cargo-berth release {reservation_id} --keep-work --why {}",
             coordination_identity::shell_quote("Preserve the work on its branch")
@@ -538,11 +589,13 @@ fn execute_release(
             message,
         )) => Err(ReleaseError::ForeignActiveReservation(message)),
         LedgerCommittedActionOutcome::Rejected(ReleaseRejection::Checkpoint {
+            recovery,
             target,
             refusal,
         }) => Err(ReleaseError::Checkpoint {
+            recovery,
             reservation_id: release_request.reservation_id,
-            target,
+            target: Box::new(target),
             refusal,
         }),
         LedgerCommittedActionOutcome::Rejected(ReleaseRejection::RequiresReconcileFirst) => Err(
@@ -839,7 +892,13 @@ fn checkpoint_operation(
         .target()
         .or_trunk(release_repository_context.repository_trunk);
     let reject_checkpoint = |refusal| ReleaseRejection::Checkpoint {
-        target: target.clone(),
+        recovery: checkpoint_recovery(
+            release_repository_context,
+            reservation,
+            &checkpoint_commits,
+            &refusal,
+        ),
+        target: release_repository_context.judging_branch.target().clone(),
         refusal,
     };
     let tip = reservation::phase_boundary::first_checkpoint_tip(
@@ -944,6 +1003,7 @@ fn absent_holder_checkpoint(
         )));
     };
     let reject = |refusal| ReleaseRejection::Checkpoint {
+        recovery: CheckpointRecovery::Standard,
         target: trunk.clone(),
         refusal,
     };
@@ -1912,8 +1972,9 @@ enum ReleaseRejection {
     AlreadyReleased,
     ForeignActiveReservation(String),
     Checkpoint {
-        target:  IntegrationTarget,
-        refusal: CheckpointRefusal,
+        recovery: CheckpointRecovery,
+        target:   IntegrationTarget,
+        refusal:  CheckpointRefusal,
     },
     RequiresReconcileFirst,
     Replay(ReservationReplayError),
@@ -1929,11 +1990,13 @@ enum ReleaseError {
     Transaction(LedgerTransactionError),
     ReservationReplay(PathBuf, ReservationReplayError),
     UnknownReservation(ReservationId),
+    NotObserved(ReservationId),
     AlreadyReleased(ReservationId),
     ForeignActiveReservation(String),
     Checkpoint {
+        recovery:       CheckpointRecovery,
         reservation_id: ReservationId,
-        target:         IntegrationTarget,
+        target:         Box<IntegrationTarget>,
         refusal:        CheckpointRefusal,
     },
     RequiresReconcileFirst(ReservationId),
@@ -1957,6 +2020,10 @@ impl Display for ReleaseError {
             Self::UnknownReservation(reservation_id) => {
                 write!(formatter, "reservation {reservation_id} does not exist")
             },
+            Self::NotObserved(reservation_id) => write!(
+                formatter,
+                "The repository observation has no row for reservation {reservation_id}. The reservation was not released"
+            ),
             Self::AlreadyReleased(reservation_id) => {
                 write!(
                     formatter,
@@ -1965,10 +2032,11 @@ impl Display for ReleaseError {
             },
             Self::ForeignActiveReservation(message) => formatter.write_str(message),
             Self::Checkpoint {
+                recovery,
                 reservation_id,
                 target,
                 refusal,
-            } => fmt_checkpoint_refusal(formatter, reservation_id, target, refusal),
+            } => fmt_checkpoint_refusal(formatter, reservation_id, target, refusal, recovery),
             Self::RequiresReconcileFirst(id) => {
                 write!(formatter, "reservation {id} requires reconciliation")
             },
@@ -1986,6 +2054,7 @@ fn fmt_checkpoint_refusal(
     reservation_id: &ReservationId,
     target: &IntegrationTarget,
     refusal: &CheckpointRefusal,
+    recovery: &CheckpointRecovery,
 ) -> fmt::Result {
     match refusal {
         CheckpointRefusal::Ownership {
@@ -1996,6 +2065,9 @@ fn fmt_checkpoint_refusal(
                 formatter,
                 "Cannot prove a separate checkpoint for reservation {reservation_id}. The reservation remains active."
             )?;
+            if let CheckpointRecovery::OlderClaims(older) = recovery {
+                return older.fmt_refusal(formatter, *reservation_id, target);
+            }
             for finding in unowned_paths {
                 write!(
                     formatter,
@@ -2110,6 +2182,8 @@ mod checkpoint_ownership_tests;
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+    use std::collections::BTreeMap;
+    use std::collections::HashMap;
     use std::error::Error;
 
     use cargo_berth_test_support::CommandDeadlineExt as _;
@@ -2123,6 +2197,7 @@ mod tests {
     use super::integrated_release_operation;
     use super::resnapshot_paths_are_owned;
     use super::revalidate_integrated_evidence;
+    use crate::edge::CrossTargetPredecessorEvidence;
     use crate::git::CheckpointEvidenceStep;
     use crate::git::CheckpointRefusal;
     use crate::git::Reachability;
@@ -2333,14 +2408,15 @@ mod tests {
     fn refusal_recovery_checkpoint_evidence() -> Result<(), Box<dyn Error>> {
         let id = ReservationId::new();
         let failure = ReleaseError::Checkpoint {
+            recovery:       super::CheckpointRecovery::Standard,
             reservation_id: id,
-            target:         IntegrationTarget::from_branch_argument("main")?,
-            refusal:        CheckpointEvidenceStep::HolderHead.refusal("/repo", "missing HEAD"),
+            target:         Box::new(IntegrationTarget::from_branch_argument("main")?),
+            refusal:        CheckpointRefusal::unresolved_holder_head("/repo"),
         };
         assert_eq!(
             super::release_error_output(failure).render_text(),
             format!(
-                "Cannot read the holder HEAD at /repo for reservation {id}: missing HEAD. The reservation remains active. Restore the checkpoint evidence. Run `cargo-berth release {id}`."
+                "Cannot read the holder HEAD at /repo for reservation {id}: the worktree registry has no resolved HEAD. The reservation remains active. Restore the checkpoint evidence. Run `cargo-berth release {id}`."
             )
         );
         Ok(())
@@ -2355,6 +2431,40 @@ mod tests {
                 "reservation {id} does not exist. Run `cargo-berth board --json` to list reservations."
             )
         );
+    }
+
+    #[test]
+    fn release_refuses_a_retained_reservation_without_an_observation() -> Result<(), Box<dyn Error>>
+    {
+        let retained = ReservationId::new();
+        let head = "1".repeat(40);
+        let events = checkpoint_events(retained, &head.parse()?, &head)?;
+        let reservations = super::RetainedReservationSet::replay(&events)?;
+        let snapshot = super::edge::RepositorySnapshot::new(
+            IntegrationTarget::from_branch_argument("main")?,
+            BTreeMap::new(),
+            HashMap::new(),
+            Vec::new(),
+            Vec::new(),
+            CrossTargetPredecessorEvidence::default(),
+        );
+
+        let error = super::observed_evidence(&snapshot, &reservations, retained)
+            .err()
+            .ok_or("a retained reservation without a row must stop the release")?;
+        let output = super::release_error_output(error);
+        assert_eq!(output.exit_code, super::BerthExit::LedgerUnreadable);
+        assert_eq!(
+            output.render_text(),
+            format!(
+                "cargo-berth release failed. The repository observation has no row for reservation {retained}. The reservation was not released. Check the repository and ledger with `cargo-berth board --json`."
+            )
+        );
+        assert!(matches!(
+            super::observed_evidence(&snapshot, &reservations, ReservationId::new()),
+            Ok(None)
+        ));
+        Ok(())
     }
 
     #[test]
@@ -2423,8 +2533,9 @@ mod tests {
             fn $test() -> Result<(), Box<dyn Error>> {
                 let reservation_id = ReservationId::new();
                 let failure = ReleaseError::Checkpoint {
+                    recovery: super::CheckpointRecovery::Standard,
                     reservation_id,
-                    target: IntegrationTarget::from_branch_argument("main")?,
+                    target: Box::new(IntegrationTarget::from_branch_argument("main")?),
                     refusal: CheckpointEvidenceStep::$step.refusal($subject, $diagnostic),
                 };
                 assert_eq!(
@@ -2501,8 +2612,9 @@ mod tests {
         let requester = ReservationId::new();
         let holder = ReservationId::new();
         let failure = ReleaseError::Checkpoint {
+            recovery:       super::CheckpointRecovery::Standard,
             reservation_id: requester,
-            target:         IntegrationTarget::from_branch_argument("main")?,
+            target:         Box::new(IntegrationTarget::from_branch_argument("main")?),
             refusal:        CheckpointEvidenceStep::MergeBases { holder }.refusal(
                 "A and B",
                 "git merge-base exited 128: fatal: Not a valid commit name A",
@@ -2524,8 +2636,9 @@ mod tests {
         let holder = ReservationId::new();
         let missing = "08e87b0bfb87f95bb0dca375ea28c0323b9ed8d5";
         let failure = ReleaseError::Checkpoint {
+            recovery:       super::CheckpointRecovery::Standard,
             reservation_id: requester,
-            target:         IntegrationTarget::from_branch_argument("main")?,
+            target:         Box::new(IntegrationTarget::from_branch_argument("main")?),
             refusal:        CheckpointEvidenceStep::MissingHolderCommit { holder }.refusal(
                 format_args!("A and {missing}"),
                 format_args!("git merge-base exited 128: fatal: Not a valid commit name {missing}"),
@@ -2572,8 +2685,9 @@ mod tests {
             .ok_or("expected a parse failure")?;
         let reservation_id = ReservationId::new();
         let failure = ReleaseError::Checkpoint {
+            recovery: super::CheckpointRecovery::Standard,
             reservation_id,
-            target: IntegrationTarget::from_branch_argument("main")?,
+            target: Box::new(IntegrationTarget::from_branch_argument("main")?),
             refusal: CheckpointRefusal::path_case(&error),
         };
         assert_eq!(

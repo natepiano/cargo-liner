@@ -1,6 +1,7 @@
 //! The superseded merge extent observations of a replayed journal.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::collections::btree_map::Entry;
 
 use serde::Deserialize;
@@ -94,6 +95,32 @@ impl SupersededExtents {
                 }
             }
         }
+    }
+
+    /// The byte length of the observations that only `reservations` still name.
+    ///
+    /// [`Self::droppable_bytes`] counts none of them.
+    pub(super) fn bytes_named_only_by(&self, reservations: &BTreeSet<ReservationId>) -> u64 {
+        let mut names = BTreeMap::<u64, usize>::new();
+        for id in reservations {
+            for ordinal in self
+                .latest
+                .get(id)
+                .into_iter()
+                .chain(self.history_roots.get(id))
+            {
+                *names.entry(*ordinal).or_default() += 1;
+            }
+        }
+        names
+            .iter()
+            .filter_map(|(ordinal, names)| {
+                self.live
+                    .get(ordinal)
+                    .filter(|extent| extent.names == *names)
+            })
+            .map(|extent| extent.bytes)
+            .sum()
     }
 
     /// Whether compaction keeps the record at `ordinal`, a merge extent observation when

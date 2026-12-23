@@ -264,7 +264,7 @@ pub(super) fn evaluate_updates<StandAside>(
         .repository_trunk()
         .map_err(GateError::invalid_trunk)?;
     let ledger = match purpose {
-        GatePurpose::Hook { .. } => Ledger::open_for_reference_transaction(worktree_context),
+        GatePurpose::Hook { .. } => Ledger::open_without_compaction(worktree_context),
         GatePurpose::Integrate { .. } => Ledger::open_from_discovered_worktree(worktree_context),
     }?;
     let ledger_repository = ledger.repository_identity()?;

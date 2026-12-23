@@ -37,12 +37,12 @@ impl ArchiveSizes {
 mod tests {
     use super::*;
     use crate::lint::LintRunStatus;
-    use crate::lint::support;
+    use crate::lint::run::lint_run_fixture;
 
     fn make_run(run_id: &str) -> LintRun {
         LintRun {
             run_id: run_id.to_string(),
-            ..support::run(LintRunStatus::Passed)
+            ..lint_run_fixture(LintRunStatus::Passed)
         }
     }
 

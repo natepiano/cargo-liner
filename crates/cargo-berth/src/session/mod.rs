@@ -30,6 +30,7 @@ pub(crate) use reservation_command::select_owned_reservation;
 
 use crate::ids::CoordinationRunId;
 use crate::ids::ReservationId;
+use crate::ids::WorktreeId;
 use crate::ledger;
 use crate::ledger::AnswerSubject;
 use crate::ledger::CLAUDE_CODE_SESSION_ENVIRONMENT;
@@ -42,9 +43,11 @@ use crate::ledger::JournalOperation;
 use crate::ledger::LedgerError;
 use crate::ledger::SessionJournalAppend;
 use crate::ledger::SessionJournalPosition;
+use crate::ledger::WidenCause;
 use crate::ledger::publication;
 use crate::output::EngineAnswerOccasion;
 use crate::reservation::MergeExtent;
+use crate::reservation::ReservationFacts;
 use crate::reservation::ReservationRunStatus;
 
 static CURRENT_PROCESS_HARNESS_SESSION: OnceLock<HookHarnessSessionSelection> = OnceLock::new();
@@ -363,7 +366,8 @@ pub(crate) enum SessionMappingVersion {
     Published { device: u64, inode: u64 },
 }
 
-fn identity_mapping_path(ledger_directory: &Path) -> PathBuf {
+/// The file that maps each harness session to the reservations it selected and claimed.
+pub(crate) fn identity_mapping_path(ledger_directory: &Path) -> PathBuf {
     ledger_directory.join(SessionIdentityStore::FILE_NAME)
 }
 
@@ -494,10 +498,29 @@ enum SessionReplay {
 }
 
 impl SessionIdentityStore {
+    /// The reservations that other keys of the same unit claimed, for example the key of one
+    /// phase.
+    fn owned_by_unit_keys(
+        &self,
+        session: &HarnessSessionId,
+    ) -> BTreeMap<ReservationId, CoordinationRunId> {
+        let unit = unit_part(session.as_str());
+        self.owned_reservations
+            .iter()
+            .filter(|(key, _)| *key != session && unit_part(key.as_str()) == unit)
+            .flat_map(|(_, owned)| owned)
+            .map(|(id, run)| (*id, *run))
+            .collect()
+    }
+
     /// Direct commands retain their selection rules. Replay cannot assume a direct command.
     fn apply_command(&mut self, mut change: SessionMappingChange) {
-        if let SessionMappingChange::Select { origin, .. } = &mut change
-            && matches!(origin, SelectionOrigin::Widen)
+        if let SessionMappingChange::Select {
+            origin, session, ..
+        } = &mut change
+            && (matches!(origin, SelectionOrigin::Widen)
+                || (matches!(origin, SelectionOrigin::Drift)
+                    && !self.identities.contains_key(session)))
             && matches!(
                 EngineAnswerOccasion::current(),
                 EngineAnswerOccasion::DirectInvocation
@@ -517,7 +540,12 @@ impl SessionIdentityStore {
                 identity,
                 origin,
             } => {
-                if matches!(origin, SelectionOrigin::Widen)
+                if matches!(origin, SelectionOrigin::Drift)
+                    && self.identities.contains_key(&session)
+                {
+                    return;
+                }
+                if matches!(origin, SelectionOrigin::Widen | SelectionOrigin::Drift)
                     && !self.identities.get(&session).is_some_and(|current| {
                         current.coordination_run_id == identity.coordination_run_id
                     })
@@ -652,6 +680,80 @@ pub(crate) fn claim_handoff(
     })
 }
 
+/// Evidence that the current session claimed exactly one active reservation here.
+pub(crate) enum LocalSessionClaim {
+    Unique(SessionReservationIdentity),
+    Unproved,
+}
+
+/// The session index entries for selection across worktrees.
+pub(crate) struct SessionClaims {
+    selected:      SessionIdentityLookup,
+    owned:         BTreeMap<ReservationId, CoordinationRunId>,
+    owned_by_unit: BTreeMap<ReservationId, CoordinationRunId>,
+}
+
+impl SessionClaims {
+    pub(crate) fn read(ledger_directory: &Path) -> Result<Self, SessionIdentityStoreError> {
+        let HarnessSessionIdentity::Available {
+            harness_session_id, ..
+        } = HarnessSessionId::from_current_process()
+        else {
+            return Ok(Self {
+                selected:      SessionIdentityLookup::Unavailable,
+                owned:         BTreeMap::new(),
+                owned_by_unit: BTreeMap::new(),
+            });
+        };
+        let mut store =
+            SessionIdentityStore::read_for_removal(&identity_mapping_path(ledger_directory))?;
+        Ok(Self {
+            owned_by_unit: store.owned_by_unit_keys(&harness_session_id),
+            selected:      store.identities.remove(&harness_session_id).map_or(
+                SessionIdentityLookup::Unavailable,
+                SessionIdentityLookup::Mapped,
+            ),
+            owned:         store
+                .owned_reservations
+                .remove(&harness_session_id)
+                .unwrap_or_default(),
+        })
+    }
+
+    /// Find the one active claim of this session in `worktree_id`.
+    ///
+    /// A claim of the exact session key comes first. Without one, a claim of another key of the
+    /// same unit counts. Two claims at the same level prove nothing.
+    pub(crate) fn local_session_claim(
+        &self,
+        selected: SessionReservationIdentity,
+        worktree_id: WorktreeId,
+        reservations: &ReservationFacts,
+    ) -> LocalSessionClaim {
+        if !matches!(self.selected, SessionIdentityLookup::Mapped(current) if current == selected) {
+            return LocalSessionClaim::Unproved;
+        }
+        for owned in [&self.owned, &self.owned_by_unit] {
+            let mut local = reservations.iter().filter(|reservation| {
+                owned.get(&reservation.id()).is_some_and(|run| {
+                    reservation.is_active_for_coordination_run_and_worktree(*run, worktree_id)
+                })
+            });
+            match (local.next(), local.next()) {
+                (Some(claim), None) => {
+                    return LocalSessionClaim::Unique(SessionReservationIdentity::new(
+                        claim.actor().run,
+                        claim.id(),
+                    ));
+                },
+                (Some(_), Some(_)) => return LocalSessionClaim::Unproved,
+                (None, _) => {},
+            }
+        }
+        LocalSessionClaim::Unproved
+    }
+}
+
 /// Resolve the current process's harness session from the mapping beside the journal.
 pub(crate) fn resolve(ledger_directory: &Path) -> SessionIdentityLookup {
     match resolve_first_touch_mapping(ledger_directory) {
@@ -773,6 +875,7 @@ enum SelectionOrigin {
     /// The session claimed the reservation, so the session owns it.
     Claim,
     Widen,
+    Drift,
     /// The session selected a reservation. Its owner stays the same.
     Selection,
 }
@@ -841,6 +944,11 @@ impl SessionMappingChange {
             JournalOperation::Claim { reservation_id, .. } => {
                 Self::select(session, run, *reservation_id, SelectionOrigin::Claim)
             },
+            JournalOperation::Widen {
+                reservation_id,
+                cause: WidenCause::Drift,
+                ..
+            } => Self::select(session, run, *reservation_id, SelectionOrigin::Drift),
             JournalOperation::Widen { reservation_id, .. } => {
                 Self::select(session, run, *reservation_id, SelectionOrigin::Widen)
             },

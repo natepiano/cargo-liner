@@ -434,7 +434,9 @@ The sections mean:
   reservation holds (`authorization.kind = "no_conflict"`), or whose overlaps
   earlier answers already cover (`existing_answers_cover_every_overlap`), is
   scope growth: the row's `scopes` show it and the journal keeps the `widen`
-  record, but it is never listed as an answer. An answer leaves the list when
+  record, but it is never listed as an answer. A `claim` without an answer whose
+  overlaps earlier answers cover records the same kind. That record gives no permission: only
+  the earlier answers do. An answer leaves the list when
   the reservation that recorded it is released: `reservation_id`, or `deferred`
   for `ordering_created_from_deferral`. Any constraint it left behind stays
   under `waiting`, `settled_ordering_constraints`, or `unresolved_overlaps`.
@@ -566,8 +568,8 @@ carries only alerts whose reservation the invoking worktree holds; `TargetUncove
 held when any of its `waiting_reservations` is. A `SessionStart` board states, among its notice
 blocks, those alerts and also alerts no live worktree holds (every holder is `unavailable`,
 `orphan_candidate`, `orphaned` or `unknown`); after its notice blocks it states an
-overview of the integration-order sections. A `board --json` response read by hand or after a
-Bash call states only its notice blocks: `payload` carries the complete board, so the
+overview of the integration-order sections. A `board --json` response read by hand
+states only its notice blocks: `payload` carries the complete board, so the
 presentation repeats none of it. The board's `payload.data.alerts.entries[]` stays unfiltered. A
 verb run by hand, including `drift` under the post-commit hook, carries every alert.
 
@@ -951,15 +953,54 @@ declared it. On an acyclic ledger the message says the journal is unchanged.
 When the graph still has a cycle with that edge retired, the command appends
 nothing and reports the ledger error.
 
+## PostToolUse answers
+
+The hook returns `hookSpecificOutput.berth` for each completed foreground Bash call that it checks.
+If it needs a lock that another process holds, it exits with code 0 and prints nothing. If the last store of the saved state failed, it states that. After its first journal record, it waits at most 20 seconds for the lock. Then it states what drift recorded, and that the check did not finish. These statements have `stop: false`. The next Bash call checks again.
+`stop: true` gives the reader a new stop instruction. The hook does not repeat a line that the reader already received. Three statements are exceptions: a check that did not finish, a failed store of the saved state, and the stop for incursions that the hook could not verify.
+**`stop: false` does not clear an earlier stop.**
+
+`foreign_held_files` lists dirty files that another unit protects.
+A complete check reads the protection after reconciliation in this call.
+An unchanged call with a quiet note does no reconciliation. It gives the list of an earlier check that is at most five minutes old.
+The hook excludes the caller’s journal claims in every worktree, including plan-shrink claims and claims that still protect work after a checkpoint.
+It uses the session key on each claim even without a session index or run marker.
+Enrollment and cover claims do not belong to the caller.
+A claim that records only `CARGO_BERTH_RUN` has no session key.
+The hook lists its protected dirty files as foreign in another worktree.
+A stop can accompany an empty list.
+For example, a session writes a file in one worktree that its own claim protects in another worktree.
+Drift tells the caller to stop. The list excludes that session’s claim.
+A shared path stays in the list if another unit also protects it.
+The list has no length limit. Each repository-relative path appears once in sorted order.
+An empty list means that the check found no such files. A configured repository with no ledger directory has an empty list.
+The hook omits the field when it cannot check protection. Examples include a missing configuration, an invalid UTF-8 path and a failed Git comparison.
+For dirty files, the hook omits the field if it cannot read a foreign holder’s folder or determine whether the folder exists.
+This applies even when the last known protection covers none of the dirty files.
+If the folder no longer exists, the hook uses the last known protection because the folder cannot contain uncommitted files.
+
 ## Drift outcomes
+
+When a session selects a reservation in another worktree, drift checks for an active local claim by the same session key.
+Without one, it checks for an active local claim by another key with the same unit part, for example the key of one phase.
+Exactly one such claim lets drift use that reservation without changing the session selection. Otherwise, the command returns `session_worktree_mismatch` with exit code 5.
+After a completed Bash call, this refusal reads the Git status of the current folder and fills `foreign_held_files`.
+Its message then ends with one line: `No active claim in <folder> covers these changed files: "a.rs", "b.rs".`
+The line names each changed file one time in sorted order. The message has no such line when active claims in that folder cover all changed files.
+A file that a claim of a different session in the same folder covers is not in the line. `foreign_held_files` lists it when that claim has a different coordination run.
+A `drift` command that a person runs does not read the status and has no such line.
+This substitution applies only to active session selections.
+It does not override `--reservation` or a run that `CARGO_BERTH_RUN` selects.
+A drift widening preserves an existing session selection, even for `drift --reservation`.
 
 A drift response carries `payload.kind = "drift"`. When the worktree's own git
 directory holds `index.lock`, drift compares nothing: the envelope has
 `status = "git_operation_in_progress"`, `exit_code = 0`, empty `reservations`
 and `blocked_by`, and `presentation` `not_provided`, and `payload.data` is
 `{ "not_checked": "git_operation_in_progress" }`. That response writes no
-journal record, fingerprint, or told-once record. The `PostToolUse` hook shows
-nothing for it, and the post-commit hook prints its message as a warning.
+journal record, fingerprint, or told-once record. The `PostToolUse` hook returns
+a quiet answer with `stop: false` and omits `foreign_held_files`.
+The post-commit hook prints its message as a warning.
 
 A checked drift response has the report below. Each
 `payload.data.results[]` entry uses `status = "unchanged"`, `changed`, or
@@ -1085,9 +1126,18 @@ contain both types of entry.
   The `merge_conflict` check also covers unowned paths that conflict in the
   inherited replay.
   For `protected_by_other_work`, `reservation_id` names the protecting
-  reservation and the command releases it with `--keep-work`. Other path
-  entries give a command to request scope. Several entries can name the same
-  path.
+  reservation. For a renewed claim in the same phase group, `command`
+  gives the release command with `--keep-work`. When the checkpoint needs
+  separate work, `command` gives `git show --stat <commit>`. This command
+  leaves both reservations unchanged. The message gives the recovery steps.
+  When only older open claims of the same checkout protect the paths and no
+  steps can separate one shared commit, `command` gives
+  `cargo-berth release <id>` for the refused reservation. The message names
+  each older claim, path and commit one time. The release passes when the
+  target contains the commits. Run `command` only after that. An earlier run
+  gets the same refusal.
+  Other path entries give a command to request scope. Several entries can
+  name the same path.
 - A `foreign_work` entry has `check = "foreign_work"`, `reservation_id` for the
   blocking reservation, and `commit` for the shared unlanded commit.
 
@@ -1097,10 +1147,28 @@ scope proof returns unavailable evidence, sharing an unlanded commit with an
 open reservation still causes an ownership refusal. This case requires a shared
 commit that the releasing reservation's target does not reach.
 
-The message gives the other open reservation's ID and tip. It gives the unit if
+If cargo-berth cannot verify a holder’s identity, the first checkpoint checks the holder’s reserved paths unless Git proves a replacement.
+An overlap or a failed path check gives a holder HEAD refusal.
+The `message` names the holder’s reservation and the worktree.
+It gives the first overlapping path and commit or the path check error.
+The message ends with `cargo-berth release <id>` for the retry.
+This refusal adds no `checkpoint_ownership` findings.
+
+When no finding names an open owner, the steps use the branch that judges
+the checkpoint. This branch can be the repository trunk if the target is missing.
+For a single ordinary commit above the checkpoint start, active claims with
+the same start can split the work by path in claim order.
+Otherwise the steps use `git cherry-pick -x` on a new branch if the phase
+group permits the replay. For other ranges, the steps call for a review.
+
+An open owner that also protects a path gets a read-only
+`git show --stat <commit>` command for that path.
+For an open reservation, the message gives its ID and tip. It gives the unit if
 the claim records one. The tip can be later than the shared commit. The message
-tells the user to create a new branch from the releasing reservation's target
-with their own commits. It also gives the command to abandon the old claim.
+tells the user to create a new branch from the branch that judges the checkpoint.
+If the target is missing, this branch is the repository trunk.
+The user takes only their own commits to the new branch.
+The message also gives the command to abandon the old claim.
 
 ## The journal record
 
@@ -1271,11 +1339,11 @@ These operation fields use the following tagged values:
   replay does not hold makes the journal unreadable. The earlier reservation
   stays live; only its edge to that holder retires. `enrollment` binds every counterpart observed when `init`
   enrolled the claim and holds integration for each pair until `sequence`
-  orders it. `scope_revision` is required on every entry, but only
-  `existing_answers_cover_every_overlap` compares it when deciding edit
-  coverage; `enrollment`, `sequence`, `sequence_per_holder`, `defer`, and
-  `override` cover their `scopes` whatever the counterpart's revision has
-  become.
+  orders it. `scope_revision` is required on every entry. `enrollment`,
+  `sequence`, `sequence_per_holder`, `defer`, and `override` cover their
+  `scopes` whatever the counterpart's revision has become. A widen or claim
+  with `existing_answers_cover_every_overlap` records which earlier answers
+  covered it, and permits no edit and no claim.
 - `retire_cyclic_ordering_edge` `edge` is `{ "edge_id": <uuid-v7>,
   "declaration_event_id": <uuid-v7>, "predecessor": <uuid-v7>, "successor":
   <uuid-v7> }`: the one live edge that `init --repair-ordering-cycle` retired,

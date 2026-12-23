@@ -2,7 +2,36 @@
 
 ## What it is
 
-`cargo-berth hook post-tool-use` runs the drift check after every Bash call in every session. Its cost grows with the ledger and with the history of each worktree. The design below keeps each step close to linear and does each piece of work once per request. It changes cost only. Every answer stays identical: the same conflicts, the same scopes in the same order, the same JSON. The measured cost is in [Calibration and gotchas](#calibration-and-gotchas).
+`cargo-berth hook post-tool-use` runs drift after each completed foreground Bash call.
+Reconciliation creates a missing worktree identity before drift observes the files.
+`RepositorySnapshot::working_tree_status` keeps the status even if a parallel history read fails.
+
+### Session selection and file ownership
+
+`ledger::resolve_identity` checks the session index for a mapping when the caller supplies a session key.
+Only an active session selection in another worktree can cause `drift_authorization` to read the index again.
+It looks for exactly one active local claim by that key. Explicit selections bypass this step.
+
+`check_bash_files` uses the dirty paths from drift and the reservations from this call’s reconciliation.
+It returns an empty list if no dirty path overlaps foreign protection.
+On overlap, `foreign_file_probe` checks each holder separately.
+`CallerClaims::from_events` reads claim events from the same journal snapshot.
+The list needs no session index, extra board read or journal replay.
+
+### Git comparisons for the list
+
+On a Bash read or a call without a reporting reservation, the hook compares only committed paths that overlap dirty files.
+Uncommitted paths in the other worktree keep their protection without a merge.
+For regular files, `dirty_file_remainders` compares object IDs and modes at both heads and their unique merge base.
+Identical entries or an unchanged acting entry need no Git merge process.
+Missing entries, changes on both sides with different results, or uncertain history require the full comparison.
+For a different target, only paths that remain after the acting HEAD comparison need a target comparison.
+
+When drift has changes to classify, the list uses full containment for the reconciled reservations.
+Drift computes containment separately from the initial reservations.
+Both checks share the Git cache in `RepositorySnapshot`.
+A full comparison skips a merge for identical heads, a cached pair or a holder that the base already contains.
+Otherwise, it starts `git merge-tree` or uses an existing merge process for that checkout.
 
 ## Check under load
 
@@ -39,6 +68,7 @@ The pre-edit `cargo-berth check` is described in [check-under-load.md](check-und
   - It calls `protection_for_conflict` and keeps only `ConflictProtection::Protected`. Each holder's union is reduced once there.
 - `fn conflicts_overlapping_holders(holders, candidate, path_case, observed_at)` is the overlap step. It is a free function. It keys the candidate once, indexes each holder in a `KeyedConflictProtection` and asks `overlapping_scopes`. It compares no pair of scopes.
 - `fn conflicts_with_holders(...)` is selection followed by overlap. `conflicts`, `bind_widened_scopes` and `conflicts_for_authorized_edit` call it. They index the holders on each call.
+- `OverlapAnswers` in `reservation/partition.rs` finds the answered scopes of one overlap for `bind_widened_scopes`, `conflicts_for_authorized_edit` and a claim without an answer. It computes the protection of the holder one time. It computes one protection for all requesters against a holder of another worktree, and one for each requester against a holder of the same worktree. The number of scopes does not change this. It compares the declared scopes of a requester only with a scope that the side of the holder answered. `a_widening_computes_protections_for_each_holder_not_each_scope` counts the computations and the comparisons with 364 older overlap paths and a sibling reservation.
 - `#[cfg(test)] fn conflicts_overlapping_holders_by_scan` compares every held scope with every candidate scope. It is the reference for the equivalence tests.
 - `struct KeyedConflictProtection<'r>` wraps one `ProtectedConflictHolder`. Its indexes are built once:
   - `file_keys` and `tree_keys` (`HashMap<Vec<String>, Vec<usize>>`) hold exact keys of held files and trees.
@@ -77,9 +107,12 @@ The pre-edit `cargo-berth check` is described in [check-under-load.md](check-und
 
 ### One ancestor set per tip, one repository open per worker
 
-`crates/cargo-berth/src/git/reachability.rs`, on `CommitAncestryGraph { ancestors_by_tip: Mutex<HashMap<GitObjectId, Arc<HashSet<GitObjectId>>>>, parents_by_commit }`:
+`crates/cargo-berth/src/git/reachability.rs`, on `CommitAncestryGraph { ancestors_by_tip: Mutex<HashMap<GitObjectId, Arc<AncestorSet>>>, commit_numbers: OnceLock<Arc<CommitNumbers>>, parents_by_commit }`:
 
-- `fn ancestors_including(&self, tip) -> Arc<HashSet<GitObjectId>>` returns the tip's ancestor set from `ancestors_by_tip`. It calls `compute_ancestors` only for a tip it has not seen. Each distinct tip therefore costs one ancestor set for the life of the graph.
+- `CommitNumbers` gives one number to each commit that the parent links name. The graph makes it one time, for the first ancestor set.
+- `AncestorSet` holds one bit for each commit of the graph, and no commit id. A tip that the graph does not name has no number. The set then holds only that tip, in `unnumbered_tip`.
+- `GitObjectId` holds an `Arc<str>`, so a copy of an id shares its text.
+- `fn ancestors_including(&self, tip) -> Arc<AncestorSet>` returns the tip's ancestor set from `ancestors_by_tip`. It calls `compute_ancestors` only for a tip it has not seen. Each distinct tip therefore costs one ancestor set for the life of the graph.
 - One graph belongs to one request. Reachability (`descendant_commits`: is the predecessor in the successor's ancestor set?), first-parent exclusion (`first_parent_commits_after`) and merge contributions (`target_merge_contributions`) all read the same sets.
 
 `crates/cargo-berth/src/git/read.rs`:

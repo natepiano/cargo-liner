@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - Keep modules visible when a re-export needs them, including glob imports and feature-gated paths.
+- Ignore the files of modules that no build compiles, such as `#[cfg(false)] mod old;`. Such a declaration no longer causes a false `prefer_module_import` warning in another file.
+- Keep a re-export that only feature-gated code uses when the crate also has a constant predicate, such as `#[cfg(false)]`. `--fix-compiler` stopped using `--all-features` for such a crate and deleted the re-export.
+- Keep the import that a build needs when an equal import has a constant or comma-ended gate, such as `#[cfg(false)]` or `#[cfg(test,)]`. `--fix` deleted the needed import and kept the gated import.
+- Keep a gate such as `#[cfg_attr(true, cfg(unix))]` on an import that `--fix` writes.
+- Keep the visibility that another build needs when the caller has a gate with a constant, such as `#[cfg(all(true, windows))]`.
+- Treat `#[cfg(test,)]` and `#[cfg(all(true, test))]` as test-only gates.
+- Find the file of a module whose path has a predicate that is always true, such as `#[cfg_attr(true, path = "x.rs")] mod child;`.
+- Keep a re-export that only code behind `#[cfg_attr(feature = "x", cfg(windows))]` uses. `--fix-compiler` used `--all-features` for such a crate and deleted the re-export.
 
 ## [0.23.0] - 2026-12-01
 

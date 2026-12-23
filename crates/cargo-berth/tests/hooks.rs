@@ -42,8 +42,12 @@ mod timing;
 #[path = "support/hook_repository.rs"]
 mod hook_repository;
 
+#[path = "support/pause_pipe.rs"]
+mod pause_pipe;
+
 use cargo_berth_test_support::AmbientHarnessSession;
 use cargo_berth_test_support::CLAUDE_CODE_SESSION_ENVIRONMENT;
+use cargo_berth_test_support::DirectorySnapshot;
 use cargo_berth_test_support::GitDriver;
 use cargo_berth_test_support::ObservedIncursion;
 use cargo_berth_test_support::OptionalLocks;
@@ -97,6 +101,7 @@ const GIT: GitDriver = GitDriver {
     cleared_environment: &[],
 };
 
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::fs;
 use std::fs::File;
@@ -105,6 +110,7 @@ use std::io::Error as IoError;
 use std::io::Write;
 use std::net::UdpSocket;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::fs::symlink;
 use std::path::Path;
@@ -114,15 +120,22 @@ use std::process::Stdio;
 use std::thread;
 use std::time::Duration;
 use std::time::Instant;
+use std::time::SystemTime;
 
 use cargo_berth_test_support::FixtureCommand as Command;
+use pause_pipe::PausePipe;
 use serde_json::Value;
 use tempfile::TempDir;
 use timing::LOCK_CONTENTION_TOLERANCE_ENVIRONMENT;
 use timing::POLL_INTERVAL;
 use timing::SCHEDULING_ALLOWANCE;
+use uuid::Uuid;
 
 const MUTATION_LOCK_READY_ENVIRONMENT: &str = "CARGO_BERTH_TEST_MUTATION_LOCK_READY_PATH";
+const MUTATION_LOCK_READY_SOCKET_ENVIRONMENT: &str = "CARGO_BERTH_TEST_MUTATION_LOCK_READY_SOCKET";
+
+/// The start of the line that states one outstanding incursion.
+const INCURSION_STATEMENT: &str = "INCURSION: reservation";
 
 const AMBIENT_SESSION: &str = "ambient-session";
 const AMBIENT_STALE_SESSION: &str = "ambient-stale-session";
@@ -185,12 +198,17 @@ const STALE_SESSION_REJECTION_KIND: &str = "stale_session_mapping";
 /// The rejection kind a second run in an occupied worktree is refused under.
 const WORKTREE_OCCUPANCY_REJECTION_KIND: &str = "worktree_held_by_another_run";
 const CORRUPT_JOURNAL_RECORD: &[u8] = b"this journal record is not JSON\n";
+const ENGINE_VERSION_PATH: &str = ".git/cargo-berth/engine-version";
 const FAIL_OPEN_SENTENCE: &str = "cargo-berth could not establish edit safety; editing is allowed because ledger loss fails open.";
 const FRONT_END_CORPUS_JSON: &str = include_str!("fixtures/front_end_corpus.json");
 const GIT_BINARY: &str = "git";
 const JOURNAL_PATH: &str = ".git/cargo-berth/journal.ndjson";
+/// More journal bytes than the ledger replays without a saved state.
+const LARGE_JOURNAL_BYTES: usize = 300 * 1_024;
 const LOCK_CONTENTION_SUMMARY: &str = "cargo-berth rejected this edit because another cargo-berth operation still holds the ledger lock.";
 const MUTATION_LOCK_PATH: &str = ".git/cargo-berth/mutation.lock";
+/// One second more than the five minutes that a quiet note stays valid.
+const PAST_NOTE_LIFETIME_SECONDS: i64 = 301;
 const PAUSED_GIT_TIMEOUT: Duration = Duration::from_secs(30);
 const PROJECTION_PATH: &str = ".git/cargo-berth/reservations.json";
 /// The summary `hook post-tool-use` states for a payload it cannot read.
@@ -201,11 +219,16 @@ const POST_TOOL_USE_INVALID_PAYLOAD_DETAIL: &str = "STOP: `cargo-berth hook post
 /// The summary `hook post-tool-use` states for a working directory it cannot enter.
 const POST_TOOL_USE_UNAVAILABLE_WORKING_DIRECTORY_SUMMARY: &str =
     "cargo-berth could not enter the working directory for this Bash call.";
+const REPLAY_CHECKPOINT_PATH: &str = ".git/cargo-berth/replay-checkpoint.json";
 const REPOSITORY_FIXTURE_ROOT: &str = "{FIXTURE_ROOT}/repository";
 const RESERVATION_LIMIT_SUMMARY: &str =
     "cargo-berth rejected this edit because it could not accept the request.";
 const RETIRED_MISSING_PRESENTATION_DIAGNOSTIC: &str =
     "the engine returned a blocking check answer without a presentation";
+const RUN_MARKER_PATH: &str = ".git/cargo-berth-run-id";
+const SAVED_STATE_HOOK_WAIT_ENVIRONMENT: &str = "CARGO_BERTH_TEST_SAVED_STATE_HOOK_WAIT_MS";
+/// The refusal `hook pre-tool-use` states while another process rebuilds the saved state.
+const SAVED_STATE_PREPARATION_REFUSAL: &[u8] = b"cargo-berth prepares its saved state after an update. This edit was not made. Try the edit again.\n";
 const SESSION_MAPPING_PATH: &str = ".git/cargo-berth/session-identities.json";
 const STALE_SESSION_RECOVERY_ENTRY: &str =
     "test_hooks_render_coordination_identity_recovery_actions_without_message";
@@ -213,6 +236,10 @@ const STALE_MARKER_RECOVERY_ENTRY: &str =
     "test_hooks_render_coordination_identity_recovery_actions_without_message#3";
 const TWO_ACTION_RECOVERY_ENTRY: &str =
     "test_hooks_render_coordination_identity_recovery_actions_without_message#5";
+/// The summary of a Bash hook that appended a record and then stopped at a lock.
+const UNFINISHED_CHECK_SUMMARY: &str =
+    "cargo-berth changed the ledger, but it did not finish the check of this Bash call.";
+const UNKNOWN_PERMIT_ID: &str = "01991f4d-77d8-7f5f-9a1f-000000000002";
 const UNKNOWN_RESERVATION_ID: &str = "01991f4d-77d8-7f5f-9a1f-000000000001";
 /// The unclaimed source a straying worktree widens onto after its incursion is answered.
 const WIDENED_AFTER_INCURSION_SOURCE: &str = "widened.rs";
@@ -720,10 +747,7 @@ fn hook_writers_and_reconciliation_use_a_bounded_number_of_lock_acquisitions() -
                 MUTATION_LOCK_READY_ENVIRONMENT,
                 signals.path().join(index.to_string()),
             )
-            .env(
-                "CARGO_BERTH_TEST_MUTATION_LOCK_READY_SOCKET",
-                &ready_address,
-            )
+            .env(MUTATION_LOCK_READY_SOCKET_ENVIRONMENT, &ready_address)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -745,10 +769,7 @@ fn hook_writers_and_reconciliation_use_a_bounded_number_of_lock_acquisitions() -
             MUTATION_LOCK_READY_ENVIRONMENT,
             signals.path().join("reconcile"),
         )
-        .env(
-            "CARGO_BERTH_TEST_MUTATION_LOCK_READY_SOCKET",
-            &ready_address,
-        )
+        .env(MUTATION_LOCK_READY_SOCKET_ENVIRONMENT, &ready_address)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
@@ -813,13 +834,7 @@ fn assert_hook_writer_acquisitions_are_bounded(signals: &Path, index: usize) -> 
 #[test]
 fn a_contended_ledger_states_the_engine_message() -> TestResult {
     let repository = INITIALIZED_REPOSITORY.instantiate();
-    let competing_lock = File::options()
-        .read(true)
-        .write(true)
-        .open(repository.path().join(MUTATION_LOCK_PATH))?;
-    competing_lock
-        .try_lock()
-        .map_err(|_| failure("the competing mutation lock should start free"))?;
+    let competing_lock = hold_mutation_lock(repository.path())?;
     let output = run_contended_hook(
         repository.path(),
         "pre-tool-use",
@@ -1417,11 +1432,11 @@ fn coordination_identity_rejection_emits_its_recovery() -> TestResult {
     pre_tool_use_foreign_session_recovery(&repository)
 }
 
-#[test]
-fn stale_marker_recovery_preserves_the_frozen_corpus_text() -> TestResult {
-    let repository = INITIALIZED_REPOSITORY.instantiate();
+/// An edit without a session beside a claimed run, stopped at its first commit read. The id names
+/// the claim.
+fn pause_an_edit_beside_a_marker(root: &Path) -> TestResult<(String, PausedHookCall)> {
     let marker_seed = run_berth(
-        repository.path(),
+        root,
         &["claim", "file:marker-seed.rs", "--run", FIRST_RUN, "--json"],
     )?;
     require_success(&marker_seed, "marker seed claim")?;
@@ -1431,16 +1446,17 @@ fn stale_marker_recovery_preserves_the_frozen_corpus_text() -> TestResult {
         "/payload/data/reservation_id",
         "marker seed claim",
     )?;
-    let payload = corpus_edit_payload(
-        STALE_MARKER_RECOVERY_ENTRY,
-        repository.path(),
-        "marker-race.rs",
-        None,
-    )?;
-    let mut paused =
-        PausedHookCall::spawn(repository.path(), &payload, "pre-tool-use", "cat-file")?;
+    let payload = corpus_edit_payload(STALE_MARKER_RECOVERY_ENTRY, root, "marker-race.rs", None)?;
+    let mut paused = PausedHookCall::spawn(root, &payload, "pre-tool-use", "cat-file")?;
     paused.wait_until_paused()?;
-    let released = run_berth(repository.path(), &["release", marker_seed_id, "--json"])?;
+    Ok((marker_seed_id.to_owned(), paused))
+}
+
+#[test]
+fn stale_marker_recovery_preserves_the_frozen_corpus_text() -> TestResult {
+    let repository = INITIALIZED_REPOSITORY.instantiate();
+    let (marker_seed_id, paused) = pause_an_edit_beside_a_marker(repository.path())?;
+    let released = run_berth(repository.path(), &["release", &marker_seed_id, "--json"])?;
     require_success(&released, "marker seed release")?;
     let output = paused.continue_and_wait()?;
 
@@ -1755,7 +1771,8 @@ fn a_tool_call_outside_any_repository_states_nothing_to_the_hook() -> TestResult
         &AmbientHarnessSession::Absent,
         ceiling,
     )?;
-    assert_hook_output(&hook, 0, b"", b"")?;
+    assert_quiet_post_tool_use(&hook)?;
+    assert_foreign_files_unavailable(&hook)?;
 
     let by_hand = berth_command(BERTH_EXECUTABLE)
         .args(["drift", "--json"])
@@ -1872,7 +1889,7 @@ fn ambiguity_and_replay_preserve_the_frozen_corpus_text() -> TestResult {
 
 struct PausedHookCall {
     child:             cargo_berth_test_support::TestProcessGroup,
-    continue_path:     PathBuf,
+    pause_pipe:        PausePipe,
     ready_path:        PathBuf,
     wrapper_directory: TempDir,
 }
@@ -1901,12 +1918,7 @@ impl PausedHookCall {
         permissions.set_mode(0o755);
         fs::set_permissions(&wrapper_path, permissions)?;
         let ready_path = wrapper_directory.path().join("ready");
-        let continue_path = wrapper_directory.path().join("continue");
-        let fifo = Command::new("mkfifo").arg(&continue_path).output()?;
-        assert!(
-            fifo.status.success(),
-            "continuation FIFO should be created: {fifo:?}"
-        );
+        let pause_pipe = PausePipe::create(wrapper_directory.path().join("continue"))?;
         let original_path =
             std::env::var_os("PATH").ok_or_else(|| failure("test process should supply PATH"))?;
         let wrapped_path = std::env::join_paths(
@@ -1919,10 +1931,7 @@ impl PausedHookCall {
             let log = wrapper_directory.path().join("lock");
             command
                 .env(MUTATION_LOCK_READY_ENVIRONMENT, log)
-                .env(
-                    "CARGO_BERTH_TEST_MUTATION_LOCK_READY_SOCKET",
-                    address.to_string(),
-                )
+                .env(MUTATION_LOCK_READY_SOCKET_ENVIRONMENT, address.to_string())
                 .env("CARGO_BERTH_TEST_PAUSE_PORT", address.port().to_string());
         }
         cargo_berth_test_support::use_git_read_subprocess(&mut command);
@@ -1932,7 +1941,7 @@ impl PausedHookCall {
             .env("PATH", wrapped_path)
             .env("CARGO_BERTH_TEST_GIT_READY", &ready_path)
             .env("CARGO_BERTH_TEST_GIT_OBSERVATION", observation)
-            .env("CARGO_BERTH_TEST_GIT_CONTINUE", &continue_path)
+            .env("CARGO_BERTH_TEST_GIT_CONTINUE", pause_pipe.path())
             .env("CARGO_BERTH_TEST_REAL_GIT", git_binary()?)
             .env_remove("CARGO_BERTH_RUN")
             .env_remove("CARGO_BERTH_SESSION_ID")
@@ -1949,7 +1958,7 @@ impl PausedHookCall {
         drop(stdin);
         Ok(Self {
             child,
-            continue_path,
+            pause_pipe,
             ready_path,
             wrapper_directory,
         })
@@ -1974,15 +1983,49 @@ impl PausedHookCall {
     fn continue_and_wait(self) -> TestResult<Output> {
         let Self {
             child,
-            continue_path,
+            mut pause_pipe,
             ready_path: _,
             wrapper_directory,
         } = self;
-        fs::write(continue_path, b"continue\n")?;
+        pause_pipe.resume()?;
         let output = child.wait_with_output()?;
+        drop(pause_pipe);
         drop(wrapper_directory);
         Ok(output)
     }
+}
+
+/// The commands of each running program that name `directory`.
+fn programs_that_name(directory: &Path) -> TestResult<Vec<String>> {
+    let processes = Command::new("ps")
+        .args(["-axww", "-o", "command="])
+        .output()?;
+    require_success(&processes, "list the running programs")?;
+    let directory = directory.to_string_lossy();
+    Ok(String::from_utf8_lossy(&processes.stdout)
+        .lines()
+        .filter(|command| command.contains(&*directory))
+        .map(str::to_owned)
+        .collect())
+}
+
+/// Git runs in a process group of its own, so the end of the hook group does not reach it.
+#[test]
+fn dropping_a_paused_hook_ends_its_git_wrapper() -> TestResult {
+    let repository = INITIALIZED_REPOSITORY.instantiate();
+    let (_, paused) = pause_an_edit_beside_a_marker(repository.path())?;
+    let wrapper_directory = paused.wrapper_directory.path().to_path_buf();
+    assert_ne!(programs_that_name(&wrapper_directory)?, [] as [String; 0]);
+
+    drop(paused);
+    let deadline = Instant::now() + PAUSED_GIT_TIMEOUT;
+    let mut remaining = programs_that_name(&wrapper_directory)?;
+    while !remaining.is_empty() && Instant::now() < deadline {
+        thread::sleep(POLL_INTERVAL);
+        remaining = programs_that_name(&wrapper_directory)?;
+    }
+    assert_eq!(remaining, [] as [String; 0]);
+    Ok(())
 }
 
 const fn paused_git_wrapper() -> &'static str {
@@ -2004,7 +2047,7 @@ if [ "$1" = "--no-optional-locks" ] && [ ! -e "$CARGO_BERTH_TEST_GIT_READY" ] &&
         bash -c 'echo pause > /dev/udp/127.0.0.1/$CARGO_BERTH_TEST_PAUSE_PORT'
     fi
     : > "$CARGO_BERTH_TEST_GIT_READY"
-    IFS= read -r continuation < "$CARGO_BERTH_TEST_GIT_CONTINUE"
+    IFS= read -r continuation < "$CARGO_BERTH_TEST_GIT_CONTINUE" || exit 1
     case "$CARGO_BERTH_TEST_GIT_OBSERVATION" in failed-*) exit 1 ;; esac
 fi
 exec "$CARGO_BERTH_TEST_REAL_GIT" "$@"
@@ -2168,28 +2211,35 @@ fn unreadable_ledger_repository() -> TestResult<TempDir> {
 }
 
 fn append_unknown_release(repository_root: &Path) -> TestResult {
+    append_operation(
+        repository_root,
+        serde_json::json!({
+            "op": "release",
+            "reservation_id": UNKNOWN_RESERVATION_ID,
+            "disposition": {"kind": "integrated"},
+        }),
+    )
+}
+
+/// Append one journal record with the fields of `event`.
+fn append_operation(repository_root: &Path, mut event: Value) -> TestResult {
     let journal_path = repository_root.join(JOURNAL_PATH);
     let journal = fs::read_to_string(&journal_path)?;
     let previous: Value = serde_json::from_str(
         journal
             .lines()
             .last()
-            .ok_or_else(|| failure("replay fixture should have one journal event"))?,
+            .ok_or_else(|| failure("the fixture should have one journal event"))?,
     )?;
     let generation = previous["projection_generation"]
         .as_u64()
         .ok_or_else(|| failure("journal generation should be numeric"))?
         + 1;
-    let event = serde_json::json!({
-        "schema_version": previous["schema_version"],
-        "event_id": uuid::Uuid::now_v7().to_string(),
-        "actor": previous["actor"],
-        "at": previous["at"],
-        "projection_generation": generation,
-        "op": "release",
-        "reservation_id": UNKNOWN_RESERVATION_ID,
-        "disposition": {"kind": "integrated"},
-    });
+    event["schema_version"] = previous["schema_version"].clone();
+    event["event_id"] = Uuid::now_v7().to_string().into();
+    event["actor"] = previous["actor"].clone();
+    event["at"] = previous["at"].clone();
+    event["projection_generation"] = generation.into();
     let mut journal = OpenOptions::new().append(true).open(journal_path)?;
     serde_json::to_writer(&mut journal, &event)?;
     journal.write_all(b"\n")?;
@@ -2734,6 +2784,23 @@ impl IncursionAfterBash {
         )
     }
 
+    /// Repeat the Bash call until it leaves a quiet note. The first call can state an incursion,
+    /// and the call after it saves the drift fingerprint again. Each of these changes prevents a
+    /// note.
+    fn repeat_until_noted(&self) -> TestResult {
+        for _ in 0..3 {
+            self.report_another_bash_call()?;
+        }
+        assert_eq!(quiet_notes(self.repository.path())?.len(), 1);
+        Ok(())
+    }
+
+    /// The next answer comes from a complete check, which reads the damaged journal.
+    fn assert_checked_again(&self) -> TestResult {
+        damage_journal(self.repository.path())?;
+        assert_unreadable_journal_is_stated(&self.report_another_bash_call()?)
+    }
+
     /// The corpus names the straying reservation, each foreign holder and each incident.
     fn corpus_identifiers(&self) -> Vec<CorpusIdentifier> {
         let mut identifiers = vec![CorpusIdentifier {
@@ -3007,6 +3074,17 @@ fn run_post_tool_use_stdin(working_directory: &Path, stdin: &[u8]) -> TestResult
     )
 }
 
+/// Hold the ledger lock as another cargo-berth process does, until the caller drops the file.
+fn hold_mutation_lock(repository_root: &Path) -> TestResult<File> {
+    let lock = File::options()
+        .read(true)
+        .write(true)
+        .open(repository_root.join(MUTATION_LOCK_PATH))?;
+    lock.try_lock()
+        .map_err(|_| failure("the competing mutation lock should start free"))?;
+    Ok(lock)
+}
+
 fn run_contended_hook(repository_root: &Path, event: &str, payload: &Value) -> TestResult<Output> {
     const TOLERANCE: Duration = Duration::from_millis(25);
 
@@ -3179,7 +3257,39 @@ fn assert_hook_stayed_silent(output: &Output, corpus_entry_name: &str) -> TestRe
             "{corpus_entry_name} is not a silent corpus entry: {frozen_stdout:?}"
         )));
     }
-    assert_hook_output(output, 0, b"", b"")
+    assert_quiet_post_tool_use(output)
+}
+
+fn assert_quiet_post_tool_use(output: &Output) -> TestResult {
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let response = json_output(output)?;
+    let detail = &response["hookSpecificOutput"];
+    assert_eq!(response["continue"], true);
+    assert_eq!(detail["hookEventName"], "PostToolUse");
+    assert_eq!(detail["berth"]["stop"], false);
+    assert!(response.get("systemMessage").is_none(), "{response}");
+    assert!(detail.get("additionalContext").is_none(), "{response}");
+    Ok(())
+}
+
+fn assert_foreign_files_unavailable(output: &Output) -> TestResult {
+    let response = json_output(output)?;
+    let berth = &response["hookSpecificOutput"]["berth"];
+    assert!(
+        berth.is_object() && berth.get("foreign_held_files").is_none(),
+        "{response}"
+    );
+    Ok(())
+}
+
+fn assert_foreign_files(output: &Output, paths: &[&str]) -> TestResult {
+    let response = json_output(output)?;
+    assert_eq!(
+        response["hookSpecificOutput"]["berth"]["foreign_held_files"],
+        serde_json::json!(paths)
+    );
+    Ok(())
 }
 
 fn corpus_expected_hook_feedback(corpus_entry_name: &str) -> TestResult<HookFeedback> {
@@ -3252,8 +3362,722 @@ fn post_tool_use_with_nothing_to_report_emits_nothing() -> TestResult {
         &begin_bash(repository.path(), QUIET_DRIFT_SESSION)?,
     )?;
 
+    assert_foreign_files(&output, &[])?;
     assert_hook_stayed_silent(&output, POST_TOOL_USE_SILENT_CLEAR_ENTRY)?;
     assert_hook_stayed_silent(&output, POST_TOOL_USE_SILENT_INCURSION_FREE_ENTRY)
+}
+
+/// A claimed, dirty worktree whose last Bash call got a quiet answer.
+struct QuietWorktree {
+    repository: TempDir,
+    payload:    Value,
+}
+
+impl QuietWorktree {
+    fn new() -> TestResult<Self> {
+        let repository = CONFIGURED_REPOSITORY.instantiate();
+        let claimed = run_berth_with_session(
+            repository.path(),
+            &["claim", "file:seed.rs", "--json"],
+            QUIET_DRIFT_SESSION,
+        )?;
+        require_success(&claimed, "quiet drift claim")?;
+        fs::write(repository.path().join("seed.rs"), "// first\n")?;
+        let payload = begin_bash(repository.path(), QUIET_DRIFT_SESSION)?;
+        let worktree = Self {
+            repository,
+            payload,
+        };
+        worktree.answer_quietly()?;
+        Ok(worktree)
+    }
+
+    fn answer(&self) -> TestResult<Output> {
+        run_post_tool_use(self.repository.path(), &self.payload)
+    }
+
+    fn answer_quietly(&self) -> TestResult {
+        let output = self.answer()?;
+        assert_quiet_post_tool_use(&output)?;
+        assert_foreign_files(&output, &[])
+    }
+
+    fn quiet_note(&self) -> TestResult<PathBuf> {
+        let notes = quiet_notes(self.repository.path())?;
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        notes
+            .into_iter()
+            .next()
+            .ok_or_else(|| failure("the quiet answer should leave a note"))
+    }
+
+    /// Move the time in the note, as a clock change or a waiting reader does.
+    fn move_quiet_note_time(&self, seconds: i64) -> TestResult {
+        let note = self.quiet_note()?;
+        let mut value: Value = serde_json::from_slice(&fs::read(&note)?)?;
+        let written_at = value["written_at"]["secs_since_epoch"]
+            .as_u64()
+            .and_then(|written_at| written_at.checked_add_signed(seconds))
+            .ok_or_else(|| failure("the note should state a time that can move"))?;
+        value["written_at"]["secs_since_epoch"] = serde_json::json!(written_at);
+        fs::write(&note, serde_json::to_vec(&value)?)?;
+        Ok(())
+    }
+
+    fn damage_journal(&self) -> TestResult { damage_journal(self.repository.path()) }
+
+    /// The next answer comes from a complete check, which reads the damaged journal.
+    fn assert_checked_again(&self) -> TestResult {
+        self.damage_journal()?;
+        assert_unreadable_journal_is_stated(&self.answer()?)
+    }
+}
+
+/// Damage the last journal record in place, so that only a check that reads it can fail.
+///
+/// The file keeps its identity and its length, the two facts a quiet note compares.
+fn damage_journal(repository_root: &Path) -> TestResult {
+    let path = repository_root.join(JOURNAL_PATH);
+    let mut journal = fs::read(&path)?;
+    let end = journal
+        .len()
+        .checked_sub(1)
+        .ok_or_else(|| failure("the journal should hold a record"))?;
+    for byte in journal
+        .get_mut(end.saturating_sub(8)..end)
+        .ok_or_else(|| failure("the last journal record should be long enough"))?
+    {
+        *byte = b'x';
+    }
+    File::options()
+        .write(true)
+        .open(&path)?
+        .write_all(&journal)?;
+    Ok(())
+}
+
+/// Require that `answer` tells the reader nothing new and leaves a note. The next call then gives
+/// the same answer, although the journal cannot be read.
+fn assert_repeats_without_a_journal_read(
+    repository_root: &Path,
+    foreign_files: &[&str],
+    answer: impl Fn() -> TestResult<Output>,
+) -> TestResult {
+    let repeated = answer()?;
+    assert_quiet_post_tool_use(&repeated)?;
+    assert_foreign_files(&repeated, foreign_files)?;
+    damage_journal(repository_root)?;
+
+    let remembered = answer()?;
+
+    assert_quiet_post_tool_use(&remembered)?;
+    assert_foreign_files(&remembered, foreign_files)
+}
+
+fn quiet_notes(repository_root: &Path) -> TestResult<Vec<PathBuf>> {
+    let mut notes = Vec::new();
+    for entry in fs::read_dir(repository_root.join(".git/cargo-berth"))? {
+        let entry = entry?;
+        if entry.file_name().as_bytes().starts_with(b"hook-quiet-") {
+            notes.push(entry.path());
+        }
+    }
+    Ok(notes)
+}
+
+fn assert_unreadable_journal_is_stated(output: &Output) -> TestResult {
+    let feedback = hook_feedback(output, HookResponseEvent::PostToolUse, "damaged journal")?;
+    assert!(
+        feedback.additional_context.contains("replay failed"),
+        "{feedback:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn an_unchanged_bash_call_stays_quiet_without_a_journal_read() -> TestResult {
+    let worktree = QuietWorktree::new()?;
+    worktree.damage_journal()?;
+
+    worktree.answer_quietly()
+}
+
+#[test]
+fn a_same_size_change_of_a_dirty_file_ends_the_quiet_note() -> TestResult {
+    let worktree = QuietWorktree::new()?;
+    fs::write(worktree.repository.path().join("seed.rs"), "// other\n")?;
+
+    worktree.assert_checked_again()
+}
+
+#[test]
+fn a_new_file_ends_the_quiet_note() -> TestResult {
+    let worktree = QuietWorktree::new()?;
+    fs::write(worktree.repository.path().join("new.rs"), "// new\n")?;
+
+    worktree.assert_checked_again()
+}
+
+#[test]
+fn a_commit_ends_the_quiet_note() -> TestResult {
+    let worktree = QuietWorktree::new()?;
+    // An empty commit changes only the branch.
+    GIT.run_without_hooks(
+        worktree.repository.path(),
+        [
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "-m",
+            "move the branch",
+        ],
+    );
+
+    worktree.assert_checked_again()
+}
+
+#[test]
+fn a_foreign_claim_ends_the_quiet_note() -> TestResult {
+    let worktree = QuietWorktree::new()?;
+    let (_foreign_directory, foreign_root) =
+        add_worktree(&worktree.repository, "quiet-note-foreign")?;
+    // The new worktree already ends the note, so take a new one before the claim.
+    worktree.answer_quietly()?;
+    let claimed = run_berth_with_session(
+        &foreign_root,
+        &["claim", "file:foreign.rs", "--json"],
+        "quiet-note-foreign-session",
+    )?;
+    require_success(&claimed, "foreign claim")?;
+
+    worktree.assert_checked_again()
+}
+
+#[test]
+fn another_session_does_not_use_the_quiet_note() -> TestResult {
+    let worktree = QuietWorktree::new()?;
+    let root = worktree.repository.path();
+    worktree.damage_journal()?;
+
+    assert_unreadable_journal_is_stated(&run_post_tool_use(
+        root,
+        &bash_payload(root, "quiet-note-other-session"),
+    )?)
+}
+
+#[test]
+fn a_half_written_quiet_note_leads_to_a_complete_check() -> TestResult {
+    let worktree = QuietWorktree::new()?;
+    let note = worktree.quiet_note()?;
+    let bytes = fs::read(&note)?;
+    fs::write(
+        &note,
+        bytes
+            .get(..bytes.len() / 2)
+            .ok_or_else(|| failure("the note should have two halves"))?,
+    )?;
+
+    worktree.assert_checked_again()
+}
+
+#[test]
+fn a_quiet_note_older_than_five_minutes_leads_to_a_complete_check() -> TestResult {
+    let worktree = QuietWorktree::new()?;
+    worktree.move_quiet_note_time(-PAST_NOTE_LIFETIME_SECONDS)?;
+
+    worktree.assert_checked_again()
+}
+
+/// The clock can move back after the note, so its age is not known.
+#[test]
+fn a_quiet_note_with_a_later_time_leads_to_a_complete_check() -> TestResult {
+    let worktree = QuietWorktree::new()?;
+    worktree.move_quiet_note_time(PAST_NOTE_LIFETIME_SECONDS)?;
+
+    worktree.assert_checked_again()
+}
+
+#[test]
+fn a_policy_change_ends_the_quiet_note() -> TestResult {
+    let worktree = QuietWorktree::new()?;
+    fs::write(
+        worktree.repository.path().join(CONFIGURATION_PATH),
+        "maximum_reservations = 7\n",
+    )?;
+
+    worktree.assert_checked_again()
+}
+
+/// A subagent has its own context, so it uses only its own note.
+#[test]
+fn a_subagent_does_not_use_the_quiet_note_of_its_session() -> TestResult {
+    let worktree = QuietWorktree::new()?;
+    let mut subagent = worktree.payload.clone();
+    subagent["agent_id"] = Value::String("quiet-note-subagent".to_owned());
+    worktree.damage_journal()?;
+
+    assert_unreadable_journal_is_stated(&run_post_tool_use(worktree.repository.path(), &subagent)?)
+}
+
+/// An accepted limit: this reader learns of the write from the check after the note ends.
+#[test]
+fn a_write_in_another_worktree_keeps_the_quiet_note() -> TestResult {
+    let worktree = QuietWorktree::new()?;
+    let (_other_directory, other_root) = add_worktree(&worktree.repository, "quiet-note-other")?;
+    // The new worktree already ends the note, so take a new one before the write.
+    worktree.answer_quietly()?;
+    fs::write(other_root.join("seed.rs"), "// written elsewhere\n")?;
+    worktree.damage_journal()?;
+
+    worktree.answer_quietly()
+}
+
+#[test]
+fn a_git_operation_in_progress_does_not_use_the_quiet_note() -> TestResult {
+    let worktree = QuietWorktree::new()?;
+    fs::write(worktree.repository.path().join(".git/index.lock"), "")?;
+
+    let output = worktree.answer()?;
+
+    assert_quiet_post_tool_use(&output)?;
+    assert_foreign_files_unavailable(&output)
+}
+
+/// A Bash call hears nothing of the timeout. A note would keep the new file unclaimed until it
+/// ends.
+#[test]
+fn a_lock_timeout_leaves_no_quiet_note() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let (_holder_directory, holder) = add_worktree(&repository, "lock-timeout-holder")?;
+    let claimed = run_berth_with_session(
+        &holder,
+        &["claim", "file:foreign.rs", "--json"],
+        HOLDER_SESSION,
+    )?;
+    require_success(&claimed, "foreign claim")?;
+    let payload = begin_bash(root, QUIET_DRIFT_SESSION)?;
+    fs::write(root.join("new.rs"), "// new\n")?;
+    let competing_lock = hold_mutation_lock(root)?;
+
+    let output = run_contended_hook(root, "post-tool-use", &payload)?;
+
+    drop(competing_lock);
+    assert_quiet_post_tool_use(&output)?;
+    assert_foreign_files_unavailable(&output)?;
+    assert_eq!(quiet_notes(root)?, [] as [PathBuf; 0]);
+    run_post_tool_use(root, &payload)?;
+    let events = journal_events(root)?;
+    assert!(
+        events.iter().any(|event| event["op"] == "claim"
+            && event["scopes"] == serde_json::json!([{"kind": "file", "path": "new.rs"}])),
+        "the next call should claim the new file: {events:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_repeated_failure_notice_leaves_no_quiet_note() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    create_stale_session_mapping(&repository, STALE_DRIFT_SESSION)?;
+    let payload = bash_payload(repository.path(), STALE_DRIFT_SESSION);
+    let stated = run_post_tool_use(repository.path(), &payload)?;
+    let feedback = hook_feedback(&stated, HookResponseEvent::PostToolUse, "failed check")?;
+    assert!(
+        feedback
+            .additional_context
+            .contains(STALE_SESSION_REJECTION_KIND),
+        "{feedback:?}"
+    );
+
+    let repeated = run_post_tool_use(repository.path(), &payload)?;
+
+    assert_quiet_post_tool_use(&repeated)?;
+    assert_eq!(quiet_notes(repository.path())?, [] as [PathBuf; 0]);
+    Ok(())
+}
+
+/// A worktree without a claim, whose session claimed only in the worktree of `holder`.
+struct MismatchedWorktree {
+    worktree:          QuietWorktree,
+    holder:            PathBuf,
+    reservation_id:    String,
+    _holder_directory: TempDir,
+}
+
+impl MismatchedWorktree {
+    /// The first call states the refusal, and the second call repeats it and leaves the note.
+    fn new() -> TestResult<Self> {
+        let repository = CONFIGURED_REPOSITORY.instantiate();
+        let (holder_directory, holder) = add_worktree(&repository, "mismatch-holder")?;
+        let claimed = run_berth_with_session(
+            &holder,
+            &["claim", "file:seed.rs", "--json"],
+            QUIET_DRIFT_SESSION,
+        )?;
+        require_success(&claimed, "claim in the holder worktree")?;
+        let payload = bash_payload(repository.path(), QUIET_DRIFT_SESSION);
+        let worktree = QuietWorktree {
+            repository,
+            payload,
+        };
+        let stated = worktree.answer()?;
+        let feedback = hook_feedback(&stated, HookResponseEvent::PostToolUse, "mismatch")?;
+        assert!(
+            feedback
+                .additional_context
+                .contains("session_worktree_mismatch"),
+            "{feedback:?}"
+        );
+        assert_eq!(quiet_notes(worktree.repository.path())?, [] as [PathBuf; 0]);
+        worktree.answer_quietly()?;
+        worktree.quiet_note()?;
+        Ok(Self {
+            worktree,
+            holder,
+            reservation_id: claimed_reservation_id(&claimed)?,
+            _holder_directory: holder_directory,
+        })
+    }
+}
+
+#[test]
+fn a_repeated_worktree_mismatch_stays_quiet_without_a_journal_read() -> TestResult {
+    let mismatched = MismatchedWorktree::new()?;
+    mismatched.worktree.damage_journal()?;
+
+    mismatched.worktree.answer_quietly()
+}
+
+#[test]
+fn a_worktree_mismatch_older_than_five_minutes_leads_to_a_complete_check() -> TestResult {
+    let mismatched = MismatchedWorktree::new()?;
+    mismatched
+        .worktree
+        .move_quiet_note_time(-PAST_NOTE_LIFETIME_SECONDS)?;
+
+    mismatched.worktree.assert_checked_again()
+}
+
+#[test]
+fn a_claim_in_this_worktree_ends_the_note_of_a_mismatch() -> TestResult {
+    let mismatched = MismatchedWorktree::new()?;
+    let claimed = run_berth_with_session(
+        mismatched.worktree.repository.path(),
+        &["claim", "file:here.rs", "--json"],
+        HOLDER_SESSION,
+    )?;
+    require_success(&claimed, "claim in this worktree")?;
+
+    mismatched.worktree.assert_checked_again()
+}
+
+/// The session selects its first reservation again, so the refusal must name another one.
+#[test]
+fn a_new_selection_ends_the_note_of_a_mismatch() -> TestResult {
+    let mismatched = MismatchedWorktree::new()?;
+    let claimed = run_berth_with_session(
+        &mismatched.holder,
+        &["claim", "file:other.rs", "--json"],
+        QUIET_DRIFT_SESSION,
+    )?;
+    require_success(&claimed, "second claim in the holder worktree")?;
+    // The new claim already ends the note, so take a new one before the selection.
+    mismatched.worktree.answer()?;
+    mismatched.worktree.answer_quietly()?;
+    let selected = run_berth_with_session(
+        &mismatched.holder,
+        &[
+            "check",
+            "file:seed.rs",
+            "--reservation",
+            &mismatched.reservation_id,
+            "--json",
+        ],
+        QUIET_DRIFT_SESSION,
+    )?;
+    require_success(&selected, "selection of the first reservation")?;
+
+    mismatched.worktree.assert_checked_again()
+}
+
+/// Git writes the new folder only in the entry of the holder worktree.
+#[test]
+fn a_moved_holder_ends_the_note_of_a_mismatch() -> TestResult {
+    let mismatched = MismatchedWorktree::new()?;
+    let holder = mismatched.holder.to_string_lossy();
+    run_git(
+        mismatched.worktree.repository.path(),
+        &["worktree", "move", &holder, &format!("{holder}-moved")],
+    )?;
+
+    mismatched.worktree.assert_checked_again()
+}
+
+/// No journal record shows this change.
+#[test]
+fn a_change_of_the_session_claims_ends_the_note_of_a_mismatch() -> TestResult {
+    let mismatched = MismatchedWorktree::new()?;
+    fs::remove_file(
+        mismatched
+            .worktree
+            .repository
+            .path()
+            .join(SESSION_MAPPING_PATH),
+    )?;
+
+    mismatched.worktree.assert_checked_again()
+}
+
+/// A check of a held path writes the same session claims into a new file.
+#[test]
+fn a_check_of_a_held_path_keeps_the_note_of_a_mismatch() -> TestResult {
+    let mismatched = MismatchedWorktree::new()?;
+    let session_claims = mismatched
+        .worktree
+        .repository
+        .path()
+        .join(SESSION_MAPPING_PATH);
+    let inode_before = fs::metadata(&session_claims)?.ino();
+    let checked = run_berth_with_session(
+        &mismatched.holder,
+        &["check", "file:seed.rs", "--json"],
+        QUIET_DRIFT_SESSION,
+    )?;
+    require_success(&checked, "check of a held path")?;
+    assert_ne!(fs::metadata(&session_claims)?.ino(), inode_before);
+    mismatched.worktree.damage_journal()?;
+
+    mismatched.worktree.answer_quietly()
+}
+
+#[test]
+fn a_change_of_the_git_path_case_ends_the_quiet_note() -> TestResult {
+    let worktree = QuietWorktree::new()?;
+    let configuration = worktree.repository.path().join(".git/config");
+    let mut text = fs::read_to_string(&configuration)?;
+    text.push_str(if text.to_lowercase().contains("ignorecase = true") {
+        "[core]\n\tignoreCase = false\n"
+    } else {
+        "[core]\n\tignoreCase = true\n"
+    });
+    fs::write(&configuration, text)?;
+
+    worktree.assert_checked_again()
+}
+
+#[test]
+fn a_worktree_mismatch_with_a_foreign_held_file_stays_quiet_without_a_journal_read() -> TestResult {
+    let mismatched = MismatchedWorktree::new()?;
+    let repository = &mismatched.worktree.repository;
+    let (_foreign_directory, foreign) = add_worktree(repository, "mismatch-foreign")?;
+    let claimed = run_berth_with_session(
+        &foreign,
+        &["claim", "file:foreign.rs", "--json"],
+        HOLDER_SESSION,
+    )?;
+    require_success(&claimed, "foreign claim")?;
+    // A holder without work of its own protects nothing.
+    fs::write(foreign.join("foreign.rs"), "// holder\n")?;
+    fs::write(repository.path().join("foreign.rs"), "// foreign\n")?;
+    mismatched.worktree.answer()?;
+
+    assert_repeats_without_a_journal_read(repository.path(), &["foreign.rs"], || {
+        mismatched.worktree.answer()
+    })
+}
+
+/// The changed file stays the same, so only the new journal record ends the note.
+#[test]
+fn a_foreign_claim_of_a_changed_file_ends_the_quiet_note() -> TestResult {
+    let incursion = incursion_after_bash(1)?;
+    let (_foreign_directory, foreign) = add_worktree(&incursion.repository, "late-foreign")?;
+    // A holder without work of its own protects nothing.
+    dirty_source(&foreign, "late.rs")?;
+    fs::write(incursion.straying_root.join("late.rs"), "// caller\n")?;
+    incursion.repeat_until_noted()?;
+    // Drift added the file to the caller's reservation, so the other unit must answer the overlap.
+    let claim = run_berth_with_session(
+        &foreign,
+        &[
+            "claim",
+            "file:late.rs",
+            "--after",
+            &incursion.straying_reservation_id,
+            "--overlap-why",
+            "later change",
+            "--why",
+            "foreign edit",
+            "--json",
+        ],
+        HOLDER_SESSION,
+    )?;
+    require_success(&claim, "later foreign claim")?;
+
+    assert_foreign_files(
+        &incursion.report_another_bash_call()?,
+        &["late.rs", "path-0.rs"],
+    )
+}
+
+/// Another run holds the worktree, so each call must ask for the scope again.
+#[test]
+fn a_refused_second_run_leaves_no_quiet_note() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    claim_seed(root)?;
+    fs::write(root.join("new.rs"), "// second run\n")?;
+    let payload = bash_payload(root, "second-run-session");
+    let answer = || spawn_tool_use_with_run(root, &payload, SECOND_RUN, "post-tool-use");
+    let refused = answer()?;
+    assert_eq!(post_tool_use_stop_verdict(&refused)?, Value::Bool(true));
+    assert!(
+        String::from_utf8_lossy(&refused.stdout).contains("cannot acquire work here"),
+        "{refused:?}"
+    );
+
+    for _ in 0..2 {
+        assert_quiet_post_tool_use(&answer()?)?;
+        assert_eq!(quiet_notes(root)?, [] as [PathBuf; 0]);
+    }
+    Ok(())
+}
+
+/// The next reconciliation must try the repair of the retention ref again.
+#[test]
+fn a_deferred_maintenance_leaves_no_quiet_note() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let (_holder_directory, holder) = add_worktree(&repository, "deferred-holder")?;
+    checkpoint_phase(&holder, &["check", "file:finished.rs", "--json"])?;
+    let retention_ref = fs::read_dir(repository.path().join(".git/refs/cargo-berth/reservations"))?
+        .next()
+        .ok_or_else(|| failure("the checkpoint should have a retention ref"))??
+        .path();
+    fs::remove_file(&retention_ref)?;
+    let lock = retention_ref.with_extension("lock");
+    // The age of a lock from the future is not known, so each notice has the same text.
+    File::create(&lock)?.set_modified(SystemTime::now() + Duration::from_hours(1))?;
+    let payload = bash_payload(&holder, "director.phase-1");
+    let stated = run_post_tool_use(&holder, &payload)?;
+    assert!(
+        String::from_utf8_lossy(&stated.stdout).contains("Retention-ref maintenance deferred:"),
+        "{stated:?}"
+    );
+
+    for _ in 0..2 {
+        assert_quiet_post_tool_use(&run_post_tool_use(&holder, &payload)?)?;
+        assert_eq!(quiet_notes(repository.path())?, [] as [PathBuf; 0]);
+    }
+
+    fs::remove_file(&lock)?;
+    assert_quiet_post_tool_use(&run_post_tool_use(&holder, &payload)?)?;
+    assert!(retention_ref.exists());
+    assert_eq!(quiet_notes(repository.path())?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn a_repeated_alert_stays_quiet_without_a_journal_read() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let worktrees = TempDir::new()?;
+    let (holder, reservation_id) = observed_merge_holder(&repository, worktrees.path())?;
+    drift_after_trunk_removal(&repository, &holder, &reservation_id)?;
+    let payload = bash_payload(&holder, HOLDER_SESSION);
+    let stated = run_post_tool_use(&holder, &payload)?;
+    hook_feedback(&stated, HookResponseEvent::PostToolUse, "standing alert")?;
+
+    assert_repeats_without_a_journal_read(repository.path(), &[], || {
+        run_post_tool_use(&holder, &payload)
+    })
+}
+
+/// A subagent has its own context, so the note of the main agent does not hide the stop from it.
+#[test]
+fn a_repeated_stop_stays_quiet_without_a_journal_read() -> TestResult {
+    let incursion = incursion_after_bash(1)?;
+    commit_foreign_write(&incursion, "commit the foreign write")?;
+    incursion.repeat_until_noted()?;
+    let mut subagent = bash_payload(&incursion.straying_root, INCURSION_SESSION);
+    subagent["agent_id"] = Value::String("repeated-stop-subagent".to_owned());
+    let standing = run_post_tool_use(&incursion.straying_root, &subagent)?;
+    assert_eq!(post_tool_use_stop_verdict(&standing)?, Value::Bool(true));
+    incursion.repeat_until_noted()?;
+
+    assert_repeats_without_a_journal_read(incursion.repository.path(), &[], || {
+        incursion.report_another_bash_call()
+    })
+}
+
+#[test]
+fn a_stated_open_incursion_stays_quiet_without_a_journal_read() -> TestResult {
+    let incursion = incursion_after_bash(1)?;
+    assert_states_an_incursion(&incursion.output)?;
+    incursion.repeat_until_noted()?;
+
+    assert_repeats_without_a_journal_read(incursion.repository.path(), &["path-0.rs"], || {
+        incursion.report_another_bash_call()
+    })
+}
+
+#[test]
+fn a_resolved_incursion_ends_the_quiet_note() -> TestResult {
+    let incursion = incursion_after_bash(1)?;
+    incursion.repeat_until_noted()?;
+    let resolved = run_berth_with_session(
+        &incursion.straying_root,
+        &[
+            "resolve",
+            &incursion.straying_reservation_id,
+            "--every-incursion",
+            "--json",
+        ],
+        INCURSION_SESSION,
+    )?;
+    require_success(&resolved, "bulk incursion answer")?;
+
+    incursion.assert_checked_again()
+}
+
+#[test]
+fn a_release_by_the_other_unit_ends_the_quiet_note() -> TestResult {
+    let incursion = incursion_after_bash(1)?;
+    incursion.repeat_until_noted()?;
+    let incident = incursion
+        .incidents
+        .first()
+        .ok_or_else(|| failure("the Bash call should enter one reservation"))?;
+    let holder = incursion
+        .repository
+        .path()
+        .join(".git/fixture-worktrees/holder-0");
+    fs::remove_file(holder.join("path-0.rs"))?;
+    let released = run_berth_with_session(
+        &holder,
+        &["release", &incident.foreign_reservation_id, "--json"],
+        "incursion-holder-0",
+    )?;
+    require_success(&released, "release by the other unit")?;
+
+    incursion.assert_checked_again()
+}
+
+#[test]
+fn a_new_incident_ends_the_quiet_note() -> TestResult {
+    let incursion = incursion_after_bash(1)?;
+    let (_second_directory, second) = add_worktree(&incursion.repository, "second-holder")?;
+    dirty_source(&second, "second.rs")?;
+    claim_path(&second, "second.rs", HOLDER_SESSION)?;
+    incursion.repeat_until_noted()?;
+    fs::write(incursion.straying_root.join("second.rs"), "// entered\n")?;
+
+    let stated = incursion.report_another_bash_call()?;
+
+    assert_states_an_incursion(&stated)?;
+    assert!(
+        String::from_utf8_lossy(&stated.stdout).contains("second.rs"),
+        "{stated:?}"
+    );
+    assert_foreign_files(&stated, &["path-0.rs", "second.rs"])
 }
 
 #[test]
@@ -3445,7 +4269,8 @@ fn a_bash_write_after_checkpoint_creates_an_exact_path_hold() -> TestResult {
         serde_json::json!([{"kind": "file", "path": plan}])
     );
     assert_eq!(claims[0]["source"]["kind"], "plan_shrink");
-    Ok(())
+    let reread = run_post_tool_use(&holder, &bash_payload(&holder, "next-reader"))?;
+    assert_foreign_files(&reread, &[])
 }
 
 #[test]
@@ -3541,6 +4366,66 @@ fn the_next_phase_check_acquires_a_path_from_a_checkpoint_gap_hold() -> TestResu
         json_output(&existing)?["payload"]["data"]["acquisition"]["reservation_id"],
         phase_id
     );
+    Ok(())
+}
+
+#[test]
+fn explicit_check_updates_the_session_index_when_it_releases_a_plan_hold() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let (_directory, holder) = add_worktree_without_configuration(&repository, "hold-selection")?;
+    checkpoint_phase(&holder, &["check", "file:finished.rs", "--json"])?;
+    let edit = run_pre_tool_use(
+        &holder,
+        &edit_payload(&holder, "README.md", Some("director")),
+    )?;
+    require_success(&edit, "the plan shrink edit")?;
+    let events = journal_events(root)?;
+    let hold = events
+        .iter()
+        .find(|event| event["source"]["kind"] == "plan_shrink")
+        .ok_or_else(|| failure("the edit should create a plan shrink hold"))?;
+    let hold_id = required_string(hold, "/reservation_id", "plan hold")?;
+    let session = "director.phase-2";
+    let first = run_berth_with_session(&holder, &["claim", "file:README.md", "--json"], session)?;
+    require_success(&first, "claim the plan")?;
+    let first_id = claimed_reservation_id(&first)?;
+    let clear = run_berth_with_session(&holder, &["identity", "clear-session", "--json"], session)?;
+    require_success(&clear, "clear the first selection")?;
+    let second = run_berth_with_session(&holder, &["claim", "file:other.rs", "--json"], session)?;
+    require_success(&second, "select the second reservation")?;
+    let second_id = claimed_reservation_id(&second)?;
+    assert_ne!(first_id, second_id);
+    let index = root.join(SESSION_MAPPING_PATH);
+    let before: Value = serde_json::from_slice(&fs::read(&index)?)?;
+    assert_eq!(before["identities"][session]["reservation_id"], second_id);
+    let count = journal_events(root)?.len();
+    let check = run_berth_with_session(
+        &holder,
+        &[
+            "check",
+            "--reservation",
+            &first_id,
+            "file:README.md",
+            "--json",
+        ],
+        session,
+    )?;
+    require_success(&check, "check the held plan")?;
+    let response = json_output(&check)?;
+    assert_eq!(
+        response["payload"]["data"]["acquisition"]["kind"], "already_held",
+        "{response}"
+    );
+    let events = journal_events(root)?;
+    assert!(
+        events[count..]
+            .iter()
+            .any(|event| event["op"] == "release" && event["reservation_id"] == hold_id),
+        "{events:?}"
+    );
+    let after: Value = serde_json::from_slice(&fs::read(&index)?)?;
+    assert_eq!(after["identities"][session]["reservation_id"], first_id);
     Ok(())
 }
 
@@ -3721,7 +4606,7 @@ fn pre_tool_use_adds_a_plan_shrink_to_the_active_markerless_worktree_reservation
         "/payload/data/acquisition/reservation_id",
         "the running phase's check",
     )?;
-    fs::remove_file(root.join(".git/cargo-berth-run-id"))?;
+    fs::remove_file(root.join(RUN_MARKER_PATH))?;
     let before = journal_events(root)?;
 
     let output = run_pre_tool_use(root, &edit_payload(root, plan, Some("director")))?;
@@ -3823,7 +4708,7 @@ fn post_tool_use_under_an_unmapped_session_states_parallel_attribution_once() ->
             .any(|event| event["op"] == "widen" || event["op"] == "claim")
     );
     let repeated = run_post_tool_use(root, &bash_payload(root, "another-reader"))?;
-    assert_hook_output(&repeated, 0, b"", b"")?;
+    assert_quiet_post_tool_use(&repeated)?;
     assert_eq!(journal_events(root)?, events);
     Ok(())
 }
@@ -3835,7 +4720,7 @@ fn post_tool_use_without_an_identified_run_does_not_widen_an_incumbent() -> Test
     let claimed = run_berth_with_session(root, &["claim", "file:seed.rs", "--json"], "phase-15")?;
     require_success(&claimed, "the incumbent reservation")?;
     let incumbent_id = claimed_reservation_id(&claimed)?;
-    fs::remove_file(root.join(".git/cargo-berth-run-id"))?;
+    fs::remove_file(root.join(RUN_MARKER_PATH))?;
     let before = journal_events(root)?;
     begin_bash(root, "unidentified-director")?;
     fs::write(root.join("unheld.rs"), "// unidentified Bash write\n")?;
@@ -3981,7 +4866,12 @@ fn assert_index_lock_defers_first_touch(repository: &Path, holder: &Path) -> Tes
     let payload = bash_payload(holder, WIDENING_SESSION);
     let output = run_post_tool_use(holder, &payload)?;
     require_success(&output, "unsettled index")?;
-    assert!(output.stdout.is_empty(), "{output:?}");
+    assert_quiet_post_tool_use(&output)?;
+    assert!(
+        json_output(&output)?["hookSpecificOutput"]["berth"]
+            .get("foreign_held_files")
+            .is_none()
+    );
     assert_eq!(journal_events(repository)?, before);
 
     fs::remove_file(index_lock)?;
@@ -4118,16 +5008,7 @@ fn the_holders_post_tool_use_states_its_unavailable_merge_protection() -> TestRe
     let repository = CONFIGURED_REPOSITORY.instantiate();
     let worktrees = TempDir::new()?;
     let (holder, reservation_id) = observed_merge_holder(&repository, worktrees.path())?;
-    run_git(
-        repository.path(),
-        &["update-ref", "-d", &format!("refs/heads/{TRUNK_BRANCH}")],
-    )?;
-    let unavailable = run_berth_with_session(
-        &holder,
-        &["drift", "--reservation", &reservation_id, "--json"],
-        HOLDER_SESSION,
-    )?;
-    require_success(&unavailable, "drift with an unavailable trunk")?;
+    let unavailable = drift_after_trunk_removal(&repository, &holder, &reservation_id)?;
     let protection_line =
         retained_merge_protection_line(&json_output(&unavailable)?, &reservation_id)?;
 
@@ -4160,7 +5041,8 @@ fn post_tool_use_states_each_line_once_to_each_reader() -> TestResult {
     subagent["agent_id"] = Value::String("unreadable-subagent".to_owned());
     let stated = |payload: &Value| -> TestResult<Vec<String>> {
         let output = run_post_tool_use(repository.path(), payload)?;
-        if output.stdout.is_empty() {
+        if json_output(&output)?.get("systemMessage").is_none() {
+            assert_quiet_post_tool_use(&output)?;
             return Ok(Vec::new());
         }
         let feedback = hook_feedback(&output, HookResponseEvent::PostToolUse, "told once")?;
@@ -4201,20 +5083,34 @@ fn post_tool_use_states_each_line_once_to_each_reader() -> TestResult {
 #[test]
 fn post_tool_use_stays_silent_when_the_ledger_lock_is_held() -> TestResult {
     let repository = UNBORN_REPOSITORY.instantiate();
-    let competing_lock = File::options()
-        .read(true)
-        .write(true)
-        .open(repository.path().join(MUTATION_LOCK_PATH))?;
-    competing_lock
-        .try_lock()
-        .map_err(|_| failure("the competing mutation lock should start free"))?;
+    let competing_lock = hold_mutation_lock(repository.path())?;
     let output = run_contended_hook(
         repository.path(),
         "post-tool-use",
         &bash_payload(repository.path(), QUIET_DRIFT_SESSION),
     )?;
     drop(competing_lock);
-    assert_hook_output(&output, 0, b"", b"")
+    assert_quiet_post_tool_use(&output)?;
+    assert_foreign_files_unavailable(&output)
+}
+
+/// Remove the trunk branch, then let the holder's drift keep its last merge protection.
+fn drift_after_trunk_removal(
+    repository: &TempDir,
+    holder: &Path,
+    reservation_id: &str,
+) -> TestResult<Output> {
+    run_git(
+        repository.path(),
+        &["update-ref", "-d", &format!("refs/heads/{TRUNK_BRANCH}")],
+    )?;
+    let unavailable = run_berth_with_session(
+        holder,
+        &["drift", "--reservation", reservation_id, "--json"],
+        HOLDER_SESSION,
+    )?;
+    require_success(&unavailable, "drift with an unavailable trunk")?;
+    Ok(unavailable)
 }
 
 /// Claim uncommitted work in a new holder worktree and observe its merge extent once.
@@ -4289,6 +5185,7 @@ fn post_tool_use_states_the_incursion_resolve_instruction() -> TestResult {
 #[test]
 fn post_tool_use_states_its_stop_verdict_as_a_field() -> TestResult {
     let incursion = incursion_after_bash(1)?;
+    assert_foreign_files(&incursion.output, &["path-0.rs"])?;
     assert_eq!(
         post_tool_use_stop_verdict(&incursion.output)?,
         Value::Bool(true),
@@ -4303,11 +5200,13 @@ fn post_tool_use_states_its_stop_verdict_as_a_field() -> TestResult {
     )?;
     require_success(&claimed, "verdict widening claim")?;
     begin_bash(repository.path(), WIDENING_SESSION)?;
+    fs::write(repository.path().join("seed.rs"), "// own file\n")?;
     fs::write(repository.path().join("widened.rs"), "// widened\n")?;
     let widening = run_post_tool_use(
         repository.path(),
         &bash_payload(repository.path(), WIDENING_SESSION),
     )?;
+    assert_foreign_files(&widening, &[])?;
     assert_eq!(
         post_tool_use_stop_verdict(&widening)?,
         Value::Bool(false),
@@ -4356,6 +5255,72 @@ fn post_tool_use_states_the_replay_failure_route() -> TestResult {
 fn post_tool_use_states_its_coordination_identity_recovery() -> TestResult {
     let repository = CONFIGURED_REPOSITORY.instantiate();
     assert_post_tool_use_foreign_session_recovery(&repository)
+}
+
+/// The refusal stops the comparison, so the hook reads the status of the current folder itself.
+#[test]
+fn a_refused_bash_call_names_the_changed_files_without_a_local_claim() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let session = "mismatch-files-session";
+    let holder = run_berth_with_session(
+        repository.path(),
+        &["claim", "file:held.rs", "--run", FIRST_RUN, "--json"],
+        session,
+    )?;
+    require_success(&holder, "claim in the other folder")?;
+    let (_foreign_directory, foreign_root) = add_worktree(&repository, "foreign-holder")?;
+    let foreign = run_berth_with_session(
+        &foreign_root,
+        &["claim", "file:foreign.rs", "--run", SECOND_RUN, "--json"],
+        "foreign-holder-session",
+    )?;
+    require_success(&foreign, "claim of a different unit")?;
+    let (_issuing_directory, issuing_root) = add_worktree(&repository, "issuing")?;
+    let local = run_berth_with_session(
+        &issuing_root,
+        &["claim", "file:local.rs", "--run", SECOND_RUN, "--json"],
+        "local-holder-session",
+    )?;
+    require_success(&local, "claim of a different session in this folder")?;
+    let payload = bash_payload(&issuing_root, session);
+    let folder = fs::canonicalize(&issuing_root)?;
+    let notice = |output: &Output| -> TestResult<String> {
+        let feedback = hook_feedback(output, HookResponseEvent::PostToolUse, "changed files")?;
+        Ok(feedback.additional_context)
+    };
+
+    let clean = notice(&run_post_tool_use(&issuing_root, &payload)?)?;
+    assert!(clean.ends_with("No state changed."), "{clean}");
+
+    fs::write(foreign_root.join("foreign.rs"), "")?;
+    for path in ["local.rs", "new.rs", "foreign.rs", "held.rs"] {
+        fs::write(issuing_root.join(path), "")?;
+    }
+    let changed = run_post_tool_use(&issuing_root, &payload)?;
+    assert_eq!(
+        notice(&changed)?,
+        format!(
+            "No active claim in {} covers these changed files: \"foreign.rs\", \"held.rs\", \"new.rs\".",
+            folder.display()
+        )
+    );
+    assert_foreign_files(&changed, &["foreign.rs", "local.rs"])?;
+
+    let repeated = run_post_tool_use(&issuing_root, &payload)?;
+    assert_quiet_post_tool_use(&repeated)?;
+    assert_foreign_files(&repeated, &["foreign.rs", "local.rs"])?;
+
+    for path in ["foreign.rs", "held.rs"] {
+        fs::remove_file(issuing_root.join(path))?;
+    }
+    assert_eq!(
+        notice(&run_post_tool_use(&issuing_root, &payload)?)?,
+        format!(
+            "No active claim in {} covers this changed file: \"new.rs\".",
+            folder.display()
+        )
+    );
+    Ok(())
 }
 
 #[test]
@@ -4547,7 +5512,29 @@ fn post_tool_use_on_an_unconfigured_repository_says_nothing() -> TestResult {
         &bash_payload(repository.path(), UNCONFIGURED_DRIFT_SESSION),
     )?;
 
-    assert_hook_output(&output, 0, b"", b"")
+    assert_foreign_files_unavailable(&output)?;
+    assert_quiet_post_tool_use(&output)?;
+
+    let configured = INITIALIZED_REPOSITORY.instantiate();
+    let root = configured.path();
+    let claim = run_berth_with_session(root, &["claim", "held.rs", "--json"], HOLDER_SESSION)?;
+    require_success(&claim, "claim before removing the configuration")?;
+    let config = root.join(CONFIGURATION_PATH);
+    let saved = fs::read(&config)?;
+    fs::remove_file(&config)?;
+    let unchecked = run_post_tool_use(root, &bash_payload(root, UNCONFIGURED_DRIFT_SESSION))?;
+    assert_quiet_post_tool_use(&unchecked)?;
+    assert_foreign_files_unavailable(&unchecked)?;
+    fs::write(config, saved)?;
+    let ledger = root.join(".git/cargo-berth");
+    fs::rename(&ledger, root.join(".git/saved-ledger"))?;
+    let payload = bash_payload(root, UNCONFIGURED_DRIFT_SESSION);
+    let absent = run_post_tool_use(root, &payload)?;
+    assert_foreign_files(&absent, &[])?;
+    symlink("missing-ledger", ledger)?;
+    let broken = run_post_tool_use(root, &payload)?;
+    require_success(&broken, "broken ledger link")?;
+    assert_foreign_files_unavailable(&broken)
 }
 
 /// Check the summary and detail of each `PostToolUse` refusal.
@@ -4742,13 +5729,7 @@ fn session_start_states_the_unreadable_ledger_presentation() -> TestResult {
 #[test]
 fn session_start_states_the_ledger_contention_presentation() -> TestResult {
     let repository = INITIALIZED_REPOSITORY.instantiate();
-    let competing_lock = File::options()
-        .read(true)
-        .write(true)
-        .open(repository.path().join(MUTATION_LOCK_PATH))?;
-    competing_lock
-        .try_lock()
-        .map_err(|_| failure("the competing mutation lock should start free"))?;
+    let competing_lock = hold_mutation_lock(repository.path())?;
 
     let output = run_contended_hook(
         repository.path(),
@@ -5080,7 +6061,7 @@ fn post_commit_judges_a_completed_peer_merge_after_a_cached_clean_check() -> Tes
     let trial = PendingPeerOperation::new(&PeerOperationSetup::Merge)?;
     let subject_id = trial.claim_subject()?;
     begin_bash(&trial.subject_root, INCURSION_SESSION)?;
-    assert_hook_output(&trial.check()?, 0, b"", b"")?;
+    assert_quiet_post_tool_use(&trial.check()?)?;
     let before = journal_events(trial.repository.path())?;
     begin_bash(&trial.subject_root, INCURSION_SESSION)?;
     trial.start_trial_merge()?;
@@ -5241,7 +6222,7 @@ impl PendingPeerOperation {
     }
 
     fn assert_silent_without_edit_records(&self, before: &[Value]) -> TestResult {
-        assert_hook_output(&self.check()?, 0, b"", b"")?;
+        assert_quiet_post_tool_use(&self.check()?)?;
         let events = journal_events(self.repository.path())?;
         let edit_records = events[before.len()..]
             .iter()
@@ -5717,8 +6698,8 @@ impl CoveredBranchHook {
             )?,
             "target session claim",
         )?;
-        // The hook confirms incidents with a board read. Keep this session's work
-        // active so that read cannot release it and resolve its newly recorded incident.
+        // The hook confirms incidents with a second reconciliation. Keep this session's work
+        // active so that it cannot release the work and resolve its newly recorded incident.
         fs::write(
             self.repository.root().join("own.rs"),
             "ongoing target work\n",
@@ -6098,7 +7079,7 @@ fn assert_bash_read(root: &Path, ledger_root: &Path) -> TestResult {
     require_success(&output, "Bash read")?;
     assert_only_merge_observations(ledger_root, before.len())?;
     assert_eq!(fs::read(ledger_root.join(SESSION_MAPPING_PATH))?, mappings);
-    assert!(output.stdout.is_empty(), "{output:?}");
+    assert_quiet_post_tool_use(&output)?;
     Ok(())
 }
 
@@ -6181,6 +7162,291 @@ fn bash_read_with_an_old_drift_fingerprint_preserves_dirty_work() -> TestResult 
     fs::write(root.join("other.rs"), "existing edit")?;
     begin_bash(root, HOLDER_SESSION)?;
     assert_bash_read(root, root)
+}
+
+#[test]
+fn post_tool_use_reports_foreign_files_in_the_unselected_worktree() -> TestResult {
+    let repository = INITIALIZED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let (payload, _worktrees) = write_in_the_unselected_worktree(&repository)?;
+    let output = run_post_tool_use(root, &payload)?;
+    require_success(&output, "Bash write in the unselected worktree")?;
+    assert_foreign_files(&output, &["held.rs"])?;
+    fs::write(root.join(".git/worktrees/selected/index"), "broken index")?;
+    let unreadable = run_post_tool_use(root, &payload)?;
+    require_success(
+        &unreadable,
+        "read the session's own claim with a broken index",
+    )?;
+    assert_foreign_files(&unreadable, &["held.rs"])
+}
+
+/// Write a foreign file, a file that the same session holds in the worktree `selected`, and a
+/// local file. Return the payload of that Bash call and the two linked worktrees.
+fn write_in_the_unselected_worktree(repository: &TempDir) -> TestResult<(Value, [TempDir; 2])> {
+    let root = repository.path();
+    let (directory, other) = add_worktree(repository, "selected")?;
+    let session = "shared-key";
+    let local = run_berth_with_session(
+        root,
+        &["claim", "local.rs", "--run", FIRST_RUN, "--json"],
+        session,
+    )?;
+    require_success(&local, "local claim")?;
+    let clear = run_berth_with_session(root, &["identity", "clear-session", "--json"], session)?;
+    require_success(&clear, "clear the selection")?;
+    dirty_source(&other, "elsewhere.rs")?;
+    let selected = run_berth_with_session(
+        &other,
+        &["claim", "elsewhere.rs", "--run", SECOND_RUN, "--json"],
+        session,
+    )?;
+    require_success(&selected, "selected claim")?;
+    let (foreign_directory, foreign) = add_worktree(repository, "another-unit")?;
+    dirty_source(&foreign, "held.rs")?;
+    let claim = run_berth_with_session(&foreign, &["claim", "held.rs", "--json"], HOLDER_SESSION)?;
+    require_success(&claim, "foreign claim")?;
+    let payload = begin_bash(root, session)?;
+    fs::write(root.join("held.rs"), "foreign work")?;
+    fs::write(root.join("elsewhere.rs"), "foreign work")?;
+    fs::write(root.join("local.rs"), "own work")?;
+    Ok((payload, [directory, foreign_directory]))
+}
+
+#[test]
+fn post_tool_use_checks_foreign_files_without_a_mapping_or_marker() -> TestResult {
+    let repository = INITIALIZED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let claim = run_berth_with_session(
+        root,
+        &["claim", "own.rs", "--run", FIRST_RUN, "--json"],
+        HOLDER_SESSION,
+    )?;
+    require_success(&claim, "local claim")?;
+    let clear = run_berth_with_session(
+        root,
+        &["identity", "clear-session", "--json"],
+        HOLDER_SESSION,
+    )?;
+    require_success(&clear, "clear the selection")?;
+    fs::remove_file(root.join(RUN_MARKER_PATH))?;
+    dirty_source(root, "own.rs")?;
+    let own = run_post_tool_use(root, &bash_payload(root, HOLDER_SESSION))?;
+    let other = run_post_tool_use(root, &bash_payload(root, "other-key"))?;
+    assert_foreign_files(&other, &["own.rs"])?;
+    assert_foreign_files(&own, &[])?;
+
+    fs::remove_file(root.join(SESSION_MAPPING_PATH))?;
+    assert_foreign_files(
+        &run_post_tool_use(root, &bash_payload(root, HOLDER_SESSION))?,
+        &[],
+    )?;
+    assert_foreign_files(
+        &run_post_tool_use(root, &bash_payload(root, "other-key"))?,
+        &["own.rs"],
+    )?;
+
+    let checkout = CONFIGURED_REPOSITORY.instantiate();
+    let trunk = checkout.path();
+    let (_directory, holder) = add_worktree_without_configuration(&checkout, "checkpoint-owner")?;
+    checkpoint_phase(&holder, &["check", "file:finished.rs", "--json"])?;
+    dirty_source(trunk, "finished.rs")?;
+    let owner = run_post_tool_use(trunk, &bash_payload(trunk, "director.phase-1"))?;
+    let stranger = run_post_tool_use(trunk, &bash_payload(trunk, "other-key"))?;
+    assert_foreign_files(&owner, &[])?;
+    assert_foreign_files(&stranger, &["finished.rs"])
+}
+
+#[test]
+fn post_tool_use_lists_foreign_files_even_with_local_protection() -> TestResult {
+    let repository = INITIALIZED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let (_directory, holder) = add_worktree(&repository, "peer")?;
+    let local = run_berth_with_session(root, &["claim", "shared.rs", "--json"], "local")?;
+    require_success(&local, "local claim")?;
+    let foreign =
+        run_berth_with_session(&holder, &["claim", "shared.rs", "--json"], HOLDER_SESSION)?;
+    require_success(&foreign, "peer claim before the local edit")?;
+    dirty_source(&holder, "shared.rs")?;
+    let payload = begin_bash(root, "local")?;
+    dirty_source(root, "shared.rs")?;
+    let output = run_post_tool_use(root, &payload)?;
+    assert_foreign_files(&output, &["shared.rs"])
+}
+
+#[test]
+fn post_tool_use_lists_foreign_files_from_this_calls_reconciliation() -> TestResult {
+    let repository = INITIALIZED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let (_directory, holder) = add_worktree(&repository, "peer")?;
+    let foreign =
+        run_berth_with_session(&holder, &["claim", "incoming.rs", "--json"], HOLDER_SESSION)?;
+    require_success(&foreign, "peer claim")?;
+    let local = run_berth_with_session(root, &["claim", "seed.rs", "--json"], "reader")?;
+    require_success(&local, "local claim")?;
+    let payload = begin_bash(root, "reader")?;
+    dirty_source(&holder, "incoming.rs")?;
+    fs::write(root.join("incoming.rs"), "local edit")?;
+    let output = run_post_tool_use(root, &payload)?;
+    assert_eq!(
+        json_output(&output)?["hookSpecificOutput"]["berth"]["stop"],
+        true
+    );
+    assert_foreign_files(&output, &["incoming.rs"])
+}
+
+#[test]
+fn post_tool_use_omits_foreign_files_until_the_holder_folder_is_readable() -> TestResult {
+    let repository = INITIALIZED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let (_directory, holder) = add_worktree(&repository, "peer")?;
+    let foreign =
+        run_berth_with_session(&holder, &["claim", "incoming.rs", "--json"], HOLDER_SESSION)?;
+    require_success(&foreign, "peer claim")?;
+    dirty_source(&holder, "incoming.rs")?;
+    let local = run_berth_with_session(root, &["claim", "seed.rs", "--json"], "reader")?;
+    require_success(&local, "local claim")?;
+    let payload = begin_bash(root, "reader")?;
+    let index = root.join(".git/worktrees/peer/index");
+    let saved = fs::read(&index)?;
+    fs::write(&index, "broken index")?;
+    dirty_source(root, "seed.rs")?;
+    let disjoint = run_post_tool_use(root, &payload)?;
+    require_success(&disjoint, "read a disjoint path")?;
+    assert_foreign_files_unavailable(&disjoint)?;
+
+    fs::write(root.join("incoming.rs"), "local edit")?;
+    let overlap = run_post_tool_use(root, &payload)?;
+    require_success(&overlap, "read a retained path")?;
+    assert_foreign_files_unavailable(&overlap)?;
+    let response = json_output(&overlap)?;
+    assert_eq!(
+        response["hookSpecificOutput"]["berth"]["stop"], true,
+        "{response}"
+    );
+    assert_eq!(
+        response["systemMessage"],
+        "cargo-berth detected drift that requires an immediate stop."
+    );
+    let detail = &response["hookSpecificOutput"]["additionalContext"];
+    assert!(
+        detail
+            .as_str()
+            .is_some_and(|message| message.contains("entered incoming.rs")),
+        "{response}"
+    );
+
+    fs::write(&index, saved)?;
+    assert_foreign_files(&run_post_tool_use(root, &payload)?, &["incoming.rs"])?;
+    fs::remove_dir_all(&holder)?;
+    assert_foreign_files(&run_post_tool_use(root, &payload)?, &["incoming.rs"])
+}
+
+#[test]
+fn post_tool_use_omits_foreign_files_when_containment_fails() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let (_holder_directory, holder) = add_worktree(&repository, "holder")?;
+    let claim =
+        run_berth_with_session(&holder, &["claim", "foreign.rs", "--json"], HOLDER_SESSION)?;
+    require_success(&claim, "foreign claim")?;
+    commit_fixture_file(&holder, "foreign.rs")?;
+    let (_directory, acting) = add_worktree(&repository, "acting")?;
+    GIT.run_without_hooks(&acting, ["checkout", "--orphan", "unrelated"]);
+    commit_fixture_file(&acting, "local.rs")?;
+    let payload = begin_bash(&acting, "reader")?;
+    dirty_source(&acting, "foreign.rs")?;
+    let output = run_post_tool_use(&acting, &payload)?;
+    require_success(&output, "unrelated histories")?;
+    assert_quiet_post_tool_use(&output)?;
+    assert_foreign_files_unavailable(&output)
+}
+
+#[test]
+fn foreign_comparison_failures_keep_the_drift_stop_for_a_new_write() -> TestResult {
+    enum FailedComparison {
+        Holder,
+        Target,
+    }
+    for failure in [FailedComparison::Holder, FailedComparison::Target] {
+        let repository = CONFIGURED_REPOSITORY.instantiate();
+        let (_holder_directory, holder) = add_worktree(&repository, "holder")?;
+        let claim =
+            run_berth_with_session(&holder, &["claim", "foreign.rs", "--json"], HOLDER_SESSION)?;
+        require_success(&claim, "foreign claim")?;
+        commit_fixture_file(&holder, "foreign.rs")?;
+        let (_directory, acting) = add_worktree(&repository, "acting")?;
+        GIT.run_without_hooks(&acting, ["checkout", "--orphan", "unrelated"]);
+        commit_fixture_file(&acting, "local.rs")?;
+        if matches!(failure, FailedComparison::Target) {
+            GIT.run_without_hooks(&acting, ["checkout", "acting"]);
+        }
+        GIT.run_without_hooks(&acting, ["branch", "integration", "HEAD"]);
+        let local = run_berth_with_session(
+            &acting,
+            &["claim", "seed.rs", "--target", "integration", "--json"],
+            "reader",
+        )?;
+        require_success(&local, "local claim")?;
+        let payload = begin_bash(&acting, "reader")?;
+        if matches!(failure, FailedComparison::Target) {
+            GIT.run_without_hooks(&acting, ["branch", "-f", "integration", "unrelated"]);
+        }
+        dirty_source(&acting, "foreign.rs")?;
+        let output = run_post_tool_use(&acting, &payload)?;
+        require_success(&output, "Bash write during a failed comparison")?;
+        assert_foreign_files_unavailable(&output)?;
+        let response = json_output(&output)?;
+        assert_eq!(
+            response["hookSpecificOutput"]["berth"]["stop"], true,
+            "{response}"
+        );
+        assert_eq!(
+            response["systemMessage"],
+            "cargo-berth detected drift that requires an immediate stop."
+        );
+        let detail = &response["hookSpecificOutput"]["additionalContext"];
+        assert!(
+            detail
+                .as_str()
+                .is_some_and(|message| message.contains("entered foreign.rs")),
+            "{response}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn post_tool_use_reports_foreign_files_without_a_local_reservation() -> TestResult {
+    let repository = INITIALIZED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let worktrees = TempDir::new()?;
+    let holder = worktrees.path().join("holder");
+    hook_repository::add_named_worktree(root, "holder", &holder)?;
+    dirty_source(&holder, "held.rs")?;
+    let claim = run_berth_with_session(
+        &holder,
+        &["claim", "file:held.rs", "--json"],
+        HOLDER_SESSION,
+    )?;
+    require_success(&claim, "foreign claim")?;
+    let fresh = worktrees.path().join("fresh");
+    hook_repository::add_named_worktree(root, "fresh", &fresh)?;
+    fs::write(fresh.join("held.rs"), "foreign")?;
+    let unseen = run_post_tool_use(&fresh, &bash_payload(&fresh, "fresh-reader"))?;
+    assert_quiet_post_tool_use(&unseen)?;
+    assert_foreign_files(&unseen, &["held.rs"])?;
+    let payload = begin_bash(root, "reader")?;
+    fs::write(root.join("held.rs"), "foreign")?;
+    fs::write(root.join("free.rs"), "free")?;
+    let first = run_post_tool_use(root, &payload)?;
+    require_success(&first, "first Bash write")?;
+    let feedback = hook_feedback(&first, HookResponseEvent::PostToolUse, "first Bash write")?;
+    assert!(feedback.additional_context.contains("free.rs"), "{first:?}");
+    assert_foreign_files(&first, &["held.rs"])?;
+    fs::write(root.join("free.rs"), "another write")?;
+    let repeated = run_post_tool_use(root, &payload)?;
+    assert_quiet_post_tool_use(&repeated)?;
+    assert_foreign_files(&repeated, &["held.rs"])
 }
 
 #[test]
@@ -6418,7 +7684,7 @@ fn assert_unchanged_bash_ledger(root: &Path, payload: &Value) -> TestResult {
         assert_only_merge_observations(root, start)?;
     }
     assert_eq!(fs::read(root.join(SESSION_MAPPING_PATH)).ok(), mappings);
-    assert!(output.stdout.is_empty(), "{output:?}");
+    assert_quiet_post_tool_use(&output)?;
     Ok(())
 }
 
@@ -6650,13 +7916,13 @@ fn review_1_head_advances_while_first_touch_waits_for_the_lock() -> TestResult {
     let ready = UdpSocket::bind("127.0.0.1:0")?;
     ready.set_read_timeout(Some(SCHEDULING_ALLOWANCE))?;
     // Let the marker sweep and reconciliation finish before blocking the claim.
-    let call =
+    let mut call =
         PausedHookCall::spawn_with_signal(root, &payload, "post-tool-use", "claim", Some(&ready))?;
     let mut message = [0; 6];
     let count = ready.recv(&mut message)?;
     assert_eq!(&message[..count], b"pause\n");
     holder.lock()?;
-    fs::write(&call.continue_path, b"continue\n")?;
+    call.pause_pipe.resume()?;
     ready.recv(&mut message)?;
     assert!(bash_fingerprint(root)?["files"]["incoming.rs"].is_object());
     GIT.run_without_hooks(root, ["update-ref", "HEAD", "incoming"]);
@@ -7037,13 +8303,13 @@ fn review3_1_blocked_incoming_path_after_head_advances() -> TestResult {
         .open(root.join(MUTATION_LOCK_PATH))?;
     let ready = UdpSocket::bind("127.0.0.1:0")?;
     ready.set_read_timeout(Some(SCHEDULING_ALLOWANCE))?;
-    let call =
+    let mut call =
         PausedHookCall::spawn_with_signal(root, &payload, "post-tool-use", "claim", Some(&ready))?;
     let mut message = [0; 6];
     let count = ready.recv(&mut message)?;
     assert_eq!(&message[..count], b"pause\n");
     lock.lock()?;
-    fs::write(&call.continue_path, b"continue\n")?;
+    call.pause_pipe.resume()?;
     ready.recv(&mut message)?;
     run_git(root, &["symbolic-ref", "HEAD", "refs/heads/incoming"])?;
     assert_eq!(git_revision(root, "HEAD")?, git_revision(root, "incoming")?);
@@ -7274,7 +8540,17 @@ fn table_review3_11_ledger_read_failure_discards_the_observation() -> TestResult
     let output = run_post_tool_use(root, &payload)?;
     fs::write(path, original)?;
     require_success(&output, "unreadable journal")?;
-    assert!(!output.stdout.is_empty(), "{output:?}");
+    let feedback = hook_feedback(
+        &output,
+        HookResponseEvent::PostToolUse,
+        "unreadable journal",
+    )?;
+    assert!(
+        feedback
+            .additional_context
+            .contains("cargo-berth drift failed. journal replay failed:"),
+        "{feedback:?}"
+    );
     assert_discarded_baseline(root)?;
     // The first successful call after the failure uses the original drift comparison.
     require_success(&run_post_tool_use(root, &payload)?, "writer retry")?;
@@ -7688,6 +8964,8 @@ fn baseline_unrepresentable_path_at_init() -> TestResult {
             .any(|entry| entry == path.as_bytes())
     );
     require_success(&run_berth(root, &["init", "--json"])?, "initialize ledger")?;
+    let output = run_post_tool_use(root, &bash_payload(root, "index-reader"))?;
+    assert_foreign_files_unavailable(&output)?;
     run_git(root, &["read-tree", "HEAD"])?;
     assert!(!root.join(".git/cargo-berth-bash.json").exists());
     assert_first_bash_claim(root, root)
@@ -7852,7 +9130,7 @@ fn first_clean_bash_call_saves_a_baseline_with_or_without_a_reservation() -> Tes
         let before = journal_events(root)?;
         let output = run_post_tool_use(root, &bash_payload(root, HOLDER_SESSION))?;
         require_success(&output, "first clean Bash call")?;
-        assert!(output.stdout.is_empty(), "{output:?}");
+        assert_quiet_post_tool_use(&output)?;
         assert_only_merge_observations(root, before.len())?;
         assert_eq!(bash_fingerprint(root)?["files"], serde_json::json!({}));
     }
@@ -7877,7 +9155,1295 @@ fn bash_metadata_changes_do_not_report_a_write() -> TestResult {
         let payload = bash_payload(root, WIDENING_SESSION);
         let output = spawn_tool_use_with_run(root, &payload, SECOND_RUN, "post-tool-use")?;
         assert_no_reported_incursion(root, &output)?;
-        assert!(output.stdout.is_empty(), "{output:?}");
+        assert_quiet_post_tool_use(&output)?;
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// The small state of a Bash call, compared with the complete state
+// ---------------------------------------------------------------------------
+
+/// Store a checkpoint of the current journal. A Bash call then loads the small state.
+fn save_state(repository_root: &Path) -> TestResult {
+    let initialized = run_berth(repository_root, &["init", "--json"])?;
+    require_success(&initialized, "save the state")?;
+    assert!(repository_root.join(REPLAY_CHECKPOINT_PATH).is_file());
+    Ok(())
+}
+
+/// What the first answer of [`answer_from_both_states`] reads.
+#[derive(Clone, Copy)]
+enum FirstAnswer {
+    /// The small state alone. The complete state cannot be read.
+    SmallStateAlone,
+    /// The small state, and then the complete state, which this answer needs by design.
+    SmallThenCompleteState,
+}
+
+/// Make the complete state unreadable. A replay can use neither the first journal record nor the
+/// maintenance part of the checkpoint.
+fn leave_only_the_small_state(repository_root: &Path) -> TestResult {
+    damage_the_maintenance_part(repository_root)?;
+    File::options()
+        .write(true)
+        .open(repository_root.join(JOURNAL_PATH))?
+        .write_all(b"x")?;
+    Ok(())
+}
+
+/// Damage the checkpoint part that only a complete load reads.
+fn damage_the_maintenance_part(repository_root: &Path) -> TestResult {
+    replace_in_saved_state(
+        repository_root,
+        "\"finished_history\"",
+        "\"finished_histori\"",
+    )
+}
+
+/// Make one key of the saved state unreadable. Its length stays, so the header stays correct.
+fn replace_in_saved_state(repository_root: &Path, key: &str, unreadable_key: &str) -> TestResult {
+    let checkpoint_path = repository_root.join(REPLAY_CHECKPOINT_PATH);
+    let checkpoint = fs::read_to_string(&checkpoint_path)?;
+    let unreadable = checkpoint.replace(key, unreadable_key);
+    assert_ne!(checkpoint, unreadable);
+    fs::write(checkpoint_path, unreadable)?;
+    Ok(())
+}
+
+/// Answer one Bash call in `root` from the state that `first_answer` names. Then restore Git and
+/// the ledger, remove the checkpoint, and answer the same call from the complete state.
+///
+/// Require equal answers and equal new journal records, and return the first answer.
+fn answer_from_both_states(
+    repository_root: &Path,
+    root: &Path,
+    payload: &Value,
+    first_answer: FirstAnswer,
+) -> TestResult<Output> {
+    let git_directory = repository_root.join(".git");
+    let journal_path = repository_root.join(JOURNAL_PATH);
+    let saved = DirectorySnapshot::capture(&git_directory);
+    let before = fs::read_to_string(&journal_path)?;
+    let answer = || -> TestResult<(Output, [String; 3])> {
+        let output = run_post_tool_use(root, payload)?;
+        require_success(&output, "Bash hook")?;
+        let journal = fs::read_to_string(&journal_path)?;
+        // The first byte differs after `leave_only_the_small_state`.
+        let appended = journal
+            .get(1..)
+            .zip(before.get(1..))
+            .and_then(|(journal, before)| journal.strip_prefix(before))
+            .ok_or_else(|| failure("the hook should only append to the journal"))?;
+        let compared = [
+            str::from_utf8(&output.stdout)?,
+            str::from_utf8(&output.stderr)?,
+            appended,
+        ]
+        .map(|text| with_new_values_replaced(text, &before));
+        Ok((output, compared))
+    };
+
+    if matches!(first_answer, FirstAnswer::SmallStateAlone) {
+        leave_only_the_small_state(repository_root)?;
+    }
+    let (small, from_small_state) = answer()?;
+    saved.restore(&git_directory);
+    fs::remove_file(repository_root.join(REPLAY_CHECKPOINT_PATH))?;
+    let (_, from_complete_state) = answer()?;
+    assert_eq!(from_small_state, from_complete_state);
+    Ok(small)
+}
+
+/// `text` without the values that differ between two runs: each timestamp, and each identifier
+/// that `before` does not hold. An identifier becomes its order of appearance.
+fn with_new_values_replaced(text: &str, before: &str) -> String {
+    let is_separator =
+        |character: char| !(character.is_ascii_alphanumeric() || "-:.".contains(character));
+    let mut new_identifiers = Vec::new();
+    text.split_inclusive(is_separator)
+        .map(|token| {
+            let value = token
+                .trim_end_matches(is_separator)
+                .trim_matches(['.', ':']);
+            if value.len() == "2026-01-01T00:00:00.000Z".len()
+                && value.ends_with('Z')
+                && value.contains('T')
+            {
+                return token.replace(value, "{time}");
+            }
+            // A value can follow a name, as in `reservation:<id>`.
+            let value = value.rsplit(':').next().unwrap_or(value);
+            if Uuid::parse_str(value).is_err() || before.contains(value) {
+                return token.to_owned();
+            }
+            let position = new_identifiers
+                .iter()
+                .position(|identifier| *identifier == value)
+                .unwrap_or_else(|| {
+                    new_identifiers.push(value);
+                    new_identifiers.len() - 1
+                });
+            token.replace(value, &format!("{{new {position}}}"))
+        })
+        .collect()
+}
+
+/// Claim `path` in `root` for `session`.
+fn claim_path(root: &Path, path: &str, session: &str) -> TestResult<String> {
+    let claimed =
+        run_berth_with_session(root, &["claim", &format!("file:{path}"), "--json"], session)?;
+    require_success(&claimed, "claim")?;
+    claimed_reservation_id(&claimed)
+}
+
+/// The small state leaves the settled work of the other worktree in the checkpoint. This call
+/// succeeds although neither the journal nor the maintenance part can be replayed.
+#[test]
+fn a_bash_call_reads_only_the_small_state() -> TestResult {
+    let repository = REWRITTEN_TRUNK_LOST_EVIDENCE.instantiate();
+    let root = repository.path();
+    claim_path(root, "seed.rs", QUIET_DRIFT_SESSION)?;
+    let payload = begin_bash(root, QUIET_DRIFT_SESSION)?;
+    save_state(root)?;
+    leave_only_the_small_state(root)?;
+
+    fs::write(root.join("seed.rs"), "own work")?;
+    let output = run_post_tool_use(root, &payload)?;
+    assert_quiet_post_tool_use(&output)?;
+    assert_foreign_files(&output, &[])
+}
+
+#[test]
+fn the_small_state_finds_foreign_files_and_the_sessions_own_claims() -> TestResult {
+    let repository = REWRITTEN_TRUNK_LOST_EVIDENCE.instantiate();
+    let root = repository.path();
+    let (payload, _worktrees) = write_in_the_unselected_worktree(&repository)?;
+    save_state(root)?;
+    let output = answer_from_both_states(root, root, &payload, FirstAnswer::SmallStateAlone)?;
+    assert_foreign_files(&output, &["held.rs"])
+}
+
+/// Drift does not end the merged run of another worktree. The check of the current incursions ends
+/// it from the small state.
+#[test]
+fn the_small_state_ends_a_merged_run_while_it_states_an_incursion() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let (_merged_directory, merged) = add_worktree(&repository, "merged")?;
+    let merged_id = claim_path(&merged, "incoming.rs", EVIDENCE_SESSION)?;
+    commit_fixture_file(&merged, "incoming.rs")?;
+    let (_foreign_directory, foreign) = add_worktree(&repository, "foreign")?;
+    dirty_source(&foreign, "held.rs")?;
+    claim_path(&foreign, "held.rs", HOLDER_SESSION)?;
+    claim_path(root, "seed.rs", QUIET_DRIFT_SESSION)?;
+    let payload = begin_bash(root, QUIET_DRIFT_SESSION)?;
+    save_state(root)?;
+    let releases = operation_count(root, "release")?;
+    GIT.run_without_hooks(root, ["merge", "--quiet", "--ff-only", "merged"]);
+    fs::write(root.join("seed.rs"), "own work")?;
+    fs::write(root.join("held.rs"), "stray work")?;
+
+    let output = answer_from_both_states(root, root, &payload, FirstAnswer::SmallStateAlone)?;
+    assert_states_an_incursion(&output)?;
+    let ended = journal_events(root)?
+        .into_iter()
+        .filter(|event| event["op"] == "release")
+        .skip(releases)
+        .map(|event| event["reservation_id"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(ended, [Value::String(merged_id)]);
+    Ok(())
+}
+
+/// The board cannot replay a permit that was used before it was issued. The hook does not read the
+/// permits, so it still states the incursion, and the board still names its fault.
+#[test]
+fn a_bash_call_states_an_incursion_when_only_the_board_has_a_fault() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let (_foreign_directory, foreign) = add_worktree(&repository, "foreign")?;
+    dirty_source(&foreign, "held.rs")?;
+    claim_path(&foreign, "held.rs", HOLDER_SESSION)?;
+    let own = claim_path(root, "seed.rs", QUIET_DRIFT_SESSION)?;
+    append_operation(
+        root,
+        serde_json::json!({
+            "op": "consume_forced_integration_permit",
+            "permit_id": UNKNOWN_PERMIT_ID,
+            "reservation_id": own,
+        }),
+    )?;
+    let payload = begin_bash(root, QUIET_DRIFT_SESSION)?;
+    fs::write(root.join("held.rs"), "stray work")?;
+
+    let output = run_post_tool_use(root, &payload)?;
+    require_success(&output, "Bash hook")?;
+    assert_states_an_incursion(&output)?;
+    let board = run_berth(root, &["board", "--json"])?;
+    assert!(!board.status.success(), "{board:?}");
+    assert!(
+        json_output(&board)?["message"]
+            .as_str()
+            .is_some_and(|message| message.contains(&format!(
+                "forced-integration permit {UNKNOWN_PERMIT_ID} was consumed before it was issued"
+            ))),
+        "{board:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn the_small_state_reports_an_unreadable_holder_worktree() -> TestResult {
+    let repository = REWRITTEN_TRUNK_LOST_EVIDENCE.instantiate();
+    let root = repository.path();
+    let (_directory, holder) = add_worktree(&repository, "peer")?;
+    claim_path(&holder, "incoming.rs", HOLDER_SESSION)?;
+    dirty_source(&holder, "incoming.rs")?;
+    claim_path(root, "seed.rs", "reader")?;
+    let payload = begin_bash(root, "reader")?;
+    save_state(root)?;
+    fs::write(root.join(".git/worktrees/peer/index"), "broken index")?;
+    dirty_source(root, "seed.rs")?;
+    let output = answer_from_both_states(root, root, &payload, FirstAnswer::SmallStateAlone)?;
+    assert_foreign_files_unavailable(&output)
+}
+
+/// A sibling claim of the same session reads the answered incidents of the abandoned claim.
+#[test]
+fn the_small_state_keeps_an_incursion_answered_after_its_claim_is_abandoned() -> TestResult {
+    let repository = INCURSION_ANSWERED_LOST_EVIDENCE.instantiate();
+    let root = repository.path();
+    let straying_root = root.join(".git/fixture-worktrees/straying");
+    let events = journal_events(root)?;
+    let straying = events
+        .iter()
+        .find(|event| event["op"] == "claim" && event["scopes"][0]["path"] == "straying.rs")
+        .ok_or_else(|| failure("the fixture should claim straying.rs"))?;
+    let straying_id = required_string(straying, "/reservation_id", "straying claim")?;
+    claim_path(&straying_root, "sibling.rs", INCURSION_SESSION)?;
+    let abandoned = run_berth_with_session(
+        &straying_root,
+        &[
+            "resolve",
+            straying_id,
+            "--abandon",
+            "--why",
+            "the sibling claim continues",
+            "--json",
+        ],
+        INCURSION_SESSION,
+    )?;
+    require_success(&abandoned, "abandon the straying claim")?;
+    let payload = begin_bash(&straying_root, INCURSION_SESSION)?;
+    save_state(root)?;
+    dirty_source(&straying_root, "sibling.rs")?;
+    answer_from_both_states(root, &straying_root, &payload, FirstAnswer::SmallStateAlone)?;
+    Ok(())
+}
+
+#[test]
+fn the_small_state_answers_an_open_incursion_whose_file_is_gone() -> TestResult {
+    let repository = REWRITTEN_TRUNK_LOST_EVIDENCE.instantiate();
+    let root = repository.path();
+    let (_directory, holder) = add_worktree(&repository, "peer")?;
+    dirty_source(&holder, "held.rs")?;
+    claim_path(&holder, "held.rs", HOLDER_SESSION)?;
+    claim_path(root, "seed.rs", "reader")?;
+    let payload = begin_bash(root, "reader")?;
+    fs::write(root.join("held.rs"), "foreign work")?;
+    let entered = run_post_tool_use(root, &payload)?;
+    assert_eq!(
+        json_output(&entered)?["hookSpecificOutput"]["berth"]["stop"],
+        true
+    );
+    fs::remove_file(root.join("held.rs"))?;
+    save_state(root)?;
+    answer_from_both_states(root, root, &payload, FirstAnswer::SmallStateAlone)?;
+    Ok(())
+}
+
+/// The session of this call still selects its own settled reservation.
+#[test]
+fn the_small_state_reports_lost_evidence_of_its_own_settled_work() -> TestResult {
+    let repository = REWRITTEN_TRUNK_LOST_EVIDENCE.instantiate();
+    let root = repository.path();
+    let integrated_root = root.join(".git/fixture-worktrees/integrated");
+    save_state(root)?;
+    let output = answer_from_both_states(
+        root,
+        &integrated_root,
+        &bash_payload(&integrated_root, EVIDENCE_SESSION),
+        FirstAnswer::SmallStateAlone,
+    )?;
+    let feedback = hook_feedback(&output, HookResponseEvent::PostToolUse, "lost evidence")?;
+    assert_eq!(feedback.system_message, LOST_EVIDENCE_POST_TOOL_USE_SUMMARY);
+    Ok(())
+}
+
+#[test]
+fn the_small_state_claims_a_first_write() -> TestResult {
+    let repository = REWRITTEN_TRUNK_LOST_EVIDENCE.instantiate();
+    let root = repository.path();
+    let payload = begin_bash(root, "writer")?;
+    save_state(root)?;
+    let claims = operation_count(root, "claim")?;
+    fs::write(root.join("free.rs"), "first write")?;
+    // The claim opens the ledger again and validates against the complete state.
+    answer_from_both_states(root, root, &payload, FirstAnswer::SmallThenCompleteState)?;
+    assert_eq!(operation_count(root, "claim")?, claims + 1);
+    Ok(())
+}
+
+#[test]
+fn the_small_state_widens_a_claim_over_a_new_write() -> TestResult {
+    let repository = REWRITTEN_TRUNK_LOST_EVIDENCE.instantiate();
+    let root = repository.path();
+    claim_path(root, "seed.rs", "writer")?;
+    let payload = begin_bash(root, "writer")?;
+    save_state(root)?;
+    let widens = operation_count(root, "widen")?;
+    fs::write(root.join("free.rs"), "new write")?;
+    answer_from_both_states(root, root, &payload, FirstAnswer::SmallStateAlone)?;
+    assert_eq!(operation_count(root, "widen")?, widens + 1);
+    Ok(())
+}
+
+#[test]
+fn the_small_state_records_a_pending_bypass() -> TestResult {
+    let repository = REWRITTEN_TRUNK_LOST_EVIDENCE.instantiate();
+    let root = repository.path();
+    claim_path(root, "seed.rs", "writer")?;
+    let payload = begin_bash(root, "writer")?;
+    save_state(root)?;
+    write_pending_bypass(root)?;
+    fs::write(root.join("seed.rs"), "own work")?;
+    // An older record of the complete state can already hold the import.
+    answer_from_both_states(root, root, &payload, FirstAnswer::SmallThenCompleteState)?;
+    assert_eq!(operation_count(root, "bypass")?, 1);
+    Ok(())
+}
+
+/// Write a pending bypass marker. The next drift call imports it as one journal record.
+fn write_pending_bypass(root: &Path) -> TestResult {
+    let marker = serde_json::json!({
+        "cause": {"kind": "environment_override", "bypassed_merge": "model-recovery"},
+        "occurrence_time": {"status": "unavailable"},
+    });
+    fs::write(
+        root.join(".git/cargo-berth-pending-bypass-01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a99.json"),
+        format!("{marker}\n"),
+    )?;
+    Ok(())
+}
+
+/// The import of the marker makes drift observe this call again with the released history. The
+/// second observation must still see the file that the call wrote.
+#[test]
+fn a_second_observation_keeps_the_write_of_a_held_file() -> TestResult {
+    let (output, widens) = answer_with_a_second_observation("held.rs")?;
+    assert_eq!(post_tool_use_stop_verdict(&output)?, Value::Bool(true));
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("INCURSION: reservation"), "{output:?}");
+    assert_eq!(widens, 0);
+    Ok(())
+}
+
+#[test]
+fn a_second_observation_keeps_the_write_of_a_free_file() -> TestResult {
+    let (output, widens) = answer_with_a_second_observation("free.rs")?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("cargo-berth added free.rs"), "{output:?}");
+    assert_eq!(widens, 1);
+    Ok(())
+}
+
+/// Answer a Bash call that wrote `path` while a bypass marker was pending. Another worktree holds
+/// `held.rs`. Return the answer and the number of widenings that the call recorded.
+fn answer_with_a_second_observation(path: &str) -> TestResult<(Output, usize)> {
+    let repository = REWRITTEN_TRUNK_LOST_EVIDENCE.instantiate();
+    let root = repository.path();
+    let (_worktrees, peer) = add_worktree(&repository, "peer")?;
+    fs::write(peer.join("held.rs"), "peer work")?;
+    claim_path(&peer, "held.rs", HOLDER_SESSION)?;
+    claim_path(root, "seed.rs", QUIET_DRIFT_SESSION)?;
+    let payload = begin_bash(root, QUIET_DRIFT_SESSION)?;
+    save_state(root)?;
+    let widens = operation_count(root, "widen")?;
+    write_pending_bypass(root)?;
+    fs::write(root.join(path), "new write")?;
+    let output = run_post_tool_use(root, &payload)?;
+    assert_eq!(operation_count(root, "bypass")?, 1);
+    Ok((output, operation_count(root, "widen")? - widens))
+}
+
+/// Only the recorded HEAD keeps the commit of this released work after its branch is gone. The
+/// small state does not hold the work, so a Bash call in another worktree must not remove it.
+#[test]
+fn the_small_state_keeps_the_recorded_head_of_unloaded_work() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let worktrees = TempDir::new()?;
+    let holder = worktrees.path().join("holder");
+    add_named_worktree(&repository, "holder", &holder)?;
+    commit_fixture_file(&holder, "incoming.rs")?;
+    let tip = git_revision(&holder, "HEAD")?;
+    let subject = claim_path(&holder, "incoming.rs", HOLDER_SESSION)?;
+    run_git(
+        root,
+        &["worktree", "remove", "--force", &holder.to_string_lossy()],
+    )?;
+    let kept = run_berth(
+        root,
+        &[
+            "release",
+            &subject,
+            "--keep-work",
+            "--why",
+            "continue later",
+            "--json",
+        ],
+    )?;
+    require_success(&kept, "release and keep the work")?;
+    let release = journal_events(root)?
+        .into_iter()
+        .find(|event| event["op"] == "release" && event["reservation_id"] == subject)
+        .ok_or_else(|| failure("the journal should hold the kept release"))?;
+    assert_eq!(release["kept_work"], serde_json::json!({"kind": "unknown"}));
+
+    claim_path(root, "seed.rs", "reader")?;
+    let payload = begin_bash(root, "reader")?;
+    save_state(root)?;
+    let recorded_head = format!("refs/cargo-berth/heads/{subject}/{tip}");
+    assert_eq!(git_revision(root, &recorded_head)?, tip);
+
+    fs::write(root.join("seed.rs"), "own work")?;
+    assert_quiet_post_tool_use(&run_post_tool_use(root, &payload)?)?;
+    assert_eq!(git_revision(root, &recorded_head)?, tip);
+
+    // This call appends a record, so it compares the references with the new state.
+    let widens = operation_count(root, "widen")?;
+    fs::write(root.join("free.rs"), "new write")?;
+    let widened = run_post_tool_use(root, &payload)?;
+    require_success(&widened, "the call that widens the claim")?;
+    assert_eq!(operation_count(root, "widen")?, widens + 1);
+    assert_eq!(git_revision(root, &recorded_head)?, tip);
+    Ok(())
+}
+
+/// The number of journal records of one operation.
+fn operation_count(root: &Path, operation: &str) -> TestResult<usize> {
+    Ok(journal_events(root)?
+        .iter()
+        .filter(|event| event["op"] == operation)
+        .count())
+}
+
+// ---------------------------------------------------------------------------
+// Alerts of a Bash call whose subject is in another worktree
+// ---------------------------------------------------------------------------
+
+/// Require a board alert of `kind` that names `reservation_id`.
+fn assert_board_alert(root: &Path, kind: &str, reservation_id: &str) -> TestResult {
+    let board = run_berth(root, &["board", "--json"])?;
+    require_success(&board, "board")?;
+    let board = json_output(&board)?;
+    let alerts = required_array(&board, "/payload/data/alerts/entries", "board")?;
+    assert!(
+        alerts
+            .iter()
+            .any(|alert| alert["kind"] == kind && alert.to_string().contains(reservation_id)),
+        "{board}"
+    );
+    Ok(())
+}
+
+/// Claim `path` in `root` for `session`, with the branch `integration` as its target.
+fn claim_for_integration(root: &Path, path: &str, session: &str) -> TestResult<String> {
+    let claimed = run_berth_with_session(
+        root,
+        &["claim", path, "--target", "integration", "--json"],
+        session,
+    )?;
+    require_success(&claimed, "claim for the integration branch")?;
+    claimed_reservation_id(&claimed)
+}
+
+#[test]
+fn the_small_state_agrees_on_a_missing_target_of_another_worktree() -> TestResult {
+    let repository = REWRITTEN_TRUNK_LOST_EVIDENCE.instantiate();
+    let root = repository.path();
+    let (_directory, peer) = add_worktree(&repository, "peer")?;
+    GIT.run_without_hooks(root, ["branch", "integration", TRUNK_BRANCH]);
+    let subject = claim_for_integration(&peer, "incoming.rs", HOLDER_SESSION)?;
+    commit_fixture_file(&peer, "incoming.rs")?;
+    claim_path(root, "seed.rs", "reader")?;
+    let payload = begin_bash(root, "reader")?;
+    save_state(root)?;
+    GIT.run_without_hooks(root, ["update-ref", "-d", "refs/heads/integration"]);
+
+    answer_from_both_states(root, root, &payload, FirstAnswer::SmallStateAlone)?;
+    assert_board_alert(root, "target_missing", &subject)
+}
+
+/// Both worktrees wait for the target, so the reader's alert also names the other reservation.
+#[test]
+fn the_small_state_reports_an_uncovered_target_of_two_worktrees() -> TestResult {
+    let repository = REWRITTEN_TRUNK_LOST_EVIDENCE.instantiate();
+    let root = repository.path();
+    let (_directory, peer) = add_worktree(&repository, "peer")?;
+    GIT.run_without_hooks(root, ["branch", "integration", TRUNK_BRANCH]);
+    let subject = claim_for_integration(&peer, "incoming.rs", HOLDER_SESSION)?;
+    let own = claim_for_integration(root, "seed.rs", "reader")?;
+    save_state(root)?;
+
+    // `begin_bash` runs this hook, which gives each reader an alert one time only.
+    let payload = bash_payload(root, "reader");
+    let output = answer_from_both_states(root, root, &payload, FirstAnswer::SmallStateAlone)?;
+    let feedback = hook_feedback(&output, HookResponseEvent::PostToolUse, "uncovered target")?;
+    for reservation_id in [&own, &subject] {
+        assert!(
+            feedback.additional_context.contains(reservation_id),
+            "{feedback:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn the_small_state_agrees_on_an_unavailable_merge_extent_of_another_worktree() -> TestResult {
+    let repository = REWRITTEN_TRUNK_LOST_EVIDENCE.instantiate();
+    let root = repository.path();
+    let worktrees = TempDir::new()?;
+    let (holder, subject) = observed_merge_holder(&repository, worktrees.path())?;
+    let (_directory, reader) = add_worktree(&repository, "reader")?;
+    claim_path(&reader, "seed.rs", "reader")?;
+    let payload = begin_bash(&reader, "reader")?;
+    save_state(root)?;
+    run_git(
+        root,
+        &["update-ref", "-d", &format!("refs/heads/{TRUNK_BRANCH}")],
+    )?;
+
+    answer_from_both_states(root, &reader, &payload, FirstAnswer::SmallStateAlone)?;
+    let drift = run_berth_with_session(
+        &holder,
+        &["drift", "--reservation", &subject, "--json"],
+        HOLDER_SESSION,
+    )?;
+    require_success(&drift, "drift with an unavailable trunk")?;
+    retained_merge_protection_line(&json_output(&drift)?, &subject)?;
+    Ok(())
+}
+
+/// Whether unfinished work in the reader's worktree waits for the released work.
+#[derive(Clone, Copy)]
+enum LostWorkSuccessor {
+    Absent,
+    Active,
+}
+
+/// Released work that left trunk after the last reconciliation, so no record states the loss.
+struct UnrecordedLoss {
+    repository: TempDir,
+    _worktrees: TempDir,
+    holder:     PathBuf,
+    reader:     PathBuf,
+    /// The Bash call that `reader` began before the loss.
+    payload:    Value,
+    subject:    String,
+}
+
+impl UnrecordedLoss {
+    fn new(successor: LostWorkSuccessor) -> TestResult<Self> {
+        let repository = CONFIGURED_REPOSITORY.instantiate();
+        let root = repository.path();
+        let worktrees = TempDir::new()?;
+        let [holder, reader] = ["holder", "reader"].map(|name| worktrees.path().join(name));
+        add_named_worktree(&repository, "holder", &holder)?;
+        add_named_worktree(&repository, "reader", &reader)?;
+        let trunk_before = git_revision(root, TRUNK_BRANCH)?;
+        commit_fixture_file(&holder, "incoming.rs")?;
+        let subject = claim_path(&holder, "incoming.rs", HOLDER_SESSION)?;
+        let release = ["release", subject.as_str(), "--json"];
+        require_success(&run_berth(&holder, &release)?, "release")?;
+        match successor {
+            LostWorkSuccessor::Absent => {
+                claim_path(&reader, "seed.rs", "reader")?;
+            },
+            LostWorkSuccessor::Active => {
+                let claimed = run_berth_with_session(
+                    &reader,
+                    &[
+                        "claim",
+                        "file:incoming.rs",
+                        "--after",
+                        &subject,
+                        "--overlap-why",
+                        "this work continues the released work",
+                        "--json",
+                    ],
+                    "reader",
+                )?;
+                require_success(&claimed, "successor claim")?;
+            },
+        }
+        GIT.run_without_hooks(root, ["merge", "--quiet", "--no-ff", "--no-edit", "holder"]);
+        require_success(&run_berth(root, &["board", "--json"])?, "settle")?;
+        let settled = run_berth(root, &release)?;
+        require_success(&settled, "read the settled release")?;
+        assert_eq!(
+            json_output(&settled)?["payload"]["data"]["status"],
+            "already_settled"
+        );
+        let payload = begin_bash(&reader, "reader")?;
+        save_state(root)?;
+        GIT.run_without_hooks(root, ["reset", "--hard", "--quiet", &trunk_before]);
+        commit_fixture_file(root, "rewritten.rs")?;
+        Ok(Self {
+            repository,
+            _worktrees: worktrees,
+            holder,
+            reader,
+            payload,
+            subject,
+        })
+    }
+
+    /// Answer the reader's Bash call, and return the number of evidence records that it adds.
+    fn records_of_reader_call(&self) -> TestResult<usize> {
+        let root = self.repository.path();
+        let evidence_records = || -> TestResult<usize> {
+            Ok(journal_events(root)?
+                .iter()
+                .filter(|event| {
+                    event["op"] == "evidence_revalidated" && event["reservation_id"] == self.subject
+                })
+                .count())
+        };
+        let before = evidence_records()?;
+        answer_from_both_states(
+            root,
+            &self.reader,
+            &self.payload,
+            FirstAnswer::SmallStateAlone,
+        )?;
+        Ok(evidence_records()? - before)
+    }
+}
+
+/// A Bash call leaves released work of another worktree to its holder, in both states.
+#[test]
+fn the_small_state_leaves_lost_evidence_to_its_holder() -> TestResult {
+    let loss = UnrecordedLoss::new(LostWorkSuccessor::Absent)?;
+    assert_eq!(loss.records_of_reader_call()?, 0);
+    Ok(())
+}
+
+/// The first call that finds the loss records it, and the next call of the holder gives the alert.
+#[test]
+fn the_small_state_records_lost_evidence_that_live_work_depends_on() -> TestResult {
+    let loss = UnrecordedLoss::new(LostWorkSuccessor::Active)?;
+    assert_eq!(loss.records_of_reader_call()?, 1);
+
+    let root = loss.repository.path();
+    save_state(root)?;
+    let payload = bash_payload(&loss.holder, HOLDER_SESSION);
+    let output =
+        answer_from_both_states(root, &loss.holder, &payload, FirstAnswer::SmallStateAlone)?;
+    let feedback = hook_feedback(&output, HookResponseEvent::PostToolUse, "lost evidence")?;
+    assert_eq!(feedback.system_message, LOST_EVIDENCE_POST_TOOL_USE_SUMMARY);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// A hook while another process rebuilds the saved state
+// ---------------------------------------------------------------------------
+
+/// A claimed worktree with a large journal and no checkpoint, as an update leaves it.
+struct UnsavedState {
+    repository: TempDir,
+    payload:    Value,
+}
+
+impl UnsavedState {
+    fn new() -> TestResult<Self> {
+        let repository = CONFIGURED_REPOSITORY.instantiate();
+        let root = repository.path();
+        let reservation_id = claim_path(root, "seed.rs", QUIET_DRIFT_SESSION)?;
+        fs::write(root.join("seed.rs"), "// first\n")?;
+        let payload = begin_bash(root, QUIET_DRIFT_SESSION)?;
+        append_renewals(root, &reservation_id)?;
+        // The board publishes the projection of the longer journal, and saves the state.
+        require_success(&run_berth(root, &["board", "--json"])?, "read the board")?;
+        fs::remove_file(root.join(REPLAY_CHECKPOINT_PATH))?;
+        Ok(Self {
+            repository,
+            payload,
+        })
+    }
+
+    /// Hold the lock that a process holds while it replays the journal from its start.
+    fn hold_rebuild_lock(&self) -> TestResult<File> {
+        let journal = File::open(self.repository.path().join(JOURNAL_PATH))?;
+        journal.try_lock()?;
+        Ok(journal)
+    }
+
+    /// Hold the lock that a process holds while it prepares the ledger for a new program version.
+    fn hold_update_lock(&self) -> TestResult<File> {
+        let root = self.repository.path();
+        fs::write(root.join(ENGINE_VERSION_PATH), "previous")?;
+        let directory = File::open(root.join(".git/cargo-berth"))?;
+        directory.try_lock()?;
+        Ok(directory)
+    }
+
+    /// Enter the claimed file of another worktree, write each of `own_files`, and start `command`
+    /// as the hook of the Bash call. The returned lock stops the check of the current incursions
+    /// after drift recorded them.
+    fn start_stray_call(
+        &self,
+        mut command: Command,
+        own_files: &[&str],
+    ) -> TestResult<(TempDir, TestProcessGroup, File)> {
+        let root = self.repository.path();
+        let (worktrees, foreign) = add_worktree(&self.repository, "foreign")?;
+        fs::write(foreign.join("README.md"), "foreign work")?;
+        claim_path(&foreign, "README.md", HOLDER_SESSION)?;
+        save_state(root)?;
+        fs::write(root.join("README.md"), "stray work")?;
+        for path in own_files {
+            fs::write(root.join(path), "new write")?;
+        }
+
+        // Drift loads the ledger before it waits for the mutation lock, and it keeps that state.
+        // The check of the current incursions is the next load.
+        let mutation = File::options()
+            .read(true)
+            .write(true)
+            .open(root.join(MUTATION_LOCK_PATH))?;
+        mutation.try_lock()?;
+        let ready = UdpSocket::bind("127.0.0.1:0")?;
+        ready.set_read_timeout(Some(SCHEDULING_ALLOWANCE))?;
+        command.env(
+            MUTATION_LOCK_READY_SOCKET_ENVIRONMENT,
+            ready.local_addr()?.to_string(),
+        );
+        let hook = spawn_hook(command, root, "post-tool-use", &self.payload)?;
+        ready.recv(&mut [0; 6])?;
+        fs::remove_file(root.join(REPLAY_CHECKPOINT_PATH))?;
+        let rebuild = self.hold_rebuild_lock()?;
+        drop(mutation);
+        Ok((worktrees, hook, rebuild))
+    }
+
+    /// The contents of each file in which a hook records what it checked.
+    fn recorded_state(&self) -> TestResult<BTreeMap<PathBuf, Vec<u8>>> {
+        let git_directory = self.repository.path().join(".git");
+        let mut files = BTreeMap::new();
+        for directory in [git_directory.join("cargo-berth"), git_directory] {
+            for entry in fs::read_dir(directory)? {
+                let path = entry?.path();
+                if path.is_file() {
+                    files.insert(path.clone(), fs::read(path)?);
+                }
+            }
+        }
+        Ok(files)
+    }
+}
+
+/// Append renewals of `reservation_id` until the journal needs a saved state.
+fn append_renewals(root: &Path, reservation_id: &str) -> TestResult {
+    let path = root.join(JOURNAL_PATH);
+    let mut journal = fs::read_to_string(&path)?;
+    let last = journal
+        .lines()
+        .last()
+        .ok_or_else(|| failure("the journal should hold a record"))?;
+    let mut record: Value = serde_json::from_str(last)?;
+    let mut generation = record["projection_generation"]
+        .as_u64()
+        .ok_or_else(|| failure("the last record should carry a generation"))?;
+    record = serde_json::json!({
+        "schema_version": record["schema_version"],
+        "actor": record["actor"],
+        "at": record["at"],
+        "op": "renew",
+        "reservation_id": reservation_id,
+    });
+    while journal.len() < LARGE_JOURNAL_BYTES {
+        generation += 1;
+        record["event_id"] = Value::String(Uuid::now_v7().to_string());
+        record["projection_generation"] = generation.into();
+        journal.push_str(&record.to_string());
+        journal.push('\n');
+    }
+    fs::write(path, journal)?;
+    Ok(())
+}
+
+#[test]
+fn a_bash_call_during_a_rebuild_ends_and_records_nothing() -> TestResult {
+    let state = UnsavedState::new()?;
+    let root = state.repository.path();
+    let before = state.recorded_state()?;
+    let rebuild = state.hold_rebuild_lock()?;
+    let unchecked = run_post_tool_use(root, &state.payload)?;
+    assert_hook_output(&unchecked, 0, b"", b"")?;
+    assert_eq!(state.recorded_state()?, before);
+
+    drop(rebuild);
+    let checked = run_post_tool_use(root, &state.payload)?;
+    assert_quiet_post_tool_use(&checked)?;
+    assert_foreign_files(&checked, &[])?;
+    assert!(root.join(REPLAY_CHECKPOINT_PATH).is_file());
+    Ok(())
+}
+
+#[test]
+fn an_edit_is_refused_when_a_rebuild_outlasts_the_wait() -> TestResult {
+    let state = UnsavedState::new()?;
+    let root = state.repository.path();
+    let payload = edit_payload(root, "seed.rs", Some(QUIET_DRIFT_SESSION));
+    let before = state.recorded_state()?;
+    let rebuild = state.hold_rebuild_lock()?;
+    let refused = spawn_limited_hook(root, "pre-tool-use", &payload)?.wait_with_output()?;
+    assert_hook_output(&refused, 2, b"", SAVED_STATE_PREPARATION_REFUSAL)?;
+    assert_eq!(state.recorded_state()?, before);
+
+    drop(rebuild);
+    let allowed = run_pre_tool_use(root, &payload)?;
+    require_success(&allowed, "the edit after the rebuild")
+}
+
+#[test]
+fn an_edit_is_refused_when_a_rebuild_starts_after_the_first_check() -> TestResult {
+    let state = UnsavedState::new()?;
+    let root = state.repository.path();
+    save_state(root)?;
+    let payload = edit_payload(root, "seed.rs", Some(QUIET_DRIFT_SESSION));
+    let hook = PausedHook::spawn(root, "pre-tool-use", &payload)?;
+    fs::remove_file(root.join(REPLAY_CHECKPOINT_PATH))?;
+    let rebuild = state.hold_rebuild_lock()?;
+    let before = state.recorded_state()?;
+    let refused = hook.finish()?;
+    assert_hook_output(&refused, 2, b"", SAVED_STATE_PREPARATION_REFUSAL)?;
+    assert_eq!(state.recorded_state()?, before);
+
+    drop(rebuild);
+    let allowed = run_pre_tool_use(root, &payload)?;
+    require_success(&allowed, "the edit after the rebuild")
+}
+
+#[test]
+fn a_bash_call_ends_when_a_rebuild_starts_after_the_first_check() -> TestResult {
+    let state = UnsavedState::new()?;
+    let root = state.repository.path();
+    save_state(root)?;
+    fs::write(root.join("seed.rs"), "// second\n")?;
+    let hook = PausedHook::spawn(root, "post-tool-use", &state.payload)?;
+    fs::remove_file(root.join(REPLAY_CHECKPOINT_PATH))?;
+    let rebuild = state.hold_rebuild_lock()?;
+    // The stopped call discards its baseline in `.git`, so that the next call checks each file.
+    let ledger_files = || -> TestResult<BTreeMap<PathBuf, Vec<u8>>> {
+        let mut files = state.recorded_state()?;
+        files.retain(|path, _| path.starts_with(root.join(".git/cargo-berth")));
+        Ok(files)
+    };
+    let before = ledger_files()?;
+    let unchecked = hook.finish()?;
+    assert_hook_output(&unchecked, 0, b"", b"")?;
+    assert_eq!(ledger_files()?, before);
+
+    drop(rebuild);
+    let checked = run_post_tool_use(root, &state.payload)?;
+    assert_quiet_post_tool_use(&checked)?;
+    assert_foreign_files(&checked, &[])
+}
+
+/// The preparation reads only the header of the saved state. Drift then cannot read the small
+/// state, and another process holds the lock that the replay from the start needs.
+#[test]
+fn a_bash_call_ends_when_drift_cannot_load_the_state() -> TestResult {
+    let state = UnsavedState::new()?;
+    let root = state.repository.path();
+    save_state(root)?;
+    replace_in_saved_state(root, "\"record_count\"", "\"record_counx\"")?;
+    fs::write(root.join("seed.rs"), "// second\n")?;
+    let journal = fs::read(root.join(JOURNAL_PATH))?;
+    let rebuild = state.hold_rebuild_lock()?;
+    let unchecked = run_post_tool_use(root, &state.payload)?;
+    assert_hook_output(&unchecked, 0, b"", b"")?;
+    assert_eq!(fs::read(root.join(JOURNAL_PATH))?, journal);
+
+    drop(rebuild);
+    let checked = run_post_tool_use(root, &state.payload)?;
+    assert_quiet_post_tool_use(&checked)?;
+    assert_foreign_files(&checked, &[])
+}
+
+/// Drift records the incursion and its baseline, and then the hook cannot read the ledger again.
+#[test]
+fn a_bash_call_states_an_incursion_after_a_stopped_incursion_check() -> TestResult {
+    let unfinished = answer_with_a_stopped_incursion_check(&[])?;
+    let feedback = hook_feedback(
+        &unfinished,
+        HookResponseEvent::PostToolUse,
+        "the unfinished check",
+    )?;
+    assert_eq!(feedback.system_message, UNFINISHED_CHECK_SUMMARY);
+    Ok(())
+}
+
+/// The next call does not find the widening again, so the call that recorded it must state it.
+#[test]
+fn a_bash_call_states_a_widening_before_a_stopped_incursion_check() -> TestResult {
+    let widened = answer_with_a_stopped_incursion_check(&["free.rs"])?;
+    let text = String::from_utf8_lossy(&widened.stdout);
+    assert!(text.contains("cargo-berth added free.rs"), "{widened:?}");
+    assert!(text.contains(UNFINISHED_CHECK_SUMMARY), "{widened:?}");
+    assert!(!text.contains(INCURSION_STATEMENT), "{widened:?}");
+    Ok(())
+}
+
+/// Enter the claimed file of another worktree, write each of `own_files`, and stop the check of the
+/// current incursions. Return that answer, and require that the next call states the incursion.
+fn answer_with_a_stopped_incursion_check(own_files: &[&str]) -> TestResult<Output> {
+    let state = UnsavedState::new()?;
+    let root = state.repository.path();
+    let mut command = berth_command(BERTH_EXECUTABLE);
+    command.env(SAVED_STATE_HOOK_WAIT_ENVIRONMENT, "20");
+    let (_worktrees, hook, rebuild) = state.start_stray_call(command, own_files)?;
+    let answer = hook.wait_with_output()?;
+    assert_eq!(operation_count(root, "incursion")?, 1);
+
+    drop(rebuild);
+    assert_states_an_incursion(&run_post_tool_use(root, &state.payload)?)?;
+    assert_eq!(operation_count(root, "incursion")?, 1);
+    Ok(answer)
+}
+
+/// The load of the incursion check waits for the rebuild lock. The journal is damaged during that
+/// wait, so only this check fails.
+#[test]
+fn a_bash_call_states_a_widening_and_a_stop_after_a_failed_incursion_check() -> TestResult {
+    let state = UnsavedState::new()?;
+    let root = state.repository.path();
+    let (_worktrees, hook, rebuild) =
+        state.start_stray_call(berth_command(BERTH_EXECUTABLE), &["free.rs"])?;
+    wait_for_recorded_drift(root)?;
+    let journal_path = root.join(JOURNAL_PATH);
+    let journal = fs::read(&journal_path)?;
+    damage_journal(root)?;
+    drop(rebuild);
+    let failed = hook.wait_with_output()?;
+
+    assert_eq!(post_tool_use_stop_verdict(&failed)?, Value::Bool(true));
+    let text = String::from_utf8_lossy(&failed.stdout);
+    assert!(text.contains("cargo-berth added free.rs"), "{failed:?}");
+    assert!(
+        text.contains("could not verify the live incursion state"),
+        "{failed:?}"
+    );
+    assert!(!text.contains(INCURSION_STATEMENT), "{failed:?}");
+    assert_eq!(quiet_notes(root)?, [] as [PathBuf; 0]);
+
+    fs::write(&journal_path, journal)?;
+    assert_states_an_incursion(&run_post_tool_use(root, &state.payload)?)
+}
+
+/// Wait until drift recorded the incursion and the widening of a stray call.
+fn wait_for_recorded_drift(repository_root: &Path) -> TestResult {
+    let deadline = Instant::now() + PAUSED_GIT_TIMEOUT;
+    while Instant::now() < deadline {
+        if operation_count(repository_root, "incursion")? > 0
+            && operation_count(repository_root, "widen")? > 0
+        {
+            return Ok(());
+        }
+        thread::sleep(POLL_INTERVAL);
+    }
+    Err(failure("drift should record the stray call"))
+}
+
+/// Require that a Bash hook stops the run and states an incursion.
+fn assert_states_an_incursion(output: &Output) -> TestResult {
+    assert_eq!(post_tool_use_stop_verdict(output)?, Value::Bool(true));
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains(INCURSION_STATEMENT),
+        "{output:?}"
+    );
+    Ok(())
+}
+
+/// After its first record, a Bash hook waits for the saved state, as an edit hook does.
+#[test]
+fn a_bash_call_that_recorded_an_incursion_waits_for_the_state() -> TestResult {
+    let state = UnsavedState::new()?;
+    let root = state.repository.path();
+    let (_worktrees, hook, rebuild) =
+        state.start_stray_call(berth_command(BERTH_EXECUTABLE), &["free.rs"])?;
+    wait_for_recorded_drift(root)?;
+
+    drop(rebuild);
+    let stated = hook.wait_with_output()?;
+    assert_states_an_incursion(&stated)?;
+    let text = String::from_utf8_lossy(&stated.stdout);
+    assert!(text.contains("cargo-berth added free.rs"), "{stated:?}");
+    Ok(())
+}
+
+/// Without a saved state, each process reads the complete journal, so a hook often finds the lock
+/// busy. It then states the failed store.
+#[test]
+fn a_bash_call_without_a_check_states_a_failed_store() -> TestResult {
+    let state = UnsavedState::new()?;
+    let root = state.repository.path();
+    let checkpoint_path = root.join(REPLAY_CHECKPOINT_PATH);
+    // A rename cannot replace a directory by a file.
+    fs::create_dir(&checkpoint_path)?;
+    require_success(&run_berth(root, &["board", "--json"])?, "read the board")?;
+    let rebuild = state.hold_rebuild_lock()?;
+    for _ in 0..2 {
+        let unchecked = run_post_tool_use(root, &state.payload)?;
+        let feedback = hook_feedback(
+            &unchecked,
+            HookResponseEvent::PostToolUse,
+            "the failed store",
+        )?;
+        assert_eq!(
+            feedback.system_message,
+            "cargo-berth did not check this Bash call. Its last store of the saved state failed."
+        );
+    }
+
+    drop(rebuild);
+    fs::remove_dir(&checkpoint_path)?;
+    save_state(root)?;
+    fs::remove_file(&checkpoint_path)?;
+    let _rebuild = state.hold_rebuild_lock()?;
+    let unchecked = run_post_tool_use(root, &state.payload)?;
+    assert_hook_output(&unchecked, 0, b"", b"")
+}
+
+/// A quiet answer needs no saved state, so another process that prepares it does not matter.
+#[test]
+fn a_repeated_quiet_bash_call_during_a_rebuild_stays_quiet() -> TestResult {
+    let state = UnsavedState::new()?;
+    let root = state.repository.path();
+    save_state(root)?;
+    for _ in 0..2 {
+        assert_quiet_post_tool_use(&run_post_tool_use(root, &state.payload)?)?;
+    }
+    fs::remove_file(root.join(REPLAY_CHECKPOINT_PATH))?;
+    let rebuild = state.hold_rebuild_lock()?;
+    let repeated = run_post_tool_use(root, &state.payload)?;
+    drop(rebuild);
+    assert_quiet_post_tool_use(&repeated)?;
+    assert_foreign_files(&repeated, &[])
+}
+
+#[test]
+fn a_bash_call_during_an_update_answers_from_a_ready_state() -> TestResult {
+    let state = UnsavedState::new()?;
+    let root = state.repository.path();
+    save_state(root)?;
+    let update = state.hold_update_lock()?;
+    let checked = run_post_tool_use(root, &state.payload)?;
+    drop(update);
+    assert_quiet_post_tool_use(&checked)?;
+    assert_foreign_files(&checked, &[])
+}
+
+#[test]
+fn an_edit_during_an_update_is_answered_from_a_ready_state() -> TestResult {
+    let state = UnsavedState::new()?;
+    let root = state.repository.path();
+    save_state(root)?;
+    let payload = edit_payload(root, "seed.rs", Some(QUIET_DRIFT_SESSION));
+    let update = state.hold_update_lock()?;
+    let during = spawn_limited_hook(root, "pre-tool-use", &payload)?.wait_with_output()?;
+    drop(update);
+    // An edit that is allowed without a check states that in its output.
+    assert_hook_output(&during, 0, b"", b"")
+}
+
+#[test]
+fn a_bash_call_during_an_update_ends_and_records_nothing() -> TestResult {
+    let state = UnsavedState::new()?;
+    let root = state.repository.path();
+    let update = state.hold_update_lock()?;
+    let before = state.recorded_state()?;
+    let unchecked = run_post_tool_use(root, &state.payload)?;
+    assert_hook_output(&unchecked, 0, b"", b"")?;
+    assert_eq!(state.recorded_state()?, before);
+
+    drop(update);
+    let checked = run_post_tool_use(root, &state.payload)?;
+    assert_quiet_post_tool_use(&checked)?;
+    assert_foreign_files(&checked, &[])
+}
+
+#[test]
+fn an_edit_is_refused_when_an_update_outlasts_the_wait() -> TestResult {
+    let state = UnsavedState::new()?;
+    let root = state.repository.path();
+    let payload = edit_payload(root, "seed.rs", Some(QUIET_DRIFT_SESSION));
+    let update = state.hold_update_lock()?;
+    let before = state.recorded_state()?;
+    let refused = spawn_limited_hook(root, "pre-tool-use", &payload)?.wait_with_output()?;
+    assert_hook_output(&refused, 2, b"", SAVED_STATE_PREPARATION_REFUSAL)?;
+    assert_eq!(state.recorded_state()?, before);
+
+    drop(update);
+    let allowed = run_pre_tool_use(root, &payload)?;
+    require_success(&allowed, "the edit after the update")
+}
+
+#[test]
+fn a_bypassed_edit_does_not_prepare_the_ledger() -> TestResult {
+    let state = UnsavedState::new()?;
+    let root = state.repository.path();
+    let update = state.hold_update_lock()?;
+    require_bypassed_edit(root)?;
+    drop(update);
+    let version = fs::read_to_string(root.join(ENGINE_VERSION_PATH))?;
+    assert_eq!(version, "previous");
+    Ok(())
+}
+
+/// The bypass does not wait for the rebuild, and a pending marker keeps its audit.
+#[test]
+fn a_bypassed_edit_during_a_rebuild_is_allowed_and_leaves_a_marker() -> TestResult {
+    let state = UnsavedState::new()?;
+    let root = state.repository.path();
+    let before = state.recorded_state()?;
+    let rebuild = state.hold_rebuild_lock()?;
+    require_bypassed_edit(root)?;
+    drop(rebuild);
+
+    let after = state.recorded_state()?;
+    let journal = root.join(JOURNAL_PATH);
+    assert_eq!(after.get(&journal), before.get(&journal));
+    let markers = after
+        .keys()
+        .filter(|path| {
+            path.file_name().is_some_and(|name| {
+                name.to_string_lossy()
+                    .starts_with("cargo-berth-pending-bypass-")
+            })
+        })
+        .count();
+    assert_eq!(markers, 1);
+    Ok(())
+}
+
+/// Run an edit hook with `CARGO_BERTH_BYPASS=1`, and require that it allows the edit.
+fn require_bypassed_edit(root: &Path) -> TestResult {
+    let output = berth_command(BERTH_EXECUTABLE)
+        .args(["hook", "pre-tool-use"])
+        .current_dir(root)
+        .env("CARGO_BERTH_BYPASS", "1")
+        .env_remove("CARGO_BERTH_RUN")
+        .env_remove("CARGO_BERTH_SESSION_ID")
+        .stdin(Stdio::null())
+        .output()?;
+    require_success(&output, "the bypassed edit")?;
+    let notice = json_output(&output)?;
+    assert_eq!(notice["hookSpecificOutput"]["permissionDecision"], "allow");
+    Ok(())
+}
+
+/// A hook that waits between its first check of the saved state and its load.
+struct PausedHook {
+    hook:               TestProcessGroup,
+    configuration_path: PathBuf,
+    configuration:      Vec<u8>,
+    paused_read:        File,
+}
+
+impl PausedHook {
+    /// A hook reads the configuration after its first check, so a FIFO there pauses it.
+    fn spawn(root: &Path, event: &str, payload: &Value) -> TestResult<Self> {
+        let configuration_path = root.join(CONFIGURATION_PATH);
+        let configuration = fs::read(&configuration_path)?;
+        fs::remove_file(&configuration_path)?;
+        let fifo = Command::new("mkfifo").arg(&configuration_path).output()?;
+        require_success(&fifo, "create the configuration FIFO")?;
+        let hook = spawn_limited_hook(root, event, payload)?;
+        let fifo_path = configuration_path.clone();
+        // The open returns when the hook opens the other end.
+        let opening = thread::spawn(move || OpenOptions::new().write(true).open(fifo_path));
+        let deadline = Instant::now() + PAUSED_GIT_TIMEOUT;
+        while !opening.is_finished() && Instant::now() < deadline {
+            thread::sleep(POLL_INTERVAL);
+        }
+        let hook_reads = opening.is_finished();
+        if !hook_reads {
+            // This end lets the open in the thread return.
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&configuration_path)?;
+        }
+        let paused_read = opening
+            .join()
+            .map_err(|_| failure("the thread that opens the FIFO should end"))??;
+        if !hook_reads {
+            return Err(failure(
+                "the hook should read the configuration after its first check",
+            ));
+        }
+        Ok(Self {
+            hook,
+            configuration_path,
+            configuration,
+            paused_read,
+        })
+    }
+
+    /// Let the hook continue, and return its output.
+    fn finish(mut self) -> TestResult<Output> {
+        fs::remove_file(&self.configuration_path)?;
+        fs::write(&self.configuration_path, &self.configuration)?;
+        self.paused_read.write_all(&self.configuration)?;
+        drop(self.paused_read);
+        Ok(self.hook.wait_with_output()?)
+    }
+}
+
+/// Start a hook for `event` that waits 20 ms at most for another process.
+fn spawn_limited_hook(root: &Path, event: &str, payload: &Value) -> TestResult<TestProcessGroup> {
+    let mut command = berth_command(BERTH_EXECUTABLE);
+    command.env(SAVED_STATE_HOOK_WAIT_ENVIRONMENT, "20");
+    spawn_hook(command, root, event, payload)
+}
+
+/// Start `command` as a hook for `event`.
+fn spawn_hook(
+    mut command: Command,
+    root: &Path,
+    event: &str,
+    payload: &Value,
+) -> TestResult<TestProcessGroup> {
+    let mut hook = TestProcessGroup::spawn(
+        command
+            .args(["hook", event])
+            .current_dir(root)
+            .env_remove("CARGO_BERTH_RUN")
+            .env_remove("CARGO_BERTH_SESSION_ID")
+            .env_remove(CLAUDE_CODE_SESSION_ENVIRONMENT)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )?;
+    let mut stdin = hook
+        .child_mut()
+        .stdin
+        .take()
+        .ok_or_else(|| failure("the hook stdin should be piped"))?;
+    serde_json::to_writer(&mut stdin, payload)?;
+    Ok(hook)
 }

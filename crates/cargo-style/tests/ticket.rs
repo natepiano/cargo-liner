@@ -2,6 +2,11 @@
 
 #[path = "support/bulk.rs"]
 mod bulk;
+// The extension is a separate workspace. cargo fmt follows this module,
+// so it checks the extension files. Nothing compiles it.
+#[cfg(false)]
+#[path = "../src/ticket/extension/extension.rs"]
+mod extension;
 #[path = "support/git_command.rs"]
 mod git_command;
 #[path = "support/host.rs"]
@@ -182,25 +187,6 @@ fn installed_extension_respects_host_transactions() -> TestResult<()> {
         String::from_utf8_lossy(&installed.stderr)
     );
     host::check(root.path())?;
-    check_extension_format()
-}
-
-fn check_extension_format() -> TestResult<()> {
-    let mut format = FixtureCommand::new("rustfmt");
-    format.current_dir(env!("CARGO_MANIFEST_DIR")).args([
-        "+nightly",
-        "--edition",
-        "2024",
-        "--check",
-        "src/ticket/extension/extension.rs",
-    ]);
-    let formatted = format.output()?;
-    assert!(
-        formatted.status.success(),
-        "{}{}",
-        String::from_utf8_lossy(&formatted.stdout),
-        String::from_utf8_lossy(&formatted.stderr)
-    );
     Ok(())
 }
 

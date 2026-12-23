@@ -113,6 +113,8 @@ use crate::scope::PathCase;
 use crate::session;
 use crate::session::FirstTouchSessionReservationMapping;
 use crate::session::HarnessSessionIdentity;
+use crate::session::PreparedSessionMappingPublication;
+use crate::session::PreparedSessionSelection;
 use crate::session::SessionIdentityMappingPublication;
 use crate::session::SessionReservationIdentity;
 use crate::verb::refusal;
@@ -1170,7 +1172,7 @@ fn acquire_first_touch_with_reservation_selection(
     let ledger = if let Some(ledger) = check_ledger {
         ledger
     } else {
-        opened_ledger = Ledger::open_from_discovered_worktree(&worktree_context)?;
+        opened_ledger = Ledger::open_without_compaction(&worktree_context)?;
         &opened_ledger
     };
     let path_case = PathCase::read(worktree_context.common_git_directory())?;
@@ -1487,6 +1489,22 @@ fn record_first_touch_default_answer(
     })
 }
 
+/// The ledger lock protects the explicit choice until the check publishes it.
+fn publish_explicit_check(
+    worktree: &WorktreeContext,
+    run: CoordinationRunId,
+    id: ReservationId,
+) -> SessionIdentityMappingPublication {
+    let directory = worktree.ledger_directory();
+    match session::PreparedSessionSelection::prepare(&directory, run, id) {
+        PreparedSessionSelection::Current(PreparedSessionMappingPublication::Ready { .. }) => {
+            publish_selected_reservation(worktree, run, id)
+        },
+        PreparedSessionSelection::Current(publication)
+        | PreparedSessionSelection::Change { publication, .. } => publication.publish(&directory),
+    }
+}
+
 fn first_touch_execution_from_outcome(
     outcome: LedgerCommittedActionOutcome<
         FirstTouchClaimRejection,
@@ -1504,12 +1522,24 @@ fn first_touch_execution_from_outcome(
         | LedgerCommittedActionOutcome::AlreadySatisfied {
             output,
             session_mapping_publication,
-        } => Ok(first_touch_acquired_execution(
-            output,
-            coordination_run_id,
-            publish_coordination_run_marker(worktree_context, coordination_run_id),
-            reservation_selection.reported_session_mapping_publication(session_mapping_publication),
-        )),
+        } => {
+            let publication = if let CheckReservationSelection::Explicit(id) = reservation_selection
+            {
+                session_mapping_publication.merge(publish_explicit_check(
+                    worktree_context,
+                    coordination_run_id,
+                    id,
+                ))
+            } else {
+                session_mapping_publication
+            };
+            Ok(first_touch_acquired_execution(
+                output,
+                coordination_run_id,
+                publish_coordination_run_marker(worktree_context, coordination_run_id),
+                reservation_selection.reported_session_mapping_publication(publication),
+            ))
+        },
         LedgerCommittedActionOutcome::Rejected(FirstTouchClaimRejection::AlreadyHeld {
             acquisition: output,
             session_mapping,
@@ -1839,10 +1869,15 @@ fn validate_claim_transaction(
         },
     };
     match permissive_request {
-        None if conflicts.is_empty() => TransactionValidation::Append(Box::new(
-            prepared_claim.into_operation(ConflictAuthorization::NoConflict),
-        )),
-        None => TransactionValidation::Reject(ClaimRejection::Conflict(conflicts)),
+        None => {
+            match plain_claim_authorization(&reservations, conflicts, answering_worktree, path_case)
+            {
+                Ok(authorization) => TransactionValidation::Append(Box::new(
+                    prepared_claim.into_operation(authorization),
+                )),
+                Err(rejection) => TransactionValidation::Reject(rejection),
+            }
+        },
         Some(request) => {
             let ordering_context = OrderingContext {
                 ordering_graph,
@@ -1859,6 +1894,26 @@ fn validate_claim_transaction(
             )
         },
     }
+}
+
+/// Authorize a claim that gives no answer.
+///
+/// The refusal names each holder, also one that a recorded answer covers, because an answer to the
+/// refusal must name exactly the holders of the overlaps.
+fn plain_claim_authorization(
+    reservations: &RetainedReservationSet,
+    conflicts: Vec<ReservationConflict>,
+    answering_worktree: AnsweringWorktree,
+    path_case: PathCase,
+) -> Result<ConflictAuthorization, ClaimRejection> {
+    reservations
+        .authorization_from_recorded_answers(
+            conflicts,
+            answering_worktree.coordination_run_id,
+            answering_worktree.worktree_id,
+            path_case,
+        )
+        .map_err(ClaimRejection::Conflict)
 }
 
 /// Complete scope inspected by one locked claim decision, before containment narrows it.
@@ -3364,7 +3419,10 @@ fn validate_named(
     if additions.is_empty()
         && (matches!(
             authorization,
-            NamedAuthorization::Acquire(ConflictAuthorization::NoConflict)
+            NamedAuthorization::Acquire(
+                ConflictAuthorization::NoConflict
+                    | ConflictAuthorization::ExistingAnswersCoverEveryOverlap { .. }
+            )
         ) || ordering_is_already_satisfied(&authorization, state, id, context.path_case))
     {
         let action = acquisition(ReservationAcquisitionKind::AlreadyHeld, scopes);
@@ -3717,15 +3775,7 @@ fn authorization(
             )
             .map(NamedAuthorization::Answer)
         },
-        ClaimAnswerPolicy::CallerRequest(OverlapAuthorizationRequest::Absent)
-        | ClaimAnswerPolicy::RepositoryDefault(_)
-            if conflicts.is_empty() =>
-        {
-            Ok(NamedAuthorization::Acquire(
-                ConflictAuthorization::NoConflict,
-            ))
-        },
-        ClaimAnswerPolicy::RepositoryDefault(default_answer) => {
+        ClaimAnswerPolicy::RepositoryDefault(default_answer) if !conflicts.is_empty() => {
             authorization::bind_answer_authorizations(
                 AnswerKind::Override,
                 authorization::default_answer_request(*default_answer, &conflicts),
@@ -3733,8 +3783,13 @@ fn authorization(
             )
             .map(NamedAuthorization::Answer)
         },
-        ClaimAnswerPolicy::CallerRequest(OverlapAuthorizationRequest::Absent) => {
-            Err(ClaimRejection::Conflict(conflicts))
-        },
+        ClaimAnswerPolicy::CallerRequest(OverlapAuthorizationRequest::Absent)
+        | ClaimAnswerPolicy::RepositoryDefault(_) => plain_claim_authorization(
+            reservations,
+            conflicts,
+            answering_worktree,
+            context.path_case,
+        )
+        .map(NamedAuthorization::Acquire),
     }
 }

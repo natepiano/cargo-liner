@@ -716,6 +716,9 @@ impl OrderingGraph {
         retained_reservation_set: &RetainedReservationSet,
     ) -> Result<bool, ReservationReplayError> {
         for successor in self.adjacency.get(&predecessor).into_iter().flatten() {
+            if retained_reservation_set.is_unloaded_settled(*successor) {
+                continue;
+            }
             let reservation = retained_reservation_set.reservation(*successor)?;
             if !matches!(
                 reservation.lifecycle(),
@@ -725,6 +728,26 @@ impl OrderingGraph {
             }
         }
         Ok(false)
+    }
+
+    /// Request each released predecessor that a replay did not load and a nonterminal successor
+    /// depends on.
+    ///
+    /// Reconciliation keeps the retention ref of such a predecessor, so it must read its record.
+    pub(crate) fn request_unloaded_predecessors(
+        &self,
+        retained_reservation_set: &RetainedReservationSet,
+    ) {
+        for predecessor in self.adjacency.keys() {
+            if !retained_reservation_set.is_unloaded_settled(*predecessor) {
+                continue;
+            }
+            match self.has_nonterminal_dependent(*predecessor, retained_reservation_set) {
+                Ok(true) => retained_reservation_set.request_reservation(*predecessor),
+                Ok(false) => {},
+                Err(_) => retained_reservation_set.require_complete_history(),
+            }
+        }
     }
 
     /// Find released predecessors whose final nonterminal successor is ending now.
@@ -747,7 +770,9 @@ impl OrderingGraph {
                 continue;
             }
             for successor in self.adjacency.get(&edge.before).into_iter().flatten() {
-                if *successor == terminal_successor {
+                if *successor == terminal_successor
+                    || retained_reservation_set.is_unloaded_settled(*successor)
+                {
                     continue;
                 }
                 if !matches!(

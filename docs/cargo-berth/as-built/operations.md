@@ -380,10 +380,12 @@ every reservation it names, compaction removes it. Compaction also removes
 finished history older than 24 hours that no retained fact still needs. Every
 other record stays, byte for byte and in order.
 
-Compaction runs on its own after any mutating command whose replay finds 16 MiB
-or more of superseded observations, or finds expired finished history; the
-expiry check runs at most once per minute. It waits for no lock: when another command
-holds the ledger it skips, and the next command tries again. A failed automatic
+Compaction runs on its own after an ordinary mutating command when a rewrite can
+free 16 MiB or more. The count includes superseded observations and expired
+finished history; the expiry check runs at most once per minute. The hooks
+and `drift` do not compact. The next ordinary command does it. A rewrite waits
+at most 250 ms for the ledger lock. If it cannot publish, it tries again after
+10 minutes. A failed automatic
 compaction never fails the command that triggered it, and the journal stays
 unchanged.
 
@@ -420,7 +422,7 @@ repaired by the next mutating command, which truncates an incomplete final
 record.
 
 After upgrading, a ledger with a large journal pays once. The first mutating
-command replays the whole journal and compacts it: a 134 MB journal became
+command that is not a hook or `drift` compacts the journal: a 134 MB journal became
 9.1 MB, with 14,054 records removed, in several seconds spent by that one
 command.
 Running `init --compact-journal` right after the upgrade pays the same cost at

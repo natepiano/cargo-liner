@@ -32,6 +32,8 @@ All coordination state lives in a `cargo-berth` directory under the repository's
 | `cargo-berth-worktree-id` | Per-worktree identity file, written in the worktree's git dir. |
 | `cargo-berth-run-id` | Coordination-run marker, plus a `retiring` suffix during teardown. |
 | `session-identities.json` | Harness session id to reservation id mapping. |
+| `hook-told-<reader>.json` | The lines that one hook reader received. |
+| `hook-quiet-<reader>.json` | The state digest, the time and the foreign-held files of the last quiet answer to one hook reader. Disposable cache. |
 | `gate-targets` | Sorted recorded targets of non-released reservations other than the trunk, one full ref per line; the `reference-transaction` hook's shell filter, rewritten from replay. |
 
 The projection is never authoritative, and it carries only what is read back from it: schema version, repository instance id, generation, journal end offset, and journal fingerprint. It holds no copy of the events, so the cost of publishing one is set by live replay state rather than by how many records the journal has ever carried.
@@ -51,7 +53,7 @@ pub(crate) fn transact<Rejection>(
 ) -> Result<LedgerTransactionOutcome<Rejection>, LedgerTransactionError>
 ```
 
-The sequence inside is fixed: acquire the mutation lock, replay the journal (resuming from the replay checkpoint) to a `ReplayedLedgerState`, hand that state to the caller's `validate` closure, and — only if the closure returns an accepting `TransactionValidation` — append the record it produced. `transact_with_committed_action` extends the same hold to git side effects that must not be observed apart from the record, so the ref write and the journal append cannot be seen out of order. Its validator may return `CommittedActionValidation::AppendWithPrerequisites`, which appends prerequisite records in order and then the operation in the same transaction; an integrated `release` uses it to append `EvidenceRevalidated` ahead of `Release`. After the transaction returns and its lock drops, `Ledger::conclude` compacts the journal when the transaction's replay holds enough superseded records or expired finished history (see [Journal compaction](#journal-compaction)).
+The sequence inside is fixed: acquire the mutation lock, replay the journal (resuming from the replay checkpoint) to a `ReplayedLedgerState`, hand that state to the caller's `validate` closure, and — only if the closure returns an accepting `TransactionValidation` — append the record it produced. `transact_with_committed_action` extends the same hold to git side effects that must not be observed apart from the record, so the ref write and the journal append cannot be seen out of order. Its validator may return `CommittedActionValidation::AppendWithPrerequisites`, which appends prerequisite records in order and then the operation in the same transaction; an integrated `release` uses it to append `EvidenceRevalidated` ahead of `Release`. After the transaction returns and its lock drops, `Ledger::conclude` compacts the journal when a rewrite can free at least 16 MiB of superseded records and expired finished history (see [Journal compaction](#journal-compaction)).
 
 `MutationLock::acquire` first attempts immediate acquisition, then queues a blocking `std::fs::File::lock` on a helper thread. Its caller waits up to `MUTATING_VERB_CONTENTION_TOLERANCE` (60 s), giving up with exit 6 and the same contention message. A timed-out receiver closes, so the helper releases any lock it subsequently acquires. Blocking waiters wake on release instead of sleeping through a polling interval. There is no advisory protocol layered on top and no lock-free append path. `PIPE_BUF` atomicity governs pipes, not regular files, so no record small enough exists to make an unlocked append safe.
 
@@ -78,19 +80,35 @@ An append advances the transaction's replay instead of replaying the journal aga
 ### The replay checkpoint
 
 The journal is the source of truth. The checkpoint and projection are disposable caches.
-Deleting a valid checkpoint leaves the result unchanged. If the next full replay publishes a replacement, deletion costs one replay from byte 0.
+Deleting a valid checkpoint changes only one result. A checkpoint from an older version keeps the old activity time for past releases.
+After deletion, a full replay from byte 0 sets `last_activity_at` to the time of each release.
 `ledger/replay_checkpoint.rs` stores the state of `JournalReplay` through `end_offset` in `replay-checkpoint.json`.
 That offset follows the newline of the last complete record in the checkpoint. The gate decodes only records after that offset.
 
 Both mutation preparation and lock-free reads can resume from the checkpoint.
 `Ledger::prepare_mutation_from_replay` uses `prepare_journal` when it has no retained preparation.
 It checks the prepared state under the mutation lock and uses `Journal::advance_repairing_tail` to repair any incomplete tail.
+
+`Ledger::open_for_drift` keeps one `JournalPreparation` for all transactions of a drift call (`ReplayRetention::AcrossReads`).
+Edit checks use the same retention.
+Before each use, `refresh_preparation` compares the journal file with the replay source and reads only the bytes after the replay.
+A replaced, compacted or shorter journal, or a different repository id, causes a new `prepare_first_journal`. A Bash hook then loads the small state, and other callers load the complete state.
+An append after the preparation changes the generation under the mutation lock, and the decision is prepared again.
+A batch without records leaves the replay unchanged (`ReplayAfterAppend::Unchanged`).
+`ReconciledJournalSnapshot` shares the reservation set of the drift observation while the `ReplayPosition` is the same.
+At a different position, the snapshot has the set of the later replay. The copy occurs after the lock is released.
+The locked drift classification uses the pre-lock set only at the same `ReplayPosition`. At a different position, it uses the set of the locked replay.
+The pre-lock path classification and the commit names of an incursion always come from the pre-lock set.
+The board derives `IntegrationConstraintProjection` from the snapshot. The merge gate calculates it from its own replay. If a Git fact for it is absent, only these two stop.
+A first-touch claim opens its own ledger. `Ledger::discard_retained_replay` frees the retained replay before that claim.
+When drift reports an incursion, the Bash hook calls `reconcile_for_incursion_alert`. It opens the ledger with `Ledger::open_for_drift` again, so it loads the small state and ends merged runs. The hook states an incident only while its `IncursionIncidentStatus` is `Outstanding`. The next board read reports recovered bypass markers and checks stale scopes.
+
 `Ledger::read_validated_journal` calls `prepare_journal` without the mutation lock.
 Both paths use `ReplayCheckpoint::replay_journal`.
 Edit checks use `with_validated_reservation_facts` and `prepare_reservation_read`.
 `ReplayCheckpoint::deferred_edit_start` can load only the required parts and defer the rest.
 
-The first JSON line contains a `CheckpointHeader`. Seven more JSON lines store the replay parts.
+The first JSON line contains a `CheckpointHeader`. The replay parts follow. Six parts have one JSON line each. The history part has one JSON line for each worktree.
 `ReplayCheckpoint::load` calls `open_parts` to check the header before decoding the larger body.
 
 1. The reader opens the file and decodes the first line.
@@ -98,9 +116,33 @@ The first JSON line contains a `CheckpointHeader`. Seven more JSON lines store t
 3. `repo_instance_id` matches this ledger.
 4. The journal device and inode match the header. A replacement file with identical bytes fails this check.
 5. The journal contains at least `end_offset` bytes.
-6. The header length and the seven positive lengths in `part_lengths` sum to the checkpoint file length.
+6. The header length and the seven lengths in `part_lengths` sum to the checkpoint file length. Only the history length can be zero.
 7. The FNV-1a digest of bytes in `[last_record_offset, end_offset)`, including the newline, matches `last_record_digest`.
 8. The replay core has the same `end_offset` as the header. A full replay decodes all seven parts.
+
+The checkpoint has seven parts: core, live, dependencies, ordering, coordination, maintenance and history. The history part has one line per worktree. Each line holds the settled reservations and resolved incidents of that worktree. The core part stores the position of each line. The dependencies part holds each released predecessor of unreleased work, each open incident and its released subject.
+
+A Bash hook reads core, live, dependencies, ordering and the history line of its own worktree. Settled history that it does not load is "not loaded", not "absent". If an answer needs that history, the ledger loads it and validates again. Some answers require the complete state. Post-commit drift, manual drift and other complete readers load all parts.
+
+One process at a time rebuilds the saved state of a journal of 256 KiB or more. It holds the operating system lock on the journal file. If it ends or fails, the next process takes the lock. A checkpoint part that does not decode uses the same path. Compaction and the repair commands also replay from byte 0.
+
+After an installation of a new program, close each board that the old program started. A running board of the old program writes the saved state in the old format, and the new program must then rebuild it. The first call of the new program in each repository reads the journal one time.
+
+When the checkpoint needs a refresh, one hook takes the journal lock and loads the complete state. The other hooks continue with the small state.
+
+Engine preparation takes the lock on the ledger directory. It does not load the state if the checkpoint already describes the journal for this program. The two tool hooks do this preparation themselves, inside their wait limits. If the directory lock is busy and the checkpoint describes the journal for this program, a tool hook skips the preparation and gives its usual answer.
+
+A Bash hook does not wait for the journal lock or the directory lock before it appends its first journal record. If it needs one of them and it is busy, it exits with success, prints nothing and records nothing as checked. If the last store of the replay checkpoint failed, it states that failure. After its first record, it waits for these locks as an edit hook does (`PreparationWait::note_record`), because the next call does not find each recorded fact again. If the lock then stops it, it states what drift recorded, and that the check did not finish. If this occurs after the first check, it also discards its Bash baseline. The next Bash call then checks the same files again.
+
+After a failed store, the empty file `replay-checkpoint-store-failed` is in the ledger directory. The next successful store removes it. If the file system also refuses this file, the Bash hook stays silent.
+
+An edit hook waits at most 20 seconds in total for the directory lock and the journal lock. At the limit, or if a lock fails, it refuses the edit. Both hooks can also wait for the mutation lock, at most 60 seconds. The 20 second limit does not include this time. An edit with `CARGO_BERTH_BYPASS=1` does not prepare the engine and does not wait. Commands wait for the journal lock and the directory lock without a limit. No hook and no `drift` call compacts the journal. This rule includes the ledger of a first-touch claim and the audit record of a bypassed edit. The next ordinary command compacts the journal.
+
+A released reservation stores no authorizations. Its `claim` and `widen` events keep them.
+
+Copies of the replayed state share each reservation. A copy gets its own reservation only when a record changes it.
+
+`sequence` records no order if the repository observation has no row for one of the two reservations. It then exits with 4. `release` refuses a retained reservation without a row, also with exit 4.
 
 A missing checkpoint or a failed check causes replay from byte 0. The checkpoint failure alone does not fail replay.
 The body decoder checks individual values and scoped patch retention limits.
@@ -117,7 +159,7 @@ A replay measures growth from the loaded checkpoint or byte 0.
 It can refresh the checkpoint after `REPLAY_CHECKPOINT_INTERVAL_BYTES` (256 KiB) or `REPLAY_CHECKPOINT_INTERVAL_RECORDS` (256 records).
 Both mutation preparation and lock-free reads can refresh it. Advancing an append alone does not refresh it.
 The first write after a full replay has no size budget. Later refreshes must fit the budget of eight bytes per appended byte.
-Ordinary replays skip publication if another writer holds the journal lock. Plain `init` waits for the lock.
+A checkpoint refresh is skipped if another process holds the journal lock. A rebuild waits for the lock, inside the limit of the caller. Plain `init` waits for the lock.
 The writer checks the journal identity and published header again.
 It creates and locks `replay-checkpoint.json.<uuid v7>.tmp`, then calls `File::write_all`.
 It renames the temporary file into place without `fsync`. Concurrent readers cannot open a partial write at the published path.
@@ -150,21 +192,23 @@ Use `init --repair-projection` to force replay from byte 0.
 
 ### Journal compaction
 
-`ledger/compaction.rs` removes superseded merge-extent observations and finished audit history older than 24 hours. `FinishedHistory` records the transition into a terminal state; evidence refreshes do not renew that clock, and a corrected disposition starts a new audit window. A released reservation or an ended run with an empty merge extent is eligible. Live and recent reservations remain, as do unresolved incursion incidents and released reservations whose Git-backed integration evidence is lost or unreadable. Outstanding checkpoints remain even with an empty extent: the journal cannot prove their worktree is present, and an orphan recovery alert can still need their protected tip. Compaction takes a conservative transitive closure over reservation identities in retained operations: live edges, deferrals, authorizations, permits, and incident-holder coverage keep their endpoints and every record those endpoints need. Historical scoped-patch verdicts, proof commits, and integrated-as evidence of those retained reservations remain unchanged. Unknown or global records remain. The last record remains to preserve the generation.
+`ledger/compaction/` removes superseded merge-extent observations and finished audit history older than 24 hours. `FinishedHistory` records the transition into a terminal state; evidence refreshes do not renew that clock, and a corrected disposition starts a new audit window. A released reservation or an ended run with an empty merge extent is eligible. Live and recent reservations remain, as do unresolved incursion incidents and released reservations whose Git-backed integration evidence is lost or unreadable. Outstanding checkpoints remain even with an empty extent: the journal cannot prove their worktree is present, and an orphan recovery alert can still need their protected tip. Compaction takes a conservative transitive closure over reservation identities in retained operations: live edges, deferrals, authorizations, permits, and incident-holder coverage keep their endpoints and every record those endpoints need. Historical scoped-patch verdicts, proof commits, and integrated-as evidence of those retained reservations remain unchanged. Unknown or global records remain. The last record remains to preserve the generation.
 
 The kept journal is replayed and compared with the original fold after removing only the expired, unreferenced reservations and their spent coordination, answer, and incident records. The journal, checkpoint, and board therefore share the same retained history. Every hook reader's told-record lines expire after the same 24-hour window, even while newer notices keep its file active; stale files are removed on writes and session starts.
 
 Replay tracks what compaction may drop as it folds. `SupersededExtents` in `JournalReplay.superseded` holds the ordinal of the latest observation naming each reservation, each observation still named by some reservation with its byte length and the number of reservations naming it, and `droppable_bytes`, the total length of the observations no reservation names as its latest. It also retains the first terminal observation needed to reconstruct an audit clock; replacing that clock with a disposition releases the old observation. These roots count in the same observation reference counts, so superseded-byte accounting describes what compaction can actually drop. It is part of the serialized fold, so the replay checkpoint carries it.
 
+`FinishedHistory` also counts the record bytes of each reservation. `owning_reservation` gives each record at most one owner, so no record counts two times. `removable_bytes` adds three counts: the superseded observations, the observations that only expired reservations name, and the records that expired reservations own. It is an estimate. A rewrite can free less, because evidence or a dependency can keep an expired reservation. It can free more, because the count leaves out records with no single owner, for example `OverlapRefused` and an `Answer` without a reservation. It reads only the replay and starts no Git process.
+
 Compaction prepares the rewrite before it holds the mutation lock (`prepare_compaction`), then publishes it under the lock:
 
 1. Remove each abandoned `journal.ndjson.compact.tmp.<uuid v7>` and its `.checkpoint` sibling: a file older than 24 hours whose file lock is free. A file another compaction holds stays.
 2. Replay the whole journal from byte 0. Refuse when the reservation fold fails, a record names another repository, or bytes follow the final newline.
-3. With no superseded observations or expired, unreferenced history, return `NothingToCompact` and leave the journal untouched.
+3. Compute the exact bytes that the rewrite frees. When it frees none, or an automatic compaction frees fewer than `JOURNAL_COMPACTION_THRESHOLD_BYTES`, write no file and leave the journal untouched.
 4. Create a new uniquely named temporary file (`create_new`), lock it, write the kept records, and `sync_all` it.
 5. Replay the temporary file from disk, and refuse unless its reservations, coordination events, repositories, and generation equal the original replay after removing only the expired, unreferenced history.
 6. Store the replay checkpoint for the temporary file in its `.checkpoint` sibling; the rename keeps the journal's device and inode.
-7. Take the mutation lock and add to the temporary file the records appended since step 2 (`include_committed_tail`).
+7. Take the mutation lock and add to the temporary file the records appended since step 2 (`include_committed_tail`). If one of these records names a removed reservation, discard the rewrite. An explicit compaction then prepares again. An automatic compaction stops here when a lock stays busy or an added record names a removed reservation.
 8. Rename the checkpoint into place, publish the projection of the compacted replay, and fsync the ledger directory.
 9. Rename the temporary file over `journal.ndjson` and fsync the ledger directory.
 
@@ -172,7 +216,7 @@ The projection publishes before the rename because lock-free readers replay the 
 
 Compaction runs two ways:
 
-- **After a transaction.** `Ledger::conclude` passes the transaction replay's `droppable_bytes` to `compact_if_due` once the lock drops. Expired finished history also triggers this maintenance, independently of byte volume. When live dependencies keep expired history, maintenance is retried at most once per minute. At `JOURNAL_COMPACTION_THRESHOLD_BYTES` (16 MiB) or more, it replays from the checkpoint and checks the threshold again, prepares and verifies the rewrite, then takes the mutation lock with zero wait and skips when another holder has it. It never fails the command: like a checkpoint that cannot be written, a failed compaction leaves the journal whole. Lock-free reads, `read_for_edit_check` among them, never compact.
+- **After a transaction.** `Ledger::conclude` calls `maintain_compaction` with the transaction replay once the lock drops. One threshold, `JOURNAL_COMPACTION_THRESHOLD_BYTES` (16 MiB), applies to all `removable_bytes`. Below it, the check does not open the journal. Expired history is compacted only by the check that runs at most once per minute. At the threshold or more, it prepares and verifies the rewrite, then waits at most 250 ms for the mutation lock. It does not wait for the journal file lock. If it cannot publish, `HISTORY_COMPACTION_CHECK_FILE_NAME` keeps the time of the try, and the next try of that journal file waits 10 minutes. A later plan or rewrite replaces that result. The command that wrote the record waits for this work. When a plan frees fewer bytes than the threshold, the same file keeps the counted bytes. After an automatic rewrite, it keeps the count of the new file. The next plan of that file waits until the count grows by the threshold. It never fails the command: like a checkpoint that cannot be written, a failed compaction leaves the journal whole. Lock-free reads, `read_for_edit_check` among them, never compact.
 - **`init --compact-journal`.** Compacts under the ordinary sixty-second lock wait, whatever the threshold and the refusal marker say, and reports the removed and remaining records and bytes, or that nothing is eligible for removal.
 
 A failed automatic compaction, a refusal or an I/O error, writes `journal-compaction-refused.json` with the journal's `device`, `inode`, and length as `end_offset`, and the `cause`. Automatic compaction skips while the journal is that same file and no longer than `end_offset` plus the threshold, so a defect costs one attempt per 16 MiB appended instead of one per transaction. Any successful compaction removes the marker, and `init --repair-projection` deletes it.
@@ -263,20 +307,102 @@ If that name contains `..`, `WorktreeRelativeEditName` returns `NamesNoWorktreeF
 The hook refuses an `Unresolved` target.
 
 **`hook post-tool-use`** reports a completed Bash call and exits with code 0.
-It runs drift and reads the live incursion board when the answer needs that evidence.
-A response keeps `continue` true.
-A front end reads `hookSpecificOutput.berth.stop` to decide whether to stop the run.
-Drift stops, replay stops, unverifiable incursions and invalid payloads set the field to true.
+It runs drift. When drift reports an incursion it reconciles again and states each incident that is still outstanding.
+Each foreground call that the hook checks returns one JSON object with `continue` true.
+If the hook needs a lock that another process holds, it exits with code 0 and prints nothing. If the last store of the saved state failed, it states that. After its first journal record, it waits at most 20 seconds for the lock. Then it states what drift recorded, and that the check did not finish. The next Bash call checks again.
+The Codex shell hook reads `hookSpecificOutput.berth.stop` to decide whether to stop the run.
+New stop instructions set the field to true.
 An unavailable working directory gives a separate notice.
 SessionStart omits the `berth` field.
 
 The hook states each detail line once per reader.
+Three statements are exceptions, and the hook can repeat them: a check that did not finish, a failed store of the saved state, and the stop for incursions that the hook could not verify.
 The payload identifies the reader by `session_id` and optional `agent_id`.
 The ledger file `hook-told-<FNV-1a of session_id NUL agent_id>.json` lists the lines that reader received.
 The hook sends the original summary with new lines only.
-It stays silent when no new lines remain or the ledger lock times out.
-SessionStart removes the main agent's record for that session and records older than seven days.
-The hook skips background launches with `tool_input.run_in_background` or a nonempty `tool_response.backgroundTaskId`.
+A `session_worktree_mismatch` message puts the changed files on their own line. The reader gets that line again only when the files change.
+When no new lines remain, the hook omits `systemMessage` and `additionalContext`.
+This includes a repeated stop instruction. The quiet response has this form when no other unit protects a dirty file.
+
+```json
+{"continue":true,"hookSpecificOutput":{"hookEventName":"PostToolUse","berth":{"stop":false,"foreign_held_files":[]}}}
+```
+
+The Codex shell hook compares `berth.foreign_held_files` across calls.
+The list includes all files that are dirty now and that another unit protects against this worktree.
+In a complete check, the hook uses the reservations from this call’s reconciliation. A call with a quiet note gives the list of that note (see "The quiet note" below).
+The hook excludes work that the acting HEAD already contains.
+The hook checks the session key on each journal claim across all worktrees.
+A checkpoint or a missing session index or run marker does not change ownership.
+The hook counts a plan-shrink claim for its caller. It excludes enrollment and cover claims from the caller’s claims.
+A local claim does not hide a second holder from another unit.
+On a Bash read, the hook keeps paths with uncommitted work in the other checkout.
+For committed work, it compares the file IDs and modes at both heads and their unique merge base.
+It asks Git to merge the trees when those entries cannot establish the result.
+A different target needs a comparison only for dirty paths that the acting HEAD does not contain.
+Each path appears once in sorted order relative to the repository root.
+In a complete check, the list is current even when the reader already received the message. The list of a quiet note can be up to five minutes old.
+A configured repository without a ledger directory has an empty list.
+The hook omits the key without a configuration or when a Git comparison fails.
+The hook omits the key when it cannot check the state, including during a Git operation or a ledger lock timeout.
+If a later step fails, the hook keeps the list from the completed check.
+If a busy lock of the saved state stops the check of the current incursions after drift, the hook states each other result of drift, for example claims, widenings, releases, refusals, collisions and alerts. The next Bash call states the incursions. If drift found only incursions or nothing, the hook prints nothing. If another failure stops this check, for example an invalid policy, a failed Git read or a timeout of the mutation lock, the hook states each other result of drift. It adds a stop that says that it could not verify the incursions. It discards the baseline of the Bash call, so the next call checks the files again. The stop does not enter the told record, so each such call states it.
+
+SessionStart removes the main agent's record for that session. It removes told records and quiet notes older than 24 hours.
+
+**The quiet note**
+
+A complete check loads the saved state from `replay-checkpoint.json`, which can use hundreds of megabytes in a large repository.
+`hook/quiet_answer.rs` lets an unchanged Bash call end before that load.
+After a completed check that tells the reader nothing new, the hook writes the ledger file `hook-quiet-<FNV-1a of session_id NUL agent_id>.json`.
+The note holds a SHA-256 digest of the state before the check, the time of the answer and the list of the foreign-held files.
+The next call of the same reader reads the state again. If the digest is equal, the hook gives the quiet answer with the `foreign_held_files` list of the note.
+It then reads no journal record, no checkpoint and no lock.
+
+The digest covers these parts:
+
+- the identity of the program file, the reader, the policy and the coordination identity of the caller
+- the content of `session-identities.json`, because an edit hook can write the same content again, and the value of `core.ignoreCase` in the common Git `config` file
+- the device, inode and length of `journal.ndjson`
+- `HEAD` of this worktree, each branch and remote branch of the repository, and whether Git added, removed or moved a linked worktree
+- `git status`, and the mode, inode, size, modification time and `ctime` of each file that it names
+- the told record of the reader and the presence of the drift fingerprint
+
+A note needs four facts:
+
+- the check is complete and no other run refused its claim (`DriftCheckEnd::Completed`)
+- the answer shows nothing, after the told record removes the lines that the reader already received
+- the list of the foreign-held files is known (`ForeignHeldFiles::checked_files`)
+- no lock deferred the maintenance of a retention ref
+
+Thus the first statement of a stop, a drift report or an alert writes no note. A repeat that shows nothing writes one, also while an incursion is open.
+A new claim, a resolved incursion, a release and a new incident each add a journal record. The digest contains the length of the journal, so each of them ends the note.
+A claim that another run refused writes no note (`DriftCheckEnd::ClaimRefused`), because the next call must ask for the scope again.
+Each failed check but one writes none, also when it shows nothing, as after a timeout of the ledger lock.
+If the state changed while the check ran, the hook writes no note.
+An answer with a deferred maintenance notice (`MaintenanceNotice::Deferred`) writes no note, because the next reconciliation must try the maintenance again.
+An alert about a merge extent that Git cannot give (`MergeExtentUnavailable`) can write a note. A repair of a branch ends the note. After a failed read, the hook tries the read again after five minutes at the latest.
+
+One failed check is an exception: a repeated `session_worktree_mismatch` that shows nothing new writes a note.
+The complete check fails in the same way while the state stays the same, so the note loses no protection.
+The code selects this refusal by its type (`DriftCheckEnd::WorktreeMismatch`). Each other failure writes no note.
+The digest holds each cause of the refusal: the claims, the selection of the session, the folders of the worktrees and the identity of the caller.
+The five-minute limit applies to this note too.
+
+Each doubt leads to the complete check:
+
+- a part of the state that the hook cannot read
+- a Git operation in progress, or a changed path that is a directory
+- a missing, damaged or partly written note
+- a note older than five minutes, or a note from the future
+
+The age limit covers what the digest leaves out: the time, and the files and `HEAD` of other worktrees.
+A write in another worktree does not end the note. A commit or a switch there ends it only when it changes a branch.
+The reader can thus learn of an overlap, or of an alert about that worktree, up to five minutes later than from a complete check.
+The list of the foreign-held files also depends on the files in the worktree of the holder, so a change there can be equally late in the list.
+A call without a usable note reads `git status` up to two more times, about 0.08 s for each read.
+
+The hook emits nothing for background launches with `tool_input.run_in_background` or a nonempty `tool_response.backgroundTaskId`.
 
 **Form C and dirty files**
 
@@ -457,9 +583,35 @@ pub(crate) enum EditAuthorization {
 }
 ```
 
-`resolve_from_sources` consults the harness session mapping first, then `CARGO_BERTH_RUN`, then the on-disk coordination-run marker, and falls back to `Unidentified`. `session/mod.rs` keeps `session-identities.json` current: `apply_journal_event` publishes a mapping on `Claim` (except a `ClaimSource::Enrolled` claim, which `init` makes for other worktrees, and a `ClaimSource::Cover` claim, which reconciliation makes for the covered checkout) and `Widen`, and retires every entry pointing at the reservation on `Checkpoint` and `Release`. Marker removal reports `CoordinationRunMarkerRemoval::{Removed, AlreadyAbsent, PreservedDifferentRun, PreservedMalformed}` — a marker belonging to another run or one that cannot be parsed is left in place rather than deleted.
+`resolve_from_sources` checks the session mapping, `CARGO_BERTH_RUN` and the worktree run marker in that order.
+It returns `Unidentified` if none supplies an identity.
+`SessionIdentityStore` maintains `session-identities.json`.
+A session claim selects its reservation unless the source is `PlanShrink`, `Enrolled` or `Cover`.
+A widening can select its reservation under the rules below.
+`Checkpoint` and `Release` remove all selections for the reservation.
+Marker removal reports `Removed`, `AlreadyAbsent`, `PreservedDifferentRun` or `PreservedMalformed`.
+It keeps a marker that names another run or has invalid contents.
 
-`ledger::resolve_identity(&WorktreeContext)` is the single entry point for actor identity. It returns a `ResolvedJournalMutationActor` carrying the worktree id, the coordination run id, and the `EditAuthorization` resolved in that same read, and every journal-mutating path routes through it — claim, check, release, sequence, gate, permit, recovery, reconcile, and drift. Identity is resolved exactly once per invocation, because a second read can disagree with the first when a concurrent release retires the session mapping and marker in between. `WorktreeContext` distinguishes its two directories by type: `WorktreeAdministrativeDirectory` owns the worktree and run identity markers, `SharedLedgerDirectory` owns the journal and session mappings.
+`ledger::resolve_identity(&WorktreeContext)` returns a `ResolvedEditAuthorization` with the worktree ID, coordination run ID and source of authorization.
+For drift selection, the engine reads the index again only when the session selects an active reservation in another worktree.
+It reads `owned_reservations` from `session-identities.json` for the same session key.
+If that key claimed exactly one active reservation in the current worktree, drift uses its reservation ID and run ID.
+If that key claimed no active reservation there, drift reads the claims of each other key with the same `unit_part`, for example `<unit>.phase-<label>` or `<unit>.<date>.<time>`. Exactly one active reservation of these keys in the current worktree gives the same result.
+A `--reservation <id>` of `board`, `check`, `claim` or `drift` also accepts an active reservation that such a key claimed, although the session selects a reservation in another worktree.
+`check --reservation <id>` also selects an active reservation of the current worktree that a different session claimed, when the caller has no run identity or selects a reservation in another worktree. The other reservation stays active.
+The initial check and the check under the ledger lock use this same identity.
+Drift never replaces an existing selection, even when the caller supplies `drift --reservation`.
+A session that works in two folders selects its reservation with `check --reservation` each time it changes folders. Drift needs no selection.
+If this rule finds exactly one active local reservation, a worktree mismatch can show the `check --reservation` command that selects it.
+When a session has no selection, a direct drift or check selects the reservation it widens.
+This applies even when `CARGO_BERTH_RUN` supplies the run and another session owns the reservation.
+For an unmapped session, the Bash hook and journal replay select only a reservation that the session owns.
+Journal replay preserves that selection when it rebuilds the session index.
+An explicit drift selection still requires an active reservation in the acting run and worktree.
+A missing ownership record, no local claim or several active local claims leave the mismatch refusal in effect.
+This rule also applies to the Bash hook. It does not override an explicit `--reservation` or a run that `CARGO_BERTH_RUN` selects.
+
+`WorktreeContext` distinguishes its two directories by type: `WorktreeAdministrativeDirectory` owns the worktree and run identity markers, `SharedLedgerDirectory` owns the journal and session mappings.
 
 Worktree identity is persistent, not derived from the environment. Every identified `EditAuthorization` variant therefore carries the worktree id alongside the run, created on first use by `create_or_read_worktree_id` so an invocation that precedes any claim still resolves it.
 
@@ -516,7 +668,7 @@ If the answer is blocked, `reconcile_and_retry` runs reconciliation once and che
 
 A bare `check` uses a valid harness-session mapping when one exists. A usable session id with no mapping opens a new reservation in the acting run; without a usable session id, it reuses the run's only active reservation in the worktree, opens one when none exists, or reports ambiguity when several exist. `check --reservation` selects that explicit reservation. A clear check protects only paths no active reservation of that run in that worktree declares (`partition_first_touch_protected_scopes`). When every path is already covered, an explicit or mapped selection reports `already_held` under the selected reservation and publishes that selected reservation to the harness-session mapping. A fresh, unmapped session instead reports `already_held` under the sibling holding the first path, leaves the session unmapped, and reports `session_mapping_publication.status = "left_unmapped"`; a later bare check under that session can open new work.
 
-The post-tool-use hook widens only the acting run's sole active reservation in the worktree. With several, it leaves unheld paths unattributed and reports the candidate reservations, even when the hook session maps to one of them. Explicit drift and post-commit drift still honor the session mapping.
+The post-tool-use hook widens only the acting run's sole active reservation in the worktree. With several, it leaves unheld paths unattributed and reports the candidate reservations, even when the hook session maps to one of them. Direct drift and post-commit drift use the session selection or the unique local claim described above. An explicit reservation takes precedence.
 
 A mixed check under a fresh phase session reports the paths already protected by siblings in `acquisition.already_held`, with each sibling's reservation id and its requested scopes; the new reservation holds only the remaining paths. At `maximum_reservations`, opening another phase returns `reservation_limit_reached` without appending a claim or publishing that phase's mapping.
 
@@ -575,7 +727,7 @@ Each open reservation keeps its recorded HEAD at `refs/cargo-berth/heads/<reserv
 
 The ledger holds the mutation lock while it protects the new HEAD and appends the record. If Git refuses the update, the ledger stops before the append. The error names the reference and lock file and explains when to retry. After a successful append, the ledger updates replay and publishes the session mapping. It then deletes obsolete references. An interruption can leave both references. Reconciliation uses the journal to select the current reference. A lock refusal during deletion leaves the new record intact. Reconciliation reports each deferred deletion transaction once in the response or on stderr. Direct release and other deletion failures report on stderr. The next reconciliation retries the deletion.
 
-A release normally removes the ref. If `--keep-work` cannot read the holder HEAD, the release records `KeptWork::Unknown`. Later release checks use the recorded HEAD, so reconciliation keeps or repairs that ref. For an active reservation, `resolve <id> --retire-orphan --why <why>` removes the ref at once. After `ReplaceReleaseDisposition`, the next reconciliation removes the ref.
+A release normally removes the ref. If `--keep-work` cannot read the holder HEAD, the release records `KeptWork::Unknown`. Later release checks use the recorded HEAD, so reconciliation keeps or repairs that ref. For an active reservation, `resolve <id> --retire-orphan --why <why>` removes the ref at once. After `ReplaceReleaseDisposition`, the next reconciliation removes the ref. A Bash hook can reconcile without the finished history of other worktrees. It keeps the ref of each reservation that it did not load. Only a complete load removes those refs.
 
 Reconciliation repairs missing references for open reservations from older journals. If an old commit is missing, reconciliation continues. `SessionStart` includes the warning in its stdout response. Other callers write this warning to stderr.
 
@@ -652,6 +804,13 @@ An edge between reservations judged at the same branch uses that branch's integr
 
 `worktree/` classifies whether a reservation's holder still exists. `reconcile.rs` runs the reconciliation pass that turns a dead holder into an alert. A dead holder is never removed on inference: reconciliation records what it observed and raises an alert, and abandoning, retiring, or recovering it takes a user action. Reconciliation releases a live reservation itself in three cases. A merged run ends as described under **Merging ends the run.** A stale reservation (no owner activity for `STALE_AFTER`) whose live holder worktree has no committed, staged, unstaged or untracked path in its scopes against its target is released as `UnchangedScopes` (`reservation/unchanged.rs`). `HolderScopeChanges` reads `git diff <target>...<head>` and the shared status once per holder, target and head; a failed read keeps the reservation. Only a directly invoked `board` and a claim that reaches `maximum_reservations` run this scan; the claim then retries once, and the limit is checked again inside the transaction. Settlement releases an `Outstanding` reservation whose `reservation::judge_integration` judgment is `Integrated` against the actual tip of its judging branch (and, at a present non-trunk target, a cover observed at that target's tip), as `Integrated` or `RewrittenIntegration(witness)` in that pass. The judgment is `Integrated` only when the reservation's own merge extent is `Empty`; a `Protected` extent keeps it outstanding whatever the committed evidence says. A holder's observation is the paths `git merge-tree` of the target tip and the holder head changes against that tip, plus its tracked dirty and untracked paths, so a target change made after the holder's branch point never enters it; a head the target already contains observes no committed path. Each reservation's extent is its share of one observation per holder worktree and target: the observed paths its own scopes contain, plus every observed path no sibling in the group contains. [parallel-phases.md](parallel-phases.md) covers the share split and the judgment. The committed hook and evidence against a proposed trunk never settle.
 
+**A locked worktree keeps its identity.** `WorktreeRegistry::classify` validates a locked checkout at its recorded folder. If no registration has the recorded folder, it also searches the locked registrations for a moved holder. A valid locked checkout gets liveness `Unavailable` and keeps its HEAD. A moved checkout also gets its new recorded root. Two rules use this HEAD whether the checkout moved or stayed in its original folder.
+
+1. `check` and `claim` read the current work of the locked checkout. They refuse a path that it changed, even if the change came after the last observation.
+2. For another reservation's first checkpoint, `release` checks for commits that the locked checkout shares and the target lacks. It refuses the checkpoint if such a commit changed a path the locked holder claims. This rule excludes a linear checkpoint history that the locked checkout received only through merges.
+
+If Git reports the registration at the recorded folder as prunable, its liveness stays `OrphanCandidate`.
+
 ### Alerts and recovery
 
 `Alert` carries five variants. `TargetMissing` names an unreleased reservation whose non-trunk target ref is gone and the `retarget` command that repairs it. `TargetUncovered` names a present non-trunk target that no registered checkout has checked out, with its waiting reservations. `MergeExtentUnavailable` keeps a reservation's last observed protection while a branch observation fails. `OrphanedOutstanding` is a protected reservation with no validated worktree holder. `LostIntegrationEvidence` is a released reservation that no longer has affirmative integration evidence; it carries the reservation id, protected tip, evidence status, and a recovery split into `NameCarryingTrunkCommit { trunk_oid, action, retirement }` and `ResolveTrunkFirst { action }`, so neither case emits an `--integrated-as <target-oid>` instruction naming an integration target tip that does not carry the work, and `resolve` refuses such a commit. `retirement` names `resolve <id> --retire-orphan --why <reason>` for work that landed where git cannot match it. Its rendered notice points at `cargo-berth board --reservation <id> --json`, which reads that one reservation, not the whole board. Its `trunk_oid` is the observed tip of the branch the reservation is judged at. It is derived on every reconciliation from replayed state and that already-materialized tip, so the *first* drift envelope detecting a rewrite reports it, and the derivation is pure — it adds no git subprocess and no per-reservation cost. Alerts travel on every envelope. The board's `BoardAlert` adds the board-only views `StaleReservation` and `UnrecordedBypasses`. An orphan alert carries everything needed to act: `protected_tip`, `BoardBranchRefStatus`, `ObjectAvailability`, `BoardRetentionRefStatus`, `RecoverabilityVerdict`, `OrphanRecoveryConsequence`, and an `OrphanResolutionAction` built from the already-observed tip of the orphan's judged branch: `Recover` offers `resolve <id> --recovered` plus `--integrated-as <commit>` only when reconciliation proved an integration target commit carries the work, otherwise `--recovered`, `--retire-orphan`, and `--abandon` with the resolved integration target named as not containing the tip, or states that the integration target must resolve first, and `RetireOrAbandon` offers `--retire-orphan` and `--abandon` when the commit is unavailable. An orphan does not settle on its own: with no checkout to observe, its merge extent is `unavailable` and its integration judges as `object_unknown`, so it stays outstanding until one of these actions runs. `recovery.rs` implements `resolve` and `renew` against those verdicts.
@@ -697,7 +856,7 @@ A resolve reports what it accomplished rather than that it ran: `recorded_now` w
 
 Drift selects only `Active` reservations. An `Outstanding` reservation is past the point where widening its scope is meaningful.
 
-**A git lock stops drift.** Drift is the only place that checks `index.lock`. It reads the worktree's own git dir, a linked worktree's included, before reconciliation, journal work or fingerprint reads. With the lock present it answers `DriftOutcome::NotChecked { not_checked: DriftNotCheckedReason::GitOperationInProgress }`, status `git_operation_in_progress`, and writes no journal event, fingerprint or told record. The post-tool-use hook says nothing for it; an explicit `drift` reports it, so a stale lock stays visible. Berth never deletes or ages the lock.
+**A git lock stops drift.** Drift is the only place that checks `index.lock`. It reads the worktree's own git dir, a linked worktree's included, before reconciliation, journal work or fingerprint reads. With the lock present it answers `DriftOutcome::NotChecked { not_checked: DriftNotCheckedReason::GitOperationInProgress }`, status `git_operation_in_progress`, and writes no journal event, fingerprint or told record. The `PostToolUse` hook returns a quiet answer with `stop: false` and omits `foreign_held_files`. An explicit `drift` reports the lock. Berth never deletes or ages the lock.
 
 **Pending Git operations defer drift.** `git::WorktreeOperation::observe` reads one shared marker set: `rebase-merge` and `rebase-apply` name `Rebase`, `MERGE_HEAD` names `Merge`, `CHERRY_PICK_HEAD` names `CherryPick`, and `REVERT_HEAD` names `Revert`; no marker means `Idle`. `comparable_worktree`, inside `prepare_drift_execution`, returns the unchanged empty report for every pending operation before fingerprint observation, upstream lookup, committed-history attribution, or first-touch acquisition. Enrollment reads the same type. Rewrite reconciliation defers only for `Rebase`. After an abort, a clean tree reports nothing; after a completed merge, committed-origin classification applies. A cherry-pick or revert with `--no-commit` that completes leaves no pending marker, so its dirty paths read as this worktree's edits.
 
@@ -755,7 +914,7 @@ Trunk-rename refresh keys on the deletion alone, since `git branch -m` emits onl
 
 The engine compares the version in the common Git directory with the package version, `FOLD_FORMAT_VERSION`, and fingerprints of both managed scripts.
 A match skips preparation. On a mismatch, the engine locks the shared ledger directory and checks the version again.
-The directory lock survives journal replacement. Required replay takes the journal lock for checkpoint publication.
+The directory lock survives journal replacement. Required replay takes the journal lock for checkpoint publication. A replay of a large journal from byte 0 also takes this lock.
 The engine refreshes `reference-transaction` and `post-commit` before the gate timer starts.
 It checks both executable scripts and the private context before it publishes the version atomically.
 Plain `init` records the same version after verification.
@@ -829,7 +988,7 @@ Drift's stand-aside is narrow by construction. `comparable_worktree` stands asid
 - Every mutation goes through `Ledger::transact` or `transact_with_committed_action`. A new verb does not get its own append path. The two maintenance paths, compaction and `init --repair-ordering-cycle`, hold the same mutation lock.
 - A path that journals ordering edges takes a `CycleFreeOrderingOperation`; a new `JournalOperation` variant needs an explicit arm in `introduces_ordering`.
 - Decision and record happen in one lock hold against one generation. Reading a clear answer and appending in a separate step is unsound and is not permitted anywhere.
-- The mutation lock is the only anti-interleaving mechanism. No record size makes an unlocked append safe.
+- The mutation lock is the only anti-interleaving mechanism for writes. No record size makes an unlocked append safe.
 - Caller input in a record never exceeds `MAXIMUM_JOURNAL_RECORD_BYTES`, and a complete record never exceeds `MAXIMUM_DERIVED_JOURNAL_RECORD_BYTES`, counting the newline. Derived evidence never counts against the caller limit.
 - Records are never edited. Nothing is changed in place; a correction is a new record — `ReplaceReleaseDisposition` corrects a disposition, it does not rewrite one. It applies only to a released disposition whose git evidence is lost (`recovery::release_evidence_is_lost`), and its replacement is a verified `RewrittenIntegration` or a user-confirmed `RetiredOrphan`; replay rejects any other replacement.
 - Journal compaction is the only removal. It drops superseded observations and finished, unreferenced history past the 24-hour window, keeps retained records byte for byte and in order, and publishes only after replay from disk equals the expected retained reservations, coordination events, repositories, terminal clocks, and generation.
@@ -841,7 +1000,7 @@ Drift's stand-aside is narrow by construction. `comparable_worktree` stands asid
 - Live reservation state is derived only by the journal replay's record-by-record fold through `RetainedReservationSet::apply`; `RetainedReservationSet::replay` is test-only.
 - Coordination readers receive only `coordination_events()`. A reader that needs an operation `is_coordination_record` excludes moves that operation into the predicate, whose match has no wildcard arm, so a new operation is placed on one side at compile time.
 - A transaction replays the journal once. An append advances the held replay over the appended bytes; only a journal found shorter than the replay's end offset is replayed again.
-- `replay-checkpoint.json` is a cache like the projection: a checkpoint that fails any header check or does not decode is ignored, never an error, and deleting it changes no result. `FOLD_FORMAT_VERSION` changes with any change to the serialized form of `JournalReplay` or a type it holds.
+- Berth ignores `replay-checkpoint.json` if a header check or decoding fails. Deleting an older checkpoint lets replay replace old activity times for past releases. This is the only change to the result. `FOLD_FORMAT_VERSION` changes with any change to the serialized form of `JournalReplay` or a type it holds.
 - `lifecycle.rs` and `evidence.rs` carry no `Option`. A new state is a new variant.
 - The four lifecycle types stay orthogonal. Fusing them into one stage enum is not an available simplification.
 - Integration evidence is derived from git, never a stored boolean: ancestry against the retention ref, scoped patch equivalence when ancestry fails, or witness ancestry for a rewritten integration. `trunk_oid` is always the evaluated tip of the reservation's judging branch, and the integration commit always comes from `witness.resolve(trunk_oid)`.
@@ -889,7 +1048,13 @@ Drift's stand-aside is narrow by construction. `comparable_worktree` stands asid
 - The six frozen envelope fields and the `kind`/`data` tagging of `OutputFacts` are wire contract.
 - `Enrollment` keeps "not configured" as a reported state, never an error.
 - Git is reached only through `git/`. This module runs Git commands with `std::process::Command`. It uses gix for reads and recorded HEAD edits.
-- The session identity mapping moves through `apply_journal_event` — `Claim` and `Widen` publish, `Checkpoint`, `Release` and an ended empty merge extent retire — and through two direct publications of an invocation's explicit choice: an explicit or mapped `check` that reports `already_held`, and a named `claim --reservation` that records `Answer`, for which `apply_journal_event` publishes nothing. An enrolled claim or a cover claim requires no mapping. A plan shrink claim with a harness session reports `left_unmapped` and writes no mapping.
+- `SessionMappingChange` records a session selection for a regular claim.
+  A plan shrink with a session reports `left_unmapped`. Enrollment and cover claims leave the selection unchanged.
+- A named claim can select its reservation through a widening or an answer.
+  A widening with `WidenCause::Drift` preserves any existing selection.
+- An explicit `check --reservation` selects the reservation in the live index when it widens a free path or reports `already_held`.
+  A full index rebuild can lose either choice when the journal has no separate selection record.
+- A checkpoint, a release or an empty merge extent for an ended run retires the mapping.
 - A coordination-run marker belonging to a different run, or one that cannot be parsed, is preserved rather than removed.
 - The engine writes every byte of a harness hook response. A front end may decide whether the engine can be reached; it may not rebuild, reformat, or supplement what the engine said.
 - Every hook process binds its repository and harness session from the payload before any repository work starts. An absent or invalid payload session id publishes a no-session selection rather than falling through to `CARGO_BERTH_SESSION_ID` or `CLAUDE_CODE_SESSION_ID`.
@@ -915,7 +1080,10 @@ During deletion, gix reads `packed-refs` before it acquires the lock and can ove
 | --- | --- |
 | `MUTATING_VERB_CONTENTION_TOLERANCE` | 60 s before exit 6 |
 | `FINISHED_HISTORY_RETENTION` | 24 h, with live dependencies and open-alert evidence retained |
-| `HISTORY_COMPACTION_CHECK_INTERVAL` | 60 s between successful expiry maintenance attempts |
+| `SAVED_STATE_HOOK_WAIT` | 20 s in total for the directory lock and the journal lock before an edit hook refuses the edit, and before a Bash hook with a new record ends. Codex ends an edit hook after 30 s, and its Bash hook ends `cargo-berth` after 25 s. Claude Code ends a hook after 600 s. An edit hook that reaches the limit of its harness does not stop the edit |
+| `COMPACTION_PUBLICATION_LOCK_WAIT` | 250 ms for the mutation lock after a verified rewrite |
+| `COMPACTION_PUBLICATION_RETRY_INTERVAL` | 10 minutes after a rewrite that was not published |
+| `HISTORY_COMPACTION_CHECK_INTERVAL` | 60 s between maintenance checks. A check rewrites only when it frees at least the compaction threshold |
 | `MAXIMUM_JOURNAL_RECORD_BYTES` | 16 KiB of caller input per record |
 | `MAXIMUM_DERIVED_JOURNAL_RECORD_BYTES` | 4 MiB per complete record, newline included |
 | `TOTAL_GATE_DEADLINE` | 10 s |
@@ -936,11 +1104,16 @@ During deletion, gix reads `packed-refs` before it acquires the lock and can ove
 | `CURRENT_PROJECTION_SCHEMA_VERSION` | 3, independent of the journal's 2 |
 | `REPLAY_CHECKPOINT_INTERVAL_BYTES` | 256 KiB folded past the replay's start before the checkpoint is rewritten |
 | `REPLAY_CHECKPOINT_INTERVAL_RECORDS` | 256 records folded past the replay's start before the checkpoint is rewritten |
-| `FOLD_FORMAT_VERSION` | 10 |
-| `JOURNAL_COMPACTION_THRESHOLD_BYTES` | 16 MiB of superseded merge extent observations before a transaction compacts the journal, and 16 MiB appended past a failed automatic attempt before the next |
+| `FOLD_FORMAT_VERSION` | 11 |
+| `JOURNAL_COMPACTION_THRESHOLD_BYTES` | 16 MiB of superseded merge extent observations and expired finished history before a transaction compacts the journal, 16 MiB more of them after a plan that freed too little, and 16 MiB appended past a failed automatic attempt before the next |
 | `MAXIMUM_RECORDED_IDENTITY_INPUT_VALUE_BYTES` | 256 JSON-content bytes |
 
-- Reservation freshness is computed from owner activity events only. Unrelated journal traffic from other worktrees does not refresh a reservation, so a busy repository does not mask an abandoned claim.
+- A claim, checkpoint, widen, renew or release sets `last_activity_at` to the journal event time.
+  This includes a release through `IntegrateAbsentHolder`. A later correction to the release disposition leaves the time unchanged.
+  A refused release leaves the time unchanged. Unrelated journal events do not refresh a reservation.
+  The board excludes released reservations from stale alerts.
+  An older replay checkpoint keeps its saved activity time for past releases.
+  A full journal replay uses the release time.
 - `check` runs without the lock, and its only git processes are the containment reads; target settings and tips are read from files. Adding a git call to `decide` changes the cost of the most frequent operation in the system.
 - `DriftPathAttributionOutcome::Ambiguous` exists only in the command payload and is never journalled — it describes a question the run could not answer, not a fact about the repository.
 - The cheap drift comparison detects that something moved; it cannot attribute which reservation moved it. Attribution needs the full comparison.
@@ -953,8 +1126,8 @@ During deletion, gix reads `packed-refs` before it acquires the lock and can ove
 - `git gc --prune=now` will drop a reservation's tip if the retention ref is missing, which is why the ref is written under the same lock as the record.
 - Branch deletion is expected and normal; the retention ref is what makes evidence survive it.
 - A projection that is ahead of the journal (`ProjectionError::CacheAhead`) indicates a stale or foreign cache, not journal damage. The response is rebuild, never truncate.
-- Replay cost is set by the bytes appended since the replay checkpoint, not by journal length. With a current checkpoint the post-tool-use hook measured 0.097 s on a 58.7 MB journal and 0.100 s on a 69.6 MB journal, about 0.08 s of it the hook's `git status`. The first command without a checkpoint replays from byte 0 once: 0.58 s on that 69.6 MB journal, writing a 2.55 MB checkpoint.
-- A large journal written before compaction existed is compacted once by the first transaction after the upgrade, or by `init --compact-journal`. A 134 MB journal became 9.1 MB, 14,054 records removed, in several seconds. After that, the byte threshold triggers compaction about once per 16 MiB of superseded observations; expired finished history triggers it independently.
+- Replay cost is set by the bytes appended since the replay checkpoint, not by journal length. With a current checkpoint the post-tool-use hook measured 0.097 s on a 58.7 MB journal and 0.100 s on a 69.6 MB journal, about 0.08 s of it the hook's `git status`. The first command without a checkpoint replays from byte 0 once: 0.58 s on that 69.6 MB journal, writing a 2.55 MB checkpoint. The size of the checkpoint sets the memory and the time of a command that loads it: a 50 MB checkpoint used about 390 MB for each hook process. The quiet note avoids that load for an unchanged Bash call.
+- A large journal written before compaction existed is compacted once after the upgrade, by the first mutating command that is not a hook or `drift`, or by `init --compact-journal`. Hooks and `drift` do not compact. A 134 MB journal became 9.1 MB, 14,054 records removed, in several seconds. After that, an automatic plan runs about once per 16 MiB of new counted bytes, and it rewrites the journal only when it frees at least 16 MiB. The removable part has no fixed limit. History that a plan kept can become removable later, and it then waits until the count grows by 16 MiB. Records with no single owner are not in the count, and a busy lock can delay a rewrite. A try that cannot publish delays the rewrite by at least 10 minutes, and the journal can grow more in that time.
 - A tool that reads `journal.ndjson` directly must identify records by `event_id`. Compaction changes line numbers and byte offsets, shortens the file, and replaces its inode. A copied ledger can also hold a `journal.ndjson.compact.tmp.<uuid v7>` file and its `.checkpoint` sibling from an interrupted compaction, or the refusal marker.
 - The replay checkpoint and the `Checkpoint` journal operation are unrelated. The operation records a reservation's protected tip; the replay checkpoint is a cache file of replayed state.
 - A clone starts with no ledger. Ledger state is deliberately not committed to the repository.
@@ -997,7 +1170,7 @@ During deletion, gix reads `packed-refs` before it acquires the lock and can ove
 
 **The journal is append-only between compactions and the projection is disposable.** A mutable state file has no recovery story: once it is wrong, nothing can tell you what it should have been. An append-only record can always be replayed, which makes every corruption of the cache repairable and makes the history auditable without a separate audit log. The cost is a replay on every command, which the replay checkpoint bounds by the records appended since it was written rather than by the journal's length, and a transaction's append advances the replay it already holds instead of reading the journal again.
 
-**Compaction bounds finished audit history and removes superseded observations.** Completed, unreferenced work has a 24-hour audit window. Live reservations, open evidence alerts and their transitive coordination dependencies retain their complete integration proofs. The byte threshold alone did not bound finished reservations in the checkpoint or the board; expiry now triggers journal compaction too. Replay verification still refuses any rewrite that changes retained facts.
+**Compaction bounds finished audit history and removes superseded observations.** Completed, unreferenced work has a 24-hour audit window. Live reservations, open evidence alerts and their transitive coordination dependencies retain their complete integration proofs. After that window, the work waits in the journal, the checkpoint and the board until a rewrite can free 16 MiB and the count is 16 MiB more than after the last plan. If a trunk rewrite removes the proof of integrated work during this time, the board shows a lost-evidence alert. Compaction keeps the reservation until a user resolves it or the proof returns. A rewrite reads and writes the complete journal, and a command waits for it. With a 303 MB journal, a rewrite for a few kilobytes held a command for seconds, up to once per minute. Replay verification still refuses any rewrite that changes retained facts.
 
 **The reservation fold is the only reader of most records.** In a measured 126 MB journal, merge-extent records were 119.8 MB and evidence revalidations another 3.2 MB, and no reader other than the reservation fold reads either. Folding reservations during the replay and handing the other readers only `coordination_events()` means each record is decoded once, and only the few records coordination depends on are kept in memory as events. Those readers keep their `&[JournalEvent]` code unchanged; the predicate, not each reader, decides what they see.
 
@@ -1013,7 +1186,7 @@ During deletion, gix reads `packed-refs` before it acquires the lock and can ove
 
 **Acquisition is inside the check, not after it.** Read-then-write is a race with a real window: two worktrees can both read clear and both append. Making the clear branch acquire inside the same `transact` closes it. This is the reason `check` cannot be a pure read.
 
-**One permission rule on the first-touch path.** The authorization filter and the widened-scope binding answer the same question and must not be duplicated. Two rules on that path drift apart, and when they do the symptom is an edit refused despite a recorded answer that permits it.
+**One permission rule on the first-touch path.** The authorization filter and the widened-scope binding answer the same question and must not be duplicated. Two rules on that path drift apart, and when they do the symptom is an edit refused despite a recorded answer that permits it. A `claim` without an answer uses the same rule through `authorization_from_recorded_answers`: `HolderProtection` in `reservation/partition.rs` compares an answer with the holder, its current protection and the path. When each overlap has an answer, the `claim` record carries `existing_answers_cover_every_overlap`; when one has none, the claim is refused and names each holder, unless `default_answer` records one. The new reservation gets no ordering edge from an earlier `--before` or `--after` answer, as a first-touch claim gets none. The edit check, a claim and a widening accept the answer of any blocking reservation of the worktree, an answer record of the worktree, or an answer of the holder. A widening binds only the overlaps that have an answer. The binding, `existing_answers_cover_every_overlap`, is a record and gives no permission to a claim, a widening or an edit. Only the answers themselves permit: an answer of a reservation that still blocks edits, an answer record of the worktree, or an answer of the holder's side. So a binding that an older version recorded without an answer permits nothing, and a claim that used the answer of a sibling reservation loses the permission when that sibling is released. `OverlapAnswers` in `reservation/partition.rs` sorts all scopes of one overlap for the edit check, the claim and the widening. It computes the protection of the holder one time. All requesters use one protection against a holder of another worktree, because that protection covers their complete worktree. Between two worktrees, an answer names the oldest blocking reservation of the other worktree that still protects a path, which can be a different path. When that reservation ends or protects nothing, a second reservation of the worktree becomes the oldest one. If it protects the path, the edit is refused until a new answer. This applies to the worktree of the holder and to the worktree of the requester. An answer in a reservation of the worktree of the holder also stops when that reservation ends or protects nothing. An `answer` record of the worktree continues.
 
 **Claiming is mandatory rather than advisory.** An advisory tool is one that reports what already went wrong. Since the enforcement is at the ref level anyway, making the claim mandatory costs nothing extra and turns a report into a guarantee.
 

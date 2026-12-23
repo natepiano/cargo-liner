@@ -66,7 +66,7 @@ pub(super) fn publish_fingerprint(path: &Path, working_tree_fingerprint: &Workin
 /// A refused acquisition must be compared in full again, even if its path sets stay empty.
 pub(super) fn invalidate_fingerprint(path: &Path) { std::mem::drop(fs::remove_file(path)); }
 
-pub(super) fn fingerprint_cache_path(
+pub(crate) fn fingerprint_cache_path(
     common_git_directory: &Path,
     worktree_id: WorktreeId,
 ) -> PathBuf {

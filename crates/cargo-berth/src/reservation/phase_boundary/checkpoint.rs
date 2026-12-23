@@ -71,6 +71,82 @@ pub(crate) fn first_checkpoint_tip(
     )
 }
 
+impl Reservation {
+    /// A kept claim in the same `PhaseGroup` does not enter the shared commit check.
+    pub(crate) fn shares_checkpoint_group(
+        &self,
+        other: &Self,
+        reservations: &RetainedReservationSet,
+        events: &[JournalEvent],
+    ) -> bool {
+        PhaseGroup::from_claims(reservations, self, events).contains(other)
+    }
+
+    /// `checkpoint_start` uses the new anchor when the claim has one.
+    pub(crate) fn checkpoint_start(&self) -> &GitObjectId {
+        self.reanchored_claim_head()
+            .unwrap_or_else(|| observed_claim_head(self))
+    }
+
+    /// A nonempty `PhaseGroup` must own each path after the protecting claim closes.
+    pub(crate) fn permits_checkpoint_replay(
+        &self,
+        reservations: &RetainedReservationSet,
+        events: &[JournalEvent],
+        repository: &RepositorySnapshot,
+        paths: &[Vec<u8>],
+    ) -> bool {
+        let group = PhaseGroup::from_claims(reservations, self, events);
+        if group.is_empty() {
+            return true;
+        }
+        let Ok(case) = read_checkpoint_path_case(repository) else {
+            return false;
+        };
+        paths
+            .iter()
+            .all(|path| file_scope(path).is_ok_and(|scope| group.owns_scope(&scope, case)))
+    }
+
+    /// Return the first claim's paths only if `split_shared_start` can identify both owners.
+    pub(crate) fn first_claim_paths(
+        &self,
+        other: &Self,
+        reservations: &RetainedReservationSet,
+        events: &[JournalEvent],
+        repository: &RepositorySnapshot,
+        paths: &[Vec<u8>],
+    ) -> Vec<String> {
+        if observed_claim_head(self) != observed_claim_head(other)
+            || self.claimed_at() == other.claimed_at()
+        {
+            return Vec::new();
+        }
+        let group = PhaseGroup::from_claims(reservations, self, events);
+        let Ok(case) = read_checkpoint_path_case(repository) else {
+            return Vec::new();
+        };
+        let mut first = Vec::new();
+        for path in paths {
+            let Ok(scope) = file_scope(path) else {
+                return Vec::new();
+            };
+            let ours = group.owns_scope(&scope, case);
+            if ours == owns_scope(other, &scope, case) || scope.path.as_str().contains(['\n', '\r'])
+            {
+                return Vec::new();
+            }
+            if ours == (self.claimed_at() < other.claimed_at()) {
+                first.push(scope.path.to_string());
+            }
+        }
+        if first.len() == paths.len() {
+            first.clear();
+        }
+        first
+    }
+}
+
 /// Commits that the target, local trunk, or trunk upstream reach.
 struct CheckpointLandedHistory<'target> {
     target:           &'target GitObjectId,
@@ -799,19 +875,26 @@ impl ForeignCheckpointComparison<'_> {
             },
             (WorktreeLiveness::Live | WorktreeLiveness::Unavailable, WorktreeHead::Unavailable)
             | (WorktreeLiveness::Unknown, _) => {
-                let diagnostic = if observed.liveness == WorktreeLiveness::Unknown {
-                    "cannot verify the worktree identity"
-                } else {
-                    "the worktree registry has no resolved HEAD"
-                };
-                return Err(CheckpointEvidenceStep::HolderHead.refusal(
-                    format_args!(
-                        "{} (holder of reservation {})",
-                        claim.worktree_root(),
-                        claim.id()
-                    ),
-                    diagnostic,
-                ));
+                let subject = format!(
+                    "{} (holder of reservation {})",
+                    claim.worktree_root(),
+                    claim.id()
+                );
+                if observed.liveness != WorktreeLiveness::Unknown {
+                    return Err(CheckpointRefusal::unresolved_holder_head(&subject));
+                }
+                if matches!(self.checkpoint_range, CheckpointRange::Resnapshot) {
+                    return Err(
+                        CheckpointEvidenceStep::HolderHead.refusal(subject, UNKNOWN_IDENTITY)
+                    );
+                }
+                return self
+                    .prove_no_reserved_path_changed(claim)
+                    .map(|()| None)
+                    .map_err(|reason| {
+                        CheckpointEvidenceStep::UnknownHolderPaths
+                            .refusal(subject, unknown_holder_diagnostic(&reason))
+                    });
             },
         };
         if let RecordedWorkAtTarget::LandedCheckpoint(checkpoint) = work {
@@ -833,6 +916,61 @@ impl ForeignCheckpointComparison<'_> {
         }
         Ok(intersection)
     }
+
+    /// Check each unlanded commit, including changes that a later commit restores.
+    /// Exclude commits that `self.history.tips()` can reach.
+    /// Keep the cause for the holder HEAD refusal.
+    fn prove_no_reserved_path_changed(&self, claim: &Reservation) -> Result<(), CheckpointRefusal> {
+        let path_case = read_checkpoint_path_case(self.repository)?;
+        git::unlanded_commit_paths_fit(
+            self.repository.repository_root(),
+            self.range.start,
+            self.range.tip,
+            &self.history.tips(),
+            |path| {
+                let scope = file_scope(path)?;
+                Ok(if overlaps_scope(claim, &scope, path_case) {
+                    CheckpointPathOwnership::ProtectedByOtherWork {
+                        path:           scope.path,
+                        reservation_id: claim.id(),
+                    }
+                } else {
+                    CheckpointPathOwnership::Owned
+                })
+            },
+        )
+    }
+}
+
+impl CheckpointRefusal {
+    pub(crate) fn unresolved_holder_head(subject: &str) -> Self {
+        CheckpointEvidenceStep::HolderHead
+            .refusal(subject, "the worktree registry has no resolved HEAD")
+    }
+}
+
+const UNKNOWN_IDENTITY: &str = "cannot verify the worktree identity";
+
+fn unknown_holder_diagnostic(reason: &CheckpointRefusal) -> String {
+    let cause = match reason {
+        CheckpointRefusal::Ownership { unowned_paths, .. } => {
+            let Some(first) = unowned_paths.first() else {
+                return UNKNOWN_IDENTITY.to_owned();
+            };
+            format!(
+                "Commit {} changes {:?}. The holder's reservation protects this path. Restore cargo-berth access to the holder's worktree. Or, with the holder's agreement, remove changes to this path from each unlanded commit. A later commit cannot erase an earlier change",
+                first.commit,
+                first.path.as_str()
+            )
+        },
+        CheckpointRefusal::UnavailableEvidence(evidence) => {
+            format!("{evidence}. Correct the path or read error before you retry")
+        },
+        CheckpointRefusal::UnsupportedGit { version } => {
+            format!("Git {version} cannot replay merges. Install Git with merge replay support")
+        },
+    };
+    format!("{UNKNOWN_IDENTITY}. {cause}")
 }
 
 struct SharedCheckpointWork {

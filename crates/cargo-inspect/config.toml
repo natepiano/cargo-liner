@@ -1,0 +1,2 @@
+# Set this path to the verification script that Bash must run.
+verify_script = "/path/to/verify.sh"

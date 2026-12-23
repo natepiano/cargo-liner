@@ -88,7 +88,7 @@ pub(in crate::http) fn parse_rate_limit_headers(
     header_map: &HeaderMap,
 ) -> Option<(RateLimitBucket, RateLimitQuota)> {
     let resource = header_map.get(RATE_LIMIT_RESOURCE_HEADER)?.to_str().ok()?;
-    let bucket = match resource {
+    let rate_limit_bucket = match resource {
         GITHUB_CORE_BUCKET => RateLimitBucket::Core,
         GITHUB_GRAPHQL_BUCKET => RateLimitBucket::GraphQl,
         _ => return None,
@@ -99,7 +99,7 @@ pub(in crate::http) fn parse_rate_limit_headers(
     let remaining = parse(RATE_LIMIT_REMAINING_HEADER)?;
     let reset_at = parse(RATE_LIMIT_RESET_HEADER);
     Some((
-        bucket,
+        rate_limit_bucket,
         RateLimitQuota {
             limit,
             used,

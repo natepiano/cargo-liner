@@ -24,12 +24,15 @@ use syn::ext::IdentExt;
 use syn::visit;
 use syn::visit::Visit;
 
+use super::AttributeBuildGate;
 use super::AttributeTestGate;
 use super::ParsedSources;
 use super::SourcePathKey;
+use super::attribute_build_gate;
 use super::attribute_test_gate;
+use super::cfg_predicate::PredicateValue;
 use super::file_module_path;
-use super::parse_meta_list;
+use super::parse_cfg_attr;
 use super::source_path_key::SourcePathKeys;
 
 /// Where a source file sits in its crate's module tree.
@@ -57,6 +60,10 @@ pub(crate) struct ModuleDirectories {
 
 enum ModulePathAttribute {
     Direct(String),
+    /// The attributes of a `cfg_attr` whose predicate is true in every build.
+    Applied(Vec<Self>),
+    /// The attributes of every other `cfg_attr`. A path that no build applies stays a
+    /// candidate, so the names in its file keep the visibility that they need.
     Conditional(Vec<Self>),
     Ignored,
 }
@@ -81,8 +88,14 @@ impl From<&Meta> for ModulePathAttribute {
                     .get_ident()
                     .is_some_and(|ident| ident.unraw() == "cfg_attr")
                 {
-                    parse_meta_list(list).map_or(Self::Ignored, |metas| {
-                        Self::Conditional(metas.iter().skip(1).map(Self::from).collect())
+                    parse_cfg_attr(list).map_or(Self::Ignored, |(predicate, attributes)| {
+                        let attributes = attributes.iter().map(Self::from).collect();
+                        match predicate.value() {
+                            PredicateValue::Always => Self::Applied(attributes),
+                            PredicateValue::Never | PredicateValue::Varies => {
+                                Self::Conditional(attributes)
+                            },
+                        }
                     })
                 } else {
                     Self::Ignored
@@ -94,10 +107,23 @@ impl From<&Meta> for ModulePathAttribute {
 }
 
 impl ModulePathAttribute {
+    fn collect_mounts(self, direct: &mut Vec<String>, conditional: &mut Vec<String>) {
+        match self {
+            Self::Direct(path) => direct.push(path),
+            Self::Applied(attributes) => {
+                for attribute in attributes {
+                    attribute.collect_mounts(direct, conditional);
+                }
+            },
+            Self::Conditional(_) => self.collect_paths(conditional),
+            Self::Ignored => {},
+        }
+    }
+
     fn collect_paths(self, paths: &mut Vec<String>) {
         match self {
             Self::Direct(path) => paths.push(path),
-            Self::Conditional(attributes) => {
+            Self::Applied(attributes) | Self::Conditional(attributes) => {
                 for attribute in attributes {
                     attribute.collect_paths(paths);
                 }
@@ -122,15 +148,8 @@ impl From<&ItemMod> for ModuleMountPaths {
         let mut direct = Vec::new();
         let mut conditional = Vec::new();
         for attribute in &declaration.attrs {
-            match ModulePathAttribute::from(&attribute.meta) {
-                ModulePathAttribute::Direct(path) => direct.push(path),
-                ModulePathAttribute::Conditional(attributes) => {
-                    for attribute in attributes {
-                        attribute.collect_paths(&mut conditional);
-                    }
-                },
-                ModulePathAttribute::Ignored => {},
-            }
+            ModulePathAttribute::from(&attribute.meta)
+                .collect_mounts(&mut direct, &mut conditional);
         }
         if direct.is_empty() {
             Self::Default { conditional }
@@ -177,8 +196,8 @@ impl ModuleDirectories {
 
     /// The bases a child declaration inside an inline module resolves against.
     ///
-    /// An inline module's own `#[path]` replaces its directory. Conditional
-    /// paths retain every candidate because this walk does not evaluate cfg.
+    /// An inline module's own `#[path]` replaces its directory. Paths
+    /// whose predicate is not true in every build retain every candidate.
     pub(crate) fn inside_inline_module(&self, declaration: &ItemMod) -> Vec<Self> {
         let (mut directories, conditional) = match ModuleMountPaths::from(declaration) {
             ModuleMountPaths::Default { conditional } => {
@@ -218,8 +237,8 @@ impl ModuleDirectories {
 
     /// Files that `declaration` can name, with explicit paths first.
     /// The default prefers an existing sibling file over a directory module.
-    /// Conditional attributes retain every candidate because this walk does not evaluate `cfg`
-    /// predicates. The caller discards files that do not exist.
+    /// A `cfg_attr` whose predicate is not true in every build retains every candidate.
+    /// The caller discards files that do not exist.
     pub(crate) fn declared_module_files(&self, declaration: &ItemMod) -> Vec<PathBuf> {
         let module_name = declaration.ident.unraw().to_string();
         let (mut candidates, conditional) = match ModuleMountPaths::from(declaration) {
@@ -264,6 +283,9 @@ impl ModuleDirectories {
 pub(crate) struct ModuleMap {
     path_keys:    Rc<SourcePathKeys>,
     declarations: FxHashMap<SourcePathKey, DeclaredFile>,
+    /// Files that a module declaration with a false `cfg` reaches.
+    /// Another declaration can still build the same file, so `declarations` takes priority.
+    switched_off: FxHashSet<SourcePathKey>,
 }
 
 impl ModuleMap {
@@ -319,6 +341,7 @@ impl ModuleMap {
         let mut merged = Self {
             path_keys:    Rc::clone(&sources.path_keys),
             declarations: FxHashMap::default(),
+            switched_off: FxHashSet::default(),
         };
         for (crate_root_id, crate_root) in crate_roots.iter().enumerate() {
             merged.absorb(Self::walk_crate_root(crate_root, crate_root_id, sources));
@@ -337,11 +360,12 @@ impl ModuleMap {
             sources,
             crate_root_id,
             declarations: FxHashMap::default(),
+            switched_off: FxHashSet::default(),
             visiting: FxHashSet::default(),
         };
         let root = Declared {
             module_path: Vec::new(),
-            builds:      DeclaredBuilds::AllBuilds,
+            reach:       ModuleReach::Built(DeclaredBuilds::AllBuilds),
         };
         walk.declare(crate_root, &root);
         walk.walk_file(
@@ -352,10 +376,12 @@ impl ModuleMap {
         Self {
             path_keys:    Rc::clone(&sources.path_keys),
             declarations: walk.declarations,
+            switched_off: walk.switched_off,
         }
     }
 
     fn absorb(&mut self, other_module_map: Self) {
+        self.switched_off.extend(other_module_map.switched_off);
         for (file, declared) in other_module_map.declarations {
             match self.declarations.entry(file) {
                 Entry::Vacant(entry) => {
@@ -369,12 +395,16 @@ impl ModuleMap {
     /// The module path suggestions in `file` may be written against.
     ///
     /// `None` means no single module path describes the file, so no suggestion
-    /// relative to the current module is correct for every copy of it.
+    /// relative to the current module is correct for every copy of it. A file
+    /// that no build compiles is also `None`.
     pub(crate) fn scannable_module_path(
         &self,
         source_root: &Path,
         file: &Path,
     ) -> Result<Option<Vec<String>>> {
+        if self.is_switched_off(file) {
+            return Ok(None);
+        }
         match self
             .file_module_path(source_root, file)
             .with_context(|| format!("failed to determine module path for {}", file.display()))?
@@ -440,6 +470,14 @@ impl ModuleMap {
         self.declarations
             .get(&file)
             .is_some_and(|declared| matches!(declared.builds, DeclaredBuilds::TestOnly))
+    }
+
+    /// Whether module declarations name `file`, but a constant false `cfg` such as
+    /// `#[cfg(false)]` stops every one of them. No build compiles the file.
+    /// `false` for a file no chain declares.
+    pub(crate) fn is_switched_off(&self, file: &Path) -> bool {
+        let file = self.path_keys.key(file);
+        self.switched_off.contains(&file) && !self.declarations.contains_key(&file)
     }
 
     /// The module path `file` occupies.
@@ -553,17 +591,42 @@ impl DeclaredFile {
     }
 }
 
-/// A module the walk reached: its path, and whether a `#[cfg(test)]` on its
-/// declaration or an ancestor's limits it to test builds.
+/// The builds that compile a module the walk reached.
+/// An attribute on an ancestor's declaration limits its child modules too.
+#[derive(Clone, Copy)]
+enum ModuleReach {
+    Built(DeclaredBuilds),
+    SwitchedOff,
+}
+
+impl ModuleReach {
+    fn child(self, declaration: &ItemMod) -> Self {
+        match (self, attribute_build_gate(&declaration.attrs)) {
+            (Self::SwitchedOff, _) | (_, AttributeBuildGate::NeverBuilt) => Self::SwitchedOff,
+            (Self::Built(DeclaredBuilds::TestOnly), AttributeBuildGate::MayBuild) => {
+                Self::Built(DeclaredBuilds::TestOnly)
+            },
+            (Self::Built(DeclaredBuilds::AllBuilds), AttributeBuildGate::MayBuild) => {
+                Self::Built(match attribute_test_gate(&declaration.attrs) {
+                    AttributeTestGate::DirectCfgTest => DeclaredBuilds::TestOnly,
+                    AttributeTestGate::NotDirectCfgTest => DeclaredBuilds::AllBuilds,
+                })
+            },
+        }
+    }
+}
+
+/// A module the walk reached: its path, and the builds that compile it.
 struct Declared {
     module_path: Vec<String>,
-    builds:      DeclaredBuilds,
+    reach:       ModuleReach,
 }
 
 struct ModuleWalk<'a> {
     sources:       &'a ParsedSources,
     crate_root_id: usize,
     declarations:  FxHashMap<SourcePathKey, DeclaredFile>,
+    switched_off:  FxHashSet<SourcePathKey>,
     /// The `(file, module path)` pairs already being walked, so a `#[path]`
     /// cycle terminates while a file declared at two paths still records both.
     visiting:      FxHashSet<(SourcePathKey, Vec<String>)>,
@@ -572,10 +635,14 @@ struct ModuleWalk<'a> {
 impl ModuleWalk<'_> {
     fn declare(&mut self, file: &Path, module: &Declared) {
         let key = self.sources.path_key(file);
+        let ModuleReach::Built(builds) = module.reach else {
+            self.switched_off.insert(key);
+            return;
+        };
         match self.declarations.entry(key) {
             Entry::Vacant(entry) => {
                 entry.insert(DeclaredFile {
-                    paths:  BTreeSet::from([file.to_path_buf()]),
+                    paths: BTreeSet::from([file.to_path_buf()]),
                     mounts: DeclaredMounts {
                         first:      DeclaredMount::new(
                             module.module_path.clone(),
@@ -583,13 +650,13 @@ impl ModuleWalk<'_> {
                         ),
                         additional: Vec::new(),
                     },
-                    builds: module.builds,
+                    builds,
                 });
             },
             Entry::Occupied(mut entry) => {
                 let declared = entry.get_mut();
                 declared.paths.insert(file.to_path_buf());
-                declared.builds = declared.builds.merge(module.builds);
+                declared.builds = declared.builds.merge(builds);
                 declared.mounts.insert(DeclaredMount::new(
                     module.module_path.clone(),
                     self.crate_root_id,
@@ -631,13 +698,7 @@ impl ModuleWalk<'_> {
             module_path.push(module_name);
             let child = Declared {
                 module_path,
-                builds: match module.builds {
-                    DeclaredBuilds::TestOnly => DeclaredBuilds::TestOnly,
-                    DeclaredBuilds::AllBuilds => match attribute_test_gate(&declaration.attrs) {
-                        AttributeTestGate::DirectCfgTest => DeclaredBuilds::TestOnly,
-                        AttributeTestGate::NotDirectCfgTest => DeclaredBuilds::AllBuilds,
-                    },
-                },
+                reach: module.reach.child(declaration),
             };
 
             if let Some((_, inline_items)) = &declaration.content {
@@ -795,18 +856,20 @@ mod tests {
             sources:       &sources,
             crate_root_id: 0,
             declarations:  rustc_hash::FxHashMap::default(),
+            switched_off:  rustc_hash::FxHashSet::default(),
             visiting:      rustc_hash::FxHashSet::default(),
         };
         let file = Path::new("/repo/src/shared.rs");
         let root = super::Declared {
             module_path: Vec::new(),
-            builds:      super::DeclaredBuilds::TestOnly,
+            reach:       super::ModuleReach::Built(super::DeclaredBuilds::TestOnly),
         };
         walk.declare(file, &root);
         walk.declare(file, &root);
         let mut map = ModuleMap {
             path_keys:    std::rc::Rc::clone(&sources.path_keys),
             declarations: walk.declarations,
+            switched_off: walk.switched_off,
         };
         assert!(map.is_test_only(file));
         assert!(!map.is_test_only(Path::new("/repo/src/undeclared.rs")));
@@ -896,6 +959,55 @@ mod tests {
             inline
                 .iter()
                 .all(|directory| directory.file == directory.module)
+        );
+    }
+
+    #[test]
+    fn constant_predicate_decides_whether_a_path_applies() {
+        let directories = ModuleDirectories::for_file(Path::new("/repo/src/lib.rs"));
+        let with_default = ["child.rs", "child/mod.rs", "x.rs"].as_slice();
+        for (attribute, expected) in [
+            ("#[cfg_attr(true, path = \"x.rs\")]", ["x.rs"].as_slice()),
+            ("#[cfg_attr(not(false), path = \"x.rs\")]", &["x.rs"]),
+            (
+                "#[cfg_attr(true, cfg_attr(true, path = \"x.rs\"))]",
+                &["x.rs"],
+            ),
+            (
+                "#[cfg_attr(true, cfg_attr(unix, path = \"x.rs\"))]",
+                with_default,
+            ),
+            ("#[cfg_attr(false, path = \"x.rs\")]", with_default),
+            ("#[cfg_attr(any(), path = \"x.rs\")]", with_default),
+        ] {
+            let declaration = syn::parse_str(&format!("{attribute} mod child;"))
+                .expect("parse constant path predicate");
+            assert_eq!(
+                directories.declared_module_files(&declaration),
+                expected
+                    .iter()
+                    .map(|name| Path::new("/repo/src").join(name))
+                    .collect::<Vec<_>>(),
+                "{attribute}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_path_behind_a_true_predicate_places_the_file_at_its_module() {
+        let crate_dir = tempdir().expect("create constant path crate");
+        let source_root = crate_dir.path();
+        let file = source_root.join("x.rs");
+        fs::write(
+            source_root.join("lib.rs"),
+            "#[cfg_attr(true, path = \"x.rs\")] mod child;",
+        )
+        .expect("write crate root");
+        fs::write(&file, "").expect("write child module");
+        let map = ModuleMap::resolve(source_root, &ParsedSources::default());
+        assert_eq!(
+            map.file_module_path(source_root, &file),
+            Some(FileModulePath::Known(vec!["child".to_string()])),
         );
     }
 
@@ -1145,6 +1257,51 @@ fn main() {}
         assert!(module_map.is_test_only(&source_root.join("tests/mod.rs")));
         assert!(module_map.is_test_only(&source_root.join("tests/helper.rs")));
         assert!(module_map.is_test_only(&source_root.join("gated/inner.rs")));
+    }
+
+    /// A constant false `cfg` declares nothing. A second, switched-off mount must not take
+    /// the single module path from a file that another declaration builds.
+    #[test]
+    fn a_switched_off_declaration_adds_no_mount_and_marks_its_files() {
+        let crate_temp_dir = crate_with_detached_module();
+        let source_root = crate_temp_dir.path().join("src");
+        fs::create_dir_all(source_root.join("off/inner")).expect("create switched-off dir");
+        fs::write(
+            source_root.join("lib.rs"),
+            "mod platform;\nmod stream;\n\
+             #[cfg(false)]\n#[path = \"stream/macos.rs\"]\nmod again;\n\
+             #[cfg(false)]\nmod off;\n",
+        )
+        .expect("write lib root");
+        fs::write(source_root.join("off/mod.rs"), "mod inner { mod leaf; }\n")
+            .expect("write switched-off module");
+        fs::write(source_root.join("off/inner/leaf.rs"), "").expect("write switched-off child");
+        let module_map = ModuleMap::resolve(&source_root, &ParsedSources::default());
+
+        let built = source_root.join("stream/macos.rs");
+        assert_eq!(
+            module_map.file_module_path(&source_root, &built),
+            Some(FileModulePath::Known(vec![
+                "platform".to_string(),
+                "camera_stream".to_string()
+            ]))
+        );
+        assert!(!module_map.is_switched_off(&built));
+        for file in ["off/mod.rs", "off/inner/leaf.rs"] {
+            let file = source_root.join(file);
+            assert!(module_map.is_switched_off(&file), "{}", file.display());
+            assert!(
+                module_map
+                    .declared_files()
+                    .all(|(declared, _)| declared != file)
+            );
+            assert_eq!(
+                module_map
+                    .scannable_module_path(&source_root, &file)
+                    .expect("resolve switched-off file"),
+                None
+            );
+        }
     }
 
     /// `src/stream/macos.rs` sits under `stream` but is declared by `platform`,

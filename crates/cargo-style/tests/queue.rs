@@ -255,85 +255,85 @@ fn queue_stores_and_replaces_the_cell_projection() -> TestResult<()> {
     let root = fixture.path();
     let state = root.join("state");
     let database = state.join("repo").join(FACT_DATABASE_NAME);
-    let mut planted_served = 0;
-    for mut case in oracle_cases(root, "ordering")? {
-        let ledger = root.join(&case.name).join("ledger.sqlite");
-        clear_summaries(&database)?;
-        drop_ledger_revision(&ledger)?;
-        observe_revision(&mut case.reply, &json!("absent"));
-        compare_case(root, &state, &case)?;
-        assert!(
-            stored_summaries(&database)?.is_empty(),
-            "{}: a ledger without ledger_revision stored cells",
+    // Each program start adds disk work. One case with all ticket kinds proves the projection.
+    let mut case = oracle_cases(root, "ordering")?
+        .into_iter()
+        .find(|case| case.name == "ordering")
+        .ok_or("the ordering group has no ordering case")?;
+    let ledger = root.join(&case.name).join("ledger.sqlite");
+    clear_summaries(&database)?;
+    drop_ledger_revision(&ledger)?;
+    observe_revision(&mut case.reply, &json!("absent"));
+    compare_case(root, &state, &case)?;
+    assert!(
+        stored_summaries(&database)?.is_empty(),
+        "{}: a ledger without ledger_revision stored cells",
+        case.name
+    );
+
+    set_ledger_revision(&ledger, 1)?;
+    observe_revision(&mut case.reply, &json!({ "revision": 1 }));
+    compare_case(root, &state, &case)?;
+    let filled = stored_summaries(&database)?;
+    assert!(
+        !filled.is_empty(),
+        "{}: the cold run stored no cells",
+        case.name
+    );
+    compare_case(root, &state, &case)?;
+    assert_eq!(
+        stored_summaries(&database)?,
+        filled,
+        "{}: a hit changed the stored cells",
+        case.name
+    );
+
+    // Planted empty cells are served as stored, so a hit projects nothing.
+    set_summaries(&database, b"[]")?;
+    let output = run_case(root, &state, &case.name)?;
+    let served: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(output.status.code(), Some(case.exit_code));
+    assert_ne!(
+        sorted(served),
+        sorted(case.reply.clone()),
+        "the planted cells were not served"
+    );
+
+    // A revision that resolves now and did not at the store makes the cells stale.
+    set_commits(&database, r#"{"HEAD":"Unresolved"}"#)?;
+    compare_case(root, &state, &case)?;
+    assert_eq!(
+        stored_summaries(&database)?,
+        filled,
+        "{}: stale cells were not replaced",
+        case.name
+    );
+
+    // Damaged cells are projected fresh and replaced.
+    set_summaries(&database, b"not cells")?;
+    compare_case(root, &state, &case)?;
+    assert_eq!(
+        stored_summaries(&database)?,
+        filled,
+        "{}: damaged cells were not replaced",
+        case.name
+    );
+
+    // A ledger write changes the revision, so the stored key no longer matches.
+    set_ledger_revision(&ledger, 2)?;
+    observe_revision(&mut case.reply, &json!({ "revision": 2 }));
+    compare_case(root, &state, &case)?;
+    let rekeyed = stored_summaries(&database)?;
+    assert_eq!(rekeyed.len(), filled.len(), "{}", case.name);
+    for (after, before) in rekeyed.iter().zip(&filled) {
+        assert_eq!(after.request, before.request, "{}", case.name);
+        assert_ne!(
+            after.key, before.key,
+            "{}: the revision is not in the key",
             case.name
         );
-
-        set_ledger_revision(&ledger, 1)?;
-        observe_revision(&mut case.reply, &json!({ "revision": 1 }));
-        compare_case(root, &state, &case)?;
-        let filled = stored_summaries(&database)?;
-        assert!(
-            !filled.is_empty(),
-            "{}: the cold run stored no cells",
-            case.name
-        );
-        compare_case(root, &state, &case)?;
-        assert_eq!(
-            stored_summaries(&database)?,
-            filled,
-            "{}: a hit changed the stored cells",
-            case.name
-        );
-
-        // Planted empty cells are served as stored, so a hit projects nothing.
-        set_summaries(&database, b"[]")?;
-        let output = run_case(root, &state, &case.name)?;
-        if output.status.code() != Some(case.exit_code)
-            || serde_json::from_slice::<Value>(&output.stdout)
-                .ok()
-                .map(sorted)
-                != Some(sorted(case.reply.clone()))
-        {
-            planted_served += 1;
-        }
-
-        // A revision that resolves now and did not at the store makes the cells stale.
-        set_commits(&database, r#"{"HEAD":"Unresolved"}"#)?;
-        compare_case(root, &state, &case)?;
-        assert_eq!(
-            stored_summaries(&database)?,
-            filled,
-            "{}: stale cells were not replaced",
-            case.name
-        );
-
-        // Damaged cells are projected fresh and replaced.
-        set_summaries(&database, b"not cells")?;
-        compare_case(root, &state, &case)?;
-        assert_eq!(
-            stored_summaries(&database)?,
-            filled,
-            "{}: damaged cells were not replaced",
-            case.name
-        );
-
-        // A ledger write changes the revision, so the stored key no longer matches.
-        set_ledger_revision(&ledger, 2)?;
-        observe_revision(&mut case.reply, &json!({ "revision": 2 }));
-        compare_case(root, &state, &case)?;
-        let rekeyed = stored_summaries(&database)?;
-        assert_eq!(rekeyed.len(), filled.len(), "{}", case.name);
-        for (after, before) in rekeyed.iter().zip(&filled) {
-            assert_eq!(after.request, before.request, "{}", case.name);
-            assert_ne!(
-                after.key, before.key,
-                "{}: the revision is not in the key",
-                case.name
-            );
-            assert_eq!(after.summary, before.summary, "{}", case.name);
-        }
+        assert_eq!(after.summary, before.summary, "{}", case.name);
     }
-    assert!(planted_served > 0, "no case was served its planted cells");
     Ok(())
 }
 

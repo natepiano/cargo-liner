@@ -6,6 +6,8 @@ import shutil
 import subprocess
 import sys
 
+TICKET_PROTOCOL = 5
+
 
 def install(repo: Path, root: Path, binary: Path, library: Path) -> Path:
     home = root / "cargo"
@@ -84,7 +86,7 @@ fi
             else:
                 assert not list(directory.iterdir())
     _ = subprocess.run(command, env=dict(env, FAIL="no"), check=True)
-    assert subprocess.check_output([program, "ticket", "--protocol"]).strip() == b"3"
+    assert subprocess.check_output([program, "ticket", "--protocol"]).strip() == str(TICKET_PROTOCOL).encode()
     return extension
 
 
