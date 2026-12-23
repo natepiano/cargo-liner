@@ -366,7 +366,8 @@ pub(crate) enum SessionMappingVersion {
     Published { device: u64, inode: u64 },
 }
 
-fn identity_mapping_path(ledger_directory: &Path) -> PathBuf {
+/// The file that maps each harness session to the reservations it selected and claimed.
+pub(crate) fn identity_mapping_path(ledger_directory: &Path) -> PathBuf {
     ledger_directory.join(SessionIdentityStore::FILE_NAME)
 }
 

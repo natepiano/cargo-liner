@@ -44,7 +44,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- The `PostToolUse` hook ends early when nothing changed since its last quiet answer to the same reader. It then loads no saved reservation state. A change of the journal, a branch, the policy, the program or a dirty file starts the complete check again. The check also runs at least one time in five minutes and in each case of doubt. Only a completed check with nothing to say starts this state. The hook can report a write in another worktree up to five minutes late (List 6127).
+- The `PostToolUse` hook ends early when nothing changed since its last quiet answer to the same reader. It then loads no saved reservation state. A change of the journal, a branch, the policy, the program or a dirty file starts the complete check again. The check also runs at least one time in five minutes and in each case of doubt. Only a completed check with nothing to say, or a repeated `session_worktree_mismatch`, starts this state. The hook can report a write in another worktree up to five minutes late (List 6127).
 
 - A drift call keeps one journal replay for its reconciliation and classification. It decodes the complete checkpoint once and then reads only new journal records. A replaced or shorter journal causes a complete read. A first-touch claim and the board read after a new incursion still load the ledger again (List 6127).
 
