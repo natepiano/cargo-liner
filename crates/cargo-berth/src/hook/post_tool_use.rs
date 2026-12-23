@@ -206,24 +206,18 @@ impl ObservedBashCall {
         };
         let output = drift::execute(request, &drift_recovery(), foreign_held_files);
         let stated = answer_for(&output);
-        let stops = matches!(
-            stated,
-            PostToolUseAnswer::Stated {
-                effect: FeedbackEffect::Stop,
-                ..
-            }
-        );
-        let answer = stated.told_once_to(&reader);
-        // Another unit can still change a file that its reservation names, and no input of this
-        // worktree shows that. Only an unclaimed state stays quiet without a new check.
-        if !stops
-            && matches!(answer, PostToolUseAnswer::Silent)
+        // A failed check covered nothing, and a line this reader was already told is not a quiet
+        // answer. Another unit can still change a file that its reservation names, and no input of
+        // this worktree shows that. Only a completed, silent and unclaimed check stays quiet
+        // without a new check.
+        if output.completed_drift_check()
+            && matches!(stated, PostToolUseAnswer::Silent)
             && matches!(foreign_held_files, ForeignHeldFiles::Unclaimed)
             && let Some(observed_state) = observed_state
         {
             observed_state.remember_quiet_answer();
         }
-        Ok(answer)
+        Ok(stated.told_once_to(&reader))
     }
 }
 
@@ -406,11 +400,43 @@ fn drift_recovery() -> RecoveryCommandLine {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::BashLaunch;
     use super::ObservedBashCall;
+    use super::PostToolUseAnswer;
     use super::PostToolUseObservationError;
+    use crate::drift::DriftNotCheckedReason;
+    use crate::drift::DriftOutcome;
     use crate::hook::process_binding::HookWorkingDirectorySelection;
+    use crate::ledger::LedgerTransactionError;
+    use crate::output::CommandVerb;
+    use crate::output::OutputEnvelope;
     use crate::session::HarnessSessionId;
+
+    #[test]
+    fn a_silent_check_that_git_stopped_is_not_a_completed_check() {
+        let output = OutputEnvelope::drift(DriftOutcome::NotChecked {
+            not_checked: DriftNotCheckedReason::GitOperationInProgress,
+        });
+
+        assert!(matches!(
+            super::answer_for(&output),
+            PostToolUseAnswer::Silent
+        ));
+        assert!(!output.completed_drift_check());
+    }
+
+    /// After a Bash call, the hook shows no text for this failure.
+    #[test]
+    fn a_lock_timeout_is_not_a_completed_check() {
+        let output = OutputEnvelope::transaction_error(
+            CommandVerb::Drift,
+            &LedgerTransactionError::LockContention(PathBuf::from("mutation.lock")),
+        );
+
+        assert!(!output.completed_drift_check());
+    }
 
     #[test]
     fn multibyte_harness_session_id_uses_character_limit() {

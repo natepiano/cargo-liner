@@ -1961,6 +1961,16 @@ impl OutputEnvelope {
     /// Return the process exit status selected by the engine.
     pub(crate) const fn exit_code(&self) -> BerthExit { self.exit_code }
 
+    /// Return whether this response reports a drift check that ran to its end.
+    ///
+    /// A failed check and a check that Git stopped cover nothing, also when a hook shows no text.
+    pub(crate) const fn completed_drift_check(&self) -> bool {
+        matches!(
+            self.payload.facts,
+            OutputFacts::Drift(DriftOutcome::Checked(_))
+        )
+    }
+
     /// Return the run that acquired coverage for a successful check.
     pub(crate) const fn checked_run(&self) -> Option<CoordinationRunId> {
         match &self.payload.facts {
