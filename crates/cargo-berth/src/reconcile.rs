@@ -82,6 +82,7 @@ use crate::ledger::BypassOccurrenceTime;
 use crate::ledger::ClaimHeadSnapshot;
 use crate::ledger::ClaimSource;
 use crate::ledger::CommittedActionValidation;
+use crate::ledger::CoordinationEvents;
 use crate::ledger::CoverClaimActor;
 use crate::ledger::ExistingCoordinationRun;
 use crate::ledger::IntegrationTarget;
@@ -286,9 +287,16 @@ struct MergeExtentGitCost {
     path_queries:            u64,
 }
 
-/// Complete journal truth retained from one reconciliation lock acquisition.
+/// The records that a reconciled replay holds for coordination readers.
+enum ReconciledCoordinationEvents {
+    Loaded(Vec<JournalEvent>),
+    /// A Bash hook reconciles without the complete coordination records.
+    NotLoaded,
+}
+
+/// Journal truth retained from one reconciliation lock acquisition.
 pub(crate) struct ReconciledJournalSnapshot {
-    coordination_events: Vec<JournalEvent>,
+    coordination_events: ReconciledCoordinationEvents,
     reservations:        Arc<RetainedReservationSet>,
     position:            ReplayPosition,
     generation:          ProjectionGeneration,
@@ -299,7 +307,12 @@ impl ReconciledJournalSnapshot {
     /// Borrow every record a coordination reader reads at the reconciled replay point.
     ///
     /// See [`crate::ledger::JournalOperation::is_coordination_record`].
-    pub(crate) fn coordination_events(&self) -> &[JournalEvent] { &self.coordination_events }
+    pub(crate) fn coordination_events(&self) -> CoordinationEvents<'_> {
+        match &self.coordination_events {
+            ReconciledCoordinationEvents::Loaded(events) => CoordinationEvents::Loaded(events),
+            ReconciledCoordinationEvents::NotLoaded => CoordinationEvents::NotLoaded,
+        }
+    }
 
     /// Borrow the reservation set folded from every event at the reconciled replay point.
     pub(crate) fn reservations(&self) -> &RetainedReservationSet { &self.reservations }
@@ -332,7 +345,8 @@ struct ObservedReservations {
 enum ReportReservations<'observed> {
     /// The caller holds no reservation set, so the report copies the set from the replay.
     CopyReplay,
-    /// The report shares the set of the caller while the replay position is the same.
+    /// The report shares the set of the caller while the replay position and the loaded history
+    /// are the same.
     ShareWhenCurrent(&'observed ObservedReservations),
 }
 
@@ -344,7 +358,10 @@ impl ReportReservations<'_> {
         replayed: &RetainedReservationSet,
     ) -> Arc<RetainedReservationSet> {
         match self {
-            Self::ShareWhenCurrent(observed) if observed.position == position => {
+            Self::ShareWhenCurrent(observed)
+                if observed.position == position
+                    && observed.reservations.shares_history_with(replayed) =>
+            {
                 Arc::clone(&observed.reservations)
             },
             Self::ShareWhenCurrent(_) | Self::CopyReplay => Arc::new(replayed.clone()),
@@ -377,7 +394,7 @@ struct ReconciliationPlan {
 
 struct ReconciliationEvidenceContext<'context> {
     repository:                               &'context git::RepositorySnapshot,
-    coordination_events:                      &'context [JournalEvent],
+    loaded_coordination_events:               CoordinationEvents<'context>,
     merged_run_endings:                       MergedRunEndings,
     stale_scope_releases:                     StaleScopeReleases,
     berth_config:                             &'context BerthConfig,
@@ -802,6 +819,10 @@ impl TargetIntegrationReachability {
         if let TrunkEdgeCandidates::Included { scope, target_tips } = edge_candidates {
             candidate_ancestors.extend(target_tips.iter().cloned());
             for predecessor_id in observed_predecessors(ordering_graph, scope) {
+                // `OrderingGraph` requests each predecessor that a nonterminal successor needs.
+                if reservations.is_unloaded_settled(predecessor_id) {
+                    continue;
+                }
                 let predecessor = reservations.reservation(predecessor_id)?;
                 candidate_ancestors.extend(predecessor.target_proof_commits().iter().cloned());
                 match predecessor.evidence_state()? {
@@ -1801,10 +1822,11 @@ pub(crate) fn reconcile_for_check(
 
 /// Reconcile once while retaining the discovered worktree and opened ledger for drift.
 ///
-/// The ledger keeps one journal replay for all transactions of the drift call.
+/// The ledger keeps one journal replay for all transactions of the drift call. `observe` runs
+/// again when it read a reservation set without a fact that it needed.
 pub(crate) fn reconcile_for_drift<ConcurrentObservation>(
     invocation_directory: &Path,
-    observe: impl FnOnce(
+    mut observe: impl FnMut(
         &git::RepositorySnapshot,
         &Ledger,
         Arc<RetainedReservationSet>,
@@ -1818,7 +1840,7 @@ where
     match BerthConfig::read(&worktree_context.configuration_lookup())? {
         Enrollment::Enrolled(berth_config) => {
             let ledger = Ledger::open_for_drift(&worktree_context)?;
-            let observed = drift_observation_reservations_after_current_marker_sweep(
+            let mut observed = drift_observation_reservations_after_current_marker_sweep(
                 &worktree_context,
                 &ledger,
             )?;
@@ -1848,11 +1870,18 @@ where
                 });
                 (report, observation)
             });
+            let report = report?;
+            let mut observation = observation?;
+            // Each read loads what the previous set lacked, so the loop ends.
+            while observed.reservations.has_history_request() {
+                observed = read_observed_reservations(&worktree_context, &ledger)?;
+                observation = observe(&repository, &ledger, Arc::clone(&observed.reservations));
+            }
             Ok(Enrollment::Enrolled(ReconciledDriftPreflight {
                 repository,
-                report: report?,
+                report,
                 ledger,
-                observation: observation?,
+                observation,
             }))
         },
         Enrollment::Unconfigured {
@@ -1863,6 +1892,21 @@ where
     }
 }
 
+fn read_observed_reservations(
+    worktree_context: &WorktreeContext,
+    ledger: &Ledger,
+) -> Result<ObservedReservations, ReconcileError> {
+    ledger
+        .read_drift_reservations(|reservations, position| {
+            reservations.map(|reservations| ObservedReservations {
+                position,
+                reservations: Arc::new(reservations.clone()),
+            })
+        })?
+        .map_err(|error| ReconcileError::Replay(worktree_context.journal_path(), error))
+}
+
+/// Read the reservations, and take the mutation lock only when the run marker must change.
 fn drift_observation_reservations_after_current_marker_sweep(
     worktree_context: &WorktreeContext,
     ledger: &Ledger,
@@ -1871,6 +1915,20 @@ fn drift_observation_reservations_after_current_marker_sweep(
         worktree_context.administrative_directory(),
         worktree_context.worktree_kind(),
     )?;
+    let observed = read_observed_reservations(worktree_context, ledger)?;
+    let names_active_run = |run| {
+        observed.reservations.iter().any(|reservation| {
+            reservation.is_active_for_coordination_run_and_worktree(run, worktree_identity.id)
+        })
+    };
+    if !Ledger::has_coordination_run_marker(worktree_context)
+        || matches!(
+            worktree_context.existing_coordination_run(),
+            Ok(ExistingCoordinationRun::Present(run)) if names_active_run(run)
+        )
+    {
+        return Ok(observed);
+    }
     let outcome = ledger
         .transact_with_committed_action(
             worktree_identity.id,
@@ -2030,7 +2088,11 @@ fn reconcile_with_open_ledger_once(
                                 observation
                                     .state()
                                     .reservations()
-                                    .cloned()
+                                    .map(|reservations| {
+                                        // A rewrite can change a released reservation.
+                                        reservations.require_complete_history();
+                                        reservations.clone()
+                                    })
                                     .map_err(|error| {
                                         ReconcileError::Replay(
                                             worktree_context.journal_path(),
@@ -2763,7 +2825,7 @@ fn prepare_reconciliation_transaction(
         ReconciliationSuccessorScopedPatchEvaluationBudget::default();
     let mut reconciliation_evidence_context = ReconciliationEvidenceContext {
         repository,
-        coordination_events: state.coordination_events(),
+        loaded_coordination_events: state.loaded_coordination_events(),
         merged_run_endings: request.merged_run_endings,
         stale_scope_releases: request.stale_scope_releases,
         berth_config,
@@ -2794,12 +2856,19 @@ fn prepare_reconciliation_transaction(
     reconciliation_plan.action.completed_rewrite_markers = rewrite_preflight.completed_markers;
     reconciliation_plan.action.updated_rewrite_markers = rewrite_preflight.updated_markers;
     reconciliation_plan.action.trunk_resolution_calls += rewrite_preflight.trunk_resolution_calls;
-    let mut pending_bypasses = permit::prepare_pending_bypass_recovery(
-        repository.common_directory(),
-        state.coordination_events(),
-    )
-    .map_err(ReconciliationPlanningError::PendingBypass)?;
+    let coordination_events = match state.loaded_coordination_events() {
+        CoordinationEvents::Loaded(events) => events,
+        // The check below requests the complete history if an import needs it.
+        CoordinationEvents::NotLoaded => &[],
+    };
+    let mut pending_bypasses =
+        permit::prepare_pending_bypass_recovery(repository.common_directory(), coordination_events)
+            .map_err(ReconciliationPlanningError::PendingBypass)?;
     let pending_bypass_imports = pending_bypasses.take_imports();
+    if !pending_bypass_imports.is_empty() {
+        // An older record can already hold this import.
+        reservations.require_complete_history();
+    }
     let recoverable_operations = pending_bypass_imports
         .iter()
         .map(|pending_import| pending_import.operation().clone())
@@ -3798,6 +3867,8 @@ fn append_cover_for_branch(
             .cover_marker_publications
             .push((context.clone(), run));
     }
+    // The proof of a new cover reads the released reservations of each worktree.
+    reservations.require_complete_history();
     plan.operations.push(operation);
 }
 
@@ -4262,7 +4333,7 @@ pub(crate) fn prepare_gate_reconciliation(
     // A gate decides one ref update; runs end on the ordinary reconciliation that follows.
     let mut reconciliation_evidence_context = ReconciliationEvidenceContext {
         repository,
-        coordination_events: state.coordination_events(),
+        loaded_coordination_events: state.loaded_coordination_events(),
         merged_run_endings: MergedRunEndings::Defer,
         stale_scope_releases: StaleScopeReleases::Defer,
         berth_config,
@@ -5599,6 +5670,11 @@ fn merged_run_head<'head>(
         return None;
     }
     let head = if checkpoint_requested && !reservation.is_plan_shrink() {
+        let CoordinationEvents::Loaded(coordination_events) = context.loaded_coordination_events
+        else {
+            reservations.require_complete_history();
+            return None;
+        };
         reservation::phase_boundary::first_checkpoint_tip(
             context.repository,
             reservations,
@@ -5606,7 +5682,7 @@ fn merged_run_head<'head>(
             &key.head,
             &key.trunk,
             snapshot.repository_trunk_target(),
-            context.coordination_events,
+            coordination_events,
         )
         .ok()?
     } else {
@@ -6609,7 +6685,12 @@ impl ReconciliationAction {
             session_mapping_publication: SessionIdentityMappingPublication::Published,
             repository_snapshot: self.repository_snapshot,
             journal_snapshot: ReconciledJournalSnapshot {
-                coordination_events: state.coordination_events().to_vec(),
+                coordination_events: match state.loaded_coordination_events() {
+                    CoordinationEvents::Loaded(events) => {
+                        ReconciledCoordinationEvents::Loaded(events.to_vec())
+                    },
+                    CoordinationEvents::NotLoaded => ReconciledCoordinationEvents::NotLoaded,
+                },
                 reservations: report_reservations.at(position, reservations),
                 position,
                 generation: state.generation(),

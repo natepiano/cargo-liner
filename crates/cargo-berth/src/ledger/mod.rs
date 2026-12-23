@@ -50,6 +50,7 @@ pub(crate) use error::LedgerTransactionError;
 pub(crate) use error::ReferenceError;
 pub(crate) use error::current_directory;
 pub(crate) use handle::CommittedActionValidation;
+pub(crate) use handle::CoordinationEvents;
 pub(crate) use handle::CoverClaimActor;
 pub(crate) use handle::Ledger;
 pub(crate) use handle::LedgerCommittedActionOutcome;

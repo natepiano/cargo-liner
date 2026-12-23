@@ -14,6 +14,7 @@ use std::process::ExitCode;
 use serde::Deserialize;
 use serde_json::Value;
 
+use super::bash_observation;
 use super::context_notice;
 use super::context_notice::HarnessContinuationStatement;
 use super::process_binding::HarnessSessionIdentityAvailability;
@@ -31,6 +32,11 @@ use crate::drift::DriftReservationSelection;
 use crate::drift::ForeignHeldFiles;
 use crate::drift::PostCommitWideningSelection;
 use crate::exit::BerthExit;
+use crate::ledger;
+use crate::ledger::Ledger;
+use crate::ledger::WorktreeContext;
+use crate::ledger::engine;
+use crate::ledger::engine::HookPreparation;
 use crate::output::DriftCheckEnd;
 use crate::output::EngineAnswerOccasion;
 use crate::output::FeedbackEffect;
@@ -111,6 +117,9 @@ enum PostToolUseObservationError {
 enum PostToolUseAnswer {
     /// The engine considered this Bash call and has nothing to report.
     Silent,
+    /// This hook did not get a lock that it needs, so it has no complete answer. It records nothing
+    /// as checked, and the hook of the next Bash call checks again.
+    Unchecked,
     /// The engine states this summary and detail for the user to read.
     Stated {
         summary: String,
@@ -191,6 +200,8 @@ impl ObservedBashCall {
         foreign_held_files: &mut ForeignHeldFiles,
     ) -> Result<PostToolUseAnswer, PostToolUseObservationError> {
         let reader = self.enter_current_process()?;
+        Ledger::skip_hook_waits();
+        // The note names the program and the journal, so it stands without a usable saved state.
         let observed_state = ObservedState::read(&reader);
         if observed_state
             .as_ref()
@@ -198,6 +209,9 @@ impl ObservedBashCall {
         {
             *foreign_held_files = ForeignHeldFiles::Unclaimed;
             return Ok(PostToolUseAnswer::Silent);
+        }
+        if matches!(prepare_ledger(), HookPreparation::Stopped) {
+            return Ok(PostToolUseAnswer::Unchecked);
         }
         let request = DriftRequest {
             comparison:  DriftComparisonChoice::CheapDelta,
@@ -207,6 +221,19 @@ impl ObservedBashCall {
         };
         let output = drift::execute(request, &drift_recovery(), foreign_held_files);
         let stated = answer_for(&output);
+        // A load of drift or of the board stopped. A stopped load looks like an unreadable ledger,
+        // so do not state it. If drift completed, state what it recorded now, because the next
+        // call does not find it again. That call sees these files again and reads the board for
+        // their incursions.
+        if Ledger::has_stopped_hook() {
+            discard_current_baseline();
+            let rendering = output.post_tool_use_rendering_without_live_board();
+            let answer = PostToolUseAnswer::from_rendering(rendering).told_once_to(&reader);
+            return Ok(match answer {
+                PostToolUseAnswer::Silent => PostToolUseAnswer::Unchecked,
+                answer => answer,
+            });
+        }
         let repeats = stated.repeats_after(output.drift_check_end());
         let answer = stated.told_once_to(&reader);
         if repeats
@@ -301,6 +328,7 @@ impl PostToolUseAnswer {
     fn told_once_to(self, hook_reader: &HookReader) -> Self {
         match self {
             Self::Silent => Self::Silent,
+            Self::Unchecked => Self::Unchecked,
             Self::Stated {
                 summary,
                 detail,
@@ -319,6 +347,7 @@ impl PostToolUseAnswer {
     fn publish(&self, foreign_held_files: &ForeignHeldFiles) {
         match self {
             Self::Silent => context_notice::write_quiet_answer(HOOK_EVENT_NAME, foreign_held_files),
+            Self::Unchecked => {},
             Self::Stated {
                 summary,
                 detail,
@@ -362,6 +391,25 @@ fn read_observed_bash_call() -> Result<BashLaunch, PostToolUseObservationError> 
     let value = serde_json::from_str::<Value>(&input)
         .map_err(|_| PostToolUseObservationError::InvalidPayload)?;
     BashLaunch::from_value(&value)
+}
+
+/// Prepare the ledger of the current repository. A Bash hook does not wait for another process that
+/// prepares it.
+///
+/// `drift::execute` reports a directory that has no repository.
+fn prepare_ledger() -> HookPreparation {
+    ledger::current_directory()
+        .and_then(|directory| WorktreeContext::discover(&directory))
+        .map_or(HookPreparation::Ready, |context| {
+            engine::prepare_for_hook(&context)
+        })
+}
+
+/// Make the next Bash call compare each file again.
+fn discard_current_baseline() {
+    if let Ok(directory) = ledger::current_directory() {
+        bash_observation::discard_baseline(&directory);
+    }
 }
 
 /// Decide what the response carries, reading the live board only when drift needs it.

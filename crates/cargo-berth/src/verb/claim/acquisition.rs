@@ -1172,7 +1172,7 @@ fn acquire_first_touch_with_reservation_selection(
     let ledger = if let Some(ledger) = check_ledger {
         ledger
     } else {
-        opened_ledger = Ledger::open_from_discovered_worktree(&worktree_context)?;
+        opened_ledger = Ledger::open_without_compaction(&worktree_context)?;
         &opened_ledger
     };
     let path_case = PathCase::read(worktree_context.common_git_directory())?;

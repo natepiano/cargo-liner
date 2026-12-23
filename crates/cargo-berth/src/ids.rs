@@ -414,13 +414,25 @@ pub(crate) struct RecordedAt(#[schemars(length(min = 1))] String);
 impl RecordedAt {
     /// Capture the current UTC time in the journal's stable wire representation.
     pub(crate) fn now() -> Self {
+        Self::at_unix_elapsed(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or(Duration::ZERO),
+        )
+    }
+
+    /// Return the time that is `interval` after this one.
+    #[cfg(test)]
+    pub(crate) fn later_by(&self, interval: Duration) -> Self {
+        let milliseconds = u64::try_from(self.unix_milliseconds()).unwrap_or_default();
+        Self::at_unix_elapsed(Duration::from_millis(milliseconds) + interval)
+    }
+
+    fn at_unix_elapsed(elapsed_duration: Duration) -> Self {
         const SECONDS_PER_DAY: u64 = 86_400;
         const SECONDS_PER_HOUR: u64 = 3_600;
         const SECONDS_PER_MINUTE: u64 = 60;
 
-        let elapsed_duration = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or(Duration::ZERO);
         let days_since_epoch = elapsed_duration.as_secs() / SECONDS_PER_DAY;
         let seconds_since_midnight = elapsed_duration.as_secs() % SECONDS_PER_DAY;
         let (year, month, day) =

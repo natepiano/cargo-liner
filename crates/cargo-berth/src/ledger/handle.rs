@@ -15,6 +15,8 @@ use std::sync::PoisonError;
 use std::time::Duration;
 
 use super::compaction;
+use super::constants;
+use super::constants::COORDINATION_RUN_MARKER_FILE_NAME;
 use super::constants::GATE_TARGETS_FILE_NAME;
 use super::constants::GATE_TARGETS_TEMPORARY_FILE_NAME;
 use super::constants::JOURNAL_COMPACTION_REFUSAL_FILE_NAME;
@@ -27,6 +29,8 @@ use super::constants::MUTATING_VERB_CONTENTION_TOLERANCE;
 use super::constants::PROJECTION_FILE_NAME;
 use super::constants::REPLAY_CHECKPOINT_FILE_NAME;
 use super::constants::REPO_INSTANCE_ID_FILE_NAME;
+use super::constants::SAVED_STATE_EDIT_WAIT;
+use super::constants::SAVED_STATE_EDIT_WAIT_ENVIRONMENT;
 use super::error::CorrectableTransactionInput;
 use super::error::LedgerCommittedActionError;
 use super::error::LedgerError;
@@ -34,7 +38,9 @@ use super::error::LedgerTransactionError;
 use super::identity;
 #[cfg(test)]
 use super::journal;
+use super::journal::CheckpointOrderingRecord;
 use super::journal::ClaimSource;
+use super::journal::HistoryRequest;
 use super::journal::Journal;
 use super::journal::JournalActor;
 use super::journal::JournalAppendError;
@@ -45,6 +51,7 @@ use super::journal::JournalReplaySource;
 use super::journal::JournalReplaySourceStatus;
 use super::journal::PreparedJournalAppend;
 use super::journal::RecordCeiling;
+use super::journal::ReplayHistory;
 use super::lock::MutationLock;
 use super::ordering_repair;
 use super::ordering_repair::OrderingCycleRepair;
@@ -58,6 +65,7 @@ use super::projection::ReplayPosition;
 use super::replay_checkpoint;
 use super::replay_checkpoint::CheckpointPolicy;
 use super::replay_checkpoint::DeferredReplay;
+use super::replay_checkpoint::PreparationWait;
 use super::replay_checkpoint::ReplayCheckpoint;
 use super::target::IntegrationTarget;
 use super::worktree_context::WorktreeContext;
@@ -70,6 +78,7 @@ use crate::edge::CycleFreeOrderingOperation;
 use crate::edge::EdgeReplayError;
 use crate::edge::OrderingDeclarationError;
 use crate::edge::OrderingGraph;
+use crate::edge::OrderingReplayRecord;
 use crate::gate_timing::GateStep;
 use crate::git;
 use crate::git::RetentionMaintenance;
@@ -79,6 +88,7 @@ use crate::ids::ProjectionGeneration;
 use crate::ids::RepoInstanceId;
 use crate::ids::ReservationId;
 use crate::ids::WorktreeId;
+use crate::output::EngineAnswerOccasion;
 use crate::reservation::LiveReservationFacts;
 use crate::reservation::RecordedTarget;
 use crate::reservation::Reservation;
@@ -107,6 +117,7 @@ pub(crate) struct Ledger {
     /// The superseded record bytes past which a transaction compacts the journal after it.
     pub(super) compaction_threshold_bytes: u64,
     automatic_compaction:                  AutomaticCompaction,
+    first_load:                            FirstLoad,
     replay_retention:                      ReplayRetention,
 }
 
@@ -177,6 +188,26 @@ enum AutomaticCompaction {
     Deferred,
 }
 
+impl From<EngineAnswerOccasion> for AutomaticCompaction {
+    /// Many hooks run at the same time, so they leave compaction to an ordinary command.
+    fn from(occasion: EngineAnswerOccasion) -> Self {
+        match occasion {
+            EngineAnswerOccasion::CompletedBashCall | EngineAnswerOccasion::OpeningSession => {
+                Self::Deferred
+            },
+            EngineAnswerOccasion::DirectInvocation => Self::AfterTransaction,
+        }
+    }
+}
+
+/// The part of the saved state that a transaction loads before its validator runs.
+enum FirstLoad {
+    Complete,
+    /// Omit the settled history of every other worktree. `Ledger::load_requested_history` loads
+    /// what a validator then asks for.
+    Drift(BTreeSet<WorktreeId>),
+}
+
 /// Validated journal truth read without holding the mutation lock.
 pub(crate) struct ValidatedJournal {
     coordination_events: Vec<JournalEvent>,
@@ -215,20 +246,57 @@ pub(crate) struct LedgerReinitialization {
     pub(crate) discarded_complete_records: u64,
 }
 
+/// The coordination records that one replay holds, or the fact that it did not load them all.
+#[derive(Clone, Copy)]
+pub(crate) enum CoordinationEvents<'replay> {
+    /// Every coordination record of the journal, in append order.
+    Loaded(&'replay [JournalEvent]),
+    /// The journal can have records that this replay does not hold.
+    NotLoaded,
+}
+
 /// The replayed journal facts visible to a transaction's validation step.
 #[derive(Clone, Copy)]
 pub(crate) struct ReplayedLedgerState<'replay> {
     coordination_events: &'replay [JournalEvent],
     ordering_graph:      &'replay OnceCell<Result<OrderingGraph, EdgeReplayError>>,
     reservations:        &'replay Result<RetainedReservationSet, ReservationReplayError>,
+    history:             &'replay ReplayHistory,
     position:            ReplayPosition,
 }
 
 impl<'replay> ReplayedLedgerState<'replay> {
+    fn new(
+        replay: &'replay JournalReplay,
+        ordering_graph: &'replay OnceCell<Result<OrderingGraph, EdgeReplayError>>,
+    ) -> Self {
+        Self {
+            coordination_events: &replay.coordination_events,
+            ordering_graph,
+            reservations: &replay.reservations,
+            history: &replay.history,
+            position: replay.into(),
+        }
+    }
+
     /// Borrow every replayed record a coordination reader reads, in append order.
     ///
+    /// A drift replay requests the complete state, and the ledger then validates again.
     /// See [`JournalOperation::is_coordination_record`].
-    pub(crate) const fn coordination_events(&self) -> &[JournalEvent] { self.coordination_events }
+    pub(crate) fn coordination_events(&self) -> &'replay [JournalEvent] {
+        if let Ok(reservations) = self.reservations {
+            reservations.require_complete_history();
+        }
+        self.coordination_events
+    }
+
+    /// Borrow the records of [`Self::coordination_events`] only if this replay holds them all.
+    pub(crate) const fn loaded_coordination_events(&self) -> CoordinationEvents<'replay> {
+        match self.history {
+            ReplayHistory::Complete => CoordinationEvents::Loaded(self.coordination_events),
+            ReplayHistory::Drift(_) => CoordinationEvents::NotLoaded,
+        }
+    }
 
     /// Reuse the ordering graph for validation and admission against this exact replay.
     pub(crate) fn ordering_graph(&self) -> Result<&OrderingGraph, EdgeReplayError> {
@@ -237,7 +305,31 @@ impl<'replay> ReplayedLedgerState<'replay> {
                 let reservations = self
                     .reservations()
                     .map_err(|error| EdgeReplayError::Reservation(Box::new(error)))?;
-                OrderingGraph::replay(self.coordination_events, reservations.checkpoint())
+                let ReplayHistory::Drift(history) = self.history else {
+                    return OrderingGraph::replay(
+                        self.coordination_events,
+                        reservations.checkpoint(),
+                    );
+                };
+                let Some(checkpointed) =
+                    CheckpointOrderingRecord::replay_records(&history.ordering, &history.claim_ids)
+                else {
+                    reservations.require_complete_history();
+                    return OrderingGraph::replay(
+                        self.coordination_events,
+                        reservations.checkpoint(),
+                    );
+                };
+                let graph = OrderingGraph::replay_records(
+                    checkpointed.into_iter().chain(
+                        self.coordination_events
+                            .iter()
+                            .map(OrderingReplayRecord::Event),
+                    ),
+                    reservations.checkpoint(),
+                )?;
+                graph.request_unloaded_predecessors(reservations);
+                Ok(graph)
             })
             .as_ref()
             .map_err(Clone::clone)
@@ -522,21 +614,29 @@ impl<Rejection, Action> PreparedReconciliationValidation<Rejection, Action> {
                 cover_actors,
                 recoverable_operations,
                 action,
-            } => Self::Apply {
-                batch: PreparedReconciliationAppend::prepare(
-                    replay,
-                    actor,
-                    operations,
-                    &cover_actors,
-                    ledger_directory,
-                )
-                .map(Box::new),
-                recoverable_operations: PreparedOperationSessionChange::prepare(
-                    ledger_directory,
-                    actor.run,
-                    recoverable_operations,
-                ),
-                action,
+            } => {
+                // These operations are applied only under the lock, after the last chance to load.
+                if !recoverable_operations.is_empty()
+                    && let Ok(reservations) = &replay.reservations
+                {
+                    reservations.require_complete_history();
+                }
+                Self::Apply {
+                    batch: PreparedReconciliationAppend::prepare(
+                        replay,
+                        actor,
+                        operations,
+                        &cover_actors,
+                        ledger_directory,
+                    )
+                    .map(Box::new),
+                    recoverable_operations: PreparedOperationSessionChange::prepare(
+                        ledger_directory,
+                        actor.run,
+                        recoverable_operations,
+                    ),
+                    action,
+                }
             },
             ReconciliationValidation::Reject(rejection) => Self::Reject(rejection),
         }
@@ -573,12 +673,7 @@ impl PreparedReconciliationAppend {
         let mut generation = replay.generation;
         let mut events = Vec::with_capacity(operations.len());
         let ordering_graph = OnceCell::new();
-        let state = ReplayedLedgerState {
-            coordination_events: &replay.coordination_events,
-            ordering_graph:      &ordering_graph,
-            reservations:        &replay.reservations,
-            position:            replay.into(),
-        };
+        let state = ReplayedLedgerState::new(replay, &ordering_graph);
         let operations = CycleFreeOrderingOperation::check_sequence(&state, operations)
             .map_err(|error| ordering_declaration_transaction_error(ledger_directory, error))?;
         for checked in operations {
@@ -746,14 +841,58 @@ impl Ledger {
     /// Before each use, `refresh_preparation` compares the journal file with the replay source.
     /// It reads only the bytes after the replay. A replaced or shorter journal causes a complete
     /// read. The check under the mutation lock finds an append that comes later.
+    ///
+    /// A Bash hook loads the settled history of its own worktree only. Every other caller also
+    /// maintains the released work of other worktrees, so it loads the complete state.
+    ///
+    /// The next ordinary command can compact the journal. A compaction here would make the next
+    /// transaction of this call load the state again.
     pub(crate) fn open_for_drift(worktree_context: &WorktreeContext) -> Result<Self, LedgerError> {
         let mut ledger = Self::open_from_discovered_worktree(worktree_context)?;
         ledger.replay_retention = ReplayRetention::AcrossReads(Box::default());
+        ledger.automatic_compaction = AutomaticCompaction::Deferred;
+        if matches!(
+            EngineAnswerOccasion::current(),
+            EngineAnswerOccasion::CompletedBashCall
+        ) && let Ok(worktree) =
+            identity::read_worktree_identity(worktree_context.administrative_directory())
+        {
+            ledger.first_load = FirstLoad::Drift(BTreeSet::from([worktree]));
+        }
         Ok(ledger)
     }
 
-    /// Open the ledger for a Git ref hook. The next ordinary mutation can compact the journal.
-    pub(crate) fn open_for_reference_transaction(
+    /// Start the time limit of an edit hook. It applies to each wait of this process while
+    /// another process prepares the ledger or replays the journal from its start.
+    pub(crate) fn limit_edit_hook_waits() {
+        PreparationWait::limit_hook(constants::shortened_by_environment(
+            SAVED_STATE_EDIT_WAIT_ENVIRONMENT,
+            SAVED_STATE_EDIT_WAIT,
+        ));
+    }
+
+    /// Do not wait in this process while another process prepares the ledger or replays the
+    /// journal from its start.
+    ///
+    /// A bypassed edit then leaves a pending marker, as it does when the mutation lock is held.
+    pub(crate) fn skip_hook_waits() { PreparationWait::limit_hook(Duration::ZERO); }
+
+    /// Whether this hook did not get a lock inside its time limit, so its answer is not complete.
+    pub(crate) fn has_stopped_hook() -> bool { PreparationWait::has_stopped_hook() }
+
+    /// Make the saved state usable for a hook. The caller's own load reports every error.
+    pub(super) fn prepare_saved_state_for_hook(worktree_context: &WorktreeContext) {
+        if let Ok(ledger) = Self::open_from_discovered_worktree(worktree_context)
+            && let Ok(repo_instance_id) = ledger.repository_identity()
+        {
+            let _ = ReplayCheckpoint::new(&ledger.paths.replay_checkpoint, repo_instance_id)
+                .prepare_saved_state(&ledger.paths.journal, PreparationWait::for_this_process());
+        }
+    }
+
+    /// Open the ledger for a hook or a drift call. The next ordinary mutation can compact the
+    /// journal.
+    pub(crate) fn open_without_compaction(
         worktree_context: &WorktreeContext,
     ) -> Result<Self, LedgerError> {
         let mut ledger = Self::open_from_discovered_worktree(worktree_context)?;
@@ -920,6 +1059,51 @@ impl Ledger {
         );
         projection::read_position(&self.paths.projection, byte_offset)
             .map_err(LedgerError::Projection)
+    }
+
+    /// Read the reservations of one drift call without the mutation lock. The next transaction of
+    /// this ledger uses the same replay.
+    pub(crate) fn read_drift_reservations<Output>(
+        &self,
+        observe: impl FnOnce(
+            Result<&RetainedReservationSet, ReservationReplayError>,
+            ReplayPosition,
+        ) -> Output,
+    ) -> Result<Output, LedgerError> {
+        self.require_existing()?;
+        let repo_instance_id = self.repository_identity()?;
+        let policy = CheckpointPolicy::BestEffort;
+        let mut preparation = self.take_or_prepare_journal(repo_instance_id, policy)?;
+        retry_concurrent_projection_publication(|| {
+            self.refresh_preparation(repo_instance_id, &mut preparation, policy)?;
+            self.load_requested_history(repo_instance_id, &mut preparation, policy)?;
+            projection::read_validated(
+                &self.paths.projection,
+                repo_instance_id,
+                &preparation.replay,
+            )?;
+            Ok(())
+        })?;
+        let output = observe(
+            preparation
+                .replay
+                .reservations
+                .as_ref()
+                .map_err(Clone::clone),
+            (&preparation.replay).into(),
+        );
+        self.retain_preparation(RetainedPreparation::Complete(preparation));
+        Ok(output)
+    }
+
+    /// Whether this worktree has a coordination-run marker, which can be malformed.
+    pub(crate) fn has_coordination_run_marker(worktree_context: &WorktreeContext) -> bool {
+        // An unreadable directory counts as a marker, so the sweep reports the error.
+        worktree_context
+            .administrative_directory()
+            .join(COORDINATION_RUN_MARKER_FILE_NAME)
+            .try_exists()
+            .unwrap_or(true)
     }
 
     /// Read validated journal truth without holding the mutation lock.
@@ -1409,12 +1593,7 @@ impl Ledger {
                 CheckpointPolicy::BestEffort,
                 |replay, repository| {
                     PreparedReconciliationValidation::prepare(
-                        validate(ReplayedLedgerState {
-                            coordination_events: &replay.coordination_events,
-                            ordering_graph:      &OnceCell::new(),
-                            reservations:        &replay.reservations,
-                            position:            replay.into(),
-                        }),
+                        validate(ReplayedLedgerState::new(replay, &OnceCell::new())),
                         replay,
                         &JournalActor {
                             repository,
@@ -1450,12 +1629,9 @@ impl Ledger {
                     recoverable_failures.head_maintenance = head_maintenance;
                     let session_mapping_publication =
                         batch_publication.merge(recoverable_publication);
-                    let committed_state = ReplayedLedgerState {
-                        coordination_events: &transaction.replay.coordination_events,
-                        ordering_graph:      &OnceCell::new(),
-                        reservations:        &transaction.replay.reservations,
-                        position:            (&transaction.replay).into(),
-                    };
+                    let ordering_graph = OnceCell::new();
+                    let committed_state =
+                        ReplayedLedgerState::new(&transaction.replay, &ordering_graph);
                     let action_output =
                         commit_action(action, &committed_state, &recoverable_failures);
                     transaction
@@ -1695,7 +1871,8 @@ impl Ledger {
                 directory,
             },
             compaction_threshold_bytes,
-            automatic_compaction: AutomaticCompaction::AfterTransaction,
+            automatic_compaction: EngineAnswerOccasion::current().into(),
+            first_load: FirstLoad::Complete,
             replay_retention: ReplayRetention::PerRead,
         }
     }
@@ -1793,12 +1970,7 @@ impl Ledger {
         std::mem::drop(retired_replays);
         let output = finish(
             concluded,
-            ReplayedLedgerState {
-                coordination_events: &replay.coordination_events,
-                ordering_graph:      &OnceCell::new(),
-                reservations:        &replay.reservations,
-                position:            (&replay).into(),
-            },
+            ReplayedLedgerState::new(&replay, &OnceCell::new()),
         );
         if matches!(
             self.automatic_compaction,
@@ -1825,14 +1997,7 @@ impl Ledger {
         self.prepare_mutation_from_replay(
             contention_tolerance,
             CheckpointPolicy::BestEffort,
-            |replay, _| {
-                validate(ReplayedLedgerState {
-                    coordination_events: &replay.coordination_events,
-                    ordering_graph:      &OnceCell::new(),
-                    reservations:        &replay.reservations,
-                    position:            replay.into(),
-                })
-            },
+            |replay, _| validate(ReplayedLedgerState::new(replay, &OnceCell::new())),
         )
     }
 
@@ -1846,13 +2011,7 @@ impl Ledger {
         let repo_instance_id = self.repository_identity()?;
         let gate_policy = GateTargetPolicy::read(&self.paths.repository_root)?;
         let _validation = GateStep::Validation.enter();
-        let journal_preparation = match self.take_retained_preparation() {
-            Some(RetainedPreparation::Complete(preparation)) => preparation,
-            Some(RetainedPreparation::Deferred(preparation)) => {
-                self.complete_deferred(repo_instance_id, preparation)?
-            },
-            None => self.prepare_journal(repo_instance_id, policy)?,
-        };
+        let journal_preparation = self.take_or_prepare_journal(repo_instance_id, policy)?;
         let journal = Journal::open_existing(&self.paths.journal)?;
         let (lock, journal_preparation, (_, decision)) = preparation::prepare_with_lock(
             &self.paths.lock,
@@ -1860,9 +2019,14 @@ impl Ledger {
             journal_preparation,
             |preparation| {
                 self.refresh_preparation(repo_instance_id, preparation, policy)?;
-                let mappings = SessionMappingVersion::read(&self.paths.directory)?;
-                let decision = validate(&preparation.replay, repo_instance_id);
-                Ok::<_, LedgerError>((mappings, decision))
+                loop {
+                    self.load_requested_history(repo_instance_id, preparation, policy)?;
+                    let mappings = SessionMappingVersion::read(&self.paths.directory)?;
+                    let decision = validate(&preparation.replay, repo_instance_id);
+                    if preparation.replay.history_request() == HistoryRequest::Satisfied {
+                        return Ok::<_, LedgerError>((mappings, decision));
+                    }
+                }
             },
             |preparation, (mappings, _)| {
                 let metadata = fs::metadata(&self.paths.journal).map_err(LedgerError::io_at(
@@ -1903,6 +2067,20 @@ impl Ledger {
             },
             decision,
         ))
+    }
+
+    fn take_or_prepare_journal(
+        &self,
+        repo_instance_id: RepoInstanceId,
+        policy: CheckpointPolicy,
+    ) -> Result<JournalPreparation, LedgerError> {
+        match self.take_retained_preparation() {
+            Some(RetainedPreparation::Complete(preparation)) => Ok(preparation),
+            Some(RetainedPreparation::Deferred(preparation)) => {
+                self.complete_deferred(repo_instance_id, preparation)
+            },
+            None => self.prepare_first_journal(repo_instance_id, policy),
+        }
     }
 
     fn take_retained_preparation(&self) -> Option<RetainedPreparation> {
@@ -1950,14 +2128,87 @@ impl Ledger {
                 &preparation.replay,
             )?;
         } else {
-            *preparation = self.prepare_journal(repo_instance_id, policy)?;
+            *preparation = self.prepare_first_journal(repo_instance_id, policy)?;
         }
         Ok(())
     }
 
+    /// Load each fact that a reader asked for and the replay does not hold.
+    ///
+    /// Each pass loads more history than the previous pass, or the complete state.
+    fn load_requested_history(
+        &self,
+        repo_instance_id: RepoInstanceId,
+        preparation: &mut JournalPreparation,
+        policy: CheckpointPolicy,
+    ) -> Result<(), LedgerError> {
+        loop {
+            *preparation = match preparation.replay.history_request() {
+                HistoryRequest::Satisfied => return Ok(()),
+                HistoryRequest::Worktrees(worktrees) => {
+                    self.prepare_drift_journal(repo_instance_id, &worktrees, policy)?
+                },
+                HistoryRequest::Complete => self.prepare_journal(repo_instance_id, policy)?,
+            };
+        }
+    }
+
+    fn prepare_first_journal(
+        &self,
+        repo_instance_id: RepoInstanceId,
+        policy: CheckpointPolicy,
+    ) -> Result<JournalPreparation, LedgerError> {
+        match &self.first_load {
+            FirstLoad::Complete => self.prepare_journal(repo_instance_id, policy),
+            FirstLoad::Drift(worktrees) => {
+                self.prepare_drift_journal(repo_instance_id, worktrees, policy)
+            },
+        }
+    }
+
+    /// Read the live state and the settled history of `worktrees`. Without a usable checkpoint,
+    /// read the complete state.
+    fn prepare_drift_journal(
+        &self,
+        repo_instance_id: RepoInstanceId,
+        worktrees: &BTreeSet<WorktreeId>,
+        policy: CheckpointPolicy,
+    ) -> Result<JournalPreparation, LedgerError> {
+        let step = GateStep::JournalReplay.enter();
+        let drift = retry_concurrent_projection_publication(|| {
+            let checkpoint = ReplayCheckpoint::new(&self.paths.replay_checkpoint, repo_instance_id);
+            let Some((replay, source)) =
+                checkpoint.replay_for_drift(&self.paths.journal, worktrees)?
+            else {
+                return Ok(None);
+            };
+            self.validate_replay_source(&source, replay.end_offset)?;
+            identity::validate_journal_repository(&self.paths.journal, repo_instance_id, &replay)?;
+            Ok(Some(JournalPreparation {
+                replay,
+                source,
+                repo_instance_id,
+            }))
+        })?;
+        drop(step);
+        drift.map_or_else(|| self.prepare_journal(repo_instance_id, policy), Ok)
+    }
+
+    /// Store a checkpoint that this program can use, unless one is there already.
+    ///
+    /// A repository that never records its engine version calls this for each command and hook.
     pub(super) fn prepare_engine_checkpoint(&self) -> Result<(), LedgerError> {
-        self.prepare_journal(self.repository_identity()?, CheckpointPolicy::Required)?;
+        if !self.has_usable_checkpoint()? {
+            self.prepare_journal(self.repository_identity()?, CheckpointPolicy::Required)?;
+        }
         Ok(())
+    }
+
+    /// Whether the checkpoint describes the journal for this program.
+    pub(super) fn has_usable_checkpoint(&self) -> Result<bool, LedgerError> {
+        let checkpoint =
+            ReplayCheckpoint::new(&self.paths.replay_checkpoint, self.repository_identity()?);
+        Ok(checkpoint.describes_journal(&self.paths.journal)?)
     }
 
     fn prepare_journal(
@@ -2016,12 +2267,7 @@ impl LedgerTransaction {
         &'transaction self,
         ordering_graph: &'transaction OnceCell<Result<OrderingGraph, EdgeReplayError>>,
     ) -> ReplayedLedgerState<'transaction> {
-        ReplayedLedgerState {
-            coordination_events: &self.replay.coordination_events,
-            ordering_graph,
-            reservations: &self.replay.reservations,
-            position: (&self.replay).into(),
-        }
+        ReplayedLedgerState::new(&self.replay, ordering_graph)
     }
 
     fn append_prepared_reconciliation(
@@ -2548,6 +2794,7 @@ pub(super) use tests::check_before_append;
     reason = "tests should panic on unexpected values"
 )]
 mod tests {
+    use std::collections::BTreeSet;
     use std::fs;
     use std::fs::TryLockError;
     use std::path::Path;
@@ -2564,9 +2811,12 @@ mod tests {
     use serde_json::Error;
     use serde_json::Value;
 
+    use super::AutomaticCompaction;
     use super::CheckpointPolicy;
     use super::CommittedActionValidation;
     use super::CorrectableTransactionInput;
+    use super::EngineAnswerOccasion;
+    use super::FirstLoad;
     use super::Journal;
     use super::JournalEvent;
     use super::JournalOperation;
@@ -3462,6 +3712,72 @@ mod tests {
         assert_eq!(events.len(), 2);
         assert_eq!(events[1].operation, fresh);
         assert!(!events.iter().any(|event| event.operation == stale));
+        Ok(())
+    }
+
+    #[test]
+    fn each_hook_defers_automatic_compaction() {
+        for occasion in [
+            EngineAnswerOccasion::CompletedBashCall,
+            EngineAnswerOccasion::OpeningSession,
+        ] {
+            assert!(matches!(
+                AutomaticCompaction::from(occasion),
+                AutomaticCompaction::Deferred
+            ));
+        }
+        assert!(matches!(
+            AutomaticCompaction::from(EngineAnswerOccasion::DirectInvocation),
+            AutomaticCompaction::AfterTransaction
+        ));
+    }
+
+    #[test]
+    fn an_intervening_event_on_unloaded_history_loads_it_for_the_next_attempt()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let repository = test_support::scratch_repository();
+        Ledger::initialize(repository.path())?;
+        let mut ledger = Ledger::open(repository.path())?;
+        let repo_instance_id = ledger.repository_identity()?;
+        let mut events = journal::settled_history_events()?;
+        for event in &mut events {
+            event.actor.repository = repo_instance_id;
+        }
+        Journal::open_existing(&ledger.paths.journal)?.append_events(&events)?;
+        let original = Journal::replay_read_only(&ledger.paths.journal)?;
+        Projection::from_replay(repo_instance_id, &original)
+            .publish(&ledger.paths.directory, &ledger.paths.projection)?;
+        ledger.write_replay_checkpoint_for_test()?;
+        let (own, foreign) = events.split_at(events.len() / 2);
+        let (foreign_id, revalidation) = foreign
+            .iter()
+            .find_map(|event| match event.operation {
+                JournalOperation::EvidenceRevalidated { reservation_id, .. } => {
+                    Some((reservation_id, event.operation.clone()))
+                },
+                _ => None,
+            })
+            .ok_or("expected an evidence revalidation")?;
+        ledger.first_load = FirstLoad::Drift(BTreeSet::from([own[0].actor.worktree]));
+        let competing = Ledger::open(repository.path())?;
+
+        let mut attempts = 0;
+        ledger.transact(WorktreeId::new(), CoordinationRunId::new(), |state| {
+            attempts += 1;
+            let reservations = state.reservations().expect("the records should fold");
+            if attempts == 1 {
+                assert!(reservations.is_unloaded_settled(foreign_id));
+                competing
+                    .transact(WorktreeId::new(), CoordinationRunId::new(), |_| {
+                        TransactionValidation::<()>::Append(Box::new(revalidation.clone()))
+                    })
+                    .expect("intervening event should append");
+            } else {
+                assert!(reservations.reservation(foreign_id).is_ok());
+            }
+            TransactionValidation::Reject(())
+        })?;
+        assert_eq!(attempts, 2);
         Ok(())
     }
 

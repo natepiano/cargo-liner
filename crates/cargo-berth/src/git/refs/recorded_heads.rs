@@ -355,7 +355,11 @@ impl RetireHeads {
             else {
                 continue;
             };
-            if id.parse::<ReservationId>().is_err() || tip.parse::<GitObjectId>().is_err() {
+            let Ok(id) = id.parse::<ReservationId>() else {
+                continue;
+            };
+            // A partial set does not know if unloaded settled work still needs its recorded HEAD.
+            if tip.parse::<GitObjectId>().is_err() || after.is_unloaded_settled(id) {
                 continue;
             }
             retire.stale.push(reference.clone());

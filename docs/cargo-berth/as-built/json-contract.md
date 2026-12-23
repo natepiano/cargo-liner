@@ -953,7 +953,8 @@ nothing and reports the ledger error.
 
 ## PostToolUse answers
 
-The hook returns `hookSpecificOutput.berth` for each completed foreground Bash call.
+The hook returns `hookSpecificOutput.berth` for each completed foreground Bash call that it checks.
+If it needs a lock that another process holds, it exits with code 0 and prints nothing. If the lock stops only the board read after drift, it states what drift recorded. The next Bash call checks again.
 `stop: true` gives the reader a new stop instruction. The hook does not repeat a line that the reader already received.
 **`stop: false` does not clear an earlier stop.**
 

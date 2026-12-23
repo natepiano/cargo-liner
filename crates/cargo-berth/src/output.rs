@@ -463,6 +463,15 @@ pub(crate) enum PostToolUseRendering {
     FeedbackDecidedByLiveIncursionState,
 }
 
+/// Which incursions of a drift response its rendering states.
+#[derive(Clone, Copy)]
+enum IncursionStatements<'board> {
+    /// This board decides which incidents are still outstanding.
+    DecidedBy(&'board BoardModel),
+    /// No board could be read, so the hook of the next Bash call states them.
+    LeftToNextCall,
+}
+
 /// A verb named in a JSON response.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[schemars(rename = "command_verb")]
@@ -4446,6 +4455,32 @@ impl OutputEnvelope {
         else {
             return unverifiable_live_incursion_rendering();
         };
+        let rendering = self.drift_effects_rendering(report, IncursionStatements::DecidedBy(board));
+        match self.maintenance_notice {
+            MaintenanceNotice::None if self.automatic_release_notices.is_empty() => {
+                live_board.with_maintenance_rendering(rendering)
+            },
+            MaintenanceNotice::None | MaintenanceNotice::Deferred(_) => {
+                self.with_maintenance_rendering(rendering)
+            },
+        }
+    }
+
+    /// Render everything a drift response states except its incursions, when no board can be read.
+    pub(crate) fn post_tool_use_rendering_without_live_board(&self) -> PostToolUseRendering {
+        let OutputFacts::Drift(DriftOutcome::Checked(report)) = &self.payload.facts else {
+            return PostToolUseRendering::NoFeedback;
+        };
+        self.with_maintenance_rendering(
+            self.drift_effects_rendering(report, IncursionStatements::LeftToNextCall),
+        )
+    }
+
+    fn drift_effects_rendering(
+        &self,
+        report: &DriftReport,
+        incursion_statements: IncursionStatements<'_>,
+    ) -> PostToolUseRendering {
         let mut immediate_stop_messages = Vec::new();
         let mut notice_messages = Vec::new();
         append_live_path_attribution_rendering(
@@ -4469,32 +4504,37 @@ impl OutputEnvelope {
                         foreign_reservation_ids,
                         paths,
                         commits,
-                    } => match board.live_incursion_membership(*incident_id) {
-                        LiveIncursionMembership::Outstanding => {
-                            let entered_paths = paths
-                                .as_slice()
-                                .iter()
-                                .map(ToString::to_string)
-                                .collect::<Vec<_>>();
-                            let foreign_reservation_ids = foreign_reservation_ids
-                                .as_slice()
-                                .iter()
-                                .map(ToString::to_string)
-                                .collect::<Vec<_>>();
-                            immediate_stop_messages.push(
-                                presentation::outstanding_incursion_block(
-                                    &reservation_id.to_string(),
-                                    &entered_paths,
-                                    &foreign_reservation_ids,
-                                    &incident_id.to_string(),
-                                    &render_incursion_commits(commits),
-                                ),
-                            );
-                        },
-                        LiveIncursionMembership::Recorded => {},
-                        LiveIncursionMembership::Unverifiable => {
-                            return unverifiable_live_incursion_rendering();
-                        },
+                    } => {
+                        let IncursionStatements::DecidedBy(board) = incursion_statements else {
+                            continue;
+                        };
+                        match board.live_incursion_membership(*incident_id) {
+                            LiveIncursionMembership::Outstanding => {
+                                let entered_paths = paths
+                                    .as_slice()
+                                    .iter()
+                                    .map(ToString::to_string)
+                                    .collect::<Vec<_>>();
+                                let foreign_reservation_ids = foreign_reservation_ids
+                                    .as_slice()
+                                    .iter()
+                                    .map(ToString::to_string)
+                                    .collect::<Vec<_>>();
+                                immediate_stop_messages.push(
+                                    presentation::outstanding_incursion_block(
+                                        &reservation_id.to_string(),
+                                        &entered_paths,
+                                        &foreign_reservation_ids,
+                                        &incident_id.to_string(),
+                                        &render_incursion_commits(commits),
+                                    ),
+                                );
+                            },
+                            LiveIncursionMembership::Recorded => {},
+                            LiveIncursionMembership::Unverifiable => {
+                                return unverifiable_live_incursion_rendering();
+                            },
+                        }
                     },
                     DriftEffect::Widened { added_scopes } => {
                         notice_messages.push(presentation::automatic_widening_line(
@@ -4513,19 +4553,11 @@ impl OutputEnvelope {
                 }
             }
         }
-        let rendering = post_tool_use_feedback(
+        post_tool_use_feedback(
             immediate_stop_messages,
             notice_messages,
             &self.payload.alerts,
-        );
-        match self.maintenance_notice {
-            MaintenanceNotice::None if self.automatic_release_notices.is_empty() => {
-                live_board.with_maintenance_rendering(rendering)
-            },
-            MaintenanceNotice::None | MaintenanceNotice::Deferred(_) => {
-                self.with_maintenance_rendering(rendering)
-            },
-        }
+        )
     }
 
     fn post_tool_use_drift_rendering(&self, report: &DriftReport) -> PostToolUseRendering {

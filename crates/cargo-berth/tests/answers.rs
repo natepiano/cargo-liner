@@ -7,6 +7,8 @@
 
 #[path = "support/answers_fixtures.rs"]
 mod answers_fixtures;
+#[path = "support/pause_pipe.rs"]
+mod pause_pipe;
 #[path = "support/recorded_history.rs"]
 mod recorded_history;
 
@@ -52,6 +54,7 @@ use cargo_berth_test_support::observes_merge_extent_of;
 use cargo_berth_test_support::reservation_row;
 use cargo_berth_test_support::spawn_hook_verb;
 use overlap_refusal::assert_one_refusal_appended;
+use pause_pipe::PausePipe;
 use tempfile::TempDir;
 use tempfile::tempdir;
 
@@ -85,7 +88,7 @@ impl<'text> AnswerReasons<'text> {
 
 struct PausedBerthProcess {
     child:             cargo_berth_test_support::TestProcessGroup,
-    continue_path:     PathBuf,
+    pause_pipe:        PausePipe,
     ready_path:        PathBuf,
     wrapper_directory: TempDir,
 }
@@ -101,15 +104,8 @@ impl PausedBerthProcess {
         permissions.set_mode(0o755);
         fs::set_permissions(&wrapper_path, permissions).expect("git wrapper should be executable");
         let ready_path = wrapper_directory.path().join("ready");
-        let continue_path = wrapper_directory.path().join("continue");
-        let fifo = Command::new("mkfifo")
-            .arg(&continue_path)
-            .output()
-            .expect("continuation FIFO command should run");
-        assert!(
-            fifo.status.success(),
-            "continuation FIFO should be created: {fifo:?}"
-        );
+        let pause_pipe = PausePipe::create(wrapper_directory.path().join("continue"))
+            .expect("continuation FIFO should be created");
         let original_path = std::env::var_os("PATH").expect("test PATH should exist");
         let wrapped_path = std::env::join_paths(
             std::iter::once(wrapper_directory.path().to_path_buf())
@@ -124,7 +120,7 @@ impl PausedBerthProcess {
             .current_dir(repository_root)
             .env("PATH", wrapped_path)
             .env("CARGO_BERTH_TEST_GIT_READY", &ready_path)
-            .env("CARGO_BERTH_TEST_GIT_CONTINUE", &continue_path)
+            .env("CARGO_BERTH_TEST_GIT_CONTINUE", pause_pipe.path())
             .env("CARGO_BERTH_TEST_REAL_GIT", git_binary())
             .env_remove(RUN_ENVIRONMENT)
             .stdin(Stdio::null())
@@ -134,7 +130,7 @@ impl PausedBerthProcess {
         .expect("cargo-berth should start with paused git");
         Self {
             child,
-            continue_path,
+            pause_pipe,
             ready_path,
             wrapper_directory,
         }
@@ -145,14 +141,15 @@ impl PausedBerthProcess {
     fn continue_and_wait(self) -> Output {
         let Self {
             child,
-            continue_path,
+            mut pause_pipe,
             ready_path: _,
             wrapper_directory,
         } = self;
-        fs::write(continue_path, b"continue\n").expect("paused git should continue");
+        pause_pipe.resume().expect("paused git should continue");
         let output = child
             .wait_with_output()
             .expect("cargo-berth should finish after git continues");
+        std::mem::drop(pause_pipe);
         std::mem::drop(wrapper_directory);
         output
     }
@@ -4405,7 +4402,7 @@ if [ "$1" = "{GIT_NO_OPTIONAL_LOCKS_ARG}" ] && [ "$2" = "{GIT_CAT_FILE_COMMAND}"
     while IFS= read -r expression; do
         if [ "$expression" = "HEAD" ] && [ ! -e "$CARGO_BERTH_TEST_GIT_READY" ]; then
             : > "$CARGO_BERTH_TEST_GIT_READY"
-            IFS= read -r continuation < "$CARGO_BERTH_TEST_GIT_CONTINUE"
+            IFS= read -r continuation < "$CARGO_BERTH_TEST_GIT_CONTINUE" || exit 1
         fi
         printf '%s\n' "$expression"
     done | "$CARGO_BERTH_TEST_REAL_GIT" "$@"

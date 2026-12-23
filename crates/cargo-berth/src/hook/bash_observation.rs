@@ -27,6 +27,37 @@ struct Observation {
     files:  Files,
 }
 
+/// The saved files from before a Bash call. Drift can observe one call more than once, and each
+/// observation must compare with these files.
+#[derive(Default)]
+pub(crate) struct PriorBaseline(BaselineRead);
+
+#[derive(Default)]
+enum BaselineRead {
+    #[default]
+    NotYet,
+    /// No usable baseline existed before the call.
+    Missing,
+    Saved(Observation),
+}
+
+impl PriorBaseline {
+    /// Whether an observation of this call replaced the saved files.
+    pub(crate) const fn was_replaced(&self) -> bool { !matches!(self.0, BaselineRead::NotYet) }
+
+    /// Keep the files that the first observation read. An edit hook can add marks between two
+    /// observations, so keep the marks of each later read.
+    fn observe(&mut self, saved: Option<Observation>) {
+        match (&mut self.0, saved) {
+            (BaselineRead::NotYet, saved) => {
+                self.0 = saved.map_or(BaselineRead::Missing, BaselineRead::Saved);
+            },
+            (BaselineRead::Saved(before), Some(later)) => before.hooked.extend(later.hooked),
+            (BaselineRead::Saved(_), None) | (BaselineRead::Missing, _) => {},
+        }
+    }
+}
+
 type Files = HashMap<ReservationScopePath, Content>;
 
 #[derive(Deserialize, Serialize, PartialEq, Eq)]
@@ -161,16 +192,23 @@ pub(crate) fn mark_hooked(
 }
 
 /// Publish the new baseline before excluding any paths from drift.
+///
+/// `prior` keeps the baseline that the first observation of a Bash call read. Each later
+/// observation of the call also compares with it.
 pub(crate) fn unchanged_files(
     repository: &RepositorySnapshot,
     current: &WorkingTreeFingerprint,
+    prior: &mut PriorBaseline,
     checked_and_held: impl Fn(&ReservationScopePath, CoordinationRunId) -> bool,
 ) -> Option<HashSet<ReservationScopePath>> {
     let mut storage = Storage::open(repository, true)?;
     let saved = storage.read();
     let next = snapshot(repository, current, saved.as_ref(), HashMap::new());
+    prior.observe(saved);
     storage.save(&next)?;
-    let before = saved?;
+    let BaselineRead::Saved(before) = &prior.0 else {
+        return None;
+    };
     Some(
         next.files
             .into_iter()
@@ -216,4 +254,55 @@ fn snapshot(
         files.insert(path.clone(), content);
     }
     Observation { hooked, files }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::expect_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::BaselineRead;
+    use super::Content;
+    use super::Files;
+    use super::Observation;
+    use super::PriorBaseline;
+    use crate::ids::CoordinationRunId;
+
+    /// An edit hook marks `edited.rs` between two observations of one Bash call. The second read
+    /// also holds the files that the first observation saved.
+    #[test]
+    fn a_later_observation_adds_marks_and_keeps_the_first_files() {
+        let edited = "edited.rs".parse().expect("parse the edited path");
+        let written = "written.rs".parse().expect("parse the written path");
+        let mut prior = PriorBaseline::default();
+        prior.observe(Some(Observation {
+            hooked: HashMap::new(),
+            files:  Files::new(),
+        }));
+        prior.observe(Some(Observation {
+            hooked: HashMap::from([(edited, CoordinationRunId::new())]),
+            files:  Files::from([(written, Content::Absent)]),
+        }));
+        let before = match &prior.0 {
+            BaselineRead::Saved(before) => Some((before.hooked.len(), before.files.len())),
+            BaselineRead::NotYet | BaselineRead::Missing => None,
+        };
+        assert_eq!(before, Some((1, 0)));
+    }
+
+    #[test]
+    fn a_later_observation_does_not_replace_a_missing_baseline() {
+        let mut prior = PriorBaseline::default();
+        assert!(!prior.was_replaced());
+        prior.observe(None);
+        prior.observe(Some(Observation {
+            hooked: HashMap::new(),
+            files:  Files::new(),
+        }));
+        assert!(prior.was_replaced());
+        assert!(matches!(prior.0, BaselineRead::Missing));
+    }
 }

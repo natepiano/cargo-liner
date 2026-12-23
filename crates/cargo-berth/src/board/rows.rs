@@ -53,9 +53,11 @@ use crate::ids::WorktreeId;
 use crate::ledger::CanonicalWorktreeRoot;
 use crate::ledger::ClaimHeadSnapshot;
 use crate::ledger::ClaimSource;
+use crate::ledger::CoordinationEvents;
 use crate::ledger::FullRefName;
 use crate::ledger::IncursionIncidentId;
 use crate::ledger::IntegrationTarget;
+use crate::ledger::JournalEvent;
 use crate::ledger::JournalPosition;
 use crate::ledger::PendingBypassMarkerId;
 use crate::ledger::ReservationPurpose;
@@ -660,15 +662,9 @@ impl BoardModel {
             generation:          report.journal_snapshot.generation(),
             journal_byte_offset: report.journal_snapshot.journal_end_offset(),
         };
-        let events = report.journal_snapshot.coordination_events();
+        let events = coordination_events(report)?;
         let reservations = report.journal_snapshot.reservations();
         let constraints = integration_constraints(report)?;
-        if constraints.generation != position.generation {
-            return Err(BoardError::MismatchedProjectionGeneration {
-                replay:      position.generation,
-                constraints: constraints.generation,
-            });
-        }
         let observed_at = RecordedAt::now();
         let (reservation_snapshots, ahead_behind_computations) = board_reservation_snapshots(
             invocation_directory,
@@ -812,6 +808,16 @@ impl<Entry> BoardSection<Entry> {
     }
 }
 
+/// Borrow the coordination records that every board answer derives from.
+///
+/// Only a Bash hook reconciles without them, and it builds no board from its own report.
+fn coordination_events(report: &ReconciliationReport) -> Result<&[JournalEvent], BoardError> {
+    match report.journal_snapshot.coordination_events() {
+        CoordinationEvents::Loaded(events) => Ok(events),
+        CoordinationEvents::NotLoaded => Err(BoardError::CoordinationEventsNotLoaded),
+    }
+}
+
 /// Derive the edge and answer state from the locked replay of the report.
 ///
 /// Only the board reads this state, so reconciliation does not calculate it for other callers.
@@ -820,10 +826,8 @@ fn integration_constraints(
 ) -> Result<IntegrationConstraintProjection, BoardError> {
     let journal_snapshot = &report.journal_snapshot;
     let reservations = journal_snapshot.reservations();
-    let ordering_graph = OrderingGraph::replay(
-        journal_snapshot.coordination_events(),
-        reservations.checkpoint(),
-    )?;
+    let ordering_graph =
+        OrderingGraph::replay(coordination_events(report)?, reservations.checkpoint())?;
     Ok(ordering_graph.integration_constraints(
         reservations,
         &report.repository_snapshot,
@@ -858,7 +862,7 @@ impl BoardCoordinationProjection {
         Ok(Self {
             ordering: declared_ordering_constraints(constraints, &active_ids),
             answers:  answers::board_overlap_answers(
-                report.journal_snapshot.coordination_events(),
+                coordination_events(report)?,
                 constraints,
                 &active_ids,
             )?,
