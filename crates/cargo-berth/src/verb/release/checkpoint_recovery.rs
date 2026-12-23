@@ -1,5 +1,7 @@
 //! Choose recovery steps for a refused first checkpoint.
 
+use std::fmt;
+use std::fmt::Formatter;
 use std::fmt::Write as _;
 
 use super::ReleaseRepositoryContext;
@@ -8,8 +10,12 @@ use crate::git;
 use crate::git::CheckpointOwnershipCheck;
 use crate::git::CheckpointRefusal;
 use crate::git::ReservationCheckpointCommits;
+use crate::git::UnownedCheckpointPath;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationId;
+use crate::ids::ReservationScopePath;
+use crate::ids::WorkPlanPhase;
+use crate::ledger::ClaimSource;
 use crate::ledger::IntegrationTarget;
 use crate::ledger::ReservationJudgingBranch;
 use crate::reservation::Reservation;
@@ -35,13 +41,114 @@ pub(super) enum CheckpointRecovery {
     OpenOwner,
     Review,
     Replay(Box<SharedCommit>),
+    OlderClaims(Box<OlderClaimWork>),
+}
+
+/// Unlanded work on paths that only older open claims of this checkout protect.
+///
+/// The checkpoint passes when the target contains the commits.
+#[derive(Debug)]
+pub(super) struct OlderClaimWork {
+    claims:  Vec<OlderClaim>,
+    commits: Vec<GitObjectId>,
+}
+
+#[derive(Debug)]
+struct OlderClaim {
+    id:    ReservationId,
+    phase: Option<WorkPlanPhase>,
+    paths: Vec<ReservationScopePath>,
+}
+
+impl OlderClaimWork {
+    /// Return `None` if a path has no older claim, or if its claim is in the phase group.
+    fn read(
+        context: &ReleaseRepositoryContext<'_>,
+        reservation: &Reservation,
+        unowned_paths: &[UnownedCheckpointPath],
+    ) -> Option<Self> {
+        let mut work = Self {
+            claims:  Vec::new(),
+            commits: Vec::new(),
+        };
+        for finding in unowned_paths {
+            let id = finding.protecting_claim?;
+            let index = if let Some(index) = work.claims.iter().position(|claim| claim.id == id) {
+                index
+            } else {
+                let claim = context.reservations.reservation(id).ok()?;
+                if claim.claimed_at() >= reservation.claimed_at()
+                    || reservation.shares_checkpoint_group(
+                        claim,
+                        context.reservations,
+                        context.coordination_events,
+                    )
+                {
+                    return None;
+                }
+                work.claims.push(OlderClaim {
+                    id,
+                    phase: match claim.source() {
+                        ClaimSource::WorkPlan { phase, .. } => Some(phase.clone()),
+                        _ => None,
+                    },
+                    paths: Vec::new(),
+                });
+                work.claims.len() - 1
+            };
+            let paths = &mut work.claims[index].paths;
+            if !paths.contains(&finding.path) {
+                paths.push(finding.path.clone());
+            }
+            if !work.commits.contains(&finding.commit) {
+                work.commits.push(finding.commit.clone());
+            }
+        }
+        (!work.claims.is_empty()).then_some(work)
+    }
+
+    /// Name each claim, path and commit one time, then the step that completes the release.
+    pub(super) fn fmt_refusal(
+        &self,
+        formatter: &mut Formatter<'_>,
+        id: ReservationId,
+        target: &IntegrationTarget,
+    ) -> fmt::Result {
+        for claim in &self.claims {
+            write!(formatter, " Older claim {}", claim.id)?;
+            if let Some(phase) = &claim.phase {
+                write!(formatter, " (phase {phase})")?;
+            }
+            for (index, path) in claim.paths.iter().enumerate() {
+                let separator = if index == 0 { " protects" } else { "," };
+                write!(formatter, "{separator} {:?}", path.as_str())?;
+            }
+            formatter.write_char('.')?;
+        }
+        let one_path = matches!(self.claims.as_slice(), [claim] if claim.paths.len() == 1);
+        let changed = if one_path { "it" } else { "them" };
+        let (noun, when) = if self.commits.len() == 1 {
+            (" Commit", "this commit is")
+        } else {
+            (" Commits", "these commits are")
+        };
+        for (index, commit) in self.commits.iter().enumerate() {
+            let separator = if index == 0 { noun } else { "," };
+            write!(formatter, "{separator} {commit}")?;
+        }
+        write!(
+            formatter,
+            " changed {changed}. When {when} on `{}`, run `cargo-berth release {id}`.",
+            target.short_name()
+        )
+    }
 }
 
 impl CheckpointRecovery {
     pub(super) fn instructions(&self, id: ReservationId, target: &IntegrationTarget) -> String {
         let branch = target.short_name();
         let shared = match self {
-            Self::Standard | Self::OpenOwner => return String::new(),
+            Self::Standard | Self::OpenOwner | Self::OlderClaims(_) => return String::new(),
             Self::Review => {
                 return format!(
                     " cargo-berth cannot isolate your work in this range.\n1. Compare the commits with `{branch}`.\n2. On a new branch, rebuild only your changes with the other owner.\n3. Check the claim boundaries before you retry `cargo-berth release {id}`."
@@ -96,7 +203,31 @@ impl CheckpointRecovery {
     }
 }
 
+/// Prefer the steps for one shared commit. Without them, name the older claims that protect every
+/// path.
 pub(super) fn checkpoint_recovery(
+    context: &ReleaseRepositoryContext<'_>,
+    reservation: &Reservation,
+    commits: &ReservationCheckpointCommits,
+    refusal: &CheckpointRefusal,
+) -> CheckpointRecovery {
+    let recovery = shared_commit_recovery(context, reservation, commits, refusal);
+    if matches!(
+        recovery,
+        CheckpointRecovery::Standard | CheckpointRecovery::Review
+    ) && let CheckpointRefusal::Ownership {
+        unowned_paths,
+        foreign_work,
+    } = refusal
+        && foreign_work.is_empty()
+        && let Some(older) = OlderClaimWork::read(context, reservation, unowned_paths)
+    {
+        return CheckpointRecovery::OlderClaims(Box::new(older));
+    }
+    recovery
+}
+
+fn shared_commit_recovery(
     context: &ReleaseRepositoryContext<'_>,
     reservation: &Reservation,
     commits: &ReservationCheckpointCommits,

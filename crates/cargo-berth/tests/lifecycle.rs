@@ -6047,6 +6047,91 @@ mod merge_extent {
         );
     }
 
+    /// The older claims protect paths that a later phase group changed. A scope request does not
+    /// make the release pass. The arrival of the commits on the target does.
+    #[test]
+    fn first_release_names_older_claims_until_their_commits_land() {
+        let repo = IntegrationRepository::from_recorded_template(crate::INITIAL_INTEGRATION_PAIR);
+        repo.git(repo.root(), &["config", "core.hooksPath", "/dev/null"]);
+        let holder = repo.main_lane(CHECKPOINT_LANE);
+        let first = session_claim_with(
+            &holder,
+            &[
+                "file:docs/a.md",
+                "file:docs/b.md",
+                "--plan",
+                "docs/plan.md",
+                "--phase",
+                "editor-2",
+            ],
+            "alpha",
+        );
+        commit(&holder, "docs/a.md", "first claim\n");
+        let second = session_claim(&holder, "file:docs/c.md", "gamma");
+        commit(&holder, "docs/c.md", "second claim\n");
+        session_claim(&holder, "file:group.rs", "beta.phase-1");
+        commit(&holder, "group.rs", "group work\n");
+        let id = session_claim(&holder, "file:later.rs", "beta.phase-2");
+        let commits = [
+            ("docs/a.md", "later edit\n"),
+            ("docs/b.md", "later edit\n"),
+            ("docs/a.md", "last edit\n"),
+            ("docs/c.md", "later edit\n"),
+        ]
+        .map(|(path, text)| {
+            commit(&holder, path, text);
+            repo.git_stdout(&holder, &["rev-parse", "HEAD"])
+        });
+        let release = || {
+            berth_command(BERTH)
+                .args(["release", &id, "--json"])
+                .current_dir(&holder)
+                .env("CARGO_BERTH_RUN", FIRST_RUN)
+                .env("CARGO_BERTH_SESSION_ID", "beta.phase-2")
+                .output()
+                .expect("release should run")
+        };
+
+        let response = json(&release());
+        let findings = response["payload"]["checkpoint_ownership"]
+            .as_array()
+            .expect("ownership findings");
+        assert_eq!(findings.len(), commits.len(), "{response}");
+        for (finding, commit) in findings.iter().zip(&commits) {
+            assert_eq!(finding["commit"], *commit);
+            assert_eq!(finding["check"], "ordinary_commit");
+            assert_eq!(finding["command"], format!("cargo-berth release {id}"));
+        }
+        let message = format!(
+            "Cannot prove a separate checkpoint for reservation {id}. The reservation remains active. \
+             Older claim {first} (phase editor-2) protects \"docs/a.md\", \"docs/b.md\". \
+             Older claim {second} protects \"docs/c.md\". \
+             Commits {} changed them. When these commits are on `main`, run `cargo-berth release {id}`.",
+            commits.join(", "),
+        );
+        assert_eq!(response["message"], message);
+
+        for path in ["docs/a.md", "docs/b.md", "docs/c.md"] {
+            succeed(&berth(
+                &holder,
+                &["check", "--reservation", &id, "--path", path, "--json"],
+                FIRST_RUN,
+            ));
+        }
+        let response = json(&release());
+        assert_eq!(
+            response["payload"]["checkpoint_ownership"][0]["check"],
+            "protected_by_other_work"
+        );
+        assert_eq!(response["message"], message);
+
+        repo.git(
+            repo.root(),
+            &["merge", "--quiet", "--ff-only", CHECKPOINT_LANE],
+        );
+        succeed(&release());
+    }
+
     #[test]
     fn first_release_reports_work_protected_by_a_renewed_claim() {
         let (repo, holder, earlier, id) = claim_after_earlier_session_claim("phase-owner");
@@ -6095,8 +6180,14 @@ mod merge_extent {
     }
 
     fn session_claim(root: &Path, scope: &str, session: &str) -> String {
+        session_claim_with(root, &[scope], session)
+    }
+
+    fn session_claim_with(root: &Path, arguments: &[&str], session: &str) -> String {
         let claimed = berth_command(BERTH)
-            .args(["claim", scope, "--run", FIRST_RUN, "--json"])
+            .arg("claim")
+            .args(arguments)
+            .args(["--run", FIRST_RUN, "--json"])
             .current_dir(root)
             .env("CARGO_BERTH_SESSION_ID", session)
             .env_remove("CARGO_BERTH_RUN")

@@ -1119,6 +1119,11 @@ contain both types of entry.
   gives the release command with `--keep-work`. When the checkpoint needs
   separate work, `command` gives `git show --stat <commit>`. This command
   leaves both reservations unchanged. The message gives the recovery steps.
+  When only older open claims of the same checkout protect the paths and no
+  steps can separate one shared commit, `command` gives
+  `cargo-berth release <id>` for the refused reservation. The message names
+  each older claim, path and commit one time. The release passes when the
+  target contains the commits.
   Other path entries give a command to request scope. Several entries can
   name the same path.
 - A `foreign_work` entry has `check = "foreign_work"`, `reservation_id` for the

@@ -341,7 +341,7 @@ fn release_error_output(error: ReleaseError) -> OutputEnvelope {
             refusal,
         } => {
             let mut message = std::fmt::from_fn(|formatter| {
-                fmt_checkpoint_refusal(formatter, &reservation_id, &target, &refusal)
+                fmt_checkpoint_refusal(formatter, &reservation_id, &target, &refusal, &recovery)
             })
             .to_string();
             let action = match &refusal {
@@ -450,6 +450,7 @@ fn checkpoint_ownership_output(
         CheckpointRecovery::Standard => ProtectedPathAdvice::PerPath,
         CheckpointRecovery::OpenOwner => ProtectedPathAdvice::OpenOwner,
         CheckpointRecovery::Review | CheckpointRecovery::Replay(_) => ProtectedPathAdvice::Numbered,
+        CheckpointRecovery::OlderClaims(_) => ProtectedPathAdvice::Stated,
     };
     output.with_checkpoint_ownership(
         findings,
@@ -465,6 +466,9 @@ fn checkpoint_recovery_command(
     commit: &GitObjectId,
     recovery: &CheckpointRecovery,
 ) -> Option<String> {
+    if matches!(recovery, CheckpointRecovery::OlderClaims(_)) {
+        return Some(format!("cargo-berth release {reservation_id}"));
+    }
     if let CheckpointOwnershipCheck::ProtectedByOtherWork { reservation_id } = check {
         if !matches!(recovery, CheckpointRecovery::Standard) {
             return Some(format!("git show --stat {commit}"));
@@ -2002,11 +2006,11 @@ impl Display for ReleaseError {
             },
             Self::ForeignActiveReservation(message) => formatter.write_str(message),
             Self::Checkpoint {
-                recovery: _,
+                recovery,
                 reservation_id,
                 target,
                 refusal,
-            } => fmt_checkpoint_refusal(formatter, reservation_id, target, refusal),
+            } => fmt_checkpoint_refusal(formatter, reservation_id, target, refusal, recovery),
             Self::RequiresReconcileFirst(id) => {
                 write!(formatter, "reservation {id} requires reconciliation")
             },
@@ -2024,6 +2028,7 @@ fn fmt_checkpoint_refusal(
     reservation_id: &ReservationId,
     target: &IntegrationTarget,
     refusal: &CheckpointRefusal,
+    recovery: &CheckpointRecovery,
 ) -> fmt::Result {
     match refusal {
         CheckpointRefusal::Ownership {
@@ -2034,6 +2039,9 @@ fn fmt_checkpoint_refusal(
                 formatter,
                 "Cannot prove a separate checkpoint for reservation {reservation_id}. The reservation remains active."
             )?;
+            if let CheckpointRecovery::OlderClaims(older) = recovery {
+                return older.fmt_refusal(formatter, *reservation_id, target);
+            }
             for finding in unowned_paths {
                 write!(
                     formatter,
