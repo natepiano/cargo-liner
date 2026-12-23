@@ -16,6 +16,7 @@ mod quiet_answer;
 pub(crate) mod session_start;
 mod told_record;
 
+pub(crate) use bash_observation::PriorBaseline;
 pub(crate) use bash_observation::discard_baseline;
 pub(crate) use bash_observation::mark_hooked;
 pub(crate) use bash_observation::refresh_baseline;

@@ -9014,9 +9014,18 @@ fn leave_only_the_small_state(repository_root: &Path) -> TestResult {
 
 /// Damage the checkpoint part that only a complete load reads.
 fn damage_the_maintenance_part(repository_root: &Path) -> TestResult {
+    replace_in_saved_state(
+        repository_root,
+        "\"finished_history\"",
+        "\"finished_histori\"",
+    )
+}
+
+/// Make one key of the saved state unreadable. Its length stays, so the header stays correct.
+fn replace_in_saved_state(repository_root: &Path, key: &str, unreadable_key: &str) -> TestResult {
     let checkpoint_path = repository_root.join(REPLAY_CHECKPOINT_PATH);
     let checkpoint = fs::read_to_string(&checkpoint_path)?;
-    let unreadable = checkpoint.replace("\"finished_history\"", "\"finished_histori\"");
+    let unreadable = checkpoint.replace(key, unreadable_key);
     assert_ne!(checkpoint, unreadable);
     fs::write(checkpoint_path, unreadable)?;
     Ok(())
@@ -9260,6 +9269,16 @@ fn the_small_state_records_a_pending_bypass() -> TestResult {
     claim_path(root, "seed.rs", "writer")?;
     let payload = begin_bash(root, "writer")?;
     save_state(root)?;
+    write_pending_bypass(root)?;
+    fs::write(root.join("seed.rs"), "own work")?;
+    // An older record of the complete state can already hold the import.
+    answer_from_both_states(root, root, &payload, FirstAnswer::SmallThenCompleteState)?;
+    assert_eq!(operation_count(root, "bypass")?, 1);
+    Ok(())
+}
+
+/// Write a pending bypass marker. The next drift call imports it as one journal record.
+fn write_pending_bypass(root: &Path) -> TestResult {
     let marker = serde_json::json!({
         "cause": {"kind": "environment_override", "bypassed_merge": "model-recovery"},
         "occurrence_time": {"status": "unavailable"},
@@ -9268,11 +9287,47 @@ fn the_small_state_records_a_pending_bypass() -> TestResult {
         root.join(".git/cargo-berth-pending-bypass-01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a99.json"),
         format!("{marker}\n"),
     )?;
-    fs::write(root.join("seed.rs"), "own work")?;
-    // An older record of the complete state can already hold the import.
-    answer_from_both_states(root, root, &payload, FirstAnswer::SmallThenCompleteState)?;
-    assert_eq!(operation_count(root, "bypass")?, 1);
     Ok(())
+}
+
+/// The import of the marker makes drift observe this call again with the released history. The
+/// second observation must still see the file that the call wrote.
+#[test]
+fn a_second_observation_keeps_the_write_of_a_held_file() -> TestResult {
+    let (output, widens) = answer_with_a_second_observation("held.rs")?;
+    assert_eq!(post_tool_use_stop_verdict(&output)?, Value::Bool(true));
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("INCURSION: reservation"), "{output:?}");
+    assert_eq!(widens, 0);
+    Ok(())
+}
+
+#[test]
+fn a_second_observation_keeps_the_write_of_a_free_file() -> TestResult {
+    let (output, widens) = answer_with_a_second_observation("free.rs")?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("cargo-berth added free.rs"), "{output:?}");
+    assert_eq!(widens, 1);
+    Ok(())
+}
+
+/// Answer a Bash call that wrote `path` while a bypass marker was pending. Another worktree holds
+/// `held.rs`. Return the answer and the number of widenings that the call recorded.
+fn answer_with_a_second_observation(path: &str) -> TestResult<(Output, usize)> {
+    let repository = REWRITTEN_TRUNK_LOST_EVIDENCE.instantiate();
+    let root = repository.path();
+    let (_worktrees, peer) = add_worktree(&repository, "peer")?;
+    fs::write(peer.join("held.rs"), "peer work")?;
+    claim_path(&peer, "held.rs", HOLDER_SESSION)?;
+    claim_path(root, "seed.rs", QUIET_DRIFT_SESSION)?;
+    let payload = begin_bash(root, QUIET_DRIFT_SESSION)?;
+    save_state(root)?;
+    let widens = operation_count(root, "widen")?;
+    write_pending_bypass(root)?;
+    fs::write(root.join(path), "new write")?;
+    let output = run_post_tool_use(root, &payload)?;
+    assert_eq!(operation_count(root, "bypass")?, 1);
+    Ok((output, operation_count(root, "widen")? - widens))
 }
 
 /// Only the recorded HEAD keeps the commit of this released work after its branch is gone. The
@@ -9715,6 +9770,27 @@ fn a_bash_call_ends_when_a_rebuild_starts_after_the_first_check() -> TestResult 
     let unchecked = hook.finish()?;
     assert_hook_output(&unchecked, 0, b"", b"")?;
     assert_eq!(ledger_files()?, before);
+
+    drop(rebuild);
+    let checked = run_post_tool_use(root, &state.payload)?;
+    assert_quiet_post_tool_use(&checked)?;
+    assert_foreign_files(&checked, &[])
+}
+
+/// The preparation reads only the header of the saved state. Drift then cannot read the small
+/// state, and another process holds the lock that the replay from the start needs.
+#[test]
+fn a_bash_call_ends_when_drift_cannot_load_the_state() -> TestResult {
+    let state = UnsavedState::new()?;
+    let root = state.repository.path();
+    save_state(root)?;
+    replace_in_saved_state(root, "\"record_count\"", "\"record_counx\"")?;
+    fs::write(root.join("seed.rs"), "// second\n")?;
+    let journal = fs::read(root.join(JOURNAL_PATH))?;
+    let rebuild = state.hold_rebuild_lock()?;
+    let unchecked = run_post_tool_use(root, &state.payload)?;
+    assert_hook_output(&unchecked, 0, b"", b"")?;
+    assert_eq!(fs::read(root.join(JOURNAL_PATH))?, journal);
 
     drop(rebuild);
     let checked = run_post_tool_use(root, &state.payload)?;

@@ -52,7 +52,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A Bash hook first reads the live state and the history of its own worktree. It loads more history or the complete state when an answer needs it. This reduces its memory and time in a repository with a long history (List 6127).
 
-- After an update, one process rebuilds the saved state. Until a usable saved state exists, Bash hooks end without a check, and the next Bash call checks again. An edit waits at most 30 seconds for that process. Then cargo-berth refuses the edit and asks you to try again (List 6127).
+- After an update, one process rebuilds the saved state. Until a usable saved state exists, Bash hooks end without a check, and the next Bash call checks again. An edit waits at most 20 seconds for that process. Then cargo-berth refuses the edit and asks you to try again (List 6127).
 
 - `drift` uses less memory, because copies of the coordination state share their reservations. The hooks and `drift` leave journal compaction to the next ordinary command (List 6127).
 

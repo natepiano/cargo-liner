@@ -422,7 +422,7 @@ repaired by the next mutating command, which truncates an incomplete final
 record.
 
 After upgrading, a ledger with a large journal pays once. The first mutating
-command replays the whole journal and compacts it: a 134 MB journal became
+command that is not a hook or `drift` compacts the journal: a 134 MB journal became
 9.1 MB, with 14,054 records removed, in several seconds spent by that one
 command.
 Running `init --compact-journal` right after the upgrade pays the same cost at

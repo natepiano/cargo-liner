@@ -102,7 +102,9 @@ pub(super) const MUTATION_LOCK_READY_PATH_ENVIRONMENT: &str =
     "CARGO_BERTH_TEST_MUTATION_LOCK_READY_PATH";
 /// How long after its start an edit hook can wait while another process replays the journal from
 /// its start. The edit hook then refuses the edit.
-pub(super) const SAVED_STATE_EDIT_WAIT: Duration = Duration::from_secs(30);
+///
+/// The harness ends an edit hook after 25 s, so the hook must answer before that limit.
+pub(super) const SAVED_STATE_EDIT_WAIT: Duration = Duration::from_secs(20);
 
 // process context
 /// Claude Code sets this to its own session id in every command a session runs.

@@ -220,15 +220,11 @@ impl ObservedBashCall {
             },
         };
         let output = drift::execute(request, &drift_recovery(), foreign_held_files);
-        // A stopped load looks like an unreadable ledger, so do not state or record its answer.
-        if Ledger::has_stopped_hook() {
-            discard_current_baseline();
-            return Ok(PostToolUseAnswer::Unchecked);
-        }
         let stated = answer_for(&output);
-        // The board stopped after a complete drift check. State what drift recorded now, because
-        // the next call does not find it again. That call sees these files again and reads the
-        // board for their incursions.
+        // A load of drift or of the board stopped. A stopped load looks like an unreadable ledger,
+        // so do not state it. If drift completed, state what it recorded now, because the next
+        // call does not find it again. That call sees these files again and reads the board for
+        // their incursions.
         if Ledger::has_stopped_hook() {
             discard_current_baseline();
             let rendering = output.post_tool_use_rendering_without_live_board();
