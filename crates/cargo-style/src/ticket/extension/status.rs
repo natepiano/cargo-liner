@@ -1,6 +1,7 @@
 //! Keep the first processing result and the latest complete split.
 
 use std::path::Path;
+use std::path::PathBuf;
 
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
@@ -12,7 +13,6 @@ use serde_json::json;
 use super::schema::has_table;
 use super::store::Reply;
 use super::store::WriteError;
-use std::path::PathBuf;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

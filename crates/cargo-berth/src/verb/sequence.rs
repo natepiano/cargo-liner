@@ -19,9 +19,12 @@ use crate::coordination_identity::CoordinationIdentityValidationContext;
 use crate::coordination_identity::CoordinationIdentityValidationError;
 use crate::coordination_identity::RecoveryCommandLine;
 use crate::edge::EdgeDeclarationRejection;
+use crate::edge::MissingReadinessFact;
 use crate::edge::OrderingEdge;
 use crate::edge::OrderingReason;
 use crate::edge::PreparedOrderingEdge;
+use crate::edge::ReadinessError;
+use crate::edge::RepositorySnapshot;
 use crate::ids::ReservationId;
 use crate::ledger;
 use crate::ledger::Ledger;
@@ -73,7 +76,11 @@ pub(crate) fn execute(
         },
         Err(error) => return error.into_output(CommandVerb::Sequence),
     };
-    let output_envelope = match execute_sequence(sequence_request, recovery_command_line) {
+    let output_envelope = match execute_sequence(
+        sequence_request,
+        recovery_command_line,
+        &reconciliation_report.repository_snapshot,
+    ) {
         Ok(Enrollment::Enrolled(edge)) => {
             match edge.readiness(&reconciliation_report.repository_snapshot) {
                 Ok(readiness) => OutputEnvelope::sequenced(edge, readiness),
@@ -131,6 +138,7 @@ pub(crate) fn execute(
 fn execute_sequence(
     sequence_request: &SequenceRequest,
     recovery_command_line: &RecoveryCommandLine,
+    repository_snapshot: &RepositorySnapshot,
 ) -> Result<Enrollment<OrderingEdge>, SequenceError> {
     let invocation_directory = ledger::current_directory()?;
     let worktree_context = WorktreeContext::discover(&invocation_directory)?;
@@ -209,6 +217,11 @@ fn execute_sequence(
                     berth_config.maximum_ordering_edges,
                 ));
             }
+            if let Err(fact) = require_observed(repository_snapshot, sequence_request) {
+                return TransactionValidation::Reject(SequenceRejection::NotObserved(
+                    ReadinessError::at(worktree_context.repository_root(), fact),
+                ));
+            }
             let operation = edge.operation();
             prepared_edge.replace(PreparedEdgeState::Prepared(edge));
             TransactionValidation::Append(Box::new(operation))
@@ -227,6 +240,16 @@ fn execute_sequence(
     }
 }
 
+/// Require the observation of both reservations, because the answer after the record needs it.
+fn require_observed(
+    repository_snapshot: &RepositorySnapshot,
+    sequence_request: &SequenceRequest,
+) -> Result<(), MissingReadinessFact> {
+    repository_snapshot.reservation(sequence_request.first)?;
+    repository_snapshot.reservation(sequence_request.then)?;
+    Ok(())
+}
+
 enum PreparedEdgeState {
     NotPrepared,
     Prepared(PreparedOrderingEdge),
@@ -239,6 +262,7 @@ enum SequenceRejection {
     Declaration(EdgeDeclarationRejection),
     EdgeLimitReached(u32),
     CoordinationIdentity(CoordinationIdentityRejection),
+    NotObserved(ReadinessError),
     Ledger(LedgerError),
 }
 
@@ -279,6 +303,7 @@ impl Display for SequenceRejection {
                 "the configured maximum of {maximum} ordering edges has been reached"
             ),
             Self::CoordinationIdentity(rejection) => rejection.fmt(formatter),
+            Self::NotObserved(error) => error.fmt(formatter),
             Self::Ledger(error) => error.fmt(formatter),
         }
     }
@@ -300,14 +325,73 @@ impl From<LedgerTransactionError> for SequenceError {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+    use std::collections::HashMap;
+    use std::error::Error;
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt as _;
+    use std::path::Path;
     use std::path::PathBuf;
 
+    use super::ReadinessError;
+    use super::RepositorySnapshot;
     use super::SequenceError;
     use super::SequenceRejection;
+    use super::SequenceRequest;
+    use crate::edge::CrossTargetPredecessorEvidence;
     use crate::edge::EdgeReplayError;
+    use crate::edge::RepositoryReservationEvidence;
+    use crate::edge::RepositoryReservationSnapshot;
+    use crate::ids::ReservationId;
+    use crate::ledger::IntegrationTarget;
     use crate::ledger::LedgerError;
+    use crate::worktree::WorktreeHead;
+    use crate::worktree::WorktreeLiveness;
+
+    fn snapshot_of(observed: &[ReservationId]) -> Result<RepositorySnapshot, Box<dyn Error>> {
+        Ok(RepositorySnapshot::new(
+            IntegrationTarget::from_branch_argument("main")?,
+            BTreeMap::new(),
+            HashMap::new(),
+            observed
+                .iter()
+                .map(|reservation_id| RepositoryReservationSnapshot {
+                    reservation_id:    *reservation_id,
+                    worktree_liveness: WorktreeLiveness::Live,
+                    worktree_head:     WorktreeHead::Unavailable,
+                    evidence:          RepositoryReservationEvidence::Active,
+                })
+                .collect(),
+            Vec::new(),
+            CrossTargetPredecessorEvidence::default(),
+        ))
+    }
+
+    #[test]
+    fn sequence_requires_the_observation_of_both_reservations() -> Result<(), Box<dyn Error>> {
+        let request = SequenceRequest {
+            first:  ReservationId::new(),
+            then:   ReservationId::new(),
+            reason: "the second work uses the first".parse()?,
+        };
+        super::require_observed(&snapshot_of(&[request.first, request.then])?, &request)?;
+        for (observed, absent) in [(request.first, request.then), (request.then, request.first)] {
+            let fact = super::require_observed(&snapshot_of(&[observed])?, &request)
+                .err()
+                .ok_or("an absent row must stop the sequence")?;
+            assert_eq!(
+                SequenceError::Rejected(SequenceRejection::NotObserved(ReadinessError::at(
+                    Path::new("/repo"),
+                    fact,
+                )))
+                .to_string(),
+                format!(
+                    "Cannot determine readiness at /repo: repository snapshot has no reservation {absent}"
+                )
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn sequence_names_the_invalid_root_and_the_path_requirements() {

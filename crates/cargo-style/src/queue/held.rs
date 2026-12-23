@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::path::Path;
 
-use super::proposal_header::ProposalHeader;
+use super::proposals::ProposalSource;
 use super::request::QueueError;
 use crate::coverage::Cell;
 use crate::finding_source::CommitResolution;
@@ -13,7 +13,6 @@ use crate::finding_source::FindingSource;
 use crate::ledger_read::OpenFinding;
 use crate::ledger_read::OpenFindingState;
 use crate::ledger_read::SelectionRows;
-use crate::outside_reads;
 use crate::rule_snapshot::RuleSnapshot;
 
 #[derive(PartialEq, Eq)]
@@ -25,13 +24,13 @@ enum ProposalStatus {
 }
 
 impl ProposalStatus {
-    fn read(path: &Path) -> Self {
-        let text = match outside_reads::read_to_string(path) {
-            Ok(text) => text,
+    fn read(source: &ProposalSource, path: &Path) -> Self {
+        let proposal = match source.read(path) {
+            Ok(proposal) => proposal,
             Err(error) if error.kind() == ErrorKind::NotFound => return Self::Absent,
             Err(_) => return Self::Unreadable,
         };
-        if ProposalHeader::from(text.as_str()).values("status") == ["open"] {
+        if proposal.header().values("status") == ["open"] {
             Self::Open
         } else {
             Self::Closed
@@ -46,6 +45,7 @@ pub(super) fn unchanged<'a>(
     rows: &SelectionRows,
     findings: &[OpenFinding],
     pins: &RuleSnapshot,
+    proposals: &ProposalSource,
 ) -> Result<HashSet<(&'a str, &'a str)>, QueueError> {
     let mut by_cell = HashMap::<(&str, &str), Vec<&OpenFinding>>::new();
     for finding in findings {
@@ -54,7 +54,7 @@ pub(super) fn unchanged<'a>(
             .or_default()
             .push(finding);
     }
-    let mut proposals = HashMap::new();
+    let mut statuses = HashMap::new();
     let mut held = HashSet::new();
     for cell in cells.iter().filter(|cell| cell.state.is_pending()) {
         let key = (cell.rule.as_str(), cell.path.as_str());
@@ -68,7 +68,7 @@ pub(super) fn unchanged<'a>(
             continue;
         };
         if !pins.current_text_matches(&cell.rule, &judgment.pin)?
-            || !all_proposed(findings, pins, &mut proposals)?
+            || !all_proposed(findings, pins, proposals, &mut statuses)?
         {
             continue;
         }
@@ -88,7 +88,8 @@ pub(super) fn unchanged<'a>(
 fn all_proposed<'a>(
     findings: &[&'a OpenFinding],
     pins: &RuleSnapshot,
-    proposals: &mut HashMap<&'a Path, ProposalStatus>,
+    source: &ProposalSource,
+    statuses: &mut HashMap<&'a Path, ProposalStatus>,
 ) -> Result<bool, QueueError> {
     for finding in findings {
         let OpenFindingState::Filed(proposal) = &finding.state else {
@@ -97,9 +98,9 @@ fn all_proposed<'a>(
         if !pins.current_text_matches(&finding.rule, &finding.pin)? {
             return Ok(false);
         }
-        if *proposals
+        if *statuses
             .entry(proposal)
-            .or_insert_with_key(|path| ProposalStatus::read(path))
+            .or_insert_with_key(|path| ProposalStatus::read(source, path))
             != ProposalStatus::Open
         {
             return Ok(false);

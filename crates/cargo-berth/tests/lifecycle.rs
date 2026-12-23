@@ -38,11 +38,17 @@ use target_rebase_templates::STATE as TARGET_REBASE_STATE;
 #[path = "support/loose_refs.rs"]
 mod loose_refs;
 
+#[path = "support/stale_session_index.rs"]
+mod stale_session_index;
+
 #[path = "support/overlap_refusal.rs"]
 mod overlap_refusal;
 
 #[path = "support/git_configuration.rs"]
 mod git_configuration;
+
+#[path = "support/pause_pipe.rs"]
+mod pause_pipe;
 
 #[path = "support/held_mutation_lock.rs"]
 mod held_mutation_lock;
@@ -126,6 +132,7 @@ use lifecycle_templates::INITIALIZED_REFTABLE_REPOSITORY;
 use lifecycle_templates::INITIALIZED_REPOSITORY;
 use lifecycle_templates::RUN_ENVIRONMENT;
 use lifecycle_templates::SESSION_ENVIRONMENT;
+use pause_pipe::PausePipe;
 use tempfile::TempDir;
 use tempfile::tempdir;
 use timing::LOCK_CONTENTION_TOLERANCE_ENVIRONMENT;
@@ -140,11 +147,9 @@ const JOURNAL_PATH: &str = ".git/cargo-berth/journal.ndjson";
 const LOCK_PATH: &str = ".git/cargo-berth/mutation.lock";
 const MARKER_PATH: &str = ".git/cargo-berth-run-id";
 const PAUSING_GIT_WRAPPER: &str = r#"#!/bin/sh
-if [ "$1" = "--no-optional-locks" ] && [ "$2" = "merge-base" ] && [ "$3" = "--is-ancestor" ]; then
+if [ "$1" = "--no-optional-locks" ] && [ "$2" = "merge-base" ] && [ "$3" = "--is-ancestor" ] && [ ! -e "$CARGO_BERTH_TEST_GIT_READY" ]; then
     : > "$CARGO_BERTH_TEST_GIT_READY"
-    while [ ! -e "$CARGO_BERTH_TEST_GIT_CONTINUE" ]; do
-        sleep 0.01
-    done
+    IFS= read -r continuation < "$CARGO_BERTH_TEST_GIT_CONTINUE" || exit 1
 fi
 exec "$CARGO_BERTH_TEST_REAL_GIT" "$@"
 "#;
@@ -907,7 +912,8 @@ fn failed_journal_append_does_not_move_the_retention_ref() {
             fs::set_permissions(&wrapper_path, wrapper_permissions)
                 .expect("git wrapper should be executable");
             let ready_path = wrapper_directory.path().join("ready");
-            let continue_path = wrapper_directory.path().join("continue");
+            let mut pause_pipe = PausePipe::create(wrapper_directory.path().join("continue"))
+                .expect("continuation FIFO should be created");
             let original_path = std::env::var_os("PATH").expect("test PATH should exist");
             let wrapped_path = std::env::join_paths(
                 std::iter::once(wrapper_directory.path().to_path_buf())
@@ -920,7 +926,7 @@ fn failed_journal_append_does_not_move_the_retention_ref() {
                     .current_dir(repository.path())
                     .env("PATH", wrapped_path)
                     .env("CARGO_BERTH_TEST_GIT_READY", &ready_path)
-                    .env("CARGO_BERTH_TEST_GIT_CONTINUE", &continue_path)
+                    .env("CARGO_BERTH_TEST_GIT_CONTINUE", pause_pipe.path())
                     .env("CARGO_BERTH_TEST_REAL_GIT", git_binary())
                     .env_remove(RUN_ENVIRONMENT)
                     .stdin(Stdio::null()),
@@ -936,7 +942,7 @@ fn failed_journal_append_does_not_move_the_retention_ref() {
             read_only_permissions.set_mode(original_permissions.mode() & !0o222);
             fs::set_permissions(&journal_path, read_only_permissions)
                 .expect("journal should become read-only");
-            fs::write(&continue_path, b"continue\n").expect("git wrapper should continue");
+            pause_pipe.resume().expect("git wrapper should continue");
             let release = release
                 .wait_with_output()
                 .expect("release should finish after append failure");
@@ -1760,6 +1766,8 @@ fn fast_path_declines_a_released_session_mapping() {
         root,
         &["release", &reservation_id(&claimed), "--json"],
     ));
+    let mappings = stale_session_index::without_journal_position(&mappings)
+        .expect("index with a journal position");
     fs::write(root.join(SESSION_MAPPING_PATH), mappings).expect("restore stale mapping");
     let checked = check_at_held_mutation_lock(
         root,

@@ -7,6 +7,7 @@ use std::path::Path;
 use serde::Deserialize;
 
 use super::constants::SCHEMA;
+use super::proposals::ProposalSource;
 use super::request::QueueError;
 use crate::outside_reads;
 use crate::rule_snapshot::Family;
@@ -21,6 +22,8 @@ pub(crate) struct QueueState {
     pub(super) first_files:         HashSet<String>,
     pub(crate) board:               Board,
     pub(super) unit_file_holders:   HashMap<String, HashSet<String>>,
+    #[serde(default)]
+    pub(crate) proposals:           ProposalSource,
 }
 
 #[derive(Deserialize)]

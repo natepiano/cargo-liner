@@ -30,6 +30,7 @@ A unit name can contain dots.
 If there is no timestamp suffix, `unit_part` takes the text before the
 last `.phase-` in a legacy `<session>.phase-<label>` name.
 A name with neither form is its own unit part.
+A plain session ID (a UUID) names no unit.
 
 `ledger::resolve_identity` resolves the run once per invocation: session mapping, then `CARGO_BERTH_RUN`, then the worktree's coordination-run marker. A phase session id that has no mapping yet falls through to the marker, so it resolves to the director's run. That is what puts every phase reservation in the same run.
 
@@ -99,6 +100,9 @@ A full checkpoint drift for phase B can see phase A's last commit inside B's pha
 `PhaseGroup` (`src/reservation/phase_boundary/phase_group.rs`) groups claims in one worktree when they share a unit part.
 For each claim, it uses the session recorded at the claim and the session from its latest explicit selection, if present.
 A director's selection can add a shared unit part.
+Two claims that have only plain session IDs, at the claim and at the selection, are one group when they also share a run.
+Thus a new session of a unit can release its work when an older session of that unit reserved one of the files.
+A plain session ID and a unit name never match.
 
 `first_checkpoint_tip` (`src/reservation/phase_boundary/checkpoint.rs`) selects the tip that a first release protects. `same_checkout_checkpoint_tip` uses claim heads to select the range. It skips group members when it selects a boundary or checks for pending work. Each group member records its own checkpoint and can record the same protected tip as another member.
 

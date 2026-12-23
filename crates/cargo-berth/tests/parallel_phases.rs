@@ -1588,6 +1588,291 @@ fn ordinary_claim_still_appends_and_legacy_defer_uses_the_oldest_phase() {
     );
 }
 
+/// The edit hook front end runs a plain claim before it runs the check. A recorded answer binds
+/// the worktree, so the claim must accept it under each session key, as the check does.
+#[test]
+fn a_plain_claim_accepts_the_answer_another_session_recorded_in_the_worktree() {
+    let fixture = NamedPhaseOverlap::with_phase16_holding_overlap();
+    let root = fixture.root();
+    let work_session = "style.2026-12-23.07:11:57";
+    assert_success(&fixture.answer(&fixture.r16, "--override", &[]));
+    let events = journal_events(root);
+    let answer = events.last().expect("the recorded answer");
+    assert_eq!(answer["op"], "answer");
+    assert_eq!(answer["reservation_id"], fixture.r16);
+    assert_eq!(answer["selected_session"], DIRECTOR_SESSION);
+
+    let checked =
+        run_berth_with_session(root, &["check", "file:shared.rs", "--json"], work_session);
+    assert_success(&checked);
+
+    let before = journal_events(root);
+    let head = GIT.stdout(root, ["rev-parse", "HEAD"]);
+    let claimed = run_berth_with_session(
+        root,
+        &["claim", "--head", &head, "file:shared.rs", "--json"],
+        work_session,
+    );
+    let events = journal_events(root);
+    assert!(
+        !events[before.len()..]
+            .iter()
+            .any(|event| event["op"] == "overlap_refused"),
+        "the claim must not refuse an answered path: {}",
+        json(&claimed)
+    );
+    assert_success(&claimed);
+    assert_eq!(json(&claimed)["status"], "claimed");
+    let claim = events[before.len()..]
+        .iter()
+        .find(|event| event["op"] == "claim")
+        .expect("the claim event");
+    assert_eq!(
+        claim["authorization"]["kind"],
+        "existing_answers_cover_every_overlap"
+    );
+}
+
+/// A named claim that gives no answer uses the recorded one: it widens a phase that does not hold
+/// the path, and it adds nothing to the phase that holds it.
+#[test]
+fn a_named_plain_claim_accepts_a_recorded_answer() {
+    let fixture = NamedPhaseOverlap::with_phase16_holding_overlap();
+    let root = fixture.root();
+    assert_success(&fixture.answer(&fixture.r16, "--override", &[]));
+    let claim = |reservation: &str| {
+        let claimed = run_berth_with_session(
+            root,
+            &[
+                "claim",
+                "file:shared.rs",
+                "--reservation",
+                reservation,
+                "--json",
+            ],
+            DIRECTOR_SESSION,
+        );
+        json(&claimed)["status"].clone()
+    };
+
+    let before = journal_events(root);
+    assert_eq!(
+        claim(&fixture.r16),
+        "scope_acquisition_refused",
+        "phase 16 already holds the path"
+    );
+    assert_eq!(journal_events(root), before);
+    assert_eq!(claim(&fixture.r15), "widened");
+}
+
+/// An answer binds the worktree that recorded it, so a claim in a third worktree is refused.
+#[test]
+fn a_plain_claim_refuses_an_answer_of_another_worktree() {
+    let fixture = NamedPhaseOverlap::with_phase16_holding_overlap();
+    let root = fixture.root();
+    assert_success(&fixture.answer(&fixture.r16, "--override", &[]));
+    let third = fixture.worktrees.join("third");
+    let third_path = third.to_str().expect("worktree path");
+    GIT.run_without_hooks(
+        root,
+        ["worktree", "add", "--quiet", "-b", "third", third_path],
+    );
+
+    let refused = run_berth_with_session(
+        &third,
+        &["claim", "file:shared.rs", "--json"],
+        "third-session",
+    );
+    assert_eq!(json(&refused)["status"], "blocked_by_overlap");
+}
+
+/// The holder writes a path of phase 15, and no session answers. A later widening of phase 15 to
+/// a free path must not become the answer.
+#[test]
+fn a_widening_gives_no_answer_for_an_older_overlap() {
+    let fixture = NamedPhaseOverlap::new();
+    let root = fixture.root();
+    fs::write(
+        fixture.worktrees.join("holder").join("a.rs"),
+        "// foreign work on phase 15's path\n",
+    )
+    .expect("holder's work on the path of phase 15");
+    let _ = phase_board(root);
+    let widened = run_berth_with_session(
+        root,
+        &[
+            "check",
+            "file:free.rs",
+            "--reservation",
+            &fixture.r15,
+            "--json",
+        ],
+        DIRECTOR_SESSION,
+    );
+    assert_success(&widened);
+    let events = journal_events(root);
+    assert!(
+        events
+            .iter()
+            .any(|event| event["op"] == "widen" && event["reservation_id"] == fixture.r15),
+        "the free path should widen phase 15: {}",
+        json(&widened)
+    );
+
+    let claimed =
+        run_berth_with_session(root, &["claim", "file:a.rs", "--json"], "another-session");
+    assert_eq!(json(&claimed)["status"], "blocked_by_overlap");
+    let checked = run_berth_with_session(root, &["check", "file:a.rs", "--json"], DIRECTOR_SESSION);
+    assert_eq!(json(&checked)["status"], "blocked_by_overlap");
+}
+
+/// Drift widens phase 15 to a free path while an older path of phase 15 overlaps the holder. No
+/// session answered that overlap, so the widening gives no permission for it.
+#[test]
+fn a_widening_by_drift_gives_no_answer_for_an_older_overlap() {
+    let fixture = NamedPhaseOverlap::new();
+    let root = fixture.root();
+    fs::write(
+        fixture.worktrees.join("holder").join("a.rs"),
+        "// foreign work on phase 15's path\n",
+    )
+    .expect("holder's work on the path of phase 15");
+    let _ = phase_board(root);
+    fs::write(root.join("free.rs"), "// new file of phase 15\n").expect("free path");
+    assert_success(&run_berth_with_session(
+        root,
+        &["drift", "--full", "--reservation", &fixture.r15, "--json"],
+        DIRECTOR_SESSION,
+    ));
+    let events = journal_events(root);
+    let widen = events
+        .iter()
+        .rev()
+        .find(|event| event["op"] == "widen" && event["reservation_id"] == fixture.r15)
+        .expect("drift should widen phase 15");
+    assert_eq!(widen["cause"]["kind"], "drift");
+    assert_eq!(widen["authorization"]["kind"], "no_conflict");
+
+    let claimed =
+        run_berth_with_session(root, &["claim", "file:a.rs", "--json"], "another-session");
+    assert_eq!(json(&claimed)["status"], "blocked_by_overlap");
+}
+
+/// A plain claim uses the answer of phase 16. After phase 16 ends, its answer permits no claim and
+/// no edit, also not through the record of the plain claim.
+#[test]
+fn a_plain_claim_loses_the_permission_when_the_answered_reservation_ends() {
+    let fixture = NamedPhaseOverlap::new();
+    let root = fixture.root();
+    assert_success(&fixture.answer(&fixture.r16, "--override", &[]));
+    let permitted = |session: &str, verb: &str| {
+        json(&run_berth_with_session(
+            root,
+            &[verb, "file:shared.rs", "--json"],
+            session,
+        ))["status"]
+            .clone()
+    };
+    assert_eq!(permitted("another-session", "claim"), "claimed");
+    assert_ne!(permitted("another-session", "check"), "blocked_by_overlap");
+
+    assert_success(&run_berth_with_session(
+        root,
+        &[
+            "resolve",
+            &fixture.r16,
+            "--abandon",
+            "--why",
+            "phase 16 is not needed",
+            "--json",
+        ],
+        DIRECTOR_SESSION,
+    ));
+    assert_eq!(permitted("another-session", "check"), "blocked_by_overlap");
+    assert_eq!(permitted("third-session", "claim"), "blocked_by_overlap");
+}
+
+/// An answer for one path gives no permission for another path of the same holder.
+#[test]
+fn a_plain_claim_refuses_a_path_that_the_recorded_answer_does_not_name() {
+    let fixture = NamedPhaseOverlap::with_phase16_holding_overlap();
+    let root = fixture.root();
+    fixture.hold_extra_path();
+    assert_success(&fixture.answer(&fixture.r16, "--override", &[]));
+    let before = journal_events(root);
+
+    for paths in [
+        ["file:extra.rs"].as_slice(),
+        ["file:shared.rs", "file:extra.rs"].as_slice(),
+    ] {
+        let mut arguments = vec!["claim", "--json"];
+        arguments.extend_from_slice(paths);
+        let refused = run_berth_with_session(root, &arguments, "another-session");
+        assert_eq!(json(&refused)["status"], "blocked_by_overlap");
+    }
+    let events = journal_events(root);
+    assert!(
+        !events[before.len()..]
+            .iter()
+            .any(|event| matches!(event["op"].as_str(), Some("claim" | "widen" | "answer"))),
+        "a refused claim must acquire no path: {events:?}"
+    );
+}
+
+/// A sibling holds one of the two answered paths, so the claim widens only the other path. The
+/// answer must still cover both paths.
+#[test]
+fn named_override_covers_the_path_a_sibling_holds_when_it_widens_another() {
+    let fixture = NamedPhaseOverlap::new();
+    let root = fixture.root();
+    fs::write(
+        fixture.worktrees.join("holder").join("a.rs"),
+        "// foreign work on the sibling's path\n",
+    )
+    .expect("holder's work on the sibling's path");
+    let _ = phase_board(root);
+    let blocked = run_berth_with_session(root, &["check", "file:a.rs", "--json"], DIRECTOR_SESSION);
+    assert_eq!(
+        json(&blocked)["status"],
+        "blocked_by_overlap",
+        "the holder must protect the sibling's path before the answer"
+    );
+
+    let before = journal_events(root);
+    let answered = run_berth_with_session(
+        root,
+        &[
+            "claim",
+            "file:a.rs",
+            "file:shared.rs",
+            "--reservation",
+            &fixture.r16,
+            "--override",
+            &fixture.holder,
+            "--overlap-why",
+            "both paths are safe to edit",
+            "--json",
+        ],
+        DIRECTOR_SESSION,
+    );
+    assert_success(&answered);
+    let events = journal_events(root);
+    let widen = events[before.len()..]
+        .iter()
+        .find(|event| event["op"] == "widen")
+        .expect("the free path should widen phase 16");
+    assert_eq!(widen["reservation_id"], fixture.r16);
+    assert_eq!(
+        widen["added_scopes"],
+        serde_json::json!([{"kind":"file", "path":"shared.rs"}])
+    );
+
+    for path in ["file:shared.rs", "file:a.rs"] {
+        let checked = run_berth_with_session(root, &["check", path, "--json"], DIRECTOR_SESSION);
+        assert_success(&checked);
+    }
+}
+
 /// Two active phases and a real foreign holder, with the director selecting phase 15.
 struct NamedPhaseOverlap {
     repository: TempDir,

@@ -441,7 +441,9 @@ The sections mean:
   reservation holds (`authorization.kind = "no_conflict"`), or whose overlaps
   earlier answers already cover (`existing_answers_cover_every_overlap`), is
   scope growth: the row's `scopes` show it and the journal keeps the `widen`
-  record, but it is never listed as an answer. An answer leaves the list when
+  record, but it is never listed as an answer. A `claim` without an answer whose
+  overlaps earlier answers cover records the same kind. That record gives no permission: only
+  the earlier answers do. An answer leaves the list when
   the reservation that recorded it is released: `reservation_id`, or `deferred`
   for `ordering_created_from_deferral`. Any constraint it left behind stays
   under `waiting`, `settled_ordering_constraints`, or `unresolved_overlaps`.
@@ -573,8 +575,8 @@ carries only alerts whose reservation the invoking worktree holds; `TargetUncove
 held when any of its `waiting_reservations` is. A `SessionStart` board states, among its notice
 blocks, those alerts and also alerts no live worktree holds (every holder is `unavailable`,
 `orphan_candidate`, `orphaned` or `unknown`); after its notice blocks it states an
-overview of the integration-order sections. A `board --json` response read by hand or after a
-Bash call states only its notice blocks: `payload` carries the complete board, so the
+overview of the integration-order sections. A `board --json` response read by hand
+states only its notice blocks: `payload` carries the complete board, so the
 presentation repeats none of it. The board's `payload.data.alerts.entries[]` stays unfiltered. A
 verb run by hand, including `drift` under the post-commit hook, carries every alert.
 
@@ -961,11 +963,14 @@ nothing and reports the ledger error.
 
 ## PostToolUse answers
 
-The hook returns `hookSpecificOutput.berth` for each completed foreground Bash call.
-`stop: true` gives the reader a new stop instruction. The hook does not repeat a line that the reader already received.
+The hook returns `hookSpecificOutput.berth` for each completed foreground Bash call that it checks.
+If it needs a lock that another process holds, it exits with code 0 and prints nothing. If the last store of the saved state failed, it states that. After its first journal record, it waits at most 20 seconds for the lock. Then it states what drift recorded, and that the check did not finish. These statements have `stop: false`. The next Bash call checks again.
+`stop: true` gives the reader a new stop instruction. The hook does not repeat a line that the reader already received. Three statements are exceptions: a check that did not finish, a failed store of the saved state, and the stop for incursions that the hook could not verify.
 **`stop: false` does not clear an earlier stop.**
 
-`foreign_held_files` lists dirty files that another unit protects after reconciliation in this call.
+`foreign_held_files` lists dirty files that another unit protects.
+A complete check reads the protection after reconciliation in this call.
+An unchanged call with a quiet note does no reconciliation. It gives the list of an earlier check that is at most five minutes old.
 The hook excludes the caller’s journal claims in every worktree, including plan-shrink claims and claims that still protect work after a checkpoint.
 It uses the session key on each claim even without a session index or run marker.
 Enrollment and cover claims do not belong to the caller.
@@ -985,6 +990,7 @@ If the folder no longer exists, the hook uses the last known protection because 
 ## Drift outcomes
 
 When a session selects a reservation in another worktree, drift checks for an active local claim by the same session key.
+Without one, it checks for an active local claim by another key with the same unit part, for example the key of one phase.
 Exactly one such claim lets drift use that reservation without changing the session selection. Otherwise, the command returns `session_worktree_mismatch` with exit code 5.
 After a completed Bash call, this refusal reads the Git status of the current folder and fills `foreign_held_files`.
 Its message then ends with one line: `No active claim in <folder> covers these changed files: "a.rs", "b.rs".`
@@ -1386,11 +1392,11 @@ These operation fields use the following tagged values:
   replay does not hold makes the journal unreadable. The earlier reservation
   stays live; only its edge to that holder retires. `enrollment` binds every counterpart observed when `init`
   enrolled the claim and holds integration for each pair until `sequence`
-  orders it. `scope_revision` is required on every entry, but only
-  `existing_answers_cover_every_overlap` compares it when deciding edit
-  coverage; `enrollment`, `sequence`, `sequence_per_holder`, `defer`, and
-  `override` cover their `scopes` whatever the counterpart's revision has
-  become.
+  orders it. `scope_revision` is required on every entry. `enrollment`,
+  `sequence`, `sequence_per_holder`, `defer`, and `override` cover their
+  `scopes` whatever the counterpart's revision has become. A widen or claim
+  with `existing_answers_cover_every_overlap` records which earlier answers
+  covered it, and permits no edit and no claim.
 - `retire_cyclic_ordering_edge` `edge` is `{ "edge_id": <uuid-v7>,
   "declaration_event_id": <uuid-v7>, "predecessor": <uuid-v7>, "successor":
   <uuid-v7> }`: the one live edge that `init --repair-ordering-cycle` retired,

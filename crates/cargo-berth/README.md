@@ -110,7 +110,12 @@ The full verb set is:
 - `hook pre-tool-use`: read a raw Claude Code `PreToolUse` payload from standard
   input and emit the complete edit-authorization hook response.
 - `hook post-tool-use` reads a Claude Code `PostToolUse` payload from standard input.
-  It returns one JSON object for each completed foreground Bash call.
+  It returns one JSON object for each completed foreground Bash call that it checks.
+  If it needs a lock that another process holds, it prints nothing.
+  If it ends without a check and the last write of the saved state failed, it says so.
+  After its first ledger record, it waits at most 20 seconds for the lock.
+  Then it states what it recorded, and that the check did not finish.
+  The next Bash call checks again.
   A background launch produces no output.
 - `hook session-start`: read a raw Claude Code `SessionStart` payload from
   standard input, reconcile the repository once, and emit the complete session
@@ -159,7 +164,7 @@ berth is advisory: reservations and answers record intent, and nothing stops the
 write. Git merges remain the real conflict check.
 
 Two further harness events are answered by the engine, one process each.
-`cargo berth hook post-tool-use` runs drift and reads the live incursion board only when drift needs it.
+`cargo berth hook post-tool-use` runs drift and checks the current incursions only when drift needs them.
 The Codex shell hook reads `hookSpecificOutput.berth.stop` and `hookSpecificOutput.berth.foreign_held_files`.
 The list contains each dirty path that another unit protects, once, in sorted order relative to the repository root.
 An empty list means no other unit protects a dirty path.

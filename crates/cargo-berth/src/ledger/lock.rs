@@ -71,6 +71,14 @@ enum MutationLockRequest {
     Queued(Receiver<std::io::Result<MutationLock>>),
 }
 
+/// The result of a wait for the lock of one file.
+pub(super) enum FileLock {
+    /// This process holds the lock until it closes the file.
+    Locked(File),
+    /// Another holder kept the lock for the whole wait.
+    Busy,
+}
+
 impl MutationLock {
     /// Open and acquire the ledger's mutation lock.
     pub(super) fn acquire(
@@ -161,22 +169,11 @@ impl MutationLock {
         if acquisition_timeout.is_zero() {
             return Err(MutationLockError::AcquisitionTimedOut(lock_path.to_owned()));
         }
-        let (sender, receiver) = mpsc::sync_channel(1);
         #[cfg(test)]
         test_work::record(Work::MutationLockWait);
-        // Queue in the kernel instead of competing with later arrivals after a backoff.
-        // On timeout the receiver closes; the worker then drops the acquired descriptor,
-        // so an abandoned request can never leave a lock held in the background.
-        thread::Builder::new()
-            .name("ledger-lock-wait".to_owned())
-            .spawn(move || {
-                let acquired = descriptor.lock().map(|()| Self { descriptor });
-                std::mem::drop(sender.send(acquired));
-            })
-            .map_err(FileOperationError::at(
-                START_WAITER_LEDGER_MUTATION_LOCK,
-                lock_path,
-            ))?;
+        let receiver = queue_lock(descriptor, |descriptor| Self { descriptor }).map_err(
+            FileOperationError::at(START_WAITER_LEDGER_MUTATION_LOCK, lock_path),
+        )?;
         if let Some(notice) = MUTATION_LOCK_WAIT_NOTICE.get() {
             notice();
         }
@@ -188,6 +185,41 @@ impl Drop for MutationLock {
     fn drop(&mut self) {
         // Closing the descriptor is sufficient if this explicit unlock fails.
         std::mem::drop(self.descriptor.unlock());
+    }
+}
+
+/// Queue in the kernel instead of competing with later arrivals after a backoff.
+///
+/// On timeout the receiver closes. The worker then drops the acquired lock, so an abandoned
+/// request can never leave a lock held in the background.
+fn queue_lock<Held: Send + 'static>(
+    file: File,
+    hold: impl FnOnce(File) -> Held + Send + 'static,
+) -> std::io::Result<Receiver<std::io::Result<Held>>> {
+    let (sender, receiver) = mpsc::sync_channel(1);
+    thread::Builder::new()
+        .name("ledger-lock-wait".to_owned())
+        .spawn(move || {
+            let acquired = file.lock().map(|()| hold(file));
+            std::mem::drop(sender.send(acquired));
+        })?;
+    Ok(receiver)
+}
+
+/// Lock `file` unless another holder keeps the lock for the whole limit.
+pub(super) fn lock_file_within(file: File, limit: Duration) -> std::io::Result<FileLock> {
+    match file.try_lock() {
+        Ok(()) => return Ok(FileLock::Locked(file)),
+        Err(TryLockError::Error(error)) => return Err(error),
+        Err(TryLockError::WouldBlock) if limit.is_zero() => return Ok(FileLock::Busy),
+        Err(TryLockError::WouldBlock) => {},
+    }
+    match queue_lock(file, std::convert::identity)?.recv_timeout(limit) {
+        Ok(locked) => locked.map(FileLock::Locked),
+        Err(RecvTimeoutError::Timeout) => Ok(FileLock::Busy),
+        Err(RecvTimeoutError::Disconnected) => Err(std::io::Error::other(
+            "journal lock waiter stopped before acquiring the lock",
+        )),
     }
 }
 

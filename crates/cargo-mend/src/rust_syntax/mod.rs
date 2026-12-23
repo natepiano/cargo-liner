@@ -1,5 +1,6 @@
 mod attribute_build_gate;
 mod attribute_test_gate;
+mod cfg_predicate;
 mod generated_sources;
 mod identifier_character;
 mod lexical_regions;
@@ -12,11 +13,12 @@ use std::ffi::OsStr;
 use std::path::Path;
 
 pub(crate) use attribute_build_gate::AttributeBuildGate;
-pub(crate) use attribute_build_gate::CfgPredicate;
 pub(crate) use attribute_build_gate::attribute_build_gate;
-pub(crate) use attribute_build_gate::parse_cfg_predicates;
 pub(crate) use attribute_test_gate::AttributeTestGate;
 pub(crate) use attribute_test_gate::attribute_test_gate;
+pub(crate) use cfg_predicate::CfgPredicate;
+pub(crate) use cfg_predicate::parse_cfg_attr;
+pub(crate) use cfg_predicate::parse_cfg_predicates;
 pub(crate) use generated_sources::SourceOwnership;
 pub(crate) use generated_sources::SourceOwnershipClassifier;
 pub(crate) use identifier_character::IdentifierCharacter;
@@ -32,10 +34,6 @@ pub(crate) use path_anchor::PathAnchor;
 pub(crate) use path_anchor::leading_super_count;
 pub(crate) use path_anchor::trim_leading_self;
 pub(crate) use source_path_key::SourcePathKey;
-use syn::Meta;
-use syn::MetaList;
-use syn::Token;
-use syn::punctuated::Punctuated;
 
 enum ModuleFileKind<'a> {
     Root,
@@ -68,12 +66,6 @@ impl<'a> ModuleFileKind<'a> {
             Self::NamedModule(path) => path.file_stem()?.to_str(),
         }
     }
-}
-
-/// The comma-separated `Meta` items inside an attribute list such as
-/// `cfg(...)` or `cfg_attr(...)`.
-fn parse_meta_list(meta_list: &MetaList) -> syn::Result<Punctuated<Meta, Token![,]>> {
-    meta_list.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
 }
 
 fn file_module_path(source_root: &Path, path: &Path) -> Option<Vec<String>> {

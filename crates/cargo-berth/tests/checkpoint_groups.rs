@@ -97,20 +97,37 @@ fn checkpoint_groups_keep_unrelated_units_separate() {
     );
 }
 
+#[test]
+fn an_older_plain_session_of_one_run_does_not_stop_the_release() {
+    let older = "9ee6e5e4-3643-40d6-a006-ad72b92068ab";
+    let newer = "f08da3d7-5a71-4344-823a-2a748df480be";
+    let (repository, [first, second]) = shared_start([older, newer]);
+    let root = repository.path();
+
+    for id in [&second, &first] {
+        let release = berth(root, &["release", id, "--json"], newer);
+        assert_success(&release);
+        assert_eq!(json(&release)["payload"]["data"]["status"], "checkpointed");
+    }
+}
+
 fn shared_checkpoint_start(second_session: &str) -> (TempDir, [String; 2]) {
+    shared_start([CLAIM_SESSION, second_session])
+}
+
+fn shared_start(sessions: [&str; 2]) -> (TempDir, [String; 2]) {
     let repository = tempdir().expect("create the repository folder");
     let root = repository.path();
     IntegrationRepository::build_main_template(root, BERTH);
     GIT.run_without_hooks(root, ["switch", "--quiet", "-c", "phase"]);
-    let ids =
-        [("file:a.rs", CLAIM_SESSION), ("file:b.rs", second_session)].map(|(scope, session)| {
-            let claim = berth(root, &["claim", scope, "--json"], session);
-            assert_success(&claim);
-            json(&claim)["payload"]["data"]["reservation_id"]
-                .as_str()
-                .expect("read the reservation ID")
-                .to_owned()
-        });
+    let ids = [("file:a.rs", sessions[0]), ("file:b.rs", sessions[1])].map(|(scope, session)| {
+        let claim = berth(root, &["claim", scope, "--json"], session);
+        assert_success(&claim);
+        json(&claim)["payload"]["data"]["reservation_id"]
+            .as_str()
+            .expect("read the reservation ID")
+            .to_owned()
+    });
     assert_ne!(ids[0], ids[1]);
 
     fs::write(root.join("a.rs"), "// First claim.\n").expect("write a.rs");

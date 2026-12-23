@@ -11,6 +11,8 @@ use std::fs;
 use std::fs::File;
 use std::fs::Metadata;
 use std::fs::OpenOptions;
+use std::io::BufRead;
+use std::io::BufReader;
 use std::io::Read;
 use std::io::Seek;
 use std::io::SeekFrom;
@@ -21,6 +23,7 @@ use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::sync::Arc;
 
 pub(super) use checkpoint_coordination::CheckpointCoordinationRecord;
 pub(super) use checkpoint_coordination::CheckpointOrderingRecord;
@@ -53,6 +56,7 @@ use super::error::LedgerError;
 #[cfg(test)]
 use super::handle;
 use super::history::FinishedHistory;
+use super::replay_checkpoint::PreparationWait;
 #[cfg(test)]
 use super::replay_checkpoint::ReplayCheckpoint;
 use super::target::ClaimTarget;
@@ -898,6 +902,11 @@ impl SessionJournalPosition {
         })
     }
 
+    /// The journal bytes between an earlier position and this one.
+    pub(crate) const fn bytes_after(self, earlier: Self) -> u64 {
+        self.end.saturating_sub(earlier.end)
+    }
+
     fn matches_prefix(self, journal: &mut File, metadata: &Metadata) -> bool {
         if self.file != JournalFileIdentity::from(metadata) || self.end > metadata.len() {
             return false;
@@ -967,14 +976,45 @@ impl WrittenSessionJournalAppend {
 pub(crate) fn read_session_journal(
     directory: &Path,
     position: Option<SessionJournalPosition>,
-    mut apply: impl FnMut(JournalEvent),
+    apply: impl FnMut(JournalEvent),
 ) -> Result<SessionJournalPosition, JournalError> {
     let path = &directory.join(super::constants::JOURNAL_FILE_NAME);
-    let mut journal = File::open(path).map_err(FileOperationError::at(OPEN_JOURNAL, path))?;
+    let (mut journal, metadata) = open_session_journal(path)?;
+    let position = position.filter(|position| position.matches_prefix(&mut journal, &metadata));
+    read_session_records(path, &mut journal, &metadata, position, apply)
+}
+
+/// Read only the records after `position`.
+///
+/// Returns `None` without a record when `position` names no prefix of the journal.
+pub(crate) fn read_session_journal_after(
+    directory: &Path,
+    position: SessionJournalPosition,
+    apply: impl FnMut(JournalEvent),
+) -> Result<Option<SessionJournalPosition>, JournalError> {
+    let path = &directory.join(super::constants::JOURNAL_FILE_NAME);
+    let (mut journal, metadata) = open_session_journal(path)?;
+    if !position.matches_prefix(&mut journal, &metadata) {
+        return Ok(None);
+    }
+    read_session_records(path, &mut journal, &metadata, Some(position), apply).map(Some)
+}
+
+fn open_session_journal(path: &Path) -> Result<(File, Metadata), JournalError> {
+    let journal = File::open(path).map_err(FileOperationError::at(OPEN_JOURNAL, path))?;
     let metadata = journal
         .metadata()
         .map_err(FileOperationError::at(INSPECT_JOURNAL, path))?;
-    let position = position.filter(|position| position.matches_prefix(&mut journal, &metadata));
+    Ok((journal, metadata))
+}
+
+fn read_session_records(
+    path: &Path,
+    journal: &mut File,
+    metadata: &Metadata,
+    position: Option<SessionJournalPosition>,
+    mut apply: impl FnMut(JournalEvent),
+) -> Result<SessionJournalPosition, JournalError> {
     let start = position.map_or(0, |position| position.end);
     let mut generation = position.map_or_else(
         || ProjectionGeneration::from(0),
@@ -995,7 +1035,7 @@ pub(crate) fn read_session_journal(
     let complete = u64::try_from(complete)
         .map_err(|error| JournalError::JournalTooLarge(path.to_owned(), error))?;
     Ok(SessionJournalPosition {
-        file: JournalFileIdentity::from(&metadata),
+        file: JournalFileIdentity::from(metadata),
         end: start + complete,
         generation,
     })
@@ -2554,8 +2594,51 @@ pub(super) struct JournalReplay {
     pub(super) generation:          ProjectionGeneration,
     /// The merge extent observations that later observations supersede.
     pub(super) superseded:          SupersededExtents,
-    /// Terminal-state entry times, independent of subsequent evidence refreshes.
+    /// Terminal-state entry times and record bytes of each reservation.
     pub(super) finished_history:    FinishedHistory,
+    /// Never serialized: a checkpoint always describes a complete replay.
+    #[serde(skip)]
+    pub(super) history:             ReplayHistory,
+}
+
+/// What the last bytes of a journal are.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum JournalEnding {
+    /// The journal is empty, or it ends with a complete record.
+    CompleteRecord,
+    /// Bytes follow the final newline. No replay includes them.
+    IncompleteRecord,
+}
+
+/// Which checkpointed history a replay holds.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(super) enum ReplayHistory {
+    /// The replay holds every record that it describes.
+    #[default]
+    Complete,
+    /// The replay omits the settled history of some worktrees. Its `coordination_events` start
+    /// after the checkpoint, and its `superseded` and `finished_history` are not kept.
+    Drift(Arc<DriftHistory>),
+}
+
+/// The checkpointed facts that a drift replay reads apart from its reservations.
+#[derive(Debug, Eq, PartialEq)]
+pub(super) struct DriftHistory {
+    /// The worktrees whose settled history the replay holds.
+    pub(super) worktrees: BTreeSet<WorktreeId>,
+    pub(super) claim_ids: Vec<ReservationId>,
+    pub(super) ordering:  Vec<CheckpointOrderingRecord>,
+}
+
+/// What a replay must load before the answers read from it are correct.
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum HistoryRequest {
+    /// The replay held every fact that its readers asked for.
+    Satisfied,
+    /// Load the settled history of these worktrees, which include those already loaded.
+    Worktrees(BTreeSet<WorktreeId>),
+    /// Load the complete state.
+    Complete,
 }
 
 /// The position and repository identities represented by a replay.
@@ -2918,8 +3001,9 @@ impl Journal {
 
     /// Replay complete records without opening the journal for mutation.
     pub(super) fn replay_read_only(path: &Path) -> Result<JournalReplay, JournalError> {
-        let bytes = fs::read(path).map_err(FileOperationError::at(READ_JOURNAL, path))?;
-        replay_complete_records(&bytes)
+        let journal = File::open(path).map_err(FileOperationError::at(READ_JOURNAL, path))?;
+        JournalReplay::empty()
+            .extended_over_reader(&mut BufReader::new(journal), path, |_, _| {})
             .map_err(JournalError::at(path))
             .map(|(replay, _)| replay)
     }
@@ -3007,6 +3091,7 @@ impl Journal {
                 error,
             ))
         })?;
+        PreparationWait::note_record();
         let end = journal_file.stream_position().map_err(|error| {
             JournalAppendError::AfterOpen(LedgerError::io(
                 "read the journal position after append",
@@ -3049,7 +3134,27 @@ impl JournalReplay {
             generation:          ProjectionGeneration::from(0),
             superseded:          SupersededExtents::default(),
             finished_history:    FinishedHistory::default(),
+            history:             ReplayHistory::Complete,
         }
+    }
+
+    /// Report the history that the readers of this replay asked for and did not find.
+    pub(super) fn history_request(&self) -> HistoryRequest {
+        let ReplayHistory::Drift(history) = &self.history else {
+            return HistoryRequest::Satisfied;
+        };
+        let Ok(reservations) = &self.reservations else {
+            return HistoryRequest::Complete;
+        };
+        if reservations.needs_complete_history() {
+            return HistoryRequest::Complete;
+        }
+        let mut worktrees = reservations.requested_worktrees();
+        if worktrees.is_empty() {
+            return HistoryRequest::Satisfied;
+        }
+        worktrees.extend(&history.worktrees);
+        HistoryRequest::Worktrees(worktrees)
     }
 
     /// Fold one decoded record, `record_bytes` long, the next after every record already replayed.
@@ -3059,13 +3164,31 @@ impl JournalReplay {
         fold_reservations(
             &mut self.reservations,
             &event,
-            RetainedReservationSet::apply,
+            |reservations, event| match reservations.apply(event) {
+                // The ledger discards this fold and loads the history that it asked for.
+                Err(_) if reservations.has_history_request() => Ok(()),
+                applied => applied,
+            },
         );
+        if matches!(self.history, ReplayHistory::Complete) {
+            self.observe_compaction(&event, record_bytes);
+        }
+        self.repositories.insert(event.actor.repository);
+        self.record_count += 1;
+        self.generation = event.projection_generation;
+        if event.operation.is_coordination_record() {
+            self.coordination_events.push(event);
+        }
+    }
+
+    /// Record what compaction can remove once `event`, the next record, has folded.
+    fn observe_compaction(&mut self, event: &JournalEvent, record_bytes: u64) {
         let history_changes = match &self.reservations {
-            Ok(reservations) => self.finished_history.observe(&event, reservations),
+            Ok(reservations) => self
+                .finished_history
+                .observe(event, record_bytes, reservations),
             Err(_) => Vec::new(),
         };
-        self.repositories.insert(event.actor.repository);
         self.superseded
             .observe(self.record_count, record_bytes, &event.operation);
         self.superseded.observe_history(
@@ -3073,11 +3196,6 @@ impl JournalReplay {
             self.record_count,
             event.operation.is_merge_extent_observation(),
         );
-        self.record_count += 1;
-        self.generation = event.projection_generation;
-        if event.operation.is_coordination_record() {
-            self.coordination_events.push(event);
-        }
     }
 
     /// Extend the replayed byte range over `complete_records`, the bytes that follow it.
@@ -3123,25 +3241,46 @@ impl JournalReplay {
     ///
     /// Folds each record as it decodes, without holding the decoded records, so a record that
     /// fails to decode consumes the replay where [`Self::advance_over`] leaves it unchanged.
-    pub(super) fn extended_over(self, appended: &[u8]) -> Result<(Self, usize), JournalError> {
-        self.extended_over_visiting(appended, |_| {})
-    }
-
-    /// [`Self::extended_over`], passing each complete record's operation to `visit`, in append
-    /// order, before the record folds.
-    pub(super) fn extended_over_visiting(
-        mut self,
-        appended: &[u8],
-        mut visit: impl FnMut(&JournalOperation),
-    ) -> Result<(Self, usize), JournalError> {
+    pub(super) fn extended_over(mut self, appended: &[u8]) -> Result<(Self, usize), JournalError> {
         let replayed_lines = usize::try_from(self.record_count).map_err(JournalError::too_large)?;
         let complete_end =
             decode_complete_records(appended, replayed_lines + 1, |event, bytes| {
-                visit(&event.operation);
                 self.apply_record(event, bytes);
             })?;
         self.cover(&appended[..complete_end])?;
         Ok((self, complete_end))
+    }
+
+    /// This replay extended over the complete records that `journal` reads from
+    /// [`Self::end_offset`] to its end. `path` names the journal in a read error.
+    ///
+    /// Holds one record in memory at a time. Each event and its record's byte length, newline
+    /// included, go to `visit` in append order, before the record folds.
+    pub(super) fn extended_over_reader(
+        mut self,
+        journal: &mut impl BufRead,
+        path: &Path,
+        mut visit: impl FnMut(&JournalEvent, u64),
+    ) -> Result<(Self, JournalEnding), JournalError> {
+        let mut record = Vec::new();
+        loop {
+            record.clear();
+            journal
+                .read_until(b'\n', &mut record)
+                .map_err(FileOperationError::at(READ_JOURNAL, path))?;
+            let content = match record.split_last() {
+                None => return Ok((self, JournalEnding::CompleteRecord)),
+                Some((b'\n', content)) => content,
+                Some(_) => return Ok((self, JournalEnding::IncompleteRecord)),
+            };
+            let replayed_lines =
+                usize::try_from(self.record_count).map_err(JournalError::too_large)?;
+            let event = decode_record(content, replayed_lines + 1)?;
+            let record_bytes = u64::try_from(record.len()).map_err(JournalError::too_large)?;
+            visit(&event, record_bytes);
+            self.apply_record(event, record_bytes);
+            self.cover(&record)?;
+        }
     }
 }
 
@@ -3165,22 +3304,9 @@ fn decode_complete_records(
         return Ok(0);
     };
     for (line_index, record) in records.split(|byte| *byte == b'\n').enumerate() {
-        let line = first_line + line_index;
-        if record.is_empty() {
-            return Err(JournalError::CorruptInteriorRecord {
-                path: JOURNAL_FILE_NAME.into(),
-                line,
-                error: "blank journal record".to_owned(),
-            });
-        }
+        let event = decode_record(record, first_line + line_index)?;
         let record_bytes = u64::try_from(record.len() + 1).map_err(JournalError::too_large)?;
-        let record =
-            std::str::from_utf8(record).map_err(|error| JournalError::CorruptInteriorRecord {
-                path: JOURNAL_FILE_NAME.into(),
-                line,
-                error: error.to_string(),
-            })?;
-        visit(decode_record(record, line)?, record_bytes);
+        visit(event, record_bytes);
     }
     Ok(complete_records.len())
 }
@@ -3216,12 +3342,26 @@ fn fold_reservations<Set>(
     }
 }
 
-/// Decode one complete record with a single `JournalEvent` parse.
+/// Decode one complete record, without its newline, with a single `JournalEvent` parse. `line` is
+/// the record's one-based journal line.
 ///
 /// `JournalSchemaHeader` is parsed only after that parse fails, to report a record from another
 /// schema as `UnsupportedSchemaVersion` rather than `CorruptInteriorRecord`. The errors match
 /// those of parsing the header first and the event second.
-fn decode_record(record: &str, line: usize) -> Result<JournalEvent, JournalError> {
+fn decode_record(record: &[u8], line: usize) -> Result<JournalEvent, JournalError> {
+    if record.is_empty() {
+        return Err(JournalError::CorruptInteriorRecord {
+            path: JOURNAL_FILE_NAME.into(),
+            line,
+            error: "blank journal record".to_owned(),
+        });
+    }
+    let record =
+        std::str::from_utf8(record).map_err(|error| JournalError::CorruptInteriorRecord {
+            path: JOURNAL_FILE_NAME.into(),
+            line,
+            error: error.to_string(),
+        })?;
     let current_schema_version = SchemaVersion::from(CURRENT_SCHEMA_VERSION);
     match serde_json::from_str::<JournalEvent>(record) {
         Ok(event) if event.schema_version == current_schema_version => Ok(event),
@@ -3402,6 +3542,8 @@ impl std::error::Error for JournalAppendError {}
 pub(super) use tests::fold_sequence_events;
 #[cfg(test)]
 pub(super) use tests::round_trip_sequence_events;
+#[cfg(test)]
+pub(super) use tests::settled_history_events;
 
 #[cfg(test)]
 #[allow(
@@ -3411,7 +3553,9 @@ pub(super) use tests::round_trip_sequence_events;
 mod tests {
     use std::collections::BTreeSet;
     use std::fs;
+    use std::io::BufReader;
     use std::io::Write;
+    use std::path::Path;
 
     use serde_json::Value;
     use tempfile::tempdir;
@@ -3434,9 +3578,11 @@ mod tests {
     use super::IncursionPathSet;
     use super::InvalidBypassedMergeIdentity;
     use super::InvocationDirectoryAtMutation;
+    use super::JOURNAL_FILE_NAME;
     use super::Journal;
     use super::JournalActor;
     use super::JournalAppendError;
+    use super::JournalEnding;
     use super::JournalError;
     use super::JournalEvent;
     use super::JournalMutationIdentityInputs;
@@ -4691,6 +4837,80 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn a_streamed_replay_equals_a_slice_replay() -> Result<(), Box<dyn std::error::Error>> {
+        let (events, _) = round_trip_sequence_events()?;
+        let mut records = Vec::new();
+        for event in &events {
+            let mut record = serde_json::to_vec(event)?;
+            record.push(b'\n');
+            records.push(record);
+        }
+        let with_damaged_record = |damaged: &[u8]| {
+            let mut records = records.clone();
+            records.insert(records.len() / 2, damaged.to_vec());
+            records.concat()
+        };
+        let mut without_last_newline = records.concat();
+        without_last_newline.pop();
+        let readable = [
+            Vec::new(),
+            records.concat(),
+            [records.concat(), b"{".to_vec()].concat(),
+            without_last_newline,
+        ];
+        let future_record = format!(
+            "{{\"schema_version\":{},\"op\":\"future_operation\"}}\n",
+            CURRENT_SCHEMA_VERSION + 1
+        );
+        let damaged = [
+            with_damaged_record(b"\n"),
+            with_damaged_record(b"{}\n"),
+            with_damaged_record(b"\xff\n"),
+            with_damaged_record(future_record.as_bytes()),
+        ];
+        let path = Path::new(JOURNAL_FILE_NAME);
+
+        for (journal, is_damaged) in readable
+            .iter()
+            .map(|journal| (journal, false))
+            .chain(damaged.iter().map(|journal| (journal, true)))
+        {
+            for replayed_end in [0, records[0].len().min(journal.len())] {
+                let (replayed, appended) = journal.split_at(replayed_end);
+                let (replay, _) = replay_complete_records(replayed)?;
+                let mut visited_bytes = 0;
+                // A one-byte buffer splits each record across reads.
+                let streamed = replay.clone().extended_over_reader(
+                    &mut BufReader::with_capacity(1, appended),
+                    path,
+                    |_, record_bytes| visited_bytes += record_bytes,
+                );
+                let sliced = replay.extended_over(appended);
+                assert_eq!(sliced.is_err(), is_damaged);
+                match (streamed, sliced) {
+                    (Ok((streamed, ending)), Ok((sliced, complete_end))) => {
+                        assert_eq!(streamed, sliced);
+                        assert_eq!(visited_bytes, u64::try_from(complete_end)?);
+                        let expected_ending = if complete_end == appended.len() {
+                            JournalEnding::CompleteRecord
+                        } else {
+                            JournalEnding::IncompleteRecord
+                        };
+                        assert_eq!(ending, expected_ending);
+                    },
+                    (Err(streamed), Err(sliced)) => {
+                        assert_eq!(streamed.to_string(), sliced.to_string());
+                    },
+                    (streamed, sliced) => {
+                        return Err(format!("{streamed:?} differs from {sliced:?}").into());
+                    },
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Advance `replay` over the journal's appended records and require that it equals a replay of
     /// the whole journal.
     fn advance_and_compare_with_whole_replay(
@@ -4814,6 +5034,40 @@ mod tests {
                 projection_generation: ProjectionGeneration::from(generation),
                 operation,
             });
+        }
+        Ok(events)
+    }
+
+    /// One settled reservation in each of two worktrees of one repository. Each half holds the
+    /// claim, the checkpoint, the evidence revalidation, and the release of one reservation.
+    pub(in crate::ledger) fn settled_history_events()
+    -> Result<Vec<JournalEvent>, Box<dyn std::error::Error>> {
+        let template = fold_sequence_events()?;
+        let repository = RepoInstanceId::new();
+        let mut events = Vec::new();
+        for _ in 0..2 {
+            let actor = JournalActor {
+                repository,
+                ..test_actor()
+            };
+            let reservation_id = serde_json::to_value(ReservationId::new())?;
+            for event in &template[..FOLD_FAILING_RECORD_INDEX] {
+                let mut operation = serde_json::to_value(&event.operation)?;
+                if operation["reservation_id"] != FOLD_RESERVATION_ID
+                    || matches!(event.operation, JournalOperation::Widen { .. })
+                {
+                    continue;
+                }
+                operation["reservation_id"] = reservation_id.clone();
+                let generation = u64::try_from(events.len())? + 1;
+                events.push(JournalEvent {
+                    event_id: EventId::new(),
+                    actor: actor.clone(),
+                    projection_generation: ProjectionGeneration::from(generation),
+                    operation: fold_operation(&operation)?,
+                    ..event.clone()
+                });
+            }
         }
         Ok(events)
     }

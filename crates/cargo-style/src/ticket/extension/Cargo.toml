@@ -26,3 +26,28 @@ thiserror = "2"
 
 [build-dependencies]
 sha2 = "0.11.0"
+
+[lints.clippy]
+# Strict per-rule denies. Test modules opt back in via:
+#   #[allow(clippy::expect_used, reason = "tests should panic on unexpected values")]
+allow_attributes_without_reason = "deny"
+expect_used                     = "deny"
+panic                           = "deny"
+self_named_module_files         = "deny" # use module/mod.rs (directory form) when a module has submodules
+undocumented_unsafe_blocks      = "deny" # every unsafe block carries a `// SAFETY:` justification
+unreachable                     = "deny"
+unwrap_used                     = "deny"
+
+# Lint groups as deny with lower priority so per-rule allows below override.
+all      = { level = "deny", priority = -1 }
+cargo    = { level = "deny", priority = -1 }
+nursery  = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+
+# Conflicts with common patterns.
+multiple_crate_versions = "allow"
+redundant_pub_crate     = "allow"
+
+[lints.rust]
+missing_docs = "deny"
+unsafe_code  = "deny" # FFI-only; opt back in per item with a reasoned allow

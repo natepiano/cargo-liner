@@ -56,6 +56,7 @@ use crate::ledger::TargetSelectionOutcome;
 use crate::ledger::TargetSource;
 use crate::ledger::TrunkObservationAtClaim;
 use crate::ledger::WorktreeAdministrativeLocator;
+use crate::session::HarnessSessionId;
 
 /// One reservation retained for overlap, evidence, and audit decisions.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -74,6 +75,7 @@ pub(crate) struct Reservation {
     pub(super) merge_extent:                                      MergeExtent,
     pub(super) authorizations:                                    Vec<ConflictAuthorization>,
     pub(super) source:                                            ClaimSource,
+    pub(super) caller:                                            ClaimCaller,
     pub(super) target:                                            RecordedTarget,
     pub(super) purpose:                                           ReservationPurpose,
     pub(super) head_snapshot:                                     ClaimHeadSnapshot,
@@ -95,6 +97,25 @@ pub(crate) struct Reservation {
     pub(super) worktree_locator:                                  WorktreeAdministrativeLocator,
     pub(super) claimed_at:                                        RecordedAt,
     pub(super) last_activity_at:                                  RecordedAt,
+}
+
+/// The session that a claim record proves as the caller of the claim.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ClaimCaller {
+    /// This session made the claim.
+    Session(HarnessSessionId),
+    /// The record names no session, or cargo-berth made an enrollment or cover claim.
+    Unproved,
+}
+
+impl ClaimCaller {
+    pub(super) fn of(source: &ClaimSource, harness_session: Option<&HarnessSessionId>) -> Self {
+        match (source, harness_session) {
+            (ClaimSource::Enrolled | ClaimSource::Cover { .. }, _) | (_, None) => Self::Unproved,
+            (_, Some(harness_session_id)) => Self::Session(harness_session_id.clone()),
+        }
+    }
 }
 
 /// Whether a reservation has a durable integration branch in the journal.
@@ -161,11 +182,9 @@ impl Reservation {
     /// Record the authorization of one widen.
     ///
     /// A [`ConflictAuthorization::ExistingAnswersCoverEveryOverlap`] keeps only the bindings that
-    /// no earlier one of this reservation holds, and is not recorded when none is left. It covers
-    /// only an exact match of a binding, and `reservations_authorize_scope` asks whether any
-    /// binding of the reservation covers, so a repeated binding changes no answer. Each widen binds
-    /// every current overlap again, so without this the reservation stores each binding once per
-    /// widen.
+    /// no earlier one of this reservation holds, and is not recorded when none is left. It gives no
+    /// permission, so a repeated binding changes no answer. Each widen binds every answered overlap
+    /// again, so without this the reservation stores each binding once per widen.
     pub(super) fn record_widen_authorization(&mut self, authorization: &ConflictAuthorization) {
         let ConflictAuthorization::ExistingAnswersCoverEveryOverlap { overlaps } = authorization
         else {
@@ -200,6 +219,13 @@ impl Reservation {
                 .push(ConflictAuthorization::ExistingAnswersCoverEveryOverlap { overlaps });
         }
     }
+
+    /// Remove the answers of a released reservation.
+    ///
+    /// `partition` reads the answers of a requester that blocks edits and of the contributors to
+    /// blocking protection. `ReservationFacts::apply_widen` rejects a released reservation. No
+    /// other code reads this field. The `claim` and `widen` events keep each whole answer.
+    pub(super) fn discard_authorizations(&mut self) { self.authorizations = Vec::new(); }
 
     /// Retain the current integration proof and advance its comparison subject.
     pub(super) fn retain_integration_proof(&mut self) -> Result<(), ReservationReplayError> {

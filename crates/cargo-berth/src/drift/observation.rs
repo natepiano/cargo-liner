@@ -30,6 +30,7 @@ use crate::git::Reachability;
 use crate::git::RepositorySnapshot;
 use crate::git::TrunkMergeIndex;
 use crate::hook;
+use crate::hook::PriorBaseline;
 use crate::ids::CoordinationRunId;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationId;
@@ -425,10 +426,12 @@ impl FingerprintObservation {
         &mut self,
         repository: &RepositorySnapshot,
         first_touch: bool,
+        prior: &mut PriorBaseline,
         checked_and_held: impl Fn(&ReservationScopePath, CoordinationRunId) -> bool,
     ) -> Result<(), DriftFingerprintError> {
         let current = &self.cache_value;
-        let Some(mut excluded) = hook::unchanged_files(repository, current, checked_and_held)
+        let Some(mut excluded) =
+            hook::unchanged_files(repository, current, prior, checked_and_held)
         else {
             return Ok(());
         };

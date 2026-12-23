@@ -560,6 +560,20 @@ impl ModuleImports {
         leaf: usize,
     ) {
         let mut condition = candidates[index].gates.clone();
+        if !condition.overlaps(&ImportCondition::Always) {
+            // No build compiles this import, so it neither supplies nor needs a
+            // configuration. The source keeps it; a proposal adds it at most once.
+            if claims.is_empty() || matches!(candidates[index].origin, ImportOrigin::Retained(_)) {
+                claims.push(ImportClaim {
+                    candidate: index,
+                    leaf,
+                    condition,
+                });
+            } else {
+                candidates[index].leaves[leaf] = ImportLeaf::Removed;
+            }
+            return;
+        }
         let visibility = candidates[index].item.vis.to_token_stream().to_string();
         for claim in claims.iter() {
             let existing = &candidates[claim.candidate];
@@ -1215,6 +1229,39 @@ mod tests {
             &[(offset..source.trim_end().len(), "use crate::m;")],
         )?;
         assert_eq!(fixed, "\nuse crate::m;\n");
+        Ok(())
+    }
+
+    /// A gated import must not take the place of the import that every build needs.
+    #[test]
+    fn module_imports_constant_gate_keeps_the_ungated_import() -> Result<()> {
+        let both = "GATED\nuse crate::m;\n";
+        let ungated = "\nuse crate::m;\n";
+        let gated = "GATED\n\n";
+        let cases = [
+            ("#[cfg(false)]", both),
+            ("#[cfg(not(true))]", both),
+            ("#[cfg(all(unix, false))]", both),
+            ("#[cfg_attr(true, cfg(false))]", both),
+            ("#[cfg(all(version(\"1.90\"), false))]", both),
+            ("#[cfg(test,)]", ungated),
+            ("#[cfg(version(\"1.90\"))]", ungated),
+            ("#[cfg(all(true, test))]", ungated),
+            ("#[cfg_attr(true, cfg(test))]", ungated),
+            ("#[cfg(true)]", gated),
+            ("#[cfg(not(false))]", gated),
+            ("#[cfg_attr(false, cfg(unix))]", gated),
+        ];
+        let mut fixed = Vec::new();
+        let mut expected = Vec::new();
+        for (gate, outcome) in cases {
+            let kept = format!("{gate} use crate::m::{{self}};");
+            let source = format!("{kept}\nuse crate::m::one;\n");
+            let function_import = kept.len() + 1..source.trim_end().len();
+            fixed.push((gate, apply(&source, &[(function_import, "use crate::m;")])?));
+            expected.push((gate, outcome.replace("GATED", &kept)));
+        }
+        assert_eq!(fixed, expected);
         Ok(())
     }
 

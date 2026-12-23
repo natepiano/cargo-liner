@@ -306,7 +306,7 @@ pub(crate) fn degraded_session_mapping_block(detail: &str) -> RenderedOutputBloc
     }
 }
 
-/// Render the refusal used when a live board cannot establish incursion membership.
+/// Render the stop used when nothing confirms whether a reported incursion is outstanding.
 pub(crate) fn unverifiable_incursion_block() -> RenderedOutputBlock {
     RenderedOutputBlock {
         summary: "cargo-berth could not verify the live incursion state.".to_owned(),
