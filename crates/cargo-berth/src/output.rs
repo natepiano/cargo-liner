@@ -164,6 +164,8 @@ const UNSTATED_CONDITION_SUMMARY: &str = "cargo-berth could not inspect this Bas
 /// the report all ran, and only the taking was withheld.
 const SCOPE_ACQUISITION_REFUSED_SUMMARY: &str =
     "cargo-berth refused this run's scope acquisition in a worktree another run occupies.";
+/// The largest number of earlier open incidents that one Bash answer states with a line each.
+const MAXIMUM_EARLIER_INCIDENTS: usize = 5;
 #[cfg(test)]
 const UNIMPLEMENTED_MESSAGE: &str = "The reservation engine is not implemented.";
 
@@ -4539,9 +4541,7 @@ impl OutputEnvelope {
                         else {
                             return PostToolUseRendering::FeedbackDecidedByLiveIncursionState;
                         };
-                        if !matches!(incident.status(), IncursionIncidentStatus::Outstanding)
-                            || told_lines.contains(&earlier_incursion_block(incident))
-                        {
+                        if !matches!(incident.status(), IncursionIncidentStatus::Outstanding) {
                             continue;
                         }
                         let entered_paths = paths
@@ -4554,13 +4554,18 @@ impl OutputEnvelope {
                             .iter()
                             .map(ToString::to_string)
                             .collect::<Vec<_>>();
-                        immediate_stop_messages.push(presentation::outstanding_incursion_block(
-                            &reservation_id.to_string(),
-                            &entered_paths,
-                            &foreign_reservation_ids,
-                            &incident_id.to_string(),
-                            &render_incursion_commits(commits),
-                        ));
+                        let block = |commit_context: &str| {
+                            presentation::outstanding_incursion_block(
+                                &reservation_id.to_string(),
+                                &entered_paths,
+                                &foreign_reservation_ids,
+                                &incident_id.to_string(),
+                                commit_context,
+                            )
+                        };
+                        if !is_told_without_commits(told_lines, &block("")) {
+                            immediate_stop_messages.push(block(&render_incursion_commits(commits)));
+                        }
                     },
                     DriftEffect::Widened { added_scopes } => {
                         notice_messages.push(presentation::automatic_widening_line(
@@ -4655,8 +4660,22 @@ impl OutputEnvelope {
     }
 }
 
+/// Whether a told line names the incident of `block` with the same paths and holders.
+///
+/// `block` is the line without a commit context. A commit of a stated incident is no new incident,
+/// but a new path or a new holder is a new fact.
+fn is_told_without_commits(told_lines: &BTreeSet<String>, block: &str) -> bool {
+    let statement = block
+        .split_once(" STOP.")
+        .map_or(block, |(statement, _)| statement);
+    told_lines.iter().any(|line| line.starts_with(statement))
+}
+
 /// State each open incident of the worktree of `report` that the report does not name and that the
 /// reader was not told.
+///
+/// After [`MAXIMUM_EARLIER_INCIDENTS`] lines, one more line counts the others. A later answer that
+/// states an incursion gives the next lines.
 fn untold_incursion_blocks(
     report: &DriftReport,
     reservations: &RetainedReservationSet,
@@ -4680,7 +4699,7 @@ fn untold_incursion_blocks(
             DriftEffect::Widened { .. } | DriftEffect::Collision { .. } => None,
         }));
     }
-    reservations
+    let mut untold = reservations
         .outstanding_incursion_incidents()
         .filter(|incident| {
             !reported.contains(&incident.id())
@@ -4691,9 +4710,19 @@ fn untold_incursion_blocks(
                     let incident_id = incident.id().to_string();
                     !told_lines.iter().any(|line| line.contains(&incident_id))
                 }
-        })
+        });
+    let mut blocks = untold
+        .by_ref()
+        .take(MAXIMUM_EARLIER_INCIDENTS)
         .map(earlier_incursion_block)
-        .collect()
+        .collect::<Vec<_>>();
+    let unstated = untold.count();
+    if unstated > 0 {
+        blocks.push(format!(
+            "INCURSION: this worktree has {unstated} more open incidents from earlier checks. STOP. Run `cargo-berth board` to read them."
+        ));
+    }
+    blocks
 }
 
 /// State an open incident that an earlier check recorded and the present report does not name.

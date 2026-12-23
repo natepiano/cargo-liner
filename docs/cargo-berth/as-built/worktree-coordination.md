@@ -209,7 +209,7 @@ Compaction prepares the rewrite before it holds the mutation lock (`prepare_comp
 2. Replay the whole journal from byte 0, one record at a time. Keep only small facts of each record for the plan: its length, its kind and the reservations it names. Refuse when the reservation fold fails, a record names another repository, or bytes follow the final newline.
 3. Compute the exact bytes that the rewrite frees. When it frees none, or an automatic compaction frees fewer than `JOURNAL_COMPACTION_THRESHOLD_BYTES`, write no file and leave the journal untouched.
 4. Create a new uniquely named temporary file (`create_new`), and lock it. Read the same open journal again from byte 0, copy each kept record byte for byte, and stop after the last record of step 2. Then `sync_all` the file.
-5. Replay the temporary file from disk, and refuse unless its reservations, coordination events, repositories, and generation equal the original replay after removing only the expired, unreferenced history.
+5. Replay the temporary file from disk, and refuse unless its record count equals the number of the kept records, and its reservations, coordination events, repositories, and generation equal the original replay after removing only the expired, unreferenced history.
 6. Release the original replay, then store the replay checkpoint for the temporary file in its `.checkpoint` sibling; the rename keeps the journal's device and inode.
 7. Take the mutation lock and add to the temporary file the records appended since step 2 (`include_committed_tail`). Then try the lock of the journal file without a wait.
 8. Rename the checkpoint into place, publish the projection of the compacted replay, and fsync the ledger directory.
@@ -227,6 +227,8 @@ An automatic compaction publishes nothing in these cases, and also when the muta
 Only steps 7 to 9 hold the mutation lock. Both directory syncs stay under it. The first keeps the projection from being ahead of the journal after a crash. The second makes the new journal permanent before another command appends to it. After `MUTATION_PREPARATION_ATTEMPTS` discarded preparations, an explicit compaction prepares under the lock.
 
 The projection publishes before the rename because lock-free readers replay the journal and then read the projection. A reader that replayed the original journal meets the new projection as one behind its replay, at the same generation and a smaller end offset, which is a rebuild to do and not an error. With the rename first, a reader of the compacted journal could meet the original projection, which claims more journal bytes than its replay: `ProjectionError::CacheAhead`. The rename loses no append, because every append opens `journal.ndjson` by path inside a transaction that holds the mutation lock, and `Journal` holds a path, never an open descriptor. An interrupted compaction leaves the original journal untouched until step 9: a projection published for the compacted journal is behind the original, so the next locked transaction republishes it; a checkpoint stored for the temporary file fails its inode check; and a later compaction removes the temporary file once it is 24 hours old and unlocked.
+
+The code has no memory limit for a compaction. The memory depends on the size of the reservation set, and the measured peaks are test results. Several automatic compactions can run at the same time, one in each command, and each one holds its own replays. Only one of them can publish its rewrite of a journal file. A reconciliation report holds a copy of the reservation set (`ReportReservations::CopyReplay`). The copy shares the reservations with the replay, and it stays in memory while an automatic compaction after that reconciliation runs. If the store of the checkpoint in step 6 fails, the compaction continues, and the next process replays the complete journal one time.
 
 Compaction runs two ways:
 
@@ -365,7 +367,8 @@ The hook omits the key without a configuration or when a Git comparison fails.
 The hook omits the key when it cannot check the state, including during a Git operation or a ledger lock timeout.
 If a later step fails, the hook keeps the list from the completed check.
 If a busy lock of the saved state stops the check of the current incursions after drift, the hook states each other result of drift, for example claims, widenings, releases, refusals, collisions and alerts. The next Bash call states the incursions. If drift found only incursions or nothing, the hook prints nothing. If another failure stops this check, for example an invalid policy, a failed Git read or a timeout of the mutation lock, the hook states each other result of drift. It adds a stop that says that it could not verify the incursions. It discards the baseline of the Bash call, so the next call checks the files again. The stop does not enter the told record, so each such call states it.
-An incident that such a call recorded has no statement yet. A later call that states an incursion therefore adds each open incident of the worktree whose id is in no told line of the reader. The added line says that an earlier check recorded the incident. A later report of that incident can add its commits, and the hook does not state it again.
+An incident that such a call recorded has no statement yet. A later call that states an incursion therefore adds each open incident of the worktree whose id is in no told line of the reader. The added line says that an earlier check recorded the incident. After five added lines (`MAXIMUM_EARLIER_INCIDENTS`), one more line gives the number of the others and names `cargo-berth board`.
+A later report of a stated incident can add its commits, and the hook does not state it again. A new path or a new holder changes the statement, so the hook states the incident again.
 
 SessionStart removes the main agent's record for that session. It removes told records and quiet notes older than 24 hours.
 
@@ -383,22 +386,23 @@ The digest covers these parts:
 - the identity of the program file, the reader, the policy and the coordination identity of the caller
 - the content of `session-identities.json`, because an edit hook can write the same content again, and the value of `core.ignoreCase` in the common Git `config` file
 - the device, inode and length of `journal.ndjson`
-- the file identity of `HEAD` in this worktree, which changes at each switch, each branch and remote branch of the repository, and whether Git added, removed or moved a linked worktree
+- the file identity of `HEAD` and of `reftable/tables.list` in this worktree, one of which changes at each switch, each branch and remote branch of the repository, and whether Git added, removed or moved a linked worktree
 - `git status`, and the mode, inode, size, modification time and `ctime` of each file that it names
 - the told record of the reader and the presence of the drift fingerprint
 
-A note needs four facts:
+A note needs five facts:
 
 - the check is complete and no other run refused its claim (`DriftCheckEnd::Completed`)
 - the answer shows nothing, after the told record removes the lines that the reader already received
 - the list of the foreign-held files is known (`ForeignHeldFiles::checked_files`)
 - no lock deferred the maintenance of a retention ref
+- the check left a baseline for the next Bash call. If a Git operation starts during the check, the check compares nothing and discards the baseline, so the next call must do the check
 
 Thus the first statement of a stop, a drift report or an alert writes no note. A repeat that shows nothing writes one, also while an incursion is open.
 A new claim, a resolved incursion, a release and a new incident each add a journal record. The digest contains the length of the journal, so each of them ends the note.
 A claim that another run refused writes no note (`DriftCheckEnd::ClaimRefused`), because the next call must ask for the scope again.
 Each failed check but one writes none, also when it shows nothing, as after a timeout of the ledger lock.
-If the state changed while the check ran, the next call reads another digest, so the note does not apply to it. The hook thus does not read the state again after the check.
+If a part of the digest changed while the check ran, the next call reads another digest, so the note does not apply to it. The hook thus does not read the state again after the check. A change of a part that the digest leaves out can be late, as the list below states.
 An answer with a deferred maintenance notice (`MaintenanceNotice::Deferred`) writes no note, because the next reconciliation must try the maintenance again.
 An alert about a merge extent that Git cannot give (`MergeExtentUnavailable`) can write a note. A repair of a branch ends the note. After a failed read, the hook tries the read again after five minutes at the latest.
 
@@ -406,7 +410,7 @@ One failed check is an exception: a repeated `session_worktree_mismatch` that sh
 The complete check fails in the same way while the state stays the same, so the note loses no protection.
 The code selects this refusal by its type (`DriftCheckEnd::WorktreeMismatch`). Each other failure writes no note.
 The digest holds each cause of the refusal: the claims, the selection of the session, the folders of the worktrees and the identity of the caller.
-The five-minute limit applies to this note too.
+This note needs no baseline. The five-minute limit applies to it too.
 
 Each doubt leads to the complete check:
 
