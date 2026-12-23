@@ -498,6 +498,21 @@ enum SessionReplay {
 }
 
 impl SessionIdentityStore {
+    /// The reservations that other keys of the same unit claimed, for example the key of one
+    /// phase.
+    fn owned_by_unit_keys(
+        &self,
+        session: &HarnessSessionId,
+    ) -> BTreeMap<ReservationId, CoordinationRunId> {
+        let unit = unit_part(session.as_str());
+        self.owned_reservations
+            .iter()
+            .filter(|(key, _)| *key != session && unit_part(key.as_str()) == unit)
+            .flat_map(|(_, owned)| owned)
+            .map(|(id, run)| (*id, *run))
+            .collect()
+    }
+
     /// Direct commands retain their selection rules. Replay cannot assume a direct command.
     fn apply_command(&mut self, mut change: SessionMappingChange) {
         if let SessionMappingChange::Select {
@@ -673,8 +688,9 @@ pub(crate) enum LocalSessionClaim {
 
 /// The session index entries for selection across worktrees.
 pub(crate) struct SessionClaims {
-    selected: SessionIdentityLookup,
-    owned:    BTreeMap<ReservationId, CoordinationRunId>,
+    selected:      SessionIdentityLookup,
+    owned:         BTreeMap<ReservationId, CoordinationRunId>,
+    owned_by_unit: BTreeMap<ReservationId, CoordinationRunId>,
 }
 
 impl SessionClaims {
@@ -684,24 +700,30 @@ impl SessionClaims {
         } = HarnessSessionId::from_current_process()
         else {
             return Ok(Self {
-                selected: SessionIdentityLookup::Unavailable,
-                owned:    BTreeMap::new(),
+                selected:      SessionIdentityLookup::Unavailable,
+                owned:         BTreeMap::new(),
+                owned_by_unit: BTreeMap::new(),
             });
         };
         let mut store =
             SessionIdentityStore::read_for_removal(&identity_mapping_path(ledger_directory))?;
         Ok(Self {
-            selected: store.identities.remove(&harness_session_id).map_or(
+            owned_by_unit: store.owned_by_unit_keys(&harness_session_id),
+            selected:      store.identities.remove(&harness_session_id).map_or(
                 SessionIdentityLookup::Unavailable,
                 SessionIdentityLookup::Mapped,
             ),
-            owned:    store
+            owned:         store
                 .owned_reservations
                 .remove(&harness_session_id)
                 .unwrap_or_default(),
         })
     }
 
+    /// Find the one active claim of this session in `worktree_id`.
+    ///
+    /// A claim of the exact session key comes first. Without one, a claim of another key of the
+    /// same unit counts. Two claims at the same level prove nothing.
     pub(crate) fn local_session_claim(
         &self,
         selected: SessionReservationIdentity,
@@ -711,18 +733,24 @@ impl SessionClaims {
         if !matches!(self.selected, SessionIdentityLookup::Mapped(current) if current == selected) {
             return LocalSessionClaim::Unproved;
         }
-        let mut local = reservations.iter().filter(|reservation| {
-            self.owned.get(&reservation.id()).is_some_and(|run| {
-                reservation.is_active_for_coordination_run_and_worktree(*run, worktree_id)
-            })
-        });
-        match (local.next(), local.next()) {
-            (Some(claim), None) => LocalSessionClaim::Unique(SessionReservationIdentity::new(
-                claim.actor().run,
-                claim.id(),
-            )),
-            _ => LocalSessionClaim::Unproved,
+        for owned in [&self.owned, &self.owned_by_unit] {
+            let mut local = reservations.iter().filter(|reservation| {
+                owned.get(&reservation.id()).is_some_and(|run| {
+                    reservation.is_active_for_coordination_run_and_worktree(*run, worktree_id)
+                })
+            });
+            match (local.next(), local.next()) {
+                (Some(claim), None) => {
+                    return LocalSessionClaim::Unique(SessionReservationIdentity::new(
+                        claim.actor().run,
+                        claim.id(),
+                    ));
+                },
+                (Some(_), Some(_)) => return LocalSessionClaim::Unproved,
+                (None, _) => {},
+            }
         }
+        LocalSessionClaim::Unproved
     }
 }
 

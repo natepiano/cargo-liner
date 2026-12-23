@@ -558,10 +558,13 @@ It keeps a marker that names another run or has invalid contents.
 For drift selection, the engine reads the index again only when the session selects an active reservation in another worktree.
 It reads `owned_reservations` from `session-identities.json` for the same session key.
 If that key claimed exactly one active reservation in the current worktree, drift uses its reservation ID and run ID.
+If that key claimed no active reservation there, drift reads the claims of each other key with the same `unit_part`, for example `<unit>.phase-<label>` or `<unit>.<date>.<time>`. Exactly one active reservation of these keys in the current worktree gives the same result.
+A `--reservation <id>` of `board`, `check`, `claim` or `drift` also accepts an active reservation that such a key claimed, although the session selects a reservation in another worktree.
+`check --reservation <id>` also selects an active reservation of the current worktree that a different session claimed, when the caller has no run identity or selects a reservation in another worktree. The other reservation stays active.
 The initial check and the check under the ledger lock use this same identity.
 Drift never replaces an existing selection, even when the caller supplies `drift --reservation`.
 A session that works in two folders selects its reservation with `check --reservation` each time it changes folders. Drift needs no selection.
-If the session owns exactly one active local reservation, a worktree mismatch can show the `check --reservation` command that selects it.
+If this rule finds exactly one active local reservation, a worktree mismatch can show the `check --reservation` command that selects it.
 When a session has no selection, a direct drift or check selects the reservation it widens.
 This applies even when `CARGO_BERTH_RUN` supplies the run and another session owns the reservation.
 For an unmapped session, the Bash hook and journal replay select only a reservation that the session owns.
