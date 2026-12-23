@@ -1529,6 +1529,216 @@ fn drift_widens_the_sessions_own_claim_in_each_worktree() {
     assert_edit_authorized(root, path, session);
 }
 
+/// Claim `second.rs` in the worktree `second` with `session`, and one file in the root worktree
+/// with each key of `root_keys`. A repeated key makes a separate claim. Return the root claims.
+fn claim_with_other_keys(
+    repository: &TempDir,
+    other: &Path,
+    session: &str,
+    root_keys: &[(&str, &str)],
+) -> Vec<String> {
+    let root_claims = root_keys
+        .iter()
+        .map(|(key, path)| {
+            let claim = reservation_id(&run_berth_with_session(
+                repository.path(),
+                &["claim", path, "--json"],
+                key,
+            ));
+            let clear = run_berth_with_session(
+                repository.path(),
+                &["identity", "clear-session", "--json"],
+                key,
+            );
+            assert!(clear.status.success(), "{clear:?}");
+            claim
+        })
+        .collect();
+    let selected = run_berth_with_session(
+        other,
+        &["claim", "second.rs", "--run", SECOND_RUN, "--json"],
+        session,
+    );
+    assert!(selected.status.success(), "{selected:?}");
+    root_claims
+}
+
+/// Run drift in the root worktree after a write of a free path.
+fn drift_after_a_free_write(root: &Path, session: &str) -> Output {
+    fs::write(root.join("added.rs"), "new work").expect("write a free path");
+    run_berth_with_session(root, &["drift", "--full", "--json"], session)
+}
+
+#[test]
+fn drift_uses_the_one_claim_of_another_key_of_the_unit() {
+    let repository = initialized_repository();
+    let root = repository.path();
+    let (_directory, other) = foreign_worktree(&repository, "second");
+    let claims = claim_with_other_keys(
+        &repository,
+        &other,
+        "director",
+        &[("director.2026-12-14.12:13:07", "first.rs")],
+    );
+    let output = drift_after_a_free_write(root, "director");
+    let envelope = json_output(&output);
+    assert!(output.status.success(), "{envelope}");
+    assert_eq!(envelope["status"], "widened", "{envelope}");
+    assert_eq!(
+        envelope["payload"]["data"]["results"][0]["reservation_id"],
+        claims[0]
+    );
+}
+
+#[test]
+fn drift_prefers_the_sessions_own_key_to_a_phase_key() {
+    let repository = initialized_repository();
+    let root = repository.path();
+    let (_directory, other) = foreign_worktree(&repository, "second");
+    let claims = claim_with_other_keys(
+        &repository,
+        &other,
+        "director",
+        &[("director", "first.rs"), ("director.phase-one", "third.rs")],
+    );
+    let output = drift_after_a_free_write(root, "director");
+    let envelope = json_output(&output);
+    assert!(output.status.success(), "{envelope}");
+    assert_eq!(
+        envelope["payload"]["data"]["results"][0]["reservation_id"],
+        claims[0]
+    );
+}
+
+#[test]
+fn drift_refuses_two_claims_of_the_unit_and_a_claim_of_another_unit() {
+    for root_keys in [
+        &[
+            ("director.phase-one", "first.rs"),
+            ("director.phase-two", "third.rs"),
+        ][..],
+        &[
+            ("director.2026-12-14.12:13:07", "first.rs"),
+            ("director.2026-12-15.08:00:00", "third.rs"),
+        ],
+        &[
+            ("director", "first.rs"),
+            ("director", "third.rs"),
+            ("director.phase-one", "fourth.rs"),
+        ],
+        &[("designer.phase-one", "first.rs")],
+    ] {
+        let repository = initialized_repository();
+        let (_directory, other) = foreign_worktree(&repository, "second");
+        let claims = claim_with_other_keys(&repository, &other, "director", root_keys);
+        let separate = claims.iter().collect::<HashSet<_>>();
+        assert_eq!(separate.len(), root_keys.len(), "{claims:?}");
+        let output = drift_after_a_free_write(repository.path(), "director");
+        let envelope = json_output(&output);
+        assert_eq!(output.status.code(), Some(5), "{envelope}");
+        assert_eq!(
+            envelope["payload"]["data"]["kind"], "session_worktree_mismatch",
+            "{envelope}"
+        );
+    }
+}
+
+/// The session selects its reservation in the worktree `second`. It can still name the reservation
+/// that its phase key made in the root worktree.
+#[test]
+fn a_named_claim_accepts_a_phase_key_reservation_in_another_worktree() {
+    let repository = initialized_repository();
+    let root = repository.path();
+    let (_directory, other) = foreign_worktree(&repository, "second");
+    let claims = claim_with_other_keys(
+        &repository,
+        &other,
+        "director",
+        &[
+            ("director.phase-one", "first.rs"),
+            ("designer.phase-one", "third.rs"),
+        ],
+    );
+    let named = |id: &str| {
+        run_berth_with_session(
+            root,
+            &["claim", "added.rs", "--reservation", id, "--json"],
+            "director",
+        )
+    };
+    let foreign = named(&claims[1]);
+    assert_eq!(foreign.status.code(), Some(5), "{foreign:?}");
+    let own = named(&claims[0]);
+    let envelope = json_output(&own);
+    assert!(own.status.success(), "{envelope}");
+    assert_eq!(envelope["status"], "widened", "{envelope}");
+
+    let drift = run_berth_with_session(
+        root,
+        &["drift", "--reservation", &claims[0], "--full", "--json"],
+        "director",
+    );
+    let envelope = json_output(&drift);
+    assert!(drift.status.success(), "{envelope}");
+    assert_eq!(
+        envelope["payload"]["data"]["results"][0]["reservation_id"],
+        claims[0]
+    );
+}
+
+/// A named check moves the selection of a session between its worktrees, also for a claim that
+/// another key made. The other claims stay active.
+#[test]
+fn a_named_check_selects_a_claim_in_its_own_worktree() {
+    let repository = initialized_repository();
+    let root = repository.path();
+    let (_second_directory, second) = foreign_worktree(&repository, "second");
+    let (_third_directory, third) = foreign_worktree(&repository, "third");
+    let claim = |worktree: &Path, path: &str, session: &str| {
+        reservation_id(&run_berth_with_session(
+            worktree,
+            &["claim", path, "--json"],
+            session,
+        ))
+    };
+    let local = claim(root, "first.rs", "designer");
+    let foreign = claim(&third, "third.rs", "engineer");
+    let selected = claim(&second, "second.rs", "director");
+    let check = |worktree: &Path, id: &str, path: &str| {
+        run_berth_with_session(
+            worktree,
+            &["check", "--reservation", id, path, "--json"],
+            "director",
+        )
+    };
+
+    let refused = check(root, &foreign, "third.rs");
+    assert_eq!(refused.status.code(), Some(5), "{refused:?}");
+    assert_session_maps_to_owner(root, "director", &selected);
+
+    let moved = check(root, &local, "first.rs");
+    assert!(moved.status.success(), "{moved:?}");
+    assert_session_maps_to_owner(root, "director", &local);
+    let widened = run_berth_with_session(
+        root,
+        &["claim", "added.rs", "--reservation", &local, "--json"],
+        "director",
+    );
+    assert_eq!(json_output(&widened)["status"], "widened", "{widened:?}");
+
+    let returned = check(&second, &selected, "second.rs");
+    assert!(returned.status.success(), "{returned:?}");
+    assert_session_maps_to_owner(root, "director", &selected);
+    for id in [&local, &foreign, &selected] {
+        let board = run_berth(root, ["board", "--reservation", id, "--json"]);
+        assert_eq!(
+            json_output(&board)["payload"]["data"]["lifecycle"]["status"],
+            "active",
+            "{board:?}"
+        );
+    }
+}
+
 fn assert_edit_authorized(root: &Path, path: &str, session: &str) {
     let edit = run_edit_hook(root, path, session);
     assert!(edit.status.success(), "{edit:?}");

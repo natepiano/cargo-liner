@@ -865,7 +865,7 @@ impl Display for SessionWorktreeMismatchRejection {
                 path_arguments,
             } => write!(
                 formatter,
-                "This session also owns reservation {reservation_id} in the issuing folder. To select it, run `cargo-berth check --reservation {reservation_id} {path_arguments}`. If the check reports an overlap, resolve the overlap first. ",
+                "This session or another key of its unit owns reservation {reservation_id} in the issuing folder. To select it, run `cargo-berth check --reservation {reservation_id} {path_arguments}`. If the check reports an overlap, resolve the overlap first. ",
             ),
             MismatchRetry::Git => write!(
                 formatter,

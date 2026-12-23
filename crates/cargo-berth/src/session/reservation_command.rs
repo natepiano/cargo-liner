@@ -46,7 +46,8 @@ pub(super) fn selected_identity(ledger_directory: &Path) -> Option<SessionReserv
 
 /// Route a command to the holder of an active reservation.
 ///
-/// A check with no run identity can select a phase in its own worktree.
+/// A check can select an active reservation of its own worktree when its session has no run
+/// identity, or when the session selects a reservation in another worktree.
 pub(crate) fn select_owned_reservation(
     reservation_id: ReservationId,
     verb: CommandVerb,
@@ -87,12 +88,26 @@ pub(crate) fn select_owned_reservation(
         .owned_reservations
         .get(&harness_session_id)
         .and_then(|owned| owned.get(&reservation_id))
-        .copied();
+        .copied()
+        .or_else(|| {
+            store
+                .owned_by_unit_keys(&harness_session_id)
+                .remove(&reservation_id)
+        });
     let local_check = if owned_run.is_none() && matches!(verb, CommandVerb::Check) {
         let caller = ledger::resolve_identity(&context)
             .map_err(|error| OutputEnvelope::ledger_error(verb, &error))?;
-        matches!(caller.edit_authorization(), EditAuthorization::Unidentified)
-            .then_some(caller.worktree_id)
+        let selects_other_worktree = matches!(
+            caller.edit_authorization(),
+            EditAuthorization::Session { reservation_id: selected, .. }
+                if reservations.iter().any(|reservation| {
+                    reservation.id() == selected
+                        && reservation.actor().worktree != caller.worktree_id
+                })
+        );
+        (selects_other_worktree
+            || matches!(caller.edit_authorization(), EditAuthorization::Unidentified))
+        .then_some(caller.worktree_id)
     } else {
         None
     };
