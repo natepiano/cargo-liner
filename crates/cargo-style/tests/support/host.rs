@@ -16,7 +16,7 @@ use serde_json::Value;
 use serde_json::json;
 
 use super::process::TestResult;
-use super::ticket_fixture::draft;
+use super::ticket_fixture;
 
 #[allow(
     unsafe_code,
@@ -174,8 +174,14 @@ fn check_rules(db: &Connection) -> TestResult<()> {
 fn claim(db: &Connection, root: &Path) -> TestResult<()> {
     assert_eq!(call(db, "reserve-id", &json!({}))?["id"], "1");
     db.execute_batch("SAVEPOINT add_ticket")?;
-    assert_eq!(call(db, "add", &draft())?["status"], "queued");
-    assert_eq!(call(db, "add", &draft())?["status"], "matching");
+    assert_eq!(
+        call(db, "add", &ticket_fixture::draft())?["status"],
+        "queued"
+    );
+    assert_eq!(
+        call(db, "add", &ticket_fixture::draft())?["status"],
+        "matching"
+    );
     assert_eq!(number(db, "SELECT value FROM ticket_counter")?, 1);
     assert_eq!(number(db, "SELECT build_ticket='1' FROM held_findings")?, 1);
     let peer = Connection::open(root.join("ledger.sqlite"))?;
