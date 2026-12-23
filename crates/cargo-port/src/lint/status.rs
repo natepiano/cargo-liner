@@ -158,32 +158,32 @@ mod tests {
 
     use super::*;
     use crate::lint::LintRunFinishTime;
-    use crate::lint::support;
+    use crate::lint::run::lint_run_fixture;
 
     #[test]
     fn parse_run_cases() {
-        let mut running = support::run(LintRunStatus::Running);
+        let mut running = lint_run_fixture(LintRunStatus::Running);
         running.started_at = Utc::now().format("%+").to_string();
         running.finished_at = LintRunFinishTime::NotRecorded;
 
-        let mut stale = support::run(LintRunStatus::Running);
+        let mut stale = lint_run_fixture(LintRunStatus::Running);
         stale.started_at = "2020-01-01T00:00:00+00:00".to_string();
         stale.finished_at = LintRunFinishTime::NotRecorded;
 
-        let mut garbage = support::run(LintRunStatus::Passed);
+        let mut garbage = lint_run_fixture(LintRunStatus::Passed);
         garbage.started_at = "not a valid timestamp".to_string();
         garbage.finished_at = LintRunFinishTime::Recorded("not a valid timestamp".to_string());
 
-        let mut empty = support::run(LintRunStatus::Passed);
+        let mut empty = lint_run_fixture(LintRunStatus::Passed);
         empty.started_at.clear();
         empty.finished_at = LintRunFinishTime::NotRecorded;
 
         let cases = [
-            ("passed", support::run(LintRunStatus::Passed)),
-            ("failed", support::run(LintRunStatus::Failed)),
+            ("passed", lint_run_fixture(LintRunStatus::Passed)),
+            ("failed", lint_run_fixture(LintRunStatus::Failed)),
             (
                 "env_unavailable",
-                support::run(LintRunStatus::EnvUnavailable),
+                lint_run_fixture(LintRunStatus::EnvUnavailable),
             ),
             ("running", running),
             ("stale", stale),

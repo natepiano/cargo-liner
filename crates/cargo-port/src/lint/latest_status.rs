@@ -29,7 +29,7 @@ mod tests {
     use crate::lint::LintRunStatus;
     use crate::lint::history;
     use crate::lint::latest_lint_record::write_latest_under;
-    use crate::lint::support;
+    use crate::lint::run::lint_run_fixture;
 
     fn write_latest(cache_root: &Path, project_root: &Path, run: &LintRun) {
         write_latest_under(cache_root, project_root, run).expect("write latest");
@@ -42,7 +42,7 @@ mod tests {
         write_latest(
             cache_dir.path(),
             dir.path(),
-            &support::run(LintRunStatus::Passed),
+            &lint_run_fixture(LintRunStatus::Passed),
         );
         assert!(matches!(
             read_status_under(cache_dir.path(), dir.path()),
@@ -63,14 +63,14 @@ mod tests {
         history::append_history_under(
             cache_dir.path(),
             dir.path(),
-            &support::run(LintRunStatus::Failed),
+            &lint_run_fixture(LintRunStatus::Failed),
             CacheRetentionLimit::Unlimited,
         )
         .expect("append history");
         write_latest(
             cache_dir.path(),
             dir.path(),
-            &support::run(LintRunStatus::Passed),
+            &lint_run_fixture(LintRunStatus::Passed),
         );
         assert!(
             matches!(
