@@ -9,25 +9,20 @@ use rustc_middle::ty::TyCtxt;
 use rustc_span::FileName;
 use rustc_span::def_id::LOCAL_CRATE;
 use syn::Attribute;
-use syn::Expr;
-use syn::ExprLit;
 use syn::Field;
 use syn::ForeignItem;
 use syn::ImplItem;
 use syn::Item;
-use syn::Lit;
-use syn::Meta;
 use syn::Stmt;
-use syn::Token;
 use syn::TraitItem;
 use syn::Variant;
 use syn::parse::ParseStream;
 use syn::parse::Parser;
-use syn::punctuated::Punctuated;
 use syn::visit;
 use syn::visit::Visit;
 
 use super::source_cache::SourceCache;
+use crate::rust_syntax::CfgPredicate;
 
 /// Whether a name is written in source this compilation left out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -341,24 +336,12 @@ fn outer_attributes(tokens: TokenStream) -> Vec<Attribute> {
 }
 
 fn attribute_exclusion(attribute: &Attribute, active_cfg: &ActiveCfg) -> CfgExclusion {
-    if !attribute.path().is_ident("cfg") {
-        return CfgExclusion::Included;
-    }
-    let Meta::List(list) = &attribute.meta else {
-        return CfgExclusion::Included;
-    };
-    let Ok(predicates) = list.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
-    else {
-        return CfgExclusion::Included;
-    };
-    let Some(predicate) = predicates.first() else {
-        return CfgExclusion::Included;
-    };
-    if predicate_atom_reference(predicate) == AtomReference::Present
+    let predicate = CfgPredicate::from_attribute(&attribute.meta);
+    if predicate_atom_reference(&predicate) == AtomReference::Present
         && [TestCfg::Enabled, TestCfg::Disabled]
             .into_iter()
             .all(|test_cfg| {
-                evaluate_predicate(predicate, active_cfg, test_cfg)
+                evaluate_predicate(&predicate, active_cfg, test_cfg)
                     == PredicateEvaluation::Unsatisfied
             })
     {
@@ -372,89 +355,55 @@ fn attribute_exclusion(attribute: &Attribute, active_cfg: &ActiveCfg) -> CfgExcl
 /// `#[cfg(any())]` is false in every compilation, so the region it guards is
 /// not code another configuration compiles — it is code the author switched off
 /// for good. Its references say nothing about how wide a visibility has to be.
-fn predicate_atom_reference(predicate: &Meta) -> AtomReference {
+fn predicate_atom_reference(predicate: &CfgPredicate) -> AtomReference {
     match predicate {
-        Meta::Path(_) | Meta::NameValue(_) => AtomReference::Present,
-        Meta::List(list) => {
-            if list
-                .parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
-                .is_ok_and(|nested| {
-                    nested.iter().any(|predicate| {
-                        predicate_atom_reference(predicate) == AtomReference::Present
-                    })
-                })
+        CfgPredicate::Always | CfgPredicate::Never | CfgPredicate::Opaque(_) => {
+            AtomReference::Absent
+        },
+        CfgPredicate::Name(_) | CfgPredicate::NameValue { .. } | CfgPredicate::Function(_) => {
+            AtomReference::Present
+        },
+        CfgPredicate::All(operands) | CfgPredicate::Any(operands) => {
+            if operands
+                .iter()
+                .any(|operand| predicate_atom_reference(operand) == AtomReference::Present)
             {
                 AtomReference::Present
             } else {
                 AtomReference::Absent
             }
         },
+        CfgPredicate::Not(operand) => predicate_atom_reference(operand),
     }
 }
 
 fn evaluate_predicate(
-    predicate: &Meta,
+    predicate: &CfgPredicate,
     active_cfg: &ActiveCfg,
     test_cfg: TestCfg,
 ) -> PredicateEvaluation {
     match predicate {
-        Meta::Path(path) => {
-            let Some(identifier) = path.get_ident() else {
-                return PredicateEvaluation::Unmodelled;
-            };
-            let name = identifier.to_string();
-            if name == "test" {
-                return match test_cfg {
-                    TestCfg::Enabled => PredicateEvaluation::Satisfied,
-                    TestCfg::Disabled => PredicateEvaluation::Unsatisfied,
-                };
-            }
-            active_cfg.presence(&name, None).into()
+        CfgPredicate::Always => PredicateEvaluation::Satisfied,
+        CfgPredicate::Never => PredicateEvaluation::Unsatisfied,
+        CfgPredicate::Name(name) if name == "test" => match test_cfg {
+            TestCfg::Enabled => PredicateEvaluation::Satisfied,
+            TestCfg::Disabled => PredicateEvaluation::Unsatisfied,
         },
-        Meta::NameValue(name_value) => {
-            let Some(identifier) = name_value.path.get_ident() else {
-                return PredicateEvaluation::Unmodelled;
-            };
-            let name = identifier.to_string();
-            let Expr::Lit(ExprLit {
-                lit: Lit::Str(value),
-                ..
-            }) = &name_value.value
-            else {
-                return PredicateEvaluation::Unmodelled;
-            };
-            active_cfg.presence(&name, Some(&value.value())).into()
+        CfgPredicate::Name(name) => active_cfg.presence(name, None).into(),
+        CfgPredicate::NameValue { name, value } => active_cfg.presence(name, Some(value)).into(),
+        CfgPredicate::Function(_) | CfgPredicate::Opaque(_) => PredicateEvaluation::Unmodelled,
+        CfgPredicate::All(operands) => {
+            evaluate_combination(operands, active_cfg, test_cfg, PredicateCombination::All)
         },
-        Meta::List(list) => {
-            let Some(identifier) = list.path.get_ident() else {
-                return PredicateEvaluation::Unmodelled;
-            };
-            let combinator = identifier.to_string();
-            let Ok(nested) = list.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
-            else {
-                return PredicateEvaluation::Unmodelled;
-            };
-            match combinator.as_str() {
-                "all" => {
-                    evaluate_combination(&nested, active_cfg, test_cfg, PredicateCombination::All)
-                },
-                "any" => {
-                    evaluate_combination(&nested, active_cfg, test_cfg, PredicateCombination::Any)
-                },
-                "not" if nested.len() == 1 => {
-                    let Some(predicate) = nested.first() else {
-                        return PredicateEvaluation::Unmodelled;
-                    };
-                    evaluate_predicate(predicate, active_cfg, test_cfg).negated()
-                },
-                _ => PredicateEvaluation::Unmodelled,
-            }
+        CfgPredicate::Any(operands) => {
+            evaluate_combination(operands, active_cfg, test_cfg, PredicateCombination::Any)
         },
+        CfgPredicate::Not(operand) => evaluate_predicate(operand, active_cfg, test_cfg).negated(),
     }
 }
 
 fn evaluate_combination(
-    nested: &Punctuated<Meta, Token![,]>,
+    operands: &[CfgPredicate],
     active_cfg: &ActiveCfg,
     test_cfg: TestCfg,
     combination: PredicateCombination,
@@ -463,7 +412,7 @@ fn evaluate_combination(
         PredicateCombination::All => PredicateEvaluation::Satisfied,
         PredicateCombination::Any => PredicateEvaluation::Unsatisfied,
     };
-    for predicate in nested {
+    for predicate in operands {
         let next = || evaluate_predicate(predicate, active_cfg, test_cfg);
         evaluation = match combination {
             PredicateCombination::All => evaluation.conjunction(next),
@@ -626,10 +575,41 @@ mod tests {
             ("all(windows, unknown())", CfgExclusion::Excluded),
             ("all(unknown(), windows)", CfgExclusion::Included),
             ("feature = \"missing\"", CfgExclusion::Excluded),
+            ("false", CfgExclusion::Included),
+            ("not(true)", CfgExclusion::Included),
+            ("not(false)", CfgExclusion::Included),
+            ("windows,", CfgExclusion::Excluded),
+            ("all(true, windows)", CfgExclusion::Excluded),
+            ("any(false, windows)", CfgExclusion::Excluded),
+            ("any(true, windows)", CfgExclusion::Included),
         ] {
             let item: ItemFn = syn::parse_str(&format!("#[cfg({source})] fn f() {{}}"))?;
             for attribute in &item.attrs {
                 assert_eq!(attribute_exclusion(attribute, &cfg), expected, "{source}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_conditional_cfg_excludes_its_region_when_its_predicate_applies() -> anyhow::Result<()> {
+        let cfg = active_cfg();
+        for (attribute, expected) in [
+            ("#[cfg_attr(true, cfg(windows))]", CfgExclusion::Excluded),
+            ("#[cfg_attr(unix, cfg(windows))]", CfgExclusion::Excluded),
+            ("#[cfg_attr(false, cfg(windows))]", CfgExclusion::Included),
+            ("#[cfg_attr(windows, cfg(windows))]", CfgExclusion::Included),
+            ("#[cfg_attr(unix, cfg(unix))]", CfgExclusion::Included),
+            ("#[cfg_attr(true, cfg(false))]", CfgExclusion::Included),
+            ("#[cfg_attr(unix, inline)]", CfgExclusion::Included),
+        ] {
+            let item: ItemFn = syn::parse_str(&format!("{attribute} fn f() {{}}"))?;
+            for item_attribute in &item.attrs {
+                assert_eq!(
+                    attribute_exclusion(item_attribute, &cfg),
+                    expected,
+                    "{attribute}"
+                );
             }
         }
         Ok(())
