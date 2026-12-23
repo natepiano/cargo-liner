@@ -608,10 +608,7 @@ pub(crate) fn other_session_selecting(
     reservation_id: ReservationId,
     issuing_session: &HarnessSessionId,
 ) -> Option<HarnessSessionId> {
-    let store = SessionIdentityStore::read_for_removal(
-        &ledger_directory.join(SessionIdentityStore::FILE_NAME),
-    )
-    .ok()?;
+    let store = SessionIdentityStore::read_current(ledger_directory).ok()?;
     store.identities.into_iter().find_map(|(key, identity)| {
         (&key != issuing_session && identity.reservation_id == reservation_id).then_some(key)
     })
@@ -623,9 +620,7 @@ pub(crate) fn phase_reservation_sessions(
     ledger_directory: &Path,
     coordination_run_id: CoordinationRunId,
 ) -> Result<BTreeMap<ReservationId, Vec<HarnessSessionId>>, SessionIdentityStoreError> {
-    let store = SessionIdentityStore::read_for_removal(
-        &ledger_directory.join(SessionIdentityStore::FILE_NAME),
-    )?;
+    let store = SessionIdentityStore::read_current(ledger_directory)?;
     let mut sessions: BTreeMap<ReservationId, Vec<HarnessSessionId>> = BTreeMap::new();
     for (session, identity) in store.identities {
         if identity.coordination_run_id() == coordination_run_id {
@@ -656,9 +651,7 @@ pub(crate) fn claim_handoff(
     from: ReservationId,
     to: ReservationId,
 ) -> Result<ClaimHandoff, SessionIdentityStoreError> {
-    let store = SessionIdentityStore::read_for_removal(
-        &ledger_directory.join(SessionIdentityStore::FILE_NAME),
-    )?;
+    let store = SessionIdentityStore::read_current(ledger_directory)?;
     let selects = |session: &HarnessSessionId, reservation_id: ReservationId| {
         store
             .identities
@@ -705,8 +698,7 @@ impl SessionClaims {
                 owned_by_unit: BTreeMap::new(),
             });
         };
-        let mut store =
-            SessionIdentityStore::read_for_removal(&identity_mapping_path(ledger_directory))?;
+        let mut store = SessionIdentityStore::read_current(ledger_directory)?;
         Ok(Self {
             owned_by_unit: store.owned_by_unit_keys(&harness_session_id),
             selected:      store.identities.remove(&harness_session_id).map_or(
@@ -789,7 +781,7 @@ pub(crate) fn command_selection_needs_publication(ledger_directory: &Path) -> bo
         return true;
     };
     let mapping_path = ledger_directory.join(SessionIdentityStore::FILE_NAME);
-    !SessionIdentityStore::read_for_removal(&mapping_path).is_ok_and(|store| {
+    !SessionIdentityStore::read_saved(&mapping_path).is_ok_and(|store| {
         store.identities.get(&harness_session_id) == Some(&selected)
             && store
                 .journal_position
@@ -804,8 +796,7 @@ fn published_first_touch_mapping(ledger_directory: &Path) -> FirstTouchSessionRe
     else {
         return FirstTouchSessionReservationMapping::HarnessSessionUnavailable;
     };
-    let mapping_path = ledger_directory.join(SessionIdentityStore::FILE_NAME);
-    SessionIdentityStore::read_for_removal(&mapping_path)
+    SessionIdentityStore::read_current(ledger_directory)
         .ok()
         .and_then(|store| store.identities.get(&harness_session_id).copied())
         .map_or(
@@ -814,7 +805,10 @@ fn published_first_touch_mapping(ledger_directory: &Path) -> FirstTouchSessionRe
         )
 }
 
-/// Republish the existing selection without changing the shared session index.
+/// Republish the existing selection.
+///
+/// The index keeps its bytes when it holds the selection, because a quiet note of a Bash hook
+/// compares them. Else the index also gets the journal records that it does not hold yet.
 pub(crate) fn republish_current_selection(
     ledger_directory: &Path,
     identity: SessionReservationIdentity,
@@ -830,14 +824,20 @@ pub(crate) fn republish_current_selection(
         let mapping_path = ledger_directory.join(SessionIdentityStore::FILE_NAME);
         let bytes = fs::read(&mapping_path)
             .map_err(|error| SessionIdentityStoreError::read(&mapping_path, error))?;
-        let store: SessionIdentityStore = serde_json::from_slice(&bytes)
+        let saved: SessionIdentityStore = serde_json::from_slice(&bytes)
             .map_err(|error| SessionIdentityStoreError::decode(&mapping_path, error))?;
-        if store.identities.get(&harness_session_id) != Some(&identity) {
+        if saved.identities.get(&harness_session_id) == Some(&identity) {
+            return publication.replace(&mapping_path, &bytes);
+        }
+        let current = SessionIdentityStore::read_current(ledger_directory)?;
+        if current.identities.get(&harness_session_id) != Some(&identity) {
             return Err(SessionIdentityStoreError::SelectionChanged {
                 mapping:     mapping_path,
                 reservation: identity.reservation_id,
             });
         }
+        let bytes = serde_json::to_vec(&current)
+            .map_err(|error| SessionIdentityStoreError::encode(ledger_directory, error))?;
         publication.replace(&mapping_path, &bytes)
     })();
     publication.into()
@@ -1427,7 +1427,31 @@ impl SessionIdentityStore {
         }
     }
 
-    fn read_for_removal(path: &Path) -> Result<Self, SessionIdentityStoreError> {
+    /// Read the saved index, then apply the journal records that it does not hold yet.
+    ///
+    /// A command that ends after its append and before its publication leaves the index behind.
+    /// An index that names no prefix of the journal stays as it is: a read never replays the
+    /// complete journal, and the next publication rebuilds the index.
+    fn read_current(ledger_directory: &Path) -> Result<Self, SessionIdentityStoreError> {
+        let mut store = Self::read_saved(&identity_mapping_path(ledger_directory))?;
+        let Some(position) = store.journal_position else {
+            return Ok(store);
+        };
+        let mut changes = Vec::new();
+        let read = ledger::read_session_journal_after(ledger_directory, position, |event| {
+            changes.push(SessionMappingChange::for_event(&event));
+        });
+        // The ledger read of the same command reports a damaged journal.
+        if let Ok(Some(position)) = read {
+            for change in changes {
+                store.apply(change);
+            }
+            store.journal_position = Some(position);
+        }
+        Ok(store)
+    }
+
+    fn read_saved(path: &Path) -> Result<Self, SessionIdentityStoreError> {
         match fs::read(path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
                 .map_err(|error| SessionIdentityStoreError::decode(path, error)),
@@ -1635,7 +1659,7 @@ mod mapping_error_tests {
         let cause = serde_json::from_slice::<SessionIdentityStore>(malformed)
             .err()
             .ok_or("expected malformed mapping")?;
-        let decode = SessionIdentityStore::read_for_removal(&path)
+        let decode = SessionIdentityStore::read_saved(&path)
             .err()
             .ok_or("expected malformed mapping")?;
         assert_eq!(

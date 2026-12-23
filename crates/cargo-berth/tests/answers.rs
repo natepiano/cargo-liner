@@ -11,6 +11,8 @@ mod answers_fixtures;
 mod pause_pipe;
 #[path = "support/recorded_history.rs"]
 mod recorded_history;
+#[path = "support/stale_session_index.rs"]
+mod stale_session_index;
 
 use answers_fixtures::BERTH_EXECUTABLE;
 use answers_fixtures::CONFIGURATION_PATH;
@@ -72,6 +74,7 @@ const RERULED_ORDER_REASON: &str = "the holder must land first after all";
 
 const SESSION_ENVIRONMENT: &str = "CARGO_BERTH_SESSION_ID";
 const SESSION_MAPPING_PATH: &str = ".git/cargo-berth/session-identities.json";
+const RUN_MARKER_PATH: &str = ".git/cargo-berth-run-id";
 const SHELL_BINARY: &str = "sh";
 const SHELL_COMMAND_ARG: &str = "-c";
 const THIRD_RUN: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1d";
@@ -3320,6 +3323,8 @@ fn assert_stale_claim_session_rejection(repository: &TempDir, second_root: &Path
     );
     // Complete automatic settlement before restoring a deliberately stale mapping.
     assert!(run_berth(second_root, ["board", "--json"]).status.success());
+    let stale_mapping = stale_session_index::without_journal_position(&stale_mapping)
+        .expect("index with a journal position");
     fs::write(&mapping_path, stale_mapping).expect("stale session mapping should write");
 
     let arguments = [
@@ -3567,6 +3572,53 @@ fn session_index_recovery_preserves_unrelated_selections_and_ownership() {
         recovered["owned_reservations"],
         original["owned_reservations"]
     );
+}
+
+#[test]
+fn a_session_finds_its_claim_when_the_command_ended_before_the_index_was_written() {
+    let repository = initialized_repository();
+    let root = repository.path();
+    let earlier = "earlier-session";
+    let interrupted = "interrupted-session";
+    let first = run_berth_with_session(
+        root,
+        &["claim", "file:first.txt", "--run", FIRST_RUN, "--json"],
+        earlier,
+    );
+    assert!(first.status.success(), "{first:?}");
+    let index = root.join(SESSION_MAPPING_PATH);
+    let behind = fs::read(&index).expect("index before the interrupted claim");
+    let claim = run_berth_with_session(
+        root,
+        &["claim", "file:second.txt", "--run", FIRST_RUN, "--json"],
+        interrupted,
+    );
+    assert!(claim.status.success(), "{claim:?}");
+    let reservation = json_output(&claim)["reservations"][0].clone();
+    fs::write(&index, &behind).expect("restore the index that misses the claim");
+    fs::remove_file(root.join(RUN_MARKER_PATH)).expect("remove the run marker");
+
+    let drift = run_berth_with_session(root, &["drift", "--json"], interrupted);
+    assert!(drift.status.success(), "{drift:?}");
+    assert_eq!(
+        json_output(&drift)["reservations"],
+        serde_json::json!([reservation])
+    );
+    let check = run_berth_with_session(root, &["check", "second.txt", "--json"], interrupted);
+    assert!(check.status.success(), "{check:?}");
+    assert_eq!(
+        json_output(&check)["reservations"],
+        serde_json::json!([reservation])
+    );
+    let repaired: serde_json::Value =
+        serde_json::from_slice(&fs::read(&index).expect("repaired index")).expect("index JSON");
+    assert_eq!(
+        repaired["identities"][interrupted]["reservation_id"],
+        reservation
+    );
+    assert!(repaired["identities"].get(earlier).is_some());
+    let journal = fs::metadata(root.join(JOURNAL_PATH)).expect("journal metadata");
+    assert_eq!(repaired["journal_position"]["end"], journal.len());
 }
 
 #[test]

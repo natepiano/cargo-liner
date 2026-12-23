@@ -136,11 +136,14 @@ harness session in one of three ways:
   it does not fall back to `CLAUDE_CODE_SESSION_ID`.
 
 A later claim in the same harness session replaces the earlier reservation
-mapping. The mapping is best-effort auxiliary state, not a journal-rebuildable
-projection: the harness session id comes only from the process applying a new
-event and is absent from journal records. If the mapping is deleted or corrupt,
-use `CARGO_BERTH_RUN` and an explicit reservation id until a later claim under
-that harness session writes a new mapping.
+mapping. Journal records keep the harness session id, so the mapping can be
+rebuilt. A command that ends after it writes the journal, for example at a time
+limit, leaves the mapping behind. The next command or hook reads the journal
+records that the mapping does not hold yet, so the session finds its
+reservation. This does not work for a mapping that is deleted or damaged, or
+after a compaction replaced the journal. The next command that changes a
+selection rebuilds that mapping. Until then, use `CARGO_BERTH_RUN` and an
+explicit reservation id.
 
 Edit authorization resolves in this exact order:
 

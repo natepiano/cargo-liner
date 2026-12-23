@@ -616,7 +616,12 @@ pub(crate) enum EditAuthorization {
 
 `resolve_from_sources` checks the session mapping, `CARGO_BERTH_RUN` and the worktree run marker in that order.
 It returns `Unidentified` if none supplies an identity.
-`SessionIdentityStore` maintains `session-identities.json`.
+`SessionIdentityStore` maintains `session-identities.json`. The file records the journal position that it covers.
+A process can end after it appends a claim and before it publishes the index. Then the index is behind the journal.
+Each reader of a selection calls `SessionIdentityStore::read_current`, which applies the journal records after that position in memory. The position check and the read use one open file.
+If the file is absent, has no position or names no prefix of the journal, for example after a compaction, the reader uses the saved entries. It does not replay the complete journal. The next command that changes a selection replays the journal and moves the position to its end. For an index without a position, that replay applies explicit selections only, so a claim that is missing from the index stays missing. A damaged record after the position also leaves the saved entries in use.
+Records that change no selection do not move the saved position, so each reader reads them again until the next publication. A held check writes the same index again when the index holds the selection, because a quiet note compares the index bytes. If only the journal holds the selection, the check writes the current index.
+One selection has no journal record: a direct command that widens a reservation that the session does not own. If that command ends before the publication, the session does not select the reservation.
 A session claim selects its reservation unless the source is `PlanShrink`, `Enrolled` or `Cover`.
 A widening can select its reservation under the rules below.
 `Checkpoint` and `Release` remove all selections for the reservation.

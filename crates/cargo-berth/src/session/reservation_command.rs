@@ -63,10 +63,8 @@ pub(crate) fn select_owned_reservation(
     let context = WorktreeContext::discover(&directory)
         .map_err(|error| OutputEnvelope::ledger_error(verb, &error))?;
     let ledger_directory = context.ledger_directory();
-    let store = SessionIdentityStore::read_for_removal(
-        &ledger_directory.join(SessionIdentityStore::FILE_NAME),
-    )
-    .map_err(|error| OutputEnvelope::ledger_unreadable(verb, &error))?;
+    let store = SessionIdentityStore::read_current(&ledger_directory)
+        .map_err(|error| OutputEnvelope::ledger_unreadable(verb, &error))?;
     let reservations = Ledger::open_from_discovered_worktree(&context)
         .and_then(|ledger| ledger.read_validated_live_reservations())
         .map_err(|error| OutputEnvelope::ledger_error(verb, &error))?

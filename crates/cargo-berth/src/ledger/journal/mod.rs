@@ -971,14 +971,45 @@ impl WrittenSessionJournalAppend {
 pub(crate) fn read_session_journal(
     directory: &Path,
     position: Option<SessionJournalPosition>,
-    mut apply: impl FnMut(JournalEvent),
+    apply: impl FnMut(JournalEvent),
 ) -> Result<SessionJournalPosition, JournalError> {
     let path = &directory.join(super::constants::JOURNAL_FILE_NAME);
-    let mut journal = File::open(path).map_err(FileOperationError::at(OPEN_JOURNAL, path))?;
+    let (mut journal, metadata) = open_session_journal(path)?;
+    let position = position.filter(|position| position.matches_prefix(&mut journal, &metadata));
+    read_session_records(path, &mut journal, &metadata, position, apply)
+}
+
+/// Read only the records after `position`.
+///
+/// Returns `None` without a record when `position` names no prefix of the journal.
+pub(crate) fn read_session_journal_after(
+    directory: &Path,
+    position: SessionJournalPosition,
+    apply: impl FnMut(JournalEvent),
+) -> Result<Option<SessionJournalPosition>, JournalError> {
+    let path = &directory.join(super::constants::JOURNAL_FILE_NAME);
+    let (mut journal, metadata) = open_session_journal(path)?;
+    if !position.matches_prefix(&mut journal, &metadata) {
+        return Ok(None);
+    }
+    read_session_records(path, &mut journal, &metadata, Some(position), apply).map(Some)
+}
+
+fn open_session_journal(path: &Path) -> Result<(File, Metadata), JournalError> {
+    let journal = File::open(path).map_err(FileOperationError::at(OPEN_JOURNAL, path))?;
     let metadata = journal
         .metadata()
         .map_err(FileOperationError::at(INSPECT_JOURNAL, path))?;
-    let position = position.filter(|position| position.matches_prefix(&mut journal, &metadata));
+    Ok((journal, metadata))
+}
+
+fn read_session_records(
+    path: &Path,
+    journal: &mut File,
+    metadata: &Metadata,
+    position: Option<SessionJournalPosition>,
+    mut apply: impl FnMut(JournalEvent),
+) -> Result<SessionJournalPosition, JournalError> {
     let start = position.map_or(0, |position| position.end);
     let mut generation = position.map_or_else(
         || ProjectionGeneration::from(0),
@@ -999,7 +1030,7 @@ pub(crate) fn read_session_journal(
     let complete = u64::try_from(complete)
         .map_err(|error| JournalError::JournalTooLarge(path.to_owned(), error))?;
     Ok(SessionJournalPosition {
-        file: JournalFileIdentity::from(&metadata),
+        file: JournalFileIdentity::from(metadata),
         end: start + complete,
         generation,
     })

@@ -45,6 +45,9 @@ mod hook_repository;
 #[path = "support/pause_pipe.rs"]
 mod pause_pipe;
 
+#[path = "support/stale_session_index.rs"]
+mod stale_session_index;
+
 use cargo_berth_test_support::AmbientHarnessSession;
 use cargo_berth_test_support::CLAUDE_CODE_SESSION_ENVIRONMENT;
 use cargo_berth_test_support::DirectorySnapshot;
@@ -2150,6 +2153,8 @@ fn create_stale_session_mapping(repository: &TempDir, session_id: &str) -> TestR
     require_success(&released, "mapped reservation release")?;
     let settled = run_berth(repository.path(), &["board", "--json"])?;
     require_success(&settled, "settle mapped reservation")?;
+    let stale_mapping = stale_session_index::without_journal_position(&stale_mapping)
+        .ok_or_else(|| failure("index without a journal position"))?;
     fs::write(mapping_path, stale_mapping)?;
     Ok(())
 }

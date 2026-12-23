@@ -37,6 +37,9 @@ use target_rebase_templates::STATE as TARGET_REBASE_STATE;
 #[path = "support/loose_refs.rs"]
 mod loose_refs;
 
+#[path = "support/stale_session_index.rs"]
+mod stale_session_index;
+
 #[path = "support/overlap_refusal.rs"]
 mod overlap_refusal;
 
@@ -1797,6 +1800,8 @@ fn fast_path_declines_a_released_session_mapping() {
         root,
         &["release", &reservation_id(&claimed), "--json"],
     ));
+    let mappings = stale_session_index::without_journal_position(&mappings)
+        .expect("index with a journal position");
     fs::write(root.join(SESSION_MAPPING_PATH), mappings).expect("restore stale mapping");
     let checked = check_at_held_mutation_lock(
         root,

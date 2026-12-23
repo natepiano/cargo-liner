@@ -120,6 +120,7 @@ pub(crate) use journal::WorkPlanReference;
 pub(crate) use journal::WorktreeAdministrativeLocator;
 pub(crate) use journal::WorktreeRecoveryAudit;
 pub(crate) use journal::read_session_journal;
+pub(crate) use journal::read_session_journal_after;
 pub(crate) use lock::notify_mutation_lock_waits;
 pub(crate) use ordering_repair::OrderingClaimOrigin;
 pub(crate) use ordering_repair::OrderingCycleRepair;
