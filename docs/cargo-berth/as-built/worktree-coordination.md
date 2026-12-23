@@ -96,10 +96,11 @@ A replaced, compacted or shorter journal, or a different repository id, causes a
 An append after the preparation changes the generation under the mutation lock, and the decision is prepared again.
 A batch without records leaves the replay unchanged (`ReplayAfterAppend::Unchanged`).
 `ReconciledJournalSnapshot` shares the reservation set of the drift observation while the `ReplayPosition` is the same.
-At a different position, it copies the set from the locked replay.
-Drift classification uses its pre-lock set only at the same `ReplayPosition`.
-The board derives `IntegrationConstraintProjection` from the snapshot. Other callers do not calculate it from the report.
-A first-touch claim opens its own ledger and does not use the retained replay.
+At a different position, the snapshot has the set of the later replay. The copy occurs after the lock is released.
+The locked drift classification uses the pre-lock set only at the same `ReplayPosition`. At a different position, it uses the set of the locked replay.
+The pre-lock path classification and the commit names of an incursion always come from the pre-lock set.
+The board derives `IntegrationConstraintProjection` from the snapshot. The merge gate calculates it from its own replay. If a Git fact for it is absent, only these two stop.
+A first-touch claim opens its own ledger. `Ledger::discard_retained_replay` frees the retained replay before that claim.
 
 `Ledger::read_validated_journal` calls `prepare_journal` without the mutation lock.
 Both paths use `ReplayCheckpoint::replay_journal`.
@@ -130,7 +131,11 @@ When the checkpoint needs a refresh, one hook takes the journal lock and loads t
 
 Engine preparation takes the lock on the ledger directory. It does not load the state if the checkpoint already describes the journal for this program. The two tool hooks do this preparation themselves, inside their wait limits. If the directory lock is busy and the checkpoint describes the journal for this program, a tool hook skips the preparation and gives its usual answer.
 
-A Bash hook does not wait for the journal lock or the directory lock. If it needs one of them and it is busy, it exits with success, prints nothing and records nothing as checked. If the lock stops only the board read after drift, it states what drift recorded. If this occurs after the first check, it also discards its Bash baseline. The next Bash call then checks the same files again. An edit hook waits at most 20 seconds in total for the directory lock and the journal lock. At the limit, or if a lock fails, it refuses the edit. Both hooks can also wait for the mutation lock, at most 60 seconds. The 20 second limit does not include this time. An edit with `CARGO_BERTH_BYPASS=1` does not prepare the engine and does not wait. Commands wait for the journal lock and the directory lock without a limit. No hook and no `drift` call compacts the journal. This rule includes the ledger of a first-touch claim and the audit record of a bypassed edit. The next ordinary command compacts the journal.
+A Bash hook does not wait for the journal lock or the directory lock before it appends its first journal record. If it needs one of them and it is busy, it exits with success, prints nothing and records nothing as checked. If the last store of the replay checkpoint failed, it states that failure. After its first record, it waits for these locks as an edit hook does (`PreparationWait::note_record`), because the next call does not find each recorded fact again. If the lock then stops it, it states what drift recorded, and that the check did not finish. If this occurs after the first check, it also discards its Bash baseline. The next Bash call then checks the same files again.
+
+After a failed store, the empty file `replay-checkpoint-store-failed` is in the ledger directory. The next successful store removes it. If the file system also refuses this file, the Bash hook stays silent.
+
+An edit hook waits at most 20 seconds in total for the directory lock and the journal lock. At the limit, or if a lock fails, it refuses the edit. Both hooks can also wait for the mutation lock, at most 60 seconds. The 20 second limit does not include this time. An edit with `CARGO_BERTH_BYPASS=1` does not prepare the engine and does not wait. Commands wait for the journal lock and the directory lock without a limit. No hook and no `drift` call compacts the journal. This rule includes the ledger of a first-touch claim and the audit record of a bypassed edit. The next ordinary command compacts the journal.
 
 A released reservation stores no authorizations. Its `claim` and `widen` events keep them.
 
@@ -303,7 +308,7 @@ The hook refuses an `Unresolved` target.
 **`hook post-tool-use`** reports a completed Bash call and exits with code 0.
 It runs drift and reads the live incursion board when the answer needs that evidence.
 Each foreground call that the hook checks returns one JSON object with `continue` true.
-If the hook needs a lock that another process holds, it exits with code 0 and prints nothing. If the lock stops only the board read after drift, it states what drift recorded. The next Bash call checks again.
+If the hook needs a lock that another process holds, it exits with code 0 and prints nothing. If the last store of the saved state failed, it states that. After its first journal record, it waits at most 20 seconds for the lock. Then it states what drift recorded, and that the check did not finish. The next Bash call checks again.
 The Codex shell hook reads `hookSpecificOutput.berth.stop` to decide whether to stop the run.
 New stop instructions set the field to true.
 An unavailable working directory gives a separate notice.
@@ -1066,7 +1071,7 @@ During deletion, gix reads `packed-refs` before it acquires the lock and can ove
 | --- | --- |
 | `MUTATING_VERB_CONTENTION_TOLERANCE` | 60 s before exit 6 |
 | `FINISHED_HISTORY_RETENTION` | 24 h, with live dependencies and open-alert evidence retained |
-| `SAVED_STATE_EDIT_WAIT` | 20 s in total for the directory lock and the journal lock before an edit hook refuses the edit. The harness ends an edit hook after 25 s |
+| `SAVED_STATE_HOOK_WAIT` | 20 s in total for the directory lock and the journal lock before an edit hook refuses the edit, and before a Bash hook with a new record ends. Codex ends an edit hook after 30 s, and its Bash hook ends `cargo-berth` after 25 s. Claude Code ends a hook after 600 s. An edit hook that reaches the limit of its harness does not stop the edit |
 | `COMPACTION_PUBLICATION_LOCK_WAIT` | 250 ms for the mutation lock after a verified rewrite |
 | `COMPACTION_PUBLICATION_RETRY_INTERVAL` | 10 minutes after a rewrite that was not published |
 | `HISTORY_COMPACTION_CHECK_INTERVAL` | 60 s between maintenance checks. A check rewrites only when it frees at least the compaction threshold |

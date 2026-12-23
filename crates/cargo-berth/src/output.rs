@@ -4469,7 +4469,7 @@ impl OutputEnvelope {
     /// Render everything a drift response states except its incursions, when no board can be read.
     pub(crate) fn post_tool_use_rendering_without_live_board(&self) -> PostToolUseRendering {
         let OutputFacts::Drift(DriftOutcome::Checked(report)) = &self.payload.facts else {
-            return PostToolUseRendering::NoFeedback;
+            return self.with_maintenance_rendering(PostToolUseRendering::NoFeedback);
         };
         self.with_maintenance_rendering(
             self.drift_effects_rendering(report, IncursionStatements::LeftToNextCall),

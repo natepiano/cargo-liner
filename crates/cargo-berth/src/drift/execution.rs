@@ -73,6 +73,7 @@ use crate::output::CommandVerb;
 use crate::output::EngineAnswerOccasion;
 use crate::output::OutputEnvelope;
 use crate::reconcile;
+use crate::reconcile::ObservedReservationsStatus;
 use crate::reconcile::ReconcileError;
 use crate::reconcile::ReconciledDriftPreflight;
 use crate::reconcile::ReconciledJournalSnapshot;
@@ -289,8 +290,8 @@ struct PreLockReservations {
     /// The initial reservation set with `containment` applied.
     reservations: RetainedReservationSet,
     containment:  ActingHeadContainment,
-    /// The replay position of `reservations`, or `None` if reconciliation replaced the set.
-    position:     Option<ReplayPosition>,
+    /// The status of `reservations` after the reconciliation.
+    status:       ObservedReservationsStatus,
 }
 
 impl PreLockReservations {
@@ -303,7 +304,9 @@ impl PreLockReservations {
         position: ReplayPosition,
         replayed: &RetainedReservationSet,
     ) -> Cow<'_, RetainedReservationSet> {
-        if self.position == Some(position) && self.reservations.shares_history_with(replayed) {
+        if self.status == ObservedReservationsStatus::CurrentAt(position)
+            && self.reservations.shares_history_with(replayed)
+        {
             Cow::Borrowed(&self.reservations)
         } else {
             Cow::Owned(
@@ -816,6 +819,7 @@ fn execute_inner(
             PostWriteFirstTouchRequirement::Required
         )
     {
+        ledger.discard_retained_replay();
         let report =
             claim_unassigned_changes(&observation, recovery_command_line, capacity_recovery)?;
         finish_drift_fingerprint(repository, &report, &cache_path, &observation);
@@ -877,6 +881,7 @@ fn execute_inner(
             PostWriteFirstTouchRequirement::Required
         )
     {
+        ledger.discard_retained_replay();
         let attribution =
             claim_post_write_paths(&observation, recovery_command_line, capacity_recovery)?;
         report.path_attribution = attribution.outcome;
@@ -954,7 +959,7 @@ fn prepare_pre_lock_reservations(
     repository: &crate::git::RepositorySnapshot,
     resolved_edit_authorization: ResolvedEditAuthorization,
 ) -> PreLockReservations {
-    let position = journal_snapshot.shared_position(&reservations);
+    let status = journal_snapshot.observed_reservations(&reservations);
     let containment = match prepared {
         DriftContainment::FromBash(observed) => observed,
         DriftContainment::Required => ActingHeadContainment::observe_for_actor(
@@ -967,7 +972,7 @@ fn prepare_pre_lock_reservations(
         reservations: Arc::unwrap_or_clone(reservations)
             .with_acting_head_containment(containment.clone()),
         containment,
-        position,
+        status,
     }
 }
 
@@ -1526,6 +1531,7 @@ mod tests {
     use crate::ledger::WorktreeContext;
     use crate::output::OutputEnvelope;
     use crate::reconcile;
+    use crate::reconcile::ObservedReservationsStatus;
     use crate::reconcile::ReconciledDriftPreflight;
     use crate::scope::DeclaredReservationScopeSetError;
     use crate::verb::claim::ClaimCapacityRecovery;
@@ -1868,11 +1874,13 @@ mod tests {
             panic!("drift should observe the change");
         };
         assert!(
-            preflight
-                .report
-                .journal_snapshot
-                .shared_position(&observed.initial_reservations)
-                .is_some(),
+            matches!(
+                preflight
+                    .report
+                    .journal_snapshot
+                    .observed_reservations(&observed.initial_reservations),
+                ObservedReservationsStatus::CurrentAt(_)
+            ),
             "the report should share the observed reservation set"
         );
         append_file_claim(

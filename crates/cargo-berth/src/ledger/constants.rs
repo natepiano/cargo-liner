@@ -15,6 +15,8 @@ pub(super) const LOCK_FILE_NAME: &str = "mutation.lock";
 pub(super) const PROJECTION_FILE_NAME: &str = "reservations.json";
 pub(super) const PROJECTION_TEMPORARY_FILE_NAME: &str = "reservations.json.tmp";
 pub(super) const REPLAY_CHECKPOINT_FILE_NAME: &str = "replay-checkpoint.json";
+/// An empty file that exists while the last store of the replay checkpoint is a failed one.
+pub(super) const REPLAY_CHECKPOINT_STORE_FAILURE_FILE_NAME: &str = "replay-checkpoint-store-failed";
 pub(super) const REPO_INSTANCE_ID_FILE_NAME: &str = "repo-instance-id";
 pub(crate) const WORKTREE_ID_FILE_NAME: &str = "cargo-berth-worktree-id";
 
@@ -100,11 +102,13 @@ pub(crate) const MUTATING_VERB_CONTENTION_TOLERANCE: Duration = Duration::from_s
 /// Each lock attempt appends one line to the sibling file with the `.acquisitions` extension.
 pub(super) const MUTATION_LOCK_READY_PATH_ENVIRONMENT: &str =
     "CARGO_BERTH_TEST_MUTATION_LOCK_READY_PATH";
-/// How long after its start an edit hook can wait while another process replays the journal from
-/// its start. The edit hook then refuses the edit.
+/// How long after its start a hook can wait while another process replays the journal from its
+/// start. The edit hook then refuses the edit. The Bash hook waits only after its first record.
 ///
-/// The harness ends an edit hook after 25 s, so the hook must answer before that limit.
-pub(super) const SAVED_STATE_EDIT_WAIT: Duration = Duration::from_secs(20);
+/// Codex ends an edit hook after 30 s, and its Bash hook ends this program after 25 s. Claude Code
+/// ends a hook after 600 s. When an edit hook reaches the limit of its harness, the harness makes
+/// the edit, so the hook must answer before that limit.
+pub(super) const SAVED_STATE_HOOK_WAIT: Duration = Duration::from_secs(20);
 
 // process context
 /// Claude Code sets this to its own session id in every command a session runs.
@@ -140,9 +144,9 @@ pub(crate) const GATE_DEADLINE_ENVIRONMENT: &str = "CARGO_BERTH_TEST_GATE_DEADLI
 /// Test-only milliseconds that can shorten mutation lock contention in debug builds.
 pub(super) const MUTATION_LOCK_CONTENTION_TOLERANCE_ENVIRONMENT: &str =
     "CARGO_BERTH_TEST_LOCK_CONTENTION_TOLERANCE_MS";
-/// Test-only milliseconds that can shorten [`SAVED_STATE_EDIT_WAIT`] in debug builds.
-pub(super) const SAVED_STATE_EDIT_WAIT_ENVIRONMENT: &str =
-    "CARGO_BERTH_TEST_SAVED_STATE_EDIT_WAIT_MS";
+/// Test-only milliseconds that can shorten [`SAVED_STATE_HOOK_WAIT`] in debug builds.
+pub(super) const SAVED_STATE_HOOK_WAIT_ENVIRONMENT: &str =
+    "CARGO_BERTH_TEST_SAVED_STATE_HOOK_WAIT_MS";
 
 // wire format
 /// The schema version written by new projection caches.

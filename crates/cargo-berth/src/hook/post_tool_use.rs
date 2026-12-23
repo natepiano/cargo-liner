@@ -15,6 +15,10 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::bash_observation;
+use super::constants::UNFINISHED_CHECK_DETAIL;
+use super::constants::UNFINISHED_CHECK_SUMMARY;
+use super::constants::UNSAVED_STATE_DETAIL;
+use super::constants::UNSAVED_STATE_SUMMARY;
 use super::context_notice;
 use super::context_notice::HarnessContinuationStatement;
 use super::process_binding::HarnessSessionIdentityAvailability;
@@ -34,6 +38,7 @@ use crate::drift::PostCommitWideningSelection;
 use crate::exit::BerthExit;
 use crate::ledger;
 use crate::ledger::Ledger;
+use crate::ledger::LedgerError;
 use crate::ledger::WorktreeContext;
 use crate::ledger::engine;
 use crate::ledger::engine::HookPreparation;
@@ -117,8 +122,8 @@ enum PostToolUseObservationError {
 enum PostToolUseAnswer {
     /// The engine considered this Bash call and has nothing to report.
     Silent,
-    /// This hook did not get a lock that it needs, so it has no complete answer. It records nothing
-    /// as checked, and the hook of the next Bash call checks again.
+    /// This hook did not get a lock that it needs, and it appended no journal record. It records
+    /// nothing as checked, and the hook of the next Bash call checks again.
     Unchecked,
     /// The engine states this summary and detail for the user to read.
     Stated {
@@ -200,7 +205,7 @@ impl ObservedBashCall {
         foreign_held_files: &mut ForeignHeldFiles,
     ) -> Result<PostToolUseAnswer, PostToolUseObservationError> {
         let reader = self.enter_current_process()?;
-        Ledger::skip_hook_waits();
+        Ledger::limit_bash_hook_waits();
         // The note names the program and the journal, so it stands without a usable saved state.
         let observed_state = ObservedState::read(&reader);
         if observed_state
@@ -211,7 +216,7 @@ impl ObservedBashCall {
             return Ok(PostToolUseAnswer::Silent);
         }
         if matches!(prepare_ledger(), HookPreparation::Stopped) {
-            return Ok(PostToolUseAnswer::Unchecked);
+            return Ok(PostToolUseAnswer::Silent.after_stop());
         }
         let request = DriftRequest {
             comparison:  DriftComparisonChoice::CheapDelta,
@@ -228,14 +233,20 @@ impl ObservedBashCall {
         if Ledger::has_stopped_hook() {
             discard_current_baseline();
             let rendering = output.post_tool_use_rendering_without_live_board();
-            let answer = PostToolUseAnswer::from_rendering(rendering).told_once_to(&reader);
-            return Ok(match answer {
-                PostToolUseAnswer::Silent => PostToolUseAnswer::Unchecked,
-                answer => answer,
-            });
+            return Ok(PostToolUseAnswer::from_rendering(rendering)
+                .told_once_to(&reader)
+                .after_stop());
         }
-        let repeats = stated.repeats_after(output.drift_check_end());
+        let drift_check_end = output.drift_check_end();
+        let repeats = stated.repeats_after(drift_check_end);
         let answer = stated.told_once_to(&reader);
+        // Drift appended a record, and then another process held the mutation lock.
+        if matches!(drift_check_end, DriftCheckEnd::NotCompleted)
+            && matches!(answer, PostToolUseAnswer::Silent)
+            && Ledger::hook_has_recorded()
+        {
+            return Ok(PostToolUseAnswer::unfinished_check());
+        }
         if repeats
             && matches!(answer, PostToolUseAnswer::Silent)
             && matches!(foreign_held_files, ForeignHeldFiles::Unclaimed)
@@ -291,6 +302,46 @@ impl PostToolUseAnswer {
                 effect,
             },
             PostToolUseRendering::FeedbackDecidedByLiveIncursionState => Self::unverifiable(),
+        }
+    }
+
+    /// The answer of a hook that stopped at a lock, where `self` is what it can state.
+    ///
+    /// The reader must know about a check that did not finish after a record, and about a saved
+    /// state whose last store failed. Each other stop ends soon, so it has no text.
+    fn after_stop(self) -> Self {
+        match self {
+            Self::Stated {
+                summary,
+                detail,
+                effect,
+            } if Ledger::hook_has_recorded() => Self::Stated {
+                summary,
+                detail: format!("{detail}\n{UNFINISHED_CHECK_SUMMARY} {UNFINISHED_CHECK_DETAIL}"),
+                effect,
+            },
+            Self::Silent if Ledger::hook_has_recorded() => Self::unfinished_check(),
+            Self::Silent
+                if current_worktree().is_ok_and(|worktree_context| {
+                    Ledger::checkpoint_store_failed(&worktree_context)
+                }) =>
+            {
+                Self::notice(UNSAVED_STATE_SUMMARY, UNSAVED_STATE_DETAIL)
+            },
+            Self::Silent => Self::Unchecked,
+            Self::Stated { .. } | Self::Unchecked => self,
+        }
+    }
+
+    fn unfinished_check() -> Self {
+        Self::notice(UNFINISHED_CHECK_SUMMARY, UNFINISHED_CHECK_DETAIL)
+    }
+
+    fn notice(summary: &str, detail: &str) -> Self {
+        Self::Stated {
+            summary: summary.to_owned(),
+            detail:  detail.to_owned(),
+            effect:  FeedbackEffect::Notice,
         }
     }
 
@@ -398,11 +449,13 @@ fn read_observed_bash_call() -> Result<BashLaunch, PostToolUseObservationError> 
 ///
 /// `drift::execute` reports a directory that has no repository.
 fn prepare_ledger() -> HookPreparation {
-    ledger::current_directory()
-        .and_then(|directory| WorktreeContext::discover(&directory))
-        .map_or(HookPreparation::Ready, |context| {
-            engine::prepare_for_hook(&context)
-        })
+    current_worktree().map_or(HookPreparation::Ready, |context| {
+        engine::prepare_for_hook(&context)
+    })
+}
+
+fn current_worktree() -> Result<WorktreeContext, LedgerError> {
+    WorktreeContext::discover(&ledger::current_directory()?)
 }
 
 /// Make the next Bash call compare each file again.

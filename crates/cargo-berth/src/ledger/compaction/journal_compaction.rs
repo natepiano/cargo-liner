@@ -40,6 +40,7 @@ use crate::ledger::lock::MutationLockError;
 use crate::ledger::preparation;
 use crate::ledger::projection::Projection;
 use crate::ledger::projection::ProjectionError;
+use crate::ledger::replay_checkpoint;
 use crate::ledger::replay_checkpoint::ReplayCheckpoint;
 use crate::reservation::ReservationReplayError;
 use crate::session;
@@ -499,12 +500,12 @@ impl Ledger {
         at_boundary: &mut impl FnMut(PublicationBoundary),
     ) -> Result<(), JournalCompactionError> {
         if prepared.checkpoint_path.is_file() {
-            fs::rename(&prepared.checkpoint_path, &self.paths.replay_checkpoint).map_err(
-                LedgerError::io_at(
-                    "publish the compacted replay checkpoint",
-                    &self.paths.replay_checkpoint,
-                ),
-            )?;
+            let publication = fs::rename(&prepared.checkpoint_path, &self.paths.replay_checkpoint);
+            replay_checkpoint::mark_store_result(&self.paths.replay_checkpoint, &publication);
+            publication.map_err(LedgerError::io_at(
+                "publish the compacted replay checkpoint",
+                &self.paths.replay_checkpoint,
+            ))?;
         }
         at_boundary(PublicationBoundary::BeforeProjection);
         Projection::from_replay(repo_instance_id, &prepared.replay)
@@ -682,6 +683,7 @@ mod tests {
     use std::collections::BTreeSet;
     use std::error::Error;
     use std::fs;
+    use std::fs::File;
     use std::io::Write;
     use std::num::TryFromIntError;
     use std::ops::RangeInclusive;
@@ -720,6 +722,7 @@ mod tests {
     use crate::ledger::compaction::fixtures::CompactionFixture;
     use crate::ledger::compaction::fixtures::empty_extent;
     use crate::ledger::compaction::maintenance;
+    use crate::ledger::constants::REPLAY_CHECKPOINT_STORE_FAILURE_FILE_NAME;
     use crate::ledger::journal;
     use crate::ledger::journal::Journal;
     use crate::ledger::journal::JournalEvent;
@@ -1520,6 +1523,12 @@ mod tests {
             MUTATING_VERB_CONTENTION_TOLERANCE,
         )?;
         assert!(prepared.include_committed_tail(&fixture.ledger.paths.journal)?);
+        let failure_marker = fixture
+            .ledger
+            .paths
+            .directory
+            .join(REPLAY_CHECKPOINT_STORE_FAILURE_FILE_NAME);
+        File::create(&failure_marker)?;
         fixture.ledger.publish_compacted(
             &prepared,
             OriginalJournalLock::acquire(&fixture.ledger.paths.journal)?,
@@ -1527,6 +1536,7 @@ mod tests {
             &mut |_| {},
         )?;
         drop(lock);
+        assert!(!failure_marker.exists());
         let survivors = journal::complete_record_events(&fixture.journal()?)?
             .into_iter()
             .map(|event| event.event_id)
