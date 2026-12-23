@@ -31,6 +31,7 @@ When drift has changes to classify, the list uses the containment of the complet
 Drift and this list compare only the holders whose protection touches a file of the comparison: a dirty file, a committed file of a reservation of this worktree, or a file that the last call changed (`ActingHeadContainment::observe_for_drift`).
 A holder that is not compared keeps its complete protection. That protection touches none of these files, so it can add no alert and no refusal.
 One answer improves: when Git cannot compare a holder that touches none of these files, the hook still gives `foreign_held_files`. Before, the failure made the list incomplete, and the hook left it out.
+One record differs: `bind_widened_scopes` reads all scopes of the own reservation. A holder that is not compared can overlap a scope that the reservation already has, so the `widen` record can have `existing_answers_cover_every_overlap` where it had `no_conflict`. Only the added scopes decide a refusal, so no permission changes.
 When a checkout has one such holder, all holders of that checkout are compared, because they share one extent.
 Drift computes containment separately from the initial reservations.
 Both checks share the Git cache in `RepositorySnapshot`.
