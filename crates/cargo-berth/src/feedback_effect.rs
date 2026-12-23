@@ -55,6 +55,9 @@ impl FeedbackLines {
         self.stop_lines.push(line);
     }
 
+    /// Keep the cause of a stop line that the reader already received.
+    pub(crate) fn told_stop(&mut self, cause: StopCause) { self.stop_causes.insert(cause); }
+
     /// State one line that lets the run continue.
     pub(crate) fn notice(&mut self, line: String) { self.notice_lines.push(line); }
 

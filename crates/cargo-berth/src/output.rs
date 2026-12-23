@@ -4748,7 +4748,9 @@ impl OutputEnvelope {
                                 commit_context,
                             )
                         };
-                        if !is_told_without_commits(told_lines, &block("")) {
+                        if is_told_without_commits(told_lines, &block("")) {
+                            lines.told_stop(StopCause::Incursion);
+                        } else {
                             lines.stop(
                                 StopCause::Incursion,
                                 block(&render_incursion_commits(commits)),
