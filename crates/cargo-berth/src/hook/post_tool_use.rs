@@ -19,15 +19,19 @@ use super::context_notice::HarnessContinuationStatement;
 use super::process_binding::HarnessSessionIdentityAvailability;
 use super::process_binding::HookWorkingDirectorySelection;
 use super::process_binding::HookWorkingDirectoryUnavailable;
+use super::quiet_answer::ObservedState;
 use super::told_record::HookReader;
 use super::told_record::UntoldDetail;
 use crate::cli::CliOutputFormat;
 use crate::coordination_identity::RecoveryCommandLine;
+use crate::drift;
 use crate::drift::DriftComparisonChoice;
 use crate::drift::DriftRequest;
 use crate::drift::DriftReservationSelection;
+use crate::drift::ForeignHeldFiles;
 use crate::drift::PostCommitWideningSelection;
 use crate::exit::BerthExit;
+use crate::output::DriftCheckEnd;
 use crate::output::EngineAnswerOccasion;
 use crate::output::FeedbackEffect;
 use crate::output::OutputEnvelope;
@@ -36,7 +40,6 @@ use crate::presentation;
 use crate::verb::board;
 use crate::verb::board::BoardDisplayOutcome;
 use crate::verb::board::BoardOutputSelection;
-use crate::verb::drift;
 
 const HOOK_EVENT_NAME: &str = "PostToolUse";
 const INVALID_PAYLOAD_SUMMARY: &str = "cargo-berth rejected an invalid PostToolUse payload.";
@@ -183,15 +186,37 @@ impl ObservedBashCall {
     }
 
     /// A completed foreground call delegates observation and Git settlement to drift.
-    fn answer(self) -> Result<PostToolUseAnswer, PostToolUseObservationError> {
+    fn answer(
+        self,
+        foreign_held_files: &mut ForeignHeldFiles,
+    ) -> Result<PostToolUseAnswer, PostToolUseObservationError> {
         let reader = self.enter_current_process()?;
+        let observed_state = ObservedState::read(&reader);
+        if observed_state
+            .as_ref()
+            .is_some_and(ObservedState::has_quiet_answer)
+        {
+            *foreign_held_files = ForeignHeldFiles::Unclaimed;
+            return Ok(PostToolUseAnswer::Silent);
+        }
         let request = DriftRequest {
             comparison:  DriftComparisonChoice::CheapDelta,
             reservation: DriftReservationSelection::EveryActiveForPostCommit {
                 widening: PostCommitWideningSelection::SoleRunCandidate,
             },
         };
-        Ok(answer_for(&drift::execute(request, &drift_recovery())).told_once_to(&reader))
+        let output = drift::execute(request, &drift_recovery(), foreign_held_files);
+        let stated = answer_for(&output);
+        let repeats = stated.repeats_after(output.drift_check_end());
+        let answer = stated.told_once_to(&reader);
+        if repeats
+            && matches!(answer, PostToolUseAnswer::Silent)
+            && matches!(foreign_held_files, ForeignHeldFiles::Unclaimed)
+            && let Some(observed_state) = observed_state
+        {
+            observed_state.remember_quiet_answer();
+        }
+        Ok(answer)
     }
 }
 
@@ -251,6 +276,25 @@ impl PostToolUseAnswer {
         }
     }
 
+    /// Whether a new check of the same state would state the same answer again.
+    ///
+    /// A silent [`DriftCheckEnd::Completed`] repeats. A [`DriftCheckEnd::WorktreeMismatch`]
+    /// also repeats, because the complete check fails in the same way and protects nothing. Every
+    /// other failure can end by itself, and a stop or an alert must not become quiet.
+    const fn repeats_after(&self, drift_check_end: DriftCheckEnd) -> bool {
+        matches!(
+            (drift_check_end, self),
+            (DriftCheckEnd::Completed, Self::Silent)
+                | (
+                    DriftCheckEnd::WorktreeMismatch,
+                    Self::Stated {
+                        effect: FeedbackEffect::Notice,
+                        ..
+                    },
+                )
+        )
+    }
+
     /// Keep only the lines `reader` has not been told, and nothing when every line was told.
     ///
     /// The summary stays as the engine stated it, so the user still reads the whole state.
@@ -272,9 +316,9 @@ impl PostToolUseAnswer {
         }
     }
 
-    fn publish(&self) {
+    fn publish(&self, foreign_held_files: &ForeignHeldFiles) {
         match self {
-            Self::Silent => {},
+            Self::Silent => context_notice::write_quiet_answer(HOOK_EVENT_NAME, foreign_held_files),
             Self::Stated {
                 summary,
                 detail,
@@ -282,7 +326,7 @@ impl PostToolUseAnswer {
             } => {
                 context_notice::write_context_notice(
                     HOOK_EVENT_NAME,
-                    &HarnessContinuationStatement::Stated(*effect),
+                    &HarnessContinuationStatement::Stated(*effect, foreign_held_files),
                     summary,
                     detail,
                 );
@@ -298,14 +342,15 @@ impl PostToolUseAnswer {
 /// response object alone. A drift answer states each line once to each reader; a payload this
 /// verb cannot read has no reader to record against, so its refusal is always stated.
 pub(crate) fn execute() -> ExitCode {
-    let answer = match read_observed_bash_call().and_then(|launch| match launch {
-        BashLaunch::Foreground(call) => call.answer(),
-        BashLaunch::Background => Ok(PostToolUseAnswer::Silent),
-    }) {
-        Ok(answer) => answer,
-        Err(post_tool_use_observation_error) => post_tool_use_observation_error.answer(),
+    let mut foreign_held_files = ForeignHeldFiles::Unavailable;
+    let answer = match read_observed_bash_call() {
+        Ok(BashLaunch::Background) => return ExitCode::SUCCESS,
+        Ok(BashLaunch::Foreground(call)) => call
+            .answer(&mut foreign_held_files)
+            .unwrap_or_else(|error| error.answer()),
+        Err(error) => error.answer(),
     };
-    answer.publish();
+    answer.publish(&foreign_held_files);
     ExitCode::SUCCESS
 }
 
@@ -373,11 +418,44 @@ fn drift_recovery() -> RecoveryCommandLine {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::BashLaunch;
     use super::ObservedBashCall;
+    use super::PostToolUseAnswer;
     use super::PostToolUseObservationError;
+    use crate::drift::DriftNotCheckedReason;
+    use crate::drift::DriftOutcome;
     use crate::hook::process_binding::HookWorkingDirectorySelection;
+    use crate::ledger::LedgerTransactionError;
+    use crate::output::CommandVerb;
+    use crate::output::DriftCheckEnd;
+    use crate::output::OutputEnvelope;
     use crate::session::HarnessSessionId;
+
+    #[test]
+    fn a_silent_check_that_git_stopped_is_not_a_completed_check() {
+        let output = OutputEnvelope::drift(DriftOutcome::NotChecked {
+            not_checked: DriftNotCheckedReason::GitOperationInProgress,
+        });
+
+        assert!(matches!(
+            super::answer_for(&output),
+            PostToolUseAnswer::Silent
+        ));
+        assert_eq!(output.drift_check_end(), DriftCheckEnd::NotCompleted);
+    }
+
+    /// After a Bash call, the hook shows no text for this failure.
+    #[test]
+    fn a_lock_timeout_is_not_a_completed_check() {
+        let output = OutputEnvelope::transaction_error(
+            CommandVerb::Drift,
+            &LedgerTransactionError::LockContention(PathBuf::from("mutation.lock")),
+        );
+
+        assert_eq!(output.drift_check_end(), DriftCheckEnd::NotCompleted);
+    }
 
     #[test]
     fn multibyte_harness_session_id_uses_character_limit() {

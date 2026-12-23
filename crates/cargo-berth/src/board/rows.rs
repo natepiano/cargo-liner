@@ -33,6 +33,7 @@ use crate::edge::EdgeReadiness;
 use crate::edge::IntegrationConstraintProjection;
 use crate::edge::IntegrationDeferralStatus;
 use crate::edge::JudgedTargetTip;
+use crate::edge::OrderingGraph;
 use crate::edge::OrderingReason;
 use crate::edge::RepositoryReservationEvidence;
 use crate::edge::RepositorySnapshot;
@@ -661,10 +662,11 @@ impl BoardModel {
         };
         let events = report.journal_snapshot.coordination_events();
         let reservations = report.journal_snapshot.reservations();
-        if report.constraints.generation != position.generation {
+        let constraints = integration_constraints(report)?;
+        if constraints.generation != position.generation {
             return Err(BoardError::MismatchedProjectionGeneration {
                 replay:      position.generation,
-                constraints: report.constraints.generation,
+                constraints: constraints.generation,
             });
         }
         let observed_at = RecordedAt::now();
@@ -679,13 +681,13 @@ impl BoardModel {
             ),
         )?;
         let BoardCoordinationProjection { ordering, answers } =
-            BoardCoordinationProjection::from_report(report)?;
+            BoardCoordinationProjection::from_constraints(report, &constraints)?;
         let DeclaredOrderingConstraints {
             holds,
             settled,
             constrained_reservations,
         } = ordering;
-        let unresolved_overlaps = unresolved_overlaps(&report.constraints)?;
+        let unresolved_overlaps = unresolved_overlaps(&constraints)?;
         let PlacedReservationSections {
             ready_now,
             waiting,
@@ -714,12 +716,12 @@ impl BoardModel {
         let targets = board_targets(reservations, &report.repository_snapshot);
         let git_cost = alerts::board_git_cost(
             reservations,
-            &report.constraints,
+            &constraints,
             &report.repository_snapshot,
             ahead_behind_computations,
             &report.git_cost,
         );
-        let integration_order = if report.constraints.ordering_constraints.is_empty() {
+        let integration_order = if constraints.ordering_constraints.is_empty() {
             IntegrationOrderDeclaration::Undeclared
         } else {
             IntegrationOrderDeclaration::ConstraintsRecorded
@@ -810,6 +812,25 @@ impl<Entry> BoardSection<Entry> {
     }
 }
 
+/// Derive the edge and answer state from the locked replay of the report.
+///
+/// Only the board reads this state, so reconciliation does not calculate it for other callers.
+fn integration_constraints(
+    report: &ReconciliationReport,
+) -> Result<IntegrationConstraintProjection, BoardError> {
+    let journal_snapshot = &report.journal_snapshot;
+    let reservations = journal_snapshot.reservations();
+    let ordering_graph = OrderingGraph::replay(
+        journal_snapshot.coordination_events(),
+        reservations.checkpoint(),
+    )?;
+    Ok(ordering_graph.integration_constraints(
+        reservations,
+        &report.repository_snapshot,
+        journal_snapshot.generation(),
+    )?)
+}
+
 /// The shared edge and live-answer derivation for complete and selected board reports.
 pub(super) struct BoardCoordinationProjection {
     ordering: DeclaredOrderingConstraints,
@@ -818,6 +839,13 @@ pub(super) struct BoardCoordinationProjection {
 
 impl BoardCoordinationProjection {
     pub(super) fn from_report(report: &ReconciliationReport) -> Result<Self, BoardError> {
+        Self::from_constraints(report, &integration_constraints(report)?)
+    }
+
+    fn from_constraints(
+        report: &ReconciliationReport,
+        constraints: &IntegrationConstraintProjection,
+    ) -> Result<Self, BoardError> {
         let active_ids = report
             .journal_snapshot
             .reservations()
@@ -828,10 +856,10 @@ impl BoardCoordinationProjection {
             .map(Reservation::id)
             .collect();
         Ok(Self {
-            ordering: declared_ordering_constraints(&report.constraints, &active_ids),
+            ordering: declared_ordering_constraints(constraints, &active_ids),
             answers:  answers::board_overlap_answers(
                 report.journal_snapshot.coordination_events(),
-                &report.constraints,
+                constraints,
                 &active_ids,
             )?,
         })

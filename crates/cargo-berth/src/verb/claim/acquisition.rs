@@ -113,6 +113,8 @@ use crate::scope::PathCase;
 use crate::session;
 use crate::session::FirstTouchSessionReservationMapping;
 use crate::session::HarnessSessionIdentity;
+use crate::session::PreparedSessionMappingPublication;
+use crate::session::PreparedSessionSelection;
 use crate::session::SessionIdentityMappingPublication;
 use crate::session::SessionReservationIdentity;
 use crate::verb::refusal;
@@ -1487,6 +1489,22 @@ fn record_first_touch_default_answer(
     })
 }
 
+/// The ledger lock protects the explicit choice until the check publishes it.
+fn publish_explicit_check(
+    worktree: &WorktreeContext,
+    run: CoordinationRunId,
+    id: ReservationId,
+) -> SessionIdentityMappingPublication {
+    let directory = worktree.ledger_directory();
+    match session::PreparedSessionSelection::prepare(&directory, run, id) {
+        PreparedSessionSelection::Current(PreparedSessionMappingPublication::Ready { .. }) => {
+            publish_selected_reservation(worktree, run, id)
+        },
+        PreparedSessionSelection::Current(publication)
+        | PreparedSessionSelection::Change { publication, .. } => publication.publish(&directory),
+    }
+}
+
 fn first_touch_execution_from_outcome(
     outcome: LedgerCommittedActionOutcome<
         FirstTouchClaimRejection,
@@ -1504,12 +1522,24 @@ fn first_touch_execution_from_outcome(
         | LedgerCommittedActionOutcome::AlreadySatisfied {
             output,
             session_mapping_publication,
-        } => Ok(first_touch_acquired_execution(
-            output,
-            coordination_run_id,
-            publish_coordination_run_marker(worktree_context, coordination_run_id),
-            reservation_selection.reported_session_mapping_publication(session_mapping_publication),
-        )),
+        } => {
+            let publication = if let CheckReservationSelection::Explicit(id) = reservation_selection
+            {
+                session_mapping_publication.merge(publish_explicit_check(
+                    worktree_context,
+                    coordination_run_id,
+                    id,
+                ))
+            } else {
+                session_mapping_publication
+            };
+            Ok(first_touch_acquired_execution(
+                output,
+                coordination_run_id,
+                publish_coordination_run_marker(worktree_context, coordination_run_id),
+                reservation_selection.reported_session_mapping_publication(publication),
+            ))
+        },
         LedgerCommittedActionOutcome::Rejected(FirstTouchClaimRejection::AlreadyHeld {
             acquisition: output,
             session_mapping,

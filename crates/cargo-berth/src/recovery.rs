@@ -1336,7 +1336,7 @@ impl RecoveryRejection {
                 "Cannot rehome reservation {reservation} because old holder identity {holder} is still live. Run `git worktree list` to find its current worktree."
             ),
             Self::OldHolderUnverifiable { holder, blockers } => format!(
-                "Cannot rehome reservation {reservation} because cargo-berth could not verify holder identity {holder}. {blockers}"
+                "Cannot rehome reservation {reservation} because cargo-berth could not verify holder identity {holder}. {blockers} Repair the worktree registration. Run `git worktree list` to verify it."
             ),
             Self::Registry(error) => {
                 format!(
@@ -1490,7 +1490,7 @@ mod tests {
                             .to_owned(),
                 },
                 format!(
-                    "Cannot rehome reservation {reservation} because cargo-berth could not verify holder identity {holder}. /git/worktrees/a (worktree /a): cannot read the cargo-berth identity."
+                    "Cannot rehome reservation {reservation} because cargo-berth could not verify holder identity {holder}. /git/worktrees/a (worktree /a): cannot read the cargo-berth identity. Repair the worktree registration. Run `git worktree list` to verify it."
                 ),
             ),
             (

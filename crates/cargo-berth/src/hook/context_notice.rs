@@ -8,16 +8,18 @@ use std::io::Write;
 
 use serde::Serialize;
 
+use crate::drift::ForeignHeldFiles;
+use crate::ids::ReservationScopePath;
 use crate::output::FeedbackEffect;
 use crate::presentation::RenderedOutputBlock;
 
 /// Whether one hook event's response object states that the harness continues.
-pub(super) enum HarnessContinuationStatement {
+pub(super) enum HarnessContinuationStatement<'notice> {
     /// The event can stop the harness, so its response says outright that it does not.
     ///
     /// The response also states in `berth.stop` whether its feedback tells the run to stop,
     /// so a front end that can stop a run reads a field instead of matching the prose.
-    Stated(FeedbackEffect),
+    Stated(FeedbackEffect, &'notice ForeignHeldFiles),
     /// The event can stop nothing, so its response omits a field whose only value is
     /// the default the harness already applies.
     Omitted,
@@ -33,7 +35,8 @@ pub(super) enum HarnessContinuationStatement {
 struct HookContextNotice<'notice> {
     #[serde(rename = "continue", skip_serializing_if = "Option::is_none")]
     harness_continues:    Option<bool>,
-    system_message:       &'notice str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    system_message:       Option<&'notice str>,
     hook_specific_output: HookContextNoticeDetail<'notice>,
 }
 
@@ -42,17 +45,33 @@ struct HookContextNotice<'notice> {
 #[serde(rename_all = "camelCase")]
 struct HookContextNoticeDetail<'notice> {
     hook_event_name:    &'static str,
-    additional_context: &'notice str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    berth:              Option<BerthVerdict>,
+    additional_context: Option<&'notice str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    berth:              Option<BerthVerdict<'notice>>,
 }
 
 /// The machine-readable verdict a front end reads to decide whether the run stops.
 ///
 /// The field is serde-only: [`FeedbackEffect`] is what callers name it by.
 #[derive(Serialize)]
-struct BerthVerdict {
-    stop: bool,
+struct BerthVerdict<'notice> {
+    stop:               bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    foreign_held_files: Option<&'notice [ReservationScopePath]>,
+}
+
+impl<'notice> BerthVerdict<'notice> {
+    fn new(effect: FeedbackEffect, foreign_held_files: &'notice ForeignHeldFiles) -> Self {
+        Self {
+            stop:               matches!(effect, FeedbackEffect::Stop),
+            foreign_held_files: match foreign_held_files {
+                ForeignHeldFiles::Unavailable => None,
+                ForeignHeldFiles::Unclaimed => Some(&[]),
+                ForeignHeldFiles::Checked(paths) => Some(paths),
+            },
+        }
+    }
 }
 
 /// Publish one hook response that states context to read and lets the harness continue.
@@ -62,30 +81,49 @@ struct BerthVerdict {
 /// the caller chooses.
 pub(super) fn write_context_notice(
     hook_event_name: &'static str,
-    continuation: &HarnessContinuationStatement,
+    continuation: &HarnessContinuationStatement<'_>,
     system_message: &str,
     additional_context: &str,
 ) {
-    let (harness_continues, berth) = match continuation {
-        HarnessContinuationStatement::Stated(effect) => (
-            Some(true),
-            Some(BerthVerdict {
-                stop: matches!(effect, FeedbackEffect::Stop),
-            }),
-        ),
-        HarnessContinuationStatement::Omitted => (None, None),
+    let berth = match continuation {
+        HarnessContinuationStatement::Stated(effect, foreign_held_files) => {
+            Some(BerthVerdict::new(*effect, foreign_held_files))
+        },
+        HarnessContinuationStatement::Omitted => None,
     };
-    let notice = HookContextNotice {
-        harness_continues,
-        system_message,
+    publish(&HookContextNotice {
+        harness_continues:    berth.as_ref().map(|_| true),
+        system_message:       Some(system_message),
         hook_specific_output: HookContextNoticeDetail {
             hook_event_name,
-            additional_context,
+            additional_context: Some(additional_context),
             berth,
         },
-    };
+    });
+}
+
+/// A completed Bash call with no new message still gives the front end a verdict.
+pub(super) fn write_quiet_answer(
+    hook_event_name: &'static str,
+    foreign_held_files: &ForeignHeldFiles,
+) {
+    publish(&HookContextNotice {
+        harness_continues:    Some(true),
+        system_message:       None,
+        hook_specific_output: HookContextNoticeDetail {
+            hook_event_name,
+            additional_context: None,
+            berth: Some(BerthVerdict::new(
+                FeedbackEffect::Notice,
+                foreign_held_files,
+            )),
+        },
+    });
+}
+
+fn publish(notice: &HookContextNotice<'_>) {
     let mut standard_output = std::io::stdout().lock();
-    if serde_json::to_writer(&mut standard_output, &notice).is_ok() {
+    if serde_json::to_writer(&mut standard_output, notice).is_ok() {
         std::mem::drop(standard_output.write_all(b"\n"));
     }
 }

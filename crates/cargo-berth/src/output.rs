@@ -434,6 +434,17 @@ pub(crate) enum FeedbackEffect {
     Notice,
 }
 
+/// How one drift check ended.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DriftCheckEnd {
+    /// The check compared each reservation that it had to compare.
+    Completed,
+    /// `session_worktree_mismatch` refused the check. The same state gives the same refusal.
+    WorktreeMismatch,
+    /// The check covered nothing for another reason, also when a hook shows no text.
+    NotCompleted,
+}
+
 /// Trusted rendering produced inside the installed `PostToolUse` engine process.
 pub(crate) enum PostToolUseRendering {
     /// The hook has no feedback to publish.
@@ -816,6 +827,16 @@ struct OutputPayload {
     /// Ownership findings that prevent a release checkpoint.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     checkpoint_ownership: Vec<CheckpointOwnershipFinding>,
+}
+
+/// Where the refusal explains how to recover a protected path.
+#[derive(Clone, Copy)]
+pub(crate) enum ProtectedPathAdvice {
+    PerPath,
+    OpenOwner,
+    Numbered,
+    /// The refusal text already names each path and its step.
+    Stated,
 }
 
 /// Evidence that prevents a release checkpoint.
@@ -1950,6 +1971,17 @@ fn ordering_refusal_presentation(message: &str) -> EnvelopePresentation {
 impl OutputEnvelope {
     /// Return the process exit status selected by the engine.
     pub(crate) const fn exit_code(&self) -> BerthExit { self.exit_code }
+
+    /// Return how the drift check of this response ended.
+    pub(crate) const fn drift_check_end(&self) -> DriftCheckEnd {
+        match self.payload.facts {
+            OutputFacts::Drift(DriftOutcome::Checked(_)) => DriftCheckEnd::Completed,
+            OutputFacts::CoordinationIdentity(
+                CoordinationIdentityRejection::SessionWorktreeMismatch(_),
+            ) => DriftCheckEnd::WorktreeMismatch,
+            _ => DriftCheckEnd::NotCompleted,
+        }
+    }
 
     /// Return the run that acquired coverage for a successful check.
     pub(crate) const fn checked_run(&self) -> Option<CoordinationRunId> {
@@ -3454,19 +3486,35 @@ impl OutputEnvelope {
     pub(crate) fn with_checkpoint_ownership(
         mut self,
         findings: Vec<CheckpointOwnershipFinding>,
+        advice: ProtectedPathAdvice,
+        instructions: &str,
     ) -> Self {
         for finding in &findings {
             if let CheckpointOwnershipFinding::Path(path) = finding
+                && !matches!(advice, ProtectedPathAdvice::Stated)
                 && !matches!(path.check, CheckpointOwnershipCheck::LaterClaimSuffix)
+                && (!matches!(advice, ProtectedPathAdvice::Numbered)
+                    || !matches!(
+                        path.check,
+                        CheckpointOwnershipCheck::ProtectedByOtherWork { .. }
+                    ))
             {
+                let action = match (advice, &path.check) {
+                    (
+                        ProtectedPathAdvice::OpenOwner,
+                        CheckpointOwnershipCheck::ProtectedByOtherWork { .. },
+                    ) => "with",
+                    _ => "before you run",
+                };
                 let _ = write!(
                     self.message,
-                    " For {:?}, review ownership before you run `{}`.",
+                    " For {:?}, review ownership {action} `{}`.",
                     path.path.as_str(),
                     path.command
                 );
             }
         }
+        self.message.push_str(instructions);
         self.payload.checkpoint_ownership = findings;
         self
     }
