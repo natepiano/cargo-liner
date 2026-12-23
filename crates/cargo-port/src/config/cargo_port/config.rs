@@ -318,6 +318,31 @@ mod tests {
         assert_default_config_subset(&cargo_port_config, 10);
     }
 
+    #[test]
+    fn table_config_rejects_invalid_normalized_values() {
+        let table = toml::from_str::<toml::Table>("[tui]\nmain_branch = \"\"\n").expect("table");
+
+        let err = CargoPortConfig::from_table(&table).expect_err("invalid branch");
+
+        assert!(err.contains("tui.main_branch must not be empty"));
+    }
+
+    #[test]
+    fn normalize_config_trims_main_and_other_primary_branches() {
+        let table = toml::from_str(
+            "[tui]\nmain_branch = \"  primary  \"\n\
+             other_primary_branches = [\"  main  \", \" \", \"release\"]",
+        )
+        .expect("table");
+        let normalized = CargoPortConfig::from_table(&table).expect("normalize config");
+
+        assert_eq!(normalized.tui.main_branch, "primary");
+        assert_eq!(
+            normalized.tui.other_primary_branches,
+            vec!["main".to_string(), "release".to_string()]
+        );
+    }
+
     /// An empty config file gets all defaults.
     #[test]
     fn empty_config_gets_defaults() {
