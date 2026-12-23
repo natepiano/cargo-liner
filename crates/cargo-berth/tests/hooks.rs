@@ -5776,6 +5776,92 @@ fn post_tool_use_rejects_a_payload_it_cannot_read() -> TestResult {
     Ok(())
 }
 
+/// What a session that opens in `reader` reads, or an empty text when the hook says nothing.
+fn session_start_text(reader: &Path) -> TestResult<String> {
+    let output = run_session_start(
+        reader,
+        &session_start_payload(reader, Some(BOARD_SESSION)),
+        &AmbientHarnessSession::Absent,
+    )?;
+    require_success(&output, "session start beside an open incursion")?;
+    if output.stdout.is_empty() {
+        return Ok(String::new());
+    }
+    Ok(hook_feedback(
+        &output,
+        HookResponseEvent::SessionStart,
+        "session start beside an open incursion",
+    )?
+    .additional_context)
+}
+
+#[test]
+fn session_start_stops_only_the_worktree_that_entered_the_held_path() -> TestResult {
+    let incursion = incursion_after_bash(1)?;
+    let incident = format!("incident {}", incursion.incidents[0].incident_id);
+    let path_holder = incursion
+        .repository
+        .path()
+        .join(".git/fixture-worktrees/holder-0");
+
+    let owner = session_start_text(&incursion.straying_root)?;
+    assert!(
+        owner.contains(&incident) && owner.contains("STOP"),
+        "the straying worktree should get the stop: {owner}"
+    );
+    for (reader, name) in [
+        (path_holder.as_path(), "the holder of the entered path"),
+        (
+            incursion.repository.path(),
+            "a worktree without a reservation",
+        ),
+    ] {
+        let text = session_start_text(reader)?;
+        assert!(
+            !text.contains("INCURSION") && !text.contains("STOP"),
+            "{name} should not read another worktree's incident: {text}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn session_start_states_an_incursion_without_a_readable_owner_as_a_notice() -> TestResult {
+    enum Owner {
+        Moved,
+        Removed,
+    }
+    for owner in [Owner::Moved, Owner::Removed] {
+        let incursion = incursion_after_bash(1)?;
+        let root = incursion.repository.path();
+        match owner {
+            Owner::Moved => fs::rename(
+                &incursion.straying_root,
+                root.join(".git/fixture-worktrees/moved"),
+            )?,
+            Owner::Removed => {
+                fs::remove_dir_all(&incursion.straying_root)?;
+                run_git(root, &["worktree", "prune", "--expire", "now"])?;
+            },
+        }
+
+        let text = session_start_text(root)?;
+
+        let reservation_id = &incursion.straying_reservation_id;
+        let incident_id = &incursion.incidents[0].incident_id;
+        assert!(
+            text.contains(&format!(
+                "incident {incident_id}. No readable worktree holds reservation {reservation_id}"
+            )) && text.contains(&format!(
+                "`cargo-berth resolve {reservation_id} --incursion {incident_id}`"
+            )),
+            "an incident without a readable owner should reach this session: {text}"
+        );
+        assert!(!text.contains("STOP"), "{text}");
+    }
+    Ok(())
+}
+
 #[test]
 fn session_start_publishes_the_engine_board_notices() -> TestResult {
     let orphans = orphaned_reservations(2)?;
