@@ -275,6 +275,7 @@ The hook states each detail line once per reader.
 The payload identifies the reader by `session_id` and optional `agent_id`.
 The ledger file `hook-told-<FNV-1a of session_id NUL agent_id>.json` lists the lines that reader received.
 The hook sends the original summary with new lines only.
+A `session_worktree_mismatch` message puts the changed files on their own line. The reader gets that line again only when the files change.
 When no new lines remain, the hook omits `systemMessage` and `additionalContext`.
 This includes a repeated stop instruction. The quiet response has this form when no other unit protects a dirty file.
 
