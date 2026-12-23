@@ -3335,6 +3335,19 @@ impl QuietWorktree {
             .ok_or_else(|| failure("the quiet answer should leave a note"))
     }
 
+    /// Move the time in the note, as a clock change or a waiting reader does.
+    fn move_quiet_note_time(&self, seconds: i64) -> TestResult {
+        let note = self.quiet_note()?;
+        let mut value: Value = serde_json::from_slice(&fs::read(&note)?)?;
+        let written_at = value["written_at"]["secs_since_epoch"]
+            .as_u64()
+            .and_then(|written_at| written_at.checked_add_signed(seconds))
+            .ok_or_else(|| failure("the note should state a time that can move"))?;
+        value["written_at"]["secs_since_epoch"] = serde_json::json!(written_at);
+        fs::write(&note, serde_json::to_vec(&value)?)?;
+        Ok(())
+    }
+
     /// Damage the last journal record in place, so that only a check that reads it can fail.
     ///
     /// The file keeps its identity and its length, the two facts a quiet note compares.
@@ -3474,15 +3487,53 @@ fn a_half_written_quiet_note_leads_to_a_complete_check() -> TestResult {
 #[test]
 fn a_quiet_note_older_than_five_minutes_leads_to_a_complete_check() -> TestResult {
     let worktree = QuietWorktree::new()?;
-    let note = worktree.quiet_note()?;
-    let mut value: Value = serde_json::from_slice(&fs::read(&note)?)?;
-    let written_at = value["written_at"]["secs_since_epoch"]
-        .as_u64()
-        .ok_or_else(|| failure("the note should state its time"))?;
-    value["written_at"]["secs_since_epoch"] = serde_json::json!(written_at - 301);
-    fs::write(&note, serde_json::to_vec(&value)?)?;
+    worktree.move_quiet_note_time(-301)?;
 
     worktree.assert_checked_again()
+}
+
+/// The clock can move back after the note, so its age is not known.
+#[test]
+fn a_quiet_note_with_a_later_time_leads_to_a_complete_check() -> TestResult {
+    let worktree = QuietWorktree::new()?;
+    worktree.move_quiet_note_time(301)?;
+
+    worktree.assert_checked_again()
+}
+
+#[test]
+fn a_policy_change_ends_the_quiet_note() -> TestResult {
+    let worktree = QuietWorktree::new()?;
+    fs::write(
+        worktree.repository.path().join(CONFIGURATION_PATH),
+        "maximum_reservations = 7\n",
+    )?;
+
+    worktree.assert_checked_again()
+}
+
+/// A subagent has its own context, so it uses only its own note.
+#[test]
+fn a_subagent_does_not_use_the_quiet_note_of_its_session() -> TestResult {
+    let worktree = QuietWorktree::new()?;
+    let mut subagent = worktree.payload.clone();
+    subagent["agent_id"] = Value::String("quiet-note-subagent".to_owned());
+    worktree.damage_journal()?;
+
+    assert_unreadable_journal_is_stated(&run_post_tool_use(worktree.repository.path(), &subagent)?)
+}
+
+/// An accepted limit: this reader learns of the write from the check after the note ends.
+#[test]
+fn a_write_in_another_worktree_keeps_the_quiet_note() -> TestResult {
+    let worktree = QuietWorktree::new()?;
+    let (_other_directory, other_root) = add_worktree(&worktree.repository, "quiet-note-other")?;
+    // The new worktree already ends the note, so take a new one before the write.
+    worktree.answer_quietly()?;
+    fs::write(other_root.join("seed.rs"), "// written elsewhere\n")?;
+    worktree.damage_journal()?;
+
+    worktree.answer_quietly()
 }
 
 #[test]
@@ -3496,9 +3547,105 @@ fn a_git_operation_in_progress_does_not_use_the_quiet_note() -> TestResult {
     assert_foreign_files_unavailable(&output)
 }
 
+/// A Bash call hears nothing of the timeout. A note would keep the new file unclaimed until it
+/// ends.
+#[test]
+fn a_lock_timeout_leaves_no_quiet_note() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let (_holder_directory, holder) = add_worktree(&repository, "lock-timeout-holder")?;
+    let claimed = run_berth_with_session(
+        &holder,
+        &["claim", "file:foreign.rs", "--json"],
+        HOLDER_SESSION,
+    )?;
+    require_success(&claimed, "foreign claim")?;
+    let payload = begin_bash(root, QUIET_DRIFT_SESSION)?;
+    fs::write(root.join("new.rs"), "// new\n")?;
+    let competing_lock = File::options()
+        .read(true)
+        .write(true)
+        .open(root.join(MUTATION_LOCK_PATH))?;
+    competing_lock
+        .try_lock()
+        .map_err(|_| failure("the competing mutation lock should start free"))?;
+
+    let output = run_contended_hook(root, "post-tool-use", &payload)?;
+
+    drop(competing_lock);
+    assert_quiet_post_tool_use(&output)?;
+    assert_foreign_files_unavailable(&output)?;
+    assert_eq!(quiet_notes(root)?, [] as [PathBuf; 0]);
+    run_post_tool_use(root, &payload)?;
+    let events = journal_events(root)?;
+    assert!(
+        events.iter().any(|event| event["op"] == "claim"
+            && event["scopes"] == serde_json::json!([{"kind": "file", "path": "new.rs"}])),
+        "the next call should claim the new file: {events:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_repeated_failure_notice_leaves_no_quiet_note() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let claimed = run_berth_with_session(
+        repository.path(),
+        &["claim", "file:seed.rs", "--json"],
+        QUIET_DRIFT_SESSION,
+    )?;
+    require_success(&claimed, "claim in the main worktree")?;
+    let (_other_directory, other_root) = add_worktree(&repository, "failure-notice-other")?;
+    let payload = bash_payload(&other_root, QUIET_DRIFT_SESSION);
+    let stated = run_post_tool_use(&other_root, &payload)?;
+    let feedback = hook_feedback(&stated, HookResponseEvent::PostToolUse, "failed check")?;
+    assert!(
+        feedback
+            .additional_context
+            .contains("session_worktree_mismatch"),
+        "{feedback:?}"
+    );
+
+    let repeated = run_post_tool_use(&other_root, &payload)?;
+
+    assert_quiet_post_tool_use(&repeated)?;
+    assert_foreign_files(&repeated, &[])?;
+    assert_eq!(quiet_notes(repository.path())?, [] as [PathBuf; 0]);
+    Ok(())
+}
+
+#[test]
+fn a_repeated_alert_leaves_no_quiet_note() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let worktrees = TempDir::new()?;
+    let (holder, reservation_id) = observed_merge_holder(&repository, worktrees.path())?;
+    run_git(
+        repository.path(),
+        &["update-ref", "-d", &format!("refs/heads/{TRUNK_BRANCH}")],
+    )?;
+    let unavailable = run_berth_with_session(
+        &holder,
+        &["drift", "--reservation", &reservation_id, "--json"],
+        HOLDER_SESSION,
+    )?;
+    require_success(&unavailable, "drift with an unavailable trunk")?;
+    let payload = bash_payload(&holder, HOLDER_SESSION);
+    let stated = run_post_tool_use(&holder, &payload)?;
+    hook_feedback(&stated, HookResponseEvent::PostToolUse, "standing alert")?;
+
+    let repeated = run_post_tool_use(&holder, &payload)?;
+
+    assert_quiet_post_tool_use(&repeated)?;
+    assert_foreign_files(&repeated, &[])?;
+    assert_eq!(quiet_notes(repository.path())?, [] as [PathBuf; 0]);
+    Ok(())
+}
+
+/// The committed incursion leaves no dirty file, so only the standing stop prevents the note.
 #[test]
 fn a_repeated_stop_leaves_no_quiet_note() -> TestResult {
     let incursion = incursion_after_bash(1)?;
+    commit_foreign_write(&incursion, "commit the foreign write")?;
     for _ in 0..2 {
         incursion.report_another_bash_call()?;
     }
@@ -3506,13 +3653,18 @@ fn a_repeated_stop_leaves_no_quiet_note() -> TestResult {
         fs::remove_file(note)?;
     }
 
-    let output = incursion.report_another_bash_call()?;
+    let repeated = incursion.report_another_bash_call()?;
 
-    assert_quiet_post_tool_use(&output)?;
+    assert_quiet_post_tool_use(&repeated)?;
+    assert_foreign_files(&repeated, &[])?;
     assert_eq!(
         quiet_notes(incursion.repository.path())?,
         [] as [PathBuf; 0]
     );
+    let mut subagent = bash_payload(&incursion.straying_root, INCURSION_SESSION);
+    subagent["agent_id"] = Value::String("repeated-stop-subagent".to_owned());
+    let standing = run_post_tool_use(&incursion.straying_root, &subagent)?;
+    assert_eq!(post_tool_use_stop_verdict(&standing)?, Value::Bool(true));
     Ok(())
 }
 

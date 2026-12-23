@@ -2,13 +2,15 @@
 //!
 //! A `PostToolUse` check loads the complete saved reservation state. In a large repository that
 //! costs seconds and hundreds of megabytes after each Bash call, although most calls change
-//! nothing. After a quiet answer this module writes a note with a digest of everything the
-//! answer was made from. When the next call of the same reader finds the same digest, the hook
-//! gives the same quiet answer and loads nothing.
+//! nothing. After a completed check with nothing to say, this module writes a note with a digest
+//! of the state of this worktree. When the next call of the same reader finds the same digest, the
+//! hook gives the quiet answer again and loads nothing.
 //!
 //! The note can only shorten a check. A part that cannot be read, a note that cannot be read
 //! and a note older than [`NOTE_LIFETIME`] all lead to the complete check. The age limit covers
-//! what the digest does not contain: the time, and the files of other worktrees.
+//! what the digest does not contain: the time, and the files and `HEAD` of other worktrees. A
+//! complete check could report a write there at once. With a note, this reader can learn of it up
+//! to [`NOTE_LIFETIME`] later.
 
 use std::fs;
 use std::fs::Metadata;
@@ -53,7 +55,7 @@ pub(super) struct ObservedState<'reader> {
     digest:           StateDigest,
 }
 
-/// A digest of every input of a quiet answer.
+/// A digest of the inputs of a quiet answer in this worktree and its repository.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 struct StateDigest([u8; 32]);
 
@@ -183,7 +185,7 @@ impl StateHasher {
         Some(())
     }
 
-    /// Every branch, remote branch and linked worktree of the repository.
+    /// Every branch and remote branch, and whether Git added or removed a linked worktree.
     fn references(&mut self, common_git_directory: &Path) -> Option<()> {
         for file in REFERENCE_FILES {
             self.path(&common_git_directory.join(file))?;

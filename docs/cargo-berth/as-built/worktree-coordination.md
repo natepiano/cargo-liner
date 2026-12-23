@@ -322,7 +322,7 @@ SessionStart removes the main agent's record for that session. It removes told r
 
 A complete check loads the saved state from `replay-checkpoint.json`, which can use hundreds of megabytes in a large repository.
 `hook/quiet_answer.rs` lets an unchanged Bash call end before that load.
-After a quiet answer, the hook writes the ledger file `hook-quiet-<FNV-1a of session_id NUL agent_id>.json`.
+After a completed check with nothing to say, the hook writes the ledger file `hook-quiet-<FNV-1a of session_id NUL agent_id>.json`.
 The note holds a SHA-256 digest of the state before the check and the time of the answer.
 The next call of the same reader reads the state again. If the digest is equal, the hook gives the quiet answer with an empty `foreign_held_files` list.
 It then reads no journal record, no checkpoint and no lock.
@@ -331,12 +331,18 @@ The digest covers these parts:
 
 - the identity of the program file, the reader, the policy and the coordination identity of the caller
 - the device, inode and length of `journal.ndjson`
-- `HEAD` of the worktree, and each branch, remote branch and linked worktree of the repository
+- `HEAD` of this worktree, each branch and remote branch of the repository, and whether Git added or removed a linked worktree
 - `git status`, and the mode, inode, size, modification time and `ctime` of each file that it names
 - the told record of the reader and the presence of the drift fingerprint
 
-Only a check that finishes with nothing to say and no foreign protection writes a note (`ForeignHeldFiles::Unclaimed`).
-A stop, a repeated stop, a drift report, an alert or a dirty file under foreign protection writes none.
+A note needs three facts:
+
+- the check is complete (`DriftOutcome::Checked`)
+- the check has no text of its own, before the told record removes the lines that the reader already received
+- no other unit protects a dirty file (`ForeignHeldFiles::Unclaimed`)
+
+Thus a stop, a drift report and an alert write no note, also when the hook repeats them and shows nothing.
+A failed check writes none, also when it shows nothing, as after a timeout of the ledger lock.
 If the state changed while the check ran, the hook writes no note.
 
 Each doubt leads to the complete check:
@@ -346,7 +352,9 @@ Each doubt leads to the complete check:
 - a missing, damaged or partly written note
 - a note older than five minutes, or a note from the future
 
-The age limit covers what the digest leaves out: the time, and the files of other worktrees.
+The age limit covers what the digest leaves out: the time, and the files and `HEAD` of other worktrees.
+A write in another worktree does not end the note. A commit or a switch there ends it only when it changes a branch.
+The reader can thus learn of an overlap, or of an alert about that worktree, up to five minutes later than from a complete check.
 A call without a usable note reads `git status` up to two more times, about 0.08 s for each read.
 
 The hook emits nothing for background launches with `tool_input.run_in_background` or a nonempty `tool_response.backgroundTaskId`.
