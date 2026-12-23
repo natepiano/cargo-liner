@@ -1,6 +1,7 @@
 //! Typed worktree liveness derived from git's porcelain registry and opaque identity.
 
 use std::cell::OnceCell;
+use std::collections::HashMap;
 use std::error::Error;
 #[cfg(unix)]
 use std::ffi::OsStr;
@@ -293,6 +294,18 @@ impl WorktreeRegistry {
             )?;
         }
         Ok(registry)
+    }
+
+    /// Read only the HEAD of each registered worktree folder.
+    pub(crate) fn read_heads(
+        snapshot: &RepositorySnapshot,
+    ) -> Result<HashMap<PathBuf, WorktreeHead>, WorktreeRegistryError> {
+        let porcelain = snapshot.worktree_list_porcelain()?;
+        Ok(Self::parse(snapshot.repository_root(), porcelain)?
+            .registrations
+            .into_iter()
+            .map(|registration| (registration.root, registration.head))
+            .collect())
     }
 
     /// Integration without a checkpoint counts every registration, including one with

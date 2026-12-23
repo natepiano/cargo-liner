@@ -82,6 +82,7 @@ use crate::ids::WireOrderedReservationIds;
 use crate::ids::WorktreeId;
 use crate::ledger;
 use crate::ledger::BypassOccurrenceTime;
+use crate::ledger::CanonicalWorktreeRoot;
 use crate::ledger::ClaimHeadSnapshot;
 use crate::ledger::ClaimSource;
 use crate::ledger::CommittedActionValidation;
@@ -3030,7 +3031,72 @@ fn derive_merge_extents(
                 cost,
             )
         },
+        |observations| reject_moved_holders(repository, reservations, planned, observations),
     )
+}
+
+/// Refuse each observation whose holder changed its HEAD between the reads of its HEAD and files.
+///
+/// A commit between the two reads gives the old commit with a clean worktree, which looks like a
+/// holder without work. One registry read after the last file read finds it for each holder. The
+/// refusal keeps the last extent, and no path ends a reservation from a refused observation.
+fn reject_moved_holders(
+    repository: &git::RepositorySnapshot,
+    reservations: &RetainedReservationSet,
+    planned: &[JournalOperation],
+    observations: &mut HolderMergeExtentObservations,
+) {
+    if observations.values().all(Result::is_err) {
+        return;
+    }
+    let current_heads = WorktreeRegistry::read_heads(&repository.fresh_observation())
+        .map_err(|error| error.to_string());
+    for ((worktree, _), observation) in observations {
+        let Some(observed_head) = observation
+            .as_ref()
+            .ok()
+            .and_then(|protection| protection.extent.last_observed_key())
+            .map(|key| &key.head)
+        else {
+            continue;
+        };
+        let Some(holder) = reservations.iter().find(|reservation| {
+            reservation.actor().worktree == *worktree
+                && !matches!(
+                    reservation.lifecycle(),
+                    ReservationLifecycle::Released { .. }
+                )
+        }) else {
+            continue;
+        };
+        let root = current_worktree_root(holder, planned);
+        let refusal = match &current_heads {
+            Ok(heads) => match heads.get(root.as_ref()) {
+                Some(WorktreeHead::Resolved(head)) if head == observed_head => continue,
+                _ => MergeExtent::holder_moved(root),
+            },
+            Err(failure) => failure.clone(),
+        };
+        *observation = Err(refusal);
+    }
+}
+
+/// The folder of the holder worktree, including a move that this pass records.
+fn current_worktree_root<'root>(
+    reservation: &'root Reservation,
+    planned: &'root [JournalOperation],
+) -> &'root CanonicalWorktreeRoot {
+    planned
+        .iter()
+        .find_map(|operation| match operation {
+            JournalOperation::RelocateWorktree {
+                reservation_id,
+                current_root,
+                ..
+            } if *reservation_id == reservation.id() => Some(current_root),
+            _ => None,
+        })
+        .unwrap_or_else(|| reservation.worktree_root())
 }
 
 /// Keep observation injectable within this module so concurrency can be proved without Git.
@@ -3047,9 +3113,11 @@ fn derive_merge_extents_with_observer(
         &mut MergeExtentGitCost,
     ) -> Result<HolderMergeProtection, String>
     + Sync,
+    reject_moved: impl FnOnce(&mut HolderMergeExtentObservations),
 ) -> Result<MergeExtentReconciliation, ReservationReplayError> {
-    let observed_by_worktree =
+    let mut observed_by_worktree =
         observe_holder_merge_extents(reservations, snapshot, planned, git_cost, &observe);
+    reject_moved(&mut observed_by_worktree);
     let mut changes: Vec<HolderMergeExtentChange> = Vec::new();
     for reservation in reservations.iter().filter(|reservation| {
         !matches!(
@@ -3405,17 +3473,7 @@ fn observe_merge_extent(
     ) {
         return Err(MergeExtent::holder_unavailable(reservation.worktree_root()));
     }
-    let root = planned
-        .iter()
-        .find_map(|operation| match operation {
-            JournalOperation::RelocateWorktree {
-                reservation_id,
-                current_root,
-                ..
-            } if *reservation_id == reservation.id() => Some(current_root),
-            _ => None,
-        })
-        .unwrap_or_else(|| reservation.worktree_root());
+    let root = current_worktree_root(reservation, planned);
     let cached = holder_group(reservation, reservations, snapshot);
     let inputs = HolderMergeInputs {
         root: root.as_ref(),
@@ -3625,7 +3683,13 @@ fn complete_reconciliation_plan(
     };
     append_orphan_retirements(reservations, plan);
     if matches!(context.stale_scope_releases, StaleScopeReleases::Observe) {
-        append_stale_unchanged_releases(context.repository, reservations, ordering_graph, plan)?;
+        append_stale_unchanged_releases(
+            context.repository,
+            reservations,
+            ordering_graph,
+            &extents.observed_by_holder,
+            plan,
+        )?;
     }
     for snapshot in &mut snapshots {
         if let Some(merged_run) = merged_runs
@@ -6082,10 +6146,12 @@ fn append_orphan_retirements(
 
 /// Release stale declarations only from complete current holder observations.
 /// One diff and the already shared status read serve every reservation in a holder/target.
+/// A holder without an accepted extent in this pass has no complete current observation.
 fn append_stale_unchanged_releases(
     repository: &git::RepositorySnapshot,
     reservations: &RetainedReservationSet,
     ordering_graph: &OrderingGraph,
+    observed_by_holder: &HashMap<(WorktreeId, IntegrationTarget), MergeExtent>,
     plan: &mut ReconciliationPlan,
 ) -> Result<(), ReservationReplayError> {
     let Ok(path_case) = PathCase::read(repository.context().common_git_directory()) else {
@@ -6111,7 +6177,16 @@ fn append_stale_unchanged_releases(
         else {
             continue;
         };
-        if holder.worktree_liveness != WorktreeLiveness::Live {
+        let observed_holder = (
+            reservation.actor().worktree,
+            plan.action
+                .repository_snapshot
+                .recorded_target(reservation.id())
+                .clone(),
+        );
+        if holder.worktree_liveness != WorktreeLiveness::Live
+            || !observed_by_holder.contains_key(&observed_holder)
+        {
             continue;
         }
         let (WorktreeHead::Resolved(head), JudgedTargetTip::Resolved(target)) = (
@@ -6120,18 +6195,7 @@ fn append_stale_unchanged_releases(
         ) else {
             continue;
         };
-        let root = plan
-            .operations
-            .iter()
-            .find_map(|operation| match operation {
-                JournalOperation::RelocateWorktree {
-                    reservation_id,
-                    current_root,
-                    ..
-                } if *reservation_id == reservation.id() => Some(current_root),
-                _ => None,
-            })
-            .unwrap_or_else(|| reservation.worktree_root());
+        let root = current_worktree_root(reservation, &plan.operations);
         let observation = observations
             .entry((root.as_ref().to_path_buf(), target.clone(), head.clone()))
             .or_insert_with(|| {
@@ -7595,6 +7659,7 @@ mod tests {
                         extent: extent.clone(),
                     })
                 },
+                |_| {},
             );
             let _ = sender.send((result, cost));
         });
@@ -7891,6 +7956,9 @@ mod tests {
                     super::HolderStatusRead::Complete,
                     cost,
                 )
+            },
+            |observations| {
+                super::reject_moved_holders(&repository, &reservations, &[], observations);
             },
         )?;
         let mut calls = calls

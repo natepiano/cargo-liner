@@ -153,6 +153,14 @@ if [ "$1" = "--no-optional-locks" ] && [ "$2" = "merge-base" ] && [ "$3" = "--is
 fi
 exec "$CARGO_BERTH_TEST_REAL_GIT" "$@"
 "#;
+/// Commit the staged work of one worktree at the moment that Git reads its status.
+const COMMIT_BEFORE_STATUS_GIT_WRAPPER: &str = r#"#!/bin/sh
+if [ "$2" = "status" ] && [ "$PWD" = "$CARGO_BERTH_TEST_COMMITTING_WORKTREE" ] && [ ! -e "$CARGO_BERTH_TEST_COMMITTED" ]; then
+    : > "$CARGO_BERTH_TEST_COMMITTED"
+    "$CARGO_BERTH_TEST_REAL_GIT" -c core.hooksPath=/dev/null commit --quiet -m "work during the read" || exit 1
+fi
+exec "$CARGO_BERTH_TEST_REAL_GIT" "$@"
+"#;
 const PROJECTION_PATH: &str = ".git/cargo-berth/reservations.json";
 const REAL_GIT_ENVIRONMENT: &str = "CARGO_BERTH_TEST_REAL_GIT";
 const REFERENCE_FAILURE_DIAGNOSTIC: &str = "injected reference backend failure";
@@ -7624,6 +7632,99 @@ mod merge_extent {
         assert_eq!(
             released["payload"]["data"]["alerts"]["entries"],
             serde_json::json!([])
+        );
+    }
+
+    #[test]
+    fn a_commit_during_the_read_does_not_end_a_run() {
+        let fixture = Repository::new();
+        let id = claim(&fixture.holder, "file:branch.rs", FIRST_RUN);
+        write(&fixture.holder, "branch.rs", "unmerged work\n");
+        GIT.run(&fixture.holder, ["add", "branch.rs"]);
+        let recorded = board(fixture.trunk());
+        let recorded = &snapshot(&recorded, &id)["merge_extent"];
+        assert_eq!(recorded["status"], "protected");
+
+        let raced = board_during_a_commit(&fixture);
+        let row = snapshot(&raced, &id);
+        assert_eq!(row["lifecycle"]["stage"], "active", "{raced}");
+        assert_eq!(row["merge_extent"]["status"], "unavailable");
+        assert_eq!(&row["merge_extent"]["retained_evidence"], recorded);
+
+        assert_next_read_protects_the_commit(&fixture, &id);
+    }
+
+    #[test]
+    fn a_commit_during_the_read_does_not_end_a_stale_reservation() {
+        let fixture = Repository::new();
+        let id = claim(&fixture.holder, "file:branch.rs", FIRST_RUN);
+        write(&fixture.holder, "branch.rs", "unmerged work\n");
+        GIT.run(&fixture.holder, ["add", "branch.rs"]);
+        age_claims(fixture.trunk());
+
+        let raced = board_during_a_commit(&fixture);
+        let row = snapshot(&raced, &id);
+        assert_eq!(row["lifecycle"]["stage"], "active", "{raced}");
+
+        assert_next_read_protects_the_commit(&fixture, &id);
+    }
+
+    /// Commit in the holder after the board read its HEAD and before it reads its status.
+    fn board_during_a_commit(fixture: &Repository) -> Value {
+        // A split index makes cargo-berth read the status through the Git program.
+        GIT.run(&fixture.holder, ["config", "core.splitIndex", "true"]);
+        let before = GIT.stdout(&fixture.holder, ["rev-parse", "HEAD"]);
+        let wrapper = tempdir().expect("wrapper directory should exist");
+        let program = wrapper.path().join("git");
+        fs::write(&program, super::COMMIT_BEFORE_STATUS_GIT_WRAPPER)
+            .expect("git wrapper should write");
+        fs::set_permissions(
+            &program,
+            fs::Permissions::from_mode(super::EXECUTABLE_PERMISSIONS),
+        )
+        .expect("git wrapper should be executable");
+        let path = std::env::var_os("PATH").expect("test PATH should exist");
+        let path = std::env::join_paths(
+            std::iter::once(wrapper.path().to_path_buf()).chain(std::env::split_paths(&path)),
+        )
+        .expect("wrapped PATH should join");
+        let holder = fs::canonicalize(&fixture.holder).expect("holder path should resolve");
+        let output = berth_command(BERTH)
+            .args(["board", "--json"])
+            .current_dir(fixture.trunk())
+            .env("CARGO_BERTH_RUN", THIRD_RUN)
+            .env_remove("CARGO_BERTH_SESSION_ID")
+            .env_remove("CARGO_BERTH_BYPASS")
+            .env("PATH", path)
+            .env("CARGO_BERTH_TEST_COMMITTING_WORKTREE", holder)
+            .env(
+                "CARGO_BERTH_TEST_COMMITTED",
+                wrapper.path().join("committed"),
+            )
+            .env(super::REAL_GIT_ENVIRONMENT, super::git_binary())
+            .output()
+            .expect("cargo-berth should run");
+        succeed(&output);
+        assert_ne!(
+            GIT.stdout(&fixture.holder, ["rev-parse", "HEAD"]),
+            before,
+            "the holder must commit during the board"
+        );
+        json(&output)
+    }
+
+    #[track_caller]
+    fn assert_next_read_protects_the_commit(fixture: &Repository, id: &str) {
+        let next = board(fixture.trunk());
+        let extent = &snapshot(&next, id)["merge_extent"];
+        assert_eq!(extent["status"], "protected", "{next}");
+        assert_eq!(
+            extent["key"]["head"],
+            GIT.stdout(&fixture.holder, ["rev-parse", "HEAD"]).trim()
+        );
+        assert_eq!(
+            scope_paths(&extent["scopes"]),
+            BTreeSet::from(["branch.rs".to_owned()])
         );
     }
 
