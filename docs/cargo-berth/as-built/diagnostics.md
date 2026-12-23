@@ -18,6 +18,13 @@ Git object <oid> is missing. Restore the missing Git objects.
 For other Git failures, Berth gives the error or names the check that failed.
 The message adds “No Git object is known to be missing.”
 
+An `integrate` refusal and the trunk gate record only that Berth cannot verify the predecessor, not why.
+Their recovery text thus names no missing object. It gives the command that reads the cause.
+
+```text
+Berth cannot verify reservation <predecessor> against <target>. Run `cargo-berth release <predecessor>` to read the cause and its repair. After the repair, run `cargo-berth integrate <id>`.
+```
+
 ## Active reservation without a checkpoint (List 3093)
 
 An absent holder needs a clean recorded HEAD for a checkpoint.
