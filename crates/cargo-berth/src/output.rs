@@ -824,6 +824,8 @@ pub(crate) enum ProtectedPathAdvice {
     PerPath,
     OpenOwner,
     Numbered,
+    /// The refusal text already names each path and its step.
+    Stated,
 }
 
 /// Evidence that prevents a release checkpoint.
@@ -3467,6 +3469,7 @@ impl OutputEnvelope {
     ) -> Self {
         for finding in &findings {
             if let CheckpointOwnershipFinding::Path(path) = finding
+                && !matches!(advice, ProtectedPathAdvice::Stated)
                 && !matches!(path.check, CheckpointOwnershipCheck::LaterClaimSuffix)
                 && (!matches!(advice, ProtectedPathAdvice::Numbered)
                     || !matches!(
