@@ -959,7 +959,7 @@ The hook returns `hookSpecificOutput.berth` for each completed foreground Bash c
 
 `foreign_held_files` lists dirty files that another unit protects.
 A complete check reads the protection after reconciliation in this call.
-An unchanged call with a quiet note does no reconciliation. It gives the empty list of a complete check that is at most five minutes old.
+An unchanged call with a quiet note does no reconciliation. It gives the empty list of an earlier check that is at most five minutes old.
 The hook excludes the caller’s journal claims in every worktree, including plan-shrink claims and claims that still protect work after a checkpoint.
 It uses the session key on each claim even without a session index or run marker.
 Enrollment and cover claims do not belong to the caller.

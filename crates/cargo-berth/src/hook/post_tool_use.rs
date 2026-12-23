@@ -31,6 +31,7 @@ use crate::drift::DriftReservationSelection;
 use crate::drift::ForeignHeldFiles;
 use crate::drift::PostCommitWideningSelection;
 use crate::exit::BerthExit;
+use crate::output::DriftCheckEnd;
 use crate::output::EngineAnswerOccasion;
 use crate::output::FeedbackEffect;
 use crate::output::OutputEnvelope;
@@ -206,18 +207,16 @@ impl ObservedBashCall {
         };
         let output = drift::execute(request, &drift_recovery(), foreign_held_files);
         let stated = answer_for(&output);
-        // A failed check covered nothing, and a line this reader was already told is not a quiet
-        // answer. Another unit can still change a file that its reservation names, and no input of
-        // this worktree shows that. Only a completed, silent and unclaimed check stays quiet
-        // without a new check.
-        if output.completed_drift_check()
-            && matches!(stated, PostToolUseAnswer::Silent)
+        let repeats = stated.repeats_after(output.drift_check_end());
+        let answer = stated.told_once_to(&reader);
+        if repeats
+            && matches!(answer, PostToolUseAnswer::Silent)
             && matches!(foreign_held_files, ForeignHeldFiles::Unclaimed)
             && let Some(observed_state) = observed_state
         {
             observed_state.remember_quiet_answer();
         }
-        Ok(stated.told_once_to(&reader))
+        Ok(answer)
     }
 }
 
@@ -275,6 +274,25 @@ impl PostToolUseAnswer {
             detail:  block.detail,
             effect:  FeedbackEffect::Stop,
         }
+    }
+
+    /// Whether a new check of the same state would state the same answer again.
+    ///
+    /// A silent [`DriftCheckEnd::Completed`] repeats. A [`DriftCheckEnd::WorktreeMismatch`]
+    /// also repeats, because the complete check fails in the same way and protects nothing. Every
+    /// other failure can end by itself, and a stop or an alert must not become quiet.
+    const fn repeats_after(&self, drift_check_end: DriftCheckEnd) -> bool {
+        matches!(
+            (drift_check_end, self),
+            (DriftCheckEnd::Completed, Self::Silent)
+                | (
+                    DriftCheckEnd::WorktreeMismatch,
+                    Self::Stated {
+                        effect: FeedbackEffect::Notice,
+                        ..
+                    },
+                )
+        )
     }
 
     /// Keep only the lines `reader` has not been told, and nothing when every line was told.
@@ -411,6 +429,7 @@ mod tests {
     use crate::hook::process_binding::HookWorkingDirectorySelection;
     use crate::ledger::LedgerTransactionError;
     use crate::output::CommandVerb;
+    use crate::output::DriftCheckEnd;
     use crate::output::OutputEnvelope;
     use crate::session::HarnessSessionId;
 
@@ -424,7 +443,7 @@ mod tests {
             super::answer_for(&output),
             PostToolUseAnswer::Silent
         ));
-        assert!(!output.completed_drift_check());
+        assert_eq!(output.drift_check_end(), DriftCheckEnd::NotCompleted);
     }
 
     /// After a Bash call, the hook shows no text for this failure.
@@ -435,7 +454,7 @@ mod tests {
             &LedgerTransactionError::LockContention(PathBuf::from("mutation.lock")),
         );
 
-        assert!(!output.completed_drift_check());
+        assert_eq!(output.drift_check_end(), DriftCheckEnd::NotCompleted);
     }
 
     #[test]

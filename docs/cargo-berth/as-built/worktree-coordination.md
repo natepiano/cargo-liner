@@ -330,8 +330,9 @@ It then reads no journal record, no checkpoint and no lock.
 The digest covers these parts:
 
 - the identity of the program file, the reader, the policy and the coordination identity of the caller
+- the content of `session-identities.json`, because an edit hook can write the same content again, and the value of `core.ignoreCase` in the common Git `config` file
 - the device, inode and length of `journal.ndjson`
-- `HEAD` of this worktree, each branch and remote branch of the repository, and whether Git added or removed a linked worktree
+- `HEAD` of this worktree, each branch and remote branch of the repository, and whether Git added, removed or moved a linked worktree
 - `git status`, and the mode, inode, size, modification time and `ctime` of each file that it names
 - the told record of the reader and the presence of the drift fingerprint
 
@@ -342,8 +343,14 @@ A note needs three facts:
 - no other unit protects a dirty file (`ForeignHeldFiles::Unclaimed`)
 
 Thus a stop, a drift report and an alert write no note, also when the hook repeats them and shows nothing.
-A failed check writes none, also when it shows nothing, as after a timeout of the ledger lock.
+Each failed check but one writes none, also when it shows nothing, as after a timeout of the ledger lock.
 If the state changed while the check ran, the hook writes no note.
+
+One failed check is an exception: a repeated `session_worktree_mismatch` that shows nothing new writes a note.
+The complete check fails in the same way while the state stays the same, so the note loses no protection.
+The code selects this refusal by its type (`DriftCheckEnd::WorktreeMismatch`). Each other failure writes no note.
+The digest holds each cause of the refusal: the claims, the selection of the session, the folders of the worktrees and the identity of the caller.
+A foreign-held dirty file prevents this note too, and the five-minute limit applies.
 
 Each doubt leads to the complete check:
 

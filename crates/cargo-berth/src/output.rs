@@ -434,6 +434,17 @@ pub(crate) enum FeedbackEffect {
     Notice,
 }
 
+/// How one drift check ended.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DriftCheckEnd {
+    /// The check compared each reservation that it had to compare.
+    Completed,
+    /// `session_worktree_mismatch` refused the check. The same state gives the same refusal.
+    WorktreeMismatch,
+    /// The check covered nothing for another reason, also when a hook shows no text.
+    NotCompleted,
+}
+
 /// Trusted rendering produced inside the installed `PostToolUse` engine process.
 pub(crate) enum PostToolUseRendering {
     /// The hook has no feedback to publish.
@@ -1961,14 +1972,15 @@ impl OutputEnvelope {
     /// Return the process exit status selected by the engine.
     pub(crate) const fn exit_code(&self) -> BerthExit { self.exit_code }
 
-    /// Return whether this response reports a drift check that ran to its end.
-    ///
-    /// A failed check and a check that Git stopped cover nothing, also when a hook shows no text.
-    pub(crate) const fn completed_drift_check(&self) -> bool {
-        matches!(
-            self.payload.facts,
-            OutputFacts::Drift(DriftOutcome::Checked(_))
-        )
+    /// Return how the drift check of this response ended.
+    pub(crate) const fn drift_check_end(&self) -> DriftCheckEnd {
+        match self.payload.facts {
+            OutputFacts::Drift(DriftOutcome::Checked(_)) => DriftCheckEnd::Completed,
+            OutputFacts::CoordinationIdentity(
+                CoordinationIdentityRejection::SessionWorktreeMismatch(_),
+            ) => DriftCheckEnd::WorktreeMismatch,
+            _ => DriftCheckEnd::NotCompleted,
+        }
     }
 
     /// Return the run that acquired coverage for a successful check.

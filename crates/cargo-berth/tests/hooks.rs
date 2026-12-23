@@ -105,6 +105,7 @@ use std::io::Error as IoError;
 use std::io::Write;
 use std::net::UdpSocket;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::fs::symlink;
 use std::path::Path;
@@ -3589,27 +3590,212 @@ fn a_lock_timeout_leaves_no_quiet_note() -> TestResult {
 #[test]
 fn a_repeated_failure_notice_leaves_no_quiet_note() -> TestResult {
     let repository = CONFIGURED_REPOSITORY.instantiate();
-    let claimed = run_berth_with_session(
-        repository.path(),
-        &["claim", "file:seed.rs", "--json"],
-        QUIET_DRIFT_SESSION,
-    )?;
-    require_success(&claimed, "claim in the main worktree")?;
-    let (_other_directory, other_root) = add_worktree(&repository, "failure-notice-other")?;
-    let payload = bash_payload(&other_root, QUIET_DRIFT_SESSION);
-    let stated = run_post_tool_use(&other_root, &payload)?;
+    create_stale_session_mapping(&repository, STALE_DRIFT_SESSION)?;
+    let payload = bash_payload(repository.path(), STALE_DRIFT_SESSION);
+    let stated = run_post_tool_use(repository.path(), &payload)?;
     let feedback = hook_feedback(&stated, HookResponseEvent::PostToolUse, "failed check")?;
     assert!(
         feedback
             .additional_context
-            .contains("session_worktree_mismatch"),
+            .contains(STALE_SESSION_REJECTION_KIND),
         "{feedback:?}"
     );
 
-    let repeated = run_post_tool_use(&other_root, &payload)?;
+    let repeated = run_post_tool_use(repository.path(), &payload)?;
 
     assert_quiet_post_tool_use(&repeated)?;
-    assert_foreign_files(&repeated, &[])?;
+    assert_eq!(quiet_notes(repository.path())?, [] as [PathBuf; 0]);
+    Ok(())
+}
+
+/// A worktree without a claim, whose session claimed only in the worktree of `holder`.
+struct MismatchedWorktree {
+    worktree:          QuietWorktree,
+    holder:            PathBuf,
+    reservation_id:    String,
+    _holder_directory: TempDir,
+}
+
+impl MismatchedWorktree {
+    /// The first call states the refusal, and the second call repeats it and leaves the note.
+    fn new() -> TestResult<Self> {
+        let repository = CONFIGURED_REPOSITORY.instantiate();
+        let (holder_directory, holder) = add_worktree(&repository, "mismatch-holder")?;
+        let claimed = run_berth_with_session(
+            &holder,
+            &["claim", "file:seed.rs", "--json"],
+            QUIET_DRIFT_SESSION,
+        )?;
+        require_success(&claimed, "claim in the holder worktree")?;
+        let payload = bash_payload(repository.path(), QUIET_DRIFT_SESSION);
+        let worktree = QuietWorktree {
+            repository,
+            payload,
+        };
+        let stated = worktree.answer()?;
+        let feedback = hook_feedback(&stated, HookResponseEvent::PostToolUse, "mismatch")?;
+        assert!(
+            feedback
+                .additional_context
+                .contains("session_worktree_mismatch"),
+            "{feedback:?}"
+        );
+        assert_eq!(quiet_notes(worktree.repository.path())?, [] as [PathBuf; 0]);
+        worktree.answer_quietly()?;
+        worktree.quiet_note()?;
+        Ok(Self {
+            worktree,
+            holder,
+            reservation_id: claimed_reservation_id(&claimed)?,
+            _holder_directory: holder_directory,
+        })
+    }
+}
+
+#[test]
+fn a_repeated_worktree_mismatch_stays_quiet_without_a_journal_read() -> TestResult {
+    let mismatched = MismatchedWorktree::new()?;
+    mismatched.worktree.damage_journal()?;
+
+    mismatched.worktree.answer_quietly()
+}
+
+#[test]
+fn a_worktree_mismatch_older_than_five_minutes_leads_to_a_complete_check() -> TestResult {
+    let mismatched = MismatchedWorktree::new()?;
+    mismatched.worktree.move_quiet_note_time(-301)?;
+
+    mismatched.worktree.assert_checked_again()
+}
+
+#[test]
+fn a_claim_in_this_worktree_ends_the_note_of_a_mismatch() -> TestResult {
+    let mismatched = MismatchedWorktree::new()?;
+    let claimed = run_berth_with_session(
+        mismatched.worktree.repository.path(),
+        &["claim", "file:here.rs", "--json"],
+        HOLDER_SESSION,
+    )?;
+    require_success(&claimed, "claim in this worktree")?;
+
+    mismatched.worktree.assert_checked_again()
+}
+
+/// The session selects its first reservation again, so the refusal must name another one.
+#[test]
+fn a_new_selection_ends_the_note_of_a_mismatch() -> TestResult {
+    let mismatched = MismatchedWorktree::new()?;
+    let claimed = run_berth_with_session(
+        &mismatched.holder,
+        &["claim", "file:other.rs", "--json"],
+        QUIET_DRIFT_SESSION,
+    )?;
+    require_success(&claimed, "second claim in the holder worktree")?;
+    // The new claim already ends the note, so take a new one before the selection.
+    mismatched.worktree.answer()?;
+    mismatched.worktree.answer_quietly()?;
+    let selected = run_berth_with_session(
+        &mismatched.holder,
+        &[
+            "check",
+            "file:seed.rs",
+            "--reservation",
+            &mismatched.reservation_id,
+            "--json",
+        ],
+        QUIET_DRIFT_SESSION,
+    )?;
+    require_success(&selected, "selection of the first reservation")?;
+
+    mismatched.worktree.assert_checked_again()
+}
+
+/// Git writes the new folder only in the entry of the holder worktree.
+#[test]
+fn a_moved_holder_ends_the_note_of_a_mismatch() -> TestResult {
+    let mismatched = MismatchedWorktree::new()?;
+    let holder = mismatched.holder.to_string_lossy();
+    run_git(
+        mismatched.worktree.repository.path(),
+        &["worktree", "move", &holder, &format!("{holder}-moved")],
+    )?;
+
+    mismatched.worktree.assert_checked_again()
+}
+
+/// No journal record shows this change.
+#[test]
+fn a_change_of_the_session_claims_ends_the_note_of_a_mismatch() -> TestResult {
+    let mismatched = MismatchedWorktree::new()?;
+    fs::remove_file(
+        mismatched
+            .worktree
+            .repository
+            .path()
+            .join(SESSION_MAPPING_PATH),
+    )?;
+
+    mismatched.worktree.assert_checked_again()
+}
+
+/// A check of a held path writes the same session claims into a new file.
+#[test]
+fn a_check_of_a_held_path_keeps_the_note_of_a_mismatch() -> TestResult {
+    let mismatched = MismatchedWorktree::new()?;
+    let session_claims = mismatched
+        .worktree
+        .repository
+        .path()
+        .join(SESSION_MAPPING_PATH);
+    let inode_before = fs::metadata(&session_claims)?.ino();
+    let checked = run_berth_with_session(
+        &mismatched.holder,
+        &["check", "file:seed.rs", "--json"],
+        QUIET_DRIFT_SESSION,
+    )?;
+    require_success(&checked, "check of a held path")?;
+    assert_ne!(fs::metadata(&session_claims)?.ino(), inode_before);
+    mismatched.worktree.damage_journal()?;
+
+    mismatched.worktree.answer_quietly()
+}
+
+#[test]
+fn a_change_of_the_git_path_case_ends_the_quiet_note() -> TestResult {
+    let worktree = QuietWorktree::new()?;
+    let configuration = worktree.repository.path().join(".git/config");
+    let mut text = fs::read_to_string(&configuration)?;
+    text.push_str(if text.to_lowercase().contains("ignorecase = true") {
+        "[core]\n\tignoreCase = false\n"
+    } else {
+        "[core]\n\tignoreCase = true\n"
+    });
+    fs::write(&configuration, text)?;
+
+    worktree.assert_checked_again()
+}
+
+#[test]
+fn a_worktree_mismatch_with_a_foreign_held_file_leaves_no_quiet_note() -> TestResult {
+    let mismatched = MismatchedWorktree::new()?;
+    let repository = &mismatched.worktree.repository;
+    let (_foreign_directory, foreign) = add_worktree(repository, "mismatch-foreign")?;
+    let claimed = run_berth_with_session(
+        &foreign,
+        &["claim", "file:foreign.rs", "--json"],
+        HOLDER_SESSION,
+    )?;
+    require_success(&claimed, "foreign claim")?;
+    // A holder without work of its own protects nothing.
+    fs::write(foreign.join("foreign.rs"), "// holder\n")?;
+    fs::write(repository.path().join("foreign.rs"), "// foreign\n")?;
+    fs::remove_file(mismatched.worktree.quiet_note()?)?;
+    mismatched.worktree.answer()?;
+
+    let repeated = mismatched.worktree.answer()?;
+
+    assert_quiet_post_tool_use(&repeated)?;
+    assert_foreign_files(&repeated, &["foreign.rs"])?;
     assert_eq!(quiet_notes(repository.path())?, [] as [PathBuf; 0]);
     Ok(())
 }
