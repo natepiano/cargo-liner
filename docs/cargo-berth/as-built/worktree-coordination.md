@@ -32,6 +32,8 @@ All coordination state lives in a `cargo-berth` directory under the repository's
 | `cargo-berth-worktree-id` | Per-worktree identity file, written in the worktree's git dir. |
 | `cargo-berth-run-id` | Coordination-run marker, plus a `retiring` suffix during teardown. |
 | `session-identities.json` | Harness session id to reservation id mapping. |
+| `hook-told-<reader>.json` | The lines that one hook reader received. |
+| `hook-quiet-<reader>.json` | The state digest and the time of the last quiet answer to one hook reader. Disposable cache. |
 | `gate-targets` | Sorted recorded targets of non-released reservations other than the trunk, one full ref per line; the `reference-transaction` hook's shell filter, rewritten from replay. |
 
 The projection is never authoritative, and it carries only what is read back from it: schema version, repository instance id, generation, journal end offset, and journal fingerprint. It holds no copy of the events, so the cost of publishing one is set by live replay state rather than by how many records the journal has ever carried.
@@ -304,7 +306,39 @@ The hook omits the key without a configuration or when a Git comparison fails.
 The hook omits the key when it cannot check the state, including during a Git operation or a ledger lock timeout.
 If a later step fails, the hook keeps the list from the completed check.
 
-SessionStart removes the main agent's record for that session and records older than seven days.
+SessionStart removes the main agent's record for that session. It removes told records and quiet notes older than 24 hours.
+
+**The quiet note**
+
+A complete check loads the saved state from `replay-checkpoint.json`, which can use hundreds of megabytes in a large repository.
+`hook/quiet_answer.rs` lets an unchanged Bash call end before that load.
+After a quiet answer, the hook writes the ledger file `hook-quiet-<FNV-1a of session_id NUL agent_id>.json`.
+The note holds a SHA-256 digest of the state before the check and the time of the answer.
+The next call of the same reader reads the state again. If the digest is equal, the hook gives the quiet answer with an empty `foreign_held_files` list.
+It then reads no journal record, no checkpoint and no lock.
+
+The digest covers these parts:
+
+- the identity of the program file, the reader, the policy and the coordination identity of the caller
+- the device, inode and length of `journal.ndjson`
+- `HEAD` of the worktree, and each branch, remote branch and linked worktree of the repository
+- `git status`, and the mode, inode, size, modification time and `ctime` of each file that it names
+- the told record of the reader and the presence of the drift fingerprint
+
+Only a check that finishes with nothing to say and no foreign protection writes a note (`ForeignHeldFiles::Unclaimed`).
+A stop, a repeated stop, a drift report, an alert or a dirty file under foreign protection writes none.
+If the state changed while the check ran, the hook writes no note.
+
+Each doubt leads to the complete check:
+
+- a part of the state that the hook cannot read
+- a Git operation in progress, or a changed path that is a directory
+- a missing, damaged or partly written note
+- a note older than five minutes, or a note from the future
+
+The age limit covers what the digest leaves out: the time, and the files of other worktrees.
+A call without a usable note reads `git status` up to two more times, about 0.08 s for each read.
+
 The hook emits nothing for background launches with `tool_input.run_in_background` or a nonempty `tool_response.backgroundTaskId`.
 
 **Form C and dirty files**
@@ -1023,7 +1057,7 @@ During deletion, gix reads `packed-refs` before it acquires the lock and can ove
 - `git gc --prune=now` will drop a reservation's tip if the retention ref is missing, which is why the ref is written under the same lock as the record.
 - Branch deletion is expected and normal; the retention ref is what makes evidence survive it.
 - A projection that is ahead of the journal (`ProjectionError::CacheAhead`) indicates a stale or foreign cache, not journal damage. The response is rebuild, never truncate.
-- Replay cost is set by the bytes appended since the replay checkpoint, not by journal length. With a current checkpoint the post-tool-use hook measured 0.097 s on a 58.7 MB journal and 0.100 s on a 69.6 MB journal, about 0.08 s of it the hook's `git status`. The first command without a checkpoint replays from byte 0 once: 0.58 s on that 69.6 MB journal, writing a 2.55 MB checkpoint.
+- Replay cost is set by the bytes appended since the replay checkpoint, not by journal length. With a current checkpoint the post-tool-use hook measured 0.097 s on a 58.7 MB journal and 0.100 s on a 69.6 MB journal, about 0.08 s of it the hook's `git status`. The first command without a checkpoint replays from byte 0 once: 0.58 s on that 69.6 MB journal, writing a 2.55 MB checkpoint. The size of the checkpoint sets the memory and the time of a command that loads it: a 50 MB checkpoint used about 390 MB for each hook process. The quiet note avoids that load for an unchanged Bash call.
 - A large journal written before compaction existed is compacted once by the first transaction after the upgrade, or by `init --compact-journal`. A 134 MB journal became 9.1 MB, 14,054 records removed, in several seconds. After that, the byte threshold triggers compaction about once per 16 MiB of superseded observations; expired finished history triggers it independently.
 - A tool that reads `journal.ndjson` directly must identify records by `event_id`. Compaction changes line numbers and byte offsets, shortens the file, and replaces its inode. A copied ledger can also hold a `journal.ndjson.compact.tmp.<uuid v7>` file and its `.checkpoint` sibling from an interrupted compaction, or the refusal marker.
 - The replay checkpoint and the `Checkpoint` journal operation are unrelated. The operation records a reservation's protected tip; the replay checkpoint is a cache file of replayed state.

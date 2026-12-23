@@ -1,11 +1,9 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
-use quote::ToTokens;
 use syn::Attribute;
-use syn::Meta;
-use syn::Token;
-use syn::punctuated::Punctuated;
+
+use crate::rust_syntax::CfgPredicate;
 
 /// The configurations in which a binding exists. Conditions are compared by
 /// meaning, so unrelated gates are preserved and overlapping gates can share
@@ -20,58 +18,34 @@ pub(super) enum ImportCondition {
     Not(Box<Self>),
 }
 
+impl From<CfgPredicate> for ImportCondition {
+    fn from(predicate: CfgPredicate) -> Self {
+        match predicate {
+            CfgPredicate::Always => Self::Always,
+            CfgPredicate::Never => Self::Never,
+            CfgPredicate::NameValue { name, value } => Self::Atom(format!("{name} = {value:?}")),
+            CfgPredicate::Name(text)
+            | CfgPredicate::Function(text)
+            | CfgPredicate::Opaque(text) => Self::Atom(text),
+            CfgPredicate::All(operands) => {
+                Self::All(operands.into_iter().map(Self::from).collect())
+            },
+            CfgPredicate::Any(operands) => {
+                Self::Any(operands.into_iter().map(Self::from).collect())
+            },
+            CfgPredicate::Not(operand) => Self::Not(Box::new(Self::from(*operand))),
+        }
+    }
+}
+
 impl ImportCondition {
     pub(super) fn from_attributes(attributes: &[Attribute]) -> Self {
         Self::All(
             attributes
                 .iter()
-                .map(|attribute| Self::attribute(&attribute.meta))
+                .map(|attribute| Self::from(CfgPredicate::from_attribute(&attribute.meta)))
                 .collect(),
         )
-    }
-
-    fn attribute(meta: &Meta) -> Self {
-        let Meta::List(list) = meta else {
-            return Self::Always;
-        };
-        if list.path.is_ident("cfg") {
-            return list
-                .parse_args::<Meta>()
-                .map_or(Self::Always, |meta| Self::predicate(&meta));
-        }
-        if list.path.is_ident("cfg_attr") {
-            let Ok(args) = list.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
-            else {
-                return Self::Always;
-            };
-            let mut args = args.iter();
-            let Some(predicate) = args.next() else {
-                return Self::Always;
-            };
-            return Self::Any(vec![
-                Self::Not(Box::new(Self::predicate(predicate))),
-                Self::All(args.map(Self::attribute).collect()),
-            ]);
-        }
-        Self::Always
-    }
-
-    fn predicate(meta: &Meta) -> Self {
-        if let Meta::List(list) = meta
-            && let Ok(args) = list.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
-        {
-            let args = args.iter().map(Self::predicate).collect::<Vec<_>>();
-            if list.path.is_ident("all") {
-                return Self::All(args);
-            }
-            if list.path.is_ident("any") {
-                return Self::Any(args);
-            }
-            if list.path.is_ident("not") && args.len() == 1 {
-                return Self::Not(Box::new(args.into_iter().next().unwrap_or(Self::Never)));
-            }
-        }
-        Self::Atom(meta.to_token_stream().to_string())
     }
 
     pub(super) fn is_always(&self) -> bool { !Self::Not(Box::new(self.clone())).satisfiable() }

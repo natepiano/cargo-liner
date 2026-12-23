@@ -18,6 +18,8 @@ No build compiles that module, so its declaration adds no mount.
 The import scans skip a file when all of its declarations are switched off.
 A platform, feature, or test gate still adds a mount, because another build can compile the module.
 The code of an inline switched-off module stays in the scan of its file.
+A `cfg_attr` whose predicate is true in every build applies its `#[path]` directly.
+Every other `cfg_attr` path keeps the default file and the named file as candidates.
 `compiler/cfg_excluded_references.rs` still reads a switched-off file, so an item that the file names keeps its visibility.
 
 `FileModulePath::{Known, SeveralParents}` records whether one relative module path is unambiguous.
@@ -49,6 +51,8 @@ Equal syntactic paths to the same module therefore do not create duplicate impor
 Public and cfg-gated re-exports retain their coverage.
 A private import covers only configurations the existing binding does not already cover.
 `ImportCondition` represents those conditions.
+It reads each gate through `CfgPredicate` in `rust_syntax/cfg_predicate.rs`, as every syntax scan of a `cfg` does.
+A switched-off import, such as one behind `#[cfg(false)]`, supplies no configuration and stays in the source.
 A destination glob that can provide the binding or trait prevents redundant import relocation.
 
 A declined import edit returns to the subtree re-export fact-exclusion loop.

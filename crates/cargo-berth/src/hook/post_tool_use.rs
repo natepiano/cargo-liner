@@ -19,6 +19,7 @@ use super::context_notice::HarnessContinuationStatement;
 use super::process_binding::HarnessSessionIdentityAvailability;
 use super::process_binding::HookWorkingDirectorySelection;
 use super::process_binding::HookWorkingDirectoryUnavailable;
+use super::quiet_answer::ObservedState;
 use super::told_record::HookReader;
 use super::told_record::UntoldDetail;
 use crate::cli::CliOutputFormat;
@@ -189,6 +190,14 @@ impl ObservedBashCall {
         foreign_held_files: &mut ForeignHeldFiles,
     ) -> Result<PostToolUseAnswer, PostToolUseObservationError> {
         let reader = self.enter_current_process()?;
+        let observed_state = ObservedState::read(&reader);
+        if observed_state
+            .as_ref()
+            .is_some_and(ObservedState::has_quiet_answer)
+        {
+            *foreign_held_files = ForeignHeldFiles::Unclaimed;
+            return Ok(PostToolUseAnswer::Silent);
+        }
         let request = DriftRequest {
             comparison:  DriftComparisonChoice::CheapDelta,
             reservation: DriftReservationSelection::EveryActiveForPostCommit {
@@ -196,7 +205,25 @@ impl ObservedBashCall {
             },
         };
         let output = drift::execute(request, &drift_recovery(), foreign_held_files);
-        Ok(answer_for(&output).told_once_to(&reader))
+        let stated = answer_for(&output);
+        let stops = matches!(
+            stated,
+            PostToolUseAnswer::Stated {
+                effect: FeedbackEffect::Stop,
+                ..
+            }
+        );
+        let answer = stated.told_once_to(&reader);
+        // Another unit can still change a file that its reservation names, and no input of this
+        // worktree shows that. Only an unclaimed state stays quiet without a new check.
+        if !stops
+            && matches!(answer, PostToolUseAnswer::Silent)
+            && matches!(foreign_held_files, ForeignHeldFiles::Unclaimed)
+            && let Some(observed_state) = observed_state
+        {
+            observed_state.remember_quiet_answer();
+        }
+        Ok(answer)
     }
 }
 

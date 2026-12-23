@@ -67,6 +67,7 @@ impl<'notice> BerthVerdict<'notice> {
             stop:               matches!(effect, FeedbackEffect::Stop),
             foreign_held_files: match foreign_held_files {
                 ForeignHeldFiles::Unavailable => None,
+                ForeignHeldFiles::Unclaimed => Some(&[]),
                 ForeignHeldFiles::Checked(paths) => Some(paths),
             },
         }

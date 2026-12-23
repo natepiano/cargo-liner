@@ -3292,6 +3292,248 @@ fn post_tool_use_with_nothing_to_report_emits_nothing() -> TestResult {
     assert_hook_stayed_silent(&output, POST_TOOL_USE_SILENT_INCURSION_FREE_ENTRY)
 }
 
+/// A claimed, dirty worktree whose last Bash call got a quiet answer.
+struct QuietWorktree {
+    repository: TempDir,
+    payload:    Value,
+}
+
+impl QuietWorktree {
+    fn new() -> TestResult<Self> {
+        let repository = CONFIGURED_REPOSITORY.instantiate();
+        let claimed = run_berth_with_session(
+            repository.path(),
+            &["claim", "file:seed.rs", "--json"],
+            QUIET_DRIFT_SESSION,
+        )?;
+        require_success(&claimed, "quiet drift claim")?;
+        fs::write(repository.path().join("seed.rs"), "// first\n")?;
+        let payload = begin_bash(repository.path(), QUIET_DRIFT_SESSION)?;
+        let worktree = Self {
+            repository,
+            payload,
+        };
+        worktree.answer_quietly()?;
+        Ok(worktree)
+    }
+
+    fn answer(&self) -> TestResult<Output> {
+        run_post_tool_use(self.repository.path(), &self.payload)
+    }
+
+    fn answer_quietly(&self) -> TestResult {
+        let output = self.answer()?;
+        assert_quiet_post_tool_use(&output)?;
+        assert_foreign_files(&output, &[])
+    }
+
+    fn quiet_note(&self) -> TestResult<PathBuf> {
+        let notes = quiet_notes(self.repository.path())?;
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        notes
+            .into_iter()
+            .next()
+            .ok_or_else(|| failure("the quiet answer should leave a note"))
+    }
+
+    /// Damage the last journal record in place, so that only a check that reads it can fail.
+    ///
+    /// The file keeps its identity and its length, the two facts a quiet note compares.
+    fn damage_journal(&self) -> TestResult {
+        let path = self.repository.path().join(JOURNAL_PATH);
+        let mut journal = fs::read(&path)?;
+        let end = journal
+            .len()
+            .checked_sub(1)
+            .ok_or_else(|| failure("the journal should hold a record"))?;
+        for byte in journal
+            .get_mut(end.saturating_sub(8)..end)
+            .ok_or_else(|| failure("the last journal record should be long enough"))?
+        {
+            *byte = b'x';
+        }
+        File::options()
+            .write(true)
+            .open(&path)?
+            .write_all(&journal)?;
+        Ok(())
+    }
+
+    /// The next answer comes from a complete check, which reads the damaged journal.
+    fn assert_checked_again(&self) -> TestResult {
+        self.damage_journal()?;
+        assert_unreadable_journal_is_stated(&self.answer()?)
+    }
+}
+
+fn quiet_notes(repository_root: &Path) -> TestResult<Vec<PathBuf>> {
+    let mut notes = Vec::new();
+    for entry in fs::read_dir(repository_root.join(".git/cargo-berth"))? {
+        let entry = entry?;
+        if entry.file_name().as_bytes().starts_with(b"hook-quiet-") {
+            notes.push(entry.path());
+        }
+    }
+    Ok(notes)
+}
+
+fn assert_unreadable_journal_is_stated(output: &Output) -> TestResult {
+    let feedback = hook_feedback(output, HookResponseEvent::PostToolUse, "damaged journal")?;
+    assert!(
+        feedback.additional_context.contains("replay failed"),
+        "{feedback:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn an_unchanged_bash_call_stays_quiet_without_a_journal_read() -> TestResult {
+    let worktree = QuietWorktree::new()?;
+    worktree.damage_journal()?;
+
+    worktree.answer_quietly()
+}
+
+#[test]
+fn a_same_size_change_of_a_dirty_file_ends_the_quiet_note() -> TestResult {
+    let worktree = QuietWorktree::new()?;
+    fs::write(worktree.repository.path().join("seed.rs"), "// other\n")?;
+
+    worktree.assert_checked_again()
+}
+
+#[test]
+fn a_new_file_ends_the_quiet_note() -> TestResult {
+    let worktree = QuietWorktree::new()?;
+    fs::write(worktree.repository.path().join("new.rs"), "// new\n")?;
+
+    worktree.assert_checked_again()
+}
+
+#[test]
+fn a_commit_ends_the_quiet_note() -> TestResult {
+    let worktree = QuietWorktree::new()?;
+    // An empty commit changes only the branch.
+    GIT.run_without_hooks(
+        worktree.repository.path(),
+        [
+            "commit",
+            "--quiet",
+            "--allow-empty",
+            "-m",
+            "move the branch",
+        ],
+    );
+
+    worktree.assert_checked_again()
+}
+
+#[test]
+fn a_foreign_claim_ends_the_quiet_note() -> TestResult {
+    let worktree = QuietWorktree::new()?;
+    let (_foreign_directory, foreign_root) =
+        add_worktree(&worktree.repository, "quiet-note-foreign")?;
+    // The new worktree already ends the note, so take a new one before the claim.
+    worktree.answer_quietly()?;
+    let claimed = run_berth_with_session(
+        &foreign_root,
+        &["claim", "file:foreign.rs", "--json"],
+        "quiet-note-foreign-session",
+    )?;
+    require_success(&claimed, "foreign claim")?;
+
+    worktree.assert_checked_again()
+}
+
+#[test]
+fn another_session_does_not_use_the_quiet_note() -> TestResult {
+    let worktree = QuietWorktree::new()?;
+    let root = worktree.repository.path();
+    worktree.damage_journal()?;
+
+    assert_unreadable_journal_is_stated(&run_post_tool_use(
+        root,
+        &bash_payload(root, "quiet-note-other-session"),
+    )?)
+}
+
+#[test]
+fn another_program_does_not_use_the_quiet_note() -> TestResult {
+    let worktree = QuietWorktree::new()?;
+    let directory = TempDir::new()?;
+    let program = directory.path().join("cargo-berth");
+    fs::copy(BERTH_EXECUTABLE, &program)?;
+    worktree.damage_journal()?;
+
+    assert_unreadable_journal_is_stated(&spawn_hook_verb(
+        &program,
+        worktree.repository.path(),
+        "post-tool-use",
+        worktree.payload.to_string().as_bytes(),
+        &AmbientHarnessSession::Absent,
+    )?)
+}
+
+#[test]
+fn a_half_written_quiet_note_leads_to_a_complete_check() -> TestResult {
+    let worktree = QuietWorktree::new()?;
+    let note = worktree.quiet_note()?;
+    let bytes = fs::read(&note)?;
+    fs::write(
+        &note,
+        bytes
+            .get(..bytes.len() / 2)
+            .ok_or_else(|| failure("the note should have two halves"))?,
+    )?;
+
+    worktree.assert_checked_again()
+}
+
+#[test]
+fn a_quiet_note_older_than_five_minutes_leads_to_a_complete_check() -> TestResult {
+    let worktree = QuietWorktree::new()?;
+    let note = worktree.quiet_note()?;
+    let mut value: Value = serde_json::from_slice(&fs::read(&note)?)?;
+    let written_at = value["written_at"]["secs_since_epoch"]
+        .as_u64()
+        .ok_or_else(|| failure("the note should state its time"))?;
+    value["written_at"]["secs_since_epoch"] = serde_json::json!(written_at - 301);
+    fs::write(&note, serde_json::to_vec(&value)?)?;
+
+    worktree.assert_checked_again()
+}
+
+#[test]
+fn a_git_operation_in_progress_does_not_use_the_quiet_note() -> TestResult {
+    let worktree = QuietWorktree::new()?;
+    fs::write(worktree.repository.path().join(".git/index.lock"), "")?;
+
+    let output = worktree.answer()?;
+
+    assert_quiet_post_tool_use(&output)?;
+    assert_foreign_files_unavailable(&output)
+}
+
+#[test]
+fn a_repeated_stop_leaves_no_quiet_note() -> TestResult {
+    let incursion = incursion_after_bash(1)?;
+    for _ in 0..2 {
+        incursion.report_another_bash_call()?;
+    }
+    for note in quiet_notes(incursion.repository.path())? {
+        fs::remove_file(note)?;
+    }
+
+    let output = incursion.report_another_bash_call()?;
+
+    assert_quiet_post_tool_use(&output)?;
+    assert_eq!(
+        quiet_notes(incursion.repository.path())?,
+        [] as [PathBuf; 0]
+    );
+    Ok(())
+}
+
 #[test]
 fn post_tool_use_states_the_auto_widen_notice() -> TestResult {
     let repository = CONFIGURED_REPOSITORY.instantiate();
