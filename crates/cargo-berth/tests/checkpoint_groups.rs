@@ -106,7 +106,7 @@ fn an_older_plain_session_of_one_run_does_not_stop_the_release() {
 
     for id in [&second, &first] {
         let release = berth(root, &["release", id, "--json"], newer);
-        assert_success(&release);
+        assert_reservation_open(&release);
         assert_eq!(json(&release)["payload"]["data"]["status"], "checkpointed");
     }
 }

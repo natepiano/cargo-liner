@@ -4110,7 +4110,7 @@ fn a_release_by_the_other_unit_ends_the_quiet_note() -> TestResult {
         &["release", &incident.foreign_reservation_id, "--json"],
         "incursion-holder-0",
     )?;
-    assert_reservation_open(&released);
+    require_success(&released, "release by the other unit")?;
 
     incursion.assert_checked_again()
 }
