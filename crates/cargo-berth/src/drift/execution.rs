@@ -15,7 +15,6 @@ use std::sync::Arc;
 use super::classification;
 use super::classification::PreLockForeignPathClassification;
 use super::classification::RefusedRunPathEntry;
-use super::constants::MAXIMUM_JUDGED_FILES;
 use super::fingerprint;
 use super::git_output::DriftFingerprintError;
 use super::identity::DriftActingIdentity;
@@ -70,20 +69,19 @@ use crate::ledger::ReconciliationValidation;
 use crate::ledger::ReplayPosition;
 use crate::ledger::ReservationScopeSet;
 use crate::ledger::ResolvedEditAuthorization;
-use crate::ledger::ScopeKind;
 use crate::ledger::WorktreeContext;
 use crate::output::CommandVerb;
 use crate::output::EngineAnswerOccasion;
 use crate::output::OutputEnvelope;
 use crate::reconcile;
 use crate::reconcile::ForeignHolderRead;
+use crate::reconcile::JudgedFiles;
 use crate::reconcile::ObservedReservationsStatus;
 use crate::reconcile::ReconcileError;
 use crate::reconcile::ReconciledDriftPreflight;
 use crate::reconcile::ReconciledJournalSnapshot;
 use crate::reconcile::ReconciliationReport;
 use crate::reservation::ActingHeadContainment;
-use crate::reservation::ReservationLifecycle;
 use crate::reservation::ReservationReplayError;
 use crate::reservation::RetainedReservationSet;
 use crate::scope::DeclaredReservationScopeSet;
@@ -791,9 +789,8 @@ fn record_bash_observation(
 /// Name the files whose state in another worktree can change the answer of this drift call.
 ///
 /// A cheap comparison judges its changed files and, for the files that a Bash hook must claim, each
-/// dirty file. It also names each file that a reservation of this worktree holds, because the next
-/// edit check of such a file trusts the recorded protection. A full comparison also judges
-/// committed files, so it needs the complete status.
+/// dirty file. [`JudgedFiles`] adds the files that active reservations hold. A full comparison also
+/// judges committed files, so it needs the complete status.
 fn foreign_holder_read(
     repository: &crate::git::RepositorySnapshot,
     prepared: &Result<PreparedDriftExecution, DriftExecutionError>,
@@ -818,26 +815,11 @@ fn foreign_holder_read(
             .into_iter()
             .cloned(),
     );
-    let worktree = prepared.acting_identity.worktree();
-    for scope in prepared
-        .initial_reservations
-        .iter()
-        .filter(|reservation| {
-            reservation.actor().worktree == worktree
-                && matches!(reservation.lifecycle(), ReservationLifecycle::Active)
-        })
-        .flat_map(|reservation| reservation.scopes().as_slice())
-    {
-        match scope.kind {
-            ScopeKind::File => files.push(scope.path.clone()),
-            ScopeKind::Tree => return ForeignHolderRead::Complete,
-        }
-    }
     ordering::normalize_paths(&mut files);
-    if files.len() > MAXIMUM_JUDGED_FILES {
-        return ForeignHolderRead::Complete;
-    }
-    ForeignHolderRead::Files(files)
+    ForeignHolderRead::Judged(JudgedFiles::new(
+        files,
+        prepared.initial_reservations.iter(),
+    ))
 }
 
 fn execute_inner(

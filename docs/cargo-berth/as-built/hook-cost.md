@@ -42,10 +42,13 @@ Otherwise, it starts `git merge-tree` or uses an existing merge process for that
 
 A reconciliation reads the Git status of each holder worktree, because an uncommitted change protects its file.
 A complete status decodes each tree of `HEAD`, reads the metadata of each tracked file and lists each folder.
-A cheap comparison needs this status only for the files that it judges: its changed files, the dirty files of its own worktree and the files that an active reservation of its own worktree holds.
+A cheap comparison needs this status only for the files that it judges: its changed files, the dirty files of its own worktree and the files that active reservations hold.
 The last group is necessary because the edit check permits a held file from the recorded protection and reads no status of another worktree.
+The Bash call of a third worktree can be the only reconciliation before that check, so the group contains the reservations of all worktrees.
+In each holder worktree, `JudgedFiles::in_worktree` leaves out the files that only this holder reserves.
+A file of an outstanding reservation is not in the group, because the edit check of such a file reads the complete status.
 `foreign_holder_read` in `drift/execution.rs` names these files.
-`HolderMergeInputs::recorded_working_tree` in `reconcile.rs` uses the recorded merge extent of a holder again when all of these are true:
+`HolderMergeInputs::recorded_extent` in `reconcile.rs` uses the recorded merge extent of a holder again when all of these are true:
 
 - each unreleased reservation of the holder records a `Protected` extent with the same key;
 - the key names the current `HEAD`, the current target commit and the current reservation group;
@@ -54,12 +57,37 @@ The last group is necessary because the edit check permits a held file from the 
 - `RepositorySnapshot::file_status_at` gives each judged file its recorded state.
 
 If one of these is false, the comparison reads the complete status and records it.
-A comparison also needs the complete status in these cases: an own reservation holds a folder, it judges more than 100 files (`MAXIMUM_JUDGED_FILES`), it starts at the phase start, or the file system ignores letter case.
+A comparison also needs the complete status in these cases:
+
+- an active reservation of a worktree other than the holder contains a folder;
+- it starts at the phase start;
+- the file system ignores letter case;
+- the observation asks for released history. Drift then observes its files a second time, and that observation can find more files.
+
+`status_for_files` in `git/read.rs` proves an unchanged file from its metadata, as Git does, and compares only the other files with their content and the ignore rules.
+The index names the tree that it holds until a change is staged. If this is the tree of `HEAD`, no file needs a lookup in `HEAD`.
+The number of judged files has no limit, but the read uses the complete status when that is cheaper:
+
+- the holder has a staged change, and the comparison judges more than 500 files (`MAXIMUM_HEAD_LOOKUPS`);
+- more than 75 judged files have no proof from metadata (`MAXIMUM_STATUS_PATHSPECS`).
+
 A changed file of another worktree that the comparison does not judge is not recorded by this call.
 The next board, claim, release, gate, full drift or drift after a commit of the holder records it.
+Such a call adds no journal record. The quiet note of a Bash hook depends on the journal length (`StateDigest::journal` in `hook/quiet_answer.rs`), so the note then stays valid longer.
 The reconciliation holds the mutation lock while it waits for the judged files. The observation must not take that lock.
 
-There is no time measurement of this change yet.
+Time of one read in a checkout of 4,000 files in 200 folders (test build, natedev, best of five reads). The complete status needs 26 ms.
+
+| Judged files | Unchanged | Unchanged, beside a staged change | Untracked |
+| --- | --- | --- | --- |
+| 1 | 16 ms | 16 ms | 19 ms |
+| 50 | 17 ms | 18 ms | 23 ms |
+| 100 | 17 ms | 20 ms | 31 ms |
+| 500 | 18 ms | 26 ms | — |
+| 2,000 | 21 ms | 40 ms | — |
+| 4,000 | 25 ms | 57 ms | — |
+
+The first 16 ms open the repository and decode the index.
 
 ## Check under load
 
