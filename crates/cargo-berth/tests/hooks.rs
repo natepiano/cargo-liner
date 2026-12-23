@@ -146,6 +146,8 @@ const AMBIENT_STALE_SESSION: &str = "ambient-stale-session";
 const BOARD_SESSION: &str = "board-session";
 const CLAUDE_CODE_SESSION: &str = "claude-code-session";
 const DEFERRING_SESSION: &str = "deferring-session";
+/// The text of an incident that an earlier check recorded and did not state.
+const EARLIER_INCIDENT: &str = "An earlier check recorded it.";
 const HOLDER_SESSION: &str = "holder-session";
 const ORPHAN_SESSION_START_ENTRY: &str = "test_session_start_renders_real_orphan_recovery_actions";
 const POST_TOOL_USE_LOST_EVIDENCE_UNRESOLVABLE_ENTRY: &str =
@@ -10423,6 +10425,138 @@ fn each_failed_incursion_check_stops_the_run() -> TestResult {
     fail_the_incursion_check(root, hook, rebuild, 2)?;
 
     assert_states_both_incidents(root, &state.payload)
+}
+
+/// The second call finds the incident again, but drift records no new one.
+#[test]
+fn a_second_failed_check_without_a_new_incident_stops_the_run() -> TestResult {
+    let state = UnsavedState::new()?;
+    let root = state.repository.path();
+    let (_worktrees, hook, rebuild) =
+        state.start_stray_call(berth_command(BERTH_EXECUTABLE), &["free.rs"])?;
+    fail_the_incursion_check(root, hook, rebuild, 1)?;
+    save_state(root)?;
+    let (hook, rebuild) = state.start_held_call(berth_command(BERTH_EXECUTABLE), &["later.rs"])?;
+    fail_the_incursion_check(root, hook, rebuild, 2)?;
+    assert_eq!(operation_count(root, "incursion")?, 1);
+
+    assert_states_an_incursion(&run_post_tool_use(root, &state.payload)?)?;
+    assert_quiet_post_tool_use(&run_post_tool_use(root, &state.payload)?)
+}
+
+/// The hook discards its baseline while another process holds it.
+#[test]
+fn a_failed_incursion_check_discards_a_held_baseline() -> TestResult {
+    let state = UnsavedState::new()?;
+    let root = state.repository.path();
+    let (_worktrees, hook, rebuild) =
+        state.start_stray_call(berth_command(BERTH_EXECUTABLE), &["free.rs"])?;
+    wait_for_recorded_drift(root, 1)?;
+    let baseline_path = root.join(".git/cargo-berth-bash.json");
+    let baseline = File::open(&baseline_path)?;
+    baseline.lock()?;
+    fail_the_incursion_check(root, hook, rebuild, 1)?;
+    assert!(!baseline_path.exists());
+
+    assert_states_an_incursion(&run_post_tool_use(root, &state.payload)?)
+}
+
+/// An answered incident of this worktree and an open incident of another worktree are not added.
+#[test]
+fn an_incursion_answer_adds_only_open_incidents_of_its_worktree() -> TestResult {
+    let state = UnsavedState::new()?;
+    let root = state.repository.path();
+    let (worktrees, hook, rebuild) =
+        state.start_stray_call(berth_command(BERTH_EXECUTABLE), &["free.rs"])?;
+    fail_the_incursion_check(root, hook, rebuild, 1)?;
+    let events = journal_events(root)?;
+    let incident = events
+        .iter()
+        .find(|event| event["op"] == "incursion")
+        .ok_or_else(|| failure("the first call should record an incident"))?;
+    let resolved = run_berth_with_session(
+        root,
+        &[
+            "resolve",
+            required_string(incident, "/reservation_id", "incursion")?,
+            "--every-incursion",
+            "--json",
+        ],
+        QUIET_DRIFT_SESSION,
+    )?;
+    require_success(&resolved, "answer the first incident")?;
+    let foreign = worktrees.path().join("foreign");
+    let foreign_payload = begin_bash(&foreign, HOLDER_SESSION)?;
+    fs::write(foreign.join("seed.rs"), "foreign stray work")?;
+    assert_states_an_incursion(&run_post_tool_use(&foreign, &foreign_payload)?)?;
+    enter_second_file(root, &worktrees)?;
+
+    let stated = run_post_tool_use(root, &state.payload)?;
+
+    assert_states_an_incursion(&stated)?;
+    let text = String::from_utf8_lossy(&stated.stdout);
+    assert!(text.contains("entered second.rs"), "{stated:?}");
+    assert!(!text.contains(EARLIER_INCIDENT), "{stated:?}");
+    Ok(())
+}
+
+/// A subagent got no line for the seven incidents that the main agent knows.
+#[test]
+fn an_incursion_answer_limits_the_earlier_incidents() -> TestResult {
+    let incursion = incursion_after_bash(7)?;
+    let (_second_directory, second) = add_worktree(&incursion.repository, "second-holder")?;
+    dirty_source(&second, "second.rs")?;
+    claim_path(&second, "second.rs", HOLDER_SESSION)?;
+    incursion.report_another_bash_call()?;
+    fs::write(incursion.straying_root.join("second.rs"), "// entered\n")?;
+    let mut subagent = bash_payload(&incursion.straying_root, INCURSION_SESSION);
+    subagent["agent_id"] = Value::String("many-incidents-subagent".to_owned());
+
+    let stated = run_post_tool_use(&incursion.straying_root, &subagent)?;
+
+    let feedback = hook_feedback(&stated, HookResponseEvent::PostToolUse, "many incidents")?;
+    let text = &feedback.additional_context;
+    assert!(text.contains("entered second.rs"), "{stated:?}");
+    assert_eq!(text.matches(EARLIER_INCIDENT).count(), 5, "{stated:?}");
+    assert!(text.contains("2 more open incidents"), "{stated:?}");
+    Ok(())
+}
+
+/// A commit after the usual report of an incident adds no new fact.
+#[test]
+fn a_commit_of_a_reported_incident_is_quiet() -> TestResult {
+    let state = UnsavedState::new()?;
+    let root = state.repository.path();
+    GIT.run_without_hooks(root, ["switch", "--quiet", "--create", "topic"]);
+    let _worktrees = state.enter_first_file()?;
+    assert_states_an_incursion(&run_post_tool_use(root, &state.payload)?)?;
+
+    GIT.run_without_hooks(root, ["commit", "--quiet", "--all", "-m", "stray work"]);
+
+    assert_quiet_post_tool_use(&run_post_tool_use(root, &state.payload)?)
+}
+
+/// A merge stops the comparison of the files. A call without a baseline then compared nothing.
+#[test]
+fn a_check_without_a_baseline_writes_no_quiet_note() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let payload = begin_bash(root, QUIET_DRIFT_SESSION)?;
+    for note in quiet_notes(root)? {
+        fs::remove_file(note)?;
+    }
+    fs::write(
+        root.join(".git/MERGE_HEAD"),
+        format!("{}\n", git_revision(root, "HEAD")?),
+    )?;
+    fs::remove_file(root.join(".git/cargo-berth-bash.json"))?;
+
+    for _ in 0..3 {
+        assert_quiet_post_tool_use(&run_post_tool_use(root, &payload)?)?;
+    }
+
+    assert_eq!(quiet_notes(root)?, Vec::<PathBuf>::new());
+    Ok(())
 }
 
 /// Damage the journal while the hook waits to check the current incursions, and require that the

@@ -1664,6 +1664,18 @@ mod mapping_error_tests {
         );
     }
 
+    /// A second open file of the same process does not share the lock of the first.
+    #[test]
+    fn a_held_session_index_lock_is_busy_for_the_same_process()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let held = super::SessionIndexPublication::lock(directory.path())?;
+        assert!(super::SessionIndexPublication::try_lock(directory.path()).is_none());
+        drop(held);
+        assert!(super::SessionIndexPublication::try_lock(directory.path()).is_some());
+        Ok(())
+    }
+
     #[test]
     fn lock_and_journal_failures_name_the_file() -> Result<(), Box<dyn std::error::Error>> {
         let root = tempfile::tempdir()?;

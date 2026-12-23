@@ -267,6 +267,8 @@ impl ObservedBashCall {
             && matches!(answer, PostToolUseAnswer::Silent)
             && let Some(files) = foreign_held_files.checked_files()
             && let Some(observed_state) = observed_state
+            && (matches!(drift_check_end, DriftCheckEnd::WorktreeMismatch)
+                || observed_state.has_baseline())
         {
             observed_state.remember_quiet_answer(files);
         }

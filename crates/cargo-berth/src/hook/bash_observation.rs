@@ -132,11 +132,16 @@ impl Content {
 }
 
 /// The worktree's own Git file that holds the baseline.
-fn baseline_path(repository: &RepositorySnapshot) -> PathBuf {
-    repository
-        .context()
-        .administrative_directory()
-        .join("cargo-berth-bash.json")
+fn baseline_path(administrative_directory: &Path) -> PathBuf {
+    administrative_directory.join("cargo-berth-bash.json")
+}
+
+/// Whether the worktree has a baseline, so that the next call compares only its own files.
+///
+/// A call that discarded its baseline compared nothing, and the next call must check each file.
+pub(super) fn has_baseline(administrative_directory: &Path) -> bool {
+    fs::metadata(baseline_path(administrative_directory))
+        .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
 }
 
 /// Serialize marks and comparisons on the worktree's own Git file.
@@ -149,7 +154,9 @@ impl Storage {
             .write(true)
             .create(create)
             .truncate(false)
-            .open(baseline_path(repository))
+            .open(baseline_path(
+                repository.context().administrative_directory(),
+            ))
             .ok()?;
         file.try_lock().ok()?;
         Some(Self(file))
@@ -169,9 +176,15 @@ impl Storage {
 ///
 /// The removal needs no lock, so it also succeeds while another hook holds the baseline. That hook
 /// then saves its marks or files in the removed file, and the next call finds no baseline.
+///
+/// If the removal fails, the function empties the file, and an empty file is no baseline. If that
+/// also fails, the old baseline stays, and the next call can miss the files of this call.
 pub(crate) fn discard_baseline(directory: &Path) {
     if let Ok(repository) = RepositorySnapshot::discover(directory) {
-        std::mem::drop(fs::remove_file(baseline_path(&repository)));
+        let path = baseline_path(repository.context().administrative_directory());
+        if fs::remove_file(&path).is_err() {
+            std::mem::drop(File::options().write(true).truncate(true).open(path));
+        }
     }
 }
 
@@ -293,7 +306,7 @@ mod tests {
         assert!(git_init.success());
         let repository =
             RepositorySnapshot::discover(directory.path()).expect("discover the repository");
-        let baseline = super::baseline_path(&repository);
+        let baseline = super::baseline_path(repository.context().administrative_directory());
         fs::write(&baseline, "{}").expect("write the baseline");
         let mut other_hook = Storage::open(&repository, false).expect("hold the baseline");
 
