@@ -63,6 +63,7 @@ struct TrunkAncestryKey {
 type TrunkAncestryFacts = HashMap<TrunkAncestryKey, Arc<RepositoryFact<ResolvedTrunkAncestry>>>;
 
 type BranchPathFacts = HashMap<BranchPathKey, Arc<RepositoryFact<Vec<ReservationScopePath>>>>;
+type HandMergedPathFacts = HashMap<GitObjectId, Arc<RepositoryFact<Vec<ReservationScopePath>>>>;
 type CheckoutStatusFacts = HashMap<PathBuf, Arc<RepositoryFact<CheckoutStatus>>>;
 
 /// A fact can be initialized once, including an unsuccessful read. Workers see
@@ -89,6 +90,7 @@ pub(crate) struct RepositorySnapshot {
     status:                Arc<RepositoryFact<CheckoutStatus>>,
     other_checkout_status: Arc<Mutex<CheckoutStatusFacts>>,
     branch_paths:          Arc<Mutex<BranchPathFacts>>,
+    hand_merged_paths:     Arc<Mutex<HandMergedPathFacts>>,
     trunk_ancestry:        Arc<Mutex<TrunkAncestryFacts>>,
     merge_sessions:        Arc<Mutex<HashMap<PathBuf, Arc<Mutex<BranchMergeSession>>>>>,
     head:                  Arc<RepositoryFact<GitObjectId>>,
@@ -116,6 +118,7 @@ impl RepositorySnapshot {
             status: Arc::new(RepositoryFact::unread()),
             other_checkout_status: Arc::new(Mutex::new(HashMap::new())),
             branch_paths: Arc::new(Mutex::new(HashMap::new())),
+            hand_merged_paths: Arc::new(Mutex::new(HashMap::new())),
             trunk_ancestry: Arc::new(Mutex::new(HashMap::new())),
             merge_sessions: Arc::new(Mutex::new(HashMap::new())),
             head: Arc::new(RepositoryFact::unread()),
@@ -132,6 +135,7 @@ impl RepositorySnapshot {
             status:                Arc::new(RepositoryFact::unread()),
             other_checkout_status: Arc::new(Mutex::new(HashMap::new())),
             branch_paths:          Arc::clone(&self.branch_paths),
+            hand_merged_paths:     Arc::clone(&self.hand_merged_paths),
             trunk_ancestry:        Arc::clone(&self.trunk_ancestry),
             merge_sessions:        Arc::clone(&self.merge_sessions),
             head:                  Arc::new(RepositoryFact::unread()),
@@ -279,11 +283,7 @@ impl RepositorySnapshot {
             if matches!(ancestry, ResolvedTrunkAncestry::Reachable(ancestors) if ancestors.contains(head)) {
                 return Ok(Vec::new());
             }
-            let session = self.merge_sessions.lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .entry(canonical_checkout(checkout)?)
-                .or_default()
-                .clone();
+            let session = self.merge_session(canonical_checkout(checkout)?);
             let observation = session.lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .paths(checkout, trunk, head)?;
@@ -291,6 +291,38 @@ impl RepositorySnapshot {
             Ok(observation.paths)
         })?;
         Ok((paths.clone(), queries))
+    }
+
+    /// Read the paths of a merge commit that differ from Git's own merge of its two parents.
+    /// Write selection and incursion provenance share one merge for each commit.
+    pub(crate) fn hand_merged_paths(
+        &self,
+        commit: &GitObjectId,
+        parents: [&GitObjectId; 2],
+    ) -> Result<Vec<ReservationScopePath>, GitError> {
+        let fact = self
+            .hand_merged_paths
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(commit.clone())
+            .or_insert_with(|| Arc::new(RepositoryFact::unread()))
+            .clone();
+        fact.read(|| {
+            self.merge_session(canonical_checkout(self.repository_root())?)
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .hand_merged_paths(self.repository_root(), commit, parents)
+        })
+        .cloned()
+    }
+
+    fn merge_session(&self, checkout: PathBuf) -> Arc<Mutex<BranchMergeSession>> {
+        self.merge_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(checkout)
+            .or_default()
+            .clone()
     }
 
     /// Return the requested dirty paths that remain after the merge and the Git query count.

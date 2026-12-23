@@ -207,6 +207,19 @@ impl PhaseStartTargetFirstParentHistories {
         }
     }
 
+    /// The parents of a commit in Git's order. The slice is empty when no retained history
+    /// names them.
+    pub(crate) fn known_parents(&self, commit: &GitObjectId) -> &[GitObjectId] {
+        let HistoricalCandidateHistory::Available(history) = &self.candidate_history else {
+            return &[];
+        };
+        history
+            .graph
+            .parents_by_commit
+            .get(commit)
+            .map_or(&[][..], Vec::as_slice)
+    }
+
     /// A completed merge introduces its other-parent work at this observation,
     /// even though later commits must not be charged for that received history again.
     pub(crate) fn entered_with_target_merge(&self, commit: &GitObjectId) -> bool {
@@ -785,31 +798,32 @@ impl ResolvedTrunkAncestry {
 
 fn merge_result_paths(
     repository_root: &Path,
-    trunk: &GitObjectId,
+    compared: &GitObjectId,
     result_tree: &GitObjectId,
     mut paths: Vec<ReservationScopePath>,
     mut git_queries: u64,
 ) -> Result<UnmergedBranchPaths, GitError> {
-    let changed = read::merge_result_paths(repository_root, trunk, result_tree)?.or_git(|| {
-        git_queries += 1;
-        let diff_arguments = [
-            GIT_DIFF_COMMAND.to_owned(),
-            GIT_NAME_ONLY_ARG.to_owned(),
-            GIT_NUL_TERMINATED_ARG.to_owned(),
-            GIT_NO_RENAMES_ARG.to_owned(),
-            trunk.to_string(),
-            result_tree.to_string(),
-            GIT_PATHSPEC_SEPARATOR.to_owned(),
-        ];
-        let reply = command::query(repository_root, diff_arguments)?.success()?;
-        let diff_output = reply.output;
-        let source = GitOutputSource::Child(&reply.source);
-        source
-            .text(diff_output.stdout)?
-            .split_terminator('\0')
-            .map(|path| source.path(path))
-            .collect::<Result<Vec<_>, _>>()
-    })?;
+    let changed =
+        read::merge_result_paths(repository_root, compared, result_tree)?.or_git(|| {
+            git_queries += 1;
+            let diff_arguments = [
+                GIT_DIFF_COMMAND.to_owned(),
+                GIT_NAME_ONLY_ARG.to_owned(),
+                GIT_NUL_TERMINATED_ARG.to_owned(),
+                GIT_NO_RENAMES_ARG.to_owned(),
+                compared.to_string(),
+                result_tree.to_string(),
+                GIT_PATHSPEC_SEPARATOR.to_owned(),
+            ];
+            let reply = command::query(repository_root, diff_arguments)?.success()?;
+            let diff_output = reply.output;
+            let source = GitOutputSource::Child(&reply.source);
+            source
+                .text(diff_output.stdout)?
+                .split_terminator('\0')
+                .map(|path| source.path(path))
+                .collect::<Result<Vec<_>, _>>()
+        })?;
     paths.extend(changed);
     paths.sort_by_cached_key(ToString::to_string);
     paths.dedup();
@@ -848,8 +862,29 @@ impl BranchMergeSession {
         trunk: &GitObjectId,
         head: &GitObjectId,
     ) -> Result<UnmergedBranchPaths, GitError> {
+        self.paths_against(root, trunk, [trunk, head])
+    }
+
+    /// Return the paths of a merge commit that differ from Git's own merge of its parents,
+    /// plus every conflicted path.
+    pub(super) fn hand_merged_paths(
+        &mut self,
+        root: &Path,
+        commit: &GitObjectId,
+        parents: [&GitObjectId; 2],
+    ) -> Result<Vec<ReservationScopePath>, GitError> {
+        Ok(self.paths_against(root, commit, parents)?.paths)
+    }
+
+    /// Merge two commits and compare the result tree with one commit.
+    fn paths_against(
+        &mut self,
+        root: &Path,
+        compared: &GitObjectId,
+        [ours, theirs]: [&GitObjectId; 2],
+    ) -> Result<UnmergedBranchPaths, GitError> {
         let merge = |process: &mut MergeTreeProcess| {
-            let reply = process.merge(trunk, head)?;
+            let reply = process.merge(ours, theirs)?;
             let source = GitOutputSource::Child(process.child.command());
             let paths = reply
                 .conflict_paths
@@ -872,7 +907,7 @@ impl BranchMergeSession {
             *self = Self::NotStarted;
         }
         let (tree, paths) = result?;
-        merge_result_paths(root, trunk, &tree, paths, starts)
+        merge_result_paths(root, compared, &tree, paths, starts)
     }
 }
 

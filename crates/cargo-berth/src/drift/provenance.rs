@@ -24,11 +24,13 @@ use super::report::DriftReport;
 use super::report::IncursionCommit;
 use super::report::IncursionCommitOrigin;
 use super::report::ReservationDriftResult;
+use super::writes;
 use super::writes::PhaseCommitOrigin;
 use crate::edge::JudgedTargetTip;
 use crate::edge::RepositorySnapshot;
 use crate::git;
 use crate::git::LocalTargetUpstream;
+use crate::git::PhaseStartTargetFirstParentHistories;
 use crate::ids::CommitterTime;
 use crate::ids::GitObjectId;
 use crate::ids::RecordedAt;
@@ -73,6 +75,25 @@ pub(super) struct IncursionAttributionBatch {
     origin_targets:      HashMap<ReservationId, IntegrationTarget>,
     origin_membership:   BTreeMap<IntegrationTarget, IncursionCommitOriginMembership>,
     covered_integration: CoveredIntegrationHistory,
+}
+
+impl IncursionAttributionBatch {
+    /// Drop, from each commit in a phase range, the paths that Git merged by itself.
+    fn keep_written_paths(
+        &mut self,
+        repository: &git::RepositorySnapshot,
+        ancestry: &PhaseStartTargetFirstParentHistories,
+    ) {
+        for commit in &mut self.commits {
+            if self
+                .anchors
+                .values()
+                .any(|anchor| anchor.range_commits.contains(&commit.commit))
+            {
+                commit.paths = writes::written_paths(repository, ancestry, commit);
+            }
+        }
+    }
 }
 
 /// Record, on each anchor, the range commits that released siblings checkpointed.
@@ -353,7 +374,7 @@ pub(super) fn read_committed_foreign_paths(
     let FullPhaseHistoryObservation::Anchored {
         target: observed_tip,
         anchor_states,
-        ..
+        ancestry,
     } = full_changes.phase_history()
     else {
         return Ok(CommittedForeignPathHistory::Unavailable);
@@ -389,6 +410,7 @@ pub(super) fn read_committed_foreign_paths(
             }
         });
     }
+    batch.keep_written_paths(repository, ancestry);
     if batch
         .anchors
         .values()
