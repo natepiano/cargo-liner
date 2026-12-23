@@ -1,6 +1,7 @@
 //! Typed worktree liveness derived from git's porcelain registry and opaque identity.
 
 use std::cell::OnceCell;
+use std::collections::HashMap;
 use std::error::Error;
 #[cfg(unix)]
 use std::ffi::OsStr;
@@ -180,13 +181,19 @@ enum WorktreeRegistrationState {
 impl WorktreeRegistration {
     /// Compare the identity from the registry read. This does not read a file.
     fn holds_identity(&self, holder: WorktreeId) -> bool {
-        matches!(
-            self.location,
+        self.resolved_identity() == Some(holder)
+    }
+
+    /// The identity from the registry read, when the checkout has a valid one.
+    const fn resolved_identity(&self) -> Option<WorktreeId> {
+        match self.location {
             RegisteredWorktreeLocation::Discovered {
                 identity: RegisteredWorktreeIdentity::Resolved(identity),
                 ..
-            } if identity == holder
-        )
+            } => Some(identity),
+            RegisteredWorktreeLocation::Discovered { .. }
+            | RegisteredWorktreeLocation::Unavailable => None,
+        }
     }
 
     fn confirm_checkout_removal(&self) -> Result<(), String> {
@@ -293,6 +300,18 @@ impl WorktreeRegistry {
             )?;
         }
         Ok(registry)
+    }
+
+    /// Read only the HEAD of each registered worktree folder.
+    pub(crate) fn read_heads(
+        snapshot: &RepositorySnapshot,
+    ) -> Result<HashMap<PathBuf, WorktreeHead>, WorktreeRegistryError> {
+        let porcelain = snapshot.worktree_list_porcelain()?;
+        Ok(Self::parse(snapshot.repository_root(), porcelain)?
+            .registrations
+            .into_iter()
+            .map(|registration| (registration.root, registration.head))
+            .collect())
     }
 
     /// Integration without a checkpoint counts every registration, including one with
@@ -416,9 +435,12 @@ impl WorktreeRegistry {
             .iter()
             .find(|registration| registration.root == reservation.worktree_root().as_ref())
         {
-            // A different checkout can use the recorded root after Git moves the holder.
+            // A different checkout can use the recorded root after Git moves the holder. A checkout
+            // without a valid identity can be the holder itself, so it starts no search.
             let holder = reservation.actor().worktree;
-            if !registration.holds_identity(holder)
+            if registration
+                .resolved_identity()
+                .is_some_and(|identity| identity != holder)
                 && let Some(moved) = self.only_registration_with_identity(holder)
             {
                 let validated = validate(moved);
@@ -761,6 +783,8 @@ mod tests {
         registration: &'static str,
         identity:     &'static str,
         head:         &'static str,
+        /// The porcelain fields of `git worktree list` after the HEAD.
+        state:        &'static str,
     }
 
     const HOLDER_AT_RECORDED_ROOT: LinkedCheckout = LinkedCheckout {
@@ -768,24 +792,28 @@ mod tests {
         registration: "holder",
         identity:     HOLDER_ID,
         head:         HOLDER_HEAD,
+        state:        "",
     };
     const MOVED_HOLDER: LinkedCheckout = LinkedCheckout {
         folder:       "moved",
         registration: "holder",
         identity:     HOLDER_ID,
         head:         HOLDER_HEAD,
+        state:        "",
     };
     const REPLACEMENT: LinkedCheckout = LinkedCheckout {
         folder:       "recorded",
         registration: "replacement",
         identity:     OTHER_ID,
         head:         OTHER_HEAD,
+        state:        "",
     };
     const IDENTITY_COPY: LinkedCheckout = LinkedCheckout {
         folder:       "copy",
         registration: "copy",
         identity:     HOLDER_ID,
         head:         OTHER_HEAD,
+        state:        "",
     };
 
     #[test]
@@ -794,18 +822,36 @@ mod tests {
         let root = fs::canonicalize(parent.path()).expect("resolve the checkout parent");
         assert_eq!(
             classify_holder(&root, &[REPLACEMENT, MOVED_HOLDER]),
-            WorktreeLivenessObservation {
-                liveness:   WorktreeLiveness::Live,
-                relocation: WorktreeRelocation::Relocated {
-                    current_root: root
-                        .join(MOVED_HOLDER.folder)
-                        .to_str()
-                        .expect("read the moved root")
-                        .parse()
-                        .expect("parse the moved root"),
-                },
-                head:       WorktreeHead::Resolved(HOLDER_HEAD.parse().expect("parse the HEAD")),
-            }
+            moved_holder(&root, WorktreeLiveness::Live)
+        );
+    }
+
+    #[test]
+    fn a_locked_moved_holder_is_unavailable_when_another_checkout_uses_its_recorded_root() {
+        let parent = tempdir().expect("create the checkout parent");
+        let root = fs::canonicalize(parent.path()).expect("resolve the checkout parent");
+        let locked = LinkedCheckout {
+            state: "locked\0",
+            ..MOVED_HOLDER
+        };
+        assert_eq!(
+            classify_holder(&root, &[REPLACEMENT, locked]),
+            moved_holder(&root, WorktreeLiveness::Unavailable)
+        );
+    }
+
+    /// The checkout at the recorded root can be the holder, so a copy does not replace it.
+    #[test]
+    fn a_checkout_without_a_valid_identity_at_the_recorded_root_starts_no_search() {
+        let parent = tempdir().expect("create the checkout parent");
+        let root = fs::canonicalize(parent.path()).expect("resolve the checkout parent");
+        let unidentified = LinkedCheckout {
+            identity: "invalid",
+            ..REPLACEMENT
+        };
+        assert_eq!(
+            classify_holder(&root, &[unidentified, MOVED_HOLDER]),
+            observation(WorktreeLiveness::Unknown, WorktreeHead::Unavailable)
         );
     }
 
@@ -957,6 +1003,22 @@ mod tests {
         ));
     }
 
+    /// The result for the holder in its new folder.
+    fn moved_holder(root: &Path, liveness: WorktreeLiveness) -> WorktreeLivenessObservation {
+        WorktreeLivenessObservation {
+            liveness,
+            relocation: WorktreeRelocation::Relocated {
+                current_root: root
+                    .join(MOVED_HOLDER.folder)
+                    .to_str()
+                    .expect("read the moved root")
+                    .parse()
+                    .expect("parse the moved root"),
+            },
+            head: WorktreeHead::Resolved(HOLDER_HEAD.parse().expect("parse the HEAD")),
+        }
+    }
+
     /// Classify a reservation that `HOLDER_ID` claimed at `HOLDER_AT_RECORDED_ROOT`.
     fn classify_holder(root: &Path, checkouts: &[LinkedCheckout]) -> WorktreeLivenessObservation {
         let common = root.join("common");
@@ -984,7 +1046,13 @@ mod tests {
                 fs::write(path, text).expect("write the registration");
             }
             porcelain.extend_from_slice(
-                format!("worktree {}\0HEAD {}\0\0", folder.display(), checkout.head).as_bytes(),
+                format!(
+                    "worktree {}\0HEAD {}\0{}\0",
+                    folder.display(),
+                    checkout.head,
+                    checkout.state
+                )
+                .as_bytes(),
             );
         }
         let mut registry =

@@ -670,6 +670,7 @@ mod tests {
     use super::ActingHeadContainment;
     use super::ChangedFiles;
     use super::ComparisonScope;
+    use super::ContainmentEvidence;
     use super::ContainmentTarget;
     use super::CrossTargetRemainder;
     use super::HolderHeadRemainder;
@@ -677,6 +678,7 @@ mod tests {
     use super::HolderTargetRelation;
     use super::automatically_selected_target;
     use super::committed_path_remains;
+    use crate::answer::ConflictAuthorization;
     use crate::git::RepositorySnapshot;
     use crate::ids::CoordinationRunId;
     use crate::ids::EventId;
@@ -688,11 +690,16 @@ mod tests {
     use crate::ledger::IntegrationTarget;
     use crate::ledger::JournalEvent;
     use crate::ledger::ReservationScope;
+    use crate::ledger::ReservationScopeAdditionSet;
     use crate::ledger::ReservationScopeSet;
     use crate::ledger::ResolvedEditAuthorization;
     use crate::ledger::ScopeKind;
+    use crate::reservation::DriftBlockingCoverage;
+    use crate::reservation::DriftCoverageProbe;
     use crate::reservation::MergeExtent;
+    use crate::reservation::ReservationConflict;
     use crate::reservation::RetainedReservationSet;
+    use crate::reservation::WidenScopeBinding;
     use crate::reservation::record::RecordedTarget;
     use crate::scope::DeclaredReservationScopeSet;
     use crate::scope::PathCase;
@@ -900,15 +907,10 @@ mod tests {
         })
     }
 
-    /// Compare each answer of a drift check with the answer that reads every holder.
-    #[test]
-    fn drift_with_only_overlapping_holders_gives_the_answers_of_all_holders()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let root = drift_repository();
-        let repository = RepositorySnapshot::discover(root.path())?;
-        let trunk = repository.object_reader().commit("main")?;
+    /// One holder of each kind, and the reservation of the acting worktree.
+    fn drift_holders(acting: WorktreeId) -> [BranchHolder; 6] {
         let file = |path: &str| serde_json::json!([{"path": path, "kind": "file"}]);
-        let holders = [
+        [
             (
                 "renamed",
                 file("docs/old.md"),
@@ -930,16 +932,161 @@ mod tests {
                 serde_json::json!([{"path": "area", "kind": "tree"}]),
                 Vec::new(),
             ),
+            ("acting", file("src/acting.rs"), Vec::new()),
         ]
         .map(|(branch, claimed, derived)| BranchHolder {
             branch,
-            worktree: WorktreeId::new(),
+            worktree: if branch == "acting" {
+                acting
+            } else {
+                WorktreeId::new()
+            },
             claimed,
             derived,
-        });
-        let reservations = replay_holders(&repository, &trunk, &holders)?;
+        })
+    }
+
+    /// The holders that each consumer of a drift comparison finds for the changed files.
+    #[derive(Debug, PartialEq)]
+    struct DriftAnswers {
+        edit:          Vec<(ReservationId, ReservationScopeSet)>,
+        foreign_files: Vec<Vec<ReservationId>>,
+        drift:         Vec<Vec<ReservationId>>,
+        widen:         Result<ConflictAuthorization, Vec<ReservationId>>,
+    }
+
+    impl DriftAnswers {
+        fn read(
+            reservations: &RetainedReservationSet,
+            containment: ActingHeadContainment,
+            authorization: ResolvedEditAuthorization,
+            requested: &ReservationScopeSet,
+        ) -> Result<Self, Box<dyn std::error::Error>> {
+            let foreign_files = holders_by_file(
+                &reservations
+                    .foreign_file_probe(authorization, &containment, PathCase::Sensitive)
+                    .map_err(|_| "a complete comparison")?,
+                requested,
+            )?;
+            let reservations = reservations
+                .clone()
+                .with_acting_head_containment(containment);
+            let subject = reservations
+                .iter()
+                .find(|reservation| reservation.actor().worktree == authorization.worktree_id)
+                .ok_or("the reservation of the acting worktree")?;
+            let ids = |conflicts: Vec<ReservationConflict>| {
+                conflicts
+                    .into_iter()
+                    .map(|conflict| conflict.reservation_id)
+                    .collect()
+            };
+            let added = ReservationScopeAdditionSet::try_from(requested.as_slice().to_vec())?;
+            Ok(Self {
+                edit: reservations
+                    .conflicts_for_edit(requested, authorization, PathCase::Sensitive)
+                    .into_iter()
+                    .map(|conflict| (conflict.reservation_id, conflict.overlapping_scopes))
+                    .collect(),
+                foreign_files,
+                drift: holders_by_file(
+                    &reservations.drift_coverage_probe(
+                        subject.actor().worktree,
+                        subject.actor().run,
+                        PathCase::Sensitive,
+                    ),
+                    requested,
+                )?,
+                widen: match reservations.bind_widened_scopes(subject, &added, PathCase::Sensitive)
+                {
+                    WidenScopeBinding::Authorized(authorization) => Ok(authorization),
+                    WidenScopeBinding::Blocked(conflicts) => Err(ids(conflicts)),
+                },
+            })
+        }
+    }
+
+    /// The foreign holders of each requested file, in the order of the files.
+    fn holders_by_file(
+        probe: &DriftCoverageProbe<'_>,
+        requested: &ReservationScopeSet,
+    ) -> Result<Vec<Vec<ReservationId>>, Box<dyn std::error::Error>> {
+        requested
+            .as_slice()
+            .iter()
+            .map(|scope| {
+                let file = ReservationScopeSet::try_from(vec![scope.clone()])?;
+                Ok(match probe.coverage(&file) {
+                    DriftBlockingCoverage::Foreign(conflicts) => conflicts
+                        .into_iter()
+                        .map(|conflict| conflict.reservation_id)
+                        .collect(),
+                    DriftBlockingCoverage::NoForeignStanding | DriftBlockingCoverage::Unclaimed => {
+                        Vec::new()
+                    },
+                })
+            })
+            .collect()
+    }
+
+    /// Git cannot read the commit of a holder that protects no changed file.
+    #[test]
+    fn a_failed_comparison_of_an_unrelated_holder_keeps_the_foreign_files()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = drift_repository();
+        let repository = RepositorySnapshot::discover(root.path())?;
+        let trunk = repository.object_reader().commit("main")?;
+        let unrelated = repository.object_reader().commit("unrelated")?.to_string();
+        let acting = WorktreeId::new();
+        let reservations = replay_holders(&repository, &trunk, &drift_holders(acting))?;
         let authorization = ResolvedEditAuthorization::for_edit_authorization(
-            WorktreeId::new(),
+            acting,
+            EditAuthorization::Unidentified,
+        );
+        let (folder, object) = unrelated.split_at(2);
+        fs::remove_file(root.path().join(".git/objects").join(folder).join(object))?;
+
+        let changed = ["docs/new.md".parse()?];
+        let limited = ActingHeadContainment::observe_for_drift(
+            &reservations,
+            &RepositorySnapshot::discover(root.path())?,
+            authorization,
+            &changed,
+            PathCase::Sensitive,
+        );
+        assert_eq!(limited.evidence(), ContainmentEvidence::Complete);
+        let requested = DeclaredReservationScopeSet::from_file_paths(changed.to_vec())
+            .map_err(|_| "one changed file")?
+            .into_exact_file_antichain(PathCase::Sensitive);
+        let answers = DriftAnswers::read(&reservations, limited, authorization, &requested)?;
+        assert_eq!(answers.foreign_files.concat().len(), 1);
+
+        let all = ActingHeadContainment::observe_for_actor_holders(
+            &reservations,
+            &RepositorySnapshot::discover(root.path())?,
+            authorization,
+            &HolderSelection::all(&reservations.iter().collect::<Vec<_>>()),
+        );
+        assert_eq!(all.evidence(), ContainmentEvidence::Incomplete);
+        assert!(
+            reservations
+                .foreign_file_probe(authorization, &all, PathCase::Sensitive)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    /// Compare each answer of a drift check with the answer that reads every holder.
+    #[test]
+    fn drift_with_only_overlapping_holders_gives_the_answers_of_all_holders()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = drift_repository();
+        let repository = RepositorySnapshot::discover(root.path())?;
+        let trunk = repository.object_reader().commit("main")?;
+        let acting = WorktreeId::new();
+        let reservations = replay_holders(&repository, &trunk, &drift_holders(acting))?;
+        let authorization = ResolvedEditAuthorization::for_edit_authorization(
+            acting,
             EditAuthorization::Unidentified,
         );
         for (changed, held, compared) in [
@@ -985,18 +1132,14 @@ mod tests {
             let requested = DeclaredReservationScopeSet::from_file_paths(changed.clone())
                 .map_err(|_| "at least one changed file")?
                 .into_exact_file_antichain(PathCase::Sensitive);
-            let answers = |containment| {
-                reservations
-                    .clone()
-                    .with_acting_head_containment(containment)
-                    .conflicts_for_edit(&requested, authorization, PathCase::Sensitive)
-                    .into_iter()
-                    .map(|conflict| (conflict.reservation_id, conflict.overlapping_scopes))
-                    .collect::<Vec<_>>()
-            };
-            let answer = answers(limited);
-            assert_eq!(answer, answers(all), "{changed:?}");
-            assert_eq!(answer.len(), held, "{changed:?}");
+            let answers = DriftAnswers::read(&reservations, limited, authorization, &requested)?;
+            assert_eq!(
+                answers,
+                DriftAnswers::read(&reservations, all, authorization, &requested)?,
+                "{changed:?}"
+            );
+            assert_eq!(answers.edit.len(), held, "{changed:?}");
+            assert_eq!(answers.widen.is_err(), held > 0, "{changed:?}");
         }
         Ok(())
     }

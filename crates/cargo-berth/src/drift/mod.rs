@@ -21,6 +21,7 @@ pub(crate) use fingerprint::WorkingTreeFingerprint;
 pub(crate) use fingerprint::fingerprint_cache_path;
 pub(crate) use git_output::unparsed_working_tree_changed_paths;
 pub(crate) use identity::DriftScopeAcquisition;
+pub(crate) use observation::observe_merge_files;
 pub(crate) use observation::observe_merge_working_tree;
 pub(crate) use observation::working_tree_changed_paths;
 pub(crate) use report::DriftEffect;

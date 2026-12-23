@@ -371,7 +371,15 @@ worktree. At a present non-trunk target settlement also waits for the target's
 cover, as above. After the merge, one `release` answers `released`; while work
 remains, `release` answers `outstanding` and names the pending paths.
 
-An orphan with no checkout cannot be observed, so it never settles on its own.
+An active orphan ends by itself only if its last observation found no work and
+its claim branch is gone or has no unmerged path. If the branch has unmerged
+paths, the reservation keeps protecting them. Its alert names the three ways to
+end it: `release <id>` after the merge, `resolve <id> --retire-orphan` for work
+that is not needed, and `resolve <id> --recovered` in a new worktree. Work on a
+branch other than the claim branch is not found.
+
+An outstanding orphan with no checkout cannot be observed, so it never settles
+on its own.
 Its notice names the dispositions that fit it and the observed tip of the
 branch it is judged at.
 
