@@ -93,7 +93,7 @@ pub(super) fn decide(db: &Connection, action: &str, request: &str) -> Result<Val
             Ok(Value::Null)
         },
         name if name.starts_with("decide-rule-tree-") => inventory::decide(name, request),
-        _ => ledger::decide(db, action, request),
+        _ => ledger::decide(action, request),
     }
 }
 

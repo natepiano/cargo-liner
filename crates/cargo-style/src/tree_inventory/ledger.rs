@@ -79,10 +79,6 @@ pub(super) fn decide(action: &str, request: &str) -> Result<Value, WriteError> {
             paths.sort();
             Ok(json!(paths))
         },
-        "decide-rule-tree-ignored" => {
-            let (path, patterns): (String, Vec<String>) = serde_json::from_str(request)?;
-            Ok(json!(Ignore::new(patterns)?.matches(&path)))
-        },
         "decide-rule-tree-members" => {
             let (paths, tables): (Vec<String>, HashMap<String, Value>) =
                 serde_json::from_str(request)?;

@@ -23,7 +23,6 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
                 serde_json::from_str(input)?;
             super::candidate::record(db, &ticket, &path, line, &idea)
         },
-        "decide-record-latest-held" => latest_held(db),
         "decide-record-source" => source(db, input),
         "decide-record-begin" => begin(input),
         "decide-record-deletion-scope" => deletion_scope(input),
@@ -358,16 +357,6 @@ fn cell_revision(
 
 type Component = (String, String, String, String, bool);
 type SitePath = (String, String, bool);
-fn latest_held(db: &Connection) -> Result<Value, WriteError> {
-    let mut query=db.prepare(r#"SELECT j.rule,j.path,j."commit" FROM active_judgments j WHERE j.verdict='held'
-                AND j.id=(SELECT latest.id FROM active_judgments latest WHERE latest.rule=j.rule AND latest.path=j.path
-                ORDER BY latest.recorded_at DESC,latest.id DESC LIMIT 1)"#)?;
-    let rows = query
-        .query_map([], |r| Ok([r.get::<_, String>(0)?, r.get(1)?, r.get(2)?]))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(json!(rows))
-}
-
 fn source(db: &Connection, input: &str) -> Result<Value, WriteError> {
     let (rule, repo, stack): (String, String, Vec<String>) = serde_json::from_str(input)?;
     if rule.starts_with("global:") {
