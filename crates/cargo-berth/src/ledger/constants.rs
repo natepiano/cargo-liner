@@ -44,12 +44,14 @@ pub(super) const DELETE_CONTROL_BYTE: u8 = 0x7f;
 
 // journal compaction
 /// Start at most one maintenance check per interval. A check removes abandoned temporary files and
-/// compacts expired history, also when superseded bytes make compaction due at the same time.
+/// counts expired history toward a due compaction.
 pub(super) const HISTORY_COMPACTION_CHECK_INTERVAL: Duration = Duration::from_secs(60);
 /// Allow time for writers to create and lock their temporary files.
 pub(super) const JOURNAL_COMPACTION_TEMPORARY_GRACE: Duration = Duration::from_hours(24);
-/// Start compaction when the replay has this many superseded bytes.
-/// After a refusal, retry when the journal grows by this many bytes.
+/// Start automatic compaction when superseded records and expired history hold this many bytes
+/// together. A plan that frees fewer bytes writes no journal, and the next plan waits until the
+/// removable bytes grow by this many. After a refusal, retry when the journal grows by this many
+/// bytes.
 pub(super) const JOURNAL_COMPACTION_THRESHOLD_BYTES: u64 = 16 * 1_024 * 1_024;
 
 // journal limits
@@ -133,7 +135,7 @@ pub(super) const CURRENT_SCHEMA_VERSION: u32 = 2;
 /// checkpoint written by another build is ignored instead of decoded.
 ///
 /// [`JournalReplay`]: super::journal::JournalReplay
-pub(super) const FOLD_FORMAT_VERSION: u32 = 10;
+pub(super) const FOLD_FORMAT_VERSION: u32 = 11;
 
 /// Shorten a supplied duration using unsigned milliseconds from a debug-only test hook.
 pub(crate) fn shortened_by_environment(variable: &str, supplied: Duration) -> Duration {

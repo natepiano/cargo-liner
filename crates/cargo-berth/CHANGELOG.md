@@ -44,6 +44,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Automatic journal compaction starts only when it can free at least 16 MiB. The count includes superseded merge extent observations and finished history older than 24 hours. Before, one expired reservation of a few kilobytes started a rewrite of the complete journal, up to once per minute, and the command that wrote the record waited for it. Finished history older than 24 hours now stays in the journal and on the board until 16 MiB can go. `init --compact-journal` still removes all that it can. The first command after an upgrade replays the complete journal once (List 6087).
+
 - Reconciliation skips a journal record when only the trunk advances and the same ancestry proof still covers a released reservation.
 
 - Diagnostics identify failed reads, journal operations, invalid claims and proposed ordering cycles.

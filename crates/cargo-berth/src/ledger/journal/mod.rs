@@ -2554,7 +2554,7 @@ pub(super) struct JournalReplay {
     pub(super) generation:          ProjectionGeneration,
     /// The merge extent observations that later observations supersede.
     pub(super) superseded:          SupersededExtents,
-    /// Terminal-state entry times, independent of subsequent evidence refreshes.
+    /// Terminal-state entry times and record bytes of each reservation.
     pub(super) finished_history:    FinishedHistory,
 }
 
@@ -3062,7 +3062,9 @@ impl JournalReplay {
             RetainedReservationSet::apply,
         );
         let history_changes = match &self.reservations {
-            Ok(reservations) => self.finished_history.observe(&event, reservations),
+            Ok(reservations) => self
+                .finished_history
+                .observe(&event, record_bytes, reservations),
             Err(_) => Vec::new(),
         };
         self.repositories.insert(event.actor.repository);
