@@ -4464,6 +4464,72 @@ fn post_tool_use_states_its_coordination_identity_recovery() -> TestResult {
     assert_post_tool_use_foreign_session_recovery(&repository)
 }
 
+/// The refusal stops the comparison, so the hook reads the status of the current folder itself.
+#[test]
+fn a_refused_bash_call_names_the_changed_files_without_a_local_claim() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let session = "mismatch-files-session";
+    let holder = run_berth_with_session(
+        repository.path(),
+        &["claim", "file:held.rs", "--run", FIRST_RUN, "--json"],
+        session,
+    )?;
+    require_success(&holder, "claim in the other folder")?;
+    let (_foreign_directory, foreign_root) = add_worktree(&repository, "foreign-holder")?;
+    let foreign = run_berth_with_session(
+        &foreign_root,
+        &["claim", "file:foreign.rs", "--run", SECOND_RUN, "--json"],
+        "foreign-holder-session",
+    )?;
+    require_success(&foreign, "claim of a different unit")?;
+    let (_issuing_directory, issuing_root) = add_worktree(&repository, "issuing")?;
+    let local = run_berth_with_session(
+        &issuing_root,
+        &["claim", "file:local.rs", "--run", SECOND_RUN, "--json"],
+        "local-holder-session",
+    )?;
+    require_success(&local, "claim of a different session in this folder")?;
+    let payload = bash_payload(&issuing_root, session);
+    let folder = fs::canonicalize(&issuing_root)?;
+    let notice = |output: &Output| -> TestResult<String> {
+        let feedback = hook_feedback(output, HookResponseEvent::PostToolUse, "changed files")?;
+        Ok(feedback.additional_context)
+    };
+
+    let clean = notice(&run_post_tool_use(&issuing_root, &payload)?)?;
+    assert!(clean.ends_with("No state changed."), "{clean}");
+
+    fs::write(foreign_root.join("foreign.rs"), "")?;
+    for path in ["local.rs", "new.rs", "foreign.rs", "held.rs"] {
+        fs::write(issuing_root.join(path), "")?;
+    }
+    let changed = run_post_tool_use(&issuing_root, &payload)?;
+    assert_eq!(
+        notice(&changed)?,
+        format!(
+            "No active claim in {} covers these changed files: \"foreign.rs\", \"held.rs\", \"new.rs\".",
+            folder.display()
+        )
+    );
+    assert_foreign_files(&changed, &["foreign.rs", "local.rs"])?;
+
+    let repeated = run_post_tool_use(&issuing_root, &payload)?;
+    assert_quiet_post_tool_use(&repeated)?;
+    assert_foreign_files(&repeated, &["foreign.rs", "local.rs"])?;
+
+    for path in ["foreign.rs", "held.rs"] {
+        fs::remove_file(issuing_root.join(path))?;
+    }
+    assert_eq!(
+        notice(&run_post_tool_use(&issuing_root, &payload)?)?,
+        format!(
+            "No active claim in {} covers this changed file: \"new.rs\".",
+            folder.display()
+        )
+    );
+    Ok(())
+}
+
 #[test]
 fn post_tool_use_states_its_stale_session_recovery() -> TestResult {
     let repository = CONFIGURED_REPOSITORY.instantiate();
