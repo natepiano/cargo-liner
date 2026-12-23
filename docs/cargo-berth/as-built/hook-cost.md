@@ -68,6 +68,7 @@ The pre-edit `cargo-berth check` is described in [check-under-load.md](check-und
   - It calls `protection_for_conflict` and keeps only `ConflictProtection::Protected`. Each holder's union is reduced once there.
 - `fn conflicts_overlapping_holders(holders, candidate, path_case, observed_at)` is the overlap step. It is a free function. It keys the candidate once, indexes each holder in a `KeyedConflictProtection` and asks `overlapping_scopes`. It compares no pair of scopes.
 - `fn conflicts_with_holders(...)` is selection followed by overlap. `conflicts`, `bind_widened_scopes` and `conflicts_for_authorized_edit` call it. They index the holders on each call.
+- `OverlapAnswers` in `reservation/partition.rs` finds the answered scopes of one overlap for `bind_widened_scopes`, `conflicts_for_authorized_edit` and a claim without an answer. It computes the protection of the holder one time and the protection of each requester at most one time, whatever the number of scopes. `a_widening_computes_one_protection_for_each_holder` counts the computations with 364 older overlap paths.
 - `#[cfg(test)] fn conflicts_overlapping_holders_by_scan` compares every held scope with every candidate scope. It is the reference for the equivalence tests.
 - `struct KeyedConflictProtection<'r>` wraps one `ProtectedConflictHolder`. Its indexes are built once:
   - `file_keys` and `tree_keys` (`HashMap<Vec<String>, Vec<usize>>`) hold exact keys of held files and trees.
