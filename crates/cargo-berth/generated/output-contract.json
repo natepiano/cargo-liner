@@ -8938,6 +8938,89 @@
           "type": "integer"
         },
         "output_payload": {
+          "anyOf": [
+            {
+              "oneOf": [
+                {
+                  "description": "This release ended the reservation.",
+                  "properties": {
+                    "reservation_state": {
+                      "const": "ended_now",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "reservation_state"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "description": "The reservation ended before this release.",
+                  "properties": {
+                    "reservation_state": {
+                      "const": "already_ended",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "reservation_state"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "description": "The reservation is still open.",
+                  "properties": {
+                    "cause": {
+                      "anyOf": [
+                        {
+                          "$ref": "#/$defs/unjudged_cause"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ],
+                      "description": "Why Berth cannot judge the reservation. Exit code 9 always has it."
+                    },
+                    "reservation_state": {
+                      "const": "open",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "reservation_state"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "description": "The command failed before it could establish the state.",
+                  "properties": {
+                    "reservation_state": {
+                      "const": "unknown",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "reservation_state"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "description": "No reservation has the requested ID.",
+                  "properties": {
+                    "reservation_state": {
+                      "const": "not_found",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "reservation_state"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            {}
+          ],
           "description": "Structured facts and additive alerts returned inside the typed payload field.",
           "oneOf": [
             {
@@ -10672,6 +10755,83 @@
             "recovery_actions"
           ],
           "type": "object"
+        },
+        "unjudged_cause": {
+          "description": "Why Berth cannot judge an open reservation.",
+          "oneOf": [
+            {
+              "description": "Berth cannot read the holder worktree.",
+              "properties": {
+                "holder_path": {
+                  "$ref": "#/$defs/canonical_worktree_root",
+                  "description": "The folder of the holder worktree."
+                },
+                "kind": {
+                  "const": "holder_unavailable",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "holder_path"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The integration target lacks a current cover.",
+              "properties": {
+                "kind": {
+                  "const": "target_uncovered",
+                  "type": "string"
+                },
+                "target": {
+                  "$ref": "#/$defs/IntegrationTarget",
+                  "description": "The branch that lacks the cover."
+                }
+              },
+              "required": [
+                "kind",
+                "target"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "Git confirmed that a required object is absent.",
+              "properties": {
+                "kind": {
+                  "const": "object_missing",
+                  "type": "string"
+                },
+                "object_id": {
+                  "description": "The absent object.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "object_id"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "Git gave no conclusive answer.",
+              "properties": {
+                "detail": {
+                  "description": "What Git or the ledger reported.",
+                  "type": "string"
+                },
+                "kind": {
+                  "const": "git_inconclusive",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "detail"
+              ],
+              "type": "object"
+            }
+          ]
         },
         "uuid_v7_identifier": {
           "description": "An opaque UUID-v7 ReservationId.",
@@ -20720,5 +20880,5 @@
       "title": "scoped_patch_evaluator_version"
     }
   },
-  "version": 6
+  "version": 7
 }

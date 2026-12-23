@@ -976,7 +976,8 @@ impl Command {
             },
             Self::Release(arguments) => match arguments.into_release_request() {
                 Ok(request) => release::execute(&request),
-                Err(error) => OutputEnvelope::invalid_input(CommandVerb::Release, &error),
+                Err(error) => OutputEnvelope::invalid_input(CommandVerb::Release, &error)
+                    .with_release_state_or_unknown(),
             },
             Self::Sequence(sequence_arguments) => {
                 match sequence_arguments.into_sequence_request() {

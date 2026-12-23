@@ -14,6 +14,7 @@ use cargo_berth_test_support::FIRST_RUN;
 use cargo_berth_test_support::GitDriver;
 use cargo_berth_test_support::IntegrationRepository;
 use cargo_berth_test_support::OptionalLocks;
+use cargo_berth_test_support::assert_reservation_open;
 use cargo_berth_test_support::assert_success;
 use cargo_berth_test_support::berth_command;
 use cargo_berth_test_support::json;
@@ -48,7 +49,7 @@ fn later_selection_preserves_checkpoint_group_from_claims() {
 
     for id in [&first, &second] {
         let checkpoint = berth(root, &["release", id, "--json"], selector);
-        assert_success(&checkpoint);
+        assert_reservation_open(&checkpoint);
         assert_eq!(
             json(&checkpoint)["payload"]["data"]["status"],
             "checkpointed"

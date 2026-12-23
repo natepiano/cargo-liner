@@ -221,6 +221,7 @@ pub(crate) enum BerthExit {
     Clear = 0, BlockedByOverlap = 1, BlockedByOrdering = 2,
     LedgerUnreadable = 4, UsageError = 5,
     BlockedByContention = 6, TerminalViewFailed = 7,
+    ReservationOpen = 8, ReservationUnjudged = 9,
 }
 ```
 
@@ -228,6 +229,8 @@ Exit code `2` has two meanings.
 
 - An ordering rule blocks the command.
 - A repeated `release` finds that the recorded target lost evidence of integration. The message names the target and the missing commit. Restore the commit to the target. Run `cargo-berth release <id>` again.
+
+`release` uses three codes for a finished run. Code `0` means that the reservation ended. Code `8` means that it is still open. Code `9` means that Berth cannot judge the open reservation, and `payload.cause` gives the reason. [json-contract.md](json-contract.md#release-outcomes) has the full table.
 
 No status uses `3`.
 

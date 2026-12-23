@@ -61,6 +61,7 @@ use crate::output::OutputEnvelope;
 use crate::output::PendingPathsUnavailableCause;
 use crate::output::ProtectedPathAdvice;
 use crate::output::ReleaseDiagnostic;
+use crate::output::ReleaseReservationState;
 use crate::reconcile;
 use crate::reconcile::ReconciliationReport;
 use crate::reconcile::RecoveredBypassReporting;
@@ -135,6 +136,10 @@ enum ReleaseLifecycleAdmission {
 
 /// Execute the release lifecycle operation and map every failure to the public envelope.
 pub(crate) fn execute(release_request: &ReleaseRequest) -> OutputEnvelope {
+    release(release_request).with_release_state_or_unknown()
+}
+
+fn release(release_request: &ReleaseRequest) -> OutputEnvelope {
     let invocation_directory = match ledger::current_directory() {
         Ok(invocation_directory) => invocation_directory,
         Err(error) => {
@@ -324,15 +329,18 @@ fn release_error_output(error: ReleaseError) -> OutputEnvelope {
             &format!(
                 "reservation {reservation_id} does not exist. Run `cargo-berth board --json` to list reservations."
             ),
-        ),
+        )
+        .with_release_state(ReleaseReservationState::NotFound),
         ReleaseError::AlreadyReleased(reservation_id) => OutputEnvelope::invalid_with_recovery(
             CommandVerb::Release,
             &format!(
                 "reservation {reservation_id} already has a final disposition. Run `cargo-berth board --reservation {reservation_id} --json` to inspect it."
             ),
-        ),
+        )
+        .with_release_state(ReleaseReservationState::AlreadyEnded),
         ReleaseError::ForeignActiveReservation(message) => {
             OutputEnvelope::invalid_with_recovery(CommandVerb::Release, &message)
+                .with_release_state(ReleaseReservationState::OPEN)
         },
         ReleaseError::Checkpoint {
             recovery,
@@ -379,7 +387,8 @@ fn release_error_output(error: ReleaseError) -> OutputEnvelope {
                     " {action} Run `cargo-berth release {reservation_id}`."
                 );
             }
-            let output = OutputEnvelope::invalid_with_recovery(CommandVerb::Release, &message);
+            let output = OutputEnvelope::invalid_with_recovery(CommandVerb::Release, &message)
+                .with_release_state(ReleaseReservationState::OPEN);
             checkpoint_ownership_output(output, reservation_id, *target, refusal, &recovery)
         },
         ReleaseError::Transaction(error) => {
@@ -2231,6 +2240,24 @@ mod tests {
         ])
     }
 
+    /// Only an open reservation reports that Berth cannot judge its evidence.
+    #[track_caller]
+    fn assert_unjudged_evidence_answer(envelope: &Value, case: EvidenceCase, settled: bool) {
+        if settled {
+            assert_eq!(envelope["exit_code"], 0, "{envelope}");
+            assert_eq!(envelope["payload"]["reservation_state"], "already_ended");
+            return;
+        }
+        let kind = match case {
+            EvidenceCase::MissingHolder => "holder_unavailable",
+            EvidenceCase::MissingTip => "object_missing",
+            EvidenceCase::TreeAsTip => "git_inconclusive",
+        };
+        assert_eq!(envelope["exit_code"], 9, "{envelope}");
+        assert_eq!(envelope["payload"]["reservation_state"], "open");
+        assert_eq!(envelope["payload"]["cause"]["kind"], kind, "{envelope}");
+    }
+
     fn release_diagnostic(case: EvidenceCase, settled: bool) -> Result<String, Box<dyn Error>> {
         let checkout = tempfile::tempdir()?;
         let git = |args: &[&str]| -> Result<String, Box<dyn Error>> {
@@ -2317,9 +2344,9 @@ mod tests {
             CoordinationRunMarkerRetirement::AlreadyAbsent,
             SessionIdentityMappingPublication::Published,
         );
-        assert_eq!(output.exit_code, super::BerthExit::Clear);
         let envelope = serde_json::to_value(output)?;
         assert_eq!(envelope["status"], "object_unknown");
+        assert_unjudged_evidence_answer(&envelope, case, settled);
         Ok(envelope["message"]
             .as_str()
             .ok_or("no message")?
@@ -2384,8 +2411,10 @@ mod tests {
             target:         Box::new(IntegrationTarget::from_branch_argument("main")?),
             refusal:        CheckpointRefusal::unresolved_holder_head("/repo"),
         };
+        let output = super::release_error_output(failure);
+        assert_release_refusal(&output, "open")?;
         assert_eq!(
-            super::release_error_output(failure).render_text(),
+            output.render_text(),
             format!(
                 "Cannot read the holder HEAD at /repo for reservation {id}: the worktree registry has no resolved HEAD. The reservation remains active. Restore the checkpoint evidence. Run `cargo-berth release {id}`."
             )
@@ -2394,14 +2423,39 @@ mod tests {
     }
 
     #[test]
-    fn refusal_recovery_release_id() {
+    fn refusal_recovery_release_id() -> Result<(), Box<dyn Error>> {
         let id = ReservationId::new();
+        let output = super::release_error_output(ReleaseError::UnknownReservation(id));
+        assert_release_refusal(&output, "not_found")?;
         assert_eq!(
-            super::release_error_output(ReleaseError::UnknownReservation(id)).render_text(),
+            output.render_text(),
             format!(
                 "reservation {id} does not exist. Run `cargo-berth board --json` to list reservations."
             )
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_second_disposition_is_refused_for_a_reservation_that_ended() -> Result<(), Box<dyn Error>>
+    {
+        let output =
+            super::release_error_output(ReleaseError::AlreadyReleased(ReservationId::new()));
+        assert_release_refusal(&output, "already_ended")
+    }
+
+    #[track_caller]
+    fn assert_release_refusal(
+        output: &super::OutputEnvelope,
+        state: &str,
+    ) -> Result<(), Box<dyn Error>> {
+        let envelope = serde_json::to_value(output)?;
+        assert_eq!(envelope["exit_code"], 5, "{envelope}");
+        assert_eq!(
+            envelope["payload"]["reservation_state"], state,
+            "{envelope}"
+        );
+        Ok(())
     }
 
     #[test]
@@ -2742,6 +2796,9 @@ mod tests {
             let data = &envelope["payload"]["data"];
             assert_eq!(envelope["status"], "outstanding");
             assert_eq!(data["pending_paths"], expected_paths);
+            assert_eq!(envelope["exit_code"], 8, "{envelope}");
+            assert_eq!(envelope["payload"]["reservation_state"], "open");
+            assert!(envelope["payload"].get("cause").is_none(), "{envelope}");
             if expected_paths.is_null() {
                 assert_eq!(data["status"], "checkpointed_pending_paths_unavailable");
                 assert!(data.get("pending_paths").is_none());
@@ -2802,6 +2859,9 @@ mod tests {
             let envelope = serde_json::to_value(output)?;
             assert_eq!(envelope["status"], "outstanding");
             let data = &envelope["payload"]["data"];
+            assert_eq!(envelope["exit_code"], 8, "{envelope}");
+            assert_eq!(envelope["payload"]["reservation_state"], "open");
+            assert!(envelope["payload"].get("cause").is_none(), "{envelope}");
             assert_eq!(data["status"], "resnapshotted_pending_paths_unavailable");
             assert!(data.get("pending_paths").is_none());
             assert_eq!(

@@ -581,7 +581,9 @@ fn render_pre_tool_use_answer(output_envelope: &OutputEnvelope, path: &str) -> E
         | BerthExit::BlockedByOrdering
         | BerthExit::UsageError
         | BerthExit::BlockedByContention
-        | BerthExit::TerminalViewFailed => {
+        | BerthExit::TerminalViewFailed
+        | BerthExit::ReservationOpen
+        | BerthExit::ReservationUnjudged => {
             let exit = render_refusal(&output_envelope.presentation());
             let recovery = output_envelope.edit_hook_ambiguity_recovery(path);
             if !recovery.is_empty() {

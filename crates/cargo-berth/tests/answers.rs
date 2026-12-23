@@ -24,6 +24,8 @@ use answers_fixtures::json_output;
 use answers_fixtures::reservation_id;
 use answers_fixtures::run_berth;
 use cargo_berth_test_support::SECOND_RUN;
+use cargo_berth_test_support::assert_reservation_open;
+use cargo_berth_test_support::assert_success;
 
 #[path = "support/git_configuration.rs"]
 mod git_configuration;
@@ -323,14 +325,10 @@ fn checkpointed_first_touch_reservation_is_neither_reused_nor_widened() {
             .success()
     );
     let checkpointed_reservation_id = reservation_id_from_last_journal_event(repository.path());
-    assert!(
-        run_berth(
-            repository.path(),
-            ["release", &checkpointed_reservation_id, "--json"],
-        )
-        .status
-        .success()
-    );
+    assert_reservation_open(&run_berth(
+        repository.path(),
+        ["release", &checkpointed_reservation_id, "--json"],
+    ));
 
     assert!(
         check(repository.path(), &["file:src/lib.rs"], SECOND_RUN)
@@ -345,14 +343,10 @@ fn checkpointed_first_touch_reservation_is_neither_reused_nor_widened() {
         .as_str()
         .expect("replacement reservation identifier should be a string")
         .to_owned();
-    assert!(
-        run_berth(
-            repository.path(),
-            ["release", &replacement_reservation_id, "--json"],
-        )
-        .status
-        .success()
-    );
+    assert_reservation_open(&run_berth(
+        repository.path(),
+        ["release", &replacement_reservation_id, "--json"],
+    ));
 
     assert!(
         check(repository.path(), &["file:src/other.rs"], SECOND_RUN)
@@ -517,7 +511,7 @@ fn an_answer_survives_holder_lifecycle_race_and_unrelated_merge_changes() {
     );
 
     let checkpoint = run_berth(repository.path(), ["release", &holder_id, "--json"]);
-    assert!(checkpoint.status.success());
+    assert_reservation_open(&checkpoint);
     assert_eq!(
         json_output(&checkpoint)["payload"]["data"]["status"],
         "checkpointed"
@@ -529,7 +523,7 @@ fn an_answer_survives_holder_lifecycle_race_and_unrelated_merge_changes() {
     );
 
     let revalidated = run_berth(repository.path(), ["release", &holder_id, "--json"]);
-    assert!(revalidated.status.success());
+    assert_reservation_open(&revalidated);
     assert_eq!(
         json_output(&revalidated)["payload"]["data"]["status"],
         "outstanding"
@@ -2917,16 +2911,14 @@ fn an_answer_is_invalid_input_once_its_sole_holder_is_released() {
     );
     let holder_id = reservation_id(&holder);
     fs::remove_file(repository.path().join("src/lib.rs")).expect("holder restores its work");
-    assert!(
-        run_berth(repository.path(), ["release", &holder_id, "--json"])
-            .status
-            .success()
-    );
-    assert!(
-        run_berth(repository.path(), ["release", &holder_id, "--json"])
-            .status
-            .success()
-    );
+    assert_reservation_open(&run_berth(
+        repository.path(),
+        ["release", &holder_id, "--json"],
+    ));
+    assert_success(&run_berth(
+        repository.path(),
+        ["release", &holder_id, "--json"],
+    ));
     reconcile_fixture(repository.path());
     let journal_before_apply = journal_bytes(repository.path());
 
@@ -2989,11 +2981,10 @@ fn an_answer_claim_reports_reconciliation_alerts_on_its_own_envelope() {
         "protect orphan work",
     );
     let orphan_id = reservation_id(&orphan_claim);
-    assert!(
-        run_berth(&orphan_worktree, ["release", &orphan_id, "--json"])
-            .status
-            .success()
-    );
+    assert_reservation_open(&run_berth(
+        &orphan_worktree,
+        ["release", &orphan_id, "--json"],
+    ));
     fs::remove_dir_all(&orphan_worktree).expect("orphan worktree should be removed");
     git(repository.path(), ["worktree", "prune", "--expire", "now"]);
 
@@ -3063,11 +3054,10 @@ fn assert_answer_marker_revalidation(repository: &TempDir, second_root: &Path) {
     ];
     let mut applying_claim = PausedBerthProcess::spawn(second_root, &arguments);
     applying_claim.wait_until_paused();
-    assert!(
-        run_berth(second_root, ["release", &marker_seed_id, "--json"])
-            .status
-            .success()
-    );
+    assert_reservation_open(&run_berth(
+        second_root,
+        ["release", &marker_seed_id, "--json"],
+    ));
 
     let rejected = applying_claim.continue_and_wait();
     let rejected_envelope = json_output(&rejected);
@@ -3106,11 +3096,10 @@ fn assert_stale_claim_session_rejection(repository: &TempDir, second_root: &Path
     let mapped_reservation_id = reservation_id(&mapped_claim);
     let mapping_path = repository.path().join(SESSION_MAPPING_PATH);
     let stale_mapping = fs::read(&mapping_path).expect("session mapping should read");
-    assert!(
-        run_berth(second_root, ["release", &mapped_reservation_id, "--json"],)
-            .status
-            .success()
-    );
+    assert_reservation_open(&run_berth(
+        second_root,
+        ["release", &mapped_reservation_id, "--json"],
+    ));
     // Complete automatic settlement before restoring a deliberately stale mapping.
     assert!(run_berth(second_root, ["board", "--json"]).status.success());
     fs::write(&mapping_path, stale_mapping).expect("stale session mapping should write");
@@ -4280,11 +4269,7 @@ fn integrated_holder_of_the_library(repository: &Path) -> String {
         "protect the holder file",
     ));
     let checkpointed = run_berth(repository, ["release", &holder_id, "--json"]);
-    assert!(
-        checkpointed.status.success(),
-        "{}",
-        String::from_utf8_lossy(&checkpointed.stdout)
-    );
+    assert_reservation_open(&checkpointed);
     let released = run_berth(repository, ["release", &holder_id, "--json"]);
     let envelope = json_output(&released);
     assert!(released.status.success(), "{envelope:#}");

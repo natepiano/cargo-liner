@@ -21,6 +21,7 @@ use std::process::Output;
 use cargo_berth_test_support::AmbientHarnessSession;
 use cargo_berth_test_support::GitDriver;
 use cargo_berth_test_support::OptionalLocks;
+use cargo_berth_test_support::assert_reservation_open;
 use cargo_berth_test_support::assert_success;
 use cargo_berth_test_support::berth_command;
 use cargo_berth_test_support::json;
@@ -141,13 +142,13 @@ fn a_director_runs_two_phases_each_with_its_own_reservation() {
 
 fn assert_unclaimed_work_keeps_phase_outstanding(root: &Path, r15: &str, r16: &str) {
     let checkpoint = run_berth_with_session(root, &["release", r15, "--json"], "dir-sid.phase-15");
-    assert_success(&checkpoint);
+    assert_reservation_open(&checkpoint);
     let checkpoint = json(&checkpoint);
     assert_eq!(checkpoint["status"], "outstanding", "{checkpoint}");
     assert_eq!(checkpoint["payload"]["data"]["status"], "checkpointed");
 
     let pending = run_berth_with_session(root, &["release", r15, "--json"], "dir-sid.phase-15");
-    assert_success(&pending);
+    assert_reservation_open(&pending);
     let pending = json(&pending);
     assert_eq!(pending["status"], "outstanding", "{pending}");
     assert_eq!(pending["payload"]["data"]["status"], "outstanding");
@@ -372,7 +373,7 @@ fn checkpointing_each_phase_names_its_dirty_or_unmerged_own_paths() {
         (&second, "dir-sid.phase-2", "b.rs"),
     ] {
         let checkpoint = run_berth_with_session(root, &["release", id, "--json"], session);
-        assert_success(&checkpoint);
+        assert_reservation_open(&checkpoint);
         let checkpoint = json(&checkpoint);
         assert_eq!(checkpoint["status"], "outstanding", "{checkpoint}");
         assert_eq!(checkpoint["payload"]["data"]["status"], "checkpointed");
@@ -461,7 +462,7 @@ fn assert_reconciliation_retains_pending_own_path(commit_pending: bool) {
     let tip = GIT.stdout(unit, ["rev-parse", "HEAD"]);
     let checkpoint =
         run_berth_with_session(unit, &["release", &first, "--json"], "dir-sid.phase-1");
-    assert_success(&checkpoint);
+    assert_reservation_open(&checkpoint);
     fs::write(unit.join("a.rs"), "// later own work\n").expect("pending own work");
     fs::write(unit.join("b.rs"), "// sibling work\n").expect("sibling work");
     if commit_pending {
@@ -506,7 +507,7 @@ fn patch_equivalent_own_paths_settle_without_adopting_unmerged_sibling_work() {
     let trunk = repository.path();
     let unit = unit.as_path();
     let protected_tip = GIT.stdout(unit, ["rev-parse", "HEAD"]);
-    assert_success(&run_berth_with_session(
+    assert_reservation_open(&run_berth_with_session(
         unit,
         &["release", &first, "--json"],
         "dir-sid.phase-1",
@@ -623,14 +624,14 @@ fn parallel_phases_release_in_one_call_after_their_own_work_is_clean_and_merged(
 
     let first_checkpoint =
         run_berth_with_session(unit, &["release", &first, "--json"], "dir-sid.phase-1");
-    assert_success(&first_checkpoint);
+    assert_reservation_open(&first_checkpoint);
     assert_eq!(
         json(&first_checkpoint)["payload"]["data"]["status"],
         "checkpointed"
     );
     let second_checkpoint =
         run_berth_with_session(unit, &["release", &second, "--json"], "dir-sid.phase-2");
-    assert_success(&second_checkpoint);
+    assert_reservation_open(&second_checkpoint);
     let second_checkpoint = json(&second_checkpoint);
     assert_eq!(
         second_checkpoint["status"], "outstanding",
@@ -657,7 +658,7 @@ fn parallel_phases_release_in_one_call_after_their_own_work_is_clean_and_merged(
 
     let second_pending =
         run_berth_with_session(unit, &["release", &second, "--json"], "dir-sid.phase-2");
-    assert_success(&second_pending);
+    assert_reservation_open(&second_pending);
     let second_pending = json(&second_pending);
     assert_eq!(second_pending["status"], "outstanding", "{second_pending}");
     assert_eq!(
@@ -779,7 +780,7 @@ fn a_phase_checkpoint_does_not_adopt_an_outstanding_siblings_committed_paths() {
     } = recorded_history::read(trunk);
     let checkpoint =
         run_berth_with_session(&unit, &["release", &first, "--json"], "dir-sid.phase-1");
-    assert_success(&checkpoint);
+    assert_reservation_open(&checkpoint);
     let checkpoint = json(&checkpoint);
     assert_eq!(
         checkpoint["status"], "outstanding",
@@ -848,7 +849,7 @@ fn a_siblings_checkpoint_keeps_only_its_own_paths() {
     ));
     let checkpoint =
         run_berth_with_session(&unit, &["release", &second, "--json"], "dir-sid.phase-2");
-    assert_success(&checkpoint);
+    assert_reservation_open(&checkpoint);
     let checkpoint = json(&checkpoint);
     assert_eq!(
         checkpoint["payload"]["data"]["status"], "checkpointed",
@@ -962,7 +963,7 @@ fn releasing_one_phase_retires_only_its_session_mapping() {
     );
 
     let released = run_berth_with_session(root, &["release", &r15, "--json"], "dir-sid.phase-15");
-    assert_success(&released);
+    assert_reservation_open(&released);
     let after = session_mappings(root);
     assert!(
         after["identities"].get("dir-sid.phase-15").is_none(),
@@ -1222,7 +1223,7 @@ fn named_claim_inactive_selection_is_mutation_free() {
     let fixture = NamedPhaseOverlap::new();
     let root = fixture.root();
     let ended = open_phase(root, "file:ended.rs", "ended-phase");
-    assert_success(&run_berth_with_session(
+    assert_reservation_open(&run_berth_with_session(
         root,
         &["release", &ended, "--json"],
         "ended-phase",

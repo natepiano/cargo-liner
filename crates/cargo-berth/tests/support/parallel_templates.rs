@@ -11,6 +11,7 @@ use cargo_berth_test_support::LedgerTemplate;
 use cargo_berth_test_support::OptionalLocks;
 use cargo_berth_test_support::RepositoryTemplate;
 use cargo_berth_test_support::TemplateBuildTiming;
+use cargo_berth_test_support::assert_reservation_open;
 use cargo_berth_test_support::assert_success;
 use cargo_berth_test_support::berth_command;
 use cargo_berth_test_support::json;
@@ -245,7 +246,7 @@ pub(crate) const SIBLING_PHASES_AFTER_DRIFT: LedgerTemplate =
         let repository = INITIALIZED.instantiate();
         let worktree_parent = tempfile::tempdir().expect("unit worktree directory");
         let phases = open_sibling_phases(repository.path(), worktree_parent.path());
-        assert_success(&run_berth_with_session(
+        assert_reservation_open(&run_berth_with_session(
             &phases.unit,
             &["release", &phases.first, "--json"],
             "dir-sid.phase-1",

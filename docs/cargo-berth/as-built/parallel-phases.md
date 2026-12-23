@@ -92,6 +92,8 @@ Callers:
   - `NotIntegrated`, `TrunkRewritten` or `ObjectUnknown`: it resnapshots if the materialized evidence was not integrated, the call comes from the holder worktree, the evidence is `NotIntegrated` or `TrunkRewritten`, and HEAD moved. This fallback goes through the same `resnapshot_operation`, so an `Unavailable` or `NotDerived` extent answers `ResnapshottedPendingPathsUnavailable`, never an empty list. Otherwise it answers `evidence_revalidated`.
 - **Released reservation: `released_evidence_operation`** answers `AlreadySettled`.
 
+`OutputEnvelope::release_in_state` selects the exit code from `ReleaseReservationState`: 0 for `EndedNow` and `AlreadyEnded`, 8 for `Open` without a cause, and 9 for `Open` with an `UnjudgedCause`. A reservation that ended and lost its integration evidence keeps exit code 2. `execute` gives the state `Unknown` to each failure that names no state. See [Release outcomes](json-contract.md#release-outcomes).
+
 `evidence_revalidated` is therefore the answer only when the evidence changes without settling the reservation and no pending paths are known.
 
 ### Pending paths in release answers (`crates/cargo-berth/src/output.rs`)

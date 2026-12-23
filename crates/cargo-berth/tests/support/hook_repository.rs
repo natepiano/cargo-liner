@@ -16,6 +16,7 @@ use cargo_berth_test_support::LedgerFixture;
 use cargo_berth_test_support::LedgerTemplate;
 use cargo_berth_test_support::OptionalLocks;
 use cargo_berth_test_support::RepositoryTemplate;
+use cargo_berth_test_support::assert_reservation_open;
 use cargo_berth_test_support::berth_command;
 use cargo_berth_test_support::git_command;
 use cargo_berth_test_support::spawn_hook_verb;
@@ -201,7 +202,7 @@ pub(super) fn checkpoint_phase(holder: &Path, acquisition: &[&str]) -> TestResul
         &["release", completed_id, "--json"],
         "director.phase-1",
     )?;
-    require_success(&release, "the phase checkpoint")?;
+    assert_reservation_open(&release);
     assert_eq!(
         json_output(&release)?["payload"]["data"]["status"],
         "checkpointed"

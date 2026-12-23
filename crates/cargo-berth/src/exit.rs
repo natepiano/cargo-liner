@@ -9,8 +9,11 @@
 //! | `5` | [`BerthExit::UsageError`] | The command line is invalid. |
 //! | `6` | [`BerthExit::BlockedByContention`] | Another mutation holds the ledger lock; retry the command. |
 //! | `7` | [`BerthExit::TerminalViewFailed`] | The board was handed a terminal and the terminal failed. |
+//! | `8` | [`BerthExit::ReservationOpen`] | `release` finished, and the reservation stays open until its work is integrated. |
+//! | `9` | [`BerthExit::ReservationUnjudged`] | `release` cannot judge the open reservation. `payload.cause` gives the reason. |
 //!
 //! No status uses `3`.
+//! `release` returns `0` only for a reservation that ended.
 
 use std::error::Error;
 use std::fmt;
@@ -41,6 +44,10 @@ pub(crate) enum BerthExit {
     BlockedByContention = 6,
     /// The board was handed a terminal and the terminal failed.
     TerminalViewFailed  = 7,
+    /// `release` finished, and the reservation stays open until its work is integrated.
+    ReservationOpen     = 8,
+    /// `release` cannot judge the open reservation.
+    ReservationUnjudged = 9,
 }
 
 impl BerthExit {
@@ -65,6 +72,8 @@ impl TryFrom<u8> for BerthExit {
             5 => Ok(Self::UsageError),
             6 => Ok(Self::BlockedByContention),
             7 => Ok(Self::TerminalViewFailed),
+            8 => Ok(Self::ReservationOpen),
+            9 => Ok(Self::ReservationUnjudged),
             _ => Err(InvalidBerthExitCode(value)),
         }
     }
@@ -98,6 +107,8 @@ mod tests {
         assert_eq!(BerthExit::UsageError.code(), 5);
         assert_eq!(BerthExit::BlockedByContention.code(), 6);
         assert_eq!(BerthExit::TerminalViewFailed.code(), 7);
+        assert_eq!(BerthExit::ReservationOpen.code(), 8);
+        assert_eq!(BerthExit::ReservationUnjudged.code(), 9);
     }
 
     #[test]
@@ -109,8 +120,8 @@ mod tests {
                 .as_ref()
                 .is_ok_and(|serialized_exit| serialized_exit == "0")
         );
-        assert!(serde_json::from_str::<BerthExit>("7").is_ok());
+        assert!(serde_json::from_str::<BerthExit>("9").is_ok());
         assert!(serde_json::from_str::<BerthExit>("3").is_err());
-        assert!(serde_json::from_str::<BerthExit>("8").is_err());
+        assert!(serde_json::from_str::<BerthExit>("10").is_err());
     }
 }
