@@ -50,10 +50,12 @@ struct IncursionAttributionSubjectAnchor {
 }
 
 struct IncursionAttributionSubjects {
-    target:  GitObjectId,
-    anchors: Vec<IncursionAttributionSubjectAnchor>,
-    paths:   Vec<ReservationScopePath>,
-    covers:  CoveredIntegrationAnchors,
+    target:   GitObjectId,
+    /// The commits that the path log leaves out.
+    boundary: Vec<GitObjectId>,
+    anchors:  Vec<IncursionAttributionSubjectAnchor>,
+    paths:    Vec<ReservationScopePath>,
+    covers:   CoveredIntegrationAnchors,
 }
 
 struct IncursionAnchorAttribution {
@@ -388,11 +390,12 @@ pub(super) fn read_committed_foreign_paths(
                 .unwrap_or(IncursionAttributionAnchorState::ObjectUnknown),
             object_id,
         })
-        .collect();
+        .collect::<Vec<_>>();
     let mut batch = attribution_batch(
         repository_root,
         &IncursionAttributionSubjects {
             target: observed_tip.clone(),
+            boundary: attribution_boundary(ancestry, &anchors),
             anchors,
             paths,
             covers: CoveredIntegrationAnchors::observe(
@@ -657,6 +660,19 @@ fn attribution_anchor_ids(subjects: &IncursionAttributionSubjects) -> Vec<GitObj
     subject_anchor_ids
 }
 
+/// Limit the path log to the commits after a usable anchor. A result reads no other commit.
+fn attribution_boundary(
+    ancestry: &PhaseStartTargetFirstParentHistories,
+    anchors: &[IncursionAttributionSubjectAnchor],
+) -> Vec<GitObjectId> {
+    let starts = anchors
+        .iter()
+        .filter(|anchor| anchor.state == IncursionAttributionAnchorState::UsableAncestor)
+        .map(|anchor| anchor.object_id.clone())
+        .collect::<Vec<_>>();
+    ancestry.path_log_boundary(&starts)
+}
+
 fn attribution_batch(
     repository_root: &Path,
     subjects: &IncursionAttributionSubjects,
@@ -694,6 +710,7 @@ fn attribution_batch(
             let path_log = git_output::completed_git_output(git::incursion_path_log(
                 repository_root,
                 &subjects.target,
+                &subjects.boundary,
                 &subjects.paths,
             ))?;
             git_output::parse_incursion_path_log(&path_log.output.stdout)
@@ -851,12 +868,15 @@ mod tests {
     use super::IncursionAnchorAttribution;
     use super::IncursionAttributionAnchorState;
     use super::origin_reservation_for_path;
+    use crate::drift::git_output;
     use crate::drift::identity::DriftActingIdentity;
     use crate::edge::RepositorySnapshot;
     use crate::edge::TargetObservation;
+    use crate::git;
     use crate::ids::CoordinationRunId;
     use crate::ids::GitObjectId;
     use crate::ids::ReservationId;
+    use crate::ids::ReservationScopePath;
     use crate::ids::WorktreeId;
     use crate::ledger::IntegrationTarget;
     use crate::ledger::JournalEvent;
@@ -865,12 +885,6 @@ mod tests {
 
     /// Import one line of `count` commits. The first commit is the oldest.
     fn import_line(checkout: &Path, count: usize) -> Result<Vec<GitObjectId>, Box<dyn Error>> {
-        assert_success(
-            &fixture_git_command()
-                .args(["init", "--quiet", "--initial-branch", "main"])
-                .current_dir(checkout)
-                .bounded_output()?,
-        );
         let mut history = String::new();
         for mark in 1..=count {
             writeln!(
@@ -880,6 +894,17 @@ mod tests {
                 1_700_000_000 + mark
             )?;
         }
+        import(checkout, &history)
+    }
+
+    /// Import a `git fast-import` stream that marks its commits from 1. The oldest commit is first.
+    fn import(checkout: &Path, history: &str) -> Result<Vec<GitObjectId>, Box<dyn Error>> {
+        assert_success(
+            &fixture_git_command()
+                .args(["init", "--quiet", "--initial-branch", "main"])
+                .current_dir(checkout)
+                .bounded_output()?,
+        );
         let import = TestProcessGroup::spawn(
             fixture_git_command()
                 .args([
@@ -1003,6 +1028,99 @@ mod tests {
             anchors[&commits[1]].released_checkpoints,
             [3, 5, 7].map(|index| commits[index].clone()).into()
         );
+        Ok(())
+    }
+
+    /// The marks of the parents of one commit and the text of each file that it writes.
+    type HistoryCommit<'a> = (&'a [usize], &'a [(&'a str, &'a str)]);
+
+    /// Commit 4 is a merge below the limits, and commit 9 starts a branch at an old commit. The
+    /// merge 8 keeps its own text of `f`, and the merge 11 takes back the `f` of the old commit 5.
+    #[test]
+    fn a_limited_path_log_selects_the_commits_of_the_complete_walk() -> Result<(), Box<dyn Error>> {
+        let commits: [HistoryCommit<'_>; 14] = [
+            (&[], &[("f", "0"), ("g", "0"), ("h", "0")]),
+            (&[1], &[("f", "1")]),
+            (&[1], &[("g", "1")]),
+            (&[2, 3], &[("g", "1")]),
+            (&[4], &[("h", "1")]),
+            (&[5], &[("f", "2")]),
+            (&[5], &[("g", "2")]),
+            (&[7, 6], &[]),
+            (&[3], &[("f", "9")]),
+            (&[8, 9], &[("f", "1 and 9")]),
+            (&[10, 5], &[("f", "1")]),
+            (&[11], &[("h", "2")]),
+            (&[11], &[("g", "3")]),
+            (&[12, 13], &[("g", "3")]),
+        ];
+        let mut stream = String::new();
+        for (index, (parents, files)) in commits.iter().enumerate() {
+            let mark = index + 1;
+            writeln!(
+                stream,
+                "commit refs/heads/main\nmark :{mark}\n\
+                 committer Test <test@example.com> {} +0000\ndata 4\nWork",
+                1_700_000_000 + mark
+            )?;
+            for (parent, word) in parents.iter().zip(["from", "merge"]) {
+                writeln!(stream, "{word} :{parent}")?;
+            }
+            for (path, text) in *files {
+                writeln!(
+                    stream,
+                    "M 100644 inline {path}\ndata {}\n{text}",
+                    text.len()
+                )?;
+            }
+        }
+        let checkout = tempfile::tempdir()?;
+        let commits = import(checkout.path(), &stream)?;
+        let root = checkout.path();
+        let (target, first_parent) = (&commits[13], &commits[11]);
+        let ancestry = git::head_commit_reachability(
+            &git::RepositorySnapshot::discover(root)?,
+            &commits[..13],
+        )?
+        .target_histories;
+        let path_log = |boundary: &[GitObjectId], paths: &[&str]| -> Result<_, Box<dyn Error>> {
+            let paths = paths
+                .iter()
+                .map(|path| path.parse())
+                .collect::<Result<Vec<ReservationScopePath>, _>>()?;
+            let log = git::incursion_path_log(root, target, boundary, &paths)?.success()?;
+            Ok(git_output::parse_incursion_path_log(&log.output.stdout)?
+                .into_iter()
+                .map(|commit| (commit.commit, commit.paths))
+                .collect::<Vec<_>>())
+        };
+        for paths in [&["f"][..], &["g"], &["h"], &["f", "g"]] {
+            let complete = path_log(&[], paths)?;
+            for start in [2, 5, 7, 8, 10, 11, 12, 14].map(|mark| &commits[mark - 1]) {
+                let ranges = git::incursion_range_commits(
+                    root,
+                    &[start.clone(), first_parent.clone()],
+                    target,
+                )?;
+                let expected = complete
+                    .iter()
+                    .filter(|(commit, _)| ranges.iter().any(|range| range.contains(commit)))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let boundary = ancestry.path_log_boundary(std::slice::from_ref(start));
+                let limited = path_log(&boundary, paths)?;
+                assert_eq!(limited, expected, "{paths:?} after {start}");
+            }
+        }
+        // The merge 11 has the old parent 5. Without its name in the limit, Git ignores it.
+        let starts = &commits[5..7];
+        assert_ne!(
+            path_log(starts, &["f"])?,
+            path_log(&ancestry.path_log_boundary(starts), &["f"])?
+        );
+        // An unknown start gives no limit.
+        let unknown = "1111111111111111111111111111111111111111".parse()?;
+        assert_eq!(ancestry.path_log_boundary(&[unknown]), Vec::new());
         Ok(())
     }
 

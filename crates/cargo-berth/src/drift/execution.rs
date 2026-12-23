@@ -15,6 +15,7 @@ use std::sync::Arc;
 use super::classification;
 use super::classification::PreLockForeignPathClassification;
 use super::classification::RefusedRunPathEntry;
+use super::constants::MAXIMUM_JUDGED_FILES;
 use super::fingerprint;
 use super::git_output::DriftFingerprintError;
 use super::identity::DriftActingIdentity;
@@ -69,17 +70,20 @@ use crate::ledger::ReconciliationValidation;
 use crate::ledger::ReplayPosition;
 use crate::ledger::ReservationScopeSet;
 use crate::ledger::ResolvedEditAuthorization;
+use crate::ledger::ScopeKind;
 use crate::ledger::WorktreeContext;
 use crate::output::CommandVerb;
 use crate::output::EngineAnswerOccasion;
 use crate::output::OutputEnvelope;
 use crate::reconcile;
+use crate::reconcile::ForeignHolderRead;
 use crate::reconcile::ObservedReservationsStatus;
 use crate::reconcile::ReconcileError;
 use crate::reconcile::ReconciledDriftPreflight;
 use crate::reconcile::ReconciledJournalSnapshot;
 use crate::reconcile::ReconciliationReport;
 use crate::reservation::ActingHeadContainment;
+use crate::reservation::ReservationLifecycle;
 use crate::reservation::ReservationReplayError;
 use crate::reservation::RetainedReservationSet;
 use crate::scope::DeclaredReservationScopeSet;
@@ -330,6 +334,14 @@ impl PreLockReservations {
     }
 }
 
+fn git_operation_in_progress(invocation_directory: &Path) -> bool {
+    matches!(
+        WorktreeContext::discover(invocation_directory)
+            .map(|context| WorktreeSettlement::observe(context.administrative_directory())),
+        Ok(WorktreeSettlement::GitOperationInProgress)
+    )
+}
+
 /// Execute one cheap or full drift observation and reconcile any changed paths.
 pub(crate) fn execute(
     request: DriftRequest,
@@ -343,11 +355,7 @@ pub(crate) fn execute(
         },
     };
     // Check before reconciliation writes journal events or caches.
-    if matches!(
-        WorktreeContext::discover(&invocation_directory)
-            .map(|context| WorktreeSettlement::observe(context.administrative_directory())),
-        Ok(WorktreeSettlement::GitOperationInProgress)
-    ) {
+    if git_operation_in_progress(&invocation_directory) {
         return OutputEnvelope::drift(DriftOutcome::NotChecked {
             not_checked: DriftNotCheckedReason::GitOperationInProgress,
         });
@@ -356,13 +364,15 @@ pub(crate) fn execute(
     let reconciled_drift_preflight = match reconcile::reconcile_for_drift(
         &invocation_directory,
         |repository, _, reservations| {
-            prepare_drift_execution(
+            let prepared = prepare_drift_execution(
                 request,
                 repository,
                 reservations,
                 recovery_command_line,
                 &mut bash_call,
-            )
+            );
+            let holder_read = foreign_holder_read(repository, &prepared);
+            (prepared, holder_read)
         },
     ) {
         Ok(Enrollment::Enrolled(reconciled_drift_preflight)) => reconciled_drift_preflight,
@@ -776,6 +786,58 @@ fn record_bash_observation(
         },
     };
     filtered
+}
+
+/// Name the files whose state in another worktree can change the answer of this drift call.
+///
+/// A cheap comparison judges its changed files and, for the files that a Bash hook must claim, each
+/// dirty file. It also names each file that a reservation of this worktree holds, because the next
+/// edit check of such a file trusts the recorded protection. A full comparison also judges
+/// committed files, so it needs the complete status.
+fn foreign_holder_read(
+    repository: &crate::git::RepositorySnapshot,
+    prepared: &Result<PreparedDriftExecution, DriftExecutionError>,
+) -> ForeignHolderRead {
+    let Ok(PreparedDriftExecution::Observed(prepared)) = prepared else {
+        return ForeignHolderRead::Complete;
+    };
+    let observation = &prepared.observation;
+    if !matches!(observation.changes, ObservedDriftChanges::Cheap(_))
+        || !matches!(
+            PathCase::read(repository.context().common_git_directory()),
+            Ok(PathCase::Sensitive)
+        )
+    {
+        return ForeignHolderRead::Complete;
+    }
+    let mut files = observation.changes.changed_paths();
+    files.extend(
+        observation
+            .cache_value
+            .modified_paths()
+            .into_iter()
+            .cloned(),
+    );
+    let worktree = prepared.acting_identity.worktree();
+    for scope in prepared
+        .initial_reservations
+        .iter()
+        .filter(|reservation| {
+            reservation.actor().worktree == worktree
+                && matches!(reservation.lifecycle(), ReservationLifecycle::Active)
+        })
+        .flat_map(|reservation| reservation.scopes().as_slice())
+    {
+        match scope.kind {
+            ScopeKind::File => files.push(scope.path.clone()),
+            ScopeKind::Tree => return ForeignHolderRead::Complete,
+        }
+    }
+    ordering::normalize_paths(&mut files);
+    if files.len() > MAXIMUM_JUDGED_FILES {
+        return ForeignHolderRead::Complete;
+    }
+    ForeignHolderRead::Files(files)
 }
 
 fn execute_inner(
@@ -1560,6 +1622,7 @@ mod tests {
     use crate::ledger::WorktreeContext;
     use crate::output::OutputEnvelope;
     use crate::reconcile;
+    use crate::reconcile::ForeignHolderRead;
     use crate::reconcile::ObservedReservationsStatus;
     use crate::reconcile::ReconciledDriftPreflight;
     use crate::scope::DeclaredReservationScopeSetError;
@@ -1749,7 +1812,7 @@ mod tests {
                 .expect("run marker should publish");
             fs::write(root.join(CHANGED_FILE), "changed content\n").expect("file should change");
             assert!(matches!(
-                reconcile::reconcile_for_drift(root, |_, _, _| ()),
+                reconcile::reconcile_for_drift(root, |_, _, _| ((), ForeignHolderRead::Complete)),
                 Ok(Enrollment::Enrolled(_))
             ));
             Ledger::open(root)
@@ -1778,13 +1841,14 @@ mod tests {
             let recovery_command_line = RecoveryCommandLine::current_process();
             let Enrollment::Enrolled(preflight) =
                 reconcile::reconcile_for_drift(self.root(), |repository, _, reservations| {
-                    prepare_drift_execution(
+                    let prepared = prepare_drift_execution(
                         self.request(),
                         repository,
                         reservations,
                         &recovery_command_line,
                         &mut bash_call,
-                    )
+                    );
+                    (prepared, ForeignHolderRead::Complete)
                 })
                 .expect("drift preflight should reconcile")
             else {

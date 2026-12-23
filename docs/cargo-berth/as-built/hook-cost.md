@@ -29,12 +29,36 @@ For a different target, only paths that remain after the acting HEAD comparison 
 
 When drift has changes to classify, the list uses the containment of the complete files, not only of the dirty files.
 Drift and this list compare only the holders whose protection touches a file of the comparison: a dirty file, a committed file of a reservation of this worktree, or a file that the last call changed (`ActingHeadContainment::observe_for_drift`).
-A holder that is not compared keeps its complete protection. That protection touches none of these files, so no answer changes.
+A holder that is not compared keeps its complete protection. That protection touches none of these files, so it can add no alert and no refusal.
+One answer improves: when Git cannot compare a holder that touches none of these files, the hook still gives `foreign_held_files`. Before, the failure made the list incomplete, and the hook left it out.
 When a checkout has one such holder, all holders of that checkout are compared, because they share one extent.
 Drift computes containment separately from the initial reservations.
 Both checks share the Git cache in `RepositorySnapshot`.
 A full comparison skips a merge for identical heads, a cached pair or a holder that the base already contains.
 Otherwise, it starts `git merge-tree` or uses an existing merge process for that checkout.
+
+### Status of the other worktrees
+
+A reconciliation reads the Git status of each holder worktree, because an uncommitted change protects its file.
+A complete status decodes each tree of `HEAD`, reads the metadata of each tracked file and lists each folder.
+A cheap comparison needs this status only for the files that it judges: its changed files, the dirty files of its own worktree and the files that an active reservation of its own worktree holds.
+The last group is necessary because the edit check permits a held file from the recorded protection and reads no status of another worktree.
+`foreign_holder_read` in `drift/execution.rs` names these files.
+`HolderMergeInputs::recorded_working_tree` in `reconcile.rs` uses the recorded merge extent of a holder again when all of these are true:
+
+- each unreleased reservation of the holder records a `Protected` extent with the same key;
+- the key names the current `HEAD`, the current target commit and the current reservation group;
+- each reservation keeps its recorded share when the holder's surface is divided again under the current claims;
+- no reservation of the holder is integrated;
+- `RepositorySnapshot::file_status_at` gives each judged file its recorded state.
+
+If one of these is false, the comparison reads the complete status and records it.
+A comparison also needs the complete status in these cases: an own reservation holds a folder, it judges more than 100 files (`MAXIMUM_JUDGED_FILES`), it starts at the phase start, or the file system ignores letter case.
+A changed file of another worktree that the comparison does not judge is not recorded by this call.
+The next board, claim, release, gate, full drift or drift after a commit of the holder records it.
+The reconciliation holds the mutation lock while it waits for the judged files. The observation must not take that lock.
+
+There is no time measurement of this change yet.
 
 ## Check under load
 

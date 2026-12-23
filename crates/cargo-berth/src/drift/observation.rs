@@ -723,6 +723,25 @@ pub(crate) fn observe_merge_working_tree(
     let output = repository
         .working_tree_status_at(repository_root)
         .map_err(|error| error.to_string())?;
+    merge_fingerprint(&output, repository_root, trunk)
+}
+
+/// Read only `files` of a holder checkout, with the rules of [`observe_merge_working_tree`].
+pub(crate) fn observe_merge_files(
+    repository_root: &Path,
+    trunk: &GitObjectId,
+    files: &[ReservationScopePath],
+) -> Result<WorkingTreeFingerprint, String> {
+    let output = RepositorySnapshot::file_status_at(repository_root, files)
+        .map_err(|error| error.to_string())?;
+    merge_fingerprint(&output, repository_root, trunk)
+}
+
+fn merge_fingerprint(
+    output: &CheckoutStatus,
+    repository_root: &Path,
+    trunk: &GitObjectId,
+) -> Result<WorkingTreeFingerprint, String> {
     let mut status = git_output::parse_working_tree_status(&output.porcelain)
         .map_err(|error| error.output_at(&output.source).to_string())?;
     if !status.staged.is_empty()
