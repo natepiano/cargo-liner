@@ -1310,12 +1310,29 @@ edition = "2024"
 
 #[test]
 fn fix_compiler_keeps_reexport_used_only_by_feature_gated_module() {
+    assert_fix_compiler_keeps_feature_gated_reexport("");
+}
+
+/// A constant `cfg` predicate is no reason to run `cargo fix` without `--all-features`.
+#[test]
+fn fix_compiler_keeps_feature_gated_reexport_beside_switched_off_item() {
+    assert_fix_compiler_keeps_feature_gated_reexport("#[cfg(false)]\nfn switched_off() {}\n");
+}
+
+#[test]
+fn fix_compiler_keeps_feature_gated_reexport_beside_always_built_item() {
+    assert_fix_compiler_keeps_feature_gated_reexport(
+        "#[cfg(true)]\n#[allow(dead_code)]\nfn always_built() {}\n",
+    );
+}
+
+fn assert_fix_compiler_keeps_feature_gated_reexport(additional_item: &str) {
     // `cargo fix` starts an internal diagnostic server. Sandboxed runners
     // can reject its localhost socket, so skip this integration test when
     // the harness identifies that environment.
     if std::env::var_os("CARGO_MEND_SKIP_NETWORK_TESTS").is_some() {
         eprintln!(
-            "skipping fix_compiler_keeps_reexport_used_only_by_feature_gated_module: \
+            "skipping assert_fix_compiler_keeps_feature_gated_reexport: \
              CARGO_MEND_SKIP_NETWORK_TESTS is set"
         );
         return;
@@ -1345,14 +1362,16 @@ hidden = []
     fs::create_dir_all(temp.path().join("src/a")).expect("create src/a");
     fs::write(
         temp.path().join("src/main.rs"),
-        "mod a;\n\
-         #[cfg(feature = \"hidden\")]\n\
-         mod hidden;\n\
-         \n\
-         fn main() {\n\
+        format!(
+            "mod a;\n\
              #[cfg(feature = \"hidden\")]\n\
-             hidden::use_it();\n\
-         }\n",
+             mod hidden;\n\
+             {additional_item}\n\
+             fn main() {{\n\
+                 #[cfg(feature = \"hidden\")]\n\
+                 hidden::use_it();\n\
+             }}\n"
+        ),
     )
     .expect("write main");
     fs::write(
