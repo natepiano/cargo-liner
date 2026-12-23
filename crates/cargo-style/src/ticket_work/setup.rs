@@ -20,10 +20,8 @@ use super::pipeline::Pipeline;
 use super::renames::ApprovedEdits;
 use super::renames::BindingEdits;
 use crate::coverage::TicketCoverage;
-use crate::git_objects;
 use crate::rule_snapshot::RuleCatalog;
 use crate::sites::Evaluation;
-use crate::source_lines;
 use crate::ticket;
 use crate::ticket::ReaderRequirements;
 use crate::tip_view;
@@ -47,7 +45,6 @@ enum Setup {
         request: Value,
     },
     TicketPaths(TicketPaths),
-    LineCounts(LineCounts),
     RuleCatalog(RuleCatalog),
     RuleEvaluation(Box<Evaluation>),
     Validate {
@@ -210,46 +207,6 @@ pub(super) fn serve(input: impl Read) -> Result<(), RequestError> {
     Ok(())
 }
 
-#[derive(Deserialize)]
-pub(super) struct LineCounts {
-    repo:   PathBuf,
-    blobs:  Vec<String>,
-    cached: Vec<String>,
-}
-
-impl LineCounts {
-    /// Confirm each object in one Git batch. Decode only the blobs without a stored count.
-    pub(super) fn read(&self) -> Value {
-        let Self {
-            repo,
-            blobs,
-            cached,
-        } = self;
-        let output = match git_objects::blob_batch(repo, blobs) {
-            Ok(output) => output,
-            Err(error) => return json!({"status":-1,"stderr":error.to_string()}),
-        };
-        if !output.status.success() {
-            return json!({"status":output.status.code().unwrap_or(-1),"stderr":String::from_utf8_lossy(&output.stderr)});
-        }
-        let mut remaining = output.stdout.as_slice();
-        let mut counts = BTreeMap::new();
-        for id in blobs {
-            let Ok(Some(bytes)) = git_objects::next_blob(&mut remaining, id) else {
-                return json!({"status":0,"stderr":format!("{id}: invalid Git blob response")});
-            };
-            if cached.binary_search(id).is_ok() {
-                continue;
-            }
-            let Ok(text) = str::from_utf8(bytes) else {
-                return json!({"invalid_utf8":bytes});
-            };
-            counts.insert(id, source_lines::split_lines(text).count());
-        }
-        json!({"counts":counts})
-    }
-}
-
 impl Setup {
     fn decide(self) -> Result<Value, String> {
         match self {
@@ -284,7 +241,6 @@ impl Setup {
                 ))
             },
             Self::TicketPaths(input) => Ok(input.read()),
-            Self::LineCounts(input) => Ok(input.read()),
             Self::RuleCatalog(input) => Ok(input.read()),
             Self::RuleEvaluation(input) => Ok(input.evaluate()),
             Self::Validate { check } => check.validate(),

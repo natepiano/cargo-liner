@@ -39,7 +39,7 @@ pub(super) fn decide(db: &Connection, action: &str, request: &str) -> Result<Val
         "decide-build-inputs" => super::build_inputs::read(db, request),
         "decide-withdrawal-pins" => super::withdrawal::pins(db),
         "decide-withdrawal" => super::withdrawal::plan(db, request),
-        "decide-listing" | "decide-listed-sites" => super::candidates::read(db, action, request),
+        "decide-listing" => super::candidates::read(db, action, request),
         "decide-checkpoint" => argument::<super::checkpoint::Request>(request)?.read(db),
         name if name.starts_with("decide-finding-") => super::findings::decide(db, name, request),
         name if name.starts_with("decide-record-") => super::record::decide(db, name, request),
