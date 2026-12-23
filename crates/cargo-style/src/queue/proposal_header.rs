@@ -33,6 +33,24 @@ impl<'a> From<&'a str> for ProposalHeader<'a> {
     }
 }
 
+impl<'a> From<&'a HashMap<String, Vec<String>>> for ProposalHeader<'a> {
+    fn from(fields: &'a HashMap<String, Vec<String>>) -> Self {
+        Self(
+            fields
+                .iter()
+                .map(|(field, values)| {
+                    let values = values
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|value| !value.is_empty())
+                        .collect();
+                    (field.as_str(), values)
+                })
+                .collect(),
+        )
+    }
+}
+
 impl<'a> ProposalHeader<'a> {
     pub(crate) fn values(&self, field: &str) -> &[&'a str] {
         self.0.get(field).map_or(&[], Vec::as_slice)

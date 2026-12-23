@@ -19,18 +19,19 @@ use crate::binding::NameChangePolicy;
 use crate::binding::SingleNameChange;
 use crate::finding::FindingRequest;
 use crate::finding_source::FindingSource;
-use crate::outside_reads;
-use crate::queue::proposal_header::ProposalHeader;
+use crate::queue::proposals::ProposalSource;
 use crate::rule_snapshot;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Person {
-    id:       String,
-    findings: Vec<String>,
-    by:       String,
-    reason:   String,
-    policy:   Option<PathBuf>,
+    id:        String,
+    findings:  Vec<String>,
+    by:        String,
+    reason:    String,
+    policy:    Option<PathBuf>,
+    #[serde(default)]
+    proposals: ProposalSource,
 }
 
 impl Person {
@@ -55,6 +56,7 @@ impl Person {
             entries,
             policy: self.policy,
             keep_decisions: false,
+            proposals: self.proposals,
         })
     }
 }
@@ -75,6 +77,8 @@ pub(super) struct Release {
     #[serde(default)]
     keep_decisions: bool,
     policy:         Option<PathBuf>,
+    #[serde(default)]
+    proposals:      ProposalSource,
 }
 
 impl Release {
@@ -164,7 +168,7 @@ impl Release {
             .filter(|name| !owned.contains(name.as_str()))
             .collect::<Vec<_>>();
         let rules = if (keep || self.keep_decisions) && !self.entries.is_empty() {
-            Some(decision_rules(db, id, &kept)?)
+            Some(decision_rules(db, id, &kept, &self.proposals)?)
         } else {
             None
         };
@@ -215,6 +219,7 @@ fn decision_rules(
     db: &Connection,
     id: &str,
     kept: &[&String],
+    proposals: &ProposalSource,
 ) -> Result<BTreeMap<String, String>, Box<dyn Error>> {
     let mut statement=db.prepare("SELECT proposal,rule FROM held_findings WHERE state='filed' AND finding_id IN (SELECT value FROM json_each(?))")?;
     let mut remaining = HashSet::new();
@@ -229,8 +234,9 @@ fn decision_rules(
     let mut rules = BTreeMap::new();
     for issue in statement.query_map([id], |row| row.get::<_, String>(0))? {
         let issue = issue?;
-        let text = outside_reads::read_to_string(Path::new(&issue))?;
-        let rule = ProposalHeader::from(text.as_str())
+        let rule = proposals
+            .read(Path::new(&issue))?
+            .header()
             .value("style_rule")
             .to_owned();
         if !remaining.contains(&(issue.clone(), rule.clone())) {
@@ -242,4 +248,45 @@ fn decision_rules(
         let _ = rules.insert(issue, rule);
     }
     Ok(rules)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+
+    use rusqlite::Connection;
+    use serde_json::json;
+
+    use super::decision_rules;
+    use crate::queue::proposals::ProposalSource;
+
+    #[test]
+    fn a_decision_without_a_file_gives_its_rule() -> Result<(), Box<dyn Error>> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(
+            "CREATE TABLE held_findings(finding_id TEXT,proposal TEXT,rule TEXT,state TEXT);
+            CREATE TABLE tickets(id TEXT,proposal TEXT);
+            CREATE TABLE ticket_proposals(ticket TEXT,proposal TEXT);
+            INSERT INTO held_findings VALUES
+                ('a','/list/L1.md','names','filed'),('b','/list/L2.md','cases','filed');
+            INSERT INTO ticket_proposals VALUES ('1','/list/L1.md'),('1','/list/L2.md');",
+        )?;
+        let decision = |rule: &str| json!({"fields": {"style_rule": [rule]}, "body": ""});
+        let proposals = ProposalSource::Supplied(serde_json::from_value(json!({
+            "/list/L1.md": decision("names"), "/list/L2.md": decision("cases"),
+        }))?);
+        let (first, second) = ("a".to_owned(), "b".to_owned());
+        assert_eq!(
+            serde_json::to_value(decision_rules(&db, "1", &[&first, &second], &proposals)?)?,
+            json!({"/list/L1.md": "names", "/list/L2.md": "cases"})
+        );
+        let refusal = decision_rules(&db, "1", &[&first], &proposals)
+            .err()
+            .ok_or("the refusal left a decision without a finding")?;
+        assert_eq!(
+            refusal.to_string(),
+            "1: refusal leaves issue /list/L2.md without a finding of its rule cases"
+        );
+        Ok(())
+    }
 }

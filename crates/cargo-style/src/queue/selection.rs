@@ -148,7 +148,15 @@ impl Selection<'_> {
                 filing,
             },
         )?;
-        let held = held::unchanged(source, self.synced, cells, rows, findings, pins)?;
+        let held = held::unchanged(
+            source,
+            self.synced,
+            cells,
+            rows,
+            findings,
+            pins,
+            &self.state.proposals,
+        )?;
         let (repeated, absent) = match self.unit {
             CommitResolution::Unresolved => (HashSet::new(), HashSet::new()),
             CommitResolution::Resolved(base) => {
