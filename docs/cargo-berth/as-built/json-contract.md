@@ -978,6 +978,11 @@ If the folder no longer exists, the hook uses the last known protection because 
 
 When a session selects a reservation in another worktree, drift checks for an active local claim by the same session key.
 Exactly one such claim lets drift use that reservation without changing the session selection. Otherwise, the command returns `session_worktree_mismatch` with exit code 5.
+After a completed Bash call, this refusal reads the Git status of the current folder and fills `foreign_held_files`.
+Its message then ends with one line: `No active claim in <folder> covers these changed files: "a.rs", "b.rs".`
+The line names each changed file one time in sorted order. The message has no such line when active claims in that folder cover all changed files.
+A file that a claim of a different session in the same folder covers is not in the line. `foreign_held_files` lists it when that claim has a different coordination run.
+A `drift` command that a person runs does not read the status and has no such line.
 This substitution applies only to active session selections.
 It does not override `--reservation` or a run that `CARGO_BERTH_RUN` selects.
 A drift widening preserves an existing session selection, even for `drift --reservation`.
@@ -1123,7 +1128,8 @@ contain both types of entry.
   steps can separate one shared commit, `command` gives
   `cargo-berth release <id>` for the refused reservation. The message names
   each older claim, path and commit one time. The release passes when the
-  target contains the commits.
+  target contains the commits. Run `command` only after that. An earlier run
+  gets the same refusal.
   Other path entries give a command to request scope. Several entries can
   name the same path.
 - A `foreign_work` entry has `check = "foreign_work"`, `reservation_id` for the

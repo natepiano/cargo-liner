@@ -23,6 +23,7 @@ use super::observation;
 use super::observation::FingerprintObservation;
 use super::observation::PostWriteAuthorship;
 use super::observation::PostWriteClaimSubject;
+use super::ordering;
 use super::provenance;
 use super::report::DriftNotCheckedReason;
 use super::report::DriftOutcome;
@@ -157,6 +158,71 @@ impl BashObservation {
             Self::Unavailable
         }
     }
+
+    /// For a completed Bash call, read the files that a mismatch keeps from comparison.
+    ///
+    /// The refusal names each file that no active claim of this worktree covers.
+    fn observe_refusal(
+        &mut self,
+        error: DriftExecutionError,
+        repository: &crate::git::RepositorySnapshot,
+        reservations: &RetainedReservationSet,
+        authorization: ResolvedEditAuthorization,
+    ) -> DriftExecutionError {
+        if !matches!(
+            EngineAnswerOccasion::current(),
+            EngineAnswerOccasion::CompletedBashCall
+        ) {
+            return error;
+        }
+        let DriftExecutionError::CoordinationIdentity(
+            CoordinationIdentityRejection::SessionWorktreeMismatch(rejection),
+        ) = error
+        else {
+            return error;
+        };
+        *self = Self::from_status(repository, authorization);
+        let unclaimed_files = match (
+            &*self,
+            PathCase::read(repository.context().common_git_directory()),
+        ) {
+            (Self::Observed { paths, .. }, Ok(path_case)) => {
+                unclaimed_files(paths, authorization.worktree_id, reservations, path_case)
+            },
+            _ => Vec::new(),
+        };
+        DriftExecutionError::CoordinationIdentity(
+            CoordinationIdentityRejection::SessionWorktreeMismatch(Box::new(
+                rejection.with_unclaimed_files(unclaimed_files),
+            )),
+        )
+    }
+}
+
+fn unclaimed_files(
+    paths: &[ReservationScopePath],
+    worktree_id: WorktreeId,
+    reservations: &RetainedReservationSet,
+    path_case: PathCase,
+) -> Vec<ReservationScopePath> {
+    let local_claims = reservations
+        .iter()
+        .filter(|reservation| {
+            reservation
+                .is_active_for_coordination_run_and_worktree(reservation.actor().run, worktree_id)
+        })
+        .collect::<Vec<_>>();
+    let mut unclaimed_files = paths
+        .iter()
+        .filter(|path| {
+            !local_claims
+                .iter()
+                .any(|claim| classification::reservation_covers_path(claim, path, path_case))
+        })
+        .cloned()
+        .collect();
+    ordering::normalize_paths(&mut unclaimed_files);
+    unclaimed_files
 }
 
 enum DriftTransactionRejection {
@@ -534,7 +600,15 @@ fn prepare_drift_execution(
         worktree_id,
         &initial_reservations,
         &identity_validation,
-    )?;
+    )
+    .map_err(|error| {
+        bash_observation.observe_refusal(
+            error,
+            repository,
+            &initial_reservations,
+            resolved_edit_authorization,
+        )
+    })?;
     let initial_subjects = request
         .reservation
         .resolve(&initial_reservations, acting_identity)?;
