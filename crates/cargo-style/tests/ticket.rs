@@ -2,6 +2,10 @@
 
 #[path = "support/bulk.rs"]
 mod bulk;
+// The extension is a separate workspace. This entry makes cargo fmt check its files.
+#[cfg(false)]
+#[path = "../src/ticket/extension/extension.rs"]
+mod extension;
 #[path = "support/git_command.rs"]
 mod git_command;
 #[path = "support/process.rs"]
@@ -238,25 +242,6 @@ fn ticket_writer_uses_the_callers_savepoint() -> TestResult<()> {
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
-    );
-    check_extension_format()
-}
-
-fn check_extension_format() -> TestResult<()> {
-    let mut format = FixtureCommand::new("rustfmt");
-    format.current_dir(env!("CARGO_MANIFEST_DIR")).args([
-        "+nightly",
-        "--edition",
-        "2024",
-        "--check",
-        "src/ticket/extension/extension.rs",
-    ]);
-    let formatted = format.output()?;
-    assert!(
-        formatted.status.success(),
-        "{}{}",
-        String::from_utf8_lossy(&formatted.stdout),
-        String::from_utf8_lossy(&formatted.stderr)
     );
     Ok(())
 }
