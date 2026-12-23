@@ -52,6 +52,9 @@ use drift_fixtures::tempdir;
 #[path = "support/recorded_history.rs"]
 mod recorded_history;
 
+#[path = "support/stale_session_index.rs"]
+mod stale_session_index;
+
 use std::fmt::Write as _;
 
 // Shared fixture operations and recorded histories for drift.
@@ -2198,6 +2201,8 @@ fn drift_rejects_every_invalid_coordination_identity_with_executable_recovery() 
         .status
         .success()
     );
+    let stale_mapping = stale_session_index::without_journal_position(&stale_mapping)
+        .expect("index with a journal position");
     fs::write(&mapping_path, stale_mapping).expect("stale mapping should write");
     let session_rejection = run_berth_with_session(
         session_repository.path(),
