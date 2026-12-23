@@ -970,6 +970,9 @@ A shared path stays in the list if another unit also protects it.
 The list has no length limit. Each repository-relative path appears once in sorted order.
 An empty list means that the check found no such files. A configured repository with no ledger directory has an empty list.
 The hook omits the field when it cannot check protection. Examples include a missing configuration, an invalid UTF-8 path and a failed Git comparison.
+For dirty files, the hook omits the field if it cannot read a foreign holder’s folder or determine whether the folder exists.
+This applies even when the last known protection covers none of the dirty files.
+If the folder no longer exists, the hook uses the last known protection because the folder cannot contain uncommitted files.
 
 ## Drift outcomes
 

@@ -370,6 +370,9 @@ fn check_bash_files(
         return ForeignHeldFiles::Unavailable;
     };
     let dirty = dirty.into_exact_file_antichain(path_case);
+    if reservations.has_failed_foreign_holder_read(*authorization, snapshot.coordination_events()) {
+        return ForeignHeldFiles::Unavailable;
+    }
     if !reservations.has_foreign_drift_overlap(&dirty, *authorization, path_case) {
         return ForeignHeldFiles::Checked(Vec::new());
     }

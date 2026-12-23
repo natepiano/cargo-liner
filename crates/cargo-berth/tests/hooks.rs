@@ -6342,7 +6342,14 @@ fn post_tool_use_reports_foreign_files_in_the_unselected_worktree() -> TestResul
     fs::write(root.join("local.rs"), "own work")?;
     let output = run_post_tool_use(root, &payload)?;
     require_success(&output, "Bash write in the unselected worktree")?;
-    assert_foreign_files(&output, &["held.rs"])
+    assert_foreign_files(&output, &["held.rs"])?;
+    fs::write(root.join(".git/worktrees/selected/index"), "broken index")?;
+    let unreadable = run_post_tool_use(root, &payload)?;
+    require_success(
+        &unreadable,
+        "read the session's own claim with a broken index",
+    )?;
+    assert_foreign_files(&unreadable, &["held.rs"])
 }
 
 #[test]
@@ -6425,6 +6432,53 @@ fn post_tool_use_lists_foreign_files_from_this_calls_reconciliation() -> TestRes
         true
     );
     assert_foreign_files(&output, &["incoming.rs"])
+}
+
+#[test]
+fn post_tool_use_omits_foreign_files_until_the_holder_folder_is_readable() -> TestResult {
+    let repository = INITIALIZED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let (_directory, holder) = add_worktree(&repository, "peer")?;
+    let foreign =
+        run_berth_with_session(&holder, &["claim", "incoming.rs", "--json"], HOLDER_SESSION)?;
+    require_success(&foreign, "peer claim")?;
+    dirty_source(&holder, "incoming.rs")?;
+    let local = run_berth_with_session(root, &["claim", "seed.rs", "--json"], "reader")?;
+    require_success(&local, "local claim")?;
+    let payload = begin_bash(root, "reader")?;
+    let index = root.join(".git/worktrees/peer/index");
+    let saved = fs::read(&index)?;
+    fs::write(&index, "broken index")?;
+    dirty_source(root, "seed.rs")?;
+    let disjoint = run_post_tool_use(root, &payload)?;
+    require_success(&disjoint, "read a disjoint path")?;
+    assert_foreign_files_unavailable(&disjoint)?;
+
+    fs::write(root.join("incoming.rs"), "local edit")?;
+    let overlap = run_post_tool_use(root, &payload)?;
+    require_success(&overlap, "read a retained path")?;
+    assert_foreign_files_unavailable(&overlap)?;
+    let response = json_output(&overlap)?;
+    assert_eq!(
+        response["hookSpecificOutput"]["berth"]["stop"], true,
+        "{response}"
+    );
+    assert_eq!(
+        response["systemMessage"],
+        "cargo-berth detected drift that requires an immediate stop."
+    );
+    let detail = &response["hookSpecificOutput"]["additionalContext"];
+    assert!(
+        detail
+            .as_str()
+            .is_some_and(|message| message.contains("entered incoming.rs")),
+        "{response}"
+    );
+
+    fs::write(&index, saved)?;
+    assert_foreign_files(&run_post_tool_use(root, &payload)?, &["incoming.rs"])?;
+    fs::remove_dir_all(&holder)?;
+    assert_foreign_files(&run_post_tool_use(root, &payload)?, &["incoming.rs"])
 }
 
 #[test]
