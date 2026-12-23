@@ -20,6 +20,8 @@ use serde::Deserialize;
 use serde::Deserializer;
 use serde::Serialize;
 use serde::Serializer;
+use serde_json::Error;
+use serde_json::Value;
 
 use super::absent_holder::HolderIntegration;
 use super::absent_holder::HolderIntegrationRecord;
@@ -677,6 +679,17 @@ impl RetainedReservationSet {
             }
         }
         Ok(projected)
+    }
+
+    /// Keep only the reservations, answers and incidents whose wire value `keeps` accepts. At most
+    /// one wire value is in memory at a time.
+    pub(crate) fn retain_wire_entries(
+        &mut self,
+        keeps: impl Fn(&Value) -> bool,
+    ) -> Result<(), Error> {
+        retain_wire_entries(&mut self.facts.reservations, Arc::as_ref, &keeps)?;
+        retain_wire_entries(&mut self.facts.answer_records, |record| record, &keeps)?;
+        retain_wire_entries(&mut self.incursion_incidents, |incident| incident, &keeps)
     }
 
     /// Split settled reservations by their positions in the complete fold.
@@ -2670,6 +2683,24 @@ impl ReservationFacts {
             .count();
         count_reaches_limit(count.saturating_add(pending_claims), maximum)
     }
+}
+
+/// Keep the `entries` whose wire value `keeps` accepts. `wire` gives the part of an entry that is
+/// serialized.
+fn retain_wire_entries<Entry, Wire: Serialize>(
+    entries: &mut Vec<Entry>,
+    wire: impl Fn(&Entry) -> &Wire,
+    keeps: impl Fn(&Value) -> bool,
+) -> Result<(), Error> {
+    let mut encoding = Ok(());
+    entries.retain(|entry| match serde_json::to_value(wire(entry)) {
+        Ok(value) => keeps(&value),
+        Err(error) => {
+            encoding = Err(error);
+            true
+        },
+    });
+    encoding
 }
 
 /// Write shared reservations as a plain list.

@@ -11,6 +11,8 @@ use std::fs;
 use std::fs::File;
 use std::fs::Metadata;
 use std::fs::OpenOptions;
+use std::io::BufRead;
+use std::io::BufReader;
 use std::io::Read;
 use std::io::Seek;
 use std::io::SeekFrom;
@@ -2563,6 +2565,15 @@ pub(super) struct JournalReplay {
     pub(super) history:             ReplayHistory,
 }
 
+/// What the last bytes of a journal are.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum JournalEnding {
+    /// The journal is empty, or it ends with a complete record.
+    CompleteRecord,
+    /// Bytes follow the final newline. No replay includes them.
+    IncompleteRecord,
+}
+
 /// Which checkpointed history a replay holds.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(super) enum ReplayHistory {
@@ -2954,8 +2965,9 @@ impl Journal {
 
     /// Replay complete records without opening the journal for mutation.
     pub(super) fn replay_read_only(path: &Path) -> Result<JournalReplay, JournalError> {
-        let bytes = fs::read(path).map_err(FileOperationError::at(READ_JOURNAL, path))?;
-        replay_complete_records(&bytes)
+        let journal = File::open(path).map_err(FileOperationError::at(READ_JOURNAL, path))?;
+        JournalReplay::empty()
+            .extended_over_reader(&mut BufReader::new(journal), path, |_, _| {})
             .map_err(JournalError::at(path))
             .map(|(replay, _)| replay)
     }
@@ -3193,25 +3205,46 @@ impl JournalReplay {
     ///
     /// Folds each record as it decodes, without holding the decoded records, so a record that
     /// fails to decode consumes the replay where [`Self::advance_over`] leaves it unchanged.
-    pub(super) fn extended_over(self, appended: &[u8]) -> Result<(Self, usize), JournalError> {
-        self.extended_over_visiting(appended, |_| {})
-    }
-
-    /// [`Self::extended_over`], passing each complete record's operation to `visit`, in append
-    /// order, before the record folds.
-    pub(super) fn extended_over_visiting(
-        mut self,
-        appended: &[u8],
-        mut visit: impl FnMut(&JournalOperation),
-    ) -> Result<(Self, usize), JournalError> {
+    pub(super) fn extended_over(mut self, appended: &[u8]) -> Result<(Self, usize), JournalError> {
         let replayed_lines = usize::try_from(self.record_count).map_err(JournalError::too_large)?;
         let complete_end =
             decode_complete_records(appended, replayed_lines + 1, |event, bytes| {
-                visit(&event.operation);
                 self.apply_record(event, bytes);
             })?;
         self.cover(&appended[..complete_end])?;
         Ok((self, complete_end))
+    }
+
+    /// This replay extended over the complete records that `journal` reads from
+    /// [`Self::end_offset`] to its end. `path` names the journal in a read error.
+    ///
+    /// Holds one record in memory at a time. Each event and its record's byte length, newline
+    /// included, go to `visit` in append order, before the record folds.
+    pub(super) fn extended_over_reader(
+        mut self,
+        journal: &mut impl BufRead,
+        path: &Path,
+        mut visit: impl FnMut(&JournalEvent, u64),
+    ) -> Result<(Self, JournalEnding), JournalError> {
+        let mut record = Vec::new();
+        loop {
+            record.clear();
+            journal
+                .read_until(b'\n', &mut record)
+                .map_err(FileOperationError::at(READ_JOURNAL, path))?;
+            let content = match record.split_last() {
+                None => return Ok((self, JournalEnding::CompleteRecord)),
+                Some((b'\n', content)) => content,
+                Some(_) => return Ok((self, JournalEnding::IncompleteRecord)),
+            };
+            let replayed_lines =
+                usize::try_from(self.record_count).map_err(JournalError::too_large)?;
+            let event = decode_record(content, replayed_lines + 1)?;
+            let record_bytes = u64::try_from(record.len()).map_err(JournalError::too_large)?;
+            visit(&event, record_bytes);
+            self.apply_record(event, record_bytes);
+            self.cover(&record)?;
+        }
     }
 }
 
@@ -3235,22 +3268,9 @@ fn decode_complete_records(
         return Ok(0);
     };
     for (line_index, record) in records.split(|byte| *byte == b'\n').enumerate() {
-        let line = first_line + line_index;
-        if record.is_empty() {
-            return Err(JournalError::CorruptInteriorRecord {
-                path: JOURNAL_FILE_NAME.into(),
-                line,
-                error: "blank journal record".to_owned(),
-            });
-        }
+        let event = decode_record(record, first_line + line_index)?;
         let record_bytes = u64::try_from(record.len() + 1).map_err(JournalError::too_large)?;
-        let record =
-            std::str::from_utf8(record).map_err(|error| JournalError::CorruptInteriorRecord {
-                path: JOURNAL_FILE_NAME.into(),
-                line,
-                error: error.to_string(),
-            })?;
-        visit(decode_record(record, line)?, record_bytes);
+        visit(event, record_bytes);
     }
     Ok(complete_records.len())
 }
@@ -3286,12 +3306,26 @@ fn fold_reservations<Set>(
     }
 }
 
-/// Decode one complete record with a single `JournalEvent` parse.
+/// Decode one complete record, without its newline, with a single `JournalEvent` parse. `line` is
+/// the record's one-based journal line.
 ///
 /// `JournalSchemaHeader` is parsed only after that parse fails, to report a record from another
 /// schema as `UnsupportedSchemaVersion` rather than `CorruptInteriorRecord`. The errors match
 /// those of parsing the header first and the event second.
-fn decode_record(record: &str, line: usize) -> Result<JournalEvent, JournalError> {
+fn decode_record(record: &[u8], line: usize) -> Result<JournalEvent, JournalError> {
+    if record.is_empty() {
+        return Err(JournalError::CorruptInteriorRecord {
+            path: JOURNAL_FILE_NAME.into(),
+            line,
+            error: "blank journal record".to_owned(),
+        });
+    }
+    let record =
+        std::str::from_utf8(record).map_err(|error| JournalError::CorruptInteriorRecord {
+            path: JOURNAL_FILE_NAME.into(),
+            line,
+            error: error.to_string(),
+        })?;
     let current_schema_version = SchemaVersion::from(CURRENT_SCHEMA_VERSION);
     match serde_json::from_str::<JournalEvent>(record) {
         Ok(event) if event.schema_version == current_schema_version => Ok(event),
@@ -3483,7 +3517,9 @@ pub(super) use tests::settled_history_events;
 mod tests {
     use std::collections::BTreeSet;
     use std::fs;
+    use std::io::BufReader;
     use std::io::Write;
+    use std::path::Path;
 
     use serde_json::Value;
     use tempfile::tempdir;
@@ -3506,9 +3542,11 @@ mod tests {
     use super::IncursionPathSet;
     use super::InvalidBypassedMergeIdentity;
     use super::InvocationDirectoryAtMutation;
+    use super::JOURNAL_FILE_NAME;
     use super::Journal;
     use super::JournalActor;
     use super::JournalAppendError;
+    use super::JournalEnding;
     use super::JournalError;
     use super::JournalEvent;
     use super::JournalMutationIdentityInputs;
@@ -4759,6 +4797,80 @@ mod tests {
             original.advance_over(appended)?;
             decoded.advance_over(appended)?;
             assert_eq!(decoded, original);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_streamed_replay_equals_a_slice_replay() -> Result<(), Box<dyn std::error::Error>> {
+        let (events, _) = round_trip_sequence_events()?;
+        let mut records = Vec::new();
+        for event in &events {
+            let mut record = serde_json::to_vec(event)?;
+            record.push(b'\n');
+            records.push(record);
+        }
+        let with_damaged_record = |damaged: &[u8]| {
+            let mut records = records.clone();
+            records.insert(records.len() / 2, damaged.to_vec());
+            records.concat()
+        };
+        let mut without_last_newline = records.concat();
+        without_last_newline.pop();
+        let readable = [
+            Vec::new(),
+            records.concat(),
+            [records.concat(), b"{".to_vec()].concat(),
+            without_last_newline,
+        ];
+        let future_record = format!(
+            "{{\"schema_version\":{},\"op\":\"future_operation\"}}\n",
+            CURRENT_SCHEMA_VERSION + 1
+        );
+        let damaged = [
+            with_damaged_record(b"\n"),
+            with_damaged_record(b"{}\n"),
+            with_damaged_record(b"\xff\n"),
+            with_damaged_record(future_record.as_bytes()),
+        ];
+        let path = Path::new(JOURNAL_FILE_NAME);
+
+        for (journal, is_damaged) in readable
+            .iter()
+            .map(|journal| (journal, false))
+            .chain(damaged.iter().map(|journal| (journal, true)))
+        {
+            for replayed_end in [0, records[0].len().min(journal.len())] {
+                let (replayed, appended) = journal.split_at(replayed_end);
+                let (replay, _) = replay_complete_records(replayed)?;
+                let mut visited_bytes = 0;
+                // A one-byte buffer splits each record across reads.
+                let streamed = replay.clone().extended_over_reader(
+                    &mut BufReader::with_capacity(1, appended),
+                    path,
+                    |_, record_bytes| visited_bytes += record_bytes,
+                );
+                let sliced = replay.extended_over(appended);
+                assert_eq!(sliced.is_err(), is_damaged);
+                match (streamed, sliced) {
+                    (Ok((streamed, ending)), Ok((sliced, complete_end))) => {
+                        assert_eq!(streamed, sliced);
+                        assert_eq!(visited_bytes, u64::try_from(complete_end)?);
+                        let expected_ending = if complete_end == appended.len() {
+                            JournalEnding::CompleteRecord
+                        } else {
+                            JournalEnding::IncompleteRecord
+                        };
+                        assert_eq!(ending, expected_ending);
+                    },
+                    (Err(streamed), Err(sliced)) => {
+                        assert_eq!(streamed.to_string(), sliced.to_string());
+                    },
+                    (streamed, sliced) => {
+                        return Err(format!("{streamed:?} differs from {sliced:?}").into());
+                    },
+                }
+            }
         }
         Ok(())
     }

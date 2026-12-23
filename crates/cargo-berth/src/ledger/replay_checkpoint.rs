@@ -1240,6 +1240,8 @@ impl<'a> ReplayCheckpoint<'a> {
     /// complete records the replay just folded, ending at its end offset.
     ///
     /// There is none without a folded record, or when the write is over `write_budget`.
+    ///
+    /// Refuses a replay that omits settled history, because the checkpoint would lose it.
     fn encode(
         &self,
         replay: &JournalReplay,
@@ -1247,6 +1249,11 @@ impl<'a> ReplayCheckpoint<'a> {
         folded: &[u8],
         write_budget: WriteBudget,
     ) -> io::Result<Option<Vec<u8>>> {
+        if matches!(replay.history, ReplayHistory::Drift(_)) {
+            return Err(io::Error::other(
+                "The replay omits the settled history of some worktrees.",
+            ));
+        }
         let Some((_, before_final_newline)) = folded.split_last() else {
             return Ok(None);
         };
@@ -1327,6 +1334,9 @@ impl<'a> ReplayCheckpoint<'a> {
     }
 
     /// Replace the checkpoint file with `contents`.
+    ///
+    /// The sync comes before the rename. After a power loss, the checkpoint file is then the old
+    /// one or the complete new one.
     fn publish(&self, contents: &[u8]) -> io::Result<()> {
         let mut temporary_path = self.path.as_os_str().to_owned();
         temporary_path.push(format!(".{}.tmp", Uuid::now_v7()));
@@ -1336,6 +1346,7 @@ impl<'a> ReplayCheckpoint<'a> {
             .open(&temporary_path)?;
         let publication = temporary.lock().and_then(|()| {
             (self.write_temporary)(&mut temporary, contents)?;
+            temporary.sync_all()?;
             fs::rename(&temporary_path, self.path)
         });
         if publication.is_err() {
@@ -1515,6 +1526,7 @@ mod tests {
     use super::ReplayCheckpoint;
     use super::ReplayStart;
     use super::SavedState;
+    use super::WriteBudget;
     use crate::ids::EdgeId;
     use crate::ids::EventId;
     use crate::ids::ProjectionGeneration;
@@ -2812,6 +2824,33 @@ mod tests {
     }
 
     #[test]
+    fn a_checkpoint_refuses_a_replay_without_the_complete_history() -> Result<(), Box<dyn Error>> {
+        let fixture = CheckpointFixture::new()?;
+        let events = journal::settled_history_events()?;
+        fixture.journal.append_events(&events)?;
+        fixture.write_checkpoint()?;
+        let stored = fs::read(&fixture.checkpoint_path)?;
+        let partial = fixture.drift_replay(&BTreeSet::from([events[0].actor.worktree]))?;
+
+        let checkpoint = fixture.checkpoint();
+        let journal = fs::metadata(&fixture.journal_path)?;
+        let folded = fs::read(&fixture.journal_path)?;
+        let refusals = [
+            checkpoint.store_for_journal_file(&partial, &journal, &folded),
+            checkpoint.store(
+                &partial,
+                JournalFileIdentity::from(&journal),
+                &folded,
+                WriteBudget::Unlimited,
+            ),
+        ];
+        assert!(refusals.iter().all(Result::is_err), "{refusals:?}");
+        assert_eq!(fs::read(&fixture.checkpoint_path)?, stored);
+        assert!(!fixture.failure_marker().exists());
+        Ok(())
+    }
+
+    #[test]
     fn a_tail_record_that_names_unloaded_history_requests_it() -> Result<(), Box<dyn Error>> {
         let events = journal::settled_history_events()?;
         let (own, foreign) = (&events[0], &events[events.len() / 2]);
@@ -2971,13 +3010,13 @@ mod tests {
             ReplayCheckpoint::new(&self.checkpoint_path, self.repo_instance_id)
         }
 
-        /// The checkpoint with an interval every replay of one record reaches.
         fn failure_marker(&self) -> PathBuf {
             self.directory
                 .path()
                 .join(REPLAY_CHECKPOINT_STORE_FAILURE_FILE_NAME)
         }
 
+        /// The checkpoint with an interval every replay of one record reaches.
         fn rewritten_checkpoint(&self) -> ReplayCheckpoint<'_> {
             ReplayCheckpoint {
                 interval: CheckpointInterval {
