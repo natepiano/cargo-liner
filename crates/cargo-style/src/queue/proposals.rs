@@ -13,7 +13,7 @@ use crate::outside_reads;
 
 /// The place that holds the live state of each proposal.
 #[derive(Default, Deserialize)]
-#[serde(untagged)]
+#[serde(from = "HashMap<PathBuf, SuppliedProposal>")]
 pub(crate) enum ProposalSource {
     /// The adapter supplies each proposal. A saved file is not live.
     Supplied(HashMap<PathBuf, SuppliedProposal>),
@@ -31,6 +31,10 @@ pub(crate) struct SuppliedProposal {
 pub(crate) enum Proposal {
     File(String),
     Supplied(SuppliedProposal),
+}
+
+impl From<HashMap<PathBuf, SuppliedProposal>> for ProposalSource {
+    fn from(proposals: HashMap<PathBuf, SuppliedProposal>) -> Self { Self::Supplied(proposals) }
 }
 
 impl ProposalSource {
@@ -110,6 +114,20 @@ mod tests {
         let missing = state.proposals.read(Path::new(file!())).err();
         assert_eq!(missing.map(|error| error.kind()), Some(ErrorKind::NotFound));
         Ok(())
+    }
+
+    #[test]
+    fn a_null_value_does_not_select_the_files() {
+        assert!(serde_json::from_value::<State>(json!({"proposals": null})).is_err());
+    }
+
+    #[test]
+    fn a_bad_record_names_its_missing_field() {
+        let refusal =
+            serde_json::from_value::<State>(json!({"proposals": {"/list/L1.md": {"fields": {}}}}))
+                .err()
+                .map(|error| error.to_string());
+        assert!(refusal.is_some_and(|text| text.contains("body")));
     }
 
     #[test]
