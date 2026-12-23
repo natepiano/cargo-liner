@@ -2045,7 +2045,7 @@ should_pause() {
                 [ "$(grep -c acquire "${CARGO_BERTH_TEST_MUTATION_LOCK_READY_PATH}.acquisitions" 2>/dev/null)" = 2 ] ;;
         rev-parse) [ "$2" = rev-parse ] && [ "$3" = HEAD ] && grep -q incoming.rs .git/cargo-berth-bash.json ;;
         diff-tree) [ "$2" = diff-tree ] ;;
-        linked-status) [ "$2" = status ] && [ -f .git ] && [ -s "${CARGO_BERTH_TEST_MUTATION_LOCK_READY_PATH}.acquisitions" ] ;;
+        linked-status) [ "$2" = status ] && [ -f .git ] ;;
         recorded-incursion)
             grep -q '"op":"incursion"' \
                 "$("$CARGO_BERTH_TEST_REAL_GIT" rev-parse --git-common-dir)/cargo-berth/journal.ndjson" ;;
