@@ -1997,8 +1997,12 @@ impl Ledger {
         if matches!(
             self.automatic_compaction,
             AutomaticCompaction::AfterTransaction
-        ) {
-            self.maintain_compaction(&replay);
+        ) && let Some(due_compaction) = self.due_compaction(&replay)
+        {
+            // The compaction replays the journal, so do not keep a second replay in memory.
+            std::mem::drop(replay);
+            self.compact_due(due_compaction);
+            return output;
         }
         self.retain_preparation(RetainedPreparation::Complete(JournalPreparation {
             replay,

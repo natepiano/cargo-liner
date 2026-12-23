@@ -20,6 +20,7 @@ use serde::Serialize;
 use uuid::Uuid;
 
 use super::journal_compaction::CompactionPreparation;
+use super::journal_compaction::CompactionRefusal;
 use super::journal_compaction::JournalCompaction;
 use super::journal_compaction::JournalCompactionError;
 use super::journal_compaction::OriginalJournalLock;
@@ -140,37 +141,63 @@ impl TryFrom<&str> for TemporaryFile {
     }
 }
 
+/// A compaction that the counts of one replay make due. It does not keep that replay, so the caller
+/// can free it before [`Ledger::compact_due`] replays the journal.
+pub(in crate::ledger) struct DueCompaction {
+    /// The removable bytes that the replay counts.
+    counted_bytes: u64,
+    /// The locked check file of a maintenance check. A compaction outside that check has none.
+    marker:        Option<File>,
+    now:           RecordedAt,
+}
+
 impl Ledger {
-    /// Check for abandoned files and compact the journal when the transaction found work.
-    pub(in crate::ledger) fn maintain_compaction(&self, replay: &JournalReplay) {
-        self.maintain_compaction_with_clock(replay, RecordedAt::now);
+    /// Check for abandoned files, and return the compaction that the transaction made due.
+    pub(in crate::ledger) fn due_compaction(
+        &self,
+        replay: &JournalReplay,
+    ) -> Option<DueCompaction> {
+        self.due_compaction_with_clock(replay, RecordedAt::now)
     }
 
-    fn maintain_compaction_with_clock(
+    fn due_compaction_with_clock(
         &self,
         replay: &JournalReplay,
         now: impl FnOnce() -> RecordedAt,
-    ) {
-        let mut check = self.begin_compaction_check();
+    ) -> Option<DueCompaction> {
+        let check = self.begin_compaction_check();
         if check.is_some() {
             std::mem::drop(self.remove_abandoned_compaction_files());
         }
 
         if check.is_none() && replay.superseded.droppable_bytes < self.compaction_threshold_bytes {
-            return;
+            return None;
         }
         let now = now();
         let expired = replay.finished_history.expired(&now);
         // Only a maintenance check compacts expired history.
         if check.is_none() && !expired.is_empty() {
-            return;
+            return None;
         }
-        std::mem::drop(self.attempt_due_compaction(
-            removable_bytes(replay, &expired),
-            replays_agree,
-            check.as_mut(),
-            &now,
-        ));
+        let counted_bytes = removable_bytes(replay, &expired);
+        self.compaction_is_due(counted_bytes, &now)
+            .then_some(DueCompaction {
+                counted_bytes,
+                marker: check,
+                now,
+            })
+    }
+
+    /// Do a due compaction. A failure leaves the journal whole, so it never fails the command.
+    pub(in crate::ledger) fn compact_due(&self, due_compaction: DueCompaction) {
+        std::mem::drop(self.attempt_compaction(due_compaction, replays_agree));
+    }
+
+    /// Whether the `counted_bytes` of a replay permit a compaction at `now`.
+    fn compaction_is_due(&self, counted_bytes: u64, now: &RecordedAt) -> bool {
+        counted_bytes >= self.compaction_threshold_bytes
+            && !self.compaction_held_back()
+            && !self.last_attempt_holds_back(counted_bytes, now)
     }
 
     /// Lock the periodic maintenance marker without waiting. Stamp it before expensive work.
@@ -206,31 +233,32 @@ impl Ledger {
         Some(marker)
     }
 
-    /// Try a compaction when the `counted_bytes` of the replay make it due. Store an attempt that
-    /// published nothing, so that the next commands do not repeat its rewrite.
-    fn attempt_due_compaction(
+    /// Try a due compaction. Store an attempt that published nothing, so that the next commands do
+    /// not repeat its rewrite. A record that another command was writing is no defect of the
+    /// journal, so it stores the same result.
+    fn attempt_compaction(
         &self,
-        counted_bytes: u64,
+        due_compaction: DueCompaction,
         agree: fn(&JournalReplay, &JournalReplay) -> bool,
-        mut marker: Option<&mut File>,
-        now: &RecordedAt,
     ) -> Result<Option<JournalCompaction>, JournalCompactionError> {
-        if counted_bytes < self.compaction_threshold_bytes
-            || self.compaction_held_back()
-            || self.last_attempt_holds_back(counted_bytes, now)
-        {
-            return Ok(None);
-        }
+        let DueCompaction {
+            counted_bytes,
+            mut marker,
+            now,
+        } = due_compaction;
         let journal = fs::metadata(&self.paths.journal);
-        let compaction =
-            self.prepare_due_compaction(counted_bytes, agree, marker.as_deref_mut(), now);
+        let compaction = self.prepare_due_compaction(counted_bytes, agree, marker.as_mut(), &now);
         match (&compaction, journal) {
-            (Err(error), _) => std::mem::drop(self.record_refusal(error)),
-            (Ok(None), Ok(journal)) => std::mem::drop(self.record_last_attempt(
-                marker,
+            (
+                Ok(None)
+                | Err(JournalCompactionError::Refused(_, CompactionRefusal::IncompleteFinalRecord)),
+                Ok(journal),
+            ) => std::mem::drop(self.record_last_attempt(
+                marker.as_mut(),
                 &journal,
-                LastCompactionResult::NotPublished { at: now.clone() },
+                LastCompactionResult::NotPublished { at: now },
             )),
+            (Err(error), _) => std::mem::drop(self.record_refusal(error)),
             (Ok(None), Err(_)) | (Ok(Some(_)), _) => {},
         }
         compaction
@@ -283,7 +311,9 @@ impl Ledger {
             return Ok(None);
         };
         self.publish_compacted(&prepared, original_journal, repo_instance_id, &mut |_| {})?;
-        if let Ok(journal) = fs::metadata(&self.paths.journal) {
+        let journal = fs::metadata(&self.paths.journal);
+        std::mem::drop(lock);
+        if let Ok(journal) = journal {
             let expired = prepared.replay.finished_history.expired(now);
             std::mem::drop(self.record_last_attempt(
                 marker,
@@ -293,7 +323,6 @@ impl Ledger {
                 },
             ));
         }
-        std::mem::drop(lock);
         Ok(Some(prepared.result))
     }
 
@@ -480,6 +509,7 @@ mod tests {
     use std::fs;
     use std::fs::File;
     use std::fs::FileTimes;
+    use std::io::Write;
     use std::os::unix::fs::MetadataExt;
     use std::path::Path;
     use std::sync::mpsc;
@@ -491,6 +521,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::CompactionRefusalMarker;
+    use super::DueCompaction;
     use super::LastCompactionAttempt;
     use super::LastCompactionResult;
     use super::removable_bytes;
@@ -522,6 +553,89 @@ mod tests {
     /// How long the test's original journal lock holder waits for its release. A compaction that
     /// waited for that lock would take this long.
     const JOURNAL_LOCK_HOLD_LIMIT: Duration = Duration::from_secs(5);
+
+    impl Ledger {
+        /// Compact the journal when `replay` makes it due, as a transaction does at its end.
+        fn maintain_compaction(&self, replay: &JournalReplay) {
+            self.maintain_compaction_with_clock(replay, RecordedAt::now);
+        }
+
+        fn maintain_compaction_with_clock(
+            &self,
+            replay: &JournalReplay,
+            now: impl FnOnce() -> RecordedAt,
+        ) {
+            if let Some(due_compaction) = self.due_compaction_with_clock(replay, now) {
+                self.compact_due(due_compaction);
+            }
+        }
+
+        /// Try a compaction outside a maintenance check when `counted_bytes` make it due.
+        fn attempt_due_compaction(
+            &self,
+            counted_bytes: u64,
+            agree: fn(&JournalReplay, &JournalReplay) -> bool,
+            marker: Option<File>,
+            now: &RecordedAt,
+        ) -> Result<Option<JournalCompaction>, JournalCompactionError> {
+            if !self.compaction_is_due(counted_bytes, now) {
+                return Ok(None);
+            }
+            self.attempt_compaction(
+                DueCompaction {
+                    counted_bytes,
+                    marker,
+                    now: now.clone(),
+                },
+                agree,
+            )
+        }
+    }
+
+    /// Another command can write a record while an automatic compaction reads the journal without a
+    /// lock. That is no defect, so the next try waits 10 minutes and not for 16 MiB of new records.
+    #[test]
+    fn a_record_in_progress_does_not_hold_compaction_back_like_a_defect()
+    -> Result<(), Box<dyn Error>> {
+        let mut fixture = CompactionFixture::round_trip()?;
+        let droppable = fixtures::superseded_bytes(&fixture.ledger)?;
+        fixture.ledger.compaction_threshold_bytes = droppable;
+        let complete = fixture.journal()?;
+        let journal = &fixture.ledger.paths.journal;
+        File::options()
+            .append(true)
+            .open(journal)?
+            .write_all(b"{\"schema_version\"")?;
+
+        let failed_at = "2020-01-01T00:00:00.000Z".parse::<RecordedAt>()?;
+        let compaction =
+            fixture
+                .ledger
+                .attempt_due_compaction(droppable, replays_agree, None, &failed_at);
+        assert!(matches!(
+            compaction,
+            Err(JournalCompactionError::Refused(
+                _,
+                CompactionRefusal::IncompleteFinalRecord
+            ))
+        ));
+        assert!(!fixture.ledger.paths.compaction_refusal.exists());
+
+        File::options()
+            .write(true)
+            .open(journal)?
+            .set_len(u64::try_from(complete.len())?)?;
+        let retry_at = failed_at.later_by(COMPACTION_PUBLICATION_RETRY_INTERVAL);
+        let compaction =
+            fixture
+                .ledger
+                .attempt_due_compaction(droppable, replays_agree, None, &retry_at)?;
+        assert!(matches!(
+            compaction,
+            Some(JournalCompaction::Compacted { .. })
+        ));
+        Ok(())
+    }
 
     #[test]
     fn history_compaction_throttles_an_unpublished_attempt() -> Result<(), Box<dyn Error>> {
