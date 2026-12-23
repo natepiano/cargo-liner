@@ -384,47 +384,46 @@ impl WorktreeRegistry {
         common_git_directory: &Path,
         reservation: &Reservation,
     ) -> WorktreeLivenessObservation {
+        let validate = |registration: &WorktreeRegistration| {
+            Self::validate_registration(
+                ledger_repository,
+                common_git_directory,
+                reservation,
+                registration,
+            )
+        };
+        // A lock changes liveness but preserves the verified HEAD and relocation.
+        let apply_lock = |registration: &WorktreeRegistration,
+                          mut validated: WorktreeLivenessObservation| {
+            if matches!(registration.state, WorktreeRegistrationState::Locked) {
+                validated.liveness = WorktreeLiveness::Unavailable;
+            }
+            validated
+        };
         if let Some(registration) = self
             .registrations
             .iter()
             .find(|registration| registration.root == reservation.worktree_root().as_ref())
         {
             return match registration.state {
-                WorktreeRegistrationState::Locked => {
-                    // Preserve the locked-registration state while exposing a usable HEAD
-                    // only when the checkout proves it is still the recorded holder.
-                    let mut validated = Self::validate_registration(
-                        ledger_repository,
-                        common_git_directory,
-                        reservation,
-                        registration,
-                    );
-                    validated.liveness = WorktreeLiveness::Unavailable;
-                    validated
-                },
                 WorktreeRegistrationState::Prunable => {
                     observation(WorktreeLiveness::OrphanCandidate, registration.head.clone())
                 },
-                WorktreeRegistrationState::Available => Self::validate_registration(
-                    ledger_repository,
-                    common_git_directory,
-                    reservation,
-                    registration,
-                ),
+                WorktreeRegistrationState::Available | WorktreeRegistrationState::Locked => {
+                    apply_lock(registration, validate(registration))
+                },
             };
         }
 
         for registration in self.registrations.iter().filter(|registration| {
-            matches!(registration.state, WorktreeRegistrationState::Available)
+            matches!(
+                registration.state,
+                WorktreeRegistrationState::Available | WorktreeRegistrationState::Locked
+            )
         }) {
-            let validated = Self::validate_registration(
-                ledger_repository,
-                common_git_directory,
-                reservation,
-                registration,
-            );
+            let validated = validate(registration);
             if matches!(validated.liveness, WorktreeLiveness::Live) {
-                return validated;
+                return apply_lock(registration, validated);
             }
         }
         observation(WorktreeLiveness::Orphaned, WorktreeHead::Unavailable)
