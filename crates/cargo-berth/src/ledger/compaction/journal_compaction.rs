@@ -566,7 +566,13 @@ impl Ledger {
             &prepared.journal_path,
         ))?;
         let compacted = Journal::replay_read_only(&prepared.journal_path)?;
-        if !agree(&original_replay, &compacted) {
+        let kept_records = records
+            .iter()
+            .filter(|retention| matches!(retention, RecordRetention::Keep))
+            .count();
+        if !agree(&original_replay, &compacted)
+            || usize::try_from(compacted.record_count) != Ok(kept_records)
+        {
             return Err(JournalCompactionError::Refused(
                 path.to_owned(),
                 CompactionRefusal::ReplayMismatch,

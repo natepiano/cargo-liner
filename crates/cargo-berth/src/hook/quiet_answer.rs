@@ -17,7 +17,7 @@
 //! what the digest does not contain: the time, and the files and `HEAD` of other worktrees. A
 //! complete check could report a write there at once. The list of the foreign-held files also
 //! depends on the files in the worktree of the holder. With a note, this reader can learn of a
-//! change there up to [`NOTE_LIFETIME`] later.
+//! change there up to [`NOTE_LIFETIME`] later, and then the time of the next check is added.
 
 use std::fs;
 use std::fs::Metadata;
@@ -34,6 +34,7 @@ use serde::Serialize;
 use sha2::Digest as _;
 use sha2::Sha256;
 
+use super::bash_observation;
 use super::constants::WORKTREE_FOLDER_FILE;
 use super::told_record;
 use super::told_record::HookReader;
@@ -54,7 +55,9 @@ const NOTE_LIFETIME: Duration = Duration::from_mins(5);
 /// The directories under the common Git directory that hold branches and remote branches.
 const BRANCH_DIRECTORIES: [&str; 2] = ["refs/heads", "refs/remotes"];
 /// The other common Git files that hold references, in both reference formats.
-const REFERENCE_FILES: [&str; 2] = ["packed-refs", "reftable/tables.list"];
+const REFERENCE_FILES: [&str; 2] = ["packed-refs", REFERENCE_TABLE_LIST];
+/// The list of the reference tables of one Git directory, in the reftable format.
+const REFERENCE_TABLE_LIST: &str = "reftable/tables.list";
 /// The common Git directory that has one entry for each linked worktree.
 const WORKTREES_DIRECTORY: &str = "worktrees";
 
@@ -111,8 +114,10 @@ impl<'reader> ObservedState<'reader> {
 
     /// Remember a quiet answer and its foreign-held files for the state from before the check.
     ///
-    /// A change during the check is not certain to be in the answer. It gives the next call another
-    /// digest, so this note does not apply to that call.
+    /// A change during the check is not certain to be in the answer. A change that the digest
+    /// covers gives the next call another digest, so this note does not apply to that call. The
+    /// module text names what the digest leaves out. A check that discarded its baseline compared
+    /// no files, so it writes no note, unless it failed with a repeated mismatch.
     pub(super) fn remember_quiet_answer(&self, foreign_held_files: &[ReservationScopePath]) {
         told_record::publish_record(
             &self.note_path(),
@@ -122,6 +127,11 @@ impl<'reader> ObservedState<'reader> {
                 foreign_held_files: foreign_held_files.to_vec(),
             },
         );
+    }
+
+    /// Whether the check left a baseline for the next Bash call.
+    pub(super) fn has_baseline(&self) -> bool {
+        bash_observation::has_baseline(self.worktree_context.administrative_directory())
     }
 
     fn note_path(&self) -> PathBuf {
@@ -148,8 +158,7 @@ impl StateDigest {
         state.part(&reader.identity());
         state.caller(reader, worktree_context)?;
         state.journal(&worktree_context.journal_path())?;
-        // Git replaces this file at each switch, so a switch and its return also change the digest.
-        state.path(&administrative_directory.join("HEAD"))?;
+        state.worktree_head(administrative_directory)?;
         state
             .part(format!("{:?}", WorktreeOperation::observe(administrative_directory)).as_bytes());
         state.references(worktree_context.common_git_directory())?;
@@ -208,6 +217,15 @@ impl StateHasher {
             self.0.update(value.to_le_bytes());
         }
         Some(())
+    }
+
+    /// The files that Git replaces at each switch, so a switch and its return also change the
+    /// digest.
+    ///
+    /// With the reftable format, `HEAD` stays the same, and a switch replaces the table list.
+    fn worktree_head(&mut self, administrative_directory: &Path) -> Option<()> {
+        self.path(&administrative_directory.join("HEAD"))?;
+        self.path(&administrative_directory.join(REFERENCE_TABLE_LIST))
     }
 
     /// Every branch and remote branch, and whether Git added, removed or moved a linked worktree.
@@ -389,6 +407,26 @@ mod tests {
             .expect("read the state again")
         );
         assert_ne!(installed, state_with("replacement"));
+    }
+
+    #[test]
+    fn a_switch_with_the_reftable_format_changes_the_state() {
+        let worktree = tempfile::tempdir().expect("a scratch directory");
+        let table_list = worktree.path().join(super::REFERENCE_TABLE_LIST);
+        std::fs::create_dir_all(table_list.parent().expect("the table directory"))
+            .expect("make the table directory");
+        std::fs::write(worktree.path().join("HEAD"), "ref: refs/heads/.invalid\n")
+            .expect("write the constant head");
+        let list = |content: &str| {
+            std::fs::write(&table_list, content).expect("write the table list");
+            let mut state = StateHasher(Sha256::new());
+            state
+                .worktree_head(worktree.path())
+                .expect("read the head of the worktree");
+            StateDigest(state.0.finalize().into())
+        };
+
+        assert_ne!(list("first"), list("second"));
     }
 
     #[test]
