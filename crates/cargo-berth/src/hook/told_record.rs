@@ -32,8 +32,10 @@ use crate::session::HarnessSessionId;
 
 /// The prefix every told-record file carries, a temporary one included.
 const TOLD_RECORD_FILE_PREFIX: &str = "hook-told-";
-/// The suffix every published told-record file carries.
-const TOLD_RECORD_FILE_SUFFIX: &str = ".json";
+/// The prefix every remembered quiet answer carries, a temporary file included.
+const QUIET_NOTE_FILE_PREFIX: &str = "hook-quiet-";
+/// The suffix every published file of one reader carries.
+const READER_FILE_SUFFIX: &str = ".json";
 /// How long a record may go unwritten before `SessionStart` removes it.
 const TOLD_RECORD_RETENTION: Duration = FINISHED_HISTORY_RETENTION;
 /// The FNV-1a 64-bit offset basis the record file name starts from.
@@ -124,7 +126,7 @@ impl HookReader {
             return UntoldDetail::Untold(detail.to_owned());
         }
         remove_stale_records(ledger_directory, SystemTime::now());
-        let record_path = self.record_path(ledger_directory);
+        let record_path = self.told_record_path(ledger_directory);
         let mut told_record_file = self.read_record(&record_path);
         let now = SystemTime::now();
         let legacy_time = fs::metadata(&record_path)
@@ -156,18 +158,34 @@ impl HookReader {
         UntoldDetail::Untold(untold_lines.join("\n"))
     }
 
-    fn record_path(&self, ledger_directory: &Path) -> PathBuf {
+    /// The file that lists the lines this reader was told.
+    pub(super) fn told_record_path(&self, ledger_directory: &Path) -> PathBuf {
+        self.file_path(ledger_directory, TOLD_RECORD_FILE_PREFIX)
+    }
+
+    /// The file that remembers this reader's last quiet answer.
+    pub(super) fn quiet_note_path(&self, ledger_directory: &Path) -> PathBuf {
+        self.file_path(ledger_directory, QUIET_NOTE_FILE_PREFIX)
+    }
+
+    /// The bytes that tell this reader from every other one.
+    pub(super) fn identity(&self) -> Vec<u8> {
         let mut identity = self.harness_session_id.as_str().as_bytes().to_vec();
         identity.push(0);
         if let HookReaderAgent::Subagent { agent_id } = &self.agent {
             identity.extend_from_slice(agent_id.as_bytes());
         }
-        let fingerprint = identity.iter().fold(FNV_OFFSET_BASIS, |fingerprint, byte| {
-            (fingerprint ^ u64::from(*byte)).wrapping_mul(FNV_PRIME)
-        });
-        ledger_directory.join(format!(
-            "{TOLD_RECORD_FILE_PREFIX}{fingerprint:016x}{TOLD_RECORD_FILE_SUFFIX}"
-        ))
+        identity
+    }
+
+    fn file_path(&self, ledger_directory: &Path, prefix: &str) -> PathBuf {
+        let fingerprint = self
+            .identity()
+            .iter()
+            .fold(FNV_OFFSET_BASIS, |fingerprint, byte| {
+                (fingerprint ^ u64::from(*byte)).wrapping_mul(FNV_PRIME)
+            });
+        ledger_directory.join(format!("{prefix}{fingerprint:016x}{READER_FILE_SUFFIX}"))
     }
 
     /// Read this reader's record, taking a missing, unreadable or foreign one as empty.
@@ -213,7 +231,7 @@ pub(super) fn forget_for_opening_session(
             agent:              HookReaderAgent::Main,
         };
         std::mem::drop(fs::remove_file(
-            main_hook_reader.record_path(&ledger_directory),
+            main_hook_reader.told_record_path(&ledger_directory),
         ));
     }
     remove_stale_records(&ledger_directory, SystemTime::now());
@@ -228,9 +246,9 @@ fn current_ledger_directory() -> Option<PathBuf> {
 }
 
 /// Replace one record through a temporary file, so a reader never sees half of one.
-fn publish_record(record_path: &Path, told_record_file: &ToldRecordFile) {
+pub(super) fn publish_record(record_path: &Path, record: &impl Serialize) {
     let (Ok(bytes), Some(file_name)) = (
-        serde_json::to_vec(told_record_file),
+        serde_json::to_vec(record),
         record_path.file_name().and_then(|name| name.to_str()),
     ) else {
         return;
@@ -244,23 +262,23 @@ fn publish_record(record_path: &Path, told_record_file: &ToldRecordFile) {
     }
 }
 
-/// Remove every told-record file, temporary ones included, last written before the retention.
+/// Remove every file of a hook reader, temporary ones included, last written before the
+/// retention.
 fn remove_stale_records(ledger_directory: &Path, now: SystemTime) {
     let Ok(entries) = fs::read_dir(ledger_directory) else {
         return;
     };
     for entry in entries.flatten() {
-        let told_record = entry
-            .file_name()
-            .to_str()
-            .is_some_and(|name| name.starts_with(TOLD_RECORD_FILE_PREFIX));
+        let reader_file = entry.file_name().to_str().is_some_and(|name| {
+            name.starts_with(TOLD_RECORD_FILE_PREFIX) || name.starts_with(QUIET_NOTE_FILE_PREFIX)
+        });
         let stale = entry
             .metadata()
             .and_then(|metadata| metadata.modified())
             .ok()
             .and_then(|modified| now.duration_since(modified).ok())
             .is_some_and(|age| age > TOLD_RECORD_RETENTION);
-        if told_record && stale {
+        if reader_file && stale {
             std::mem::drop(fs::remove_file(entry.path()));
         }
     }
@@ -375,7 +393,7 @@ mod tests {
         let ledger_directory = TempDir::new().expect("a scratch ledger directory");
         let main_hook_reader = reader(None);
         fs::write(
-            main_hook_reader.record_path(ledger_directory.path()),
+            main_hook_reader.told_record_path(ledger_directory.path()),
             b"not a record",
         )
         .expect("the damaged record should be written");
@@ -395,7 +413,7 @@ mod tests {
         let directory = TempDir::new().expect("scratch ledger");
         let main_hook_reader = reader(None);
         assert!(untold(&main_hook_reader, &directory, "old\nrecent").is_some());
-        let path = main_hook_reader.record_path(directory.path());
+        let path = main_hook_reader.told_record_path(directory.path());
         let mut told_record_file = main_hook_reader.read_record(&path);
         told_record_file.stated_at.insert(
             "old".to_owned(),
@@ -411,7 +429,7 @@ mod tests {
     }
 
     #[test]
-    fn only_told_records_past_the_retention_are_removed() {
+    fn only_reader_files_past_the_retention_are_removed() {
         let ledger_directory = TempDir::new().expect("a scratch ledger directory");
         let now = SystemTime::now();
         let expired = now - TOLD_RECORD_RETENTION - Duration::from_secs(60);
@@ -419,6 +437,8 @@ mod tests {
             ("hook-told-stale.json", expired, false),
             ("hook-told-stale.json.leftover.tmp", expired, false),
             ("hook-told-fresh.json", now, true),
+            ("hook-quiet-stale.json", expired, false),
+            ("hook-quiet-fresh.json", now, true),
             ("journal.ndjson", expired, true),
         ];
         for (name, modified, _) in paths {

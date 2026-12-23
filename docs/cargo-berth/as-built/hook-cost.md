@@ -3,14 +3,35 @@
 ## What it is
 
 `cargo-berth hook post-tool-use` runs drift after each completed foreground Bash call.
-The hook uses the reservations and dirty paths from drift to report `foreign_held_files`.
-The hook checks for foreign overlap before it asks Git about containment.
-It builds one probe for the list only when a foreign reservation overlaps a dirty path.
-On a read, the containment check covers only holders that protect dirty files.
-When drift also classifies changes, it reuses the full containment check.
 Reconciliation creates a missing worktree identity before drift observes the files.
-The snapshot also keeps the status if a parallel history read fails.
-The list needs no additional board read or journal replay.
+`RepositorySnapshot::working_tree_status` keeps the status even if a parallel history read fails.
+
+### Session selection and file ownership
+
+`ledger::resolve_identity` checks the session index for a mapping when the caller supplies a session key.
+Only an active session selection in another worktree can cause `drift_authorization` to read the index again.
+It looks for exactly one active local claim by that key. Explicit selections bypass this step.
+
+`check_bash_files` uses the dirty paths from drift and the reservations from this call’s reconciliation.
+It returns an empty list if no dirty path overlaps foreign protection.
+On overlap, `foreign_file_probe` checks each holder separately.
+`CallerClaims::from_events` reads claim events from the same journal snapshot.
+The list needs no session index, extra board read or journal replay.
+
+### Git comparisons for the list
+
+On a Bash read or a call without a reporting reservation, the hook compares only committed paths that overlap dirty files.
+Uncommitted paths in the other worktree keep their protection without a merge.
+For regular files, `dirty_file_remainders` compares object IDs and modes at both heads and their unique merge base.
+Identical entries or an unchanged acting entry need no Git merge process.
+Missing entries, changes on both sides with different results, or uncertain history require the full comparison.
+For a different target, only paths that remain after the acting HEAD comparison need a target comparison.
+
+When drift has changes to classify, the list uses full containment for the reconciled reservations.
+Drift computes containment separately from the initial reservations.
+Both checks share the Git cache in `RepositorySnapshot`.
+A full comparison skips a merge for identical heads, a cached pair or a holder that the base already contains.
+Otherwise, it starts `git merge-tree` or uses an existing merge process for that checkout.
 
 ## Check under load
 

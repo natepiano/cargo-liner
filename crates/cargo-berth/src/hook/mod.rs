@@ -11,6 +11,7 @@ mod context_notice;
 pub(crate) mod post_tool_use;
 pub(crate) mod pre_tool_use;
 mod process_binding;
+mod quiet_answer;
 pub(crate) mod session_start;
 mod told_record;
 

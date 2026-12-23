@@ -44,6 +44,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The `PostToolUse` hook ends early when nothing changed since its last quiet answer to the same reader. It then loads no saved reservation state. A change of the journal, a branch, the policy, the program or a dirty file starts the complete check again. The check also runs at least one time in five minutes and in each case of doubt (List 6127).
+
 - Reconciliation skips a journal record when only the trunk advances and the same ancestry proof still covers a released reservation.
 
 - Diagnostics identify failed reads, journal operations, invalid claims and proposed ordering cycles.
@@ -118,11 +120,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- When only older open claims of the same checkout protect the changed paths, the refusal of `release` names each older claim with its phase, each path and each commit one time. It gives the step that completes the release: run `cargo-berth release <id>` when the commits are on the target. The `command` of these findings is that release command. The text no longer asks for a `check` command for each path (List 6025).
+
+- A worktree that Git moved and then locked before the next cargo-berth command keeps its reservation. The board shows the new folder with liveness `unavailable` and no orphan alert. `check` and `claim` refuse a path that this worktree changed. For another reservation's first checkpoint, `release` checks for commits that the locked worktree shares and the target lacks. It refuses the checkpoint if such a commit changed a path the locked worktree claims. This rule excludes a linear checkpoint history that the locked worktree received only through merges. Both rules already applied to locked worktrees that stayed in their original folders (List 6072).
+
+- When `session_worktree_mismatch` refuses the check after a Bash call, the `PostToolUse` hook now reads the Git status of the current folder. One new line names each changed file that no active claim in that folder covers, and `foreign_held_files` lists the files that other units protect. Before, the message named no file and the hook omitted the list. No command refuses more than before (List 5975).
+
+- When a session selects a reservation in another worktree, `drift` uses the session's own claim in the current worktree if there is exactly one. A drift never replaces the reservation that the session selects, also with `drift --reservation`. If the session has exactly one active reservation in the current worktree, the `session_worktree_mismatch` refusal names the command that selects it. The Bash hook lists a changed file that another unit also holds, and never lists the session's own claims as foreign. It omits `berth.foreign_held_files` when it cannot check protection (List 5975).
+
 - `release` gives numbered recovery steps for shared commits. The steps keep pushed branches and separate changes in claim order when possible. If `release` cannot identify a holder, the refusal names the conflicting path and commit or the path check error (List 6025).
 
 - If `release` cannot identify another holder, the first checkpoint can proceed when no unlanded commit touches that holder's reserved files or folders. An unreadable path still blocks the checkpoint (List 5922).
 
 - `hook post-tool-use` returns a JSON object for each completed foreground Bash call, also when it has nothing to report. That answer sets `berth.stop` to false and shows no line. The new field `berth.foreign_held_files` lists the changed files of the worktree that another unit protects. The hook omits the field if it cannot check protection. Background calls stay silent (List 5974).
+- `hook post-tool-use` omits `berth.foreign_held_files` when it cannot read the folder of another unit that protects files. If the folder does not exist, the hook uses the last known protection (List 6058).
 
 - Each release of a reservation sets `last_activity_at` to the time of the release, as `claim`, `renew` and `checkpoint` do (List 5974).
 

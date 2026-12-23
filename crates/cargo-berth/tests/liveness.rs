@@ -1492,6 +1492,66 @@ fn assert_holder_recovery_audit(
 
 #[test]
 fn moved_worktree_keeps_its_identity_and_updates_its_recorded_root() {
+    assert_moved_worktree_identity(|_, _, _| {});
+}
+
+#[test]
+fn moved_worktree_keeps_its_identity_when_locked_before_the_first_read() {
+    assert_moved_worktree_identity(assert_locked_worktree_protection);
+}
+
+#[test]
+fn locked_worktree_protects_changes_after_the_last_observation() {
+    let repository = initialized_repository();
+    let parent = tempdir().expect("create the worktree parent");
+    let holder = parent.path().join("original");
+    GIT.add_worktree_without_hooks(repository.path(), &holder, "locked-phase", "HEAD");
+    let claim = run_berth(
+        &holder,
+        &["claim", "file:moved", "--run", FIRST_RUN, "--json"],
+    );
+    assert_locked_worktree_protection(repository.path(), &holder, &reservation_id(&claim));
+}
+
+fn assert_locked_worktree_protection(root: &Path, checkout: &Path, id: &str) {
+    let checkout = checkout.canonicalize().expect("resolve the checkout path");
+    let path = checkout.to_str().expect("read the checkout path");
+    git(root, &["worktree", "lock", path]);
+    fs::write(checkout.join("moved"), "work in progress").expect("write the reserved path");
+    fs::write(checkout.join("new.rs"), "new work").expect("write an unreserved path");
+    let board = run_berth(root, &["board", "--json"]);
+    assert_success(&board);
+    let response = json_output(&board);
+    let data = &response["payload"]["data"];
+    let holder = &board_reservation_snapshot(data, id)["holder"];
+    assert_eq!(holder["worktree_root"], path);
+    assert_eq!(holder["liveness"], "unavailable");
+    assert_eq!(
+        data["alerts"]["entries"],
+        serde_json::json!([]),
+        "{response}"
+    );
+
+    for scope in ["file:moved", "file:new.rs"] {
+        let check = run_berth(root, &["check", scope, "--json"]);
+        let refusal = json_output(&check);
+        assert_eq!(check.status.code(), Some(1), "{refusal}");
+        assert_eq!(refusal["status"], "blocked_by_overlap");
+        assert_eq!(refusal["blocked_by"], serde_json::json!([id]));
+        assert_eq!(
+            refusal["payload"]["alerts"],
+            serde_json::json!([]),
+            "{refusal}"
+        );
+        assert!(
+            !refusal.to_string().contains("--retire-orphan"),
+            "{refusal}"
+        );
+    }
+    git(root, &["worktree", "unlock", path]);
+}
+
+fn assert_moved_worktree_identity(after_move: impl FnOnce(&Path, &Path, &str)) {
     let repository = initialized_repository();
     let worktree_parent = tempdir().expect("worktree parent should exist");
     let original_worktree = worktree_parent.path().join("original");
@@ -1514,6 +1574,7 @@ fn moved_worktree_keeps_its_identity_and_updates_its_recorded_root() {
         ],
     );
 
+    after_move(repository.path(), &moved_worktree, &reservation_id);
     assert!(
         run_berth(&moved_worktree, &["renew", &reservation_id, "--json"])
             .status

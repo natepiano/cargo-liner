@@ -5,6 +5,7 @@ use std::ffi::OsString;
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
+use std::fmt::Write as _;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -17,6 +18,7 @@ use serde::Serializer;
 use crate::answer::OrderingReplacement;
 use crate::ids::CoordinationRunId;
 use crate::ids::ReservationId;
+use crate::ids::ReservationScopePath;
 use crate::ids::WorktreeId;
 use crate::ledger::CanonicalWorktreeRoot;
 use crate::ledger::EditAuthorization;
@@ -28,6 +30,8 @@ use crate::reservation::WorktreeOccupancy;
 use crate::session;
 use crate::session::HarnessSessionId;
 use crate::session::HarnessSessionIdentity;
+use crate::session::LocalSessionClaim;
+use crate::session::SessionReservationIdentity;
 
 /// Whether a caller presented the coordination identity a claim was recorded under.
 ///
@@ -579,6 +583,40 @@ pub(crate) struct SessionWorktreeMismatchRejection {
     #[serde(skip)]
     #[schemars(skip)]
     retry:               MismatchRetry,
+    /// Changed files of the issuing checkout that no active claim there covers.
+    #[serde(skip)]
+    #[schemars(skip)]
+    unclaimed_files:     Vec<ReservationScopePath>,
+}
+
+impl SessionWorktreeMismatchRejection {
+    /// Name the changed files, because the refusal stops the comparison that reports them.
+    pub(crate) fn with_unclaimed_files(
+        mut self,
+        unclaimed_files: Vec<ReservationScopePath>,
+    ) -> Self {
+        self.unclaimed_files = unclaimed_files;
+        self
+    }
+
+    /// Write one line, so that the hook states it again only when the files change.
+    fn fmt_unclaimed_files(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        let noun = match self.unclaimed_files.as_slice() {
+            [] => return Ok(()),
+            [_] => "this changed file",
+            _ => "these changed files",
+        };
+        write!(
+            formatter,
+            "\nNo active claim in {} covers {noun}",
+            self.issuing_root
+        )?;
+        for (index, path) in self.unclaimed_files.iter().enumerate() {
+            let separator = if index == 0 { ": " } else { ", " };
+            write!(formatter, "{separator}{:?}", path.as_str())?;
+        }
+        formatter.write_char('.')
+    }
 }
 
 /// One executable response to a session and worktree mismatch.
@@ -604,6 +642,60 @@ enum MismatchRetry {
         root:           Option<CanonicalWorktreeRoot>,
     },
     Git,
+    SelectLocal {
+        reservation_id: ReservationId,
+        path_arguments: String,
+    },
+}
+
+impl MismatchRetry {
+    fn with_local_claim(
+        self,
+        worktree: &WorktreeContext,
+        selected: SessionReservationIdentity,
+        issuing: WorktreeId,
+        reservations: &ReservationFacts,
+        commands: &CoordinationIdentityRecoveryCommands,
+    ) -> Self {
+        if matches!(self, Self::NamedReservation { .. }) {
+            return self;
+        }
+        let Ok(claims) = session::SessionClaims::read(&worktree.ledger_directory()) else {
+            return self;
+        };
+        let LocalSessionClaim::Unique(local) =
+            claims.local_session_claim(selected, issuing, reservations)
+        else {
+            return self;
+        };
+        Self::SelectLocal {
+            reservation_id: local.reservation_id(),
+            path_arguments: selection_path_arguments(commands),
+        }
+    }
+}
+
+// Scope commands put all paths last. The edit hook uses the same form.
+fn selection_path_arguments(commands: &CoordinationIdentityRecoveryCommands) -> String {
+    const PLACEHOLDER: &str = "--path <path>";
+    let CoordinationIdentityRecoveryCommands::UserCommand(command) = commands else {
+        return PLACEHOLDER.to_owned();
+    };
+    let Ok(argv) = command.runnable_arguments() else {
+        return PLACEHOLDER.to_owned();
+    };
+    let Some(start) = argv
+        .0
+        .iter()
+        .position(|arg| arg == "--path" || arg.starts_with("--path="))
+    else {
+        return PLACEHOLDER.to_owned();
+    };
+    match &argv.0[start..] {
+        [flag, path] if flag == "--path" => format!("--path {}", shell_quote(path)),
+        [argument] if argument.starts_with("--path=") => shell_quote(argument),
+        _ => PLACEHOLDER.to_owned(),
+    }
 }
 
 impl CoordinationIdentityRejection {
@@ -742,6 +834,16 @@ impl Display for SessionWorktreeMismatchRejection {
                 session.as_str(),
             )?;
         }
+        if let Some(SessionWorktreeMismatchRecoveryAction::RerunFromHoldingWorktree { argv, cwd }) =
+            self.recovery_actions.first()
+        {
+            write!(
+                formatter,
+                "To continue the mapped work, run `cd {} && {}`. ",
+                shell_quote(&cwd.to_string()),
+                argv.render(),
+            )?;
+        }
         match &self.retry {
             MismatchRetry::NamedReservation {
                 reservation_id,
@@ -758,24 +860,20 @@ impl Display for SessionWorktreeMismatchRejection {
                 formatter,
                 "The original command names unknown reservation {reservation_id}. Run `cargo-berth board --json` to find an active reservation. ",
             ),
+            MismatchRetry::SelectLocal {
+                reservation_id,
+                path_arguments,
+            } => write!(
+                formatter,
+                "This session also owns reservation {reservation_id} in the issuing folder. To select it, run `cargo-berth check --reservation {reservation_id} {path_arguments}`. If the check reports an overlap, resolve the overlap first. ",
+            ),
             MismatchRetry::Git => write!(
                 formatter,
                 "This session works under the work name of {}. The step belongs to the work in {}. Run the step from the session that has that work. For unit work, dispatch the step to the worker of that phase. Run `cargo-berth board --json` in that session to verify the reservation. ",
                 self.holding_root, self.issuing_root,
             ),
             MismatchRetry::HoldingFolder => {
-                if let Some(SessionWorktreeMismatchRecoveryAction::RerunFromHoldingWorktree {
-                    argv,
-                    cwd,
-                }) = self.recovery_actions.first()
-                {
-                    write!(
-                        formatter,
-                        "To continue the mapped work, run `cd {} && {}`. ",
-                        shell_quote(&cwd.to_string()),
-                        argv.render(),
-                    )?;
-                } else {
+                if self.recovery_actions.is_empty() {
                     formatter.write_str("To continue the mapped work, run the original command in the holding folder. ")?;
                 }
                 write!(
@@ -785,7 +883,8 @@ impl Display for SessionWorktreeMismatchRejection {
                 )
             },
         }?;
-        formatter.write_str("No state changed.")
+        formatter.write_str("No state changed.")?;
+        self.fmt_unclaimed_files(formatter)
     }
 }
 
@@ -998,7 +1097,14 @@ fn validate_session_mapping(
                 recovery_actions,
                 issuing_session,
                 other_session,
-                retry,
+                retry: retry.with_local_claim(
+                    worktree_context,
+                    session::SessionReservationIdentity::new(coordination_run_id, reservation_id),
+                    issuing_worktree_id,
+                    retained_reservation_set,
+                    coordination_identity_recovery_commands,
+                ),
+                unclaimed_files: Vec::new(),
             },
         )),
     ))
@@ -1478,6 +1584,7 @@ mod tests {
                     issuing_session: None,
                     other_session: None,
                     retry: MismatchRetry::HoldingFolder,
+                    unclaimed_files: Vec::new(),
                 },
             ));
         let diagnostic = coordination_identity_rejection.to_string();

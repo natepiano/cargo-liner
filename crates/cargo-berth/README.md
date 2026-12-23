@@ -159,9 +159,10 @@ Two further harness events are answered by the engine, one process each.
 The Codex shell hook reads `hookSpecificOutput.berth.stop` and `hookSpecificOutput.berth.foreign_held_files`.
 The list contains each dirty path that another unit protects, once, in sorted order relative to the repository root.
 An empty list means no other unit protects a dirty path.
-The hook omits the list if it cannot check protection.
+The hook ignores the session’s own claims across worktrees. A shared path stays in the list when another unit also protects it.
+The hook omits the list if it cannot check protection, including when the repository lacks a configuration or a Git comparison fails.
 When the reader has no new lines, the response keeps `continue` true and sets `stop` to false.
-It omits `systemMessage` and `additionalContext`.
+It omits `systemMessage` and `additionalContext`. A quiet answer does not clear an earlier stop.
 
 `cargo berth hook session-start` reads a `SessionStart` payload and reconciles the repository once.
 It emits nothing when it has no message. Both hooks exit 0.

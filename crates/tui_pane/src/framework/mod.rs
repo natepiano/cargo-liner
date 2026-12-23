@@ -444,6 +444,30 @@ impl<Ctx: AppContext> Framework<Ctx> {
     #[must_use]
     pub const fn overlay(&self) -> Option<FrameworkOverlayId> { self.overlay }
 
+    /// Move a framework overlay's selection to the row that was clicked.
+    pub fn select_framework_overlay_row(&mut self, id: FrameworkOverlayId, row: usize) {
+        match id {
+            FrameworkOverlayId::Settings => self.settings_pane.select_row(row),
+            FrameworkOverlayId::Keymap => self.keymap_pane.viewport_mut().set_pos(row),
+            FrameworkOverlayId::GlobalShortcuts => {
+                self.global_shortcuts_pane.viewport_mut().set_pos(row);
+            },
+        }
+    }
+
+    /// Set the hovered row in an overlay or in the toast pane when no overlay ID is supplied.
+    /// Global shortcuts do not track row hover.
+    pub const fn set_hovered_row(&mut self, overlay: Option<FrameworkOverlayId>, row: usize) {
+        match overlay {
+            None => self.toasts.viewport.set_hovered(Some(row)),
+            Some(FrameworkOverlayId::Keymap) => {
+                self.keymap_pane.viewport_mut().set_hovered(Some(row));
+            },
+            Some(FrameworkOverlayId::Settings) => self.settings_pane.set_hovered(Some(row)),
+            Some(FrameworkOverlayId::GlobalShortcuts) => {},
+        }
+    }
+
     /// Clear hovered-row state on every framework-owned pane
     /// (toasts, keymap overlay, settings overlay). Use alongside
     /// [`crate::clear_all_hover`] (which handles the embedding app's
@@ -613,6 +637,7 @@ mod tests {
     use crate::AppContext;
     use crate::FocusedPane;
     use crate::FrameworkFocusId;
+    use crate::FrameworkOverlayId;
     use crate::LoadedSettings;
     use crate::SettingsStore;
     use crate::ToastSettings;
@@ -639,6 +664,45 @@ mod tests {
         TestApp {
             framework: Framework::new(initial),
         }
+    }
+
+    #[test]
+    fn an_overlay_row_pick_selects_that_row_in_each_overlay() {
+        const ROW: usize = 3;
+        for id in [
+            FrameworkOverlayId::Settings,
+            FrameworkOverlayId::Keymap,
+            FrameworkOverlayId::GlobalShortcuts,
+        ] {
+            let mut app = fresh_app(FocusedPane::App(TestPaneId::Foo));
+            app.framework.select_framework_overlay_row(id, ROW);
+
+            let viewport = match id {
+                FrameworkOverlayId::Settings => app.framework.settings_pane.viewport(),
+                FrameworkOverlayId::Keymap => app.framework.keymap_pane.viewport(),
+                FrameworkOverlayId::GlobalShortcuts => {
+                    app.framework.global_shortcuts_pane.viewport()
+                },
+            };
+            assert_eq!(viewport.pos(), ROW, "{id:?}");
+        }
+    }
+
+    #[test]
+    fn hover_routes_to_the_requested_pane_and_skips_global_shortcuts() {
+        let mut framework = fresh_app(FocusedPane::App(TestPaneId::Foo)).framework;
+        framework.set_hovered_row(None, 1);
+        framework.set_hovered_row(Some(FrameworkOverlayId::Keymap), 2);
+        framework.set_hovered_row(Some(FrameworkOverlayId::Settings), 3);
+        framework.set_hovered_row(Some(FrameworkOverlayId::GlobalShortcuts), 4);
+        assert_eq!(framework.toasts.viewport.hovered(), Some(1));
+        assert_eq!(framework.keymap_pane.viewport().hovered(), Some(2));
+        assert_eq!(framework.settings_pane.viewport().hovered(), Some(3));
+        assert_eq!(framework.global_shortcuts_pane.viewport().hovered(), None);
+        framework.clear_hover();
+        assert_eq!(framework.toasts.viewport.hovered(), None);
+        assert_eq!(framework.keymap_pane.viewport().hovered(), None);
+        assert_eq!(framework.settings_pane.viewport().hovered(), None);
     }
 
     #[test]

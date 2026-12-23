@@ -951,7 +951,41 @@ declared it. On an acyclic ledger the message says the journal is unchanged.
 When the graph still has a cycle with that edge retired, the command appends
 nothing and reports the ledger error.
 
+## PostToolUse answers
+
+The hook returns `hookSpecificOutput.berth` for each completed foreground Bash call.
+`stop: true` gives the reader a new stop instruction. The hook does not repeat a line that the reader already received.
+**`stop: false` does not clear an earlier stop.**
+
+`foreign_held_files` lists dirty files that another unit protects after reconciliation in this call.
+The hook excludes the caller’s journal claims in every worktree, including plan-shrink claims and claims that still protect work after a checkpoint.
+It uses the session key on each claim even without a session index or run marker.
+Enrollment and cover claims do not belong to the caller.
+A claim that records only `CARGO_BERTH_RUN` has no session key.
+The hook lists its protected dirty files as foreign in another worktree.
+A stop can accompany an empty list.
+For example, a session writes a file in one worktree that its own claim protects in another worktree.
+Drift tells the caller to stop. The list excludes that session’s claim.
+A shared path stays in the list if another unit also protects it.
+The list has no length limit. Each repository-relative path appears once in sorted order.
+An empty list means that the check found no such files. A configured repository with no ledger directory has an empty list.
+The hook omits the field when it cannot check protection. Examples include a missing configuration, an invalid UTF-8 path and a failed Git comparison.
+For dirty files, the hook omits the field if it cannot read a foreign holder’s folder or determine whether the folder exists.
+This applies even when the last known protection covers none of the dirty files.
+If the folder no longer exists, the hook uses the last known protection because the folder cannot contain uncommitted files.
+
 ## Drift outcomes
+
+When a session selects a reservation in another worktree, drift checks for an active local claim by the same session key.
+Exactly one such claim lets drift use that reservation without changing the session selection. Otherwise, the command returns `session_worktree_mismatch` with exit code 5.
+After a completed Bash call, this refusal reads the Git status of the current folder and fills `foreign_held_files`.
+Its message then ends with one line: `No active claim in <folder> covers these changed files: "a.rs", "b.rs".`
+The line names each changed file one time in sorted order. The message has no such line when active claims in that folder cover all changed files.
+A file that a claim of a different session in the same folder covers is not in the line. `foreign_held_files` lists it when that claim has a different coordination run.
+A `drift` command that a person runs does not read the status and has no such line.
+This substitution applies only to active session selections.
+It does not override `--reservation` or a run that `CARGO_BERTH_RUN` selects.
+A drift widening preserves an existing session selection, even for `drift --reservation`.
 
 A drift response carries `payload.kind = "drift"`. When the worktree's own git
 directory holds `index.lock`, drift compares nothing: the envelope has
@@ -1090,6 +1124,12 @@ contain both types of entry.
   gives the release command with `--keep-work`. When the checkpoint needs
   separate work, `command` gives `git show --stat <commit>`. This command
   leaves both reservations unchanged. The message gives the recovery steps.
+  When only older open claims of the same checkout protect the paths and no
+  steps can separate one shared commit, `command` gives
+  `cargo-berth release <id>` for the refused reservation. The message names
+  each older claim, path and commit one time. The release passes when the
+  target contains the commits. Run `command` only after that. An earlier run
+  gets the same refusal.
   Other path entries give a command to request scope. Several entries can
   name the same path.
 - A `foreign_work` entry has `check = "foreign_work"`, `reservation_id` for the

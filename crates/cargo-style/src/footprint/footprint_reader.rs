@@ -1,6 +1,7 @@
 //! Find the committed files that need an edit for a finding.
 
-use std::cell::OnceCell;
+#[cfg(test)]
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::hash_map::Entry;
@@ -94,9 +95,18 @@ struct NamedVersion {
 }
 
 struct ModuleSyntax {
-    text:         Vec<char>,
-    tokens:       Vec<Token>,
-    declarations: OnceCell<ModuleScanReading>,
+    text:   Vec<char>,
+    tokens: Vec<Token>,
+}
+
+impl ModuleSyntax {
+    fn read(source: &mut FindingSource<'_>, blob: &str) -> Result<Self, FootprintError> {
+        let text: Vec<_> = source.text(blob)?.chars().collect();
+        let tokens = tokenizer::read_with_comments(&text).tokens;
+        #[cfg(test)]
+        TOKEN_READS.set(TOKEN_READS.get() + 1);
+        Ok(Self { text, tokens })
+    }
 }
 
 /// The commits a footprint reads: the synced tip, then a base that differs from it.
@@ -132,6 +142,7 @@ pub(crate) struct FootprintReader<'a> {
     names:        HashMap<String, Vec<NamedVersion>>,
     qualified:    HashMap<String, Vec<String>>,
     unread_blobs: HashMap<String, UnreadPathString>,
+    declarations: HashMap<String, ModuleScanReading>,
     syntax:       RetainedReads<String, ModuleSyntax>,
 }
 
@@ -154,6 +165,7 @@ impl<'a> FootprintReader<'a> {
             names: HashMap::new(),
             qualified: HashMap::new(),
             unread_blobs: HashMap::new(),
+            declarations: HashMap::new(),
             syntax: RetainedReads::new(MODULE_SYNTAX_BYTES),
         })
     }
@@ -375,10 +387,7 @@ impl<'a> FootprintReader<'a> {
                 && let FileModule::Crate { path: mut parent } = FileModule::for_path(path, folder)
             {
                 parent.pop();
-                let syntax = self.module_syntax(source, named.blob)?;
-                let declarations = syntax
-                    .declarations
-                    .get_or_init(|| module_scan::read_tokens(&syntax.tokens));
+                let declarations = self.module_declarations(source, named.blob)?;
                 if let ModuleScanReading::Value(reading) = declarations
                     && !reading.declares(
                         &named.path,
@@ -484,28 +493,42 @@ impl<'a> FootprintReader<'a> {
         })
     }
 
+    // Owners need only declarations. File moves also need the text and tokens.
+    fn module_declarations(
+        &mut self,
+        source: &mut FindingSource<'_>,
+        blob: String,
+    ) -> Result<&ModuleScanReading, FootprintError> {
+        Ok(match self.declarations.entry(blob) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let parsed;
+                let syntax = if let Some(syntax) = self.syntax.get(entry.key()) {
+                    syntax
+                } else {
+                    parsed = ModuleSyntax::read(source, entry.key())?;
+                    &parsed
+                };
+                entry.insert(module_scan::read_tokens(&syntax.tokens))
+            },
+        })
+    }
+
     fn module_syntax(
         &mut self,
         source: &mut FindingSource<'_>,
         blob: String,
     ) -> Result<&ModuleSyntax, FootprintError> {
         self.syntax.read(blob, |blob| {
-            let text: Vec<_> = source.text(blob)?.chars().collect();
-            let tokens = tokenizer::read_with_comments(&text).tokens;
-            let bytes = text.capacity() * size_of::<char>()
-                + tokens.capacity() * size_of::<Token>()
-                + tokens
+            let syntax = ModuleSyntax::read(source, blob)?;
+            let bytes = syntax.text.capacity() * size_of::<char>()
+                + syntax.tokens.capacity() * size_of::<Token>()
+                + syntax
+                    .tokens
                     .iter()
                     .map(|token| token.value.capacity())
                     .sum::<usize>();
-            Ok((
-                ModuleSyntax {
-                    text,
-                    tokens,
-                    declarations: OnceCell::new(),
-                },
-                bytes,
-            ))
+            Ok((syntax, bytes))
         })
     }
 }
@@ -525,8 +548,53 @@ fn unread_path_pattern() -> Result<Regex, regex::Error> {
 }
 
 #[cfg(test)]
+thread_local! {
+    static TOKEN_READS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
 mod tests {
-    use super::unread_path_pattern;
+    use std::error::Error;
+    use std::fs;
+
+    use cargo_berth_test_support::fixture_tempdir;
+
+    use super::*;
+    use crate::ledger_read::FindingKind;
+
+    #[test]
+    fn two_restructures_read_the_shared_owner_once() -> Result<(), Box<dyn Error>> {
+        let folder = fixture_tempdir("cargo-style-owners-");
+        let repo = gix::init(folder.path())?;
+        fs::create_dir(folder.path().join("src"))?;
+        let owner = b"mod first; mod second;";
+        fs::write(folder.path().join("src/lib.rs"), owner)?;
+        let blob = repo.write_blob(owner)?.to_string();
+        let mut source = FindingSource::open(folder.path())?;
+        let mut reader =
+            FootprintReader::new(folder.path(), String::new(), FootprintBase::SyncedOnly)?;
+        reader.names.insert("path".to_owned(), Vec::new());
+        let edit = FindingEdit {
+            kind:   FindingKind::Restructure,
+            before: String::new(),
+            after:  String::new(),
+        };
+        TOKEN_READS.set(0);
+        for name in ["first", "second"] {
+            reader.names.insert(
+                name.to_owned(),
+                vec![NamedVersion {
+                    path: "src/lib.rs".to_owned(),
+                    blob: blob.clone(),
+                }],
+            );
+            let path = format!("src/{name}.rs");
+            let footprint = reader.edit_paths(&path, &edit, &[], &mut source)?;
+            assert_eq!(footprint.files(), [path, "src/lib.rs".to_owned()]);
+        }
+        assert_eq!(TOKEN_READS.get(), 1);
+        Ok(())
+    }
 
     #[test]
     fn unread_path_match_handles_repeated_comment_markers() -> Result<(), regex::Error> {
