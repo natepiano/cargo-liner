@@ -135,14 +135,14 @@ impl AuthorizedEditingIdentity {
             reservations,
             holder,
             self.worktree(),
-            &reservations
+            reservations
                 .iter()
                 .filter(|requester| {
                     self.identifies_requester(requester)
                         && requester.edit_blocking_status() == EditBlockingStatus::Blocking
                 })
                 .map(|requester| Requester::new(requester, HolderAnswerExtent::DeclaredScopes))
-                .collect::<Vec<_>>(),
+                .collect(),
             overlap_scopes,
             path_case,
         )
@@ -184,7 +184,7 @@ impl OverlapAnswers {
             reservations,
             holder,
             subject.actor.worktree,
-            &iter::once(Requester::new(subject, HolderAnswerExtent::AnyScope))
+            iter::once(Requester::new(subject, HolderAnswerExtent::AnyScope))
                 .chain(
                     reservations
                         .iter()
@@ -195,7 +195,7 @@ impl OverlapAnswers {
                         })
                         .map(|sibling| Requester::new(sibling, HolderAnswerExtent::DeclaredScopes)),
                 )
-                .collect::<Vec<_>>(),
+                .collect(),
             overlap_scopes,
             path_case,
         )
@@ -206,7 +206,7 @@ impl OverlapAnswers {
         reservations: &'reservations ReservationFacts,
         holder: &Reservation,
         requester_worktree: WorktreeId,
-        requesters: &[Requester<'reservations>],
+        requesters: Vec<Requester<'reservations>>,
         overlap_scopes: &[ReservationScope],
         path_case: PathCase,
     ) -> Self {
@@ -218,6 +218,8 @@ impl OverlapAnswers {
                 unanswered: overlap_scopes.to_vec(),
             };
         };
+        let requester_groups =
+            RequesterGroup::by_protection(requesters, holder.actor.worktree, requester_worktree);
         let (answered, unanswered) = overlap_scopes.iter().cloned().partition(|overlap_scope| {
             // An answer record, a `--defer` answer included, binds its worktree and acquires no
             // reservation to identify the caller by, so every caller in that worktree inherits
@@ -227,18 +229,18 @@ impl OverlapAnswers {
                 requester_worktree,
                 overlap_scope,
                 path_case,
-            ) || requesters.iter().any(|requester| {
+            ) || requester_groups.iter().any(|group| {
                 // One claim can answer for a path that a sibling reservation holds. The answer
                 // names that path, so it needs no declaration.
-                protection.is_answered_by(requester.reservation, overlap_scope, path_case)
-                    || requester.can_use_holder_answer(overlap_scope, path_case)
-                        && protection.answers_requester(
-                            reservations,
-                            requester,
-                            holder.actor.worktree,
-                            overlap_scope,
-                            path_case,
-                        )
+                group.requesters.iter().any(|requester| {
+                    protection.is_answered_by(requester.reservation, overlap_scope, path_case)
+                }) || protection.answers_requesters(
+                    reservations,
+                    group,
+                    holder.actor.worktree,
+                    overlap_scope,
+                    path_case,
+                )
             })
         });
         Self {
@@ -259,12 +261,10 @@ enum HolderAnswerExtent {
     AnyScope,
 }
 
-/// A reservation that asks to edit, with its own protection in the holder's worktree.
+/// A reservation that asks to edit.
 struct Requester<'reservations> {
     reservation:          &'reservations Reservation,
     holder_answer_extent: HolderAnswerExtent,
-    /// Computed at the first scope that needs it, then used for each other scope.
-    protection:           OnceCell<Option<HolderProtection<'reservations>>>,
 }
 
 impl<'reservations> Requester<'reservations> {
@@ -275,7 +275,6 @@ impl<'reservations> Requester<'reservations> {
         Self {
             reservation,
             holder_answer_extent,
-            protection: OnceCell::new(),
         }
     }
 
@@ -288,6 +287,39 @@ impl<'reservations> Requester<'reservations> {
                 .as_slice()
                 .iter()
                 .any(|scope| scope.overlaps(overlap_scope, path_case)),
+        }
+    }
+}
+
+/// The requesters that have one protection against the holder.
+struct RequesterGroup<'reservations> {
+    requesters: Vec<Requester<'reservations>>,
+    /// Computed at the first scope that needs it, then used for each other scope.
+    protection: OnceCell<Option<HolderProtection<'reservations>>>,
+}
+
+impl<'reservations> RequesterGroup<'reservations> {
+    /// Against a holder of another worktree, one protection covers the complete worktree of the
+    /// requesters. In one worktree, each reservation has its own protection.
+    fn by_protection(
+        requesters: Vec<Requester<'reservations>>,
+        holder_worktree: WorktreeId,
+        requester_worktree: WorktreeId,
+    ) -> Vec<Self> {
+        if holder_worktree == requester_worktree {
+            requesters
+                .into_iter()
+                .map(|requester| Self::new(vec![requester]))
+                .collect()
+        } else {
+            vec![Self::new(requesters)]
+        }
+    }
+
+    const fn new(requesters: Vec<Requester<'reservations>>) -> Self {
+        Self {
+            requesters,
+            protection: OnceCell::new(),
         }
     }
 }
@@ -364,16 +396,19 @@ impl<'reservations> HolderProtection<'reservations> {
         })
     }
 
-    /// Whether the holder's side recorded an answer that covers the scope for `requester`.
-    fn answers_requester<'requester>(
+    /// Whether the holder's side recorded an answer that covers the scope for a requester.
+    ///
+    /// The declared scopes are read only for a scope that has such an answer.
+    fn answers_requesters<'requester>(
         &self,
         reservations: &'requester ReservationFacts,
-        requester: &Requester<'requester>,
+        group: &RequesterGroup<'requester>,
         holder_worktree: WorktreeId,
         overlap_scope: &ReservationScope,
         path_case: PathCase,
     ) -> bool {
-        let Some(requester_protection) = requester.protection.get_or_init(|| {
+        let Some(requester_protection) = group.protection.get_or_init(|| {
+            let requester = group.requesters.first()?;
             HolderProtection::of(
                 reservations,
                 requester.reservation,
@@ -383,13 +418,18 @@ impl<'reservations> HolderProtection<'reservations> {
         }) else {
             return false;
         };
-        self.contributors.iter().any(|contributor| {
+        let is_answered = self.contributors.iter().any(|contributor| {
             requester_protection.is_answered_by(contributor, overlap_scope, path_case)
         }) || requester_protection.is_answered_in_worktree(
             reservations,
             holder_worktree,
             overlap_scope,
             path_case,
-        )
+        );
+        is_answered
+            && group
+                .requesters
+                .iter()
+                .any(|requester| requester.can_use_holder_answer(overlap_scope, path_case))
     }
 }
