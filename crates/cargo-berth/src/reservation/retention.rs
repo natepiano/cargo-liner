@@ -922,6 +922,41 @@ impl ReservationFacts {
         })
     }
 
+    /// Authorize a claim that gives no answer, from the recorded answers that permit an edit.
+    ///
+    /// An answer recorded in the acting worktree counts, and so does an answer the holder's
+    /// worktree gave to a reservation of the acting worktree. The conflicts come back unchanged
+    /// when one overlap has no such answer for its holder, protection and scope.
+    pub(crate) fn authorization_from_recorded_answers(
+        &self,
+        conflicts: Vec<ReservationConflict>,
+        coordination_run_id: CoordinationRunId,
+        worktree_id: WorktreeId,
+        path_case: PathCase,
+    ) -> Result<ConflictAuthorization, Vec<ReservationConflict>> {
+        let identity = AuthorizedEditingIdentity::Run {
+            coordination_run_id,
+            worktree_id,
+        };
+        let is_answered = |conflict: &ReservationConflict| {
+            self.iter()
+                .find(|holder| holder.id == conflict.reservation_id)
+                .is_some_and(|holder| {
+                    conflict
+                        .overlapping_scopes
+                        .as_slice()
+                        .iter()
+                        .all(|scope| identity.authorizes(self, holder, scope, path_case))
+                })
+        };
+        if !conflicts.iter().all(is_answered) {
+            return Err(conflicts);
+        }
+        Ok(existing_answers_authorization(
+            conflicts.iter().map(AuthorizedOverlap::from).collect(),
+        ))
+    }
+
     /// A failed read can hide new paths outside the retained scopes.
     pub(crate) fn has_failed_foreign_holder_read(
         &self,
@@ -1069,8 +1104,9 @@ impl ReservationFacts {
     /// provenance term, and so demanded an answer for a same-worktree holder the hook had
     /// already decided this identity may edit.
     ///
-    /// The complete set decides the recorded [`ConflictAuthorization`], so a widening still
-    /// audits every overlap the reservation carries. Only `added_scopes` decide refusal: a
+    /// The recorded [`ConflictAuthorization`] binds each answered overlap of the complete set. An
+    /// overlap without an answer is not bound, because a binding permits edits and claims as an
+    /// answer does. Only `added_scopes` decide refusal: a
     /// foreign holder's [`MergeExtent`] grows while the subject works, so a scope the subject
     /// acquired cleanly can fall inside that holder's protection later. Refusing on the
     /// complete set then froze the whole run --- one unanswered overlap on `Cargo.toml`
@@ -1102,36 +1138,33 @@ impl ReservationFacts {
                 )
             },
         );
-        let blocked = conflicts
-            .iter()
-            .filter(|(holder, conflict)| {
-                conflict.overlapping_scopes.as_slice().iter().any(|scope| {
-                    added_scopes
+        let mut blocked = Vec::new();
+        let mut answered_overlaps = Vec::new();
+        for (holder, conflict) in conflicts {
+            let overlap_scopes = conflict.overlapping_scopes.as_slice();
+            let answered_scopes =
+                partition::answered_scopes(self, subject, holder, overlap_scopes, path_case);
+            let is_blocked = overlap_scopes.iter().any(|scope| {
+                !answered_scopes.contains(scope)
+                    && added_scopes
                         .as_slice()
                         .iter()
                         .any(|added_scope| added_scope.overlaps(scope, path_case))
-                        && !partition::reservations_authorize_scope(
-                            self, subject, holder, scope, path_case,
-                        )
-                })
-            })
-            .map(|(_, conflict)| conflict.clone())
-            .collect::<Vec<_>>();
+            });
+            if is_blocked {
+                blocked.push(conflict);
+            } else if let Ok(scopes) = ReservationScopeSet::try_from(answered_scopes) {
+                answered_overlaps.push(AuthorizedOverlap {
+                    reservation_id: conflict.reservation_id,
+                    scope_revision: conflict.overlap_scope_revision,
+                    scopes:         scopes.into(),
+                });
+            }
+        }
         if !blocked.is_empty() {
             return WidenScopeBinding::Blocked(blocked);
         }
-        let overlaps = conflicts
-            .iter()
-            .map(|(_, conflict)| AuthorizedOverlap::from(conflict))
-            .collect::<Vec<_>>();
-        AuthorizedOverlapSet::try_from(overlaps).map_or(
-            WidenScopeBinding::Authorized(ConflictAuthorization::NoConflict),
-            |overlaps| {
-                WidenScopeBinding::Authorized(
-                    ConflictAuthorization::ExistingAnswersCoverEveryOverlap { overlaps },
-                )
-            },
-        )
+        WidenScopeBinding::Authorized(existing_answers_authorization(answered_overlaps))
     }
 
     /// Check for an overlap that could need a complete counterpart scope revision.
@@ -2493,32 +2526,6 @@ impl ReservationFacts {
             .collect()
     }
 
-    /// Whether an answer `worktree` recorded without a reservation covers `holder` on
-    /// `overlap_scope`, matched against the representative and protection the conflict reports.
-    pub(super) fn answer_records_authorize(
-        &self,
-        worktree: WorktreeId,
-        holder: &Reservation,
-        overlap_scope: &ReservationScope,
-        path_case: PathCase,
-    ) -> bool {
-        let ConflictProtection::Protected {
-            representative,
-            scopes,
-            ..
-        } = self.protection_for_conflict(holder, worktree, path_case)
-        else {
-            return false;
-        };
-        self.answer_records_cover(
-            worktree,
-            representative.id,
-            &OverlapScopeRevision::from(&scopes),
-            overlap_scope,
-            path_case,
-        )
-    }
-
     /// Whether an [`AnswerRecord`] of `worktree` covers one counterpart revision and scope.
     pub(super) fn answer_records_cover(
         &self,
@@ -2789,6 +2796,13 @@ impl IncursionIncident {
 
     /// Return the incident's current replayed disposition.
     pub(crate) const fn status(&self) -> &IncursionIncidentStatus { &self.status }
+}
+
+/// The authorization of scopes that earlier answers cover.
+fn existing_answers_authorization(overlaps: Vec<AuthorizedOverlap>) -> ConflictAuthorization {
+    AuthorizedOverlapSet::try_from(overlaps).map_or(ConflictAuthorization::NoConflict, |overlaps| {
+        ConflictAuthorization::ExistingAnswersCoverEveryOverlap { overlaps }
+    })
 }
 
 #[cfg(test)]
@@ -5331,7 +5345,7 @@ mod tests {
     }
 
     /// Repeated widens under `ExistingAnswersCoverEveryOverlap` store one copy of each binding,
-    /// and a widen that adds no binding records nothing. `reservations_authorize_scope` and each
+    /// and a widen that adds no binding records nothing. `partition::answered_scopes` and each
     /// `covers` answer stay as they were with every copy.
     #[test]
     fn repeated_widen_bindings_are_stored_once_and_answer_alike()
@@ -5399,17 +5413,14 @@ mod tests {
                 kind: ScopeKind::File,
             };
             for requester in [requester, &every_copy] {
-                assert_eq!(
-                    super::super::partition::reservations_authorize_scope(
-                        &retained,
-                        requester,
-                        holder,
-                        &overlap_scope,
-                        PathCase::Sensitive,
-                    ),
-                    authorized,
-                    "{scope_path}"
+                let answered_scopes = super::super::partition::answered_scopes(
+                    &retained,
+                    requester,
+                    holder,
+                    std::slice::from_ref(&overlap_scope),
+                    PathCase::Sensitive,
                 );
+                assert_eq!(!answered_scopes.is_empty(), authorized, "{scope_path}");
             }
         }
         for (counterpart_id, revision, overlap_scope) in
