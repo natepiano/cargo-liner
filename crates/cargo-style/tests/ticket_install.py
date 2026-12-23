@@ -98,12 +98,17 @@ fi
 def compare(database: Path, extension: Path, request: dict[str, object]) -> None:
     checkout = Path(os.environ.get("STYLE_PARITY_CHECKOUT", Path.home() / ".claude"))
     sys.path.insert(0, str(checkout))
-    from scripts.style import style_config, style_ledger, style_reader
+    from scripts.style import rules, style_config, style_ledger, style_reader
 
     pin = database.parent / "rule"
     _ = pin.write_bytes(b"")
     pins = cast(list[dict[str, str]], request["pins"])
-    definition = SimpleNamespace(path=pin, blob=pins[0]["blob"])
+    catalog = rules.Catalog([{
+        "rule_id": pins[0]["rule"], "name": "rule", "path": str(pin), "blob": pins[0]["blob"],
+        "origin": "local", "member": None, "tier": "D", "family": "names", "input_scope": "file",
+        "classified": True, "uncovered": None, "approval": False, "mode_propose": False,
+        "metadata": {"fields": {}, "pre_filter": ""}, "body_identity": "", "judgment_identity": "",
+    }])
     request.update(kind="read", proposal="", finding_ids="[]", decisions=[])
     tables = ("ticket_counter", "tickets", "ticket_batch_owners", "ticket_proposals",
               "rule_texts", "held_findings", "ledger_revision")
@@ -121,7 +126,7 @@ def compare(database: Path, extension: Path, request: dict[str, object]) -> None
 
             vars(ledger).update(_connection=db, _publishing_selection=True, _ticket_source=source_kind,
                                 _ticket_writer=None, git_operation=Mock(return_value=nullcontext()), unit_row=unit_row,
-                                _load_rules=dict, _component_rule=Mock(return_value=definition))
+                                _load_rules=Mock(return_value=catalog))
             adapter = hasattr(style_config, "ticket_source")
             if adapter:
                 assert style_config.ticket_source() == source_kind

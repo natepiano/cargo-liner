@@ -158,9 +158,20 @@ fn ticket_counter_serializes_competing_writers_and_rejects_old_schemas() -> Test
 // Cargo locks this directory while either test builds the separate workspace.
 fn extension_target() -> PathBuf { Path::new(env!("CARGO_TARGET_TMPDIR")).join("ticket-extension") }
 
+// The merge test compares both ticket writers. Remove this test with the Python writer.
 #[test]
-#[ignore = "requires the host Python with SQLite extension support and the offline Cargo cache"]
 fn ticket_writer_uses_the_callers_savepoint() -> TestResult<()> {
+    let launcher =
+        Path::new(&std::env::var_os("HOME").ok_or("missing HOME")?).join(".claude/scripts/lib/py");
+    if !launcher.try_exists()? {
+        if std::env::var_os("GITHUB_ACTIONS").is_some() {
+            eprintln!(
+                "GitHub Actions lacks ~/.claude/scripts/lib/py. Skip the ticket writer proof."
+            );
+            return Ok(());
+        }
+        return Err(format!("Missing Python launcher at {}", launcher.display()).into());
+    }
     let root = fixture_tempdir("ticket-host-");
     let database = root.path().join("ledger.sqlite");
     {
@@ -195,8 +206,6 @@ fn ticket_writer_uses_the_callers_savepoint() -> TestResult<()> {
     );
     let filename = format!("libcargo_style_ticket{}", std::env::consts::DLL_SUFFIX);
     let library = extension_target().join("debug").join(&filename);
-    let launcher =
-        Path::new(&std::env::var_os("HOME").ok_or("missing HOME")?).join(".claude/scripts/lib/py");
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut install = FixtureCommand::new(&launcher);
     install
