@@ -3621,6 +3621,60 @@ fn a_session_finds_its_claim_when_the_command_ended_before_the_index_was_written
     assert_eq!(repaired["journal_position"]["end"], journal.len());
 }
 
+/// Hooks can append many records that no command publishes. A reader then saves the index, so the
+/// next readers do not read those records again.
+#[test]
+fn a_reader_saves_the_index_only_after_a_long_unsaved_journal_tail() {
+    let repository = initialized_repository();
+    let root = repository.path();
+    let reader = "reader-session";
+    let writer = "writer-session";
+    let claim = |session, first: u32, count: u32| {
+        let scopes = (first..first + count)
+            .map(|file| format!("file:a-directory-with-a-long-name/source-file-{file}.txt"))
+            .collect::<Vec<_>>();
+        let mut arguments = vec!["claim", "--json"];
+        arguments.extend(scopes.iter().map(String::as_str));
+        let output = run_berth_with_session(root, &arguments, session);
+        assert!(output.status.success(), "{output:?}");
+    };
+    let journal_length = || {
+        fs::metadata(root.join(JOURNAL_PATH))
+            .expect("journal metadata")
+            .len()
+    };
+    let index = root.join(SESSION_MAPPING_PATH);
+    let drift = || {
+        let output = run_berth_with_session(root, &["drift", "--json"], reader);
+        assert!(output.status.success(), "{output:?}");
+    };
+    claim(reader, 0, 1);
+    let behind = fs::read(&index).expect("index before the later records");
+    let saved_length = journal_length();
+
+    claim(writer, 1, 1);
+    fs::write(&index, &behind).expect("restore the index with a short tail");
+    drift();
+    assert_eq!(fs::read(&index).expect("index after a short tail"), behind);
+
+    for batch in 1..=6 {
+        claim(writer, batch * 200, 200);
+    }
+    let long_length = journal_length();
+    assert!(long_length - saved_length > 64 * 1_024, "{long_length}");
+    fs::write(&index, &behind).expect("restore the index with a long tail");
+    drift();
+    let saved: serde_json::Value =
+        serde_json::from_slice(&fs::read(&index).expect("saved index")).expect("index JSON");
+    assert!(
+        saved["journal_position"]["end"]
+            .as_u64()
+            .is_some_and(|end| end >= long_length),
+        "{saved}"
+    );
+    assert!(saved["identities"].get(writer).is_some());
+}
+
 #[test]
 fn a_bad_index_entry_keeps_valid_legacy_entries() {
     let repository = initialized_repository();

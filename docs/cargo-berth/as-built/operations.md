@@ -143,7 +143,9 @@ records that the mapping does not hold yet, so the session finds its
 reservation. This does not work for a mapping that is deleted or damaged, or
 after a compaction replaced the journal. The next command that changes a
 selection rebuilds that mapping. Until then, use `CARGO_BERTH_RUN` and an
-explicit reservation id.
+explicit reservation id. It also does not work for a direct command that widens
+a reservation of another session. The journal has no record of that selection.
+If that command ends before it writes the mapping, name the reservation id.
 
 Edit authorization resolves in this exact order:
 

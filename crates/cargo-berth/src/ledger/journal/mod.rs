@@ -902,6 +902,11 @@ impl SessionJournalPosition {
         })
     }
 
+    /// The journal bytes between an earlier position and this one.
+    pub(crate) const fn bytes_after(self, earlier: Self) -> u64 {
+        self.end.saturating_sub(earlier.end)
+    }
+
     fn matches_prefix(self, journal: &mut File, metadata: &Metadata) -> bool {
         if self.file != JournalFileIdentity::from(metadata) || self.end > metadata.len() {
             return false;
