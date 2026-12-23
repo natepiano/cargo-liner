@@ -207,6 +207,25 @@ impl PhaseStartTargetFirstParentHistories {
         }
     }
 
+    /// The commits that a path log of the target leaves out with `^`. Without one, it reads the
+    /// complete history.
+    ///
+    /// The log reads each commit that one of `starts` or the first parent of the target does not
+    /// contain. The result names every parent that such a commit has outside this range, so it
+    /// excludes no commit of the range, and Git leaves the range only at a named commit. Git
+    /// ignores an excluded parent when it simplifies a merge, but not one that `^` names. The log
+    /// thus selects the same commits of the range as the complete walk. To exclude only `starts`
+    /// is not sufficient: a merge can have an older parent.
+    pub(crate) fn path_log_boundary(&self, starts: &[GitObjectId]) -> Vec<GitObjectId> {
+        match &self.candidate_history {
+            HistoricalCandidateHistory::Available(history) => history
+                .graph
+                .boundary_after(&history.target, starts)
+                .unwrap_or_default(),
+            HistoricalCandidateHistory::NeedsGitQuery => Vec::new(),
+        }
+    }
+
     /// A completed merge introduces its other-parent work at this observation,
     /// even though later commits must not be charged for that received history again.
     pub(crate) fn entered_with_target_merge(&self, commit: &GitObjectId) -> bool {
@@ -335,6 +354,7 @@ impl CommitNumbers {
 ///
 /// A graph keeps one set for each tip that a caller compares. A repository can have hundreds of
 /// worktrees and thousands of commits, so a set must not hold the commit ids.
+#[derive(Clone)]
 struct AncestorSet {
     commit_numbers: Arc<CommitNumbers>,
     words:          Vec<u64>,
@@ -367,6 +387,14 @@ impl AncestorSet {
                 (self.words[number / COMMITS_PER_WORD] >> (number % COMMITS_PER_WORD)) & 1 == 1
             },
         )
+    }
+
+    /// Keep only the commits that `other`, a set of the same graph, also has.
+    fn retain_common(&mut self, other: &Self) {
+        for (word, other_word) in self.words.iter_mut().zip(&other.words) {
+            *word &= other_word;
+        }
+        self.unnumbered_tip = self.unnumbered_tip.take().filter(|tip| other.contains(tip));
     }
 
     /// The commits of this set that `other`, a set of the same graph, does not have.
@@ -577,6 +605,35 @@ impl CommitAncestryGraph {
             .difference(&self.ancestors_including(start))
             .cloned()
             .collect()
+    }
+
+    /// Every parent outside the commits that `starts` and the first parent of `target` do not all
+    /// contain. A missing link, as at the edge of a shallow history, gives no boundary.
+    fn boundary_after(
+        &self,
+        target: &GitObjectId,
+        starts: &[GitObjectId],
+    ) -> Option<Vec<GitObjectId>> {
+        let first_parent = self.parents_by_commit.get(target)?.first()?;
+        if !starts.iter().all(|start| self.contains(start)) {
+            return None;
+        }
+        let mut before = self.ancestors_including(first_parent).as_ref().clone();
+        for start in starts {
+            before.retain_common(&self.ancestors_including(start));
+        }
+        let mut boundary = HashSet::new();
+        for commit in self.ancestors_including(target).difference(&before) {
+            for parent in self.parents_by_commit.get(commit)? {
+                if before.contains(parent) {
+                    if !self.contains(parent) {
+                        return None;
+                    }
+                    boundary.insert(parent.clone());
+                }
+            }
+        }
+        Some(boundary.into_iter().collect())
     }
 
     fn ancestors_including(&self, tip: &GitObjectId) -> Arc<AncestorSet> {

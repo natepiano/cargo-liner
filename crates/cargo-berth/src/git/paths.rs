@@ -1198,15 +1198,20 @@ pub(crate) fn phase_committed_path_diffs(
 /// Read every selected path's commits for later per-anchor membership filtering.
 ///
 /// Each record carries the commit, its committer time in whole seconds, and its subject,
-/// then the selected paths it touched.
+/// then the selected paths it touched. `boundary` limits the walk, see
+/// [`super::PhaseStartTargetFirstParentHistories::path_log_boundary`].
+///
+/// Git also leaves out a side of a merge that has no effect on the selected paths. A log with more
+/// paths can thus name more commits for one path, and it cannot replace a log with fewer paths.
 pub(crate) fn incursion_path_log(
     repository_root: &Path,
     target: &GitObjectId,
+    boundary: &[GitObjectId],
     reservation_scope_paths: &[ReservationScopePath],
 ) -> Result<GitReply, GitError> {
     let record_format =
         format!("--format=%x00{INCURSION_ATTRIBUTION_RECORD_MARKER}%x00%H%x00%ct%x00%s");
-    let mut arguments = Vec::with_capacity(reservation_scope_paths.len() + 8);
+    let mut arguments = Vec::with_capacity(boundary.len() + reservation_scope_paths.len() + 8);
     arguments.extend([
         GIT_LOG_COMMAND.to_owned(),
         GIT_NUL_TERMINATED_ARG.to_owned(),
@@ -1215,8 +1220,13 @@ pub(crate) fn incursion_path_log(
         GIT_DENSE_COMBINED_ARG.to_owned(),
         record_format,
         target.to_string(),
-        GIT_PATHSPEC_SEPARATOR.to_owned(),
     ]);
+    arguments.extend(
+        boundary
+            .iter()
+            .map(|commit| format!("{GIT_EXCLUDE_REVISION_PREFIX}{commit}")),
+    );
+    arguments.push(GIT_PATHSPEC_SEPARATOR.to_owned());
     arguments.extend(
         reservation_scope_paths
             .iter()
