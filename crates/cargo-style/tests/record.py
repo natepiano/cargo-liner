@@ -1,4 +1,4 @@
-"""Run python3 record.py CLAUDE_CHECKOUT [suite/group ...] to replace fixed test data."""
+"""Run python3 record.py CLAUDE_CHECKOUT [suite/group ...] with the original Python writer."""
 
 import base64
 from contextlib import closing
@@ -9,9 +9,11 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import sys
+import tarfile
 import tempfile
 
 TESTS = Path(__file__).resolve().parent
+PYTHON_WRITER = "21e700fb7222c1c4f09cdfae78615a58dbad9bf1"
 MARKER = "@FIXTURE@"
 
 
@@ -52,6 +54,12 @@ def run(checkout, name):
     with tempfile.TemporaryDirectory() as folder:
         root = Path(folder).resolve()
         (root / "home").mkdir()
+        config = root / "config"
+        config.mkdir()
+        (config / "style_ledger.conf").write_bytes((checkout / "config/style_ledger.conf").read_bytes())
+        # The archived reader must handle Git paths that contain invalid UTF-8.
+        reader = (checkout / "config/style_reader.conf").read_text()
+        (config / "style_reader.conf").write_text(reader.replace("reader=rust", "reader=python"))
         helpers = TESTS / suite
         rules = {"oracle": "rules" if group == "footprint" else "global-rules"}
         env = dict(PATH=os.environ["PATH"], HOME=str(root / "home"), TMPDIR=str(root.parent),
@@ -61,6 +69,8 @@ def run(checkout, name):
                    STYLE_LEDGER_STATE_DIR=str(root / "python-state"),
                    GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, PYTHONDONTWRITEBYTECODE="1",
                    PYTHONHASHSEED="0", PYTHONUTF8="1", LC_ALL="C")
+        if binary := os.environ.get("STYLE_READER_BINARY"):
+            env["STYLE_READER_BINARY"] = str(Path(binary).resolve())
         if suite == "oracle":
             subprocess.run(["git", "init", "-q", "--initial-branch=main", "--object-format=sha1", root / "repo"],
                            check=True, env=env)
@@ -80,8 +90,16 @@ def run(checkout, name):
 
 if __name__ == "__main__":
     checkout = Path(sys.argv[1]).resolve()
+    # Later clients ask Rust for the same answers that these fixtures must check.
     groups = ["oracle/finding_anchor", "oracle/footprint", "oracle/rename_applied", "ledger_read/oracle"]
-    for name in sys.argv[2:] or groups:
-        if name not in groups:
-            sys.exit(f"{name} has a fixed answer from the retired Python writer")
-        run(checkout, name)
+    with tempfile.TemporaryDirectory() as folder:
+        source = Path(folder)
+        archive = source / "writer.tar"
+        subprocess.run(["git", "archive", "-o", archive, PYTHON_WRITER, "scripts", "config"],
+                       cwd=checkout, check=True)
+        with tarfile.open(archive) as files:
+            files.extractall(source, filter="data")
+        for name in sys.argv[2:] or groups:
+            if name not in groups:
+                sys.exit(f"{name} has a fixed answer from the retired Python writer")
+            run(source, name)

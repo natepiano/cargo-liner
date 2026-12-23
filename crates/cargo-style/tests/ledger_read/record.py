@@ -83,8 +83,12 @@ def write_ledger(destination: Path, root: Path) -> None:
     _ = (crate / "Cargo.toml").write_text('[package]\nname = "alpha"\nversion = "0.1.0"\n')
     _ = (repo / SOURCE_PATH).write_text("pub fn source() {}\n")
     _ = (repo / OTHER_PATH).write_text("pub fn other() {}\n")
+    config = root / "config"
+    config.mkdir()
+    reader = Path(os.environ["CONF_DIR"]) / "style_reader.conf"
+    (config / reader.name).write_bytes(reader.read_bytes())
     environment = {
-        **fixture_git_environment(root), **config_environment(root / "config"),
+        **fixture_git_environment(root), **config_environment(config),
         "SHUTDOWN_STATE_DIR": str(root / "shutdown"),
         "STYLE_HISTORY_NATE_STYLE_DIR": str(rule_root),
     }
