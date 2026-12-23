@@ -2,6 +2,7 @@ use syn::Attribute;
 use syn::Ident;
 use syn::Lit;
 use syn::LitBool;
+use syn::MetaList;
 use syn::Result;
 use syn::Token;
 use syn::ext::IdentExt;
@@ -23,11 +24,13 @@ pub(crate) fn attribute_build_gate(attributes: &[Attribute]) -> AttributeBuildGa
     if attributes.iter().any(|attribute| {
         attribute.path().is_ident("cfg")
             && attribute
-                .parse_args_with(Punctuated::<CfgPredicate, Token![,]>::parse_terminated)
+                .meta
+                .require_list()
+                .and_then(parse_cfg_predicates)
                 .is_ok_and(|predicates| {
                     predicates
                         .iter()
-                        .any(|predicate| *predicate == CfgPredicate::Never)
+                        .any(|predicate| predicate.value() == PredicateValue::Never)
                 })
     }) {
         AttributeBuildGate::NeverBuilt
@@ -36,44 +39,33 @@ pub(crate) fn attribute_build_gate(attributes: &[Attribute]) -> AttributeBuildGa
     }
 }
 
-/// The value of a `cfg` predicate across all builds.
+/// The predicates inside a `cfg(...)` list.
+pub(crate) fn parse_cfg_predicates(list: &MetaList) -> Result<Punctuated<CfgPredicate, Token![,]>> {
+    list.parse_args_with(Punctuated::parse_terminated)
+}
+
+/// A `cfg` predicate.
 /// `syn::Meta` cannot hold the `true` and `false` literals, so this type parses them itself.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CfgPredicate {
+pub(crate) enum CfgPredicate {
     Always,
     Never,
-    Varies,
+    Feature,
+    /// A condition that is not a Cargo feature, such as `unix` or `target_os = "linux"`.
+    Condition,
+    All(Vec<Self>),
+    Any(Vec<Self>),
+    Not(Box<Self>),
 }
 
 impl CfgPredicate {
-    const fn negated(self) -> Self {
+    fn value(&self) -> PredicateValue {
         match self {
-            Self::Always => Self::Never,
-            Self::Never => Self::Always,
-            Self::Varies => Self::Varies,
-        }
-    }
-
-    fn all(predicates: &[Self]) -> Self {
-        if predicates.contains(&Self::Never) {
-            Self::Never
-        } else if predicates
-            .iter()
-            .all(|predicate| *predicate == Self::Always)
-        {
-            Self::Always
-        } else {
-            Self::Varies
-        }
-    }
-
-    fn any(predicates: &[Self]) -> Self {
-        if predicates.contains(&Self::Always) {
-            Self::Always
-        } else if predicates.iter().all(|predicate| *predicate == Self::Never) {
-            Self::Never
-        } else {
-            Self::Varies
+            Self::Always => PredicateValue::Always,
+            Self::Never => PredicateValue::Never,
+            Self::Feature | Self::Condition => PredicateValue::Varies,
+            Self::All(operands) => PredicateValue::all(operands),
+            Self::Any(operands) => PredicateValue::any(operands),
+            Self::Not(operand) => operand.value().negated(),
         }
     }
 }
@@ -92,22 +84,70 @@ impl Parse for CfgPredicate {
         if input.peek(Token![=]) {
             input.parse::<Token![=]>()?;
             input.parse::<Lit>()?;
-            return Ok(Self::Varies);
+            return Ok(if name == "feature" {
+                Self::Feature
+            } else {
+                Self::Condition
+            });
         }
         if !input.peek(Paren) {
-            return Ok(Self::Varies);
+            return Ok(Self::Condition);
         }
         let operands;
         parenthesized!(operands in input);
+        if name == "not" {
+            let operand = operands.parse()?;
+            operands.parse::<Option<Token![,]>>()?;
+            return Ok(Self::Not(Box::new(operand)));
+        }
         let operands = Punctuated::<Self, Token![,]>::parse_terminated(&operands)?
             .into_iter()
-            .collect::<Vec<_>>();
-        Ok(match (name.to_string().as_str(), operands.as_slice()) {
-            ("all", predicates) => Self::all(predicates),
-            ("any", predicates) => Self::any(predicates),
-            ("not", [predicate]) => predicate.negated(),
-            _ => Self::Varies,
+            .collect();
+        Ok(match name.to_string().as_str() {
+            "all" => Self::All(operands),
+            "any" => Self::Any(operands),
+            _ => Self::Condition,
         })
+    }
+}
+
+/// The value of a `cfg` predicate across all builds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PredicateValue {
+    Always,
+    Never,
+    Varies,
+}
+
+impl PredicateValue {
+    const fn negated(self) -> Self {
+        match self {
+            Self::Always => Self::Never,
+            Self::Never => Self::Always,
+            Self::Varies => Self::Varies,
+        }
+    }
+
+    fn all(operands: &[CfgPredicate]) -> Self {
+        operands
+            .iter()
+            .map(CfgPredicate::value)
+            .fold(Self::Always, |value, operand| match (value, operand) {
+                (Self::Never, _) | (_, Self::Never) => Self::Never,
+                (Self::Always, Self::Always) => Self::Always,
+                (Self::Varies, _) | (_, Self::Varies) => Self::Varies,
+            })
+    }
+
+    fn any(operands: &[CfgPredicate]) -> Self {
+        operands
+            .iter()
+            .map(CfgPredicate::value)
+            .fold(Self::Never, |value, operand| match (value, operand) {
+                (Self::Always, _) | (_, Self::Always) => Self::Always,
+                (Self::Never, Self::Never) => Self::Never,
+                (Self::Varies, _) | (_, Self::Varies) => Self::Varies,
+            })
     }
 }
 
