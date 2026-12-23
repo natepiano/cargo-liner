@@ -60,7 +60,6 @@ const WORKTREES_DIRECTORY: &str = "worktrees";
 
 /// The state one Bash call is checked against, read before the check starts.
 pub(super) struct ObservedState<'reader> {
-    program:          PathBuf,
     reader:           &'reader HookReader,
     worktree_context: WorktreeContext,
     digest:           StateDigest,
@@ -89,7 +88,6 @@ impl<'reader> ObservedState<'reader> {
         let program = std::env::current_exe().ok()?;
         let digest = StateDigest::read(&program, reader, &worktree_context)?;
         Some(Self {
-            program,
             reader,
             worktree_context,
             digest,
@@ -111,23 +109,19 @@ impl<'reader> ObservedState<'reader> {
             .map(|quiet_note| quiet_note.foreign_held_files)
     }
 
-    /// Remember a quiet answer and its foreign-held files when the state did not change while the
-    /// check ran.
+    /// Remember a quiet answer and its foreign-held files for the state from before the check.
     ///
-    /// A change during the check is not certain to be in the answer, so it gets no note.
+    /// A change during the check is not certain to be in the answer. It gives the next call another
+    /// digest, so this note does not apply to that call.
     pub(super) fn remember_quiet_answer(&self, foreign_held_files: &[ReservationScopePath]) {
-        if StateDigest::read(&self.program, self.reader, &self.worktree_context)
-            == Some(self.digest)
-        {
-            told_record::publish_record(
-                &self.note_path(),
-                &QuietNote {
-                    state:              self.digest,
-                    written_at:         SystemTime::now(),
-                    foreign_held_files: foreign_held_files.to_vec(),
-                },
-            );
-        }
+        told_record::publish_record(
+            &self.note_path(),
+            &QuietNote {
+                state:              self.digest,
+                written_at:         SystemTime::now(),
+                foreign_held_files: foreign_held_files.to_vec(),
+            },
+        );
     }
 
     fn note_path(&self) -> PathBuf {
@@ -154,7 +148,8 @@ impl StateDigest {
         state.part(&reader.identity());
         state.caller(reader, worktree_context)?;
         state.journal(&worktree_context.journal_path())?;
-        state.part(&fs::read(administrative_directory.join("HEAD")).ok()?);
+        // Git replaces this file at each switch, so a switch and its return also change the digest.
+        state.path(&administrative_directory.join("HEAD"))?;
         state
             .part(format!("{:?}", WorktreeOperation::observe(administrative_directory)).as_bytes());
         state.references(worktree_context.common_git_directory())?;

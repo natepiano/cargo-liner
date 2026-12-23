@@ -347,6 +347,7 @@ The hook omits the key without a configuration or when a Git comparison fails.
 The hook omits the key when it cannot check the state, including during a Git operation or a ledger lock timeout.
 If a later step fails, the hook keeps the list from the completed check.
 If a busy lock of the saved state stops the check of the current incursions after drift, the hook states each other result of drift, for example claims, widenings, releases, refusals, collisions and alerts. The next Bash call states the incursions. If drift found only incursions or nothing, the hook prints nothing. If another failure stops this check, for example an invalid policy, a failed Git read or a timeout of the mutation lock, the hook states each other result of drift. It adds a stop that says that it could not verify the incursions. It discards the baseline of the Bash call, so the next call checks the files again. The stop does not enter the told record, so each such call states it.
+An incident that such a call recorded has no statement yet. A later call that states an incursion therefore adds each open incident of the worktree whose id is in no told line of the reader. The added line says that an earlier check recorded the incident. A later report of that incident can add its commits, and the hook does not state it again.
 
 SessionStart removes the main agent's record for that session. It removes told records and quiet notes older than 24 hours.
 
@@ -364,7 +365,7 @@ The digest covers these parts:
 - the identity of the program file, the reader, the policy and the coordination identity of the caller
 - the content of `session-identities.json`, because an edit hook can write the same content again, and the value of `core.ignoreCase` in the common Git `config` file
 - the device, inode and length of `journal.ndjson`
-- `HEAD` of this worktree, each branch and remote branch of the repository, and whether Git added, removed or moved a linked worktree
+- the file identity of `HEAD` in this worktree, which changes at each switch, each branch and remote branch of the repository, and whether Git added, removed or moved a linked worktree
 - `git status`, and the mode, inode, size, modification time and `ctime` of each file that it names
 - the told record of the reader and the presence of the drift fingerprint
 
@@ -379,7 +380,7 @@ Thus the first statement of a stop, a drift report or an alert writes no note. A
 A new claim, a resolved incursion, a release and a new incident each add a journal record. The digest contains the length of the journal, so each of them ends the note.
 A claim that another run refused writes no note (`DriftCheckEnd::ClaimRefused`), because the next call must ask for the scope again.
 Each failed check but one writes none, also when it shows nothing, as after a timeout of the ledger lock.
-If the state changed while the check ran, the hook writes no note.
+If the state changed while the check ran, the next call reads another digest, so the note does not apply to it. The hook thus does not read the state again after the check.
 An answer with a deferred maintenance notice (`MaintenanceNotice::Deferred`) writes no note, because the next reconciliation must try the maintenance again.
 An alert about a merge extent that Git cannot give (`MergeExtentUnavailable`) can write a note. A repair of a branch ends the note. After a failed read, the hook tries the read again after five minutes at the latest.
 
@@ -396,11 +397,23 @@ Each doubt leads to the complete check:
 - a missing, damaged or partly written note
 - a note older than five minutes, or a note from the future
 
-The age limit covers what the digest leaves out: the time, and the files and `HEAD` of other worktrees.
+The age limit covers what the digest leaves out:
+
+- the time
+- the files and `HEAD` of other worktrees
+- a Git object that arrives without a change of a branch, for example from a fetch of an object id
+- tags and replacement refs
+- the `shallow` and `info/grafts` files
+- the reconciliation of the full repository, which each complete check does for the other worktrees
+
+A late fact is late by at most five minutes and the time of the next check.
 A write in another worktree does not end the note. A commit or a switch there ends it only when it changes a branch.
 The reader can thus learn of an overlap, or of an alert about that worktree, up to five minutes later than from a complete check.
 The list of the foreign-held files also depends on the files in the worktree of the holder, so a change there can be equally late in the list.
-A call without a usable note reads `git status` up to two more times, about 0.08 s for each read.
+
+This is one such case. Units C and F hold file X. C has an open incursion that its reader was told, and a valid note. F then writes X with an edit. C makes a Bash call that changes nothing, and the answer comes from the note. C then edits X, and the edit check permits it, because the check trusts the retained protection and does not reconcile. Without the note, the complete check at the Bash call records the work of F, and the edit is refused. The case ends at the next reconciliation of any command or at the age limit of the note.
+
+A call without a usable note reads `git status` one more time, about 0.08 s.
 
 The hook emits nothing for background launches with `tool_input.run_in_background` or a nonempty `tool_response.backgroundTaskId`.
 
@@ -435,7 +448,7 @@ A restored path cannot widen a reservation.
 For a first claim with a valid comparison, the hook checks that the files remain dirty.
 
 Direct drift and post-commit drift refresh an existing Bash baseline only when they publish the drift fingerprint.
-The hook discards the Bash baseline after a failed reconciliation, classification or first claim when it can access the file.
+The hook discards the Bash baseline after a failed reconciliation, classification or first claim. It removes `cargo-berth-bash.json` without its lock, so another hook that holds the lock cannot keep the baseline.
 The next Bash call can then retry the write.
 A hook widening selects a reservation only if the session owns it or maps to its run.
 
@@ -749,7 +762,7 @@ Reconciliation admits **one** cold scoped comparison per trunk target per pass; 
 
 Successor edges use the same proof on a different axis. `SuccessorIncorporationEvidence` — `ProtectedTipAncestor`, `ScopedPatchEquivalent`, `NotIncorporated`, `ObjectUnknown` — is reported per predecessor as `PredecessorSuccessorIncorporation`. The subject is the predecessor's checkpoint tip, or the witness commit for a `RewrittenIntegration` release; only a checkpoint tip enters scoped comparison, so a successor holding equivalent content without the witness commit keeps holding. `Edge::readiness` reads only the snapshot; the git work assembles every predecessor's subject into one `descendant_commits` call. Successor verdicts have their own cache, keyed by the predecessor's proof-subject revision and the successor head, with its own retention limit (512, against 2 for trunk targets) because twenty heads are twenty targets. A deferred head keeps reporting `AwaitingSuccessorIncorporation`: a deferral never reads as incorporation.
 
-Git cost is bounded by batching, and the standard is exact argv equality at one subject and at twenty rather than a sublinear trend. Predecessor ancestry and worktree ahead/behind read parent links in process through `history::read_tips`, one walk regardless of count; a repository that needs Git for history (shallow, grafts, replace refs) uses one `rev-list --parents` instead. Retention-ref availability and retention-ref repair are each one invocation regardless of count. Incursion attribution runs the path log over every committed path a present foreign holder covers concurrently with the parent graph giving every anchor's range membership, read in process with the same `rev-list --parents` fallback; it then looks up the locally available upstream and reads origin membership once per distinct reservation target, using the acting session's reservation or each reporting reservation for run or unidentified identities, and only when some anchor is `UsableAncestor`. They run before the ledger lock, in `provenance::read_committed_foreign_paths`, over the paths `PreLockForeignPathClassification` found, and not at all when it found none; classification under the lock and the report naming after it both read that one batch, so the lock holds no git. `IncursionAttributionAnchorState` (`UsableAncestor` / `NotAncestorOfHead` / `ObjectUnknown`) records each anchor's relation to the target, so an unreadable anchor reports nothing rather than defaulting into a false `Unchanged`.
+Git cost is bounded by batching, and the standard is exact argv equality at one subject and at twenty rather than a sublinear trend. Predecessor ancestry and worktree ahead/behind read parent links in process through `history::read_tips`, one walk regardless of count; a repository that needs Git for history (shallow, grafts, replace refs) uses one `rev-list --parents` instead. Retention-ref availability and retention-ref repair are each one invocation regardless of count. Incursion attribution runs the path log over every committed path a present foreign holder covers concurrently with the parent graph giving every anchor's range membership, read in process with the same `rev-list --parents` fallback. One more walk of the same kind reads the checkpoint ranges of all released reservations of the acting worktree whose protected tip is in such a range; no walk runs when there is none. It then looks up the locally available upstream and reads origin membership once per distinct reservation target, using the acting session's reservation or each reporting reservation for run or unidentified identities, and only when some anchor is `UsableAncestor`. They run before the ledger lock, in `provenance::read_committed_foreign_paths`, over the paths `PreLockForeignPathClassification` found, and not at all when it found none; classification under the lock and the report naming after it both read that one batch, so the lock holds no git. `IncursionAttributionAnchorState` (`UsableAncestor` / `NotAncestorOfHead` / `ObjectUnknown`) records each anchor's relation to the target, so an unreadable anchor reports nothing rather than defaulting into a false `Unchanged`.
 
 ### Answering an overlap
 

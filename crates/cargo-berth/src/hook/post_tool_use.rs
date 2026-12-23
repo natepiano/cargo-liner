@@ -224,11 +224,10 @@ impl ObservedBashCall {
                 widening: PostCommitWideningSelection::SoleRunCandidate,
             },
         };
-        let (output, rendering) = answer_for(drift::execute(
-            request,
-            &drift_recovery(),
-            foreign_held_files,
-        ));
+        let (output, rendering) = answer_for(
+            drift::execute(request, &drift_recovery(), foreign_held_files),
+            &reader,
+        );
         // A load of drift or of the incursion check stopped. A stopped load looks like an
         // unreadable ledger, so do not state it. If drift completed, state what it recorded now,
         // because the next call does not find it again. That call sees these files again and
@@ -502,7 +501,10 @@ fn discard_current_baseline() {
 /// The incursions stay undecided when nothing confirms their current state. The returned output
 /// also holds the notices of the second reconciliation, because no later call finds its releases
 /// again.
-fn answer_for(output: OutputEnvelope) -> (OutputEnvelope, PostToolUseRendering) {
+fn answer_for(
+    output: OutputEnvelope,
+    reader: &HookReader,
+) -> (OutputEnvelope, PostToolUseRendering) {
     let rendering = output.post_tool_use_rendering();
     if !matches!(
         rendering,
@@ -516,8 +518,11 @@ fn answer_for(output: OutputEnvelope) -> (OutputEnvelope, PostToolUseRendering) 
     let output = output
         .with_retention_maintenance(&live_report.retention_maintenance)
         .with_automatic_releases(&live_report.settlements);
-    let rendering = output
-        .post_tool_use_rendering_with_live_incursions(live_report.journal_snapshot.reservations());
+    let told_lines = reader.told_lines();
+    let rendering = output.post_tool_use_rendering_with_live_incursions(
+        live_report.journal_snapshot.reservations(),
+        &told_lines,
+    );
     (output, rendering)
 }
 
@@ -547,6 +552,10 @@ fn drift_recovery() -> RecoveryCommandLine {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::expect_used,
+    reason = "tests should panic on unexpected values"
+)]
 mod tests {
     use std::path::PathBuf;
 
@@ -556,6 +565,7 @@ mod tests {
     use crate::drift::DriftNotCheckedReason;
     use crate::drift::DriftOutcome;
     use crate::hook::process_binding::HookWorkingDirectorySelection;
+    use crate::hook::told_record::HookReader;
     use crate::ledger::LedgerTransactionError;
     use crate::output::CommandVerb;
     use crate::output::DriftCheckEnd;
@@ -569,7 +579,14 @@ mod tests {
             not_checked: DriftNotCheckedReason::GitOperationInProgress,
         });
 
-        let (output, rendering) = super::answer_for(output);
+        let reader = HookReader::for_payload(
+            "stopped-check-session"
+                .parse::<HarnessSessionId>()
+                .expect("the session id should be valid"),
+            None,
+        );
+
+        let (output, rendering) = super::answer_for(output, &reader);
 
         assert!(matches!(rendering, PostToolUseRendering::NoFeedback));
         assert_eq!(output.drift_check_end(), DriftCheckEnd::NotCompleted);

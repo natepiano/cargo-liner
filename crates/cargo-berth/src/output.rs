@@ -5,6 +5,7 @@
 //! while newer consumers use `payload` instead of scraping `message`.
 
 use std::collections::BTreeSet;
+use std::collections::HashSet;
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
@@ -470,9 +471,13 @@ pub(crate) enum PostToolUseRendering {
 
 /// Which incursions of a drift response its rendering states.
 #[derive(Clone, Copy)]
-enum IncursionStatements<'reservations> {
+enum IncursionStatements<'answer> {
     /// The incidents of these reservations decide which incursions are still outstanding.
-    DecidedBy(&'reservations RetainedReservationSet),
+    DecidedBy {
+        reservations: &'answer RetainedReservationSet,
+        /// The lines that the reader of the answer was told.
+        told_lines:   &'answer BTreeSet<String>,
+    },
     /// The hook could not read the current incidents, so the hook of the next Bash call states
     /// them.
     LeftToNextCall,
@@ -4460,17 +4465,25 @@ impl OutputEnvelope {
 
     /// Render drift-reported incursions against the reservations of a later reconciliation.
     ///
-    /// The incursions stay undecided when these reservations have no record of one of them.
+    /// The rendering also states each other open incident of this worktree that `told_lines` does
+    /// not name: an earlier call can record an incident and then fail to state it. A later report
+    /// of that incident can add its commits, and the rendering does not state it again. The
+    /// incursions stay undecided when these reservations have no record of one of them.
     pub(crate) fn post_tool_use_rendering_with_live_incursions(
         &self,
         reservations: &RetainedReservationSet,
+        told_lines: &BTreeSet<String>,
     ) -> PostToolUseRendering {
         let OutputFacts::Drift(DriftOutcome::Checked(report)) = &self.payload.facts else {
             return PostToolUseRendering::FeedbackDecidedByLiveIncursionState;
         };
-        self.with_maintenance_rendering(
-            self.drift_effects_rendering(report, IncursionStatements::DecidedBy(reservations)),
-        )
+        self.with_maintenance_rendering(self.drift_effects_rendering(
+            report,
+            IncursionStatements::DecidedBy {
+                reservations,
+                told_lines,
+            },
+        ))
     }
 
     /// Render everything a drift response states except its incursions, when the hook cannot read
@@ -4513,40 +4526,41 @@ impl OutputEnvelope {
                         paths,
                         commits,
                     } => {
-                        let IncursionStatements::DecidedBy(reservations) = incursion_statements
+                        let IncursionStatements::DecidedBy {
+                            reservations,
+                            told_lines,
+                        } = incursion_statements
                         else {
                             continue;
                         };
-                        let incident = reservations
+                        let Some(incident) = reservations
                             .incursion_incidents()
-                            .find(|incident| incident.id() == *incident_id);
-                        match incident.map(IncursionIncident::status) {
-                            Some(IncursionIncidentStatus::Outstanding) => {
-                                let entered_paths = paths
-                                    .as_slice()
-                                    .iter()
-                                    .map(ToString::to_string)
-                                    .collect::<Vec<_>>();
-                                let foreign_reservation_ids = foreign_reservation_ids
-                                    .as_slice()
-                                    .iter()
-                                    .map(ToString::to_string)
-                                    .collect::<Vec<_>>();
-                                immediate_stop_messages.push(
-                                    presentation::outstanding_incursion_block(
-                                        &reservation_id.to_string(),
-                                        &entered_paths,
-                                        &foreign_reservation_ids,
-                                        &incident_id.to_string(),
-                                        &render_incursion_commits(commits),
-                                    ),
-                                );
-                            },
-                            Some(IncursionIncidentStatus::Resolved { .. }) => {},
-                            None => {
-                                return PostToolUseRendering::FeedbackDecidedByLiveIncursionState;
-                            },
+                            .find(|incident| incident.id() == *incident_id)
+                        else {
+                            return PostToolUseRendering::FeedbackDecidedByLiveIncursionState;
+                        };
+                        if !matches!(incident.status(), IncursionIncidentStatus::Outstanding)
+                            || told_lines.contains(&earlier_incursion_block(incident))
+                        {
+                            continue;
                         }
+                        let entered_paths = paths
+                            .as_slice()
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>();
+                        let foreign_reservation_ids = foreign_reservation_ids
+                            .as_slice()
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>();
+                        immediate_stop_messages.push(presentation::outstanding_incursion_block(
+                            &reservation_id.to_string(),
+                            &entered_paths,
+                            &foreign_reservation_ids,
+                            &incident_id.to_string(),
+                            &render_incursion_commits(commits),
+                        ));
                     },
                     DriftEffect::Widened { added_scopes } => {
                         notice_messages.push(presentation::automatic_widening_line(
@@ -4564,6 +4578,17 @@ impl OutputEnvelope {
                     )),
                 }
             }
+        }
+        if let IncursionStatements::DecidedBy {
+            reservations,
+            told_lines,
+        } = incursion_statements
+        {
+            immediate_stop_messages.extend(untold_incursion_blocks(
+                report,
+                reservations,
+                told_lines,
+            ));
         }
         post_tool_use_feedback(
             immediate_stop_messages,
@@ -4628,6 +4653,71 @@ impl OutputEnvelope {
             post_tool_use_feedback(Vec::new(), messages, &self.payload.alerts)
         }
     }
+}
+
+/// State each open incident of the worktree of `report` that the report does not name and that the
+/// reader was not told.
+fn untold_incursion_blocks(
+    report: &DriftReport,
+    reservations: &RetainedReservationSet,
+    told_lines: &BTreeSet<String>,
+) -> Vec<String> {
+    let mut reported = HashSet::new();
+    let mut worktrees = HashSet::new();
+    for result in &report.results {
+        let ReservationDriftResult::Changed {
+            reservation_id,
+            effects,
+        } = result
+        else {
+            continue;
+        };
+        if let Ok(reservation) = reservations.reservation(*reservation_id) {
+            worktrees.insert(reservation.actor().worktree);
+        }
+        reported.extend(effects.as_slice().iter().filter_map(|effect| match effect {
+            DriftEffect::Incursion { incident_id, .. } => Some(*incident_id),
+            DriftEffect::Widened { .. } | DriftEffect::Collision { .. } => None,
+        }));
+    }
+    reservations
+        .outstanding_incursion_incidents()
+        .filter(|incident| {
+            !reported.contains(&incident.id())
+                && reservations
+                    .reservation(incident.reservation_id())
+                    .is_ok_and(|entering| worktrees.contains(&entering.actor().worktree))
+                && {
+                    let incident_id = incident.id().to_string();
+                    !told_lines.iter().any(|line| line.contains(&incident_id))
+                }
+        })
+        .map(earlier_incursion_block)
+        .collect()
+}
+
+/// State an open incident that an earlier check recorded and the present report does not name.
+///
+/// The incident has no record of its commits, so the text differs from the line of a report.
+fn earlier_incursion_block(incident: &IncursionIncident) -> String {
+    let blocked_paths = incident.blocked_paths();
+    presentation::outstanding_incursion_block(
+        &incident.reservation_id().to_string(),
+        &blocked_paths
+            .paths()
+            .as_slice()
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        &blocked_paths
+            .holders()
+            .as_slice()
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        &incident.id().to_string(),
+        " An earlier check recorded it.",
+    )
 }
 
 /// Render the stored presentation for a drift response whose feedback the current incursions
@@ -6237,6 +6327,7 @@ fn append_enrollment_message(message: &mut String, enrollment: &WorktreeEnrollme
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::path::Path;
     use std::path::PathBuf;
 
@@ -6326,7 +6417,10 @@ mod tests {
         let (output, released) = drift_after_two_releases(&json!([]))?;
 
         assert_states_each_release(
-            output.post_tool_use_rendering_with_live_incursions(&RetainedReservationSet::default()),
+            output.post_tool_use_rendering_with_live_incursions(
+                &RetainedReservationSet::default(),
+                &BTreeSet::new(),
+            ),
             released,
         )
     }
@@ -6348,7 +6442,10 @@ mod tests {
         }]))?;
 
         assert!(matches!(
-            output.post_tool_use_rendering_with_live_incursions(&RetainedReservationSet::default()),
+            output.post_tool_use_rendering_with_live_incursions(
+                &RetainedReservationSet::default(),
+                &BTreeSet::new(),
+            ),
             PostToolUseRendering::FeedbackDecidedByLiveIncursionState
         ));
         assert_states_each_release(

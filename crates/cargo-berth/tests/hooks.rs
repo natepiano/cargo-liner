@@ -2785,8 +2785,8 @@ impl IncursionAfterBash {
     }
 
     /// Repeat the Bash call until it leaves a quiet note. The first call can state an incursion,
-    /// and the call after it saves the drift fingerprint again. Each of these changes prevents a
-    /// note.
+    /// and the call after it saves the drift fingerprint again. The note of a call does not apply
+    /// after such a change.
     fn repeat_until_noted(&self) -> TestResult {
         for _ in 0..3 {
             self.report_another_bash_call()?;
@@ -3474,6 +3474,14 @@ fn assert_repeats_without_a_journal_read(
     assert_foreign_files(&remembered, foreign_files)
 }
 
+/// Each quiet note with its bytes, so that a comparison also finds a note that a hook wrote again.
+fn quiet_note_contents(repository_root: &Path) -> TestResult<BTreeMap<PathBuf, Vec<u8>>> {
+    Ok(quiet_notes(repository_root)?
+        .into_iter()
+        .map(|note| fs::read(&note).map(|bytes| (note, bytes)))
+        .collect::<Result<_, _>>()?)
+}
+
 fn quiet_notes(repository_root: &Path) -> TestResult<Vec<PathBuf>> {
     let mut notes = Vec::new();
     for entry in fs::read_dir(repository_root.join(".git/cargo-berth"))? {
@@ -3644,9 +3652,9 @@ fn a_git_operation_in_progress_does_not_use_the_quiet_note() -> TestResult {
 }
 
 /// A Bash call hears nothing of the timeout. A note would keep the new file unclaimed until it
-/// ends.
+/// ends. The note of the quiet call before stays, and it does not apply to the new file.
 #[test]
-fn a_lock_timeout_leaves_no_quiet_note() -> TestResult {
+fn a_lock_timeout_writes_no_quiet_note() -> TestResult {
     let repository = CONFIGURED_REPOSITORY.instantiate();
     let root = repository.path();
     let (_holder_directory, holder) = add_worktree(&repository, "lock-timeout-holder")?;
@@ -3658,6 +3666,7 @@ fn a_lock_timeout_leaves_no_quiet_note() -> TestResult {
     require_success(&claimed, "foreign claim")?;
     let payload = begin_bash(root, QUIET_DRIFT_SESSION)?;
     fs::write(root.join("new.rs"), "// new\n")?;
+    let notes = quiet_note_contents(root)?;
     let competing_lock = hold_mutation_lock(root)?;
 
     let output = run_contended_hook(root, "post-tool-use", &payload)?;
@@ -3665,7 +3674,7 @@ fn a_lock_timeout_leaves_no_quiet_note() -> TestResult {
     drop(competing_lock);
     assert_quiet_post_tool_use(&output)?;
     assert_foreign_files_unavailable(&output)?;
-    assert_eq!(quiet_notes(root)?, [] as [PathBuf; 0]);
+    assert_eq!(quiet_note_contents(root)?, notes);
     run_post_tool_use(root, &payload)?;
     let events = journal_events(root)?;
     assert!(
@@ -4034,6 +4043,45 @@ fn a_resolved_incursion_ends_the_quiet_note() -> TestResult {
         INCURSION_SESSION,
     )?;
     require_success(&resolved, "bulk incursion answer")?;
+
+    incursion.assert_checked_again()
+}
+
+#[test]
+fn an_answer_by_the_other_unit_ends_the_quiet_note() -> TestResult {
+    let incursion = incursion_after_bash(1)?;
+    incursion.repeat_until_noted()?;
+    let incident = incursion
+        .incidents
+        .first()
+        .ok_or_else(|| failure("the Bash call should enter one reservation"))?;
+    let resolved = run_berth_with_session(
+        &incursion
+            .repository
+            .path()
+            .join(".git/fixture-worktrees/holder-0"),
+        &[
+            "resolve",
+            &incursion.straying_reservation_id,
+            "--incursion",
+            &incident.incident_id,
+            "--json",
+        ],
+        "incursion-holder-0",
+    )?;
+    require_success(&resolved, "answer by the other unit")?;
+
+    incursion.assert_checked_again()
+}
+
+#[test]
+fn a_switch_to_another_branch_and_back_ends_the_quiet_note() -> TestResult {
+    let incursion = incursion_after_bash(1)?;
+    let root = &incursion.straying_root;
+    run_git(root, &["branch", "other"])?;
+    incursion.repeat_until_noted()?;
+    run_git(root, &["switch", "--quiet", "other"])?;
+    run_git(root, &["switch", "--quiet", "-"])?;
 
     incursion.assert_checked_again()
 }
@@ -8236,10 +8284,7 @@ fn table_review2_6_message_only_amend_of_caller_commit() -> TestResult {
 }
 
 fn assert_discarded_baseline(root: &Path) -> TestResult {
-    assert_eq!(
-        fs::read(root.join(".git/cargo-berth-bash.json"))?,
-        [] as [u8; 0]
-    );
+    assert!(!root.join(".git/cargo-berth-bash.json").try_exists()?);
     Ok(())
 }
 
@@ -9904,15 +9949,33 @@ impl UnsavedState {
     /// after drift recorded them.
     fn start_stray_call(
         &self,
-        mut command: Command,
+        command: Command,
         own_files: &[&str],
     ) -> TestResult<(TempDir, TestProcessGroup, File)> {
+        let worktrees = self.enter_first_file()?;
+        let (hook, rebuild) = self.start_held_call(command, own_files)?;
+        Ok((worktrees, hook, rebuild))
+    }
+
+    /// Enter `README.md`, which another worktree claimed.
+    fn enter_first_file(&self) -> TestResult<TempDir> {
         let root = self.repository.path();
         let (worktrees, foreign) = add_worktree(&self.repository, "foreign")?;
         fs::write(foreign.join("README.md"), "foreign work")?;
         claim_path(&foreign, "README.md", HOLDER_SESSION)?;
         save_state(root)?;
         fs::write(root.join("README.md"), "stray work")?;
+        Ok(worktrees)
+    }
+
+    /// Write each of `own_files`, and start `command` as the hook of the Bash call. The returned
+    /// lock stops the check of the current incursions.
+    fn start_held_call(
+        &self,
+        mut command: Command,
+        own_files: &[&str],
+    ) -> TestResult<(TestProcessGroup, File)> {
+        let root = self.repository.path();
         for path in own_files {
             fs::write(root.join(path), "new write")?;
         }
@@ -9935,7 +9998,7 @@ impl UnsavedState {
         fs::remove_file(root.join(REPLAY_CHECKPOINT_PATH))?;
         let rebuild = self.hold_rebuild_lock()?;
         drop(mutation);
-        Ok((worktrees, hook, rebuild))
+        Ok((hook, rebuild))
     }
 
     /// The contents of each file in which a hook records what it checked.
@@ -10133,33 +10196,122 @@ fn a_bash_call_states_a_widening_and_a_stop_after_a_failed_incursion_check() -> 
     let root = state.repository.path();
     let (_worktrees, hook, rebuild) =
         state.start_stray_call(berth_command(BERTH_EXECUTABLE), &["free.rs"])?;
-    wait_for_recorded_drift(root)?;
+    let notes = quiet_note_contents(root)?;
+    let failed = fail_the_incursion_check(root, hook, rebuild, 1)?;
+
+    let text = String::from_utf8_lossy(&failed.stdout);
+    assert!(text.contains("cargo-berth added free.rs"), "{failed:?}");
+    assert_eq!(quiet_note_contents(root)?, notes);
+
+    assert_states_an_incursion(&run_post_tool_use(root, &state.payload)?)
+}
+
+/// The first call records an incident and cannot state it. The second call finds only a newer
+/// incident, because drift gives an incident only for a path that no incident covers.
+#[test]
+fn a_verified_check_states_the_incident_of_an_earlier_failed_check() -> TestResult {
+    let state = UnsavedState::new()?;
+    let root = state.repository.path();
+    let (worktrees, hook, rebuild) =
+        state.start_stray_call(berth_command(BERTH_EXECUTABLE), &["free.rs"])?;
+    fail_the_incursion_check(root, hook, rebuild, 1)?;
+    enter_second_file(root, &worktrees)?;
+
+    assert_states_both_incidents(root, &state.payload)
+}
+
+/// The commit adds its text to the report of an incident that the hook already stated without it.
+/// The commit is on a topic branch, because drift ignores a commit of the integration target.
+#[test]
+fn a_commit_of_a_stated_earlier_incident_is_quiet() -> TestResult {
+    let state = UnsavedState::new()?;
+    let root = state.repository.path();
+    GIT.run_without_hooks(root, ["switch", "--quiet", "--create", "topic"]);
+    let (worktrees, hook, rebuild) =
+        state.start_stray_call(berth_command(BERTH_EXECUTABLE), &["free.rs"])?;
+    fail_the_incursion_check(root, hook, rebuild, 1)?;
+    enter_second_file(root, &worktrees)?;
+    assert_states_both_incidents(root, &state.payload)?;
+
+    GIT.run_without_hooks(root, ["commit", "--quiet", "--all", "-m", "stray work"]);
+
+    assert_quiet_post_tool_use(&run_post_tool_use(root, &state.payload)?)
+}
+
+#[test]
+fn each_failed_incursion_check_stops_the_run() -> TestResult {
+    let state = UnsavedState::new()?;
+    let root = state.repository.path();
+    let (worktrees, hook, rebuild) =
+        state.start_stray_call(berth_command(BERTH_EXECUTABLE), &["free.rs"])?;
+    fail_the_incursion_check(root, hook, rebuild, 1)?;
+    enter_second_file(root, &worktrees)?;
+    save_state(root)?;
+    let (hook, rebuild) = state.start_held_call(berth_command(BERTH_EXECUTABLE), &["later.rs"])?;
+    fail_the_incursion_check(root, hook, rebuild, 2)?;
+
+    assert_states_both_incidents(root, &state.payload)
+}
+
+/// Damage the journal while the hook waits to check the current incursions, and require that the
+/// hook stops the run. Then restore the journal.
+fn fail_the_incursion_check(
+    root: &Path,
+    hook: TestProcessGroup,
+    rebuild: File,
+    widenings: usize,
+) -> TestResult<Output> {
+    wait_for_recorded_drift(root, widenings)?;
     let journal_path = root.join(JOURNAL_PATH);
     let journal = fs::read(&journal_path)?;
     damage_journal(root)?;
     drop(rebuild);
     let failed = hook.wait_with_output()?;
+    fs::write(&journal_path, journal)?;
 
     assert_eq!(post_tool_use_stop_verdict(&failed)?, Value::Bool(true));
     let text = String::from_utf8_lossy(&failed.stdout);
-    assert!(text.contains("cargo-berth added free.rs"), "{failed:?}");
     assert!(
         text.contains("could not verify the live incursion state"),
         "{failed:?}"
     );
     assert!(!text.contains(INCURSION_STATEMENT), "{failed:?}");
-    assert_eq!(quiet_notes(root)?, [] as [PathBuf; 0]);
-
-    fs::write(&journal_path, journal)?;
-    assert_states_an_incursion(&run_post_tool_use(root, &state.payload)?)
+    Ok(failed)
 }
 
-/// Wait until drift recorded the incursion and the widening of a stray call.
-fn wait_for_recorded_drift(repository_root: &Path) -> TestResult {
+/// The holder of the first entered file also claims `second.rs`, and then `root` writes it.
+fn enter_second_file(root: &Path, worktrees: &TempDir) -> TestResult {
+    let foreign = worktrees.path().join("foreign");
+    fs::write(foreign.join("second.rs"), "foreign work")?;
+    claim_path(&foreign, "second.rs", HOLDER_SESSION)?;
+    fs::write(root.join("second.rs"), "stray work")?;
+    Ok(())
+}
+
+/// The next answer states each incident one time, and the answer after it is quiet.
+fn assert_states_both_incidents(root: &Path, payload: &Value) -> TestResult {
+    let stated = run_post_tool_use(root, payload)?;
+    assert_states_an_incursion(&stated)?;
+    let incidents = journal_events(root)?
+        .into_iter()
+        .filter(|event| event["op"] == "incursion")
+        .map(|event| required_string(&event, "/incident_id", "incursion").map(str::to_owned))
+        .collect::<TestResult<Vec<_>>>()?;
+    assert_eq!(incidents.len(), 2);
+    let text = String::from_utf8_lossy(&stated.stdout);
+    for incident_id in incidents {
+        let statement = format!("; incident {incident_id}.");
+        assert_eq!(text.matches(&statement).count(), 1, "{stated:?}");
+    }
+    assert_quiet_post_tool_use(&run_post_tool_use(root, payload)?)
+}
+
+/// Wait until drift recorded an incursion and `widenings` widenings of stray calls.
+fn wait_for_recorded_drift(repository_root: &Path, widenings: usize) -> TestResult {
     let deadline = Instant::now() + PAUSED_GIT_TIMEOUT;
     while Instant::now() < deadline {
         if operation_count(repository_root, "incursion")? > 0
-            && operation_count(repository_root, "widen")? > 0
+            && operation_count(repository_root, "widen")? >= widenings
         {
             return Ok(());
         }
@@ -10185,7 +10337,7 @@ fn a_bash_call_that_recorded_an_incursion_waits_for_the_state() -> TestResult {
     let root = state.repository.path();
     let (_worktrees, hook, rebuild) =
         state.start_stray_call(berth_command(BERTH_EXECUTABLE), &["free.rs"])?;
-    wait_for_recorded_drift(root)?;
+    wait_for_recorded_drift(root, 1)?;
 
     drop(rebuild);
     let stated = hook.wait_with_output()?;

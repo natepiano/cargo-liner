@@ -127,22 +127,8 @@ impl HookReader {
         }
         remove_stale_records(ledger_directory, SystemTime::now());
         let record_path = self.told_record_path(ledger_directory);
-        let mut told_record_file = self.read_record(&record_path);
         let now = SystemTime::now();
-        let legacy_time = fs::metadata(&record_path)
-            .and_then(|metadata| metadata.modified())
-            .unwrap_or(now);
-        told_record_file.lines.retain(|line| {
-            let at = told_record_file
-                .stated_at
-                .entry(line.clone())
-                .or_insert(legacy_time);
-            now.duration_since(*at)
-                .map_or(true, |elapsed| elapsed <= TOLD_RECORD_RETENTION)
-        });
-        told_record_file
-            .stated_at
-            .retain(|line, _| told_record_file.lines.contains(line));
+        let mut told_record_file = self.read_unexpired_record(&record_path, now);
         let untold_lines = stated_lines
             .into_iter()
             .filter(|line| !told_record_file.lines.contains(*line))
@@ -156,6 +142,14 @@ impl HookReader {
         }
         publish_record(&record_path, &told_record_file);
         UntoldDetail::Untold(untold_lines.join("\n"))
+    }
+
+    /// The lines that this reader was told within [`TOLD_RECORD_RETENTION`].
+    pub(super) fn told_lines(&self) -> BTreeSet<String> {
+        current_ledger_directory().map_or_else(BTreeSet::new, |ledger_directory| {
+            self.read_unexpired_record(&self.told_record_path(&ledger_directory), SystemTime::now())
+                .lines
+        })
     }
 
     /// The file that lists the lines this reader was told.
@@ -186,6 +180,26 @@ impl HookReader {
                 (fingerprint ^ u64::from(*byte)).wrapping_mul(FNV_PRIME)
             });
         ledger_directory.join(format!("{prefix}{fingerprint:016x}{READER_FILE_SUFFIX}"))
+    }
+
+    /// Read this reader's record without the lines that are older than [`TOLD_RECORD_RETENTION`].
+    fn read_unexpired_record(&self, record_path: &Path, now: SystemTime) -> ToldRecordFile {
+        let mut told_record_file = self.read_record(record_path);
+        let legacy_time = fs::metadata(record_path)
+            .and_then(|metadata| metadata.modified())
+            .unwrap_or(now);
+        told_record_file.lines.retain(|line| {
+            let at = told_record_file
+                .stated_at
+                .entry(line.clone())
+                .or_insert(legacy_time);
+            now.duration_since(*at)
+                .map_or(true, |elapsed| elapsed <= TOLD_RECORD_RETENTION)
+        });
+        told_record_file
+            .stated_at
+            .retain(|line, _| told_record_file.lines.contains(line));
+        told_record_file
     }
 
     /// Read this reader's record, taking a missing, unreadable or foreign one as empty.
@@ -420,6 +434,12 @@ mod tests {
             SystemTime::now() - Duration::from_hours(25),
         );
         super::publish_record(&path, &told_record_file);
+        assert_eq!(
+            main_hook_reader
+                .read_unexpired_record(&path, SystemTime::now())
+                .lines,
+            ["recent".to_owned()].into()
+        );
         assert_eq!(
             untold(&main_hook_reader, &directory, "old\nrecent"),
             Some("old".to_owned()),
