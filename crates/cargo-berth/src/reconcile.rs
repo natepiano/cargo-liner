@@ -12,6 +12,8 @@ use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::PoisonError;
 use std::thread;
 
 use crate::alert;
@@ -3129,7 +3131,13 @@ fn reservation_merge_extent(
     )
 }
 
-/// Observe distinct holder keys concurrently, then collect costs in first-seen order.
+/// The largest number of holder worktrees that one pass reads at the same time.
+///
+/// Each read holds the decoded Git index of its worktree, so the memory of a pass grows with this
+/// number and not with the number of holders.
+const CONCURRENT_HOLDER_OBSERVATIONS: usize = 8;
+
+/// Observe distinct holder keys concurrently, but only a few at one time.
 fn observe_holder_merge_extents(
     reservations: &RetainedReservationSet,
     snapshot: &RepositorySnapshot,
@@ -3165,31 +3173,40 @@ fn observe_holder_merge_extents(
                 .then_some((key, reservation))
         })
         .collect::<Vec<_>>();
-    std::thread::scope(|scope| {
+    let observer_count = holders.len().min(CONCURRENT_HOLDER_OBSERVATIONS);
+    let remaining = Mutex::new(holders.into_iter());
+    // The guard ends with this call, so no observer holds the lock while it reads a worktree.
+    let next_holder = || {
+        remaining
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .next()
+    };
+    thread::scope(|scope| {
         // Start every observer before joining any of them; a lazy iterator serializes them.
-        let mut observers = Vec::with_capacity(holders.len());
-        for (key, reservation) in holders {
-            observers.push((
-                key,
-                scope.spawn(move || {
-                    let mut cost = MergeExtentGitCost::default();
+        let mut observers = Vec::with_capacity(observer_count);
+        for _ in 0..observer_count {
+            observers.push(scope.spawn(|| {
+                let mut cost = MergeExtentGitCost::default();
+                let mut observations = Vec::new();
+                while let Some((key, reservation)) = next_holder() {
                     let observation =
                         observe(reservation, reservations, snapshot, planned, &mut cost);
-                    (observation, cost)
-                }),
-            ));
+                    observations.push((key, observation));
+                }
+                (observations, cost)
+            }));
         }
-        observers
-            .into_iter()
-            .map(|(key, observer)| {
-                let (observation, cost) = observer
-                    .join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
-                git_cost.worktree_status_queries += cost.worktree_status_queries;
-                git_cost.path_queries += cost.path_queries;
-                (key, observation)
-            })
-            .collect::<HashMap<_, _>>()
+        let mut observed = HashMap::new();
+        for observer in observers {
+            let (observations, cost) = observer
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+            git_cost.worktree_status_queries += cost.worktree_status_queries;
+            git_cost.path_queries += cost.path_queries;
+            observed.extend(observations);
+        }
+        observed
     })
 }
 
@@ -6921,6 +6938,8 @@ mod tests {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt as _;
     use std::path::Path;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
 
     use cargo_berth_test_support::CommandDeadlineExt as _;
     use serde_json::Value;
@@ -7449,6 +7468,57 @@ mod tests {
             [vec![ids[0], sibling_id], vec![ids[1]], vec![ids[2]]]
         );
         assert_eq!(reconciliation.observed_by_holder.len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn a_pass_limits_the_holders_it_reads_at_one_time() -> Result<(), Box<dyn std::error::Error>> {
+        let [claim, _] = checkpoint_events()?;
+        let holder_count = 3 * super::CONCURRENT_HOLDER_OBSERVATIONS;
+        let events = (1..=holder_count)
+            .map(|generation| {
+                let mut event = serde_json::to_value(&claim)?;
+                event["reservation_id"] = json!(ReservationId::new());
+                event["actor"]["worktree"] = json!(crate::ids::WorktreeId::new());
+                event["projection_generation"] = json!(generation);
+                serde_json::from_value::<JournalEvent>(event)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let reservations = RetainedReservationSet::replay(&events)?;
+        let snapshot = RepositorySnapshot::new(
+            IntegrationTarget::from_branch_argument("main")?,
+            BTreeMap::new(),
+            HashMap::new(),
+            Vec::new(),
+            Vec::new(),
+            crate::edge::CrossTargetPredecessorEvidence::default(),
+        );
+        let extent = later_work_extent("src/later.rs")?;
+        let active = AtomicUsize::new(0);
+        let highest = AtomicUsize::new(0);
+        let mut cost = super::MergeExtentGitCost::default();
+        let observed = super::observe_holder_merge_extents(
+            &reservations,
+            &snapshot,
+            &[],
+            &mut cost,
+            &|_: &Reservation,
+              _: &RetainedReservationSet,
+              _: &RepositorySnapshot,
+              _: &[JournalOperation],
+              cost: &mut super::MergeExtentGitCost| {
+                highest.fetch_max(active.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                active.fetch_sub(1, Ordering::SeqCst);
+                cost.worktree_status_queries += 1;
+                Ok(super::HolderMergeProtection {
+                    extent: extent.clone(),
+                })
+            },
+        );
+        assert_eq!(observed.len(), holder_count);
+        assert_eq!(cost.worktree_status_queries, u64::try_from(holder_count)?);
+        assert!(highest.into_inner() <= super::CONCURRENT_HOLDER_OBSERVATIONS);
         Ok(())
     }
 
