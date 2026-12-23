@@ -1917,11 +1917,13 @@ impl PausedHookCall {
                 .chain(std::env::split_paths(&original_path)),
         )?;
         let mut command = berth_command(BERTH_EXECUTABLE);
+        command.env(
+            MUTATION_LOCK_READY_ENVIRONMENT,
+            wrapper_directory.path().join("lock"),
+        );
         if let Some(socket) = signal {
             let address = socket.local_addr()?;
-            let log = wrapper_directory.path().join("lock");
             command
-                .env(MUTATION_LOCK_READY_ENVIRONMENT, log)
                 .env(
                     "CARGO_BERTH_TEST_MUTATION_LOCK_READY_SOCKET",
                     address.to_string(),
@@ -1999,10 +2001,15 @@ should_pause() {
                 [ "$(grep -c acquire "${CARGO_BERTH_TEST_MUTATION_LOCK_READY_PATH}.acquisitions" 2>/dev/null)" = 2 ] ;;
         rev-parse) [ "$2" = rev-parse ] && [ "$3" = HEAD ] && grep -q incoming.rs .git/cargo-berth-bash.json ;;
         diff-tree) [ "$2" = diff-tree ] ;;
+        linked-status) [ "$2" = status ] && [ -f .git ] && [ -s "${CARGO_BERTH_TEST_MUTATION_LOCK_READY_PATH}.acquisitions" ] ;;
+        recorded-incursion)
+            grep -q '"op":"incursion"' \
+                "$("$CARGO_BERTH_TEST_REAL_GIT" rev-parse --git-common-dir)/cargo-berth/journal.ndjson" ;;
         cat-file) [ "$2" = cat-file ] && [ "$3" = "--batch-check=%(objectname) %(objecttype)" ] ;;
     esac
 }
-if [ "$1" = "--no-optional-locks" ] && [ ! -e "$CARGO_BERTH_TEST_GIT_READY" ] && should_pause "$@"; then
+if [ "$1" = "--no-optional-locks" ] && [ ! -e "$CARGO_BERTH_TEST_GIT_READY" ] && should_pause "$@" &&
+    mkdir "$CARGO_BERTH_TEST_GIT_READY.claim" 2>/dev/null; then
     if [ "$CARGO_BERTH_TEST_GIT_OBSERVATION" = claim ]; then
         bash -c 'echo pause > /dev/udp/127.0.0.1/$CARGO_BERTH_TEST_PAUSE_PORT'
     fi
@@ -4698,6 +4705,82 @@ fn a_stop_told_before_keeps_its_causes_beside_a_new_line() -> TestResult {
 
     fs::write(&entered, "// entered a third time\n")?;
     assert_quiet_post_tool_use(&incursion.report_another_bash_call()?)
+}
+
+/// Another unit holds the file but starts to change it only while the check runs. The reservation
+/// of this session can then not widen to the file.
+#[test]
+fn a_file_taken_during_the_check_stops_with_scope_overlap() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let worktrees = TempDir::new()?;
+    let other = worktrees.path().join("other");
+    add_named_worktree(&repository, "other", &other)?;
+    let claimed =
+        run_berth_with_session(root, &["claim", "file:seed.rs", "--json"], WIDENING_SESSION)?;
+    require_success(&claimed, "claim of the running session")?;
+    let held = run_berth_with_session(
+        &other,
+        &["claim", "file:taken.rs", "--json"],
+        HOLDER_SESSION,
+    )?;
+    require_success(&held, "claim of the other unit")?;
+    let payload = begin_bash(root, WIDENING_SESSION)?;
+    fs::write(root.join("taken.rs"), "// written before the other unit\n")?;
+
+    let mut check = PausedHookCall::spawn(root, &payload, "post-tool-use", "linked-status")?;
+    check.wait_until_paused()?;
+    dirty_source(&other, "taken.rs")?;
+    let output = check.continue_and_wait()?;
+
+    assert_stop_causes(&output, &["scope_overlap"])
+}
+
+/// The board gives an answer, but the journal it reads no longer has the incident.
+#[test]
+fn an_incident_that_the_board_cannot_place_stops_as_unverified() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let output = incursion_after_ledger_restore(repository.path(), "")?;
+
+    assert_stop_causes(&output, &["incursion_unverified"])?;
+    let board = run_berth(repository.path(), &["board", "--json"])?;
+    require_success(&board, "board without the incident")?;
+    assert_eq!(
+        json_output(&board)?["payload"]["data"]["outstanding_incursions"]["entries"],
+        serde_json::json!([])
+    );
+    Ok(())
+}
+
+#[test]
+fn an_incursion_beside_a_failed_board_read_stops_as_unverified() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let output = incursion_after_ledger_restore(repository.path(), "not a journal record\n")?;
+
+    assert_stop_causes(&output, &["incursion_unverified"])?;
+    let board = run_berth(repository.path(), &["board", "--json"])?;
+    assert!(!board.status.success(), "{board:?}");
+    Ok(())
+}
+
+/// Record one incursion, then restore the ledger of the time before it, with `last_record` at the
+/// end of the journal. The hook reads the board after that.
+fn incursion_after_ledger_restore(repository_root: &Path, last_record: &str) -> TestResult<Output> {
+    let stray = hook_evidence_templates::stray_into_held_files(repository_root, 1)?;
+    let journal_path = repository_root.join(JOURNAL_PATH);
+    let projection_path = repository_root.join(PROJECTION_PATH);
+    let journal = fs::read_to_string(&journal_path)?;
+    let projection = fs::read(&projection_path)?;
+    let mut check = PausedHookCall::spawn(
+        &stray.straying_root,
+        &stray.payload,
+        "post-tool-use",
+        "recorded-incursion",
+    )?;
+    check.wait_until_paused()?;
+    fs::write(&journal_path, format!("{journal}{last_record}"))?;
+    fs::write(&projection_path, projection)?;
+    check.continue_and_wait()
 }
 
 #[test]

@@ -104,9 +104,17 @@ impl DriftReport {
     ///
     /// The live board decides whether an incursion effect still stops the run. The causes come from
     /// these facts and not from the rendered lines, because one line can state several of them.
+    /// The code names every field and variant, so a new fact cannot compile without a decision
+    /// here.
     pub(crate) fn stop_causes_beside_incursion_effects(&self) -> BTreeSet<StopCause> {
+        let Self {
+            comparison: _,
+            path_attribution,
+            results,
+            scope_acquisition,
+        } = self;
         let mut stop_causes = BTreeSet::new();
-        match self.path_attribution {
+        match path_attribution {
             DriftPathAttributionOutcome::IncursionDetected { .. } => {
                 stop_causes.insert(StopCause::Incursion);
             },
@@ -117,16 +125,27 @@ impl DriftReport {
             | DriftPathAttributionOutcome::Attributed { .. }
             | DriftPathAttributionOutcome::FirstTouchReserved { .. } => {},
         }
-        if self.results.iter().any(|result| {
-            result.has_effect(|effect| matches!(effect, DriftEffect::Collision { .. }))
-        }) {
-            stop_causes.insert(StopCause::ScopeOverlap);
+        for result in results {
+            match result {
+                ReservationDriftResult::Changed { effects, .. } => {
+                    for effect in effects.as_slice() {
+                        match effect {
+                            DriftEffect::Collision { .. } => {
+                                stop_causes.insert(StopCause::ScopeOverlap);
+                            },
+                            DriftEffect::Incursion { .. } | DriftEffect::Widened { .. } => {},
+                        }
+                    }
+                },
+                ReservationDriftResult::Unchanged { .. }
+                | ReservationDriftResult::PhaseStartObjectUnknown { .. } => {},
+            }
         }
-        if matches!(
-            self.scope_acquisition,
-            DriftScopeAcquisition::RefusedToSecondRun { .. }
-        ) {
-            stop_causes.insert(StopCause::ScopeAcquisitionRefused);
+        match scope_acquisition {
+            DriftScopeAcquisition::RefusedToSecondRun { .. } => {
+                stop_causes.insert(StopCause::ScopeAcquisitionRefused);
+            },
+            DriftScopeAcquisition::Permitted => {},
         }
         stop_causes
     }

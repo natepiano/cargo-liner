@@ -962,6 +962,7 @@ nothing and reports the ledger error.
 
 The hook returns `hookSpecificOutput.berth` for each completed foreground Bash call.
 `stop: true` means that this check found a cause for a stop and that the answer has a new line. The hook does not repeat a line that the reader already received.
+`payload_unreadable` and `folder_unavailable` are different. The hook gives these two stops with the same line on each call, so a caller must expect repeated stops.
 **`stop: false` does not clear an earlier stop.**
 
 `stop_causes` gives each cause of the stop one time. The field is present only with `stop: true`.
@@ -975,12 +976,14 @@ A front end reads the cause from this field and not from the text. One text line
 | `scope_acquisition_refused` | A second run cannot take or widen a reservation in this worktree. | `SCOPE ACQUISITION REFUSED`, or the refusal inside a different line |
 | `incursion_unverified` | No current board confirms that a reported incursion still stands. | the notice of an incursion that has no check |
 | `history_unreadable` | The reservation history is not valid. | the recovery text of the history |
-| `payload_unreadable` | The hook could not read its input. | the notice of the input |
+| `payload_unreadable` | The hook could not use its input: it is not valid JSON, it names no tool or a different tool, it has no usable `session_id`, or its `cwd` is not text. | the notice of the input |
 | `folder_unavailable` | The hook could not enter the folder of the command. | the notice of the folder |
 
 An alert, a widening or a different notice is no cause.
 If the check finds a cause again and the answer has a new line, the answer has `stop: true` and names each cause.
 The check finds an incursion again only when its file changes again or the check compares the complete phase.
+A stop from an incursion deletes the saved fingerprint, so the next check compares the complete phase.
+The check can then find an incursion that came through a commit again, without a file change.
 The line of a cause is then absent if the reader already received it.
 An answer with `incursion_unverified` shows only the notice of that cause. The field still names the other causes.
 If the answer has no new line, it has `stop: false` and no `stop_causes`.

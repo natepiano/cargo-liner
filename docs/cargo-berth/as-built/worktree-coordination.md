@@ -289,7 +289,7 @@ This includes a repeated stop instruction. The quiet response has this form when
 {"continue":true,"hookSpecificOutput":{"hookEventName":"PostToolUse","berth":{"stop":false,"foreign_held_files":[]}}}
 ```
 
-The Codex shell hook compares `berth.foreign_held_files` across calls.
+`berth.foreign_held_files` is a field for a front end. No hook reads it now.
 The list includes all files that are dirty now and that another unit protects against this worktree.
 The hook uses the reservations from this call’s reconciliation and excludes work that the acting HEAD already contains.
 The hook checks the session key on each journal claim across all worktrees.

@@ -58,6 +58,7 @@ use crate::edge::OrderingEdge;
 use crate::edge::UnintegratedPredecessorEvidence;
 use crate::exit::BerthExit;
 use crate::feedback_effect::FeedbackEffect;
+use crate::feedback_effect::FeedbackLines;
 use crate::feedback_effect::StopCause;
 use crate::gate::GateError;
 use crate::gate::IntegrationViolation;
@@ -4558,14 +4559,13 @@ impl OutputEnvelope {
     /// The text states only that condition, and the causes still name every other fact that stops
     /// the run.
     pub(crate) fn unverified_incursion_rendering(&self) -> PostToolUseRendering {
-        let mut stop_causes =
+        let other_causes =
             if let OutputFacts::Drift(DriftOutcome::Checked(report)) = &self.payload.facts {
                 report.stop_causes_beside_incursion_effects()
             } else {
                 BTreeSet::new()
             };
-        stop_causes.insert(StopCause::IncursionUnverified);
-        unverified_incursion_feedback(stop_causes)
+        unverified_incursion_feedback(other_causes)
     }
 
     /// Render drift-reported incursions against a board read taken after that drift response.
@@ -4578,22 +4578,20 @@ impl OutputEnvelope {
         else {
             return self.unverified_incursion_rendering();
         };
-        let mut stop_causes = report.stop_causes_beside_incursion_effects();
-        let mut immediate_stop_messages = Vec::new();
-        let mut notice_messages = Vec::new();
-        append_live_path_attribution_rendering(
-            &report.path_attribution,
-            &mut immediate_stop_messages,
-            &mut notice_messages,
-        );
-        append_scope_acquisition_rendering(&report.scope_acquisition, &mut immediate_stop_messages);
+        let mut lines = FeedbackLines::default();
+        let mut every_incident_is_placed = true;
+        append_live_path_attribution_rendering(&report.path_attribution, &mut lines);
+        if let Some(refusal) = scope_acquisition_refusal_line(&report.scope_acquisition) {
+            lines.stop(StopCause::ScopeAcquisitionRefused, refusal);
+        }
         for result in &report.results {
-            let ReservationDriftResult::Changed {
-                reservation_id,
-                effects,
-            } = result
-            else {
-                continue;
+            let (reservation_id, effects) = match result {
+                ReservationDriftResult::Changed {
+                    reservation_id,
+                    effects,
+                } => (reservation_id, effects),
+                ReservationDriftResult::Unchanged { .. }
+                | ReservationDriftResult::PhaseStartObjectUnknown { .. } => continue,
             };
             for effect in effects.as_slice() {
                 match effect {
@@ -4604,7 +4602,6 @@ impl OutputEnvelope {
                         commits,
                     } => match board.live_incursion_membership(*incident_id) {
                         LiveIncursionMembership::Outstanding => {
-                            stop_causes.insert(StopCause::Incursion);
                             let entered_paths = paths
                                 .as_slice()
                                 .iter()
@@ -4615,7 +4612,8 @@ impl OutputEnvelope {
                                 .iter()
                                 .map(ToString::to_string)
                                 .collect::<Vec<_>>();
-                            immediate_stop_messages.push(
+                            lines.stop(
+                                StopCause::Incursion,
                                 presentation::outstanding_incursion_block(
                                     &reservation_id.to_string(),
                                     &entered_paths,
@@ -4627,11 +4625,11 @@ impl OutputEnvelope {
                         },
                         LiveIncursionMembership::Recorded => {},
                         LiveIncursionMembership::Unverifiable => {
-                            stop_causes.insert(StopCause::IncursionUnverified);
+                            every_incident_is_placed = false;
                         },
                     },
                     DriftEffect::Widened { added_scopes } => {
-                        notice_messages.push(presentation::automatic_widening_line(
+                        lines.notice(presentation::automatic_widening_line(
                             &reservation_id.to_string(),
                             &scope_paths(added_scopes.as_slice()),
                         ));
@@ -4639,22 +4637,18 @@ impl OutputEnvelope {
                     DriftEffect::Collision {
                         foreign_reservation_ids,
                         paths,
-                    } => immediate_stop_messages.push(collision_detail(
-                        *reservation_id,
-                        foreign_reservation_ids,
-                        paths,
-                    )),
+                    } => lines.stop(
+                        StopCause::ScopeOverlap,
+                        collision_detail(*reservation_id, foreign_reservation_ids, paths),
+                    ),
                 }
             }
         }
-        if stop_causes.contains(&StopCause::IncursionUnverified) {
+        let (stop_causes, messages) = lines.into_causes_and_lines();
+        if !every_incident_is_placed {
             return unverified_incursion_feedback(stop_causes);
         }
-        let rendering = post_tool_use_feedback(
-            stop_causes,
-            &[immediate_stop_messages, notice_messages].concat(),
-            &self.payload.alerts,
-        );
+        let rendering = post_tool_use_feedback(stop_causes, &messages, &self.payload.alerts);
         match self.maintenance_notice {
             MaintenanceNotice::None if self.automatic_release_notices.is_empty() => {
                 live_board.with_maintenance_rendering(rendering)
@@ -4677,9 +4671,8 @@ impl OutputEnvelope {
         // worktree whatever else was observed, so it always earns a message.
         // The `DriftCondition` arms below that build their own lines never quote `self.message`,
         // so they add `refusal` as its own line.
-        let mut refusal = Vec::new();
-        append_scope_acquisition_rendering(&report.scope_acquisition, &mut refusal);
-        let refused = !refusal.is_empty();
+        let refusal = scope_acquisition_refusal_line(&report.scope_acquisition);
+        let refused = refusal.is_some();
         let messages = match &condition {
             DriftCondition::FirstTouch {
                 acquisition,
@@ -4718,7 +4711,10 @@ impl OutputEnvelope {
     }
 }
 
-fn unverified_incursion_feedback(stop_causes: BTreeSet<StopCause>) -> PostToolUseRendering {
+/// State only that no board confirms an incursion. The causes also name every other fact that
+/// stops the run.
+fn unverified_incursion_feedback(mut stop_causes: BTreeSet<StopCause>) -> PostToolUseRendering {
+    stop_causes.insert(StopCause::IncursionUnverified);
     let block = presentation::unverifiable_incursion_block();
     PostToolUseRendering::Feedback {
         summary: block.summary,
@@ -4740,8 +4736,6 @@ fn drift_non_incursion_presentation(
     report: &DriftReport,
     alerts: &[Alert],
 ) -> EnvelopePresentation {
-    let mut refusal_details = Vec::new();
-    append_scope_acquisition_rendering(&report.scope_acquisition, &mut refusal_details);
     let mut widening_details = automatic_widening_lines(report);
     let lost_evidence_details = alerts
         .iter()
@@ -4749,10 +4743,10 @@ fn drift_non_incursion_presentation(
         .map(ToString::to_string)
         .collect::<Vec<_>>();
     let mut blocks = Vec::new();
-    if !refusal_details.is_empty() {
+    if let Some(refusal) = scope_acquisition_refusal_line(&report.scope_acquisition) {
         blocks.push(presentation::engine_message_block(
             SCOPE_ACQUISITION_REFUSED_SUMMARY,
-            &refusal_details.join("\n"),
+            &refusal,
         ));
     }
     match (
@@ -5649,25 +5643,30 @@ fn drift_effect_message(report: &DriftReport) -> String {
 
 fn append_live_path_attribution_rendering(
     attribution: &DriftPathAttributionOutcome,
-    immediate_stop_messages: &mut Vec<String>,
-    notice_messages: &mut Vec<String>,
+    lines: &mut FeedbackLines,
 ) {
     match attribution {
         DriftPathAttributionOutcome::FirstTouchReserved {
             acquisition,
             scopes,
-        } => notice_messages.push(first_touch_line(acquisition, scopes)),
+        } => lines.notice(first_touch_line(acquisition, scopes)),
         DriftPathAttributionOutcome::IncursionDetected { .. } => {
-            immediate_stop_messages.push(format!(
-                "POST-WRITE INCURSION: {}",
-                drift_path_attribution_message(attribution)
-            ));
+            lines.stop(
+                StopCause::Incursion,
+                format!(
+                    "POST-WRITE INCURSION: {}",
+                    drift_path_attribution_message(attribution)
+                ),
+            );
         },
         DriftPathAttributionOutcome::Ambiguous { .. } => {
-            immediate_stop_messages.push(format!(
-                "DRIFT ATTRIBUTION REQUIRED: {}",
-                drift_path_attribution_message(attribution)
-            ));
+            lines.stop(
+                StopCause::AttributionRequired,
+                format!(
+                    "DRIFT ATTRIBUTION REQUIRED: {}",
+                    drift_path_attribution_message(attribution)
+                ),
+            );
         },
         DriftPathAttributionOutcome::NotNeeded | DriftPathAttributionOutcome::Attributed { .. } => {
         },
@@ -5762,14 +5761,11 @@ impl<'report> DriftCondition<'report> {
 }
 
 /// State a withheld scope acquisition as its own stop, wherever drift detail is assembled.
-fn append_scope_acquisition_rendering(
-    scope_acquisition: &DriftScopeAcquisition,
-    immediate_stop_messages: &mut Vec<String>,
-) {
+fn scope_acquisition_refusal_line(scope_acquisition: &DriftScopeAcquisition) -> Option<String> {
     match scope_acquisition {
-        DriftScopeAcquisition::Permitted => {},
+        DriftScopeAcquisition::Permitted => None,
         DriftScopeAcquisition::RefusedToSecondRun { rejection } => {
-            immediate_stop_messages.push(format!("SCOPE ACQUISITION REFUSED: {rejection}"));
+            Some(format!("SCOPE ACQUISITION REFUSED: {rejection}"))
         },
     }
 }
