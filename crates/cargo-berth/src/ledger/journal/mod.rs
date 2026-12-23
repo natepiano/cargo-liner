@@ -54,6 +54,7 @@ use super::error::LedgerError;
 #[cfg(test)]
 use super::handle;
 use super::history::FinishedHistory;
+use super::replay_checkpoint::PreparationWait;
 #[cfg(test)]
 use super::replay_checkpoint::ReplayCheckpoint;
 use super::target::ClaimTarget;
@@ -3042,6 +3043,7 @@ impl Journal {
                 error,
             ))
         })?;
+        PreparationWait::note_record();
         let end = journal_file.stream_position().map_err(|error| {
             JournalAppendError::AfterOpen(LedgerError::io(
                 "read the journal position after append",

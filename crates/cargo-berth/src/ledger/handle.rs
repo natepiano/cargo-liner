@@ -28,9 +28,10 @@ use super::constants::MAXIMUM_JOURNAL_RECORD_BYTES;
 use super::constants::MUTATING_VERB_CONTENTION_TOLERANCE;
 use super::constants::PROJECTION_FILE_NAME;
 use super::constants::REPLAY_CHECKPOINT_FILE_NAME;
+use super::constants::REPLAY_CHECKPOINT_STORE_FAILURE_FILE_NAME;
 use super::constants::REPO_INSTANCE_ID_FILE_NAME;
-use super::constants::SAVED_STATE_EDIT_WAIT;
-use super::constants::SAVED_STATE_EDIT_WAIT_ENVIRONMENT;
+use super::constants::SAVED_STATE_HOOK_WAIT;
+use super::constants::SAVED_STATE_HOOK_WAIT_ENVIRONMENT;
 use super::error::CorrectableTransactionInput;
 use super::error::LedgerCommittedActionError;
 use super::error::LedgerError;
@@ -795,6 +796,11 @@ pub(crate) enum LedgerCommittedActionOutcome<Rejection, CommittedActionOutput> {
     Rejected(Rejection),
 }
 
+/// How long after its start a hook can wait while another process prepares the ledger.
+fn saved_state_hook_wait() -> Duration {
+    constants::shortened_by_environment(SAVED_STATE_HOOK_WAIT_ENVIRONMENT, SAVED_STATE_HOOK_WAIT)
+}
+
 impl Ledger {
     pub(crate) fn journal_path(&self) -> &Path { &self.paths.journal }
 
@@ -865,20 +871,35 @@ impl Ledger {
     /// Start the time limit of an edit hook. It applies to each wait of this process while
     /// another process prepares the ledger or replays the journal from its start.
     pub(crate) fn limit_edit_hook_waits() {
-        PreparationWait::limit_hook(constants::shortened_by_environment(
-            SAVED_STATE_EDIT_WAIT_ENVIRONMENT,
-            SAVED_STATE_EDIT_WAIT,
-        ));
+        let limit = saved_state_hook_wait();
+        PreparationWait::limit_hook(limit, limit);
+    }
+
+    /// Do not wait in a Bash hook before its first journal record. After that record, wait as an
+    /// edit hook does, because the next call does not find each recorded fact again.
+    pub(crate) fn limit_bash_hook_waits() {
+        PreparationWait::limit_hook(Duration::ZERO, saved_state_hook_wait());
     }
 
     /// Do not wait in this process while another process prepares the ledger or replays the
     /// journal from its start.
     ///
     /// A bypassed edit then leaves a pending marker, as it does when the mutation lock is held.
-    pub(crate) fn skip_hook_waits() { PreparationWait::limit_hook(Duration::ZERO); }
+    pub(crate) fn skip_hook_waits() { PreparationWait::limit_hook(Duration::ZERO, Duration::ZERO); }
 
     /// Whether this hook did not get a lock inside its time limit, so its answer is not complete.
     pub(crate) fn has_stopped_hook() -> bool { PreparationWait::has_stopped_hook() }
+
+    /// Whether this hook appended a journal record.
+    pub(crate) fn hook_has_recorded() -> bool { PreparationWait::hook_has_recorded() }
+
+    /// Whether the last store of the replay checkpoint failed.
+    pub(crate) fn checkpoint_store_failed(worktree_context: &WorktreeContext) -> bool {
+        worktree_context
+            .ledger_directory()
+            .join(REPLAY_CHECKPOINT_STORE_FAILURE_FILE_NAME)
+            .exists()
+    }
 
     /// Make the saved state usable for a hook. The caller's own load reports every error.
     pub(super) fn prepare_saved_state_for_hook(worktree_context: &WorktreeContext) {
@@ -2082,6 +2103,11 @@ impl Ledger {
             None => self.prepare_first_journal(repo_instance_id, policy),
         }
     }
+
+    /// Free the replay that this handle keeps for its next transaction.
+    ///
+    /// Call this before another handle loads the ledger, so that two copies are not in memory.
+    pub(crate) fn discard_retained_replay(&self) { drop(self.take_retained_preparation()); }
 
     fn take_retained_preparation(&self) -> Option<RetainedPreparation> {
         match &self.replay_retention {

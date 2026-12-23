@@ -202,6 +202,8 @@ const JOURNAL_PATH: &str = ".git/cargo-berth/journal.ndjson";
 const LARGE_JOURNAL_BYTES: usize = 300 * 1_024;
 const LOCK_CONTENTION_SUMMARY: &str = "cargo-berth rejected this edit because another cargo-berth operation still holds the ledger lock.";
 const MUTATION_LOCK_PATH: &str = ".git/cargo-berth/mutation.lock";
+/// One second more than the five minutes that a quiet note stays valid.
+const PAST_NOTE_LIFETIME_SECONDS: i64 = 301;
 const PAUSED_GIT_TIMEOUT: Duration = Duration::from_secs(30);
 const PROJECTION_PATH: &str = ".git/cargo-berth/reservations.json";
 /// The summary `hook post-tool-use` states for a payload it cannot read.
@@ -219,7 +221,7 @@ const RESERVATION_LIMIT_SUMMARY: &str =
 const RETIRED_MISSING_PRESENTATION_DIAGNOSTIC: &str =
     "the engine returned a blocking check answer without a presentation";
 const RUN_MARKER_PATH: &str = ".git/cargo-berth-run-id";
-const SAVED_STATE_EDIT_WAIT_ENVIRONMENT: &str = "CARGO_BERTH_TEST_SAVED_STATE_EDIT_WAIT_MS";
+const SAVED_STATE_HOOK_WAIT_ENVIRONMENT: &str = "CARGO_BERTH_TEST_SAVED_STATE_HOOK_WAIT_MS";
 /// The refusal `hook pre-tool-use` states while another process rebuilds the saved state.
 const SAVED_STATE_PREPARATION_REFUSAL: &[u8] = b"cargo-berth prepares its saved state after an update. This edit was not made. Try the edit again.\n";
 const SESSION_MAPPING_PATH: &str = ".git/cargo-berth/session-identities.json";
@@ -229,6 +231,9 @@ const STALE_MARKER_RECOVERY_ENTRY: &str =
     "test_hooks_render_coordination_identity_recovery_actions_without_message#3";
 const TWO_ACTION_RECOVERY_ENTRY: &str =
     "test_hooks_render_coordination_identity_recovery_actions_without_message#5";
+/// The summary of a Bash hook that appended a record and then stopped at a lock.
+const UNFINISHED_CHECK_SUMMARY: &str =
+    "cargo-berth changed the ledger, but it did not finish the check of this Bash call.";
 const UNKNOWN_RESERVATION_ID: &str = "01991f4d-77d8-7f5f-9a1f-000000000001";
 /// The unclaimed source a straying worktree widens onto after its incursion is answered.
 const WIDENED_AFTER_INCURSION_SOURCE: &str = "widened.rs";
@@ -829,13 +834,7 @@ fn assert_hook_writer_acquisitions_are_bounded(signals: &Path, index: usize) -> 
 #[test]
 fn a_contended_ledger_states_the_engine_message() -> TestResult {
     let repository = INITIALIZED_REPOSITORY.instantiate();
-    let competing_lock = File::options()
-        .read(true)
-        .write(true)
-        .open(repository.path().join(MUTATION_LOCK_PATH))?;
-    competing_lock
-        .try_lock()
-        .map_err(|_| failure("the competing mutation lock should start free"))?;
+    let competing_lock = hold_mutation_lock(repository.path())?;
     let output = run_contended_hook(
         repository.path(),
         "pre-tool-use",
@@ -3054,6 +3053,17 @@ fn run_post_tool_use_stdin(working_directory: &Path, stdin: &[u8]) -> TestResult
     )
 }
 
+/// Hold the ledger lock as another cargo-berth process does, until the caller drops the file.
+fn hold_mutation_lock(repository_root: &Path) -> TestResult<File> {
+    let lock = File::options()
+        .read(true)
+        .write(true)
+        .open(repository_root.join(MUTATION_LOCK_PATH))?;
+    lock.try_lock()
+        .map_err(|_| failure("the competing mutation lock should start free"))?;
+    Ok(lock)
+}
+
 fn run_contended_hook(repository_root: &Path, event: &str, payload: &Value) -> TestResult<Output> {
     const TOLERANCE: Duration = Duration::from_millis(25);
 
@@ -3532,7 +3542,7 @@ fn a_half_written_quiet_note_leads_to_a_complete_check() -> TestResult {
 #[test]
 fn a_quiet_note_older_than_five_minutes_leads_to_a_complete_check() -> TestResult {
     let worktree = QuietWorktree::new()?;
-    worktree.move_quiet_note_time(-301)?;
+    worktree.move_quiet_note_time(-PAST_NOTE_LIFETIME_SECONDS)?;
 
     worktree.assert_checked_again()
 }
@@ -3541,7 +3551,7 @@ fn a_quiet_note_older_than_five_minutes_leads_to_a_complete_check() -> TestResul
 #[test]
 fn a_quiet_note_with_a_later_time_leads_to_a_complete_check() -> TestResult {
     let worktree = QuietWorktree::new()?;
-    worktree.move_quiet_note_time(301)?;
+    worktree.move_quiet_note_time(PAST_NOTE_LIFETIME_SECONDS)?;
 
     worktree.assert_checked_again()
 }
@@ -3607,13 +3617,7 @@ fn a_lock_timeout_leaves_no_quiet_note() -> TestResult {
     require_success(&claimed, "foreign claim")?;
     let payload = begin_bash(root, QUIET_DRIFT_SESSION)?;
     fs::write(root.join("new.rs"), "// new\n")?;
-    let competing_lock = File::options()
-        .read(true)
-        .write(true)
-        .open(root.join(MUTATION_LOCK_PATH))?;
-    competing_lock
-        .try_lock()
-        .map_err(|_| failure("the competing mutation lock should start free"))?;
+    let competing_lock = hold_mutation_lock(root)?;
 
     let output = run_contended_hook(root, "post-tool-use", &payload)?;
 
@@ -3707,7 +3711,9 @@ fn a_repeated_worktree_mismatch_stays_quiet_without_a_journal_read() -> TestResu
 #[test]
 fn a_worktree_mismatch_older_than_five_minutes_leads_to_a_complete_check() -> TestResult {
     let mismatched = MismatchedWorktree::new()?;
-    mismatched.worktree.move_quiet_note_time(-301)?;
+    mismatched
+        .worktree
+        .move_quiet_note_time(-PAST_NOTE_LIFETIME_SECONDS)?;
 
     mismatched.worktree.assert_checked_again()
 }
@@ -3849,16 +3855,7 @@ fn a_repeated_alert_leaves_no_quiet_note() -> TestResult {
     let repository = CONFIGURED_REPOSITORY.instantiate();
     let worktrees = TempDir::new()?;
     let (holder, reservation_id) = observed_merge_holder(&repository, worktrees.path())?;
-    run_git(
-        repository.path(),
-        &["update-ref", "-d", &format!("refs/heads/{TRUNK_BRANCH}")],
-    )?;
-    let unavailable = run_berth_with_session(
-        &holder,
-        &["drift", "--reservation", &reservation_id, "--json"],
-        HOLDER_SESSION,
-    )?;
-    require_success(&unavailable, "drift with an unavailable trunk")?;
+    drift_after_trunk_removal(&repository, &holder, &reservation_id)?;
     let payload = bash_payload(&holder, HOLDER_SESSION);
     let stated = run_post_tool_use(&holder, &payload)?;
     hook_feedback(&stated, HookResponseEvent::PostToolUse, "standing alert")?;
@@ -4826,16 +4823,7 @@ fn the_holders_post_tool_use_states_its_unavailable_merge_protection() -> TestRe
     let repository = CONFIGURED_REPOSITORY.instantiate();
     let worktrees = TempDir::new()?;
     let (holder, reservation_id) = observed_merge_holder(&repository, worktrees.path())?;
-    run_git(
-        repository.path(),
-        &["update-ref", "-d", &format!("refs/heads/{TRUNK_BRANCH}")],
-    )?;
-    let unavailable = run_berth_with_session(
-        &holder,
-        &["drift", "--reservation", &reservation_id, "--json"],
-        HOLDER_SESSION,
-    )?;
-    require_success(&unavailable, "drift with an unavailable trunk")?;
+    let unavailable = drift_after_trunk_removal(&repository, &holder, &reservation_id)?;
     let protection_line =
         retained_merge_protection_line(&json_output(&unavailable)?, &reservation_id)?;
 
@@ -4910,13 +4898,7 @@ fn post_tool_use_states_each_line_once_to_each_reader() -> TestResult {
 #[test]
 fn post_tool_use_stays_silent_when_the_ledger_lock_is_held() -> TestResult {
     let repository = UNBORN_REPOSITORY.instantiate();
-    let competing_lock = File::options()
-        .read(true)
-        .write(true)
-        .open(repository.path().join(MUTATION_LOCK_PATH))?;
-    competing_lock
-        .try_lock()
-        .map_err(|_| failure("the competing mutation lock should start free"))?;
+    let competing_lock = hold_mutation_lock(repository.path())?;
     let output = run_contended_hook(
         repository.path(),
         "post-tool-use",
@@ -4925,6 +4907,25 @@ fn post_tool_use_stays_silent_when_the_ledger_lock_is_held() -> TestResult {
     drop(competing_lock);
     assert_quiet_post_tool_use(&output)?;
     assert_foreign_files_unavailable(&output)
+}
+
+/// Remove the trunk branch, then let the holder's drift keep its last merge protection.
+fn drift_after_trunk_removal(
+    repository: &TempDir,
+    holder: &Path,
+    reservation_id: &str,
+) -> TestResult<Output> {
+    run_git(
+        repository.path(),
+        &["update-ref", "-d", &format!("refs/heads/{TRUNK_BRANCH}")],
+    )?;
+    let unavailable = run_berth_with_session(
+        holder,
+        &["drift", "--reservation", reservation_id, "--json"],
+        HOLDER_SESSION,
+    )?;
+    require_success(&unavailable, "drift with an unavailable trunk")?;
+    Ok(unavailable)
 }
 
 /// Claim uncommitted work in a new holder worktree and observe its merge extent once.
@@ -5543,13 +5544,7 @@ fn session_start_states_the_unreadable_ledger_presentation() -> TestResult {
 #[test]
 fn session_start_states_the_ledger_contention_presentation() -> TestResult {
     let repository = INITIALIZED_REPOSITORY.instantiate();
-    let competing_lock = File::options()
-        .read(true)
-        .write(true)
-        .open(repository.path().join(MUTATION_LOCK_PATH))?;
-    competing_lock
-        .try_lock()
-        .map_err(|_| failure("the competing mutation lock should start free"))?;
+    let competing_lock = hold_mutation_lock(repository.path())?;
 
     let output = run_contended_hook(
         repository.path(),
@@ -9652,6 +9647,19 @@ impl UnsavedState {
         Ok(directory)
     }
 
+    /// Write a file that another worktree holds, and leave only the small state readable. The next
+    /// Bash call records an incursion, and then its board read must rebuild the complete state.
+    fn leave_stray_work(&self) -> TestResult<TempDir> {
+        let root = self.repository.path();
+        let (worktrees, foreign) = add_worktree(&self.repository, "foreign")?;
+        fs::write(foreign.join("README.md"), "foreign work")?;
+        claim_path(&foreign, "README.md", HOLDER_SESSION)?;
+        save_state(root)?;
+        damage_the_maintenance_part(root)?;
+        fs::write(root.join("README.md"), "stray work")?;
+        Ok(worktrees)
+    }
+
     /// The contents of each file in which a hook records what it checked.
     fn recorded_state(&self) -> TestResult<BTreeMap<PathBuf, Vec<u8>>> {
         let git_directory = self.repository.path().join(".git");
@@ -9803,15 +9811,16 @@ fn a_bash_call_ends_when_drift_cannot_load_the_state() -> TestResult {
 fn a_bash_call_states_an_incursion_after_a_stopped_board_read() -> TestResult {
     let state = UnsavedState::new()?;
     let root = state.repository.path();
-    let (_worktrees, foreign) = add_worktree(&state.repository, "foreign")?;
-    fs::write(foreign.join("README.md"), "foreign work")?;
-    claim_path(&foreign, "README.md", HOLDER_SESSION)?;
-    save_state(root)?;
-    damage_the_maintenance_part(root)?;
-    fs::write(root.join("README.md"), "stray work")?;
+    let _worktrees = state.leave_stray_work()?;
     let rebuild = state.hold_rebuild_lock()?;
-    let unchecked = run_post_tool_use(root, &state.payload)?;
-    assert_hook_output(&unchecked, 0, b"", b"")?;
+    let unfinished =
+        spawn_limited_hook(root, "post-tool-use", &state.payload)?.wait_with_output()?;
+    let feedback = hook_feedback(
+        &unfinished,
+        HookResponseEvent::PostToolUse,
+        "the unfinished check",
+    )?;
+    assert_eq!(feedback.system_message, UNFINISHED_CHECK_SUMMARY);
     assert_eq!(operation_count(root, "incursion")?, 1);
 
     drop(rebuild);
@@ -9830,17 +9839,13 @@ fn a_bash_call_states_an_incursion_after_a_stopped_board_read() -> TestResult {
 fn a_bash_call_states_a_widening_before_a_stopped_board_read() -> TestResult {
     let state = UnsavedState::new()?;
     let root = state.repository.path();
-    let (_worktrees, foreign) = add_worktree(&state.repository, "foreign")?;
-    fs::write(foreign.join("README.md"), "foreign work")?;
-    claim_path(&foreign, "README.md", HOLDER_SESSION)?;
-    save_state(root)?;
-    damage_the_maintenance_part(root)?;
-    fs::write(root.join("README.md"), "stray work")?;
+    let _worktrees = state.leave_stray_work()?;
     fs::write(root.join("free.rs"), "new write")?;
     let rebuild = state.hold_rebuild_lock()?;
-    let widened = run_post_tool_use(root, &state.payload)?;
+    let widened = spawn_limited_hook(root, "post-tool-use", &state.payload)?.wait_with_output()?;
     let text = String::from_utf8_lossy(&widened.stdout);
     assert!(text.contains("cargo-berth added free.rs"), "{widened:?}");
+    assert!(text.contains(UNFINISHED_CHECK_SUMMARY), "{widened:?}");
     assert!(!text.contains("INCURSION: reservation"), "{widened:?}");
     assert_eq!(operation_count(root, "incursion")?, 1);
 
@@ -9852,6 +9857,67 @@ fn a_bash_call_states_a_widening_before_a_stopped_board_read() -> TestResult {
         "{stated:?}"
     );
     Ok(())
+}
+
+/// After its first record, a Bash hook waits for the complete state, as an edit hook does.
+#[test]
+fn a_bash_call_that_recorded_an_incursion_waits_for_the_state() -> TestResult {
+    let state = UnsavedState::new()?;
+    let root = state.repository.path();
+    let _worktrees = state.leave_stray_work()?;
+    fs::write(root.join("free.rs"), "new write")?;
+    let rebuild = state.hold_rebuild_lock()?;
+    let hook = spawn_hook(
+        berth_command(BERTH_EXECUTABLE),
+        root,
+        "post-tool-use",
+        &state.payload,
+    )?;
+    let deadline = Instant::now() + PAUSED_GIT_TIMEOUT;
+    while operation_count(root, "incursion")? == 0 && Instant::now() < deadline {
+        thread::sleep(POLL_INTERVAL);
+    }
+
+    drop(rebuild);
+    let stated = hook.wait_with_output()?;
+    assert_eq!(post_tool_use_stop_verdict(&stated)?, Value::Bool(true));
+    let text = String::from_utf8_lossy(&stated.stdout);
+    assert!(text.contains("INCURSION: reservation"), "{stated:?}");
+    assert!(text.contains("cargo-berth added free.rs"), "{stated:?}");
+    Ok(())
+}
+
+/// Without a saved state, each process reads the complete journal, so a hook often finds the lock
+/// busy. It then states the failed store.
+#[test]
+fn a_bash_call_without_a_check_states_a_failed_store() -> TestResult {
+    let state = UnsavedState::new()?;
+    let root = state.repository.path();
+    let checkpoint_path = root.join(REPLAY_CHECKPOINT_PATH);
+    // A rename cannot replace a directory by a file.
+    fs::create_dir(&checkpoint_path)?;
+    require_success(&run_berth(root, &["board", "--json"])?, "read the board")?;
+    let rebuild = state.hold_rebuild_lock()?;
+    for _ in 0..2 {
+        let unchecked = run_post_tool_use(root, &state.payload)?;
+        let feedback = hook_feedback(
+            &unchecked,
+            HookResponseEvent::PostToolUse,
+            "the failed store",
+        )?;
+        assert_eq!(
+            feedback.system_message,
+            "cargo-berth did not check this Bash call. Its last store of the saved state failed."
+        );
+    }
+
+    drop(rebuild);
+    fs::remove_dir(&checkpoint_path)?;
+    save_state(root)?;
+    fs::remove_file(&checkpoint_path)?;
+    let _rebuild = state.hold_rebuild_lock()?;
+    let unchecked = run_post_tool_use(root, &state.payload)?;
+    assert_hook_output(&unchecked, 0, b"", b"")
 }
 
 /// A quiet answer needs no saved state, so another process that prepares it does not matter.
@@ -10040,16 +10106,27 @@ impl PausedHook {
     }
 }
 
-/// Start a hook for `event`. An edit hook waits 20 ms at most for another process.
+/// Start a hook for `event` that waits 20 ms at most for another process.
 fn spawn_limited_hook(root: &Path, event: &str, payload: &Value) -> TestResult<TestProcessGroup> {
+    let mut command = berth_command(BERTH_EXECUTABLE);
+    command.env(SAVED_STATE_HOOK_WAIT_ENVIRONMENT, "20");
+    spawn_hook(command, root, event, payload)
+}
+
+/// Start `command` as a hook for `event`.
+fn spawn_hook(
+    mut command: Command,
+    root: &Path,
+    event: &str,
+    payload: &Value,
+) -> TestResult<TestProcessGroup> {
     let mut hook = TestProcessGroup::spawn(
-        berth_command(BERTH_EXECUTABLE)
+        command
             .args(["hook", event])
             .current_dir(root)
             .env_remove("CARGO_BERTH_RUN")
             .env_remove("CARGO_BERTH_SESSION_ID")
             .env_remove(CLAUDE_CODE_SESSION_ENVIRONMENT)
-            .env(SAVED_STATE_EDIT_WAIT_ENVIRONMENT, "20")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped()),

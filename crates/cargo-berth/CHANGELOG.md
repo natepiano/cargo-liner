@@ -46,13 +46,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The `PostToolUse` hook ends early when nothing changed since its last quiet answer to the same reader. It then loads no saved reservation state. A change of the journal, a branch, the policy, the program or a dirty file starts the complete check again. The check also runs at least one time in five minutes and in each case of doubt. Only a completed check with nothing to say, or a repeated `session_worktree_mismatch`, starts this state. The hook can report a write in another worktree up to five minutes late (List 6127).
 
-- A drift call keeps one journal replay for its reconciliation and classification. A manual or post-commit `drift` decodes the complete checkpoint once. A Bash hook decodes only the parts that it needs, and the rest on request. Each then reads only new journal records. A replaced or shorter journal causes a complete read. A first-touch claim and the board read after a new incursion still load the ledger again (List 6127).
+- A drift call keeps one journal replay for its reconciliation and classification. A manual or post-commit `drift` decodes the complete checkpoint once. A Bash hook decodes only the parts that it needs, and the rest on request. Each then reads only new journal records. A replaced or shorter journal causes a complete read. A first-touch claim and the board read after a new incursion still load the ledger again. The drift call frees its replay before that claim (List 6127).
 
-- Reconciliation does not copy the replay when it has no record to append. Only the board calculates integration constraints from the report (List 6127).
+- Reconciliation does not copy the replay when it has no record to append. Only the board and the merge gate calculate integration constraints. If a Git fact for these constraints is absent, only these two stop (List 6127).
 
 - A Bash hook first reads the live state and the history of its own worktree. It loads more history or the complete state when an answer needs it. This reduces its memory and time in a repository with a long history (List 6127).
 
-- After an update, one process rebuilds the saved state. Until a usable saved state exists, Bash hooks end without a check, and the next Bash call checks again. An edit waits at most 20 seconds for that process. Then cargo-berth refuses the edit and asks you to try again (List 6127).
+- After an update, one process rebuilds the saved state. Until a usable saved state exists, Bash hooks end without a check, and the next Bash call checks again. A Bash hook that already changed the ledger waits at most 20 seconds. If it cannot finish, it states that. If cargo-berth cannot store its saved state, a Bash hook that ends without a check states that also. An edit waits at most 20 seconds for that process. Then cargo-berth refuses the edit and asks you to try again (List 6127).
 
 - `drift` uses less memory, because copies of the coordination state share their reservations. The hooks and `drift` leave journal compaction to the next ordinary command (List 6127).
 

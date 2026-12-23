@@ -317,14 +317,16 @@ impl ReconciledJournalSnapshot {
     /// Borrow the reservation set folded from every event at the reconciled replay point.
     pub(crate) fn reservations(&self) -> &RetainedReservationSet { &self.reservations }
 
-    /// Return the replay position of a set that this snapshot shares with its caller.
-    ///
-    /// `None` means that the snapshot has a different set from a later replay position.
-    pub(crate) fn shared_position(
+    /// Whether this snapshot still has the reservation set that its caller observed.
+    pub(crate) fn observed_reservations(
         &self,
-        reservations: &Arc<RetainedReservationSet>,
-    ) -> Option<ReplayPosition> {
-        Arc::ptr_eq(&self.reservations, reservations).then_some(self.position)
+        observed: &Arc<RetainedReservationSet>,
+    ) -> ObservedReservationsStatus {
+        if Arc::ptr_eq(&self.reservations, observed) {
+            ObservedReservationsStatus::CurrentAt(self.position)
+        } else {
+            ObservedReservationsStatus::Replaced
+        }
     }
 
     /// Return the projection generation shared by every board section.
@@ -332,6 +334,15 @@ impl ReconciledJournalSnapshot {
 
     /// Return the journal byte offset shared by every board section.
     pub(crate) const fn journal_end_offset(&self) -> JournalByteOffset { self.journal_end_offset }
+}
+
+/// The status of the reservation set that a caller observed before the reconciliation.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum ObservedReservationsStatus {
+    /// Reconciliation kept the set, which is the set at this replay position.
+    CurrentAt(ReplayPosition),
+    /// Reconciliation replaced the set by a set from a later replay position.
+    Replaced,
 }
 
 /// The reservation set that drift reads at one replay position before it reconciles.

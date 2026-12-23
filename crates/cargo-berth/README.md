@@ -108,7 +108,9 @@ The full verb set is:
 - `hook post-tool-use` reads a Claude Code `PostToolUse` payload from standard input.
   It returns one JSON object for each completed foreground Bash call that it checks.
   If it needs a lock that another process holds, it prints nothing.
-  If the lock stops only the board read, it states what the check recorded.
+  If it ends without a check and the last write of the saved state failed, it says so.
+  After its first ledger record, it waits at most 20 seconds for the lock.
+  Then it states what it recorded, and that the check did not finish.
   The next Bash call checks again.
   A background launch produces no output.
 - `hook session-start`: read a raw Claude Code `SessionStart` payload from

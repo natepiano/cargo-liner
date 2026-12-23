@@ -65,6 +65,7 @@ use super::constants::READ_JOURNAL;
 use super::constants::REPLAY_CHECKPOINT_INTERVAL_BYTES;
 use super::constants::REPLAY_CHECKPOINT_INTERVAL_RECORDS;
 use super::constants::REPLAY_CHECKPOINT_MAXIMUM_WRITE_RATIO;
+use super::constants::REPLAY_CHECKPOINT_STORE_FAILURE_FILE_NAME;
 use super::constants::SEEK_JOURNAL;
 use super::history::FinishedHistory;
 use super::journal::CheckpointCoordinationRecord;
@@ -116,28 +117,56 @@ pub(super) enum PreparationWait {
 
 /// The one limit for each wait of a hook process while another process prepares the ledger.
 struct HookWait {
-    deadline: Instant,
+    /// The end of each wait while this process has no journal record.
+    deadline:              Instant,
+    /// The end of each wait after this process appended a journal record.
+    deadline_after_record: Instant,
+    recorded:              AtomicBool,
     /// The hook did not get a lock that it needed, so its answer is not complete.
-    stopped:  AtomicBool,
+    stopped:               AtomicBool,
 }
 
 /// The limit of the current process, which is none until a hook records one.
 static HOOK_WAIT: OnceLock<HookWait> = OnceLock::new();
 
 impl PreparationWait {
-    /// Limit each later wait of this process to one deadline, `limit` from now.
-    pub(super) fn limit_hook(limit: Duration) {
-        HOOK_WAIT.get_or_init(|| HookWait {
-            deadline: Instant::now() + limit,
-            stopped:  AtomicBool::new(false),
+    /// Limit each later wait of this process to `limit` from now, and to `limit_after_record` from
+    /// now when the process appended a journal record.
+    pub(super) fn limit_hook(limit: Duration, limit_after_record: Duration) {
+        HOOK_WAIT.get_or_init(|| {
+            let start = Instant::now();
+            HookWait {
+                deadline:              start + limit,
+                deadline_after_record: start + limit_after_record,
+                recorded:              AtomicBool::new(false),
+                stopped:               AtomicBool::new(false),
+            }
         });
     }
 
     /// The wait that the current process permits.
     pub(super) fn for_this_process() -> Self {
+        HOOK_WAIT.get().map_or(Self::Unlimited, |wait| {
+            Self::Until(if wait.recorded.load(Ordering::Relaxed) {
+                wait.deadline_after_record
+            } else {
+                wait.deadline
+            })
+        })
+    }
+
+    /// Note that this process appended a journal record.
+    pub(super) fn note_record() {
+        if let Some(wait) = HOOK_WAIT.get() {
+            wait.recorded.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether this hook appended a journal record.
+    pub(super) fn hook_has_recorded() -> bool {
         HOOK_WAIT
             .get()
-            .map_or(Self::Unlimited, |wait| Self::Until(wait.deadline))
+            .is_some_and(|wait| wait.recorded.load(Ordering::Relaxed))
     }
 
     /// Lock `file`, which this process needs to continue.
@@ -1182,16 +1211,16 @@ impl<'a> ReplayCheckpoint<'a> {
         journal: &Metadata,
         folded: &[u8],
     ) -> io::Result<()> {
-        self.store(
+        self.encode(
             replay,
             JournalFileIdentity::from(journal),
             folded,
             WriteBudget::Unlimited,
-        )
+        )?
+        .map_or(Ok(()), |contents| self.publish(&contents))
     }
 
-    /// Write `replay` as the checkpoint of the journal file `journal`, where `folded` holds the
-    /// complete records the replay just folded, ending at its end offset.
+    /// Write `replay` as the checkpoint of the ledger, and mark the result for the Bash hook.
     fn store(
         &self,
         replay: &JournalReplay,
@@ -1199,8 +1228,27 @@ impl<'a> ReplayCheckpoint<'a> {
         folded: &[u8],
         write_budget: WriteBudget,
     ) -> io::Result<()> {
-        let Some((_, before_final_newline)) = folded.split_last() else {
+        let Some(contents) = self.encode(replay, journal, folded, write_budget)? else {
             return Ok(());
+        };
+        let publication = self.publish(&contents);
+        mark_store_result(self.path, &publication);
+        publication
+    }
+
+    /// The checkpoint file of `replay` for the journal file `journal`, where `folded` holds the
+    /// complete records the replay just folded, ending at its end offset.
+    ///
+    /// There is none without a folded record, or when the write is over `write_budget`.
+    fn encode(
+        &self,
+        replay: &JournalReplay,
+        journal: JournalFileIdentity,
+        folded: &[u8],
+        write_budget: WriteBudget,
+    ) -> io::Result<Option<Vec<u8>>> {
+        let Some((_, before_final_newline)) = folded.split_last() else {
+            return Ok(None);
         };
         let last_record_start = before_final_newline
             .iter()
@@ -1272,10 +1320,14 @@ impl<'a> ReplayCheckpoint<'a> {
         if !write_budget
             .admits(u64::try_from(contents.len() + body.len()).map_err(io::Error::other)?)
         {
-            return Ok(());
+            return Ok(None);
         }
         contents.extend(body);
+        Ok(Some(contents))
+    }
 
+    /// Replace the checkpoint file with `contents`.
+    fn publish(&self, contents: &[u8]) -> io::Result<()> {
         let mut temporary_path = self.path.as_os_str().to_owned();
         temporary_path.push(format!(".{}.tmp", Uuid::now_v7()));
         let mut temporary = OpenOptions::new()
@@ -1283,7 +1335,7 @@ impl<'a> ReplayCheckpoint<'a> {
             .create_new(true)
             .open(&temporary_path)?;
         let publication = temporary.lock().and_then(|()| {
-            (self.write_temporary)(&mut temporary, &contents)?;
+            (self.write_temporary)(&mut temporary, contents)?;
             fs::rename(&temporary_path, self.path)
         });
         if publication.is_err() {
@@ -1291,6 +1343,18 @@ impl<'a> ReplayCheckpoint<'a> {
         }
         publication
     }
+}
+
+/// Keep a marker file beside `checkpoint_path` while the last store is a failed one.
+///
+/// Without a checkpoint, each command replays the complete journal. A Bash hook that finds the
+/// journal lock busy reads the marker and states the cause.
+pub(super) fn mark_store_result(checkpoint_path: &Path, publication: &io::Result<()>) {
+    let marker = checkpoint_path.with_file_name(REPLAY_CHECKPOINT_STORE_FAILURE_FILE_NAME);
+    std::mem::drop(match publication {
+        Ok(()) => remove(&marker),
+        Err(_) => File::create(&marker).map(drop),
+    });
 }
 
 fn is_refresh_due(start: Option<&SmallStart>) -> bool {
@@ -1465,6 +1529,7 @@ mod tests {
     use crate::ledger::constants::REPLAY_CHECKPOINT_INTERVAL_BYTES;
     use crate::ledger::constants::REPLAY_CHECKPOINT_INTERVAL_RECORDS;
     use crate::ledger::constants::REPLAY_CHECKPOINT_MAXIMUM_WRITE_RATIO;
+    use crate::ledger::constants::REPLAY_CHECKPOINT_STORE_FAILURE_FILE_NAME;
     use crate::ledger::handle;
     use crate::ledger::journal;
     use crate::ledger::journal::HistoryRequest;
@@ -2429,11 +2494,42 @@ mod tests {
             "count the bytes before removing the temporary file"
         );
         assert!(fixture.checkpoint_path.is_dir());
+        let entries = fs::read_dir(fixture.directory.path())?
+            .map(|entry| Ok(entry?.path()))
+            .collect::<io::Result<BTreeSet<_>>>()?;
         assert_eq!(
-            fs::read_dir(fixture.directory.path())?.count(),
-            2,
-            "remove the temporary file"
+            entries,
+            BTreeSet::from([
+                fixture.journal_path.clone(),
+                fixture.checkpoint_path.clone(),
+                fixture.failure_marker(),
+            ]),
+            "remove the temporary file and keep the marker of the failed store"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_store_of_the_ledger_checkpoint_removes_the_failure_marker()
+    -> Result<(), Box<dyn Error>> {
+        let fixture = CheckpointFixture::new()?;
+        fixture
+            .journal
+            .append_events(&journal::fold_sequence_events()?)?;
+        let marker = fixture.failure_marker();
+        File::create(&marker)?;
+
+        let compacted_path = fixture.directory.path().join("compacted-checkpoint.json");
+        ReplayCheckpoint::new(&compacted_path, fixture.repo_instance_id).store_for_journal_file(
+            &Journal::replay_read_only(&fixture.journal_path)?,
+            &fs::metadata(&fixture.journal_path)?,
+            &fs::read(&fixture.journal_path)?,
+        )?;
+        assert!(compacted_path.is_file());
+        assert!(marker.is_file(), "the ledger has no new checkpoint");
+
+        fixture.write_checkpoint()?;
+        assert!(!marker.exists());
         Ok(())
     }
 
@@ -2876,6 +2972,12 @@ mod tests {
         }
 
         /// The checkpoint with an interval every replay of one record reaches.
+        fn failure_marker(&self) -> PathBuf {
+            self.directory
+                .path()
+                .join(REPLAY_CHECKPOINT_STORE_FAILURE_FILE_NAME)
+        }
+
         fn rewritten_checkpoint(&self) -> ReplayCheckpoint<'_> {
             ReplayCheckpoint {
                 interval: CheckpointInterval {
