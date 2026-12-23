@@ -297,6 +297,20 @@ impl ObservedDriftChanges {
         paths
     }
 
+    /// Every path that this comparison gives for a reservation or for the acting run.
+    pub(super) fn changed_paths(&self) -> Vec<ReservationScopePath> {
+        let mut paths = self.acting_run_attributable_paths();
+        if let Self::Full(changes) = self {
+            for history in changes.committed.values() {
+                if let FullReservationPhaseHistory::Compared(committed) = history {
+                    paths.extend(committed.as_slice().iter().cloned());
+                }
+            }
+            ordering::normalize_paths(&mut paths);
+        }
+        paths
+    }
+
     /// Whether an observed path carries work the acting worktree could acquire.
     ///
     /// Widening is an acquisition, so it needs a path that carries work. Incursion and

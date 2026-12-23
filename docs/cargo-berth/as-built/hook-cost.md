@@ -27,7 +27,10 @@ Identical entries or an unchanged acting entry need no Git merge process.
 Missing entries, changes on both sides with different results, or uncertain history require the full comparison.
 For a different target, only paths that remain after the acting HEAD comparison need a target comparison.
 
-When drift has changes to classify, the list uses full containment for the reconciled reservations.
+When drift has changes to classify, the list uses the containment of the complete files, not only of the dirty files.
+Drift and this list compare only the holders whose protection touches a file of the comparison: a dirty file, a committed file of a reservation of this worktree, or a file that the last call changed (`ActingHeadContainment::observe_for_drift`).
+A holder that is not compared keeps its complete protection. That protection touches none of these files, so no answer changes.
+When a checkout has one such holder, all holders of that checkout are compared, because they share one extent.
 Drift computes containment separately from the initial reservations.
 Both checks share the Git cache in `RepositorySnapshot`.
 A full comparison skips a merge for identical heads, a cached pair or a holder that the base already contains.

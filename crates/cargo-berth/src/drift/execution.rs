@@ -23,6 +23,7 @@ use super::identity::DriftRunValidation;
 use super::identity::DriftScopeAcquisition;
 use super::observation;
 use super::observation::FingerprintObservation;
+use super::observation::ObservedDriftChanges;
 use super::observation::PostWriteAuthorship;
 use super::observation::PostWriteClaimSubject;
 use super::ordering;
@@ -527,7 +528,18 @@ fn check_bash_files(
             path_case,
         ),
         ProtectionScope::AllChanges => {
-            ActingHeadContainment::observe_for_actor(reservations, repository, *authorization)
+            // Drift reuses this result, so it must also cover the paths that only drift reads.
+            let mut changed = paths.clone();
+            if let Ok(PreparedDriftExecution::Observed(drift)) = prepared {
+                changed.extend(drift.observation.changes.changed_paths());
+            }
+            ActingHeadContainment::observe_for_drift(
+                reservations,
+                repository,
+                *authorization,
+                &changed,
+                path_case,
+            )
         },
     };
     let result = reservations
@@ -843,6 +855,8 @@ fn execute_inner(
         &reconciliation_report.journal_snapshot,
         repository,
         resolved_edit_authorization,
+        &observation.changes,
+        path_case,
     );
     let pre_lock_foreign_path_classification = classify_foreign_paths_before_lock(
         repository,
@@ -969,14 +983,18 @@ fn prepare_pre_lock_reservations(
     journal_snapshot: &ReconciledJournalSnapshot,
     repository: &crate::git::RepositorySnapshot,
     resolved_edit_authorization: ResolvedEditAuthorization,
+    changes: &ObservedDriftChanges,
+    path_case: PathCase,
 ) -> PreLockReservations {
     let status = journal_snapshot.observed_reservations(&reservations);
     let containment = match prepared {
         DriftContainment::FromBash(observed) => observed,
-        DriftContainment::Required => ActingHeadContainment::observe_for_actor(
+        DriftContainment::Required => ActingHeadContainment::observe_for_drift(
             &reservations,
             repository,
             resolved_edit_authorization,
+            &changes.changed_paths(),
+            path_case,
         ),
     };
     PreLockReservations {
