@@ -1,6 +1,7 @@
 //! The drift command: observe, read committed history, classify under the ledger lock, and
 //! publish.
 
+use std::borrow::Cow;
 use std::convert::Infallible;
 use std::error::Error;
 use std::fmt;
@@ -9,6 +10,7 @@ use std::fmt::Formatter;
 use std::io::ErrorKind;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use super::classification;
 use super::classification::PreLockForeignPathClassification;
@@ -62,6 +64,7 @@ use crate::ledger::LedgerError;
 use crate::ledger::LedgerReconciliationOutcome;
 use crate::ledger::LedgerTransactionError;
 use crate::ledger::ReconciliationValidation;
+use crate::ledger::ReplayPosition;
 use crate::ledger::ReservationScopeSet;
 use crate::ledger::ResolvedEditAuthorization;
 use crate::ledger::WorktreeContext;
@@ -109,7 +112,7 @@ enum DriftContainment {
 
 struct ObservedDriftExecution {
     containment:                 DriftContainment,
-    initial_reservations:        RetainedReservationSet,
+    initial_reservations:        Arc<RetainedReservationSet>,
     initial_subjects:            ResolvedDriftSubjects,
     cache_path:                  PathBuf,
     observation:                 FingerprintObservation,
@@ -254,7 +257,37 @@ struct DriftMutationContext<'observation> {
     path_case:                            PathCase,
     observation:                          &'observation FingerprintObservation,
     pre_lock_foreign_path_classification: &'observation PreLockForeignPathClassification,
-    acting_head_containment:              &'observation ActingHeadContainment,
+    pre_lock_reservations:                &'observation PreLockReservations,
+}
+
+/// The reservations and the acting-head containment that drift reads before the lock.
+struct PreLockReservations {
+    /// The initial reservation set with `containment` applied.
+    reservations: RetainedReservationSet,
+    containment:  ActingHeadContainment,
+    /// The replay position of `reservations`, or `None` if reconciliation replaced the set.
+    position:     Option<ReplayPosition>,
+}
+
+impl PreLockReservations {
+    /// Return the set at `position` with the containment applied.
+    ///
+    /// Copy `replayed` only when the journal is not at the position of the pre-lock set.
+    fn at(
+        &self,
+        position: ReplayPosition,
+        replayed: &RetainedReservationSet,
+    ) -> Cow<'_, RetainedReservationSet> {
+        if self.position == Some(position) {
+            Cow::Borrowed(&self.reservations)
+        } else {
+            Cow::Owned(
+                replayed
+                    .clone()
+                    .with_acting_head_containment(self.containment.clone()),
+            )
+        }
+    }
 }
 
 /// Execute one cheap or full drift observation and reconcile any changed paths.
@@ -552,7 +585,7 @@ fn drift_authorization(
 fn prepare_drift_execution(
     request: DriftRequest,
     repository: &crate::git::RepositorySnapshot,
-    initial_reservations: RetainedReservationSet,
+    initial_reservations: Arc<RetainedReservationSet>,
     recovery_command_line: &RecoveryCommandLine,
     bash_observation: &mut BashObservation,
 ) -> Result<PreparedDriftExecution, DriftExecutionError> {
@@ -756,27 +789,22 @@ fn execute_inner(
             PostWriteFirstTouchRequirement::Required
         )
     {
-        let attribution =
-            claim_post_write_paths(&observation, recovery_command_line, capacity_recovery)?;
-        let report = DriftReport {
-            comparison:        observation.comparison,
-            path_attribution:  attribution.outcome,
-            results:           attribution.results,
-            scope_acquisition: DriftScopeAcquisition::Permitted,
-        };
+        let report =
+            claim_unassigned_changes(&observation, recovery_command_line, capacity_recovery)?;
         finish_drift_fingerprint(repository, &report, &cache_path, &observation);
         return Ok(Enrollment::Enrolled(report));
     }
     let path_case = PathCase::read(repository.context().common_git_directory())?;
-    let (initial_reservations, acting_head_containment) = prepared_acting_head_containment(
+    let pre_lock_reservations = prepare_pre_lock_reservations(
         containment,
         initial_reservations,
+        &reconciliation_report.journal_snapshot,
         repository,
         resolved_edit_authorization,
     );
     let pre_lock_foreign_path_classification = classify_foreign_paths_before_lock(
         repository,
-        &initial_reservations,
+        &pre_lock_reservations.reservations,
         initial_subjects.reporting.as_slice(),
         &observation,
         acting_identity,
@@ -793,12 +821,12 @@ fn execute_inner(
         path_case,
         observation: &observation,
         pre_lock_foreign_path_classification: &pre_lock_foreign_path_classification,
-        acting_head_containment: &acting_head_containment,
+        pre_lock_reservations: &pre_lock_reservations,
     };
     let (mut report, maintenance) = transact_classification(&drift_mutation_context)?;
     maintenance.report_new_deletion(&reconciliation_report.retention_maintenance);
     provenance::name_incursion_commits(
-        &initial_reservations,
+        &pre_lock_reservations.reservations,
         &observation.changes,
         pre_lock_foreign_path_classification.committed_history(),
         &mut report,
@@ -829,6 +857,22 @@ fn execute_inner(
     }
     finish_drift_fingerprint(repository, &report, &cache_path, &observation);
     Ok(Enrollment::Enrolled(report))
+}
+
+/// Claim the changed paths for a worktree that has no active reservation.
+fn claim_unassigned_changes(
+    observation: &FingerprintObservation,
+    recovery_command_line: &RecoveryCommandLine,
+    capacity_recovery: &mut ClaimCapacityRecovery,
+) -> Result<DriftReport, DriftExecutionError> {
+    let attribution =
+        claim_post_write_paths(observation, recovery_command_line, capacity_recovery)?;
+    Ok(DriftReport {
+        comparison:        observation.comparison,
+        path_attribution:  attribution.outcome,
+        results:           attribution.results,
+        scope_acquisition: DriftScopeAcquisition::Permitted,
+    })
 }
 
 fn unchanged_report(
@@ -876,12 +920,14 @@ fn publish_drift_fingerprint(
 }
 
 /// Read acting-head containment before the lock and carry it into the replay.
-fn prepared_acting_head_containment(
+fn prepare_pre_lock_reservations(
     prepared: DriftContainment,
-    reservations: RetainedReservationSet,
+    reservations: Arc<RetainedReservationSet>,
+    journal_snapshot: &ReconciledJournalSnapshot,
     repository: &crate::git::RepositorySnapshot,
     resolved_edit_authorization: ResolvedEditAuthorization,
-) -> (RetainedReservationSet, ActingHeadContainment) {
+) -> PreLockReservations {
+    let position = journal_snapshot.shared_position(&reservations);
     let containment = match prepared {
         DriftContainment::FromBash(observed) => observed,
         DriftContainment::Required => ActingHeadContainment::observe_for_actor(
@@ -890,8 +936,12 @@ fn prepared_acting_head_containment(
             resolved_edit_authorization,
         ),
     };
-    let reservations = reservations.with_acting_head_containment(containment.clone());
-    (reservations, containment)
+    PreLockReservations {
+        reservations: Arc::unwrap_or_clone(reservations)
+            .with_acting_head_containment(containment.clone()),
+        containment,
+        position,
+    }
 }
 
 /// Refuse a drift invocation whose resolved identity is stale, then name what it acts as.
@@ -1178,9 +1228,9 @@ fn transact_classification(
         journal_mutation_actor.coordination_run_id,
         |state| {
             let reservations = match state.reservations() {
-                Ok(reservations) => reservations
-                    .clone()
-                    .with_acting_head_containment(context.acting_head_containment.clone()),
+                Ok(reservations) => context
+                    .pre_lock_reservations
+                    .at(state.replay_position(), reservations),
                 Err(error) => {
                     return ReconciliationValidation::Reject(DriftTransactionRejection::Replay(
                         error,
@@ -1401,18 +1451,28 @@ impl From<CoordinationIdentityValidationError> for DriftExecutionError {
 )]
 mod tests {
     use std::fs;
+    use std::io;
     use std::io::ErrorKind;
+    use std::path::Path;
     use std::path::PathBuf;
+    use std::sync::Arc;
 
+    use cargo_berth_test_support::CommandDeadlineExt as _;
+    use cargo_berth_test_support::copy_git_repository_seed;
+    use cargo_berth_test_support::fixture_git_command;
     use serde_json::Value;
     use tempfile::TempDir;
     use tempfile::tempdir;
 
     use super::BashObservation;
+    use super::DriftExecutionError;
     use super::DriftSelectionError;
     use super::PostWriteClaimRejection;
     use super::PreparedDriftExecution;
+    use super::execute_inner;
     use super::prepare_drift_execution;
+    use crate::config::BerthConfig;
+    use crate::config::Enrollment;
     use crate::coordination_identity::RecoveryCommandLine;
     use crate::drift::constants::DRIFT_CACHE_FILE_PREFIX;
     use crate::drift::identity::DriftScopeAcquisition;
@@ -1423,12 +1483,22 @@ mod tests {
     use crate::drift::selection::DriftRequest;
     use crate::drift::selection::DriftReservationSelection;
     use crate::drift::selection::PostCommitWideningSelection;
+    use crate::git;
+    use crate::ids::CoordinationRunId;
+    use crate::ids::ReservationId;
+    use crate::ids::WorktreeId;
     use crate::ledger;
+    use crate::ledger::JournalOperation;
+    use crate::ledger::Ledger;
     use crate::ledger::LedgerError;
+    use crate::ledger::LedgerTransactionOutcome;
+    use crate::ledger::TransactionValidation;
     use crate::ledger::WorktreeContext;
     use crate::output::OutputEnvelope;
-    use crate::reservation::RetainedReservationSet;
+    use crate::reconcile;
+    use crate::reconcile::ReconciledDriftPreflight;
     use crate::scope::DeclaredReservationScopeSetError;
+    use crate::verb::claim::ClaimCapacityRecovery;
 
     struct WorktreeComparisonFixture {
         repository:       TempDir,
@@ -1523,7 +1593,7 @@ mod tests {
             &crate::git::RepositorySnapshot::new(
                 worktree_comparison_fixture.worktree_context.clone(),
             ),
-            RetainedReservationSet::default(),
+            Arc::default(),
             &RecoveryCommandLine::current_process(),
             &mut BashObservation::default(),
         )
@@ -1564,7 +1634,7 @@ mod tests {
                 &crate::git::RepositorySnapshot::new(
                     worktree_comparison_fixture.worktree_context.clone(),
                 ),
-                RetainedReservationSet::default(),
+                Arc::default(),
                 &RecoveryCommandLine::current_process(),
                 &mut BashObservation::default(),
             )
@@ -1581,6 +1651,214 @@ mod tests {
             );
             fs::remove_file(marker_path).expect("operation should end");
         }
+    }
+
+    const CHANGED_FILE: &str = "changed.txt";
+    const CLAIMED_FILE: &str = "claimed.txt";
+
+    /// A repository with one active reservation and one changed file outside its scope.
+    struct ChangedFileFixture {
+        directory:      TempDir,
+        reservation_id: ReservationId,
+    }
+
+    impl ChangedFileFixture {
+        /// Reconcile the change one time, then store a checkpoint of the complete journal.
+        fn new() -> Self {
+            let directory = copy_git_repository_seed("drift-changed-file", build_changed_file_seed);
+            let root = directory.path();
+            Ledger::initialize(root).expect("ledger should initialize");
+            BerthConfig::exclude_from_git(&root.join(".git"))
+                .expect("configuration should be excluded");
+            let context = WorktreeContext::discover(root).expect("worktree should be discovered");
+            let worktree = ledger::worktree_identity(
+                context.administrative_directory(),
+                context.worktree_kind(),
+            )
+            .expect("worktree identity should be available");
+            let run = CoordinationRunId::new();
+            let reservation_id = append_file_claim(root, worktree.id, run, CLAIMED_FILE);
+            context
+                .publish_coordination_run_marker(run)
+                .expect("run marker should publish");
+            fs::write(root.join(CHANGED_FILE), "changed content\n").expect("file should change");
+            assert!(matches!(
+                reconcile::reconcile_for_drift(root, |_, _, _| ()),
+                Ok(Enrollment::Enrolled(_))
+            ));
+            Ledger::open(root)
+                .expect("ledger should open")
+                .write_replay_checkpoint_for_test()
+                .expect("checkpoint should store");
+            Self {
+                directory,
+                reservation_id,
+            }
+        }
+
+        fn root(&self) -> &Path { self.directory.path() }
+
+        const fn request(&self) -> DriftRequest {
+            DriftRequest {
+                comparison:  DriftComparisonChoice::FullPhaseStart,
+                reservation: DriftReservationSelection::Explicit(self.reservation_id),
+            }
+        }
+
+        fn observe(
+            &self,
+        ) -> ReconciledDriftPreflight<Result<PreparedDriftExecution, DriftExecutionError>> {
+            let mut bash_observation = BashObservation::default();
+            let recovery_command_line = RecoveryCommandLine::current_process();
+            let Enrollment::Enrolled(preflight) =
+                reconcile::reconcile_for_drift(self.root(), |repository, _, reservations| {
+                    prepare_drift_execution(
+                        self.request(),
+                        repository,
+                        reservations,
+                        &recovery_command_line,
+                        &mut bash_observation,
+                    )
+                })
+                .expect("drift preflight should reconcile")
+            else {
+                panic!("the fixture repository should be enrolled");
+            };
+            preflight
+        }
+
+        fn execute(
+            &self,
+            preflight: ReconciledDriftPreflight<
+                Result<PreparedDriftExecution, DriftExecutionError>,
+            >,
+        ) -> DriftReport {
+            let ReconciledDriftPreflight {
+                repository,
+                report,
+                ledger,
+                observation,
+            } = preflight;
+            let Enrollment::Enrolled(drift_report) = execute_inner(
+                self.request(),
+                &repository,
+                &ledger,
+                observation.expect("drift should observe the change"),
+                &report,
+                &RecoveryCommandLine::current_process(),
+                &mut ClaimCapacityRecovery::default(),
+            )
+            .expect("drift should execute") else {
+                panic!("the fixture repository should stay enrolled");
+            };
+            drift_report
+        }
+    }
+
+    fn build_changed_file_seed(root: &Path) -> io::Result<()> {
+        fixture_git(root, &["init", "--quiet", "--initial-branch=main"])?;
+        fixture_git(root, &["config", "user.name", "Drift Test"])?;
+        fixture_git(root, &["config", "user.email", "drift@example.com"])?;
+        fs::write(root.join(CLAIMED_FILE), "claimed\n")?;
+        fs::write(root.join(CHANGED_FILE), "original\n")?;
+        fixture_git(root, &["add", "."])?;
+        fixture_git(root, &["commit", "--quiet", "-m", "initial"])
+    }
+
+    fn fixture_git(root: &Path, arguments: &[&str]) -> io::Result<()> {
+        let output = fixture_git_command()
+            .args(arguments)
+            .current_dir(root)
+            .bounded_output()?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(io::Error::other(
+                String::from_utf8_lossy(&output.stderr).into_owned(),
+            ))
+        }
+    }
+
+    /// Append a claim with a separate ledger handle, as another process does.
+    fn append_file_claim(
+        root: &Path,
+        worktree: WorktreeId,
+        run: CoordinationRunId,
+        path: &str,
+    ) -> ReservationId {
+        let reservation_id = ReservationId::new();
+        let head = git::head_object_id(root).expect("fixture HEAD should resolve");
+        let claim: JournalOperation = serde_json::from_value(serde_json::json!({
+            "op": "claim",
+            "reservation_id": reservation_id,
+            "scopes": [{"path": path, "kind": "file"}],
+            "source": {"kind": "explicit"},
+            "purpose": {"kind": "not_provided_by_caller"},
+            "trunk_at_claim": head,
+            "head_snapshot": {"kind": "branch", "full_ref": "refs/heads/main", "head": head},
+            "phase_start_head": head,
+            "worktree_root": root.canonicalize().expect("fixture root should canonicalize"),
+            "worktree_administrative_locator": ".",
+            "authorization": {"kind": "no_conflict"},
+            "coordination_identity_provenance": "presented"
+        }))
+        .expect("claim should decode");
+        let outcome = Ledger::open(root)
+            .expect("ledger should open")
+            .transact(worktree, run, |_| {
+                TransactionValidation::<()>::Append(Box::new(claim.clone()))
+            })
+            .expect("claim should append");
+        assert!(matches!(outcome, LedgerTransactionOutcome::Appended { .. }));
+        reservation_id
+    }
+
+    #[test]
+    fn a_changed_drift_call_decodes_the_complete_checkpoint_once() {
+        let fixture = ChangedFileFixture::new();
+        let ledger = Ledger::open(fixture.root()).expect("ledger should open");
+        let (journal, complete_decode) =
+            ledger::count_checkpoint_part_decodes(|| ledger.read_validated_journal());
+        assert!(journal.is_ok());
+        assert_ne!(complete_decode, 0);
+
+        let (report, drift_decode) =
+            ledger::count_checkpoint_part_decodes(|| fixture.execute(fixture.observe()));
+
+        assert!(report.has_reportable_effect());
+        assert_eq!(drift_decode, complete_decode);
+    }
+
+    #[test]
+    fn drift_reads_an_append_after_its_observation_without_a_new_checkpoint_decode() {
+        let fixture = ChangedFileFixture::new();
+        let preflight = fixture.observe();
+        let Ok(PreparedDriftExecution::Observed(observed)) = &preflight.observation else {
+            panic!("drift should observe the change");
+        };
+        assert!(
+            preflight
+                .report
+                .journal_snapshot
+                .shared_position(&observed.initial_reservations)
+                .is_some(),
+            "the report should share the observed reservation set"
+        );
+        append_file_claim(
+            fixture.root(),
+            WorktreeId::new(),
+            CoordinationRunId::new(),
+            CHANGED_FILE,
+        );
+
+        let (report, drift_decode) =
+            ledger::count_checkpoint_part_decodes(|| fixture.execute(preflight));
+
+        assert!(
+            report.has_blocking_effect(),
+            "drift must report the foreign claim: {report:?}"
+        );
+        assert_eq!(drift_decode, 0);
     }
 
     fn post_commit_request() -> DriftRequest {

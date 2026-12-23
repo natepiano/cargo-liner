@@ -11,6 +11,7 @@ use std::fmt::Formatter;
 use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::thread;
 
 use crate::alert;
@@ -183,8 +184,6 @@ pub(crate) struct ReconciliationReport {
     pub(crate) session_mapping_publication:   SessionIdentityMappingPublication,
     /// The one complete repository observation shared by edge and board consumers.
     pub(crate) repository_snapshot:           RepositorySnapshot,
-    /// Complete edge and answer state derived from the same committed locked replay.
-    pub(crate) constraints:                   IntegrationConstraintProjection,
     /// The exact locked replay point from which board state is projected.
     pub(crate) journal_snapshot:              ReconciledJournalSnapshot,
     /// Pending bypass markers that could not yet become ordinary audit records.
@@ -290,7 +289,8 @@ struct MergeExtentGitCost {
 /// Complete journal truth retained from one reconciliation lock acquisition.
 pub(crate) struct ReconciledJournalSnapshot {
     coordination_events: Vec<JournalEvent>,
-    reservations:        RetainedReservationSet,
+    reservations:        Arc<RetainedReservationSet>,
+    position:            ReplayPosition,
     generation:          ProjectionGeneration,
     journal_end_offset:  JournalByteOffset,
 }
@@ -302,13 +302,54 @@ impl ReconciledJournalSnapshot {
     pub(crate) fn coordination_events(&self) -> &[JournalEvent] { &self.coordination_events }
 
     /// Borrow the reservation set folded from every event at the reconciled replay point.
-    pub(crate) const fn reservations(&self) -> &RetainedReservationSet { &self.reservations }
+    pub(crate) fn reservations(&self) -> &RetainedReservationSet { &self.reservations }
+
+    /// Return the replay position of a set that this snapshot shares with its caller.
+    ///
+    /// `None` means that the snapshot has a different set from a later replay position.
+    pub(crate) fn shared_position(
+        &self,
+        reservations: &Arc<RetainedReservationSet>,
+    ) -> Option<ReplayPosition> {
+        Arc::ptr_eq(&self.reservations, reservations).then_some(self.position)
+    }
 
     /// Return the projection generation shared by every board section.
     pub(crate) const fn generation(&self) -> ProjectionGeneration { self.generation }
 
     /// Return the journal byte offset shared by every board section.
     pub(crate) const fn journal_end_offset(&self) -> JournalByteOffset { self.journal_end_offset }
+}
+
+/// The reservation set that drift reads at one replay position before it reconciles.
+struct ObservedReservations {
+    position:     ReplayPosition,
+    reservations: Arc<RetainedReservationSet>,
+}
+
+/// The source of the reservation set in a reconciliation report.
+#[derive(Clone, Copy)]
+enum ReportReservations<'observed> {
+    /// The caller holds no reservation set, so the report copies the set from the replay.
+    CopyReplay,
+    /// The report shares the set of the caller while the replay position is the same.
+    ShareWhenCurrent(&'observed ObservedReservations),
+}
+
+impl ReportReservations<'_> {
+    /// Return the reservation set of `replayed`, which is the replay at `position`.
+    fn at(
+        self,
+        position: ReplayPosition,
+        replayed: &RetainedReservationSet,
+    ) -> Arc<RetainedReservationSet> {
+        match self {
+            Self::ShareWhenCurrent(observed) if observed.position == position => {
+                Arc::clone(&observed.reservations)
+            },
+            Self::ShareWhenCurrent(_) | Self::CopyReplay => Arc::new(replayed.clone()),
+        }
+    }
 }
 
 /// One evidence conclusion appended before the requesting stateful verb ran.
@@ -1527,6 +1568,7 @@ pub(crate) fn reconcile_for_claim_capacity(
             merged_run_endings:           MergedRunEndings::Defer,
             stale_scope_releases:         StaleScopeReleases::Observe,
         },
+        ReportReservations::CopyReplay,
     )
 }
 
@@ -1564,6 +1606,7 @@ pub(crate) fn reconcile_for_board(
             merged_run_endings: MergedRunEndings::End,
             stale_scope_releases,
         },
+        ReportReservations::CopyReplay,
     )
     .map(Enrollment::Enrolled)
 }
@@ -1751,17 +1794,20 @@ pub(crate) fn reconcile_for_check(
             merged_run_endings:           MergedRunEndings::End,
             stale_scope_releases:         StaleScopeReleases::Defer,
         },
+        ReportReservations::CopyReplay,
     )
     .map(Enrollment::Enrolled)
 }
 
 /// Reconcile once while retaining the discovered worktree and opened ledger for drift.
+///
+/// The ledger keeps one journal replay for all transactions of the drift call.
 pub(crate) fn reconcile_for_drift<ConcurrentObservation>(
     invocation_directory: &Path,
     observe: impl FnOnce(
         &git::RepositorySnapshot,
         &Ledger,
-        RetainedReservationSet,
+        Arc<RetainedReservationSet>,
     ) -> ConcurrentObservation
     + Send,
 ) -> Result<Enrollment<ReconciledDriftPreflight<ConcurrentObservation>>, ReconcileError>
@@ -1771,12 +1817,12 @@ where
     let worktree_context = WorktreeContext::discover(invocation_directory)?;
     match BerthConfig::read(&worktree_context.configuration_lookup())? {
         Enrollment::Enrolled(berth_config) => {
-            let ledger = Ledger::open_from_discovered_worktree(&worktree_context)?;
-            let observation_reservations =
-                drift_observation_reservations_after_current_marker_sweep(
-                    &worktree_context,
-                    &ledger,
-                )?;
+            let ledger = Ledger::open_for_drift(&worktree_context)?;
+            let observed = drift_observation_reservations_after_current_marker_sweep(
+                &worktree_context,
+                &ledger,
+            )?;
+            let observation_reservations = Arc::clone(&observed.reservations);
             let repository = git::RepositorySnapshot::new(worktree_context.clone());
             let (report, observation) = thread::scope(|scope| {
                 let observation_worker =
@@ -1793,6 +1839,7 @@ where
                         merged_run_endings:           MergedRunEndings::Defer,
                         stale_scope_releases:         StaleScopeReleases::Defer,
                     },
+                    ReportReservations::ShareWhenCurrent(&observed),
                 );
                 let observation = observation_worker.join().map_err(|_| {
                     ReconcileError::ConcurrentObservationWorkerPanicked(
@@ -1819,7 +1866,7 @@ where
 fn drift_observation_reservations_after_current_marker_sweep(
     worktree_context: &WorktreeContext,
     ledger: &Ledger,
-) -> Result<RetainedReservationSet, ReconcileError> {
+) -> Result<ObservedReservations, ReconcileError> {
     let worktree_identity = ledger::worktree_identity(
         worktree_context.administrative_directory(),
         worktree_context.worktree_kind(),
@@ -1830,17 +1877,20 @@ fn drift_observation_reservations_after_current_marker_sweep(
             CoordinationRunId::new(),
             |state| match state.reservations() {
                 Ok(reservations) => {
-                    CommittedActionValidation::AlreadySatisfied(reservations.clone())
+                    CommittedActionValidation::AlreadySatisfied(ObservedReservations {
+                        position:     state.replay_position(),
+                        reservations: Arc::new(reservations.clone()),
+                    })
                 },
                 Err(error) => CommittedActionValidation::Reject(ReconcileError::Replay(
                     worktree_context.journal_path(),
                     error,
                 )),
             },
-            |reservations| {
+            |observed| {
                 worktree_context
                     .sweep_coordination_run_marker(|run| {
-                        reservations.iter().any(|reservation| {
+                        observed.reservations.iter().any(|reservation| {
                             reservation.is_active_for_coordination_run_and_worktree(
                                 run,
                                 worktree_identity.id,
@@ -1848,7 +1898,7 @@ fn drift_observation_reservations_after_current_marker_sweep(
                         })
                     })
                     .map_err(ReconcileError::Ledger)?;
-                Ok::<_, ReconcileError>(reservations)
+                Ok::<_, ReconcileError>(observed)
             },
         )
         .map_err(|error| match error {
@@ -1927,6 +1977,7 @@ fn reconcile_enrolled(
             merged_run_endings: select_merged_run_endings(worktree_id),
             stale_scope_releases: StaleScopeReleases::Defer,
         },
+        ReportReservations::CopyReplay,
     )
 }
 
@@ -1936,11 +1987,18 @@ fn reconcile_with_open_ledger(
     ledger: &Ledger,
     berth_config: &BerthConfig,
     request: ReconciliationRequest,
+    report_reservations: ReportReservations<'_>,
 ) -> Result<ReconciliationReport, ReconcileError> {
-    let first = reconcile_with_open_ledger_once(repository, ledger, berth_config, request)?;
+    let first = reconcile_with_open_ledger_once(
+        repository,
+        ledger,
+        berth_config,
+        request,
+        report_reservations,
+    )?;
     if matches!(first.cover_creation, CoverCreation::Created) {
         let fresh = repository.fresh_observation();
-        reconcile_with_open_ledger_once(&fresh, ledger, berth_config, request)
+        reconcile_with_open_ledger_once(&fresh, ledger, berth_config, request, report_reservations)
     } else {
         Ok(first)
     }
@@ -1951,6 +2009,7 @@ fn reconcile_with_open_ledger_once(
     ledger: &Ledger,
     berth_config: &BerthConfig,
     request: ReconciliationRequest,
+    report_reservations: ReportReservations<'_>,
 ) -> Result<ReconciliationReport, ReconcileError> {
     let worktree_context = initial_repository.context();
     let mut observation_pass = ReconciliationObservationPass::SharedInitial;
@@ -2012,7 +2071,13 @@ fn reconcile_with_open_ledger_once(
                             })?);
                         action.commit_repairs(recoverable_failures)
                     },
-                    |action, state, _| action.finish(state, journal_mutation_actor.worktree_id),
+                    |action, state, _| {
+                        action.finish(
+                            state,
+                            journal_mutation_actor.worktree_id,
+                            report_reservations,
+                        )
+                    },
                 )
                 .map_err(|error| match error {
                     LedgerCommittedActionError::Transaction(error) => {
@@ -4586,7 +4651,9 @@ impl<Decision> GateReconciliationAction<Decision> {
         state: &ReplayedLedgerState<'_>,
         invoking_worktree: WorktreeId,
     ) -> Result<(ReconciliationReport, Decision), ReconcileError> {
-        let report = self.reconciliation.finish(state, invoking_worktree)?;
+        let report =
+            self.reconciliation
+                .finish(state, invoking_worktree, ReportReservations::CopyReplay)?;
         Ok((report, self.decision))
     }
 }
@@ -6481,21 +6548,12 @@ impl ReconciliationAction {
         self,
         state: &ReplayedLedgerState<'_>,
         invoking_worktree: WorktreeId,
+        report_reservations: ReportReservations<'_>,
     ) -> Result<ReconciliationReport, ReconcileError> {
         let reservations = state
             .reservations()
             .map_err(|error| ReconcileError::Replay(self.journal.clone(), error))?;
-        let ordering_graph = state
-            .ordering_graph()
-            .map_err(|error| LedgerError::OrderingReplay(self.journal.clone(), error))?;
-        let constraints = ordering_graph
-            .integration_constraints(reservations, &self.repository_snapshot, state.generation())
-            .map_err(|fact| {
-                ReconcileError::MissingReadinessFact(ReadinessError::at(
-                    &self.repository_root,
-                    fact,
-                ))
-            })?;
+        let position = state.replay_position();
         let mut alerts = reservation_alerts(
             &self.journal,
             reservations,
@@ -6550,12 +6608,12 @@ impl ReconciliationAction {
             cover_creation: self.cover_creation,
             session_mapping_publication: SessionIdentityMappingPublication::Published,
             repository_snapshot: self.repository_snapshot,
-            constraints,
             journal_snapshot: ReconciledJournalSnapshot {
                 coordination_events: state.coordination_events().to_vec(),
-                reservations:        reservations.clone(),
-                generation:          state.generation(),
-                journal_end_offset:  state.journal_end_offset(),
+                reservations: report_reservations.at(position, reservations),
+                position,
+                generation: state.generation(),
+                journal_end_offset: state.journal_end_offset(),
             },
             unrecorded_bypass_occurrences: self.unrecorded_bypass_occurrences,
             recovered_bypass_markers,

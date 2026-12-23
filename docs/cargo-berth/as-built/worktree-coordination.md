@@ -88,6 +88,19 @@ That offset follows the newline of the last complete record in the checkpoint. T
 Both mutation preparation and lock-free reads can resume from the checkpoint.
 `Ledger::prepare_mutation_from_replay` uses `prepare_journal` when it has no retained preparation.
 It checks the prepared state under the mutation lock and uses `Journal::advance_repairing_tail` to repair any incomplete tail.
+
+`Ledger::open_for_drift` keeps one `JournalPreparation` for all transactions of a drift call (`ReplayRetention::AcrossReads`).
+Edit checks use the same retention.
+Before each use, `refresh_preparation` compares the journal file with the replay source and reads only the bytes after the replay.
+A replaced, compacted or shorter journal, or a different repository id, causes a complete `prepare_journal`.
+An append after the preparation changes the generation under the mutation lock, and the decision is prepared again.
+A batch without records leaves the replay unchanged (`ReplayAfterAppend::Unchanged`).
+`ReconciledJournalSnapshot` shares the reservation set of the drift observation while the `ReplayPosition` is the same.
+At a different position, it copies the set from the locked replay.
+Drift classification uses its pre-lock set only at the same `ReplayPosition`.
+The board derives `IntegrationConstraintProjection` from the snapshot. Other callers do not calculate it from the report.
+A first-touch claim opens its own ledger and does not use the retained replay.
+
 `Ledger::read_validated_journal` calls `prepare_journal` without the mutation lock.
 Both paths use `ReplayCheckpoint::replay_journal`.
 Edit checks use `with_validated_reservation_facts` and `prepare_reservation_read`.
