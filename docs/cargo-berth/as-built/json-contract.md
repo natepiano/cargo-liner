@@ -957,12 +957,12 @@ nothing and reports the ledger error.
 
 The hook returns `hookSpecificOutput.berth` for each completed foreground Bash call that it checks.
 If it needs a lock that another process holds, it exits with code 0 and prints nothing. If the last store of the saved state failed, it states that. After its first journal record, it waits at most 20 seconds for the lock. Then it states what drift recorded, and that the check did not finish. These statements have `stop: false`. The next Bash call checks again.
-`stop: true` gives the reader a new stop instruction. The hook does not repeat a line that the reader already received. Two notices are exceptions: a check that did not finish, and a failed store of the saved state.
+`stop: true` gives the reader a new stop instruction. The hook does not repeat a line that the reader already received. Three statements are exceptions: a check that did not finish, a failed store of the saved state, and the stop for incursions that the hook could not verify.
 **`stop: false` does not clear an earlier stop.**
 
 `foreign_held_files` lists dirty files that another unit protects.
 A complete check reads the protection after reconciliation in this call.
-An unchanged call with a quiet note does no reconciliation. It gives the empty list of an earlier check that is at most five minutes old.
+An unchanged call with a quiet note does no reconciliation. It gives the list of an earlier check that is at most five minutes old.
 The hook excludes the caller’s journal claims in every worktree, including plan-shrink claims and claims that still protect work after a checkpoint.
 It uses the session key on each claim even without a session index or run marker.
 Enrollment and cover claims do not belong to the caller.

@@ -33,7 +33,7 @@ All coordination state lives in a `cargo-berth` directory under the repository's
 | `cargo-berth-run-id` | Coordination-run marker, plus a `retiring` suffix during teardown. |
 | `session-identities.json` | Harness session id to reservation id mapping. |
 | `hook-told-<reader>.json` | The lines that one hook reader received. |
-| `hook-quiet-<reader>.json` | The state digest and the time of the last quiet answer to one hook reader. Disposable cache. |
+| `hook-quiet-<reader>.json` | The state digest, the time and the foreign-held files of the last quiet answer to one hook reader. Disposable cache. |
 | `gate-targets` | Sorted recorded targets of non-released reservations other than the trunk, one full ref per line; the `reference-transaction` hook's shell filter, rewritten from replay. |
 
 The projection is never authoritative, and it carries only what is read back from it: schema version, repository instance id, generation, journal end offset, and journal fingerprint. It holds no copy of the events, so the cost of publishing one is set by live replay state rather than by how many records the journal has ever carried.
@@ -316,6 +316,7 @@ An unavailable working directory gives a separate notice.
 SessionStart omits the `berth` field.
 
 The hook states each detail line once per reader.
+Three statements are exceptions, and the hook can repeat them: a check that did not finish, a failed store of the saved state, and the stop for incursions that the hook could not verify.
 The payload identifies the reader by `session_id` and optional `agent_id`.
 The ledger file `hook-told-<FNV-1a of session_id NUL agent_id>.json` lists the lines that reader received.
 The hook sends the original summary with new lines only.
@@ -329,7 +330,8 @@ This includes a repeated stop instruction. The quiet response has this form when
 
 The Codex shell hook compares `berth.foreign_held_files` across calls.
 The list includes all files that are dirty now and that another unit protects against this worktree.
-The hook uses the reservations from this call’s reconciliation and excludes work that the acting HEAD already contains.
+In a complete check, the hook uses the reservations from this call’s reconciliation. A call with a quiet note gives the list of that note (see "The quiet note" below).
+The hook excludes work that the acting HEAD already contains.
 The hook checks the session key on each journal claim across all worktrees.
 A checkpoint or a missing session index or run marker does not change ownership.
 The hook counts a plan-shrink claim for its caller. It excludes enrollment and cover claims from the caller’s claims.
@@ -339,12 +341,12 @@ For committed work, it compares the file IDs and modes at both heads and their u
 It asks Git to merge the trees when those entries cannot establish the result.
 A different target needs a comparison only for dirty paths that the acting HEAD does not contain.
 Each path appears once in sorted order relative to the repository root.
-The list stays current even when the reader already received the message.
+In a complete check, the list is current even when the reader already received the message. The list of a quiet note can be up to five minutes old.
 A configured repository without a ledger directory has an empty list.
 The hook omits the key without a configuration or when a Git comparison fails.
 The hook omits the key when it cannot check the state, including during a Git operation or a ledger lock timeout.
 If a later step fails, the hook keeps the list from the completed check.
-If a busy lock of the saved state stops the check of the current incursions after drift, the hook states each other result of drift, for example claims, widenings, releases, refusals, collisions and alerts. The next Bash call states the incursions. If drift found only incursions or nothing, the hook prints nothing. If the mutation lock or a Git read stops this check, the hook states only that it could not verify the incursions.
+If a busy lock of the saved state stops the check of the current incursions after drift, the hook states each other result of drift, for example claims, widenings, releases, refusals, collisions and alerts. The next Bash call states the incursions. If drift found only incursions or nothing, the hook prints nothing. If another failure stops this check, for example an invalid policy, a failed Git read or a timeout of the mutation lock, the hook states each other result of drift. It adds a stop that says that it could not verify the incursions. It discards the baseline of the Bash call, so the next call checks the files again. The stop does not enter the told record, so each such call states it.
 
 SessionStart removes the main agent's record for that session. It removes told records and quiet notes older than 24 hours.
 
@@ -352,9 +354,9 @@ SessionStart removes the main agent's record for that session. It removes told r
 
 A complete check loads the saved state from `replay-checkpoint.json`, which can use hundreds of megabytes in a large repository.
 `hook/quiet_answer.rs` lets an unchanged Bash call end before that load.
-After a completed check with nothing to say, the hook writes the ledger file `hook-quiet-<FNV-1a of session_id NUL agent_id>.json`.
-The note holds a SHA-256 digest of the state before the check and the time of the answer.
-The next call of the same reader reads the state again. If the digest is equal, the hook gives the quiet answer with an empty `foreign_held_files` list.
+After a completed check that tells the reader nothing new, the hook writes the ledger file `hook-quiet-<FNV-1a of session_id NUL agent_id>.json`.
+The note holds a SHA-256 digest of the state before the check, the time of the answer and the list of the foreign-held files.
+The next call of the same reader reads the state again. If the digest is equal, the hook gives the quiet answer with the `foreign_held_files` list of the note.
 It then reads no journal record, no checkpoint and no lock.
 
 The digest covers these parts:
@@ -366,21 +368,26 @@ The digest covers these parts:
 - `git status`, and the mode, inode, size, modification time and `ctime` of each file that it names
 - the told record of the reader and the presence of the drift fingerprint
 
-A note needs three facts:
+A note needs four facts:
 
-- the check is complete (`DriftOutcome::Checked`)
-- the check has no text of its own, before the told record removes the lines that the reader already received
-- no other unit protects a dirty file (`ForeignHeldFiles::Unclaimed`)
+- the check is complete and no other run refused its claim (`DriftCheckEnd::Completed`)
+- the answer shows nothing, after the told record removes the lines that the reader already received
+- the list of the foreign-held files is known (`ForeignHeldFiles::checked_files`)
+- no lock deferred the maintenance of a retention ref
 
-Thus a stop, a drift report and an alert write no note, also when the hook repeats them and shows nothing.
+Thus the first statement of a stop, a drift report or an alert writes no note. A repeat that shows nothing writes one, also while an incursion is open.
+A new claim, a resolved incursion, a release and a new incident each add a journal record. The digest contains the length of the journal, so each of them ends the note.
+A claim that another run refused writes no note (`DriftCheckEnd::ClaimRefused`), because the next call must ask for the scope again.
 Each failed check but one writes none, also when it shows nothing, as after a timeout of the ledger lock.
 If the state changed while the check ran, the hook writes no note.
+An answer with a deferred maintenance notice (`MaintenanceNotice::Deferred`) writes no note, because the next reconciliation must try the maintenance again.
+An alert about a merge extent that Git cannot give (`MergeExtentUnavailable`) can write a note. A repair of a branch ends the note. After a failed read, the hook tries the read again after five minutes at the latest.
 
 One failed check is an exception: a repeated `session_worktree_mismatch` that shows nothing new writes a note.
 The complete check fails in the same way while the state stays the same, so the note loses no protection.
 The code selects this refusal by its type (`DriftCheckEnd::WorktreeMismatch`). Each other failure writes no note.
 The digest holds each cause of the refusal: the claims, the selection of the session, the folders of the worktrees and the identity of the caller.
-A foreign-held dirty file prevents this note too, and the five-minute limit applies.
+The five-minute limit applies to this note too.
 
 Each doubt leads to the complete check:
 
@@ -392,6 +399,7 @@ Each doubt leads to the complete check:
 The age limit covers what the digest leaves out: the time, and the files and `HEAD` of other worktrees.
 A write in another worktree does not end the note. A commit or a switch there ends it only when it changes a branch.
 The reader can thus learn of an overlap, or of an alert about that worktree, up to five minutes later than from a complete check.
+The list of the foreign-held files also depends on the files in the worktree of the holder, so a change there can be equally late in the list.
 A call without a usable note reads `git status` up to two more times, about 0.08 s for each read.
 
 The hook emits nothing for background launches with `tool_input.run_in_background` or a nonempty `tool_response.backgroundTaskId`.

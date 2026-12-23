@@ -44,7 +44,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- The `PostToolUse` hook ends early when nothing changed since its last quiet answer to the same reader. It then loads no saved reservation state. A change of the journal, a branch, the policy, the program or a dirty file starts the complete check again. The check also runs at least one time in five minutes and in each case of doubt. Only a completed check with nothing to say, or a repeated `session_worktree_mismatch`, starts this state. The hook can report a write in another worktree up to five minutes late (List 6127).
+- The `PostToolUse` hook ends early when nothing changed since its last quiet answer to the same reader. It then loads no saved reservation state. A change of the journal, a branch, the policy, the program or a dirty file starts the complete check again. The check also runs at least one time in five minutes and in each case of doubt. Only a completed check that tells the reader nothing new, or a repeated `session_worktree_mismatch`, starts this state. An open incursion that the reader was told does not prevent it. The early answer gives the `foreign_held_files` list of the last check. The hook can report a write in another worktree up to five minutes late (List 6127).
+
+- An ancestor set of a commit holds one bit for each commit of the loaded history, not a copy of each commit id. This reduces the memory of a command in a repository with many worktrees (List 6127).
+
+- If a Bash hook records an incursion and then cannot verify the current incursions, it also states the other results of the check, for example an added claim. The next Bash call checks the same files again. Before, the hook stated only the stop (List 6127).
+
+- A Bash hook states the release and maintenance notices of its second reconciliation also when the first reconciliation had such a notice. Before, it lost them (List 6127).
 
 - A drift call keeps one journal replay for its reconciliation and classification. A manual or post-commit `drift` decodes the complete checkpoint once. A Bash hook decodes only the parts that it needs, and the rest on request. Each then reads only new journal records. A replaced or shorter journal causes a complete read. Only a first-touch claim still loads the complete ledger again. The drift call frees its replay before that claim (List 6127).
 

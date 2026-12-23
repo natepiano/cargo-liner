@@ -106,7 +106,6 @@ use crate::presentation::EnvelopePresentation;
 use crate::presentation::NonEmptyRenderedBlocks;
 use crate::presentation::RenderedOutputBlock;
 use crate::reconcile::ReconciledSettlement;
-use crate::reconcile::ReconciliationReport;
 use crate::reservation::EffectiveMergeExtent;
 use crate::reservation::IncursionIncident;
 use crate::reservation::IncursionIncidentStatus;
@@ -440,10 +439,13 @@ pub(crate) enum FeedbackEffect {
 /// How one drift check ended.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum DriftCheckEnd {
-    /// The check compared each reservation that it had to compare.
+    /// The check compared each reservation that it had to compare, and no other run refused its
+    /// claim.
     Completed,
     /// `session_worktree_mismatch` refused the check. The same state gives the same refusal.
     WorktreeMismatch,
+    /// The check ended, but another run holds the scope, and the next call must ask for it again.
+    ClaimRefused,
     /// The check covered nothing for another reason, also when a hook shows no text.
     NotCompleted,
 }
@@ -1987,8 +1989,11 @@ impl OutputEnvelope {
 
     /// Return how the drift check of this response ended.
     pub(crate) const fn drift_check_end(&self) -> DriftCheckEnd {
-        match self.payload.facts {
-            OutputFacts::Drift(DriftOutcome::Checked(_)) => DriftCheckEnd::Completed,
+        match &self.payload.facts {
+            OutputFacts::Drift(DriftOutcome::Checked(report)) => match &report.scope_acquisition {
+                DriftScopeAcquisition::Permitted => DriftCheckEnd::Completed,
+                DriftScopeAcquisition::RefusedToSecondRun { .. } => DriftCheckEnd::ClaimRefused,
+            },
             OutputFacts::CoordinationIdentity(
                 CoordinationIdentityRejection::SessionWorktreeMismatch(_),
             ) => DriftCheckEnd::WorktreeMismatch,
@@ -3535,9 +3540,7 @@ impl OutputEnvelope {
     /// Convert a drift envelope into the commit hook's silent-or-warning behavior.
     pub(crate) fn post_commit_rendering(&self) -> PostCommitRendering {
         let message = self.published_message();
-        if matches!(self.status, OutputStatus::Clear)
-            && matches!(self.maintenance_notice, MaintenanceNotice::Deferred(_))
-        {
+        if matches!(self.status, OutputStatus::Clear) && self.has_deferred_maintenance() {
             return PostCommitRendering::Warning(message);
         }
         match self.status {
@@ -4140,6 +4143,12 @@ impl OutputEnvelope {
     #[cfg(test)]
     pub(crate) const fn verb(&self) -> CommandVerb { self.verb }
 
+    /// Whether a lock deferred the maintenance of a retention ref, so the next reconciliation must
+    /// try it again.
+    pub(crate) const fn has_deferred_maintenance(&self) -> bool {
+        matches!(self.maintenance_notice, MaintenanceNotice::Deferred(_))
+    }
+
     /// Keep maintenance typed until the selected output boundary renders it.
     pub(crate) fn with_retention_maintenance(mut self, maintenance: &RetentionMaintenance) -> Self {
         if matches!(self.maintenance_notice, MaintenanceNotice::None)
@@ -4449,28 +4458,19 @@ impl OutputEnvelope {
         }
     }
 
-    /// Render drift-reported incursions against a reconciliation that follows that drift response.
+    /// Render drift-reported incursions against the reservations of a later reconciliation.
+    ///
+    /// The incursions stay undecided when these reservations have no record of one of them.
     pub(crate) fn post_tool_use_rendering_with_live_incursions(
         &self,
-        live_report: &ReconciliationReport,
+        reservations: &RetainedReservationSet,
     ) -> PostToolUseRendering {
         let OutputFacts::Drift(DriftOutcome::Checked(report)) = &self.payload.facts else {
-            return unverifiable_live_incursion_rendering();
+            return PostToolUseRendering::FeedbackDecidedByLiveIncursionState;
         };
-        let rendering = self.drift_effects_rendering(
-            report,
-            IncursionStatements::DecidedBy(live_report.journal_snapshot.reservations()),
-        );
-        match self.maintenance_notice {
-            MaintenanceNotice::None if self.automatic_release_notices.is_empty() => self
-                .clone()
-                .with_retention_maintenance(&live_report.retention_maintenance)
-                .with_automatic_releases(&live_report.settlements)
-                .with_maintenance_rendering(rendering),
-            MaintenanceNotice::None | MaintenanceNotice::Deferred(_) => {
-                self.with_maintenance_rendering(rendering)
-            },
-        }
+        self.with_maintenance_rendering(
+            self.drift_effects_rendering(report, IncursionStatements::DecidedBy(reservations)),
+        )
     }
 
     /// Render everything a drift response states except its incursions, when the hook cannot read
@@ -4543,7 +4543,9 @@ impl OutputEnvelope {
                                 );
                             },
                             Some(IncursionIncidentStatus::Resolved { .. }) => {},
-                            None => return unverifiable_live_incursion_rendering(),
+                            None => {
+                                return PostToolUseRendering::FeedbackDecidedByLiveIncursionState;
+                            },
                         }
                     },
                     DriftEffect::Widened { added_scopes } => {
@@ -4625,15 +4627,6 @@ impl OutputEnvelope {
         } else {
             post_tool_use_feedback(Vec::new(), messages, &self.payload.alerts)
         }
-    }
-}
-
-fn unverifiable_live_incursion_rendering() -> PostToolUseRendering {
-    let block = presentation::unverifiable_incursion_block();
-    PostToolUseRendering::Feedback {
-        summary: block.summary,
-        detail:  block.detail,
-        effect:  FeedbackEffect::Stop,
     }
 }
 
@@ -6248,6 +6241,7 @@ mod tests {
     use std::path::PathBuf;
 
     use serde_json::Error;
+    use serde_json::Value;
     use serde_json::json;
 
     use super::CommandVerb;
@@ -6256,11 +6250,15 @@ mod tests {
     use super::OutputEnvelope;
     use super::OutputStatus;
     use super::PostCommitRendering;
+    use super::PostToolUseRendering;
+    use super::ReconciledSettlement;
     use super::ReleaseDisposition;
+    use super::RetainedReservationSet;
     use super::SequenceRejectionKind;
     use super::SessionIdentityMappingPublication;
     use crate::config::ConfigError;
     use crate::config::InitializationState;
+    use crate::drift::DriftOutcome;
     use crate::edge::EdgeHold;
     use crate::edge::EdgeOrderingTarget;
     use crate::edge::EdgeReadiness;
@@ -6286,6 +6284,77 @@ mod tests {
         assert_eq!(output.render_text(), expected);
         assert_eq!(serde_json::to_value(output)?["message"], expected);
         Ok(())
+    }
+
+    /// A checked drift response with `results` that states one release of each of two
+    /// reconciliations.
+    fn drift_after_two_releases(
+        results: &Value,
+    ) -> Result<(OutputEnvelope, [ReservationId; 2]), Box<dyn std::error::Error>> {
+        let report = serde_json::from_value(json!({
+            "comparison": "cheap_delta", "widening": {"status": "not_needed"},
+            "results": results, "scope_acquisition": {"status": "permitted"}
+        }))?;
+        let released = [ReservationId::new(), ReservationId::new()];
+        let mut output = OutputEnvelope::drift(DriftOutcome::Checked(Box::new(report)));
+        for reservation_id in released {
+            output = output.with_automatic_releases(&[ReconciledSettlement {
+                reservation_id,
+                disposition: ReleaseDisposition::RetiredOrphan("worktree gone".parse()?),
+            }]);
+        }
+        Ok((output, released))
+    }
+
+    fn assert_states_each_release(
+        rendering: PostToolUseRendering,
+        released: [ReservationId; 2],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let PostToolUseRendering::Feedback { detail, .. } = rendering else {
+            return Err("the hook should state the releases".into());
+        };
+        for reservation_id in released {
+            let notice = format!("Automatically released reservation {reservation_id}:");
+            assert_eq!(detail.matches(&notice).count(), 1, "{detail}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn live_incursions_keep_the_releases_of_both_reconciliations()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (output, released) = drift_after_two_releases(&json!([]))?;
+
+        assert_states_each_release(
+            output.post_tool_use_rendering_with_live_incursions(&RetainedReservationSet::default()),
+            released,
+        )
+    }
+
+    /// The hook then states only what drift recorded, and no later call finds the releases again.
+    #[test]
+    fn an_absent_incident_keeps_the_releases_of_both_reconciliations()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (output, released) = drift_after_two_releases(&json!([{
+            "status": "changed",
+            "reservation_id": ReservationId::new(),
+            "effects": [{
+                "kind": "incursion",
+                "incident_id": REPLAY_RESERVATION_ID,
+                "foreign_reservation_ids": [ReservationId::new()],
+                "paths": ["path-0.rs"],
+                "commits": []
+            }]
+        }]))?;
+
+        assert!(matches!(
+            output.post_tool_use_rendering_with_live_incursions(&RetainedReservationSet::default()),
+            PostToolUseRendering::FeedbackDecidedByLiveIncursionState
+        ));
+        assert_states_each_release(
+            output.post_tool_use_rendering_without_live_incursions(),
+            released,
+        )
     }
 
     #[test]

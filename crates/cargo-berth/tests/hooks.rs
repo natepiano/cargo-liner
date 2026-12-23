@@ -120,6 +120,7 @@ use std::process::Stdio;
 use std::thread;
 use std::time::Duration;
 use std::time::Instant;
+use std::time::SystemTime;
 
 use cargo_berth_test_support::FixtureCommand as Command;
 use pause_pipe::PausePipe;
@@ -2783,6 +2784,23 @@ impl IncursionAfterBash {
         )
     }
 
+    /// Repeat the Bash call until it leaves a quiet note. The first call can state an incursion,
+    /// and the call after it saves the drift fingerprint again. Each of these changes prevents a
+    /// note.
+    fn repeat_until_noted(&self) -> TestResult {
+        for _ in 0..3 {
+            self.report_another_bash_call()?;
+        }
+        assert_eq!(quiet_notes(self.repository.path())?.len(), 1);
+        Ok(())
+    }
+
+    /// The next answer comes from a complete check, which reads the damaged journal.
+    fn assert_checked_again(&self) -> TestResult {
+        damage_journal(self.repository.path())?;
+        assert_unreadable_journal_is_stated(&self.report_another_bash_call()?)
+    }
+
     /// The corpus names the straying reservation, each foreign holder and each incident.
     fn corpus_identifiers(&self) -> Vec<CorpusIdentifier> {
         let mut identifiers = vec![CorpusIdentifier {
@@ -3406,34 +3424,54 @@ impl QuietWorktree {
         Ok(())
     }
 
-    /// Damage the last journal record in place, so that only a check that reads it can fail.
-    ///
-    /// The file keeps its identity and its length, the two facts a quiet note compares.
-    fn damage_journal(&self) -> TestResult {
-        let path = self.repository.path().join(JOURNAL_PATH);
-        let mut journal = fs::read(&path)?;
-        let end = journal
-            .len()
-            .checked_sub(1)
-            .ok_or_else(|| failure("the journal should hold a record"))?;
-        for byte in journal
-            .get_mut(end.saturating_sub(8)..end)
-            .ok_or_else(|| failure("the last journal record should be long enough"))?
-        {
-            *byte = b'x';
-        }
-        File::options()
-            .write(true)
-            .open(&path)?
-            .write_all(&journal)?;
-        Ok(())
-    }
+    fn damage_journal(&self) -> TestResult { damage_journal(self.repository.path()) }
 
     /// The next answer comes from a complete check, which reads the damaged journal.
     fn assert_checked_again(&self) -> TestResult {
         self.damage_journal()?;
         assert_unreadable_journal_is_stated(&self.answer()?)
     }
+}
+
+/// Damage the last journal record in place, so that only a check that reads it can fail.
+///
+/// The file keeps its identity and its length, the two facts a quiet note compares.
+fn damage_journal(repository_root: &Path) -> TestResult {
+    let path = repository_root.join(JOURNAL_PATH);
+    let mut journal = fs::read(&path)?;
+    let end = journal
+        .len()
+        .checked_sub(1)
+        .ok_or_else(|| failure("the journal should hold a record"))?;
+    for byte in journal
+        .get_mut(end.saturating_sub(8)..end)
+        .ok_or_else(|| failure("the last journal record should be long enough"))?
+    {
+        *byte = b'x';
+    }
+    File::options()
+        .write(true)
+        .open(&path)?
+        .write_all(&journal)?;
+    Ok(())
+}
+
+/// Require that `answer` tells the reader nothing new and leaves a note. The next call then gives
+/// the same answer, although the journal cannot be read.
+fn assert_repeats_without_a_journal_read(
+    repository_root: &Path,
+    foreign_files: &[&str],
+    answer: impl Fn() -> TestResult<Output>,
+) -> TestResult {
+    let repeated = answer()?;
+    assert_quiet_post_tool_use(&repeated)?;
+    assert_foreign_files(&repeated, foreign_files)?;
+    damage_journal(repository_root)?;
+
+    let remembered = answer()?;
+
+    assert_quiet_post_tool_use(&remembered)?;
+    assert_foreign_files(&remembered, foreign_files)
 }
 
 fn quiet_notes(repository_root: &Path) -> TestResult<Vec<PathBuf>> {
@@ -3829,7 +3867,7 @@ fn a_change_of_the_git_path_case_ends_the_quiet_note() -> TestResult {
 }
 
 #[test]
-fn a_worktree_mismatch_with_a_foreign_held_file_leaves_no_quiet_note() -> TestResult {
+fn a_worktree_mismatch_with_a_foreign_held_file_stays_quiet_without_a_journal_read() -> TestResult {
     let mismatched = MismatchedWorktree::new()?;
     let repository = &mismatched.worktree.repository;
     let (_foreign_directory, foreign) = add_worktree(repository, "mismatch-foreign")?;
@@ -3842,19 +3880,104 @@ fn a_worktree_mismatch_with_a_foreign_held_file_leaves_no_quiet_note() -> TestRe
     // A holder without work of its own protects nothing.
     fs::write(foreign.join("foreign.rs"), "// holder\n")?;
     fs::write(repository.path().join("foreign.rs"), "// foreign\n")?;
-    fs::remove_file(mismatched.worktree.quiet_note()?)?;
     mismatched.worktree.answer()?;
 
-    let repeated = mismatched.worktree.answer()?;
+    assert_repeats_without_a_journal_read(repository.path(), &["foreign.rs"], || {
+        mismatched.worktree.answer()
+    })
+}
 
-    assert_quiet_post_tool_use(&repeated)?;
-    assert_foreign_files(&repeated, &["foreign.rs"])?;
-    assert_eq!(quiet_notes(repository.path())?, [] as [PathBuf; 0]);
+/// The changed file stays the same, so only the new journal record ends the note.
+#[test]
+fn a_foreign_claim_of_a_changed_file_ends_the_quiet_note() -> TestResult {
+    let incursion = incursion_after_bash(1)?;
+    let (_foreign_directory, foreign) = add_worktree(&incursion.repository, "late-foreign")?;
+    // A holder without work of its own protects nothing.
+    dirty_source(&foreign, "late.rs")?;
+    fs::write(incursion.straying_root.join("late.rs"), "// caller\n")?;
+    incursion.repeat_until_noted()?;
+    // Drift added the file to the caller's reservation, so the other unit must answer the overlap.
+    let claim = run_berth_with_session(
+        &foreign,
+        &[
+            "claim",
+            "file:late.rs",
+            "--after",
+            &incursion.straying_reservation_id,
+            "--overlap-why",
+            "later change",
+            "--why",
+            "foreign edit",
+            "--json",
+        ],
+        HOLDER_SESSION,
+    )?;
+    require_success(&claim, "later foreign claim")?;
+
+    assert_foreign_files(
+        &incursion.report_another_bash_call()?,
+        &["late.rs", "path-0.rs"],
+    )
+}
+
+/// Another run holds the worktree, so each call must ask for the scope again.
+#[test]
+fn a_refused_second_run_leaves_no_quiet_note() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    claim_seed(root)?;
+    fs::write(root.join("new.rs"), "// second run\n")?;
+    let payload = bash_payload(root, "second-run-session");
+    let answer = || spawn_tool_use_with_run(root, &payload, SECOND_RUN, "post-tool-use");
+    let refused = answer()?;
+    assert_eq!(post_tool_use_stop_verdict(&refused)?, Value::Bool(true));
+    assert!(
+        String::from_utf8_lossy(&refused.stdout).contains("cannot acquire work here"),
+        "{refused:?}"
+    );
+
+    for _ in 0..2 {
+        assert_quiet_post_tool_use(&answer()?)?;
+        assert_eq!(quiet_notes(root)?, [] as [PathBuf; 0]);
+    }
+    Ok(())
+}
+
+/// The next reconciliation must try the repair of the retention ref again.
+#[test]
+fn a_deferred_maintenance_leaves_no_quiet_note() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let (_holder_directory, holder) = add_worktree(&repository, "deferred-holder")?;
+    checkpoint_phase(&holder, &["check", "file:finished.rs", "--json"])?;
+    let retention_ref = fs::read_dir(repository.path().join(".git/refs/cargo-berth/reservations"))?
+        .next()
+        .ok_or_else(|| failure("the checkpoint should have a retention ref"))??
+        .path();
+    fs::remove_file(&retention_ref)?;
+    let lock = retention_ref.with_extension("lock");
+    // The age of a lock from the future is not known, so each notice has the same text.
+    File::create(&lock)?.set_modified(SystemTime::now() + Duration::from_hours(1))?;
+    let payload = bash_payload(&holder, "director.phase-1");
+    let stated = run_post_tool_use(&holder, &payload)?;
+    assert!(
+        String::from_utf8_lossy(&stated.stdout).contains("Retention-ref maintenance deferred:"),
+        "{stated:?}"
+    );
+
+    for _ in 0..2 {
+        assert_quiet_post_tool_use(&run_post_tool_use(&holder, &payload)?)?;
+        assert_eq!(quiet_notes(repository.path())?, [] as [PathBuf; 0]);
+    }
+
+    fs::remove_file(&lock)?;
+    assert_quiet_post_tool_use(&run_post_tool_use(&holder, &payload)?)?;
+    assert!(retention_ref.exists());
+    assert_eq!(quiet_notes(repository.path())?.len(), 1);
     Ok(())
 }
 
 #[test]
-fn a_repeated_alert_leaves_no_quiet_note() -> TestResult {
+fn a_repeated_alert_stays_quiet_without_a_journal_read() -> TestResult {
     let repository = CONFIGURED_REPOSITORY.instantiate();
     let worktrees = TempDir::new()?;
     let (holder, reservation_id) = observed_merge_holder(&repository, worktrees.path())?;
@@ -3863,39 +3986,98 @@ fn a_repeated_alert_leaves_no_quiet_note() -> TestResult {
     let stated = run_post_tool_use(&holder, &payload)?;
     hook_feedback(&stated, HookResponseEvent::PostToolUse, "standing alert")?;
 
-    let repeated = run_post_tool_use(&holder, &payload)?;
-
-    assert_quiet_post_tool_use(&repeated)?;
-    assert_foreign_files(&repeated, &[])?;
-    assert_eq!(quiet_notes(repository.path())?, [] as [PathBuf; 0]);
-    Ok(())
+    assert_repeats_without_a_journal_read(repository.path(), &[], || {
+        run_post_tool_use(&holder, &payload)
+    })
 }
 
-/// The committed incursion leaves no dirty file, so only the standing stop prevents the note.
+/// A subagent has its own context, so the note of the main agent does not hide the stop from it.
 #[test]
-fn a_repeated_stop_leaves_no_quiet_note() -> TestResult {
+fn a_repeated_stop_stays_quiet_without_a_journal_read() -> TestResult {
     let incursion = incursion_after_bash(1)?;
     commit_foreign_write(&incursion, "commit the foreign write")?;
-    for _ in 0..2 {
-        incursion.report_another_bash_call()?;
-    }
-    for note in quiet_notes(incursion.repository.path())? {
-        fs::remove_file(note)?;
-    }
-
-    let repeated = incursion.report_another_bash_call()?;
-
-    assert_quiet_post_tool_use(&repeated)?;
-    assert_foreign_files(&repeated, &[])?;
-    assert_eq!(
-        quiet_notes(incursion.repository.path())?,
-        [] as [PathBuf; 0]
-    );
+    incursion.repeat_until_noted()?;
     let mut subagent = bash_payload(&incursion.straying_root, INCURSION_SESSION);
     subagent["agent_id"] = Value::String("repeated-stop-subagent".to_owned());
     let standing = run_post_tool_use(&incursion.straying_root, &subagent)?;
     assert_eq!(post_tool_use_stop_verdict(&standing)?, Value::Bool(true));
-    Ok(())
+    incursion.repeat_until_noted()?;
+
+    assert_repeats_without_a_journal_read(incursion.repository.path(), &[], || {
+        incursion.report_another_bash_call()
+    })
+}
+
+#[test]
+fn a_stated_open_incursion_stays_quiet_without_a_journal_read() -> TestResult {
+    let incursion = incursion_after_bash(1)?;
+    assert_states_an_incursion(&incursion.output)?;
+    incursion.repeat_until_noted()?;
+
+    assert_repeats_without_a_journal_read(incursion.repository.path(), &["path-0.rs"], || {
+        incursion.report_another_bash_call()
+    })
+}
+
+#[test]
+fn a_resolved_incursion_ends_the_quiet_note() -> TestResult {
+    let incursion = incursion_after_bash(1)?;
+    incursion.repeat_until_noted()?;
+    let resolved = run_berth_with_session(
+        &incursion.straying_root,
+        &[
+            "resolve",
+            &incursion.straying_reservation_id,
+            "--every-incursion",
+            "--json",
+        ],
+        INCURSION_SESSION,
+    )?;
+    require_success(&resolved, "bulk incursion answer")?;
+
+    incursion.assert_checked_again()
+}
+
+#[test]
+fn a_release_by_the_other_unit_ends_the_quiet_note() -> TestResult {
+    let incursion = incursion_after_bash(1)?;
+    incursion.repeat_until_noted()?;
+    let incident = incursion
+        .incidents
+        .first()
+        .ok_or_else(|| failure("the Bash call should enter one reservation"))?;
+    let holder = incursion
+        .repository
+        .path()
+        .join(".git/fixture-worktrees/holder-0");
+    fs::remove_file(holder.join("path-0.rs"))?;
+    let released = run_berth_with_session(
+        &holder,
+        &["release", &incident.foreign_reservation_id, "--json"],
+        "incursion-holder-0",
+    )?;
+    require_success(&released, "release by the other unit")?;
+
+    incursion.assert_checked_again()
+}
+
+#[test]
+fn a_new_incident_ends_the_quiet_note() -> TestResult {
+    let incursion = incursion_after_bash(1)?;
+    let (_second_directory, second) = add_worktree(&incursion.repository, "second-holder")?;
+    dirty_source(&second, "second.rs")?;
+    claim_path(&second, "second.rs", HOLDER_SESSION)?;
+    incursion.repeat_until_noted()?;
+    fs::write(incursion.straying_root.join("second.rs"), "// entered\n")?;
+
+    let stated = incursion.report_another_bash_call()?;
+
+    assert_states_an_incursion(&stated)?;
+    assert!(
+        String::from_utf8_lossy(&stated.stdout).contains("second.rs"),
+        "{stated:?}"
+    );
+    assert_foreign_files(&stated, &["path-0.rs", "second.rs"])
 }
 
 #[test]
@@ -9943,6 +10125,49 @@ fn answer_with_a_stopped_incursion_check(own_files: &[&str]) -> TestResult<Outpu
     Ok(answer)
 }
 
+/// The load of the incursion check waits for the rebuild lock. The journal is damaged during that
+/// wait, so only this check fails.
+#[test]
+fn a_bash_call_states_a_widening_and_a_stop_after_a_failed_incursion_check() -> TestResult {
+    let state = UnsavedState::new()?;
+    let root = state.repository.path();
+    let (_worktrees, hook, rebuild) =
+        state.start_stray_call(berth_command(BERTH_EXECUTABLE), &["free.rs"])?;
+    wait_for_recorded_drift(root)?;
+    let journal_path = root.join(JOURNAL_PATH);
+    let journal = fs::read(&journal_path)?;
+    damage_journal(root)?;
+    drop(rebuild);
+    let failed = hook.wait_with_output()?;
+
+    assert_eq!(post_tool_use_stop_verdict(&failed)?, Value::Bool(true));
+    let text = String::from_utf8_lossy(&failed.stdout);
+    assert!(text.contains("cargo-berth added free.rs"), "{failed:?}");
+    assert!(
+        text.contains("could not verify the live incursion state"),
+        "{failed:?}"
+    );
+    assert!(!text.contains(INCURSION_STATEMENT), "{failed:?}");
+    assert_eq!(quiet_notes(root)?, [] as [PathBuf; 0]);
+
+    fs::write(&journal_path, journal)?;
+    assert_states_an_incursion(&run_post_tool_use(root, &state.payload)?)
+}
+
+/// Wait until drift recorded the incursion and the widening of a stray call.
+fn wait_for_recorded_drift(repository_root: &Path) -> TestResult {
+    let deadline = Instant::now() + PAUSED_GIT_TIMEOUT;
+    while Instant::now() < deadline {
+        if operation_count(repository_root, "incursion")? > 0
+            && operation_count(repository_root, "widen")? > 0
+        {
+            return Ok(());
+        }
+        thread::sleep(POLL_INTERVAL);
+    }
+    Err(failure("drift should record the stray call"))
+}
+
 /// Require that a Bash hook stops the run and states an incursion.
 fn assert_states_an_incursion(output: &Output) -> TestResult {
     assert_eq!(post_tool_use_stop_verdict(output)?, Value::Bool(true));
@@ -9960,10 +10185,7 @@ fn a_bash_call_that_recorded_an_incursion_waits_for_the_state() -> TestResult {
     let root = state.repository.path();
     let (_worktrees, hook, rebuild) =
         state.start_stray_call(berth_command(BERTH_EXECUTABLE), &["free.rs"])?;
-    let deadline = Instant::now() + PAUSED_GIT_TIMEOUT;
-    while operation_count(root, "incursion")? == 0 && Instant::now() < deadline {
-        thread::sleep(POLL_INTERVAL);
-    }
+    wait_for_recorded_drift(root)?;
 
     drop(rebuild);
     let stated = hook.wait_with_output()?;
