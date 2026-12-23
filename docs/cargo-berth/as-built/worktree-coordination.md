@@ -101,6 +101,7 @@ The locked drift classification uses the pre-lock set only at the same `ReplayPo
 The pre-lock path classification and the commit names of an incursion always come from the pre-lock set.
 The board derives `IntegrationConstraintProjection` from the snapshot. The merge gate calculates it from its own replay. If a Git fact for it is absent, only these two stop.
 A first-touch claim opens its own ledger. `Ledger::discard_retained_replay` frees the retained replay before that claim.
+When drift reports an incursion, the Bash hook calls `reconcile_for_incursion_alert`. It opens the ledger with `Ledger::open_for_drift` again, so it loads the small state and ends merged runs. The hook states an incident only while its `IncursionIncidentStatus` is `Outstanding`. The next board read reports recovered bypass markers and checks stale scopes.
 
 `Ledger::read_validated_journal` calls `prepare_journal` without the mutation lock.
 Both paths use `ReplayCheckpoint::replay_journal`.
@@ -306,7 +307,7 @@ If that name contains `..`, `WorktreeRelativeEditName` returns `NamesNoWorktreeF
 The hook refuses an `Unresolved` target.
 
 **`hook post-tool-use`** reports a completed Bash call and exits with code 0.
-It runs drift and reads the live incursion board when the answer needs that evidence.
+It runs drift. When drift reports an incursion it reconciles again and states each incident that is still outstanding.
 Each foreground call that the hook checks returns one JSON object with `continue` true.
 If the hook needs a lock that another process holds, it exits with code 0 and prints nothing. If the last store of the saved state failed, it states that. After its first journal record, it waits at most 20 seconds for the lock. Then it states what drift recorded, and that the check did not finish. The next Bash call checks again.
 The Codex shell hook reads `hookSpecificOutput.berth.stop` to decide whether to stop the run.
@@ -343,7 +344,7 @@ A configured repository without a ledger directory has an empty list.
 The hook omits the key without a configuration or when a Git comparison fails.
 The hook omits the key when it cannot check the state, including during a Git operation or a ledger lock timeout.
 If a later step fails, the hook keeps the list from the completed check.
-If a busy lock stops the board read after drift, the hook states each other result of drift, for example claims, widenings, releases, refusals, collisions and alerts. The next Bash call states the incursions. If drift found only incursions or nothing, the hook prints nothing.
+If a busy lock of the saved state stops the check of the current incursions after drift, the hook states each other result of drift, for example claims, widenings, releases, refusals, collisions and alerts. The next Bash call states the incursions. If drift found only incursions or nothing, the hook prints nothing. If the mutation lock or a Git read stops this check, the hook states only that it could not verify the incursions.
 
 SessionStart removes the main agent's record for that session. It removes told records and quiet notes older than 24 hours.
 

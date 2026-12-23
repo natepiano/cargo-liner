@@ -3,9 +3,9 @@
 //! A foreground Bash call has already completed by the time this event fires;
 //! a background launch has no completed write to observe. Every
 //! answer is notification or stop feedback rather than a permission gate. The
-//! engine performs the drift comparison, reads the live incursion board when the
-//! drift answer depends on it, and publishes one response object; the harness is
-//! never asked to run a second command to complete an answer.
+//! engine performs the drift comparison, reads the current state of the incursions
+//! when the drift answer depends on it, and publishes one response object; the
+//! harness is never asked to run a second command to complete an answer.
 
 use std::ffi::OsString;
 use std::io::Read;
@@ -27,7 +27,7 @@ use super::process_binding::HookWorkingDirectoryUnavailable;
 use super::quiet_answer::ObservedState;
 use super::told_record::HookReader;
 use super::told_record::UntoldDetail;
-use crate::cli::CliOutputFormat;
+use crate::config::Enrollment;
 use crate::coordination_identity::RecoveryCommandLine;
 use crate::drift;
 use crate::drift::DriftComparisonChoice;
@@ -35,7 +35,6 @@ use crate::drift::DriftRequest;
 use crate::drift::DriftReservationSelection;
 use crate::drift::ForeignHeldFiles;
 use crate::drift::PostCommitWideningSelection;
-use crate::exit::BerthExit;
 use crate::ledger;
 use crate::ledger::Ledger;
 use crate::ledger::LedgerError;
@@ -48,9 +47,9 @@ use crate::output::FeedbackEffect;
 use crate::output::OutputEnvelope;
 use crate::output::PostToolUseRendering;
 use crate::presentation;
-use crate::verb::board;
-use crate::verb::board::BoardDisplayOutcome;
-use crate::verb::board::BoardOutputSelection;
+use crate::reconcile;
+use crate::reconcile::ReconciliationReport;
+use crate::session;
 
 const HOOK_EVENT_NAME: &str = "PostToolUse";
 const INVALID_PAYLOAD_SUMMARY: &str = "cargo-berth rejected an invalid PostToolUse payload.";
@@ -133,11 +132,12 @@ enum PostToolUseAnswer {
     },
 }
 
-/// Whether a board read could establish the current state of the reported incursions.
+/// Whether a reconciliation after drift could establish the current state of the reported
+/// incursions.
 enum LiveIncursionState {
-    /// This board response states which incidents are still outstanding.
-    Read(Box<OutputEnvelope>),
-    /// No current board read could confirm whether the reported incursions still stand.
+    /// The reservations of this report state which incidents are still outstanding.
+    Read(Box<ReconciliationReport>),
+    /// The reconciliation failed, so nothing confirms whether the reported incursions still stand.
     Unverifiable,
 }
 
@@ -226,13 +226,13 @@ impl ObservedBashCall {
         };
         let output = drift::execute(request, &drift_recovery(), foreign_held_files);
         let stated = answer_for(&output);
-        // A load of drift or of the board stopped. A stopped load looks like an unreadable ledger,
-        // so do not state it. If drift completed, state what it recorded now, because the next
-        // call does not find it again. That call sees these files again and reads the board for
-        // their incursions.
+        // A load of drift or of the incursion check stopped. A stopped load looks like an
+        // unreadable ledger, so do not state it. If drift completed, state what it recorded now,
+        // because the next call does not find it again. That call sees these files again and
+        // states their incursions.
         if Ledger::has_stopped_hook() {
             discard_current_baseline();
-            let rendering = output.post_tool_use_rendering_without_live_board();
+            let rendering = output.post_tool_use_rendering_without_live_incursions();
             return Ok(PostToolUseAnswer::from_rendering(rendering)
                 .told_once_to(&reader)
                 .after_stop());
@@ -284,11 +284,11 @@ impl PostToolUseObservationError {
 }
 
 impl PostToolUseAnswer {
-    /// State one engine rendering, treating an unresolved live-board decision as unverifiable.
+    /// State one engine rendering, treating an unresolved incursion decision as unverifiable.
     ///
-    /// A rendering taken against a live board has already decided what the response
-    /// carries, so a second live-board request cannot be satisfied and is exactly the
-    /// case the unverifiable notice describes.
+    /// A rendering taken against the current incursions has already decided what the response
+    /// carries, so a second request for them cannot be satisfied and is exactly the case the
+    /// unverifiable notice describes.
     fn from_rendering(rendering: PostToolUseRendering) -> Self {
         match rendering {
             PostToolUseRendering::NoFeedback => Self::Silent,
@@ -465,7 +465,7 @@ fn discard_current_baseline() {
     }
 }
 
-/// Decide what the response carries, reading the live board only when drift needs it.
+/// Decide what the response carries, reading the current incursions only when drift needs them.
 fn answer_for(drift_output_envelope: &OutputEnvelope) -> PostToolUseAnswer {
     match drift_output_envelope.post_tool_use_rendering() {
         PostToolUseRendering::NoFeedback => PostToolUseAnswer::Silent,
@@ -479,28 +479,23 @@ fn answer_for(drift_output_envelope: &OutputEnvelope) -> PostToolUseAnswer {
             effect,
         },
         PostToolUseRendering::FeedbackDecidedByLiveIncursionState => match live_incursion_state() {
-            LiveIncursionState::Read(board_envelope) => PostToolUseAnswer::from_rendering(
-                drift_output_envelope.post_tool_use_rendering_with_live_board(&board_envelope),
+            LiveIncursionState::Read(live_report) => PostToolUseAnswer::from_rendering(
+                drift_output_envelope.post_tool_use_rendering_with_live_incursions(&live_report),
             ),
             LiveIncursionState::Unverifiable => PostToolUseAnswer::unverifiable(),
         },
     }
 }
 
-/// Read the board this process must consult before it can state incursion feedback.
+/// Reconcile again before the hook states an incursion, because an answer can resolve the incident
+/// after drift recorded it.
 fn live_incursion_state() -> LiveIncursionState {
-    let board_output_envelope =
-        match board::execute(BoardOutputSelection::CompleteBoard, CliOutputFormat::Json) {
-            BoardDisplayOutcome::HeadlessResponse(board_envelope)
-            | BoardDisplayOutcome::TerminalDidNotOpen(board_envelope)
-            | BoardDisplayOutcome::TerminalFailedAfterOpening(board_envelope)
-            | BoardDisplayOutcome::FactsUnavailable(board_envelope) => board_envelope,
-            BoardDisplayOutcome::TerminalRestored => return LiveIncursionState::Unverifiable,
-        };
-    if matches!(board_output_envelope.exit_code(), BerthExit::Clear) {
-        LiveIncursionState::Read(Box::new(board_output_envelope))
-    } else {
-        LiveIncursionState::Unverifiable
+    let Ok(directory) = session::command_directory() else {
+        return LiveIncursionState::Unverifiable;
+    };
+    match reconcile::reconcile_for_incursion_alert(&directory) {
+        Ok(Enrollment::Enrolled(report)) => LiveIncursionState::Read(Box::new(report)),
+        Ok(Enrollment::Unconfigured { .. }) | Err(_) => LiveIncursionState::Unverifiable,
     }
 }
 
