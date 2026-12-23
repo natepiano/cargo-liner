@@ -8,6 +8,7 @@ use std::ops::Range;
 use std::path::Component;
 use std::path::Path;
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::Duration;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
@@ -244,7 +245,7 @@ const SHA256_OBJECT_ID_CHARACTERS: usize = 64;
 /// A full lowercase hexadecimal git object identifier in either object format.
 #[derive(Clone, Debug, Eq, Hash, JsonSchema, PartialEq)]
 #[schemars(transparent)]
-pub(crate) struct GitObjectId(#[schemars(length(min = 1))] String);
+pub(crate) struct GitObjectId(#[schemars(with = "String", length(min = 1))] Arc<str>);
 
 impl Display for GitObjectId {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result { formatter.write_str(&self.0) }
@@ -261,7 +262,7 @@ impl FromStr for GitObjectId {
             .bytes()
             .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
         {
-            Ok(Self(value.to_owned()))
+            Ok(Self(value.into()))
         } else {
             Err(InvalidGitObjectId(value.to_owned()))
         }

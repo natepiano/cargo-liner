@@ -208,11 +208,11 @@ impl ObservedBashCall {
         Ledger::limit_bash_hook_waits();
         // The note names the program and the journal, so it stands without a usable saved state.
         let observed_state = ObservedState::read(&reader);
-        if observed_state
+        if let Some(files) = observed_state
             .as_ref()
-            .is_some_and(ObservedState::has_quiet_answer)
+            .and_then(ObservedState::quiet_answer)
         {
-            *foreign_held_files = ForeignHeldFiles::Unclaimed;
+            *foreign_held_files = ForeignHeldFiles::Checked(files);
             return Ok(PostToolUseAnswer::Silent);
         }
         if matches!(prepare_ledger(), HookPreparation::Stopped) {
@@ -224,21 +224,35 @@ impl ObservedBashCall {
                 widening: PostCommitWideningSelection::SoleRunCandidate,
             },
         };
-        let output = drift::execute(request, &drift_recovery(), foreign_held_files);
-        let stated = answer_for(&output);
+        let (output, rendering) = answer_for(drift::execute(
+            request,
+            &drift_recovery(),
+            foreign_held_files,
+        ));
         // A load of drift or of the incursion check stopped. A stopped load looks like an
         // unreadable ledger, so do not state it. If drift completed, state what it recorded now,
         // because the next call does not find it again. That call sees these files again and
         // states their incursions.
         if Ledger::has_stopped_hook() {
             discard_current_baseline();
-            let rendering = output.post_tool_use_rendering_without_live_incursions();
-            return Ok(PostToolUseAnswer::from_rendering(rendering)
+            return Ok(PostToolUseAnswer::recorded_by(&output)
                 .told_once_to(&reader)
                 .after_stop());
         }
+        // The next call must see these files again, so that it states their incursions.
+        if matches!(
+            rendering,
+            PostToolUseRendering::FeedbackDecidedByLiveIncursionState
+        ) {
+            discard_current_baseline();
+            return Ok(PostToolUseAnswer::recorded_by(&output)
+                .told_once_to(&reader)
+                .with_unverified_incursions());
+        }
+        let stated = PostToolUseAnswer::from_rendering(rendering);
         let drift_check_end = output.drift_check_end();
-        let repeats = stated.repeats_after(drift_check_end);
+        // The next reconciliation must try the deferred maintenance again.
+        let repeats = !output.has_deferred_maintenance() && stated.repeats_after(drift_check_end);
         let answer = stated.told_once_to(&reader);
         // Drift appended a record, and then another process held the mutation lock.
         if matches!(drift_check_end, DriftCheckEnd::NotCompleted)
@@ -249,10 +263,10 @@ impl ObservedBashCall {
         }
         if repeats
             && matches!(answer, PostToolUseAnswer::Silent)
-            && matches!(foreign_held_files, ForeignHeldFiles::Unclaimed)
+            && let Some(files) = foreign_held_files.checked_files()
             && let Some(observed_state) = observed_state
         {
-            observed_state.remember_quiet_answer();
+            observed_state.remember_quiet_answer(files);
         }
         Ok(answer)
     }
@@ -284,11 +298,11 @@ impl PostToolUseObservationError {
 }
 
 impl PostToolUseAnswer {
-    /// State one engine rendering, treating an unresolved incursion decision as unverifiable.
+    /// State one engine rendering.
     ///
-    /// A rendering taken against the current incursions has already decided what the response
-    /// carries, so a second request for them cannot be satisfied and is exactly the case the
-    /// unverifiable notice describes.
+    /// The arm for undecided incursions is only a safe default. [`ObservedBashCall::answer`]
+    /// handles that rendering before it calls this function, and [`Self::recorded_by`] never gives
+    /// it.
     fn from_rendering(rendering: PostToolUseRendering) -> Self {
         match rendering {
             PostToolUseRendering::NoFeedback => Self::Silent,
@@ -301,8 +315,15 @@ impl PostToolUseAnswer {
                 detail,
                 effect,
             },
-            PostToolUseRendering::FeedbackDecidedByLiveIncursionState => Self::unverifiable(),
+            PostToolUseRendering::FeedbackDecidedByLiveIncursionState => {
+                Self::Silent.with_unverified_incursions()
+            },
         }
+    }
+
+    /// State what drift recorded, without the incursions.
+    fn recorded_by(output: &OutputEnvelope) -> Self {
+        Self::from_rendering(output.post_tool_use_rendering_without_live_incursions())
     }
 
     /// The answer of a hook that stopped at a lock, where `self` is what it can state.
@@ -345,32 +366,43 @@ impl PostToolUseAnswer {
         }
     }
 
-    fn unverifiable() -> Self {
+    /// Add the stop for incursions whose current state the hook could not read.
+    ///
+    /// Add it after [`Self::told_once_to`], so that each call that cannot read the state stops the
+    /// run again.
+    fn with_unverified_incursions(self) -> Self {
         let block = presentation::unverifiable_incursion_block();
+        let detail = match self {
+            Self::Stated { detail, .. } => format!("{detail}\n{}", block.detail),
+            Self::Silent | Self::Unchecked => block.detail,
+        };
         Self::Stated {
             summary: block.summary,
-            detail:  block.detail,
-            effect:  FeedbackEffect::Stop,
+            detail,
+            effect: FeedbackEffect::Stop,
         }
     }
 
     /// Whether a new check of the same state would state the same answer again.
     ///
-    /// A silent [`DriftCheckEnd::Completed`] repeats. A [`DriftCheckEnd::WorktreeMismatch`]
+    /// Each answer of a [`DriftCheckEnd::Completed`] repeats, also a stop or an alert. An alert
+    /// about unreadable Git data can end without a journal record: the repair of a ref changes the
+    /// digest of the note, and the age limit of the note ends each other case. The caller excludes
+    /// deferred maintenance. The notice of a [`DriftCheckEnd::WorktreeMismatch`]
     /// also repeats, because the complete check fails in the same way and protects nothing. Every
-    /// other failure can end by itself, and a stop or an alert must not become quiet.
+    /// other failure can end by itself, and a refused claim must be asked for again.
     const fn repeats_after(&self, drift_check_end: DriftCheckEnd) -> bool {
-        matches!(
-            (drift_check_end, self),
-            (DriftCheckEnd::Completed, Self::Silent)
-                | (
-                    DriftCheckEnd::WorktreeMismatch,
-                    Self::Stated {
-                        effect: FeedbackEffect::Notice,
-                        ..
-                    },
-                )
-        )
+        match drift_check_end {
+            DriftCheckEnd::Completed => true,
+            DriftCheckEnd::WorktreeMismatch => matches!(
+                self,
+                Self::Stated {
+                    effect: FeedbackEffect::Notice,
+                    ..
+                }
+            ),
+            DriftCheckEnd::ClaimRefused | DriftCheckEnd::NotCompleted => false,
+        }
     }
 
     /// Keep only the lines `reader` has not been told, and nothing when every line was told.
@@ -466,25 +498,27 @@ fn discard_current_baseline() {
 }
 
 /// Decide what the response carries, reading the current incursions only when drift needs them.
-fn answer_for(drift_output_envelope: &OutputEnvelope) -> PostToolUseAnswer {
-    match drift_output_envelope.post_tool_use_rendering() {
-        PostToolUseRendering::NoFeedback => PostToolUseAnswer::Silent,
-        PostToolUseRendering::Feedback {
-            summary,
-            detail,
-            effect,
-        } => PostToolUseAnswer::Stated {
-            summary,
-            detail,
-            effect,
-        },
-        PostToolUseRendering::FeedbackDecidedByLiveIncursionState => match live_incursion_state() {
-            LiveIncursionState::Read(live_report) => PostToolUseAnswer::from_rendering(
-                drift_output_envelope.post_tool_use_rendering_with_live_incursions(&live_report),
-            ),
-            LiveIncursionState::Unverifiable => PostToolUseAnswer::unverifiable(),
-        },
+///
+/// The incursions stay undecided when nothing confirms their current state. The returned output
+/// also holds the notices of the second reconciliation, because no later call finds its releases
+/// again.
+fn answer_for(output: OutputEnvelope) -> (OutputEnvelope, PostToolUseRendering) {
+    let rendering = output.post_tool_use_rendering();
+    if !matches!(
+        rendering,
+        PostToolUseRendering::FeedbackDecidedByLiveIncursionState
+    ) {
+        return (output, rendering);
     }
+    let LiveIncursionState::Read(live_report) = live_incursion_state() else {
+        return (output, rendering);
+    };
+    let output = output
+        .with_retention_maintenance(&live_report.retention_maintenance)
+        .with_automatic_releases(&live_report.settlements);
+    let rendering = output
+        .post_tool_use_rendering_with_live_incursions(live_report.journal_snapshot.reservations());
+    (output, rendering)
 }
 
 /// Reconcile again before the hook states an incursion, because an answer can resolve the incident
@@ -518,7 +552,6 @@ mod tests {
 
     use super::BashLaunch;
     use super::ObservedBashCall;
-    use super::PostToolUseAnswer;
     use super::PostToolUseObservationError;
     use crate::drift::DriftNotCheckedReason;
     use crate::drift::DriftOutcome;
@@ -527,6 +560,7 @@ mod tests {
     use crate::output::CommandVerb;
     use crate::output::DriftCheckEnd;
     use crate::output::OutputEnvelope;
+    use crate::output::PostToolUseRendering;
     use crate::session::HarnessSessionId;
 
     #[test]
@@ -535,10 +569,9 @@ mod tests {
             not_checked: DriftNotCheckedReason::GitOperationInProgress,
         });
 
-        assert!(matches!(
-            super::answer_for(&output),
-            PostToolUseAnswer::Silent
-        ));
+        let (output, rendering) = super::answer_for(output);
+
+        assert!(matches!(rendering, PostToolUseRendering::NoFeedback));
         assert_eq!(output.drift_check_end(), DriftCheckEnd::NotCompleted);
     }
 

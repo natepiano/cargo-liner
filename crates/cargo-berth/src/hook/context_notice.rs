@@ -65,11 +65,7 @@ impl<'notice> BerthVerdict<'notice> {
     fn new(effect: FeedbackEffect, foreign_held_files: &'notice ForeignHeldFiles) -> Self {
         Self {
             stop:               matches!(effect, FeedbackEffect::Stop),
-            foreign_held_files: match foreign_held_files {
-                ForeignHeldFiles::Unavailable => None,
-                ForeignHeldFiles::Unclaimed => Some(&[]),
-                ForeignHeldFiles::Checked(paths) => Some(paths),
-            },
+            foreign_held_files: foreign_held_files.checked_files(),
         }
     }
 }

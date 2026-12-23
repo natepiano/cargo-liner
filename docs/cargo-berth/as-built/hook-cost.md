@@ -106,9 +106,12 @@ The pre-edit `cargo-berth check` is described in [check-under-load.md](check-und
 
 ### One ancestor set per tip, one repository open per worker
 
-`crates/cargo-berth/src/git/reachability.rs`, on `CommitAncestryGraph { ancestors_by_tip: Mutex<HashMap<GitObjectId, Arc<HashSet<GitObjectId>>>>, parents_by_commit }`:
+`crates/cargo-berth/src/git/reachability.rs`, on `CommitAncestryGraph { ancestors_by_tip: Mutex<HashMap<GitObjectId, Arc<AncestorSet>>>, commit_numbers: OnceLock<Arc<CommitNumbers>>, parents_by_commit }`:
 
-- `fn ancestors_including(&self, tip) -> Arc<HashSet<GitObjectId>>` returns the tip's ancestor set from `ancestors_by_tip`. It calls `compute_ancestors` only for a tip it has not seen. Each distinct tip therefore costs one ancestor set for the life of the graph.
+- `CommitNumbers` gives one number to each commit that the parent links name. The graph makes it one time, for the first ancestor set.
+- `AncestorSet` holds one bit for each commit of the graph, and no commit id. A tip that the graph does not name has no number. The set then holds only that tip, in `unnumbered_tip`.
+- `GitObjectId` holds an `Arc<str>`, so a copy of an id shares its text.
+- `fn ancestors_including(&self, tip) -> Arc<AncestorSet>` returns the tip's ancestor set from `ancestors_by_tip`. It calls `compute_ancestors` only for a tip it has not seen. Each distinct tip therefore costs one ancestor set for the life of the graph.
 - One graph belongs to one request. Reachability (`descendant_commits`: is the predecessor in the successor's ancestor set?), first-parent exclusion (`first_parent_commits_after`) and merge contributions (`target_merge_contributions`) all read the same sets.
 
 `crates/cargo-berth/src/git/read.rs`:

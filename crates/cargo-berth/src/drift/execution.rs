@@ -134,6 +134,17 @@ pub(crate) enum ForeignHeldFiles {
     Checked(Vec<ReservationScopePath>),
 }
 
+impl ForeignHeldFiles {
+    /// The dirty paths that other units protect, when the hook could establish them.
+    pub(crate) fn checked_files(&self) -> Option<&[ReservationScopePath]> {
+        match self {
+            Self::Unavailable => None,
+            Self::Unclaimed => Some(&[]),
+            Self::Checked(paths) => Some(paths),
+        }
+    }
+}
+
 /// Keep the dirty paths for `check_bash_files` until `ReconciledJournalSnapshot` supplies the
 /// current protection.
 #[derive(Default)]

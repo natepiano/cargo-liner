@@ -281,8 +281,138 @@ impl PhaseStartTargetFirstParentHistories {
 /// The parent links needed to compare multiple worktree histories with one revision walk.
 #[derive(Default)]
 struct CommitAncestryGraph {
-    ancestors_by_tip:  Mutex<HashMap<GitObjectId, Arc<HashSet<GitObjectId>>>>,
+    ancestors_by_tip:  Mutex<HashMap<GitObjectId, Arc<AncestorSet>>>,
+    commit_numbers:    OnceLock<Arc<CommitNumbers>>,
     parents_by_commit: HashMap<GitObjectId, Vec<GitObjectId>>,
+}
+
+/// The number of commits that one word of an [`AncestorSet`] holds.
+const COMMITS_PER_WORD: usize = 64;
+
+/// One number for each commit that the parent links of a [`CommitAncestryGraph`] name.
+///
+/// A parent can have no links of its own, as at the edge of a shallow history. It also has a
+/// number, because it is an ancestor of its child.
+struct CommitNumbers {
+    by_commit: HashMap<GitObjectId, usize>,
+    commits:   Vec<GitObjectId>,
+    parents:   Vec<Vec<usize>>,
+}
+
+impl CommitNumbers {
+    fn new(parents_by_commit: &HashMap<GitObjectId, Vec<GitObjectId>>) -> Self {
+        let mut by_commit = HashMap::with_capacity(parents_by_commit.len());
+        let mut commits = Vec::with_capacity(parents_by_commit.len());
+        for commit in parents_by_commit
+            .iter()
+            .flat_map(|(commit, parents)| std::iter::once(commit).chain(parents))
+        {
+            by_commit.entry(commit.clone()).or_insert_with(|| {
+                commits.push(commit.clone());
+                commits.len() - 1
+            });
+        }
+        let parents = commits
+            .iter()
+            .map(|commit| {
+                parents_by_commit
+                    .get(commit)
+                    .into_iter()
+                    .flatten()
+                    .map(|parent| by_commit[parent])
+                    .collect()
+            })
+            .collect();
+        Self {
+            by_commit,
+            commits,
+            parents,
+        }
+    }
+}
+
+/// One tip and all its ancestors, with one bit for each commit of the graph.
+///
+/// A graph keeps one set for each tip that a caller compares. A repository can have hundreds of
+/// worktrees and thousands of commits, so a set must not hold the commit ids.
+struct AncestorSet {
+    commit_numbers: Arc<CommitNumbers>,
+    words:          Vec<u64>,
+    /// The tip, when the graph does not name it. The set then has no other commit.
+    unnumbered_tip: Option<GitObjectId>,
+}
+
+impl AncestorSet {
+    fn new(commit_numbers: &Arc<CommitNumbers>) -> Self {
+        Self {
+            commit_numbers: Arc::clone(commit_numbers),
+            words:          vec![0; commit_numbers.commits.len().div_ceil(COMMITS_PER_WORD)],
+            unnumbered_tip: None,
+        }
+    }
+
+    /// Add the commit with this number. Return `false` if the set has it.
+    fn insert(&mut self, number: usize) -> bool {
+        let word = &mut self.words[number / COMMITS_PER_WORD];
+        let bit = 1_u64 << (number % COMMITS_PER_WORD);
+        let is_new = *word & bit == 0;
+        *word |= bit;
+        is_new
+    }
+
+    fn contains(&self, commit: &GitObjectId) -> bool {
+        self.commit_numbers.by_commit.get(commit).map_or_else(
+            || self.unnumbered_tip.as_ref() == Some(commit),
+            |number| {
+                (self.words[number / COMMITS_PER_WORD] >> (number % COMMITS_PER_WORD)) & 1 == 1
+            },
+        )
+    }
+
+    /// The commits of this set that `other`, a set of the same graph, does not have.
+    fn difference<'set>(&'set self, other: &'set Self) -> impl Iterator<Item = &'set GitObjectId> {
+        self.numbered_commits(other, |word, other_word| word & !other_word)
+            .chain(
+                self.unnumbered_tip
+                    .as_ref()
+                    .filter(|&tip| !other.contains(tip)),
+            )
+    }
+
+    /// The commits that this set and `other`, a set of the same graph, have.
+    fn intersection<'set>(
+        &'set self,
+        other: &'set Self,
+    ) -> impl Iterator<Item = &'set GitObjectId> {
+        self.numbered_commits(other, |word, other_word| word & other_word)
+            .chain(
+                self.unnumbered_tip
+                    .as_ref()
+                    .filter(|&tip| other.contains(tip)),
+            )
+    }
+
+    fn is_disjoint(&self, other: &Self) -> bool { self.intersection(other).next().is_none() }
+
+    fn numbered_commits<'set>(
+        &'set self,
+        other: &'set Self,
+        combine: fn(u64, u64) -> u64,
+    ) -> impl Iterator<Item = &'set GitObjectId> {
+        self.words
+            .iter()
+            .zip(&other.words)
+            .map(move |(&word, &other_word)| combine(word, other_word))
+            .zip(self.commit_numbers.commits.chunks(COMMITS_PER_WORD))
+            .filter(|(word, _)| *word != 0)
+            .flat_map(|(word, commits)| {
+                commits
+                    .iter()
+                    .enumerate()
+                    .filter(move |(bit, _)| (word >> bit) & 1 == 1)
+                    .map(|(_, commit)| commit)
+            })
+    }
 }
 
 struct ResolvedTargetCommitHistory {
@@ -308,9 +438,13 @@ impl CommitAncestryGraph {
             return TargetMergeContributions::NotAMerge;
         };
         let previous = self.ancestors_including(first);
-        let mut entering = self.ancestors_including(target).as_ref().clone();
-        entering.retain(|commit| commit != target && !previous.contains(commit));
-        TargetMergeContributions::Entering(entering)
+        TargetMergeContributions::Entering(
+            self.ancestors_including(target)
+                .difference(&previous)
+                .filter(|&commit| commit != target)
+                .cloned()
+                .collect(),
+        )
     }
 
     /// Walk each ancestor once while advancing from the oldest first-parent commit.
@@ -434,7 +568,7 @@ impl CommitAncestryGraph {
         boundaries[candidate]
     }
 
-    fn ancestors_including(&self, tip: &GitObjectId) -> Arc<HashSet<GitObjectId>> {
+    fn ancestors_including(&self, tip: &GitObjectId) -> Arc<AncestorSet> {
         let mut cached = self
             .ancestors_by_tip
             .lock()
@@ -446,19 +580,24 @@ impl CommitAncestryGraph {
         )
     }
 
-    fn compute_ancestors(&self, tip: &GitObjectId) -> HashSet<GitObjectId> {
+    fn compute_ancestors(&self, tip: &GitObjectId) -> AncestorSet {
         work::record_ancestor_set();
-        let mut ancestors = HashSet::new();
-        let mut pending = vec![tip.clone()];
-        while let Some(commit) = pending.pop() {
-            if !ancestors.insert(commit.clone()) {
+        let commit_numbers = self
+            .commit_numbers
+            .get_or_init(|| Arc::new(CommitNumbers::new(&self.parents_by_commit)));
+        let mut ancestors = AncestorSet::new(commit_numbers);
+        let Some(&tip_number) = commit_numbers.by_commit.get(tip) else {
+            ancestors.unnumbered_tip = Some(tip.clone());
+            return ancestors;
+        };
+        let mut pending = vec![tip_number];
+        while let Some(number) = pending.pop() {
+            if !ancestors.insert(number) {
                 continue;
             }
             #[cfg(test)]
             test_work::record(Work::AncestryParents);
-            if let Some(parents) = self.parents_by_commit.get(&commit) {
-                pending.extend(parents.iter().cloned());
-            }
+            pending.extend(&commit_numbers.parents[number]);
         }
         ancestors
     }
@@ -1689,6 +1828,7 @@ pub(crate) enum ProtectedTipSuccessorHeadClassification {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::collections::HashSet;
     use std::os::unix::fs::PermissionsExt as _;
     use std::os::unix::process::ExitStatusExt as _;
     use std::path::Path;
@@ -1943,6 +2083,106 @@ mod tests {
             super::reachability_to_target(&repository_snapshot, &[head.clone(), missing], &head)?,
             vec![Reachability::Ancestor, Reachability::ObjectUnknown],
         );
+        Ok(())
+    }
+
+    /// The commits that an ancestor walk with a set of commit ids finds.
+    fn ancestors_by_id(
+        graph: &super::CommitAncestryGraph,
+        tip: &GitObjectId,
+    ) -> HashSet<GitObjectId> {
+        let mut ancestors = HashSet::new();
+        let mut pending = vec![tip];
+        while let Some(commit) = pending.pop() {
+            if ancestors.insert(commit.clone()) {
+                pending.extend(graph.parents_by_commit.get(commit).into_iter().flatten());
+            }
+        }
+        ancestors
+    }
+
+    fn commit_ids(count: usize) -> Result<Vec<GitObjectId>, Box<dyn std::error::Error>> {
+        (1..=count)
+            .map(|index| Ok(format!("{index:040x}").parse::<GitObjectId>()?))
+            .collect()
+    }
+
+    /// Two merging side chains, an unrelated history, the edge of a shallow history, and two
+    /// commits that the graph does not name.
+    #[test]
+    fn ancestor_sets_match_sets_of_commit_ids() -> FixtureResult {
+        let ids = commit_ids(200)?;
+        let mut parents_by_commit = (0..150)
+            .map(|index| {
+                let parents = match index {
+                    0 => Vec::new(),
+                    _ if index % 7 == 0 => vec![ids[index - 1].clone(), ids[index / 2].clone()],
+                    _ if index % 5 == 0 => vec![ids[index - 3].clone()],
+                    _ => vec![ids[index - 1].clone()],
+                };
+                (ids[index].clone(), parents)
+            })
+            .collect::<HashMap<_, _>>();
+        // The unrelated history starts at 160. The parent of 170 has no links.
+        parents_by_commit.insert(ids[160].clone(), Vec::new());
+        parents_by_commit.insert(ids[161].clone(), vec![ids[160].clone()]);
+        parents_by_commit.insert(ids[170].clone(), vec![ids[171].clone(), ids[20].clone()]);
+        let graph = super::CommitAncestryGraph {
+            parents_by_commit,
+            ..super::CommitAncestryGraph::default()
+        };
+        let tips = [0, 13, 14, 97, 148, 149, 160, 161, 170, 171, 190, 191].map(|index| &ids[index]);
+        for tip in tips {
+            let ancestors = graph.ancestors_including(tip);
+            let expected = ancestors_by_id(&graph, tip);
+            for commit in &ids {
+                assert_eq!(ancestors.contains(commit), expected.contains(commit));
+            }
+            for other_tip in tips {
+                let other = graph.ancestors_including(other_tip);
+                let other_expected = ancestors_by_id(&graph, other_tip);
+                let difference = ancestors.difference(&other).collect::<Vec<_>>();
+                let intersection = ancestors.intersection(&other).collect::<Vec<_>>();
+                assert_eq!(difference.len() + intersection.len(), expected.len());
+                assert_eq!(
+                    difference.into_iter().collect::<HashSet<_>>(),
+                    expected.difference(&other_expected).collect::<HashSet<_>>()
+                );
+                assert_eq!(
+                    intersection.into_iter().collect::<HashSet<_>>(),
+                    expected
+                        .intersection(&other_expected)
+                        .collect::<HashSet<_>>()
+                );
+                assert_eq!(
+                    ancestors.is_disjoint(&other),
+                    expected.is_disjoint(&other_expected)
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// A set of commit ids for each of 200 worktrees would hold more than a million ids.
+    #[test]
+    fn an_ancestor_set_holds_one_bit_for_each_commit() -> FixtureResult {
+        let ids = commit_ids(6_000)?;
+        let graph = super::CommitAncestryGraph {
+            parents_by_commit: ids
+                .iter()
+                .enumerate()
+                .map(|(index, commit)| {
+                    let parent = index.checked_sub(1).map(|parent| ids[parent].clone());
+                    (commit.clone(), parent.into_iter().collect())
+                })
+                .collect(),
+            ..super::CommitAncestryGraph::default()
+        };
+        for tip in ids.iter().rev().take(200) {
+            let ancestors = graph.ancestors_including(tip);
+            assert!(ancestors.contains(&ids[0]));
+            assert!(ancestors.words.capacity() * size_of::<u64>() <= 6_000 / 8 + size_of::<u64>());
+        }
         Ok(())
     }
 

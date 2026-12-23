@@ -2,17 +2,22 @@
 //!
 //! A `PostToolUse` check loads the live reservation state and the history of its worktree, and more
 //! when an answer needs it. In a large repository that costs time and memory after each Bash call,
-//! although most calls change nothing. After a completed check with nothing to say, this module
-//! writes a note with a digest of the state of this worktree. When the next call of the same reader
-//! finds the same digest, the hook gives the quiet answer again and loads nothing. A repeated
-//! `session_worktree_mismatch` is the one failed check that writes a note, because the complete
-//! check fails in the same way.
+//! although most calls change nothing. After a completed check that tells the reader nothing new,
+//! this module writes a note with a digest of the state of this worktree and the list of the
+//! foreign-held files. When the next call of the same reader finds the same digest, the hook gives
+//! the quiet answer with that list again and loads nothing. A repeated `session_worktree_mismatch`
+//! is the one failed check that writes a note, because the complete check fails in the same way.
+//!
+//! An answer that only repeats what the reader was told also writes a note, also when an incursion
+//! is still open. A new claim, a resolved incursion and a new incident each add a journal record,
+//! and the digest contains the length of the journal, so each of them ends the note.
 //!
 //! The note can only shorten a check. A part that cannot be read, a note that cannot be read
 //! and a note older than [`NOTE_LIFETIME`] all lead to the complete check. The age limit covers
 //! what the digest does not contain: the time, and the files and `HEAD` of other worktrees. A
-//! complete check could report a write there at once. With a note, this reader can learn of it up
-//! to [`NOTE_LIFETIME`] later.
+//! complete check could report a write there at once. The list of the foreign-held files also
+//! depends on the files in the worktree of the holder. With a note, this reader can learn of a
+//! change there up to [`NOTE_LIFETIME`] later.
 
 use std::fs;
 use std::fs::Metadata;
@@ -38,6 +43,7 @@ use crate::drift;
 use crate::git::RepositorySnapshot;
 use crate::git::WorktreeOperation;
 use crate::git::WorktreeSettlement;
+use crate::ids::ReservationScopePath;
 use crate::ledger;
 use crate::ledger::WorktreeContext;
 use crate::scope::PathCase;
@@ -67,8 +73,10 @@ struct StateDigest([u8; 32]);
 /// The file form of one remembered quiet answer.
 #[derive(Debug, Deserialize, Serialize)]
 struct QuietNote {
-    state:      StateDigest,
-    written_at: SystemTime,
+    state:              StateDigest,
+    written_at:         SystemTime,
+    /// The dirty files that other units protected at the time of the check.
+    foreign_held_files: Vec<ReservationScopePath>,
 }
 
 impl<'reader> ObservedState<'reader> {
@@ -88,31 +96,35 @@ impl<'reader> ObservedState<'reader> {
         })
     }
 
-    /// Whether this reader got a quiet answer for exactly this state within [`NOTE_LIFETIME`].
-    pub(super) fn has_quiet_answer(&self) -> bool {
+    /// The foreign-held files of the quiet answer that this reader got for exactly this state
+    /// within [`NOTE_LIFETIME`].
+    pub(super) fn quiet_answer(&self) -> Option<Vec<ReservationScopePath>> {
         fs::read(self.note_path())
             .ok()
             .and_then(|bytes| serde_json::from_slice::<QuietNote>(&bytes).ok())
-            .is_some_and(|quiet_note| {
+            .filter(|quiet_note| {
                 quiet_note.state == self.digest
                     && SystemTime::now()
                         .duration_since(quiet_note.written_at)
                         .is_ok_and(|age| age <= NOTE_LIFETIME)
             })
+            .map(|quiet_note| quiet_note.foreign_held_files)
     }
 
-    /// Remember a quiet answer when the state did not change while the check ran.
+    /// Remember a quiet answer and its foreign-held files when the state did not change while the
+    /// check ran.
     ///
     /// A change during the check is not certain to be in the answer, so it gets no note.
-    pub(super) fn remember_quiet_answer(&self) {
+    pub(super) fn remember_quiet_answer(&self, foreign_held_files: &[ReservationScopePath]) {
         if StateDigest::read(&self.program, self.reader, &self.worktree_context)
             == Some(self.digest)
         {
             told_record::publish_record(
                 &self.note_path(),
                 &QuietNote {
-                    state:      self.digest,
-                    written_at: SystemTime::now(),
+                    state:              self.digest,
+                    written_at:         SystemTime::now(),
+                    foreign_held_files: foreign_held_files.to_vec(),
                 },
             );
         }
