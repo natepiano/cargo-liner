@@ -592,9 +592,10 @@ def check_ledger():
     listing = dict(tip="tip", pins=[["rule", "pin"]], sites=[["rule", "pin", "a.rs", 1, "text"]])
     write("listed-sites", json.dumps(listing))
     assert db.execute("SELECT text FROM listed_sites").fetchall() == [("text",)]
-    paths = [(path, path, True) for path in ("src/a.rs", "src/generated/b.rs", "src/vendor/c.rs", "src/d.rs")]
-    sites = write("decide-record-site-paths", json.dumps([paths, ["src/generated"], ["src"], "."]))
-    assert sites == {"result": ["src", None, None, "src"]}
+    paths = ["src/a.rs", "src/generated/b.rs", "src/vendor/c.rs", "src/d.rs"]
+    sites = write("decide-rule-tree-files", json.dumps([paths, ["src/generated"]]))["result"]
+    assert sites == ["src/a.rs", "src/d.rs"]
+    assert write("decide-rule-tree-owners", json.dumps([["src"], sites])) == {"result": ["src", "src"]}
     catalog = [["listed", "B", "partial"], ["module", "D", ""]]
     names = ["module", "listed#uncovered", "listed"]
     assert write("decide-record-rules", json.dumps([names, catalog])) == {"result": [[1, "D"], [0, "C"], [0, "B"]]}
@@ -632,6 +633,7 @@ if __name__ == "__main__":
     if "--crash" not in sys.argv:
         check_ledger()
         with closing(sqlite3.connect(":memory:")) as db:
+            db.execute("BEGIN IMMEDIATE")
             with mock.patch.object(style_reader, "TICKET_PROTOCOL", 2):
                 try:
                     style_reader.TicketWriter(db, migrate=True)

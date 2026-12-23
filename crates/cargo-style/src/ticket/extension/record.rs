@@ -37,7 +37,6 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
             Ok(json!(super::candidates::listed(&tier, has)))
         },
         "decide-record-draft" => draft_fields(input),
-        "decide-record-site-paths" => site_paths(input),
         "decide-record-paths" => check_paths(input),
         "decide-record-rules" => select_rules(input),
         "decide-record-pins" => record_pins(input),
@@ -356,7 +355,6 @@ fn cell_revision(
 }
 
 type Component = (String, String, String, String, bool);
-type SitePath = (String, String, bool);
 fn source(db: &Connection, input: &str) -> Result<Value, WriteError> {
     let (rule, repo, stack): (String, String, Vec<String>) = serde_json::from_str(input)?;
     if rule.starts_with("global:") {
@@ -477,27 +475,6 @@ fn draft_fields(input: &str) -> Result<Value, WriteError> {
         &serde_json::from_str::<Vec<String>>(&draft.rules)?,
         showrunner
     )?))
-}
-
-fn site_paths(input: &str) -> Result<Value, WriteError> {
-    let (paths, mut patterns, dirs, reach): (Vec<SitePath>, Vec<String>, Vec<String>, String) =
-        serde_json::from_str(input)?;
-    let mut owners = Vec::with_capacity(paths.len());
-    let mut ignored = None;
-    for (raw, path, exists) in paths {
-        super::create::check_path(&raw)?;
-        if !exists {
-            owners.push(None);
-            continue;
-        }
-        let filters = match &ignored {
-            Some(filters) => filters,
-            None => ignored.insert(super::schema::Ignore::new(std::mem::take(&mut patterns))?),
-        };
-        let include = !filters.matches(&path) && paths::under(&path, &reach);
-        owners.push(include.then(|| super::schema::owner(&dirs, &path).to_owned()));
-    }
-    Ok(json!(owners))
 }
 
 fn check_paths(input: &str) -> Result<Value, WriteError> {

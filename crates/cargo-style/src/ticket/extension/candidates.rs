@@ -1,7 +1,6 @@
 //! Save proposed rules, listed sites and workspace lint results.
 
 use std::collections::BTreeMap;
-use std::collections::HashSet;
 
 use rusqlite::Connection;
 use rusqlite::params;
@@ -12,9 +11,6 @@ use serde_json::json;
 use super::listing::Observation;
 use super::store::Reply;
 use super::store::WriteError;
-
-// Include the crate in equality even though the comparison log omits it.
-type Site = (String, String, String, i64, String);
 
 pub(super) fn listed(tier: &str, candidates: bool) -> bool {
     tier == "B" || (tier == "D" && candidates)
@@ -62,14 +58,6 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
         },
         _ => Err(WriteError::Refused("unknown candidate read".into())),
     }
-}
-
-pub(super) fn compare(request: &str) -> Result<Value, WriteError> {
-    let [python, rust]: [HashSet<Site>; 2] = serde_json::from_str(request)?;
-    Ok(json!([
-        python.difference(&rust).collect::<Vec<_>>(),
-        rust.difference(&python).collect::<Vec<_>>()
-    ]))
 }
 
 #[derive(Deserialize)]

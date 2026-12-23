@@ -4,7 +4,6 @@ use rusqlite::Connection;
 use serde_json::Value;
 use serde_json::json;
 
-pub(super) use self::inventory::Ignore;
 pub(super) use self::inventory::owner;
 pub(super) use self::ledger::cell_scope;
 pub(super) use self::ledger::pin_matches;
