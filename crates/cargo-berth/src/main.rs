@@ -44,6 +44,7 @@ mod recovery;
 mod reservation;
 mod scope;
 mod session;
+mod target_upstreams;
 #[cfg(test)]
 mod test_work;
 mod verb;

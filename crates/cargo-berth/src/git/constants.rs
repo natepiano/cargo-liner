@@ -45,6 +45,10 @@ pub(super) const GIT_INHERITED_READ_ENVIRONMENT: [&str; 20] = [
 
 /// Locale selector used for machine-readable diagnostics.
 pub(super) const GIT_LOCALE_ENVIRONMENT: &str = "LC_ALL";
+/// Selector for interactive credential prompts.
+pub(super) const GIT_TERMINAL_PROMPT_ENVIRONMENT: &str = "GIT_TERMINAL_PROMPT";
+/// Text of a refused ref lock in Git's untranslated diagnostic.
+pub(super) const GIT_REF_LOCK_REFUSAL: &str = "cannot lock ref";
 
 /// Hook-local repository selectors must not redirect Git away from its requested checkout.
 pub(super) const GIT_REPOSITORY_ENVIRONMENT: [&str; 5] = [
@@ -101,6 +105,8 @@ pub(super) const GIT_CAT_FILE_COMMAND: &str = "cat-file";
 pub(super) const GIT_DIFF_COMMAND: &str = "diff";
 /// The `diff-tree` subcommand.
 pub(super) const GIT_DIFF_TREE_COMMAND: &str = "diff-tree";
+/// The `fetch` subcommand.
+pub(super) const GIT_FETCH_COMMAND: &str = "fetch";
 /// The `for-each-ref` subcommand.
 pub(super) const GIT_FOR_EACH_REF_COMMAND: &str = "for-each-ref";
 /// The `log` subcommand.
@@ -159,14 +165,22 @@ pub(super) const GIT_NAME_STATUS_ARG: &str = "--name-status";
 pub(super) const GIT_FULL_REF_FORMAT_ARG: &str = "--format=%(refname)";
 /// Supply an explicit merge base to `merge-tree`.
 pub(super) const GIT_MERGE_BASE_ARG_PREFIX: &str = "--merge-base=";
+/// Do not start maintenance after a fetch.
+pub(super) const GIT_NO_AUTO_MAINTENANCE_ARG: &str = "--no-auto-maintenance";
 /// Omit commit headers from a path listing.
 pub(super) const GIT_NO_COMMIT_FORMAT_ARG: &str = "--format=";
 /// Omit merge commits, which carry no patch of their own to compare.
 pub(super) const GIT_NO_MERGES_ARG: &str = "--no-merges";
 /// Omit `merge-tree`'s informational messages, leaving the tree id and conflicted paths.
 pub(super) const GIT_NO_MESSAGES_ARG: &str = "--no-messages";
+/// Do not fetch submodules.
+pub(super) const GIT_NO_RECURSE_SUBMODULES_ARG: &str = "--no-recurse-submodules";
 /// Compare renames as their deletion and addition patches.
 pub(super) const GIT_NO_RENAMES_ARG: &str = "--no-renames";
+/// Do not fetch tags.
+pub(super) const GIT_NO_TAGS_ARG: &str = "--no-tags";
+/// Leave `FETCH_HEAD` unchanged.
+pub(super) const GIT_NO_WRITE_FETCH_HEAD_ARG: &str = "--no-write-fetch-head";
 /// Terminate each porcelain field with NUL so worktree paths remain verbatim.
 pub(super) const GIT_NUL_TERMINATED_ARG: &str = "-z";
 /// Find one common ancestor across every supplied commit.
@@ -182,6 +196,8 @@ pub(super) const GIT_PATHSPEC_SEPARATOR: &str = "--";
 pub(super) const GIT_POINTS_AT_ARG_PREFIX: &str = "--points-at=";
 /// Request a stable machine-readable worktree listing.
 pub(super) const GIT_PORCELAIN_ARG: &str = "--porcelain";
+/// Suppress progress output.
+pub(super) const GIT_QUIET_ARG: &str = "--quiet";
 /// Recurse into subtrees while comparing tree objects.
 pub(super) const GIT_RECURSIVE_ARG: &str = "-r";
 /// List a revision walk oldest first.

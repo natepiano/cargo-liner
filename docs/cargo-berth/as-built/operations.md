@@ -84,7 +84,66 @@ Reconciliation judges each reservation at its recorded target. If an unreleased 
 
 `cargo-berth retarget <reservation> --target <local-branch>` changes an unreleased reservation's recorded target and resets its integration evidence. `init` pins old reservations that have no recorded target to the current repository trunk once; repeated `init` does not append another pin. Reconciliation and release judge each reservation at its recorded target; the reference-transaction gate judges every live target and the repository trunk. A malformed `--target` names why it is not a local branch, while a well-formed branch without a ref reports that it does not resolve.
 
-A target branch with an upstream proves integration only through the upstream's commit. A local merge that is not pushed therefore stays `not_integrated`, and the reservation does not settle until the push. A configured upstream that cannot be read is unavailable evidence; it never falls back to the local branch. A target with no upstream keeps the local branch as its proof. No command fetches.
+A target branch with an upstream proves integration only through the upstream's commit. A local merge that is not pushed therefore stays `not_integrated`, and the reservation does not settle until the push. A configured upstream that cannot be read is unavailable evidence; it never falls back to the local branch. A target with no upstream keeps the local branch as its proof.
+
+### Upstream reads
+
+The local copy of an upstream can be old. Before cargo-berth ends a reservation
+as merged, it fetches the upstream of the target branch. The reservation ends
+only when the fetched upstream contains the work.
+
+- A `claim`, a `release` and a hand-run `board` fetch.
+- They fetch only when the local data shows a merged reservation on a branch
+  with a remote upstream. Without one, they do not use the network.
+- Each command reads each such branch once. It reads different branches at the
+  same time. It tries once more if another
+  command holds the lock of the same tracking ref.
+- The fetch does not hold the journal lock. Other agents do not wait for it.
+- The limit of 30 seconds for each Git command applies.
+- The fetch changes only the remote-tracking ref of the target branch.
+
+These callers do not fetch: `check`, `drift`, `sequence`, `retarget`, `renew`,
+`resolve` (also with `--integrated-as`), all hooks, the gate, the refresh of an open
+terminal board, and the recovery of a full reservation ledger. Their
+reconciliation does not end a reservation as merged when its target has a remote
+upstream. The next hand-run `board`, `claim` or `release` can end it. The explicit
+`resolve --integrated-as` can also end it, from the local copy of the upstream.
+
+If the target branch has no upstream, the local branch supplies the answer.
+When a hand-run `board`, a `claim` or a `release` ends a reservation on such a
+branch, the answer adds this line:
+
+```text
+Branch <name> has no upstream. cargo-berth compared with the local branch only.
+```
+
+Two target branches have no upstream today: `cargo-liner-merges-integration`
+(cargo-liner) and `init/catalyst` (Hana). On these branches, a local merge that
+is not pushed ends a reservation. An upstream that is a local branch also needs
+no fetch, and the answer adds no line.
+
+If the fetch fails, the merged reservation stays open. `board` and `claim` give
+their usual answer and exit code, and add this line:
+
+```text
+Cannot read the branch <name> from GitHub. Merged reservations on it stay open for now.
+```
+
+A `release <id>` of that reservation stops. It also stops when the holder is
+absent, or when only the release itself can prove the merge:
+
+```text
+cargo-berth release failed. Cannot read the branch <name> from GitHub. The reservation stays open. Run release again when the network works. Cause: <Git error>
+[exit 4]
+```
+
+A `release` of a different reservation, or a `release` with `--keep-work` or
+`--abandon`, gives its usual answer and adds the same line as `board`. A terminal
+board prints these lines after it closes.
+
+A stale reservation with no changed path is also in this group if the holder
+committed in its scopes. The target then contains that work, so `board` or
+`claim` reads the branch before it ends the reservation.
 
 For a released reservation, the repository trunk can independently prove integration when the recorded target does not resolve. Reconciliation checks whether the trunk contains the protected tip. A positive ancestry check prevents the lost evidence alert. A missing upstream never makes the local target branch a source of proof.
 
@@ -298,8 +357,11 @@ cargo-berth init failed. journal replay failed: journal schema version 2 is unsu
 Upgrade `cargo-berth` for an unsupported schema version. Keep the journal.
 
 An outstanding reservation needs no command once its work reaches its
-recorded target (the target's upstream, when one is configured): ordinary reconciliation (`board`, `check`, the post-Bash hook,
-the prepared gate, or `release`) settles it when git proves the whole scoped
+recorded target (the target's upstream, when one is configured). For a target
+with a remote upstream, a hand-run `board`, a `claim` or a `release` settles it
+after a fetch ([Upstream reads](#upstream-reads)). For other targets, each
+reconciliation can settle it, also from `check`, the post-Bash hook or the
+prepared gate. Settlement occurs when git proves the whole scoped
 phase is on that branch's current tip and the reservation's own merge extent is
 empty, including after a rebase, amend, or reset. That extent holds the dirty,
 untracked, or unmerged paths in its checkout that the reservation declares,
@@ -318,7 +380,8 @@ command. A reservation is stale after 24 hours with no owner activity. When no
 path in its scopes differs between its live holder worktree and its judged
 target, reconciliation releases it with disposition `unchanged_scopes`.
 Commits since the merge base, staged, unstaged, and untracked paths (both sides
-of a rename) count as differences. A failed Git read keeps the reservation.
+of a rename) count as differences. A failed Git read keeps the reservation. A
+reservation that waits for an upstream read also stays open.
 This scan runs on a hand-run `board`, and when a `claim`, `check`, or first-touch
 claim reaches `maximum_reservations`: the scan runs first, and the claim then
 retries once. Hook-driven boards do not scan. The disposition cancels the

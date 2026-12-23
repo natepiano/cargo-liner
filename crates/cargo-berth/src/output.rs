@@ -127,6 +127,8 @@ use crate::reservation::ReservationReplayError;
 use crate::reservation::RetainedReservationSet;
 use crate::session::CurrentSessionMappingRemoval;
 use crate::session::SessionIdentityMappingPublication;
+use crate::target_upstreams::TargetUpstreamReadError;
+use crate::target_upstreams::TargetUpstreams;
 use crate::verb::claim::ClaimAnswerPolicy;
 use crate::verb::claim::PhaseReservationCandidate;
 use crate::verb::claim::ReservationAcquisition;
@@ -2604,6 +2606,7 @@ impl OutputEnvelope {
             .or_else(|| error.downcast_ref::<GateError>().map(GateError::recovery))
             .unwrap_or_else(|| match command_verb {
                 CommandVerb::Init if error.is::<GitError>() => "Restore access to Git. Run `git worktree list`.",
+                _ if error.is::<TargetUpstreamReadError>() => "The reservation stays open. Run release again when the network works.",
                 _ if error.is::<GitError>() => "Run `git status` to inspect the checkout. Verify the objects with `git fsck --full`.",
                 CommandVerb::Init if error.is::<JournalCompactionError>() => "Check the original journal with `cargo-berth board --json` before you retry compaction.",
                 CommandVerb::Init => "Restore access to the ledger. Run `cargo-berth init`.",
@@ -2614,6 +2617,11 @@ impl OutputEnvelope {
                 message.push('.');
             }
             let _ = write!(message, " {recovery}");
+        }
+        if error.is::<TargetUpstreamReadError>()
+            && let Some(cause) = error.source()
+        {
+            let _ = write!(message, " Cause: {cause}");
         }
         let presentation = match audience {
             LedgerReadFailureAudience::All => hook_facing_presentation(
@@ -4360,6 +4368,31 @@ impl OutputEnvelope {
         self
     }
 
+    /// State each target branch that the command could not read or compared only locally.
+    pub(crate) fn with_target_upstreams(mut self, target_upstreams: &TargetUpstreams) -> Self {
+        let notices = target_upstreams.notices();
+        if notices.is_empty() {
+            return self;
+        }
+        let mut blocks = self.rendered_blocks();
+        for notice in notices {
+            let _ = write!(self.message, "\n{notice}");
+            blocks.push(presentation::engine_message_block(
+                "cargo-berth checked the target branch of a merged reservation.",
+                &notice,
+            ));
+        }
+        self.presentation = rendered_blocks_presentation(blocks);
+        self
+    }
+
+    fn rendered_blocks(&self) -> Vec<RenderedOutputBlock> {
+        match &self.presentation {
+            EnvelopePresentation::RenderedBlocks { blocks } => blocks.as_slice().to_vec(),
+            EnvelopePresentation::NotProvided | EnvelopePresentation::NothingToShow => Vec::new(),
+        }
+    }
+
     fn published_message(&self) -> String {
         let message = match &self.maintenance_notice {
             MaintenanceNotice::None => self.message.clone(),
@@ -4379,10 +4412,7 @@ impl OutputEnvelope {
         {
             return self.presentation.clone();
         }
-        let mut blocks = match &self.presentation {
-            EnvelopePresentation::RenderedBlocks { blocks } => blocks.as_slice().to_vec(),
-            EnvelopePresentation::NotProvided | EnvelopePresentation::NothingToShow => Vec::new(),
-        };
+        let mut blocks = self.rendered_blocks();
         if let MaintenanceNotice::Deferred(lock) = &self.maintenance_notice {
             blocks.push(presentation::engine_message_block(
                 RETENTION_MAINTENANCE_DEFERRED_SUMMARY,

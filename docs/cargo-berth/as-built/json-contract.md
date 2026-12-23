@@ -319,7 +319,7 @@ offset. Reservation rows occur at
   `scoped_patch_equivalent`, or `rewritten_witness_ancestor`. `trunk_oid` is the
   evaluated proof commit of the reservation's judged branch: its recorded
   target, or the repository trunk when that target ref is missing. The proof
-  commit is the commit of the branch's configured upstream, or the local tip
+  commit is the commit of the local copy of the branch's configured upstream, or the local tip
   when the branch has no upstream, so a merge that is not pushed reads
   `not_integrated`
   ([worktree-coordination.md](worktree-coordination.md#integration-proof)).
@@ -496,7 +496,8 @@ The sections mean:
   decodes. An outstanding reservation that settles during reconciliation raises
   no orphan alert; settlement needs its work proven at the actual tip of its
   judged branch, its own merge extent `empty`, and, at a present non-trunk
-  target, a cover of that branch. An orphan with no checkout has an
+  target, a cover of that branch. If the target has a remote upstream, the same
+  command must also fetch it. An orphan with no checkout has an
   `unavailable` extent, so it never settles and keeps its orphan alert. The stale action names the reservation for `renew`; the bypass alert names
   the recovery step.
 - `git_cost`: exact Git-call counts used to build this board.
@@ -515,6 +516,19 @@ the envelope's `message` ends with one line for each release:
 one block for each, with the summary
 `cargo-berth released a reservation automatically.` No payload member carries
 these notices.
+
+A hand-run `board`, `claim` and `release` can add one line to `message` for each target
+branch of a merged reservation:
+
+- `Branch <name> has no upstream. cargo-berth compared with the local branch only.`
+  The command ended a reservation on a branch that has no upstream.
+- `Cannot read the branch <name> from GitHub. Merged reservations on it stay open for now.`
+  The fetch of the upstream failed. The `status` and `exit_code` do not change.
+
+These lines come before the automatic release lines. The `presentation` adds one
+block for each, with the summary
+`cargo-berth checked the target branch of a merged reservation.` No payload
+member carries these notices.
 
 Board `lost_integration_evidence` entries use this tagged form:
 
@@ -1109,7 +1123,7 @@ exit code 5 and no JSON.
 |---|---|---|
 | `ended_now` | This release ended the reservation. | 0 |
 | `already_ended` | The reservation ended before this release. | 0, 2 when the integration evidence is lost, or 5 for a second disposition |
-| `open` without `cause` | The reservation is still open. | 8, or 5 when the release was refused |
+| `open` without `cause` | The reservation is still open. | 8, 5 when the release was refused, or 4 when the upstream fetch failed |
 | `open` with `cause` | Berth cannot judge the open reservation. | 9 |
 | `not_found` | No reservation has this ID. | 5 |
 | `unknown` | The command failed and does not know the state. | 4, 5 or 6 |
@@ -1200,6 +1214,18 @@ An integrated release appends
 `evidence_revalidated` and then `release` in one locked transaction, so one
 call after the merge answers `released`. Messages and the judgment behind
 each outcome are in [parallel-phases.md](parallel-phases.md).
+
+If `release <id>` cannot fetch the upstream that must confirm the merge of that
+reservation, it returns `ledger_unreadable` with exit code `4` and
+`payload.kind = "no_facts"`. The reservation stays open, and
+`payload.reservation_state` is `open`. The `message` is:
+
+```text
+cargo-berth release failed. Cannot read the branch <name> from GitHub. The reservation stays open. Run release again when the network works. Cause: <Git error>
+```
+
+With `--keep-work` or `--abandon`, the release continues and its `message` adds
+the failed read line.
 
 If the first checkpoint proof fails, release returns `invalid_input` with exit
 code `5` and `payload.kind = "no_facts"`. The reservation stays active. The

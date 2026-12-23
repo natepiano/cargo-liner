@@ -28,6 +28,7 @@ use crate::ledger::IntegrationTarget;
 use crate::ledger::JournalEvent;
 use crate::reservation::RetainedReservationSet;
 use crate::reservation::phase_boundary;
+use crate::target_upstreams::TargetUpstreams;
 
 const FOREIGN: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1a";
 const HOLDER: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1b";
@@ -144,6 +145,7 @@ fn check_release_refusal(
             invoking_worktree_id: holder.actor().worktree,
             lifecycle_admission:  ReleaseLifecycleAdmission::ActiveCheckpointOnly,
             selection:            &ReleaseSelection::IntegrationCheckpoint,
+            target_upstreams:     &TargetUpstreams::default(),
         },
     )
     .err()

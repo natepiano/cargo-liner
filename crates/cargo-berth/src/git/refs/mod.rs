@@ -92,6 +92,16 @@ impl IntegrationProofRef {
         objects.commit(self.reference().as_str())
     }
 
+    /// Whether a remote owns the proof, so the local copy of its ref can be old.
+    pub(crate) fn is_remote(&self) -> bool {
+        match self {
+            Self::Upstream(reference) => {
+                !reference.as_str().starts_with(GIT_LOCAL_BRANCH_REF_PREFIX)
+            },
+            Self::LocalOnly(_) => false,
+        }
+    }
+
     pub(crate) const fn reference(&self) -> &FullRefName {
         match self {
             Self::Upstream(reference) | Self::LocalOnly(reference) => reference,
