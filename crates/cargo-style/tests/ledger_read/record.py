@@ -87,9 +87,6 @@ def write_ledger(destination: Path, root: Path) -> None:
         **fixture_git_environment(root), **config_environment(root / "config"),
         "SHUTDOWN_STATE_DIR": str(root / "shutdown"),
         "STYLE_HISTORY_NATE_STYLE_DIR": str(rule_root),
-        # The Python ledger reads every style input itself.
-        **{name: "python" for name in ("STYLE_TEST_READER_SOURCE", "STYLE_TEST_SELECTION_SOURCE",
-                                       "STYLE_TEST_MEMBERSHIP_SOURCE")},
     }
     with (patch.dict(os.environ, environment, clear=True),
           patch.object(style_rules, "NATE_STYLE_DIR", rule_root)):

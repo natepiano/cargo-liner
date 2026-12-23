@@ -1,0 +1,38 @@
+[
+  {
+    "expected": {
+      "refusal": [
+        "candidates regex for",
+        "docs/style/bad-generator.md",
+        "unclosed group"
+      ]
+    },
+    "ledger": "invalid generator.sqlite",
+    "name": "root generator fails first for local:docs/style/bad-generator.md",
+    "rule": "local:docs/style/bad-generator.md"
+  },
+  {
+    "expected": {
+      "refusal": [
+        "candidates regex for",
+        "docs/focus/style/bad-generator.md",
+        "unclosed group"
+      ]
+    },
+    "ledger": "invalid generator.sqlite",
+    "name": "direct member request reports member in Rust and root in Python",
+    "rule": "local:docs/focus/style/bad-generator.md"
+  },
+  {
+    "expected": {
+      "refusal": [
+        "candidates regex for",
+        "docs/style/bad-generator.md",
+        "unclosed group"
+      ]
+    },
+    "ledger": "invalid generator.sqlite",
+    "name": "root generator fails first for global:rust/prefilter.md",
+    "rule": "global:rust/prefilter.md"
+  }
+]

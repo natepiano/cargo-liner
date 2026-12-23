@@ -1,0 +1,602 @@
+[
+  {
+    "expected": {
+      "observed": {
+        "ledger_revision": "absent",
+        "rule_pin": "6b4ba1f98efe1ae090f3b72c3e777356920e8929",
+        "tip": "3586e3a323929f58918fd7c6a25be9f74f2d751d"
+      },
+      "rule": "global:rust/module-roots.md",
+      "schema": 2,
+      "sites": [
+        {
+          "file": "crates/kana/src/lib.rs",
+          "line": 2,
+          "site_id": "d28f4ed9868e7965373d68763ef493b3d230c18bec163792b85ea759ed09f773",
+          "text": "6 top-level item(s) beyond mod/use: type Location, type Private, type Other, fn adjust, trait Cast, fn speed"
+        },
+        {
+          "file": "crates/kana/src/nested/src/lib.rs",
+          "line": 2,
+          "site_id": "665bcfa362fb3092f598026b4edd782b8bf3309062abb1aed69cfe747ad23c17",
+          "text": "6 top-level item(s) beyond mod/use: type Location, type Private, type Other, fn adjust, trait Cast, fn speed"
+        },
+        {
+          "file": "crates/kana_no_lib/src/main.rs",
+          "line": 2,
+          "site_id": "12ec5027a0c175f92dff6e2439dc14dd91fa373acf92f18a15ecdc77f4cf3173",
+          "text": "6 top-level item(s) beyond mod/use: type Location, type Private, type Other, fn adjust, trait Cast, fn speed"
+        },
+        {
+          "file": "src/layout/mod.rs",
+          "line": 3,
+          "site_id": "a118c75cff81bcf1add194c1d7c789985287822bc5c74d669deafbfb4ad5bbfb",
+          "text": "9 top-level item(s) beyond mod/use: fn open, const TEXT, macro_rules! joined, impl, struct View, enum Mode, \u2026 (+3)"
+        },
+        {
+          "file": "src/lib.rs",
+          "line": 1,
+          "site_id": "7613257a05eda4d0b8cbaa684d409100fb2bf44650a52c2bc292317cd60cf9c9",
+          "text": "2 top-level item(s) beyond mod/use: fn main, fn helper"
+        },
+        {
+          "file": "src/main.rs",
+          "line": 4,
+          "site_id": "e06088df624e2724cc5a9733c8af151936ace63c94bb5facea7c1bb4ed087900",
+          "text": "1 top-level item(s) beyond mod/use: fn helper"
+        }
+      ],
+      "status": "listed"
+    },
+    "ledger": "structure.sqlite",
+    "name": "global:rust/module-roots.md",
+    "rule": "global:rust/module-roots.md"
+  },
+  {
+    "expected": {
+      "observed": {
+        "ledger_revision": "absent",
+        "rule_pin": "530d9b04a1c837a7ca9d08e41492ffb61d0c52c1",
+        "tip": "3586e3a323929f58918fd7c6a25be9f74f2d751d"
+      },
+      "rule": "global:rust/workspace-deps.md",
+      "schema": 2,
+      "sites": [
+        {
+          "file": "Cargo.toml",
+          "line": 1,
+          "site_id": "29daae4ea5f1a9a0ab53ef719154e2b8a6a248f4469b351add83de60ed4aa220",
+          "text": "[dependencies] dotted pins a version instead of workspace = true"
+        },
+        {
+          "file": "Cargo.toml",
+          "line": 3,
+          "site_id": "5ec902eb71b746377bb8435f461732b1d2f3da75e50be18359148f4379363d18",
+          "text": "[dependencies] first pins a version instead of workspace = true"
+        },
+        {
+          "file": "Cargo.toml",
+          "line": 3,
+          "site_id": "370e5d02c093c467cccc5a3d8e5ecfc534808f916b69ff0070285f62574871e7",
+          "text": "[dev-dependencies] first pins a version instead of workspace = true"
+        },
+        {
+          "file": "Cargo.toml",
+          "line": 5,
+          "site_id": "ecdd7b24e58afbf845eb17ac4ece66fcb13923b88ccae22479016625300ad26f",
+          "text": "[dependencies] quoted-dep pins a version instead of workspace = true"
+        },
+        {
+          "file": "Cargo.toml",
+          "line": 13,
+          "site_id": "eb5f3e5fede08e521f706c409fcde29251d62c38291170c3433026c6165837d8",
+          "text": "[dependencies] text_boolean pins a version instead of workspace = true"
+        },
+        {
+          "file": "Cargo.toml",
+          "line": 21,
+          "site_id": "3d577136e44fc37c76b26482fb2090b7d9c59e49b80f13c2b1c48cc8abc81527",
+          "text": "[build-dependencies] build pins a version instead of workspace = true"
+        },
+        {
+          "file": "crates/excluded/Cargo.toml",
+          "line": 5,
+          "site_id": "7e70fa2fc45697549a2624861ed1d20da9876353d3054206a27255cb65f2bb6b",
+          "text": "[dependencies] bevy pins a version instead of workspace = true"
+        },
+        {
+          "file": "crates/kana/Cargo.toml",
+          "line": 5,
+          "site_id": "b0e1c363ca7a0549ed218c71bbd6af890100bad410c2411f193796288d801ca9",
+          "text": "[dependencies] bevy pins a version instead of workspace = true"
+        },
+        {
+          "file": "deep/outer/inner/Cargo.toml",
+          "line": 5,
+          "site_id": "a1122050bcf44a6c644c9d59af4c3245545c8f448d0896947951ce844f254af3",
+          "text": "[dependencies] engine pins a version instead of workspace = true"
+        },
+        {
+          "file": "parts/extra/Cargo.toml",
+          "line": 5,
+          "site_id": "49b456de7849584f4980f995a2e470f71ea533da60e399d36615b4bc729920c6",
+          "text": "[dependencies] standalone pins a version instead of workspace = true"
+        }
+      ],
+      "status": "listed"
+    },
+    "ledger": "structure.sqlite",
+    "name": "global:rust/workspace-deps.md",
+    "rule": "global:rust/workspace-deps.md"
+  },
+  {
+    "expected": {
+      "observed": {
+        "ledger_revision": "absent",
+        "rule_pin": "9dda474460836a744a87777404ef8afbde60aa79",
+        "tip": "3586e3a323929f58918fd7c6a25be9f74f2d751d"
+      },
+      "rule": "global:rust/bevy-kana.md",
+      "schema": 2,
+      "sites": [
+        {
+          "file": "Cargo.toml",
+          "line": 16,
+          "site_id": "5088d6c0179bfe625d3ed648517b68ebd17a30c06712f0ac07c7d4644ad7a82d",
+          "text": "bevy crate without a hana_kana dependency"
+        },
+        {
+          "file": "crates/excluded/Cargo.toml",
+          "line": 5,
+          "site_id": "f962cb91f0d2132b132af18da839a979f1967a3f5d18a00c754fc5f9a31a9084",
+          "text": "bevy crate without a hana_kana dependency"
+        },
+        {
+          "file": "crates/kana/src/lib.rs",
+          "line": 2,
+          "site_id": "1e77d7859dab7de95a42cd94721006dd4e6617a2f6d3307de871920b9811d6e1",
+          "text": "pub type Location = Position;"
+        },
+        {
+          "file": "crates/kana/src/lib.rs",
+          "line": 4,
+          "site_id": "fed208498da11ca88c62256324b5924eb32a25b2f6249347d370b40573acb63f",
+          "text": "pub use hana_kana::Number;"
+        },
+        {
+          "file": "crates/kana/src/lib.rs",
+          "line": 7,
+          "site_id": "cc36ed3731e237cbacd54432c71aba017bcfa26a9527007be4ee6c4978d413f8",
+          "text": "pub trait Cast: ToF32 {}"
+        },
+        {
+          "file": "crates/kana/src/lib.rs",
+          "line": 8,
+          "site_id": "f7b355d8129453bda1bb338d0cf92c5f1459a0c52ae0a13941041cbe37d90ba2",
+          "text": "pub fn speed() -> Velocity { todo!() }"
+        },
+        {
+          "file": "crates/kana/src/nested/src/lib.rs",
+          "line": 2,
+          "site_id": "2947bb284d1d68f21b3efe3c83b8b55fc9b2d7348c28f38281675e79e5d4fe5d",
+          "text": "pub type Location = Position;"
+        },
+        {
+          "file": "crates/kana/src/nested/src/lib.rs",
+          "line": 4,
+          "site_id": "87b6a7f4e6f1811b031cf52b51d820828452bede0bb606d359cd6de308db0d6d",
+          "text": "pub use hana_kana::Number;"
+        },
+        {
+          "file": "crates/kana/src/nested/src/lib.rs",
+          "line": 7,
+          "site_id": "38133c9f2f4aa7a01f59ddcf7345933f8db299217e2c4c24a6d52f73610fd2aa",
+          "text": "pub trait Cast: ToF32 {}"
+        },
+        {
+          "file": "crates/kana/src/nested/src/lib.rs",
+          "line": 8,
+          "site_id": "e4dcdcf5790c49dd6b5a9ae8a666bbb45a36f858be20d9a4fb66f4d81d6d94eb",
+          "text": "pub fn speed() -> Velocity { todo!() }"
+        }
+      ],
+      "status": "listed"
+    },
+    "ledger": "structure.sqlite",
+    "name": "global:rust/bevy-kana.md",
+    "rule": "global:rust/bevy-kana.md"
+  },
+  {
+    "expected": {
+      "observed": {
+        "ledger_revision": "absent",
+        "rule_pin": "9a925246b7e6f5d9251753edafe78cd37324240c",
+        "tip": "3586e3a323929f58918fd7c6a25be9f74f2d751d"
+      },
+      "rule": "local:docs/kana/style/bevy-kana.md",
+      "schema": 2,
+      "sites": [
+        {
+          "file": "crates/kana/src/lib.rs",
+          "line": 2,
+          "site_id": "296b04541d4698db7ad746dc5cb886e550ccc5d8770ee4032c40eb6a62254cf1",
+          "text": "pub type Location = Position;"
+        },
+        {
+          "file": "crates/kana/src/lib.rs",
+          "line": 4,
+          "site_id": "1411072d8fbe69da3c85eb1d6a78e17394ac5a2fa75309410723fb302cde4574",
+          "text": "pub use hana_kana::Number;"
+        },
+        {
+          "file": "crates/kana/src/lib.rs",
+          "line": 7,
+          "site_id": "6852500ffa3e6c2d59a789ae571ca5b46f3f965aa5f4c9879f6cd3da2dcdd277",
+          "text": "pub trait Cast: ToF32 {}"
+        },
+        {
+          "file": "crates/kana/src/lib.rs",
+          "line": 8,
+          "site_id": "d2946e810c25b135c0884b83e48caeda5939645b6f038b4140ec4a893619e00f",
+          "text": "pub fn speed() -> Velocity { todo!() }"
+        },
+        {
+          "file": "crates/kana/src/nested/src/lib.rs",
+          "line": 2,
+          "site_id": "f653e514eaf3d806918ee2c1d5c845734d9d62cbd58003e751604d572819e04d",
+          "text": "pub type Location = Position;"
+        },
+        {
+          "file": "crates/kana/src/nested/src/lib.rs",
+          "line": 4,
+          "site_id": "b390027080ab4a95325a489298ad87823851b1a82588d7a2f3297e97e4b54b5f",
+          "text": "pub use hana_kana::Number;"
+        },
+        {
+          "file": "crates/kana/src/nested/src/lib.rs",
+          "line": 7,
+          "site_id": "733c21a438d857a390aa7c8f27ef1d83f77416ff93e541195ea38284f9c9bc14",
+          "text": "pub trait Cast: ToF32 {}"
+        },
+        {
+          "file": "crates/kana/src/nested/src/lib.rs",
+          "line": 8,
+          "site_id": "fea883ebde54da5b5c0c244c791ca9bfaed059a2e6b9e0f09e5e1cd6ffcf6b1f",
+          "text": "pub fn speed() -> Velocity { todo!() }"
+        }
+      ],
+      "status": "listed"
+    },
+    "ledger": "structure.sqlite",
+    "name": "local:docs/kana/style/bevy-kana.md",
+    "rule": "local:docs/kana/style/bevy-kana.md"
+  },
+  {
+    "expected": {
+      "observed": {
+        "ledger_revision": "absent",
+        "rule_pin": "19e2e85be9bbe0b4bf9534b1b0394a1aef6806c4",
+        "tip": "3586e3a323929f58918fd7c6a25be9f74f2d751d"
+      },
+      "rule": "global:rust/submodule-names.md",
+      "schema": 2,
+      "sites": [
+        {
+          "file": "export_entry.rs",
+          "line": 1,
+          "site_id": "39445e0f5167764c2a9fc1a4ed53fa3f09ba3deeba2527ba562ae23aaacfb690",
+          "text": "`export/export_entry.rs` stutters the parent module name"
+        },
+        {
+          "file": "src/common.rs",
+          "line": 1,
+          "site_id": "625d3bdab3a737a13413efd732ce0c45d90eeca42bab48c046c1fd5bdb8bc66f",
+          "text": "anti-pattern module name `common.rs`"
+        },
+        {
+          "file": "src/common/mod.rs",
+          "line": 1,
+          "site_id": "6fc008952321568b8077d40ae1239d6d9dc4a0ac5d5a0bf76d08356fea632c4e",
+          "text": "anti-pattern module directory `common/`"
+        },
+        {
+          "file": "src/helpers.rs",
+          "line": 1,
+          "site_id": "bce252379d3767307c43db890cf4ecb5c1d16891b4e0f8330f53e7409ea70187",
+          "text": "anti-pattern module name `helpers.rs`"
+        },
+        {
+          "file": "src/misc.rs",
+          "line": 1,
+          "site_id": "2666da7c70a2c698103b24bb51afa5517c3575217a058918958397c495dcf78b",
+          "text": "anti-pattern module name `misc.rs`"
+        },
+        {
+          "file": "src/model.rs",
+          "line": 1,
+          "site_id": "b360db52fa43cf237ad0afd5e6c3c0838550c9d4d0e7095f9204cf79668dc143",
+          "text": "anti-pattern module name `model.rs`"
+        },
+        {
+          "file": "src/net/net_worker.rs",
+          "line": 1,
+          "site_id": "0a66762ab95cb0bee172da5a78b76047d7e040b2f65d882bfebee694930b2369",
+          "text": "`net/net_worker.rs` stutters the parent module name"
+        },
+        {
+          "file": "src/types.rs",
+          "line": 1,
+          "site_id": "0c903cd35da65bf3636365cb99679daed4c61d453d2446951870ae50395cee6c",
+          "text": "anti-pattern module name `types.rs`"
+        },
+        {
+          "file": "src/util.rs",
+          "line": 1,
+          "site_id": "ef3f458140b224b25bfb808072c6e3d5ebca149ca412076fe36e6fd7d9d5bc1f",
+          "text": "anti-pattern module name `util.rs`"
+        },
+        {
+          "file": "src/utils.rs",
+          "line": 1,
+          "site_id": "7e9267e50c90d920b9d6142be12ecea9feb6f3a28c83da0e42b5df3a7afe2a4f",
+          "text": "anti-pattern module name `utils.rs`"
+        }
+      ],
+      "status": "listed"
+    },
+    "ledger": "structure.sqlite",
+    "name": "global:rust/submodule-names.md",
+    "rule": "global:rust/submodule-names.md"
+  },
+  {
+    "expected": {
+      "observed": {
+        "ledger_revision": "absent",
+        "rule_pin": "530d9b04a1c837a7ca9d08e41492ffb61d0c52c1",
+        "tip": "3586e3a323929f58918fd7c6a25be9f74f2d751d"
+      },
+      "rule": "global:rust/workspace-deps.md",
+      "schema": 2,
+      "sites": [
+        {
+          "file": "crates/excluded/Cargo.toml",
+          "line": 5,
+          "site_id": "7e70fa2fc45697549a2624861ed1d20da9876353d3054206a27255cb65f2bb6b",
+          "text": "[dependencies] bevy pins a version instead of workspace = true"
+        }
+      ],
+      "status": "listed"
+    },
+    "ledger": "legacy structure.sqlite",
+    "name": "schema 51 keeps saved dependency rows",
+    "rule": "global:rust/workspace-deps.md"
+  },
+  {
+    "expected": {
+      "observed": {
+        "ledger_revision": "absent",
+        "rule_pin": "530d9b04a1c837a7ca9d08e41492ffb61d0c52c1",
+        "tip": "3586e3a323929f58918fd7c6a25be9f74f2d751d"
+      },
+      "rule": "global:rust/workspace-deps.md",
+      "schema": 2,
+      "sites": [
+        {
+          "file": "crates/excluded/Cargo.toml",
+          "line": 5,
+          "site_id": "7e70fa2fc45697549a2624861ed1d20da9876353d3054206a27255cb65f2bb6b",
+          "text": "[dependencies] bevy pins a version instead of workspace = true"
+        }
+      ],
+      "status": "listed"
+    },
+    "ledger": "schema 47 structure.sqlite",
+    "name": "schema 47 keeps saved dependency rows",
+    "rule": "global:rust/workspace-deps.md"
+  },
+  {
+    "expected": {
+      "observed": {
+        "ledger_revision": "absent",
+        "rule_pin": "530d9b04a1c837a7ca9d08e41492ffb61d0c52c1",
+        "tip": "6fa2db5a1373c812cbbaaf8b83e5827c2ecbe490"
+      },
+      "rule": "global:rust/workspace-deps.md",
+      "schema": 2,
+      "sites": [
+        {
+          "file": "crates/excluded/Cargo.toml",
+          "line": 5,
+          "site_id": "7e70fa2fc45697549a2624861ed1d20da9876353d3054206a27255cb65f2bb6b",
+          "text": "[dependencies] bevy pins a version instead of workspace = true"
+        },
+        {
+          "file": "crates/kana/Cargo.toml",
+          "line": 5,
+          "site_id": "b0e1c363ca7a0549ed218c71bbd6af890100bad410c2411f193796288d801ca9",
+          "text": "[dependencies] bevy pins a version instead of workspace = true"
+        },
+        {
+          "file": "deep/outer/inner/Cargo.toml",
+          "line": 5,
+          "site_id": "a1122050bcf44a6c644c9d59af4c3245545c8f448d0896947951ce844f254af3",
+          "text": "[dependencies] engine pins a version instead of workspace = true"
+        },
+        {
+          "file": "parts/extra/Cargo.toml",
+          "line": 5,
+          "site_id": "49b456de7849584f4980f995a2e470f71ea533da60e399d36615b4bc729920c6",
+          "text": "[dependencies] standalone pins a version instead of workspace = true"
+        }
+      ],
+      "status": "listed"
+    },
+    "ledger": "workspace without root package.sqlite",
+    "name": "workspace without root package",
+    "rule": "global:rust/workspace-deps.md"
+  },
+  {
+    "expected": {
+      "observed": {
+        "ledger_revision": "absent",
+        "rule_pin": "530d9b04a1c837a7ca9d08e41492ffb61d0c52c1",
+        "tip": "fddff086eddf0a7f42fa8c909025c40c5e970de7"
+      },
+      "rule": "global:rust/workspace-deps.md",
+      "schema": 2,
+      "sites": [],
+      "status": "listed"
+    },
+    "ledger": "package without workspace.sqlite",
+    "name": "package without workspace",
+    "rule": "global:rust/workspace-deps.md"
+  },
+  {
+    "expected": {
+      "observed": {
+        "ledger_revision": "absent",
+        "rule_pin": "9dda474460836a744a87777404ef8afbde60aa79",
+        "tip": "fddff086eddf0a7f42fa8c909025c40c5e970de7"
+      },
+      "rule": "global:rust/bevy-kana.md",
+      "schema": 2,
+      "sites": [
+        {
+          "file": "Cargo.toml",
+          "line": 16,
+          "site_id": "babea707fc55f08149738f9192e8c619c2a870b094377473084007c887b02207",
+          "text": "bevy crate without a hana_kana dependency"
+        }
+      ],
+      "status": "listed"
+    },
+    "ledger": "package without workspace.sqlite",
+    "name": "package without workspace",
+    "rule": "global:rust/bevy-kana.md"
+  },
+  {
+    "expected": {
+      "observed": {
+        "ledger_revision": "absent",
+        "rule_pin": "530d9b04a1c837a7ca9d08e41492ffb61d0c52c1",
+        "tip": "82e60ebd84ffd01c59e918fefa6df274570fec91"
+      },
+      "rule": "global:rust/workspace-deps.md",
+      "schema": 2,
+      "sites": [
+        {
+          "file": "crates/a/b/Cargo.toml",
+          "line": 4,
+          "site_id": "379f4d08b0ccfa256cf86ffb6c3dda50bc471578db82616d122af3e1c75c2c92",
+          "text": "[dependencies] cross_slash pins a version instead of workspace = true"
+        }
+      ],
+      "status": "listed"
+    },
+    "ledger": "negated class matches a slash.sqlite",
+    "name": "negated class matches a slash",
+    "rule": "global:rust/workspace-deps.md"
+  },
+  {
+    "expected": {
+      "observed": {
+        "ledger_revision": "absent",
+        "rule_pin": "530d9b04a1c837a7ca9d08e41492ffb61d0c52c1",
+        "tip": "4f72cac335b0af27892c70b4c229858caae2ed76"
+      },
+      "rule": "global:rust/workspace-deps.md",
+      "schema": 2,
+      "sites": [
+        {
+          "file": "Cargo.toml",
+          "line": 4,
+          "site_id": "1890eb964d763ff923b4da19ad4b7f004b76371d885b42e7089293e9243320aa",
+          "text": "[dependencies] root_pin pins a version instead of workspace = true"
+        }
+      ],
+      "status": "listed"
+    },
+    "ledger": "star pattern matches the workspace root.sqlite",
+    "name": "star pattern matches the workspace root",
+    "rule": "global:rust/workspace-deps.md"
+  },
+  {
+    "expected": {
+      "observed": {
+        "ledger_revision": "absent",
+        "rule_pin": "530d9b04a1c837a7ca9d08e41492ffb61d0c52c1",
+        "tip": "7a0ac652a135d379dc8305ab9d14c8c69d113464"
+      },
+      "rule": "global:rust/workspace-deps.md",
+      "schema": 2,
+      "sites": [
+        {
+          "file": "toml-1-1/control/Cargo.toml",
+          "line": 4,
+          "site_id": "4f77c84d0fb94f448e6fa6b94ebcd336e581a09ba474246534bff019fd6d0e47",
+          "text": "[dependencies] dep pins a version instead of workspace = true"
+        }
+      ],
+      "status": "listed"
+    },
+    "ledger": "TOML 1.1 manifests add no pins.sqlite",
+    "name": "TOML 1.1 manifests add no pins",
+    "rule": "global:rust/workspace-deps.md"
+  },
+  {
+    "expected": {
+      "observed": {
+        "ledger_revision": "absent",
+        "rule_pin": "530d9b04a1c837a7ca9d08e41492ffb61d0c52c1",
+        "tip": "301dc4bb0bc6510d7e22d3e0401f9c81df4c2138"
+      },
+      "rule": "global:rust/workspace-deps.md",
+      "schema": 2,
+      "sites": [
+        {
+          "file": "crates/a/b/Cargo.toml",
+          "line": 4,
+          "site_id": "379f4d08b0ccfa256cf86ffb6c3dda50bc471578db82616d122af3e1c75c2c92",
+          "text": "[dependencies] cross_slash pins a version instead of workspace = true"
+        }
+      ],
+      "status": "listed"
+    },
+    "ledger": "absolute member inside the input root.sqlite",
+    "name": "absolute member inside the input root",
+    "rule": "global:rust/workspace-deps.md"
+  },
+  {
+    "expected": {
+      "refusal": [
+        "is not in the subpath of \"/export\"",
+        "/outside-workspace/member/Cargo.toml"
+      ]
+    },
+    "ledger": "absolute member outside the input root.sqlite",
+    "name": "absolute member outside the input root",
+    "rule": "global:rust/workspace-deps.md"
+  },
+  {
+    "expected": {
+      "refusal": [
+        "is not in the subpath of \"/export\"",
+        "@FIXTURE@/repo/crates/a/b/Cargo.toml"
+      ]
+    },
+    "ledger": "absolute member in the request repository.sqlite",
+    "name": "absolute member in the request repository",
+    "rule": "global:rust/workspace-deps.md"
+  },
+  {
+    "expected": {
+      "refusal": [
+        "manifest is not UTF-8",
+        "deep/outer/invalid/Cargo.toml"
+      ]
+    },
+    "ledger": "unreadable manifest.sqlite",
+    "name": "workspace dependencies refuse an unreadable manifest",
+    "rule": "global:rust/workspace-deps.md"
+  }
+]

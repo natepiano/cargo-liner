@@ -1,0 +1,7 @@
+[
+  {
+    "diagnostic": "origin exists but pushed branch point refs/remotes/origin/release cannot be resolved; fetch origin first",
+    "exit_code": 1,
+    "name": "missing-pushed-branch"
+  }
+]

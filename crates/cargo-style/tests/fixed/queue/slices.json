@@ -1,0 +1,345 @@
+[
+  {
+    "exit_code": 0,
+    "name": "read-slices",
+    "reply": {
+      "exclusions": [],
+      "observed": {
+        "ledger_revision": "absent",
+        "main_tip": "8aebace86468922e91607758091df02bd3400437",
+        "rule_pins": {
+          "local:docs/style/names.md": "67a13f64a58d93d70a208fb9aec299943ca7c9dc"
+        },
+        "synced_tip": "8aebace86468922e91607758091df02bd3400437",
+        "unit_tip": "8aebace86468922e91607758091df02bd3400437"
+      },
+      "schema": 1,
+      "status": "queue",
+      "tickets": [
+        {
+          "cells": [],
+          "crate": "crates/alpha",
+          "family": "names",
+          "files": [
+            "crates/alpha/src/large/file00.rs",
+            "crates/alpha/src/large/file01.rs",
+            "crates/alpha/src/large/file02.rs",
+            "crates/alpha/src/large/file03.rs",
+            "crates/alpha/src/large/file04.rs",
+            "crates/alpha/src/large/file05.rs",
+            "crates/alpha/src/large/file06.rs",
+            "crates/alpha/src/large/file07.rs",
+            "crates/alpha/src/large/file08.rs",
+            "crates/alpha/src/large/file09.rs",
+            "crates/alpha/src/large/file10.rs",
+            "crates/alpha/src/large/file11.rs",
+            "crates/alpha/src/large/file12.rs",
+            "crates/alpha/src/large/file13.rs"
+          ],
+          "kind": "read",
+          "rule": "",
+          "rules": [
+            "local:docs/style/names.md"
+          ],
+          "sites": []
+        },
+        {
+          "cells": [],
+          "crate": "crates/alpha",
+          "family": "names",
+          "files": [
+            "crates/alpha/src/large/file14.rs",
+            "crates/alpha/src/large/file15.rs",
+            "crates/alpha/src/large/file16.rs",
+            "crates/alpha/src/large/file17.rs",
+            "crates/alpha/src/large/file18.rs",
+            "crates/alpha/src/large/file19.rs",
+            "crates/alpha/src/large/file20.rs",
+            "crates/alpha/src/large/file21.rs",
+            "crates/alpha/src/large/file22.rs",
+            "crates/alpha/src/large/file23.rs",
+            "crates/alpha/src/large/file24.rs",
+            "crates/alpha/src/large/file25.rs",
+            "crates/alpha/src/small/file00.rs",
+            "crates/alpha/src/small/file01.rs",
+            "crates/alpha/src/small/file02.rs"
+          ],
+          "kind": "read",
+          "rule": "",
+          "rules": [
+            "local:docs/style/names.md"
+          ],
+          "sites": []
+        }
+      ]
+    }
+  },
+  {
+    "exit_code": 0,
+    "name": "structure-slices",
+    "reply": {
+      "exclusions": [],
+      "observed": {
+        "ledger_revision": "absent",
+        "main_tip": "5560f4948531361648f05158e16d7119bceb70c7",
+        "rule_pins": {
+          "local:docs/style/structure.md": "6a429cbca5859f4eebba89349da909d7b6b868cb"
+        },
+        "synced_tip": "5560f4948531361648f05158e16d7119bceb70c7",
+        "unit_tip": "5560f4948531361648f05158e16d7119bceb70c7"
+      },
+      "schema": 1,
+      "status": "queue",
+      "tickets": [
+        {
+          "cells": [
+            [
+              "local:docs/style/structure.md",
+              "crates/alpha/src/one/file00.rs"
+            ],
+            [
+              "local:docs/style/structure.md",
+              "crates/alpha/src/one/file01.rs"
+            ],
+            [
+              "local:docs/style/structure.md",
+              "crates/alpha/src/one/file02.rs"
+            ],
+            [
+              "local:docs/style/structure.md",
+              "crates/alpha/src/one/file03.rs"
+            ],
+            [
+              "local:docs/style/structure.md",
+              "crates/alpha/src/oversized/file00.rs"
+            ]
+          ],
+          "crate": "crates/alpha",
+          "family": "modules",
+          "files": [
+            "crates/alpha/src/one/file00.rs",
+            "crates/alpha/src/one/file01.rs",
+            "crates/alpha/src/one/file02.rs",
+            "crates/alpha/src/one/file03.rs",
+            "crates/alpha/src/oversized/file00.rs"
+          ],
+          "kind": "structure",
+          "rule": "",
+          "rules": [
+            "local:docs/style/structure.md"
+          ],
+          "sites": []
+        },
+        {
+          "cells": [
+            [
+              "local:docs/style/structure.md",
+              "crates/alpha/src/oversized/file01.rs"
+            ],
+            [
+              "local:docs/style/structure.md",
+              "crates/alpha/src/oversized/file02.rs"
+            ],
+            [
+              "local:docs/style/structure.md",
+              "crates/alpha/src/oversized/file03.rs"
+            ],
+            [
+              "local:docs/style/structure.md",
+              "crates/alpha/src/oversized/file04.rs"
+            ],
+            [
+              "local:docs/style/structure.md",
+              "crates/alpha/src/oversized/file05.rs"
+            ]
+          ],
+          "crate": "crates/alpha",
+          "family": "modules",
+          "files": [
+            "crates/alpha/src/oversized/file01.rs",
+            "crates/alpha/src/oversized/file02.rs",
+            "crates/alpha/src/oversized/file03.rs",
+            "crates/alpha/src/oversized/file04.rs",
+            "crates/alpha/src/oversized/file05.rs"
+          ],
+          "kind": "structure",
+          "rule": "",
+          "rules": [
+            "local:docs/style/structure.md"
+          ],
+          "sites": []
+        },
+        {
+          "cells": [
+            [
+              "local:docs/style/structure.md",
+              "crates/alpha/src/oversized/file06.rs"
+            ],
+            [
+              "local:docs/style/structure.md",
+              "crates/alpha/src/oversized/file07.rs"
+            ],
+            [
+              "local:docs/style/structure.md",
+              "crates/alpha/src/two/file00.rs"
+            ],
+            [
+              "local:docs/style/structure.md",
+              "crates/alpha/src/two/file01.rs"
+            ],
+            [
+              "local:docs/style/structure.md",
+              "crates/alpha/src/two/file02.rs"
+            ],
+            [
+              "local:docs/style/structure.md",
+              "crates/alpha/src/two/file03.rs"
+            ]
+          ],
+          "crate": "crates/alpha",
+          "family": "modules",
+          "files": [
+            "crates/alpha/src/oversized/file06.rs",
+            "crates/alpha/src/oversized/file07.rs",
+            "crates/alpha/src/two/file00.rs",
+            "crates/alpha/src/two/file01.rs",
+            "crates/alpha/src/two/file02.rs",
+            "crates/alpha/src/two/file03.rs"
+          ],
+          "kind": "structure",
+          "rule": "",
+          "rules": [
+            "local:docs/style/structure.md"
+          ],
+          "sites": []
+        },
+        {
+          "cells": [
+            [
+              "local:docs/style/structure.md",
+              "crates/alpha/src/tall.rs"
+            ]
+          ],
+          "crate": "crates/alpha",
+          "family": "modules",
+          "files": [
+            "crates/alpha/src/tall.rs"
+          ],
+          "kind": "structure",
+          "rule": "",
+          "rules": [
+            "local:docs/style/structure.md"
+          ],
+          "sites": []
+        }
+      ]
+    }
+  },
+  {
+    "exit_code": 0,
+    "name": "judged-at-base",
+    "reply": {
+      "exclusions": [
+        {
+          "path": "crates/alpha/src/judged.rs",
+          "reason": {
+            "kind": "judged_at_base"
+          },
+          "rule": "local:docs/style/structure.md"
+        }
+      ],
+      "observed": {
+        "ledger_revision": "absent",
+        "main_tip": "5003f29cfe7660ddb4f202b94bf4a26e951fff31",
+        "rule_pins": {
+          "local:docs/style/manifest.md": "03ed4d6bcdf2cc3546f5e460a7c09df6b1f5d845",
+          "local:docs/style/structure.md": "e9faefcce23df5a198b460716e1e10458758ca26"
+        },
+        "synced_tip": "5003f29cfe7660ddb4f202b94bf4a26e951fff31",
+        "unit_tip": "25c77aa5973651585b18ca39e57fd41de8f539b6"
+      },
+      "schema": 1,
+      "status": "queue",
+      "tickets": [
+        {
+          "cells": [
+            [
+              "local:docs/style/manifest.md",
+              "crates/alpha"
+            ]
+          ],
+          "crate": "crates/alpha",
+          "family": "modules",
+          "files": [
+            "crates/alpha/Cargo.toml"
+          ],
+          "kind": "structure",
+          "rule": "",
+          "rules": [
+            "local:docs/style/manifest.md"
+          ],
+          "sites": [
+            {
+              "line": 5,
+              "path": "crates/alpha/Cargo.toml",
+              "text": "[dependencies] fixture_dep pins a version instead of workspace = true"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "exit_code": 0,
+    "name": "absent-at-base",
+    "reply": {
+      "exclusions": [
+        {
+          "path": "crates/alpha/src/deleted.rs",
+          "reason": {
+            "kind": "absent_at_base"
+          },
+          "rule": "local:docs/style/structure.md"
+        }
+      ],
+      "observed": {
+        "ledger_revision": "absent",
+        "main_tip": "52eebfca2744623850694e0b00f00e76fcf833c2",
+        "rule_pins": {
+          "local:docs/style/structure.md": "e9faefcce23df5a198b460716e1e10458758ca26"
+        },
+        "synced_tip": "52eebfca2744623850694e0b00f00e76fcf833c2",
+        "unit_tip": "8678af86a49d60605ec295744097f3677bef8dce"
+      },
+      "schema": 1,
+      "status": "queue",
+      "tickets": [
+        {
+          "cells": [
+            [
+              "local:docs/style/structure.md",
+              "crates/alpha/src/keep.rs"
+            ]
+          ],
+          "crate": "crates/alpha",
+          "family": "modules",
+          "files": [
+            "crates/alpha/src/keep.rs"
+          ],
+          "kind": "structure",
+          "rule": "",
+          "rules": [
+            "local:docs/style/structure.md"
+          ],
+          "sites": [
+            {
+              "line": 1,
+              "path": "crates/alpha/src/keep.rs",
+              "text": "// structure_marker"
+            }
+          ]
+        }
+      ]
+    }
+  }
+]

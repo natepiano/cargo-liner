@@ -1,0 +1,124 @@
+[
+  {
+    "exit_code": 0,
+    "name": "all-findings-filed-initial",
+    "reply": {
+      "exclusions": [
+        {
+          "path": "crates/alpha/src/lib.rs",
+          "reason": {
+            "kind": "held_unchanged_site"
+          },
+          "rule": "local:docs/style/names.md"
+        }
+      ],
+      "observed": {
+        "ledger_revision": "absent",
+        "main_tip": "d0065a1854d4068669f6baaf9229813a62910916",
+        "rule_pins": {
+          "local:docs/style/names.md": "e98aade4fb06f6dba6a09040497650243c450c85"
+        },
+        "synced_tip": "d0065a1854d4068669f6baaf9229813a62910916",
+        "unit_tip": "d0065a1854d4068669f6baaf9229813a62910916"
+      },
+      "schema": 1,
+      "status": "queue",
+      "tickets": []
+    }
+  },
+  {
+    "exit_code": 0,
+    "name": "all-findings-filed-unfiled",
+    "reply": {
+      "exclusions": [],
+      "observed": {
+        "ledger_revision": "absent",
+        "main_tip": "d0065a1854d4068669f6baaf9229813a62910916",
+        "rule_pins": {
+          "local:docs/style/names.md": "e98aade4fb06f6dba6a09040497650243c450c85"
+        },
+        "synced_tip": "d0065a1854d4068669f6baaf9229813a62910916",
+        "unit_tip": "d0065a1854d4068669f6baaf9229813a62910916"
+      },
+      "schema": 1,
+      "status": "queue",
+      "tickets": [
+        {
+          "cells": [],
+          "crate": "crates/alpha",
+          "family": "names",
+          "files": [
+            "crates/alpha/src/lib.rs"
+          ],
+          "kind": "read",
+          "rule": "",
+          "rules": [
+            "local:docs/style/names.md"
+          ],
+          "sites": []
+        }
+      ]
+    }
+  },
+  {
+    "exit_code": 0,
+    "name": "all-findings-filed-open",
+    "reply": {
+      "exclusions": [
+        {
+          "path": "crates/alpha/src/lib.rs",
+          "reason": {
+            "kind": "held_unchanged_site"
+          },
+          "rule": "local:docs/style/names.md"
+        }
+      ],
+      "observed": {
+        "ledger_revision": "absent",
+        "main_tip": "d0065a1854d4068669f6baaf9229813a62910916",
+        "rule_pins": {
+          "local:docs/style/names.md": "e98aade4fb06f6dba6a09040497650243c450c85"
+        },
+        "synced_tip": "d0065a1854d4068669f6baaf9229813a62910916",
+        "unit_tip": "d0065a1854d4068669f6baaf9229813a62910916"
+      },
+      "schema": 1,
+      "status": "queue",
+      "tickets": []
+    }
+  },
+  {
+    "exit_code": 0,
+    "name": "all-findings-filed-closed",
+    "reply": {
+      "exclusions": [],
+      "observed": {
+        "ledger_revision": "absent",
+        "main_tip": "1417bd7950e724166934ed55578aac269b81309a",
+        "rule_pins": {
+          "local:docs/style/names.md": "e98aade4fb06f6dba6a09040497650243c450c85"
+        },
+        "synced_tip": "1417bd7950e724166934ed55578aac269b81309a",
+        "unit_tip": "1417bd7950e724166934ed55578aac269b81309a"
+      },
+      "schema": 1,
+      "status": "queue",
+      "tickets": [
+        {
+          "cells": [],
+          "crate": "crates/alpha",
+          "family": "names",
+          "files": [
+            "crates/alpha/src/lib.rs"
+          ],
+          "kind": "read",
+          "rule": "",
+          "rules": [
+            "local:docs/style/names.md"
+          ],
+          "sites": []
+        }
+      ]
+    }
+  }
+]

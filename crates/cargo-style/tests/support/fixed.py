@@ -67,6 +67,9 @@ def restore(root, name):
     snapshot = Path(__file__).resolve().parents[1] / "fixed" / (name + ".json.gz")
     with gzip.open(snapshot, "rt", encoding="utf-8") as source:
         data = json.loads(source.read().replace("@FIXTURE@", json.dumps(str(root))[1:-1]))
+    if name != "ledger_read/oracle":
+        reply = snapshot.with_suffix("").read_text(encoding="utf-8")
+        data["reply"] = json.loads(reply.replace("@FIXTURE@", json.dumps(str(root))[1:-1]))
     if not data["reply"] and name != "ledger_read/oracle":
         raise ValueError(f"No reply in {name}")
     if name.startswith("next/"):
