@@ -503,7 +503,7 @@ The meanings in this table are the executable's public contract:
 | ---: | --- |
 | 0 | The command may proceed. |
 | 1 | A reservation overlap blocks the command. |
-| 2 | An unsatisfied ordering edge blocks the command, or `hook pre-tool-use` refuses the edit. |
+| 2 | An unsatisfied ordering edge blocks the command, or `hook pre-tool-use` refuses the edit. For `release`: the reservation ended before, and its target lost the integrated commit. |
 | 4 | The ledger cannot be read. Edit paths fail open; `integrate` fails closed. |
 | 5 | The command line is invalid. |
 | 6 | Another mutation holds the ledger lock; retry the command. |

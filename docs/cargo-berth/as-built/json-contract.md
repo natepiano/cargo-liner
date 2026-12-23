@@ -272,8 +272,9 @@ against.
 Version 7 changed the exit code of `release`. Exit code 0 now means that the
 reservation ended. Exit code 8 means that the reservation is still open. Exit
 code 9 means that Berth cannot judge the open reservation. Version 7 also added
-`reservation_state` and `cause` to the payload of each `release` response. See
-[Release outcomes](#release-outcomes).
+`reservation_state` to the payload of each `release` response. It added `cause`
+to each response with exit code 9. The `evidence` member of `already_settled`
+is now optional. See [Release outcomes](#release-outcomes).
 
 Version 6 changed `scope_revision` in `exact_approved_scopes` entries and
 `overlap_scope_revision` in conflicts from an array of scopes to a scope
@@ -1074,7 +1075,12 @@ exit code 5 and no JSON.
 
 With `unknown` and exit code 4, the ledger can already have the release. The
 write of the projection can fail after the journal has the record. Run
-`cargo-berth release <id>` again to read the state.
+`cargo-berth board --reservation <id> --json` to read the state. A second
+`release` is not a read. It can save a checkpoint of an open reservation.
+
+[Journal compaction](worktree-coordination.md#journal-compaction) removes the
+records of a finished reservation after 24 hours when no retained record needs
+them. A `release` of that ID then returns `not_found` and exit code 5.
 
 A response can publish `cargo-berth release <id> --json` as a recovery action.
 That action returns exit code 8 when it works and the reservation stays open.

@@ -78,7 +78,7 @@ Callers:
 1. If this reconcile settled the id, it answers `Released` with that disposition.
 2. A `--keep-work` or `--abandon` request goes straight to `execute_release` with `AnyRetainedLifecycle` and judges no integration ([rebase-settlement.md](rebase-settlement.md)).
 3. If the evidence is integrated but the cover is missing, it answers `TargetUncovered`.
-4. If the reservation was already released and the evidence changed, it answers `EvidenceRevalidated`.
+4. If a reservation with a checkpoint was already released and the evidence changed, it answers `EvidenceRevalidated`. A verified integration without a checkpoint continues to step 5, which answers `AlreadySettled`.
 5. Otherwise it runs `execute_release` under the ledger lock. It tries `ActiveCheckpointOnly` first, and retries with `AnyRetainedLifecycle` on `RequiresReconcileFirst`.
 
 `validate_release_transaction` can reject a release before it appends an operation. If the reservation ended before and the journal needs no record (`ReleasePlan::AlreadyEnded`), it returns `CommittedActionValidation::AlreadySatisfied` and appends nothing. Each other accepted release returns `CommittedActionValidation::AppendWithPrerequisites { prerequisites: Vec<JournalOperation>, operation: Box<JournalOperation>, action }`. The ledger handle appends the prerequisites and the operation in that order in one transaction. It merges their session-mapping publication results before the committed action runs.

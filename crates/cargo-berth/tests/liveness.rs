@@ -3574,42 +3574,96 @@ fn absent_holder_integrates_without_checkpoint_and_replays() {
     );
 }
 
+/// An integration that `resolve --integrated-as` recorded without a checkpoint.
+struct IntegrationWithoutCheckpoint {
+    repo:          IntegrationRepository,
+    id:            String,
+    work:          String,
+    target_before: String,
+    main_before:   String,
+}
+
+impl IntegrationWithoutCheckpoint {
+    fn new() -> Self {
+        let repo = IntegrationRepository::from_recorded_template(INITIAL_INTEGRATION_PAIR);
+        let lane = repo.lane("absent-target-lane", "integration");
+        let claim = repo.claim(&lane, "file:lane.txt", SECOND_RUN, None);
+        assert_success(&claim);
+        let id = json(&claim)["payload"]["data"]["reservation_id"]
+            .as_str()
+            .expect("reservation id")
+            .to_owned();
+        repo.commit_file(&lane, "lane.txt", "work\n", "lane work");
+        let work = repo.git_stdout(&lane, &["rev-parse", "HEAD"]);
+        let target_before = repo.git_stdout(&repo.integration, &["rev-parse", "HEAD"]);
+        let main_before = repo.git_stdout(repo.root(), &["rev-parse", "HEAD"]);
+        let integration = Self {
+            repo,
+            id,
+            work,
+            target_before,
+            main_before,
+        };
+        let repo = &integration.repo;
+        let merge = ["merge", "--quiet", "--ff-only", &integration.work];
+        integration.git_without_hooks(&repo.integration, &merge);
+        integration.git_without_hooks(repo.root(), &merge);
+        let lane = lane.to_str().expect("lane path");
+        repo.git(repo.root(), &["worktree", "remove", "--force", lane]);
+        assert_success(&repo.run(
+            repo.root(),
+            &[
+                "resolve",
+                &integration.id,
+                "--integrated-as",
+                &integration.work,
+                "--json",
+            ],
+        ));
+        integration
+    }
+
+    fn git_without_hooks(&self, root: &Path, arguments: &[&str]) {
+        let mut command = vec!["-c", "core.hooksPath=/dev/null"];
+        command.extend(arguments);
+        self.repo.git(root, &command);
+    }
+
+    fn reset(&self, root: &Path, commit: &str) {
+        self.git_without_hooks(root, &["reset", "--quiet", "--hard", commit]);
+    }
+}
+
 /// `main` keeps the integrated commit, and the reservation target loses it.
 #[test]
 fn lost_integration_without_checkpoint_names_the_reservation_target() {
-    let repo = IntegrationRepository::from_recorded_template(INITIAL_INTEGRATION_PAIR);
-    let lane = repo.lane("absent-target-lane", "integration");
-    let claim = repo.claim(&lane, "file:lane.txt", SECOND_RUN, None);
-    assert_success(&claim);
-    let id = json(&claim)["payload"]["data"]["reservation_id"]
-        .as_str()
-        .expect("reservation id")
-        .to_owned();
-    repo.commit_file(&lane, "lane.txt", "work\n", "lane work");
-    let work = repo.git_stdout(&lane, &["rev-parse", "HEAD"]);
-    let target_before = repo.git_stdout(&repo.integration, &["rev-parse", "HEAD"]);
-    let without_hooks = |root: &Path, arguments: &[&str]| {
-        let mut command = vec!["-c", "core.hooksPath=/dev/null"];
-        command.extend(arguments);
-        repo.git(root, &command);
-    };
-    without_hooks(&repo.integration, &["merge", "--quiet", "--ff-only", &work]);
-    without_hooks(repo.root(), &["merge", "--quiet", "--ff-only", &work]);
-    let lane = lane.to_str().expect("lane path");
-    repo.git(repo.root(), &["worktree", "remove", "--force", lane]);
-    assert_success(&repo.run(
-        repo.root(),
-        &["resolve", &id, "--integrated-as", &work, "--json"],
-    ));
-    without_hooks(
-        &repo.integration,
-        &["reset", "--quiet", "--hard", &target_before],
-    );
+    let integration = IntegrationWithoutCheckpoint::new();
+    let repo = &integration.repo;
+    integration.reset(&repo.integration, &integration.target_before);
 
-    let answer = assert_ended_release(repo.root(), &id, 2, "trunk_rewritten");
+    let answer = assert_ended_release(repo.root(), &integration.id, 2, "trunk_rewritten");
     let message = answer["message"].as_str().expect("release message");
     assert!(message.contains("refs/heads/integration"), "{message}");
     assert!(!message.contains("refs/heads/main"), "{message}");
+}
+
+/// Git loses the integrated commit, so the ended reservation keeps exit code 0.
+#[test]
+fn unreadable_integration_without_checkpoint_names_the_missing_commit() {
+    let integration = IntegrationWithoutCheckpoint::new();
+    let repo = &integration.repo;
+    let work = &integration.work;
+    integration.reset(&repo.integration, &integration.target_before);
+    integration.reset(repo.root(), &integration.main_before);
+    integration.git_without_hooks(repo.root(), &["branch", "-D", "absent-target-lane"]);
+    let (directory, file) = work.split_at(2);
+    fs::remove_file(repo.root().join(".git/objects").join(directory).join(file))
+        .expect("remove the integrated commit");
+
+    let answer = assert_ended_release(repo.root(), &integration.id, 0, "object_unknown");
+    let message = answer["message"].as_str().expect("release message");
+    assert!(message.contains(work), "{message}");
+    assert!(message.contains("was already released"), "{message}");
 }
 
 /// Release an integration that has no checkpoint, and check its exit code and its evidence.
