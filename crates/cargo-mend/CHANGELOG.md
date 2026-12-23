@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Keep the visibility that another build needs when the caller has a gate with a constant, such as `#[cfg(all(true, windows))]`.
 - Treat `#[cfg(test,)]` and `#[cfg(all(true, test))]` as test-only gates.
 - Find the file of a module whose path has a predicate that is always true, such as `#[cfg_attr(true, path = "x.rs")] mod child;`.
+- Keep a re-export that only code behind `#[cfg_attr(feature = "x", cfg(windows))]` uses. `--fix-compiler` used `--all-features` for such a crate and deleted the re-export.
 
 ## [0.23.0] - 2026-12-01
 
