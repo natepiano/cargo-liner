@@ -16,6 +16,7 @@ use sha2::Digest;
 use sha2::Sha256;
 
 pub(crate) use self::lines::line_count;
+pub(crate) use self::python_json::hexadecimal;
 pub(crate) use self::python_json::python_ascii_json;
 pub(crate) use self::python_json::spaced_python_json;
 use crate::constants::MODULE_SITES_FACT;
@@ -321,15 +322,6 @@ pub(crate) fn python_json_digest(value: &impl Serialize) -> Result<String, Error
     Ok(source_digest(&python_ascii_json(&serde_json::to_string(
         value,
     )?)?))
-}
-
-pub(crate) fn hexadecimal(bytes: &[u8]) -> String {
-    const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
-    bytes
-        .iter()
-        .flat_map(|byte| [byte >> 4, byte & 0x0f])
-        .map(|nibble| char::from(HEX_DIGITS[usize::from(nibble)]))
-        .collect()
 }
 
 pub(crate) fn source_digest(text: &str) -> String { hexadecimal(&Sha256::digest(text.as_bytes())) }

@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 use std::collections::HashSet;
-use std::fmt::Write;
 
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
@@ -481,11 +480,7 @@ pub(super) fn write(db: &Connection, action: &str, request: &str) -> Result<Valu
 // Match cell_identity and JUDGMENT_READER_VERSION in refill_cells.py.
 fn identity(version: u64, inputs: Value) -> Result<String, WriteError> {
     let encoded = facts::python_ascii_json(&serde_json::to_string(&(version, inputs))?)?;
-    let mut digest = String::with_capacity(64);
-    for byte in Sha256::digest(encoded.as_bytes()) {
-        write!(digest, "{byte:02x}").map_err(|error| WriteError::Refused(error.to_string()))?;
-    }
-    Ok(digest)
+    Ok(facts::hexadecimal(&Sha256::digest(encoded.as_bytes())))
 }
 
 #[derive(Deserialize)]
