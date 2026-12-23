@@ -54,25 +54,7 @@ impl Request {
                 }
                 Ok(Value::Null)
             },
-            Self::Arrived(id, commit, reservation) => {
-                let (state, checkpoint, held) = db.query_row(
-                    "SELECT state,checkpoint,reservation_session_dir,reservation_phase FROM tickets WHERE id=?",
-                    [&id], |row| Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,[row.get::<_,String>(2)?,row.get::<_,String>(3)?])))?;
-                match state.as_str() {
-                    "assigned" => Ok(json!(false)),
-                    "checkpointed" if reservation[0].is_empty() => Ok(json!(checkpoint == commit)),
-                    "checkpointed" if !held[0].is_empty() && held != reservation => {
-                        Err(Refused(format!(
-                            "{id}: checkpointed holding the reservation of phase {} in {}",
-                            held[1], held[0]
-                        )))
-                    },
-                    "checkpointed" => Ok(json!(checkpoint == commit && held == reservation)),
-                    _ => Err(Refused(format!(
-                        "{id}: cannot become checkpointed from {state}"
-                    ))),
-                }
-            },
+            Self::Arrived(id, commit, reservation) => arrived(db, &id, &commit, &reservation),
             Self::Require(id, gaps) => {
                 if !gaps.is_empty() {
                     let names = gaps
@@ -137,11 +119,46 @@ impl Request {
                 &serde_json::to_string(&cells)?,
             ),
             Self::BindingStart(base, ids) => Ok(json!(!base.is_empty() && !ids.is_empty())),
-            Self::Bindings(paths) => {
-                let paths = serde_json::to_string(&paths)?;
-                let judgments = rows(
-                    db,
-                    r#"
+            Self::Bindings(paths) => bindings(db, &paths),
+        }
+    }
+}
+
+fn arrived(
+    db: &Connection,
+    id: &str,
+    commit: &str,
+    reservation: &[String; 2],
+) -> Result<Value, WriteError> {
+    let (state, checkpoint, held) = db.query_row(
+        "SELECT state,checkpoint,reservation_session_dir,reservation_phase FROM tickets WHERE id=?",
+        [id],
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                [row.get::<_, String>(2)?, row.get::<_, String>(3)?],
+            ))
+        },
+    )?;
+    match state.as_str() {
+        "assigned" => Ok(json!(false)),
+        "checkpointed" if reservation[0].is_empty() => Ok(json!(checkpoint == commit)),
+        "checkpointed" if !held[0].is_empty() && &held != reservation => Err(Refused(format!(
+            "{id}: checkpointed holding the reservation of phase {} in {}",
+            held[1], held[0]
+        ))),
+        "checkpointed" => Ok(json!(checkpoint == commit && &held == reservation)),
+        _ => Err(Refused(format!(
+            "{id}: cannot become checkpointed from {state}"
+        ))),
+    }
+}
+fn bindings(db: &Connection, paths: &[String]) -> Result<Value, WriteError> {
+    let paths = serde_json::to_string(&paths)?;
+    let judgments = rows(
+        db,
+        r#"
                 SELECT json_array(j.path,j.rule,
                     json_object('id',j.id,'ticket',j.ticket,'recorded_at',j.recorded_at,'pin',j.rule_blob,
                                 'commit',j."commit",'fingerprint',j.input_fingerprint,'scope',j.input_scope,
@@ -151,23 +168,20 @@ impl Request {
                 FROM active_judgments j WHERE j.path IN (SELECT value FROM json_each(?)) AND j.id=(
                     SELECT id FROM active_judgments WHERE rule=j.rule AND path=j.path
                     ORDER BY recorded_at DESC,id DESC LIMIT 1) ORDER BY j.id"#,
-                    &paths,
-                )?;
-                let findings = rows(
-                    db,
-                    r#"
+        &paths,
+    )?;
+    let findings = rows(
+        db,
+        r"
                 SELECT json_array(h.rule,json_object('id',h.finding_id,'path',h.path,'line',h.line,'text',h.text,
                     'pin',h.rule_blob,'followed',h.followed_at,'anchor',h.anchor_commit,
                     'checkpoint',coalesce(t.checkpoint,''),'base',coalesce(t.base,''),'rows',json_array()))
                 FROM held_findings h LEFT JOIN tickets t ON t.id=h.ticket
                 WHERE h.state IN ('unfiled','filed') AND h.path IN (SELECT value FROM json_each(?))
-                ORDER BY h.created_at,h.finding_id"#,
-                    &paths,
-                )?;
-                Ok(json!([judgments, findings]))
-            },
-        }
-    }
+                ORDER BY h.created_at,h.finding_id",
+        &paths,
+    )?;
+    Ok(json!([judgments, findings]))
 }
 
 fn rows(db: &Connection, sql: &str, key: &str) -> Result<Value, WriteError> {

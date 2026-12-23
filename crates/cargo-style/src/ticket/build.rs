@@ -461,20 +461,20 @@ fn superseding(
 
 fn classify_findings(findings: &mut [Value]) -> Result<(), Box<dyn Error>> {
     for row in findings {
-        let cause = recheck::outcome(row)?;
+        let cause = recheck::outcome(row)?.clone();
+        let fields = row.as_object_mut().ok_or("expected a finding object")?;
         let effect = match cause["status"].as_str() {
             Some("applied_in_code") => {
-                row["outcome"] = json!("applied");
+                fields.insert("outcome".into(), json!("applied"));
                 continue;
             },
             Some("not_applied") => json!("not_applied"),
             Some("no_applied_check") => json!("unchecked"),
-            Some("blocked" | "unproved") => json!({"blocked":bulk::disposition(cause)?}),
+            Some("blocked" | "unproved") => json!({"blocked":bulk::disposition(&cause)?}),
             _ => return Err("unknown applied evidence".into()),
         };
-        let failure = cause.clone();
-        row["failure"] = failure;
-        row["outcome"] = effect;
+        fields.insert("failure".into(), cause);
+        fields.insert("outcome".into(), effect);
     }
 
     Ok(())

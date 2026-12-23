@@ -13,10 +13,10 @@ use super::store::WriteError;
 
 #[derive(Deserialize)]
 struct Rule {
-    blob:       String,
-    tier:       String,
+    blob:        String,
+    tier:        String,
     input_scope: String,
-    identities: BTreeMap<String, String>,
+    identities:  BTreeMap<String, String>,
 }
 
 impl Rule {
@@ -126,24 +126,23 @@ pub(super) fn plan(db: &Connection, input: &str) -> Result<Value, WriteError> {
     if !candidates.is_empty() {
         return Ok(json!({"status":"source_proof","candidates":candidates,"revision":revision}));
     }
-    let mut cancelled = Vec::new();
-    let mut owners = BTreeMap::new();
-    let mut tickets=db.prepare("SELECT id,rule_blobs,unit,branch FROM tickets WHERE state IN ('queued','assigned') ORDER BY id")?;
-    let mut rows = tickets.query([])?;
-    while let Some(row) = rows.next()? {
-        let id: String = row.get(0)?;
-        let pins: BTreeMap<String, String> = serde_json::from_str(&row.get::<_, String>(1)?)?;
-        if obsolete.contains(&id)
-            || pins
-                .iter()
-                .any(|(name, pin)| rules.get(base(name)).is_some_and(|rule| !rule.matches(pin)))
-        {
-            if !row.get::<_, String>(3)?.is_empty() {
-                owners.insert(id.clone(), row.get::<_, String>(2)?);
-            }
-            cancelled.push(id);
-        }
-    }
+    let (cancelled, owners) = cancelled_tickets(db, &rules, &obsolete)?;
+    let (generations, previous) = changed_generations(db, &rules)?;
+    let pins = rules
+        .iter()
+        .map(|(name, rule)| (name, &rule.blob))
+        .collect::<BTreeMap<_, _>>();
+    Ok(
+        json!({"observed":{"ledger_revision":{"revision":revision}},"rule_pins":pins,"withdrawn":withdrawn,"kept":kept,
+        "cancelled":cancelled,"drop_owners":owners,"previous_blobs":previous,"generations":generations}),
+    )
+}
+
+type Generations = (Vec<Value>, BTreeMap<String, String>);
+fn changed_generations(
+    db: &Connection,
+    rules: &BTreeMap<String, Rule>,
+) -> Result<Generations, WriteError> {
     let mut generations = Vec::new();
     let mut previous = BTreeMap::new();
     let mut query =
@@ -170,12 +169,32 @@ pub(super) fn plan(db: &Connection, input: &str) -> Result<Value, WriteError> {
         generations.push(json!({"rule":name,"generation":generation,"current_blob":rule.map_or("",|r|r.blob.as_str()),"fresh_judgments":fresh}));
         previous.insert(name, blob);
     }
-    let pins = rules
-        .iter()
-        .map(|(name, rule)| (name, &rule.blob))
-        .collect::<BTreeMap<_, _>>();
-    Ok(
-        json!({"observed":{"ledger_revision":{"revision":revision}},"rule_pins":pins,"withdrawn":withdrawn,"kept":kept,
-        "cancelled":cancelled,"drop_owners":owners,"previous_blobs":previous,"generations":generations}),
-    )
+    Ok((generations, previous))
+}
+
+type Cancellations = (Vec<String>, BTreeMap<String, String>);
+fn cancelled_tickets(
+    db: &Connection,
+    rules: &BTreeMap<String, Rule>,
+    obsolete: &BTreeSet<String>,
+) -> Result<Cancellations, WriteError> {
+    let mut cancelled = Vec::new();
+    let mut owners = BTreeMap::new();
+    let mut tickets=db.prepare("SELECT id,rule_blobs,unit,branch FROM tickets WHERE state IN ('queued','assigned') ORDER BY id")?;
+    let mut rows = tickets.query([])?;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let pins: BTreeMap<String, String> = serde_json::from_str(&row.get::<_, String>(1)?)?;
+        if obsolete.contains(&id)
+            || pins
+                .iter()
+                .any(|(name, pin)| rules.get(base(name)).is_some_and(|rule| !rule.matches(pin)))
+        {
+            if !row.get::<_, String>(3)?.is_empty() {
+                owners.insert(id.clone(), row.get::<_, String>(2)?);
+            }
+            cancelled.push(id);
+        }
+    }
+    Ok((cancelled, owners))
 }

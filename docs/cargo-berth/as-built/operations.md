@@ -136,11 +136,16 @@ harness session in one of three ways:
   it does not fall back to `CLAUDE_CODE_SESSION_ID`.
 
 A later claim in the same harness session replaces the earlier reservation
-mapping. The mapping is best-effort auxiliary state, not a journal-rebuildable
-projection: the harness session id comes only from the process applying a new
-event and is absent from journal records. If the mapping is deleted or corrupt,
-use `CARGO_BERTH_RUN` and an explicit reservation id until a later claim under
-that harness session writes a new mapping.
+mapping. Journal records keep the harness session id, so the mapping can be
+rebuilt. A command that ends after it writes the journal, for example at a time
+limit, leaves the mapping behind. The next command or hook reads the journal
+records that the mapping does not hold yet, so the session finds its
+reservation. This does not work for a mapping that is deleted or damaged, or
+after a compaction replaced the journal. The next command that changes a
+selection rebuilds that mapping. Until then, use `CARGO_BERTH_RUN` and an
+explicit reservation id. It also does not work for a direct command that widens
+a reservation of another session. The journal has no record of that selection.
+If that command ends before it writes the mapping, name the reservation id.
 
 Edit authorization resolves in this exact order:
 
@@ -380,10 +385,12 @@ every reservation it names, compaction removes it. Compaction also removes
 finished history older than 24 hours that no retained fact still needs. Every
 other record stays, byte for byte and in order.
 
-Compaction runs on its own after any mutating command whose replay finds 16 MiB
-or more of superseded observations, or finds expired finished history; the
-expiry check runs at most once per minute. It waits for no lock: when another command
-holds the ledger it skips, and the next command tries again. A failed automatic
+Compaction runs on its own after an ordinary mutating command when a rewrite can
+free 16 MiB or more. The count includes superseded observations and expired
+finished history; the expiry check runs at most once per minute. The hooks
+and `drift` do not compact. The next ordinary command does it. A rewrite waits
+at most 250 ms for the ledger lock. If it cannot publish, it tries again after
+10 minutes. A failed automatic
 compaction never fails the command that triggered it, and the journal stays
 unchanged.
 
@@ -420,7 +427,7 @@ repaired by the next mutating command, which truncates an incomplete final
 record.
 
 After upgrading, a ledger with a large journal pays once. The first mutating
-command replays the whole journal and compacts it: a 134 MB journal became
+command that is not a hook or `drift` compacts the journal: a 134 MB journal became
 9.1 MB, with 14,054 records removed, in several seconds spent by that one
 command.
 Running `init --compact-journal` right after the upgrade pays the same cost at

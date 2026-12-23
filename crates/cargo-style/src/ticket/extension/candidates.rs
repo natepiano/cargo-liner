@@ -20,8 +20,9 @@ pub(super) fn listed(tier: &str, candidates: bool) -> bool {
     tier == "B" || (tier == "D" && candidates)
 }
 
+type ListingRule = (String, String, String, String, bool);
 pub(super) fn plan(request: &str) -> Result<Value, WriteError> {
-    let [rules]: [Vec<(String, String, String, String, bool)>; 1] = serde_json::from_str(request)?;
+    let [rules]: [Vec<ListingRule>; 1] = serde_json::from_str(request)?;
     let mut indices = Vec::new();
     let mut pins = Vec::new();
     let mut regex = false;

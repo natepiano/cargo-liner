@@ -56,31 +56,7 @@ pub(super) fn decide(db: &Connection, action: &str, request: &str) -> Result<Val
                 json!(false)
             })
         },
-        "decide-rule-changes" => {
-            let (before, after): (Vec<(String, Entry)>, HashMap<String, Entry>) =
-                serde_json::from_str(request)?;
-            if before.len() != after.len()
-                || before.iter().any(|(name, _)| !after.contains_key(name))
-            {
-                return Ok(json!([]));
-            }
-            let mut pairs = Vec::new();
-            for (path, old) in before {
-                let new = &after[&path];
-                if &old == new {
-                    continue;
-                }
-                if !path.ends_with(".rs")
-                    || old.0 != new.0
-                    || !matches!(old.0.as_str(), "100644" | "100755")
-                {
-                    pairs.push(json!(["", ""]));
-                    break;
-                }
-                pairs.push(json!([old.2, new.2]));
-            }
-            Ok(json!(pairs))
-        },
+        "decide-rule-changes" => changes(request),
         "decide-rule-code" => {
             let (old, new): (String, Value) = serde_json::from_str(request)?;
             Ok(if old.is_empty() {
@@ -91,50 +67,7 @@ pub(super) fn decide(db: &Connection, action: &str, request: &str) -> Result<Val
                 json!(new == old)
             })
         },
-        "decide-rule-survivors" => {
-            let (rows, checks, known): (
-                Vec<Row>,
-                Vec<(String, bool)>,
-                HashMap<String, HashMap<String, bool>>,
-            ) = serde_json::from_str(request)?;
-            if checks.is_empty() {
-                let removals = rows
-                    .iter()
-                    .filter(|row| row.1 == "removed")
-                    .map(|row| &row.0)
-                    .collect::<Vec<_>>();
-                if !removals.is_empty() {
-                    return Ok(json!({"removals":removals}));
-                }
-                return Ok(json!({"retained":(0..rows.len()).collect::<Vec<_>>()}));
-            }
-            let mut retained = Vec::new();
-            for (i, (commit, verdict)) in rows.iter().enumerate() {
-                if verdict == "removed"
-                    && checks.iter().any(|(id, present)| *present && id == commit)
-                {
-                    continue;
-                }
-                let mut keep = true;
-                for (id, present) in &checks {
-                    if !present {
-                        continue;
-                    }
-                    match known.get(commit).and_then(|map| map.get(id)) {
-                        Some(true) => (),
-                        Some(false) => {
-                            keep = false;
-                            break;
-                        },
-                        None => return Ok(json!({"ancestor":[id,commit]})),
-                    }
-                }
-                if keep {
-                    retained.push(i)
-                }
-            }
-            Ok(json!({"retained":retained}))
-        },
+        "decide-rule-survivors" => survivors(request),
         "decide-rule-state" => {
             let [state]: [State; 1] = serde_json::from_str(request)?;
             if state.rows.is_empty() {
@@ -179,7 +112,9 @@ struct State {
 
 pub(crate) fn cell_scope<'a>(tier: &str, scope: &'a str, path: &str, member: &str) -> &'a str {
     match tier {
-        "D" if path.ends_with(".rs") && path != member && scope != "manifest" => "module",
+        "D" if path.as_bytes().ends_with(b".rs") && path != member && scope != "manifest" => {
+            "module"
+        },
         "D" if scope == "file" && path == member => "crate",
         _ => scope,
     }
@@ -279,4 +214,69 @@ impl State {
         };
         json!(["done", state, pending])
     }
+}
+
+type KnownAncestors = HashMap<String, HashMap<String, bool>>;
+fn changes(request: &str) -> Result<Value, WriteError> {
+    let (before, after): (Vec<(String, Entry)>, HashMap<String, Entry>) =
+        serde_json::from_str(request)?;
+    if before.len() != after.len() || before.iter().any(|(name, _)| !after.contains_key(name)) {
+        return Ok(json!([]));
+    }
+    let mut pairs = Vec::new();
+    for (path, old) in before {
+        let new = &after[&path];
+        if &old == new {
+            continue;
+        }
+        if !path.as_bytes().ends_with(b".rs")
+            || old.0 != new.0
+            || !matches!(old.0.as_str(), "100644" | "100755")
+        {
+            pairs.push(json!(["", ""]));
+            break;
+        }
+        pairs.push(json!([old.2, new.2]));
+    }
+    Ok(json!(pairs))
+}
+
+fn survivors(request: &str) -> Result<Value, WriteError> {
+    let (rows, checks, known): (Vec<Row>, Vec<(String, bool)>, KnownAncestors) =
+        serde_json::from_str(request)?;
+    if checks.is_empty() {
+        let removals = rows
+            .iter()
+            .filter(|row| row.1 == "removed")
+            .map(|row| &row.0)
+            .collect::<Vec<_>>();
+        if !removals.is_empty() {
+            return Ok(json!({"removals":removals}));
+        }
+        return Ok(json!({"retained":(0..rows.len()).collect::<Vec<_>>()}));
+    }
+    let mut retained = Vec::new();
+    for (i, (commit, verdict)) in rows.iter().enumerate() {
+        if verdict == "removed" && checks.iter().any(|(id, present)| *present && id == commit) {
+            continue;
+        }
+        let mut keep = true;
+        for (id, present) in &checks {
+            if !present {
+                continue;
+            }
+            match known.get(commit).and_then(|map| map.get(id)) {
+                Some(true) => (),
+                Some(false) => {
+                    keep = false;
+                    break;
+                },
+                None => return Ok(json!({"ancestor":[id,commit]})),
+            }
+        }
+        if keep {
+            retained.push(i);
+        }
+    }
+    Ok(json!({"retained":retained}))
 }

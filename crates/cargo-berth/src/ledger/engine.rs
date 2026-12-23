@@ -1,12 +1,15 @@
 //! Prepare the shared ledger before a command starts its gate timer.
 
 use std::fs;
+use std::fs::TryLockError;
 use std::path::Path;
 
 use super::Ledger;
 use super::WorktreeContext;
 use super::constants::FOLD_FORMAT_VERSION;
+use super::lock::FileLock;
 use super::publication;
+use super::replay_checkpoint::PreparationWait;
 use crate::config::BerthConfig;
 use crate::config::Enrollment;
 use crate::gate::install;
@@ -29,6 +32,27 @@ pub(crate) fn prepare(directory: &Path) {
     }
 }
 
+/// How the preparation of the ledger for one hook ended.
+pub(crate) enum HookPreparation {
+    /// The hook can load the ledger. Its own load reports an unreadable ledger.
+    Ready,
+    /// The hook did not get a lock that it needs inside its time limit.
+    Stopped,
+}
+
+/// Prepare the ledger and its saved state inside the time limit of this hook.
+pub(crate) fn prepare_for_hook(context: &WorktreeContext) -> HookPreparation {
+    prepare_once(context, refresh);
+    if !Ledger::has_stopped_hook() {
+        Ledger::prepare_saved_state_for_hook(context);
+    }
+    if Ledger::has_stopped_hook() {
+        HookPreparation::Stopped
+    } else {
+        HookPreparation::Ready
+    }
+}
+
 fn prepare_once(
     context: &WorktreeContext,
     refresh_engine: impl FnOnce(&WorktreeContext) -> Option<()>,
@@ -42,12 +66,33 @@ fn prepare_once(
     }
     // The directory survives journal replacement. Required replay takes the journal
     // lock itself, so we cannot hold that lock across replay and hook installation.
-    let Ok(lock) = fs::File::open(&directory) else {
+    let Ok(directory_file) = fs::File::open(&directory) else {
         return;
     };
-    if lock.lock().is_ok() && !current() && refresh_engine(context).is_some() {
+    let wait = PreparationWait::for_this_process();
+    let locked = match directory_file.try_lock() {
+        Ok(()) => Ok(FileLock::Locked(directory_file)),
+        // The lock holder updates the engine. A hook needs only a usable checkpoint.
+        Err(TryLockError::WouldBlock)
+            if matches!(wait, PreparationWait::Until(_)) && has_usable_checkpoint(context) =>
+        {
+            return;
+        },
+        Err(_) => wait.lock(directory_file),
+    };
+    // Keep the lock until the version is recorded.
+    let Ok(FileLock::Locked(_lock)) = locked else {
+        return;
+    };
+    if !current() && refresh_engine(context).is_some() {
         record(&directory, &expected);
     }
+}
+
+fn has_usable_checkpoint(context: &WorktreeContext) -> bool {
+    Ledger::open_from_discovered_worktree(context)
+        .and_then(|ledger| ledger.has_usable_checkpoint())
+        .unwrap_or(false)
 }
 
 fn refresh(context: &WorktreeContext) -> Option<()> {
@@ -103,6 +148,10 @@ mod tests {
     use super::prepare_once;
     use super::refresh;
     use super::version;
+    use crate::ledger::constants::REPLAY_CHECKPOINT_FILE_NAME;
+    use crate::ledger::journal;
+    use crate::ledger::journal::Journal;
+    use crate::ledger::replay_checkpoint;
     use crate::ledger::test_support;
 
     #[test]
@@ -163,6 +212,36 @@ mod tests {
         fs::remove_file(hook)?;
         prepare(root);
         assert_eq!(fs::read_to_string(marker)?, version());
+        Ok(())
+    }
+
+    /// The version of such a repository is never recorded, so each hook prepares the ledger.
+    #[test]
+    fn a_repository_with_an_unverified_hook_loads_its_saved_state_once()
+    -> Result<(), Box<dyn Error>> {
+        let repository = test_support::scratch_repository();
+        let root = repository.path();
+        Ledger::initialize(root)?;
+        let repo_instance_id = Ledger::open(root)?.repository_identity()?;
+        let mut events = journal::settled_history_events()?;
+        for event in &mut events {
+            event.actor.repository = repo_instance_id;
+        }
+        let context = WorktreeContext::discover(root)?;
+        Journal::open_existing(&context.journal_path())?.append_events(&events)?;
+        fs::create_dir_all(root.join(".git/hooks"))?;
+        fs::write(root.join(".git/hooks/post-commit"), "user hook")?;
+
+        prepare(root);
+        let directory = context.ledger_directory();
+        let saved = fs::read(directory.join(REPLAY_CHECKPOINT_FILE_NAME))?;
+        let ((), decodes) = replay_checkpoint::count_checkpoint_decodes(|| prepare(root));
+        assert_eq!(decodes, 0);
+        assert_eq!(
+            fs::read(directory.join(REPLAY_CHECKPOINT_FILE_NAME))?,
+            saved
+        );
+        assert!(!directory.join(VERSION_FILE).exists());
         Ok(())
     }
 

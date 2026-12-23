@@ -68,6 +68,7 @@ The pre-edit `cargo-berth check` is described in [check-under-load.md](check-und
   - It calls `protection_for_conflict` and keeps only `ConflictProtection::Protected`. Each holder's union is reduced once there.
 - `fn conflicts_overlapping_holders(holders, candidate, path_case, observed_at)` is the overlap step. It is a free function. It keys the candidate once, indexes each holder in a `KeyedConflictProtection` and asks `overlapping_scopes`. It compares no pair of scopes.
 - `fn conflicts_with_holders(...)` is selection followed by overlap. `conflicts`, `bind_widened_scopes` and `conflicts_for_authorized_edit` call it. They index the holders on each call.
+- `OverlapAnswers` in `reservation/partition.rs` finds the answered scopes of one overlap for `bind_widened_scopes`, `conflicts_for_authorized_edit` and a claim without an answer. It computes the protection of the holder one time. It computes one protection for all requesters against a holder of another worktree, and one for each requester against a holder of the same worktree. The number of scopes does not change this. It compares the declared scopes of a requester only with a scope that the side of the holder answered. `a_widening_computes_protections_for_each_holder_not_each_scope` counts the computations and the comparisons with 364 older overlap paths and a sibling reservation.
 - `#[cfg(test)] fn conflicts_overlapping_holders_by_scan` compares every held scope with every candidate scope. It is the reference for the equivalence tests.
 - `struct KeyedConflictProtection<'r>` wraps one `ProtectedConflictHolder`. Its indexes are built once:
   - `file_keys` and `tree_keys` (`HashMap<Vec<String>, Vec<usize>>`) hold exact keys of held files and trees.
@@ -106,9 +107,12 @@ The pre-edit `cargo-berth check` is described in [check-under-load.md](check-und
 
 ### One ancestor set per tip, one repository open per worker
 
-`crates/cargo-berth/src/git/reachability.rs`, on `CommitAncestryGraph { ancestors_by_tip: Mutex<HashMap<GitObjectId, Arc<HashSet<GitObjectId>>>>, parents_by_commit }`:
+`crates/cargo-berth/src/git/reachability.rs`, on `CommitAncestryGraph { ancestors_by_tip: Mutex<HashMap<GitObjectId, Arc<AncestorSet>>>, commit_numbers: OnceLock<Arc<CommitNumbers>>, parents_by_commit }`:
 
-- `fn ancestors_including(&self, tip) -> Arc<HashSet<GitObjectId>>` returns the tip's ancestor set from `ancestors_by_tip`. It calls `compute_ancestors` only for a tip it has not seen. Each distinct tip therefore costs one ancestor set for the life of the graph.
+- `CommitNumbers` gives one number to each commit that the parent links name. The graph makes it one time, for the first ancestor set.
+- `AncestorSet` holds one bit for each commit of the graph, and no commit id. A tip that the graph does not name has no number. The set then holds only that tip, in `unnumbered_tip`.
+- `GitObjectId` holds an `Arc<str>`, so a copy of an id shares its text.
+- `fn ancestors_including(&self, tip) -> Arc<AncestorSet>` returns the tip's ancestor set from `ancestors_by_tip`. It calls `compute_ancestors` only for a tip it has not seen. Each distinct tip therefore costs one ancestor set for the life of the graph.
 - One graph belongs to one request. Reachability (`descendant_commits`: is the predecessor in the successor's ancestor set?), first-parent exclusion (`first_parent_commits_after`) and merge contributions (`target_merge_contributions`) all read the same sets.
 
 `crates/cargo-berth/src/git/read.rs`:

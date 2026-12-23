@@ -107,7 +107,7 @@ pub(super) enum UnrecordedSkippedHolds {
 
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 pub(super) struct OutstandingIncursion {
-    pub(super) incident_id:  IncursionIncidentId,
+    incident_id:             IncursionIncidentId,
     straying_reservation_id: ReservationId,
     foreign_reservation_ids: Vec<ReservationId>,
     entered_paths:           Vec<ReservationScopePath>,
@@ -130,7 +130,7 @@ struct IncursionResolutionAction {
 
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 pub(super) struct RecordedIncursionAnswer {
-    pub(super) incident_id:  IncursionIncidentId,
+    incident_id:             IncursionIncidentId,
     straying_reservation_id: ReservationId,
     foreign_reservation_ids: Vec<ReservationId>,
     entered_paths:           Vec<ReservationScopePath>,

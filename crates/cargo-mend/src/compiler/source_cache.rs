@@ -28,12 +28,9 @@ use syn::Macro;
 use syn::Meta;
 use syn::MetaList;
 use syn::Path as SynPath;
-use syn::Token;
 use syn::UseTree;
 use syn::ext::IdentExt;
-use syn::parse::ParseStream;
 use syn::parse_file;
-use syn::punctuated::Punctuated;
 use syn::visit;
 use syn::visit::Visit;
 
@@ -549,18 +546,36 @@ fn cfg_predicates_all_features_coverage(list: &MetaList) -> AllFeaturesCoverage 
 }
 
 fn cfg_attr_all_features_coverage(list: &MetaList) -> AllFeaturesCoverage {
-    let Ok((predicate, attributes)) = list.parse_args_with(|input: ParseStream<'_>| {
-        let predicate = input.parse::<CfgPredicate>()?;
-        input.parse::<Option<Token![,]>>()?;
-        let attributes = Punctuated::<Meta, Token![,]>::parse_terminated(input)?;
-        Ok((predicate, attributes))
-    }) else {
+    let Ok((predicate, attributes)) = rust_syntax::parse_cfg_attr(list) else {
         return AllFeaturesCoverage::NotGuaranteed;
     };
-    attributes.iter().fold(
+    let attribute_coverage = attributes.iter().fold(
         cfg_predicate_all_features_coverage(&predicate, PredicatePolarity::Positive),
         |coverage, meta| coverage.merge(attribute_meta_all_features_coverage(meta)),
-    )
+    );
+    if attributes.iter().any(attribute_can_remove_code) {
+        // A feature that applies the attribute can hide code that the build has without it.
+        attribute_coverage.merge(cfg_predicate_all_features_coverage(
+            &predicate,
+            PredicatePolarity::Negated,
+        ))
+    } else {
+        attribute_coverage
+    }
+}
+
+/// Whether the attribute can take its item out of a build or replace the file of a module.
+fn attribute_can_remove_code(meta: &Meta) -> bool {
+    let path = meta.path();
+    if path.is_ident("cfg") || path.is_ident("path") {
+        return true;
+    }
+    let Meta::List(list) = meta else {
+        return false;
+    };
+    path.is_ident("cfg_attr")
+        && rust_syntax::parse_cfg_attr(list)
+            .is_ok_and(|(_, attributes)| attributes.iter().any(attribute_can_remove_code))
 }
 
 #[derive(Clone, Copy)]
@@ -574,11 +589,18 @@ fn cfg_predicate_all_features_coverage(
     predicate_polarity: PredicatePolarity,
 ) -> AllFeaturesCoverage {
     match (predicate, predicate_polarity) {
-        (CfgPredicate::Feature, PredicatePolarity::Negated) => AllFeaturesCoverage::NotGuaranteed,
-        (CfgPredicate::Feature, PredicatePolarity::Positive)
-        | (CfgPredicate::Always | CfgPredicate::Never | CfgPredicate::Condition, _) => {
-            AllFeaturesCoverage::Superset
+        (CfgPredicate::NameValue { name, .. }, PredicatePolarity::Negated) if name == "feature" => {
+            AllFeaturesCoverage::NotGuaranteed
         },
+        (CfgPredicate::Opaque(_), _) => AllFeaturesCoverage::NotGuaranteed,
+        (
+            CfgPredicate::Always
+            | CfgPredicate::Never
+            | CfgPredicate::Name(_)
+            | CfgPredicate::NameValue { .. }
+            | CfgPredicate::Function(_),
+            _,
+        ) => AllFeaturesCoverage::Superset,
         (CfgPredicate::All(operands) | CfgPredicate::Any(operands), _) => {
             operands_all_features_coverage(operands, predicate_polarity)
         },
@@ -1008,6 +1030,9 @@ emit!();
             "#[cfg(not(false))]",
             "#[cfg(any(false, feature = \"hidden\"))]",
             "#[cfg_attr(false, inline)]",
+            "#[cfg_attr(feature = \"hidden\", inline)]",
+            "#[cfg_attr(unix, cfg(windows))]",
+            "#[cfg_attr(false, cfg(windows))]",
         ] {
             for source in attribute_sources(attribute) {
                 assert_eq!(
@@ -1028,6 +1053,11 @@ emit!();
             "#[cfg(not(any(unix, feature = \"hidden\")))]",
             "#[cfg_attr(not(feature = \"hidden\"), inline)]",
             "#[cfg_attr(false, cfg(not(feature = \"hidden\")))]",
+            "#[cfg_attr(feature = \"hidden\", cfg(windows))]",
+            "#[cfg_attr(all(unix, feature = \"hidden\"), inline, cfg(windows))]",
+            "#[cfg_attr(unix, cfg_attr(feature = \"hidden\", cfg(windows)))]",
+            "#[cfg_attr(feature = \"hidden\", cfg_attr(unix, cfg(windows)))]",
+            "#[cfg_attr(feature = \"hidden\", path = \"other.rs\")]",
             "#[cfg(version(\"1.90\"))]",
         ] {
             for source in attribute_sources(attribute) {

@@ -102,7 +102,7 @@ impl IncursionAttributionBatch {
 /// and releases, its commits stay inside the other's `phase_start..HEAD` range, but they
 /// are the released reservation's work, not the other's. Each released reservation's
 /// interval is its own `phase_start..protected_tip`, read only when that tip is inside a
-/// subject's range.
+/// subject's range. One history walk reads the intervals of all released reservations.
 fn record_released_sibling_checkpoints(
     repository_root: &Path,
     reservations: &RetainedReservationSet,
@@ -118,6 +118,7 @@ fn record_released_sibling_checkpoints(
         .filter_map(|reservation_id| reservations.reservation(*reservation_id).ok())
         .map(|subject| subject.actor().worktree)
         .collect::<HashSet<_>>();
+    let mut intervals = Vec::new();
     for sibling in reservations.iter() {
         if subject_ids.contains(&sibling.id())
             || matches!(sibling.lifecycle(), ReservationLifecycle::Active)
@@ -128,30 +129,20 @@ fn record_released_sibling_checkpoints(
         let RetainedProtectedTip::Retained(tip) = sibling.protected_checkpoint() else {
             continue;
         };
-        if !anchors
+        if anchors
             .values()
             .any(|anchor| anchor.range_commits.contains(tip.as_ref()))
         {
-            continue;
+            intervals.push((sibling.phase_start_head().as_ref(), tip.as_ref()));
         }
-        let interval = git::incursion_range_commits(
-            repository_root,
-            std::slice::from_ref(sibling.phase_start_head().as_ref()),
-            tip.as_ref(),
-        )
-        .map_err(DriftFingerprintError::query_at(
-            "read commit history",
-            repository_root,
-        ))?;
-        for anchor in anchors.values_mut() {
-            anchor.released_checkpoints.extend(
-                interval
-                    .iter()
-                    .flatten()
-                    .filter(|commit| anchor.range_commits.contains(*commit))
-                    .cloned(),
-            );
-        }
+    }
+    let checkpointed = git::commits_in_intervals(repository_root, &intervals).map_err(
+        DriftFingerprintError::query_at("read commit history", repository_root),
+    )?;
+    for anchor in anchors.values_mut() {
+        anchor
+            .released_checkpoints
+            .extend(checkpointed.intersection(&anchor.range_commits).cloned());
     }
     Ok(())
 }
@@ -843,15 +834,177 @@ mod tests {
     use std::collections::BTreeMap;
     use std::collections::BTreeSet;
     use std::collections::HashMap;
+    use std::collections::HashSet;
+    use std::error::Error;
+    use std::fmt::Write as _;
+    use std::fs;
+    use std::path::Path;
+    use std::process::Stdio;
 
+    use cargo_berth_test_support::CommandDeadlineExt as _;
+    use cargo_berth_test_support::TestProcessGroup;
+    use cargo_berth_test_support::assert_success;
+    use cargo_berth_test_support::fixture_git_command;
+    use serde_json::Value;
+    use serde_json::json;
+
+    use super::IncursionAnchorAttribution;
+    use super::IncursionAttributionAnchorState;
     use super::origin_reservation_for_path;
     use crate::drift::identity::DriftActingIdentity;
     use crate::edge::RepositorySnapshot;
     use crate::edge::TargetObservation;
     use crate::ids::CoordinationRunId;
+    use crate::ids::GitObjectId;
     use crate::ids::ReservationId;
     use crate::ids::WorktreeId;
     use crate::ledger::IntegrationTarget;
+    use crate::ledger::JournalEvent;
+    use crate::reservation::RetainedReservationSet;
+    use crate::test_work::WorkCounter;
+
+    /// Import one line of `count` commits. The first commit is the oldest.
+    fn import_line(checkout: &Path, count: usize) -> Result<Vec<GitObjectId>, Box<dyn Error>> {
+        assert_success(
+            &fixture_git_command()
+                .args(["init", "--quiet", "--initial-branch", "main"])
+                .current_dir(checkout)
+                .bounded_output()?,
+        );
+        let mut history = String::new();
+        for mark in 1..=count {
+            writeln!(
+                history,
+                "commit refs/heads/main\nmark :{mark}\n\
+                 committer Test <test@example.com> {} +0000\ndata 4\nWork",
+                1_700_000_000 + mark
+            )?;
+        }
+        let import = TestProcessGroup::spawn(
+            fixture_git_command()
+                .args([
+                    "fast-import",
+                    "--quiet",
+                    "--export-marks=.git/fixture-marks",
+                ])
+                .current_dir(checkout)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        )?;
+        assert_success(&import.output_with_input(history.as_bytes())?);
+        fs::read_to_string(checkout.join(".git/fixture-marks"))?
+            .lines()
+            .map(|line| {
+                let (_, commit) = line.split_once(' ').ok_or("invalid fixture mark")?;
+                Ok(commit.parse()?)
+            })
+            .collect()
+    }
+
+    /// The journal of one worktree.
+    struct WorktreeJournal {
+        worktree: WorktreeId,
+        events:   Vec<JournalEvent>,
+    }
+
+    impl WorktreeJournal {
+        fn append(&mut self, mut fields: Value) -> Result<(), serde_json::Error> {
+            fields["schema_version"] = json!(2);
+            fields["event_id"] = json!(ReservationId::new());
+            fields["actor"] = json!({
+                "repository": WorktreeId::new(),
+                "worktree": self.worktree,
+                "run": CoordinationRunId::new(),
+            });
+            fields["at"] = json!("2026-12-14T12:13:08.000Z");
+            fields["projection_generation"] = json!(self.events.len() + 1);
+            self.events.push(serde_json::from_value(fields)?);
+            Ok(())
+        }
+
+        fn claim(
+            &mut self,
+            path: &str,
+            start: &GitObjectId,
+        ) -> Result<ReservationId, serde_json::Error> {
+            let id = ReservationId::new();
+            self.append(json!({
+                "op": "claim",
+                "reservation_id": id,
+                "scopes": [{"kind": "file", "path": path}],
+                "source": {"kind": "explicit"},
+                "purpose": {"kind": "not_provided_by_caller"},
+                "trunk_at_claim": start,
+                "head_snapshot": {"kind": "branch", "full_ref": "refs/heads/main", "head": start},
+                "phase_start_head": start,
+                "worktree_root": "/repo",
+                "worktree_administrative_locator": ".",
+                "authorization": {"kind": "no_conflict"},
+                "coordination_identity_provenance": "presented",
+            }))?;
+            Ok(id)
+        }
+
+        fn checkpoint(
+            &mut self,
+            id: ReservationId,
+            tip: &GitObjectId,
+        ) -> Result<(), serde_json::Error> {
+            self.append(json!({
+                "op": "checkpoint",
+                "reservation_id": id,
+                "protected_tip": tip,
+                "trunk_snapshot": tip,
+            }))
+        }
+    }
+
+    /// Each of four released phases has one commit. An unowned commit is before each of them.
+    /// The range of the subject starts after the first phase. The start commit of one more released
+    /// phase is missing, so that phase gives no commit.
+    #[test]
+    fn one_history_walk_reads_the_checkpoints_of_all_released_siblings()
+    -> Result<(), Box<dyn Error>> {
+        let checkout = tempfile::tempdir()?;
+        let commits = import_line(checkout.path(), 9)?;
+        let mut journal = WorktreeJournal {
+            worktree: WorktreeId::new(),
+            events:   Vec::new(),
+        };
+        for phase in commits[..8].chunks(2) {
+            let released = journal.claim(&format!("{}.rs", phase[1]), &phase[0])?;
+            journal.checkpoint(released, &phase[1])?;
+        }
+        let missing_start = "1111111111111111111111111111111111111111".parse()?;
+        let without_start = journal.claim("missing.rs", &missing_start)?;
+        journal.checkpoint(without_start, &commits[8])?;
+        let subject = journal.claim("subject.rs", &commits[1])?;
+        let reservations = RetainedReservationSet::replay(&journal.events)?;
+        let mut anchors = HashMap::from([(
+            commits[1].clone(),
+            IncursionAnchorAttribution {
+                state:                IncursionAttributionAnchorState::UsableAncestor,
+                range_commits:        commits[2..].iter().cloned().collect(),
+                released_checkpoints: HashSet::new(),
+            },
+        )]);
+
+        let work = WorkCounter::start();
+        super::record_released_sibling_checkpoints(
+            checkout.path(),
+            &reservations,
+            &[(subject, "foreign.rs".parse()?)],
+            &mut anchors,
+        )?;
+
+        assert_eq!(work.finish().history_reads, 1);
+        assert_eq!(
+            anchors[&commits[1]].released_checkpoints,
+            [3, 5, 7].map(|index| commits[index].clone()).into()
+        );
+        Ok(())
+    }
 
     #[test]
     fn absent_committed_paths_are_not_reported_as_unavailable_history()
