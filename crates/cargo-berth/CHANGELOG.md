@@ -46,6 +46,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The `PostToolUse` hook ends early when nothing changed since its last quiet answer to the same reader. It then loads no saved reservation state. A change of the journal, a branch, the policy, the program or a dirty file starts the complete check again. The check also runs at least one time in five minutes and in each case of doubt (List 6127).
 
+- A drift call keeps one journal replay for its reconciliation and classification. It decodes the complete checkpoint once and then reads only new journal records. A replaced or shorter journal causes a complete read. A first-touch claim and the board read after a new incursion still load the ledger again (List 6127).
+
+- Reconciliation does not copy the replay when it has no record to append. Only the board calculates integration constraints from the report (List 6127).
+
 - Reconciliation skips a journal record when only the trunk advances and the same ancestry proof still covers a released reservation.
 
 - Diagnostics identify failed reads, journal operations, invalid claims and proposed ordering cycles.

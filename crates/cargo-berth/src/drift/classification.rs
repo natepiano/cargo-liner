@@ -1,5 +1,7 @@
 //! Classification of observed paths into widening, incursion, and collision effects.
 
+use std::borrow::Cow;
+
 use super::identity::DriftScopeAcquisition;
 use super::identity::DriftWideningAuthorization;
 use super::observation::ObservedDriftChanges;
@@ -588,7 +590,7 @@ pub(super) fn classify_locked(
     // its same-run, same-worktree siblings and another run's first-touch or cover reservation.
     // The ledger cannot hold it until this pass appends. Reporting runs in reservation ID
     // order, so the earliest claim carries the charge.
-    let mut observed = reservations.clone();
+    let mut observed = Cow::Borrowed(reservations);
     for reservation_id in subjects.reporting.as_slice() {
         if let ReservationPhaseHistory::PhaseStartObjectUnknown(phase_start) =
             changes.reservation_phase_history(*reservation_id)
@@ -665,7 +667,7 @@ pub(super) fn classify_locked(
         });
         let (mut subject_operations, result, subject_widening_attempt) =
             drift_effect_builder.finish(&observed, reservation, path_case);
-        observed = observed.with_pending_incursions(&subject_operations)?;
+        observed = with_pending_incursions(observed, &subject_operations)?;
         if matches!(subject_widening_attempt, WideningAttempt::Attributed) {
             widening_attempt = WideningAttempt::Attributed;
         }
@@ -684,6 +686,21 @@ pub(super) fn classify_locked(
             scope_acquisition: DriftScopeAcquisition::Permitted,
         },
     })
+}
+
+/// Add the new incidents of one subject. Without an incident, keep `observed` and copy nothing.
+fn with_pending_incursions<'committed>(
+    observed: Cow<'committed, RetainedReservationSet>,
+    operations: &[JournalOperation],
+) -> Result<Cow<'committed, RetainedReservationSet>, ReservationReplayError> {
+    if operations
+        .iter()
+        .any(|operation| matches!(operation, JournalOperation::Incursion { .. }))
+    {
+        observed.with_pending_incursions(operations).map(Cow::Owned)
+    } else {
+        Ok(observed)
+    }
 }
 
 /// Conflicting reservations that block `reservation_id`, excluding the acting widening

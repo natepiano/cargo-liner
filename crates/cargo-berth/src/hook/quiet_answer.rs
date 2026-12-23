@@ -123,7 +123,7 @@ impl StateDigest {
             return None;
         }
         let mut state = StateHasher(Sha256::new());
-        state.program()?;
+        state.program(&std::env::current_exe().ok()?)?;
         state.part(&reader.identity());
         state.caller(reader, worktree_context)?;
         state.journal(&worktree_context.journal_path())?;
@@ -147,9 +147,8 @@ impl StateHasher {
     }
 
     /// A new program can answer the same state in another way.
-    fn program(&mut self) -> Option<()> {
-        let program = std::env::current_exe().and_then(fs::metadata).ok()?;
-        self.identity(&program);
+    fn program(&mut self, program: &Path) -> Option<()> {
+        self.identity(&fs::metadata(program).ok()?);
         Some(())
     }
 
@@ -295,6 +294,28 @@ mod tests {
     #[test]
     fn adjacent_parts_do_not_merge() {
         assert_ne!(digest(&[b"ab", b"c"]), digest(&[b"a", b"bc"]));
+    }
+
+    #[test]
+    fn another_program_changes_the_digest() {
+        let directory = tempfile::tempdir().expect("a scratch directory");
+        let digest_of = |name: &str| {
+            let program = directory.path().join(name);
+            std::fs::write(&program, "program").expect("write the program");
+            let mut state = StateHasher(Sha256::new());
+            state.program(&program).expect("read the program identity");
+            StateDigest(state.0.finalize().into())
+        };
+
+        assert_ne!(digest_of("installed"), digest_of("replacement"));
+    }
+
+    #[test]
+    fn a_removed_program_gives_no_digest() {
+        let directory = tempfile::tempdir().expect("a scratch directory");
+        let mut state = StateHasher(Sha256::new());
+
+        assert!(state.program(&directory.path().join("removed")).is_none());
     }
 
     #[test]

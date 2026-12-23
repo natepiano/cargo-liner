@@ -168,7 +168,8 @@ impl RetainedPreparation {
 
 enum ReplayRetention {
     PerRead,
-    EditCheck(Box<Mutex<Option<RetainedPreparation>>>),
+    /// Keep one preparation. Each later read validates it and reads only the new journal tail.
+    AcrossReads(Box<Mutex<Option<RetainedPreparation>>>),
 }
 
 enum AutomaticCompaction {
@@ -548,7 +549,15 @@ struct PreparedReconciliationAppend {
     unreplayed_events: Vec<JournalEvent>,
     records:           PreparedJournalAppend,
     session_mapping:   PreparedSessionMappingPublication,
-    replay:            JournalReplay,
+    replay:            ReplayAfterAppend,
+}
+
+/// The journal replay that is current after a prepared append.
+enum ReplayAfterAppend {
+    /// The batch has no record, so the transaction keeps the replay that it holds.
+    Unchanged,
+    /// The replay includes each prepared record.
+    Extended(Box<JournalReplay>),
 }
 
 impl PreparedReconciliationAppend {
@@ -600,22 +609,26 @@ impl PreparedReconciliationAppend {
         let path = ledger_directory.join(JOURNAL_FILE_NAME);
         let records = PreparedJournalAppend::encode(&events, &path)
             .map_err(journal_append_transaction_error)?;
-        let (replay, _) = replay
-            .clone()
-            .extended_over(records.records())
-            .map_err(|error| error.proposed_for(&path))
-            .map_err(LedgerTransactionError::LedgerUnreadable)?;
+        let replay = if events.is_empty() {
+            ReplayAfterAppend::Unchanged
+        } else {
+            let (extended, _) = replay
+                .clone()
+                .extended_over(records.records())
+                .map_err(|error| error.proposed_for(&path))
+                .map_err(LedgerTransactionError::LedgerUnreadable)?;
+            ReplayAfterAppend::Extended(Box::new(extended))
+        };
+        let session_mapping =
+            session::PreparedSessionMappingPublication::prepare(ledger_directory, &events);
+        let unreplayed_events = match &replay {
+            ReplayAfterAppend::Extended(extended) if extended.reservations.is_err() => events,
+            ReplayAfterAppend::Extended(_) | ReplayAfterAppend::Unchanged => Vec::new(),
+        };
         Ok(Self {
+            unreplayed_events,
             records,
-            session_mapping: session::PreparedSessionMappingPublication::prepare(
-                ledger_directory,
-                &events,
-            ),
-            unreplayed_events: if replay.reservations.is_err() {
-                events
-            } else {
-                Vec::new()
-            },
+            session_mapping,
             replay,
         })
     }
@@ -728,6 +741,17 @@ impl Ledger {
         Ok(ledger)
     }
 
+    /// Open the ledger for one drift call. All its transactions share one journal replay.
+    ///
+    /// Before each use, `refresh_preparation` compares the journal file with the replay source.
+    /// It reads only the bytes after the replay. A replaced or shorter journal causes a complete
+    /// read. The check under the mutation lock finds an append that comes later.
+    pub(crate) fn open_for_drift(worktree_context: &WorktreeContext) -> Result<Self, LedgerError> {
+        let mut ledger = Self::open_from_discovered_worktree(worktree_context)?;
+        ledger.replay_retention = ReplayRetention::AcrossReads(Box::default());
+        Ok(ledger)
+    }
+
     /// Open the ledger for a Git ref hook. The next ordinary mutation can compact the journal.
     pub(crate) fn open_for_reference_transaction(
         worktree_context: &WorktreeContext,
@@ -830,7 +854,7 @@ impl Ledger {
             worktree_context.common_git_directory(),
             worktree_context.repository_root(),
         );
-        ledger.replay_retention = ReplayRetention::EditCheck(Box::default());
+        ledger.replay_retention = ReplayRetention::AcrossReads(Box::default());
         ledger
     }
 
@@ -1884,7 +1908,7 @@ impl Ledger {
     fn take_retained_preparation(&self) -> Option<RetainedPreparation> {
         match &self.replay_retention {
             ReplayRetention::PerRead => None,
-            ReplayRetention::EditCheck(retained) => retained
+            ReplayRetention::AcrossReads(retained) => retained
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .take(),
@@ -1892,7 +1916,7 @@ impl Ledger {
     }
 
     fn retain_preparation(&self, preparation: RetainedPreparation) {
-        if let ReplayRetention::EditCheck(retained) = &self.replay_retention {
+        if let ReplayRetention::AcrossReads(retained) = &self.replay_retention {
             *retained.lock().unwrap_or_else(PoisonError::into_inner) = Some(preparation);
         }
     }
@@ -2005,7 +2029,11 @@ impl LedgerTransaction {
         batch: PreparedReconciliationAppend,
     ) -> Result<(SessionIdentityMappingPublication, RetentionMaintenance), LedgerTransactionError>
     {
-        let retire = match (&self.replay.reservations, &batch.replay.reservations) {
+        let reservations_after = match &batch.replay {
+            ReplayAfterAppend::Unchanged => &self.replay.reservations,
+            ReplayAfterAppend::Extended(extended) => &extended.reservations,
+        };
+        let retire = match (&self.replay.reservations, reservations_after) {
             (Ok(before), Ok(after)) => {
                 git::RetireHeads::prepare(&self.repository_root, before, after)?
             },
@@ -2019,8 +2047,10 @@ impl LedgerTransaction {
             .journal
             .append_prepared(&batch.records)
             .map_err(journal_append_transaction_error)?;
-        self.retired_replays
-            .push(std::mem::replace(&mut self.replay, batch.replay));
+        if let ReplayAfterAppend::Extended(extended) = batch.replay {
+            self.retired_replays
+                .push(std::mem::replace(&mut self.replay, *extended));
+        }
         let publication = batch
             .session_mapping
             .publish_after_append(&self.ledger_directory, append);
@@ -2548,6 +2578,7 @@ mod tests {
     use super::LedgerTransactionOutcome;
     use super::MAXIMUM_JOURNAL_RECORD_BYTES;
     use super::PreparedOperationSessionChange;
+    use super::ReplayAfterAppend;
     use super::RetainedPreparation;
     use super::TransactionValidation;
     use crate::drift::WorkingTreeFingerprint;
@@ -3347,7 +3378,10 @@ mod tests {
             competing.try_lock(),
             Err(std::fs::TryLockError::WouldBlock)
         ));
-        let expected = batch.replay.clone();
+        let ReplayAfterAppend::Extended(expected) = &batch.replay else {
+            panic!("a batch with records should extend the replay");
+        };
+        let expected = expected.as_ref().clone();
         ledger.conclude(transaction, |transaction| {
             transaction.append_prepared_reconciliation(batch)
         })?;
@@ -3363,6 +3397,29 @@ mod tests {
             mappings["journal_position"]["end"],
             u64::from(actual.end_offset)
         );
+        Ok(())
+    }
+
+    /// A drift call with no new record must not copy the replay.
+    #[test]
+    fn a_batch_without_records_keeps_the_present_replay() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let repository = test_support::scratch_repository();
+        Ledger::initialize(repository.path())?;
+        let ledger = Ledger::open(repository.path())?;
+        let replay = Journal::replay_read_only(&ledger.paths.journal)?;
+        let batch = super::PreparedReconciliationAppend::prepare(
+            &replay,
+            &journal::JournalActor {
+                repository: ledger.repository_identity()?,
+                worktree:   WorktreeId::new(),
+                run:        CoordinationRunId::new(),
+            },
+            Vec::new(),
+            &std::collections::HashMap::new(),
+            &ledger.paths.directory,
+        )?;
+        assert!(matches!(batch.replay, ReplayAfterAppend::Unchanged));
         Ok(())
     }
 

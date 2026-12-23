@@ -3457,23 +3457,6 @@ fn another_session_does_not_use_the_quiet_note() -> TestResult {
 }
 
 #[test]
-fn another_program_does_not_use_the_quiet_note() -> TestResult {
-    let worktree = QuietWorktree::new()?;
-    let directory = TempDir::new()?;
-    let program = directory.path().join("cargo-berth");
-    fs::copy(BERTH_EXECUTABLE, &program)?;
-    worktree.damage_journal()?;
-
-    assert_unreadable_journal_is_stated(&spawn_hook_verb(
-        &program,
-        worktree.repository.path(),
-        "post-tool-use",
-        worktree.payload.to_string().as_bytes(),
-        &AmbientHarnessSession::Absent,
-    )?)
-}
-
-#[test]
 fn a_half_written_quiet_note_leads_to_a_complete_check() -> TestResult {
     let worktree = QuietWorktree::new()?;
     let note = worktree.quiet_note()?;
