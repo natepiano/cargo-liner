@@ -3,31 +3,9 @@
     "after": {
       "decision_commands": [],
       "decision_files": {
-        "@FIXTURE@/queued-proposal-main-reference/proposals/renamed-7.md": [
-          45,
-          45,
-          45,
-          10,
-          115,
-          116,
-          97,
-          116,
-          117,
-          115,
-          58,
-          32,
-          99,
-          108,
-          111,
-          115,
-          101,
-          100,
-          10,
-          45,
-          45,
-          45,
-          10
-        ]
+        "@FIXTURE@/queued-proposal-main-reference/proposals/renamed-7.md": {
+          "shared": "decision-18"
+        }
       },
       "findings": {
         "6f77a7c8d07bbe83": {
@@ -86,31 +64,9 @@
     "before": {
       "decision_commands": [],
       "decision_files": {
-        "@FIXTURE@/queued-proposal-main-reference/proposals/renamed-7.md": [
-          45,
-          45,
-          45,
-          10,
-          115,
-          116,
-          97,
-          116,
-          117,
-          115,
-          58,
-          32,
-          99,
-          108,
-          111,
-          115,
-          101,
-          100,
-          10,
-          45,
-          45,
-          45,
-          10
-        ]
+        "@FIXTURE@/queued-proposal-main-reference/proposals/renamed-7.md": {
+          "shared": "decision-18"
+        }
       },
       "findings": {
         "6f77a7c8d07bbe83": {

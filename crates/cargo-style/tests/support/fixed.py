@@ -63,6 +63,20 @@ def relocate_staff(root, name, data):
                 case["staff_source"]["remote_named_home"] = f"~{account.pw_name}/{relative}"
 
 
+def restore_decisions(cases):
+    shared = json.loads((Path(__file__).resolve().parents[1] / "fixed/decisions.json").read_bytes())
+    for case in cases:
+        for stage in ("before", "after"):
+            files = case.get(stage, {}).get("decision_files", {})
+            for path, value in files.items():
+                if value is None:
+                    continue
+                if isinstance(value, dict) and "shared" in value:
+                    value = shared[value["shared"]]
+                content = value.encode() if isinstance(value, str) else base64.b64decode(value["base64"])
+                files[path] = list(content)
+
+
 def restore(root, name):
     snapshot = Path(__file__).resolve().parents[1] / "fixed" / (name + ".json.gz")
     with gzip.open(snapshot, "rt", encoding="utf-8") as source:
@@ -73,6 +87,7 @@ def restore(root, name):
     if not data["reply"] and name != "ledger_read/oracle":
         raise ValueError(f"No reply in {name}")
     if name.startswith("next/"):
+        restore_decisions(data["reply"])
         relocate_staff(root, name, data)
     resolved_root = root.resolve()
     links = []

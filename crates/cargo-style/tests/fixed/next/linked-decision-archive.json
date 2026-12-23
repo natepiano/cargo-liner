@@ -3,56 +3,12 @@
     "after": {
       "decision_commands": [],
       "decision_files": {
-        "@FIXTURE@/linked-decision-archive/proposals/a-description.md": [
-          35,
-          32,
-          85,
-          110,
-          97,
-          112,
-          112,
-          114,
-          111,
-          118,
-          101,
-          100,
-          32,
-          112,
-          114,
-          111,
-          112,
-          111,
-          115,
-          97,
-          108,
-          13,
-          10
-        ],
-        "@FIXTURE@/linked-decision-archive/proposals/z-description.md": [
-          35,
-          32,
-          85,
-          110,
-          97,
-          112,
-          112,
-          114,
-          111,
-          118,
-          101,
-          100,
-          32,
-          112,
-          114,
-          111,
-          112,
-          111,
-          115,
-          97,
-          108,
-          13,
-          10
-        ]
+        "@FIXTURE@/linked-decision-archive/proposals/a-description.md": {
+          "shared": "decision-10"
+        },
+        "@FIXTURE@/linked-decision-archive/proposals/z-description.md": {
+          "shared": "decision-10"
+        }
       },
       "findings": {
         "f7583fcd6bfa70d3": {
@@ -108,56 +64,12 @@
     "before": {
       "decision_commands": [],
       "decision_files": {
-        "@FIXTURE@/linked-decision-archive/proposals/a-description.md": [
-          35,
-          32,
-          85,
-          110,
-          97,
-          112,
-          112,
-          114,
-          111,
-          118,
-          101,
-          100,
-          32,
-          112,
-          114,
-          111,
-          112,
-          111,
-          115,
-          97,
-          108,
-          13,
-          10
-        ],
-        "@FIXTURE@/linked-decision-archive/proposals/z-description.md": [
-          35,
-          32,
-          85,
-          110,
-          97,
-          112,
-          112,
-          114,
-          111,
-          118,
-          101,
-          100,
-          32,
-          112,
-          114,
-          111,
-          112,
-          111,
-          115,
-          97,
-          108,
-          13,
-          10
-        ]
+        "@FIXTURE@/linked-decision-archive/proposals/a-description.md": {
+          "shared": "decision-10"
+        },
+        "@FIXTURE@/linked-decision-archive/proposals/z-description.md": {
+          "shared": "decision-10"
+        }
       },
       "findings": {
         "f7583fcd6bfa70d3": {
