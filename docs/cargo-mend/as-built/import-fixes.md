@@ -13,6 +13,13 @@ It recognizes raw identifier spellings and declarations inside supported nested 
 Plain `mod` declarations and top-level `#[path]` attributes can resolve relative to different directories.
 The existing sibling module file takes precedence where the syntax permits it.
 
+`rust_syntax/attribute_build_gate.rs` finds a constant false `cfg` on a module declaration, such as `#[cfg(false)]`.
+No build compiles that module, so its declaration adds no mount.
+The import scans skip a file when all of its declarations are switched off.
+A platform, feature, or test gate still adds a mount, because another build can compile the module.
+The code of an inline switched-off module stays in the scan of its file.
+`compiler/cfg_excluded_references.rs` still reads a switched-off file, so an item that the file names keeps its visibility.
+
 `FileModulePath::{Known, SeveralParents}` records whether one relative module path is unambiguous.
 A file with several parents cannot safely receive a rewrite that assumes one meaning for `super`.
 Unknown package reach, including an unresolved nonliteral include, prevents an unsafe shared-source edit.

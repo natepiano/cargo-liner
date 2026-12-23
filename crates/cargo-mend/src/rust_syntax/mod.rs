@@ -1,3 +1,4 @@
+mod attribute_build_gate;
 mod attribute_test_gate;
 mod generated_sources;
 mod identifier_character;
@@ -10,6 +11,8 @@ mod source_path_key;
 use std::ffi::OsStr;
 use std::path::Path;
 
+pub(crate) use attribute_build_gate::AttributeBuildGate;
+pub(crate) use attribute_build_gate::attribute_build_gate;
 pub(crate) use attribute_test_gate::AttributeTestGate;
 pub(crate) use attribute_test_gate::attribute_test_gate;
 pub(crate) use generated_sources::SourceOwnership;

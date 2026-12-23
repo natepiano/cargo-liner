@@ -960,6 +960,12 @@ mod tests {
         assert_crate_cache_includes_declared_module("#[cfg(test)]\nmod tests;\n", "tests.rs")
     }
 
+    /// `CfgExcludedReferences` keeps an item visible when a file outside this build names it.
+    #[test]
+    fn crate_cache_includes_switched_off_module_without_sibling_binary() -> Result<()> {
+        assert_crate_cache_includes_declared_module("#[cfg(false)]\nmod hidden;\n", "hidden.rs")
+    }
+
     #[test]
     fn macro_body_negated_feature_prevents_all_features_coverage() -> Result<()> {
         assert_macro_body_coverage(
