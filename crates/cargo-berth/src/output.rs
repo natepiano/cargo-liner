@@ -836,7 +836,7 @@ pub(crate) enum ReleaseReservationState {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cause: Option<UnjudgedCause>,
     },
-    /// The command failed before it could establish the state.
+    /// The command failed and does not know the state. The ledger can already have the release.
     Unknown,
     /// No reservation has the requested ID.
     NotFound,
@@ -845,6 +845,39 @@ pub(crate) enum ReleaseReservationState {
 impl ReleaseReservationState {
     /// An open reservation without a cause that prevents its judgment.
     pub(crate) const OPEN: Self = Self::Open { cause: None };
+}
+
+/// The state of the reservation after a release that finished. It selects the exit code.
+enum FinishedRelease {
+    /// This release ended the reservation.
+    EndedNow,
+    /// The reservation ended before this release.
+    AlreadyEnded,
+    /// The reservation is still open.
+    Open,
+    /// Berth cannot judge the open reservation.
+    Unjudged(UnjudgedCause),
+}
+
+impl FinishedRelease {
+    const fn exit_code(&self) -> BerthExit {
+        match self {
+            Self::EndedNow | Self::AlreadyEnded => BerthExit::Clear,
+            Self::Open => BerthExit::ReservationOpen,
+            Self::Unjudged(_) => BerthExit::ReservationUnjudged,
+        }
+    }
+}
+
+impl From<FinishedRelease> for ReleaseReservationState {
+    fn from(finished: FinishedRelease) -> Self {
+        match finished {
+            FinishedRelease::EndedNow => Self::EndedNow,
+            FinishedRelease::AlreadyEnded => Self::AlreadyEnded,
+            FinishedRelease::Open => Self::OPEN,
+            FinishedRelease::Unjudged(cause) => Self::Open { cause: Some(cause) },
+        }
+    }
 }
 
 /// Why Berth cannot judge an open reservation.
@@ -1876,8 +1909,10 @@ enum ReleasePayload {
         reservation_id: ReservationId,
         /// The disposition it already retains.
         disposition:    ReleaseDisposition,
-        /// What the reservation's integration target still proves about it.
-        evidence:       IntegrationEvidenceStatus,
+        /// What the reservation's integration target still proves about it. Absent when Git cannot
+        /// verify the disposition.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        evidence:       Option<IntegrationEvidenceStatus>,
     },
     /// A verified or user-confirmed disposition was appended.
     Released {
@@ -1915,10 +1950,17 @@ impl ReleasePayload {
             | Self::CheckpointedPendingPathsUnavailable { .. }
             | Self::Resnapshotted { .. }
             | Self::ResnapshottedPendingPathsUnavailable { .. } => OutputStatus::Outstanding,
-            Self::EvidenceRevalidated { evidence, .. } | Self::AlreadySettled { evidence, .. } => {
-                integration_evidence_status(evidence)
-            },
-            Self::Released { disposition, .. } => release_disposition_status(disposition),
+            Self::EvidenceRevalidated { evidence, .. }
+            | Self::AlreadySettled {
+                evidence: Some(evidence),
+                ..
+            } => integration_evidence_status(evidence),
+            Self::AlreadySettled {
+                evidence: None,
+                disposition,
+                ..
+            }
+            | Self::Released { disposition, .. } => release_disposition_status(disposition),
         }
     }
 }
@@ -1939,7 +1981,7 @@ fn lost_integration_message(
     disposition: &ReleaseDisposition,
     evidence: &IntegrationEvidenceStatus,
     target: &IntegrationTarget,
-    protected_tip: &ProtectedReservationTip,
+    work_commit: &GitObjectId,
 ) -> Option<String> {
     let status = match evidence {
         IntegrationEvidenceStatus::TrunkRewritten => "trunk_rewritten",
@@ -1949,7 +1991,7 @@ fn lost_integration_message(
         },
     };
     let commit = match disposition.revalidation_subject() {
-        ReleaseRevalidationSubject::ProtectedTip => protected_tip.as_ref(),
+        ReleaseRevalidationSubject::ProtectedTip => work_commit,
         ReleaseRevalidationSubject::RewrittenIntegration(witness) => witness.as_ref(),
         ReleaseRevalidationSubject::None => return None,
     };
@@ -1977,6 +2019,13 @@ fn release_outcome(disposition: &ReleaseDisposition) -> String {
             format!("cargo-berth retired the orphaned reservation: {reason}")
         },
     }
+}
+
+fn already_released_message(id: ReservationId, disposition: &ReleaseDisposition) -> String {
+    format!(
+        "Reservation {id} was already released. {}. This release changed nothing. Run `cargo-berth board --reservation {id} --json` to inspect the disposition.",
+        release_outcome(disposition)
+    )
 }
 
 fn release_message(id: ReservationId, disposition: &ReleaseDisposition) -> String {
@@ -3677,7 +3726,7 @@ impl OutputEnvelope {
                 pending_paths,
                 marker,
             },
-            ReleaseReservationState::OPEN,
+            FinishedRelease::Open,
             message,
         )
     }
@@ -3690,11 +3739,9 @@ impl OutputEnvelope {
             "Target {} is uncovered; reservation {reservation_id} remains outstanding. Register a worktree for the target. Run `cargo-berth release {reservation_id}`.",
             target.short_name()
         );
-        let state = ReleaseReservationState::Open {
-            cause: Some(UnjudgedCause::TargetUncovered {
-                target: target.clone(),
-            }),
-        };
+        let state = FinishedRelease::Unjudged(UnjudgedCause::TargetUncovered {
+            target: target.clone(),
+        });
         Self::release_in_state(
             ReleasePayload::TargetUncovered {
                 reservation_id,
@@ -3728,7 +3775,7 @@ impl OutputEnvelope {
                 marker,
                 session_mapping_publication,
             },
-            ReleaseReservationState::OPEN,
+            FinishedRelease::Open,
             message,
         )
     }
@@ -3762,7 +3809,7 @@ impl OutputEnvelope {
                 trunk_oid,
                 marker,
             },
-            ReleaseReservationState::OPEN,
+            FinishedRelease::Open,
             message,
         )
     }
@@ -3777,12 +3824,12 @@ impl OutputEnvelope {
         diagnostic: &ReleaseDiagnostic,
     ) -> Self {
         let state = match evidence {
-            IntegrationEvidenceStatus::ObjectUnknown => ReleaseReservationState::Open {
-                cause: Some(diagnostic.unjudged_cause()),
+            IntegrationEvidenceStatus::ObjectUnknown => {
+                FinishedRelease::Unjudged(diagnostic.unjudged_cause())
             },
             IntegrationEvidenceStatus::NotIntegrated
             | IntegrationEvidenceStatus::Integrated { .. }
-            | IntegrationEvidenceStatus::TrunkRewritten => ReleaseReservationState::OPEN,
+            | IntegrationEvidenceStatus::TrunkRewritten => FinishedRelease::Open,
         };
         Self::release_evidence_in_state(
             reservation_id,
@@ -3799,7 +3846,7 @@ impl OutputEnvelope {
         reservation_id: ReservationId,
         evidence: IntegrationEvidenceStatus,
         marker: CoordinationRunMarkerRetirement,
-        state: ReleaseReservationState,
+        state: FinishedRelease,
         target: &IntegrationTarget,
         protected_tip: &ProtectedReservationTip,
         diagnostic: &ReleaseDiagnostic,
@@ -3844,7 +3891,7 @@ impl OutputEnvelope {
             disposition,
             &evidence,
             target,
-            protected_tip,
+            protected_tip.as_ref(),
         ) {
             return Self::release_response(
                 ReleasePayload::EvidenceRevalidated {
@@ -3864,7 +3911,7 @@ impl OutputEnvelope {
                     evidence,
                     marker,
                 },
-                ReleaseReservationState::AlreadyEnded,
+                FinishedRelease::AlreadyEnded,
                 diagnostic.message(reservation_id, "was already released"),
             );
         }
@@ -3872,7 +3919,7 @@ impl OutputEnvelope {
             reservation_id,
             evidence,
             marker,
-            ReleaseReservationState::AlreadyEnded,
+            FinishedRelease::AlreadyEnded,
             target,
             protected_tip,
             diagnostic,
@@ -3884,16 +3931,11 @@ impl OutputEnvelope {
         disposition: ReleaseDisposition,
         evidence: IntegrationEvidenceStatus,
         target: &IntegrationTarget,
-        protected_tip: &ProtectedReservationTip,
+        work_commit: &GitObjectId,
         diagnostic: &ReleaseDiagnostic,
     ) -> Self {
-        let lost = lost_integration_message(
-            reservation_id,
-            &disposition,
-            &evidence,
-            target,
-            protected_tip,
-        );
+        let lost =
+            lost_integration_message(reservation_id, &disposition, &evidence, target, work_commit);
         let (exit_code, message) = match (&evidence, lost) {
             (_, Some(message)) => (BerthExit::BlockedByOrdering, message),
             (IntegrationEvidenceStatus::Integrated { trunk_oid, .. }, None) => (
@@ -3909,21 +3951,35 @@ impl OutputEnvelope {
             ),
             (_, None) => (
                 BerthExit::Clear,
-                format!(
-                    "Reservation {reservation_id} was already released. {}. This release changed nothing. Run `cargo-berth board --reservation {reservation_id} --json` to inspect the disposition.",
-                    release_outcome(&disposition)
-                ),
+                already_released_message(reservation_id, &disposition),
             ),
         };
         Self::release_response(
             ReleasePayload::AlreadySettled {
                 reservation_id,
                 disposition,
-                evidence,
+                evidence: Some(evidence),
             },
             ReleaseReservationState::AlreadyEnded,
             message,
             exit_code,
+        )
+    }
+
+    /// Report a release of a reservation whose earlier disposition Git cannot verify.
+    pub(crate) fn release_ended_without_evidence(
+        reservation_id: ReservationId,
+        disposition: ReleaseDisposition,
+    ) -> Self {
+        let message = already_released_message(reservation_id, &disposition);
+        Self::release_in_state(
+            ReleasePayload::AlreadySettled {
+                reservation_id,
+                disposition,
+                evidence: None,
+            },
+            FinishedRelease::AlreadyEnded,
+            message,
         )
     }
 
@@ -3944,7 +4000,7 @@ impl OutputEnvelope {
                 marker,
                 session_mapping_publication,
             },
-            ReleaseReservationState::EndedNow,
+            FinishedRelease::EndedNow,
             message,
         )
     }
@@ -3959,20 +4015,11 @@ impl OutputEnvelope {
     /// Build the response of a finished release. The state selects the exit code.
     fn release_in_state(
         release_payload: ReleasePayload,
-        state: ReleaseReservationState,
+        state: FinishedRelease,
         message: String,
     ) -> Self {
-        let exit_code = match state {
-            ReleaseReservationState::Open { cause: None } => BerthExit::ReservationOpen,
-            ReleaseReservationState::Open { cause: Some(_) } | ReleaseReservationState::Unknown => {
-                BerthExit::ReservationUnjudged
-            },
-            ReleaseReservationState::EndedNow | ReleaseReservationState::AlreadyEnded => {
-                BerthExit::Clear
-            },
-            ReleaseReservationState::NotFound => BerthExit::UsageError,
-        };
-        Self::release_response(release_payload, state, message, exit_code)
+        let exit_code = state.exit_code();
+        Self::release_response(release_payload, state.into(), message, exit_code)
     }
 
     fn release_response(
@@ -4039,7 +4086,7 @@ impl OutputEnvelope {
                 marker,
                 session_mapping_publication,
             },
-            ReleaseReservationState::OPEN,
+            FinishedRelease::Open,
             message,
         )
     }
@@ -4063,7 +4110,7 @@ impl OutputEnvelope {
                 trunk_oid,
                 marker,
             },
-            ReleaseReservationState::OPEN,
+            FinishedRelease::Open,
             message,
         )
     }

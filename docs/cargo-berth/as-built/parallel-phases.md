@@ -81,7 +81,7 @@ Callers:
 4. If the reservation was already released and the evidence changed, it answers `EvidenceRevalidated`.
 5. Otherwise it runs `execute_release` under the ledger lock. It tries `ActiveCheckpointOnly` first, and retries with `AnyRetainedLifecycle` on `RequiresReconcileFirst`.
 
-`validate_release_transaction` can reject a release before it appends an operation. An accepted release returns `CommittedActionValidation::AppendWithPrerequisites { prerequisites: Vec<JournalOperation>, operation: Box<JournalOperation>, action }`. The ledger handle appends the prerequisites and the operation in that order in one transaction. It merges their session-mapping publication results before the committed action runs.
+`validate_release_transaction` can reject a release before it appends an operation. If the reservation ended before and the journal needs no record (`ReleasePlan::AlreadyEnded`), it returns `CommittedActionValidation::AlreadySatisfied` and appends nothing. Each other accepted release returns `CommittedActionValidation::AppendWithPrerequisites { prerequisites: Vec<JournalOperation>, operation: Box<JournalOperation>, action }`. The ledger handle appends the prerequisites and the operation in that order in one transaction. It merges their session-mapping publication results before the committed action runs.
 
 `operation_for_state` uses the share from `reservation.merge_extent()` for pending paths. Reconciliation records that share before the release.
 
@@ -90,9 +90,9 @@ Callers:
   - `Integrated`: `integrated_release_operation` builds the `Release` with disposition `Integrated` and `RetainProtectedTip` for an `EvaluatedTrunk` witness, or `RewrittenIntegration` and `RetainIntegrationWitness` for a `Historical` witness. An `EvidenceRevalidated { status: judgment.evidence_status(), .. }` prerequisite is pushed ahead of it. The answer is `released`.
   - `Outstanding { pending_paths }`: if the evidence is not `ObjectUnknown`, the call comes from the holder worktree, and HEAD has moved past the protected tip, it runs `resnapshot_operation`, whose seed derives `ReleasePendingPaths` from the stored extent. Otherwise `judged_evidence_operation` appends `EvidenceRevalidated` with the payload `Outstanding { pending_paths }`.
   - `NotIntegrated`, `TrunkRewritten` or `ObjectUnknown`: it resnapshots if the materialized evidence was not integrated, the call comes from the holder worktree, the evidence is `NotIntegrated` or `TrunkRewritten`, and HEAD moved. This fallback goes through the same `resnapshot_operation`, so an `Unavailable` or `NotDerived` extent answers `ResnapshottedPendingPathsUnavailable`, never an empty list. Otherwise it answers `evidence_revalidated`.
-- **Released reservation: `released_evidence_operation`** answers `AlreadySettled`.
+- **Released reservation: `released_evidence_plan`** answers `AlreadySettled`. It revalidates an integration disposition and appends the evidence. For each other disposition, and for each reservation that ended without a checkpoint, `ReleasePlan::AlreadyEnded` appends nothing. A verified integration without a checkpoint reports the evidence that the reconciliation recorded.
 
-`OutputEnvelope::release_in_state` selects the exit code from `ReleaseReservationState`: 0 for `EndedNow` and `AlreadyEnded`, 8 for `Open` without a cause, and 9 for `Open` with an `UnjudgedCause`. A reservation that ended and lost its integration evidence keeps exit code 2. `execute` gives the state `Unknown` to each failure that names no state. See [Release outcomes](json-contract.md#release-outcomes).
+`OutputEnvelope::release_in_state` selects the exit code from `FinishedRelease`: 0 for `EndedNow` and `AlreadyEnded`, 8 for `Open`, and 9 for `Unjudged`. `FinishedRelease` has no value for a release that failed. A reservation that ended and lost its integration evidence keeps exit code 2. `execute` gives the state `Unknown` to each failure that names no state. See [Release outcomes](json-contract.md#release-outcomes).
 
 `evidence_revalidated` is therefore the answer only when the evidence changes without settling the reservation and no pending paths are known.
 

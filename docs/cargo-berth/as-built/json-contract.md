@@ -89,7 +89,7 @@ bypass:
 
 ```json
 {
-  "output_contract_version": 6,
+  "output_contract_version": 7,
   "verb": "board",
   "status": "board_ready",
   "exit_code": 0,
@@ -1060,7 +1060,8 @@ accepts any reservation of the incident's run in its worktree.
 
 Each `release` response states what is known about the reservation in
 `payload.reservation_state`. A refusal states it too. The exit code of the
-process is equal to `exit_code`.
+process is equal to `exit_code`. A command line that the parser refuses gives
+exit code 5 and no JSON.
 
 | `reservation_state` | Meaning | `exit_code` |
 |---|---|---|
@@ -1069,7 +1070,14 @@ process is equal to `exit_code`.
 | `open` without `cause` | The reservation is still open. | 8, or 5 when the release was refused |
 | `open` with `cause` | Berth cannot judge the open reservation. | 9 |
 | `not_found` | No reservation has this ID. | 5 |
-| `unknown` | The command failed before it could establish the state. | 4, 5 or 6 |
+| `unknown` | The command failed and does not know the state. | 4, 5 or 6 |
+
+With `unknown` and exit code 4, the ledger can already have the release. The
+write of the projection can fail after the journal has the record. Run
+`cargo-berth release <id>` again to read the state.
+
+A response can publish `cargo-berth release <id> --json` as a recovery action.
+That action returns exit code 8 when it works and the reservation stays open.
 
 `payload.cause` is present only with exit code 9. Its `kind` has one of these
 values:
@@ -1107,7 +1115,10 @@ A completed `release` response carries `payload.kind = "release"`.
 - `evidence_revalidated`: the evidence changed without settling and no
   pending paths are known. It carries `evidence` and `marker`.
 - `already_settled`: the reservation already carried its disposition. It
-  carries `disposition` and `evidence`.
+  carries `disposition` and `evidence`. `evidence` is absent when Git cannot
+  verify the disposition: `kept_on_branch`, `abandoned`, `retired_orphan` and
+  `unchanged_scopes`. The envelope status is then `released`, and the exit code
+  is 0.
 - `released`: a disposition was appended, or the leading reconcile settled
   the reservation. It carries `disposition`, `marker`, and
   `session_mapping_publication`.

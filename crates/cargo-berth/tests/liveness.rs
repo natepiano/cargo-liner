@@ -3548,6 +3548,7 @@ fn absent_holder_integrates_without_checkpoint_and_replays() {
         reservation["integration_evidence"]["status"]["status"],
         "integrated"
     );
+    assert_ended_release(repository.path(), &history.reservation_id, 0, "integrated");
     git(
         repository.path(),
         &[
@@ -3565,6 +3566,69 @@ fn absent_holder_integrates_without_checkpoint_and_replays() {
         reservation_row(&rewritten, &history.reservation_id)["integration_evidence"]["status"]["status"],
         "trunk_rewritten"
     );
+    assert_ended_release(
+        repository.path(),
+        &history.reservation_id,
+        2,
+        "trunk_rewritten",
+    );
+}
+
+/// `main` keeps the integrated commit, and the reservation target loses it.
+#[test]
+fn lost_integration_without_checkpoint_names_the_reservation_target() {
+    let repo = IntegrationRepository::from_recorded_template(INITIAL_INTEGRATION_PAIR);
+    let lane = repo.lane("absent-target-lane", "integration");
+    let claim = repo.claim(&lane, "file:lane.txt", SECOND_RUN, None);
+    assert_success(&claim);
+    let id = json(&claim)["payload"]["data"]["reservation_id"]
+        .as_str()
+        .expect("reservation id")
+        .to_owned();
+    repo.commit_file(&lane, "lane.txt", "work\n", "lane work");
+    let work = repo.git_stdout(&lane, &["rev-parse", "HEAD"]);
+    let target_before = repo.git_stdout(&repo.integration, &["rev-parse", "HEAD"]);
+    let without_hooks = |root: &Path, arguments: &[&str]| {
+        let mut command = vec!["-c", "core.hooksPath=/dev/null"];
+        command.extend(arguments);
+        repo.git(root, &command);
+    };
+    without_hooks(&repo.integration, &["merge", "--quiet", "--ff-only", &work]);
+    without_hooks(repo.root(), &["merge", "--quiet", "--ff-only", &work]);
+    let lane = lane.to_str().expect("lane path");
+    repo.git(repo.root(), &["worktree", "remove", "--force", lane]);
+    assert_success(&repo.run(
+        repo.root(),
+        &["resolve", &id, "--integrated-as", &work, "--json"],
+    ));
+    without_hooks(
+        &repo.integration,
+        &["reset", "--quiet", "--hard", &target_before],
+    );
+
+    let answer = assert_ended_release(repo.root(), &id, 2, "trunk_rewritten");
+    let message = answer["message"].as_str().expect("release message");
+    assert!(message.contains("refs/heads/integration"), "{message}");
+    assert!(!message.contains("refs/heads/main"), "{message}");
+}
+
+/// Release an integration that has no checkpoint, and check its exit code and its evidence.
+#[track_caller]
+fn assert_ended_release(root: &Path, id: &str, exit_code: i32, evidence: &str) -> Value {
+    let release = run_berth(root, &["release", id, "--json"]);
+    let answer = json_output(&release);
+    assert_eq!(release.status.code(), Some(exit_code), "{answer}");
+    assert_eq!(answer["exit_code"], exit_code, "{answer}");
+    assert_eq!(answer["status"], evidence, "{answer}");
+    let payload = &answer["payload"];
+    assert_eq!(payload["reservation_state"], "already_ended", "{answer}");
+    assert_eq!(payload["data"]["status"], "already_settled", "{answer}");
+    assert_eq!(payload["data"]["evidence"]["status"], evidence, "{answer}");
+    assert_eq!(
+        payload["data"]["disposition"]["kind"], "rewritten_integration",
+        "{answer}"
+    );
+    answer
 }
 
 #[test]

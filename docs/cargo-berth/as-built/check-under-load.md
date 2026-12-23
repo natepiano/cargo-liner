@@ -29,7 +29,7 @@ The problem was measured on natedev in `hana_catalyst-inspectors` (17 worktrees,
   `render_pre_tool_use_answer` maps the exit code to a hook result:
   - `Clear` allows the edit.
   - `LedgerUnreadable` (4) fails open: the edit is allowed with a notice.
-  - `BlockedByOverlap`, `BlockedByOrdering`, `UsageError`, `BlockedByContention` (6) and `TerminalViewFailed` refuse. The hook writes the engine's rendered blocks to stderr and exits 2.
+  - `BlockedByOverlap`, `BlockedByOrdering`, `UsageError`, `BlockedByContention` (6), `TerminalViewFailed`, `ReservationOpen` (8) and `ReservationUnjudged` (9) refuse. `check` does not return 8 or 9. The hook writes the engine's rendered blocks to stderr and exits 2.
 - **Phase edit caller.** The Python hook calls `cargo-berth check <scopes> --json`
   in the worktree with the stored work name in `CARGO_BERTH_SESSION_ID`.
   The CLI parses a bare check to `SessionMappingOrNew` and

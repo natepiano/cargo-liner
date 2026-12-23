@@ -165,7 +165,7 @@ impl CheckpointRecovery {
                 " The target is `{branch}`. Confirm that all changes in {tip} belong in this checkpoint."
             )
         };
-        text.push_str(" Run the commands in this worktree. It must have no uncommitted changes. Replace <new-branch> with an unused branch name. Stop if any command fails.");
+        text.push_str(" Run the commands in this worktree. It must have no uncommitted changes. Replace <new-branch> with an unused branch name. Stop if any command fails. Exit code 8 from the last command is the correct result: the checkpoint is saved, and the reservation stays open.");
         if matches!(shared.plan, ReplayPlan::Split(_)) {
             text.push_str(" Check for changes with `git status --short`. The `git restore` steps overwrite uncommitted changes, even in files that this commit does not change.");
         }
