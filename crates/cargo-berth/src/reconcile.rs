@@ -13,6 +13,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::OnceLock;
 use std::sync::PoisonError;
 use std::thread;
 
@@ -410,6 +411,7 @@ struct ReconciliationEvidenceContext<'context> {
     loaded_coordination_events:               CoordinationEvents<'context>,
     merged_run_endings:                       MergedRunEndings,
     stale_scope_releases:                     StaleScopeReleases,
+    holder_status_read:                       HolderStatusRead<'context>,
     berth_config:                             &'context BerthConfig,
     scoped_patch_evaluation_budget: &'context mut ReconciliationScopedPatchEvaluationBudget,
     successor_scoped_patch_evaluation_budget:
@@ -1572,11 +1574,36 @@ enum MergedRunEndings {
 
 /// What one reconciliation caller chooses to observe, report and end.
 #[derive(Clone, Copy)]
-struct ReconciliationRequest {
+struct ReconciliationRequest<'read> {
     repository_observation_scope: RepositoryObservationScope,
     recovered_bypass_reporting:   RecoveredBypassReporting,
     merged_run_endings:           MergedRunEndings,
     stale_scope_releases:         StaleScopeReleases,
+    holder_status_read:           HolderStatusRead<'read>,
+}
+
+/// How much of the status of each other worktree a drift call must read.
+pub(crate) enum ForeignHolderRead {
+    /// The answer can depend on each changed file of the other worktree.
+    Complete,
+    /// The answer depends only on these files.
+    Files(Vec<ReservationScopePath>),
+}
+
+/// How one reconciliation reads the status of each holder worktree.
+#[derive(Clone, Copy)]
+enum HolderStatusRead<'read> {
+    /// Read the complete status, so the pass records each uncommitted change.
+    Complete,
+    /// Wait until the drift call names its files, then read only these files.
+    JudgedFiles(&'read OnceLock<ForeignHolderRead>),
+}
+
+/// Answer the waiting holder reads when the observation ends without an answer.
+struct ForeignHolderReadAnswer<'read>(&'read OnceLock<ForeignHolderRead>);
+
+impl Drop for ForeignHolderReadAnswer<'_> {
+    fn drop(&mut self) { self.0.get_or_init(|| ForeignHolderRead::Complete); }
 }
 
 /// Stale-scope reads run during board maintenance or recovery of a full reservation ledger.
@@ -1601,6 +1628,7 @@ pub(crate) fn reconcile_for_claim_capacity(
             recovered_bypass_reporting:   RecoveredBypassReporting::Defer,
             merged_run_endings:           MergedRunEndings::Defer,
             stale_scope_releases:         StaleScopeReleases::Observe,
+            holder_status_read:           HolderStatusRead::Complete,
         },
         ReportReservations::CopyReplay,
     )
@@ -1670,6 +1698,7 @@ fn reconcile_and_end_merged_runs(
             recovered_bypass_reporting,
             merged_run_endings: MergedRunEndings::End,
             stale_scope_releases,
+            holder_status_read: HolderStatusRead::Complete,
         },
         ReportReservations::CopyReplay,
     )
@@ -1858,6 +1887,7 @@ pub(crate) fn reconcile_for_check(
             recovered_bypass_reporting:   RecoveredBypassReporting::Defer,
             merged_run_endings:           MergedRunEndings::End,
             stale_scope_releases:         StaleScopeReleases::Defer,
+            holder_status_read:           HolderStatusRead::Complete,
         },
         ReportReservations::CopyReplay,
     )
@@ -1868,13 +1898,17 @@ pub(crate) fn reconcile_for_check(
 ///
 /// The ledger keeps one journal replay for all transactions of the drift call. `observe` runs
 /// again when it read a reservation set without a fact that it needed.
+///
+/// `observe` also names the files that decide how much status each other worktree must give. The
+/// reconciliation holds the mutation lock while it waits for this answer, so `observe` must not
+/// take that lock.
 pub(crate) fn reconcile_for_drift<ConcurrentObservation>(
     invocation_directory: &Path,
     mut observe: impl FnMut(
         &git::RepositorySnapshot,
         &Ledger,
         Arc<RetainedReservationSet>,
-    ) -> ConcurrentObservation
+    ) -> (ConcurrentObservation, ForeignHolderRead)
     + Send,
 ) -> Result<Enrollment<ReconciledDriftPreflight<ConcurrentObservation>>, ReconcileError>
 where
@@ -1890,9 +1924,22 @@ where
             )?;
             let observation_reservations = Arc::clone(&observed.reservations);
             let repository = git::RepositorySnapshot::new(worktree_context.clone());
+            let holder_read = OnceLock::new();
             let (report, observation) = thread::scope(|scope| {
-                let observation_worker =
-                    scope.spawn(|| observe(&repository, &ledger, observation_reservations));
+                let observation_worker = scope.spawn(|| {
+                    let _answer = ForeignHolderReadAnswer(&holder_read);
+                    let (observation, read) =
+                        observe(&repository, &ledger, observation_reservations);
+                    holder_read.get_or_init(|| {
+                        // The observation runs again, and its files can then change.
+                        if observed.reservations.has_history_request() {
+                            ForeignHolderRead::Complete
+                        } else {
+                            read
+                        }
+                    });
+                    observation
+                });
                 let report = reconcile_with_open_ledger(
                     &repository,
                     &ledger,
@@ -1904,6 +1951,7 @@ where
                         // Post-commit drift must attribute the commit before its run can end.
                         merged_run_endings:           MergedRunEndings::Defer,
                         stale_scope_releases:         StaleScopeReleases::Defer,
+                        holder_status_read:           HolderStatusRead::JudgedFiles(&holder_read),
                     },
                     ReportReservations::ShareWhenCurrent(&observed),
                 );
@@ -1919,7 +1967,8 @@ where
             // Each read loads what the previous set lacked, so the loop ends.
             while observed.reservations.has_history_request() {
                 observed = read_observed_reservations(&worktree_context, &ledger)?;
-                observation = observe(&repository, &ledger, Arc::clone(&observed.reservations));
+                (observation, _) =
+                    observe(&repository, &ledger, Arc::clone(&observed.reservations));
             }
             Ok(Enrollment::Enrolled(ReconciledDriftPreflight {
                 repository,
@@ -2078,6 +2127,7 @@ fn reconcile_enrolled(
             recovered_bypass_reporting,
             merged_run_endings: select_merged_run_endings(worktree_id),
             stale_scope_releases: StaleScopeReleases::Defer,
+            holder_status_read: HolderStatusRead::Complete,
         },
         ReportReservations::CopyReplay,
     )
@@ -2088,7 +2138,7 @@ fn reconcile_with_open_ledger(
     repository: &git::RepositorySnapshot,
     ledger: &Ledger,
     berth_config: &BerthConfig,
-    request: ReconciliationRequest,
+    request: ReconciliationRequest<'_>,
     report_reservations: ReportReservations<'_>,
 ) -> Result<ReconciliationReport, ReconcileError> {
     let first = reconcile_with_open_ledger_once(
@@ -2110,7 +2160,7 @@ fn reconcile_with_open_ledger_once(
     initial_repository: &git::RepositorySnapshot,
     ledger: &Ledger,
     berth_config: &BerthConfig,
-    request: ReconciliationRequest,
+    request: ReconciliationRequest<'_>,
     report_reservations: ReportReservations<'_>,
 ) -> Result<ReconciliationReport, ReconcileError> {
     let worktree_context = initial_repository.context();
@@ -2849,7 +2899,7 @@ struct PreparedReconciliationTransaction {
 fn prepare_reconciliation_transaction(
     state: &ReplayedLedgerState<'_>,
     berth_config: &BerthConfig,
-    request: ReconciliationRequest,
+    request: ReconciliationRequest<'_>,
     ledger_repository: RepoInstanceId,
     prepared: PreparedRewriteReconciliation<'_>,
 ) -> Result<PreparedReconciliationTransaction, ReconciliationPlanningError> {
@@ -2872,6 +2922,7 @@ fn prepare_reconciliation_transaction(
         loaded_coordination_events: state.loaded_coordination_events(),
         merged_run_endings: request.merged_run_endings,
         stale_scope_releases: request.stale_scope_releases,
+        holder_status_read: request.holder_status_read,
         berth_config,
         scoped_patch_evaluation_budget: &mut scoped_patch_evaluation_budget,
         successor_scoped_patch_evaluation_budget: &mut successor_scoped_patch_evaluation_budget,
@@ -2960,6 +3011,7 @@ fn derive_merge_extents(
     reservations: &RetainedReservationSet,
     snapshot: &RepositorySnapshot,
     planned: &[JournalOperation],
+    holder_status_read: HolderStatusRead<'_>,
     git_cost: &mut MergeExtentGitCost,
 ) -> Result<MergeExtentReconciliation, ReservationReplayError> {
     derive_merge_extents_with_observer(
@@ -2974,6 +3026,7 @@ fn derive_merge_extents(
                 reservations,
                 snapshot,
                 planned,
+                holder_status_read,
                 cost,
             )
         },
@@ -3087,6 +3140,27 @@ fn holder_group<'a>(
                 && !matches!(candidate.lifecycle(), ReservationLifecycle::Released { .. })
         })
         .collect()
+}
+
+/// Name the reservations that share the merge extent of one holder.
+fn holder_extent_coverage(
+    reservation: &Reservation,
+    holder_group: &[&Reservation],
+) -> HolderMergeExtentCoverage {
+    let mut reservation_ids = holder_group
+        .iter()
+        .map(|holder| holder.id())
+        .collect::<Vec<_>>();
+    reservation_ids.sort_unstable();
+    match reservation.merge_extent().holder_coverage() {
+        HolderMergeExtentCoverage::FullHolder if reservation_ids.len() == 1 => {
+            HolderMergeExtentCoverage::FullHolder
+        },
+        HolderMergeExtentCoverage::FullHolder
+        | HolderMergeExtentCoverage::ReservationShares { .. } => {
+            HolderMergeExtentCoverage::ReservationShares { reservation_ids }
+        },
+    }
 }
 
 /// Partition a successful holder observation without leaving unclaimed work unprotected.
@@ -3210,13 +3284,105 @@ fn observe_holder_merge_extents(
     })
 }
 
-/// Read the dirty union even on a cache hit: a fingerprint cannot be assumed unchanged.
+/// The current inputs of one holder's merge extent, except its uncommitted changes.
+struct HolderMergeInputs<'holder> {
+    root:              &'holder Path,
+    trunk:             &'holder GitObjectId,
+    head:              &'holder GitObjectId,
+    reservation_group: HolderMergeExtentCoverage,
+    reservations:      Vec<&'holder Reservation>,
+}
+
+impl HolderMergeInputs<'_> {
+    /// The recorded extent of the holder, when it still gives the answer of this drift call.
+    ///
+    /// Each reservation of the holder must record a protected extent for the current inputs and
+    /// keep it under the current claims, and each file that the call judges must have its recorded
+    /// state. Any other record, such as an empty extent that can end a run, needs the complete
+    /// status.
+    fn recorded_extent(
+        &self,
+        repository: &git::RepositorySnapshot,
+        reservations: &RetainedReservationSet,
+        snapshot: &RepositorySnapshot,
+        holder_status_read: HolderStatusRead<'_>,
+    ) -> Option<MergeExtent> {
+        let HolderStatusRead::JudgedFiles(judged_files) = holder_status_read else {
+            return None;
+        };
+        if self.root == repository.repository_root() {
+            return None;
+        }
+        let mut recorded: Option<&MergeExtentKey> = None;
+        for reservation in &self.reservations {
+            let MergeExtent::Protected { key, .. } = reservation.merge_extent() else {
+                return None;
+            };
+            let unlanded = snapshot.reservation(reservation.id()).is_ok_and(|holder| {
+                matches!(
+                    holder.evidence,
+                    RepositoryReservationEvidence::Active
+                        | RepositoryReservationEvidence::Outstanding {
+                            integration_status: IntegrationEvidenceStatus::NotIntegrated,
+                            ..
+                        }
+                )
+            });
+            if !unlanded
+                || self.root != reservation.worktree_root().as_ref()
+                || key.trunk != *self.trunk
+                || key.head != *self.head
+                || key.reservation_group != self.reservation_group
+                || recorded.is_some_and(|recorded| recorded != key)
+            {
+                return None;
+            }
+            recorded = Some(key);
+        }
+        let recorded = recorded?;
+        // A claim can move a recorded file to another reservation of the holder. A share can then
+        // become empty while its reservation has a changed file that no pass recorded.
+        let extent = self.combined_extent(recorded.clone());
+        if self.reservations.iter().any(|holder| {
+            reservation_merge_extent(holder, reservations, snapshot, &extent)
+                != *holder.merge_extent()
+        }) {
+            return None;
+        }
+        let ForeignHolderRead::Files(files) = judged_files.wait() else {
+            return None;
+        };
+        drift::observe_merge_files(self.root, self.trunk, files)
+            .is_ok_and(|current| current.agrees_on(&recorded.working_tree, files))
+            .then_some(extent)
+    }
+
+    /// Reassemble the holder's complete surface from the recorded share of each reservation.
+    fn combined_extent(&self, key: MergeExtentKey) -> MergeExtent {
+        let mut scopes = Vec::new();
+        for holder in &self.reservations {
+            if let MergeExtent::Protected {
+                scopes: protected, ..
+            } = holder.merge_extent()
+            {
+                scopes.extend_from_slice(protected.as_slice());
+            }
+        }
+        scopes.sort_by_key(|scope| scope.path.to_string());
+        scopes.dedup();
+        MergeExtent::derived(key, scopes)
+    }
+}
+
+/// Read the dirty union even on a cache hit: a fingerprint cannot be assumed unchanged. A cheap
+/// drift reads only the files that it judges, through [`HolderMergeInputs`].
 fn observe_merge_extent(
     repository: &git::RepositorySnapshot,
     reservation: &Reservation,
     reservations: &RetainedReservationSet,
     snapshot: &RepositorySnapshot,
     planned: &[JournalOperation],
+    holder_status_read: HolderStatusRead<'_>,
     git_cost: &mut MergeExtentGitCost,
 ) -> Result<HolderMergeProtection, String> {
     let JudgedTargetTip::Resolved(trunk) = snapshot.target_for(reservation.id()) else {
@@ -3250,45 +3416,35 @@ fn observe_merge_extent(
             _ => None,
         })
         .unwrap_or_else(|| reservation.worktree_root());
-    git_cost.worktree_status_queries += 1;
-    let working_tree = drift::observe_merge_working_tree(repository, root.as_ref(), trunk)?;
     let cached = holder_group(reservation, reservations, snapshot);
-    let mut reservation_ids = cached.iter().map(|holder| holder.id()).collect::<Vec<_>>();
-    reservation_ids.sort_unstable();
-    let reservation_group = match reservation.merge_extent().holder_coverage() {
-        HolderMergeExtentCoverage::FullHolder if reservation_ids.len() == 1 => {
-            HolderMergeExtentCoverage::FullHolder
-        },
-        HolderMergeExtentCoverage::FullHolder
-        | HolderMergeExtentCoverage::ReservationShares { .. } => {
-            HolderMergeExtentCoverage::ReservationShares { reservation_ids }
-        },
+    let inputs = HolderMergeInputs {
+        root: root.as_ref(),
+        trunk,
+        head,
+        reservation_group: holder_extent_coverage(reservation, &cached),
+        reservations: cached,
     };
+    if let Some(extent) =
+        inputs.recorded_extent(repository, reservations, snapshot, holder_status_read)
+    {
+        return Ok(HolderMergeProtection { extent });
+    }
+    git_cost.worktree_status_queries += 1;
     let key = MergeExtentKey {
-        trunk: trunk.clone(),
-        head: head.clone(),
-        working_tree,
-        reservation_group,
+        trunk:             trunk.clone(),
+        head:              head.clone(),
+        working_tree:      drift::observe_merge_working_tree(repository, root.as_ref(), trunk)?,
+        reservation_group: inputs.reservation_group.clone(),
     };
-    if cached
+    if inputs
+        .reservations
         .iter()
         .all(|holder| holder.merge_extent().matches_key(&key))
     {
-        // Each cached extent is now only one reservation's share. Reassemble the holder's
-        // complete surface before repartitioning it under the current declarations.
-        let mut scopes = Vec::new();
-        for holder in cached {
-            if let MergeExtent::Protected {
-                scopes: protected, ..
-            } = holder.merge_extent()
-            {
-                scopes.extend_from_slice(protected.as_slice());
-            }
-        }
-        scopes.sort_by_key(|scope| scope.path.to_string());
-        scopes.dedup();
+        // Each cached extent is only one reservation's share, so the caller partitions the
+        // complete surface again under the current declarations.
         return Ok(HolderMergeProtection {
-            extent: MergeExtent::derived(key, scopes),
+            extent: inputs.combined_extent(key),
         });
     }
     let (committed_paths, path_queries) = repository
@@ -3445,6 +3601,7 @@ fn complete_reconciliation_plan(
         reservations,
         &plan.action.repository_snapshot,
         &plan.operations,
+        context.holder_status_read,
         &mut plan.action.merge_extent_git_cost,
     )?;
     let covered_targets = covered_targets_for_pass(reservations, &extents, plan);
@@ -4395,6 +4552,7 @@ pub(crate) fn prepare_gate_reconciliation(
         loaded_coordination_events: state.loaded_coordination_events(),
         merged_run_endings: MergedRunEndings::Defer,
         stale_scope_releases: StaleScopeReleases::Defer,
+        holder_status_read: HolderStatusRead::Complete,
         berth_config,
         scoped_patch_evaluation_budget: &mut scoped_patch_evaluation_budget,
         successor_scoped_patch_evaluation_budget: &mut successor_scoped_patch_evaluation_budget,
@@ -7657,6 +7815,7 @@ mod tests {
                 reservations,
                 snapshot,
                 &[],
+                super::HolderStatusRead::Complete,
                 &mut serial_cost,
             );
             let extent = match observed {
@@ -7729,6 +7888,7 @@ mod tests {
                     reservations,
                     snapshot,
                     planned,
+                    super::HolderStatusRead::Complete,
                     cost,
                 )
             },

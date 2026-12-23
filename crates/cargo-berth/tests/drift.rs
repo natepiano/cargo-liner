@@ -2614,6 +2614,171 @@ fn a_cheap_comparison_without_a_baseline_claims_nothing_and_still_catches_the_ne
     );
 }
 
+/// Another worktree changed a file, and no hook of that worktree recorded it. A cheap comparison
+/// that judges the same file still names the holder.
+#[test]
+fn a_cheap_comparison_reports_an_unrecorded_foreign_change_to_its_own_file() {
+    let fixture = recorded_foreign_change();
+    dirty_source(&fixture.foreign_root, "shared/loose.rs");
+    dirty_source(fixture.repository.path(), "shared/loose.rs");
+
+    let observed = cheap_post_commit_drift(fixture.repository.path());
+    let envelope = json_output(&observed);
+
+    assert_eq!(envelope["payload"]["data"]["comparison"], "cheap_delta");
+    assert_eq!(envelope["status"], "incursion", "{observed:?}");
+    assert_eq!(
+        envelope["blocked_by"],
+        serde_json::json!([fixture.foreign_id])
+    );
+}
+
+/// Another worktree restored a file that its recorded extent still names. A cheap comparison that
+/// judges this file reserves it for the acting worktree.
+#[test]
+fn a_cheap_comparison_frees_a_file_that_the_other_worktree_restored() {
+    let fixture = recorded_foreign_change();
+    fs::remove_file(fixture.foreign_root.join("shared/recorded.rs"))
+        .expect("the foreign file should be removed");
+    dirty_source(fixture.repository.path(), "shared/recorded.rs");
+
+    let observed = cheap_post_commit_drift(fixture.repository.path());
+    let envelope = json_output(&observed);
+
+    assert_eq!(envelope["payload"]["data"]["comparison"], "cheap_delta");
+    assert_eq!(envelope["status"], "widened", "{observed:?}");
+    assert_eq!(envelope["blocked_by"], serde_json::json!([]));
+}
+
+/// A change in another worktree that the comparison does not judge waits for a complete read.
+/// A file system that ignores letter case always gets the complete read.
+#[test]
+fn a_cheap_comparison_leaves_other_foreign_changes_to_a_complete_read() {
+    let fixture = recorded_foreign_change();
+    let root = fixture.repository.path();
+    let ignores_case = root.join(".GIT").exists();
+    dirty_source(&fixture.foreign_root, "shared/other.rs");
+    dirty_source(root, "own.rs");
+
+    let observed = cheap_post_commit_drift(root);
+    let envelope = json_output(&observed);
+    assert_eq!(envelope["payload"]["data"]["comparison"], "cheap_delta");
+    assert_eq!(envelope["status"], "widened", "{observed:?}");
+    assert_eq!(
+        observed_merge_extent_names(root, "shared/other.rs"),
+        ignores_case
+    );
+
+    let board = run_berth(root, &["board", "--json"]);
+    assert!(board.status.success(), "{board:?}");
+    assert!(observed_merge_extent_names(root, "shared/other.rs"));
+
+    dirty_source(&fixture.foreign_root, "shared/later.rs");
+    drift(root, &["--full"]);
+    assert!(observed_merge_extent_names(root, "shared/later.rs"));
+}
+
+/// A recorded extent for an earlier commit of the other worktree gets the complete read.
+#[test]
+fn a_cheap_comparison_reads_the_complete_status_after_a_foreign_commit() {
+    let fixture = recorded_foreign_change();
+    let root = fixture.repository.path();
+    commit_path_without_hooks(
+        &fixture.foreign_root,
+        "shared/committed.rs",
+        "committed work\n",
+    );
+    dirty_source(&fixture.foreign_root, "shared/other.rs");
+    dirty_source(root, "own.rs");
+
+    let observed = cheap_post_commit_drift(root);
+    let envelope = json_output(&observed);
+    assert_eq!(envelope["payload"]["data"]["comparison"], "cheap_delta");
+    assert_eq!(envelope["status"], "widened", "{observed:?}");
+    assert!(observed_merge_extent_names(root, "shared/other.rs"));
+}
+
+/// Two reservations share another worktree, and a claim moves the only recorded file of the first
+/// one to the second one. A cheap comparison then reads the complete status, so the unrecorded file
+/// of the first reservation stays protected.
+#[test]
+fn a_cheap_comparison_reads_the_complete_status_when_a_recorded_file_changes_its_reservation() {
+    let repository = initialized_repository();
+    let root = repository.path();
+    let worktrees = tempdir().expect("worktree parent should exist");
+    let foreign_root = add_worktree(root, worktrees.path(), "shared-holder");
+    dirty_source(&foreign_root, "shared/loose.rs");
+    let first_id = claim(&foreign_root, "file:shared/first.rs", FIRST_RUN);
+    let second_id = claim(&foreign_root, "file:shared/second.rs", FIRST_RUN);
+    assert_ne!(first_id, second_id);
+    // A standing file of the acting worktree makes the first comparison publish a baseline.
+    dirty_source(root, "standing.rs");
+    cheap_post_commit_drift(root);
+    let widened = run_berth_with_run(
+        &foreign_root,
+        &[
+            "claim",
+            "--reservation",
+            &second_id,
+            "file:shared/loose.rs",
+            "--json",
+        ],
+        FIRST_RUN,
+    );
+    assert!(widened.status.success(), "{widened:?}");
+    dirty_source(&foreign_root, "shared/first.rs");
+    dirty_source(root, "own.rs");
+
+    let observed = cheap_post_commit_drift(root);
+    let envelope = json_output(&observed);
+
+    assert_eq!(envelope["payload"]["data"]["comparison"], "cheap_delta");
+    assert_eq!(envelope["status"], "widened", "{observed:?}");
+    assert!(observed_merge_extent_names(root, "shared/first.rs"));
+}
+
+/// A holder in another worktree with one recorded uncommitted file outside its claim, and a
+/// baseline for the cheap comparison of the acting worktree.
+struct RecordedForeignChange {
+    repository:   TempDir,
+    _worktrees:   TempDir,
+    foreign_root: PathBuf,
+    foreign_id:   String,
+}
+
+fn recorded_foreign_change() -> RecordedForeignChange {
+    let repository = initialized_repository();
+    let worktrees = tempdir().expect("worktree parent should exist");
+    let foreign_root = add_worktree(repository.path(), worktrees.path(), "recorded-holder");
+    dirty_source(&foreign_root, "shared/held.rs");
+    dirty_source(&foreign_root, "shared/recorded.rs");
+    let foreign_id = claim(&foreign_root, "file:shared/held.rs", FIRST_RUN);
+    // A standing file of the acting worktree makes the first comparison publish a baseline.
+    dirty_source(repository.path(), "shared/held.rs");
+    let baseline = cheap_post_commit_drift(repository.path());
+    assert_eq!(json_output(&baseline)["status"], "clear", "{baseline:?}");
+    assert!(observed_merge_extent_names(
+        repository.path(),
+        "shared/recorded.rs"
+    ));
+    RecordedForeignChange {
+        repository,
+        _worktrees: worktrees,
+        foreign_root,
+        foreign_id,
+    }
+}
+
+/// Whether a recorded merge extent of a holder names `path`.
+fn observed_merge_extent_names(root: &Path, path: &str) -> bool {
+    let path = serde_json::json!(path);
+    journal_events(root).iter().any(|event| {
+        event["extent"]["scopes"]
+            .as_array()
+            .is_some_and(|scopes| scopes.iter().any(|scope| scope["path"] == path))
+    })
+}
+
 #[test]
 fn incursion_incident_round_trip_deduplicates_and_resolves() {
     let incursion_repository = initialized_repository();

@@ -7467,6 +7467,68 @@ fn post_tool_use_lists_foreign_files_from_this_calls_reconciliation() -> TestRes
     assert_foreign_files(&output, &["incoming.rs"])
 }
 
+/// The recorded extent of another worktree is current, but no hook of that worktree recorded its
+/// latest file. A Bash call that writes the same file still stops and lists it.
+#[test]
+fn a_bash_call_finds_an_unrecorded_foreign_file_beside_a_current_extent() -> TestResult {
+    let repository = INITIALIZED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let (_directory, holder) = add_worktree(&repository, "peer")?;
+    let foreign = run_berth_with_session(&holder, &["claim", "held.rs", "--json"], HOLDER_SESSION)?;
+    require_success(&foreign, "peer claim")?;
+    dirty_source(&holder, "held.rs")?;
+    let local = run_berth_with_session(root, &["claim", "seed.rs", "--json"], "reader")?;
+    require_success(&local, "local claim")?;
+    let payload = begin_bash(root, "reader")?;
+    dirty_source(&holder, "loose.rs")?;
+    fs::write(root.join("loose.rs"), "local edit")?;
+    fs::write(root.join("free.rs"), "local edit")?;
+
+    let output = run_post_tool_use(root, &payload)?;
+
+    assert_eq!(
+        json_output(&output)?["hookSpecificOutput"]["berth"]["stop"],
+        true
+    );
+    assert_foreign_files(&output, &["loose.rs"])?;
+    let widened = journal_events(root)?
+        .into_iter()
+        .filter(|event| event["op"] == "widen")
+        .map(|event| event["added_scopes"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        widened,
+        [serde_json::json!([{"kind": "file", "path": "free.rs"}])]
+    );
+    Ok(())
+}
+
+/// Another worktree changed a file that this session holds, and no hook recorded it. The edit check
+/// trusts the recorded protection, so the Bash call before the edit must record that change.
+#[test]
+fn a_bash_call_records_a_foreign_change_to_a_clean_file_that_the_session_holds() -> TestResult {
+    let repository = INITIALIZED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let (_directory, holder) = add_worktree(&repository, "peer")?;
+    let foreign = run_berth_with_session(&holder, &["claim", "held.rs", "--json"], HOLDER_SESSION)?;
+    require_success(&foreign, "peer claim")?;
+    dirty_source(&holder, "held.rs")?;
+    let local = run_berth_with_session(root, &["claim", "own.rs", "--json"], "reader")?;
+    require_success(&local, "local claim")?;
+    let payload = begin_bash(root, "reader")?;
+    dirty_source(&holder, "own.rs")?;
+    fs::write(root.join("free.rs"), "local edit")?;
+
+    run_post_tool_use(root, &payload)?;
+
+    let edit = run_pre_tool_use(root, &edit_payload(root, "own.rs", Some("reader")))?;
+    assert_refused_for_scope(
+        &edit,
+        "own.rs",
+        "an edit of a file that another worktree changed",
+    )
+}
+
 #[test]
 fn post_tool_use_omits_foreign_files_until_the_holder_folder_is_readable() -> TestResult {
     let repository = INITIALIZED_REPOSITORY.instantiate();
