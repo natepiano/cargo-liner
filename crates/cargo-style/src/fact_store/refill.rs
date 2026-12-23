@@ -43,45 +43,7 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
                 .optional()?
             )
         },
-        "lookup-tree" | "lookup-traits" => {
-            let (store, object, version): (String, String, i64) = serde_json::from_str(request)?;
-            let tree = action == "lookup-tree";
-            let marker = if tree { "tree" } else { "trait_declarations" };
-            let complete: bool = db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM refill_objects WHERE object_store=? AND object_id=?
-                 AND reader_version=? AND fact_kind=? AND fact_key='')",
-                params![store, object, version, marker],
-                |row| row.get(0),
-            )?;
-            if !complete {
-                Value::Null
-            } else {
-                let sql = if tree {
-                    "SELECT fact_key,entry_mode,entry_kind,entry_object FROM refill_objects
-                     WHERE object_store=? AND object_id=? AND reader_version=?
-                     AND fact_kind='tree_entry' ORDER BY fact_key"
-                } else {
-                    "SELECT declaration_name,source_line FROM refill_objects
-                     WHERE object_store=? AND object_id=? AND reader_version=?
-                     AND fact_kind='trait_declaration' ORDER BY source_line"
-                };
-                let mut query = db.prepare(sql)?;
-                let rows = query.query_map(params![store, object, version], |row| {
-                    let name: String = row.get(0)?;
-                    if tree {
-                        Ok(json!([
-                            name,
-                            row.get::<_, String>(1)?,
-                            row.get::<_, String>(2)?,
-                            row.get::<_, String>(3)?
-                        ]))
-                    } else {
-                        Ok(json!([name, row.get::<_, i64>(1)?]))
-                    }
-                })?;
-                Value::Array(rows.collect::<Result<_, _>>()?)
-            }
-        },
+        "lookup-tree" | "lookup-traits" => lookup_objects(db, action, request)?,
         "lookup-sources" => {
             let (store, version, objects): (String, i64, Vec<String>) =
                 serde_json::from_str(request)?;
@@ -207,31 +169,71 @@ pub(super) fn write(db: &Connection, action: &str, request: &str) -> Result<Valu
                 )?;
             }
         },
-        "save-membership" => {
-            let (catalog, used): (String, HashSet<[String; 2]>) = serde_json::from_str(request)?;
-            let mut query =
-                db.prepare("SELECT rule,partition FROM refill_candidates WHERE catalog=?")?;
-            let rows = query
-                .query_map([&catalog], |row| {
-                    Ok([row.get::<_, String>(0)?, row.get::<_, String>(1)?])
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            for pair in rows {
-                if !used.contains(&pair) {
-                    let [rule, partition] = pair;
-                    db.execute(
-                        "DELETE FROM refill_candidates WHERE catalog=? AND rule=? AND partition=?",
-                        params![catalog, rule, partition],
-                    )?;
-                    let key = facts::python_ascii_json(&serde_json::to_string(&[
-                        &catalog, &rule, &partition,
-                    ])?)?;
-                    db.execute("DELETE FROM refill_dependencies WHERE consumer_table='refill_candidates' AND consumer_key=?", [key])?;
-                }
-            }
-        },
+        "save-membership" => save_membership(db, request)?,
         "save-footprint" => footprints::save(db, request)?,
         _ => return cells::write(db, action, request),
     }
     Ok(Value::Null)
+}
+
+fn lookup_objects(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
+    let (store, object, version): (String, String, i64) = serde_json::from_str(request)?;
+    let tree = action == "lookup-tree";
+    let marker = if tree { "tree" } else { "trait_declarations" };
+    let complete: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM refill_objects WHERE object_store=? AND object_id=?
+                 AND reader_version=? AND fact_kind=? AND fact_key='')",
+        params![store, object, version, marker],
+        |row| row.get(0),
+    )?;
+    if !complete {
+        return Ok(Value::Null);
+    }
+    let sql = if tree {
+        "SELECT fact_key,entry_mode,entry_kind,entry_object FROM refill_objects
+                     WHERE object_store=? AND object_id=? AND reader_version=?
+                     AND fact_kind='tree_entry' ORDER BY fact_key"
+    } else {
+        "SELECT declaration_name,source_line FROM refill_objects
+                     WHERE object_store=? AND object_id=? AND reader_version=?
+                     AND fact_kind='trait_declaration' ORDER BY source_line"
+    };
+    let mut query = db.prepare(sql)?;
+    let rows = query.query_map(params![store, object, version], |row| {
+        let name: String = row.get(0)?;
+        if tree {
+            Ok(json!([
+                name,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?
+            ]))
+        } else {
+            Ok(json!([name, row.get::<_, i64>(1)?]))
+        }
+    })?;
+    Ok(Value::Array(rows.collect::<Result<_, _>>()?))
+}
+
+fn save_membership(db: &Connection, request: &str) -> Result<(), WriteError> {
+    let (catalog, used): (String, HashSet<[String; 2]>) = serde_json::from_str(request)?;
+    let mut query = db.prepare("SELECT rule,partition FROM refill_candidates WHERE catalog=?")?;
+    let rows = query
+        .query_map([&catalog], |row| {
+            Ok([row.get::<_, String>(0)?, row.get::<_, String>(1)?])
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    for pair in rows {
+        if !used.contains(&pair) {
+            let [rule, partition] = pair;
+            db.execute(
+                "DELETE FROM refill_candidates WHERE catalog=? AND rule=? AND partition=?",
+                params![catalog, rule, partition],
+            )?;
+            let key =
+                facts::python_ascii_json(&serde_json::to_string(&[&catalog, &rule, &partition])?)?;
+            db.execute("DELETE FROM refill_dependencies WHERE consumer_table='refill_candidates' AND consumer_key=?", [key])?;
+        }
+    }
+    Ok(())
 }

@@ -44,24 +44,56 @@ struct Work {
     peers: Vec<String>,
 }
 
+enum Ancestry {
+    Known(bool),
+    Failed(Value),
+}
+
+fn ancestry(
+    source: &mut FindingSource<'_>,
+    base: &str,
+    tip: &str,
+) -> Result<Ancestry, FindingSourceFailure> {
+    let (status, detail) = match source.is_ancestor(base, tip) {
+        Ok(answer) => return Ok(Ancestry::Known(answer)),
+        Err(FindingSourceFailure::GitExit {
+            command: "merge-base",
+            status,
+            detail,
+        }) => (status.code().unwrap_or(-1), detail),
+        Err(FindingSourceFailure::GitStart {
+            command: "merge-base",
+            source,
+        }) => (-1, source.to_string()),
+        Err(error) => return Err(error),
+    };
+    Ok(Ancestry::Failed(json!({
+        "git": ["merge-base", "--is-ancestor", base, tip], "status": status, "stderr": detail
+    })))
+}
+
 impl Work {
     fn changes(
         &mut self,
         source: &mut FindingSource<'_>,
         style: &str,
-    ) -> Result<(), FindingSourceFailure> {
+    ) -> Result<Option<Value>, FindingSourceFailure> {
         let mut excluded = BTreeSet::new();
         if !style.is_empty() {
             let _ = excluded.insert(style.to_owned());
         }
         for peer in &self.peers {
-            if source.is_ancestor(peer, &self.end)? {
-                let _ = excluded.insert(peer.clone());
+            match ancestry(source, peer, &self.end)? {
+                Ancestry::Known(true) => {
+                    let _ = excluded.insert(peer.clone());
+                },
+                Ancestry::Known(false) => {},
+                Ancestry::Failed(reply) => return Ok(Some(reply)),
             }
         }
         self.paths
             .extend(source.ticket_changed_paths(&self.base, &self.end, &excluded)?);
-        Ok(())
+        Ok(None)
     }
 }
 
@@ -70,8 +102,14 @@ impl Pipeline {
         let mut source = FindingSource::open(&self.repo)?;
         let mut waiting = Vec::new();
         for (id, base, tip) in self.predecessors {
-            if base == tip || source.is_ancestor(&base, &tip)? {
+            if base == tip {
                 waiting.push(id);
+                continue;
+            }
+            match ancestry(&mut source, &base, &tip)? {
+                Ancestry::Known(true) => waiting.push(id),
+                Ancestry::Known(false) => {},
+                Ancestry::Failed(reply) => return Ok(reply),
             }
         }
         for (index, pair) in self.pairs.iter_mut().enumerate() {
@@ -90,7 +128,9 @@ impl Pipeline {
                     pair.commits.iter().map(String::as_str),
                     &mut work.paths,
                 )?;
-                work.changes(&mut source, &pair.style)?;
+                if let Some(failure) = work.changes(&mut source, &pair.style)? {
+                    return Ok(failure);
+                }
             }
             let mut paths = match checkpoint::overlap(&prior.paths, &current.paths, &crates) {
                 Ok(paths) => paths,
@@ -111,16 +151,18 @@ impl Pipeline {
                 ]));
             }
             if !pair.refs.is_empty() {
+                let mut args = vec!["rev-parse".to_owned(), "--end-of-options".to_owned()];
+                args.extend(pair.refs.keys().map(|name| format!("{name}^{{commit}}")));
                 let output = Command::new("git")
                     .arg("-C")
                     .arg(&self.repo)
-                    .args(["rev-parse", "--end-of-options"])
-                    .args(pair.refs.keys().map(|name| format!("{name}^{{commit}}")))
+                    .args(&args)
                     .output()?;
                 if !output.status.success() {
-                    return Err(RequestError::Format(
-                        String::from_utf8_lossy(&output.stderr).into_owned(),
-                    ));
+                    return Ok(
+                        json!({"git": args, "status": output.status.code().unwrap_or(-1),
+                        "stderr": String::from_utf8_lossy(&output.stderr)}),
+                    );
                 }
                 let tips = String::from_utf8_lossy(&output.stdout);
                 if tips.lines().ne(std::iter::once("--end-of-options")

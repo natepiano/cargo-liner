@@ -20,7 +20,7 @@ pub(crate) enum StopCause {
     AttributionRequired,
     /// A second run cannot take or widen a reservation in this worktree.
     ScopeAcquisitionRefused,
-    /// No current board could confirm whether a reported incursion still stands.
+    /// The hook could not confirm that a recorded incursion is still open.
     IncursionUnverified,
     /// The reservation history is not valid.
     HistoryUnreadable,
@@ -78,6 +78,16 @@ pub(crate) enum FeedbackEffect {
 impl FeedbackEffect {
     /// Stop the run for one cause.
     pub(crate) fn stop(cause: StopCause) -> Self { Self::from(BTreeSet::from([cause])) }
+
+    /// Stop the run for `cause` also, beside each cause that the feedback already has.
+    pub(crate) fn with_cause(self, cause: StopCause) -> Self {
+        let mut causes = match self {
+            Self::Stop(StopCauses(causes)) => causes,
+            Self::Notice => BTreeSet::new(),
+        };
+        causes.insert(cause);
+        Self::from(causes)
+    }
 
     /// The causes a front end reads, which only a stop has.
     pub(crate) const fn stop_causes(&self) -> Option<&StopCauses> {

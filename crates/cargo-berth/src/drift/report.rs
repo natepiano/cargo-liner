@@ -102,8 +102,9 @@ impl DriftReport {
 
     /// Return each cause this report has to stop the run, except its incursion effects.
     ///
-    /// The live board decides whether an incursion effect still stops the run. The causes come from
-    /// these facts and not from the rendered lines, because one line can state several of them.
+    /// A later reconciliation decides whether an incursion effect still stops the run. The causes
+    /// come from these facts and not from the rendered lines, because one line can state several of
+    /// them.
     /// The code names every field and variant, so a new fact cannot compile without a decision
     /// here.
     pub(crate) fn stop_causes_beside_incursion_effects(&self) -> BTreeSet<StopCause> {
@@ -659,21 +660,17 @@ mod tests {
         }
     }
 
-    /// Without a board, no one can say whether the incursion still stands. The other causes of the
-    /// same report stay in the list.
+    /// When the hook cannot read the current incidents, the other causes of the report stay in the
+    /// list.
     #[test]
-    fn an_unverified_incursion_keeps_the_other_causes() {
+    fn a_report_without_its_incursions_keeps_the_other_causes() {
         let envelope = drift_envelope(refused_report(
             &json!({"status": "not_needed"}),
             &collision(),
         ));
         assert_eq!(
-            rendered_stop_causes(envelope.post_tool_use_rendering_with_live_board(&envelope)),
-            json!([
-                "scope_overlap",
-                "scope_acquisition_refused",
-                "incursion_unverified"
-            ])
+            rendered_stop_causes(envelope.post_tool_use_rendering_without_live_incursions()),
+            json!(["scope_overlap", "scope_acquisition_refused"])
         );
     }
 

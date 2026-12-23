@@ -1,14 +1,23 @@
 //! The remembered quiet answer of one hook reader.
 //!
-//! A `PostToolUse` check loads the complete saved reservation state. In a large repository that
-//! costs seconds and hundreds of megabytes after each Bash call, although most calls change
-//! nothing. After a quiet answer this module writes a note with a digest of everything the
-//! answer was made from. When the next call of the same reader finds the same digest, the hook
-//! gives the same quiet answer and loads nothing.
+//! A `PostToolUse` check loads the live reservation state and the history of its worktree, and more
+//! when an answer needs it. In a large repository that costs time and memory after each Bash call,
+//! although most calls change nothing. After a completed check that tells the reader nothing new,
+//! this module writes a note with a digest of the state of this worktree and the list of the
+//! foreign-held files. When the next call of the same reader finds the same digest, the hook gives
+//! the quiet answer with that list again and loads nothing. A repeated `session_worktree_mismatch`
+//! is the one failed check that writes a note, because the complete check fails in the same way.
+//!
+//! An answer that only repeats what the reader was told also writes a note, also when an incursion
+//! is still open. A new claim, a resolved incursion and a new incident each add a journal record,
+//! and the digest contains the length of the journal, so each of them ends the note.
 //!
 //! The note can only shorten a check. A part that cannot be read, a note that cannot be read
 //! and a note older than [`NOTE_LIFETIME`] all lead to the complete check. The age limit covers
-//! what the digest does not contain: the time, and the files of other worktrees.
+//! what the digest does not contain: the time, and the files and `HEAD` of other worktrees. A
+//! complete check could report a write there at once. The list of the foreign-held files also
+//! depends on the files in the worktree of the holder. With a note, this reader can learn of a
+//! change there up to [`NOTE_LIFETIME`] later.
 
 use std::fs;
 use std::fs::Metadata;
@@ -25,6 +34,7 @@ use serde::Serialize;
 use sha2::Digest as _;
 use sha2::Sha256;
 
+use super::constants::WORKTREE_FOLDER_FILE;
 use super::told_record;
 use super::told_record::HookReader;
 use crate::config::BerthConfig;
@@ -33,8 +43,10 @@ use crate::drift;
 use crate::git::RepositorySnapshot;
 use crate::git::WorktreeOperation;
 use crate::git::WorktreeSettlement;
+use crate::ids::ReservationScopePath;
 use crate::ledger;
 use crate::ledger::WorktreeContext;
+use crate::scope::PathCase;
 use crate::session;
 
 /// The longest time one quiet answer stands without a complete check.
@@ -53,15 +65,17 @@ pub(super) struct ObservedState<'reader> {
     digest:           StateDigest,
 }
 
-/// A digest of every input of a quiet answer.
+/// A digest of the inputs of a quiet answer in this worktree and its repository.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 struct StateDigest([u8; 32]);
 
 /// The file form of one remembered quiet answer.
 #[derive(Debug, Deserialize, Serialize)]
 struct QuietNote {
-    state:      StateDigest,
-    written_at: SystemTime,
+    state:              StateDigest,
+    written_at:         SystemTime,
+    /// The dirty files that other units protected at the time of the check.
+    foreign_held_files: Vec<ReservationScopePath>,
 }
 
 impl<'reader> ObservedState<'reader> {
@@ -71,7 +85,8 @@ impl<'reader> ObservedState<'reader> {
     pub(super) fn read(reader: &'reader HookReader) -> Option<Self> {
         let directory = session::command_directory().ok()?;
         let worktree_context = WorktreeContext::discover(&directory).ok()?;
-        let digest = StateDigest::read(reader, &worktree_context)?;
+        let program = std::env::current_exe().ok()?;
+        let digest = StateDigest::read(&program, reader, &worktree_context)?;
         Some(Self {
             reader,
             worktree_context,
@@ -79,32 +94,34 @@ impl<'reader> ObservedState<'reader> {
         })
     }
 
-    /// Whether this reader got a quiet answer for exactly this state within [`NOTE_LIFETIME`].
-    pub(super) fn has_quiet_answer(&self) -> bool {
+    /// The foreign-held files of the quiet answer that this reader got for exactly this state
+    /// within [`NOTE_LIFETIME`].
+    pub(super) fn quiet_answer(&self) -> Option<Vec<ReservationScopePath>> {
         fs::read(self.note_path())
             .ok()
             .and_then(|bytes| serde_json::from_slice::<QuietNote>(&bytes).ok())
-            .is_some_and(|quiet_note| {
+            .filter(|quiet_note| {
                 quiet_note.state == self.digest
                     && SystemTime::now()
                         .duration_since(quiet_note.written_at)
                         .is_ok_and(|age| age <= NOTE_LIFETIME)
             })
+            .map(|quiet_note| quiet_note.foreign_held_files)
     }
 
-    /// Remember a quiet answer when the state did not change while the check ran.
+    /// Remember a quiet answer and its foreign-held files for the state from before the check.
     ///
-    /// A change during the check is not certain to be in the answer, so it gets no note.
-    pub(super) fn remember_quiet_answer(&self) {
-        if StateDigest::read(self.reader, &self.worktree_context) == Some(self.digest) {
-            told_record::publish_record(
-                &self.note_path(),
-                &QuietNote {
-                    state:      self.digest,
-                    written_at: SystemTime::now(),
-                },
-            );
-        }
+    /// A change during the check is not certain to be in the answer. It gives the next call another
+    /// digest, so this note does not apply to that call.
+    pub(super) fn remember_quiet_answer(&self, foreign_held_files: &[ReservationScopePath]) {
+        told_record::publish_record(
+            &self.note_path(),
+            &QuietNote {
+                state:              self.digest,
+                written_at:         SystemTime::now(),
+                foreign_held_files: foreign_held_files.to_vec(),
+            },
+        );
     }
 
     fn note_path(&self) -> PathBuf {
@@ -114,7 +131,11 @@ impl<'reader> ObservedState<'reader> {
 }
 
 impl StateDigest {
-    fn read(reader: &HookReader, worktree_context: &WorktreeContext) -> Option<Self> {
+    fn read(
+        program: &Path,
+        reader: &HookReader,
+        worktree_context: &WorktreeContext,
+    ) -> Option<Self> {
         let administrative_directory = worktree_context.administrative_directory();
         if matches!(
             WorktreeSettlement::observe(administrative_directory),
@@ -123,11 +144,12 @@ impl StateDigest {
             return None;
         }
         let mut state = StateHasher(Sha256::new());
-        state.program()?;
+        state.program(program)?;
         state.part(&reader.identity());
         state.caller(reader, worktree_context)?;
         state.journal(&worktree_context.journal_path())?;
-        state.part(&fs::read(administrative_directory.join("HEAD")).ok()?);
+        // Git replaces this file at each switch, so a switch and its return also change the digest.
+        state.path(&administrative_directory.join("HEAD"))?;
         state
             .part(format!("{:?}", WorktreeOperation::observe(administrative_directory)).as_bytes());
         state.references(worktree_context.common_git_directory())?;
@@ -147,13 +169,13 @@ impl StateHasher {
     }
 
     /// A new program can answer the same state in another way.
-    fn program(&mut self) -> Option<()> {
-        let program = std::env::current_exe().and_then(fs::metadata).ok()?;
-        self.identity(&program);
+    fn program(&mut self, program: &Path) -> Option<()> {
+        self.identity(&fs::metadata(program).ok()?);
         Some(())
     }
 
-    /// The policy, the coordination identity and the lines this reader was already told.
+    /// The policy, the coordination identity, the claims of each session and the lines this reader
+    /// was already told.
     fn caller(&mut self, reader: &HookReader, worktree_context: &WorktreeContext) -> Option<()> {
         let Ok(Enrollment::Enrolled(berth_config)) =
             BerthConfig::read(&worktree_context.configuration_lookup())
@@ -164,7 +186,11 @@ impl StateHasher {
         let resolved = ledger::resolve_identity(worktree_context).ok()?;
         self.part(resolved.worktree_id.to_string().as_bytes());
         self.part(format!("{:?}", resolved.edit_authorization()).as_bytes());
+        let path_case = PathCase::read(worktree_context.common_git_directory()).ok()?;
+        self.part(format!("{path_case:?}").as_bytes());
         let ledger_directory = worktree_context.ledger_directory();
+        // An edit hook publishes the same content again, so the file identity is not a change.
+        self.content(&session::identity_mapping_path(&ledger_directory))?;
         self.path(&reader.told_record_path(&ledger_directory))?;
         // A refused claim removes the drift fingerprint, so that the next call checks again.
         let fingerprint = drift::fingerprint_cache_path(
@@ -184,12 +210,16 @@ impl StateHasher {
         Some(())
     }
 
-    /// Every branch, remote branch and linked worktree of the repository.
+    /// Every branch and remote branch, and whether Git added, removed or moved a linked worktree.
     fn references(&mut self, common_git_directory: &Path) -> Option<()> {
         for file in REFERENCE_FILES {
             self.path(&common_git_directory.join(file))?;
         }
-        self.path(&common_git_directory.join(WORKTREES_DIRECTORY))?;
+        let worktrees = common_git_directory.join(WORKTREES_DIRECTORY);
+        self.path(&worktrees)?;
+        for worktree in sorted_entries(&worktrees)? {
+            self.path(&worktree.join(WORKTREE_FOLDER_FILE))?;
+        }
         for directory in BRANCH_DIRECTORIES {
             self.directory(&common_git_directory.join(directory))?;
         }
@@ -197,17 +227,7 @@ impl StateHasher {
     }
 
     fn directory(&mut self, directory: &Path) -> Option<()> {
-        let entries = match fs::read_dir(directory) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Some(()),
-            Err(_) => return None,
-        };
-        let mut paths = entries
-            .map(|entry| entry.map(|entry| entry.path()))
-            .collect::<Result<Vec<_>, _>>()
-            .ok()?;
-        paths.sort();
-        for path in paths {
+        for path in sorted_entries(directory)? {
             if fs::symlink_metadata(&path).ok()?.is_dir() {
                 self.directory(&path)?;
             } else {
@@ -234,6 +254,22 @@ impl StateHasher {
             self.path(&file)?;
         }
         Some(())
+    }
+
+    /// The bytes of one file, for a file that a writer can replace without a change.
+    fn content(&mut self, path: &Path) -> Option<()> {
+        match fs::read(path) {
+            Ok(bytes) => {
+                self.0.update([1]);
+                self.part(&bytes);
+                Some(())
+            },
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                self.0.update([0]);
+                Some(())
+            },
+            Err(_) => None,
+        }
     }
 
     /// The identity of one path, or the fact that nothing has this name.
@@ -269,6 +305,21 @@ impl StateHasher {
     }
 }
 
+/// The entries of `directory` in one stable order. A missing directory has none.
+fn sorted_entries(directory: &Path) -> Option<Vec<PathBuf>> {
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Some(Vec::new()),
+        Err(_) => return None,
+    };
+    let mut paths = entries
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    paths.sort();
+    Some(paths)
+}
+
 #[cfg(test)]
 #[allow(
     clippy::expect_used,
@@ -278,11 +329,16 @@ mod tests {
     use std::time::Duration;
     use std::time::SystemTime;
 
+    use cargo_berth_test_support::CommandDeadlineExt as _;
     use sha2::Digest as _;
     use sha2::Sha256;
 
     use super::StateDigest;
     use super::StateHasher;
+    use crate::hook::told_record::HookReader;
+    use crate::ledger::Ledger;
+    use crate::ledger::WorktreeContext;
+    use crate::session::HarnessSessionId;
 
     fn digest(parts: &[&[u8]]) -> StateDigest {
         let mut state = StateHasher(Sha256::new());
@@ -295,6 +351,44 @@ mod tests {
     #[test]
     fn adjacent_parts_do_not_merge() {
         assert_ne!(digest(&[b"ab", b"c"]), digest(&[b"a", b"bc"]));
+    }
+
+    #[test]
+    fn the_state_of_a_worktree_includes_the_program() {
+        let repository = tempfile::tempdir().expect("a scratch repository");
+        let git_init = cargo_berth_test_support::fixture_git_command()
+            .args(["init", "--quiet"])
+            .current_dir(repository.path())
+            .bounded_status()
+            .expect("git should initialize a scratch repository");
+        assert!(git_init.success());
+        Ledger::initialize(repository.path()).expect("initialize the ledger");
+        let worktree_context =
+            WorktreeContext::discover(repository.path()).expect("discover the worktree");
+        let reader = HookReader::for_payload(
+            "quiet-answer-session"
+                .parse::<HarnessSessionId>()
+                .expect("the session id should be valid"),
+            None,
+        );
+        let programs = tempfile::tempdir().expect("a scratch directory");
+        let state_with = |name: &str| {
+            let program = programs.path().join(name);
+            std::fs::write(&program, "program").expect("write the program");
+            StateDigest::read(&program, &reader, &worktree_context).expect("read the state")
+        };
+        let installed = state_with("installed");
+
+        assert_eq!(
+            installed,
+            StateDigest::read(
+                &programs.path().join("installed"),
+                &reader,
+                &worktree_context
+            )
+            .expect("read the state again")
+        );
+        assert_ne!(installed, state_with("replacement"));
     }
 
     #[test]

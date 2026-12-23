@@ -71,11 +71,7 @@ impl<'notice> BerthVerdict<'notice> {
         Self {
             stop:               matches!(effect, FeedbackEffect::Stop(_)),
             stop_causes:        effect.stop_causes(),
-            foreign_held_files: match foreign_held_files {
-                ForeignHeldFiles::Unavailable => None,
-                ForeignHeldFiles::Unclaimed => Some(&[]),
-                ForeignHeldFiles::Checked(paths) => Some(paths),
-            },
+            foreign_held_files: foreign_held_files.checked_files(),
         }
     }
 }

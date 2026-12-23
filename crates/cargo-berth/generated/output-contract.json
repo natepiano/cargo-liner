@@ -8992,7 +8992,7 @@
                   "type": "object"
                 },
                 {
-                  "description": "The command failed before it could establish the state.",
+                  "description": "The command failed and does not know the state. The ledger can already have the release.",
                   "properties": {
                     "reservation_state": {
                       "const": "unknown",
@@ -9999,8 +9999,15 @@
                   "description": "The disposition it already retains."
                 },
                 "evidence": {
-                  "$ref": "#/$defs/integration_evidence_status",
-                  "description": "What the reservation's integration target still proves about it."
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/integration_evidence_status"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "What the reservation's integration target still proves about it. Absent when Git cannot\nverify the disposition."
                 },
                 "reservation_id": {
                   "$ref": "#/$defs/uuid_v7_identifier",
@@ -10014,8 +10021,7 @@
               "required": [
                 "status",
                 "reservation_id",
-                "disposition",
-                "evidence"
+                "disposition"
               ],
               "type": "object"
             },
@@ -17558,8 +17564,15 @@
                   "description": "The disposition it already retains."
                 },
                 "evidence": {
-                  "$ref": "#/$defs/integration_evidence_status",
-                  "description": "What the reservation's integration target still proves about it."
+                  "anyOf": [
+                    {
+                      "$ref": "#/$defs/integration_evidence_status"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "description": "What the reservation's integration target still proves about it. Absent when Git cannot\nverify the disposition."
                 },
                 "reservation_id": {
                   "$ref": "#/$defs/uuid_v7_identifier",
@@ -17573,8 +17586,7 @@
               "required": [
                 "status",
                 "reservation_id",
-                "disposition",
-                "evidence"
+                "disposition"
               ],
               "type": "object"
             },

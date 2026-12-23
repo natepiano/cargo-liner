@@ -75,7 +75,7 @@ pub(super) fn decide(action: &str, request: &str) -> Result<Value, WriteError> {
         "decide-rule-tree-files" => {
             let (mut paths, patterns): (Vec<String>, Vec<String>) = serde_json::from_str(request)?;
             let ignore = Ignore::new(patterns)?;
-            paths.retain(|path| path.ends_with(".rs") && !ignore.matches(path));
+            paths.retain(|path| path.as_bytes().ends_with(b".rs") && !ignore.matches(path));
             paths.sort();
             Ok(json!(paths))
         },
@@ -154,13 +154,10 @@ fn members(paths: &[String], mut tables: HashMap<String, Value>) -> Result<Value
         directories,
         |dir| {
             let path = format!("{dir}/Cargo.toml");
-            match tables.remove(&path) {
-                Some(table) => Ok(table),
-                None => {
-                    read.push(path);
-                    Ok(Value::Null)
-                },
-            }
+            Ok(tables.remove(&path).unwrap_or_else(|| {
+                read.push(path);
+                Value::Null
+            }))
         },
         |_, error| WriteError::Refused(error.to_string()),
     )?;

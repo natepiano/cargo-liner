@@ -14,6 +14,7 @@ use super::sync::git_read;
 
 pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     match action {
+        "decide-pipeline-merge-output" => merge_output(request),
         "decide-pipeline-cleanup" => {
             let (id, queued): (String, bool) = serde_json::from_str(request)?;
             Ok(json!(
@@ -34,35 +35,7 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
                 None => json!(["merge", ""]),
             })
         },
-        "decide-pipeline-snapshots" => {
-            let (repo, local, locations, branches): (
-                String,
-                String,
-                BTreeMap<String, (String, String)>,
-                Vec<(String, String)>,
-            ) = serde_json::from_str(request)?;
-            let mut heads = BTreeMap::new();
-            let mut selected = Vec::new();
-            for (unit, branch) in branches {
-                let tree = locations
-                    .get(&unit)
-                    .filter(|(machine, _)| machine == &local)
-                    .map_or(&repo, |(_, path)| path);
-                if !std::path::Path::new(tree).is_dir() {
-                    selected.push(Value::Null);
-                    continue;
-                }
-                let head = heads.entry(tree).or_insert_with(|| {
-                    git_read(tree, &["rev-parse", "--symbolic-full-name", "HEAD"])
-                });
-                match head {
-                    Ok(current) if *current == branch => selected.push(json!(tree)),
-                    Ok(_) => selected.push(Value::Null),
-                    Err(error) => selected.push(json!({"repo":tree,"failure":error})),
-                }
-            }
-            Ok(Value::Array(selected))
-        },
+        "decide-pipeline-snapshots" => snapshots(request),
         "decide-pipeline-merged" => {
             let [id]: [String; 1] = serde_json::from_str(request)?;
             let state: String =
@@ -75,33 +48,7 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
                 _ => Err(Refused(format!("{id}: cannot become merged from {state}"))),
             }
         },
-        "decide-pipeline-base" => {
-            let (id, locked, repo): (String, bool, String) = serde_json::from_str(request)?;
-            let (base,state,pending):(String,String,bool)=db.query_row(
-                "SELECT base,state,EXISTS(SELECT 1 FROM ticket_publications WHERE ticket=?1) FROM tickets WHERE id=?1",
-                [&id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
-            if base.is_empty() {
-                if state != "assigned" {
-                    return Err(Refused(format!(
-                        "{id}: cannot record start commit in state {state}"
-                    )));
-                }
-                if locked && pending {
-                    return Err(Refused(format!("{id}: publication is pending")));
-                }
-            }
-            if !locked && base.is_empty() {
-                let branch: String =
-                    db.query_row("SELECT branch FROM tickets WHERE id=?", [id], |row| {
-                        row.get(0)
-                    })?;
-                return Ok(match resolve(&repo, &branch, &mut BTreeMap::new()) {
-                    Ok(commit) => json!([false, commit]),
-                    Err(error) => error,
-                });
-            }
-            Ok(json!([true, base]))
-        },
+        "decide-pipeline-base" => pipeline_base(db, request),
         "decide-pipeline-batch" => {
             let [id, expected]: [String; 2] = serde_json::from_str(request)?;
             let ticket=db.query_row("SELECT t.state,b.batch FROM tickets t LEFT JOIN ticket_batch_owners b ON b.ticket=t.id WHERE t.id=?",
@@ -136,6 +83,30 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
         },
         _ => Err(Refused("unknown pipeline decision".into())),
     }
+}
+
+fn merge_output(request: &str) -> Result<Value, WriteError> {
+    type Release = (String, bool, bool);
+    let (blocked, pending, releases, waiters): (Option<String>, String, Vec<Release>, usize) =
+        serde_json::from_str(request)?;
+    if let Some(line) = blocked {
+        return Ok(json!([false, [], format!("{line}; rerun ticket merge")]));
+    }
+    let mut lines = Vec::new();
+    let mut errors = Vec::new();
+    if !pending.is_empty() && releases.iter().all(|(line, ..)| *line != pending) {
+        lines.push(("stderr", format!("style_ledger: {pending}")));
+    }
+    for (line, held, holder) in releases {
+        if !held {
+            lines.push(("stdout", line));
+        } else if holder {
+            lines.push(("stderr", format!("style_ledger: {line}")));
+        } else {
+            errors.push(format!("{line}; rerun ticket merge"));
+        }
+    }
+    Ok(json!([waiters > 0, lines, errors.join("\n")]))
 }
 
 fn pairs(db: &Connection, repo: &str, mut unit: String, resume: &str) -> Result<Value, WriteError> {
@@ -375,4 +346,59 @@ fn assignment(db: &Connection, request: &str) -> Result<Value, WriteError> {
         }
     }
     Ok(json!([tip, predecessors]))
+}
+
+type Locations = BTreeMap<String, (String, String)>;
+fn snapshots(request: &str) -> Result<Value, WriteError> {
+    let (repo, local, locations, branches): (String, String, Locations, Vec<(String, String)>) =
+        serde_json::from_str(request)?;
+    let mut heads = BTreeMap::new();
+    let mut selected = Vec::new();
+    for (unit, branch) in branches {
+        let tree = locations
+            .get(&unit)
+            .filter(|(machine, _)| machine == &local)
+            .map_or(&repo, |(_, path)| path);
+        if !std::path::Path::new(tree).is_dir() {
+            selected.push(Value::Null);
+            continue;
+        }
+        let head = heads
+            .entry(tree)
+            .or_insert_with(|| git_read(tree, &["rev-parse", "--symbolic-full-name", "HEAD"]));
+        match head {
+            Ok(current) if *current == branch => selected.push(json!(tree)),
+            Ok(_) => selected.push(Value::Null),
+            Err(error) => selected.push(json!({"repo":tree,"failure":error})),
+        }
+    }
+    Ok(Value::Array(selected))
+}
+
+fn pipeline_base(db: &Connection, request: &str) -> Result<Value, WriteError> {
+    let (id, locked, repo): (String, bool, String) = serde_json::from_str(request)?;
+    let (base,state,pending):(String,String,bool)=db.query_row(
+                "SELECT base,state,EXISTS(SELECT 1 FROM ticket_publications WHERE ticket=?1) FROM tickets WHERE id=?1",
+                [&id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+    if base.is_empty() {
+        if state != "assigned" {
+            return Err(Refused(format!(
+                "{id}: cannot record start commit in state {state}"
+            )));
+        }
+        if locked && pending {
+            return Err(Refused(format!("{id}: publication is pending")));
+        }
+    }
+    if !locked && base.is_empty() {
+        let branch: String =
+            db.query_row("SELECT branch FROM tickets WHERE id=?", [id], |row| {
+                row.get(0)
+            })?;
+        return Ok(match resolve(&repo, &branch, &mut BTreeMap::new()) {
+            Ok(commit) => json!([false, commit]),
+            Err(error) => error,
+        });
+    }
+    Ok(json!([true, base]))
 }

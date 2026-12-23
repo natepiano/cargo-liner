@@ -169,6 +169,9 @@ mod gate_templates;
 #[path = "support/recorded_history.rs"]
 mod recorded_history;
 
+#[path = "support/stale_session_index.rs"]
+mod stale_session_index;
+
 #[path = "support/history_restore.rs"]
 mod history_restore;
 
@@ -3727,7 +3730,8 @@ fn session_mapping_authorizes_only_its_live_claim_and_retires_at_checkpoint() {
 
     fs::write(
         repository.path().join(SESSION_MAPPING_PATH),
-        mapping_before_checkpoint,
+        stale_session_index::without_journal_position(&mapping_before_checkpoint)
+            .expect("index with a journal position"),
     )
     .expect("stale mapping should write");
     let stale = run_berth_with_session(
@@ -3948,6 +3952,8 @@ fn integrate_rejects_every_invalid_coordination_identity() {
         repository.path(),
         &["release", &mapped_id, "--json"],
     ));
+    let stale_mapping = stale_session_index::without_journal_position(&stale_mapping)
+        .expect("index with a journal position");
     fs::write(&mapping_path, stale_mapping).expect("stale session mapping should write");
     let rejected = run_berth_with_session(
         &integration_root,

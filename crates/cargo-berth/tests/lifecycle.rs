@@ -38,11 +38,17 @@ use target_rebase_templates::STATE as TARGET_REBASE_STATE;
 #[path = "support/loose_refs.rs"]
 mod loose_refs;
 
+#[path = "support/stale_session_index.rs"]
+mod stale_session_index;
+
 #[path = "support/overlap_refusal.rs"]
 mod overlap_refusal;
 
 #[path = "support/git_configuration.rs"]
 mod git_configuration;
+
+#[path = "support/pause_pipe.rs"]
+mod pause_pipe;
 
 #[path = "support/held_mutation_lock.rs"]
 mod held_mutation_lock;
@@ -126,6 +132,7 @@ use lifecycle_templates::INITIALIZED_REFTABLE_REPOSITORY;
 use lifecycle_templates::INITIALIZED_REPOSITORY;
 use lifecycle_templates::RUN_ENVIRONMENT;
 use lifecycle_templates::SESSION_ENVIRONMENT;
+use pause_pipe::PausePipe;
 use tempfile::TempDir;
 use tempfile::tempdir;
 use timing::LOCK_CONTENTION_TOLERANCE_ENVIRONMENT;
@@ -140,11 +147,9 @@ const JOURNAL_PATH: &str = ".git/cargo-berth/journal.ndjson";
 const LOCK_PATH: &str = ".git/cargo-berth/mutation.lock";
 const MARKER_PATH: &str = ".git/cargo-berth-run-id";
 const PAUSING_GIT_WRAPPER: &str = r#"#!/bin/sh
-if [ "$1" = "--no-optional-locks" ] && [ "$2" = "merge-base" ] && [ "$3" = "--is-ancestor" ]; then
+if [ "$1" = "--no-optional-locks" ] && [ "$2" = "merge-base" ] && [ "$3" = "--is-ancestor" ] && [ ! -e "$CARGO_BERTH_TEST_GIT_READY" ]; then
     : > "$CARGO_BERTH_TEST_GIT_READY"
-    while [ ! -e "$CARGO_BERTH_TEST_GIT_CONTINUE" ]; do
-        sleep 0.01
-    done
+    IFS= read -r continuation < "$CARGO_BERTH_TEST_GIT_CONTINUE" || exit 1
 fi
 exec "$CARGO_BERTH_TEST_REAL_GIT" "$@"
 "#;
@@ -907,7 +912,8 @@ fn failed_journal_append_does_not_move_the_retention_ref() {
             fs::set_permissions(&wrapper_path, wrapper_permissions)
                 .expect("git wrapper should be executable");
             let ready_path = wrapper_directory.path().join("ready");
-            let continue_path = wrapper_directory.path().join("continue");
+            let mut pause_pipe = PausePipe::create(wrapper_directory.path().join("continue"))
+                .expect("continuation FIFO should be created");
             let original_path = std::env::var_os("PATH").expect("test PATH should exist");
             let wrapped_path = std::env::join_paths(
                 std::iter::once(wrapper_directory.path().to_path_buf())
@@ -920,7 +926,7 @@ fn failed_journal_append_does_not_move_the_retention_ref() {
                     .current_dir(repository.path())
                     .env("PATH", wrapped_path)
                     .env("CARGO_BERTH_TEST_GIT_READY", &ready_path)
-                    .env("CARGO_BERTH_TEST_GIT_CONTINUE", &continue_path)
+                    .env("CARGO_BERTH_TEST_GIT_CONTINUE", pause_pipe.path())
                     .env("CARGO_BERTH_TEST_REAL_GIT", git_binary())
                     .env_remove(RUN_ENVIRONMENT)
                     .stdin(Stdio::null()),
@@ -936,7 +942,7 @@ fn failed_journal_append_does_not_move_the_retention_ref() {
             read_only_permissions.set_mode(original_permissions.mode() & !0o222);
             fs::set_permissions(&journal_path, read_only_permissions)
                 .expect("journal should become read-only");
-            fs::write(&continue_path, b"continue\n").expect("git wrapper should continue");
+            pause_pipe.resume().expect("git wrapper should continue");
             let release = release
                 .wait_with_output()
                 .expect("release should finish after append failure");
@@ -1760,6 +1766,8 @@ fn fast_path_declines_a_released_session_mapping() {
         root,
         &["release", &reservation_id(&claimed), "--json"],
     ));
+    let mappings = stale_session_index::without_journal_position(&mappings)
+        .expect("index with a journal position");
     fs::write(root.join(SESSION_MAPPING_PATH), mappings).expect("restore stale mapping");
     let checked = check_at_held_mutation_lock(
         root,
@@ -4842,6 +4850,56 @@ mod merge_extent {
         assert_release_answer(&again, 0, "already_ended");
     }
 
+    /// Release a reservation that ended without Git evidence, and check that its journal records do
+    /// not change. The same command can record an observation of another reservation.
+    #[track_caller]
+    fn assert_ended_without_evidence(trunk: &Path, checkout: &Path, id: &str, disposition: &str) {
+        let records = || {
+            events(trunk)
+                .into_iter()
+                .filter(|event| event.to_string().contains(id))
+                .collect::<Vec<_>>()
+        };
+        let before = records();
+        let again = berth(checkout, &["release", id, "--json"], FIRST_RUN);
+        let again = assert_release_answer(&again, 0, "already_ended");
+        assert_eq!(again["status"], "released", "{again}");
+        let data = &again["payload"]["data"];
+        assert_eq!(data["status"], "already_settled", "{again}");
+        assert_eq!(data["disposition"]["kind"], disposition, "{again}");
+        assert!(data.get("evidence").is_none(), "{again}");
+        assert_eq!(records(), before, "{again}");
+    }
+
+    #[test]
+    fn release_exits_zero_after_a_disposition_and_refuses_a_second_one() {
+        let fixture = Repository::new();
+        let holder = &fixture.holder;
+        for (path, option, disposition) in [
+            ("kept.rs", "--keep-work", "kept_on_branch"),
+            ("abandoned.rs", "--abandon", "abandoned"),
+        ] {
+            let id = claim(holder, &format!("file:{path}"), FIRST_RUN);
+            let decide = ["release", &id, option, "--why", "later", "--json"];
+            assert_release_answer(&berth(holder, &decide, FIRST_RUN), 0, "ended_now");
+            assert_ended_without_evidence(fixture.trunk(), holder, &id, disposition);
+            assert_release_answer(&berth(holder, &decide, FIRST_RUN), 5, "already_ended");
+        }
+    }
+
+    #[test]
+    fn release_exits_zero_after_a_checkpoint_was_kept_on_its_branch() {
+        let fixture = Repository::new();
+        let holder = &fixture.holder;
+        let id = claim(holder, "file:branch.rs", FIRST_RUN);
+        commit(holder, "branch.rs", "work for a later phase\n");
+        let saved = berth(holder, &["release", &id, "--json"], FIRST_RUN);
+        assert_release_answer(&saved, 8, "open");
+        let keep = ["release", &id, "--keep-work", "--why", "later", "--json"];
+        assert_release_answer(&berth(holder, &keep, FIRST_RUN), 0, "ended_now");
+        assert_ended_without_evidence(fixture.trunk(), holder, &id, "kept_on_branch");
+    }
+
     #[test]
     fn release_refusals_state_what_is_known_about_the_reservation() {
         let (repo, id, _) = checkpoint_fixture(ACTIVE_BEFORE_LATER_PHASE);
@@ -5681,7 +5739,7 @@ mod merge_extent {
                     &["rev-parse", "HEAD^"],
                 );
                 let expected = format!(
-                    "{} The target is `main`. Separate the changes in {checkpoint} in claim order. Run the commands in this worktree. It must have no uncommitted changes. Replace <new-branch> with an unused branch name. Stop if any command fails. Check for changes with `git status --short`. The `git restore` steps overwrite uncommitted changes, even in files that this commit does not change.\n1. `git switch -c <new-branch> {base}`\n2. `git restore --source={checkpoint} --staged --worktree -- ':(top,literal)phase.rs'`\n3. `git commit -C {checkpoint}`\n4. `git restore --source={checkpoint} --staged --worktree -- :/`\n5. `git commit -C {checkpoint}`\n6. `cargo-berth release {id}`",
+                    "{} The target is `main`. Separate the changes in {checkpoint} in claim order. Run the commands in this worktree. It must have no uncommitted changes. Replace <new-branch> with an unused branch name. Stop if any command fails. Exit code 8 from the last command is the correct result: the checkpoint is saved, and the reservation stays open. Check for changes with `git status --short`. The `git restore` steps overwrite uncommitted changes, even in files that this commit does not change.\n1. `git switch -c <new-branch> {base}`\n2. `git restore --source={checkpoint} --staged --worktree -- ':(top,literal)phase.rs'`\n3. `git commit -C {checkpoint}`\n4. `git restore --source={checkpoint} --staged --worktree -- :/`\n5. `git commit -C {checkpoint}`\n6. `cargo-berth release {id}`",
                     ambiguous_release_message(&id, &[("plan.md", &checkpoint, Some(owner))])
                 );
                 assert_ambiguous_first_release(&repo, &id, &expected);
@@ -5998,7 +6056,7 @@ mod merge_extent {
         message: &str,
     ) {
         let guidance = format!(
-            "The target is `main`. Confirm that all changes in {tip} belong in this checkpoint. Run the commands in this worktree. It must have no uncommitted changes. Replace <new-branch> with an unused branch name. Stop if any command fails."
+            "The target is `main`. Confirm that all changes in {tip} belong in this checkpoint. Run the commands in this worktree. It must have no uncommitted changes. Replace <new-branch> with an unused branch name. Stop if any command fails. Exit code 8 from the last command is the correct result: the checkpoint is saved, and the reservation stays open."
         );
         let expected = match owner {
             SharedCommitOwner::Active => format!(
@@ -7795,6 +7853,7 @@ mod merge_extent {
             snapshot(&observed, &changed)["lifecycle"]["stage"],
             "active"
         );
+        assert_ended_without_evidence(fixture.trunk(), &fixture.holder, &empty, "unchanged_scopes");
     }
 
     #[test]
@@ -7829,6 +7888,7 @@ mod merge_extent {
                 .as_str()
                 .is_some_and(|message| message.contains(&id))
         );
+        assert_ended_without_evidence(fixture.trunk(), fixture.trunk(), &id, "retired_orphan");
     }
 
     /// Model old owner activity without sleeping or changing production clocks.

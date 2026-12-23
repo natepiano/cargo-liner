@@ -81,6 +81,8 @@ mod loose_refs;
 #[path = "support/git_configuration.rs"]
 mod git_configuration;
 
+#[path = "support/pause_pipe.rs"]
+mod pause_pipe;
 #[path = "support/recorded_history.rs"]
 mod recorded_history;
 
@@ -119,6 +121,7 @@ pub use cargo_berth_test_support::reservation_row;
 use cargo_berth_test_support::worktree_identity_and_marker_run;
 use held_mutation_lock::run_contended_berth;
 use lock_contention::LOCK_CONTENTION_TOLERANCE;
+use pause_pipe::PausePipe;
 use serde_json::Value;
 pub use tempfile::tempdir;
 use timing::POLL_INTERVAL;
@@ -138,13 +141,13 @@ const PAUSE_MODE_MERGE_BASE: &str = "merge-base";
 const PAUSED_GIT_WRAPPER: &str = r#"#!/bin/sh
 if [ "$CARGO_BERTH_TEST_GIT_PAUSE" = "merge-base" ] && [ "$1" = "--no-optional-locks" ] && [ "$2" = "merge-base" ] && [ "$3" = "--is-ancestor" ] && [ ! -e "$CARGO_BERTH_TEST_GIT_READY" ]; then
     : > "$CARGO_BERTH_TEST_GIT_READY"
-    IFS= read -r continuation < "$CARGO_BERTH_TEST_GIT_CONTINUE"
+    IFS= read -r continuation < "$CARGO_BERTH_TEST_GIT_CONTINUE" || exit 1
 fi
 if [ "$CARGO_BERTH_TEST_GIT_PAUSE" = "head" ] && [ "$1" = "--no-optional-locks" ] && [ "$2" = "cat-file" ] && [ "$3" = "--batch-check=%(objectname) %(objecttype)" ]; then
     while IFS= read -r expression; do
         if [ "$expression" = "HEAD" ] && [ ! -e "$CARGO_BERTH_TEST_GIT_READY" ]; then
             : > "$CARGO_BERTH_TEST_GIT_READY"
-            IFS= read -r continuation < "$CARGO_BERTH_TEST_GIT_CONTINUE"
+            IFS= read -r continuation < "$CARGO_BERTH_TEST_GIT_CONTINUE" || exit 1
         fi
         printf '%s\n' "$expression"
     done | "$CARGO_BERTH_TEST_REAL_GIT" "$@"
@@ -159,7 +162,7 @@ const PROJECTION_PATH: &str = ".git/cargo-berth/reservations.json";
 
 struct PausedBerthProcess {
     child:             cargo_berth_test_support::TestProcessGroup,
-    continue_path:     PathBuf,
+    pause_pipe:        PausePipe,
     ready_path:        PathBuf,
     wrapper_directory: TempDir,
 }
@@ -175,15 +178,8 @@ impl PausedBerthProcess {
         permissions.set_mode(0o755);
         fs::set_permissions(&wrapper_path, permissions).expect("git wrapper should be executable");
         let ready_path = wrapper_directory.path().join("ready");
-        let continue_path = wrapper_directory.path().join("continue");
-        let fifo = Command::new("mkfifo")
-            .arg(&continue_path)
-            .output()
-            .expect("continuation FIFO command should run");
-        assert!(
-            fifo.status.success(),
-            "continuation FIFO should be created: {fifo:?}"
-        );
+        let pause_pipe = PausePipe::create(wrapper_directory.path().join("continue"))
+            .expect("continuation FIFO should be created");
         let original_path = std::env::var_os("PATH").expect("test PATH should exist");
         let wrapped_path = std::env::join_paths(
             std::iter::once(wrapper_directory.path().to_path_buf())
@@ -199,7 +195,7 @@ impl PausedBerthProcess {
             .env("PATH", wrapped_path)
             .env(PAUSE_MODE_ENVIRONMENT, pause_mode)
             .env("CARGO_BERTH_TEST_GIT_READY", &ready_path)
-            .env("CARGO_BERTH_TEST_GIT_CONTINUE", &continue_path)
+            .env("CARGO_BERTH_TEST_GIT_CONTINUE", pause_pipe.path())
             .env("CARGO_BERTH_TEST_REAL_GIT", git_binary())
             .env_remove(RUN_ENVIRONMENT)
             .stdin(Stdio::null())
@@ -209,7 +205,7 @@ impl PausedBerthProcess {
         .expect("cargo-berth should start with paused git");
         Self {
             child,
-            continue_path,
+            pause_pipe,
             ready_path,
             wrapper_directory,
         }
@@ -220,14 +216,15 @@ impl PausedBerthProcess {
     fn continue_and_wait(self) -> Output {
         let Self {
             child,
-            continue_path,
+            mut pause_pipe,
             ready_path: _,
             wrapper_directory,
         } = self;
-        fs::write(continue_path, b"continue\n").expect("paused git should continue");
+        pause_pipe.resume().expect("paused git should continue");
         let output = child
             .wait_with_output()
             .expect("cargo-berth should finish after git continues");
+        std::mem::drop(pause_pipe);
         std::mem::drop(wrapper_directory);
         output
     }
@@ -3548,6 +3545,7 @@ fn absent_holder_integrates_without_checkpoint_and_replays() {
         reservation["integration_evidence"]["status"]["status"],
         "integrated"
     );
+    assert_ended_release(repository.path(), &history.reservation_id, 0, "integrated");
     git(
         repository.path(),
         &[
@@ -3565,6 +3563,123 @@ fn absent_holder_integrates_without_checkpoint_and_replays() {
         reservation_row(&rewritten, &history.reservation_id)["integration_evidence"]["status"]["status"],
         "trunk_rewritten"
     );
+    assert_ended_release(
+        repository.path(),
+        &history.reservation_id,
+        2,
+        "trunk_rewritten",
+    );
+}
+
+/// An integration that `resolve --integrated-as` recorded without a checkpoint.
+struct IntegrationWithoutCheckpoint {
+    repo:          IntegrationRepository,
+    id:            String,
+    work:          String,
+    target_before: String,
+    main_before:   String,
+}
+
+impl IntegrationWithoutCheckpoint {
+    fn new() -> Self {
+        let repo = IntegrationRepository::from_recorded_template(INITIAL_INTEGRATION_PAIR);
+        let lane = repo.lane("absent-target-lane", "integration");
+        let claim = repo.claim(&lane, "file:lane.txt", SECOND_RUN, None);
+        assert_success(&claim);
+        let id = json(&claim)["payload"]["data"]["reservation_id"]
+            .as_str()
+            .expect("reservation id")
+            .to_owned();
+        repo.commit_file(&lane, "lane.txt", "work\n", "lane work");
+        let work = repo.git_stdout(&lane, &["rev-parse", "HEAD"]);
+        let target_before = repo.git_stdout(&repo.integration, &["rev-parse", "HEAD"]);
+        let main_before = repo.git_stdout(repo.root(), &["rev-parse", "HEAD"]);
+        let integration = Self {
+            repo,
+            id,
+            work,
+            target_before,
+            main_before,
+        };
+        let repo = &integration.repo;
+        let merge = ["merge", "--quiet", "--ff-only", &integration.work];
+        integration.git_without_hooks(&repo.integration, &merge);
+        integration.git_without_hooks(repo.root(), &merge);
+        let lane = lane.to_str().expect("lane path");
+        repo.git(repo.root(), &["worktree", "remove", "--force", lane]);
+        assert_success(&repo.run(
+            repo.root(),
+            &[
+                "resolve",
+                &integration.id,
+                "--integrated-as",
+                &integration.work,
+                "--json",
+            ],
+        ));
+        integration
+    }
+
+    fn git_without_hooks(&self, root: &Path, arguments: &[&str]) {
+        let mut command = vec!["-c", "core.hooksPath=/dev/null"];
+        command.extend(arguments);
+        self.repo.git(root, &command);
+    }
+
+    fn reset(&self, root: &Path, commit: &str) {
+        self.git_without_hooks(root, &["reset", "--quiet", "--hard", commit]);
+    }
+}
+
+/// `main` keeps the integrated commit, and the reservation target loses it.
+#[test]
+fn lost_integration_without_checkpoint_names_the_reservation_target() {
+    let integration = IntegrationWithoutCheckpoint::new();
+    let repo = &integration.repo;
+    integration.reset(&repo.integration, &integration.target_before);
+
+    let answer = assert_ended_release(repo.root(), &integration.id, 2, "trunk_rewritten");
+    let message = answer["message"].as_str().expect("release message");
+    assert!(message.contains("refs/heads/integration"), "{message}");
+    assert!(!message.contains("refs/heads/main"), "{message}");
+}
+
+/// Git loses the integrated commit, so the ended reservation keeps exit code 0.
+#[test]
+fn unreadable_integration_without_checkpoint_names_the_missing_commit() {
+    let integration = IntegrationWithoutCheckpoint::new();
+    let repo = &integration.repo;
+    let work = &integration.work;
+    integration.reset(&repo.integration, &integration.target_before);
+    integration.reset(repo.root(), &integration.main_before);
+    integration.git_without_hooks(repo.root(), &["branch", "-D", "absent-target-lane"]);
+    let (directory, file) = work.split_at(2);
+    fs::remove_file(repo.root().join(".git/objects").join(directory).join(file))
+        .expect("remove the integrated commit");
+
+    let answer = assert_ended_release(repo.root(), &integration.id, 0, "object_unknown");
+    let message = answer["message"].as_str().expect("release message");
+    assert!(message.contains(work), "{message}");
+    assert!(message.contains("was already released"), "{message}");
+}
+
+/// Release an integration that has no checkpoint, and check its exit code and its evidence.
+#[track_caller]
+fn assert_ended_release(root: &Path, id: &str, exit_code: i32, evidence: &str) -> Value {
+    let release = run_berth(root, &["release", id, "--json"]);
+    let answer = json_output(&release);
+    assert_eq!(release.status.code(), Some(exit_code), "{answer}");
+    assert_eq!(answer["exit_code"], exit_code, "{answer}");
+    assert_eq!(answer["status"], evidence, "{answer}");
+    let payload = &answer["payload"];
+    assert_eq!(payload["reservation_state"], "already_ended", "{answer}");
+    assert_eq!(payload["data"]["status"], "already_settled", "{answer}");
+    assert_eq!(payload["data"]["evidence"]["status"], evidence, "{answer}");
+    assert_eq!(
+        payload["data"]["disposition"]["kind"], "rewritten_integration",
+        "{answer}"
+    );
+    answer
 }
 
 #[test]
