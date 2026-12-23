@@ -182,11 +182,9 @@ impl Reservation {
     /// Record the authorization of one widen.
     ///
     /// A [`ConflictAuthorization::ExistingAnswersCoverEveryOverlap`] keeps only the bindings that
-    /// no earlier one of this reservation holds, and is not recorded when none is left. It covers
-    /// only an exact match of a binding, and `partition::answered_scopes` asks whether any
-    /// binding of the reservation covers, so a repeated binding changes no answer. Each widen binds
-    /// every answered overlap again, so without this the reservation stores each binding once per
-    /// widen.
+    /// no earlier one of this reservation holds, and is not recorded when none is left. It gives no
+    /// permission, so a repeated binding changes no answer. Each widen binds every answered overlap
+    /// again, so without this the reservation stores each binding once per widen.
     pub(super) fn record_widen_authorization(&mut self, authorization: &ConflictAuthorization) {
         let ConflictAuthorization::ExistingAnswersCoverEveryOverlap { overlaps } = authorization
         else {

@@ -1725,6 +1725,72 @@ fn a_widening_gives_no_answer_for_an_older_overlap() {
     assert_eq!(json(&checked)["status"], "blocked_by_overlap");
 }
 
+/// Drift widens phase 15 to a free path while an older path of phase 15 overlaps the holder. No
+/// session answered that overlap, so the widening gives no permission for it.
+#[test]
+fn a_widening_by_drift_gives_no_answer_for_an_older_overlap() {
+    let fixture = NamedPhaseOverlap::new();
+    let root = fixture.root();
+    fs::write(
+        fixture.worktrees.join("holder").join("a.rs"),
+        "// foreign work on phase 15's path\n",
+    )
+    .expect("holder's work on the path of phase 15");
+    let _ = phase_board(root);
+    fs::write(root.join("free.rs"), "// new file of phase 15\n").expect("free path");
+    assert_success(&run_berth_with_session(
+        root,
+        &["drift", "--full", "--reservation", &fixture.r15, "--json"],
+        DIRECTOR_SESSION,
+    ));
+    let events = journal_events(root);
+    let widen = events
+        .iter()
+        .rev()
+        .find(|event| event["op"] == "widen" && event["reservation_id"] == fixture.r15)
+        .expect("drift should widen phase 15");
+    assert_eq!(widen["cause"]["kind"], "drift");
+    assert_eq!(widen["authorization"]["kind"], "no_conflict");
+
+    let claimed =
+        run_berth_with_session(root, &["claim", "file:a.rs", "--json"], "another-session");
+    assert_eq!(json(&claimed)["status"], "blocked_by_overlap");
+}
+
+/// A plain claim uses the answer of phase 16. After phase 16 ends, its answer permits no claim and
+/// no edit, also not through the record of the plain claim.
+#[test]
+fn a_plain_claim_loses_the_permission_when_the_answered_reservation_ends() {
+    let fixture = NamedPhaseOverlap::new();
+    let root = fixture.root();
+    assert_success(&fixture.answer(&fixture.r16, "--override", &[]));
+    let permitted = |session: &str, verb: &str| {
+        json(&run_berth_with_session(
+            root,
+            &[verb, "file:shared.rs", "--json"],
+            session,
+        ))["status"]
+            .clone()
+    };
+    assert_eq!(permitted("another-session", "claim"), "claimed");
+    assert_ne!(permitted("another-session", "check"), "blocked_by_overlap");
+
+    assert_success(&run_berth_with_session(
+        root,
+        &[
+            "resolve",
+            &fixture.r16,
+            "--abandon",
+            "--why",
+            "phase 16 is not needed",
+            "--json",
+        ],
+        DIRECTOR_SESSION,
+    ));
+    assert_eq!(permitted("another-session", "check"), "blocked_by_overlap");
+    assert_eq!(permitted("third-session", "claim"), "blocked_by_overlap");
+}
+
 /// An answer for one path gives no permission for another path of the same holder.
 #[test]
 fn a_plain_claim_refuses_a_path_that_the_recorded_answer_does_not_name() {

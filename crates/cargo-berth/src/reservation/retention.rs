@@ -39,9 +39,9 @@ use super::lifecycle::ReleaseRevalidationSubject;
 use super::lifecycle::ReservationLifecycle;
 use super::merge_extent::MergeExtent;
 use super::merge_extent::ReservationProtection;
-use super::partition;
 use super::partition::AuthorizedEditingIdentity;
 use super::partition::DriftBlockingCoverage;
+use super::partition::OverlapAnswers;
 use super::partition::WidenScopeBinding;
 use super::record::ClaimCaller;
 use super::record::ConflictProtection;
@@ -926,7 +926,8 @@ impl ReservationFacts {
     ///
     /// An answer recorded in the acting worktree counts, and so does an answer the holder's
     /// worktree gave to a reservation of the acting worktree. The conflicts come back unchanged
-    /// when one overlap has no such answer for its holder, protection and scope.
+    /// when one overlap has no such answer for its holder, protection and scope. The returned
+    /// authorization records the overlaps and gives no permission of its own.
     pub(crate) fn authorization_from_recorded_answers(
         &self,
         conflicts: Vec<ReservationConflict>,
@@ -942,11 +943,15 @@ impl ReservationFacts {
             self.iter()
                 .find(|holder| holder.id == conflict.reservation_id)
                 .is_some_and(|holder| {
-                    conflict
-                        .overlapping_scopes
-                        .as_slice()
-                        .iter()
-                        .all(|scope| identity.authorizes(self, holder, scope, path_case))
+                    identity
+                        .answers_for(
+                            self,
+                            holder,
+                            conflict.overlapping_scopes.as_slice(),
+                            path_case,
+                        )
+                        .unanswered
+                        .is_empty()
                 })
         };
         if !conflicts.iter().all(is_answered) {
@@ -1105,8 +1110,8 @@ impl ReservationFacts {
     /// already decided this identity may edit.
     ///
     /// The recorded [`ConflictAuthorization`] binds each answered overlap of the complete set. An
-    /// overlap without an answer is not bound, because a binding permits edits and claims as an
-    /// answer does. Only `added_scopes` decide refusal: a
+    /// overlap without an answer is not bound. The binding is a record and gives no permission.
+    /// Only `added_scopes` decide refusal: a
     /// foreign holder's [`MergeExtent`] grows while the subject works, so a scope the subject
     /// acquired cleanly can fall inside that holder's protection later. Refusing on the
     /// complete set then froze the whole run --- one unanswered overlap on `Cargo.toml`
@@ -1141,19 +1146,22 @@ impl ReservationFacts {
         let mut blocked = Vec::new();
         let mut answered_overlaps = Vec::new();
         for (holder, conflict) in conflicts {
-            let overlap_scopes = conflict.overlapping_scopes.as_slice();
-            let answered_scopes =
-                partition::answered_scopes(self, subject, holder, overlap_scopes, path_case);
-            let is_blocked = overlap_scopes.iter().any(|scope| {
-                !answered_scopes.contains(scope)
-                    && added_scopes
-                        .as_slice()
-                        .iter()
-                        .any(|added_scope| added_scope.overlaps(scope, path_case))
+            let answers = OverlapAnswers::for_widening(
+                self,
+                subject,
+                holder,
+                conflict.overlapping_scopes.as_slice(),
+                path_case,
+            );
+            let is_blocked = answers.unanswered.iter().any(|scope| {
+                added_scopes
+                    .as_slice()
+                    .iter()
+                    .any(|added_scope| added_scope.overlaps(scope, path_case))
             });
             if is_blocked {
                 blocked.push(conflict);
-            } else if let Ok(scopes) = ReservationScopeSet::try_from(answered_scopes) {
+            } else if let Ok(scopes) = ReservationScopeSet::try_from(answers.answered) {
                 answered_overlaps.push(AuthorizedOverlap {
                     reservation_id: conflict.reservation_id,
                     scope_revision: conflict.overlap_scope_revision,
@@ -1232,16 +1240,13 @@ impl ReservationFacts {
             });
         let mut unanswered_conflicts = Vec::new();
         for (holder, mut conflict) in conflicts {
-            let unanswered_scopes = conflict
-                .overlapping_scopes
-                .as_slice()
-                .iter()
-                .filter(|overlap_scope| {
-                    !authorized_editing_identity.authorizes(self, holder, overlap_scope, path_case)
-                })
-                .cloned()
-                .collect::<Vec<_>>();
-            if let Ok(overlapping_scopes) = ReservationScopeSet::try_from(unanswered_scopes) {
+            let answers = authorized_editing_identity.answers_for(
+                self,
+                holder,
+                conflict.overlapping_scopes.as_slice(),
+                path_case,
+            );
+            if let Ok(overlapping_scopes) = ReservationScopeSet::try_from(answers.unanswered) {
                 conflict.overlapping_scopes = overlapping_scopes;
                 unanswered_conflicts.push(conflict);
             }
@@ -2827,6 +2832,7 @@ mod tests {
     use super::Reservation;
     use super::ReservationConflict;
     use super::RetainedReservationSet;
+    use super::WidenScopeBinding;
     use super::WorktreeOccupancy;
     use super::conflicts_overlapping_holders;
     use super::conflicts_overlapping_holders_by_scan;
@@ -2858,6 +2864,7 @@ mod tests {
     use crate::ledger::JournalOperation;
     use crate::ledger::OrderingDirection;
     use crate::ledger::ReservationScope;
+    use crate::ledger::ReservationScopeAdditionSet;
     use crate::ledger::ReservationScopeSet;
     use crate::ledger::ScopeKind;
     use crate::reservation::IntegrationWitness;
@@ -5345,11 +5352,9 @@ mod tests {
     }
 
     /// Repeated widens under `ExistingAnswersCoverEveryOverlap` store one copy of each binding,
-    /// and a widen that adds no binding records nothing. `partition::answered_scopes` and each
-    /// `covers` answer stay as they were with every copy.
+    /// and a widen that adds no binding records nothing.
     #[test]
-    fn repeated_widen_bindings_are_stored_once_and_answer_alike()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn repeated_widen_bindings_are_stored_once() -> Result<(), Box<dyn std::error::Error>> {
         let holder_id = FOREIGN_RESERVATION_ID.parse::<ReservationId>()?;
         let holder_scopes = test_scope_set(&[("src", ScopeKind::Tree)])?;
         let holder_revision = OverlapScopeRevision::from(&holder_scopes);
@@ -5374,7 +5379,6 @@ mod tests {
         })
         .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
         let retained = RetainedReservationSet::replay(&widen_events(&widen_authorizations)?)?;
-        let holder = retained.reservation(holder_id)?;
         let requester = retained.reservation(RESERVATION_ID.parse()?)?;
         let stored_bindings = requester
             .authorizations
@@ -5388,65 +5392,286 @@ mod tests {
             .flatten()
             .cloned()
             .collect::<Vec<_>>();
-        assert_eq!(
-            stored_bindings,
-            [covered.clone(), stale.clone(), added.clone()]
-        );
+        assert_eq!(stored_bindings, [covered, stale, added]);
         assert_eq!(
             requester.authorizations.len(),
             3,
             "the second widen records nothing"
         );
+        Ok(())
+    }
 
-        let mut every_copy = requester.clone();
-        every_copy.authorizations = std::iter::once(ConflictAuthorization::NoConflict)
-            .chain(widen_authorizations)
-            .collect();
-        for (scope_path, authorized) in [
-            ("src/lib.rs", true),
-            ("src/old.rs", false),
-            ("src/main.rs", true),
-            ("src/other.rs", false),
-        ] {
-            let overlap_scope = ReservationScope {
-                path: scope_path.parse()?,
-                kind: ScopeKind::File,
-            };
-            for requester in [requester, &every_copy] {
-                let answered_scopes = super::super::partition::answered_scopes(
-                    &retained,
-                    requester,
-                    holder,
-                    std::slice::from_ref(&overlap_scope),
-                    PathCase::Sensitive,
-                );
-                assert_eq!(!answered_scopes.is_empty(), authorized, "{scope_path}");
-            }
-        }
-        for (counterpart_id, revision, overlap_scope) in
-            [&covered, &stale, &added].into_iter().flat_map(|binding| {
-                [&holder_revision, &stale_revision].map(|revision| {
-                    (
-                        binding.reservation_id,
-                        revision,
-                        binding.scopes.as_slice()[0].clone(),
-                    )
-                })
-            })
-        {
-            let covers = |reservation: &Reservation| {
-                reservation.authorizations.iter().any(|authorization| {
-                    authorization.covers(
-                        counterpart_id,
-                        revision,
-                        &overlap_scope,
-                        PathCase::Sensitive,
-                    )
-                })
-            };
-            assert_eq!(covers(requester), covers(&every_copy), "{overlap_scope:?}");
+    /// A widening of an older version recorded each overlap as answered, also one without an
+    /// answer. Such a record permits no claim and no edit.
+    #[test]
+    fn an_old_widening_record_without_an_answer_gives_no_permission()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let holder_id = FOREIGN_RESERVATION_ID.parse::<ReservationId>()?;
+        let shared = test_scope_set(&[("shared.rs", ScopeKind::File)])?;
+        let revision = OverlapScopeRevision::from(&shared);
+        let recorded = ConflictAuthorization::ExistingAnswersCoverEveryOverlap {
+            overlaps: authorized_overlap(holder_id, &revision, &shared).into(),
+        };
+        assert!(
+            recorded.covers(
+                holder_id,
+                &revision,
+                &shared.as_slice()[0],
+                PathCase::Sensitive
+            ),
+            "the old record must match the current protection of the holder"
+        );
+        let retained = RetainedReservationSet::replay(&[
+            file_claim_event(
+                FOREIGN_RESERVATION_ID,
+                SECOND_WORKTREE_ID,
+                &["shared.rs"],
+                &ConflictAuthorization::NoConflict,
+            )?,
+            file_claim_event(
+                RESERVATION_ID,
+                WORKTREE_ID,
+                &["shared.rs"],
+                &ConflictAuthorization::NoConflict,
+            )?,
+            widen_event(RESERVATION_ID, "added.rs", &recorded)?,
+        ])?;
+        assert!(!permits_claim_and_edit(&retained, &shared)?);
+        Ok(())
+    }
+
+    /// A claim or a widening of a sibling can use a recorded answer. Its own record of that answer
+    /// gives no permission after the release of the reservation that got the answer.
+    #[test]
+    fn a_copy_of_an_answer_ends_with_the_reservation_that_got_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let holder_id = FOREIGN_RESERVATION_ID.parse::<ReservationId>()?;
+        let shared = test_scope_set(&[("shared.rs", ScopeKind::File)])?;
+        let overlaps = AuthorizedOverlapSet::from(authorized_overlap(
+            holder_id,
+            &OverlapScopeRevision::from(&shared),
+            &shared,
+        ));
+        let answer = ConflictAuthorization::Override {
+            overlaps: overlaps.clone(),
+            blocker:  holder_id,
+            reason:   "both changes can stay".parse()?,
+        };
+        let copy = ConflictAuthorization::ExistingAnswersCoverEveryOverlap { overlaps };
+        let sibling_claim = vec![file_claim_event(
+            SIBLING_RESERVATION_ID,
+            WORKTREE_ID,
+            &["shared.rs"],
+            &copy,
+        )?];
+        let sibling_widening = vec![
+            file_claim_event(
+                SIBLING_RESERVATION_ID,
+                WORKTREE_ID,
+                &["sibling.rs"],
+                &ConflictAuthorization::NoConflict,
+            )?,
+            widen_event(SIBLING_RESERVATION_ID, "shared.rs", &copy)?,
+        ];
+        for sibling in [sibling_claim, sibling_widening] {
+            let mut events = vec![
+                file_claim_event(
+                    FOREIGN_RESERVATION_ID,
+                    SECOND_WORKTREE_ID,
+                    &["shared.rs"],
+                    &ConflictAuthorization::NoConflict,
+                )?,
+                file_claim_event(RESERVATION_ID, WORKTREE_ID, &["shared.rs"], &answer)?,
+            ];
+            events.extend(sibling);
+            let retained = RetainedReservationSet::replay(&events)?;
+            assert!(permits_claim_and_edit(&retained, &shared)?);
+
+            events.push(journal_event(
+                9,
+                &json!({
+                    "op": "release",
+                    "reservation_id": RESERVATION_ID,
+                    "disposition": {"kind": "abandoned", "evidence": "the work is not needed"},
+                }),
+            )?);
+            let retained = RetainedReservationSet::replay(&events)?;
+            assert!(!permits_claim_and_edit(&retained, &shared)?);
         }
         Ok(())
+    }
+
+    /// A sibling reservation has the answer for one file. A widening to the tree of that file uses
+    /// it, as an edit check does.
+    #[test]
+    fn a_widening_to_a_tree_uses_the_answer_of_a_sibling() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let holder_id = FOREIGN_RESERVATION_ID.parse::<ReservationId>()?;
+        let library = test_scope_set(&[("src/lib.rs", ScopeKind::File)])?;
+        let answer = ConflictAuthorization::Override {
+            overlaps: authorized_overlap(
+                holder_id,
+                &OverlapScopeRevision::from(&library),
+                &library,
+            )
+            .into(),
+            blocker:  holder_id,
+            reason:   "both changes can stay".parse()?,
+        };
+        let retained = RetainedReservationSet::replay(&[
+            file_claim_event(
+                FOREIGN_RESERVATION_ID,
+                SECOND_WORKTREE_ID,
+                &["src/lib.rs"],
+                &ConflictAuthorization::NoConflict,
+            )?,
+            file_claim_event(
+                SIBLING_RESERVATION_ID,
+                WORKTREE_ID,
+                &["src/lib.rs"],
+                &answer,
+            )?,
+            file_claim_event(
+                RESERVATION_ID,
+                WORKTREE_ID,
+                &["own.rs"],
+                &ConflictAuthorization::NoConflict,
+            )?,
+        ])?;
+        let source = ReservationScopeAdditionSet::try_from(
+            test_scope_set(&[("src", ScopeKind::Tree)])?
+                .as_slice()
+                .to_vec(),
+        )?;
+
+        assert!(matches!(
+            retained.bind_widened_scopes(
+                retained.reservation(RESERVATION_ID.parse()?)?,
+                &source,
+                PathCase::Sensitive
+            ),
+            WidenScopeBinding::Authorized(
+                ConflictAuthorization::ExistingAnswersCoverEveryOverlap { .. }
+            )
+        ));
+        Ok(())
+    }
+
+    /// A widening and an edit check compute one protection for each holder, and one of the
+    /// requester against each holder, whatever the number of older overlap scopes.
+    #[test]
+    fn a_widening_computes_protections_for_each_holder_not_each_scope()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let older = (0..364)
+            .map(|index| format!("older/{index:03}.rs"))
+            .collect::<Vec<_>>();
+        let older = older.iter().map(String::as_str).collect::<Vec<_>>();
+        let third_worktree = WorktreeId::new().to_string();
+        let retained = RetainedReservationSet::replay(&[
+            file_claim_event(
+                FOREIGN_RESERVATION_ID,
+                SECOND_WORKTREE_ID,
+                &older,
+                &ConflictAuthorization::NoConflict,
+            )?,
+            file_claim_event(
+                SECOND_FOREIGN_RESERVATION_ID,
+                &third_worktree,
+                &older,
+                &ConflictAuthorization::NoConflict,
+            )?,
+            file_claim_event(
+                RESERVATION_ID,
+                WORKTREE_ID,
+                &older,
+                &ConflictAuthorization::NoConflict,
+            )?,
+        ])?;
+        let subject = retained.reservation(RESERVATION_ID.parse()?)?;
+        let added = ReservationScopeAdditionSet::try_from(
+            test_scope_set(&[("added.rs", ScopeKind::File)])?
+                .as_slice()
+                .to_vec(),
+        )?;
+
+        let work = crate::test_work::WorkCounter::start();
+        let binding = retained.bind_widened_scopes(subject, &added, PathCase::Sensitive);
+        assert_eq!(work.finish().holder_protections, 4);
+        assert!(
+            matches!(
+                binding,
+                WidenScopeBinding::Authorized(ConflictAuthorization::NoConflict)
+            ),
+            "the older overlaps have no answer, so the widening binds none"
+        );
+
+        let work = crate::test_work::WorkCounter::start();
+        let conflicts = retained.conflicts_for_first_touch(
+            subject.declared_race_scopes(),
+            subject.actor.run,
+            subject.actor.worktree,
+            PathCase::Sensitive,
+        );
+        assert_eq!(work.finish().holder_protections, 4);
+        assert_eq!(conflicts.len(), 2);
+        Ok(())
+    }
+
+    /// Whether the shared worktree can claim and edit `scopes`. Both must give one answer.
+    fn permits_claim_and_edit(
+        retained: &RetainedReservationSet,
+        scopes: &ReservationScopeSet,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        let actor = &retained.reservation(RESERVATION_ID.parse()?)?.actor;
+        let claim = retained
+            .authorization_from_recorded_answers(
+                retained.conflicts_for_claim(scopes, actor.worktree, PathCase::Sensitive),
+                actor.run,
+                actor.worktree,
+                PathCase::Sensitive,
+            )
+            .is_ok();
+        let edit = retained
+            .conflicts_for_first_touch(scopes, actor.run, actor.worktree, PathCase::Sensitive)
+            .is_empty();
+        assert_eq!(claim, edit);
+        Ok(claim)
+    }
+
+    /// A claim of `paths` by the shared run in `worktree_id` under `authorization`.
+    fn file_claim_event(
+        reservation_id: &str,
+        worktree_id: &str,
+        paths: &[&str],
+        authorization: &ConflictAuthorization,
+    ) -> Result<JournalEvent, Error> {
+        let mut claim = serde_json::to_value(claim_event_for(reservation_id, "presented")?)?;
+        claim["actor"]["worktree"] = json!(worktree_id);
+        claim["scopes"] = paths
+            .iter()
+            .map(|path| json!({"path": path, "kind": "file"}))
+            .collect();
+        claim["authorization"] = json!(authorization);
+        serde_json::from_value(claim)
+    }
+
+    /// A widen of `reservation_id` by one path under `authorization`.
+    fn widen_event(
+        reservation_id: &str,
+        path: &str,
+        authorization: &ConflictAuthorization,
+    ) -> Result<JournalEvent, Error> {
+        journal_event(
+            8,
+            &json!({
+                "op": "widen",
+                "reservation_id": reservation_id,
+                "added_scopes": [{"path": path, "kind": "file"}],
+                "cause": {"kind": "drift"},
+                "authorization": authorization,
+                "edit_blocking_status": "blocking"
+            }),
+        )
     }
 
     /// A holder claim, the shared claim, and one widen of the shared claim under each of
