@@ -42,7 +42,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Record each reservation's local integration target from `claim --target`, the claimant branch's `branch.<name>.cargoBerthTarget` setting, or the repository trunk; `init` pins older claims and `retarget` replaces a live target.
 
-- A `PostToolUse` answer that stops the run names each cause in the new field `berth.stop_causes`, for example `incursion` or `scope_overlap`. A front end reads the field and does not search the text. The text does not change. An answer without a stop omits the field (List 6143).
+- A `PostToolUse` answer that stops the run names each cause in the new field `berth.stop_causes`, for example `incursion` or `scope_overlap`. A front end reads the field and does not search the text. An answer without a stop omits the field (List 6143).
+
+- A `PostToolUse` answer that stops the run and has a new line states all its lines, also those that the reader already received. The agent then finds in that answer which incident stops it. An answer without a new line stays quiet (List 6143).
 
 ### Changed
 

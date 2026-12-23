@@ -424,6 +424,8 @@ impl PostToolUseAnswer {
 
     /// Keep only the lines `reader` has not been told, and nothing when every line was told.
     ///
+    /// A stop with a new line keeps each of its lines, so the reader finds in that answer what
+    /// stops the run.
     /// The summary stays as the engine stated it, so the user still reads the whole state.
     fn told_once_to(self, hook_reader: &HookReader) -> Self {
         match self {
@@ -435,9 +437,12 @@ impl PostToolUseAnswer {
                 effect,
             } => match hook_reader.tell_once(&detail) {
                 UntoldDetail::NothingNew => Self::Silent,
-                UntoldDetail::Untold(detail) => Self::Stated {
+                UntoldDetail::Untold(untold_lines) => Self::Stated {
                     summary,
-                    detail,
+                    detail: match effect {
+                        FeedbackEffect::Stop(_) => detail,
+                        FeedbackEffect::Notice => untold_lines,
+                    },
                     effect,
                 },
             },
