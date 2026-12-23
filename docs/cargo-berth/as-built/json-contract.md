@@ -89,7 +89,7 @@ bypass:
 
 ```json
 {
-  "output_contract_version": 6,
+  "output_contract_version": 7,
   "verb": "board",
   "status": "board_ready",
   "exit_code": 0,
@@ -262,12 +262,19 @@ bypass:
 }
 ```
 
-The binary reports top-level `output_contract_version = 6`. It identifies the
+The binary reports top-level `output_contract_version = 7`. It identifies the
 contract generation that produced the response and has the same value as the
 generated contract's top-level `version`; both values come from one binary
 constant. This is reported information and gates nothing: no consumer refuses
 an envelope because its reported version differs from the one it was written
 against.
+
+Version 7 changed the exit code of `release`. Exit code 0 now means that the
+reservation ended. Exit code 8 means that the reservation is still open. Exit
+code 9 means that Berth cannot judge the open reservation. Version 7 also added
+`reservation_state` to the payload of each `release` response. It added `cause`
+to each response with exit code 9. The `evidence` member of `already_settled`
+is now optional. See [Release outcomes](#release-outcomes).
 
 Version 6 changed `scope_revision` in `exact_approved_scopes` entries and
 `overlap_scope_revision` in conflicts from an array of scopes to a scope
@@ -642,7 +649,8 @@ named reservation behind an existing edge can yield several answers with the
 same `edge_id`; all are retained, with their separate approved scopes. The
 rendered presentation appends `Ordering edges` and then `Overlap answers` as
 arrays after the lifecycle and extent details. These additive payload fields
-retain output contract version 6 under the rename/removal versioning rule.
+did not change the output contract version, under the rename/removal versioning
+rule.
 
 An unknown id returns `status = "invalid_input"`, `exit_code = 5`, and the same
 envelope reservation-id rules. Its typed payload is:
@@ -1057,6 +1065,47 @@ accepts any reservation of the incident's run in its worktree.
 
 ## Release outcomes
 
+Each `release` response states what is known about the reservation in
+`payload.reservation_state`. A refusal states it too. The exit code of the
+process is equal to `exit_code`. A command line that the parser refuses gives
+exit code 5 and no JSON.
+
+| `reservation_state` | Meaning | `exit_code` |
+|---|---|---|
+| `ended_now` | This release ended the reservation. | 0 |
+| `already_ended` | The reservation ended before this release. | 0, 2 when the integration evidence is lost, or 5 for a second disposition |
+| `open` without `cause` | The reservation is still open. | 8, or 5 when the release was refused |
+| `open` with `cause` | Berth cannot judge the open reservation. | 9 |
+| `not_found` | No reservation has this ID. | 5 |
+| `unknown` | The command failed and does not know the state. | 4, 5 or 6 |
+
+With `unknown` and exit code 4, the ledger can already have the release. The
+write of the projection can fail after the journal has the record. Run
+`cargo-berth board --reservation <id> --json` to read the state. A second
+`release` is not a read. It can save a checkpoint of an open reservation.
+
+[Journal compaction](worktree-coordination.md#journal-compaction) removes the
+records of a finished reservation after 24 hours when no retained record needs
+them. A `release` of that ID then returns `not_found` and exit code 5.
+
+A response can publish `cargo-berth release <id> --json` as a recovery action.
+That action returns exit code 8 when it works and the reservation stays open.
+
+`payload.cause` is present only with exit code 9. Its `kind` has one of these
+values:
+
+- `holder_unavailable`: Berth cannot read the holder worktree. It carries
+  `holder_path`.
+- `target_uncovered`: the integration target has no fresh cover. It carries
+  `target`.
+- `object_missing`: Git confirmed that a required object is absent. It carries
+  `object_id`.
+- `git_inconclusive`: Git gave no conclusive answer. It carries `detail`.
+
+A checkpoint that cannot list its pending paths has exit code 8. Its status
+ends with `_pending_paths_unavailable`, and `pending_paths` is absent. An absent
+list is not an empty list.
+
 A completed `release` response carries `payload.kind = "release"`.
 `payload.data` carries `reservation_id` and one of these status values.
 
@@ -1078,7 +1127,10 @@ A completed `release` response carries `payload.kind = "release"`.
 - `evidence_revalidated`: the evidence changed without settling and no
   pending paths are known. It carries `evidence` and `marker`.
 - `already_settled`: the reservation already carried its disposition. It
-  carries `disposition` and `evidence`.
+  carries `disposition` and `evidence`. `evidence` is absent when Git cannot
+  verify the disposition: `kept_on_branch`, `abandoned`, `retired_orphan` and
+  `unchanged_scopes`. The envelope status is then `released`, and the exit code
+  is 0.
 - `released`: a disposition was appended, or the leading reconcile settled
   the reservation. It carries `disposition`, `marker`, and
   `session_mapping_publication`.
@@ -1093,7 +1145,8 @@ returns exit 2. The message names the recorded target and the missing commit.
 Restore the commit to the target. Run `cargo-berth release <id>` again.
 Current `integrated` evidence still returns exit 0.
 
-For both payloads, `object_unknown` returns exit 0. The `message` names the
+For a reservation that ended, `object_unknown` returns exit 0. For an open
+reservation, it returns exit 9 with `cause`. The `message` names the
 unavailable holder worktree or describes the failed check. Only a confirmed
 missing object ID warrants “Restore the missing Git objects.”
 The payload and journal keep the same fields.

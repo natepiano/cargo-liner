@@ -19,6 +19,7 @@ use cargo_berth_test_support::GitDriver;
 use cargo_berth_test_support::IntegrationRepository;
 use cargo_berth_test_support::MAIN_COORDINATION_RUN_ID;
 use cargo_berth_test_support::OptionalLocks;
+use cargo_berth_test_support::assert_reservation_open;
 use cargo_berth_test_support::assert_success;
 use cargo_berth_test_support::berth_command;
 use cargo_berth_test_support::json;
@@ -304,7 +305,7 @@ fn init_never_reenrolls_a_released_worktree() {
     let first = enrollment_report(repository.path());
     let reservation_id = enrolled_reservation(&first, &checkout);
     let released = run_berth(&checkout, ["release", &reservation_id, "--json"]);
-    assert!(released.status.success(), "{}", json_output(&released));
+    assert_reservation_open(&released);
     assert!(
         journal_events(repository.path())
             .iter()
@@ -1562,7 +1563,7 @@ fn release_rewritten_reservation(repository_root: &Path) -> String {
         &["release", &reservation_id, "--json"],
         "rewritten-holder",
     );
-    assert!(checkpoint.status.success());
+    assert_reservation_open(&checkpoint);
     assert_journalled_actor(
         &last_journal_operation(repository_root, "checkpoint"),
         MAIN_WORKTREE_ID,

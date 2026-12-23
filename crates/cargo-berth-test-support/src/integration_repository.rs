@@ -42,6 +42,9 @@ const REPOSITORY_DIRECTORY_NAME: &str = "repository";
 /// The linked checkouts within an integration pair build.
 const WORKTREES_DIRECTORY_NAME: &str = "worktrees";
 
+/// What `release` exits with when its reservation stays open.
+const RESERVATION_OPEN_EXIT_CODE: i32 = 8;
+
 /// Variables cleared before git runs, so a hook cannot inherit this process's
 /// coordination run, session, or repository location.
 const CLEARED_GIT_ENVIRONMENT: &[&str] = &[
@@ -324,13 +327,7 @@ impl IntegrationRepository {
         );
         git.run(root, ["config", "branch.cross-x.cargoBerthTarget", "main"]);
         let run = |checkout: &Path, arguments: &[&str]| {
-            let output = berth_command::berth_command(executable)
-                .args(arguments)
-                .current_dir(checkout)
-                .env_remove("CARGO_BERTH_RUN")
-                .env_remove("CARGO_BERTH_SESSION_ID")
-                .bounded_output()
-                .expect("pair command should run");
+            let output = pair_command_output(executable, checkout, arguments);
             assert_success(&output);
             output
         };
@@ -390,7 +387,11 @@ impl IntegrationRepository {
         };
         git.run(&predecessor, ["add", "shared.txt"]);
         git.run(&predecessor, ["commit", "--quiet", "-m", "A work"]);
-        run(&predecessor, &["release", &predecessor_id, "--json"]);
+        assert_reservation_open(&pair_command_output(
+            executable,
+            &predecessor,
+            &["release", &predecessor_id, "--json"],
+        ));
         fs::write(
             root.join(".git/cross-target.json"),
             serde_json::json!({"predecessor_id": predecessor_id, "successor_id": successor_id})
@@ -911,6 +912,37 @@ impl IntegrationRepository {
 pub fn assert_success(output: &Output) {
     assert!(
         output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Run one setup command of an integration pair, without this process's identity.
+fn pair_command_output(executable: &'static str, checkout: &Path, arguments: &[&str]) -> Output {
+    berth_command::berth_command(executable)
+        .args(arguments)
+        .current_dir(checkout)
+        .env_remove("CARGO_BERTH_RUN")
+        .env_remove("CARGO_BERTH_SESSION_ID")
+        .bounded_output()
+        .expect("pair command should run")
+}
+
+/// Assert `output` reports a reservation that stays open, showing both of its
+/// streams when it does not.
+///
+/// A release that saves a checkpoint, or that waits for the merge or for pending
+/// paths, exits with code 8.
+///
+/// # Panics
+///
+/// Panics when `output` has a different exit code.
+#[track_caller]
+pub fn assert_reservation_open(output: &Output) {
+    assert_eq!(
+        output.status.code(),
+        Some(RESERVATION_OPEN_EXIT_CODE),
         "stdout: {}\nstderr: {}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)

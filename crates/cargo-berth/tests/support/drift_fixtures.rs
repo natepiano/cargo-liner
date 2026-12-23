@@ -35,6 +35,7 @@ pub(super) use std::process::Output;
 
 use cargo_berth_test_support::IntegrationRepository;
 use cargo_berth_test_support::LedgerTemplate;
+use cargo_berth_test_support::assert_reservation_open;
 use cargo_berth_test_support::assert_success;
 pub(super) use tempfile::TempDir;
 pub(super) use tempfile::tempdir;
@@ -265,7 +266,7 @@ fn build_history_widening_over_an_overlapped_holder(
             );
             let holder_id = claim(repository.path(), "file:shared/held.txt", FIRST_RUN);
             let checkpointed = run_berth(repository.path(), &["release", &holder_id, "--json"]);
-            assert!(checkpointed.status.success());
+            assert_reservation_open(&checkpointed);
             assert_eq!(
                 json_output(&checkpointed)["payload"]["data"]["status"],
                 "checkpointed"
@@ -374,7 +375,7 @@ fn build_released_sibling(destination: &Path) {
     let released_commit =
         commit_entering_path(repository.path(), "shared/held.txt", "released work\n");
     let checkpointed = run_berth(repository.path(), &["release", &released_id, "--json"]);
-    assert!(checkpointed.status.success(), "{checkpointed:?}");
+    assert_reservation_open(&checkpointed);
     assert_eq!(
         json_output(&checkpointed)["payload"]["data"]["status"],
         "checkpointed"

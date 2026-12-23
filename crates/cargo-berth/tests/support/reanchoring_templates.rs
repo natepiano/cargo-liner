@@ -16,6 +16,7 @@ use cargo_berth_test_support::OptionalLocks;
 use cargo_berth_test_support::RepositoryTemplate;
 use cargo_berth_test_support::SECOND_RUN;
 use cargo_berth_test_support::TemplateBuildTiming;
+use cargo_berth_test_support::assert_reservation_open;
 use cargo_berth_test_support::berth_command;
 use cargo_berth_test_support::git_command;
 use cargo_berth_test_support::json as json_output;
@@ -536,11 +537,7 @@ impl RewriteRepository {
 
     pub(super) fn checkpoint(&self, id: &str) {
         let checkpoint = run_berth(&self.holder, &["release", id, "--json"]);
-        assert!(
-            checkpoint.status.success(),
-            "{}",
-            String::from_utf8_lossy(&checkpoint.stdout)
-        );
+        assert_reservation_open(&checkpoint);
         assert_eq!(json_output(&checkpoint)["status"], "outstanding");
     }
 

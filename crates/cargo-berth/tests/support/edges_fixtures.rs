@@ -49,6 +49,7 @@ pub(super) use std::path::Path;
 pub(super) use std::path::PathBuf;
 pub(super) use std::process::Output;
 
+use cargo_berth_test_support::assert_reservation_open;
 use cargo_berth_test_support::json;
 pub(super) use tempfile::TempDir;
 pub(super) use tempfile::tempdir;
@@ -145,11 +146,10 @@ impl CheckpointedPair {
             SECOND_RUN,
             &predecessor_id,
         ));
-        assert!(
-            run_berth(&predecessor_root, &["release", &predecessor_id, "--json"])
-                .status
-                .success()
-        );
+        assert_reservation_open(&run_berth(
+            &predecessor_root,
+            &["release", &predecessor_id, "--json"],
+        ));
         let journal = fs::read(fixture.repository.path().join(JOURNAL_PATH))
             .expect("checkpoint journal should read");
         Self {
@@ -398,22 +398,19 @@ fn build_before_released_predecessor_ref_retires_only_after_every_successor_is_t
         "predecessor first",
     );
     assert!(sequence.status.success());
-    assert!(
-        run_berth(&predecessor_root, &["release", &predecessor_id, "--json"])
-            .status
-            .success()
-    );
+    assert_reservation_open(&run_berth(
+        &predecessor_root,
+        &["release", &predecessor_id, "--json"],
+    ));
     git(repository.path(), &["merge", "--quiet", "predecessor"]);
-    assert!(
-        run_berth(repository.path(), &["release", &predecessor_id, "--json"])
-            .status
-            .success()
-    );
-    assert!(
-        run_berth(repository.path(), &["release", &predecessor_id, "--json"])
-            .status
-            .success()
-    );
+    assert_success(&run_berth(
+        repository.path(),
+        &["release", &predecessor_id, "--json"],
+    ));
+    assert_success(&run_berth(
+        repository.path(),
+        &["release", &predecessor_id, "--json"],
+    ));
 
     recorded_history::save(
         destination,
@@ -490,7 +487,7 @@ fn build_before_successor_head_and_current_trunk_both_control_readiness(destinat
     );
     let second_successor_id = reservation_id(&second_successor);
     let checkpoint = run_berth(&predecessor_root, &["release", &predecessor_id, "--json"]);
-    assert!(checkpoint.status.success());
+    assert_reservation_open(&checkpoint);
     git(repository.path(), &["merge", "--quiet", "predecessor"]);
 
     recorded_history::save(
@@ -531,7 +528,7 @@ fn build_before_same_target_edge_waits_for_predecessor_to_reach_integration(dest
     assert_success(&deferred);
     let successor_id = claim_id(&deferred);
     repo.commit_file(&predecessor, "shared.txt", "A\n", "A work");
-    assert_success(&repo.run(&predecessor, &["release", &predecessor_id, "--json"]));
+    assert_reservation_open(&repo.run(&predecessor, &["release", &predecessor_id, "--json"]));
 
     recorded_history::save(
         destination,
@@ -571,11 +568,7 @@ fn build_before_sequence_rejects_each_invalid_identity_and_carries_alerts(destin
     git(&orphan_root, &["commit", "--quiet", "-m", "orphan work"]);
     let orphan = claim(&orphan_root, "file:orphan.txt", FIFTH_RUN);
     let orphan_id = reservation_id(&orphan);
-    assert!(
-        run_berth(&orphan_root, &["release", &orphan_id, "--json"])
-            .status
-            .success()
-    );
+    assert_reservation_open(&run_berth(&orphan_root, &["release", &orphan_id, "--json"]));
     fs::remove_dir_all(&orphan_root).expect("orphan worktree should be removable");
     git(repository.path(), &["worktree", "prune", "--expire", "now"]);
 

@@ -72,6 +72,10 @@ no separate evidence-refresh call is needed. With parallel phases in one
 worktree, each reservation is judged on its own paths, while unclaimed dirty
 or unmerged paths keep every phase outstanding. Repeating `release` is safe.
 
+`release` exits with 0 only when the reservation ended. It exits with 8 when the
+reservation is still open, for example after a checkpoint. It exits with 9 when
+Berth cannot judge the open reservation, and the message gives the reason.
+
 `integrate` never checkpoints and `release` never moves trunk. Keeping them
 separate is what lets a reservation hold a pinned commit while trunk moves
 underneath it.
@@ -504,11 +508,13 @@ The meanings in this table are the executable's public contract:
 | ---: | --- |
 | 0 | The command may proceed. |
 | 1 | A reservation overlap blocks the command. |
-| 2 | An unsatisfied ordering edge blocks the command, or `hook pre-tool-use` refuses the edit. |
+| 2 | An unsatisfied ordering edge blocks the command, or `hook pre-tool-use` refuses the edit. For `release`: the reservation ended before, and its target lost the integrated commit. |
 | 4 | The ledger cannot be read. Edit paths fail open; `integrate` fails closed. |
 | 5 | The command line is invalid. |
 | 6 | Another mutation holds the ledger lock; retry the command. |
 | 7 | The board was handed a terminal and the terminal failed. |
+| 8 | `release` finished, and the reservation stays open until its work is integrated. |
+| 9 | `release` cannot judge the open reservation. The `cause` in the JSON payload gives the reason. |
 
 `hook post-tool-use` and `hook session-start` always exit 0. They report on work
 that is already finished and block nothing, so their whole answer is in the

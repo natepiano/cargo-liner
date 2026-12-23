@@ -8,6 +8,7 @@ mod prepared_lock_tests;
 
 use cargo_berth_test_support::FIRST_RUN;
 use cargo_berth_test_support::SECOND_RUN;
+use cargo_berth_test_support::assert_reservation_open;
 use hook_evidence_templates::INCURSION_ANSWERED_LOST_EVIDENCE;
 use hook_evidence_templates::REWRITTEN_TRUNK_LOST_EVIDENCE;
 use hook_evidence_templates::STATE as HOOK_EVIDENCE_STATE;
@@ -664,7 +665,7 @@ fn a_second_coordination_run_is_refused_the_incumbents_paths() -> TestResult {
     );
 
     let released = run_berth(repository.path(), &["release", &incumbent_id, "--json"])?;
-    require_success(&released, "the remedy the refusal names")?;
+    assert_reservation_open(&released);
     let permitted = spawn_pre_tool_use_with_run(
         repository.path(),
         &edit_payload(repository.path(), "src/lib.rs", None),
@@ -1462,7 +1463,7 @@ fn stale_marker_recovery_preserves_the_frozen_corpus_text() -> TestResult {
     let repository = INITIALIZED_REPOSITORY.instantiate();
     let (marker_seed_id, paused) = pause_an_edit_beside_a_marker(repository.path())?;
     let released = run_berth(repository.path(), &["release", &marker_seed_id, "--json"])?;
-    require_success(&released, "marker seed release")?;
+    assert_reservation_open(&released);
     let output = paused.continue_and_wait()?;
 
     let repository_root = fs::canonicalize(repository.path())?;
@@ -2152,7 +2153,7 @@ fn create_stale_session_mapping(repository: &TempDir, session_id: &str) -> TestR
     let mapping_path = repository.path().join(SESSION_MAPPING_PATH);
     let stale_mapping = fs::read(&mapping_path)?;
     let released = run_berth(repository.path(), &["release", reservation_id, "--json"])?;
-    require_success(&released, "mapped reservation release")?;
+    assert_reservation_open(&released);
     let settled = run_berth(repository.path(), &["board", "--json"])?;
     require_success(&settled, "settle mapped reservation")?;
     let stale_mapping = stale_session_index::without_journal_position(&stale_mapping)
@@ -2951,7 +2952,7 @@ fn orphaned_reservations_with(
         require_success(&claimed, "orphan claim")?;
         let reservation_id = claimed_reservation_id(&claimed)?;
         let released = run_berth(&orphan_root, &["release", &reservation_id, "--json"])?;
-        require_success(&released, "orphan release")?;
+        assert_reservation_open(&released);
         let released_envelope = json_output(&released)?;
         let protected_tip = required_string(
             &released_envelope,
@@ -4532,7 +4533,7 @@ fn assert_checkpoint_after_hold_transfer(journal_format: HoldTransferJournal) ->
         &["release", &phase_id, "--json"],
         "director.phase-2",
     )?;
-    require_success(&release, "the next phase's first release")?;
+    assert_reservation_open(&release);
     assert_eq!(
         json_output(&release)?["payload"]["data"]["status"],
         "checkpointed"
@@ -5946,7 +5947,7 @@ fn session_start_on_a_settled_board_emits_nothing() -> TestResult {
         repository.path(),
         &["release", &claimed_reservation_id(&claimed)?, "--json"],
     )?;
-    require_success(&released, "settled release")?;
+    assert_reservation_open(&released);
 
     let output = run_session_start(
         repository.path(),
@@ -8895,7 +8896,7 @@ fn xrev2_4_release_ends_the_check_exclusion() -> TestResult {
         .ok_or_else(|| failure("missing first claim"))?;
     let id = required_string(claim, "/reservation_id", "first claim")?;
     let release = run_berth_with_session(root, &["release", id, "--json"], HOLDER_SESSION)?;
-    require_success(&release, "release before the write")?;
+    assert_reservation_open(&release);
     assert_first_bash_claim(root, root)
 }
 
@@ -9868,7 +9869,7 @@ impl UnrecordedLoss {
         commit_fixture_file(&holder, "incoming.rs")?;
         let subject = claim_path(&holder, "incoming.rs", HOLDER_SESSION)?;
         let release = ["release", subject.as_str(), "--json"];
-        require_success(&run_berth(&holder, &release)?, "release")?;
+        assert_reservation_open(&run_berth(&holder, &release)?);
         match successor {
             LostWorkSuccessor::Absent => {
                 claim_path(&reader, "seed.rs", "reader")?;

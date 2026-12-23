@@ -7,6 +7,7 @@
 
 #[path = "support/drift_fixtures.rs"]
 mod drift_fixtures;
+use cargo_berth_test_support::assert_reservation_open;
 use drift_fixtures::BERTH_EXECUTABLE;
 use drift_fixtures::BYPASS_ENVIRONMENT;
 use drift_fixtures::COMMITTED_INCURSION;
@@ -150,7 +151,7 @@ if [ "$1" = "--no-optional-locks" ] && [ "$2" = "diff-tree" ] \
         cd "$CARGO_BERTH_TEST_MARKER_RELEASE_ROOT"
         PATH="$CARGO_BERTH_TEST_REAL_PATH" \
             "$CARGO_BERTH_TEST_BINARY" release \
-            "$CARGO_BERTH_TEST_MARKER_RELEASE_RESERVATION" --json
+            "$CARGO_BERTH_TEST_MARKER_RELEASE_RESERVATION" --json || [ "$?" -eq 8 ]
     ) > "$CARGO_BERTH_TEST_MARKER_RELEASE_OUTPUT"
 fi
 exec "$CARGO_BERTH_TEST_REAL_GIT" "$@"
@@ -2193,14 +2194,10 @@ fn drift_rejects_every_invalid_coordination_identity_with_executable_recovery() 
     );
     let mapping_path = session_repository.path().join(SESSION_MAPPING_PATH);
     let stale_mapping = fs::read(&mapping_path).expect("session mapping should read");
-    assert!(
-        run_berth(
-            session_repository.path(),
-            &["release", &session_reservation_id, "--json"],
-        )
-        .status
-        .success()
-    );
+    assert_reservation_open(&run_berth(
+        session_repository.path(),
+        &["release", &session_reservation_id, "--json"],
+    ));
     let stale_mapping = stale_session_index::without_journal_position(&stale_mapping)
         .expect("index with a journal position");
     fs::write(&mapping_path, stale_mapping).expect("stale mapping should write");
@@ -2358,7 +2355,7 @@ fn explicit_reservation_widens_its_holder_until_release() {
     );
     assert!(board.status.success(), "{board:?}");
     let released = run_berth(&owned.second_root, &["release", second, "--json"]);
-    assert!(released.status.success(), "{released:?}");
+    assert_reservation_open(&released);
     let refused = run_berth_with_session(
         owned.repository.path(),
         &["drift", "--full", "--reservation", second, "--json"],
@@ -5119,11 +5116,7 @@ fn unchanged_full_drift_carries_reconciliation_alerts() {
     git(&orphan_root, &["add", "orphan.txt"]);
     git(&orphan_root, &["commit", "--quiet", "-m", "orphan work"]);
     let orphan_id = claim(&orphan_root, "file:orphan.txt", SECOND_RUN);
-    assert!(
-        run_berth(&orphan_root, &["release", &orphan_id, "--json"])
-            .status
-            .success()
-    );
+    assert_reservation_open(&run_berth(&orphan_root, &["release", &orphan_id, "--json"]));
     fs::remove_dir_all(&orphan_root).expect("orphan worktree should remove");
     git(repository.path(), &["worktree", "prune", "--expire", "now"]);
 
@@ -5234,7 +5227,7 @@ fn drift_after_a_trunk_rewrite_reports_lost_released_evidence_once_confirmed() {
         ("integrated", "already_settled"),
     ] {
         let release = run_berth(repository.path(), &["release", &released_id, "--json"]);
-        assert!(release.status.success());
+        assert_success(&release);
         assert_eq!(json_output(&release)["status"], expected_status);
         assert_eq!(
             json_output(&release)["payload"]["data"]["status"],

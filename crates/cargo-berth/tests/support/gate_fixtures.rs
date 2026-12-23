@@ -2,6 +2,7 @@ pub(super) use std::os::unix::fs::PermissionsExt;
 
 pub(super) use cargo_berth_test_support::FIRST_RUN;
 pub(super) use cargo_berth_test_support::SECOND_RUN;
+use cargo_berth_test_support::assert_reservation_open;
 const FIXTURE_USER_NAME: &str = "Test User";
 
 const FIXTURE_USER_EMAIL: &str = "test@example.com";
@@ -513,7 +514,7 @@ pub(super) fn checkpointed_reservations(repository_root: &Path, count: usize) ->
         .collect::<Vec<_>>();
     for reservation_id in &reservation_ids {
         let checkpointed = run_berth(repository_root, &["release", reservation_id, "--json"]);
-        assert!(checkpointed.status.success());
+        assert_reservation_open(&checkpointed);
         assert_eq!(
             json_output(&checkpointed)["payload"]["data"]["status"],
             "checkpointed"
@@ -669,7 +670,7 @@ pub(super) fn resolve_branch_work(repository_root: &Path, branch: &str, disposit
     );
     assert_success(&claimed);
     let reservation_id = reservation_id(&claimed);
-    assert_success(&run_berth(repository_root, &["release", &reservation_id]));
+    assert_reservation_open(&run_berth(repository_root, &["release", &reservation_id]));
     assert_success(&run_berth(
         repository_root,
         &[
@@ -843,7 +844,7 @@ fn build_before_prepared_gate_settles_actual_trunk_evidence_but_never_a_proposed
         "protected checkpoint",
     );
     let released = run_berth(&holder, &["release", &id, "--json"]);
-    assert!(released.status.success());
+    assert_reservation_open(&released);
     assert_eq!(
         json_output(&released)["payload"]["data"]["status"],
         "checkpointed"
@@ -1145,7 +1146,7 @@ fn build_before_forced_checkpoint_consumes_its_permit_before_ordinary_reconcilia
         &fixture.blocked_root,
         &["release", &fixture.blocked_id, "--json"],
     );
-    assert!(released.status.success());
+    assert_reservation_open(&released);
     assert_eq!(
         json_output(&released)["payload"]["data"]["status"],
         "checkpointed"
@@ -1291,7 +1292,7 @@ fn build_before_prepared_gate_comparison(destination: &Path) {
             .expect("scoped target source should write");
             commit_scoped_files(repository.path(), "protected proposal subject");
             let released = run_berth(repository.path(), &["release", &id, "--json"]);
-            assert_success(&released);
+            assert_reservation_open(&released);
             assert_eq!(
                 json_output(&released)["payload"]["data"]["status"],
                 "checkpointed"
@@ -1919,14 +1920,10 @@ fn build_history_assert_reference_transaction_rejects_stale_marker(destination: 
         "marker-gate",
     );
     let marker_seed_id = reservation_id(&marker_seed);
-    assert!(
-        run_berth(
-            marker_repository.path(),
-            &["release", &marker_seed_id, "--json"],
-        )
-        .status
-        .success()
-    );
+    assert_reservation_open(&run_berth(
+        marker_repository.path(),
+        &["release", &marker_seed_id, "--json"],
+    ));
     fs::write(
         marker_repository.path().join(MARKER_PATH),
         format!("{FIRST_RUN}\n"),
@@ -1973,14 +1970,10 @@ fn build_history_assert_reference_transaction_rejects_stale_session_mapping(dest
     let mapped_reservation_id = reservation_id(&mapped_claim);
     let mapping_path = session_repository.path().join(SESSION_MAPPING_PATH);
     let stale_mapping = fs::read(&mapping_path).expect("session mapping should read");
-    assert!(
-        run_berth(
-            session_repository.path(),
-            &["release", &mapped_reservation_id, "--json"],
-        )
-        .status
-        .success()
-    );
+    assert_reservation_open(&run_berth(
+        session_repository.path(),
+        &["release", &mapped_reservation_id, "--json"],
+    ));
     fs::write(&mapping_path, stale_mapping).expect("stale mapping should write");
     let session_input = format!("{session_previous} {session_proposed} refs/heads/main\n");
 
@@ -2194,7 +2187,7 @@ fn build_history_settled_predecessor_gate(destination: &Path) {
         "protected predecessor",
     );
     let released = run_berth(&holder, &["release", &fixture.holder_id, "--json"]);
-    assert!(released.status.success());
+    assert_reservation_open(&released);
     git(
         &fixture.blocked_root,
         &[
@@ -2567,7 +2560,9 @@ fn record_target_gate_retry(
     let retry = (!refusal.status.success() && integration_after_refusal == integration_before)
         .then(|| {
             let predecessor = repository.recorded_lane("target-a");
-            assert_success(&repository.run(&predecessor, &["release", predecessor_id, "--json"]));
+            assert_reservation_open(
+                &repository.run(&predecessor, &["release", predecessor_id, "--json"]),
+            );
             repository.merge_fast_forward("target-a");
             propose_branch(root, "integration", predecessor_tip, successor_tip).into()
         });

@@ -170,7 +170,7 @@ const MAXIMUM_EARLIER_INCIDENTS: usize = 5;
 const UNIMPLEMENTED_MESSAGE: &str = "The reservation engine is not implemented.";
 
 /// The generated-output contract version reported by every response envelope.
-pub(crate) const OUTPUT_CONTRACT_VERSION: u32 = 6;
+pub(crate) const OUTPUT_CONTRACT_VERSION: u32 = 7;
 
 /// The JSON Schema extension that records a failed closed-value selector transform.
 pub(crate) const CLOSED_VALUE_SELECTOR_TRANSFORM_FAILURE_KEY: &str =
@@ -773,13 +773,13 @@ declare_output_contract_metadata! {
         /// The requested directed edge would make the graph cyclic.
         OrderingCycle => ("ordering_cycle", BlockedByOrdering);
         /// The reservation now has a protected checkpoint awaiting integration.
-        Outstanding => ("outstanding", Clear);
+        Outstanding => ("outstanding", ReservationOpen);
         /// The reservation's integration target contains its integration evidence.
         Integrated => ("integrated", Clear);
         /// The reservation's integration target no longer contains previously verified evidence.
-        TrunkRewritten => ("trunk_rewritten", Clear);
+        TrunkRewritten => ("trunk_rewritten", ReservationOpen);
         /// Git could not resolve an object needed to verify integration.
-        ObjectUnknown => ("object_unknown", Clear);
+        ObjectUnknown => ("object_unknown", ReservationUnjudged);
         /// A user-confirmed non-integration disposition ended the reservation.
         Released => ("released", Clear);
         /// A replacement worktree now owns surviving reservation work.
@@ -849,6 +849,96 @@ struct OutputPayload {
     /// Ownership findings that prevent a release checkpoint.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     checkpoint_ownership: Vec<CheckpointOwnershipFinding>,
+    /// What `release` knows about its reservation. Every `release` response states it.
+    #[serde(flatten, default, skip_serializing_if = "Option::is_none")]
+    release_state:        Option<ReleaseReservationState>,
+}
+
+/// What `release` knows about the reservation when it returns.
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[schemars(rename = "release_reservation_state")]
+#[serde(tag = "reservation_state", rename_all = "snake_case")]
+pub(crate) enum ReleaseReservationState {
+    /// This release ended the reservation.
+    EndedNow,
+    /// The reservation ended before this release.
+    AlreadyEnded,
+    /// The reservation is still open.
+    Open {
+        /// Why Berth cannot judge the reservation. Exit code 9 always has it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cause: Option<UnjudgedCause>,
+    },
+    /// The command failed and does not know the state. The ledger can already have the release.
+    Unknown,
+    /// No reservation has the requested ID.
+    NotFound,
+}
+
+impl ReleaseReservationState {
+    /// An open reservation without a cause that prevents its judgment.
+    pub(crate) const OPEN: Self = Self::Open { cause: None };
+}
+
+/// The state of the reservation after a release that finished. It selects the exit code.
+enum FinishedRelease {
+    /// This release ended the reservation.
+    EndedNow,
+    /// The reservation ended before this release.
+    AlreadyEnded,
+    /// The reservation is still open.
+    Open,
+    /// Berth cannot judge the open reservation.
+    Unjudged(UnjudgedCause),
+}
+
+impl FinishedRelease {
+    const fn exit_code(&self) -> BerthExit {
+        match self {
+            Self::EndedNow | Self::AlreadyEnded => BerthExit::Clear,
+            Self::Open => BerthExit::ReservationOpen,
+            Self::Unjudged(_) => BerthExit::ReservationUnjudged,
+        }
+    }
+}
+
+impl From<FinishedRelease> for ReleaseReservationState {
+    fn from(finished: FinishedRelease) -> Self {
+        match finished {
+            FinishedRelease::EndedNow => Self::EndedNow,
+            FinishedRelease::AlreadyEnded => Self::AlreadyEnded,
+            FinishedRelease::Open => Self::OPEN,
+            FinishedRelease::Unjudged(cause) => Self::Open { cause: Some(cause) },
+        }
+    }
+}
+
+/// Why Berth cannot judge an open reservation.
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[schemars(rename = "unjudged_cause")]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum UnjudgedCause {
+    /// Berth cannot read the holder worktree.
+    HolderUnavailable {
+        /// The folder of the holder worktree.
+        holder_path: CanonicalWorktreeRoot,
+    },
+    /// The integration target lacks a current cover.
+    TargetUncovered {
+        /// The branch that lacks the cover.
+        target: IntegrationTarget,
+    },
+    /// Git confirmed that a required object is absent.
+    ObjectMissing {
+        /// The absent object.
+        #[schemars(with = "String")]
+        object_id: GitObjectId,
+    },
+    /// Git gave no conclusive answer.
+    GitInconclusive {
+        /// What Git or the ledger reported.
+        detail: String,
+    },
 }
 
 /// Where the refusal explains how to recover a protected path.
@@ -1695,6 +1785,27 @@ pub(crate) enum ReleaseDiagnostic {
 }
 
 impl ReleaseDiagnostic {
+    /// Name what prevents the judgment of an open reservation.
+    fn unjudged_cause(&self) -> UnjudgedCause {
+        match self {
+            Self::HolderUnavailable(root) => UnjudgedCause::HolderUnavailable {
+                holder_path: root.clone(),
+            },
+            Self::MissingObject(oid) => UnjudgedCause::ObjectMissing {
+                object_id: oid.clone(),
+            },
+            Self::ExtentUnavailable(cause) => UnjudgedCause::GitInconclusive {
+                detail: cause.to_string(),
+            },
+            Self::GitFailure(error) => UnjudgedCause::GitInconclusive {
+                detail: error.clone(),
+            },
+            Self::Conclusive => UnjudgedCause::GitInconclusive {
+                detail: "Berth could not verify integration".to_owned(),
+            },
+        }
+    }
+
     fn message(&self, id: ReservationId, state: &str) -> String {
         let detail = match self {
             Self::HolderUnavailable(root) => format!(
@@ -1831,8 +1942,10 @@ enum ReleasePayload {
         reservation_id: ReservationId,
         /// The disposition it already retains.
         disposition:    ReleaseDisposition,
-        /// What the reservation's integration target still proves about it.
-        evidence:       IntegrationEvidenceStatus,
+        /// What the reservation's integration target still proves about it. Absent when Git cannot
+        /// verify the disposition.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        evidence:       Option<IntegrationEvidenceStatus>,
     },
     /// A verified or user-confirmed disposition was appended.
     Released {
@@ -1870,10 +1983,17 @@ impl ReleasePayload {
             | Self::CheckpointedPendingPathsUnavailable { .. }
             | Self::Resnapshotted { .. }
             | Self::ResnapshottedPendingPathsUnavailable { .. } => OutputStatus::Outstanding,
-            Self::EvidenceRevalidated { evidence, .. } | Self::AlreadySettled { evidence, .. } => {
-                integration_evidence_status(evidence)
-            },
-            Self::Released { disposition, .. } => release_disposition_status(disposition),
+            Self::EvidenceRevalidated { evidence, .. }
+            | Self::AlreadySettled {
+                evidence: Some(evidence),
+                ..
+            } => integration_evidence_status(evidence),
+            Self::AlreadySettled {
+                evidence: None,
+                disposition,
+                ..
+            }
+            | Self::Released { disposition, .. } => release_disposition_status(disposition),
         }
     }
 }
@@ -1894,7 +2014,7 @@ fn lost_integration_message(
     disposition: &ReleaseDisposition,
     evidence: &IntegrationEvidenceStatus,
     target: &IntegrationTarget,
-    protected_tip: &ProtectedReservationTip,
+    work_commit: &GitObjectId,
 ) -> Option<String> {
     let status = match evidence {
         IntegrationEvidenceStatus::TrunkRewritten => "trunk_rewritten",
@@ -1904,7 +2024,7 @@ fn lost_integration_message(
         },
     };
     let commit = match disposition.revalidation_subject() {
-        ReleaseRevalidationSubject::ProtectedTip => protected_tip.as_ref(),
+        ReleaseRevalidationSubject::ProtectedTip => work_commit,
         ReleaseRevalidationSubject::RewrittenIntegration(witness) => witness.as_ref(),
         ReleaseRevalidationSubject::None => return None,
     };
@@ -1932,6 +2052,13 @@ fn release_outcome(disposition: &ReleaseDisposition) -> String {
             format!("cargo-berth retired the orphaned reservation: {reason}")
         },
     }
+}
+
+fn already_released_message(id: ReservationId, disposition: &ReleaseDisposition) -> String {
+    format!(
+        "Reservation {id} was already released. {}. This release changed nothing. Run `cargo-berth board --reservation {id} --json` to inspect the disposition.",
+        release_outcome(disposition)
+    )
 }
 
 fn release_message(id: ReservationId, disposition: &ReleaseDisposition) -> String {
@@ -3638,12 +3765,13 @@ impl OutputEnvelope {
                 .collect::<Vec<_>>()
                 .join(", ")
         );
-        Self::released_with_message(
+        Self::release_in_state(
             ReleasePayload::Outstanding {
                 reservation_id,
                 pending_paths,
                 marker,
             },
+            FinishedRelease::Open,
             message,
         )
     }
@@ -3656,11 +3784,15 @@ impl OutputEnvelope {
             "Target {} is uncovered; reservation {reservation_id} remains outstanding. Register a worktree for the target. Run `cargo-berth release {reservation_id}`.",
             target.short_name()
         );
-        Self::released_with_message(
+        let state = FinishedRelease::Unjudged(UnjudgedCause::TargetUncovered {
+            target: target.clone(),
+        });
+        Self::release_in_state(
             ReleasePayload::TargetUncovered {
                 reservation_id,
                 target,
             },
+            state,
             message,
         )
     }
@@ -3679,7 +3811,7 @@ impl OutputEnvelope {
             &pending_paths,
             &session_mapping_publication,
         );
-        Self::released_with_message(
+        Self::release_in_state(
             ReleasePayload::Checkpointed {
                 pending_paths,
                 reservation_id,
@@ -3688,6 +3820,7 @@ impl OutputEnvelope {
                 marker,
                 session_mapping_publication,
             },
+            FinishedRelease::Open,
             message,
         )
     }
@@ -3713,7 +3846,7 @@ impl OutputEnvelope {
                     .join(", ")
             )
         };
-        Self::released_with_message(
+        Self::release_in_state(
             ReleasePayload::Resnapshotted {
                 pending_paths,
                 reservation_id,
@@ -3721,14 +3854,44 @@ impl OutputEnvelope {
                 trunk_oid,
                 marker,
             },
+            FinishedRelease::Open,
             message,
         )
     }
 
+    /// Report the evidence of an open reservation.
     pub(crate) fn release_evidence_revalidated(
         reservation_id: ReservationId,
         evidence: IntegrationEvidenceStatus,
         marker: CoordinationRunMarkerRetirement,
+        target: &IntegrationTarget,
+        protected_tip: &ProtectedReservationTip,
+        diagnostic: &ReleaseDiagnostic,
+    ) -> Self {
+        let state = match evidence {
+            IntegrationEvidenceStatus::ObjectUnknown => {
+                FinishedRelease::Unjudged(diagnostic.unjudged_cause())
+            },
+            IntegrationEvidenceStatus::NotIntegrated
+            | IntegrationEvidenceStatus::Integrated { .. }
+            | IntegrationEvidenceStatus::TrunkRewritten => FinishedRelease::Open,
+        };
+        Self::release_evidence_in_state(
+            reservation_id,
+            evidence,
+            marker,
+            state,
+            target,
+            protected_tip,
+            diagnostic,
+        )
+    }
+
+    fn release_evidence_in_state(
+        reservation_id: ReservationId,
+        evidence: IntegrationEvidenceStatus,
+        marker: CoordinationRunMarkerRetirement,
+        state: FinishedRelease,
         target: &IntegrationTarget,
         protected_tip: &ProtectedReservationTip,
         diagnostic: &ReleaseDiagnostic,
@@ -3748,12 +3911,13 @@ impl OutputEnvelope {
                 diagnostic.message(reservation_id, "remains outstanding")
             },
         };
-        Self::released_with_message(
+        Self::release_in_state(
             ReleasePayload::EvidenceRevalidated {
                 reservation_id,
                 evidence,
                 marker,
             },
+            state,
             message,
         )
     }
@@ -3772,7 +3936,7 @@ impl OutputEnvelope {
             disposition,
             &evidence,
             target,
-            protected_tip,
+            protected_tip.as_ref(),
         ) {
             return Self::release_response(
                 ReleasePayload::EvidenceRevalidated {
@@ -3780,24 +3944,27 @@ impl OutputEnvelope {
                     evidence,
                     marker,
                 },
+                ReleaseReservationState::AlreadyEnded,
                 message,
                 BerthExit::BlockedByOrdering,
             );
         }
         if matches!(evidence, IntegrationEvidenceStatus::ObjectUnknown) {
-            return Self::released_with_message(
+            return Self::release_in_state(
                 ReleasePayload::EvidenceRevalidated {
                     reservation_id,
                     evidence,
                     marker,
                 },
+                FinishedRelease::AlreadyEnded,
                 diagnostic.message(reservation_id, "was already released"),
             );
         }
-        Self::release_evidence_revalidated(
+        Self::release_evidence_in_state(
             reservation_id,
             evidence,
             marker,
+            FinishedRelease::AlreadyEnded,
             target,
             protected_tip,
             diagnostic,
@@ -3809,16 +3976,11 @@ impl OutputEnvelope {
         disposition: ReleaseDisposition,
         evidence: IntegrationEvidenceStatus,
         target: &IntegrationTarget,
-        protected_tip: &ProtectedReservationTip,
+        work_commit: &GitObjectId,
         diagnostic: &ReleaseDiagnostic,
     ) -> Self {
-        let lost = lost_integration_message(
-            reservation_id,
-            &disposition,
-            &evidence,
-            target,
-            protected_tip,
-        );
+        let lost =
+            lost_integration_message(reservation_id, &disposition, &evidence, target, work_commit);
         let (exit_code, message) = match (&evidence, lost) {
             (_, Some(message)) => (BerthExit::BlockedByOrdering, message),
             (IntegrationEvidenceStatus::Integrated { trunk_oid, .. }, None) => (
@@ -3834,20 +3996,35 @@ impl OutputEnvelope {
             ),
             (_, None) => (
                 BerthExit::Clear,
-                format!(
-                    "Reservation {reservation_id} was already released. {}. This release changed nothing. Run `cargo-berth board --reservation {reservation_id} --json` to inspect the disposition.",
-                    release_outcome(&disposition)
-                ),
+                already_released_message(reservation_id, &disposition),
             ),
         };
         Self::release_response(
             ReleasePayload::AlreadySettled {
                 reservation_id,
                 disposition,
-                evidence,
+                evidence: Some(evidence),
             },
+            ReleaseReservationState::AlreadyEnded,
             message,
             exit_code,
+        )
+    }
+
+    /// Report a release of a reservation whose earlier disposition Git cannot verify.
+    pub(crate) fn release_ended_without_evidence(
+        reservation_id: ReservationId,
+        disposition: ReleaseDisposition,
+    ) -> Self {
+        let message = already_released_message(reservation_id, &disposition);
+        Self::release_in_state(
+            ReleasePayload::AlreadySettled {
+                reservation_id,
+                disposition,
+                evidence: None,
+            },
+            FinishedRelease::AlreadyEnded,
+            message,
         )
     }
 
@@ -3861,13 +4038,14 @@ impl OutputEnvelope {
             release_message(reservation_id, &disposition),
             &session_mapping_publication,
         );
-        Self::released_with_message(
+        Self::release_in_state(
             ReleasePayload::Released {
                 reservation_id,
                 disposition,
                 marker,
                 session_mapping_publication,
             },
+            FinishedRelease::EndedNow,
             message,
         )
     }
@@ -3879,12 +4057,19 @@ impl OutputEnvelope {
         )
     }
 
-    fn released_with_message(release_payload: ReleasePayload, message: String) -> Self {
-        Self::release_response(release_payload, message, BerthExit::Clear)
+    /// Build the response of a finished release. The state selects the exit code.
+    fn release_in_state(
+        release_payload: ReleasePayload,
+        state: FinishedRelease,
+        message: String,
+    ) -> Self {
+        let exit_code = state.exit_code();
+        Self::release_response(release_payload, state.into(), message, exit_code)
     }
 
     fn release_response(
         release_payload: ReleasePayload,
+        state: ReleaseReservationState,
         message: String,
         exit_code: BerthExit,
     ) -> Self {
@@ -3905,6 +4090,21 @@ impl OutputEnvelope {
             presentation,
             payload: OutputPayload::from_facts(OutputFacts::Release(release_payload)),
         }
+        .with_release_state(state)
+    }
+
+    /// State what `release` knows about its reservation.
+    pub(crate) fn with_release_state(mut self, state: ReleaseReservationState) -> Self {
+        self.payload.release_state = Some(state);
+        self
+    }
+
+    /// Give a `release` failure without a reservation state the state `unknown`.
+    pub(crate) fn with_release_state_or_unknown(mut self) -> Self {
+        self.payload
+            .release_state
+            .get_or_insert(ReleaseReservationState::Unknown);
+        self
     }
 
     /// Report a checkpoint when release cannot list the pending paths.
@@ -3923,7 +4123,7 @@ impl OutputEnvelope {
             ),
             &session_mapping_publication,
         );
-        Self::released_with_message(
+        Self::release_in_state(
             ReleasePayload::CheckpointedPendingPathsUnavailable {
                 reservation_id,
                 protected_tip,
@@ -3931,6 +4131,7 @@ impl OutputEnvelope {
                 marker,
                 session_mapping_publication,
             },
+            FinishedRelease::Open,
             message,
         )
     }
@@ -3947,13 +4148,14 @@ impl OutputEnvelope {
         let message = format!(
             "Reservation {reservation_id} now retains protected tip {protected_tip}. Cannot list pending paths for worktree {worktree_root} because {cause}. Restore access to the worktree. Run `cargo-berth release {reservation_id}`."
         );
-        Self::released_with_message(
+        Self::release_in_state(
             ReleasePayload::ResnapshottedPendingPathsUnavailable {
                 reservation_id,
                 protected_tip,
                 trunk_oid,
                 marker,
             },
+            FinishedRelease::Open,
             message,
         )
     }
@@ -4885,6 +5087,7 @@ impl OutputPayload {
             facts,
             alerts: Vec::new(),
             checkpoint_ownership: Vec::new(),
+            release_state: None,
         }
     }
 
@@ -6385,6 +6588,7 @@ mod tests {
     use crate::edge::IntegrationHold;
     use crate::edge::OrderingReason;
     use crate::edge::UnintegratedPredecessorEvidence;
+    use crate::exit::BerthExit;
     use crate::ids::EdgeId;
     use crate::ids::ReservationId;
     use crate::ids::ReservationScopePath;
@@ -6403,6 +6607,26 @@ mod tests {
     fn assert_recovery(output: &OutputEnvelope, expected: &str) -> Result<(), Error> {
         assert_eq!(output.render_text(), expected);
         assert_eq!(serde_json::to_value(output)?["message"], expected);
+        Ok(())
+    }
+
+    #[track_caller]
+    fn assert_release_answer(
+        output: &OutputEnvelope,
+        exit_code: BerthExit,
+        state: &str,
+    ) -> Result<(), Error> {
+        let envelope = serde_json::to_value(output)?;
+        assert_eq!(envelope["exit_code"], u8::from(exit_code), "{envelope}");
+        assert_eq!(
+            envelope["payload"]["reservation_state"], state,
+            "{envelope}"
+        );
+        assert_eq!(
+            envelope["payload"].get("cause").is_some(),
+            exit_code == BerthExit::ReservationUnjudged,
+            "{envelope}"
+        );
         Ok(())
     }
 
@@ -6491,6 +6715,7 @@ mod tests {
             vec!["src/lib.rs".parse()?],
             super::CoordinationRunMarkerRetirement::Removed,
         );
+        assert_release_answer(&output, BerthExit::ReservationOpen, "open")?;
         assert_recovery(
             &output,
             &format!(
@@ -6506,6 +6731,11 @@ mod tests {
         let output = OutputEnvelope::release_target_uncovered(
             id,
             IntegrationTarget::from_branch_argument("main")?,
+        );
+        assert_release_answer(&output, BerthExit::ReservationUnjudged, "open")?;
+        assert_eq!(
+            serde_json::to_value(&output)?["payload"]["cause"],
+            serde_json::json!({"kind": "target_uncovered", "target": "refs/heads/main"})
         );
         assert_recovery(
             &output,
@@ -6623,6 +6853,7 @@ mod tests {
             super::CoordinationRunMarkerRetirement::Removed,
             SessionIdentityMappingPublication::Published,
         );
+        assert_release_answer(&output, BerthExit::ReservationOpen, "open")?;
         assert_recovery(
             &output,
             &format!(
@@ -6647,6 +6878,7 @@ mod tests {
                 "Git could not compare the scoped patches".to_owned(),
             ),
         );
+        assert_release_answer(&output, BerthExit::Clear, "already_ended")?;
         assert_recovery(
             &output,
             &format!(
@@ -6689,12 +6921,7 @@ mod tests {
             &super::ReleaseDiagnostic::Conclusive,
         );
         assert_eq!(settled.status, status);
-        assert_eq!(
-            u8::from(settled.exit_code()),
-            u8::from(crate::exit::BerthExit::BlockedByOrdering),
-            "{}",
-            settled.message
-        );
+        assert_release_answer(&settled, BerthExit::BlockedByOrdering, "already_ended")?;
         assert!(settled.message.contains("Integration evidence is now lost"));
         assert!(
             !settled
@@ -6726,7 +6953,7 @@ mod tests {
             &commit,
             &super::ReleaseDiagnostic::Conclusive,
         );
-        assert_eq!(settled.exit_code(), crate::exit::BerthExit::Clear);
+        assert_release_answer(&settled, BerthExit::Clear, "already_ended")?;
         assert_eq!(
             settled.message,
             format!(

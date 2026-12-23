@@ -15,6 +15,7 @@ use cargo_berth_test_support::OptionalLocks;
 use cargo_berth_test_support::ReleasedWorkEvidence;
 use cargo_berth_test_support::RepositoryTemplate;
 use cargo_berth_test_support::TemplateBuildTiming;
+use cargo_berth_test_support::assert_reservation_open;
 use cargo_berth_test_support::spawn_hook_verb;
 
 use super::hook_repository;
@@ -171,7 +172,7 @@ fn build_pending_sibling(root: &Path) -> TestResult {
     ] {
         let checkpoint =
             hook_repository::run_berth_with_session(&holder, &["release", id, "--json"], session)?;
-        hook_repository::require_success(&checkpoint, "phase checkpoint")?;
+        assert_reservation_open(&checkpoint);
         let checkpoint = hook_repository::json_output(&checkpoint)?;
         assert_eq!(checkpoint["status"], "outstanding", "{checkpoint}");
         assert_eq!(checkpoint["payload"]["data"]["status"], "checkpointed");
@@ -393,7 +394,7 @@ pub(super) fn settle_integration_evidence(
     let reservation_id = hook_repository::claimed_reservation_id(&claimed)?;
     let released =
         hook_repository::run_berth(&integrated_root, &["release", &reservation_id, "--json"])?;
-    hook_repository::require_success(&released, "released work release")?;
+    assert_reservation_open(&released);
     let protected_tip = hook_repository::required_string(
         &hook_repository::json_output(&released)?,
         "/payload/data/protected_tip",
