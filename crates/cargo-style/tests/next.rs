@@ -496,7 +496,8 @@ fn next_does_not_register_the_same_wait_after_the_board_read() -> TestResult<()>
     let directory = root.join(case.name);
     let path = directory.join("state.json");
     let mut state: Value = serde_json::from_slice(&fs::read(&path)?)?;
-    state["wait_registered"] = json!(true);
+    state["board"] = state["board_pass"]["first"].take();
+    state["board_pass"] = json!("after_wait");
     fs::write(path, serde_json::to_vec(&state)?)?;
     let output = run_next(root, &directory, &case.unit, case.staff_source)?;
     let reply: Value = serde_json::from_slice(&output.stdout)?;
@@ -2086,7 +2087,7 @@ fn compare_case_with_work_tree(
     check_decisions_read(&name, &mut reply, decisions_read)?;
     // The saved selection cases contain only classified rules.
     if reply.get("status") == Some(&json!("selected")) {
-        assert_eq!(reply.remove("count"), Some(json!(0)), "{name}");
+        assert_eq!(reply.remove("unclassified"), Some(json!(0)), "{name}");
     }
     let observed = reply
         .remove("observed")
