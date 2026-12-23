@@ -568,6 +568,17 @@ impl CommitAncestryGraph {
         boundaries[candidate]
     }
 
+    /// The `start..tip` commits. A start that the graph does not name gives none.
+    fn commits_between(&self, start: &GitObjectId, tip: &GitObjectId) -> HashSet<GitObjectId> {
+        if !self.contains(start) {
+            return HashSet::new();
+        }
+        self.ancestors_including(tip)
+            .difference(&self.ancestors_including(start))
+            .cloned()
+            .collect()
+    }
+
     fn ancestors_including(&self, tip: &GitObjectId) -> Arc<AncestorSet> {
         let mut cached = self
             .ancestors_by_tip
@@ -1592,19 +1603,28 @@ pub(crate) fn incursion_range_commits(
 ) -> Result<Vec<HashSet<GitObjectId>>, GitError> {
     let tips = std::iter::once(target).chain(anchors).collect::<Vec<_>>();
     let commit_ancestry_graph = tip_ancestry_graph(repository_root, &tips)?;
-    let target_history = commit_ancestry_graph.ancestors_including(target);
     Ok(anchors
         .iter()
-        .map(|anchor| {
-            if !commit_ancestry_graph.contains(anchor) {
-                return HashSet::new();
-            }
-            let anchor_history = commit_ancestry_graph.ancestors_including(anchor);
-            target_history
-                .difference(&anchor_history)
-                .cloned()
-                .collect()
-        })
+        .map(|anchor| commit_ancestry_graph.commits_between(anchor, target))
+        .collect())
+}
+
+/// Read the commits that one or more `start..tip` intervals contain through one graph.
+pub(crate) fn commits_in_intervals(
+    repository_root: &Path,
+    intervals: &[(&GitObjectId, &GitObjectId)],
+) -> Result<HashSet<GitObjectId>, GitError> {
+    if intervals.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let tips = intervals
+        .iter()
+        .flat_map(|&interval| <[_; 2]>::from(interval))
+        .collect::<Vec<_>>();
+    let commit_ancestry_graph = tip_ancestry_graph(repository_root, &tips)?;
+    Ok(intervals
+        .iter()
+        .flat_map(|&(start, tip)| commit_ancestry_graph.commits_between(start, tip))
         .collect())
 }
 
