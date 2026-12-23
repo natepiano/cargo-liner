@@ -28,7 +28,6 @@ use crate::commit_ancestry::Ancestry;
 use crate::constants::PROOF_SOURCE_BYTES;
 use crate::constants::RAW_BLOB_BYTES;
 use crate::constants::TREE_BYTES;
-use crate::declaration_reading::refill;
 use crate::declarations;
 use crate::declarations::DeclarationOwner;
 use crate::declarations::DeclaredFile;
@@ -530,9 +529,6 @@ impl<'a> FindingSource<'a> {
             NamingSearch::DeclarationProof => SearchFiles::Rust,
             NamingSearch::Footprint(files) => files,
         };
-        if matches!(search, NamingSearch::DeclarationProof) {
-            refill::search(commit, name);
-        }
         tip_reads::name(commit, name, files);
         if matches!(search, NamingSearch::DeclarationProof)
             && !name.is_empty()
@@ -1302,7 +1298,6 @@ impl<'a> FindingSource<'a> {
             self.ancestors.insert(key, answer);
             answer
         };
-        refill::ancestor(base, tip, answer);
         tip_reads::ancestor(base, tip, answer);
         Ok(answer)
     }

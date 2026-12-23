@@ -15,7 +15,6 @@ mod maintenance;
 mod merge;
 mod proof_rows;
 mod publication;
-mod quiet;
 mod reads;
 mod recheck;
 mod store;

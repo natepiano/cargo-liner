@@ -1,6 +1,5 @@
 //! Read the item renames that findings name, and the endpoints of each built rename.
 
-use super::refill;
 use crate::constants::ITEM_HEAD_KEYWORDS;
 use crate::declaration_source::DeclarationFile;
 use crate::declaration_source::DeclarationSource;
@@ -193,7 +192,6 @@ fn judged_commit<'a>(
     source: &mut FindingSource<'_>,
 ) -> Result<JudgedCommit, FindingSourceFailure> {
     for commit in judging {
-        refill::revision(commit);
         if let CommitResolution::Resolved(resolved) = source.resolve_commit(commit)? {
             return Ok(JudgedCommit::Resolved(resolved.clone()));
         }

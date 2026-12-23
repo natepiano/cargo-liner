@@ -23,7 +23,6 @@ use super::candidates::Candidates;
 use super::fold::Member;
 use super::proof_rows;
 use super::proof_rows::ProofRows;
-use super::quiet::FollowInputs;
 use super::recheck;
 use super::test_files;
 use super::yield_couplings;
@@ -120,7 +119,6 @@ enum Request {
     BulkRelease(Release),
     TicketRefuse(Person),
     Withdrawal,
-    QuietFollow(FollowInputs),
     Fold {
         id: Option<String>,
     },
@@ -454,7 +452,6 @@ fn read_inputs(
             request.release()?.read(&tx, repo, true)?
         },
         ("checkpoint", Request::Withdrawal) => finding::withdrawal_plan(&tx, repo)?,
-        ("checkpoint", Request::QuietFollow(inputs)) => inputs.read(&tx, repo)?,
         ("checkpoint", Request::Fold { id }) => test_files::fold(&tx, repo, id.as_deref())?,
         ("checkpoint", Request::Unfold) => test_files::unfold(&tx)?,
         (
