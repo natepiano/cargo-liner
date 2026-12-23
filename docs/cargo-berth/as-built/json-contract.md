@@ -574,7 +574,11 @@ worktree (`AlertRouting` in `src/alert.rs`). A `PostToolUse` drift's `payload.al
 carries only alerts whose reservation the invoking worktree holds; `TargetUncovered` counts as
 held when any of its `waiting_reservations` is. A `SessionStart` board states, among its notice
 blocks, those alerts and also alerts no live worktree holds (every holder is `unavailable`,
-`orphan_candidate`, `orphaned` or `unknown`); after its notice blocks it states an
+`orphan_candidate`, `orphaned` or `unknown`). It routes each outstanding incursion the same way,
+by the reservation that entered the paths (`AlertRouting::incursion_statement`): the worktree that
+holds that reservation gets `STOP` and the resolve commands, a session elsewhere gets nothing while
+that worktree is live, and when no live worktree holds it each opening session gets a notice without
+`STOP`. After its notice blocks it states an
 overview of the integration-order sections. A `board --json` response read by hand
 states only its notice blocks: `payload` carries the complete board, so the
 presentation repeats none of it. The board's `payload.data.alerts.entries[]` stays unfiltered. A

@@ -24,6 +24,7 @@ use super::answers::ReleasedOverlapAnswerCount;
 use super::error::BoardError;
 use super::overview;
 use crate::alert::AlertRouting;
+use crate::alert::IncursionStatement;
 use crate::answer::OverlapAuthorizationReason;
 use crate::edge::DeferralOrigin;
 use crate::edge::EdgeDeclaration;
@@ -578,18 +579,27 @@ impl BoardModel {
     }
 
     fn actionable_notice_blocks(&self, alert_routing: &AlertRouting) -> Vec<RenderedOutputBlock> {
-        let mut immediate_stop_details = self
-            .outstanding_incursions
-            .entries
-            .iter()
-            .map(alerts::outstanding_incursion_detail)
-            .collect::<Vec<_>>();
+        let mut immediate_stop_details = Vec::new();
+        let mut ownerless_incursion_details = Vec::new();
+        for incursion in &self.outstanding_incursions.entries {
+            let Some(statement) =
+                alert_routing.incursion_statement(incursion.straying_reservation_id())
+            else {
+                continue;
+            };
+            let detail = alerts::outstanding_incursion_detail(incursion, statement);
+            match statement {
+                IncursionStatement::Stop => immediate_stop_details.push(detail),
+                IncursionStatement::OwnerlessNotice => ownerless_incursion_details.push(detail),
+            }
+        }
         let actionable_notice_details = self
             .recovered_bypasses_this_invocation
             .0
             .iter()
             .map(PendingBypassMarkerId::file_name)
             .map(presentation::recovered_bypass_block)
+            .chain(ownerless_incursion_details)
             .chain(
                 self.alerts
                     .entries
