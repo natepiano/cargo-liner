@@ -122,7 +122,10 @@ struct ObservedDriftExecution {
 pub(crate) enum ForeignHeldFiles {
     /// The hook could not establish which paths other units protect.
     Unavailable,
-    /// The hook checked the paths. An empty list means no foreign protection.
+    /// No reservation of another unit names a dirty path.
+    Unclaimed,
+    /// The hook compared the paths with the work of other units. An empty list means that this
+    /// worktree already contains that work.
     Checked(Vec<ReservationScopePath>),
 }
 
@@ -388,7 +391,7 @@ fn failed_preflight(
             .symlink_metadata()
             .is_err_and(|error| error.kind() == ErrorKind::NotFound)
     {
-        *foreign_held_files = ForeignHeldFiles::Checked(Vec::new());
+        *foreign_held_files = ForeignHeldFiles::Unclaimed;
     }
     discard_failed_bash_observation(invocation_directory);
     error.into_output(CommandVerb::Drift)
@@ -427,7 +430,7 @@ fn check_bash_files(
     };
     let reservations = snapshot.reservations();
     if paths.is_empty() || reservations.iter().next().is_none() {
-        return ForeignHeldFiles::Checked(Vec::new());
+        return ForeignHeldFiles::Unclaimed;
     }
     let Ok(path_case) = PathCase::read(repository.context().common_git_directory()) else {
         return ForeignHeldFiles::Unavailable;
@@ -440,7 +443,7 @@ fn check_bash_files(
         return ForeignHeldFiles::Unavailable;
     }
     if !reservations.has_foreign_drift_overlap(&dirty, *authorization, path_case) {
-        return ForeignHeldFiles::Checked(Vec::new());
+        return ForeignHeldFiles::Unclaimed;
     }
     let containment = match scope {
         ProtectionScope::DirtyFiles => ActingHeadContainment::observe_for_dirty_files(
