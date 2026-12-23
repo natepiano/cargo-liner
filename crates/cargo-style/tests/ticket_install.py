@@ -13,6 +13,8 @@ from types import SimpleNamespace
 from typing import cast
 from unittest.mock import Mock, patch
 
+TICKET_PROTOCOL = 3
+
 
 def install(repo: Path, root: Path, binary: Path, library: Path) -> Path:
     home = root / "cargo"
@@ -25,15 +27,27 @@ def install(repo: Path, root: Path, binary: Path, library: Path) -> Path:
     _ = cargo.write_text("""#!/bin/bash
 set -eu
 mkdir -p "$CARGO_TARGET_DIR/release"
+stage_artifact() {
+    ln "$1" "$CARGO_TARGET_DIR/release/$2" 2>/dev/null || cp "$1" "$CARGO_TARGET_DIR/release/$2"
+}
 case "$*" in
-    *src/ticket/extension/Cargo.toml*) cp "$LIBRARY" "$CARGO_TARGET_DIR/release/" ;;
-    *"-p cargo-style"*) cp "$BINARY" "$CARGO_TARGET_DIR/release/cargo-style" ;;
+    *src/ticket/extension/Cargo.toml*)
+        if [[ $FAIL == staged ]]; then
+            printf '%s' "$BUILD_ID" > "$CARGO_TARGET_DIR/release/${LIBRARY##*/}"
+        else
+            stage_artifact "$LIBRARY" "${LIBRARY##*/}"
+        fi ;;
+    *"-p cargo-style"*) stage_artifact "$BINARY" cargo-style ;;
     *) exit 2 ;;
 esac
 """)
     cargo.chmod(0o755)
     move = tools / "mv"
     _ = move.write_text("""#!/bin/bash
+if [[ $FAIL == staged ]]; then
+    echo 'Unexpected publication' >&2
+    exit 1
+fi
 if [[ $FAIL == yes && ${@: -2:1} == */cargo-style ]]; then
     echo 'Injected publication failure' >&2
     exit 1
@@ -56,7 +70,7 @@ fi
     assert original_move is not None
     env = dict(os.environ, CARGO_HOME=str(home), PATH=f"{tools}:{directory}:{os.environ['PATH']}",
                BINARY=str(binary), LIBRARY=str(library), OTHER_LIBRARY=str(other_library),
-               MOVE=original_move)
+               MOVE=original_move, BUILD_ID=build.decode())
     command = ["bash", repo / "scripts/install-cargo-style.sh", repo]
     program = directory / "cargo-style"
     extension = directory / library.name
@@ -65,31 +79,38 @@ fi
             _ = program.write_bytes(b"previous binary")
             _ = extension.write_bytes(b"previous extension")
         for fault, cause in (
+            ("staged", b"sqlite3.OperationalError"),
             ("yes", b"Injected publication failure"),
             ("missing", f"Missing ticket library {extension}".encode()),
             ("mismatch", f"{extension} does not contain the build ID of {program}".encode()),
         ):
             failed = subprocess.run(command, env=dict(env, FAIL=fault), capture_output=True)
             assert failed.returncode and cause in failed.stderr, failed
+            assert b"Unexpected publication" not in failed.stderr, failed
             if previous:
                 assert program.read_bytes() == b"previous binary"
                 assert extension.read_bytes() == b"previous extension"
             else:
                 assert not list(directory.iterdir())
     _ = subprocess.run(command, env=dict(env, FAIL="no"), check=True)
-    assert subprocess.check_output([program, "ticket", "--protocol"]).strip() == b"2"
+    assert subprocess.check_output([program, "ticket", "--protocol"]).strip() == str(TICKET_PROTOCOL).encode()
     return extension
 
 
 def compare(database: Path, extension: Path, request: dict[str, object]) -> None:
     checkout = Path(os.environ.get("STYLE_PARITY_CHECKOUT", Path.home() / ".claude"))
     sys.path.insert(0, str(checkout))
-    from scripts.style import style_config, style_ledger, style_reader
+    from scripts.style import rules, style_config, style_ledger, style_reader
 
     pin = database.parent / "rule"
     _ = pin.write_bytes(b"")
     pins = cast(list[dict[str, str]], request["pins"])
-    definition = SimpleNamespace(path=pin, blob=pins[0]["blob"])
+    catalog = rules.Catalog([{
+        "rule_id": pins[0]["rule"], "name": "rule", "path": str(pin), "blob": pins[0]["blob"],
+        "origin": "local", "member": None, "tier": "D", "family": "names", "input_scope": "file",
+        "classified": True, "uncovered": None, "approval": False, "mode_propose": False,
+        "metadata": {"fields": {}, "pre_filter": ""}, "body_identity": "", "judgment_identity": "",
+    }])
     request.update(kind="read", proposal="", finding_ids="[]", decisions=[])
     tables = ("ticket_counter", "tickets", "ticket_batch_owners", "ticket_proposals",
               "rule_texts", "held_findings", "ledger_revision")
@@ -107,22 +128,26 @@ def compare(database: Path, extension: Path, request: dict[str, object]) -> None
 
             vars(ledger).update(_connection=db, _publishing_selection=True, _ticket_source=source_kind,
                                 _ticket_writer=None, git_operation=Mock(return_value=nullcontext()), unit_row=unit_row,
-                                _load_rules=dict, _component_rule=Mock(return_value=definition))
+                                _load_rules=Mock(return_value=catalog))
             adapter = hasattr(style_config, "ticket_source")
             if adapter:
                 assert style_config.ticket_source() == source_kind
-            if source == "rust" and adapter and int(style_reader.TICKET_PROTOCOL) == 1:
+            if source == "rust" and adapter:
+                current = int(style_reader.TICKET_PROTOCOL)
+                older = min(current, TICKET_PROTOCOL - 1)
                 # An older adapter must refuse the library before it tries a migration.
-                with patch.object(style_reader.TicketWriter, "_execute", side_effect=AssertionError("unexpected write")):
+                with (patch.object(style_reader, "TICKET_PROTOCOL", older),
+                      patch.object(style_reader.TicketWriter, "_execute", side_effect=AssertionError("unexpected write"))):
                     try:
                         _ = style_reader.TicketWriter(db, migrate=True)
                     except style_reader.ReaderError as error:
-                        assert "does not support ticket protocol 1" in str(error), error
+                        assert str(error).endswith(f"does not support ticket protocol {older}"), error
                         print(error)
                     else:
-                        raise AssertionError("protocol 1 accepted protocol 2")
+                        raise AssertionError(f"protocol {older} accepted protocol {TICKET_PROTOCOL}")
                 assert db.total_changes == 0
-                adapter = False
+                # The checkout can still use the older number until its own commit is on main.
+                adapter = current == TICKET_PROTOCOL
             if source == "rust" and not adapter:
                 db.enable_load_extension(True)
                 try:

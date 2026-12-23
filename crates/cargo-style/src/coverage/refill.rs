@@ -60,8 +60,9 @@ fn count_plan(db: &Connection, request: &str) -> Result<Value, WriteError> {
 pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     match action {
         "lookup-lint" => {
-            let (catalog, store, cells): (String, String, Vec<LintCell>) = serde_json::from_str(request)?;
-            lint_misses(db, &catalog, &store, cells)
+            let (catalog, store, version, cells): (String, String, u64, Vec<LintCell>) =
+                serde_json::from_str(request)?;
+            lint_misses(db, &catalog, &store, version, cells)
         },
         "lookup-versions" => Ok(json!(versions(db)?)),
         "lookup-counts" => count_plan(db, request),
@@ -115,7 +116,7 @@ pub(super) struct Publication {
     pub(super) edges:    Vec<[String; 3]>,
 }
 
-fn publish(db: &Connection, publication: Publication) -> Result<(), WriteError> {
+fn publish(db: &Connection, publication: &Publication) -> Result<(), WriteError> {
     if versions(db)? != publication.versions {
         return Ok(());
     }
@@ -125,7 +126,7 @@ fn publish(db: &Connection, publication: Publication) -> Result<(), WriteError> 
 pub(super) fn replace(
     db: &Connection,
     table: &str,
-    publication: Publication,
+    publication: &Publication,
 ) -> Result<(), WriteError> {
     let columns = match table {
         "refill_cells" => &[
@@ -215,6 +216,14 @@ pub(super) fn replace(
             params_from_iter(&values),
         )?;
     }
+    replace_dependencies(db, table, key, publication)
+}
+fn replace_dependencies(
+    db: &Connection,
+    table: &str,
+    key: &SqlValue,
+    publication: &Publication,
+) -> Result<(), WriteError> {
     let mut query = db.prepare(
         "SELECT source_kind,source_key,source_identity FROM refill_dependencies
         WHERE consumer_table=? AND consumer_key=?",
@@ -260,7 +269,7 @@ struct Domain {
     used:      HashSet<[String; 2]>,
 }
 
-fn finish(db: &Connection, domain: Domain) -> Result<(), WriteError> {
+fn finish(db: &Connection, domain: &Domain) -> Result<(), WriteError> {
     let mut query = db.prepare(
         "SELECT consumer_key,rule,path FROM refill_cells WHERE catalog=? AND view=?
         AND (? IS NULL OR crate=?)",
@@ -289,32 +298,74 @@ fn finish(db: &Connection, domain: Domain) -> Result<(), WriteError> {
 }
 
 #[derive(Deserialize)]
+struct Cell {
+    rule:   String,
+    path:   String,
+    tier:   String,
+    family: Value,
+    #[serde(rename = "crate")]
+    owner:  String,
+    state:  String,
+}
+
+impl Cell {
+    fn values(self) -> BTreeMap<String, Value> {
+        BTreeMap::from([
+            ("rule".into(), Value::String(self.rule)),
+            ("path".into(), Value::String(self.path)),
+            ("tier".into(), Value::String(self.tier)),
+            ("family".into(), self.family),
+            ("crate".into(), Value::String(self.owner)),
+            ("state".into(), Value::String(self.state)),
+        ])
+    }
+}
+
+#[derive(Deserialize)]
 struct LockedCell {
-    scope: String,
-    blob: Value,
-    pin: String,
+    scope:    String,
+    blob:     Value,
+    pin:      String,
     judgment: String,
-    cell:    BTreeMap<String, Value>,
-    ids:     Vec<i64>,
-    verdict: String,
+    cell:     Cell,
+    ids:      Vec<i64>,
+    verdict:  String,
 }
 
 impl LockedCell {
-    fn publish(self, db: &Connection, catalog: &str, tip: &str, store: &str) -> Result<(), WriteError> {
-        let mut values = self.cell;
+    fn publish(
+        self,
+        db: &Connection,
+        catalog: &str,
+        tip: &str,
+        store: &str,
+        version: u64,
+    ) -> Result<(), WriteError> {
+        let cell = self.cell;
         let key = facts::python_ascii_json(&serde_json::to_string(&(
-            catalog,
-            &values["rule"],
-            &values["path"],
-            "synced",
+            catalog, &cell.rule, &cell.path, "synced",
         ))?)?;
         // Cells without judgments have no other inputs. History needs a separate proof.
         let identity = if self.ids.is_empty() {
-            identity(json!([store, values["rule"], self.pin, self.judgment, values["tier"],
-                values["family"], self.scope, values["path"], values["crate"], self.blob]))?
+            identity(
+                version,
+                json!([
+                    store,
+                    cell.rule,
+                    self.pin,
+                    self.judgment,
+                    cell.tier,
+                    cell.family,
+                    self.scope,
+                    cell.path,
+                    cell.owner,
+                    self.blob
+                ]),
+            )?
         } else {
             format!("locked:{tip}")
         };
+        let mut values = cell.values();
         values.insert("consumer_key".into(), json!(key));
         values.insert("catalog".into(), json!(catalog));
         values.insert("view".into(), json!("synced"));
@@ -331,7 +382,7 @@ impl LockedCell {
         replace(
             db,
             "refill_cells",
-            Publication {
+            &Publication {
                 versions: Vec::new(),
                 values,
                 edges,
@@ -340,28 +391,37 @@ impl LockedCell {
     }
 }
 
+type LintMisses = Vec<BTreeMap<String, Value>>;
 pub(super) fn write(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     match action {
         "save-lint" => {
-            let (observed, misses): (Vec<(String, i64)>, Vec<BTreeMap<String, Value>>) =
+            let (observed, misses): (Vec<(String, i64)>, LintMisses) =
                 serde_json::from_str(request)?;
             if versions(db)? == observed {
                 for mut values in misses {
-                    let tool = values.remove("tool").ok_or_else(|| WriteError::Refused("missing lint tool".into()))?;
+                    let tool = values
+                        .remove("tool")
+                        .ok_or_else(|| WriteError::Refused("missing lint tool".into()))?;
                     let tool = serde_json::from_value::<String>(tool)?;
-                    replace(db, "refill_cells", Publication {
-                        versions: Vec::new(), values,
-                        edges: vec![["lint_tool".into(), tool, String::new()]],
-                    })?;
+                    replace(
+                        db,
+                        "refill_cells",
+                        &Publication {
+                            versions: Vec::new(),
+                            values,
+                            edges: vec![["lint_tool".into(), tool, String::new()]],
+                        },
+                    )?;
                 }
             }
         },
         "save-history" => {
-            let (store, tip, ancestors, catalog, cells): (
+            let (store, tip, ancestors, catalog, version, cells): (
                 String,
                 String,
                 Vec<String>,
                 String,
+                u64,
                 Vec<LockedCell>,
             ) = serde_json::from_str(request)?;
             let mut insert = db.prepare(
@@ -373,32 +433,22 @@ pub(super) fn write(db: &Connection, action: &str, request: &str) -> Result<Valu
                 insert.execute([&store, &commit, &tip])?;
             }
             for cell in cells {
-                cell.publish(db, &catalog, &tip, &store)?;
+                cell.publish(db, &catalog, &tip, &store, version)?;
             }
         },
         "save-cell" => {
             let [publication]: [Publication; 1] = serde_json::from_str(request)?;
-            publish(db, publication)?;
+            publish(db, &publication)?;
         },
         "save-domain" => {
             let [domain]: [Domain; 1] = serde_json::from_str(request)?;
-            finish(db, domain)?;
+            finish(db, &domain)?;
         },
         "save-versions" => {
             db.execute(
                 "UPDATE refill_tables SET applied_version=version WHERE applied_version<>version",
                 [],
             )?;
-        },
-        "save-ancestor" | "save-removal" => {
-            let values: [String; 3] = serde_json::from_str(request)?;
-            let sql = if action == "save-ancestor" {
-                "INSERT INTO refill_cell_ancestors VALUES (?,?,?)
-                 ON CONFLICT(object_store,judgment_commit) DO UPDATE SET witness=excluded.witness"
-            } else {
-                "DELETE FROM refill_cell_ancestors WHERE object_store=? AND judgment_commit=? AND witness=?"
-            };
-            db.execute(sql, values)?;
         },
         "save-counts" => {
             let (store, counts): (String, Vec<(String, i64)>) = serde_json::from_str(request)?;
@@ -429,8 +479,8 @@ pub(super) fn write(db: &Connection, action: &str, request: &str) -> Result<Valu
 }
 
 // Match cell_identity and JUDGMENT_READER_VERSION in refill_cells.py.
-fn identity(inputs: Value) -> Result<String, WriteError> {
-    let encoded = facts::python_ascii_json(&serde_json::to_string(&(2, inputs))?)?;
+fn identity(version: u64, inputs: Value) -> Result<String, WriteError> {
+    let encoded = facts::python_ascii_json(&serde_json::to_string(&(version, inputs))?)?;
     let mut digest = String::with_capacity(64);
     for byte in Sha256::digest(encoded.as_bytes()) {
         write!(digest, "{byte:02x}").map_err(|error| WriteError::Refused(error.to_string()))?;
@@ -440,30 +490,49 @@ fn identity(inputs: Value) -> Result<String, WriteError> {
 
 #[derive(Deserialize)]
 struct LintCell {
-    tool: String,
-    run: Value,
-    pin: String,
+    tool:     String,
+    run:      Value,
+    pin:      String,
     judgment: String,
-    blob: Value,
-    cell: BTreeMap<String, Value>,
+    blob:     Value,
+    cell:     Cell,
 }
 
-fn lint_misses(db: &Connection, catalog: &str, store: &str, cells: Vec<LintCell>) -> Result<Value, WriteError> {
+fn lint_misses(
+    db: &Connection,
+    catalog: &str,
+    store: &str,
+    version: u64,
+    cells: Vec<LintCell>,
+) -> Result<Value, WriteError> {
     let mut lookup = db.prepare(
         "SELECT 1 FROM refill_cells WHERE consumer_key=? AND input_identity=? AND dirty_version=0
-         AND objects='[]' AND tip_reads='' AND state=? AND verdict=''"
+         AND objects='[]' AND tip_reads='' AND state=? AND verdict=''",
     )?;
     let mut misses = Vec::new();
     for entry in cells {
-        let mut values = entry.cell;
+        let cell = entry.cell;
         let key = facts::python_ascii_json(&serde_json::to_string(&(
-            catalog, &values["rule"], &values["path"], "synced",
+            catalog, &cell.rule, &cell.path, "synced",
         ))?)?;
-        let digest = identity(json!([entry.tool, entry.run, values["state"], entry.pin,
-            entry.judgment, store, entry.blob, values["crate"], values["family"]]))?;
-        if lookup.exists(params![key, digest, values["state"].as_str()])? {
+        let digest = identity(
+            version,
+            json!([
+                entry.tool,
+                entry.run,
+                cell.state,
+                entry.pin,
+                entry.judgment,
+                store,
+                entry.blob,
+                cell.owner,
+                cell.family
+            ]),
+        )?;
+        if lookup.exists(params![key, digest, cell.state.as_str()])? {
             continue;
         }
+        let mut values = cell.values();
         values.insert("tool".into(), json!(entry.tool));
         values.insert("consumer_key".into(), json!(key));
         values.insert("catalog".into(), json!(catalog));

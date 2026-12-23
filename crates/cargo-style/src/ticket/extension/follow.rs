@@ -34,100 +34,15 @@ pub(super) fn decide(db: &Connection, action: &str, request: &str) -> Result<Val
             }
             Ok(json!(active))
         },
-        "decide-follow-proof" => {
-            let (tip, claims, proof, anchors): (String, Vec<Value>, String, Value) =
-                serde_json::from_str(request)?;
-            let reading: Value = serde_json::from_str(&proof)?;
-            let outcomes = reading["fields"]["outcomes"]["tuple"]
-                .as_array()
-                .ok_or_else(|| Refused("missing follow outcomes".into()))?;
-            if reading["fields"]["tip"] != tip
-                || claims.iter().map(|c| &c["finding_id"]).ne(outcomes
-                    .iter()
-                    .map(|o| &o["fields"]["finding"]["fields"]["finding_id"]))
-            {
-                return Ok(
-                    json!({"stale":"the ledger read different follow candidates or a different tip"}),
-                );
-            }
-            let mut issues = Vec::new();
-            for (claim, outcome) in claims.iter().zip(outcomes) {
-                let id = claim["finding_id"]
-                    .as_str()
-                    .ok_or_else(|| Refused("missing finding id".into()))?;
-                let fields = &outcome["fields"];
-                let removed_file = fields["declaration"].is_string();
-                let stale = || json!({"stale":format!("the follow proof for {id} changed")});
-                if !matches_claim(claim, outcome)? {
-                    return Ok(stale());
-                }
-                if !removed_file {
-                    if claim["anchor"]["status"] != "anchored" {
-                        return Ok(
-                            json!({"stale":"the follow outcome has no proved source anchor"}),
-                        );
-                    }
-                    if !same_anchor(&claim["anchor"], &anchors[id]) {
-                        return Ok(stale());
-                    }
-                }
-                let state = &fields["finding"]["fields"]["state"];
-                if state["type"] == "scripts.style.style_ledger.Filed"
-                    && outcome["type"] != "scripts.style.style_ledger.DeclarationRenamed"
-                {
-                    issues.push(&state["fields"]["proposal"]["path"]);
-                }
-            }
-            Ok(json!({"issues":issues}))
-        },
-        "decide-follow-effects" => {
-            let (proof, anchors): (String, BTreeMap<String, String>) =
-                serde_json::from_str(request)?;
-            let reading: Value = serde_json::from_str(&proof)?;
-            let outcomes = reading["tuple"]
-                .as_array()
-                .ok_or_else(|| Refused("missing follow outcomes".into()))?;
-            let mut changes = Vec::new();
-            for (index, outcome) in outcomes.iter().enumerate() {
-                let fields = &outcome["fields"];
-                let finding = &fields["finding"]["fields"];
-                let id = finding["finding_id"]
-                    .as_str()
-                    .ok_or_else(|| Refused("missing finding id".into()))?;
-                let relocation = |target: &Value| {
-                    json!({"identity":id,"path":target["path"],"line":target["line"],
-                           "from_path":finding["path"],"from_line":finding["line"],
-                           "from_commit":anchors.get(id).map_or("", String::as_str)})
-                };
-                let change = match outcome["type"].as_str() {
-                    Some("scripts.style.style_ledger.DeclarationMoved") => {
-                        Change::Move(relocation(fields))
-                    },
-                    Some("scripts.style.style_ledger.DeclarationRenamed") => {
-                        Change::Rename(relocation(fields))
-                    },
-                    Some("scripts.style.style_ledger.DeclarationRemoved") => {
-                        Change::Remove(id.to_owned())
-                    },
-                    Some("scripts.style.style_ledger.FindingSite")
-                        if fields["evidence"]["type"]
-                            == "scripts.style.finding_sites.UnchangedSite" =>
-                    {
-                        Change::Follow(relocation(&fields["evidence"]["fields"]))
-                    },
-                    _ => continue,
-                };
-                changes.push((index, change));
-            }
-            Ok(follow_effects::effects(db, changes)?)
-        },
+        "decide-follow-proof" => check_proof(request),
+        "decide-follow-effects" => follow_effects(db, request),
         "decide-follow-candidates" => {
             let [claims]: [Vec<Value>; 1] = serde_json::from_str(request)?;
             let mut mutations = Vec::new();
             for (index, claim) in claims.iter().enumerate() {
                 match claim["declaration"]["status"].as_str() {
                     Some("declaration_moved" | "declaration_removed" | "declaration_renamed") => {
-                        mutations.push(index)
+                        mutations.push(index);
                     },
                     Some("finding_site") => {
                         if claim["site_evidence"]["status"] == "unchanged" {
@@ -227,10 +142,10 @@ fn matches_claim(claim: &Value, outcome: &Value) -> Result<bool, WriteError> {
 
 #[derive(serde::Deserialize)]
 struct CachedView {
-    id: String,
-    key: String,
+    id:          String,
+    key:         String,
     fingerprint: String,
-    presence: Vec<bool>,
+    presence:    Vec<bool>,
 }
 
 fn cache(db: &Connection, request: &str) -> Result<Value, WriteError> {
@@ -267,11 +182,11 @@ fn cache(db: &Connection, request: &str) -> Result<Value, WriteError> {
 
 #[derive(serde::Deserialize)]
 struct Reuse {
-    id: String,
+    id:        String,
     available: bool,
     approvals: Vec<[bool; 2]>,
-    witness: bool,
-    inputs: [Value; 2],
+    witness:   bool,
+    inputs:    [Value; 2],
 }
 
 fn reuse(request: &str) -> Result<Value, WriteError> {
@@ -312,4 +227,85 @@ fn publication(db: &Connection, request: &str) -> Result<Value, WriteError> {
         rows.insert(id.to_owned(), edges);
     }
     Ok(Value::Object(rows))
+}
+
+fn check_proof(request: &str) -> Result<Value, WriteError> {
+    let (tip, claims, proof, anchors): (String, Vec<Value>, String, Value) =
+        serde_json::from_str(request)?;
+    let reading: Value = serde_json::from_str(&proof)?;
+    let outcomes = reading["fields"]["outcomes"]["tuple"]
+        .as_array()
+        .ok_or_else(|| Refused("missing follow outcomes".into()))?;
+    if reading["fields"]["tip"] != tip
+        || claims.iter().map(|c| &c["finding_id"]).ne(outcomes
+            .iter()
+            .map(|o| &o["fields"]["finding"]["fields"]["finding_id"]))
+    {
+        return Ok(
+            json!({"stale":"the ledger read different follow candidates or a different tip"}),
+        );
+    }
+    let mut issues = Vec::new();
+    for (claim, outcome) in claims.iter().zip(outcomes) {
+        let id = claim["finding_id"]
+            .as_str()
+            .ok_or_else(|| Refused("missing finding id".into()))?;
+        let fields = &outcome["fields"];
+        let removed_file = fields["declaration"].is_string();
+        let outdated = || json!({"stale":format!("the follow proof for {id} changed")});
+        if !matches_claim(claim, outcome)? {
+            return Ok(outdated());
+        }
+        if !removed_file {
+            if claim["anchor"]["status"] != "anchored" {
+                return Ok(json!({"stale":"the follow outcome has no proved source anchor"}));
+            }
+            if !same_anchor(&claim["anchor"], &anchors[id]) {
+                return Ok(outdated());
+            }
+        }
+        let state = &fields["finding"]["fields"]["state"];
+        if state["type"] == "scripts.style.style_ledger.Filed"
+            && outcome["type"] != "scripts.style.style_ledger.DeclarationRenamed"
+        {
+            issues.push(&state["fields"]["proposal"]["path"]);
+        }
+    }
+    Ok(json!({"issues":issues}))
+}
+
+fn follow_effects(db: &Connection, request: &str) -> Result<Value, WriteError> {
+    let (proof, anchors): (String, BTreeMap<String, String>) = serde_json::from_str(request)?;
+    let reading: Value = serde_json::from_str(&proof)?;
+    let outcomes = reading["tuple"]
+        .as_array()
+        .ok_or_else(|| Refused("missing follow outcomes".into()))?;
+    let mut changes = Vec::new();
+    for (index, outcome) in outcomes.iter().enumerate() {
+        let fields = &outcome["fields"];
+        let finding = &fields["finding"]["fields"];
+        let id = finding["finding_id"]
+            .as_str()
+            .ok_or_else(|| Refused("missing finding id".into()))?;
+        let relocation = |target: &Value| {
+            json!({"identity":id,"path":target["path"],"line":target["line"],
+                           "from_path":finding["path"],"from_line":finding["line"],
+                           "from_commit":anchors.get(id).map_or("", String::as_str)})
+        };
+        let change = match outcome["type"].as_str() {
+            Some("scripts.style.style_ledger.DeclarationMoved") => Change::Move(relocation(fields)),
+            Some("scripts.style.style_ledger.DeclarationRenamed") => {
+                Change::Rename(relocation(fields))
+            },
+            Some("scripts.style.style_ledger.DeclarationRemoved") => Change::Remove(id.to_owned()),
+            Some("scripts.style.style_ledger.FindingSite")
+                if fields["evidence"]["type"] == "scripts.style.finding_sites.UnchangedSite" =>
+            {
+                Change::Follow(relocation(&fields["evidence"]["fields"]))
+            },
+            _ => continue,
+        };
+        changes.push((index, change));
+    }
+    Ok(follow_effects::effects(db, changes)?)
 }

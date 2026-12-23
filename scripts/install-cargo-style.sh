@@ -98,29 +98,54 @@ for file in cargo-style "$extension"; do
     fi
 done
 
+check_pair() {
+    local program=$1 library=$2 ticket_identity build
+    if ! identity=$("$program" ticket --protocol --version); then
+        printf 'Cannot read the ticket protocol and build ID from %s\n' "$program" >&2
+        exit 1
+    fi
+    ticket_identity='^([1-9][0-9]*) ([0-9a-fA-F]{64})$'
+    if [[ ! $identity =~ $ticket_identity ]]; then
+        printf '%s returned an invalid ticket protocol or build ID\n' "$program" >&2
+        exit 1
+    fi
+    build=${BASH_REMATCH[2]}
+    if [[ ! -f $library ]]; then
+        printf 'Missing ticket library %s\n' "$library" >&2
+        exit 1
+    fi
+    if ! LC_ALL=C grep -aqF -- "$build" "$library"; then
+        printf '%s does not contain the build ID of %s\n' "$library" "$program" >&2
+        exit 1
+    fi
+}
+
+check_pair "$publication_directory/cargo-style" "$publication_directory/$extension"
+launcher=$HOME/.claude/scripts/lib/py
+if [[ ! -x $launcher ]]; then
+    launcher=python3
+fi
+"$launcher" - "$publication_directory/$extension" "$identity" <<'PYTHON'
+import sqlite3
+import sys
+
+library, expected = sys.argv[1:]
+db = sqlite3.connect(":memory:")
+db.enable_load_extension(True)
+try:
+    db.load_extension(library, entrypoint="sqlite3_styleticket_init")
+finally:
+    db.enable_load_extension(False)
+protocol, build = db.execute("SELECT style_ticket_protocol(), style_ticket_protocol('version')").fetchone()
+if f"{protocol} {build}" != expected:
+    sys.exit(f"{library} returned {protocol} {build}, expected {expected}")
+PYTHON
+
 publication=Started
 mv -f -- "$publication_directory/$extension" "$binary_directory/$extension"
 mv -f -- "$publication_directory/cargo-style" "$binary_path"
 
-if ! identity=$("$binary_path" ticket --protocol --version 2>/dev/null); then
-    printf 'Cannot read the ticket protocol and build ID from %s\n' "$binary_path" >&2
-    exit 1
-fi
-ticket_identity='^2 ([0-9a-fA-F]{64})$'
-if [[ ! $identity =~ $ticket_identity ]]; then
-    printf '%s returned an invalid ticket protocol or build ID\n' "$binary_path" >&2
-    exit 1
-fi
-build=${BASH_REMATCH[1]}
-library=$binary_directory/$extension
-if [[ ! -f $library ]]; then
-    printf 'Missing ticket library %s\n' "$library" >&2
-    exit 1
-fi
-if ! LC_ALL=C grep -aqF -- "$build" "$library" 2>/dev/null; then
-    printf '%s does not contain the build ID of %s\n' "$library" "$binary_path" >&2
-    exit 1
-fi
+check_pair "$binary_path" "$binary_directory/$extension"
 
 publication=Complete
 printf 'Installed cargo-style from %s\n' "$repository_path"
