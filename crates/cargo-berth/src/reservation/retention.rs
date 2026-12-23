@@ -7,12 +7,19 @@
 
 use std::cell::LazyCell;
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::ops::Deref;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::MutexGuard;
+use std::sync::PoisonError;
 
 use serde::Deserialize;
+use serde::Deserializer;
 use serde::Serialize;
+use serde::Serializer;
 
 use super::absent_holder::HolderIntegration;
 use super::absent_holder::HolderIntegrationRecord;
@@ -36,6 +43,7 @@ use super::partition;
 use super::partition::AuthorizedEditingIdentity;
 use super::partition::DriftBlockingCoverage;
 use super::partition::WidenScopeBinding;
+use super::record::ClaimCaller;
 use super::record::ConflictProtection;
 use super::record::RecordedTarget;
 use super::record::Reservation;
@@ -68,7 +76,6 @@ use crate::ledger::BlockedIncursionPath;
 use crate::ledger::BlockedIncursionPathSet;
 use crate::ledger::CanonicalWorktreeRoot;
 use crate::ledger::CheckpointReservationParts;
-use crate::ledger::ClaimSource;
 use crate::ledger::EditAuthorization;
 use crate::ledger::EnteringWriteProgress;
 use crate::ledger::IncursionCoverageEvidence;
@@ -102,44 +109,101 @@ enum ClaimOwnership {
     Unproved,
 }
 
-struct CallerClaims(HashSet<ReservationId>);
+/// The session of this process, compared with the session of each claim.
+struct CallerClaims(HarnessSessionIdentity);
 
 impl CallerClaims {
-    fn from_events(events: &[JournalEvent]) -> Self {
-        let HarnessSessionIdentity::Available {
-            harness_session_id, ..
-        } = session::current_process_harness_session()
-        else {
-            return Self(HashSet::new());
-        };
-        Self(
-            events
-                .iter()
-                .filter_map(|event| {
-                    let JournalOperation::Claim {
-                        reservation_id,
-                        source,
-                        ..
-                    } = &event.operation
-                    else {
-                        return None;
-                    };
-                    if matches!(source, ClaimSource::Enrolled | ClaimSource::Cover { .. }) {
-                        return None;
-                    }
-                    (event.harness_session() == Some(&harness_session_id))
-                        .then_some(*reservation_id)
-                })
-                .collect(),
-        )
+    fn of_current_process() -> Self { Self(session::current_process_harness_session()) }
+
+    fn ownership(&self, holder: &Reservation) -> ClaimOwnership {
+        match (&self.0, &holder.caller) {
+            (
+                HarnessSessionIdentity::Available {
+                    harness_session_id, ..
+                },
+                ClaimCaller::Session(claimed_by),
+            ) if harness_session_id == claimed_by => ClaimOwnership::Caller,
+            _ => ClaimOwnership::Unproved,
+        }
+    }
+}
+
+/// Which settled history a fold holds.
+#[derive(Clone, Debug, Default)]
+enum HistoryCoverage {
+    /// The fold holds every settled reservation and every incident.
+    #[default]
+    Complete,
+    /// The checkpoint keeps the settled history of some worktrees. Copies of the fold share the
+    /// requests, so the ledger sees a request that a copy makes.
+    Partial(Arc<UnloadedHistory>),
+}
+
+impl PartialEq for HistoryCoverage {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Complete, Self::Complete) => true,
+            (Self::Partial(history), Self::Partial(other)) => Arc::ptr_eq(history, other),
+            (Self::Complete, Self::Partial(_)) | (Self::Partial(_), Self::Complete) => false,
+        }
+    }
+}
+
+impl Eq for HistoryCoverage {}
+
+/// The settled history that a fold does not hold, and what its readers asked for.
+#[derive(Debug)]
+struct UnloadedHistory {
+    settled:   HashMap<ReservationId, WorktreeId>,
+    worktrees: BTreeSet<WorktreeId>,
+    requests:  Mutex<HistoryRequests>,
+}
+
+/// The unloaded history that a reader needs before its answer is correct.
+#[derive(Debug)]
+enum HistoryRequests {
+    Worktrees(BTreeSet<WorktreeId>),
+    Complete,
+}
+
+impl UnloadedHistory {
+    fn requests(&self) -> MutexGuard<'_, HistoryRequests> {
+        self.requests.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn ownership(&self, id: ReservationId) -> ClaimOwnership {
-        if self.0.contains(&id) {
-            ClaimOwnership::Caller
-        } else {
-            ClaimOwnership::Unproved
+    fn request_worktree(&self, worktree: WorktreeId) {
+        if let HistoryRequests::Worktrees(worktrees) = &mut *self.requests() {
+            worktrees.insert(worktree);
         }
+    }
+}
+
+impl HistoryCoverage {
+    /// Request the history of an unloaded reservation. An absent reservation makes no request.
+    fn request_reservation(&self, reservation_id: ReservationId) {
+        if let Self::Partial(history) = self
+            && let Some(worktree) = history.settled.get(&reservation_id)
+        {
+            history.request_worktree(*worktree);
+        }
+    }
+
+    fn request_incidents_of(&self, worktree: WorktreeId) {
+        if let Self::Partial(history) = self
+            && history.worktrees.contains(&worktree)
+        {
+            history.request_worktree(worktree);
+        }
+    }
+
+    fn request_complete(&self) {
+        if let Self::Partial(history) = self {
+            *history.requests() = HistoryRequests::Complete;
+        }
+    }
+
+    fn holds_unloaded(&self, reservation_id: ReservationId) -> bool {
+        matches!(self, Self::Partial(history) if history.settled.contains_key(&reservation_id))
     }
 }
 
@@ -153,7 +217,7 @@ fn is_foreign_file_holder(
             authorization.coordination_run_id,
             authorization.worktree_id,
         )
-        && matches!(claims.ownership(holder.id()), ClaimOwnership::Unproved)
+        && matches!(claims.ownership(holder), ClaimOwnership::Unproved)
 }
 
 /// Overlap answers one [`JournalOperation::Answer`] recorded without acquiring a reservation.
@@ -181,7 +245,12 @@ pub(crate) struct RetainedReservationSet {
 /// The reservation fold without incident facts.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct ReservationFacts {
-    reservations:            Vec<Reservation>,
+    /// A copy of these facts shares each reservation. Replay copies a shared one when it changes.
+    #[serde(
+        serialize_with = "serialize_shared",
+        deserialize_with = "deserialize_shared"
+    )]
+    reservations:            Vec<Arc<Reservation>>,
     /// Answers recorded by `--defer` claims.
     #[serde(default)]
     answer_records:          Vec<AnswerRecord>,
@@ -191,6 +260,9 @@ pub(crate) struct ReservationFacts {
     /// and callers narrow it afterwards through [`Self::with_acting_head_containment`].
     #[serde(skip)]
     acting_head_containment: ForeignProtectionPolicy,
+    /// Never serialized: only a drift replay omits settled history.
+    #[serde(skip)]
+    history_coverage:        HistoryCoverage,
 }
 
 /// The reservation fold with settled reservations omitted.
@@ -634,35 +706,122 @@ impl RetainedReservationSet {
 
     /// Rejoin the parts in the original fold order.
     pub(crate) fn from_checkpoint_parts(parts: CheckpointReservationParts) -> Option<Self> {
-        let (LiveReservationFacts(mut facts), settled, incursion_incidents) = parts.into_parts();
-        if !settled.is_empty() {
-            let count = facts.reservations.len().checked_add(settled.len())?;
-            let mut live = facts.reservations.into_iter();
-            let mut settled = settled.into_iter().peekable();
-            facts.reservations = (0..count)
-                .map(|index| {
-                    if settled
-                        .peek()
-                        .is_some_and(|(position, _)| *position == index)
-                    {
-                        settled.next().map(|(_, reservation)| reservation)
-                    } else {
-                        live.next()
-                    }
-                })
-                .collect::<Option<Vec<_>>>()?;
+        let CheckpointReservationParts {
+            live: LiveReservationFacts(mut facts),
+            settled,
+            mut incidents,
+            unloaded,
+        } = parts;
+        let unloaded_positions = unloaded
+            .iter()
+            .flat_map(|(_, settled)| settled.iter().map(|(_, position)| *position))
+            .collect::<HashSet<_>>();
+        let count = facts
+            .reservations
+            .len()
+            .checked_add(settled.len())?
+            .checked_add(unloaded_positions.len())?;
+        let mut live = facts.reservations.into_iter();
+        let mut settled = settled.into_iter().collect::<BTreeMap<_, _>>();
+        facts.reservations = (0..count)
+            .filter(|position| !unloaded_positions.contains(position))
+            .map(|position| {
+                settled
+                    .remove(&position)
+                    .map(Arc::new)
+                    .or_else(|| live.next())
+            })
+            .collect::<Option<Vec<_>>>()?;
+        if !settled.is_empty() || live.next().is_some() {
+            return None;
         }
+        incidents.sort_by_key(|(position, _)| *position);
         Some(Self {
             facts,
-            incursion_incidents,
+            incursion_incidents: incidents
+                .into_iter()
+                .map(|(_, incident)| incident)
+                .collect(),
         })
+    }
+
+    /// Rejoin the parts, and record each request for history that they leave in the checkpoint.
+    pub(crate) fn partial_from_checkpoint_parts(parts: CheckpointReservationParts) -> Option<Self> {
+        let unloaded = UnloadedHistory {
+            settled:   parts
+                .unloaded
+                .iter()
+                .flat_map(|(worktree, settled)| settled.iter().map(|(id, _)| (*id, *worktree)))
+                .collect(),
+            worktrees: parts
+                .unloaded
+                .iter()
+                .map(|(worktree, _)| *worktree)
+                .collect(),
+            requests:  Mutex::new(HistoryRequests::Worktrees(BTreeSet::new())),
+        };
+        let mut reservations = Self::from_checkpoint_parts(parts)?;
+        reservations.facts.history_coverage = HistoryCoverage::Partial(Arc::new(unloaded));
+        Some(reservations)
+    }
+
+    /// Whether both sets hold the same settled history. A set with less history can give fewer
+    /// facts at the same journal position.
+    pub(crate) fn shares_history_with(&self, other: &Self) -> bool {
+        self.facts.history_coverage == other.facts.history_coverage
+    }
+
+    /// Ask the ledger for the history that holds this reservation, if this set does not hold it.
+    pub(crate) fn request_reservation(&self, reservation_id: ReservationId) {
+        self.facts
+            .history_coverage
+            .request_reservation(reservation_id);
+    }
+
+    /// Ask the ledger for the complete state before it uses the current answer.
+    pub(crate) fn require_complete_history(&self) {
+        self.facts.history_coverage.request_complete();
+    }
+
+    /// Whether a reader asked for history that this set does not hold.
+    pub(crate) fn has_history_request(&self) -> bool {
+        self.needs_complete_history() || !self.requested_worktrees().is_empty()
+    }
+
+    /// Whether only the complete state can supply what a reader asked for.
+    pub(crate) fn needs_complete_history(&self) -> bool {
+        matches!(
+            &self.facts.history_coverage,
+            HistoryCoverage::Partial(history)
+                if matches!(*history.requests(), HistoryRequests::Complete)
+        )
+    }
+
+    /// The worktrees whose settled history a reader asked for.
+    pub(crate) fn requested_worktrees(&self) -> BTreeSet<WorktreeId> {
+        let HistoryCoverage::Partial(history) = &self.facts.history_coverage else {
+            return BTreeSet::new();
+        };
+        match &*history.requests() {
+            HistoryRequests::Worktrees(worktrees) => worktrees.clone(),
+            HistoryRequests::Complete => BTreeSet::new(),
+        }
+    }
+
+    /// Whether the checkpoint holds this reservation as settled and this set does not hold it.
+    ///
+    /// The caller learns that the reservation is released. A reader that needs more must use
+    /// [`Self::reservation`], which requests the history.
+    pub(crate) fn is_unloaded_settled(&self, reservation_id: ReservationId) -> bool {
+        self.facts.history_coverage.holds_unloaded(reservation_id)
     }
 }
 
 impl ReservationFacts {
     /// Keep the reservations that still participate in edit and gate decisions.
     fn into_live(mut self) -> LiveReservationFacts {
-        self.reservations.retain(is_unreleased);
+        self.reservations
+            .retain(|reservation| is_unreleased(reservation));
         LiveReservationFacts(self)
     }
 }
@@ -767,9 +926,8 @@ impl ReservationFacts {
     pub(crate) fn has_failed_foreign_holder_read(
         &self,
         authorization: ResolvedEditAuthorization,
-        events: &[JournalEvent],
     ) -> bool {
-        let claims = LazyCell::new(|| CallerClaims::from_events(events));
+        let claims = LazyCell::new(CallerClaims::of_current_process);
         self.iter().any(|holder| {
             matches!(holder.merge_extent(), MergeExtent::Unavailable { .. })
                 && is_foreign_file_holder(authorization, &claims, holder)
@@ -800,14 +958,13 @@ impl ReservationFacts {
     pub(crate) fn foreign_file_probe(
         &self,
         authorization: ResolvedEditAuthorization,
-        events: &[JournalEvent],
         containment: &ActingHeadContainment,
         path_case: PathCase,
     ) -> Result<DriftCoverageProbe<'_>, ContainmentEvidence> {
         if containment.evidence() == ContainmentEvidence::Incomplete {
             return Err(ContainmentEvidence::Incomplete);
         }
-        let claims = CallerClaims::from_events(events);
+        let claims = CallerClaims::of_current_process();
         let worktree = authorization.worktree_id;
         let foreign_holders = self
             .iter()
@@ -1070,7 +1227,7 @@ impl ReservationFacts {
                 coordination_run_id,
                 reservation_id,
                 worktree_id,
-            } => self.reservations.iter().any(|reservation| {
+            } => self.iter().any(|reservation| {
                 reservation.id == reservation_id
                     && reservation.is_active_for_coordination_run_and_worktree(
                         coordination_run_id,
@@ -1091,7 +1248,7 @@ impl ReservationFacts {
                 coordination_run_id,
                 worktree_id,
                 ..
-            } => self.reservations.iter().any(|reservation| {
+            } => self.iter().any(|reservation| {
                 reservation
                     .is_active_for_coordination_run_and_worktree(coordination_run_id, worktree_id)
             }),
@@ -1138,7 +1295,9 @@ impl ReservationFacts {
     }
 
     /// Iterate over the reservations in these facts. Live facts hold only unreleased reservations.
-    pub(crate) fn iter(&self) -> impl Iterator<Item = &Reservation> { self.reservations.iter() }
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &Reservation> {
+        self.reservations.iter().map(Deref::deref)
+    }
 
     /// Return the only active ordinary reservation in this worktree.
     pub(crate) fn sole_active_phase(&self, worktree_id: WorktreeId) -> Option<&Reservation> {
@@ -1163,10 +1322,16 @@ impl ReservationFacts {
         &self,
         reservation_id: ReservationId,
     ) -> Result<&Reservation, ReservationReplayError> {
-        self.reservations
-            .iter()
+        self.iter()
             .find(|reservation| reservation.id == reservation_id)
-            .ok_or(ReservationReplayError::UnknownReservation(reservation_id))
+            .ok_or_else(|| self.missing_reservation(reservation_id))
+    }
+
+    /// Request the reservation if the checkpoint holds it. The ledger then loads its history and
+    /// discards this error.
+    fn missing_reservation(&self, reservation_id: ReservationId) -> ReservationReplayError {
+        self.history_coverage.request_reservation(reservation_id);
+        ReservationReplayError::UnknownReservation(reservation_id)
     }
 }
 
@@ -1191,15 +1356,13 @@ impl RetainedReservationSet {
 
     /// Whether any legacy claim still lacks a durable integration branch.
     pub(crate) fn has_unrecorded_targets(&self) -> bool {
-        self.reservations
-            .iter()
+        self.iter()
             .any(|reservation| matches!(reservation.target(), RecordedTarget::Unrecorded))
     }
 
     /// Identities that initialization will pin in its next journal operation.
     pub(crate) fn unrecorded_target_ids(&self) -> Vec<ReservationId> {
-        self.reservations
-            .iter()
+        self.iter()
             .filter_map(|reservation| {
                 matches!(reservation.target(), RecordedTarget::Unrecorded)
                     .then_some(reservation.id())
@@ -1214,9 +1377,10 @@ impl RetainedReservationSet {
         self.incursion_incidents
             .iter()
             .find(|incident| incident.id() == incident_id)
-            .ok_or(ReservationReplayError::UnknownIncursionIncident(
-                incident_id,
-            ))
+            .ok_or_else(|| {
+                self.facts.history_coverage.request_complete();
+                ReservationReplayError::UnknownIncursionIncident(incident_id)
+            })
     }
 
     /// Classify an observed incursion against the incidents replay already carries.
@@ -1359,6 +1523,7 @@ impl RetainedReservationSet {
         reservation: &Reservation,
     ) -> impl Iterator<Item = &IncursionIncident> {
         let (worktree, run) = (reservation.actor.worktree, reservation.actor.run);
+        self.facts.history_coverage.request_incidents_of(worktree);
         let reservation_ids = self
             .facts
             .reservations
@@ -1441,13 +1606,15 @@ impl RetainedReservationSet {
         resolution_event_id: EventId,
         resolved_at: &RecordedAt,
     ) -> Result<(), ReservationReplayError> {
+        let history_coverage = &self.facts.history_coverage;
         let incident = self
             .incursion_incidents
             .iter_mut()
             .find(|incident| incident.id == incident_id)
-            .ok_or(ReservationReplayError::UnknownIncursionIncident(
-                incident_id,
-            ))?;
+            .ok_or_else(|| {
+                history_coverage.request_complete();
+                ReservationReplayError::UnknownIncursionIncident(incident_id)
+            })?;
         if matches!(incident.status, IncursionIncidentStatus::Resolved { .. }) {
             return Err(ReservationReplayError::IncursionIncidentAlreadyResolved(
                 incident_id,
@@ -1484,8 +1651,7 @@ impl ReservationFacts {
         worktree_id: WorktreeId,
         acting_run: PresentedCoordinationRun,
     ) -> WorktreeOccupancy<'_> {
-        self.reservations
-            .iter()
+        self.iter()
             .find(|reservation| {
                 reservation.occupies_worktree_for_another_coordination_run(
                     acting_run.coordination_run_id(),
@@ -1505,13 +1671,18 @@ impl ReservationFacts {
         coordination_run_id: CoordinationRunId,
         excluded_reservation_id: ReservationId,
     ) -> bool {
-        self.reservations.iter().any(|reservation| {
+        self.iter().any(|reservation| {
             reservation.id != excluded_reservation_id
                 && reservation.is_active_for_coordination_run(coordination_run_id)
         })
     }
 
-    pub(crate) fn into_reservations(self) -> Vec<Reservation> { self.reservations }
+    pub(crate) fn into_reservations(self) -> Vec<Reservation> {
+        self.reservations
+            .into_iter()
+            .map(Arc::unwrap_or_clone)
+            .collect()
+    }
 
     /// Dispatch one journal operation to the replay step that owns it.
     fn apply(&mut self, event: &JournalEvent) -> Result<(), ReservationReplayError> {
@@ -1543,6 +1714,7 @@ impl ReservationFacts {
                 target_commit,
             } => self.apply_retarget(*reservation_id, target, *source, target_commit),
             JournalOperation::UnrecordedTargetsPinned { target } => {
+                self.history_coverage.request_complete();
                 self.pin_unrecorded_targets(target)
             },
             JournalOperation::Checkpoint { .. }
@@ -1613,22 +1785,25 @@ impl ReservationFacts {
                 authorization,
                 coordination_identity_provenance,
                 ..
-            } => self.apply_claim(ReplayedClaim {
-                id: *reservation_id,
-                scopes,
-                source,
-                target,
-                purpose,
-                trunk_at_claim,
-                head_snapshot,
-                phase_start_head,
-                actor: &event.actor,
-                worktree_root,
-                worktree_locator: worktree_administrative_locator,
-                authorization,
-                coordination_identity_provenance: *coordination_identity_provenance,
-                recorded_at: event.recorded_at(),
-            }),
+            } => self.apply_claim(
+                ReplayedClaim {
+                    id: *reservation_id,
+                    scopes,
+                    source,
+                    target,
+                    purpose,
+                    trunk_at_claim,
+                    head_snapshot,
+                    phase_start_head,
+                    actor: &event.actor,
+                    worktree_root,
+                    worktree_locator: worktree_administrative_locator,
+                    authorization,
+                    coordination_identity_provenance: *coordination_identity_provenance,
+                    recorded_at: event.recorded_at(),
+                },
+                ClaimCaller::of(source, event.harness_session()),
+            ),
             JournalOperation::Widen {
                 reservation_id,
                 added_scopes,
@@ -1828,68 +2003,57 @@ impl ReservationFacts {
     fn apply_claim(
         &mut self,
         replayed_claim: ReplayedClaim<'_>,
+        caller: ClaimCaller,
     ) -> Result<(), ReservationReplayError> {
-        if self
-            .reservations
-            .iter()
-            .any(|reservation| reservation.id == replayed_claim.id)
+        self.history_coverage.request_reservation(replayed_claim.id);
+        if self.history_coverage.holds_unloaded(replayed_claim.id)
+            || self
+                .reservations
+                .iter()
+                .any(|reservation| reservation.id == replayed_claim.id)
         {
             return Err(ReservationReplayError::DuplicateClaim(replayed_claim.id));
         }
-        self.reservations.push(Reservation {
-            id:                                                replayed_claim.id,
-            revision:                                          ReservationRevision::from(1),
-            integration_proof_subject:
-                IntegrationProofSubjectRevision::INITIAL,
-            retained_scoped_patch_target_verdicts:
-                RetainedScopedPatchTargetVerdicts::default(),
-            scoped_patch_target_evaluation_schedule:
-                ScopedPatchTargetEvaluationSchedule::default(),
+        self.reservations.push(Arc::new(Reservation {
+            id: replayed_claim.id,
+            revision: ReservationRevision::from(1),
+            integration_proof_subject: IntegrationProofSubjectRevision::INITIAL,
+            retained_scoped_patch_target_verdicts: RetainedScopedPatchTargetVerdicts::default(),
+            scoped_patch_target_evaluation_schedule: ScopedPatchTargetEvaluationSchedule::default(),
             retained_successor_scoped_patch_verdicts:
                 RetainedSuccessorScopedPatchTargetVerdicts::default(),
             successor_scoped_patch_target_evaluation_schedule:
                 SuccessorScopedPatchTargetEvaluationSchedule::default(),
-            race_scopes:                                       replayed_claim.scopes.clone(),
-            merge_extent:                                      MergeExtent::NotDerived {
+            race_scopes: replayed_claim.scopes.clone(),
+            merge_extent: MergeExtent::NotDerived {
                 protection: replayed_claim.scopes.clone(),
             },
-            authorizations:                                    vec![
-                replayed_claim.authorization.clone(),
-            ],
-            source:                                            replayed_claim.source.clone(),
-            target:                                            replayed_claim
-                .target
-                .as_deref()
-                .map_or(
-                    RecordedTarget::Unrecorded,
-                    super::record::RecordedTarget::from,
-                ),
-            purpose:                                           replayed_claim.purpose.clone(),
-            head_snapshot:                                     replayed_claim.head_snapshot.clone(),
-            reanchored_claim_head:                             None,
-            phase_start_head:                                  replayed_claim
-                .phase_start_head
-                .clone(),
-            actor:                                             replayed_claim.actor.clone(),
-            coordination_identity_provenance:                  replayed_claim
-                .coordination_identity_provenance,
-            lifecycle:                                         ReservationLifecycle::Active,
-            absent_holder_integration:                         HolderIntegrationRecord::NotRecorded,
-            retained_protected_tip:
-                RetainedProtectedTip::NotCheckpointed,
-            integration_trunk_snapshot:                        IntegrationTrunkSnapshot::AtClaim(
+            authorizations: vec![replayed_claim.authorization.clone()],
+            source: replayed_claim.source.clone(),
+            caller,
+            target: replayed_claim.target.as_deref().map_or(
+                RecordedTarget::Unrecorded,
+                super::record::RecordedTarget::from,
+            ),
+            purpose: replayed_claim.purpose.clone(),
+            head_snapshot: replayed_claim.head_snapshot.clone(),
+            reanchored_claim_head: None,
+            phase_start_head: replayed_claim.phase_start_head.clone(),
+            actor: replayed_claim.actor.clone(),
+            coordination_identity_provenance: replayed_claim.coordination_identity_provenance,
+            lifecycle: ReservationLifecycle::Active,
+            absent_holder_integration: HolderIntegrationRecord::NotRecorded,
+            retained_protected_tip: RetainedProtectedTip::NotCheckpointed,
+            integration_trunk_snapshot: IntegrationTrunkSnapshot::AtClaim(
                 replayed_claim.trunk_at_claim.clone(),
             ),
-            integration_status:
-                IntegrationEvidenceStatus::NotIntegrated,
-            target_proof_commits:                              Vec::new(),
-            worktree_root:                                     replayed_claim.worktree_root.clone(),
-            worktree_locator:                                  replayed_claim
-                .worktree_locator
-                .clone(),
-            claimed_at:                                        replayed_claim.recorded_at.clone(),
-            last_activity_at:                                  replayed_claim.recorded_at.clone(),
-        });
+            integration_status: IntegrationEvidenceStatus::NotIntegrated,
+            target_proof_commits: Vec::new(),
+            worktree_root: replayed_claim.worktree_root.clone(),
+            worktree_locator: replayed_claim.worktree_locator.clone(),
+            claimed_at: replayed_claim.recorded_at.clone(),
+            last_activity_at: replayed_claim.recorded_at.clone(),
+        }));
         Ok(())
     }
 
@@ -2024,6 +2188,7 @@ impl ReservationFacts {
     ) -> Result<(), ReservationReplayError> {
         for reservation in &mut self.reservations {
             if matches!(reservation.target, RecordedTarget::Unrecorded) {
+                let reservation = Arc::make_mut(reservation);
                 reservation.target = RecordedTarget::Recorded {
                     target:   target.clone(),
                     source:   TargetSource::RepositoryTrunk,
@@ -2080,6 +2245,7 @@ impl ReservationFacts {
                     })?;
             },
         }
+        reservation.discard_authorizations();
         reservation.advance_revision()?;
         Ok(reservation)
     }
@@ -2100,6 +2266,7 @@ impl ReservationFacts {
         reservation.absent_holder_integration = HolderIntegrationRecord::Verified(evidence.clone());
         reservation.integration_status = evidence.target.integration_status();
         reservation.retain_integration_proof()?;
+        reservation.discard_authorizations();
         reservation.advance_revision()?;
         Ok(reservation)
     }
@@ -2300,10 +2467,15 @@ impl ReservationFacts {
         &mut self,
         reservation_id: ReservationId,
     ) -> Result<&mut Reservation, ReservationReplayError> {
+        let history_coverage = &self.history_coverage;
         self.reservations
             .iter_mut()
             .find(|reservation| reservation.id == reservation_id)
-            .ok_or(ReservationReplayError::UnknownReservation(reservation_id))
+            .map(Arc::make_mut)
+            .ok_or_else(|| {
+                history_coverage.request_reservation(reservation_id);
+                ReservationReplayError::UnknownReservation(reservation_id)
+            })
     }
 }
 
@@ -2394,7 +2566,7 @@ impl ReservationFacts {
                 },
             };
         }
-        let mut protected_holders = self.reservations.iter().filter_map(|reservation| {
+        let mut protected_holders = self.iter().filter_map(|reservation| {
             if reservation.actor.worktree != holder.actor.worktree
                 || reservation.edit_blocking_status() != EditBlockingStatus::Blocking
             {
@@ -2454,8 +2626,7 @@ impl ReservationFacts {
         holder_is_foreign: impl Fn(&Reservation) -> bool,
     ) -> Vec<ProtectedConflictHolder<'_>> {
         let mut represented_merge_worktrees = HashSet::new();
-        self.reservations
-            .iter()
+        self.iter()
             .filter(|holder| holder.edit_blocking_status() == EditBlockingStatus::Blocking)
             .filter(|holder| holder_is_foreign(holder))
             .filter_map(|holder| {
@@ -2499,6 +2670,22 @@ impl ReservationFacts {
             .count();
         count_reaches_limit(count.saturating_add(pending_claims), maximum)
     }
+}
+
+/// Write shared reservations as a plain list.
+fn serialize_shared<SerializerType: Serializer>(
+    reservations: &[Arc<Reservation>],
+    serializer: SerializerType,
+) -> Result<SerializerType::Ok, SerializerType::Error> {
+    serializer.collect_seq(reservations.iter().map(Deref::deref))
+}
+
+/// Read a plain list into shared reservations.
+fn deserialize_shared<'de, DeserializerType: Deserializer<'de>>(
+    deserializer: DeserializerType,
+) -> Result<Vec<Arc<Reservation>>, DeserializerType::Error> {
+    Vec::<Reservation>::deserialize(deserializer)
+        .map(|reservations| reservations.into_iter().map(Arc::new).collect())
 }
 
 fn count_reaches_limit(count: usize, maximum: u32) -> bool {
@@ -2607,6 +2794,7 @@ impl IncursionIncident {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
+    use std::sync::Arc;
 
     use serde_json::Error;
     use serde_json::Value;
@@ -4720,6 +4908,32 @@ mod tests {
             return Err("the sibling should report under the pending incident".into());
         };
         assert_eq!(shared, incident_id);
+        Ok(())
+    }
+
+    /// Drift holds several copies of one state, so a copy must not repeat each reservation.
+    #[test]
+    fn a_copy_shares_every_reservation_that_it_does_not_change()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let events = [
+            claim_event("presented")?,
+            claim_event_for(SIBLING_RESERVATION_ID, "presented")?,
+        ];
+        let original = RetainedReservationSet::replay(&events)?;
+        let mut copy = original.clone();
+        copy.facts
+            .find_mut(RESERVATION_ID.parse()?)?
+            .advance_revision()?;
+
+        let [changed, unchanged] = [0, 1].map(|index| {
+            Arc::ptr_eq(
+                &original.facts.reservations[index],
+                &copy.facts.reservations[index],
+            )
+        });
+        assert!(!changed && unchanged);
+        assert_ne!(copy, original);
+        assert_eq!(original, RetainedReservationSet::replay(&events)?);
         Ok(())
     }
 

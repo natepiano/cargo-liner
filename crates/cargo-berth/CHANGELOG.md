@@ -46,9 +46,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The `PostToolUse` hook ends early when nothing changed since its last quiet answer to the same reader. It then loads no saved reservation state. A change of the journal, a branch, the policy, the program or a dirty file starts the complete check again. The check also runs at least one time in five minutes and in each case of doubt. Only a completed check with nothing to say, or a repeated `session_worktree_mismatch`, starts this state. The hook can report a write in another worktree up to five minutes late (List 6127).
 
-- A drift call keeps one journal replay for its reconciliation and classification. It decodes the complete checkpoint once and then reads only new journal records. A replaced or shorter journal causes a complete read. A first-touch claim and the board read after a new incursion still load the ledger again (List 6127).
+- A drift call keeps one journal replay for its reconciliation and classification. A manual or post-commit `drift` decodes the complete checkpoint once. A Bash hook decodes only the parts that it needs, and the rest on request. Each then reads only new journal records. A replaced or shorter journal causes a complete read. A first-touch claim and the board read after a new incursion still load the ledger again (List 6127).
 
 - Reconciliation does not copy the replay when it has no record to append. Only the board calculates integration constraints from the report (List 6127).
+
+- A Bash hook first reads the live state and the history of its own worktree. It loads more history or the complete state when an answer needs it. This reduces its memory and time in a repository with a long history (List 6127).
+
+- After an update, one process rebuilds the saved state. Until a usable saved state exists, Bash hooks end without a check, and the next Bash call checks again. An edit waits at most 30 seconds for that process. Then cargo-berth refuses the edit and asks you to try again (List 6127).
+
+- `drift` uses less memory, because copies of the coordination state share their reservations. The hooks and `drift` leave journal compaction to the next ordinary command (List 6127).
+
+- `sequence` records no order if it did not observe both reservations. `release` refuses a reservation that the repository observation does not contain. Before, it skipped the check of the target branch (List 6127).
+
+- Automatic journal compaction starts only when it can free at least 16 MiB. The count includes superseded merge extent observations and the records of finished reservations older than 24 hours. It leaves out records with no single owner, for example overlap refusals. After a plan or a rewrite, the next plan waits until the count grows by 16 MiB. A rewrite waits at most 250 ms for the ledger lock. It includes records that other commands add during the rewrite, unless one of them names a removed reservation. A compaction that cannot publish its rewrite tries again after 10 minutes, not at the next command. Before, one expired reservation of a few kilobytes started a rewrite of the complete journal, up to once per minute, and the command that wrote the record waited for it. Finished history older than 24 hours now stays in the journal and on the board until 16 MiB can go. `init --compact-journal` still removes all that it can. The first command after an upgrade replays the complete journal once (List 6087).
 
 - Reconciliation skips a journal record when only the trunk advances and the same ancestry proof still covers a released reservation.
 

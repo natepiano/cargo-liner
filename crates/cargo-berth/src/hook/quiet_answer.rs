@@ -1,11 +1,12 @@
 //! The remembered quiet answer of one hook reader.
 //!
-//! A `PostToolUse` check loads the complete saved reservation state. In a large repository that
-//! costs seconds and hundreds of megabytes after each Bash call, although most calls change
-//! nothing. After a completed check with nothing to say, this module writes a note with a digest
-//! of the state of this worktree. When the next call of the same reader finds the same digest, the
-//! hook gives the quiet answer again and loads nothing. A repeated `session_worktree_mismatch` is
-//! the one failed check that writes a note, because the complete check fails in the same way.
+//! A `PostToolUse` check loads the live reservation state and the history of its worktree, and more
+//! when an answer needs it. In a large repository that costs time and memory after each Bash call,
+//! although most calls change nothing. After a completed check with nothing to say, this module
+//! writes a note with a digest of the state of this worktree. When the next call of the same reader
+//! finds the same digest, the hook gives the quiet answer again and loads nothing. A repeated
+//! `session_worktree_mismatch` is the one failed check that writes a note, because the complete
+//! check fails in the same way.
 //!
 //! The note can only shorten a check. A part that cannot be read, a note that cannot be read
 //! and a note older than [`NOTE_LIFETIME`] all lead to the complete check. The age limit covers
@@ -28,6 +29,7 @@ use serde::Serialize;
 use sha2::Digest as _;
 use sha2::Sha256;
 
+use super::constants::WORKTREE_FOLDER_FILE;
 use super::told_record;
 use super::told_record::HookReader;
 use crate::config::BerthConfig;
@@ -49,11 +51,10 @@ const BRANCH_DIRECTORIES: [&str; 2] = ["refs/heads", "refs/remotes"];
 const REFERENCE_FILES: [&str; 2] = ["packed-refs", "reftable/tables.list"];
 /// The common Git directory that has one entry for each linked worktree.
 const WORKTREES_DIRECTORY: &str = "worktrees";
-/// The file in each entry of [`WORKTREES_DIRECTORY`] that names the folder of the worktree.
-const WORKTREE_FOLDER_FILE: &str = "gitdir";
 
 /// The state one Bash call is checked against, read before the check starts.
 pub(super) struct ObservedState<'reader> {
+    program:          PathBuf,
     reader:           &'reader HookReader,
     worktree_context: WorktreeContext,
     digest:           StateDigest,
@@ -77,8 +78,10 @@ impl<'reader> ObservedState<'reader> {
     pub(super) fn read(reader: &'reader HookReader) -> Option<Self> {
         let directory = session::command_directory().ok()?;
         let worktree_context = WorktreeContext::discover(&directory).ok()?;
-        let digest = StateDigest::read(reader, &worktree_context)?;
+        let program = std::env::current_exe().ok()?;
+        let digest = StateDigest::read(&program, reader, &worktree_context)?;
         Some(Self {
+            program,
             reader,
             worktree_context,
             digest,
@@ -102,7 +105,9 @@ impl<'reader> ObservedState<'reader> {
     ///
     /// A change during the check is not certain to be in the answer, so it gets no note.
     pub(super) fn remember_quiet_answer(&self) {
-        if StateDigest::read(self.reader, &self.worktree_context) == Some(self.digest) {
+        if StateDigest::read(&self.program, self.reader, &self.worktree_context)
+            == Some(self.digest)
+        {
             told_record::publish_record(
                 &self.note_path(),
                 &QuietNote {
@@ -120,7 +125,11 @@ impl<'reader> ObservedState<'reader> {
 }
 
 impl StateDigest {
-    fn read(reader: &HookReader, worktree_context: &WorktreeContext) -> Option<Self> {
+    fn read(
+        program: &Path,
+        reader: &HookReader,
+        worktree_context: &WorktreeContext,
+    ) -> Option<Self> {
         let administrative_directory = worktree_context.administrative_directory();
         if matches!(
             WorktreeSettlement::observe(administrative_directory),
@@ -129,7 +138,7 @@ impl StateDigest {
             return None;
         }
         let mut state = StateHasher(Sha256::new());
-        state.program(&std::env::current_exe().ok()?)?;
+        state.program(program)?;
         state.part(&reader.identity());
         state.caller(reader, worktree_context)?;
         state.journal(&worktree_context.journal_path())?;
@@ -313,11 +322,16 @@ mod tests {
     use std::time::Duration;
     use std::time::SystemTime;
 
+    use cargo_berth_test_support::CommandDeadlineExt as _;
     use sha2::Digest as _;
     use sha2::Sha256;
 
     use super::StateDigest;
     use super::StateHasher;
+    use crate::hook::told_record::HookReader;
+    use crate::ledger::Ledger;
+    use crate::ledger::WorktreeContext;
+    use crate::session::HarnessSessionId;
 
     fn digest(parts: &[&[u8]]) -> StateDigest {
         let mut state = StateHasher(Sha256::new());
@@ -333,25 +347,41 @@ mod tests {
     }
 
     #[test]
-    fn another_program_changes_the_digest() {
-        let directory = tempfile::tempdir().expect("a scratch directory");
-        let digest_of = |name: &str| {
-            let program = directory.path().join(name);
+    fn the_state_of_a_worktree_includes_the_program() {
+        let repository = tempfile::tempdir().expect("a scratch repository");
+        let git_init = cargo_berth_test_support::fixture_git_command()
+            .args(["init", "--quiet"])
+            .current_dir(repository.path())
+            .bounded_status()
+            .expect("git should initialize a scratch repository");
+        assert!(git_init.success());
+        Ledger::initialize(repository.path()).expect("initialize the ledger");
+        let worktree_context =
+            WorktreeContext::discover(repository.path()).expect("discover the worktree");
+        let reader = HookReader::for_payload(
+            "quiet-answer-session"
+                .parse::<HarnessSessionId>()
+                .expect("the session id should be valid"),
+            None,
+        );
+        let programs = tempfile::tempdir().expect("a scratch directory");
+        let state_with = |name: &str| {
+            let program = programs.path().join(name);
             std::fs::write(&program, "program").expect("write the program");
-            let mut state = StateHasher(Sha256::new());
-            state.program(&program).expect("read the program identity");
-            StateDigest(state.0.finalize().into())
+            StateDigest::read(&program, &reader, &worktree_context).expect("read the state")
         };
+        let installed = state_with("installed");
 
-        assert_ne!(digest_of("installed"), digest_of("replacement"));
-    }
-
-    #[test]
-    fn a_removed_program_gives_no_digest() {
-        let directory = tempfile::tempdir().expect("a scratch directory");
-        let mut state = StateHasher(Sha256::new());
-
-        assert!(state.program(&directory.path().join("removed")).is_none());
+        assert_eq!(
+            installed,
+            StateDigest::read(
+                &programs.path().join("installed"),
+                &reader,
+                &worktree_context
+            )
+            .expect("read the state again")
+        );
+        assert_ne!(installed, state_with("replacement"));
     }
 
     #[test]

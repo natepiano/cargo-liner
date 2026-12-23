@@ -53,7 +53,7 @@ pub(crate) fn transact<Rejection>(
 ) -> Result<LedgerTransactionOutcome<Rejection>, LedgerTransactionError>
 ```
 
-The sequence inside is fixed: acquire the mutation lock, replay the journal (resuming from the replay checkpoint) to a `ReplayedLedgerState`, hand that state to the caller's `validate` closure, and — only if the closure returns an accepting `TransactionValidation` — append the record it produced. `transact_with_committed_action` extends the same hold to git side effects that must not be observed apart from the record, so the ref write and the journal append cannot be seen out of order. Its validator may return `CommittedActionValidation::AppendWithPrerequisites`, which appends prerequisite records in order and then the operation in the same transaction; an integrated `release` uses it to append `EvidenceRevalidated` ahead of `Release`. After the transaction returns and its lock drops, `Ledger::conclude` compacts the journal when the transaction's replay holds enough superseded records or expired finished history (see [Journal compaction](#journal-compaction)).
+The sequence inside is fixed: acquire the mutation lock, replay the journal (resuming from the replay checkpoint) to a `ReplayedLedgerState`, hand that state to the caller's `validate` closure, and — only if the closure returns an accepting `TransactionValidation` — append the record it produced. `transact_with_committed_action` extends the same hold to git side effects that must not be observed apart from the record, so the ref write and the journal append cannot be seen out of order. Its validator may return `CommittedActionValidation::AppendWithPrerequisites`, which appends prerequisite records in order and then the operation in the same transaction; an integrated `release` uses it to append `EvidenceRevalidated` ahead of `Release`. After the transaction returns and its lock drops, `Ledger::conclude` compacts the journal when a rewrite can free at least 16 MiB of superseded records and expired finished history (see [Journal compaction](#journal-compaction)).
 
 `MutationLock::acquire` first attempts immediate acquisition, then queues a blocking `std::fs::File::lock` on a helper thread. Its caller waits up to `MUTATING_VERB_CONTENTION_TOLERANCE` (60 s), giving up with exit 6 and the same contention message. A timed-out receiver closes, so the helper releases any lock it subsequently acquires. Blocking waiters wake on release instead of sleeping through a polling interval. There is no advisory protocol layered on top and no lock-free append path. `PIPE_BUF` atomicity governs pipes, not regular files, so no record small enough exists to make an unlocked append safe.
 
@@ -92,7 +92,7 @@ It checks the prepared state under the mutation lock and uses `Journal::advance_
 `Ledger::open_for_drift` keeps one `JournalPreparation` for all transactions of a drift call (`ReplayRetention::AcrossReads`).
 Edit checks use the same retention.
 Before each use, `refresh_preparation` compares the journal file with the replay source and reads only the bytes after the replay.
-A replaced, compacted or shorter journal, or a different repository id, causes a complete `prepare_journal`.
+A replaced, compacted or shorter journal, or a different repository id, causes a new `prepare_first_journal`. A Bash hook then loads the small state, and other callers load the complete state.
 An append after the preparation changes the generation under the mutation lock, and the decision is prepared again.
 A batch without records leaves the replay unchanged (`ReplayAfterAppend::Unchanged`).
 `ReconciledJournalSnapshot` shares the reservation set of the drift observation while the `ReplayPosition` is the same.
@@ -106,7 +106,7 @@ Both paths use `ReplayCheckpoint::replay_journal`.
 Edit checks use `with_validated_reservation_facts` and `prepare_reservation_read`.
 `ReplayCheckpoint::deferred_edit_start` can load only the required parts and defer the rest.
 
-The first JSON line contains a `CheckpointHeader`. Seven more JSON lines store the replay parts.
+The first JSON line contains a `CheckpointHeader`. The replay parts follow. Six parts have one JSON line each. The history part has one JSON line for each worktree.
 `ReplayCheckpoint::load` calls `open_parts` to check the header before decoding the larger body.
 
 1. The reader opens the file and decodes the first line.
@@ -114,9 +114,29 @@ The first JSON line contains a `CheckpointHeader`. Seven more JSON lines store t
 3. `repo_instance_id` matches this ledger.
 4. The journal device and inode match the header. A replacement file with identical bytes fails this check.
 5. The journal contains at least `end_offset` bytes.
-6. The header length and the seven positive lengths in `part_lengths` sum to the checkpoint file length.
+6. The header length and the seven lengths in `part_lengths` sum to the checkpoint file length. Only the history length can be zero.
 7. The FNV-1a digest of bytes in `[last_record_offset, end_offset)`, including the newline, matches `last_record_digest`.
 8. The replay core has the same `end_offset` as the header. A full replay decodes all seven parts.
+
+The checkpoint has seven parts: core, live, dependencies, ordering, coordination, maintenance and history. The history part has one line per worktree. Each line holds the settled reservations and resolved incidents of that worktree. The core part stores the position of each line. The dependencies part holds each released predecessor of unreleased work, each open incident and its released subject.
+
+A Bash hook reads core, live, dependencies, ordering and the history line of its own worktree. Settled history that it does not load is "not loaded", not "absent". If an answer needs that history, the ledger loads it and validates again. Some answers require the complete state. Post-commit drift, manual drift and other complete readers load all parts.
+
+One process at a time rebuilds the saved state of a journal of 256 KiB or more. It holds the operating system lock on the journal file. If it ends or fails, the next process takes the lock. A checkpoint part that does not decode uses the same path. Compaction and the repair commands also replay from byte 0.
+
+After an installation of a new program, close each board that the old program started. A running board of the old program writes the saved state in the old format, and the new program must then rebuild it. The first call of the new program in each repository reads the journal one time.
+
+When the checkpoint needs a refresh, one hook takes the journal lock and loads the complete state. The other hooks continue with the small state.
+
+Engine preparation takes the lock on the ledger directory. It does not load the state if the checkpoint already describes the journal for this program. The two tool hooks do this preparation themselves, inside their wait limits. If the directory lock is busy and the checkpoint describes the journal for this program, a tool hook skips the preparation and gives its usual answer.
+
+A Bash hook does not wait for the journal lock or the directory lock. If it needs one of them and it is busy, it exits with success, prints nothing and records nothing as checked. If the lock stops only the board read after drift, it states what drift recorded. If this occurs after the first check, it also discards its Bash baseline. The next Bash call then checks the same files again. An edit hook waits at most 30 seconds in total for the directory lock and the journal lock. At the limit, or if a lock fails, it refuses the edit. Both hooks can also wait for the mutation lock, at most 60 seconds. The 30 second limit does not include this time. An edit with `CARGO_BERTH_BYPASS=1` does not prepare the engine and does not wait. Commands wait for the journal lock and the directory lock without a limit. No hook and no `drift` call compacts the journal. This rule includes the ledger of a first-touch claim and the audit record of a bypassed edit. The next ordinary command compacts the journal.
+
+A released reservation stores no authorizations. Its `claim` and `widen` events keep them.
+
+Copies of the replayed state share each reservation. A copy gets its own reservation only when a record changes it.
+
+`sequence` records no order if the repository observation has no row for one of the two reservations. It then exits with 4. `release` refuses a retained reservation without a row, also with exit 4.
 
 A missing checkpoint or a failed check causes replay from byte 0. The checkpoint failure alone does not fail replay.
 The body decoder checks individual values and scoped patch retention limits.
@@ -133,7 +153,7 @@ A replay measures growth from the loaded checkpoint or byte 0.
 It can refresh the checkpoint after `REPLAY_CHECKPOINT_INTERVAL_BYTES` (256 KiB) or `REPLAY_CHECKPOINT_INTERVAL_RECORDS` (256 records).
 Both mutation preparation and lock-free reads can refresh it. Advancing an append alone does not refresh it.
 The first write after a full replay has no size budget. Later refreshes must fit the budget of eight bytes per appended byte.
-Ordinary replays skip publication if another writer holds the journal lock. Plain `init` waits for the lock.
+A checkpoint refresh is skipped if another process holds the journal lock. A rebuild waits for the lock, inside the limit of the caller. Plain `init` waits for the lock.
 The writer checks the journal identity and published header again.
 It creates and locks `replay-checkpoint.json.<uuid v7>.tmp`, then calls `File::write_all`.
 It renames the temporary file into place without `fsync`. Concurrent readers cannot open a partial write at the published path.
@@ -172,15 +192,17 @@ The kept journal is replayed and compared with the original fold after removing 
 
 Replay tracks what compaction may drop as it folds. `SupersededExtents` in `JournalReplay.superseded` holds the ordinal of the latest observation naming each reservation, each observation still named by some reservation with its byte length and the number of reservations naming it, and `droppable_bytes`, the total length of the observations no reservation names as its latest. It also retains the first terminal observation needed to reconstruct an audit clock; replacing that clock with a disposition releases the old observation. These roots count in the same observation reference counts, so superseded-byte accounting describes what compaction can actually drop. It is part of the serialized fold, so the replay checkpoint carries it.
 
+`FinishedHistory` also counts the record bytes of each reservation. `owning_reservation` gives each record at most one owner, so no record counts two times. `removable_bytes` adds three counts: the superseded observations, the observations that only expired reservations name, and the records that expired reservations own. It is an estimate. A rewrite can free less, because evidence or a dependency can keep an expired reservation. It can free more, because the count leaves out records with no single owner, for example `OverlapRefused` and an `Answer` without a reservation. It reads only the replay and starts no Git process.
+
 Compaction prepares the rewrite before it holds the mutation lock (`prepare_compaction`), then publishes it under the lock:
 
 1. Remove each abandoned `journal.ndjson.compact.tmp.<uuid v7>` and its `.checkpoint` sibling: a file older than 24 hours whose file lock is free. A file another compaction holds stays.
 2. Replay the whole journal from byte 0. Refuse when the reservation fold fails, a record names another repository, or bytes follow the final newline.
-3. With no superseded observations or expired, unreferenced history, return `NothingToCompact` and leave the journal untouched.
+3. Compute the exact bytes that the rewrite frees. When it frees none, or an automatic compaction frees fewer than `JOURNAL_COMPACTION_THRESHOLD_BYTES`, write no file and leave the journal untouched.
 4. Create a new uniquely named temporary file (`create_new`), lock it, write the kept records, and `sync_all` it.
 5. Replay the temporary file from disk, and refuse unless its reservations, coordination events, repositories, and generation equal the original replay after removing only the expired, unreferenced history.
 6. Store the replay checkpoint for the temporary file in its `.checkpoint` sibling; the rename keeps the journal's device and inode.
-7. Take the mutation lock and add to the temporary file the records appended since step 2 (`include_committed_tail`).
+7. Take the mutation lock and add to the temporary file the records appended since step 2 (`include_committed_tail`). If one of these records names a removed reservation, discard the rewrite. An explicit compaction then prepares again. An automatic compaction stops here when a lock stays busy or an added record names a removed reservation.
 8. Rename the checkpoint into place, publish the projection of the compacted replay, and fsync the ledger directory.
 9. Rename the temporary file over `journal.ndjson` and fsync the ledger directory.
 
@@ -188,7 +210,7 @@ The projection publishes before the rename because lock-free readers replay the 
 
 Compaction runs two ways:
 
-- **After a transaction.** `Ledger::conclude` passes the transaction replay's `droppable_bytes` to `compact_if_due` once the lock drops. Expired finished history also triggers this maintenance, independently of byte volume. When live dependencies keep expired history, maintenance is retried at most once per minute. At `JOURNAL_COMPACTION_THRESHOLD_BYTES` (16 MiB) or more, it replays from the checkpoint and checks the threshold again, prepares and verifies the rewrite, then takes the mutation lock with zero wait and skips when another holder has it. It never fails the command: like a checkpoint that cannot be written, a failed compaction leaves the journal whole. Lock-free reads, `read_for_edit_check` among them, never compact.
+- **After a transaction.** `Ledger::conclude` calls `maintain_compaction` with the transaction replay once the lock drops. One threshold, `JOURNAL_COMPACTION_THRESHOLD_BYTES` (16 MiB), applies to all `removable_bytes`. Below it, the check does not open the journal. Expired history is compacted only by the check that runs at most once per minute. At the threshold or more, it prepares and verifies the rewrite, then waits at most 250 ms for the mutation lock. It does not wait for the journal file lock. If it cannot publish, `HISTORY_COMPACTION_CHECK_FILE_NAME` keeps the time of the try, and the next try of that journal file waits 10 minutes. A later plan or rewrite replaces that result. The command that wrote the record waits for this work. When a plan frees fewer bytes than the threshold, the same file keeps the counted bytes. After an automatic rewrite, it keeps the count of the new file. The next plan of that file waits until the count grows by the threshold. It never fails the command: like a checkpoint that cannot be written, a failed compaction leaves the journal whole. Lock-free reads, `read_for_edit_check` among them, never compact.
 - **`init --compact-journal`.** Compacts under the ordinary sixty-second lock wait, whatever the threshold and the refusal marker say, and reports the removed and remaining records and bytes, or that nothing is eligible for removal.
 
 A failed automatic compaction, a refusal or an I/O error, writes `journal-compaction-refused.json` with the journal's `device`, `inode`, and length as `end_offset`, and the `cause`. Automatic compaction skips while the journal is that same file and no longer than `end_offset` plus the threshold, so a defect costs one attempt per 16 MiB appended instead of one per transaction. Any successful compaction removes the marker, and `init --repair-projection` deletes it.
@@ -280,7 +302,8 @@ The hook refuses an `Unresolved` target.
 
 **`hook post-tool-use`** reports a completed Bash call and exits with code 0.
 It runs drift and reads the live incursion board when the answer needs that evidence.
-Each foreground call returns one JSON object with `continue` true.
+Each foreground call that the hook checks returns one JSON object with `continue` true.
+If the hook needs a lock that another process holds, it exits with code 0 and prints nothing. If the lock stops only the board read after drift, it states what drift recorded. The next Bash call checks again.
 The Codex shell hook reads `hookSpecificOutput.berth.stop` to decide whether to stop the run.
 New stop instructions set the field to true.
 An unavailable working directory gives a separate notice.
@@ -315,6 +338,7 @@ A configured repository without a ledger directory has an empty list.
 The hook omits the key without a configuration or when a Git comparison fails.
 The hook omits the key when it cannot check the state, including during a Git operation or a ledger lock timeout.
 If a later step fails, the hook keeps the list from the completed check.
+If a busy lock stops the board read after drift, the hook states each other result of drift, for example claims, widenings, releases, refusals, collisions and alerts. The next Bash call states the incursions. If drift found only incursions or nothing, the hook prints nothing.
 
 SessionStart removes the main agent's record for that session. It removes told records and quiet notes older than 24 hours.
 
@@ -686,7 +710,7 @@ Each open reservation keeps its recorded HEAD at `refs/cargo-berth/heads/<reserv
 
 The ledger holds the mutation lock while it protects the new HEAD and appends the record. If Git refuses the update, the ledger stops before the append. The error names the reference and lock file and explains when to retry. After a successful append, the ledger updates replay and publishes the session mapping. It then deletes obsolete references. An interruption can leave both references. Reconciliation uses the journal to select the current reference. A lock refusal during deletion leaves the new record intact. Reconciliation reports each deferred deletion transaction once in the response or on stderr. Direct release and other deletion failures report on stderr. The next reconciliation retries the deletion.
 
-A release normally removes the ref. If `--keep-work` cannot read the holder HEAD, the release records `KeptWork::Unknown`. Later release checks use the recorded HEAD, so reconciliation keeps or repairs that ref. For an active reservation, `resolve <id> --retire-orphan --why <why>` removes the ref at once. After `ReplaceReleaseDisposition`, the next reconciliation removes the ref.
+A release normally removes the ref. If `--keep-work` cannot read the holder HEAD, the release records `KeptWork::Unknown`. Later release checks use the recorded HEAD, so reconciliation keeps or repairs that ref. For an active reservation, `resolve <id> --retire-orphan --why <why>` removes the ref at once. After `ReplaceReleaseDisposition`, the next reconciliation removes the ref. A Bash hook can reconcile without the finished history of other worktrees. It keeps the ref of each reservation that it did not load. Only a complete load removes those refs.
 
 Reconciliation repairs missing references for open reservations from older journals. If an old commit is missing, reconciliation continues. `SessionStart` includes the warning in its stdout response. Other callers write this warning to stderr.
 
@@ -873,7 +897,7 @@ Trunk-rename refresh keys on the deletion alone, since `git branch -m` emits onl
 
 The engine compares the version in the common Git directory with the package version, `FOLD_FORMAT_VERSION`, and fingerprints of both managed scripts.
 A match skips preparation. On a mismatch, the engine locks the shared ledger directory and checks the version again.
-The directory lock survives journal replacement. Required replay takes the journal lock for checkpoint publication.
+The directory lock survives journal replacement. Required replay takes the journal lock for checkpoint publication. A replay of a large journal from byte 0 also takes this lock.
 The engine refreshes `reference-transaction` and `post-commit` before the gate timer starts.
 It checks both executable scripts and the private context before it publishes the version atomically.
 Plain `init` records the same version after verification.
@@ -947,7 +971,7 @@ Drift's stand-aside is narrow by construction. `comparable_worktree` stands asid
 - Every mutation goes through `Ledger::transact` or `transact_with_committed_action`. A new verb does not get its own append path. The two maintenance paths, compaction and `init --repair-ordering-cycle`, hold the same mutation lock.
 - A path that journals ordering edges takes a `CycleFreeOrderingOperation`; a new `JournalOperation` variant needs an explicit arm in `introduces_ordering`.
 - Decision and record happen in one lock hold against one generation. Reading a clear answer and appending in a separate step is unsound and is not permitted anywhere.
-- The mutation lock is the only anti-interleaving mechanism. No record size makes an unlocked append safe.
+- The mutation lock is the only anti-interleaving mechanism for writes. No record size makes an unlocked append safe.
 - Caller input in a record never exceeds `MAXIMUM_JOURNAL_RECORD_BYTES`, and a complete record never exceeds `MAXIMUM_DERIVED_JOURNAL_RECORD_BYTES`, counting the newline. Derived evidence never counts against the caller limit.
 - Records are never edited. Nothing is changed in place; a correction is a new record — `ReplaceReleaseDisposition` corrects a disposition, it does not rewrite one. It applies only to a released disposition whose git evidence is lost (`recovery::release_evidence_is_lost`), and its replacement is a verified `RewrittenIntegration` or a user-confirmed `RetiredOrphan`; replay rejects any other replacement.
 - Journal compaction is the only removal. It drops superseded observations and finished, unreferenced history past the 24-hour window, keeps retained records byte for byte and in order, and publishes only after replay from disk equals the expected retained reservations, coordination events, repositories, terminal clocks, and generation.
@@ -1039,7 +1063,10 @@ During deletion, gix reads `packed-refs` before it acquires the lock and can ove
 | --- | --- |
 | `MUTATING_VERB_CONTENTION_TOLERANCE` | 60 s before exit 6 |
 | `FINISHED_HISTORY_RETENTION` | 24 h, with live dependencies and open-alert evidence retained |
-| `HISTORY_COMPACTION_CHECK_INTERVAL` | 60 s between successful expiry maintenance attempts |
+| `SAVED_STATE_EDIT_WAIT` | 30 s in total for the directory lock and the journal lock before an edit hook refuses the edit |
+| `COMPACTION_PUBLICATION_LOCK_WAIT` | 250 ms for the mutation lock after a verified rewrite |
+| `COMPACTION_PUBLICATION_RETRY_INTERVAL` | 10 minutes after a rewrite that was not published |
+| `HISTORY_COMPACTION_CHECK_INTERVAL` | 60 s between maintenance checks. A check rewrites only when it frees at least the compaction threshold |
 | `MAXIMUM_JOURNAL_RECORD_BYTES` | 16 KiB of caller input per record |
 | `MAXIMUM_DERIVED_JOURNAL_RECORD_BYTES` | 4 MiB per complete record, newline included |
 | `TOTAL_GATE_DEADLINE` | 10 s |
@@ -1060,8 +1087,8 @@ During deletion, gix reads `packed-refs` before it acquires the lock and can ove
 | `CURRENT_PROJECTION_SCHEMA_VERSION` | 3, independent of the journal's 2 |
 | `REPLAY_CHECKPOINT_INTERVAL_BYTES` | 256 KiB folded past the replay's start before the checkpoint is rewritten |
 | `REPLAY_CHECKPOINT_INTERVAL_RECORDS` | 256 records folded past the replay's start before the checkpoint is rewritten |
-| `FOLD_FORMAT_VERSION` | 10 |
-| `JOURNAL_COMPACTION_THRESHOLD_BYTES` | 16 MiB of superseded merge extent observations before a transaction compacts the journal, and 16 MiB appended past a failed automatic attempt before the next |
+| `FOLD_FORMAT_VERSION` | 11 |
+| `JOURNAL_COMPACTION_THRESHOLD_BYTES` | 16 MiB of superseded merge extent observations and expired finished history before a transaction compacts the journal, 16 MiB more of them after a plan that freed too little, and 16 MiB appended past a failed automatic attempt before the next |
 | `MAXIMUM_RECORDED_IDENTITY_INPUT_VALUE_BYTES` | 256 JSON-content bytes |
 
 - A claim, checkpoint, widen, renew or release sets `last_activity_at` to the journal event time.
@@ -1083,7 +1110,7 @@ During deletion, gix reads `packed-refs` before it acquires the lock and can ove
 - Branch deletion is expected and normal; the retention ref is what makes evidence survive it.
 - A projection that is ahead of the journal (`ProjectionError::CacheAhead`) indicates a stale or foreign cache, not journal damage. The response is rebuild, never truncate.
 - Replay cost is set by the bytes appended since the replay checkpoint, not by journal length. With a current checkpoint the post-tool-use hook measured 0.097 s on a 58.7 MB journal and 0.100 s on a 69.6 MB journal, about 0.08 s of it the hook's `git status`. The first command without a checkpoint replays from byte 0 once: 0.58 s on that 69.6 MB journal, writing a 2.55 MB checkpoint. The size of the checkpoint sets the memory and the time of a command that loads it: a 50 MB checkpoint used about 390 MB for each hook process. The quiet note avoids that load for an unchanged Bash call.
-- A large journal written before compaction existed is compacted once by the first transaction after the upgrade, or by `init --compact-journal`. A 134 MB journal became 9.1 MB, 14,054 records removed, in several seconds. After that, the byte threshold triggers compaction about once per 16 MiB of superseded observations; expired finished history triggers it independently.
+- A large journal written before compaction existed is compacted once by the first transaction after the upgrade, or by `init --compact-journal`. A 134 MB journal became 9.1 MB, 14,054 records removed, in several seconds. After that, an automatic plan runs about once per 16 MiB of new counted bytes, and it rewrites the journal only when it frees at least 16 MiB. The removable part has no fixed limit. History that a plan kept can become removable later, and it then waits until the count grows by 16 MiB. Records with no single owner are not in the count, and a busy lock can delay a rewrite. A try that cannot publish delays the rewrite by at least 10 minutes, and the journal can grow more in that time.
 - A tool that reads `journal.ndjson` directly must identify records by `event_id`. Compaction changes line numbers and byte offsets, shortens the file, and replaces its inode. A copied ledger can also hold a `journal.ndjson.compact.tmp.<uuid v7>` file and its `.checkpoint` sibling from an interrupted compaction, or the refusal marker.
 - The replay checkpoint and the `Checkpoint` journal operation are unrelated. The operation records a reservation's protected tip; the replay checkpoint is a cache file of replayed state.
 - A clone starts with no ledger. Ledger state is deliberately not committed to the repository.
@@ -1126,7 +1153,7 @@ During deletion, gix reads `packed-refs` before it acquires the lock and can ove
 
 **The journal is append-only between compactions and the projection is disposable.** A mutable state file has no recovery story: once it is wrong, nothing can tell you what it should have been. An append-only record can always be replayed, which makes every corruption of the cache repairable and makes the history auditable without a separate audit log. The cost is a replay on every command, which the replay checkpoint bounds by the records appended since it was written rather than by the journal's length, and a transaction's append advances the replay it already holds instead of reading the journal again.
 
-**Compaction bounds finished audit history and removes superseded observations.** Completed, unreferenced work has a 24-hour audit window. Live reservations, open evidence alerts and their transitive coordination dependencies retain their complete integration proofs. The byte threshold alone did not bound finished reservations in the checkpoint or the board; expiry now triggers journal compaction too. Replay verification still refuses any rewrite that changes retained facts.
+**Compaction bounds finished audit history and removes superseded observations.** Completed, unreferenced work has a 24-hour audit window. Live reservations, open evidence alerts and their transitive coordination dependencies retain their complete integration proofs. After that window, the work waits in the journal, the checkpoint and the board until a rewrite can free 16 MiB and the count is 16 MiB more than after the last plan. If a trunk rewrite removes the proof of integrated work during this time, the board shows a lost-evidence alert. Compaction keeps the reservation until a user resolves it or the proof returns. A rewrite reads and writes the complete journal, and a command waits for it. With a 303 MB journal, a rewrite for a few kilobytes held a command for seconds, up to once per minute. Replay verification still refuses any rewrite that changes retained facts.
 
 **The reservation fold is the only reader of most records.** In a measured 126 MB journal, merge-extent records were 119.8 MB and evidence revalidations another 3.2 MB, and no reader other than the reservation fold reads either. Folding reservations during the replay and handing the other readers only `coordination_events()` means each record is decoded once, and only the few records coordination depends on are kept in memory as events. Those readers keep their `&[JournalEvent]` code unchanged; the predicate, not each reader, decides what they see.
 

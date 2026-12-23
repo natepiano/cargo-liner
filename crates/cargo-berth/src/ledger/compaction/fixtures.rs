@@ -130,9 +130,7 @@ pub(super) fn finished_history_events()
         *reservation_id = live;
     }
     let mut events = vec![claim, release, live_claim];
-    for (index, event) in events.iter_mut().enumerate() {
-        event.projection_generation = ProjectionGeneration::from(u64::try_from(index)? + 1);
-    }
+    number_generations(&mut events);
     Ok((events, expired, live))
 }
 
@@ -219,6 +217,13 @@ pub(super) fn append(ledger: &Ledger, operation: &JournalOperation) -> Result<Ev
         Ok(LedgerTransactionOutcome::Appended { event, .. }) => Ok(event.event_id),
         Ok(LedgerTransactionOutcome::Rejected(())) => Err("the append was rejected".to_owned()),
         Err(error) => Err(error.to_string()),
+    }
+}
+
+/// Give the events the consecutive generations of a journal that starts at generation one.
+pub(super) fn number_generations(events: &mut [JournalEvent]) {
+    for (generation, event) in (1_u64..).zip(events) {
+        event.projection_generation = ProjectionGeneration::from(generation);
     }
 }
 

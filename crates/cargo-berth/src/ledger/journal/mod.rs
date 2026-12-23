@@ -21,6 +21,7 @@ use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::sync::Arc;
 
 pub(super) use checkpoint_coordination::CheckpointCoordinationRecord;
 pub(super) use checkpoint_coordination::CheckpointOrderingRecord;
@@ -2554,8 +2555,42 @@ pub(super) struct JournalReplay {
     pub(super) generation:          ProjectionGeneration,
     /// The merge extent observations that later observations supersede.
     pub(super) superseded:          SupersededExtents,
-    /// Terminal-state entry times, independent of subsequent evidence refreshes.
+    /// Terminal-state entry times and record bytes of each reservation.
     pub(super) finished_history:    FinishedHistory,
+    /// Never serialized: a checkpoint always describes a complete replay.
+    #[serde(skip)]
+    pub(super) history:             ReplayHistory,
+}
+
+/// Which checkpointed history a replay holds.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(super) enum ReplayHistory {
+    /// The replay holds every record that it describes.
+    #[default]
+    Complete,
+    /// The replay omits the settled history of some worktrees. Its `coordination_events` start
+    /// after the checkpoint, and its `superseded` and `finished_history` are not kept.
+    Drift(Arc<DriftHistory>),
+}
+
+/// The checkpointed facts that a drift replay reads apart from its reservations.
+#[derive(Debug, Eq, PartialEq)]
+pub(super) struct DriftHistory {
+    /// The worktrees whose settled history the replay holds.
+    pub(super) worktrees: BTreeSet<WorktreeId>,
+    pub(super) claim_ids: Vec<ReservationId>,
+    pub(super) ordering:  Vec<CheckpointOrderingRecord>,
+}
+
+/// What a replay must load before the answers read from it are correct.
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum HistoryRequest {
+    /// The replay held every fact that its readers asked for.
+    Satisfied,
+    /// Load the settled history of these worktrees, which include those already loaded.
+    Worktrees(BTreeSet<WorktreeId>),
+    /// Load the complete state.
+    Complete,
 }
 
 /// The position and repository identities represented by a replay.
@@ -3049,7 +3084,27 @@ impl JournalReplay {
             generation:          ProjectionGeneration::from(0),
             superseded:          SupersededExtents::default(),
             finished_history:    FinishedHistory::default(),
+            history:             ReplayHistory::Complete,
         }
+    }
+
+    /// Report the history that the readers of this replay asked for and did not find.
+    pub(super) fn history_request(&self) -> HistoryRequest {
+        let ReplayHistory::Drift(history) = &self.history else {
+            return HistoryRequest::Satisfied;
+        };
+        let Ok(reservations) = &self.reservations else {
+            return HistoryRequest::Complete;
+        };
+        if reservations.needs_complete_history() {
+            return HistoryRequest::Complete;
+        }
+        let mut worktrees = reservations.requested_worktrees();
+        if worktrees.is_empty() {
+            return HistoryRequest::Satisfied;
+        }
+        worktrees.extend(&history.worktrees);
+        HistoryRequest::Worktrees(worktrees)
     }
 
     /// Fold one decoded record, `record_bytes` long, the next after every record already replayed.
@@ -3059,13 +3114,31 @@ impl JournalReplay {
         fold_reservations(
             &mut self.reservations,
             &event,
-            RetainedReservationSet::apply,
+            |reservations, event| match reservations.apply(event) {
+                // The ledger discards this fold and loads the history that it asked for.
+                Err(_) if reservations.has_history_request() => Ok(()),
+                applied => applied,
+            },
         );
+        if matches!(self.history, ReplayHistory::Complete) {
+            self.observe_compaction(&event, record_bytes);
+        }
+        self.repositories.insert(event.actor.repository);
+        self.record_count += 1;
+        self.generation = event.projection_generation;
+        if event.operation.is_coordination_record() {
+            self.coordination_events.push(event);
+        }
+    }
+
+    /// Record what compaction can remove once `event`, the next record, has folded.
+    fn observe_compaction(&mut self, event: &JournalEvent, record_bytes: u64) {
         let history_changes = match &self.reservations {
-            Ok(reservations) => self.finished_history.observe(&event, reservations),
+            Ok(reservations) => self
+                .finished_history
+                .observe(event, record_bytes, reservations),
             Err(_) => Vec::new(),
         };
-        self.repositories.insert(event.actor.repository);
         self.superseded
             .observe(self.record_count, record_bytes, &event.operation);
         self.superseded.observe_history(
@@ -3073,11 +3146,6 @@ impl JournalReplay {
             self.record_count,
             event.operation.is_merge_extent_observation(),
         );
-        self.record_count += 1;
-        self.generation = event.projection_generation;
-        if event.operation.is_coordination_record() {
-            self.coordination_events.push(event);
-        }
     }
 
     /// Extend the replayed byte range over `complete_records`, the bytes that follow it.
@@ -3402,6 +3470,8 @@ impl std::error::Error for JournalAppendError {}
 pub(super) use tests::fold_sequence_events;
 #[cfg(test)]
 pub(super) use tests::round_trip_sequence_events;
+#[cfg(test)]
+pub(super) use tests::settled_history_events;
 
 #[cfg(test)]
 #[allow(
@@ -4814,6 +4884,40 @@ mod tests {
                 projection_generation: ProjectionGeneration::from(generation),
                 operation,
             });
+        }
+        Ok(events)
+    }
+
+    /// One settled reservation in each of two worktrees of one repository. Each half holds the
+    /// claim, the checkpoint, the evidence revalidation, and the release of one reservation.
+    pub(in crate::ledger) fn settled_history_events()
+    -> Result<Vec<JournalEvent>, Box<dyn std::error::Error>> {
+        let template = fold_sequence_events()?;
+        let repository = RepoInstanceId::new();
+        let mut events = Vec::new();
+        for _ in 0..2 {
+            let actor = JournalActor {
+                repository,
+                ..test_actor()
+            };
+            let reservation_id = serde_json::to_value(ReservationId::new())?;
+            for event in &template[..FOLD_FAILING_RECORD_INDEX] {
+                let mut operation = serde_json::to_value(&event.operation)?;
+                if operation["reservation_id"] != FOLD_RESERVATION_ID
+                    || matches!(event.operation, JournalOperation::Widen { .. })
+                {
+                    continue;
+                }
+                operation["reservation_id"] = reservation_id.clone();
+                let generation = u64::try_from(events.len())? + 1;
+                events.push(JournalEvent {
+                    event_id: EventId::new(),
+                    actor: actor.clone(),
+                    projection_generation: ProjectionGeneration::from(generation),
+                    operation: fold_operation(&operation)?,
+                    ..event.clone()
+                });
+            }
         }
         Ok(events)
     }

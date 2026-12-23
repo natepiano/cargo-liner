@@ -13,6 +13,7 @@ use crate::config::ConfigError;
 use crate::config::Enrollment;
 use crate::coordination_identity;
 use crate::coordination_identity::RecoveryCommandLine;
+use crate::edge;
 use crate::edge::EdgeReplayError;
 use crate::edge::JudgedTargetTip;
 use crate::edge::OrderingGraph;
@@ -197,22 +198,24 @@ fn release_reconciled_request(
         }
         return output.with_alerts(reconciliation_report.alerts);
     }
+    let evidence = match observed_evidence(
+        &reconciliation_report.repository_snapshot,
+        reconciliation_report.journal_snapshot.reservations(),
+        release_request.reservation_id,
+    ) {
+        Ok(evidence) => evidence,
+        Err(error) => return release_error_output(error).with_alerts(reconciliation_report.alerts),
+    };
     let target = reconciliation_report
         .repository_snapshot
         .recorded_target(release_request.reservation_id);
-    if reconciliation_report
-        .repository_snapshot
-        .reservation(release_request.reservation_id)
-        .is_ok_and(|snapshot| {
-            matches!(
-                snapshot.evidence,
-                RepositoryReservationEvidence::Outstanding {
-                    integration_status: IntegrationEvidenceStatus::Integrated { .. },
-                    ..
-                }
-            )
+    if matches!(
+        evidence,
+        Some(RepositoryReservationEvidence::Outstanding {
+            integration_status: IntegrationEvidenceStatus::Integrated { .. },
+            ..
         })
-        && reconciliation_report.cover_is_missing(release_request.reservation_id)
+    ) && reconciliation_report.cover_is_missing(release_request.reservation_id)
     {
         return OutputEnvelope::release_target_uncovered(
             release_request.reservation_id,
@@ -252,6 +255,24 @@ fn release_reconciled_request(
         Err(error) => release_error_output(error),
     };
     output_envelope.with_alerts(reconciliation_report.alerts)
+}
+
+/// Borrow the observed evidence of a retained reservation.
+///
+/// An unknown reservation has no evidence, and the release transaction reports it. A retained
+/// reservation without a row is an internal defect, so the release stops.
+fn observed_evidence<'snapshot>(
+    repository_snapshot: &'snapshot edge::RepositorySnapshot,
+    reservations: &RetainedReservationSet,
+    reservation_id: ReservationId,
+) -> Result<Option<&'snapshot RepositoryReservationEvidence>, ReleaseError> {
+    match repository_snapshot.reservation(reservation_id) {
+        Ok(observed) => Ok(Some(&observed.evidence)),
+        Err(_) if reservations.reservation(reservation_id).is_ok() => {
+            Err(ReleaseError::NotObserved(reservation_id))
+        },
+        Err(_) => Ok(None),
+    }
 }
 
 fn reconciled_release_output(
@@ -1969,6 +1990,7 @@ enum ReleaseError {
     Transaction(LedgerTransactionError),
     ReservationReplay(PathBuf, ReservationReplayError),
     UnknownReservation(ReservationId),
+    NotObserved(ReservationId),
     AlreadyReleased(ReservationId),
     ForeignActiveReservation(String),
     Checkpoint {
@@ -1998,6 +2020,10 @@ impl Display for ReleaseError {
             Self::UnknownReservation(reservation_id) => {
                 write!(formatter, "reservation {reservation_id} does not exist")
             },
+            Self::NotObserved(reservation_id) => write!(
+                formatter,
+                "The repository observation has no row for reservation {reservation_id}. The reservation was not released"
+            ),
             Self::AlreadyReleased(reservation_id) => {
                 write!(
                     formatter,
@@ -2156,6 +2182,8 @@ mod checkpoint_ownership_tests;
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+    use std::collections::BTreeMap;
+    use std::collections::HashMap;
     use std::error::Error;
 
     use cargo_berth_test_support::CommandDeadlineExt as _;
@@ -2169,6 +2197,7 @@ mod tests {
     use super::integrated_release_operation;
     use super::resnapshot_paths_are_owned;
     use super::revalidate_integrated_evidence;
+    use crate::edge::CrossTargetPredecessorEvidence;
     use crate::git::CheckpointEvidenceStep;
     use crate::git::CheckpointRefusal;
     use crate::git::Reachability;
@@ -2402,6 +2431,40 @@ mod tests {
                 "reservation {id} does not exist. Run `cargo-berth board --json` to list reservations."
             )
         );
+    }
+
+    #[test]
+    fn release_refuses_a_retained_reservation_without_an_observation() -> Result<(), Box<dyn Error>>
+    {
+        let retained = ReservationId::new();
+        let head = "1".repeat(40);
+        let events = checkpoint_events(retained, &head.parse()?, &head)?;
+        let reservations = super::RetainedReservationSet::replay(&events)?;
+        let snapshot = super::edge::RepositorySnapshot::new(
+            IntegrationTarget::from_branch_argument("main")?,
+            BTreeMap::new(),
+            HashMap::new(),
+            Vec::new(),
+            Vec::new(),
+            CrossTargetPredecessorEvidence::default(),
+        );
+
+        let error = super::observed_evidence(&snapshot, &reservations, retained)
+            .err()
+            .ok_or("a retained reservation without a row must stop the release")?;
+        let output = super::release_error_output(error);
+        assert_eq!(output.exit_code, super::BerthExit::LedgerUnreadable);
+        assert_eq!(
+            output.render_text(),
+            format!(
+                "cargo-berth release failed. The repository observation has no row for reservation {retained}. The reservation was not released. Check the repository and ledger with `cargo-berth board --json`."
+            )
+        );
+        assert!(matches!(
+            super::observed_evidence(&snapshot, &reservations, ReservationId::new()),
+            Ok(None)
+        ));
+        Ok(())
     }
 
     #[test]

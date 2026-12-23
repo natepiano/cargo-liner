@@ -37,9 +37,17 @@ use crate::reservation::RetainedReservationSet;
 /// Finished audit history remains available for one day, unless a retained fact needs it.
 pub(crate) const FINISHED_HISTORY_RETENTION: Duration = Duration::from_hours(24);
 
-/// When reservations entered their current terminal state; evidence refreshes do not renew it.
+/// When reservations finished, and how many journal bytes their history holds.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-pub(super) struct FinishedHistory(BTreeMap<ReservationId, RecordedAt>);
+pub(super) struct FinishedHistory {
+    /// When each reservation entered its current terminal state. Evidence refreshes do not renew
+    /// it.
+    entered:      BTreeMap<ReservationId, RecordedAt>,
+    /// The record bytes that each reservation owns, live reservations included.
+    /// [`owning_reservation`] gives each record at most one owner. Records with no owner are in no
+    /// count.
+    record_bytes: BTreeMap<ReservationId, u64>,
+}
 
 /// A change to the journal record needed to reconstruct a terminal-state clock.
 pub(super) enum HistoryWindowChange {
@@ -50,12 +58,17 @@ pub(super) enum HistoryWindowChange {
 }
 
 impl FinishedHistory {
-    /// Observe only operations that can change terminality, after their reservation fold.
+    /// Observe a record `record_bytes` long after its reservation fold. Only an operation that can
+    /// change terminality changes the window.
     pub(super) fn observe(
         &mut self,
         event: &JournalEvent,
+        record_bytes: u64,
         reservations: &RetainedReservationSet,
     ) -> Vec<HistoryWindowChange> {
+        if let Some(owner) = owning_reservation(&event.operation) {
+            *self.record_bytes.entry(owner).or_default() += record_bytes;
+        }
         let ids = match &event.operation {
             JournalOperation::Release { reservation_id, .. }
             | JournalOperation::IntegrateAbsentHolder { reservation_id, .. }
@@ -106,41 +119,99 @@ impl FinishedHistory {
                     JournalOperation::Release { .. }
                         | JournalOperation::ReplaceReleaseDisposition { .. }
                 ) {
-                    self.0.insert(id, event.recorded_at().clone());
+                    self.entered.insert(id, event.recorded_at().clone());
                     changes.push(HistoryWindowChange::Started(id));
-                } else if let Entry::Vacant(entry) = self.0.entry(id) {
+                } else if let Entry::Vacant(entry) = self.entered.entry(id) {
                     entry.insert(event.recorded_at().clone());
                     changes.push(HistoryWindowChange::Started(id));
                 }
-            } else if self.0.remove(&id).is_some() {
+            } else if self.entered.remove(&id).is_some() {
                 changes.push(HistoryWindowChange::Ended(id));
             }
         }
         changes
     }
 
-    #[cfg(test)]
-    pub(super) fn has_expired_record(&self, id: ReservationId, now: &RecordedAt) -> bool {
-        self.0
-            .get(&id)
-            .is_some_and(|finished| finished.elapsed_until(now) > FINISHED_HISTORY_RETENTION)
+    /// The reservations that finished longer ago than the retention window. A plan can still keep
+    /// some of them: [`ExpiredHistory::of`] also reads their evidence and dependencies.
+    pub(super) fn expired(&self, now: &RecordedAt) -> BTreeSet<ReservationId> {
+        self.entered
+            .iter()
+            .filter(|(_, finished)| finished.elapsed_until(now) > FINISHED_HISTORY_RETENTION)
+            .map(|(id, _)| *id)
+            .collect()
     }
 
-    /// Expired reservations that do not directly protect evidence.
-    pub(super) fn compaction_candidates<'a>(
-        replay: &'a JournalReplay,
-        now: &'a RecordedAt,
-        repository_root: &'a Path,
-    ) -> impl Iterator<Item = ReservationId> + 'a {
-        replay.reservations.iter().flat_map(move |reservations| {
-            reservations.iter().filter_map(move |reservation| {
-                let id = reservation.id();
-                let finished = replay.finished_history.0.get(&id)?;
-                (finished.elapsed_until(now) > FINISHED_HISTORY_RETENTION
-                    && !keeps_evidence(reservation, reservations, repository_root))
-                .then_some(id)
-            })
-        })
+    /// The record bytes that `reservations` own.
+    pub(super) fn record_bytes_of(&self, reservations: &BTreeSet<ReservationId>) -> u64 {
+        reservations
+            .iter()
+            .filter_map(|id| self.record_bytes.get(id))
+            .sum()
+    }
+
+    /// Forget the reservations that compaction removes.
+    fn remove(&mut self, reservations: &BTreeSet<ReservationId>) {
+        self.entered.retain(|id, _| !reservations.contains(id));
+        self.record_bytes.retain(|id, _| !reservations.contains(id));
+    }
+}
+
+/// The one reservation whose record bytes include `operation`, so that no record counts two times.
+///
+/// Compaction drops the record only with this reservation. `None` for a merge extent observation,
+/// which `SupersededExtents` counts. Also `None` for a record with no single owner, for example an
+/// overlap refusal or an answer without a reservation. No count includes that record, but
+/// compaction can drop it with the reservations that it names.
+const fn owning_reservation(operation: &JournalOperation) -> Option<ReservationId> {
+    match operation {
+        JournalOperation::Claim { reservation_id, .. }
+        | JournalOperation::Widen { reservation_id, .. }
+        | JournalOperation::Checkpoint { reservation_id, .. }
+        | JournalOperation::Resnapshot { reservation_id, .. }
+        | JournalOperation::Retarget { reservation_id, .. }
+        | JournalOperation::Renew { reservation_id, .. }
+        | JournalOperation::Release { reservation_id, .. }
+        | JournalOperation::IntegrateAbsentHolder { reservation_id, .. }
+        | JournalOperation::ReplaceReleaseDisposition { reservation_id, .. }
+        | JournalOperation::EvidenceRevalidated { reservation_id, .. }
+        | JournalOperation::ScopedPatchEquivalenceChecked { reservation_id, .. }
+        | JournalOperation::ScopedPatchComparisonAttempted { reservation_id, .. }
+        | JournalOperation::SuccessorScopedPatchEquivalenceChecked {
+            predecessor_reservation_id: reservation_id,
+            ..
+        }
+        | JournalOperation::SuccessorScopedPatchComparisonAttempted {
+            predecessor_reservation_id: reservation_id,
+            ..
+        }
+        | JournalOperation::ResolveDefer {
+            deferred_reservation_id: reservation_id,
+            ..
+        }
+        | JournalOperation::Sequence {
+            successor: reservation_id,
+            ..
+        }
+        | JournalOperation::Incursion { reservation_id, .. }
+        | JournalOperation::ForcedIntegrationPermit { reservation_id, .. }
+        | JournalOperation::ConsumeForcedIntegrationPermit { reservation_id, .. }
+        | JournalOperation::RebindWorktree { reservation_id, .. }
+        | JournalOperation::RelocateWorktree { reservation_id, .. }
+        | JournalOperation::SelectSessionReservation { reservation_id, .. } => {
+            Some(*reservation_id)
+        },
+        JournalOperation::Answer { subject, .. } => subject.reservation_id(),
+        JournalOperation::MergeExtentObserved { .. }
+        | JournalOperation::HolderMergeExtentObserved { .. }
+        | JournalOperation::UnrecordedTargetsPinned { .. }
+        | JournalOperation::OverlapRefused { .. }
+        | JournalOperation::RetireCyclicOrderingEdge { .. }
+        | JournalOperation::ResolveIncursion { .. }
+        | JournalOperation::Bypass { .. }
+        | JournalOperation::ClearSessionSelection { .. }
+        | JournalOperation::RebindSessionReservation { .. }
+        | JournalOperation::DelegatePhaseReservation { .. } => None,
     }
 }
 
@@ -236,66 +307,11 @@ fn kept_work_can_expire(
         })
 }
 
-/// The retention facts used by a compaction plan.
-#[derive(Debug, Deserialize, Serialize)]
-pub(super) struct HistoryCompactionBasis {
-    /// The expired reservations that could be removed if no dependency keeps them.
-    pub(super) candidates:  BTreeSet<ReservationId>,
-    /// The candidates that the final record can keep as the generation anchor.
-    pub(super) final_roots: BTreeSet<ReservationId>,
-}
-
-impl HistoryCompactionBasis {
-    /// Check that appends keep the roots from the previous plan.
-    pub(super) fn appends_keep_roots(
-        &self,
-        bytes: &[u8],
-        replay: &JournalReplay,
-        candidates: &BTreeSet<ReservationId>,
-    ) -> bool {
-        let Ok(reservations) = &replay.reservations else {
-            return false;
-        };
-        let mut last = None;
-        for record in bytes.split_inclusive(|byte| *byte == b'\n') {
-            let Ok(event) = serde_json::from_slice::<JournalEvent>(record) else {
-                return false;
-            };
-            if let JournalOperation::ResolveIncursion { incident_id } = &event.operation {
-                let Some(incident) = reservations
-                    .incursion_incidents()
-                    .find(|incident| incident.id() == *incident_id)
-                else {
-                    return false;
-                };
-                let Ok(value) = serde_json::to_value(incident) else {
-                    return false;
-                };
-                if !reservation_references(&value, candidates).is_empty() {
-                    return false;
-                }
-            }
-            last = Some(event.operation);
-        }
-        if self.final_roots.is_disjoint(candidates) {
-            return true;
-        }
-        last.and_then(|operation| serde_json::to_value(operation).ok())
-            .is_some_and(|value| {
-                let refs = reservation_references(&value, candidates);
-                self.final_roots
-                    .intersection(candidates)
-                    .all(|id| refs.contains(id))
-            })
-    }
-}
-
 /// Expired reservation identities proven unnecessary to the remaining journal.
 pub(super) struct ExpiredHistory {
-    ids:              BTreeSet<ReservationId>,
-    pub(super) basis: HistoryCompactionBasis,
+    ids:        BTreeSet<ReservationId>,
     /// The reservation references of each complete record, in journal order.
-    references:       Vec<BTreeSet<ReservationId>>,
+    references: Vec<BTreeSet<ReservationId>>,
 }
 
 impl ExpiredHistory {
@@ -313,10 +329,6 @@ impl ExpiredHistory {
         let Ok(reservations) = &replay.reservations else {
             return Ok(Self {
                 ids:        BTreeSet::new(),
-                basis:      HistoryCompactionBasis {
-                    candidates:  BTreeSet::new(),
-                    final_roots: BTreeSet::new(),
-                },
                 references: Vec::new(),
             });
         };
@@ -324,7 +336,14 @@ impl ExpiredHistory {
             .iter()
             .map(Reservation::id)
             .collect::<BTreeSet<_>>();
-        let candidates = FinishedHistory::compaction_candidates(replay, now, repository_root)
+        let expired = replay.finished_history.expired(now);
+        let candidates = reservations
+            .iter()
+            .filter(|reservation| {
+                expired.contains(&reservation.id())
+                    && !keeps_evidence(reservation, reservations, repository_root)
+            })
+            .map(Reservation::id)
             .collect::<BTreeSet<_>>();
         let mut retained = known
             .difference(&candidates)
@@ -368,12 +387,6 @@ impl ExpiredHistory {
             }
         }
         // Keep the final record to preserve the monotonic generation even if its owner expired.
-        // A record that refers to a root is already kept by the dependency closure.
-        let final_roots = references
-            .last()
-            .filter(|last| last.is_disjoint(&retained))
-            .cloned()
-            .unwrap_or_default();
         if let Some(last) = references.last() {
             retained.extend(last);
         }
@@ -390,15 +403,12 @@ impl ExpiredHistory {
         }
         Ok(Self {
             ids: known.difference(&retained).copied().collect(),
-            basis: HistoryCompactionBasis {
-                candidates,
-                final_roots,
-            },
             references,
         })
     }
 
-    pub(super) fn is_empty(&self) -> bool { self.ids.is_empty() }
+    /// The reservations that compaction removes.
+    pub(super) fn into_ids(self) -> BTreeSet<ReservationId> { self.ids }
 
     pub(super) fn keeps(&self, ordinal: usize) -> bool {
         let refs = &self.references[ordinal];
@@ -424,12 +434,19 @@ impl ExpiredHistory {
             serde_json::to_value(&event.operation)
                 .is_ok_and(|value| reservation_references(&value, &known).is_empty())
         });
-        replay
-            .finished_history
-            .0
-            .retain(|id, _| !self.ids.contains(id));
+        replay.finished_history.remove(&self.ids);
         Ok(())
     }
+}
+
+/// Whether a record in `records` names one of `reservations`. Replay reports a record that does not
+/// parse, so this check skips it.
+pub(super) fn records_name_any(records: &[u8], reservations: &BTreeSet<ReservationId>) -> bool {
+    !reservations.is_empty()
+        && records
+            .split_inclusive(|byte| *byte == b'\n')
+            .filter_map(|record| serde_json::from_slice::<Value>(record).ok())
+            .any(|record| !reservation_references(&record, reservations).is_empty())
 }
 
 /// Conservatively recognize every retained reservation identity anywhere in a wire value.

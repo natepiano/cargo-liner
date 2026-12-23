@@ -7,6 +7,7 @@
 //! only the response fields and decisions that belong to its own event.
 
 mod bash_observation;
+mod constants;
 mod context_notice;
 pub(crate) mod post_tool_use;
 pub(crate) mod pre_tool_use;

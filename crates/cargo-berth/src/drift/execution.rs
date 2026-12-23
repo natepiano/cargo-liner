@@ -272,13 +272,14 @@ struct PreLockReservations {
 impl PreLockReservations {
     /// Return the set at `position` with the containment applied.
     ///
-    /// Copy `replayed` only when the journal is not at the position of the pre-lock set.
+    /// Copy `replayed` when the journal is not at the position of the pre-lock set, or when
+    /// `replayed` holds other settled history.
     fn at(
         &self,
         position: ReplayPosition,
         replayed: &RetainedReservationSet,
     ) -> Cow<'_, RetainedReservationSet> {
-        if self.position == Some(position) {
+        if self.position == Some(position) && self.reservations.shares_history_with(replayed) {
             Cow::Borrowed(&self.reservations)
         } else {
             Cow::Owned(
@@ -472,7 +473,7 @@ fn check_bash_files(
         return ForeignHeldFiles::Unavailable;
     };
     let dirty = dirty.into_exact_file_antichain(path_case);
-    if reservations.has_failed_foreign_holder_read(*authorization, snapshot.coordination_events()) {
+    if reservations.has_failed_foreign_holder_read(*authorization) {
         return ForeignHeldFiles::Unavailable;
     }
     if !reservations.has_foreign_drift_overlap(&dirty, *authorization, path_case) {
@@ -491,12 +492,7 @@ fn check_bash_files(
         },
     };
     let result = reservations
-        .foreign_file_probe(
-            *authorization,
-            snapshot.coordination_events(),
-            &containment,
-            path_case,
-        )
+        .foreign_file_probe(*authorization, &containment, path_case)
         .map_or(ForeignHeldFiles::Unavailable, |probe| {
             ForeignHeldFiles::Checked(classification::foreign_held_files(&probe, paths))
         });
@@ -552,6 +548,10 @@ fn drift_authorization(
                 widening: PostCommitWideningSelection::Explicit(_),
             }
     ) {
+        return authorization;
+    }
+    // A released reservation is not active for a run, so its record cannot change the answer.
+    if reservations.is_unloaded_settled(reservation_id) {
         return authorization;
     }
     let Ok(selected) = reservations.reservation(reservation_id) else {
@@ -1453,6 +1453,7 @@ mod tests {
     use std::fs;
     use std::io;
     use std::io::ErrorKind;
+    use std::os::unix::fs::MetadataExt as _;
     use std::path::Path;
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -1477,8 +1478,10 @@ mod tests {
     use crate::drift::constants::DRIFT_CACHE_FILE_PREFIX;
     use crate::drift::identity::DriftScopeAcquisition;
     use crate::drift::report::DriftComparisonMode;
+    use crate::drift::report::DriftEffect;
     use crate::drift::report::DriftPathAttributionOutcome;
     use crate::drift::report::DriftReport;
+    use crate::drift::report::ReservationDriftResult;
     use crate::drift::selection::DriftComparisonChoice;
     use crate::drift::selection::DriftRequest;
     use crate::drift::selection::DriftReservationSelection;
@@ -1655,6 +1658,7 @@ mod tests {
 
     const CHANGED_FILE: &str = "changed.txt";
     const CLAIMED_FILE: &str = "claimed.txt";
+    const NEW_FILE: &str = "new.txt";
 
     /// A repository with one active reservation and one changed file outside its scope.
     struct ChangedFileFixture {
@@ -1859,6 +1863,81 @@ mod tests {
             "drift must report the foreign claim: {report:?}"
         );
         assert_eq!(drift_decode, 0);
+    }
+
+    /// The changed path had no holder at the observation, so the later claim is a collision, which
+    /// has no journal record. The new file shows that drift appends to the replacement.
+    #[test]
+    fn drift_reads_a_journal_that_was_replaced_after_its_observation() {
+        let fixture = ChangedFileFixture::new();
+        fs::write(fixture.root().join(NEW_FILE), "new\n").expect("new file should write");
+        let preflight = fixture.observe();
+        let foreign = append_file_claim(
+            fixture.root(),
+            WorktreeId::new(),
+            CoordinationRunId::new(),
+            CHANGED_FILE,
+        );
+        let ledger = Ledger::open(fixture.root()).expect("ledger should open");
+        let journal = ledger.journal_path();
+        let inode = |path: &Path| fs::metadata(path).expect("journal should exist").ino();
+        let observed_inode = inode(journal);
+        let replacement = journal.with_extension("replacement");
+        fs::copy(journal, &replacement).expect("replacement should copy");
+        fs::rename(&replacement, journal).expect("replacement should publish");
+        let replaced_inode = inode(journal);
+        assert_ne!(replaced_inode, observed_inode);
+        let before = ledger
+            .journal_events_for_test()
+            .expect("journal should decode");
+
+        let report = fixture.execute(preflight);
+
+        let [ReservationDriftResult::Changed { effects, .. }] = report.results.as_slice() else {
+            panic!("drift should change one reservation: {report:?}");
+        };
+        let [
+            DriftEffect::Widened {
+                added_scopes: reported_scopes,
+            },
+            DriftEffect::Collision {
+                foreign_reservation_ids,
+                paths,
+            },
+        ] = effects.as_slice()
+        else {
+            panic!("drift should widen one path and refuse the other: {effects:?}");
+        };
+        assert_eq!(foreign_reservation_ids.as_slice(), [foreign]);
+        assert_eq!(
+            paths.as_slice(),
+            [CHANGED_FILE.parse().expect("path should parse")]
+        );
+        let after = ledger
+            .journal_events_for_test()
+            .expect("journal should decode");
+        assert_eq!(inode(journal), replaced_inode);
+        assert_eq!(after[..before.len()], before);
+        let [appended] = &after[before.len()..] else {
+            panic!("drift should record one widening: {after:?}");
+        };
+        let JournalOperation::Widen {
+            reservation_id,
+            added_scopes,
+            ..
+        } = &appended.operation
+        else {
+            panic!("drift should record a widening: {appended:?}");
+        };
+        assert_eq!(*reservation_id, fixture.reservation_id);
+        assert_eq!(added_scopes, reported_scopes);
+        assert_eq!(
+            serde_json::to_value(added_scopes).expect("scopes should serialize"),
+            serde_json::json!([{"path": NEW_FILE, "kind": "file"}])
+        );
+        ledger
+            .read_validated_journal()
+            .expect("the journal and its projection should agree");
     }
 
     fn post_commit_request() -> DriftRequest {

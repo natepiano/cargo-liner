@@ -868,8 +868,7 @@ impl Cli {
     /// Execute the parsed command and return its published process exit status.
     fn run(self) -> ExitCode {
         self.command.invocation().select_harness_session();
-        if !matches!(&self.command, Command::Init(args)
-            if matches!(args.initialization_request(), InitializationRequest::Initialize))
+        if !self.command.prepares_ledger_itself()
             && let Ok(directory) = env::current_dir()
         {
             ledger::engine::prepare(&directory);
@@ -918,6 +917,24 @@ impl CliInvocation {
 }
 
 impl Command {
+    /// Whether this command prepares the ledger, so [`Cli::run`] does not.
+    ///
+    /// The two tool hooks do it inside their own time limit. An edit that uses
+    /// `CARGO_BERTH_BYPASS=1` does not do it.
+    const fn prepares_ledger_itself(&self) -> bool {
+        match self {
+            Self::Init(arguments) => matches!(
+                arguments.initialization_request(),
+                InitializationRequest::Initialize
+            ),
+            Self::Hook(arguments) => matches!(
+                arguments.command,
+                HookCommand::PreToolUse | HookCommand::PostToolUse
+            ),
+            _ => false,
+        }
+    }
+
     /// Execute this command after its output representation is resolved.
     fn execute(
         self,
