@@ -434,7 +434,8 @@ The sections mean:
   reservation holds (`authorization.kind = "no_conflict"`), or whose overlaps
   earlier answers already cover (`existing_answers_cover_every_overlap`), is
   scope growth: the row's `scopes` show it and the journal keeps the `widen`
-  record, but it is never listed as an answer. An answer leaves the list when
+  record, but it is never listed as an answer. A `claim` without an answer whose
+  overlaps earlier answers cover records the same kind. An answer leaves the list when
   the reservation that recorded it is released: `reservation_id`, or `deferred`
   for `ordering_created_from_deferral`. Any constraint it left behind stays
   under `waiting`, `settled_ordering_constraints`, or `unresolved_overlaps`.

@@ -1869,10 +1869,15 @@ fn validate_claim_transaction(
         },
     };
     match permissive_request {
-        None if conflicts.is_empty() => TransactionValidation::Append(Box::new(
-            prepared_claim.into_operation(ConflictAuthorization::NoConflict),
-        )),
-        None => TransactionValidation::Reject(ClaimRejection::Conflict(conflicts)),
+        None => {
+            match plain_claim_authorization(&reservations, conflicts, answering_worktree, path_case)
+            {
+                Ok(authorization) => TransactionValidation::Append(Box::new(
+                    prepared_claim.into_operation(authorization),
+                )),
+                Err(rejection) => TransactionValidation::Reject(rejection),
+            }
+        },
         Some(request) => {
             let ordering_context = OrderingContext {
                 ordering_graph,
@@ -1889,6 +1894,26 @@ fn validate_claim_transaction(
             )
         },
     }
+}
+
+/// Authorize a claim that gives no answer.
+///
+/// The refusal names each holder, also one that a recorded answer covers, because an answer to the
+/// refusal must name exactly the holders of the overlaps.
+fn plain_claim_authorization(
+    reservations: &RetainedReservationSet,
+    conflicts: Vec<ReservationConflict>,
+    answering_worktree: AnsweringWorktree,
+    path_case: PathCase,
+) -> Result<ConflictAuthorization, ClaimRejection> {
+    reservations
+        .authorization_from_recorded_answers(
+            conflicts,
+            answering_worktree.coordination_run_id,
+            answering_worktree.worktree_id,
+            path_case,
+        )
+        .map_err(ClaimRejection::Conflict)
 }
 
 /// Complete scope inspected by one locked claim decision, before containment narrows it.
@@ -3394,7 +3419,10 @@ fn validate_named(
     if additions.is_empty()
         && (matches!(
             authorization,
-            NamedAuthorization::Acquire(ConflictAuthorization::NoConflict)
+            NamedAuthorization::Acquire(
+                ConflictAuthorization::NoConflict
+                    | ConflictAuthorization::ExistingAnswersCoverEveryOverlap { .. }
+            )
         ) || ordering_is_already_satisfied(&authorization, state, id, context.path_case))
     {
         let action = acquisition(ReservationAcquisitionKind::AlreadyHeld, scopes);
@@ -3747,15 +3775,7 @@ fn authorization(
             )
             .map(NamedAuthorization::Answer)
         },
-        ClaimAnswerPolicy::CallerRequest(OverlapAuthorizationRequest::Absent)
-        | ClaimAnswerPolicy::RepositoryDefault(_)
-            if conflicts.is_empty() =>
-        {
-            Ok(NamedAuthorization::Acquire(
-                ConflictAuthorization::NoConflict,
-            ))
-        },
-        ClaimAnswerPolicy::RepositoryDefault(default_answer) => {
+        ClaimAnswerPolicy::RepositoryDefault(default_answer) if !conflicts.is_empty() => {
             authorization::bind_answer_authorizations(
                 AnswerKind::Override,
                 authorization::default_answer_request(*default_answer, &conflicts),
@@ -3763,8 +3783,13 @@ fn authorization(
             )
             .map(NamedAuthorization::Answer)
         },
-        ClaimAnswerPolicy::CallerRequest(OverlapAuthorizationRequest::Absent) => {
-            Err(ClaimRejection::Conflict(conflicts))
-        },
+        ClaimAnswerPolicy::CallerRequest(OverlapAuthorizationRequest::Absent)
+        | ClaimAnswerPolicy::RepositoryDefault(_) => plain_claim_authorization(
+            reservations,
+            conflicts,
+            answering_worktree,
+            context.path_case,
+        )
+        .map(NamedAuthorization::Acquire),
     }
 }
