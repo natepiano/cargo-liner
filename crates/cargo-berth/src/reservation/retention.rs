@@ -5,6 +5,7 @@
 //! coverage, and editing-identity question the crate asks is answered from this set, and
 //! every journal operation is applied to it here.
 
+use std::cell::LazyCell;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -140,6 +141,19 @@ impl CallerClaims {
             ClaimOwnership::Unproved
         }
     }
+}
+
+fn is_foreign_file_holder(
+    authorization: ResolvedEditAuthorization,
+    claims: &CallerClaims,
+    holder: &Reservation,
+) -> bool {
+    holder.edit_blocking_status() == EditBlockingStatus::Blocking
+        && holder.is_foreign_to_coordination_run_in_worktree(
+            authorization.coordination_run_id,
+            authorization.worktree_id,
+        )
+        && matches!(claims.ownership(holder.id()), ClaimOwnership::Unproved)
 }
 
 /// Overlap answers one [`JournalOperation::Answer`] recorded without acquiring a reservation.
@@ -749,6 +763,21 @@ impl ReservationFacts {
         })
     }
 
+    /// A failed read can hide new paths outside the retained scopes.
+    pub(crate) fn has_failed_foreign_holder_read(
+        &self,
+        authorization: ResolvedEditAuthorization,
+        events: &[JournalEvent],
+    ) -> bool {
+        let claims = LazyCell::new(|| CallerClaims::from_events(events));
+        self.iter().any(|holder| {
+            matches!(holder.merge_extent(), MergeExtent::Unavailable { .. })
+                && is_foreign_file_holder(authorization, &claims, holder)
+                // A removed folder cannot contain uncommitted files.
+                && !matches!(holder.worktree_root().as_ref().try_exists(), Ok(false))
+        })
+    }
+
     /// Check full protection before asking Git which paths the acting HEAD contains.
     pub(crate) fn has_foreign_drift_overlap(
         &self,
@@ -782,14 +811,7 @@ impl ReservationFacts {
         let worktree = authorization.worktree_id;
         let foreign_holders = self
             .iter()
-            .filter(|holder| {
-                holder.edit_blocking_status() == EditBlockingStatus::Blocking
-                    && holder.is_foreign_to_coordination_run_in_worktree(
-                        authorization.coordination_run_id,
-                        worktree,
-                    )
-                    && matches!(claims.ownership(holder.id()), ClaimOwnership::Unproved)
-            })
+            .filter(|holder| is_foreign_file_holder(authorization, &claims, holder))
             .filter_map(|holder| {
                 let ReservationProtection::Protected(scopes) =
                     holder.protection_in_worktree(worktree)
