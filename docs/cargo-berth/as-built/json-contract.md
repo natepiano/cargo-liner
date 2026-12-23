@@ -434,7 +434,9 @@ The sections mean:
   reservation holds (`authorization.kind = "no_conflict"`), or whose overlaps
   earlier answers already cover (`existing_answers_cover_every_overlap`), is
   scope growth: the row's `scopes` show it and the journal keeps the `widen`
-  record, but it is never listed as an answer. An answer leaves the list when
+  record, but it is never listed as an answer. A `claim` without an answer whose
+  overlaps earlier answers cover records the same kind. That record gives no permission: only
+  the earlier answers do. An answer leaves the list when
   the reservation that recorded it is released: `reservation_id`, or `deferred`
   for `ordering_created_from_deferral`. Any constraint it left behind stays
   under `waiting`, `settled_ordering_constraints`, or `unresolved_overlaps`.
@@ -1337,11 +1339,11 @@ These operation fields use the following tagged values:
   replay does not hold makes the journal unreadable. The earlier reservation
   stays live; only its edge to that holder retires. `enrollment` binds every counterpart observed when `init`
   enrolled the claim and holds integration for each pair until `sequence`
-  orders it. `scope_revision` is required on every entry, but only
-  `existing_answers_cover_every_overlap` compares it when deciding edit
-  coverage; `enrollment`, `sequence`, `sequence_per_holder`, `defer`, and
-  `override` cover their `scopes` whatever the counterpart's revision has
-  become.
+  orders it. `scope_revision` is required on every entry. `enrollment`,
+  `sequence`, `sequence_per_holder`, `defer`, and `override` cover their
+  `scopes` whatever the counterpart's revision has become. A widen or claim
+  with `existing_answers_cover_every_overlap` records which earlier answers
+  covered it, and permits no edit and no claim.
 - `retire_cyclic_ordering_edge` `edge` is `{ "edge_id": <uuid-v7>,
   "declaration_event_id": <uuid-v7>, "predecessor": <uuid-v7>, "successor":
   <uuid-v7> }`: the one live edge that `init --repair-ordering-cycle` retired,

@@ -584,7 +584,7 @@ def check_ledger():
     def write(action, request):
         return json.loads(db.execute("SELECT style_ticket_write(?,?)", (action, request)).fetchone()[0])
 
-    assert db.execute("SELECT style_ticket_protocol()").fetchone() == (3,)
+    assert db.execute("SELECT style_ticket_protocol()").fetchone() == (4,)
     assert write("decide-reservation-base", json.dumps(["", "", "saved"])) == {
         "result": {"candidates": ["saved"], "required": "HEAD"}}
 

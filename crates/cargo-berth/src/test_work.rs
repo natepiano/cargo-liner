@@ -7,6 +7,7 @@ use std::cell::Cell;
 pub(crate) enum Work {
     ScopeKey,
     ScopeComparison,
+    HolderProtection,
     IncursionReservation,
     AncestryParents,
     HistoryObjectDecode,
@@ -20,6 +21,7 @@ pub(crate) enum Work {
 pub(crate) struct WorkCounts {
     pub(crate) scope_keys:             usize,
     pub(crate) scope_comparisons:      usize,
+    pub(crate) holder_protections:     usize,
     pub(crate) incursion_reservations: usize,
     pub(crate) ancestry_parents:       usize,
     pub(crate) history_object_decodes: usize,
@@ -32,6 +34,7 @@ thread_local! {
     static COUNTS: Cell<WorkCounts> = const { Cell::new(WorkCounts {
         scope_keys: 0,
         scope_comparisons: 0,
+        holder_protections: 0,
         incursion_reservations: 0,
         ancestry_parents: 0,
         history_object_decodes: 0,
@@ -63,6 +66,7 @@ pub(crate) fn record(work: Work) {
         match work {
             Work::ScopeKey => counts.scope_keys += 1,
             Work::ScopeComparison => counts.scope_comparisons += 1,
+            Work::HolderProtection => counts.holder_protections += 1,
             Work::IncursionReservation => counts.incursion_reservations += 1,
             Work::AncestryParents => counts.ancestry_parents += 1,
             Work::HistoryObjectDecode => counts.history_object_decodes += 1,
