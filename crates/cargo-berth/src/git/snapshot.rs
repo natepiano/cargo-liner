@@ -18,6 +18,7 @@ use super::constants::GIT_PORCELAIN_ARG;
 use super::constants::GIT_SYMBOLIC_REF_COMMAND;
 use super::constants::GIT_WORKTREE_COMMAND;
 use super::constants::GIT_WORKTREE_LIST_ARG;
+use super::constants::MAXIMUM_STATUS_PATHSPECS;
 use super::error::GitError;
 use super::error::GitOutputSource;
 use super::object::CommitAvailability;
@@ -221,24 +222,48 @@ impl RepositorySnapshot {
         checkout: &Path,
         pathspecs: &[String],
     ) -> Result<CheckoutStatus, GitError> {
-        read::status_for_pathspecs(checkout, pathspecs)?.or_git(|| {
-            let args = [
-                "status",
-                "--porcelain",
-                "-z",
-                "--no-renames",
-                "--untracked-files=all",
-                "--",
-            ];
-            let reply = command::query(
-                checkout,
-                args.into_iter().chain(pathspecs.iter().map(String::as_str)),
-            )?
-            .success()?;
-            Ok(CheckoutStatus {
-                source:    reply.source,
-                porcelain: reply.output.stdout,
-            })
+        read::status_for_pathspecs(checkout, pathspecs)?
+            .or_git(|| Self::query_checkout_status(checkout, pathspecs))
+    }
+
+    /// Observe some literal paths of a checkout. The result can also name other changed paths.
+    pub(crate) fn file_status_at(
+        checkout: &Path,
+        files: &[ReservationScopePath],
+    ) -> Result<CheckoutStatus, GitError> {
+        read::status_for_files(checkout, files)?.or_git(|| {
+            let pathspecs = if files.len() > MAXIMUM_STATUS_PATHSPECS {
+                Vec::new()
+            } else {
+                files
+                    .iter()
+                    .map(|file| format!("{GIT_LITERAL_TOP_PATHSPEC_PREFIX}{file}"))
+                    .collect()
+            };
+            Self::query_checkout_status(checkout, &pathspecs)
+        })
+    }
+
+    fn query_checkout_status(
+        checkout: &Path,
+        pathspecs: &[String],
+    ) -> Result<CheckoutStatus, GitError> {
+        let args = [
+            "status",
+            "--porcelain",
+            "-z",
+            "--no-renames",
+            "--untracked-files=all",
+            "--",
+        ];
+        let reply = command::query(
+            checkout,
+            args.into_iter().chain(pathspecs.iter().map(String::as_str)),
+        )?
+        .success()?;
+        Ok(CheckoutStatus {
+            source:    reply.source,
+            porcelain: reply.output.stdout,
         })
     }
 

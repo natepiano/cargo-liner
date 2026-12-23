@@ -106,7 +106,17 @@ impl CommittedWriteSelection {
             // own post-commit boundary; only earlier merges are received history.
             return Ok(Self::Unclassified);
         }
-        let invocation = git::incursion_path_log(repository.repository_root(), target, paths);
+        let starts = anchor_states
+            .iter()
+            .filter(|(_, state)| **state != IncursionAttributionAnchorState::ObjectUnknown)
+            .map(|(anchor, _)| anchor.clone())
+            .collect::<Vec<_>>();
+        let invocation = git::incursion_path_log(
+            repository.repository_root(),
+            target,
+            &ancestry.path_log_boundary(&starts),
+            paths,
+        );
         let output = git_output::completed_git_output(invocation)?;
         // Dense combined merge diffs name only paths changed relative to every parent:
         // the resolution is the unit's write, while a path copied from a parent is not.

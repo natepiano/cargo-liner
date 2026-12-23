@@ -29,12 +29,65 @@ For a different target, only paths that remain after the acting HEAD comparison 
 
 When drift has changes to classify, the list uses the containment of the complete files, not only of the dirty files.
 Drift and this list compare only the holders whose protection touches a file of the comparison: a dirty file, a committed file of a reservation of this worktree, or a file that the last call changed (`ActingHeadContainment::observe_for_drift`).
-A holder that is not compared keeps its complete protection. That protection touches none of these files, so no answer changes.
+A holder that is not compared keeps its complete protection. That protection touches none of these files, so it can add no alert and no refusal.
+One answer improves: when Git cannot compare a holder that touches none of these files, the hook still gives `foreign_held_files`. Before, the failure made the list incomplete, and the hook left it out.
+One record differs: `bind_widened_scopes` reads all scopes of the own reservation. A holder that is not compared can overlap a scope that the reservation already has, so the `widen` record can have `existing_answers_cover_every_overlap` where it had `no_conflict`. Only the added scopes decide a refusal, so no permission changes.
 When a checkout has one such holder, all holders of that checkout are compared, because they share one extent.
 Drift computes containment separately from the initial reservations.
 Both checks share the Git cache in `RepositorySnapshot`.
 A full comparison skips a merge for identical heads, a cached pair or a holder that the base already contains.
 Otherwise, it starts `git merge-tree` or uses an existing merge process for that checkout.
+
+### Status of the other worktrees
+
+A reconciliation reads the Git status of each holder worktree, because an uncommitted change protects its file.
+A complete status decodes each tree of `HEAD`, reads the metadata of each tracked file and lists each folder.
+A cheap comparison needs this status only for the files that it judges: its changed files, the dirty files of its own worktree and the files that active reservations hold.
+The last group is necessary because the edit check permits a held file from the recorded protection and reads no status of another worktree.
+The Bash call of a third worktree can be the only reconciliation before that check, so the group contains the reservations of all worktrees.
+In each holder worktree, `JudgedFiles::in_worktree` leaves out the files that only this holder reserves.
+A file of an outstanding reservation is not in the group, because the edit check of such a file reads the complete status.
+`foreign_holder_read` in `drift/execution.rs` names these files.
+`HolderMergeInputs::recorded_extent` in `reconcile.rs` uses the recorded merge extent of a holder again when all of these are true:
+
+- each unreleased reservation of the holder records a `Protected` extent with the same key;
+- the key names the current `HEAD`, the current target commit and the current reservation group;
+- each reservation keeps its recorded share when the holder's surface is divided again under the current claims;
+- no reservation of the holder is integrated;
+- `RepositorySnapshot::file_status_at` gives each judged file its recorded state.
+
+If one of these is false, the comparison reads the complete status and records it.
+A comparison also needs the complete status in these cases:
+
+- an active reservation of a worktree other than the holder contains a folder;
+- it starts at the phase start;
+- the file system ignores letter case;
+- the observation asks for released history. Drift then observes its files a second time, and that observation can find more files.
+
+`status_for_files` in `git/read.rs` proves an unchanged file from its metadata, as Git does, and compares only the other files with their content and the ignore rules.
+The index names the tree that it holds until a change is staged. If this is the tree of `HEAD`, no file needs a lookup in `HEAD`.
+The number of judged files has no limit, but the read uses the complete status when that is cheaper:
+
+- the holder has a staged change, and the comparison judges more than 500 files (`MAXIMUM_HEAD_LOOKUPS`);
+- more than 75 judged files have no proof from metadata (`MAXIMUM_STATUS_PATHSPECS`).
+
+A changed file of another worktree that the comparison does not judge is not recorded by this call.
+The next board, claim, release, gate, full drift or drift after a commit of the holder records it.
+Such a call adds no journal record. The quiet note of a Bash hook depends on the journal length (`StateDigest::journal` in `hook/quiet_answer.rs`), so the note then stays valid longer.
+The reconciliation holds the mutation lock while it waits for the judged files. The observation must not take that lock.
+
+Time of one read in a checkout of 4,000 files in 200 folders (test build, natedev, best of five reads). The complete status needs 26 ms.
+
+| Judged files | Unchanged | Unchanged, beside a staged change | Untracked |
+| --- | --- | --- | --- |
+| 1 | 16 ms | 16 ms | 19 ms |
+| 50 | 17 ms | 18 ms | 23 ms |
+| 100 | 17 ms | 20 ms | 31 ms |
+| 500 | 18 ms | 26 ms | — |
+| 2,000 | 21 ms | 40 ms | — |
+| 4,000 | 25 ms | 57 ms | — |
+
+The first 16 ms open the repository and decode the index.
 
 ## Check under load
 
