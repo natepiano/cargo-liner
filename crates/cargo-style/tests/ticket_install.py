@@ -13,6 +13,8 @@ from types import SimpleNamespace
 from typing import cast
 from unittest.mock import Mock, patch
 
+TICKET_PROTOCOL = 3
+
 
 def install(repo: Path, root: Path, binary: Path, library: Path) -> Path:
     home = root / "cargo"
@@ -91,7 +93,7 @@ fi
             else:
                 assert not list(directory.iterdir())
     _ = subprocess.run(command, env=dict(env, FAIL="no"), check=True)
-    assert subprocess.check_output([program, "ticket", "--protocol"]).strip() == b"2"
+    assert subprocess.check_output([program, "ticket", "--protocol"]).strip() == str(TICKET_PROTOCOL).encode()
     return extension
 
 
@@ -130,18 +132,22 @@ def compare(database: Path, extension: Path, request: dict[str, object]) -> None
             adapter = hasattr(style_config, "ticket_source")
             if adapter:
                 assert style_config.ticket_source() == source_kind
-            if source == "rust" and adapter and int(style_reader.TICKET_PROTOCOL) == 1:
+            if source == "rust" and adapter:
+                current = int(style_reader.TICKET_PROTOCOL)
+                older = min(current, TICKET_PROTOCOL - 1)
                 # An older adapter must refuse the library before it tries a migration.
-                with patch.object(style_reader.TicketWriter, "_execute", side_effect=AssertionError("unexpected write")):
+                with (patch.object(style_reader, "TICKET_PROTOCOL", older),
+                      patch.object(style_reader.TicketWriter, "_execute", side_effect=AssertionError("unexpected write"))):
                     try:
                         _ = style_reader.TicketWriter(db, migrate=True)
                     except style_reader.ReaderError as error:
-                        assert "does not support ticket protocol 1" in str(error), error
+                        assert str(error).endswith(f"does not support ticket protocol {older}"), error
                         print(error)
                     else:
-                        raise AssertionError("protocol 1 accepted protocol 2")
+                        raise AssertionError(f"protocol {older} accepted protocol {TICKET_PROTOCOL}")
                 assert db.total_changes == 0
-                adapter = False
+                # The checkout can still use the older number until its own commit is on main.
+                adapter = current == TICKET_PROTOCOL
             if source == "rust" and not adapter:
                 db.enable_load_extension(True)
                 try:
