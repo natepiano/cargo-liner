@@ -5440,6 +5440,53 @@ mod tests {
         Ok(())
     }
 
+    /// An old widening record without an answer permits no later widening to its path. This applies
+    /// to a record of the reservation that widens and to a record of its sibling.
+    #[test]
+    fn an_old_widening_record_without_an_answer_permits_no_widening()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let holder_id = FOREIGN_RESERVATION_ID.parse::<ReservationId>()?;
+        let shared = test_scope_set(&[("shared.rs", ScopeKind::File)])?;
+        let recorded = ConflictAuthorization::ExistingAnswersCoverEveryOverlap {
+            overlaps: authorized_overlap(holder_id, &OverlapScopeRevision::from(&shared), &shared)
+                .into(),
+        };
+        let added = ReservationScopeAdditionSet::try_from(shared.as_slice().to_vec())?;
+        for recorder in [RESERVATION_ID, SIBLING_RESERVATION_ID] {
+            let retained = RetainedReservationSet::replay(&[
+                file_claim_event(
+                    FOREIGN_RESERVATION_ID,
+                    SECOND_WORKTREE_ID,
+                    &["shared.rs"],
+                    &ConflictAuthorization::NoConflict,
+                )?,
+                file_claim_event(
+                    RESERVATION_ID,
+                    WORKTREE_ID,
+                    &["own.rs"],
+                    &ConflictAuthorization::NoConflict,
+                )?,
+                file_claim_event(
+                    SIBLING_RESERVATION_ID,
+                    WORKTREE_ID,
+                    &["sibling.rs"],
+                    &ConflictAuthorization::NoConflict,
+                )?,
+                widen_event(recorder, "added.rs", &recorded)?,
+            ])?;
+            let WidenScopeBinding::Blocked(conflicts) = retained.bind_widened_scopes(
+                retained.reservation(RESERVATION_ID.parse()?)?,
+                &added,
+                PathCase::Sensitive,
+            ) else {
+                return Err("the old record must not permit the widening".into());
+            };
+            assert_eq!(conflicts.len(), 1);
+            assert_eq!(conflicts[0].reservation_id, holder_id);
+        }
+        Ok(())
+    }
+
     /// A claim or a widening of a sibling can use a recorded answer. Its own record of that answer
     /// gives no permission after the release of the reservation that got the answer.
     #[test]
@@ -5557,8 +5604,107 @@ mod tests {
         Ok(())
     }
 
+    /// The holder's side answers for two paths. Only the second reservation of the requester's
+    /// worktree declares one of them, so only that path is permitted.
+    #[test]
+    fn an_answer_of_the_holder_permits_only_a_declared_path()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let requester_id = RESERVATION_ID.parse::<ReservationId>()?;
+        let shared = test_scope_set(&[("shared.rs", ScopeKind::File)])?;
+        let undeclared = test_scope_set(&[("undeclared.rs", ScopeKind::File)])?;
+        let both = test_scope_set(&[
+            ("shared.rs", ScopeKind::File),
+            ("undeclared.rs", ScopeKind::File),
+        ])?;
+        let answer = ConflictAuthorization::Override {
+            overlaps: authorized_overlap(requester_id, &OverlapScopeRevision::from(&both), &both)
+                .into(),
+            blocker:  requester_id,
+            reason:   "both changes can stay".parse()?,
+        };
+        let retained = RetainedReservationSet::replay(&[
+            file_claim_event(
+                RESERVATION_ID,
+                WORKTREE_ID,
+                &["own.rs"],
+                &ConflictAuthorization::NoConflict,
+            )?,
+            file_claim_event(
+                SIBLING_RESERVATION_ID,
+                WORKTREE_ID,
+                &["shared.rs"],
+                &ConflictAuthorization::NoConflict,
+            )?,
+            file_claim_event(
+                FOREIGN_RESERVATION_ID,
+                SECOND_WORKTREE_ID,
+                &["shared.rs", "undeclared.rs"],
+                &answer,
+            )?,
+        ])?;
+        assert!(permits_claim_and_edit(&retained, &shared)?);
+        assert!(!permits_claim_and_edit(&retained, &undeclared)?);
+        Ok(())
+    }
+
+    /// In one worktree, an answer names one reservation of the requester, not the oldest one.
+    #[test]
+    fn an_answer_in_one_worktree_names_its_own_requester() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let requester_id = SIBLING_RESERVATION_ID.parse::<ReservationId>()?;
+        let shared = test_scope_set(&[("shared.rs", ScopeKind::File)])?;
+        let answer = ConflictAuthorization::Override {
+            overlaps: authorized_overlap(
+                requester_id,
+                &OverlapScopeRevision::from(&shared),
+                &shared,
+            )
+            .into(),
+            blocker:  requester_id,
+            reason:   "both changes can stay".parse()?,
+        };
+        for (authorization, conflicts) in [(ConflictAuthorization::NoConflict, 1), (answer, 0)] {
+            let mut holder = serde_json::to_value(file_claim_event(
+                FOREIGN_RESERVATION_ID,
+                WORKTREE_ID,
+                &["shared.rs"],
+                &authorization,
+            )?)?;
+            holder["actor"]["run"] = json!(CoordinationRunId::new());
+            let retained = RetainedReservationSet::replay(&[
+                file_claim_event(
+                    RESERVATION_ID,
+                    WORKTREE_ID,
+                    &["own.rs"],
+                    &ConflictAuthorization::NoConflict,
+                )?,
+                file_claim_event(
+                    SIBLING_RESERVATION_ID,
+                    WORKTREE_ID,
+                    &["shared.rs"],
+                    &ConflictAuthorization::NoConflict,
+                )?,
+                serde_json::from_value(holder)?,
+            ])?;
+            let actor = &retained.reservation(requester_id)?.actor;
+            assert_eq!(
+                retained
+                    .conflicts_for_first_touch(
+                        &shared,
+                        actor.run,
+                        actor.worktree,
+                        PathCase::Sensitive,
+                    )
+                    .len(),
+                conflicts
+            );
+        }
+        Ok(())
+    }
+
     /// A widening and an edit check compute one protection for each holder, and one of the
-    /// requester against each holder, whatever the number of older overlap scopes.
+    /// worktree of the requester against each holder, whatever the number of older overlap scopes
+    /// and of sibling reservations. Without an answer, they do not compare the scopes of a sibling.
     #[test]
     fn a_widening_computes_protections_for_each_holder_not_each_scope()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -5586,6 +5732,12 @@ mod tests {
                 &older,
                 &ConflictAuthorization::NoConflict,
             )?,
+            file_claim_event(
+                SIBLING_RESERVATION_ID,
+                WORKTREE_ID,
+                &older,
+                &ConflictAuthorization::NoConflict,
+            )?,
         ])?;
         let subject = retained.reservation(RESERVATION_ID.parse()?)?;
         let added = ReservationScopeAdditionSet::try_from(
@@ -5596,7 +5748,9 @@ mod tests {
 
         let work = crate::test_work::WorkCounter::start();
         let binding = retained.bind_widened_scopes(subject, &added, PathCase::Sensitive);
-        assert_eq!(work.finish().holder_protections, 4);
+        let counts = work.finish();
+        assert_eq!(counts.holder_protections, 4);
+        assert!(counts.scope_comparisons <= 4 * older.len(), "{counts:?}");
         assert!(
             matches!(
                 binding,
@@ -5612,7 +5766,9 @@ mod tests {
             subject.actor.worktree,
             PathCase::Sensitive,
         );
-        assert_eq!(work.finish().holder_protections, 4);
+        let counts = work.finish();
+        assert_eq!(counts.holder_protections, 4);
+        assert_eq!(counts.scope_comparisons, 0);
         assert_eq!(conflicts.len(), 2);
         Ok(())
     }
