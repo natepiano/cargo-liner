@@ -27,7 +27,6 @@ use crate::answer::OverlapApprover;
 use crate::board;
 use crate::board::BoardModel;
 use crate::board::BoardReportRendering;
-use crate::board::LiveIncursionMembership;
 use crate::board::RecordedOverlapAnswer;
 use crate::board::ReservationOrderingEdge;
 use crate::config::DefaultAnswer;
@@ -107,7 +106,10 @@ use crate::presentation::EnvelopePresentation;
 use crate::presentation::NonEmptyRenderedBlocks;
 use crate::presentation::RenderedOutputBlock;
 use crate::reconcile::ReconciledSettlement;
+use crate::reconcile::ReconciliationReport;
 use crate::reservation::EffectiveMergeExtent;
+use crate::reservation::IncursionIncident;
+use crate::reservation::IncursionIncidentStatus;
 use crate::reservation::IntegrationEvidenceStatus;
 use crate::reservation::IntegrationTrunkSnapshot;
 use crate::reservation::LifecycleTransitionError;
@@ -119,6 +121,7 @@ use crate::reservation::ReleaseRevalidationSubject;
 use crate::reservation::ReservationConflict;
 use crate::reservation::ReservationLifecycleSnapshot;
 use crate::reservation::ReservationReplayError;
+use crate::reservation::RetainedReservationSet;
 use crate::session::CurrentSessionMappingRemoval;
 use crate::session::SessionIdentityMappingPublication;
 use crate::verb::claim::ClaimAnswerPolicy;
@@ -458,17 +461,18 @@ pub(crate) enum PostToolUseRendering {
     /// What the response carries is decided by the live state of the reported incursions.
     ///
     /// A drift answer alone cannot say whether an incursion it observed still needs an
-    /// answer, because the incident may already have been resolved. The engine reads the
-    /// board and renders again against that live state before it states anything.
+    /// answer, because the incident may already have been resolved. The engine reconciles
+    /// again and renders against that live state before it states anything.
     FeedbackDecidedByLiveIncursionState,
 }
 
 /// Which incursions of a drift response its rendering states.
 #[derive(Clone, Copy)]
-enum IncursionStatements<'board> {
-    /// This board decides which incidents are still outstanding.
-    DecidedBy(&'board BoardModel),
-    /// No board could be read, so the hook of the next Bash call states them.
+enum IncursionStatements<'reservations> {
+    /// The incidents of these reservations decide which incursions are still outstanding.
+    DecidedBy(&'reservations RetainedReservationSet),
+    /// The hook could not read the current incidents, so the hook of the next Bash call states
+    /// them.
     LeftToNextCall,
 }
 
@@ -4236,7 +4240,7 @@ impl OutputEnvelope {
                     | OutputFacts::Retarget(_)
                     | OutputFacts::CoordinationIdentity(_)
                     | OutputFacts::Identity(_) => engine_result_presentation(
-                        "cargo-berth rejected an unexpected live-board presentation request.",
+                        "cargo-berth rejected an unexpected live-incursion presentation request.",
                         &self.message,
                     ),
                 };
@@ -4445,29 +4449,33 @@ impl OutputEnvelope {
         }
     }
 
-    /// Render drift-reported incursions against a board read taken after that drift response.
-    pub(crate) fn post_tool_use_rendering_with_live_board(
+    /// Render drift-reported incursions against a reconciliation that follows that drift response.
+    pub(crate) fn post_tool_use_rendering_with_live_incursions(
         &self,
-        live_board: &Self,
+        live_report: &ReconciliationReport,
     ) -> PostToolUseRendering {
-        let (OutputFacts::Drift(DriftOutcome::Checked(report)), OutputFacts::Board(board)) =
-            (&self.payload.facts, &live_board.payload.facts)
-        else {
+        let OutputFacts::Drift(DriftOutcome::Checked(report)) = &self.payload.facts else {
             return unverifiable_live_incursion_rendering();
         };
-        let rendering = self.drift_effects_rendering(report, IncursionStatements::DecidedBy(board));
+        let rendering = self.drift_effects_rendering(
+            report,
+            IncursionStatements::DecidedBy(live_report.journal_snapshot.reservations()),
+        );
         match self.maintenance_notice {
-            MaintenanceNotice::None if self.automatic_release_notices.is_empty() => {
-                live_board.with_maintenance_rendering(rendering)
-            },
+            MaintenanceNotice::None if self.automatic_release_notices.is_empty() => self
+                .clone()
+                .with_retention_maintenance(&live_report.retention_maintenance)
+                .with_automatic_releases(&live_report.settlements)
+                .with_maintenance_rendering(rendering),
             MaintenanceNotice::None | MaintenanceNotice::Deferred(_) => {
                 self.with_maintenance_rendering(rendering)
             },
         }
     }
 
-    /// Render everything a drift response states except its incursions, when no board can be read.
-    pub(crate) fn post_tool_use_rendering_without_live_board(&self) -> PostToolUseRendering {
+    /// Render everything a drift response states except its incursions, when the hook cannot read
+    /// the current incidents.
+    pub(crate) fn post_tool_use_rendering_without_live_incursions(&self) -> PostToolUseRendering {
         let OutputFacts::Drift(DriftOutcome::Checked(report)) = &self.payload.facts else {
             return self.with_maintenance_rendering(PostToolUseRendering::NoFeedback);
         };
@@ -4505,11 +4513,15 @@ impl OutputEnvelope {
                         paths,
                         commits,
                     } => {
-                        let IncursionStatements::DecidedBy(board) = incursion_statements else {
+                        let IncursionStatements::DecidedBy(reservations) = incursion_statements
+                        else {
                             continue;
                         };
-                        match board.live_incursion_membership(*incident_id) {
-                            LiveIncursionMembership::Outstanding => {
+                        let incident = reservations
+                            .incursion_incidents()
+                            .find(|incident| incident.id() == *incident_id);
+                        match incident.map(IncursionIncident::status) {
+                            Some(IncursionIncidentStatus::Outstanding) => {
                                 let entered_paths = paths
                                     .as_slice()
                                     .iter()
@@ -4530,10 +4542,8 @@ impl OutputEnvelope {
                                     ),
                                 );
                             },
-                            LiveIncursionMembership::Recorded => {},
-                            LiveIncursionMembership::Unverifiable => {
-                                return unverifiable_live_incursion_rendering();
-                            },
+                            Some(IncursionIncidentStatus::Resolved { .. }) => {},
+                            None => return unverifiable_live_incursion_rendering(),
                         }
                     },
                     DriftEffect::Widened { added_scopes } => {
@@ -4627,7 +4637,8 @@ fn unverifiable_live_incursion_rendering() -> PostToolUseRendering {
     }
 }
 
-/// Render the stored presentation for a drift response whose feedback a live board decides.
+/// Render the stored presentation for a drift response whose feedback the current incursions
+/// decide.
 ///
 /// A withheld acquisition gets a block of its own, ahead of everything else. It shares no
 /// heading with the widening detail because the two cannot both be true of one summary: a

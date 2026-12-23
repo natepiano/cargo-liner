@@ -849,7 +849,8 @@ impl Ledger {
     /// read. The check under the mutation lock finds an append that comes later.
     ///
     /// A Bash hook loads the settled history of its own worktree only. Every other caller also
-    /// maintains the released work of other worktrees, so it loads the complete state.
+    /// maintains the released work of other worktrees, so it loads the complete state. A Bash hook
+    /// opens the ledger a second time in this way when it checks the incursions of its drift call.
     ///
     /// The next ordinary command can compact the journal. A compaction here would make the next
     /// transaction of this call load the state again.

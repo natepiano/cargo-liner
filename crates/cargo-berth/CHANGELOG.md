@@ -46,7 +46,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The `PostToolUse` hook ends early when nothing changed since its last quiet answer to the same reader. It then loads no saved reservation state. A change of the journal, a branch, the policy, the program or a dirty file starts the complete check again. The check also runs at least one time in five minutes and in each case of doubt. Only a completed check with nothing to say, or a repeated `session_worktree_mismatch`, starts this state. The hook can report a write in another worktree up to five minutes late (List 6127).
 
-- A drift call keeps one journal replay for its reconciliation and classification. A manual or post-commit `drift` decodes the complete checkpoint once. A Bash hook decodes only the parts that it needs, and the rest on request. Each then reads only new journal records. A replaced or shorter journal causes a complete read. A first-touch claim and the board read after a new incursion still load the ledger again. The drift call frees its replay before that claim (List 6127).
+- A drift call keeps one journal replay for its reconciliation and classification. A manual or post-commit `drift` decodes the complete checkpoint once. A Bash hook decodes only the parts that it needs, and the rest on request. Each then reads only new journal records. A replaced or shorter journal causes a complete read. Only a first-touch claim still loads the complete ledger again. The drift call frees its replay before that claim (List 6127).
+
+- After a new incursion, a Bash hook checks the current incursions from the live state and the history of its own worktree. It does not build the board. A fault that only the board can find does not hide the incursion. Each board command still reports that fault (List 6127).
 
 - Reconciliation does not copy the replay when it has no record to append. Only the board and the merge gate calculate integration constraints. If a Git fact for these constraints is absent, only these two stop (List 6127).
 

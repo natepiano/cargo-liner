@@ -131,6 +131,10 @@ use timing::SCHEDULING_ALLOWANCE;
 use uuid::Uuid;
 
 const MUTATION_LOCK_READY_ENVIRONMENT: &str = "CARGO_BERTH_TEST_MUTATION_LOCK_READY_PATH";
+const MUTATION_LOCK_READY_SOCKET_ENVIRONMENT: &str = "CARGO_BERTH_TEST_MUTATION_LOCK_READY_SOCKET";
+
+/// The start of the line that states one outstanding incursion.
+const INCURSION_STATEMENT: &str = "INCURSION: reservation";
 
 const AMBIENT_SESSION: &str = "ambient-session";
 const AMBIENT_STALE_SESSION: &str = "ambient-stale-session";
@@ -234,6 +238,7 @@ const TWO_ACTION_RECOVERY_ENTRY: &str =
 /// The summary of a Bash hook that appended a record and then stopped at a lock.
 const UNFINISHED_CHECK_SUMMARY: &str =
     "cargo-berth changed the ledger, but it did not finish the check of this Bash call.";
+const UNKNOWN_PERMIT_ID: &str = "01991f4d-77d8-7f5f-9a1f-000000000002";
 const UNKNOWN_RESERVATION_ID: &str = "01991f4d-77d8-7f5f-9a1f-000000000001";
 /// The unclaimed source a straying worktree widens onto after its incursion is answered.
 const WIDENED_AFTER_INCURSION_SOURCE: &str = "widened.rs";
@@ -741,10 +746,7 @@ fn hook_writers_and_reconciliation_use_a_bounded_number_of_lock_acquisitions() -
                 MUTATION_LOCK_READY_ENVIRONMENT,
                 signals.path().join(index.to_string()),
             )
-            .env(
-                "CARGO_BERTH_TEST_MUTATION_LOCK_READY_SOCKET",
-                &ready_address,
-            )
+            .env(MUTATION_LOCK_READY_SOCKET_ENVIRONMENT, &ready_address)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -766,10 +768,7 @@ fn hook_writers_and_reconciliation_use_a_bounded_number_of_lock_acquisitions() -
             MUTATION_LOCK_READY_ENVIRONMENT,
             signals.path().join("reconcile"),
         )
-        .env(
-            "CARGO_BERTH_TEST_MUTATION_LOCK_READY_SOCKET",
-            &ready_address,
-        )
+        .env(MUTATION_LOCK_READY_SOCKET_ENVIRONMENT, &ready_address)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
@@ -1931,10 +1930,7 @@ impl PausedHookCall {
             let log = wrapper_directory.path().join("lock");
             command
                 .env(MUTATION_LOCK_READY_ENVIRONMENT, log)
-                .env(
-                    "CARGO_BERTH_TEST_MUTATION_LOCK_READY_SOCKET",
-                    address.to_string(),
-                )
+                .env(MUTATION_LOCK_READY_SOCKET_ENVIRONMENT, address.to_string())
                 .env("CARGO_BERTH_TEST_PAUSE_PORT", address.port().to_string());
         }
         cargo_berth_test_support::use_git_read_subprocess(&mut command);
@@ -2214,28 +2210,35 @@ fn unreadable_ledger_repository() -> TestResult<TempDir> {
 }
 
 fn append_unknown_release(repository_root: &Path) -> TestResult {
+    append_operation(
+        repository_root,
+        serde_json::json!({
+            "op": "release",
+            "reservation_id": UNKNOWN_RESERVATION_ID,
+            "disposition": {"kind": "integrated"},
+        }),
+    )
+}
+
+/// Append one journal record with the fields of `event`.
+fn append_operation(repository_root: &Path, mut event: Value) -> TestResult {
     let journal_path = repository_root.join(JOURNAL_PATH);
     let journal = fs::read_to_string(&journal_path)?;
     let previous: Value = serde_json::from_str(
         journal
             .lines()
             .last()
-            .ok_or_else(|| failure("replay fixture should have one journal event"))?,
+            .ok_or_else(|| failure("the fixture should have one journal event"))?,
     )?;
     let generation = previous["projection_generation"]
         .as_u64()
         .ok_or_else(|| failure("journal generation should be numeric"))?
         + 1;
-    let event = serde_json::json!({
-        "schema_version": previous["schema_version"],
-        "event_id": uuid::Uuid::now_v7().to_string(),
-        "actor": previous["actor"],
-        "at": previous["at"],
-        "projection_generation": generation,
-        "op": "release",
-        "reservation_id": UNKNOWN_RESERVATION_ID,
-        "disposition": {"kind": "integrated"},
-    });
+    event["schema_version"] = previous["schema_version"].clone();
+    event["event_id"] = Uuid::now_v7().to_string().into();
+    event["actor"] = previous["actor"].clone();
+    event["at"] = previous["at"].clone();
+    event["projection_generation"] = generation.into();
     let mut journal = OpenOptions::new().append(true).open(journal_path)?;
     serde_json::to_writer(&mut journal, &event)?;
     journal.write_all(b"\n")?;
@@ -6513,8 +6516,8 @@ impl CoveredBranchHook {
             )?,
             "target session claim",
         )?;
-        // The hook confirms incidents with a board read. Keep this session's work
-        // active so that read cannot release it and resolve its newly recorded incident.
+        // The hook confirms incidents with a second reconciliation. Keep this session's work
+        // active so that it cannot release the work and resolve its newly recorded incident.
         fs::write(
             self.repository.root().join("own.rs"),
             "ongoing target work\n",
@@ -9135,10 +9138,77 @@ fn the_small_state_finds_foreign_files_and_the_sessions_own_claims() -> TestResu
     let root = repository.path();
     let (payload, _worktrees) = write_in_the_unselected_worktree(&repository)?;
     save_state(root)?;
-    // The board reads the complete state to answer the incursion.
-    let output =
-        answer_from_both_states(root, root, &payload, FirstAnswer::SmallThenCompleteState)?;
+    let output = answer_from_both_states(root, root, &payload, FirstAnswer::SmallStateAlone)?;
     assert_foreign_files(&output, &["held.rs"])
+}
+
+/// Drift does not end the merged run of another worktree. The check of the current incursions ends
+/// it from the small state.
+#[test]
+fn the_small_state_ends_a_merged_run_while_it_states_an_incursion() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let (_merged_directory, merged) = add_worktree(&repository, "merged")?;
+    let merged_id = claim_path(&merged, "incoming.rs", EVIDENCE_SESSION)?;
+    commit_fixture_file(&merged, "incoming.rs")?;
+    let (_foreign_directory, foreign) = add_worktree(&repository, "foreign")?;
+    dirty_source(&foreign, "held.rs")?;
+    claim_path(&foreign, "held.rs", HOLDER_SESSION)?;
+    claim_path(root, "seed.rs", QUIET_DRIFT_SESSION)?;
+    let payload = begin_bash(root, QUIET_DRIFT_SESSION)?;
+    save_state(root)?;
+    let releases = operation_count(root, "release")?;
+    GIT.run_without_hooks(root, ["merge", "--quiet", "--ff-only", "merged"]);
+    fs::write(root.join("seed.rs"), "own work")?;
+    fs::write(root.join("held.rs"), "stray work")?;
+
+    let output = answer_from_both_states(root, root, &payload, FirstAnswer::SmallStateAlone)?;
+    assert_states_an_incursion(&output)?;
+    let ended = journal_events(root)?
+        .into_iter()
+        .filter(|event| event["op"] == "release")
+        .skip(releases)
+        .map(|event| event["reservation_id"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(ended, [Value::String(merged_id)]);
+    Ok(())
+}
+
+/// The board cannot replay a permit that was used before it was issued. The hook does not read the
+/// permits, so it still states the incursion, and the board still names its fault.
+#[test]
+fn a_bash_call_states_an_incursion_when_only_the_board_has_a_fault() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let (_foreign_directory, foreign) = add_worktree(&repository, "foreign")?;
+    dirty_source(&foreign, "held.rs")?;
+    claim_path(&foreign, "held.rs", HOLDER_SESSION)?;
+    let own = claim_path(root, "seed.rs", QUIET_DRIFT_SESSION)?;
+    append_operation(
+        root,
+        serde_json::json!({
+            "op": "consume_forced_integration_permit",
+            "permit_id": UNKNOWN_PERMIT_ID,
+            "reservation_id": own,
+        }),
+    )?;
+    let payload = begin_bash(root, QUIET_DRIFT_SESSION)?;
+    fs::write(root.join("held.rs"), "stray work")?;
+
+    let output = run_post_tool_use(root, &payload)?;
+    require_success(&output, "Bash hook")?;
+    assert_states_an_incursion(&output)?;
+    let board = run_berth(root, &["board", "--json"])?;
+    assert!(!board.status.success(), "{board:?}");
+    assert!(
+        json_output(&board)?["message"]
+            .as_str()
+            .is_some_and(|message| message.contains(&format!(
+                "forced-integration permit {UNKNOWN_PERMIT_ID} was consumed before it was issued"
+            ))),
+        "{board:?}"
+    );
+    Ok(())
 }
 
 #[test]
@@ -9647,17 +9717,43 @@ impl UnsavedState {
         Ok(directory)
     }
 
-    /// Write a file that another worktree holds, and leave only the small state readable. The next
-    /// Bash call records an incursion, and then its board read must rebuild the complete state.
-    fn leave_stray_work(&self) -> TestResult<TempDir> {
+    /// Enter the claimed file of another worktree, write each of `own_files`, and start `command`
+    /// as the hook of the Bash call. The returned lock stops the check of the current incursions
+    /// after drift recorded them.
+    fn start_stray_call(
+        &self,
+        mut command: Command,
+        own_files: &[&str],
+    ) -> TestResult<(TempDir, TestProcessGroup, File)> {
         let root = self.repository.path();
         let (worktrees, foreign) = add_worktree(&self.repository, "foreign")?;
         fs::write(foreign.join("README.md"), "foreign work")?;
         claim_path(&foreign, "README.md", HOLDER_SESSION)?;
         save_state(root)?;
-        damage_the_maintenance_part(root)?;
         fs::write(root.join("README.md"), "stray work")?;
-        Ok(worktrees)
+        for path in own_files {
+            fs::write(root.join(path), "new write")?;
+        }
+
+        // Drift loads the ledger before it waits for the mutation lock, and it keeps that state.
+        // The check of the current incursions is the next load.
+        let mutation = File::options()
+            .read(true)
+            .write(true)
+            .open(root.join(MUTATION_LOCK_PATH))?;
+        mutation.try_lock()?;
+        let ready = UdpSocket::bind("127.0.0.1:0")?;
+        ready.set_read_timeout(Some(SCHEDULING_ALLOWANCE))?;
+        command.env(
+            MUTATION_LOCK_READY_SOCKET_ENVIRONMENT,
+            ready.local_addr()?.to_string(),
+        );
+        let hook = spawn_hook(command, root, "post-tool-use", &self.payload)?;
+        ready.recv(&mut [0; 6])?;
+        fs::remove_file(root.join(REPLAY_CHECKPOINT_PATH))?;
+        let rebuild = self.hold_rebuild_lock()?;
+        drop(mutation);
+        Ok((worktrees, hook, rebuild))
     }
 
     /// The contents of each file in which a hook records what it checked.
@@ -9806,73 +9902,64 @@ fn a_bash_call_ends_when_drift_cannot_load_the_state() -> TestResult {
     assert_foreign_files(&checked, &[])
 }
 
-/// Drift records the incursion and its baseline, and then the board cannot load the complete state.
+/// Drift records the incursion and its baseline, and then the hook cannot read the ledger again.
 #[test]
-fn a_bash_call_states_an_incursion_after_a_stopped_board_read() -> TestResult {
-    let state = UnsavedState::new()?;
-    let root = state.repository.path();
-    let _worktrees = state.leave_stray_work()?;
-    let rebuild = state.hold_rebuild_lock()?;
-    let unfinished =
-        spawn_limited_hook(root, "post-tool-use", &state.payload)?.wait_with_output()?;
+fn a_bash_call_states_an_incursion_after_a_stopped_incursion_check() -> TestResult {
+    let unfinished = answer_with_a_stopped_incursion_check(&[])?;
     let feedback = hook_feedback(
         &unfinished,
         HookResponseEvent::PostToolUse,
         "the unfinished check",
     )?;
     assert_eq!(feedback.system_message, UNFINISHED_CHECK_SUMMARY);
-    assert_eq!(operation_count(root, "incursion")?, 1);
-
-    drop(rebuild);
-    let stated = run_post_tool_use(root, &state.payload)?;
-    assert_eq!(post_tool_use_stop_verdict(&stated)?, Value::Bool(true));
-    assert!(
-        String::from_utf8_lossy(&stated.stdout).contains("INCURSION: reservation"),
-        "{stated:?}"
-    );
-    assert_eq!(operation_count(root, "incursion")?, 1);
     Ok(())
 }
 
 /// The next call does not find the widening again, so the call that recorded it must state it.
 #[test]
-fn a_bash_call_states_a_widening_before_a_stopped_board_read() -> TestResult {
-    let state = UnsavedState::new()?;
-    let root = state.repository.path();
-    let _worktrees = state.leave_stray_work()?;
-    fs::write(root.join("free.rs"), "new write")?;
-    let rebuild = state.hold_rebuild_lock()?;
-    let widened = spawn_limited_hook(root, "post-tool-use", &state.payload)?.wait_with_output()?;
+fn a_bash_call_states_a_widening_before_a_stopped_incursion_check() -> TestResult {
+    let widened = answer_with_a_stopped_incursion_check(&["free.rs"])?;
     let text = String::from_utf8_lossy(&widened.stdout);
     assert!(text.contains("cargo-berth added free.rs"), "{widened:?}");
     assert!(text.contains(UNFINISHED_CHECK_SUMMARY), "{widened:?}");
-    assert!(!text.contains("INCURSION: reservation"), "{widened:?}");
+    assert!(!text.contains(INCURSION_STATEMENT), "{widened:?}");
+    Ok(())
+}
+
+/// Enter the claimed file of another worktree, write each of `own_files`, and stop the check of the
+/// current incursions. Return that answer, and require that the next call states the incursion.
+fn answer_with_a_stopped_incursion_check(own_files: &[&str]) -> TestResult<Output> {
+    let state = UnsavedState::new()?;
+    let root = state.repository.path();
+    let mut command = berth_command(BERTH_EXECUTABLE);
+    command.env(SAVED_STATE_HOOK_WAIT_ENVIRONMENT, "20");
+    let (_worktrees, hook, rebuild) = state.start_stray_call(command, own_files)?;
+    let answer = hook.wait_with_output()?;
     assert_eq!(operation_count(root, "incursion")?, 1);
 
     drop(rebuild);
-    let stated = run_post_tool_use(root, &state.payload)?;
-    assert_eq!(post_tool_use_stop_verdict(&stated)?, Value::Bool(true));
+    assert_states_an_incursion(&run_post_tool_use(root, &state.payload)?)?;
+    assert_eq!(operation_count(root, "incursion")?, 1);
+    Ok(answer)
+}
+
+/// Require that a Bash hook stops the run and states an incursion.
+fn assert_states_an_incursion(output: &Output) -> TestResult {
+    assert_eq!(post_tool_use_stop_verdict(output)?, Value::Bool(true));
     assert!(
-        String::from_utf8_lossy(&stated.stdout).contains("INCURSION: reservation"),
-        "{stated:?}"
+        String::from_utf8_lossy(&output.stdout).contains(INCURSION_STATEMENT),
+        "{output:?}"
     );
     Ok(())
 }
 
-/// After its first record, a Bash hook waits for the complete state, as an edit hook does.
+/// After its first record, a Bash hook waits for the saved state, as an edit hook does.
 #[test]
 fn a_bash_call_that_recorded_an_incursion_waits_for_the_state() -> TestResult {
     let state = UnsavedState::new()?;
     let root = state.repository.path();
-    let _worktrees = state.leave_stray_work()?;
-    fs::write(root.join("free.rs"), "new write")?;
-    let rebuild = state.hold_rebuild_lock()?;
-    let hook = spawn_hook(
-        berth_command(BERTH_EXECUTABLE),
-        root,
-        "post-tool-use",
-        &state.payload,
-    )?;
+    let (_worktrees, hook, rebuild) =
+        state.start_stray_call(berth_command(BERTH_EXECUTABLE), &["free.rs"])?;
     let deadline = Instant::now() + PAUSED_GIT_TIMEOUT;
     while operation_count(root, "incursion")? == 0 && Instant::now() < deadline {
         thread::sleep(POLL_INTERVAL);
@@ -9880,9 +9967,8 @@ fn a_bash_call_that_recorded_an_incursion_waits_for_the_state() -> TestResult {
 
     drop(rebuild);
     let stated = hook.wait_with_output()?;
-    assert_eq!(post_tool_use_stop_verdict(&stated)?, Value::Bool(true));
+    assert_states_an_incursion(&stated)?;
     let text = String::from_utf8_lossy(&stated.stdout);
-    assert!(text.contains("INCURSION: reservation"), "{stated:?}");
     assert!(text.contains("cargo-berth added free.rs"), "{stated:?}");
     Ok(())
 }

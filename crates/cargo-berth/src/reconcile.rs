@@ -1609,6 +1609,43 @@ pub(crate) fn reconcile_for_board(
     invocation_directory: &Path,
     recovered_bypass_reporting: RecoveredBypassReporting,
 ) -> Result<Enrollment<ReconciliationReport>, ReconcileError> {
+    let stale_scope_releases = match EngineAnswerOccasion::current() {
+        EngineAnswerOccasion::DirectInvocation => StaleScopeReleases::Observe,
+        EngineAnswerOccasion::CompletedBashCall | EngineAnswerOccasion::OpeningSession => {
+            StaleScopeReleases::Defer
+        },
+    };
+    reconcile_and_end_merged_runs(
+        invocation_directory,
+        Ledger::open_from_discovered_worktree,
+        recovered_bypass_reporting,
+        stale_scope_releases,
+    )
+}
+
+/// Reconcile after a drift call recorded an incursion, so that the hook can state which incidents
+/// are outstanding.
+///
+/// The ledger loads the same small state as the drift call. The next board read reports the
+/// recovered bypass markers and checks the stale scopes.
+pub(crate) fn reconcile_for_incursion_alert(
+    invocation_directory: &Path,
+) -> Result<Enrollment<ReconciliationReport>, ReconcileError> {
+    reconcile_and_end_merged_runs(
+        invocation_directory,
+        Ledger::open_for_drift,
+        RecoveredBypassReporting::Defer,
+        StaleScopeReleases::Defer,
+    )
+}
+
+/// Reconcile the ledger that `open_ledger` opens, and end each merged run.
+fn reconcile_and_end_merged_runs(
+    invocation_directory: &Path,
+    open_ledger: impl FnOnce(&WorktreeContext) -> Result<Ledger, LedgerError>,
+    recovered_bypass_reporting: RecoveredBypassReporting,
+    stale_scope_releases: StaleScopeReleases,
+) -> Result<Enrollment<ReconciliationReport>, ReconcileError> {
     let context = WorktreeContext::discover(invocation_directory)?;
     let config = match BerthConfig::read(&context.configuration_lookup())? {
         Enrollment::Enrolled(config) => config,
@@ -1620,14 +1657,8 @@ pub(crate) fn reconcile_for_board(
             });
         },
     };
-    let ledger = Ledger::open_from_discovered_worktree(&context)?;
+    let ledger = open_ledger(&context)?;
     let repository = git::RepositorySnapshot::new(context);
-    let stale_scope_releases = match EngineAnswerOccasion::current() {
-        EngineAnswerOccasion::DirectInvocation => StaleScopeReleases::Observe,
-        EngineAnswerOccasion::CompletedBashCall | EngineAnswerOccasion::OpeningSession => {
-            StaleScopeReleases::Defer
-        },
-    };
     reconcile_with_open_ledger(
         &repository,
         &ledger,
