@@ -1,4 +1,4 @@
-//! Scope ownership for claims with the same unit part.
+//! Scope ownership for claims of one unit.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -19,7 +19,10 @@ use crate::scope::PathCase;
 use crate::session;
 use crate::session::HarnessSessionId;
 
-/// Claims in one worktree with the same unit part.
+/// Claims of one unit in one worktree.
+///
+/// Claims are of one unit when they share a unit part. A plain session ID names no unit,
+/// so two claims that have only plain session IDs are of one unit when they share a run.
 pub(super) struct PhaseGroup<'claim> {
     pub(super) reservation: &'claim Reservation,
     members:                Vec<&'claim Reservation>,
@@ -75,16 +78,19 @@ impl<'claim> PhaseGroup<'claim> {
         else {
             return group;
         };
-        let units = [
-            Some(session::unit_part(session.as_str())),
-            claimed_units.get(&reservation.id()).copied(),
-        ];
+        let selected_unit = session::unit_part(session.as_str());
+        let claimed_unit = claimed_units.get(&reservation.id()).copied();
+        let units = [Some(selected_unit), claimed_unit];
+        let run_names_unit = only_plain_ids(selected_unit, claimed_unit);
         for (reservation_id, claim_session) in selections {
             let selected_unit = session::unit_part(claim_session.as_str());
             let claimed_unit = claimed_units.get(&reservation_id).copied();
             if let Some(claim) = checkout_claims.remove(&reservation_id)
                 && (units.contains(&Some(selected_unit))
-                    || claimed_unit.is_some_and(|unit| units.contains(&Some(unit))))
+                    || claimed_unit.is_some_and(|unit| units.contains(&Some(unit)))
+                    || run_names_unit
+                        && claim.actor().run == reservation.actor().run
+                        && only_plain_ids(selected_unit, claimed_unit))
             {
                 group.members.push(claim);
                 // Activity can resume an earlier active claim in the same session.
@@ -165,6 +171,12 @@ impl<'claim> PhaseGroup<'claim> {
     }
 }
 
+/// Whether neither the selecting nor the claiming session names a unit.
+fn only_plain_ids(selected_unit: &str, claimed_unit: Option<&str>) -> bool {
+    session::is_plain_session_id(selected_unit)
+        && claimed_unit.is_none_or(session::is_plain_session_id)
+}
+
 fn reservation_session(event: &JournalEvent) -> Option<(ReservationId, &HarnessSessionId)> {
     match &event.operation {
         JournalOperation::Claim { reservation_id, .. } => {
@@ -189,35 +201,102 @@ mod tests {
     use crate::ledger::JournalEvent;
     use crate::reservation::RetainedReservationSet;
 
+    const FIRST_ID: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1b";
+    const SECOND_ID: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1c";
+    const RUN: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1f";
+    const OTHER_RUN: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a20";
+    const WORKTREE: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1e";
+    const OTHER_WORKTREE: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a21";
+    const PLAIN: &str = "9ee6e5e4-3643-40d6-a006-ad72b92068ab";
+    const OTHER_PLAIN: &str = "f08da3d7-5a71-4344-823a-2a748df480be.phase-1";
+
     #[test]
     fn groups_claims_by_unit_part_in_one_worktree() -> Result<(), Box<dyn Error>> {
         let first = "editor.tools.2026-12-14.12:13:07";
-        for (second, grouped) in [
-            ("editor.tools.2026-12-14.12:13:08", true),
-            ("harness-id.phase-one", false),
-            ("builder.tools.2026-12-14.12:13:08", false),
+        for (second, members) in [
+            ("editor.tools.2026-12-14.12:13:08", 1),
+            ("harness-id.phase-one", 0),
+            ("builder.tools.2026-12-14.12:13:08", 0),
+            (PLAIN, 0),
         ] {
-            let events = [
-                claim_event("01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1b", first, "a.rs", 1)?,
-                claim_event("01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1c", second, "b.rs", 2)?,
-            ];
-            let reservations = RetainedReservationSet::replay(&events)?;
-            for reservation in reservations.iter() {
-                let group = PhaseGroup::from_claims(&reservations, reservation, &events);
-                assert_eq!(
-                    group.members.len(),
-                    usize::from(grouped),
-                    "{first}, {second}"
-                );
-            }
+            assert_pair_groups(first, (second, RUN, WORKTREE), members)?;
         }
         Ok(())
     }
 
+    #[test]
+    fn groups_plain_session_ids_by_run_in_one_worktree() -> Result<(), Box<dyn Error>> {
+        for (second, members) in [
+            ((OTHER_PLAIN, RUN, WORKTREE), 1),
+            ((OTHER_PLAIN, OTHER_RUN, WORKTREE), 0),
+            ((OTHER_PLAIN, RUN, OTHER_WORKTREE), 0),
+            (("harness-id.phase-one", RUN, WORKTREE), 0),
+        ] {
+            assert_pair_groups(PLAIN, second, members)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_plain_selector_does_not_join_claims_of_two_named_units() -> Result<(), Box<dyn Error>> {
+        let claims = [
+            claim_event(FIRST_ID, ("editor.2026-12-14.12:13:07", RUN, WORKTREE), 1)?,
+            claim_event(SECOND_ID, ("builder.2026-12-14.12:13:08", RUN, WORKTREE), 2)?,
+        ];
+        let selections = [(FIRST_ID, PLAIN, 3), (SECOND_ID, OTHER_PLAIN, 4)]
+            .into_iter()
+            .map(|(id, session, generation)| selection_event(id, session, generation))
+            .collect::<Result<Vec<_>, _>>()?;
+        let events: Vec<_> = claims.into_iter().chain(selections).collect();
+        assert_group_sizes(&events, 0)
+    }
+
+    fn assert_pair_groups(
+        first: &str,
+        second: (&str, &str, &str),
+        members: usize,
+    ) -> Result<(), Box<dyn Error>> {
+        let events = [
+            claim_event(FIRST_ID, (first, RUN, WORKTREE), 1)?,
+            claim_event(SECOND_ID, second, 2)?,
+        ];
+        assert_group_sizes(&events, members)
+    }
+
+    fn assert_group_sizes(events: &[JournalEvent], members: usize) -> Result<(), Box<dyn Error>> {
+        let reservations = RetainedReservationSet::replay(events)?;
+        assert_eq!(reservations.iter().count(), 2);
+        for reservation in reservations.iter() {
+            let group = PhaseGroup::from_claims(&reservations, reservation, events);
+            assert_eq!(group.members.len(), members, "{events:?}");
+        }
+        Ok(())
+    }
+
+    fn selection_event(
+        id: &str,
+        session: &str,
+        generation: u64,
+    ) -> Result<JournalEvent, JsonError> {
+        serde_json::from_value(json!({
+            "schema_version": 2,
+            "event_id": format!("01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0b{generation:02}"),
+            "actor": {
+                "repository": "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1d",
+                "worktree": WORKTREE,
+                "run": RUN
+            },
+            "at": "2026-12-14T12:14:08.000Z",
+            "projection_generation": generation,
+            "op": "select_session_reservation",
+            "reservation_id": id,
+            "session_id": session
+        }))
+    }
+
     fn claim_event(
         id: &str,
-        name: &str,
-        path: &str,
+        (name, run, worktree): (&str, &str, &str),
         generation: u64,
     ) -> Result<JournalEvent, JsonError> {
         let head = "1111111111111111111111111111111111111111";
@@ -226,15 +305,15 @@ mod tests {
             "event_id": id,
             "actor": {
                 "repository": "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1d",
-                "worktree": "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1e",
-                "run": "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1f"
+                "worktree": worktree,
+                "run": run
             },
             "at": "2026-12-14T12:13:08.000Z",
             "projection_generation": generation,
             "resolved_session": {"status": "available", "session_id": name},
             "op": "claim",
             "reservation_id": id,
-            "scopes": [{"path": path, "kind": "file"}],
+            "scopes": [{"path": format!("{generation}.rs"), "kind": "file"}],
             "source": {"kind": "explicit"},
             "purpose": {"kind": "not_provided_by_caller"},
             "trunk_at_claim": head,

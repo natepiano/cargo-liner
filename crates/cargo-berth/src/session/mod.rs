@@ -79,8 +79,12 @@ pub(crate) fn unit_part(name: &str) -> &str {
     }
 }
 
+/// Whether a unit part is a plain session ID, which names no unit.
+pub(crate) fn is_plain_session_id(unit: &str) -> bool { Uuid::parse_str(unit).is_ok() }
+
 #[cfg(test)]
 mod name_tests {
+    use super::is_plain_session_id;
     use super::unit_part;
 
     #[test]
@@ -102,6 +106,18 @@ mod name_tests {
             ("équipe.2026-12-14.12:13:7", "équipe.2026-12-14.12:13:7"),
         ] {
             assert_eq!(unit_part(name), unit, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_plain_session_id_names_no_unit() {
+        for (name, plain) in [
+            ("9ee6e5e4-3643-40d6-a006-ad72b92068ab", true),
+            ("9ee6e5e4-3643-40d6-a006-ad72b92068ab.phase-1", true),
+            ("director", false),
+            ("director.2026-12-14.12:13:07", false),
+        ] {
+            assert_eq!(is_plain_session_id(unit_part(name)), plain, "{name}");
         }
     }
 }
