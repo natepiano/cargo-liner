@@ -32,8 +32,10 @@ pub(super) struct PhaseGroup<'claim> {
 /// The start and protected tip of the checkpoint range.
 #[derive(Clone, Copy)]
 pub(super) struct PhaseCheckpointRange<'commit> {
-    pub(super) start: &'commit GitObjectId,
-    pub(super) tip:   &'commit GitObjectId,
+    pub(super) start:        &'commit GitObjectId,
+    pub(super) tip:          &'commit GitObjectId,
+    /// The claim with the same start. The range can hold a commit that both claims protect.
+    pub(super) shared_start: Option<&'commit Reservation>,
 }
 
 /// Which paths the checkpoint must prove.
@@ -146,6 +148,9 @@ impl<'claim> PhaseGroup<'claim> {
             let scope = checkpoint::file_scope(path)?;
             if matches!(proof, CheckpointScopeProof::RequireOwnership)
                 && !self.owns_scope(&scope, path_case)
+                && !range
+                    .shared_start
+                    .is_some_and(|shared| checkpoint::owns_scope(shared, &scope, path_case))
             {
                 return Ok(CheckpointPathOwnership::OutsideGroup {
                     protecting_claim: protecting_claim(&scope),
