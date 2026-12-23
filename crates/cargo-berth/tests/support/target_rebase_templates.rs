@@ -9,6 +9,7 @@ use cargo_berth_test_support::LedgerFixture;
 use cargo_berth_test_support::LedgerTemplate;
 use cargo_berth_test_support::RepositoryTemplate;
 use cargo_berth_test_support::TemplateBuildTiming;
+use cargo_berth_test_support::assert_reservation_open;
 use cargo_berth_test_support::assert_success;
 use cargo_berth_test_support::json;
 
@@ -59,7 +60,7 @@ fn build_checkpoint(root: &Path, change: TargetChange) {
         .to_owned();
     repo.commit_file(&lane, "lane.txt", "lane work\n", "lane work");
     let checkpoint = repo.run(&lane, &["release", &id, "--json"]);
-    assert_success(&checkpoint);
+    assert_reservation_open(&checkpoint);
     let anchor = match change {
         TargetChange::Missing => {
             repo.commit_file(repo.root(), "new-trunk.txt", "new trunk\n", "advance trunk");

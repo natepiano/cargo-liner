@@ -42,7 +42,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Record each reservation's local integration target from `claim --target`, the claimant branch's `branch.<name>.cargoBerthTarget` setting, or the repository trunk; `init` pins older claims and `retarget` replaces a live target.
 
+- A `PostToolUse` answer that stops the run names each cause in the new field `berth.stop_causes`, for example `incursion` or `scope_overlap`. A front end reads the field and does not search the text. The text does not change. An answer without a stop omits the field (List 6143).
+
 ### Changed
+
+- `cargo-berth release` returns exit code 0 only when the reservation ended. It returns exit code 8 when the reservation is still open, and exit code 9 when Berth cannot judge the open reservation. Each `release` response states `payload.reservation_state`, and exit code 9 has `payload.cause`. A plain `release` of a reservation that ended before returns exit code 0, or 2 when its target lost the integrated commit. The output contract version is 7.
 
 - The `PostToolUse` hook ends early when nothing changed since its last quiet answer to the same reader. It then loads no saved reservation state. A change of the journal, a branch, the policy, the program or a dirty file starts the complete check again. The check also runs at least one time in five minutes and in each case of doubt. Only a completed check that tells the reader nothing new, or a repeated `session_worktree_mismatch`, starts this state. An open incursion that the reader was told does not prevent it. The early answer gives the `foreign_held_files` list of the last check. The hook can report a write in another worktree up to five minutes late (List 6127).
 
@@ -159,6 +163,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A released reservation's `merge_extent` in `board --json` and `board --reservation <id> --json` is `{"status": "released", "at_release": <extent>}`, so the extent last observed before release no longer reads as live protection. The single-reservation text labels it `Merge extent at release (not blocking)`. Active and outstanding rows are unchanged.
 
 ### Fixed
+
+- `release` no longer answers `integrated` for a commit that is not on the target when two reservations of one worktree have the same start and hold the same file. Before, a commit that fit the later reservation belonged only to that reservation. Now a commit that changes a file of both reservations belongs to both. The first reservation keeps that commit as its protected tip and stays open, with exit code 8, until the target reaches it. The other reservation does not change (List 6189).
+
+- After a merge with a conflict, `drift` and the post-commit hook no longer count a file that Git merged by itself as an edit of the unit. A file that is equal to Git's own merge of the two parents adds no scope and enters no other reservation. A hand change in the merge still counts, also in a file without a conflict (List 5954).
+
+- `release` lets a unit release its work when an older session of the same unit reserved one of the files and both sessions have only plain session IDs. Two plain session IDs count as one unit only when the worktree and the run are both equal. Unit names compare by name, as before, and a plain session ID never matches a unit name (List 5920).
 
 - A session that selects a reservation in another worktree can now use its one active claim in the current worktree when another key of the same unit made the claim. Before, the drift check refused with `session_worktree_mismatch` and checked nothing. Two such claims, or a claim of another unit, still give the refusal. A command with `--reservation` also accepts such a claim. `check --reservation <id>` now selects an active claim of the current worktree in one step, also when the session selects a claim in another worktree. The other claim stays active (List 6158).
 

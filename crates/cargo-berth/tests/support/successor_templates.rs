@@ -12,7 +12,7 @@ use cargo_berth_test_support::IntegrationRepository;
 use cargo_berth_test_support::LedgerTemplate;
 use cargo_berth_test_support::OptionalLocks;
 use cargo_berth_test_support::RepositoryTemplate;
-use cargo_berth_test_support::assert_success;
+use cargo_berth_test_support::assert_reservation_open;
 use cargo_berth_test_support::berth_command;
 use cargo_berth_test_support::claim_id;
 use cargo_berth_test_support::write_file;
@@ -128,7 +128,7 @@ fn build_successor_population(root: &Path, successor_count: usize) {
         &predecessor_root,
         ["commit", "--quiet", "-m", "protected predecessor"],
     );
-    assert_success(&run_berth(
+    assert_reservation_open(&run_berth(
         &predecessor_root,
         &["release", &predecessor_id, "--json"],
     ));

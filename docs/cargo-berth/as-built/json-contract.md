@@ -89,7 +89,7 @@ bypass:
 
 ```json
 {
-  "output_contract_version": 6,
+  "output_contract_version": 7,
   "verb": "board",
   "status": "board_ready",
   "exit_code": 0,
@@ -262,12 +262,19 @@ bypass:
 }
 ```
 
-The binary reports top-level `output_contract_version = 6`. It identifies the
+The binary reports top-level `output_contract_version = 7`. It identifies the
 contract generation that produced the response and has the same value as the
 generated contract's top-level `version`; both values come from one binary
 constant. This is reported information and gates nothing: no consumer refuses
 an envelope because its reported version differs from the one it was written
 against.
+
+Version 7 changed the exit code of `release`. Exit code 0 now means that the
+reservation ended. Exit code 8 means that the reservation is still open. Exit
+code 9 means that Berth cannot judge the open reservation. Version 7 also added
+`reservation_state` to the payload of each `release` response. It added `cause`
+to each response with exit code 9. The `evidence` member of `already_settled`
+is now optional. See [Release outcomes](#release-outcomes).
 
 Version 6 changed `scope_revision` in `exact_approved_scopes` entries and
 `overlap_scope_revision` in conflicts from an array of scopes to a scope
@@ -642,7 +649,8 @@ named reservation behind an existing edge can yield several answers with the
 same `edge_id`; all are retained, with their separate approved scopes. The
 rendered presentation appends `Ordering edges` and then `Overlap answers` as
 arrays after the lifecycle and extent details. These additive payload fields
-retain output contract version 6 under the rename/removal versioning rule.
+did not change the output contract version, under the rename/removal versioning
+rule.
 
 An unknown id returns `status = "invalid_input"`, `exit_code = 5`, and the same
 envelope reservation-id rules. Its typed payload is:
@@ -957,8 +965,43 @@ nothing and reports the ledger error.
 
 The hook returns `hookSpecificOutput.berth` for each completed foreground Bash call that it checks.
 If it needs a lock that another process holds, it exits with code 0 and prints nothing. If the last store of the saved state failed, it states that. After its first journal record, it waits at most 20 seconds for the lock. Then it states what drift recorded, and that the check did not finish. These statements have `stop: false`. The next Bash call checks again.
-`stop: true` gives the reader a new stop instruction. The hook does not repeat a line that the reader already received. Three statements are exceptions: a check that did not finish, a failed store of the saved state, and the stop for incursions that the hook could not verify.
+`stop: true` means that this check found a cause for a stop and that the answer has a new line. The hook does not repeat a line that the reader already received.
+Three stops are different: `payload_unreadable`, `folder_unavailable` and `incursion_unverified`. The hook gives each of them with the same line on each call, so a caller must expect repeated stops.
+The hook also repeats two notices: a check that did not finish, and a failed store of the saved state.
 **`stop: false` does not clear an earlier stop.**
+
+`stop_causes` gives each cause of the stop one time. The field is present only with `stop: true`.
+A front end reads the cause from this field and not from the text. One text line can have more than one cause.
+
+| Value | Cause | Text line |
+| --- | --- | --- |
+| `incursion` | The command wrote a path that another holder protects. | `INCURSION`, `POST-WRITE INCURSION` |
+| `scope_overlap` | A reservation could not widen, because another run holds the path. | `COLLISION` |
+| `attribution_required` | More than one reservation can own the changed paths. | `DRIFT ATTRIBUTION REQUIRED` |
+| `scope_acquisition_refused` | A second run cannot take or widen a reservation in this worktree. | `SCOPE ACQUISITION REFUSED`, or the refusal inside a different line |
+| `incursion_unverified` | The hook could not confirm that a recorded incursion is still open. | the notice of an incursion that has no check |
+| `history_unreadable` | The reservation history is not valid. | the recovery text of the history |
+| `payload_unreadable` | The hook could not use its input: it is not valid JSON, it names no tool or a different tool, it has no usable `session_id`, or its `cwd` is not text. | the notice of the input |
+| `folder_unavailable` | The hook could not enter the folder of the command. | the notice of the folder |
+
+An alert, a widening or a different notice is no cause.
+If the check finds a cause again and the answer has a new line, the answer has `stop: true` and names each cause.
+The check finds an incursion again only when its file changes again or the check compares the complete phase.
+A stop from an incursion deletes the saved fingerprint, so the next check compares the complete phase.
+The check can then find an incursion that came through a commit again, without a file change.
+The line of a cause is then absent if the reader already received it.
+An answer with `incursion_unverified` shows each new line of the other results and then the notice of that cause. It does not show the incursion. The field names each cause, also when the reader already received its line.
+`incursion_unverified` occurs only in one of these conditions:
+
+- The hook cannot find the folder of the command.
+- The second reconciliation fails. For example, the wait for the mutation lock ends, the journal is not valid or a Git read fails.
+- The repository has no configuration.
+- The drift answer is not a checked report.
+- The reservations do not contain the incident.
+
+A board that cannot be read is not a cause. The hook does not read the board. If a busy lock stops the second reconciliation, the answer has no `incursion_unverified`, and the next Bash call states the incursion.
+
+If the answer has no new line, it has `stop: false` and no `stop_causes`.
 
 `foreign_held_files` lists dirty files that another unit protects.
 A complete check reads the protection after reconciliation in this call.
@@ -1057,6 +1100,47 @@ accepts any reservation of the incident's run in its worktree.
 
 ## Release outcomes
 
+Each `release` response states what is known about the reservation in
+`payload.reservation_state`. A refusal states it too. The exit code of the
+process is equal to `exit_code`. A command line that the parser refuses gives
+exit code 5 and no JSON.
+
+| `reservation_state` | Meaning | `exit_code` |
+|---|---|---|
+| `ended_now` | This release ended the reservation. | 0 |
+| `already_ended` | The reservation ended before this release. | 0, 2 when the integration evidence is lost, or 5 for a second disposition |
+| `open` without `cause` | The reservation is still open. | 8, or 5 when the release was refused |
+| `open` with `cause` | Berth cannot judge the open reservation. | 9 |
+| `not_found` | No reservation has this ID. | 5 |
+| `unknown` | The command failed and does not know the state. | 4, 5 or 6 |
+
+With `unknown` and exit code 4, the ledger can already have the release. The
+write of the projection can fail after the journal has the record. Run
+`cargo-berth board --reservation <id> --json` to read the state. A second
+`release` is not a read. It can save a checkpoint of an open reservation.
+
+[Journal compaction](worktree-coordination.md#journal-compaction) removes the
+records of a finished reservation after 24 hours when no retained record needs
+them. A `release` of that ID then returns `not_found` and exit code 5.
+
+A response can publish `cargo-berth release <id> --json` as a recovery action.
+That action returns exit code 8 when it works and the reservation stays open.
+
+`payload.cause` is present only with exit code 9. Its `kind` has one of these
+values:
+
+- `holder_unavailable`: Berth cannot read the holder worktree. It carries
+  `holder_path`.
+- `target_uncovered`: the integration target has no fresh cover. It carries
+  `target`.
+- `object_missing`: Git confirmed that a required object is absent. It carries
+  `object_id`.
+- `git_inconclusive`: Git gave no conclusive answer. It carries `detail`.
+
+A checkpoint that cannot list its pending paths has exit code 8. Its status
+ends with `_pending_paths_unavailable`, and `pending_paths` is absent. An absent
+list is not an empty list.
+
 A completed `release` response carries `payload.kind = "release"`.
 `payload.data` carries `reservation_id` and one of these status values.
 
@@ -1078,7 +1162,10 @@ A completed `release` response carries `payload.kind = "release"`.
 - `evidence_revalidated`: the evidence changed without settling and no
   pending paths are known. It carries `evidence` and `marker`.
 - `already_settled`: the reservation already carried its disposition. It
-  carries `disposition` and `evidence`.
+  carries `disposition` and `evidence`. `evidence` is absent when Git cannot
+  verify the disposition: `kept_on_branch`, `abandoned`, `retired_orphan` and
+  `unchanged_scopes`. The envelope status is then `released`, and the exit code
+  is 0.
 - `released`: a disposition was appended, or the leading reconcile settled
   the reservation. It carries `disposition`, `marker`, and
   `session_mapping_publication`.
@@ -1093,7 +1180,8 @@ returns exit 2. The message names the recorded target and the missing commit.
 Restore the commit to the target. Run `cargo-berth release <id>` again.
 Current `integrated` evidence still returns exit 0.
 
-For both payloads, `object_unknown` returns exit 0. The `message` names the
+For a reservation that ended, `object_unknown` returns exit 0. For an open
+reservation, it returns exit 9 with `cause`. The `message` names the
 unavailable holder worktree or describes the failed check. Only a confirmed
 missing object ID warrants “Restore the missing Git objects.”
 The payload and journal keep the same fields.

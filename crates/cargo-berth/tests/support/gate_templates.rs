@@ -18,6 +18,7 @@ use cargo_berth_test_support::OptionalLocks;
 use cargo_berth_test_support::RepositoryTemplate;
 use cargo_berth_test_support::SECOND_RUN;
 use cargo_berth_test_support::TemplateBuildTiming;
+use cargo_berth_test_support::assert_reservation_open;
 use cargo_berth_test_support::assert_success;
 use cargo_berth_test_support::claim_id;
 use cargo_berth_test_support::deferring_run_scope;
@@ -380,7 +381,7 @@ fn build_main_predecessor_gate(root: &Path) {
         ],
     ));
     repository.commit_file(&predecessor, "shared.txt", "A\n", "A work");
-    assert_success(&repository.run(&predecessor, &["release", &predecessor_id, "--json"]));
+    assert_reservation_open(&repository.run(&predecessor, &["release", &predecessor_id, "--json"]));
     repository.commit_file(&successor, "shared.txt", "B\n", "B work");
     let predecessor_tip = repository.git_stdout(&predecessor, &["rev-parse", "HEAD"]);
     let successor_tip = repository.git_stdout(&successor, &["rev-parse", "HEAD"]);

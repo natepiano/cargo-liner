@@ -116,6 +116,7 @@ pub use std::time::Duration;
 pub use std::time::Instant;
 
 pub use cargo_berth_test_support::FixtureCommand as Command;
+use cargo_berth_test_support::assert_reservation_open;
 pub use cargo_berth_test_support::reservation_row;
 use cargo_berth_test_support::worktree_identity_and_marker_run;
 use held_mutation_lock::run_contended_berth;
@@ -310,14 +311,10 @@ fn assert_marker_claim_revalidation(repository: &TempDir) {
         PAUSE_MODE_HEAD,
     );
     pending_claim.wait_until_paused();
-    assert!(
-        run_berth(
-            repository.path(),
-            &["release", &raced_reservation_id, "--json"]
-        )
-        .status
-        .success()
-    );
+    assert_reservation_open(&run_berth(
+        repository.path(),
+        &["release", &raced_reservation_id, "--json"],
+    ));
 
     let rejected_claim = pending_claim.continue_and_wait();
 
@@ -355,14 +352,10 @@ fn assert_stale_marker_check_and_new_claim(repository: &TempDir) {
         json_output(&second_claim)["payload"]["data"]["coordination_run_id"],
         FIRST_RUN
     );
-    assert!(
-        run_berth(
-            repository.path(),
-            &["release", &reservation_id(&second_claim), "--json"]
-        )
-        .status
-        .success()
-    );
+    assert_reservation_open(&run_berth(
+        repository.path(),
+        &["release", &reservation_id(&second_claim), "--json"],
+    ));
 }
 
 fn assert_check_session_rejections(repository: &TempDir) {
@@ -586,13 +579,21 @@ fn direct_release_waits_for_a_cover_at_a_present_integration_target() {
             );
         }
         let released = repo.run(&lane, &["release", &id, "--json"]);
-        assert_success(&released);
         let response = json(&released);
+        assert_eq!(
+            released.status.code(),
+            Some(if covered { 0 } else { 9 }),
+            "{response}"
+        );
         if covered {
             assert_eq!(response["status"], "integrated", "{response}");
         } else {
             assert_eq!(response["status"], "outstanding", "{response}");
-            assert_eq!(response["exit_code"], 0, "{response}");
+            assert_eq!(response["exit_code"], 9, "{response}");
+            assert_eq!(
+                response["payload"]["cause"]["kind"], "target_uncovered",
+                "{response}"
+            );
             assert_eq!(response["payload"]["kind"], "release", "{response}");
             assert_eq!(
                 response["payload"]["data"],
@@ -633,7 +634,7 @@ fn direct_release_accepts_a_clean_integration_checkout_without_a_cover_claim() {
         .expect("lane reservation ID");
 
     let checkpoint = repo.run(&lane, &["release", id, "--json"]);
-    assert_success(&checkpoint);
+    assert_reservation_open(&checkpoint);
     assert_eq!(
         json(&checkpoint)["payload"]["data"]["status"],
         "checkpointed"
@@ -667,7 +668,7 @@ fn direct_release_waits_when_the_integration_checkout_switches_branch() {
     let id = reservation_id(&claim);
 
     let checkpoint = repo.run(&lane, &["release", &id, "--json"]);
-    assert_success(&checkpoint);
+    assert_reservation_open(&checkpoint);
     assert_eq!(
         json(&checkpoint)["payload"]["data"]["status"],
         "checkpointed"
@@ -678,8 +679,8 @@ fn direct_release_waits_when_the_integration_checkout_switches_branch() {
     );
 
     let release = repo.run(&lane, &["release", &id, "--json"]);
-    assert_success(&release);
     let response = json(&release);
+    assert_eq!(release.status.code(), Some(9), "{response}");
     assert_eq!(response["status"], "outstanding", "{response}");
     assert_eq!(
         response["message"],
@@ -704,7 +705,7 @@ fn integrated_as_accepts_an_uncovered_target_commit() {
     repo.commit_file(&lane, "lane.txt", "landed\n", "lane work");
     let commit = repo.git_stdout(&lane, &["rev-parse", "HEAD"]);
     let checkpoint = repo.run(&lane, &["release", &id, "--json"]);
-    assert_success(&checkpoint);
+    assert_reservation_open(&checkpoint);
     repo.git(
         repo.root(),
         &[
@@ -945,7 +946,7 @@ fn retarget_of_checkpointed_reservation_remains_outstanding() {
         .expect("claim reservation ID")
         .to_owned();
     let checkpoint = repo.run(&lane, &["release", &reservation_id, "--json"]);
-    assert_success(&checkpoint);
+    assert_reservation_open(&checkpoint);
     assert!(
         repo.journal()
             .iter()
@@ -1454,7 +1455,7 @@ fn assert_recovered_holder(
     let checked = run_berth_with_session(holder, &["check", "file:surviving", "--json"], session);
     assert_success(&checked);
     let released = run_berth_with_session(holder, &["release", reservation, "--json"], session);
-    assert_success(&released);
+    assert_reservation_open(&released);
     let board = run_berth(repository, &["board", "--json"]);
     assert_eq!(
         reservation_row(&json_output(&board), reservation)["lifecycle"]["stage"],
@@ -1611,11 +1612,10 @@ fn nul_porcelain_preserves_a_worktree_root_that_git_would_quote() {
         &["claim", "file:unusual", "--run", FIRST_RUN, "--json"],
     );
     let reservation_id = reservation_id(&claim);
-    assert!(
-        run_berth(&unusual_worktree, &["release", &reservation_id, "--json"])
-            .status
-            .success()
-    );
+    assert_reservation_open(&run_berth(
+        &unusual_worktree,
+        &["release", &reservation_id, "--json"],
+    ));
 
     let blocked = run_berth(repository.path(), &["check", "file:unusual", "--json"]);
 
@@ -1681,11 +1681,10 @@ fn locked_accessible_worktree_has_its_stale_marker_swept() {
         &["claim", "file:locked", "--run", FIRST_RUN, "--json"],
     );
     let reservation_id = reservation_id(&claim);
-    assert!(
-        run_berth(&locked_worktree, &["release", &reservation_id, "--json"])
-            .status
-            .success()
-    );
+    assert_reservation_open(&run_berth(
+        &locked_worktree,
+        &["release", &reservation_id, "--json"],
+    ));
     let marker_path =
         linked_worktree_administrative_directory(&locked_worktree).join("cargo-berth-run-id");
     fs::write(&marker_path, format!("{FIRST_RUN}\n"))
@@ -2021,7 +2020,7 @@ fn check_unknown_holder_release(change: CheckpointChange) {
     let release = run_berth(&other, &["release", &id, "--json"]);
     let response = json_output(&release);
     if matches!(change, CheckpointChange::Separate) {
-        assert_success(&release);
+        assert_reservation_open(&release);
         assert_eq!(response["payload"]["data"]["status"], "checkpointed");
     } else {
         assert_eq!(release.status.code(), Some(5), "{response}");
@@ -2162,7 +2161,7 @@ fn release_after_pruning_holder(after_removal: impl FnOnce(&Path, &str, &str)) {
     git(root, &["gc", "--prune=now"]);
     assert_eq!(git_stdout(&other, &["merge-base", "HEAD", &tip]), base);
     let release = run_berth(&other, &["release", &other_id, "--json"]);
-    assert_success(&release);
+    assert_reservation_open(&release);
     assert_eq!(
         json_output(&release)["payload"]["data"]["status"],
         "checkpointed"
@@ -2289,14 +2288,10 @@ fn active_checkpoint_release_reconciles_outstanding_retention_refs() {
         &["claim", "file:retained", "--run", FIRST_RUN, "--json"],
     );
     let first_reservation_id = reservation_id(&first_claim);
-    assert!(
-        run_berth(
-            repository.path(),
-            &["release", &first_reservation_id, "--json"]
-        )
-        .status
-        .success()
-    );
+    assert_reservation_open(&run_berth(
+        repository.path(),
+        &["release", &first_reservation_id, "--json"],
+    ));
     let first_retention_ref = format!("refs/cargo-berth/reservations/{first_reservation_id}");
     git(
         repository.path(),
@@ -2313,7 +2308,7 @@ fn active_checkpoint_release_reconciles_outstanding_retention_refs() {
         &["release", &active_reservation_id, "--json"],
     );
 
-    assert!(active_release.status.success());
+    assert_reservation_open(&active_release);
     assert_eq!(
         git_stdout(repository.path(), &["rev-parse", &first_retention_ref]),
         protected_tip
@@ -2342,11 +2337,10 @@ fn release_retains_an_orphan_without_a_fresh_merge_extent() {
         &["claim", "file:release-alert", "--run", FIRST_RUN, "--json"],
     );
     let reservation_id = reservation_id(&claim);
-    assert!(
-        run_berth(&phase_worktree, &["release", &reservation_id, "--json"])
-            .status
-            .success()
-    );
+    assert_reservation_open(&run_berth(
+        &phase_worktree,
+        &["release", &reservation_id, "--json"],
+    ));
     fs::remove_dir_all(&phase_worktree).expect("phase worktree should be removed");
     git(repository.path(), &["worktree", "prune", "--expire", "now"]);
     git(
@@ -2373,10 +2367,14 @@ fn release_retains_an_orphan_without_a_fresh_merge_extent() {
                 && alert["kind"] == "orphaned_outstanding")
     );
     let repeated = run_berth(repository.path(), &["release", &reservation_id, "--json"]);
-    assert!(repeated.status.success());
+    assert_eq!(repeated.status.code(), Some(9));
     assert_eq!(
         json_output(&repeated)["payload"]["data"]["status"],
         "evidence_revalidated"
+    );
+    assert_eq!(
+        json_output(&repeated)["payload"]["cause"]["kind"],
+        "holder_unavailable"
     );
     assert!(
         json_output(&repeated)["payload"]["alerts"]
@@ -3476,7 +3474,7 @@ fn release_reports_an_unmerged_orphan_checkpoint_as_outstanding() {
         ],
     );
     let release = run_berth(root, &["release", &reservation_id, "--json"]);
-    assert_success(&release);
+    assert_reservation_open(&release);
     let response = json_output(&release);
     assert_eq!(response["status"], "outstanding");
     assert_eq!(
@@ -3547,6 +3545,7 @@ fn absent_holder_integrates_without_checkpoint_and_replays() {
         reservation["integration_evidence"]["status"]["status"],
         "integrated"
     );
+    assert_ended_release(repository.path(), &history.reservation_id, 0, "integrated");
     git(
         repository.path(),
         &[
@@ -3564,6 +3563,123 @@ fn absent_holder_integrates_without_checkpoint_and_replays() {
         reservation_row(&rewritten, &history.reservation_id)["integration_evidence"]["status"]["status"],
         "trunk_rewritten"
     );
+    assert_ended_release(
+        repository.path(),
+        &history.reservation_id,
+        2,
+        "trunk_rewritten",
+    );
+}
+
+/// An integration that `resolve --integrated-as` recorded without a checkpoint.
+struct IntegrationWithoutCheckpoint {
+    repo:          IntegrationRepository,
+    id:            String,
+    work:          String,
+    target_before: String,
+    main_before:   String,
+}
+
+impl IntegrationWithoutCheckpoint {
+    fn new() -> Self {
+        let repo = IntegrationRepository::from_recorded_template(INITIAL_INTEGRATION_PAIR);
+        let lane = repo.lane("absent-target-lane", "integration");
+        let claim = repo.claim(&lane, "file:lane.txt", SECOND_RUN, None);
+        assert_success(&claim);
+        let id = json(&claim)["payload"]["data"]["reservation_id"]
+            .as_str()
+            .expect("reservation id")
+            .to_owned();
+        repo.commit_file(&lane, "lane.txt", "work\n", "lane work");
+        let work = repo.git_stdout(&lane, &["rev-parse", "HEAD"]);
+        let target_before = repo.git_stdout(&repo.integration, &["rev-parse", "HEAD"]);
+        let main_before = repo.git_stdout(repo.root(), &["rev-parse", "HEAD"]);
+        let integration = Self {
+            repo,
+            id,
+            work,
+            target_before,
+            main_before,
+        };
+        let repo = &integration.repo;
+        let merge = ["merge", "--quiet", "--ff-only", &integration.work];
+        integration.git_without_hooks(&repo.integration, &merge);
+        integration.git_without_hooks(repo.root(), &merge);
+        let lane = lane.to_str().expect("lane path");
+        repo.git(repo.root(), &["worktree", "remove", "--force", lane]);
+        assert_success(&repo.run(
+            repo.root(),
+            &[
+                "resolve",
+                &integration.id,
+                "--integrated-as",
+                &integration.work,
+                "--json",
+            ],
+        ));
+        integration
+    }
+
+    fn git_without_hooks(&self, root: &Path, arguments: &[&str]) {
+        let mut command = vec!["-c", "core.hooksPath=/dev/null"];
+        command.extend(arguments);
+        self.repo.git(root, &command);
+    }
+
+    fn reset(&self, root: &Path, commit: &str) {
+        self.git_without_hooks(root, &["reset", "--quiet", "--hard", commit]);
+    }
+}
+
+/// `main` keeps the integrated commit, and the reservation target loses it.
+#[test]
+fn lost_integration_without_checkpoint_names_the_reservation_target() {
+    let integration = IntegrationWithoutCheckpoint::new();
+    let repo = &integration.repo;
+    integration.reset(&repo.integration, &integration.target_before);
+
+    let answer = assert_ended_release(repo.root(), &integration.id, 2, "trunk_rewritten");
+    let message = answer["message"].as_str().expect("release message");
+    assert!(message.contains("refs/heads/integration"), "{message}");
+    assert!(!message.contains("refs/heads/main"), "{message}");
+}
+
+/// Git loses the integrated commit, so the ended reservation keeps exit code 0.
+#[test]
+fn unreadable_integration_without_checkpoint_names_the_missing_commit() {
+    let integration = IntegrationWithoutCheckpoint::new();
+    let repo = &integration.repo;
+    let work = &integration.work;
+    integration.reset(&repo.integration, &integration.target_before);
+    integration.reset(repo.root(), &integration.main_before);
+    integration.git_without_hooks(repo.root(), &["branch", "-D", "absent-target-lane"]);
+    let (directory, file) = work.split_at(2);
+    fs::remove_file(repo.root().join(".git/objects").join(directory).join(file))
+        .expect("remove the integrated commit");
+
+    let answer = assert_ended_release(repo.root(), &integration.id, 0, "object_unknown");
+    let message = answer["message"].as_str().expect("release message");
+    assert!(message.contains(work), "{message}");
+    assert!(message.contains("was already released"), "{message}");
+}
+
+/// Release an integration that has no checkpoint, and check its exit code and its evidence.
+#[track_caller]
+fn assert_ended_release(root: &Path, id: &str, exit_code: i32, evidence: &str) -> Value {
+    let release = run_berth(root, &["release", id, "--json"]);
+    let answer = json_output(&release);
+    assert_eq!(release.status.code(), Some(exit_code), "{answer}");
+    assert_eq!(answer["exit_code"], exit_code, "{answer}");
+    assert_eq!(answer["status"], evidence, "{answer}");
+    let payload = &answer["payload"];
+    assert_eq!(payload["reservation_state"], "already_ended", "{answer}");
+    assert_eq!(payload["data"]["status"], "already_settled", "{answer}");
+    assert_eq!(payload["data"]["evidence"]["status"], evidence, "{answer}");
+    assert_eq!(
+        payload["data"]["disposition"]["kind"], "rewritten_integration",
+        "{answer}"
+    );
+    answer
 }
 
 #[test]

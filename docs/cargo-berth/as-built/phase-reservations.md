@@ -30,6 +30,7 @@ A unit name can contain dots.
 If there is no timestamp suffix, `unit_part` takes the text before the
 last `.phase-` in a legacy `<session>.phase-<label>` name.
 A name with neither form is its own unit part.
+A plain session ID (a UUID) names no unit.
 
 `ledger::resolve_identity` resolves the run once per invocation: session mapping, then `CARGO_BERTH_RUN`, then the worktree's coordination-run marker. A phase session id that has no mapping yet falls through to the marker, so it resolves to the director's run. That is what puts every phase reservation in the same run.
 
@@ -99,13 +100,16 @@ A full checkpoint drift for phase B can see phase A's last commit inside B's pha
 `PhaseGroup` (`src/reservation/phase_boundary/phase_group.rs`) groups claims in one worktree when they share a unit part.
 For each claim, it uses the session recorded at the claim and the session from its latest explicit selection, if present.
 A director's selection can add a shared unit part.
+Two claims that have only plain session IDs, at the claim and at the selection, are one group when they also share a run.
+Thus a new session of a unit can release its work when an older session of that unit reserved one of the files.
+A plain session ID and a unit name never match.
 
 `first_checkpoint_tip` (`src/reservation/phase_boundary/checkpoint.rs`) selects the tip that a first release protects. `same_checkout_checkpoint_tip` uses claim heads to select the range. It skips group members when it selects a boundary or checks for pending work. Each group member records its own checkpoint and can record the same protected tip as another member.
 
 - A later claim outside the group supplies the boundary. Release uses the combined group scopes before that boundary. After the boundary, the later claim must own each changed path and the path must be outside the group scopes.
 - `prove_checkout_scopes` selects `RequireOwnership` for a phase group, a later claim, or an earlier checkpoint that landed on its own target. The ownership proof uses the combined scopes. It excludes commits that the phase start, the target, the local trunk, or the trunk upstream reaches.
 - `ExcludeEarlierWork` checks for overlap with earlier claims when only earlier unsettled work affects the range. Release allows overlap with the scopes of an earlier claim whose checkpoint landed. It still protects paths that a renewed earlier claim in the same session can hold.
-- If a sibling outside the group has the same claim head, `split_shared_start` examines the first-parent commits that the target does not reach. Each commit must fit either the combined group scopes or the sibling's scopes. The earlier work must come first. The tip is the first parent of the later claim's first commit. Release refuses ambiguous ownership, interleaved work, equal claim times, a second shared start, or a separate later claim.
+- If a sibling outside the group has the same claim head, `split_shared_start` examines the first-parent commits that the target does not reach. Each commit must fit either the combined group scopes or the sibling's scopes. A commit that changes a file of each side belongs to both, also when all its files fit only one side. Then each claim protects it, and `PhaseCheckpointRange::shared_start` lets the ownership proof accept the sibling's files. Of the other commits, those of the earlier claim must come first. The tip of the earlier claim is its last commit, so it can contain a previous commit of only the sibling. The range of the later claim starts before its first commit. Release refuses a commit that fits neither side, interleaved work, equal claim times, a second shared start, or a separate later claim.
 - A dormant sibling is skipped (`sibling_activity`). It has no claim, widen or renew after the releasing claim, the session that claimed it now selects the releasing reservation, and no session selects it (`session::claim_handoff`). A claim made outside a session has no owner, so it is never dormant.
 
 `unlanded_commit_paths_fit` returns `Result<(), CheckpointRefusal>`. It checks commits that the checkpoint tip reaches, excluding the history of the phase start and the landed tips. One `git log --no-renames` lists changes against each ordinary commit's parent. The list includes edits that later commits revert and all paths in root commits.
@@ -271,7 +275,7 @@ The `candidate_reservation_ids` field and the envelope's `reservations` field li
 - An incomplete answer keeps `blocked_by_overlap`, exit 1 and the blocked payload, writes no journal record and moves no mapping.
 - The claim to copy is rendered from `ClaimArguments::answer_recovery`, never from process argv.
 - An unreadable session store leaves ambiguity candidates bare; only a read store can say `(no session)`.
-- At a shared start outside the group, each commit must fit exactly one side's scopes. A selected sibling outside the group stays eligible to protect work.
+- At a shared start outside the group, each commit must fit the scopes of at least one side. A release never answers `integrated` for a commit that changes a file of the claim and is not on the target. A selected sibling outside the group stays eligible to protect work.
 - `already_held` on the wire is additive and absent when empty; `answered` and `left_unmapped` are values in `crates/cargo-berth/generated/output-contract.json`.
 
 ## Gotchas

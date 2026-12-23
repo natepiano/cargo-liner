@@ -284,6 +284,7 @@ pub(crate) enum BerthExit {
     Clear = 0, BlockedByOverlap = 1, BlockedByOrdering = 2,
     LedgerUnreadable = 4, UsageError = 5,
     BlockedByContention = 6, TerminalViewFailed = 7,
+    ReservationOpen = 8, ReservationUnjudged = 9,
 }
 ```
 
@@ -291,6 +292,8 @@ Exit code `2` has two meanings.
 
 - An ordering rule blocks the command.
 - A repeated `release` finds that the recorded target lost evidence of integration. The message names the target and the missing commit. Restore the commit to the target. Run `cargo-berth release <id>` again.
+
+`release` uses three codes for a finished run. Code `0` means that the reservation ended. Code `8` means that it is still open. Code `9` means that Berth cannot judge the open reservation, and `payload.cause` gives the reason. [json-contract.md](json-contract.md#release-outcomes) has the full table.
 
 No status uses `3`.
 
@@ -331,7 +334,8 @@ It runs drift. When drift reports an incursion it reconciles again and states ea
 Each foreground call that the hook checks returns one JSON object with `continue` true.
 If the hook needs a lock that another process holds, it exits with code 0 and prints nothing. If the last store of the saved state failed, it states that. After its first journal record, it waits at most 20 seconds for the lock. Then it states what drift recorded, and that the check did not finish. The next Bash call checks again.
 The Codex shell hook reads `hookSpecificOutput.berth.stop` to decide whether to stop the run.
-New stop instructions set the field to true.
+The field is true when the check found a cause for a stop and the answer has a new line.
+`hookSpecificOutput.berth.stop_causes` names each cause of the stop. [json-contract.md](json-contract.md) lists the values.
 An unavailable working directory gives a separate notice.
 SessionStart omits the `berth` field.
 
@@ -348,7 +352,7 @@ This includes a repeated stop instruction. The quiet response has this form when
 {"continue":true,"hookSpecificOutput":{"hookEventName":"PostToolUse","berth":{"stop":false,"foreign_held_files":[]}}}
 ```
 
-The Codex shell hook compares `berth.foreign_held_files` across calls.
+`berth.foreign_held_files` is a field for a front end. No hook reads it now.
 The list includes all files that are dirty now and that another unit protects against this worktree.
 In a complete check, the hook uses the reservations from this call’s reconciliation. A call with a quiet note gives the list of that note (see "The quiet note" below).
 The hook excludes work that the acting HEAD already contains.
@@ -904,7 +908,7 @@ Drift selects only `Active` reservations. An `Outstanding` reservation is past t
 
 **Committed incursion classification uses commit origin.** The pre-lock pass reads history for every committed path with a present foreign holder, including a path that is also dirty. Within each reservation's phase range, commits already reachable from its integration target or that target's locally available upstream are excluded from authorship. A committed-only path whose commits are all excluded raises no incursion. A dirty path still represents a present write, even when its committed history came entirely from the target. Upstream lookup never fetches; an unconfigured upstream or missing upstream objects falls back to the local target alone. This origin basis filters authorship only. Release, settlement and integration read the target's proof commit (`IntegrationProofRef`, described under Lifecycle and git evidence).
 
-**Received commits are not writes.** Before classification, `CommittedWriteSelection` (`drift/selection.rs`, built in `drift/writes.rs`) keeps only committed paths from commits outside the history of every recorded integration target, local tip and available upstream. When every integration tip precedes every phase start, the phase-start graph already read proves nothing was received, with no further Git process. `phase_commit_origin` classifies each phase commit from the first-parent ancestry reconciliation already reads, as `PhaseCommitOrigin::{UnitWritten, ReceivedFromMergeBranch, Unclassified}`; write selection and incursion provenance both use it. Paths that only the other side of an earlier merge brought in are received, even from a branch never recorded as a target. Work that enters with the merge at `HEAD`, and a conflict resolution written in a merge commit, are unit writes. Unknown ancestry keeps the observed paths. Staged, unstaged and untracked paths stay unit writes.
+**Received commits are not writes.** Before classification, `CommittedWriteSelection` (`drift/selection.rs`, built in `drift/writes.rs`) keeps only committed paths from commits outside the history of every recorded integration target, local tip and available upstream. When every integration tip precedes every phase start, the phase-start graph already read proves nothing was received, with no further Git process. `phase_commit_origin` classifies each phase commit from the first-parent ancestry reconciliation already reads, as `PhaseCommitOrigin::{UnitWritten, ReceivedFromMergeBranch, Unclassified}`; write selection and incursion provenance both use it. Paths that only the other side of an earlier merge brought in are received, even from a branch never recorded as a target. Work that enters with the merge at `HEAD`, and a conflict resolution written in a merge commit, are unit writes. In a merge of two commits, `writes::written_paths` drops each file that is equal to Git's own merge of the two parents. A hand change in the merge stays a write, also in a file without a conflict. The check costs one `git merge-tree` for each merge commit that lists files different from both parents. If that command fails, every listed file counts. Unknown ancestry keeps the observed paths. Staged, unstaged and untracked paths stay unit writes.
 
 **An incursion names only its entering commits.** `DriftEffect::Incursion` carries an `IncursionCommit` per entering commit, with its subject, paths, and `IncursionCommitOrigin` (`phase_authored` or `unknown` when origin cannot be established). Target-reachable commits are filtered before classification and report naming. Working-tree-only incursions carry no commits. The message also drops commits older than the earliest `claimed_at` among the named holders. `name_incursion_commits` reuses the pre-lock batch without another Git read.
 
@@ -992,7 +996,7 @@ edge remain separate entries. Presentation lists `Ordering edges` and
 
 ### The generated output contract
 
-`output_contract.rs` generates the wire contract in-crate rather than from a build script, and `crates/cargo-berth/generated/output-contract.json` is the checked artifact. One test rewrites it on request; the ordinary run regenerates it in memory and byte-compares. Four declaration macros pair each variant with its pinned wire name in one list and generate both a test-visible inventory and an exhaustive match, so a status, verb, exit code, journal operation, or trunk observation cannot be added without appearing in the contract.
+`output_contract.rs` generates the wire contract in-crate rather than from a build script, and `crates/cargo-berth/generated/output-contract.json` is the checked artifact. One test rewrites it on request; the ordinary run regenerates it in memory and byte-compares. Four declaration macros pair each variant with its pinned wire name in one list and generate both a test-visible inventory and an exhaustive match, so a status, verb, journal operation, or trunk observation cannot be added without appearing in the contract. The contract gives `exit_code` as an integer and does not list the exit codes. The [README](../../../crates/cargo-berth/README.md#process-exit-codes) lists them.
 
 The artifact holds four top-level keys — `$schema`, `contract`, `version`, `schemas` — and pins the shape of each wire value, not the combinations they may appear in. No table enumerates which verb, status, exit code, and payload kind may occur together, so nothing rejects a success envelope carrying a rejection sub-status. Every `schemars` definition name is pinned to its wire name, so no Rust rename can move the generated bytes — a property a test proves by declaring a genuinely distinct type carrying the same wire name.
 

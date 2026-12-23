@@ -14,6 +14,7 @@ use cargo_berth_test_support::OptionalLocks;
 use cargo_berth_test_support::RepositoryTemplate;
 use cargo_berth_test_support::SECOND_RUN;
 use cargo_berth_test_support::TemplateBuildTiming;
+use cargo_berth_test_support::assert_reservation_open;
 use cargo_berth_test_support::deferring_run_scope;
 
 use super::gate_templates;
@@ -99,7 +100,7 @@ fn build_pending_pair(root: &Path) -> PendingPair<'_> {
         &fixture.blocked_root,
         &["release", &fixture.blocked_id, "--json"],
     );
-    assert!(checkpoint.status.success(), "{}", json_output(&checkpoint));
+    assert_reservation_open(&checkpoint);
     assert_eq!(
         json_output(&checkpoint)["payload"]["data"]["status"],
         "checkpointed"
@@ -158,7 +159,7 @@ fn build_two_pending_ordered_rewrites(root: &Path) {
         "first checkpoint",
     );
     let checkpoint = run_berth(&first_root, &["release", &first_id, "--json"]);
-    assert!(checkpoint.status.success(), "{}", json_output(&checkpoint));
+    assert_reservation_open(&checkpoint);
     assert_eq!(json_output(&checkpoint)["status"], "outstanding");
     let journal = root.join(JOURNAL_PATH);
     let permissions = fs::metadata(&journal)

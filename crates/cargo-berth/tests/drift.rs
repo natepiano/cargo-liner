@@ -7,6 +7,7 @@
 
 #[path = "support/drift_fixtures.rs"]
 mod drift_fixtures;
+use cargo_berth_test_support::assert_reservation_open;
 use drift_fixtures::BERTH_EXECUTABLE;
 use drift_fixtures::BYPASS_ENVIRONMENT;
 use drift_fixtures::COMMITTED_INCURSION;
@@ -150,7 +151,7 @@ if [ "$1" = "--no-optional-locks" ] && [ "$2" = "diff-tree" ] \
         cd "$CARGO_BERTH_TEST_MARKER_RELEASE_ROOT"
         PATH="$CARGO_BERTH_TEST_REAL_PATH" \
             "$CARGO_BERTH_TEST_BINARY" release \
-            "$CARGO_BERTH_TEST_MARKER_RELEASE_RESERVATION" --json
+            "$CARGO_BERTH_TEST_MARKER_RELEASE_RESERVATION" --json || [ "$?" -eq 8 ]
     ) > "$CARGO_BERTH_TEST_MARKER_RELEASE_OUTPUT"
 fi
 exec "$CARGO_BERTH_TEST_REAL_GIT" "$@"
@@ -2193,14 +2194,10 @@ fn drift_rejects_every_invalid_coordination_identity_with_executable_recovery() 
     );
     let mapping_path = session_repository.path().join(SESSION_MAPPING_PATH);
     let stale_mapping = fs::read(&mapping_path).expect("session mapping should read");
-    assert!(
-        run_berth(
-            session_repository.path(),
-            &["release", &session_reservation_id, "--json"],
-        )
-        .status
-        .success()
-    );
+    assert_reservation_open(&run_berth(
+        session_repository.path(),
+        &["release", &session_reservation_id, "--json"],
+    ));
     let stale_mapping = stale_session_index::without_journal_position(&stale_mapping)
         .expect("index with a journal position");
     fs::write(&mapping_path, stale_mapping).expect("stale mapping should write");
@@ -2358,7 +2355,7 @@ fn explicit_reservation_widens_its_holder_until_release() {
     );
     assert!(board.status.success(), "{board:?}");
     let released = run_berth(&owned.second_root, &["release", second, "--json"]);
-    assert!(released.status.success(), "{released:?}");
+    assert_reservation_open(&released);
     let refused = run_berth_with_session(
         owned.repository.path(),
         &["drift", "--full", "--reservation", second, "--json"],
@@ -3767,6 +3764,139 @@ fn a_resolution_in_an_unrecorded_merge_branch_merge_still_enters_the_held_path()
     );
 }
 
+/// A lane that merges main. Git merges `held.txt` and `free.txt` by itself; `claimed.txt`
+/// conflicts.
+struct ConflictedMerge {
+    repository: TempDir,
+    _directory: TempDir,
+    lane:       PathBuf,
+    lane_id:    String,
+}
+
+impl ConflictedMerge {
+    /// Commit the sides of both branches; main's checkout holds and still edits `held.txt`.
+    fn new() -> Self {
+        let repository = initialized_repository();
+        let main = repository.path();
+        for path in ["held.txt", "free.txt"] {
+            commit_path_without_hooks(main, path, &file_with_sides("base", "base", "base"));
+        }
+        let (directory, lane) = foreign_worktree(&repository, "merging-lane");
+        commit_path_without_hooks(&lane, "free.txt", &file_with_sides("lane", "base", "base"));
+        let lane_id = claim(&lane, "file:claimed.txt", SECOND_RUN);
+        claim(main, "file:held.txt", FIRST_RUN);
+        commit_path_without_hooks(&lane, "held.txt", &file_with_sides("lane", "base", "base"));
+        commit_path_without_hooks(&lane, "claimed.txt", "lane\n");
+        for path in ["held.txt", "free.txt"] {
+            commit_path_without_hooks(main, path, &file_with_sides("base", "base", "main"));
+        }
+        commit_path_without_hooks(main, "claimed.txt", "main\n");
+        dirty_source(main, "held.txt");
+        Self {
+            repository,
+            _directory: directory,
+            lane,
+            lane_id,
+        }
+    }
+
+    /// Answer the incursion of the lane's own commit to `held.txt`, which is not under test.
+    fn answer_own_entry(&self) {
+        let observed = json(&post_commit_drift(&self.lane, &[]));
+        assert_eq!(observed["status"], "incursion", "{observed}");
+        let incident_id = self.events("incursion")[0]["incident_id"]
+            .as_str()
+            .expect("incident id")
+            .to_owned();
+        let resolved = resolve_incursion(&self.lane, &self.lane_id, &incident_id);
+        assert_successful_incursion_resolution(
+            &resolved,
+            &self.lane_id,
+            &incident_id,
+            "recorded_now",
+        );
+    }
+
+    /// Resolve `claimed.txt`, write `by_hand`, commit the merge and return it with its drift.
+    fn merge_main(&self, by_hand: &[&str]) -> (String, serde_json::Value) {
+        let merge = git_output(
+            &self.lane,
+            &[
+                "-c",
+                "core.hooksPath=/dev/null",
+                "merge",
+                "--no-edit",
+                "main",
+            ],
+        );
+        assert!(!merge.status.success(), "claimed.txt must conflict");
+        for path in ["held.txt", "free.txt"] {
+            assert_eq!(
+                fs::read_to_string(self.lane.join(path)).expect("merged file reads"),
+                file_with_sides("lane", "base", "main"),
+                "Git must merge {path} by itself"
+            );
+        }
+        for path in by_hand {
+            fs::write(
+                self.lane.join(path),
+                file_with_sides("lane", "hand", "main"),
+            )
+            .expect("hand change writes");
+            git(&self.lane, &["add", path]);
+        }
+        let commit = commit_entering_path(&self.lane, "claimed.txt", "resolved\n");
+        (commit, json(&post_commit_drift(&self.lane, &[])))
+    }
+
+    fn events(&self, operation: &str) -> Vec<serde_json::Value> {
+        journal_events(self.repository.path())
+            .into_iter()
+            .filter(|event| event["op"] == operation)
+            .collect()
+    }
+}
+
+/// Three lines that separate branches can change with no conflict.
+fn file_with_sides(first: &str, middle: &str, last: &str) -> String {
+    let gap = "same\n".repeat(4);
+    format!("{first}\n{gap}{middle}\n{gap}{last}\n")
+}
+
+#[test]
+fn files_that_git_merged_in_a_conflicted_merge_are_not_unit_writes() {
+    let fixture = ConflictedMerge::new();
+    fixture.answer_own_entry();
+    let widens = fixture.events("widen").len();
+
+    let (_, response) = fixture.merge_main(&[]);
+
+    assert_eq!(response["status"], "clear", "{response}");
+    assert_eq!(fixture.events("incursion").len(), 1, "{response}");
+    assert_eq!(fixture.events("widen").len(), widens, "{response}");
+}
+
+#[test]
+fn a_hand_change_in_a_file_that_git_merged_is_a_unit_write() {
+    let fixture = ConflictedMerge::new();
+    fixture.answer_own_entry();
+    let widens = fixture.events("widen").len();
+
+    let (merge, response) = fixture.merge_main(&["held.txt", "free.txt"]);
+
+    assert_eq!(response["status"], "incursion", "{response}");
+    let entered = incursion_for(&incursion_effects(&response), "held.txt");
+    assert!(
+        entered["commits"]
+            .as_array()
+            .expect("entering commits")
+            .iter()
+            .any(|commit| commit["commit"] == merge),
+        "{response}"
+    );
+    assert_eq!(fixture.events("widen").len(), widens + 1, "{response}");
+}
+
 #[test]
 fn a_merge_keeps_the_units_own_committed_paths() {
     let (repo, lane, _) = integrated_merge_fixture();
@@ -4986,11 +5116,7 @@ fn unchanged_full_drift_carries_reconciliation_alerts() {
     git(&orphan_root, &["add", "orphan.txt"]);
     git(&orphan_root, &["commit", "--quiet", "-m", "orphan work"]);
     let orphan_id = claim(&orphan_root, "file:orphan.txt", SECOND_RUN);
-    assert!(
-        run_berth(&orphan_root, &["release", &orphan_id, "--json"])
-            .status
-            .success()
-    );
+    assert_reservation_open(&run_berth(&orphan_root, &["release", &orphan_id, "--json"]));
     fs::remove_dir_all(&orphan_root).expect("orphan worktree should remove");
     git(repository.path(), &["worktree", "prune", "--expire", "now"]);
 
@@ -5101,7 +5227,7 @@ fn drift_after_a_trunk_rewrite_reports_lost_released_evidence_once_confirmed() {
         ("integrated", "already_settled"),
     ] {
         let release = run_berth(repository.path(), &["release", &released_id, "--json"]);
-        assert!(release.status.success());
+        assert_success(&release);
         assert_eq!(json_output(&release)["status"], expected_status);
         assert_eq!(
             json_output(&release)["payload"]["data"]["status"],

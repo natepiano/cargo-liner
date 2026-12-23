@@ -12,6 +12,7 @@ use cargo_berth_test_support::OptionalLocks;
 use cargo_berth_test_support::RepositoryTemplate;
 use cargo_berth_test_support::SECOND_RUN;
 use cargo_berth_test_support::TemplateBuildTiming;
+use cargo_berth_test_support::assert_reservation_open;
 use cargo_berth_test_support::assert_success;
 use cargo_berth_test_support::berth_command;
 use cargo_berth_test_support::claim_id;
@@ -152,7 +153,7 @@ fn build_checkpointed_predecessor(root: &Path) {
         .env_remove("CARGO_BERTH_SESSION_ID")
         .output()
         .expect("predecessor release should run");
-    assert_success(&released);
+    assert_reservation_open(&released);
 }
 
 fn build_landed_predecessor(root: &Path) {

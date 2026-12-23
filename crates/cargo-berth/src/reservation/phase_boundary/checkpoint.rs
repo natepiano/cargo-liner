@@ -300,7 +300,8 @@ fn prove_checkpoint_tip(
     )?;
     let range = PhaseCheckpointRange {
         start: &range_start,
-        tip:   &tip,
+        tip: &tip,
+        shared_start,
     };
     let scope_proof = if !group.is_empty() || !earlier.is_empty() || !later.is_empty() {
         prove_checkout_scopes(repository, head, history, group, &earlier, &later, range)
@@ -496,19 +497,22 @@ fn sibling_activity(
     }
 }
 
-/// The claim that made one commit in the range of two claims with one start.
+/// The claims that protect one commit in the range of two claims with one start.
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum SharedStartOwner {
     Reservation,
     Shared,
+    /// The commit changes a file of each claim.
+    Both,
 }
 
 /// Split the range of two claims with one start by the scopes each commit touches.
 ///
-/// Commits that the target reaches are not phase work. Each other commit must fit the scope of
-/// exactly one claim, and the earlier claim's commits must all come first. The boundary is the
-/// commit before the later claim's first commit. Return the start and the tip of the work of
-/// `reservation`.
+/// Commits that the target reaches are not phase work. Each other commit must fit the scope of one
+/// claim. A commit that changes a file of each claim is work of both. Of the other commits, those
+/// of the earlier claim must all come first. The earlier claim's range ends at its last commit, and
+/// the later claim's range starts before its first commit. Return the start and the tip of the work
+/// of `reservation`.
 fn split_shared_start(
     repository_root: &Path,
     group: &PhaseGroup<'_>,
@@ -518,9 +522,9 @@ fn split_shared_start(
     target: &GitObjectId,
     path_case: PathCase,
 ) -> Result<(GitObjectId, GitObjectId), CheckpointRefusal> {
-    let first = match group.reservation.claimed_at().cmp(shared.claimed_at()) {
-        Ordering::Less => SharedStartOwner::Reservation,
-        Ordering::Greater => SharedStartOwner::Shared,
+    let (first, later) = match group.reservation.claimed_at().cmp(shared.claimed_at()) {
+        Ordering::Less => (SharedStartOwner::Reservation, SharedStartOwner::Shared),
+        Ordering::Greater => (SharedStartOwner::Shared, SharedStartOwner::Reservation),
         Ordering::Equal => {
             return Err(CheckpointEvidenceStep::ClaimBoundary.refusal(
                 start,
@@ -566,11 +570,13 @@ fn split_shared_start(
             ),
         ));
     }
-    let split = owners.iter().take_while(|owner| **owner == first).count();
-    if let Some(interleaved) = owners.iter().skip(split).position(|owner| *owner == first) {
-        let blocking = match first {
-            SharedStartOwner::Reservation => split,
-            SharedStartOwner::Shared => split + interleaved,
+    if let Some(split) = owners.iter().position(|owner| *owner == later)
+        && let Some(interleaved) = owners.iter().skip(split).position(|owner| *owner == first)
+    {
+        let blocking = if first == SharedStartOwner::Reservation {
+            split
+        } else {
+            split + interleaved
         };
         let blocked = commits.get(blocking).ok_or_else(|| {
             CheckpointEvidenceStep::ClaimBoundary.refusal(
@@ -587,37 +593,42 @@ fn split_shared_start(
             }],
         )?;
     }
-    let boundary = commits
-        .get(split)
-        .and_then(|commit| commit.first_parent.as_ref())
-        .unwrap_or(head)
-        .clone();
-    Ok(match first {
-        SharedStartOwner::Reservation => (start.clone(), boundary),
-        SharedStartOwner::Shared => (boundary, head.clone()),
+    let boundary_before = |index: usize| {
+        commits
+            .get(index)
+            .and_then(|commit| commit.first_parent.as_ref())
+            .unwrap_or(head)
+            .clone()
+    };
+    let protects = |owner: &SharedStartOwner| *owner != SharedStartOwner::Shared;
+    Ok(if first == SharedStartOwner::Reservation {
+        let end = owners.iter().rposition(protects).map_or(0, |last| last + 1);
+        (start.clone(), boundary_before(end))
+    } else {
+        let own_start = owners.iter().position(protects).unwrap_or(owners.len());
+        (boundary_before(own_start), head.clone())
     })
 }
 
-/// Name the only claim whose scope holds every path of one commit.
+/// Name the claims that protect one commit.
 ///
-/// A commit that fits both scopes or neither has no owner.
+/// One claim must hold every path of the commit. A commit that fits neither claim has no owner.
 fn commit_owner(
     group: &PhaseGroup<'_>,
     shared: &Reservation,
     scopes: &[ReservationScope],
     path_case: PathCase,
 ) -> Option<SharedStartOwner> {
-    match (
-        scopes
-            .iter()
-            .all(|scope| group.owns_scope(scope, path_case)),
-        scopes
-            .iter()
-            .all(|scope| owns_scope(shared, scope, path_case)),
-    ) {
+    let ours = |scope: &ReservationScope| group.owns_scope(scope, path_case);
+    let theirs = |scope: &ReservationScope| owns_scope(shared, scope, path_case);
+    if !scopes.iter().all(ours) && !scopes.iter().all(theirs) {
+        return None;
+    }
+    match (scopes.iter().any(ours), scopes.iter().any(theirs)) {
+        (true, true) => Some(SharedStartOwner::Both),
         (true, false) => Some(SharedStartOwner::Reservation),
         (false, true) => Some(SharedStartOwner::Shared),
-        _ => None,
+        (false, false) => None,
     }
 }
 
@@ -788,8 +799,9 @@ fn foreign_checkpoint_work<'claim>(
         registry: &registry,
         reservation,
         range: PhaseCheckpointRange {
-            start: previous,
-            tip:   candidate,
+            start:        previous,
+            tip:          candidate,
+            shared_start: None,
         },
         history,
         checkpoint_range,

@@ -13,6 +13,7 @@ mod gate_fixtures;
 
 use cargo_berth_test_support::DirectorySnapshot;
 use cargo_berth_test_support::LedgerTemplate;
+use cargo_berth_test_support::assert_reservation_open;
 use cargo_berth_test_support::fixture_tempdir;
 use edges_templates::INITIAL_INTEGRATION_PAIR;
 use gate_fixtures::AssertReferenceTransactionRejectsSessionWorktreeMismatchHistory;
@@ -2428,7 +2429,7 @@ fn gate_targets_tracks_live_recorded_targets_and_default_is_empty() {
     assert_success(&repository.run(repository.root(), &["board", "--json"]));
     assert_eq!(gate_targets(repository.root()), ["refs/heads/integration"]);
     repository.commit_file(&lane, "listed.txt", "listed\n", "listed work");
-    assert_success(&repository.run(&lane, &["release", &id, "--json"]));
+    assert_reservation_open(&repository.run(&lane, &["release", &id, "--json"]));
     repository.merge_fast_forward("target-list-lane");
     assert_success(&repository.run(repository.root(), &["board", "--json"]));
     assert_eq!(gate_targets(repository.root()), [] as [String; 0]);
@@ -3449,11 +3450,7 @@ fn uninterrupted_apply_rebase_reanchors_active_reservation_above_unrelated_trunk
     }));
 
     let checkpointed = run_berth(&holder, &["release", &id, "--json"]);
-    assert!(
-        checkpointed.status.success(),
-        "{}",
-        json_output(&checkpointed)
-    );
+    assert_reservation_open(&checkpointed);
     assert_eq!(json_output(&checkpointed)["status"], "outstanding");
     let checkpoint = journal_text(root)
         .lines()
@@ -3504,7 +3501,7 @@ fn active_lower_reservation_keeps_both_split_commits_after_update_refs() {
 
     git(&holder, &["switch", "--quiet", "lower"]);
     let checkpoint = run_berth(&holder, &["release", &id, "--json"]);
-    assert!(checkpoint.status.success(), "{}", json_output(&checkpoint));
+    assert_reservation_open(&checkpoint);
     assert_eq!(json_output(&checkpoint)["status"], "outstanding");
     assert_split_checkpoint_interval(root, &id, &trunk, &first_split, &second_split);
 }
@@ -3703,7 +3700,7 @@ fn session_mapping_authorizes_only_its_live_claim_and_retires_at_checkpoint() {
         &["release", &reservation_id, "--json"],
         session_id,
     );
-    assert!(checkpointed.status.success());
+    assert_reservation_open(&checkpointed);
     assert_eq!(
         json_output(&checkpointed)["payload"]["data"]["session_mapping_publication"]["status"],
         "published"
@@ -3881,7 +3878,7 @@ fn mapping_publication_failures_are_reported_by_claim_and_checkpoint() {
         &["release", &reservation_id, "--json"],
         "checkpoint-publication-failure",
     );
-    assert!(checkpointed.status.success());
+    assert_reservation_open(&checkpointed);
     assert_eq!(
         json_output(&checkpointed)["payload"]["data"]["session_mapping_publication"]["status"],
         "unavailable"
@@ -3951,11 +3948,10 @@ fn integrate_rejects_every_invalid_coordination_identity() {
         )
     );
 
-    assert!(
-        run_berth(repository.path(), &["release", &mapped_id, "--json"])
-            .status
-            .success()
-    );
+    assert_reservation_open(&run_berth(
+        repository.path(),
+        &["release", &mapped_id, "--json"],
+    ));
     let stale_mapping = stale_session_index::without_journal_position(&stale_mapping)
         .expect("index with a journal position");
     fs::write(&mapping_path, stale_mapping).expect("stale session mapping should write");
@@ -4309,7 +4305,7 @@ fn retention_ref_writes_and_deletions_suppress_the_repository_root_hook() {
     let retention_ref = format!("refs/cargo-berth/reservations/{reservation_id}");
 
     let checkpointed = run_berth(repository.path(), &["release", &reservation_id, "--json"]);
-    assert!(checkpointed.status.success());
+    assert_reservation_open(&checkpointed);
     assert_eq!(
         json_output(&checkpointed)["payload"]["data"]["status"],
         "checkpointed"
@@ -5999,11 +5995,10 @@ fn committed_hook_persists_one_scoped_patch_evaluation_record() {
         ],
     );
     let protected_tip = git_stdout(repository.path(), &["rev-parse", "HEAD"]);
-    assert!(
-        run_berth(repository.path(), &["release", &reservation_id, "--json"])
-            .status
-            .success()
-    );
+    assert_success(&run_berth(
+        repository.path(),
+        &["release", &reservation_id, "--json"],
+    ));
     git(
         repository.path(),
         &[
@@ -6746,11 +6741,10 @@ fn deleting_the_retention_and_recorded_head_refs_leaves_no_hook_owned_reference(
         "prunable",
     );
     let predecessor_id = reservation_id(&predecessor);
-    assert!(
-        run_berth(&predecessor_root, &["release", &predecessor_id, "--json"])
-            .status
-            .success()
-    );
+    assert_reservation_open(&run_berth(
+        &predecessor_root,
+        &["release", &predecessor_id, "--json"],
+    ));
     git(
         repository.path(),
         &[

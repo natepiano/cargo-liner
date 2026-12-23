@@ -15,6 +15,7 @@ use cargo_berth_test_support::OptionalLocks;
 use cargo_berth_test_support::ReleasedWorkEvidence;
 use cargo_berth_test_support::RepositoryTemplate;
 use cargo_berth_test_support::TemplateBuildTiming;
+use cargo_berth_test_support::assert_reservation_open;
 use cargo_berth_test_support::spawn_hook_verb;
 
 use super::hook_repository;
@@ -171,7 +172,7 @@ fn build_pending_sibling(root: &Path) -> TestResult {
     ] {
         let checkpoint =
             hook_repository::run_berth_with_session(&holder, &["release", id, "--json"], session)?;
-        hook_repository::require_success(&checkpoint, "phase checkpoint")?;
+        assert_reservation_open(&checkpoint);
         let checkpoint = hook_repository::json_output(&checkpoint)?;
         assert_eq!(checkpoint["status"], "outstanding", "{checkpoint}");
         assert_eq!(checkpoint["payload"]["data"]["status"], "checkpointed");
@@ -256,6 +257,33 @@ pub(super) fn prepare_incursion(
     repository: &Path,
     path_count: usize,
 ) -> TestResult<IncursionObservation> {
+    let UncheckedStray {
+        straying_reservation_id,
+        straying_root,
+        payload,
+    } = stray_into_held_files(repository, path_count)?;
+    let output = hook_repository::run_post_tool_use(&straying_root, &payload)?;
+    let incidents = observed_incursions(repository, path_count)?;
+    Ok(IncursionObservation {
+        output,
+        straying_reservation_id,
+        incidents,
+        straying_root,
+    })
+}
+
+/// One Bash call that changed files of other holders, before its hook ran.
+pub(super) struct UncheckedStray {
+    pub(super) straying_reservation_id: String,
+    pub(super) straying_root:           PathBuf,
+    pub(super) payload:                 serde_json::Value,
+}
+
+/// Change `path_count` files that other worktrees hold, and leave the hook to the caller.
+pub(super) fn stray_into_held_files(
+    repository: &Path,
+    path_count: usize,
+) -> TestResult<UncheckedStray> {
     let worktrees = repository.join(".git/fixture-worktrees");
     fs::create_dir_all(&worktrees)?;
     for index in 0..path_count {
@@ -286,16 +314,13 @@ pub(super) fn prepare_incursion(
             "// entered\n",
         )?;
     }
-
-    let output = hook_repository::run_post_tool_use(&straying_root, &payload)?;
-    let incidents = observed_incursions(repository, path_count)?;
-    Ok(IncursionObservation {
-        output,
+    Ok(UncheckedStray {
         straying_reservation_id,
-        incidents,
         straying_root,
+        payload,
     })
 }
+
 pub(super) fn observed_incursions(
     repository_root: &Path,
     path_count: usize,
@@ -393,7 +418,7 @@ pub(super) fn settle_integration_evidence(
     let reservation_id = hook_repository::claimed_reservation_id(&claimed)?;
     let released =
         hook_repository::run_berth(&integrated_root, &["release", &reservation_id, "--json"])?;
-    hook_repository::require_success(&released, "released work release")?;
+    assert_reservation_open(&released);
     let protected_tip = hook_repository::required_string(
         &hook_repository::json_output(&released)?,
         "/payload/data/protected_tip",

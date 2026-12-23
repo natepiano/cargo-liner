@@ -72,6 +72,7 @@ pub use hook_history::ReleasedWorkEvidence;
 pub use integration_repository::CrossTargetOrdering;
 pub use integration_repository::CrossTargetPair;
 pub use integration_repository::IntegrationRepository;
+pub use integration_repository::assert_reservation_open;
 pub use integration_repository::assert_success;
 pub use integration_repository::board_reservation_entries;
 pub use integration_repository::board_reservation_ids;
