@@ -25,37 +25,6 @@ pub(super) fn versions(db: &Connection) -> Result<Vec<(String, i64)>, WriteError
         .collect::<Result<_, _>>()?)
 }
 
-fn count_plan(db: &Connection, request: &str) -> Result<Value, WriteError> {
-    let (store, blobs, available): (String, Vec<String>, HashSet<String>) =
-        serde_json::from_str(request)?;
-    let mut query = db.prepare(
-        "SELECT line_count FROM refill_objects WHERE object_store=? AND object_id=?
-         AND reader_version=1 AND fact_kind='line_count' AND fact_key=''",
-    )?;
-    let mut counts = BTreeMap::new();
-    let mut required = Vec::new();
-    let mut missing = Vec::new();
-    let mut seen = HashSet::new();
-    for blob in &blobs {
-        if !seen.insert(blob) {
-            continue;
-        }
-        if let Some(count) = query
-            .query_row([&store, blob], |row| row.get::<_, i64>(0))
-            .optional()?
-        {
-            counts.insert(blob, count);
-            if available.contains(blob) {
-                continue;
-            }
-        } else {
-            missing.push(blob);
-        }
-        required.push(blob);
-    }
-    Ok(json!([counts, required, missing]))
-}
-
 pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     match action {
         "lookup-lint" => {
@@ -64,46 +33,6 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
             lint_misses(db, &catalog, &store, version, cells)
         },
         "lookup-versions" => Ok(json!(versions(db)?)),
-        "lookup-counts" => count_plan(db, request),
-        "lookup-cell" => {
-            let key: [String; 1] = serde_json::from_str(request)?;
-            let row = db
-                .query_row(
-                    "SELECT input_identity,state,verdict,objects,tip_reads FROM refill_cells
-                 WHERE consumer_key=? AND dirty_version=0",
-                    key,
-                    |row| {
-                        Ok([
-                            row.get::<_, String>(0)?,
-                            row.get(1)?,
-                            row.get(2)?,
-                            row.get(3)?,
-                            row.get(4)?,
-                        ])
-                    },
-                )
-                .optional()?;
-            Ok(json!(row))
-        },
-        "lookup-cells" => {
-            let (catalog, view, rule, owner): (String, String, String, Option<String>) =
-                serde_json::from_str(request)?;
-            let mut query = db.prepare("SELECT consumer_key,input_identity,state,verdict,objects,tip_reads
-                FROM refill_cells WHERE catalog=? AND view=? AND rule=? AND (? IS NULL OR crate=?) AND dirty_version=0")?;
-            let rows = query.query_map(params![catalog, view, rule, owner, owner], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    [
-                        row.get::<_, String>(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                        row.get(5)?,
-                    ],
-                ))
-            })?;
-            Ok(json!(rows.collect::<Result<BTreeMap<_, _>, _>>()?))
-        },
         _ => Err(WriteError::Refused("unknown refill lookup".into())),
     }
 }
@@ -113,13 +42,6 @@ pub(super) struct Publication {
     pub(super) versions: Vec<(String, i64)>,
     pub(super) values:   BTreeMap<String, Value>,
     pub(super) edges:    Vec<[String; 3]>,
-}
-
-fn publish(db: &Connection, publication: &Publication) -> Result<(), WriteError> {
-    if versions(db)? != publication.versions {
-        return Ok(());
-    }
-    replace(db, "refill_cells", publication)
 }
 
 pub(super) fn replace(
@@ -443,10 +365,6 @@ pub(super) fn write(db: &Connection, action: &str, request: &str) -> Result<Valu
                 cell.publish(db, &catalog, &tip, &store, version)?;
             }
         },
-        "save-cell" => {
-            let [publication]: [Publication; 1] = serde_json::from_str(request)?;
-            publish(db, &publication)?;
-        },
         "save-domain" => {
             let [domain]: [Domain; 1] = serde_json::from_str(request)?;
             finish(db, &domain)?;
@@ -456,14 +374,6 @@ pub(super) fn write(db: &Connection, action: &str, request: &str) -> Result<Valu
                 "UPDATE refill_tables SET applied_version=version WHERE applied_version<>version",
                 [],
             )?;
-        },
-        "save-counts" => {
-            let (store, counts): (String, Vec<(String, i64)>) = serde_json::from_str(request)?;
-            let mut insert = db.prepare("INSERT OR IGNORE INTO refill_objects
-                (object_store,object_id,reader_version,fact_kind,fact_key,line_count) VALUES (?,?,1,'line_count','',?)")?;
-            for (blob, count) in counts {
-                insert.execute(params![store, blob, count])?;
-            }
         },
         "save-result" => {
             if !db.query_row(

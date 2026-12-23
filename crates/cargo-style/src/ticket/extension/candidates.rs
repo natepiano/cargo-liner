@@ -42,20 +42,6 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
                 .retained(db, previous.as_ref())?
                 .map_or(Value::Null, |reply| reply["status"].clone()))
         },
-        "decide-listed-sites" => {
-            let [rule, tip]: [String; 2] = serde_json::from_str(request)?;
-            let mut query = db.prepare("SELECT path,line,text FROM main.listed_sites WHERE rule=? AND tip=? ORDER BY path,line,text")?;
-            let sites = query
-                .query_map([rule, tip], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, String>(2)?,
-                    ))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(json!(sites))
-        },
         _ => Err(WriteError::Refused("unknown candidate read".into())),
     }
 }

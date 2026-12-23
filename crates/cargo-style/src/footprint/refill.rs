@@ -220,9 +220,7 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
             let objects = query.query_map([catalog], |row| row.get::<_, String>(0))?;
             Ok(json!(objects.collect::<Result<Vec<_>, _>>()?))
         },
-        "lookup-footprint" | "lookup-footprint-follow-outcome" => {
-            lookup_footprint(db, action, request)
-        },
+        "lookup-footprint" => lookup_footprint(db, request),
         _ => Err(WriteError::Refused("unknown footprint lookup".into())),
     }
 }
@@ -326,24 +324,13 @@ fn footprint_paths(db: &Connection, request: &str) -> Result<Value, WriteError> 
     Ok(json!(files.paths))
 }
 
-fn lookup_footprint(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
+fn lookup_footprint(db: &Connection, request: &str) -> Result<Value, WriteError> {
     let key: [String; 2] = serde_json::from_str(request)?;
-    // The stored proofs use the original Python type names.
-    let projection = if action == "lookup-footprint-follow-outcome" {
-        "CASE json_extract(r.result,'$.tuple[0].type')
-                 WHEN 'scripts.style.style_ledger.DeclarationInPlace' THEN 'in_place'
-                 WHEN 'scripts.style.style_ledger.DeclarationNotRead' THEN 'not_read'
-                 ELSE json_extract(r.result,'$.tuple[0]') END"
-    } else {
-        "r.result"
-    };
     let proof = db
         .query_row(
-            &format!(
-                "SELECT {projection},f.objects,f.approvals FROM refill_findings f
+            "SELECT r.result,f.objects,f.approvals FROM refill_findings f
                 JOIN refill_finding_results r ON r.digest=f.result
-                WHERE f.consumer_key=? AND f.input_identity=? AND f.dirty_version=0"
-            ),
+                WHERE f.consumer_key=? AND f.input_identity=? AND f.dirty_version=0",
             key,
             |row| Ok([row.get::<_, String>(0)?, row.get(1)?, row.get(2)?]),
         )
