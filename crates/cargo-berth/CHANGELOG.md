@@ -62,6 +62,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A Bash hook discards its file baseline also while another hook holds it. Before, a busy lock kept the baseline, and the next Bash call did not check the same files again (List 6127).
 
+- Drift compares this worktree only with the holders that protect a changed file. Before, it compared the branch of each live holder, and each comparison could wait for a Git process. The answers stay the same. `drift` and the Bash hook are faster in a repository with many holders (List 6127).
+
 - Drift reads the checkpoints of all released siblings with one history walk. Before, each released sibling started its own walk (List 6127).
 
 - If a Bash hook records an incursion and then cannot verify the current incursions, it also states the other results of the check, for example an added claim. The next Bash call checks the same files again. Before, the hook stated only the stop (List 6127).
