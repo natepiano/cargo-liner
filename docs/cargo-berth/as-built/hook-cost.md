@@ -127,6 +127,14 @@ The pre-edit `cargo-berth check` is described in [check-under-load.md](check-und
 
 ### Hook passes skip released and foreign work
 
+- `reconcile.rs`, `observe_holder_merge_extents`: at most `CONCURRENT_HOLDER_OBSERVATIONS` (8) threads read the worktrees of the holders at one time. Each read holds the decoded Git index of one worktree. The memory of a pass thus depends on this limit and on the size of the index, and not on the number of holders. A test build in a test repository with 20 holders and 12,000 index entries gave these medians for a Bash call after a write in the hook's own claim:
+
+  | Threads | Private memory | Time of the hook |
+  | --- | --- | --- |
+  | One for each holder | 120 MB | 0.26 s |
+  | 8 | 57 MB | 0.38 s |
+
+  With one holder the memory is 16 MB and 17 MB. Lower limits were measured with one holder only, where the limit has no effect.
 - `reconcile.rs`: holder observation and `holder_group` leave out reservations whose lifecycle is `Released`. A released reservation costs no merge extent and no sibling share.
 - `reconcile.rs`, `ReservationEvidenceRead`: on `CompletedBashCall` the pass reads `LiveConstraints { invoking_worktree }`. It reads git evidence for a released reservation only when the reservation is in the invoking worktree or has a nonterminal dependent. A direct invocation and a session start read `AllRetained`.
 - `reconcile.rs`, `reservation_merge_extent`: `scope::ScopeContainmentIndex` indexes the reservation's scopes and its siblings' scopes by first path component and exact file path. Each observed path then tests only the trees under its own first component.
