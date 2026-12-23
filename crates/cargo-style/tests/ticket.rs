@@ -2,10 +2,6 @@
 
 #[path = "support/bulk.rs"]
 mod bulk;
-// The extension is a separate workspace. This entry makes cargo fmt check its files.
-#[cfg(false)]
-#[path = "../src/ticket/extension/extension.rs"]
-mod extension;
 #[path = "support/git_command.rs"]
 mod git_command;
 #[path = "support/process.rs"]
@@ -30,6 +26,18 @@ use process::TestResult;
 use rusqlite::Connection;
 use serde_json::Value;
 use serde_json::json;
+
+// The extension is a separate workspace. cargo fmt follows the module in this macro,
+// so it checks the extension files. The macro drops the module, so nothing compiles it.
+macro_rules! cfg_if {
+    ($($module:tt)*) => {};
+}
+cfg_if! {
+    if #[cfg(false)] {
+        #[path = "../src/ticket/extension/extension.rs"]
+        mod extension;
+    }
+}
 
 const SCHEMA: &str = "
     CREATE TABLE schema_version(version INTEGER NOT NULL);
