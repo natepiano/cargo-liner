@@ -1588,7 +1588,60 @@ pub(crate) enum ForeignHolderRead {
     /// The answer can depend on each changed file of the other worktree.
     Complete,
     /// The answer depends only on these files.
-    Files(Vec<ReservationScopePath>),
+    Judged(JudgedFiles),
+}
+
+/// The files whose state in another worktree can change this answer or a later edit check.
+///
+/// The check permits an edit of a file that the acting reservation holds from the recorded
+/// protection. So each file that an active reservation holds must have its current protection
+/// in each worktree other than its own, also when a third worktree makes this reconciliation.
+pub(crate) struct JudgedFiles {
+    /// The changed and dirty files of the acting worktree.
+    acting:   Vec<ReservationScopePath>,
+    /// The scopes of every active reservation, with the worktree that holds them.
+    reserved: Vec<(WorktreeId, ReservationScope)>,
+}
+
+impl JudgedFiles {
+    pub(crate) fn new<'reservation>(
+        acting: Vec<ReservationScopePath>,
+        reservations: impl Iterator<Item = &'reservation Reservation>,
+    ) -> Self {
+        Self {
+            acting,
+            reserved: reservations
+                .filter(|reservation| {
+                    matches!(reservation.lifecycle(), ReservationLifecycle::Active)
+                })
+                .flat_map(|reservation| {
+                    let worktree = reservation.actor().worktree;
+                    reservation
+                        .scopes()
+                        .as_slice()
+                        .iter()
+                        .map(move |scope| (worktree, scope.clone()))
+                })
+                .collect(),
+        }
+    }
+
+    /// The files to read in the worktree of `holder`, or `None` when another worktree reserves a
+    /// folder.
+    fn in_worktree(&self, holder: WorktreeId) -> Option<Vec<ReservationScopePath>> {
+        let mut files = self.acting.clone();
+        for (_, scope) in self
+            .reserved
+            .iter()
+            .filter(|(worktree, _)| *worktree != holder)
+        {
+            match scope.kind {
+                ScopeKind::File => files.push(scope.path.clone()),
+                ScopeKind::Tree => return None,
+            }
+        }
+        Some(files)
+    }
 }
 
 /// How one reconciliation reads the status of each holder worktree.
@@ -3417,11 +3470,12 @@ impl HolderMergeInputs<'_> {
         }) {
             return None;
         }
-        let ForeignHolderRead::Files(files) = judged_files.wait() else {
+        let ForeignHolderRead::Judged(judged) = judged_files.wait() else {
             return None;
         };
-        drift::observe_merge_files(self.root, self.trunk, files)
-            .is_ok_and(|current| current.agrees_on(&recorded.working_tree, files))
+        let files = judged.in_worktree(self.reservations.first()?.actor().worktree)?;
+        drift::observe_merge_files(self.root, self.trunk, &files)
+            .is_ok_and(|current| current.agrees_on(&recorded.working_tree, &files))
             .then_some(extent)
     }
 
@@ -7255,6 +7309,7 @@ mod tests {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt as _;
     use std::path::Path;
+    use std::sync::OnceLock;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
 
@@ -7263,8 +7318,10 @@ mod tests {
     use serde_json::json;
     use tempfile::TempDir;
 
+    use super::ForeignHolderRead;
     use super::HistoricalIntegrationCandidateDiscovery;
     use super::HistoricalIntegrationCandidateDiscovery as Discovery;
+    use super::JudgedFiles;
     use super::ReconcileError;
     use super::ReconciliationScopedPatchEvaluationBudget;
     use super::RewriteTargetJudgment;
@@ -7290,12 +7347,15 @@ mod tests {
     use crate::git::ScopedPatchComparison as Comparison;
     use crate::ids::GitObjectId;
     use crate::ids::ReservationId;
+    use crate::ids::WorktreeId;
     use crate::ledger::IntegrationTarget;
     use crate::ledger::JournalActor;
     use crate::ledger::JournalEvent;
     use crate::ledger::JournalOperation;
     use crate::ledger::ObservedReservation;
     use crate::ledger::ReservationJudgingBranch;
+    use crate::ledger::ReservationScope;
+    use crate::ledger::ScopeKind;
     use crate::output::CommandVerb;
     use crate::reservation::HolderMergeExtentCoverage;
     use crate::reservation::IntegrationEvidenceObservation;
@@ -7843,12 +7903,14 @@ mod tests {
     /// Real Git inputs for comparing serial and concurrent holder observations.
     struct MergeExtentComparisonFixture {
         worktree:     TempDir,
+        events:       Vec<JournalEvent>,
         reservations: RetainedReservationSet,
         snapshot:     RepositorySnapshot,
     }
 
-    fn merge_extent_comparison_fixture()
-    -> Result<MergeExtentComparisonFixture, Box<dyn std::error::Error>> {
+    fn merge_extent_comparison_fixture(
+        integration_status: Option<&IntegrationEvidenceStatus>,
+    ) -> Result<MergeExtentComparisonFixture, Box<dyn std::error::Error>> {
         let directory = tempfile::tempdir()?;
         let root = directory.path();
         let git = |arguments: &[&str]| -> Result<String, Box<dyn std::error::Error>> {
@@ -7922,7 +7984,13 @@ mod tests {
                     WorktreeLiveness::Live
                 },
                 worktree_head:     WorktreeHead::Resolved(head.clone()),
-                evidence:          RepositoryReservationEvidence::Active,
+                evidence:          integration_status.map_or(
+                    RepositoryReservationEvidence::Active,
+                    |integration_status| RepositoryReservationEvidence::Outstanding {
+                        protected_tip:      head.clone().into(),
+                        integration_status: integration_status.clone(),
+                    },
+                ),
             });
         }
         let reservations = RetainedReservationSet::replay(&events)?;
@@ -7939,6 +8007,7 @@ mod tests {
         );
         Ok(MergeExtentComparisonFixture {
             worktree: directory,
+            events,
             reservations,
             snapshot,
         })
@@ -8003,6 +8072,88 @@ mod tests {
         ))
     }
 
+    /// The number of complete status reads that each set of judged files needs in one holder.
+    #[test]
+    fn a_recorded_extent_answers_for_an_unlanded_holder_with_only_known_files()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let integrated = IntegrationEvidenceStatus::Integrated {
+            trunk_oid: TRUNK.parse()?,
+            proof:     IntegrationProof::default(),
+            witness:   IntegrationWitness::default(),
+        };
+        for (integration_status, landed) in [
+            (None, 0),
+            (Some(IntegrationEvidenceStatus::NotIntegrated), 0),
+            (Some(integrated), 1),
+        ] {
+            let MergeExtentComparisonFixture {
+                worktree,
+                mut events,
+                reservations,
+                snapshot,
+            } = merge_extent_comparison_fixture(integration_status.as_ref())?;
+            let (serial, _) = serial_merge_extent_reference(&reservations, &snapshot)?;
+            events.push(journal_event(
+                4,
+                &serde_json::to_value(serial.operations.first().ok_or("no operation")?)?,
+            )?);
+            let reservations = RetainedReservationSet::replay(&events)?;
+            let reservation = reservations.iter().next().ok_or("no holder")?;
+            let folder = tempfile::tempdir()?;
+            let acting = folder.path().join("acting");
+            let added = cargo_berth_test_support::fixture_git_command()
+                .args(["worktree", "add", "--quiet", "--detach"])
+                .arg(&acting)
+                .current_dir(worktree.path())
+                .bounded_output()?;
+            assert!(added.status.success(), "{added:?}");
+            let acting = crate::git::RepositorySnapshot::discover(&acting)?;
+            std::fs::write(worktree.path().join("unrecorded.rs"), "later work\n")?;
+            let complete_reads = |judged: JudgedFiles| {
+                let read = OnceLock::from(ForeignHolderRead::Judged(judged));
+                let mut cost = super::MergeExtentGitCost::default();
+                super::observe_merge_extent(
+                    &acting,
+                    reservation,
+                    &reservations,
+                    &snapshot,
+                    &[],
+                    super::HolderStatusRead::JudgedFiles(&read),
+                    &mut cost,
+                )
+                .map(|_| cost.worktree_status_queries)
+            };
+            let holder = reservation.actor().worktree;
+            let other = WorktreeId::new();
+            let scope = |path: &str, kind| -> Result<_, Box<dyn std::error::Error>> {
+                Ok(ReservationScope {
+                    path: path.parse()?,
+                    kind,
+                })
+            };
+            for (reserving, path, kind, expected) in [
+                (other, "dirty.rs", ScopeKind::File, landed),
+                (other, "missing.rs", ScopeKind::File, landed),
+                (other, "unrecorded.rs", ScopeKind::File, 1),
+                (holder, "unrecorded.rs", ScopeKind::File, landed),
+                (other, "src", ScopeKind::Tree, 1),
+                (holder, "src", ScopeKind::Tree, landed),
+            ] {
+                let judged = JudgedFiles {
+                    acting:   Vec::new(),
+                    reserved: vec![(reserving, scope(path, kind)?)],
+                };
+                assert_eq!(complete_reads(judged)?, expected, "{path} of {reserving}");
+            }
+            let changed = JudgedFiles {
+                acting:   vec!["unrecorded.rs".parse()?],
+                reserved: Vec::new(),
+            };
+            assert_eq!(complete_reads(changed)?, 1, "a changed file");
+        }
+        Ok(())
+    }
+
     #[test]
     fn concurrent_merge_extents_match_serial_targets_and_unavailable_holder()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -8010,7 +8161,8 @@ mod tests {
             worktree: _worktree,
             reservations,
             snapshot,
-        } = merge_extent_comparison_fixture()?;
+            ..
+        } = merge_extent_comparison_fixture(None)?;
         let (serial, serial_cost) = serial_merge_extent_reference(&reservations, &snapshot)?;
         assert_eq!(
             serial.observed_by_holder.len(),
