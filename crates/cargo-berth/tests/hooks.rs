@@ -9347,6 +9347,56 @@ fn claim_path(root: &Path, path: &str, session: &str) -> TestResult<String> {
     claimed_reservation_id(&claimed)
 }
 
+/// A harness can end the first edit hook after its claim record and before the session index is
+/// written. The session then edits its next file, and repeats the first edit.
+#[test]
+fn an_edit_after_an_ended_hook_uses_its_claim() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let (_temporary, other_worktree) = add_worktree(&repository, "earlier")?;
+    claim_path(&other_worktree, "earlier.rs", "earlier-session")?;
+    let index = root.join(SESSION_MAPPING_PATH);
+    let behind = fs::read(&index)?;
+    let edit = edit_payload(root, "first.rs", Some("interrupted-session"));
+    let first = run_pre_tool_use(root, &edit)?;
+    require_success(&first, "the first edit")?;
+    assert!(first.stdout.is_empty(), "{first:?}");
+    let claims = journal_events(root)?;
+    let claim = claims
+        .iter()
+        .find(|event| event["op"] == "claim" && event["scopes"][0]["path"] == "first.rs")
+        .ok_or_else(|| failure("the first edit should claim its file"))?;
+    // With a second open reservation, only the session index shows which one is its own.
+    claim_path(root, "other.rs", "other-session")?;
+    fs::write(&index, behind)?;
+    fs::remove_file(root.join(RUN_MARKER_PATH))?;
+    let before = journal_events(root)?;
+
+    for payload in [
+        &edit_payload(root, "second.rs", Some("interrupted-session")),
+        &edit,
+    ] {
+        let output = run_pre_tool_use(root, payload)?;
+        require_success(&output, "an edit after the ended hook")?;
+        assert!(output.stdout.is_empty(), "{output:?}");
+    }
+
+    // The next file goes to the claim of this session. The repeated edit needs no new claim.
+    let events = journal_events(root)?;
+    let acquisitions = events[before.len()..]
+        .iter()
+        .filter(|event| matches!(event["op"].as_str(), Some("claim" | "widen")))
+        .collect::<Vec<_>>();
+    assert_eq!(acquisitions.len(), 1, "{acquisitions:?}");
+    assert_eq!(acquisitions[0]["op"], "widen", "{acquisitions:?}");
+    assert_eq!(
+        acquisitions[0]["reservation_id"], claim["reservation_id"],
+        "{acquisitions:?}"
+    );
+    assert_eq!(acquisitions[0]["added_scopes"][0]["path"], "second.rs");
+    Ok(())
+}
+
 /// The small state leaves the settled work of the other worktree in the checkpoint. This call
 /// succeeds although neither the journal nor the maintenance part can be replayed.
 #[test]

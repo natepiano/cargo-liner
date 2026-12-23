@@ -1280,6 +1280,9 @@ impl PreparedSessionSelection {
 
 impl SessionIdentityStore {
     const FILE_NAME: &'static str = "session-identities.json";
+    /// A reader saves the index when it had to read this many journal bytes after the saved
+    /// position. Each save ends the quiet notes of the Bash hook, so a small tail stays unsaved.
+    const UNSAVED_TAIL_LIMIT_BYTES: u64 = 64 * 1_024;
 
     fn read_for_update(directory: &Path, path: &Path) -> Result<Self, SessionIdentityStoreError> {
         let (mut store, replay) = match fs::read(path) {
@@ -1434,21 +1437,49 @@ impl SessionIdentityStore {
     /// complete journal, and the next publication rebuilds the index.
     fn read_current(ledger_directory: &Path) -> Result<Self, SessionIdentityStoreError> {
         let mut store = Self::read_saved(&identity_mapping_path(ledger_directory))?;
-        let Some(position) = store.journal_position else {
-            return Ok(store);
+        if store.catch_up(ledger_directory) >= Self::UNSAVED_TAIL_LIMIT_BYTES {
+            Self::save_caught_up(ledger_directory);
+        }
+        Ok(store)
+    }
+
+    /// Apply the journal records after the saved position, and return their size in bytes.
+    fn catch_up(&mut self, ledger_directory: &Path) -> u64 {
+        let Some(saved) = self.journal_position else {
+            return 0;
         };
         let mut changes = Vec::new();
-        let read = ledger::read_session_journal_after(ledger_directory, position, |event| {
+        let read = ledger::read_session_journal_after(ledger_directory, saved, |event| {
             changes.push(SessionMappingChange::for_event(&event));
         });
         // The ledger read of the same command reports a damaged journal.
-        if let Ok(Some(position)) = read {
-            for change in changes {
-                store.apply(change);
-            }
-            store.journal_position = Some(position);
+        let Ok(Some(current)) = read else {
+            return 0;
+        };
+        for change in changes {
+            self.apply(change);
         }
-        Ok(store)
+        self.journal_position = Some(current);
+        current.bytes_after(saved)
+    }
+
+    /// Move the saved index to the end of the journal, so later readers have less to read.
+    ///
+    /// This does not wait for another writer. After a failure, the next reader tries again.
+    fn save_caught_up(ledger_directory: &Path) {
+        let Some(publication) = SessionIndexPublication::try_lock(ledger_directory) else {
+            return;
+        };
+        let mapping_path = identity_mapping_path(ledger_directory);
+        // Another process can have replaced the index before this lock.
+        let Ok(mut store) = Self::read_saved(&mapping_path) else {
+            return;
+        };
+        if store.catch_up(ledger_directory) >= Self::UNSAVED_TAIL_LIMIT_BYTES
+            && let Ok(bytes) = serde_json::to_vec(&store)
+        {
+            let _ = publication.replace(&mapping_path, &bytes);
+        }
     }
 
     fn read_saved(path: &Path) -> Result<Self, SessionIdentityStoreError> {
@@ -1480,15 +1511,10 @@ impl<'directory> SessionIndexPublication<'directory> {
 
     fn lock(directory: &'directory Path) -> Result<Self, SessionIdentityStoreError> {
         let lock_path = directory.join(Self::LOCK_FILE_NAME);
-        let lock = File::options()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&lock_path)
-            .map_err(SessionIdentityStoreError::at(
-                "open the session identity mapping lock",
-                &lock_path,
-            ))?;
+        let lock = Self::open_lock(&lock_path).map_err(SessionIdentityStoreError::at(
+            "open the session identity mapping lock",
+            &lock_path,
+        ))?;
         lock.lock().map_err(SessionIdentityStoreError::at(
             "lock the session identity mapping",
             &lock_path,
@@ -1497,6 +1523,24 @@ impl<'directory> SessionIndexPublication<'directory> {
             directory,
             _lock: lock,
         })
+    }
+
+    /// Take the lock only if no other writer holds it.
+    fn try_lock(directory: &'directory Path) -> Option<Self> {
+        let lock = Self::open_lock(&directory.join(Self::LOCK_FILE_NAME)).ok()?;
+        lock.try_lock().ok()?;
+        Some(Self {
+            directory,
+            _lock: lock,
+        })
+    }
+
+    fn open_lock(lock_path: &Path) -> std::io::Result<File> {
+        File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(lock_path)
     }
 
     fn replace(self, mapping_path: &Path, bytes: &[u8]) -> Result<(), SessionIdentityStoreError> {
