@@ -1,6 +1,8 @@
 //! Choose a finding from the rows visible to the ticket writer.
 
+use std::collections::BTreeSet;
 use std::collections::HashMap;
+use std::collections::HashSet;
 
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
@@ -10,24 +12,18 @@ use serde_json::Value;
 use serde_json::json;
 
 use super::build_marks::Marks;
+use super::fold::Member;
 use super::store::WriteError;
 use super::store::WriteError::Refused;
-use super::fold::Member;
-use std::collections::HashSet;
-use std::collections::BTreeSet;
 
 pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value, WriteError> {
     match action {
-        "decide-finding-recheck" => {
-            let mut query = db.prepare(
-                "SELECT h.finding_id FROM main.held_findings h JOIN main.tickets t ON t.id=h.build_ticket
-                 WHERE h.state='filed' AND t.state='merged' AND t.kind='proposal' ORDER BY h.finding_id",
-            )?;
-            let ids = query
-                .query_map([], |row| row.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(json!(ids))
+        "decide-finding-reopen-check" => {
+            let (state, read): (String, bool) = serde_json::from_str(input)?;
+            Ok(json!(state == "built" && !read))
         },
+        "decide-finding-reopen-hint" => reopen_hint(input),
+        "decide-finding-recheck" => recheck(db),
         "decide-finding-marks" => {
             let [marks]: [Marks; 1] = serde_json::from_str(input)?;
             let effects = marks
@@ -35,33 +31,7 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
                 .map_err(|error| Refused(error.to_string()))?;
             Ok(json!({"effects":effects}))
         },
-        "decide-finding-open-build" => {
-            let [id, ticket]: [String; 2] = serde_json::from_str(input)?;
-            refuse_build(db, &id, &ticket)?;
-            Ok(Value::Null)
-        },
-        "decide-finding-links" => {
-            let [id, ticket]: [String; 2] = serde_json::from_str(input)?;
-            let mut query = db.prepare("SELECT id,state,checkpoint FROM main.tickets
-                WHERE id=? OR EXISTS(SELECT 1 FROM json_each(finding_ids) WHERE value=?) ORDER BY id")?;
-            let links = query
-                .query_map([ticket, id], |row| {
-                    Ok([row.get::<_, String>(0)?, row.get(1)?, row.get(2)?])
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(json!(links))
-        },
-        "decide-finding-origin" => {
-            let [id]: [String; 1] = serde_json::from_str(input)?;
-            let origin = db
-                .query_row(
-                    "SELECT checkpoint,base FROM main.tickets WHERE id=?",
-                    [id],
-                    |row| Ok([row.get::<_, String>(0)?, row.get(1)?]),
-                )
-                .optional()?;
-            Ok(json!(origin))
-        },
+        "decide-finding-origin" => origin(db, input),
         "decide-finding-build" => {
             let [id]: [String; 1] = serde_json::from_str(input)?;
             held_rows(db, HeldSelection::Build(id))
@@ -89,83 +59,10 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
             let [selection]: [HeldSelection; 1] = serde_json::from_str(input)?;
             held_rows(db, selection)
         },
-        "decide-finding-indices" => {
-            let (selection, rows): (HeldSelection, Vec<[String; 2]>) = serde_json::from_str(input)?;
-            let indices = rows
-                .iter()
-                .enumerate()
-                .filter_map(|(index, [state, ticket])| match &selection {
-                    HeldSelection::All => Some(index),
-                    HeldSelection::State(wanted) if wanted == state => Some(index),
-                    HeldSelection::Open
-                        if state == "unfiled"
-                            && matches!(ticket.as_str(), "assigned" | "checkpointed") =>
-                    {
-                        Some(index)
-                    },
-                    _ => None,
-                })
-                .collect::<Vec<_>>();
-            Ok(json!(indices))
-        },
-        "decide-finding-restore-cells" => {
-            let (rows, dirs): (Vec<(String, String, String, String)>, Vec<String>) =
-                serde_json::from_str(input)?;
-            let cells = rows
-                .iter()
-                .map(|(rule, path, tier, scope)| (rule, cell_owner(path, tier, scope, &dirs)))
-                .collect::<BTreeSet<_>>();
-            Ok(json!(cells))
-        },
-        "decide-finding-restore-check" => {
-            let (rows, history): (
-                Vec<(String, String, String)>,
-                HashMap<String, (String, HashMap<String, String>)>,
-            ) = serde_json::from_str(input)?;
-            for (id, name, pin) in rows {
-                let args = std::slice::from_ref(&id);
-                waiver(db, "decide-finding-unwaive", args)?;
-                let base = name.strip_suffix("#uncovered").unwrap_or(&name);
-                let valid = if let Some((current, identities)) = history.get(base) {
-                    super::schema::pin_matches(&pin, current, identities)
-                } else {
-                    false
-                };
-                if !valid {
-                    return Err(Refused(format!("{id}: rule changed since judged")));
-                }
-                waiver(db, "decide-finding-release", args)?;
-            }
-            Ok(Value::Null)
-        },
-        "decide-finding-actor" => {
-            let (kind, by, decline, ids): (String, String, bool, Vec<String>) =
-                serde_json::from_str(input)?;
-            let blank = by
-                .trim_matches(|c: char| c.is_whitespace() || matches!(c, '\u{1c}'..='\u{1f}'))
-                .is_empty();
-            match kind.as_str() {
-                "person" if blank => {
-                    return Err(Refused("held waive --person requires a name".into()));
-                },
-                "unit" if !decline && blank => {
-                    return Err(Refused("held waive --ticket requires a ticket".into()));
-                },
-                "person" | "ledger" => (),
-                "unit" if !decline => (),
-                _ => return Err(Refused("decline requires a person or the ledger".into())),
-            }
-            let mut seen = std::collections::HashSet::new();
-            let ids = ids
-                .into_iter()
-                .filter(|id| seen.insert(id.clone()))
-                .collect::<Vec<_>>();
-            Ok(json!([
-                kind,
-                if kind == "ledger" { "ledger" } else { &by },
-                ids
-            ]))
-        },
+        "decide-finding-indices" => indices(input),
+        "decide-finding-restore-cells" => restore_cells(input),
+        "decide-finding-restore-check" => restore_check(db, input),
+        "decide-finding-actor" => actor(input),
         "decide-finding-decline-cells" => decline_cells(db, input),
         "decide-finding-newest" => newest(db, input),
         "decide-finding-decline" => decline(db, input),
@@ -174,23 +71,7 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
         },
         "decide-finding-inputs" => holding_inputs(db, input),
         "decide-finding-cell" => cell(db, input),
-        "decide-finding-live" => {
-            let (rule, path, dirs, tier, scope): (String, String, Vec<String>, String, String) =
-                serde_json::from_str(input)?;
-            let request = serde_json::to_string(&(&rule, &path, &dirs, true, &tier, &scope))?;
-            if cell(db, &request)? == json!([]) {
-                let request = serde_json::to_string(&(&rule, &path, &dirs, false, &tier, &scope))?;
-                let rows: Vec<[String; 2]> = serde_json::from_value(cell(db, &request)?)?;
-                let inactive = rows
-                    .iter()
-                    .map(|[id, state]| format!("\n{id}: {state}"))
-                    .collect::<String>();
-                return Err(Refused(format!(
-                    "{rule}: {path}: cannot record held without a live held finding.{inactive}\nA waived finding is the user's decision and does not make a cell held; hold a new finding with held add first, or record waived when only waived findings remain."
-                )));
-            }
-            Ok(Value::Null)
-        },
+        "decide-finding-live" => live_finding(db, input),
         "decide-finding-paths" | "decide-finding-builds" | "decide-finding-proposal" => {
             proposals(db, action, input)
         },
@@ -209,7 +90,6 @@ pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value
 #[serde(rename_all = "snake_case")]
 enum AnchorRead {
     Judgment,
-    Candidates,
     Proof,
 }
 
@@ -268,14 +148,13 @@ fn anchor(input: &str) -> Result<Value, WriteError> {
     }
     match proof.read {
         AnchorRead::Judgment => return Ok(json!({"commit":""})),
-        AnchorRead::Candidates => return Ok(json!({"candidates":candidates})),
         AnchorRead::Proof => {},
     }
     if !missing.is_empty() {
-        return Ok(match candidates.first() {
-            Some(commit) => json!({"commit":commit}),
-            None => json!({"reason":missing}),
-        });
+        return Ok(candidates.first().map_or_else(
+            || json!({"reason":missing}),
+            |commit| json!({"commit":commit}),
+        ));
     }
     if let [checkpoint, base] = candidates.as_slice() {
         let Some(blob) = proof.blobs.get(*base) else {
@@ -381,11 +260,8 @@ fn later(db: &Connection, input: &str) -> Result<Value, WriteError> {
 }
 
 fn fold_candidates(db: &Connection, input: &str) -> Result<Value, WriteError> {
-    let (id, filing, families): (
-        Option<String>,
-        bool,
-        Option<HashMap<String, Option<String>>>,
-    ) = serde_json::from_str(input)?;
+    let (id, filing, families): FoldRequest = serde_json::from_str(input)?;
+
     if let Some(key) = &id {
         let eligible = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM held_findings WHERE finding_id=? AND build_ticket=''
@@ -800,6 +676,7 @@ fn live_build(db: &Connection, ticket: &str) -> Result<bool, WriteError> {
     .optional()?
     .ok_or_else(|| Refused(format!("unknown ticket {ticket}")))
 }
+
 fn refuse_build(db: &Connection, id: &str, ticket: &str) -> Result<(), WriteError> {
     if live_build(db, ticket)? {
         return Err(Refused(format!(
@@ -823,7 +700,7 @@ fn newest(db: &Connection, input: &str) -> Result<Value, WriteError> {
 
 fn decline_cells(db: &Connection, input: &str) -> Result<Value, WriteError> {
     let (groups, ids, unknown, revision, commit, findings): (
-        Vec<(String, String, Vec<String>, String)>,
+        Vec<DeclineCell>,
         Vec<String>,
         Vec<String>,
         i64,
@@ -840,9 +717,7 @@ fn decline_cells(db: &Connection, input: &str) -> Result<Value, WriteError> {
             json!({"retry":"the findings or their judgments changed while they were declined; rerun"}),
         );
     }
-    let mut seen = unknown
-        .into_iter()
-        .collect::<HashSet<_>>();
+    let mut seen = unknown.into_iter().collect::<HashSet<_>>();
     let mut query = db.prepare(NEWEST)?;
     let mut answers = Vec::new();
     let mut updates = Vec::new();
@@ -856,7 +731,7 @@ fn decline_cells(db: &Connection, input: &str) -> Result<Value, WriteError> {
             return Ok(json!({"retry":"the held judgment changed during decline"}));
         }
         if answer == "waived" {
-            updates.push(value[0].clone())
+            updates.push(value[0].clone());
         }
         answers.push(value);
     }
@@ -867,8 +742,7 @@ fn decline_cells(db: &Connection, input: &str) -> Result<Value, WriteError> {
 }
 
 fn decline(db: &Connection, input: &str) -> Result<Value, WriteError> {
-    let (ids, found): (Vec<String>, HashSet<String>) =
-        serde_json::from_str(input)?;
+    let (ids, found): (Vec<String>, HashSet<String>) = serde_json::from_str(input)?;
     if let Some(missing) = ids.iter().find(|id| !found.contains(*id)) {
         return Err(Refused(format!("unknown held finding {missing}")));
     }
@@ -1086,4 +960,144 @@ fn holding_inputs(db: &Connection, input: &str) -> Result<Value, WriteError> {
 
 fn owner<'a>(site: &'a str, crates: Option<&'a [String]>) -> &'a str {
     crates.map_or(site, |dirs| super::schema::owner(dirs, site))
+}
+
+type RestoreCell = (String, String, String, String);
+type PinHistory = HashMap<String, (String, HashMap<String, String>)>;
+type FoldRequest = (
+    Option<String>,
+    bool,
+    Option<HashMap<String, Option<String>>>,
+);
+type DeclineCell = (String, String, Vec<String>, String);
+fn reopen_hint(input: &str) -> Result<Value, WriteError> {
+    let (proof, tip, proposal): (String, String, String) = serde_json::from_str(input)?;
+    if proof == "not_applied" {
+        Ok(json!(format!(
+            "built, but not in the code at {tip:.7}: run style_proposals.py reopen --all (issue {proposal})"
+        )))
+    } else {
+        Ok(Value::Null)
+    }
+}
+
+fn recheck(db: &Connection) -> Result<Value, WriteError> {
+    let mut query = db.prepare(
+                "SELECT h.finding_id FROM main.held_findings h JOIN main.tickets t ON t.id=h.build_ticket
+                 WHERE h.state='filed' AND t.state='merged' AND t.kind='proposal' ORDER BY h.finding_id",
+            )?;
+    let ids = query
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(json!(ids))
+}
+
+fn origin(db: &Connection, input: &str) -> Result<Value, WriteError> {
+    let [id]: [String; 1] = serde_json::from_str(input)?;
+    let origin = db
+        .query_row(
+            "SELECT checkpoint,base FROM main.tickets WHERE id=?",
+            [id],
+            |row| Ok([row.get::<_, String>(0)?, row.get(1)?]),
+        )
+        .optional()?;
+    Ok(json!(origin))
+}
+
+fn indices(input: &str) -> Result<Value, WriteError> {
+    let (selection, rows): (HeldSelection, Vec<[String; 2]>) = serde_json::from_str(input)?;
+    let indices = rows
+        .iter()
+        .enumerate()
+        .filter_map(|(index, [state, ticket])| match &selection {
+            HeldSelection::All => Some(index),
+            HeldSelection::State(wanted) if wanted == state => Some(index),
+            HeldSelection::Open
+                if state == "unfiled" && matches!(ticket.as_str(), "assigned" | "checkpointed") =>
+            {
+                Some(index)
+            },
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    Ok(json!(indices))
+}
+
+fn restore_cells(input: &str) -> Result<Value, WriteError> {
+    let (rows, dirs): (Vec<RestoreCell>, Vec<String>) = serde_json::from_str(input)?;
+    let cells = rows
+        .iter()
+        .map(|(rule, path, tier, scope)| (rule, cell_owner(path, tier, scope, &dirs)))
+        .collect::<BTreeSet<_>>();
+    Ok(json!(cells))
+}
+
+fn restore_check(db: &Connection, input: &str) -> Result<Value, WriteError> {
+    let (rows, history): (Vec<(String, String, String)>, PinHistory) = serde_json::from_str(input)?;
+    for (id, name, pin) in rows {
+        let args = std::slice::from_ref(&id);
+        waiver(db, "decide-finding-unwaive", args)?;
+        let base = name.strip_suffix("#uncovered").unwrap_or(&name);
+        let valid = if let Some((current, identities)) = history.get(base) {
+            super::schema::pin_matches(&pin, current, identities)
+        } else {
+            false
+        };
+        if !valid {
+            return Err(Refused(format!("{id}: rule changed since judged")));
+        }
+        waiver(db, "decide-finding-release", args)?;
+    }
+    Ok(Value::Null)
+}
+
+fn actor(input: &str) -> Result<Value, WriteError> {
+    let (kind, by, decline, ids): (String, String, bool, Vec<String>) =
+        serde_json::from_str(input)?;
+    let blank = by
+        .trim_matches(|c: char| c.is_whitespace() || matches!(c, '\u{1c}'..='\u{1f}'))
+        .is_empty();
+    match kind.as_str() {
+        "person" if blank => {
+            return Err(Refused("held waive --person requires a name".into()));
+        },
+        "unit" if !decline && blank => {
+            return Err(Refused("held waive --ticket requires a ticket".into()));
+        },
+        "person" | "ledger" => (),
+        "unit" if !decline => (),
+        _ => return Err(Refused("decline requires a person or the ledger".into())),
+    }
+    let mut seen = std::collections::HashSet::new();
+    let ids = ids
+        .into_iter()
+        .filter(|id| seen.insert(id.clone()))
+        .collect::<Vec<_>>();
+    Ok(json!([
+        kind,
+        if kind == "ledger" { "ledger" } else { &by },
+        ids
+    ]))
+}
+
+fn live_finding(db: &Connection, input: &str) -> Result<Value, WriteError> {
+    let (rule, path, dirs, tier, scope): (String, String, Vec<String>, String, String) =
+        serde_json::from_str(input)?;
+    let request = serde_json::to_string(&(&rule, &path, &dirs, true, &tier, &scope))?;
+    if cell(db, &request)? == json!([]) {
+        let request = serde_json::to_string(&(&rule, &path, &dirs, false, &tier, &scope))?;
+        let rows: Vec<[String; 2]> = serde_json::from_value(cell(db, &request)?)?;
+        let mut inactive = String::new();
+        for [id, state] in rows {
+            inactive.push('\n');
+            inactive.push_str(&id);
+            inactive.push_str(": ");
+            inactive.push_str(&state);
+        }
+
+        return Err(Refused(format!(
+            "{rule}: {path}: cannot record held without a live held finding.{inactive}\nA waived finding is the user's decision and does not make a cell held; hold a new finding with held add first, or record waived when only waived findings remain."
+        )));
+    }
+    Ok(Value::Null)
 }

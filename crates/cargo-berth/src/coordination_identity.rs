@@ -5,6 +5,7 @@ use std::ffi::OsString;
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
+use std::fmt::Write as _;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -17,6 +18,7 @@ use serde::Serializer;
 use crate::answer::OrderingReplacement;
 use crate::ids::CoordinationRunId;
 use crate::ids::ReservationId;
+use crate::ids::ReservationScopePath;
 use crate::ids::WorktreeId;
 use crate::ledger::CanonicalWorktreeRoot;
 use crate::ledger::EditAuthorization;
@@ -581,6 +583,40 @@ pub(crate) struct SessionWorktreeMismatchRejection {
     #[serde(skip)]
     #[schemars(skip)]
     retry:               MismatchRetry,
+    /// Changed files of the issuing checkout that no active claim there covers.
+    #[serde(skip)]
+    #[schemars(skip)]
+    unclaimed_files:     Vec<ReservationScopePath>,
+}
+
+impl SessionWorktreeMismatchRejection {
+    /// Name the changed files, because the refusal stops the comparison that reports them.
+    pub(crate) fn with_unclaimed_files(
+        mut self,
+        unclaimed_files: Vec<ReservationScopePath>,
+    ) -> Self {
+        self.unclaimed_files = unclaimed_files;
+        self
+    }
+
+    /// Write one line, so that the hook states it again only when the files change.
+    fn fmt_unclaimed_files(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        let noun = match self.unclaimed_files.as_slice() {
+            [] => return Ok(()),
+            [_] => "this changed file",
+            _ => "these changed files",
+        };
+        write!(
+            formatter,
+            "\nNo active claim in {} covers {noun}",
+            self.issuing_root
+        )?;
+        for (index, path) in self.unclaimed_files.iter().enumerate() {
+            let separator = if index == 0 { ": " } else { ", " };
+            write!(formatter, "{separator}{:?}", path.as_str())?;
+        }
+        formatter.write_char('.')
+    }
 }
 
 /// One executable response to a session and worktree mismatch.
@@ -829,7 +865,7 @@ impl Display for SessionWorktreeMismatchRejection {
                 path_arguments,
             } => write!(
                 formatter,
-                "This session also owns reservation {reservation_id} in the issuing folder. To select it, run `cargo-berth check --reservation {reservation_id} {path_arguments}`. If the check reports an overlap, resolve the overlap first. ",
+                "This session or another key of its unit owns reservation {reservation_id} in the issuing folder. To select it, run `cargo-berth check --reservation {reservation_id} {path_arguments}`. If the check reports an overlap, resolve the overlap first. ",
             ),
             MismatchRetry::Git => write!(
                 formatter,
@@ -847,7 +883,8 @@ impl Display for SessionWorktreeMismatchRejection {
                 )
             },
         }?;
-        formatter.write_str("No state changed.")
+        formatter.write_str("No state changed.")?;
+        self.fmt_unclaimed_files(formatter)
     }
 }
 
@@ -1067,6 +1104,7 @@ fn validate_session_mapping(
                     retained_reservation_set,
                     coordination_identity_recovery_commands,
                 ),
+                unclaimed_files: Vec::new(),
             },
         )),
     ))
@@ -1546,6 +1584,7 @@ mod tests {
                     issuing_session: None,
                     other_session: None,
                     retry: MismatchRetry::HoldingFolder,
+                    unclaimed_files: Vec::new(),
                 },
             ));
         let diagnostic = coordination_identity_rejection.to_string();

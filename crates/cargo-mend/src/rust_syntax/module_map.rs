@@ -30,8 +30,9 @@ use super::ParsedSources;
 use super::SourcePathKey;
 use super::attribute_build_gate;
 use super::attribute_test_gate;
+use super::cfg_predicate::PredicateValue;
 use super::file_module_path;
-use super::parse_meta_list;
+use super::parse_cfg_attr;
 use super::source_path_key::SourcePathKeys;
 
 /// Where a source file sits in its crate's module tree.
@@ -59,6 +60,10 @@ pub(crate) struct ModuleDirectories {
 
 enum ModulePathAttribute {
     Direct(String),
+    /// The attributes of a `cfg_attr` whose predicate is true in every build.
+    Applied(Vec<Self>),
+    /// The attributes of every other `cfg_attr`. A path that no build applies stays a
+    /// candidate, so the names in its file keep the visibility that they need.
     Conditional(Vec<Self>),
     Ignored,
 }
@@ -83,8 +88,14 @@ impl From<&Meta> for ModulePathAttribute {
                     .get_ident()
                     .is_some_and(|ident| ident.unraw() == "cfg_attr")
                 {
-                    parse_meta_list(list).map_or(Self::Ignored, |metas| {
-                        Self::Conditional(metas.iter().skip(1).map(Self::from).collect())
+                    parse_cfg_attr(list).map_or(Self::Ignored, |(predicate, attributes)| {
+                        let attributes = attributes.iter().map(Self::from).collect();
+                        match predicate.value() {
+                            PredicateValue::Always => Self::Applied(attributes),
+                            PredicateValue::Never | PredicateValue::Varies => {
+                                Self::Conditional(attributes)
+                            },
+                        }
                     })
                 } else {
                     Self::Ignored
@@ -96,10 +107,23 @@ impl From<&Meta> for ModulePathAttribute {
 }
 
 impl ModulePathAttribute {
+    fn collect_mounts(self, direct: &mut Vec<String>, conditional: &mut Vec<String>) {
+        match self {
+            Self::Direct(path) => direct.push(path),
+            Self::Applied(attributes) => {
+                for attribute in attributes {
+                    attribute.collect_mounts(direct, conditional);
+                }
+            },
+            Self::Conditional(_) => self.collect_paths(conditional),
+            Self::Ignored => {},
+        }
+    }
+
     fn collect_paths(self, paths: &mut Vec<String>) {
         match self {
             Self::Direct(path) => paths.push(path),
-            Self::Conditional(attributes) => {
+            Self::Applied(attributes) | Self::Conditional(attributes) => {
                 for attribute in attributes {
                     attribute.collect_paths(paths);
                 }
@@ -124,15 +148,8 @@ impl From<&ItemMod> for ModuleMountPaths {
         let mut direct = Vec::new();
         let mut conditional = Vec::new();
         for attribute in &declaration.attrs {
-            match ModulePathAttribute::from(&attribute.meta) {
-                ModulePathAttribute::Direct(path) => direct.push(path),
-                ModulePathAttribute::Conditional(attributes) => {
-                    for attribute in attributes {
-                        attribute.collect_paths(&mut conditional);
-                    }
-                },
-                ModulePathAttribute::Ignored => {},
-            }
+            ModulePathAttribute::from(&attribute.meta)
+                .collect_mounts(&mut direct, &mut conditional);
         }
         if direct.is_empty() {
             Self::Default { conditional }
@@ -179,8 +196,8 @@ impl ModuleDirectories {
 
     /// The bases a child declaration inside an inline module resolves against.
     ///
-    /// An inline module's own `#[path]` replaces its directory. Conditional
-    /// paths retain every candidate because this walk does not evaluate cfg.
+    /// An inline module's own `#[path]` replaces its directory. Paths
+    /// whose predicate is not true in every build retain every candidate.
     pub(crate) fn inside_inline_module(&self, declaration: &ItemMod) -> Vec<Self> {
         let (mut directories, conditional) = match ModuleMountPaths::from(declaration) {
             ModuleMountPaths::Default { conditional } => {
@@ -220,8 +237,8 @@ impl ModuleDirectories {
 
     /// Files that `declaration` can name, with explicit paths first.
     /// The default prefers an existing sibling file over a directory module.
-    /// Conditional attributes retain every candidate because this walk does not evaluate `cfg`
-    /// predicates. The caller discards files that do not exist.
+    /// A `cfg_attr` whose predicate is not true in every build retains every candidate.
+    /// The caller discards files that do not exist.
     pub(crate) fn declared_module_files(&self, declaration: &ItemMod) -> Vec<PathBuf> {
         let module_name = declaration.ident.unraw().to_string();
         let (mut candidates, conditional) = match ModuleMountPaths::from(declaration) {
@@ -942,6 +959,55 @@ mod tests {
             inline
                 .iter()
                 .all(|directory| directory.file == directory.module)
+        );
+    }
+
+    #[test]
+    fn constant_predicate_decides_whether_a_path_applies() {
+        let directories = ModuleDirectories::for_file(Path::new("/repo/src/lib.rs"));
+        let with_default = ["child.rs", "child/mod.rs", "x.rs"].as_slice();
+        for (attribute, expected) in [
+            ("#[cfg_attr(true, path = \"x.rs\")]", ["x.rs"].as_slice()),
+            ("#[cfg_attr(not(false), path = \"x.rs\")]", &["x.rs"]),
+            (
+                "#[cfg_attr(true, cfg_attr(true, path = \"x.rs\"))]",
+                &["x.rs"],
+            ),
+            (
+                "#[cfg_attr(true, cfg_attr(unix, path = \"x.rs\"))]",
+                with_default,
+            ),
+            ("#[cfg_attr(false, path = \"x.rs\")]", with_default),
+            ("#[cfg_attr(any(), path = \"x.rs\")]", with_default),
+        ] {
+            let declaration = syn::parse_str(&format!("{attribute} mod child;"))
+                .expect("parse constant path predicate");
+            assert_eq!(
+                directories.declared_module_files(&declaration),
+                expected
+                    .iter()
+                    .map(|name| Path::new("/repo/src").join(name))
+                    .collect::<Vec<_>>(),
+                "{attribute}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_path_behind_a_true_predicate_places_the_file_at_its_module() {
+        let crate_dir = tempdir().expect("create constant path crate");
+        let source_root = crate_dir.path();
+        let file = source_root.join("x.rs");
+        fs::write(
+            source_root.join("lib.rs"),
+            "#[cfg_attr(true, path = \"x.rs\")] mod child;",
+        )
+        .expect("write crate root");
+        fs::write(&file, "").expect("write child module");
+        let map = ModuleMap::resolve(source_root, &ParsedSources::default());
+        assert_eq!(
+            map.file_module_path(source_root, &file),
+            Some(FileModulePath::Known(vec!["child".to_string()])),
         );
     }
 

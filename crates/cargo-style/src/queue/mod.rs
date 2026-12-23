@@ -4,6 +4,7 @@ pub(crate) mod busy;
 pub(crate) mod constants;
 mod held;
 pub(crate) mod proposal_header;
+pub(crate) mod proposals;
 pub(crate) mod ranking;
 pub(crate) mod reply;
 pub(crate) mod request;

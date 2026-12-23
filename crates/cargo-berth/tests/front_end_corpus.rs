@@ -199,9 +199,8 @@ const CORPUS_ENTRIES_WITHOUT_A_TEST: [UnprovenCorpusEntry; 29] = [
     UnprovenCorpusEntry::UnproducibleByThisEngine {
         name:    "test_invalid_live_board_fails_closed",
         because: "the retired shell front end parsed the board's JSON from a separate process, so a \
-                  malformed board body was a real failure it could report; post-tool-use now calls \
-                  board in process and receives a typed envelope, and that envelope's exit is \
-                  always clear, so no board this engine builds can be unreadable",
+                  malformed board body was a real failure it could report; post-tool-use reads the \
+                  current incursions from its own reconciliation and reads no board",
     },
     UnprovenCorpusEntry::UnproducibleByThisEngine {
         name:    "test_every_hook_route_states_the_engines_words_for_an_unfamiliar_response",

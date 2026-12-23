@@ -15,6 +15,8 @@ mod integration_parent_reservations;
 #[path = "../../cargo-berth-test-support/fixtures/prepared_lock_tests.rs"]
 mod prepared_lock_tests;
 
+#[path = "support/pause_pipe.rs"]
+mod pause_pipe;
 #[path = "support/proof_subject_templates.rs"]
 mod proof_subject_templates;
 use cargo_berth_test_support::DirectorySnapshot;
@@ -54,6 +56,7 @@ pub use edges_templates::legacy_negative_state;
 pub use edges_templates::legacy_negative_template;
 pub use edges_templates::retain_release;
 pub use edges_templates::successor_history_state;
+use pause_pipe::PausePipe;
 pub use prepared_lock_tests::ANCESTOR_CHECKPOINT;
 pub use prepared_lock_tests::AncestorProofCommits;
 pub use prepared_lock_tests::CONTENT_CHECKPOINT;
@@ -93,7 +96,6 @@ use std::thread;
 use std::time::Duration;
 use std::time::Instant;
 
-use cargo_berth_test_support::FixtureCommand as Command;
 use tempfile::TempDir;
 use tempfile::tempdir;
 
@@ -290,7 +292,7 @@ const BLOCKING_GIT_WRAPPER: &str = r#"#!/bin/sh
 
 if [ "$1" = "--no-optional-locks" ] && [ "$2" = "worktree" ] && [ "$3" = "list" ] && [ ! -e "$CARGO_BERTH_TEST_BOARD_SIGNAL" ]; then
     : > "$CARGO_BERTH_TEST_BOARD_SIGNAL"
-    IFS= read -r release < "$CARGO_BERTH_TEST_BOARD_RELEASE"
+    IFS= read -r release < "$CARGO_BERTH_TEST_BOARD_RELEASE" || exit 1
 fi
 exec "$CARGO_BERTH_TEST_REAL_GIT" "$@"
 "#;
@@ -1628,12 +1630,8 @@ fn board_sections_share_one_committed_generation_when_a_claim_arrives_during_pre
     let wrapper_directory = tempdir().expect("git wrapper directory should exist");
     let wrapper_path = wrapper_directory.path().join(GIT_BINARY);
     let signal_path = wrapper_directory.path().join("board-preparation-paused");
-    let release_path = wrapper_directory.path().join("release-board");
-    let fifo = Command::new("mkfifo")
-        .arg(&release_path)
-        .output()
+    let mut pause_pipe = PausePipe::create(wrapper_directory.path().join("release-board"))
         .expect("board release FIFO should create");
-    assert_success(&fifo);
     fs::write(&wrapper_path, BLOCKING_GIT_WRAPPER).expect("blocking wrapper should write");
     let mut permissions = fs::metadata(&wrapper_path)
         .expect("blocking wrapper metadata should read")
@@ -1657,7 +1655,7 @@ fn board_sections_share_one_committed_generation_when_a_claim_arrives_during_pre
         .env(REAL_GIT_ENVIRONMENT, git_binary())
         // Exercise preparation races through the explicit command-configuration route.
         .env("CARGO_BERTH_TEST_BOARD_SIGNAL", &signal_path)
-        .env("CARGO_BERTH_TEST_BOARD_RELEASE", &release_path)
+        .env("CARGO_BERTH_TEST_BOARD_RELEASE", pause_pipe.path())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped()),
@@ -1691,7 +1689,9 @@ fn board_sections_share_one_committed_generation_when_a_claim_arrives_during_pre
         .wait_with_output()
         .expect("claim should complete while board preparation is paused");
     assert_success(&claim_output);
-    fs::write(&release_path, b"release\n").expect("board release signal should write");
+    pause_pipe
+        .resume()
+        .expect("board release signal should write");
     let board_output = board
         .wait_with_output()
         .expect("board should complete after release");

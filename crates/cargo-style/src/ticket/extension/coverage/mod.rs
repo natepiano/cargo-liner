@@ -13,10 +13,11 @@ use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
 
+use super::completion;
 use super::paths;
 use super::schema;
-use super::store::WriteError;
 use super::schema::RuleCatalog;
+use super::store::WriteError;
 
 mod split;
 
@@ -34,11 +35,11 @@ pub(super) enum Request {
     Tools(Vec<Vec<String>>),
     Members {
         requested: Option<String>,
-        tip:    String,
-        rust:   Vec<String>,
-        crates: Vec<String>,
-        member: Option<String>,
-        rules:  Vec<Membership>,
+        tip:       String,
+        rust:      Vec<String>,
+        crates:    Vec<String>,
+        member:    Option<String>,
+        rules:     Vec<Membership>,
     },
 }
 
@@ -48,14 +49,31 @@ impl Request {
             Self::Workspace(tree, roots) => workspace(db, &tree, roots),
             Self::Counts(rules, cells) => counts(rules, cells),
             Self::Tools(mechanisms) => {
-                let tools = mechanisms.into_iter().map(|values| {
-                    values.into_iter().next().ok_or_else(|| WriteError::Refused("missing lint mechanism".into()))
-                }).collect::<Result<Vec<_>, _>>()?;
+                let tools = mechanisms
+                    .into_iter()
+                    .map(|values| {
+                        values
+                            .into_iter()
+                            .next()
+                            .ok_or_else(|| WriteError::Refused("missing lint mechanism".into()))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
                 Ok(json!(tools))
             },
-            Self::Members { tip, rust, crates, member, rules, requested } => {
-                let catalog: RuleCatalog = serde_json::from_value(json!(rules.iter()
-                    .map(|rule| (&rule.id, &rule.tier, &rule.surface)).collect::<Vec<_>>()))?;
+            Self::Members {
+                tip,
+                rust,
+                crates,
+                member,
+                rules,
+                requested,
+            } => {
+                let catalog: RuleCatalog = serde_json::from_value(json!(
+                    rules
+                        .iter()
+                        .map(|rule| (&rule.id, &rule.tier, &rule.surface))
+                        .collect::<Vec<_>>()
+                ))?;
                 if let Some(id) = &requested {
                     if id.ends_with("#uncovered") {
                         catalog.select(id, true)?;
@@ -63,26 +81,36 @@ impl Request {
                         return Err(WriteError::Refused(format!("unknown rule {id}")));
                     }
                 }
-                let mut listed = db.prepare("SELECT DISTINCT path FROM listed_sites WHERE rule=? AND tip=?")?;
+                let mut listed =
+                    db.prepare("SELECT DISTINCT path FROM listed_sites WHERE rule=? AND tip=?")?;
                 let mut groups = Vec::new();
                 for (index, rule) in rules.iter().enumerate() {
                     if matches!(rule.tier.as_str(), "E" | "unclassified")
-                        || requested.as_deref().is_some_and(|id| base(id) != rule.id) {
+                        || requested.as_deref().is_some_and(|id| base(id) != rule.id)
+                    {
                         continue;
                     }
                     if requested.as_deref().is_none_or(|id| id == rule.id) {
                         let sites = if matches!(rule.tier.as_str(), "B" | "D") {
-                            listed.query_map([&rule.id, &tip], |row| row.get::<_, String>(0))?
+                            listed
+                                .query_map([&rule.id, &tip], |row| row.get::<_, String>(0))?
                                 .collect::<Result<Vec<_>, _>>()?
                         } else {
                             Vec::new()
                         };
-                        let paths = rule.select(&rule.tier, &rust, &crates, &sites, member.as_deref());
+                        let paths =
+                            rule.select(&rule.tier, &rust, &crates, &sites, member.as_deref());
                         groups.push(json!([index, rule.id, rule.tier, rule.tier == "A", paths]));
                     }
                     if rule.tier == "B" && rule.surface == "partial" {
                         let paths = rule.select("C", &rust, &crates, &[], member.as_deref());
-                        groups.push(json!([index, format!("{}#uncovered", rule.id), "C", false, paths]));
+                        groups.push(json!([
+                            index,
+                            format!("{}#uncovered", rule.id),
+                            "C",
+                            false,
+                            paths
+                        ]));
                     }
                 }
                 Ok(Value::Array(groups))
@@ -152,11 +180,11 @@ fn history(db: &Connection, keys: Vec<[String; 2]>) -> Result<Value, WriteError>
 
 #[derive(Deserialize)]
 pub(super) struct Membership {
-    id:       String,
-    tier:     String,
-    reach:    String,
-    scope:    String,
-    surface:  String,
+    id:      String,
+    tier:    String,
+    reach:   String,
+    scope:   String,
+    surface: String,
 }
 
 impl Membership {
@@ -183,7 +211,7 @@ impl Membership {
                 } else {
                     file.as_str()
                 };
-                let scope = if tier == "B" && !path.ends_with(".rs") {
+                let scope = if tier == "B" && !path.as_bytes().ends_with(b".rs") {
                     "file"
                 } else {
                     schema::cell_scope(tier, &self.scope, path, owner)
@@ -249,7 +277,10 @@ fn workspace(
 
 fn base(id: &str) -> &str { id.strip_suffix("#uncovered").unwrap_or(id) }
 
-fn counts(rules: Vec<(String, String, String)>, cells: Vec<[String; 3]>) -> Result<Value, WriteError> {
+fn counts(
+    rules: Vec<(String, String, String)>,
+    cells: Vec<[String; 3]>,
+) -> Result<Value, WriteError> {
     let mut totals = BTreeMap::<String, [usize; 5]>::new();
     for [rule, state, verdict] in cells {
         let row = totals.entry(base(&rule).to_owned()).or_default();
@@ -268,7 +299,10 @@ fn counts(rules: Vec<(String, String, String)>, cells: Vec<[String; 3]>) -> Resu
     for (id, tier, scope) in rules {
         if tier != "unclassified" {
             let [current, stale, open, awaiting, held] = totals.remove(&id).unwrap_or_default();
-            rows.push(json!([id, tier, current, stale, open, awaiting, held, scope]));
+            let complete = completion::complete(stale, open, awaiting);
+            rows.push(json!([
+                id, tier, current, stale, open, awaiting, held, scope, complete
+            ]));
         }
     }
     Ok(Value::Array(rows))

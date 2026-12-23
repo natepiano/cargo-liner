@@ -2,6 +2,7 @@
 
 mod catalog;
 mod comparison;
+mod completion;
 mod constants;
 mod judgment;
 mod ledger;

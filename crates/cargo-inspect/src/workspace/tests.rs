@@ -4,12 +4,10 @@ use std::fs;
 use std::num::NonZeroUsize;
 use std::os::unix::fs::symlink;
 use std::path::Path;
+use std::process::Command;
 use std::time::Duration;
 
 use cargo_metadata::Metadata;
-use rustix::fs::CWD;
-use rustix::fs::Mode;
-use rustix::fs::mkfifoat;
 use serde_json::json;
 use tempfile::TempDir;
 
@@ -532,7 +530,9 @@ fn direnv_errors() -> TestResult {
         );
     }
     let fifo = folder.join("gate");
-    mkfifoat(CWD, &fifo, Mode::RUSR | Mode::WUSR)?;
+    // `rustix` has no `mkfifoat` on macOS.
+    let made = Command::new("mkfifo").arg(&fifo).output()?;
+    assert!(made.status.success(), "{made:?}");
     let gate = fs::OpenOptions::new().read(true).write(true).open(&fifo)?;
     for (script, limit, reason) in [
         ("exit 7\n", LIMIT, "direnv exit 7"),

@@ -15,47 +15,47 @@ use super::schema;
 pub(super) enum Decision {
     Population {
         families: Vec<String>,
-        rules: BTreeMap<String, Value>,
+        rules:    BTreeMap<String, Value>,
         approved: BTreeSet<String>,
         selected: BTreeMap<String, String>,
-        opened: BTreeSet<String>,
-        filed: Vec<Filed>,
+        opened:   BTreeSet<String>,
+        filed:    Vec<Filed>,
     },
     Classify {
-        ready: usize,
-        other: usize,
+        ready:      usize,
+        other:      usize,
         candidates: Vec<Candidate>,
-        crates: Vec<String>,
-        scope: Option<BTreeSet<String>>,
-        unsynced: BTreeSet<String>,
-        skipped: BTreeSet<String>,
+        crates:     Vec<String>,
+        scope:      Option<BTreeSet<String>>,
+        unsynced:   BTreeSet<String>,
+        skipped:    BTreeSet<String>,
     },
 }
 
 #[derive(Deserialize)]
 pub(super) struct Filed {
-    id: String,
-    rule: String,
+    id:       String,
+    rule:     String,
     proposal: String,
     resolved: String,
-    unbuilt: bool,
+    unbuilt:  bool,
 }
 
 #[derive(Deserialize)]
 pub(super) struct Candidate {
-    id: String,
-    proposal: String,
-    path: String,
+    id:          String,
+    proposal:    String,
+    path:        String,
     declaration: String,
-    facts: BTreeMap<String, bool>,
+    facts:       BTreeMap<String, bool>,
 }
 
 #[derive(Default)]
 struct Partition {
-    ready: usize,
-    changed: usize,
+    ready:     usize,
+    changed:   usize,
     structure: usize,
-    other: usize,
+    other:     usize,
 }
 
 impl Candidate {
@@ -63,7 +63,7 @@ impl Candidate {
     fn classify(
         &self,
         member: &str,
-        scope: &Option<BTreeSet<String>>,
+        scope: Option<&BTreeSet<String>>,
         unsynced: &BTreeSet<String>,
         skipped: &BTreeSet<String>,
         counts: &mut Partition,
@@ -85,7 +85,7 @@ impl Candidate {
             }
         } else if unsynced.contains(&self.path) {
             counts.changed += 1;
-        } else if scope.as_ref().is_some_and(|members| !members.contains(member)) {
+        } else if scope.is_some_and(|members| !members.contains(member)) {
             counts.other += 1;
         } else if fact("waits")? && !fact("exempt")? {
             counts.structure += 1;
@@ -101,7 +101,14 @@ impl Candidate {
 impl Decision {
     pub(super) fn read(self) -> Value {
         match self {
-            Self::Population { families, rules, approved, selected, opened, filed } => {
+            Self::Population {
+                families,
+                rules,
+                approved,
+                selected,
+                opened,
+                filed,
+            } => {
                 let mut ready = 0;
                 let mut other = 0;
                 let mut pending = Vec::new();
@@ -109,13 +116,18 @@ impl Decision {
                     let Some(family) = rules.get(base(&item.rule)).and_then(Value::as_str) else {
                         continue;
                     };
-                    if !approved.contains(&item.resolved) || !families.iter().any(|name| name == family) {
+                    if !approved.contains(&item.resolved)
+                        || !families.iter().any(|name| name == family)
+                    {
                         continue;
                     }
                     if opened.contains(&item.id) {
                         ready += 1;
-                    } else if item.unbuilt && selected.get(&item.proposal)
-                        .is_some_and(|id| rules.contains_key(base(id))) {
+                    } else if item.unbuilt
+                        && selected
+                            .get(&item.proposal)
+                            .is_some_and(|id| rules.contains_key(base(id)))
+                    {
                         pending.push((item.id, family, base(&item.rule).to_owned()));
                     } else {
                         other += 1;
@@ -123,16 +135,36 @@ impl Decision {
                 }
                 json!([ready, other, pending])
             },
-            Self::Classify { ready, other, candidates, crates, scope, unsynced, skipped } => {
-                let mut counts = Partition { ready, other, ..Partition::default() };
+            Self::Classify {
+                ready,
+                other,
+                candidates,
+                crates,
+                scope,
+                unsynced,
+                skipped,
+            } => {
+                let mut counts = Partition {
+                    ready,
+                    other,
+                    ..Partition::default()
+                };
                 let mut requests = BTreeMap::<_, Vec<_>>::new();
                 for item in &candidates {
                     let member = schema::owner(&crates, &item.path);
-                    if let Err(key) = item.classify(member, &scope, &unsynced, &skipped, &mut counts) {
+                    if let Err(key) =
+                        item.classify(member, scope.as_ref(), &unsynced, &skipped, &mut counts)
+                    {
                         requests.entry(key).or_default().push((&item.id, member));
                     }
                 }
-                json!([requests, counts.ready, counts.changed, counts.structure, counts.other])
+                json!([
+                    requests,
+                    counts.ready,
+                    counts.changed,
+                    counts.structure,
+                    counts.other
+                ])
             },
         }
     }
