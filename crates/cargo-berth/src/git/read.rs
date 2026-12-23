@@ -5,6 +5,8 @@ const OPEN_GIT_REPOSITORY: &str = "open the Git repository";
 
 const COMPARE_GIT_TREES: &str = "compare Git trees";
 
+const RENAME_TRACKING_ENABLED: &str = "rename tracking remained enabled";
+
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -18,10 +20,13 @@ use std::sync::Arc;
 use gix::ObjectId;
 use gix::Repository;
 use gix::Tree;
+use gix::bstr::BString;
 use gix::config::File;
 use gix::config::Source;
 use gix::diff::index::Change;
+use gix::index::entry::Flags;
 use gix::object::Kind;
+use gix::object::tree::EntryMode;
 use gix::progress::Discard;
 use gix::remote::Direction;
 use gix::sec::Permission;
@@ -29,6 +34,7 @@ use gix::status::Item;
 use gix::status::UntrackedFiles;
 use gix::status::index_worktree::iter::Summary;
 use gix::status::tree_index::TrackRenames;
+use gix::worktree::Index;
 use gix::worktree::IndexPersistedOrInMemory;
 
 use super::command;
@@ -50,6 +56,7 @@ use super::constants::GIT_FOR_EACH_REF_COMMAND;
 use super::constants::GIT_GC_AUTO_KEY;
 use super::constants::GIT_HEAD_REVISION;
 use super::constants::GIT_INHERITED_READ_ENVIRONMENT;
+use super::constants::GIT_LITERAL_TOP_PATHSPEC_PREFIX;
 use super::constants::GIT_LOCAL_BRANCH_REF_PREFIX;
 use super::constants::GIT_LOCAL_REMOTE_VALUE;
 use super::constants::GIT_MAINTENANCE_AUTO_KEY;
@@ -403,11 +410,8 @@ fn status(root: &Path) -> Result<RepositoryRead<Vec<u8>>, GitError> {
     })
 }
 
-/// Read the no-renames porcelain columns that drift uses.
-pub(super) fn status_for_pathspecs(
-    root: &Path,
-    pathspecs: &[String],
-) -> Result<RepositoryRead<CheckoutStatus>, GitError> {
+/// Open a checkout and its index if the status of the checkout needs no Git process.
+fn status_index(root: &Path) -> Result<RepositoryRead<(Repository, Index)>, GitError> {
     let repository = match open(root)? {
         RepositoryRead::InProcess(repository) => repository,
         RepositoryRead::GitRequired(reason) => return Ok(RepositoryRead::GitRequired(reason)),
@@ -433,6 +437,18 @@ pub(super) fn status_for_pathspecs(
             GitReadRequirement::SubmoduleStatus,
         ));
     }
+    Ok(RepositoryRead::InProcess((repository, index)))
+}
+
+/// Read the no-renames porcelain columns that drift uses.
+pub(super) fn status_for_pathspecs(
+    root: &Path,
+    pathspecs: &[String],
+) -> Result<RepositoryRead<CheckoutStatus>, GitError> {
+    let (repository, index) = match status_index(root)? {
+        RepositoryRead::InProcess(read) => read,
+        RepositoryRead::GitRequired(reason) => return Ok(RepositoryRead::GitRequired(reason)),
+    };
     let dirwalk = repository
         .dirwalk_options()
         .map_err(|error| failure(root, "configure untracked files", error))?;
@@ -450,61 +466,168 @@ pub(super) fn status_for_pathspecs(
                 .map(|pathspec| gix::bstr::BString::from(pathspec.as_bytes())),
         )
         .map_err(|error| failure(root, "read status", error))?;
-    let mut paths: BTreeMap<Vec<u8>, [u8; 2]> = BTreeMap::new();
-    let mut untracked = BTreeSet::new();
-    let rename_error = |step| failure(root, step, "rename tracking remained enabled");
+    let mut columns = StatusColumns::default();
     for change in changes {
         let change = change.map_err(|error| failure(root, "read status entry", error))?;
         let path = change.location().to_vec();
-        let columns = paths.entry(path.clone()).or_insert(*b"  ");
         match change {
             Item::TreeIndex(change) => {
-                columns[0] = match change {
+                let column = match change {
                     Change::Addition { .. } => b'A',
                     Change::Deletion { .. } => b'D',
                     Change::Modification {
                         previous_entry_mode,
                         entry_mode,
                         ..
-                    } => {
-                        if previous_entry_mode.bits() & GIT_FILE_TYPE_MASK
-                            == entry_mode.bits() & GIT_FILE_TYPE_MASK
-                        {
-                            b'M'
-                        } else {
-                            b'T'
-                        }
-                    },
+                    } => modification_column(previous_entry_mode.bits(), entry_mode.bits()),
                     Change::Rewrite { .. } => {
-                        return Err(rename_error("read index changes"));
+                        return Err(failure(root, "read index changes", RENAME_TRACKING_ENABLED));
                     },
                 };
+                columns.of(path)[0] = column;
             },
-            Item::IndexWorktree(change) => match change.summary() {
-                Some(Summary::Added) => {
-                    untracked.insert(path);
-                },
-                Some(Summary::Removed) => columns[1] = b'D',
-                Some(Summary::TypeChange) => columns[1] = b'T',
-                Some(Summary::Modified) => columns[1] = b'M',
-                Some(Summary::Conflict) => {
-                    return Ok(RepositoryRead::GitRequired(
-                        GitReadRequirement::UnmergedIndex,
-                    ));
-                },
-                Some(Summary::IntentToAdd) => {
-                    return Ok(RepositoryRead::GitRequired(GitReadRequirement::IntentToAdd));
-                },
-                Some(Summary::Renamed | Summary::Copied) => {
-                    return Err(rename_error("read worktree changes"));
-                },
-                None => {},
+            Item::IndexWorktree(change) => {
+                if let RepositoryRead::GitRequired(reason) =
+                    columns.record_worktree(root, path, change.summary())?
+                {
+                    return Ok(RepositoryRead::GitRequired(reason));
+                }
             },
         }
     }
-    Ok(RepositoryRead::InProcess(checkout_status(
-        root, paths, untracked,
-    )))
+    Ok(RepositoryRead::InProcess(columns.into_status(root)))
+}
+
+/// Read the porcelain columns of some files. Each file is a literal path from the checkout root.
+///
+/// A complete status decodes every tree of `HEAD`, reads the metadata of every tracked file and
+/// lists every folder. This read does each of these steps only for `files`.
+pub(super) fn status_for_files(
+    root: &Path,
+    files: &[ReservationScopePath],
+) -> Result<RepositoryRead<CheckoutStatus>, GitError> {
+    let (repository, index) = match status_index(root)? {
+        RepositoryRead::InProcess(read) => read,
+        RepositoryRead::GitRequired(reason) => return Ok(RepositoryRead::GitRequired(reason)),
+    };
+    // Git reads an empty pathspec list as every file.
+    if files.is_empty() {
+        return Ok(RepositoryRead::InProcess(
+            StatusColumns::default().into_status(root),
+        ));
+    }
+    let head = repository
+        .head_tree()
+        .map_err(|error| failure(root, "read the HEAD tree", error))?;
+    let mut columns = StatusColumns::default();
+    for file in files {
+        let committed = head
+            .lookup_entry_by_path(file.as_str())
+            .map_err(|error| failure(root, "read a HEAD tree entry", error))?
+            .filter(|entry| !entry.mode().is_tree())
+            .map(|entry| {
+                let mode = EntryMode::from(entry.mode().kind());
+                (u32::from(mode.value()), entry.object_id())
+            });
+        let staged = index
+            .entry_by_path(file.as_str().into())
+            // Git reports a file with only an intent to add as not staged.
+            .filter(|entry| !entry.flags.contains(Flags::INTENT_TO_ADD))
+            .map(|entry| (entry.mode.bits(), entry.id));
+        let column = match (committed, staged) {
+            (None, Some(_)) => b'A',
+            (Some(_), None) => b'D',
+            (Some(committed), Some(staged)) if committed != staged => {
+                modification_column(committed.0, staged.0)
+            },
+            _ => continue,
+        };
+        columns.of(file.as_str().into())[0] = column;
+    }
+    let dirwalk = repository
+        .dirwalk_options()
+        .map_err(|error| failure(root, "configure untracked files", error))?;
+    let changes = repository
+        .status(Discard)
+        .map_err(|error| failure(root, "configure status", error))?
+        .index(IndexPersistedOrInMemory::Persisted(index))
+        .index_worktree_options_mut(|options| options.dirwalk_options = Some(dirwalk))
+        .untracked_files(UntrackedFiles::Files)
+        .index_worktree_rewrites(None)
+        .into_index_worktree_iter(
+            files
+                .iter()
+                .map(|file| BString::from(format!("{GIT_LITERAL_TOP_PATHSPEC_PREFIX}{file}"))),
+        )
+        .map_err(|error| failure(root, "read status", error))?;
+    for change in changes {
+        let change = change.map_err(|error| failure(root, "read status entry", error))?;
+        let path = change.rela_path().to_vec();
+        if let RepositoryRead::GitRequired(reason) =
+            columns.record_worktree(root, path, change.summary())?
+        {
+            return Ok(RepositoryRead::GitRequired(reason));
+        }
+    }
+    Ok(RepositoryRead::InProcess(columns.into_status(root)))
+}
+
+/// The porcelain letter for a file whose recorded mode or content changed.
+const fn modification_column(previous_mode: u32, mode: u32) -> u8 {
+    if previous_mode & GIT_FILE_TYPE_MASK == mode & GIT_FILE_TYPE_MASK {
+        b'M'
+    } else {
+        b'T'
+    }
+}
+
+/// The porcelain columns of each tracked change, and each untracked path.
+#[derive(Default)]
+struct StatusColumns {
+    tracked:   BTreeMap<Vec<u8>, [u8; 2]>,
+    untracked: BTreeSet<Vec<u8>>,
+}
+
+impl StatusColumns {
+    fn of(&mut self, path: Vec<u8>) -> &mut [u8; 2] { self.tracked.entry(path).or_insert(*b"  ") }
+
+    /// Record one difference between the index and the worktree, or name why Git must report it.
+    fn record_worktree(
+        &mut self,
+        root: &Path,
+        path: Vec<u8>,
+        change: Option<Summary>,
+    ) -> Result<RepositoryRead<()>, GitError> {
+        match change {
+            Some(Summary::Added) => {
+                self.untracked.insert(path);
+            },
+            Some(Summary::Removed) => self.of(path)[1] = b'D',
+            Some(Summary::TypeChange) => self.of(path)[1] = b'T',
+            Some(Summary::Modified) => self.of(path)[1] = b'M',
+            Some(Summary::Conflict) => {
+                return Ok(RepositoryRead::GitRequired(
+                    GitReadRequirement::UnmergedIndex,
+                ));
+            },
+            Some(Summary::IntentToAdd) => {
+                return Ok(RepositoryRead::GitRequired(GitReadRequirement::IntentToAdd));
+            },
+            Some(Summary::Renamed | Summary::Copied) => {
+                return Err(failure(
+                    root,
+                    "read worktree changes",
+                    RENAME_TRACKING_ENABLED,
+                ));
+            },
+            None => {},
+        }
+        Ok(RepositoryRead::InProcess(()))
+    }
+
+    fn into_status(self, root: &Path) -> CheckoutStatus {
+        checkout_status(root, self.tracked, self.untracked)
+    }
 }
 
 fn checkout_status(
@@ -1260,6 +1383,86 @@ mod tests {
         fixture.write(".gitignore", "ignored.txt\n")?;
         fixture.write("ignored.txt", "ignored\n")?;
         assert_eq!(in_process(status(fixture.root())?)?, git_status(&fixture)?);
+        Ok(())
+    }
+
+    #[test]
+    fn the_status_of_some_files_agrees_with_the_complete_status() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        for path in [
+            "clean",
+            "deep/er/file",
+            "gone",
+            "kept",
+            "mode",
+            "odd[1]*.rs",
+            "to-file/child",
+            "to-folder",
+            "to-link",
+        ] {
+            fixture.write(path, "committed\n")?;
+        }
+        fixture.commit("before the changes")?;
+        fixture.write(PRIMARY_PATH, "staged\n")?;
+        fixture.write("added", "staged\n")?;
+        fixture.git(&["add", PRIMARY_PATH, "added"])?;
+        fixture.write(PRIMARY_PATH, "unstaged\n")?;
+        fixture.git(&["rm", "--quiet", "--cached", "kept"])?;
+        fixture.git(&["rm", "--quiet", "gone"])?;
+        fixture.set_executable("mode")?;
+        fixture.write("deep/er/file", "changed\n")?;
+        fixture.write("deep/er/new", "untracked\n")?;
+        fixture.remove("to-folder")?;
+        fixture.write("to-folder/child", "untracked\n")?;
+        fixture.write("odd[1]*.rs", "changed\n")?;
+        fixture.remove("to-file/child")?;
+        std::fs::remove_dir(fixture.root().join("to-file"))?;
+        fixture.write("to-file", "untracked\n")?;
+        fixture.remove("to-link")?;
+        std::os::unix::fs::symlink("clean", fixture.root().join("to-link"))?;
+        fixture.write("intended", "not added\n")?;
+        fixture.git(&["add", "--intent-to-add", "intended"])?;
+        fixture.remove("intended")?;
+        fixture.write(".gitignore", "ignored\n")?;
+        fixture.write("ignored", "ignored\n")?;
+        let complete = git_status(&fixture)?;
+        let complete = String::from_utf8(complete)?;
+        for path in [
+            PRIMARY_PATH,
+            "added",
+            "clean",
+            "deep/er/file",
+            "deep/er/new",
+            "gone",
+            "ignored",
+            "intended",
+            "kept",
+            "missing",
+            "missing/child",
+            "clean/child",
+            "mode",
+            "odd[1]*.rs",
+            "to-file",
+            "to-file/child",
+            "to-folder",
+            "to-folder/child",
+            "to-link",
+        ] {
+            let file = path.parse()?;
+            let status = in_process(super::status_for_files(fixture.root(), &[file])?)?;
+            let records = |porcelain: &str| {
+                porcelain
+                    .split_terminator('\0')
+                    .filter(|record| record.get(3..) == Some(path))
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                records(&String::from_utf8(status.porcelain)?),
+                records(&complete),
+                "{path}"
+            );
+        }
         Ok(())
     }
 
