@@ -44,15 +44,15 @@ pub(crate) enum Scope {
 /// The one mailbox that an address names, with the facts that decide the delivery.
 #[derive(Debug, PartialEq, Serialize)]
 pub(crate) struct Recipient {
-    pub(crate) mailbox: MailboxId,
-    pub(crate) bound:   BoundRecipient,
-    family:             Family,
-    pub(crate) machine: MachineName,
-    role:               RecipientRole,
-    hold:               Hold,
-    quiet_period:       QuietPeriod,
+    pub(crate) mailbox:      MailboxId,
+    pub(crate) bound:        BoundRecipient,
+    pub(crate) family:       Family,
+    pub(crate) machine:      MachineName,
+    role:                    RecipientRole,
+    pub(crate) hold:         Hold,
+    pub(crate) quiet_period: QuietPeriod,
     /// The current conversation. A staff member can have none.
-    current:            Option<NativeId>,
+    pub(crate) current:      Option<NativeId>,
 }
 
 /// Finds the recipient through the index of the staff record.

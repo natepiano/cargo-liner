@@ -1,5 +1,9 @@
 //! The requests between two machines: `receive` and `status`.
 
+#[path = "support/machine.rs"]
+mod machine;
+#[path = "support/request.rs"]
+mod request;
 mod support;
 #[path = "support/two_machines.rs"]
 mod two_machines;
@@ -14,71 +18,23 @@ use std::path::PathBuf;
 use std::process::Output;
 use std::thread;
 use std::time::Duration;
-use std::time::SystemTime;
-use std::time::UNIX_EPOCH;
 
-use jiff::Timestamp;
+use machine::Machine;
+use machine::THERE;
+use request::Request;
+use request::checksum;
+use request::time;
 use serde_json::Value;
 use serde_json::json;
-use sha2::Digest;
-use sha2::Sha256;
 use support::courier;
 use two_machines::Connection;
-use two_machines::HERE;
-use two_machines::Machine;
-use two_machines::THERE;
 use two_machines::TwoMachines;
 use uuid::Uuid;
 
 const BUILDER: &str = "staff-s00000000001";
 const SSH_CALL: &str = "-o BatchMode=yes -o ConnectTimeout=5 server -- cargo-courier receive\n";
 
-/// One request to `receive`: the header and the body after it.
-struct Request {
-    header: Value,
-    body:   Vec<u8>,
-}
-
 impl Request {
-    /// A message from the member s00000000009 on the other machine to builder.
-    fn new(body: &str) -> Self {
-        let now = time(Duration::ZERO);
-        Self {
-            header: json!({
-                "v": 1,
-                "kind": "new",
-                "settings_version": 1,
-                "sender_clock": now,
-                "remaining": { "read_bytes": 900_000, "milliseconds": 25_000 },
-                "message": {
-                    "id": Uuid::now_v7(),
-                    "from": {
-                        "name": "tester",
-                        "identity": {
-                            "kind": "staff",
-                            "staff_id": "s00000000009",
-                            "native_id": "session:00000000-0000-4000-8000-000000000009",
-                        },
-                    },
-                    "sender_family": "claude",
-                    "to": "builder",
-                    "address_type": "name",
-                    "recipient": { "kind": "staff", "staff_id": "s00000000001" },
-                    "reply_route": { "address": "staff:s00000000009", "machine": HERE },
-                    "sent_at": now,
-                    "priority": "routine",
-                    "body": "",
-                },
-                "quiet": { "kind": "minutes", "minutes": 15.0 },
-                "hold": "active",
-                "protection": "normal",
-                "body_bytes": body.len(),
-                "body_checksum": checksum(body.as_bytes()),
-            }),
-            body:   body.as_bytes().to_vec(),
-        }
-    }
-
     /// The sender that `status --from tester` has where no conversation started the command.
     fn without_session(mut self) -> Self {
         self.set(
@@ -89,71 +45,6 @@ impl Request {
         self.set("/message/reply_route", Value::Null);
         self
     }
-
-    fn with(mut self, pointer: &str, value: Value) -> Self {
-        self.set(pointer, value);
-        self
-    }
-
-    fn set(&mut self, pointer: &str, value: Value) {
-        if let Some(place) = self.header.pointer_mut(pointer) {
-            *place = value;
-        }
-    }
-
-    fn id(&self) -> String {
-        self.header["message"]["id"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned()
-    }
-
-    fn header_line(&self) -> Vec<u8> { format!("{}\n", self.header).into_bytes() }
-
-    fn send(&self, machine: &Machine) -> io::Result<Value> {
-        reply(&machine.run(
-            &["receive"],
-            &[self.header_line(), self.body.clone()].concat(),
-        )?)
-    }
-
-    fn assert_reply(&self, machine: &Machine, result: &str) -> io::Result<()> {
-        let reply = self.send(machine)?;
-        assert_eq!(reply["result"], result, "{reply}");
-        assert_eq!(reply["id"], self.header["message"]["id"], "{reply}");
-        Ok(())
-    }
-}
-
-/// The time `before` now in the form of a message.
-fn time(before: Duration) -> String {
-    let since_1970 = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .saturating_sub(before);
-    let time = i64::try_from(since_1970.as_micros())
-        .ok()
-        .and_then(|micros| Timestamp::from_microsecond(micros).ok())
-        .unwrap_or_default();
-    format!("{time:.6}")
-}
-
-fn checksum(bytes: &[u8]) -> String {
-    let digits: Vec<_> = Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    format!("sha256:{}", digits.concat())
-}
-
-/// The last line of `receive`, which is the reply.
-fn reply(output: &Output) -> io::Result<Value> {
-    let line = output.stdout.trim_ascii_end();
-    let line = line
-        .rsplit(|byte| *byte == b'\n')
-        .next()
-        .unwrap_or_default();
-    serde_json::from_slice(line).map_err(|error| io::Error::other(format!("{error}: {output:?}")))
 }
 
 fn status(machine: &Machine, id: &str, options: &[&str]) -> io::Result<Output> {

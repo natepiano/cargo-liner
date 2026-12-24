@@ -18,6 +18,7 @@ pub(crate) use command::run;
 pub(crate) use error::RoutingError;
 pub(crate) use lookup::Duty;
 pub(crate) use lookup::DutyHolder;
+pub(crate) use lookup::Recipient;
 pub(crate) use lookup::Scope;
 pub(crate) use lookup::duty_holder;
 pub(crate) use lookup::resolve_here;

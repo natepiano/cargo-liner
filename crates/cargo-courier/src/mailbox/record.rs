@@ -28,6 +28,19 @@ pub(crate) enum RecordError {
     Json(#[from] JsonError),
 }
 
+impl RecordError {
+    /// Whether the content is absent or damaged, so that a later read finds no value. An error of
+    /// the system or of the budget can go away.
+    pub(crate) const fn is_lost(&self) -> bool {
+        matches!(self, Self::Missing) || self.is_damaged()
+    }
+
+    /// Whether the file exists and its content gives no value.
+    pub(super) const fn is_damaged(&self) -> bool {
+        matches!(self, Self::Json(_) | Self::Read(ReadError::TooLarge))
+    }
+}
+
 /// The limits of a file that holds a list of at most `entries` entries.
 pub(crate) const fn list_limits(
     entries: usize,

@@ -77,12 +77,19 @@ pub(super) struct UncertainClaim {
     pub(super) sent:  Sent,
 }
 
+/// When the mail of a rejected attempt goes again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum NextAttempt {
+    At(Timestamp),
+    /// No attempt remains.
+    Never,
+}
+
 /// Proof exists that the recipient got nothing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct RejectedClaim {
-    pub(super) facts:    ClaimFacts,
-    /// The time of the next attempt. It is absent after the last one.
-    pub(super) retry_at: Option<Timestamp>,
+    pub(super) facts:        ClaimFacts,
+    pub(super) next_attempt: NextAttempt,
 }
 
 /// The recipient has the messages. Their receipts and the deletion of their files can be open.
@@ -100,6 +107,14 @@ pub(super) enum StoredClaim {
     Uncertain(UncertainClaim),
     Rejected(RejectedClaim),
     Confirmed(ConfirmedClaim),
+}
+
+/// What the file of a claim has.
+#[derive(Debug)]
+pub(super) enum ClaimContent {
+    /// The content gives no claim, also after a later read.
+    Damaged,
+    Readable(Box<StoredClaim>),
 }
 
 /// Why a claim was not read or not changed.
@@ -144,6 +159,7 @@ struct ClaimRecord {
     submitted_at:  Option<Timestamp>,
     checks_done:   usize,
     remaining:     Option<RemainingBudget>,
+    /// The time of the next attempt. It is absent when no attempt remains.
     retry_at:      Option<Timestamp>,
 }
 
@@ -243,6 +259,34 @@ impl StoredClaim {
         }
         Ok(claim)
     }
+
+    /// Reads a claim that other work must not wait for. Damaged content is no error. An error of
+    /// the system or of the budget stays an error.
+    pub(super) fn read_content(
+        mailbox: &Mailbox,
+        delivery: DeliveryId,
+        budget: &mut Budget,
+    ) -> Result<ClaimContent, ClaimError> {
+        match Self::read(mailbox, delivery, budget) {
+            Ok(claim) => Ok(ClaimContent::Readable(Box::new(claim))),
+            Err(ClaimError::OtherClaim { .. }) => Ok(ClaimContent::Damaged),
+            Err(ClaimError::Record(_, error)) if error.is_damaged() => Ok(ClaimContent::Damaged),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+impl From<NextAttempt> for Option<Timestamp> {
+    fn from(next_attempt: NextAttempt) -> Self {
+        match next_attempt {
+            NextAttempt::At(at) => Some(at),
+            NextAttempt::Never => None,
+        }
+    }
+}
+
+impl From<Option<Timestamp>> for NextAttempt {
+    fn from(retry_at: Option<Timestamp>) -> Self { retry_at.map_or(Self::Never, Self::At) }
 }
 
 impl From<PreparedClaim> for StoredClaim {
@@ -275,9 +319,12 @@ impl From<StoredClaim> for ClaimRecord {
             StoredClaim::Uncertain(claim) => {
                 (StateRecord::Uncertain, claim.facts, Some(claim.sent), None)
             },
-            StoredClaim::Rejected(claim) => {
-                (StateRecord::Rejected, claim.facts, None, claim.retry_at)
-            },
+            StoredClaim::Rejected(claim) => (
+                StateRecord::Rejected,
+                claim.facts,
+                None,
+                claim.next_attempt.into(),
+            ),
             StoredClaim::Confirmed(claim) => (StateRecord::Confirmed, claim.facts, None, None),
         };
         let mut record = Self {
@@ -344,7 +391,11 @@ impl TryFrom<ClaimRecord> for StoredClaim {
                 Ok(SubmittingClaim { facts, sent }.into())
             },
             (StateRecord::Uncertain, Some(sent), None) => Ok(UncertainClaim { facts, sent }.into()),
-            (StateRecord::Rejected, None, retry_at) => Ok(RejectedClaim { facts, retry_at }.into()),
+            (StateRecord::Rejected, None, retry_at) => Ok(RejectedClaim {
+                facts,
+                next_attempt: retry_at.into(),
+            }
+            .into()),
             (StateRecord::Confirmed, None, None) => Ok(ConfirmedClaim { facts }.into()),
             _ => Err(ClaimFormError(delivery)),
         }

@@ -1,0 +1,247 @@
+//! The `wake` command. The settings of the machine name no route, so both routes are off.
+
+#[path = "support/machine.rs"]
+mod machine;
+#[path = "support/request.rs"]
+mod request;
+mod support;
+
+use std::array;
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::path::PathBuf;
+use std::process::Output;
+use std::thread;
+use std::time::Duration;
+
+use machine::Machine;
+use machine::SYSTEMCTL;
+use machine::SYSTEMD_RUN;
+use machine::THERE;
+use request::Request;
+use request::time;
+use serde_json::Value;
+use serde_json::json;
+use support::courier;
+
+const BUILDER: &str = "staff-s00000000001";
+const INDEX: &str = "index.json";
+const SCHEDULE: &str = "schedule.json";
+const WAKE: [&str; 3] = ["wake", "--mailbox", BUILDER];
+
+/// The machine of builder. It records each call of the service manager and starts no timer.
+fn machine() -> io::Result<Machine> {
+    let machine = Machine::new(THERE)?;
+    for program in [SYSTEMCTL, SYSTEMD_RUN] {
+        machine.add_recorder(program, "")?;
+    }
+    Ok(machine)
+}
+
+fn urgent(body: &str) -> Request { Request::new(body).with("/message/priority", json!("urgent")) }
+
+fn assert_done(output: &Output) {
+    assert!(output.status.success(), "{output:?}");
+}
+
+/// The content of a file in the mailbox of builder.
+fn stored(machine: &Machine, file: &str) -> io::Result<Value> {
+    Ok(serde_json::from_slice(&fs::read(
+        machine.mailbox(BUILDER).join(file),
+    )?)?)
+}
+
+/// The message files of builder with their content.
+fn messages(machine: &Machine) -> io::Result<BTreeMap<PathBuf, Vec<u8>>> {
+    machine
+        .pending(BUILDER)?
+        .into_iter()
+        .map(|path| Ok((path.clone(), fs::read(path)?)))
+        .collect()
+}
+
+/// Each of `requests` waits in the index in this order, and no delivery has it.
+fn assert_waiting(machine: &Machine, requests: &[Request]) -> io::Result<()> {
+    let index = stored(machine, INDEX)?;
+    let waiting: Vec<_> = index["entries"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|entry| (entry["id"].clone(), entry["state"].clone()))
+        .collect();
+    let sent: Vec<_> = requests
+        .iter()
+        .map(|request| (json!(request.id()), json!("pending")))
+        .collect();
+    assert_eq!(waiting, sent, "{index}");
+    Ok(())
+}
+
+/// The version in the unit name of `wake`. A pass that keeps a wake changes its stored version, and
+/// the name stays.
+fn unit_version(wake: &Value) -> &str {
+    wake["unit"]
+        .as_str()
+        .and_then(|unit| unit.rsplit('-').next())
+        .unwrap_or_default()
+}
+
+/// The stored wake, after proof that its time comes later and that its timer runs.
+fn armed_wake(machine: &Machine) -> io::Result<Value> {
+    let wake = stored(machine, SCHEDULE)?["wake"].take();
+    let armed_for = wake["armed_for"].as_str().unwrap_or_default();
+    assert!(armed_for > time(Duration::ZERO).as_str(), "{wake}");
+
+    let unit = wake["unit"].as_str().unwrap_or_default();
+    let option = format!(" --unit={unit} ");
+    let command = format!(
+        " cargo-courier wake --mailbox {BUILDER} --version {}",
+        unit_version(&wake)
+    );
+    let starts = machine.calls(SYSTEMD_RUN)?;
+    let started = starts
+        .lines()
+        .filter(|line| line.contains(&option) && line.ends_with(&command));
+    assert_eq!(started.count(), 1, "{wake}: {starts}");
+    let stops = machine.calls(SYSTEMCTL)?;
+    assert!(!stops.contains(&format!(" {unit}.timer\n")), "{stops}");
+    Ok(wake)
+}
+
+#[test]
+fn a_wake_of_an_empty_mailbox_starts_no_timer() -> io::Result<()> {
+    // No folder of the `PATH` has a program here, so the command needs none.
+    assert_done(&courier(&WAKE, b"")?);
+
+    let machine = machine()?;
+    fs::create_dir_all(machine.mailbox(BUILDER))?;
+    assert_done(&machine.run(&WAKE, b"")?);
+    assert_eq!(stored(&machine, INDEX)?["entries"], json!([]));
+    assert_eq!(stored(&machine, SCHEDULE)?["wake"], Value::Null);
+    for program in [SYSTEMCTL, SYSTEMD_RUN] {
+        assert_eq!(machine.calls(program)?, "", "{program}");
+    }
+    Ok(())
+}
+
+#[test]
+fn two_wakes_at_one_time_leave_an_index_and_a_schedule_that_agree() -> io::Result<()> {
+    let machine = machine()?;
+    let requests = [Request::new("first"), urgent("second")];
+    let [first, second] = &requests;
+    first.assert_reply(&machine, "kept")?;
+    let schedule = machine.mailbox(BUILDER).join(SCHEDULE);
+    let before = fs::read(&schedule)?;
+    second.assert_reply(&machine, "kept")?;
+    // A writer that stops between its two files leaves the new index with the old schedule. Both
+    // processes find work, so both can change the files.
+    fs::write(&schedule, before)?;
+    let versions = || -> io::Result<_> {
+        Ok((
+            stored(&machine, INDEX)?["version"].take(),
+            stored(&machine, SCHEDULE)?["index_version"].take(),
+        ))
+    };
+    let (index_version, schedule_version) = versions()?;
+    assert_ne!(index_version, schedule_version);
+
+    // Limit: nothing proves that the two processes overlap. The second one can start after the end
+    // of the first one.
+    let outputs = thread::scope(|scope| {
+        let tasks: [_; 2] = array::from_fn(|_| scope.spawn(|| machine.run(&WAKE, b"")));
+        tasks
+            .into_iter()
+            .map(|task| {
+                task.join()
+                    .unwrap_or_else(|_| Err(io::Error::other("a thread stopped")))
+            })
+            .collect::<io::Result<Vec<_>>>()
+    })?;
+    for output in &outputs {
+        assert_done(output);
+    }
+    let (index_version, schedule_version) = versions()?;
+    assert!(index_version.is_u64(), "{index_version}");
+    assert_eq!(index_version, schedule_version);
+    assert_waiting(&machine, &requests)?;
+    armed_wake(&machine)?;
+    Ok(())
+}
+
+#[test]
+fn a_wake_with_both_routes_off_keeps_each_message() -> io::Result<()> {
+    let machine = machine()?;
+    let requests = [
+        Request::new("first"),
+        urgent("second"),
+        Request::new("third"),
+    ];
+    for request in &requests {
+        request.assert_reply(&machine, "kept")?;
+    }
+    let sent = messages(&machine)?;
+    assert_eq!(sent.len(), requests.len());
+
+    // The urgent message is due, so the pass uses the wake of `receive` and needs a new one.
+    assert_done(&machine.run(&WAKE, b"")?);
+    assert_eq!(messages(&machine)?, sent);
+    assert_waiting(&machine, &requests)?;
+    let wake = armed_wake(&machine)?;
+
+    // The new wake covers the same work, so a timer with an old version changes nothing.
+    assert_done(&machine.run(&[&WAKE[..], &["--version", "1"]].concat(), b"")?);
+    assert_eq!(messages(&machine)?, sent);
+    assert_waiting(&machine, &requests)?;
+    let kept = armed_wake(&machine)?;
+    assert_eq!(
+        (&kept["unit"], &kept["armed_for"]),
+        (&wake["unit"], &wake["armed_for"])
+    );
+    Ok(())
+}
+
+#[test]
+fn a_wake_before_the_time_of_its_timer_starts_a_new_one() -> io::Result<()> {
+    let machine = machine()?;
+    Request::new("text").assert_reply(&machine, "kept")?;
+    let used = armed_wake(&machine)?;
+
+    let version = ["--version", unit_version(&used)];
+    assert_done(&machine.run(&[&WAKE[..], &version].concat(), b"")?);
+    let next = armed_wake(&machine)?;
+    assert_ne!(next["unit"], used["unit"]);
+    assert_eq!(next["armed_for"], used["armed_for"]);
+    Ok(())
+}
+
+#[test]
+fn a_wake_for_an_unknown_recipient_fails_and_keeps_each_deadline() -> io::Result<()> {
+    let machine = machine()?;
+    // The urgent message is due, so a pass that continues changes the schedule.
+    for request in [Request::new("first"), urgent("second")] {
+        request.assert_reply(&machine, "kept")?;
+    }
+    let state = || -> io::Result<_> {
+        Ok((
+            stored(&machine, SCHEDULE)?,
+            messages(&machine)?,
+            machine.calls(SYSTEMD_RUN)?,
+            machine.calls(SYSTEMCTL)?,
+        ))
+    };
+    let before = state()?;
+    let staff = machine.staff_file();
+    fs::remove_file(&staff)?;
+    fs::write(&staff, r#"{ "schema": 2, "rows": [] }"#)?;
+
+    let output = machine.run(&WAKE, b"")?;
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        stderr.contains("the recipient cannot be read: no staff member has the address"),
+        "{stderr}"
+    );
+    assert_eq!(state()?, before);
+    Ok(())
+}

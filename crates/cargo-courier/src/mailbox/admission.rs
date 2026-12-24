@@ -10,6 +10,7 @@ use serde::Serialize;
 
 use super::Mailbox;
 use super::MailboxError;
+use super::arming;
 use super::capacity;
 use super::capacity::Admission;
 use super::index::Index;
@@ -167,7 +168,7 @@ pub(super) fn admit(
         budget,
     ) {
         Ok(unused) => {
-            retire(unused, timers, budget);
+            arming::retire(unused, timers, budget);
             Ok(Admitted::Stored {
                 due:  place.due,
                 wait: wait(request, place.due, now),
@@ -177,7 +178,7 @@ pub(super) fn admit(
             let withdrawn = withdraw(mailbox, &place, request.quiet.into(), budget);
             match (withdrawn, progress.publication) {
                 (Ok(Withdrawn::Removed), _) => {
-                    retire(progress.armed, timers, budget);
+                    arming::retire(progress.armed, timers, budget);
                     Err(refusal)
                 },
                 // The state is the state of a writer that stopped. The wake stays, because its pass
@@ -223,7 +224,9 @@ pub(super) fn reserve(
     }
     match earlier_writer(mailbox, &schedule, message.id, budget)? {
         EarlierWriter::Absent => {},
-        EarlierWriter::Stopped => schedule.release_reservation(message.id),
+        EarlierWriter::Stopped => {
+            schedule.release_reservation(message.id, &index, (*quiet).into());
+        },
         EarlierWriter::Published => {
             let terms = Terms {
                 settings,
@@ -363,7 +366,7 @@ pub(super) fn store(
     let id = place.entry.id;
     let reserved = place.schedule.version;
     let StoreProgress { armed, publication } = progress;
-    if !place.schedule.has_wake_for(reserved, place.due) {
+    if !place.schedule.has_wake_for(reserved, place.due, now) {
         *armed = Some(arm(
             mailbox,
             &place.schedule,
@@ -379,7 +382,7 @@ pub(super) fn store(
         let (mut schedule, mut index) = mailbox.read(&lock, budget)?;
         let version = schedule.version;
         schedule.require_generation(place.schedule.writer_generation)?;
-        if armed.is_none() && !schedule.has_wake_for(reserved, place.due) {
+        if armed.is_none() && !schedule.has_wake_for(reserved, place.due, now) {
             // A pass used the wake. The commit gives a version, and a timer name, to this writer.
             let schedule = schedule.commit(&lock, version, budget)?;
             drop(lock);
@@ -429,26 +432,11 @@ fn wake_for_notice(
     timers: &Timers,
     settings: &Settings,
     budget: &mut Budget,
-) -> Result<(), AdmitRefusal> {
-    if schedule.has_wake_for(schedule.version, now) {
+) -> Result<(), MailboxError> {
+    if schedule.has_wake_for(schedule.version, now, now) {
         return Ok(());
     }
-    let armed = arm(mailbox, schedule, now, timers, settings, budget)?;
-    let lock = mailbox.lock(budget)?;
-    let (mut schedule, _) = mailbox.read(&lock, budget)?;
-    let version = schedule.version;
-    let unused = schedule.keep_later_wake(armed);
-    schedule.commit(&lock, version, budget)?;
-    drop(lock);
-    retire(unused, timers, budget);
-    Ok(())
-}
-
-/// Stops a timer that has no use. A timer that stays starts one pass that finds no work.
-fn retire(wake: Option<ArmedWake>, timers: &Timers, budget: &Budget) {
-    if let Some(wake) = wake {
-        let _ = timers.retire(&wake.unit, &budget.deadline);
-    }
+    arming::start_wake(mailbox, schedule.version, now, timers, settings, budget)
 }
 
 /// Whether a message that did not enter left its reservation.
@@ -474,8 +462,7 @@ fn withdraw(
         return Ok(Withdrawn::Published);
     }
     let version = schedule.version;
-    schedule.release_reservation(id);
-    schedule.restore_delivery(&index, quiet);
+    schedule.release_reservation(id, &index, quiet);
     schedule.commit(&lock, version, budget)?;
     Ok(Withdrawn::Removed)
 }

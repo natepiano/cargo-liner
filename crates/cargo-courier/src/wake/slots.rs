@@ -1,10 +1,9 @@
 //! The limit on the deliveries that run at the same time, and the mailboxes that wait for a place.
 
-use std::fs::File;
-use std::fs::TryLockError;
 use std::io::Error as IoError;
 use std::path::Path;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -27,8 +26,8 @@ use crate::identity::MailboxId;
 use crate::identity::Priority;
 use crate::mailbox::durable;
 use crate::mailbox::durable::DurableError;
-use crate::mailbox::lock;
 use crate::mailbox::lock::LockError;
+use crate::mailbox::lock::LockedFile;
 use crate::mailbox::lock::MailboxLock;
 use crate::mailbox::record;
 use crate::mailbox::record::RecordError;
@@ -37,13 +36,6 @@ use crate::mailbox::record::RecordError;
 #[derive(Debug)]
 pub(crate) struct Slots {
     folder: PathBuf,
-}
-
-/// The place of one delivery. It is free again when this value or its process ends.
-#[derive(Debug)]
-#[must_use = "the slot is free when this value ends"]
-pub(crate) struct Slot {
-    file: File,
 }
 
 /// Why no slot was taken, or the waiting list was not changed.
@@ -83,8 +75,7 @@ struct WaitingEntry {
 
 impl Slots {
     /// Opens the slots of the state root.
-    #[expect(dead_code, reason = "first user: the `wake` command")]
-    fn open() -> Result<Self, SlotError> { Self::open_in(&constants::state_root()?) }
+    pub(crate) fn open() -> Result<Self, SlotError> { Self::open_in(&constants::state_root()?) }
 
     pub(crate) fn open_in(root: &Path) -> Result<Self, SlotError> {
         let folder = root.join(SLOTS_FOLDER);
@@ -92,21 +83,26 @@ impl Slots {
         Ok(Self { folder })
     }
 
-    /// Takes a free slot of `priority`, or gives `SlotError::Busy` at once.
-    pub(crate) fn take(&self, priority: Priority, settings: &Settings) -> Result<Slot, SlotError> {
+    /// Takes a free slot of `priority`, or gives `SlotError::Busy` at once. The slot is free again
+    /// when the locked file or its process ends.
+    pub(crate) fn take(
+        &self,
+        priority: Priority,
+        settings: &Settings,
+    ) -> Result<LockedFile, SlotError> {
         let (name, count) = match priority {
             Priority::Routine => (ROUTINE_SLOT, settings.slots.routine),
             Priority::Urgent => (URGENT_SLOT, settings.slots.urgent),
         };
         for number in 1..=count {
-            let path = self.folder.join(format!("{name}-{number}{SLOT_SUFFIX}"));
-            let locked = lock::open_lock_file(&path)
-                .map_err(TryLockError::Error)
-                .and_then(|file| file.try_lock().map(|()| file));
-            match locked {
-                Ok(file) => return Ok(Slot { file }),
-                Err(TryLockError::WouldBlock) => {},
-                Err(TryLockError::Error(source)) => return Err(SlotError::Io { path, source }),
+            let file = format!("{name}-{number}{SLOT_SUFFIX}");
+            match LockedFile::acquire(&self.folder, &file, Duration::ZERO) {
+                Ok(slot) => return Ok(slot),
+                Err(LockError::Busy) => {},
+                Err(LockError::Io(source)) => {
+                    let path = self.folder.join(file);
+                    return Err(SlotError::Io { path, source });
+                },
             }
         }
         Err(SlotError::Busy)
@@ -133,28 +129,43 @@ impl Slots {
         Ok(())
     }
 
+    /// Takes a mailbox that has a slot of `priority` out of the list.
+    pub(crate) fn remove_waiting(
+        &self,
+        mailbox: &MailboxId,
+        priority: Priority,
+        budget: &mut Budget,
+    ) -> Result<(), SlotError> {
+        self.take_waiting(
+            |entry| entry.mailbox == *mailbox && entry.priority == priority,
+            budget,
+        )
+        .map(drop)
+    }
+
     /// Takes the mailbox that waits longest for a slot of `priority` out of the list.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "first user: the `wake` command")
-    )]
     pub(crate) fn oldest_waiting(
         &self,
         priority: Priority,
         budget: &mut Budget,
     ) -> Result<Option<MailboxId>, SlotError> {
+        self.take_waiting(|entry| entry.priority == priority, budget)
+    }
+
+    /// Takes the first entry that `matches` finds out of the list.
+    fn take_waiting(
+        &self,
+        matches: impl FnMut(&WaitingEntry) -> bool,
+        budget: &mut Budget,
+    ) -> Result<Option<MailboxId>, SlotError> {
         let lock = self.lock(budget)?;
         let mut waiting = self.waiting(budget)?;
-        let Some(position) = waiting
-            .entries
-            .iter()
-            .position(|entry| entry.priority == priority)
-        else {
+        let Some(position) = waiting.entries.iter().position(matches) else {
             return Ok(None);
         };
-        let oldest = waiting.entries.remove(position);
+        let entry = waiting.entries.remove(position);
         self.store(&lock, &waiting)?;
-        Ok(Some(oldest.mailbox))
+        Ok(Some(entry.mailbox))
     }
 
     fn lock(&self, budget: &Budget) -> Result<MailboxLock, SlotError> {
@@ -169,7 +180,7 @@ impl Slots {
         let limits =
             record::list_limits(WAITING_ENTRIES, WAITING_ENTRY_BYTES, WAITING_ENTRY_VALUES);
         match record::read(&self.folder.join(WAITING_FILE), limits, budget) {
-            Err(RecordError::Missing | RecordError::Json(_)) => Ok(WaitingRecord::default()),
+            Err(error) if error.is_lost() => Ok(WaitingRecord::default()),
             waiting => Ok(waiting?),
         }
     }
@@ -181,13 +192,6 @@ impl Slots {
             &path,
             &serde_json::to_vec(waiting)?,
         )?)
-    }
-}
-
-impl Drop for Slot {
-    fn drop(&mut self) {
-        // A child process that starts now can have a copy of the file, and the unlock covers it.
-        let _ = self.file.unlock();
     }
 }
 
@@ -205,7 +209,10 @@ mod tests {
     use super::SlotError;
     use super::Slots;
     use super::WAITING_ENTRIES;
+    use super::WAITING_ENTRY_BYTES;
+    use super::WAITING_ENTRY_VALUES;
     use super::WAITING_FILE;
+    use super::record;
     use crate::budget::tests;
     use crate::config::Settings;
     use crate::identity::MailboxId;
@@ -283,6 +290,24 @@ mod tests {
         assert_eq!(
             slots.oldest_waiting(Priority::Routine, budget).unwrap(),
             None
+        );
+    }
+
+    #[test]
+    fn a_waiting_list_above_its_size_is_empty() {
+        let root = TempDir::new().unwrap();
+        let slots = Slots::open_in(root.path()).unwrap();
+        let budget = &mut tests::ample();
+        let limits =
+            record::list_limits(WAITING_ENTRIES, WAITING_ENTRY_BYTES, WAITING_ENTRY_VALUES);
+        let file = root.path().join(SLOTS_FOLDER).join(WAITING_FILE);
+        fs::write(file, " ".repeat(limits.bytes + 1)).unwrap();
+        slots
+            .add_waiting(&mailbox(1), Priority::Routine, budget)
+            .unwrap();
+        assert_eq!(
+            slots.oldest_waiting(Priority::Routine, budget).unwrap(),
+            Some(mailbox(1))
         );
     }
 }

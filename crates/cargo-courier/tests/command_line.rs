@@ -29,6 +29,7 @@ fn a_command_that_is_not_built_is_refused() -> io::Result<()> {
         "status",
         "receive",
         "staff-index",
+        "wake",
         "hook-check",
         "listen",
     ];

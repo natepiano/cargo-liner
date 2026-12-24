@@ -1,6 +1,7 @@
 //! The identity and the state of a process.
 
 mod constants;
+mod error;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "macos")]
@@ -15,18 +16,17 @@ mod tests;
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
-use std::io::Error;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 
 use serde::Deserialize;
 use serde::Serialize;
 
+pub(crate) use self::error::ProcessError;
 #[cfg(target_os = "linux")]
 use self::linux as platform;
 #[cfg(target_os = "macos")]
 use self::macos as platform;
-use crate::bounded::ReadError;
 use crate::budget::Budget;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,22 +56,6 @@ pub(crate) enum Liveness {
     Replaced,
 }
 
-/// Why no fact about a process is known.
-#[derive(Debug, thiserror::Error)]
-pub(crate) enum ProcessError {
-    #[error("process {0} does not run")]
-    Gone(Pid),
-    #[error("the record of process {pid} is not readable")]
-    Unreadable { pid: Pid, source: Error },
-    #[error("the record of process {0} has an unknown form")]
-    Malformed(Pid),
-    /// The budget is used up. This says nothing about the process.
-    #[error("the budget does not permit the read of process {pid}")]
-    Budget { pid: Pid, source: ReadError },
-    #[error("the process at the other end of the socket is not known")]
-    Peer(#[source] Error),
-}
-
 /// The part of the system record of a process that both platforms have.
 struct ProcessRecord {
     start:  ProcessStart,
@@ -86,6 +70,7 @@ pub(crate) fn parent(pid: Pid, budget: &mut Budget) -> Result<Pid, ProcessError>
     platform::record(pid, budget).map(|record| record.parent)
 }
 
+/// On Linux, `ProcessError::Gone` can also mean that only the first thread of the process ended.
 pub(crate) fn executable(pid: Pid) -> Result<PathBuf, ProcessError> { platform::executable(pid) }
 
 /// The process that connected the other end of `socket`.
@@ -94,6 +79,9 @@ pub(crate) fn peer(socket: &UnixStream) -> Result<Pid, ProcessError> {
 }
 
 /// Gives `ProcessError::Budget` when the budget does not permit the read.
+///
+/// Only processes of the current user are recorded, so `ProcessError::OtherUser` means that another
+/// process has the `Pid` now.
 pub(crate) fn liveness(
     pid: Pid,
     start: &ProcessStart,
@@ -101,7 +89,7 @@ pub(crate) fn liveness(
 ) -> Result<Liveness, ProcessError> {
     match process_start(pid, budget) {
         Ok(found) if found == *start => Ok(Liveness::Alive),
-        Ok(_) => Ok(Liveness::Replaced),
+        Ok(_) | Err(ProcessError::OtherUser(_)) => Ok(Liveness::Replaced),
         Err(ProcessError::Gone(_)) => Ok(Liveness::Gone),
         Err(error @ ProcessError::Budget { .. }) => Err(error),
         Err(_) => Ok(Liveness::Alive),

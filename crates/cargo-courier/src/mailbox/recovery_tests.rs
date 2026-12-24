@@ -2,15 +2,17 @@
 
 use std::fs;
 use std::path::Path;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use serde_json::Value;
 use serde_json::json;
 
 use super::MailboxError;
+use super::claim::ClaimError;
+use super::claim::NextAttempt;
 use super::claim::StoredClaim;
 use super::constants::DELIVERY_FOLDER;
-use super::constants::INDEX_FILE;
 use super::constants::PENDING_FOLDER;
 use super::constants::SCHEDULE_FILE;
 use super::delivery::Delivered;
@@ -50,6 +52,41 @@ fn change_file(path: &Path, change: impl FnOnce(&mut Value)) {
     let mut value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
     change(&mut value);
     fs::write(path, value.to_string()).unwrap();
+}
+
+/// The file of the one claim.
+fn claim_file(scene: &Scene) -> PathBuf {
+    let folder = scene.mailbox.folder.join(DELIVERY_FOLDER);
+    folder.join(format!("{}.json", scene.delivery()))
+}
+
+/// Gives a claim a state that has no submission.
+fn set_state(claim: &mut Value, state: &str) {
+    claim["state"] = json!(state);
+    claim["checks_done"] = json!(0);
+    for field in ["text_checksum", "route", "submitted_at", "remaining"] {
+        claim[field] = Value::Null;
+    }
+}
+
+/// Makes the last commit of `change` stop between the index and the schedule.
+fn stop_before_schedule(scene: &Scene, change: impl FnOnce()) {
+    let path = scene.mailbox.folder.join(SCHEDULE_FILE);
+    let before = fs::read(&path).unwrap();
+    change();
+    fs::write(path, before).unwrap();
+}
+
+/// Completes the one delivery and leaves its claim, as a process does that stops before the last
+/// step.
+fn complete_and_keep_claim(scene: &Scene, now: Timestamp) {
+    let path = claim_file(scene);
+    let before = fs::read(&path).unwrap();
+    let transport = ScriptedTransport::with(&[], &[ReceiptCheck::Confirmed]);
+    let checked = scene.check(&transport, scene.delivery(), now).unwrap();
+    assert!(matches!(checked, Delivered::Confirmed), "{checked:?}");
+    fs::write(&path, before).unwrap();
+    change_file(&path, |claim| set_state(claim, "confirmed"));
 }
 
 /// Makes each reservation and each claim the work of a process that stopped.
@@ -131,9 +168,8 @@ fn stop_at_each_flush(submits: &[SubmitResult]) -> u32 {
         scene.add(&message, delivery_tests::arrival());
         let selection = delivery_tests::select(&[&message]);
         let mut delivered = scene.deliver(&transport, &selection, due).unwrap();
-        while let Delivered::Rejected {
-            retry_at: Some(retry_at),
-        } = delivered
+        while matches!(delivered, Delivered::Rejected)
+            && let NextAttempt::At(retry_at) = scene.next_attempt()
         {
             delivered = scene.retry(&transport, scene.delivery(), retry_at).unwrap();
         }
@@ -214,10 +250,8 @@ fn a_submission_of_a_stopped_process_is_only_checked() {
     let fixture = Fixture::new();
     let (scene, _) = stopped(&fixture, &[]);
     let due = delivery_tests::due();
-    let claim = scene.mailbox.folder.join(DELIVERY_FOLDER);
-    let claim = claim.join(format!("{}.json", scene.delivery()));
     // The process stopped before its first check, and the schedule has no deadline.
-    change_file(&claim, |claim| claim["checks_done"] = json!(0));
+    change_file(&claim_file(&scene), |claim| claim["checks_done"] = json!(0));
     change_file(&scene.mailbox.folder.join(SCHEDULE_FILE), |schedule| {
         schedule["deadlines"]["receipt_check"] = Value::Null;
     });
@@ -251,15 +285,7 @@ fn mail_of_a_stop_before_its_submission_keeps_its_due_time() {
     assert_eq!(scene.state().0.deadlines.delivery, Some(due.plus(QUIET)));
     stop_writers(&scene);
     // The process stopped between the schedule and the claim of its submission.
-    let claim = scene.mailbox.folder.join(DELIVERY_FOLDER);
-    let claim = claim.join(format!("{}.json", scene.delivery()));
-    change_file(&claim, |claim| {
-        claim["state"] = json!("prepared");
-        claim["checks_done"] = json!(0);
-        for field in ["text_checksum", "route", "submitted_at", "remaining"] {
-            claim[field] = Value::Null;
-        }
-    });
+    change_file(&claim_file(&scene), |claim| set_state(claim, "prepared"));
     assert_eq!(recover(&scene, due, 8).unwrap(), RecoveryStep::Clean);
     assert_eq!(scene.claims(), []);
     assert_eq!(scene.state().0.deadlines.delivery, Some(due));
@@ -270,9 +296,7 @@ fn a_retry_of_a_stopped_process_keeps_its_attempt_count() {
     let fixture = Fixture::new();
     let refused = SubmitResult::Rejected(RejectionReason::Refused);
     let (scene, _) = stopped(&fixture, &[refused]);
-    let claim = scene.mailbox.folder.join(DELIVERY_FOLDER);
-    let claim = claim.join(format!("{}.json", scene.delivery()));
-    change_file(&claim, |claim| {
+    change_file(&claim_file(&scene), |claim| {
         claim["state"] = json!("prepared");
         claim["attempt"] = json!(2);
         claim["retry_at"] = Value::Null;
@@ -283,7 +307,10 @@ fn a_retry_of_a_stopped_process_keeps_its_attempt_count() {
     let [StoredClaim::Rejected(claim)] = &claims[..] else {
         panic!("{claims:?}");
     };
-    assert_eq!((claim.facts.attempt.get(), claim.retry_at), (1, Some(now)));
+    assert_eq!(
+        (claim.facts.attempt.get(), claim.next_attempt),
+        (1, NextAttempt::At(now))
+    );
     assert_eq!(scene.state().0.deadlines.retry, Some(now));
 }
 
@@ -293,8 +320,7 @@ fn a_last_rejection_without_its_receipts_gets_them() {
     let refused = SubmitResult::Rejected(RejectionReason::Refused);
     let (scene, message) = stopped(&fixture, &[refused]);
     let delivery = scene.delivery();
-    let claim = scene.mailbox.folder.join(DELIVERY_FOLDER);
-    change_file(&claim.join(format!("{delivery}.json")), |claim| {
+    change_file(&claim_file(&scene), |claim| {
         claim["retry_at"] = Value::Null;
     });
     let due = delivery_tests::due();
@@ -344,9 +370,7 @@ fn an_index_older_than_the_schedule_is_not_repaired() {
     let fixture = Fixture::new();
     let scene = Scene::open(fixture.root());
     scene.add(&fixture::message("body"), delivery_tests::arrival());
-    change_file(&scene.mailbox.folder.join(INDEX_FILE), |index| {
-        index["version"] = json!(1);
-    });
+    scene.make_index_older();
     let refused = recover(&scene, delivery_tests::due(), 8);
     assert!(
         matches!(refused, Err(MailboxError::Inconsistent { index: 1, .. })),
@@ -370,4 +394,119 @@ fn a_damaged_mail_count_is_right_after_a_repair() {
     let (schedule, index) = scene.state();
     assert_eq!(schedule.counts.routine, expected);
     assert!(index.oldest_unclaimed(Priority::Routine).is_some());
+}
+
+#[test]
+fn a_first_attempt_keeps_its_deadline_while_urgent_mail_goes() {
+    let fixture = Fixture::new();
+    let scene = Scene::open(fixture.root());
+    let due = delivery_tests::due();
+    let routine = scene.add_new("routine", delivery_tests::arrival());
+    scene.claim(&routine, due);
+    let urgent = scene.add_urgent("urgent", due);
+    let transport = ScriptedTransport::with(&[], &[ReceiptCheck::Confirmed]);
+    let selection = delivery_tests::select(&[&urgent]);
+    scene.deliver(&transport, &selection, due).unwrap();
+    let end = due.plus(scene.settings.delivery.timeout);
+    assert_eq!(scene.state().0.earliest_deadline(), Some(end));
+
+    // The owner runs, so its claim continues.
+    assert_eq!(recover(&scene, end, 8).unwrap(), RecoveryStep::Clean);
+    assert!(matches!(scene.claims()[..], [StoredClaim::Prepared(_)]));
+
+    stop_writers(&scene);
+    assert_eq!(recover(&scene, end, 8).unwrap(), RecoveryStep::Clean);
+    assert_eq!(scene.claims(), []);
+    let (schedule, index) = scene.state();
+    assert_eq!(index.entries[0].state, EntryState::Pending);
+    assert_eq!(schedule.deadlines.delivery, Some(due));
+}
+
+#[test]
+fn receipts_without_their_schedule_get_their_end() {
+    let fixture = Fixture::new();
+    let (scene, message) = stopped(&fixture, &[]);
+    let now = delivery_tests::after(30);
+    stop_before_schedule(&scene, || complete_and_keep_claim(&scene, now));
+    assert_eq!(recover(&scene, now, 8).unwrap(), RecoveryStep::Clean);
+    scene.assert_delivered(&[message.id]);
+    let expires = now.plus(scene.settings.receipts.keep);
+    assert_eq!(scene.state().0.deadlines.cleanup, Some(expires));
+}
+
+#[test]
+fn the_receipts_of_a_claim_count_one_time() {
+    let fixture = Fixture::new();
+    let (scene, _) = stopped(&fixture, &[]);
+    let now = delivery_tests::after(30);
+    complete_and_keep_claim(&scene, now);
+    assert_eq!(scene.state().0.counts.receipts.entries, 1);
+    // An admission stops before the claim has its repair.
+    stop_before_schedule(&scene, || {
+        scene.add_new("other", now);
+    });
+    assert_eq!(recover(&scene, now, 8).unwrap(), RecoveryStep::Clean);
+    assert_eq!(scene.state().0.counts.receipts.entries, 1);
+}
+
+/// A claim file that is not JSON, and one above its size.
+fn damaged_contents() -> [String; 2] { ["{".to_owned(), " ".repeat(1_024 * 1_024)] }
+
+#[test]
+fn a_damaged_claim_stops_no_repair_and_no_delivery() {
+    for content in damaged_contents() {
+        let fixture = Fixture::new();
+        let (scene, _) = stopped(&fixture, &[]);
+        let due = delivery_tests::due();
+        let (delivery, path) = (scene.delivery(), claim_file(&scene));
+        fs::write(&path, &content).unwrap();
+        let later = scene.add_new("later", due);
+        for _ in 0..2 {
+            assert_eq!(recover(&scene, due, 8).unwrap(), RecoveryStep::Clean);
+        }
+        let transport = ScriptedTransport::with(&[], &[ReceiptCheck::Confirmed]);
+        let selection = delivery_tests::select(&[&later]);
+        scene
+            .deliver(&transport, &selection, due.plus(QUIET))
+            .unwrap();
+        assert_eq!(scene.receipt(later.id), Some(ReceiptResult::Confirmed));
+
+        let (schedule, index) = scene.state();
+        assert_eq!(index.entries.len(), 1);
+        assert_eq!(index.entries[0].state, EntryState::Claimed(delivery));
+        assert_eq!(schedule.notices.len(), 1);
+        assert!(schedule.has_notice(NoticeCondition::Uncertain { delivery }));
+        assert_eq!(scene.files(DELIVERY_FOLDER), 1);
+        assert_eq!(fs::read_to_string(path).unwrap(), content);
+    }
+}
+
+#[test]
+fn a_delivery_beside_a_damaged_claim_adds_one_claim_at_most() {
+    for content in damaged_contents() {
+        let fixture = Fixture::new();
+        let (scene, _) = stopped(&fixture, &[]);
+        let due = delivery_tests::due();
+        fs::write(claim_file(&scene), &content).unwrap();
+        let later = scene.add_new("later", due);
+        let transport = ScriptedTransport::new();
+        let selection = delivery_tests::select(&[&later]);
+        let results = [0, 1].map(|_| scene.deliver(&transport, &selection, due.plus(QUIET)));
+        assert_eq!(scene.files(DELIVERY_FOLDER), 2, "{results:?}");
+        assert_eq!(transport.count(), 1);
+    }
+}
+
+#[test]
+fn a_claim_that_the_system_cannot_read_is_an_error() {
+    let fixture = Fixture::new();
+    let (scene, _) = stopped(&fixture, &[]);
+    let path = claim_file(&scene);
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    let refused = recover(&scene, delivery_tests::due(), 8);
+    assert!(
+        matches!(refused, Err(MailboxError::Claim(ClaimError::Record(..)))),
+        "{refused:?}"
+    );
 }
