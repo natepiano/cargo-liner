@@ -18,11 +18,15 @@ workspace = true
 anyhow     = { workspace = true }
 chrono     = { workspace = true }
 jiff       = { workspace = true }
-rustix     = { workspace = true, features = ["system"] }
+rustix     = { workspace = true, features = ["fs", "net", "process", "system"] }
 serde      = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 thiserror  = { workspace = true }
 uuid       = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libproc = { workspace = true }
+nix     = { workspace = true, features = ["socket"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }

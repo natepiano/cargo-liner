@@ -89,7 +89,7 @@ pub(crate) fn select_owned_reservation(
         .copied()
         .or_else(|| {
             store
-                .owned_by_unit_keys(&harness_session_id)
+                .owned_under_other_names(&harness_session_id)
                 .remove(&reservation_id)
         });
     let local_check = if owned_run.is_none() && matches!(verb, CommandVerb::Check) {

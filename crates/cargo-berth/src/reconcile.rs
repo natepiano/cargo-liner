@@ -6347,7 +6347,7 @@ fn merged_run_head<'head>(
             reservations.require_complete_history();
             return None;
         };
-        reservation::phase_boundary::first_checkpoint_tip(
+        reservation::phase_boundary::first_checkpoint(
             context.repository,
             reservations,
             reservation,
@@ -6357,6 +6357,7 @@ fn merged_run_head<'head>(
             coordination_events,
         )
         .ok()?
+        .tip
     } else {
         key.head.clone()
     };

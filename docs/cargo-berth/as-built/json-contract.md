@@ -1069,6 +1069,7 @@ If the folder no longer exists, the hook uses the last known protection because 
 
 When a session selects a reservation in another worktree, drift checks for an active local claim by the same session key.
 Without one, it checks for an active local claim by another key with the same unit part, for example the key of one phase.
+A claim that the same Claude Code session made under any other name counts too, for example `<unit>.<date>.<time>` (List 6158).
 Exactly one such claim lets drift use that reservation without changing the session selection. Otherwise, the command returns `session_worktree_mismatch` with exit code 5.
 After a completed Bash call, this refusal reads the Git status of the current folder and fills `foreign_held_files`.
 Its message then ends with one line: `No active claim in <folder> covers these changed files: "a.rs", "b.rs".`

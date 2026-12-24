@@ -655,6 +655,9 @@ For drift selection, the engine reads the index again only when the session sele
 It reads `owned_reservations` from `session-identities.json` for the same session key.
 If that key claimed exactly one active reservation in the current worktree, drift uses its reservation ID and run ID.
 If that key claimed no active reservation there, drift reads the claims of each other key with the same `unit_part`, for example `<unit>.phase-<label>` or `<unit>.<date>.<time>`. Exactly one active reservation of these keys in the current worktree gives the same result.
+A plain session ID and the name of a unit have different unit parts. Drift thus also reads `renamed_claims` from the index: the active reservations that each Claude Code session claimed under another name (List 6158). The index takes them from the `CLAUDE_CODE_SESSION_ID` input of each claim record.
+An index that an older program wrote has no `renamed_claims`. A claim that it already holds counts only after the next complete replay of the index, for example after a journal compaction.
+Two active claims under other names in the current worktree prove nothing, because drift cannot know which phase changed a file. The mismatch then stays.
 A `--reservation <id>` of `board`, `check`, `claim` or `drift` also accepts an active reservation that such a key claimed, although the session selects a reservation in another worktree.
 `check --reservation <id>` also selects an active reservation of the current worktree that a different session claimed, when the caller has no run identity or selects a reservation in another worktree. The other reservation stays active.
 The initial check and the check under the ledger lock use this same identity.
