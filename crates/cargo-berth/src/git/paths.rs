@@ -1257,6 +1257,7 @@ pub(crate) fn files_without_commits_since(
         GIT_NUL_TERMINATED_ARG,
         GIT_NO_RENAMES_ARG,
         GIT_ROOT_ARG,
+        "--no-follow",
         "--no-show-signature",
     ]
     .map(str::to_owned)

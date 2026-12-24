@@ -158,7 +158,9 @@ pub(super) const GIT_NAME_STATUS_ARG: &str = "--name-status";
 /// Keep each commit that touches a path, also when a merge gives the path the same content again.
 pub(super) const GIT_FULL_HISTORY_ARG: &str = "--full-history";
 /// Compare a merge commit with each of its parents.
-pub(super) const GIT_MERGE_DIFF_PER_PARENT_ARG: &str = "-m";
+///
+/// The short form `-m` takes its format from `log.diffMerges`, which can hide a merge.
+pub(super) const GIT_MERGE_DIFF_PER_PARENT_ARG: &str = "--diff-merges=separate";
 /// Print the complete reference name from `for-each-ref`.
 pub(super) const GIT_FULL_REF_FORMAT_ARG: &str = "--format=%(refname)";
 /// Supply an explicit merge base to `merge-tree`.

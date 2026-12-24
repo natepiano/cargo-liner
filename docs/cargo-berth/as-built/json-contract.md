@@ -1063,8 +1063,10 @@ A `changed` entry lists its `effects[]`. The effect `{ "kind": "narrowed",
 "removed_scopes": [...] }` names files that drift added before and that hold no
 work now, so they left the reservation. It is no blocking result. With only this
 effect, the envelope has `status = "clear"` and `exit_code = 0`, and
-`message` names the files. The field is additive, so the output contract
-version did not change.
+`message` names the files. `narrowed` is a new `kind` in the union of the
+effects, not a new field. The output contract version did not change, so a
+reader must accept a `kind` that it does not know. In this repository, only
+`cargo-berth` reads the effects.
 
 `payload.data.scope_acquisition` reports whether the invocation may still take
 or widen reservation scopes in the worktree it ran in. It is

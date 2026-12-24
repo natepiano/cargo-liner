@@ -118,7 +118,8 @@ fn files_without_work(
         return Ok(Vec::new());
     }
     let ClaimHeadSnapshot::Branch {
-        full_ref: branch, ..
+        full_ref: branch,
+        head: claim_head,
     } = reservation.head_snapshot()
     else {
         return Ok(Vec::new());
@@ -143,13 +144,15 @@ fn files_without_work(
     if !unchanged.is_empty() {
         unchanged = git::files_that_status_can_show(repository_root, unchanged)?;
     }
-    if !unchanged.is_empty() {
-        unchanged = git::files_without_commits_since(
-            repository_root,
-            reservation.phase_start_head().as_ref(),
-            branch,
-            unchanged,
-        )?;
+    // A rewrite of the branch can move the start of the work past commits of the reservation. The
+    // commit of the claim never moves, so a moved start needs a second comparison.
+    let phase_start = reservation.phase_start_head().as_ref();
+    let claim_head = Some(claim_head.as_ref()).filter(|claim_head| *claim_head != phase_start);
+    for start in std::iter::once(phase_start).chain(claim_head) {
+        if !unchanged.is_empty() {
+            unchanged =
+                git::files_without_commits_since(repository_root, start, branch, unchanged)?;
+        }
     }
     Ok(candidates
         .into_iter()

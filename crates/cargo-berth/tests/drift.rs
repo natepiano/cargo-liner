@@ -2945,6 +2945,92 @@ fn a_file_that_a_check_names_by_hand_stays() {
     }
 }
 
+/// Name `design.md` with a check in `session`, restore the file, and run a full check.
+///
+/// The file must get one record in the reservation that holds it, and the session must keep its
+/// selection. Return the answer of the check.
+fn assert_a_check_declares_the_held_file(
+    work: &DriftAddedFiles,
+    session: &str,
+) -> serde_json::Value {
+    let root = work.root();
+    let selection = || {
+        serde_json::from_slice::<serde_json::Value>(
+            &fs::read(root.join(SESSION_MAPPING_PATH)).expect("the session index should read"),
+        )
+        .expect("the session index should decode")["identities"][session]["reservation_id"]
+            .clone()
+    };
+    let check = || {
+        let checked = berth_command(BERTH_EXECUTABLE)
+            .args(["check", "file:design.md", "--json"])
+            .current_dir(root)
+            .env_remove(RUN_ENVIRONMENT)
+            .env(SESSION_ENVIRONMENT, session)
+            .output()
+            .expect("the check should run");
+        assert!(checked.status.success(), "{checked:?}");
+        json_output(&checked)["payload"]["data"]["acquisition"].clone()
+    };
+    let declarations = || {
+        journal_events(root)
+            .iter()
+            .filter(|event| event["op"] == "widen" && event["cause"]["kind"] == "explicit")
+            .map(|event| {
+                (
+                    event["reservation_id"].clone(),
+                    event["added_scopes"][0]["path"].clone(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let selected = selection();
+
+    let acquisition = check();
+
+    let recorded = [(
+        serde_json::json!(work.reservation_id),
+        serde_json::json!("design.md"),
+    )];
+    assert_eq!(declarations(), recorded);
+    assert_eq!(selection(), selected);
+    assert_eq!(acquisition["kind"], "already_held");
+    assert_eq!(check(), acquisition);
+    assert_eq!(declarations(), recorded);
+    work.restore("design.md");
+    work.full_drift();
+    assert_eq!(work.removals(), Vec::<Vec<String>>::new());
+    acquisition
+}
+
+#[test]
+fn a_check_declares_a_file_that_another_reservation_of_the_run_holds() {
+    let work = DriftAddedFiles::new(&["design.md"]);
+    let selected = claim_with_session(work.root(), "file:second.txt", FIRST_RUN, "second");
+
+    let acquisition = assert_a_check_declares_the_held_file(&work, "second");
+
+    assert_eq!(acquisition["reservation_id"], selected);
+    assert_eq!(
+        acquisition["session_mapping_publication"]["status"],
+        "published"
+    );
+}
+
+#[test]
+fn a_check_of_an_unmapped_session_declares_the_held_file() {
+    let work = DriftAddedFiles::new(&["design.md"]);
+    claim_with_session(work.root(), "file:second.txt", FIRST_RUN, "other");
+
+    let acquisition = assert_a_check_declares_the_held_file(&work, "fresh");
+
+    assert_eq!(acquisition["reservation_id"], work.reservation_id);
+    assert_eq!(
+        acquisition["session_mapping_publication"]["status"],
+        "left_unmapped"
+    );
+}
+
 /// The edit hook adds a file before the edit. When no edit follows, a full check removes the file.
 #[test]
 fn a_file_that_the_edit_hook_added_without_an_edit_leaves() {
@@ -3056,6 +3142,90 @@ fn one_check_removes_the_files_of_two_reservations_in_the_worktree() {
         serde_json::json!("design.md")
     )));
     assert!(removed.contains(&(serde_json::json!(second), serde_json::json!("loose.txt"))));
+}
+
+/// Assert that a rewrite of the branch moved the start of the work.
+fn assert_start_moved(work: &DriftAddedFiles) {
+    assert!(
+        journal_events(work.root())
+            .iter()
+            .any(|event| event["op"] == "resnapshot"
+                && event["reservation_id"] == work.reservation_id),
+    );
+}
+
+#[test]
+fn a_file_with_work_in_an_amended_start_commit_stays() {
+    let work = DriftAddedFiles::new(&["design.md"]);
+    git(
+        work.root(),
+        &["commit", "--quiet", "--all", "--amend", "--no-edit"],
+    );
+    assert_start_moved(&work);
+
+    work.full_drift();
+
+    assert_eq!(work.removals(), Vec::<Vec<String>>::new());
+}
+
+#[test]
+fn a_file_with_a_commit_that_a_reset_keeps_stays() {
+    let work = DriftAddedFiles::new(&["design.md"]);
+    let root = work.root();
+    git(root, &["commit", "--quiet", "--all", "-m", "first"]);
+    fs::write(root.join("claimed.txt"), "work\n").expect("claimed file should write");
+    git(root, &["add", "claimed.txt"]);
+    git(root, &["commit", "--quiet", "-m", "second"]);
+    git(root, &["reset", "--quiet", "--hard", "HEAD~1"]);
+    assert_start_moved(&work);
+
+    work.full_drift();
+
+    assert_eq!(work.removals(), Vec::<Vec<String>>::new());
+}
+
+/// A rebase moves the start. Only the file with a commit of the reservation stays.
+#[test]
+fn a_rebase_keeps_only_the_files_with_commits() {
+    let work = DriftAddedFiles::new(&["design.md", "other.md"]);
+    let root = work.root();
+    work.restore("other.md");
+    git(root, &["commit", "--quiet", "--all", "-m", "work"]);
+    git(root, &["switch", "--quiet", "--create", "base", "HEAD~1"]);
+    commit_path_without_hooks(root, "base.txt", "base\n");
+    git(root, &["switch", "--quiet", "main"]);
+    git(root, &["rebase", "--quiet", "base"]);
+    assert_start_moved(&work);
+
+    work.full_drift();
+
+    assert_eq!(work.removals(), [["other.md"]]);
+}
+
+/// One merge commit changes the file and the next one changes it back. No other commit touches it,
+/// and the user settings hide the changes of a merge.
+#[test]
+fn a_file_that_only_merge_commits_change_stays_with_hidden_merge_changes() {
+    let work = DriftAddedFiles::new(&["design.md"]);
+    let root = work.root();
+    git(root, &["config", "log.diffMerges", "off"]);
+    git(root, &["config", "log.follow", "true"]);
+    work.restore("design.md");
+    let merge_without_commit = |side: &str| {
+        git(root, &["switch", "--quiet", "--create", side]);
+        commit_path_without_hooks(root, &format!("{side}.txt"), "side\n");
+        git(root, &["switch", "--quiet", "main"]);
+        GIT.run_without_hooks(root, ["merge", "--quiet", "--no-ff", "--no-commit", side]);
+    };
+    merge_without_commit("first-side");
+    commit_path_without_hooks(root, "design.md", "merge work\n");
+    merge_without_commit("second-side");
+    git(root, &["checkout", "--quiet", "HEAD~1", "--", "design.md"]);
+    GIT.run_without_hooks(root, ["commit", "--quiet", "-m", "second merge"]);
+
+    work.full_drift();
+
+    assert_eq!(work.removals(), Vec::<Vec<String>>::new());
 }
 
 /// A merged commit that changes the file is a commit on the branch of the claim. The file stays.
