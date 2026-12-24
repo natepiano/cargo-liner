@@ -43,9 +43,10 @@ Otherwise, it starts `git merge-tree` or uses an existing merge process for that
 `git merge-tree` takes 0.8 to 2.7 s in a large repository. Its answer for two commits stays the same until a commit or a setting changes.
 `SavedMerges` (`git/saved_merge.rs`) therefore keeps the paths of each successful merge in `merge-answers.json` in the ledger directory.
 `RepositorySnapshot::unmerged_branch_paths` reads it, so the recorded surface of a holder and the comparison of two worktrees both use it.
+`RepositorySnapshot::hand_merged_paths` also reads it. `drift` asks this for each merge commit that it judges, also in the call of the post-commit hook.
 The file has only the committed part. Each caller adds the changed files of the worktree after it, as before.
 
-The key of an answer is the two commits, in order, and `MergeSettings`, a digest of these inputs:
+The key of an answer is `MergeComparison` (the two merged commits, in order, and the commit that the result is compared with) and `MergeSettings`, a digest of these inputs:
 
 - the arguments of the merge call (`MergeTreeMessages::arguments`, which the call also uses) and `ANSWER_VERSION`, so a later version of cargo-berth that asks or reads differently does not use an old answer;
 - the resolved path, size, inode and modification time of the Git program, in place of the Git version, because a version query starts a process;
@@ -61,13 +62,19 @@ The merge has no merge base argument, so the key has none. The two commits decid
 The normal merge runs, and its answer is not saved, when an input has no cheap and certain value:
 
 - the repository needs Git for its reads (`read::open` gives `GitRequired`), is shallow or has grafts;
-- the configuration has a merge driver, `core.attributesFile` or `attr.tree`;
-- the environment has `GIT_ATTR_SOURCE` or `GIT_ATTR_NOSYSTEM`;
+- the configuration has a merge driver, `core.attributesFile`, `attr.tree` or `merge.renormalize = true`, which starts filter programs;
+- the environment has `GIT_ATTR_SOURCE`, `GIT_ATTR_NOSYSTEM` or `GIT_GRAFT_FILE`;
 - the index has a submodule or a sparse folder;
+- the Git program is a script (`#!`), which can start any Git;
 - the program is `/usr/bin/git` on macOS, which starts the Git of the selected developer tools;
 - an attribute file is not readable, or a setting changed during the merge.
 
 One input is not in the key: an untracked `.gitattributes` in a folder that the index does not have.
+A search for it must read each folder of the worktree in each command, so this case stays a known limit.
+
+A `git merge-tree --stdin` process reads its settings one time, when it starts.
+All merges in a checkout come through `SavedMerges::paths`, so the settings of the key are read before the process starts.
+The last step reads them again and saves no answer after a change.
 
 A missing, unreadable or damaged file gives no answers, and the next merge replaces it. A failed merge saves nothing.
 A command writes the file one time, when it ends its observations (`Drop` of `SavedMerges`).
@@ -75,8 +82,8 @@ It reads the file again, adds its answers, writes a new file and renames it (`le
 No writer waits for a lock or for a disk sync, and no reader sees a mixed file. A failed write has no effect on the check.
 When two commands write at one moment, the answers of one of them can be absent. The next check that needs them merges again.
 
-The file keeps at most 512 answers and 1 MiB. Its order is the use order of the trunks, the commits that receive the merges.
-A writer moves the answers of each trunk that it used to the end, and the answers at the start leave first.
+The file keeps at most 512 answers and 1 MiB. One answer above 1 MiB is not saved and removes no other answer. Its order is the use order of the compared commits: the commit that receives the merge, or the merge commit.
+A writer moves the answers of each compared commit that it used to the end, and the answers at the start leave first.
 A complete check uses the present target, so the answers for that target stay, and the answers for an old target leave.
 512 is about 110 reservations against the present target, the same number against the target before it, and room for the comparisons between worktrees.
 1 MiB is about 40 paths for each answer.

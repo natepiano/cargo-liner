@@ -2864,7 +2864,9 @@ mod tests {
     use super::LedgerTransactionError;
     use super::LedgerTransactionOutcome;
     use super::MAXIMUM_JOURNAL_RECORD_BYTES;
+    use super::PROJECTION_READ_ATTEMPTS;
     use super::PreparedOperationSessionChange;
+    use super::REPLACED_JOURNAL_READ_ATTEMPTS;
     use super::ReplayAfterAppend;
     use super::RetainedPreparation;
     use super::TransactionValidation;
@@ -4075,7 +4077,7 @@ mod tests {
             attempts += 1;
             Err(LedgerError::JournalReplaced("/journal".into()))
         });
-        assert_eq!(attempts, super::REPLACED_JOURNAL_READ_ATTEMPTS);
+        assert_eq!(attempts, REPLACED_JOURNAL_READ_ATTEMPTS);
         assert!(matches!(result, Err(LedgerError::JournalReplaced(_))));
     }
 
@@ -4088,7 +4090,7 @@ mod tests {
                 "/projection".into(),
             )))
         });
-        assert_eq!(attempts, super::PROJECTION_READ_ATTEMPTS);
+        assert_eq!(attempts, PROJECTION_READ_ATTEMPTS);
         assert!(matches!(
             result,
             Err(LedgerError::Projection(ProjectionError::CacheAhead(_)))
