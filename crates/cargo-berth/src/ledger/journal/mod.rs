@@ -189,6 +189,21 @@ impl JournalEvent {
         }
     }
 
+    /// Return the Claude Code session whose command appended this event.
+    ///
+    /// It can differ from [`Self::harness_session`]: `HARNESS_SESSION_ENVIRONMENT` names the
+    /// work of one phase, and one session can claim under several of these names.
+    pub(crate) fn claude_code_session(&self) -> Option<HarnessSessionId> {
+        match &self.identity_inputs {
+            JournalMutationIdentityInputs::Recorded {
+                claude_code_session_id:
+                    ClaudeCodeSessionAtMutation::Recorded(EnvironmentValueAtMutation::Utf8 { value }),
+                ..
+            } => value.parse().ok(),
+            _ => None,
+        }
+    }
+
     /// Return when this journal fact was recorded.
     pub(crate) const fn recorded_at(&self) -> &RecordedAt { &self.at }
 

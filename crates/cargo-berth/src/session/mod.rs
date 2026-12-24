@@ -203,6 +203,11 @@ impl HarnessSessionId {
         }
     }
 
+    /// The Claude Code session that runs this process, also when the command has another name.
+    fn from_claude_code_environment() -> Option<Self> {
+        std::env::var_os(CLAUDE_CODE_SESSION_ENVIRONMENT).and_then(Self::from_environment_value)
+    }
+
     /// Parse one environment variable's value, which must be UTF-8 and a usable id.
     fn from_environment_value(value: OsString) -> Option<Self> {
         value
@@ -495,6 +500,9 @@ struct SessionIdentityStore {
     /// Active reservations claimed by each resolved session.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     owned_reservations: BTreeMap<HarnessSessionId, BTreeMap<ReservationId, CoordinationRunId>>,
+    /// Active reservations that each Claude Code session claimed under another session name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    renamed_claims:     BTreeMap<HarnessSessionId, BTreeMap<ReservationId, CoordinationRunId>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     journal_position:   Option<SessionJournalPosition>,
 }
@@ -504,6 +512,9 @@ struct SessionEntries<'entries> {
     identities:         &'entries BTreeMap<HarnessSessionId, SessionReservationIdentity>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     owned_reservations:
+        &'entries BTreeMap<HarnessSessionId, BTreeMap<ReservationId, CoordinationRunId>>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    renamed_claims:
         &'entries BTreeMap<HarnessSessionId, BTreeMap<ReservationId, CoordinationRunId>>,
 }
 
@@ -515,15 +526,17 @@ enum SessionReplay {
 
 impl SessionIdentityStore {
     /// The reservations that other keys of the same unit claimed, for example the key of one
-    /// phase.
-    fn owned_by_unit_keys(
+    /// phase, and those that this session claimed under any other name.
+    fn owned_under_other_names(
         &self,
         session: &HarnessSessionId,
     ) -> BTreeMap<ReservationId, CoordinationRunId> {
         let unit = unit_part(session.as_str());
         self.owned_reservations
             .iter()
-            .filter(|(key, _)| *key != session && unit_part(key.as_str()) == unit)
+            .filter(|(key, _)| *key != session)
+            .chain(&self.renamed_claims)
+            .filter(|(key, _)| unit_part(key.as_str()) == unit)
             .flat_map(|(_, owned)| owned)
             .map(|(id, run)| (*id, *run))
             .collect()
@@ -571,14 +584,16 @@ impl SessionIdentityStore {
                 {
                     return;
                 }
-                self.record_ownership(&session, identity, origin);
+                self.record_ownership(&session, identity, &origin);
                 self.identities.insert(session, identity);
             },
             SessionMappingChange::Retire(retired) => {
-                self.owned_reservations.retain(|_, owned| {
-                    owned.retain(|id, _| !retired.contains(id));
-                    !owned.is_empty()
-                });
+                for claims in [&mut self.owned_reservations, &mut self.renamed_claims] {
+                    claims.retain(|_, owned| {
+                        owned.retain(|id, _| !retired.contains(id));
+                        !owned.is_empty()
+                    });
+                }
                 self.identities
                     .retain(|_, identity| !retired.contains(&identity.reservation_id));
             },
@@ -592,11 +607,23 @@ impl SessionIdentityStore {
         &mut self,
         session: &HarnessSessionId,
         identity: SessionReservationIdentity,
-        origin: SelectionOrigin,
+        origin: &SelectionOrigin,
     ) {
-        if matches!(origin, SelectionOrigin::Claim) {
-            self.owned_reservations
-                .entry(session.clone())
+        let SelectionOrigin::Claim {
+            claude_code_session,
+        } = origin
+        else {
+            return;
+        };
+        self.owned_reservations
+            .entry(session.clone())
+            .or_default()
+            .insert(identity.reservation_id, identity.coordination_run_id);
+        if let Some(claimant) = claude_code_session
+            && claimant != session
+        {
+            self.renamed_claims
+                .entry(claimant.clone())
                 .or_default()
                 .insert(identity.reservation_id, identity.coordination_run_id);
         }
@@ -699,6 +726,7 @@ pub(crate) enum LocalSessionClaim {
 pub(crate) struct SessionClaims {
     selected:      SessionIdentityLookup,
     owned:         BTreeMap<ReservationId, CoordinationRunId>,
+    /// The claims of this session or its unit under another session name.
     owned_by_unit: BTreeMap<ReservationId, CoordinationRunId>,
 }
 
@@ -716,7 +744,7 @@ impl SessionClaims {
         };
         let mut store = SessionIdentityStore::read_current(ledger_directory)?;
         Ok(Self {
-            owned_by_unit: store.owned_by_unit_keys(&harness_session_id),
+            owned_by_unit: store.owned_under_other_names(&harness_session_id),
             selected:      store.identities.remove(&harness_session_id).map_or(
                 SessionIdentityLookup::Unavailable,
                 SessionIdentityLookup::Mapped,
@@ -731,7 +759,8 @@ impl SessionClaims {
     /// Find the one active claim of this session in `worktree_id`.
     ///
     /// A claim of the exact session key comes first. Without one, a claim of another key of the
-    /// same unit counts. Two claims at the same level prove nothing.
+    /// same unit counts, and so does a claim that this session made under any other name. Two
+    /// claims at the same level prove nothing.
     pub(crate) fn local_session_claim(
         &self,
         selected: SessionReservationIdentity,
@@ -886,10 +915,12 @@ enum SessionMappingChange {
 }
 
 /// The journal operation that selected a reservation for a session.
-#[derive(Clone, Copy)]
 enum SelectionOrigin {
     /// The session claimed the reservation, so the session owns it.
-    Claim,
+    Claim {
+        /// The Claude Code session that ran the claim, also when the claim has another name.
+        claude_code_session: Option<HarnessSessionId>,
+    },
     Widen,
     Drift,
     /// The session selected a reservation. Its owner stays the same.
@@ -911,13 +942,19 @@ impl SessionMappingChange {
     }
 
     fn for_event(event: &JournalEvent) -> Self {
-        Self::for_operation(&event.operation, event.actor.run, event.harness_session())
+        Self::for_operation(
+            &event.operation,
+            event.actor.run,
+            event.harness_session(),
+            || event.claude_code_session(),
+        )
     }
 
     fn for_operation(
         operation: &JournalOperation,
         run: CoordinationRunId,
         session: Option<&HarnessSessionId>,
+        claude_code_session: impl FnOnce() -> Option<HarnessSessionId>,
     ) -> Self {
         match operation {
             JournalOperation::SelectSessionReservation {
@@ -957,9 +994,14 @@ impl SessionMappingChange {
                 Some(_) => Self::LeaveUnmapped,
                 None => Self::Unchanged,
             },
-            JournalOperation::Claim { reservation_id, .. } => {
-                Self::select(session, run, *reservation_id, SelectionOrigin::Claim)
-            },
+            JournalOperation::Claim { reservation_id, .. } => Self::select(
+                session,
+                run,
+                *reservation_id,
+                SelectionOrigin::Claim {
+                    claude_code_session: claude_code_session(),
+                },
+            ),
             JournalOperation::Widen {
                 reservation_id,
                 cause: WidenCause::Drift,
@@ -1106,6 +1148,7 @@ impl PreparedSessionMappingPublication {
         let entries = SessionEntries {
             identities:         &store.identities,
             owned_reservations: &store.owned_reservations,
+            renamed_claims:     &store.renamed_claims,
         };
         serde_json::to_vec(&entries).map_or_else(
             |error| Self::Unavailable {
@@ -1225,7 +1268,12 @@ impl PreparedSessionMappingPublication {
         operations
             .iter()
             .map(|operation| {
-                let change = SessionMappingChange::for_operation(operation, run, session);
+                let change = SessionMappingChange::for_operation(
+                    operation,
+                    run,
+                    session,
+                    HarnessSessionId::from_claude_code_environment,
+                );
                 if let Some(publication) = change.publication_without_write() {
                     return publication;
                 }
@@ -1360,7 +1408,7 @@ impl SessionIdentityStore {
                                 identity,
                                 origin,
                             } if sessions.contains(&session) => {
-                                self.record_ownership(&session, identity, origin);
+                                self.record_ownership(&session, identity, &origin);
                             },
                             change => self.apply(change),
                         }
@@ -1442,6 +1490,7 @@ impl SessionIdentityStore {
         Self {
             identities,
             owned_reservations,
+            renamed_claims: BTreeMap::new(),
             journal_position,
         }
     }

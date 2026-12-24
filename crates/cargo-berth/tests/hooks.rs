@@ -3891,6 +3891,117 @@ fn a_check_of_a_held_path_keeps_the_note_of_a_mismatch() -> TestResult {
     mismatched.worktree.answer_quietly()
 }
 
+/// The name that a unit gives to the work of one phase. It names no Claude Code session.
+const PHASE_WORK_NAME: &str = "startup.2026-12-24.08:52:45";
+
+/// The Bash hook of [`QUIET_DRIFT_SESSION`] in a worktree with a new file. The session selects a
+/// reservation in another worktree. Each named claim is of this worktree.
+struct NamedClaims {
+    repository:       TempDir,
+    reservation_ids:  Vec<String>,
+    answer:           Output,
+    _other_directory: TempDir,
+}
+
+impl NamedClaims {
+    /// Each claim has its path, its work name and the Claude Code session that runs it.
+    fn new(claims: &[(&str, &str, &str)]) -> TestResult<Self> {
+        let repository = CONFIGURED_REPOSITORY.instantiate();
+        let (other_directory, other) = add_worktree(&repository, "named-claims-other")?;
+        let selected = run_berth_with_session(
+            &other,
+            &["claim", "file:seed.rs", "--json"],
+            QUIET_DRIFT_SESSION,
+        )?;
+        require_success(&selected, "claim in the other worktree")?;
+        let reservation_ids = claims
+            .iter()
+            .map(|(path, work_name, claude_code_session)| {
+                let claimed = berth_command(BERTH_EXECUTABLE)
+                    .args(["claim", path, "--json"])
+                    .current_dir(repository.path())
+                    .env("CARGO_BERTH_SESSION_ID", work_name)
+                    .env(CLAUDE_CODE_SESSION_ENVIRONMENT, claude_code_session)
+                    .output()?;
+                require_success(&claimed, "claim under a work name")?;
+                claimed_reservation_id(&claimed)
+            })
+            .collect::<TestResult<Vec<_>>>()?;
+        fs::write(repository.path().join("added.rs"), "// new work\n")?;
+        let answer = run_post_tool_use(
+            repository.path(),
+            &bash_payload(repository.path(), QUIET_DRIFT_SESSION),
+        )?;
+        Ok(Self {
+            repository,
+            reservation_ids,
+            answer,
+            _other_directory: other_directory,
+        })
+    }
+}
+
+#[test]
+fn a_session_finds_its_own_claim_under_a_phase_name() -> TestResult {
+    let named = NamedClaims::new(&[("file:first.rs", PHASE_WORK_NAME, QUIET_DRIFT_SESSION)])?;
+
+    let answer = String::from_utf8(named.answer.stdout)?;
+    assert!(!answer.contains("session_worktree_mismatch"), "{answer}");
+    let events = journal_events(named.repository.path())?;
+    assert!(
+        events.iter().any(|event| event["op"] == "widen"
+            && event["reservation_id"] == named.reservation_ids[0]
+            && event.to_string().contains("added.rs")),
+        "drift should add the new file to the claim of this worktree: {events:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_claim_of_another_session_under_a_phase_name_keeps_the_mismatch() -> TestResult {
+    let named = NamedClaims::new(&[("file:first.rs", PHASE_WORK_NAME, HOLDER_SESSION)])?;
+
+    stated_mismatch(&named.answer).map(drop)
+}
+
+/// The hook cannot know which of the two phases changed the file.
+#[test]
+fn two_claims_of_the_session_under_phase_names_keep_the_mismatch() -> TestResult {
+    let named = NamedClaims::new(&[
+        ("file:first.rs", PHASE_WORK_NAME, QUIET_DRIFT_SESSION),
+        (
+            "file:second.rs",
+            "startup.2026-12-24.09:10:00",
+            QUIET_DRIFT_SESSION,
+        ),
+    ])?;
+
+    assert_ne!(named.reservation_ids[0], named.reservation_ids[1]);
+    stated_mismatch(&named.answer).map(drop)
+}
+
+/// The end of the claim removes it from the session index.
+#[test]
+fn a_released_claim_under_a_phase_name_brings_the_mismatch_back() -> TestResult {
+    let named = NamedClaims::new(&[("file:first.rs", PHASE_WORK_NAME, QUIET_DRIFT_SESSION)])?;
+    let root = named.repository.path();
+    let index = || -> TestResult<Value> {
+        Ok(serde_json::from_slice(&fs::read(
+            root.join(SESSION_MAPPING_PATH),
+        )?)?)
+    };
+    let id = &named.reservation_ids[0];
+    assert!(index()?["renamed_claims"][QUIET_DRIFT_SESSION][id].is_string());
+    fs::remove_file(root.join("added.rs"))?;
+    let released = run_berth_with_session(root, &["release", id, "--json"], PHASE_WORK_NAME)?;
+    require_success(&released, "release of the claim")?;
+    assert!(index()?.get("renamed_claims").is_none());
+
+    fs::write(root.join("added.rs"), "// later work\n")?;
+    let answer = run_post_tool_use(root, &bash_payload(root, QUIET_DRIFT_SESSION))?;
+    stated_mismatch(&answer).map(drop)
+}
+
 /// A linked worktree without work of its own, whose session claimed only in the main worktree.
 struct WorklessMismatch {
     repository:         TempDir,
