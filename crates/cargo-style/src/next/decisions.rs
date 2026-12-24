@@ -770,7 +770,7 @@ fn history_patch_inputs(parent: &Path, digest: &mut Sha256) -> Option<()> {
     {
         return None;
     }
-    // Retain the settings that Python's log uses and read the files they name.
+    // Retain the settings that the history log uses and read the files they name.
     let config = history_git(parent, &["config", "--null", "--list", "--includes"])?;
     if config
         .split(|byte| *byte == 0)

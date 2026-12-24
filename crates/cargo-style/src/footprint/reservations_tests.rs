@@ -1,4 +1,4 @@
-//! Compare the stored ticket and reservation with the Python ledger.
+//! Compare the stored ticket and reservation with a recorded ledger.
 
 #[path = "../../tests/support/fixed.rs"]
 mod fixed;
@@ -27,13 +27,13 @@ use crate::ledger_read::tickets::UnitTickets;
 use crate::test_process;
 
 #[test]
-fn reads_each_python_ticket_state_and_the_full_reservation() -> Result<(), Box<dyn Error>> {
+fn reads_each_ticket_state_and_the_full_reservation() -> Result<(), Box<dyn Error>> {
     let fixture = test_process::private_directory("cargo-style-ticket-reservation-");
     let database = fixture.path().join("ledger.sqlite");
     let output = fixed::command(fixture.path(), "ledger_read/oracle")?.output()?;
     assert!(
         output.status.success(),
-        "Python ledger fixture failed ({}): {}",
+        "Recorded ledger fixture failed ({}): {}",
         output.status,
         String::from_utf8_lossy(&output.stderr),
     );

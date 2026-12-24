@@ -10,7 +10,7 @@ use regex::Regex;
 use toml::Table;
 use toml::Value;
 
-use super::constants::PYTHON_INPUT_ROOT;
+use super::constants::COMMITTED_TREE_ROOT;
 use super::failure::SitesFailure;
 use super::frontmatter;
 use super::manifest_syntax;
@@ -181,9 +181,9 @@ fn explicit_manifest_path(member: &str) -> Result<String, SitesFailure> {
     if anchor.is_empty() {
         return Ok(manifest);
     }
-    let root = Path::new(PYTHON_INPUT_ROOT);
+    let root = Path::new(COMMITTED_TREE_ROOT);
     let path = Path::new(anchor).join(manifest);
-    if anchor == path_match::posix_anchor(PYTHON_INPUT_ROOT)
+    if anchor == path_match::posix_anchor(COMMITTED_TREE_ROOT)
         && let Ok(relative) = path.strip_prefix(root)
     {
         return Ok(relative.to_string_lossy().into_owned());

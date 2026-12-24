@@ -1,4 +1,4 @@
-//! The Python declaration reader, with the same word spans and ownership rules.
+//! Read the declared items of a Rust file, with their word spans, owners and import scopes.
 
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
@@ -227,7 +227,7 @@ impl DeclaredFile {
     }
 }
 
-/// A readable impl owner, or an owner whose members Python omits.
+/// A readable impl owner, or an owner whose members the reader omits.
 #[derive(Clone, Debug)]
 enum ImplOwner {
     Readable(String),
@@ -602,6 +602,27 @@ mod tests {
     use super::read_tokens;
     use crate::tokenizer;
 
+    /// A source text and every item that the reader declares for it, in source order.
+    struct SourceItems {
+        source: &'static str,
+        items:  Vec<DeclaredItem>,
+    }
+
+    /// A file-level module item whose keyword, first and last lines are the same.
+    fn module_item(keyword: &str, name: &str, line: usize) -> DeclaredItem {
+        DeclaredItem {
+            keyword:           keyword.to_owned(),
+            name:              name.to_owned(),
+            owner:             DeclarationOwner::Module,
+            keyword_line:      line,
+            first_line:        line,
+            last_line:         line,
+            implemented_trait: ImplMembership::none(),
+            import_position:   ImportPosition::FileLevel,
+            implemented_type:  ImplMembership::none(),
+        }
+    }
+
     fn named<'a>(file: &'a DeclaredFile, name: &str) -> Result<&'a DeclaredItem, String> {
         file.items
             .iter()
@@ -678,6 +699,7 @@ impl fmt::Display for App {
             let ImplMembership::Path(path) = &method.implemented_trait else {
                 return Err(format!("missing trait in {header}").into());
             };
+            assert_eq!(path.position, ImportPosition::FileLevel, "{header}");
             if header.contains("crate::") {
                 assert_eq!(path.path, ["crate", "traits", "Trait"]);
                 assert_eq!(path.arguments, ["<", "T", ">"]);
@@ -741,6 +763,7 @@ impl Trait for Type {
         };
         assert_eq!(path.path, ["Trait"]);
         assert_eq!(path.arguments, Vec::<String>::new());
+        assert_eq!(path.position, ImportPosition::FileLevel);
         Ok(())
     }
 
@@ -829,7 +852,73 @@ fn host() { impl<T> path::Trait<T> for path::Value<T> where T: Copy { fn work() 
     }
 
     #[test]
-    fn attributes_constants_and_unreadable_impl_owners_match_python_items() {
+    fn comments_and_line_endings_keep_item_lines() {
+        for SourceItems { source, items } in [
+            SourceItems {
+                source: "//! docs naïve 😀\nmod child;\nfn work() { work(); }\n",
+                items:  vec![module_item("mod", "child", 2), module_item("fn", "work", 3)],
+            },
+            SourceItems {
+                source: "fn host() { let n = 1; }\n",
+                items:  vec![module_item("fn", "host", 1)],
+            },
+            SourceItems {
+                source: "fn work() {\r\n    work();\r\n}\r\n",
+                items:  vec![DeclaredItem {
+                    last_line: 3,
+                    ..module_item("fn", "work", 1)
+                }],
+            },
+            SourceItems {
+                source: "fn work() { // comment\rwork(); }\n",
+                items:  vec![module_item("fn", "work", 1)],
+            },
+            SourceItems {
+                source: "fn host() { /* unfinished",
+                items:  vec![module_item("fn", "host", 1)],
+            },
+        ] {
+            let file = read(&source.chars().collect::<Vec<_>>());
+            assert_eq!(file.items, items, "{source:?}");
+        }
+    }
+
+    #[test]
+    fn inline_module_items_keep_their_block_positions() {
+        let source = "mod left { mod shared; } mod right { mod shared; }
+mod nested { #[path = \"other.rs\"] mod r#type; }
+#[cfg_attr(test, path = \"unknown.rs\")] mod conditional;
+";
+        let file = read(&source.chars().collect::<Vec<_>>());
+        // Each position is the token index of the inner `mod` keyword. Line 1 has tokens 0 to 13,
+        // and `mod nested { #[path = "other.rs"]` has tokens 14 to 22.
+        let scoped = |name, line, index| DeclaredItem {
+            import_position: ImportPosition::BlockScoped(index),
+            ..module_item("mod", name, line)
+        };
+        assert_eq!(
+            file.items,
+            [
+                module_item("mod", "left", 1),
+                scoped("shared", 1, 3),
+                module_item("mod", "right", 1),
+                scoped("shared", 1, 10),
+                module_item("mod", "nested", 2),
+                scoped("r#type", 2, 23),
+                module_item("mod", "conditional", 3),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_byte_that_is_not_utf8_declares_no_items() {
+        let text = String::from_utf8_lossy(b"\xff");
+        let file = read(&text.chars().collect::<Vec<_>>());
+        assert!(file.items.is_empty(), "{:?}", file.items);
+    }
+
+    #[test]
+    fn items_start_at_attributes_and_omit_unnamed_constants_and_unreadable_impl_owners() {
         let source = "#[inline]\nconst fn work() {} static mut STATE: u8 = 1; const _: u8 = 2; impl &Value { fn omitted() {} }";
         let file = read(&source.chars().collect::<Vec<_>>());
         assert_eq!(

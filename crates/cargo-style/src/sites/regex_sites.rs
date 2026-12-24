@@ -131,7 +131,7 @@ impl RegexTool {
                         );
                         membership_summary::update_part(&mut identity, &bytes);
                     } else {
-                        // Python compares the `pathlib` form, which drops each `.` component.
+                        // Drop each `.` component, so that equal paths compare as equal.
                         let _ = tree_ignore_paths.insert(
                             ignore
                                 .components()

@@ -1,4 +1,4 @@
-//! Read the line-oriented Rust item shape used by the Python generators.
+//! Read the line-oriented Rust item shape used by the site generators.
 
 use regex::Regex;
 

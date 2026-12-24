@@ -207,7 +207,7 @@ impl DeclarationFile {
     fn item_index(&self, item: &DeclaredItem) -> Option<usize> {
         self.item_indexes
             .get_or_init(|| {
-                // Python selects the first equal declaration.
+                // Equal declarations share the index of the first one.
                 let mut first_indexes = HashMap::new();
                 self.items()
                     .iter()

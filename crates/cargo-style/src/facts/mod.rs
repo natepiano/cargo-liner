@@ -288,7 +288,7 @@ fn append_line(lines: &mut String, value: &impl Serialize) -> Result<(), Error> 
     Ok(())
 }
 
-/// Port `_rust_code`: retain each token and each inner doc at its token position.
+/// Retain each token and each inner doc at its token position.
 pub(crate) fn rust_code(
     text: &[char],
     tokens: &[Token],
