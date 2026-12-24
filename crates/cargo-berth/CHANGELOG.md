@@ -196,6 +196,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `release` no longer refuses with "Cannot prove a separate checkpoint" for the files that a merge of the target brought, when two reservations of one worktree have the same start. Before, each file of the target needed a reservation. Now only a file that differs from Git's own merge needs one. A merge of a branch that is not on the target still needs an owner for each file (List 6158).
+
 - Calls from different worktrees now record the same evidence status for released work that has no proof on the target. Before, a call that did not ask Git for the target commit of the checkpoint recorded `object_unknown`, and the next call recorded `not_integrated` again. Each of these records ended the quiet answer of the other sessions (List 6127).
 
 - A command no longer stops with "projection is ahead of the journal" when other commands compact the journal three times during its read. It reads the new journal again (List 6127).

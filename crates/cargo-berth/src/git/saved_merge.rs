@@ -794,6 +794,8 @@ mod tests {
         const HOLDERS: usize = 110;
         const OLD_TARGET: usize = 1;
         const TARGET: usize = 2;
+        // The checks of these worktrees fill the file more than one time.
+        const ACTING: [usize; 5] = [10, 11, 12, 13, 14];
         let directory = tempfile::tempdir()?;
         let file = directory.path().join(SAVED_MERGES_FILE);
         for target in [OLD_TARGET, TARGET] {
@@ -803,8 +805,8 @@ mod tests {
             save(&file, merges, &HashSet::from([commit(target)?]));
         }
         // Each complete check uses the target and compares its own worktree with other worktrees.
-        for acting in 10..60 {
-            let merges = (1000..1000 + HOLDERS / 5)
+        for acting in ACTING {
+            let merges = (1000..1000 + HOLDERS)
                 .map(|head| merge(acting, head, 1))
                 .collect::<FixtureResult<Vec<_>>>()?;
             save(
