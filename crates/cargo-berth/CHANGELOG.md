@@ -46,7 +46,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A `PostToolUse` answer that stops the run and has a new line states all its lines, also those that the reader already received. The agent then finds in that answer which incident stops it. An answer without a new line stays quiet (List 6143).
 
+- `init --compact-journal --json` reports the removed and the remaining records and bytes of each journal operation in the new field `operations`. Each compaction plan, automatic or on demand, writes the same counts to `journal-operations.json` in the ledger directory (List 3020).
+
 ### Changed
+
+- A journal record that holds only facts read from Git and from the journal has no `identity_inputs` now, so the journal grows more slowly. These are the merge extent observations, the evidence checks and the scoped patch checks. Older records stay as they are, and an older program reads the new records (List 3020).
 
 - Work that was released as integrated more than 24 hours ago gives no lost-evidence alert after a trunk rewrite. A board, a reconciliation and the gate do not judge its proof again, so they do less Git work, and compaction can remove it. The alert stays for active and younger work, for work that an unfinished reservation needs, for a loss that the ledger already recorded, and for a commit that `resolve --integrated-as` named (List 6087).
 
@@ -84,9 +88,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Drift reads the checkpoints of all released siblings with one history walk. Before, each released sibling started its own walk (List 6127).
 
+- A Bash hook that compares dirty files with the committed work of other worktrees reads the complete history at most one time. Before, it read the complete history again for each holder whose branch has a merge commit. The answers stay the same (List 6127).
+
 - If a Bash hook records an incursion and then cannot verify the current incursions, it also states the other results of the check, for example an added claim. The next Bash call checks the same files again. Before, the hook stated only the stop (List 6127).
 
 - A Bash hook states the release and maintenance notices of its second reconciliation also when the first reconciliation had such a notice. Before, it lost them (List 6127).
+
+- When new records name finished work of another worktree, for example after a move of the main branch, each Bash hook loads the saved state two times. The next ordinary command, for example `board` or `claim`, now writes the saved state again if it has at least 256 new records or 256 KiB. Each later Bash hook then loads it one time. Before, this continued until the journal had grown by about a seventh of the saved state. No hook does this write (List 6127).
 
 - A drift call keeps one journal replay for its reconciliation and classification. A manual or post-commit `drift` decodes the complete checkpoint once. A Bash hook decodes only the parts that it needs, and the rest on request. Each then reads only new journal records. A replaced or shorter journal causes a complete read. Only a first-touch claim still loads the complete ledger again. The drift call frees its replay before that claim (List 6127).
 
@@ -187,6 +195,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A released reservation's `merge_extent` in `board --json` and `board --reservation <id> --json` is `{"status": "released", "at_release": <extent>}`, so the extent last observed before release no longer reads as live protection. The single-reservation text labels it `Merge extent at release (not blocking)`. Active and outstanding rows are unchanged.
 
 ### Fixed
+
+- Calls from different worktrees now record the same evidence status for released work that has no proof on the target. Before, a call that did not ask Git for the target commit of the checkpoint recorded `object_unknown`, and the next call recorded `not_integrated` again. Each of these records ended the quiet answer of the other sessions (List 6127).
 
 - A command no longer stops with "projection is ahead of the journal" when other commands compact the journal three times during its read. It reads the new journal again (List 6127).
 

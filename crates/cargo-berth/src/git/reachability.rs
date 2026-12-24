@@ -1957,41 +1957,6 @@ pub(crate) fn descendant_commits(
         .collect())
 }
 
-/// A common ancestor is a merge base if no other common ancestor has it as a parent.
-pub(super) fn unique_merge_base(
-    root: &Path,
-    acting: &GitObjectId,
-    holder: &GitObjectId,
-) -> Result<GitObjectId, MergeRequired> {
-    let RepositoryRead::InProcess(parents_by_commit) =
-        history::read_tips(root, &[acting, holder]).map_err(|_| MergeRequired)?
-    else {
-        return Err(MergeRequired);
-    };
-    let graph = CommitAncestryGraph {
-        parents_by_commit,
-        ..CommitAncestryGraph::default()
-    };
-    let acting_history = graph.compute_ancestors(acting);
-    let holder_history = graph.compute_ancestors(holder);
-    let mut bases = acting_history
-        .intersection(&holder_history)
-        .collect::<HashSet<_>>();
-    for common in acting_history.intersection(&holder_history) {
-        for parent in graph.parents_by_commit.get(common).ok_or(MergeRequired)? {
-            bases.remove(parent);
-        }
-    }
-    let mut candidates = bases.into_iter();
-    match (candidates.next(), candidates.next()) {
-        (Some(base), None) => Ok(base.clone()),
-        _ => Err(MergeRequired),
-    }
-}
-
-/// Git must compare the complete trees when a partial answer lacks evidence.
-pub(super) struct MergeRequired;
-
 /// Read the parent links reachable from exact tips in one walk. Git walks only the
 /// histories that the in-process reader leaves to Git.
 fn tip_ancestry_graph(

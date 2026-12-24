@@ -13,7 +13,9 @@
 //! ignored and the journal replays from byte 0.
 //!
 //! A replay can refresh the checkpoint after the byte or record interval. The write
-//! budget grows with the complete journal bytes appended since the checkpoint.
+//! budget grows with the complete journal bytes appended since the checkpoint. An ordinary command
+//! also refreshes it above that budget when the appended records name finished history that a drift
+//! call does not load. Without that write, each drift call loads the state two times.
 //! One replay per journal file can publish at a time. The writer checks the current
 //! header before serialization. It publishes by rename. A failed write never fails
 //! the replay. One process at a time replays a large journal from byte 0. It holds the operating
@@ -71,6 +73,7 @@ use super::history::FinishedHistory;
 use super::journal::CheckpointCoordinationRecord;
 use super::journal::CheckpointOrderingRecord;
 use super::journal::DriftHistory;
+use super::journal::HistoryRequest;
 use super::journal::JournalError;
 use super::journal::JournalEvent;
 use super::journal::JournalFileIdentity;
@@ -214,11 +217,12 @@ enum JournalLock {
 
 /// A ledger's replay checkpoint file and the repository it belongs to.
 pub(super) struct ReplayCheckpoint<'a> {
-    path:             &'a Path,
-    repo_instance_id: RepoInstanceId,
-    interval:         CheckpointInterval,
+    path:                &'a Path,
+    repo_instance_id:    RepoInstanceId,
+    interval:            CheckpointInterval,
+    over_budget_refresh: OverBudgetRefresh,
     /// Writes the encoded checkpoint to its temporary file. Tests supply one that counts bytes.
-    write_temporary:  fn(&mut File, &[u8]) -> io::Result<()>,
+    write_temporary:     fn(&mut File, &[u8]) -> io::Result<()>,
 }
 
 /// How far a replay folds past its start before it rewrites the checkpoint.
@@ -227,6 +231,16 @@ struct CheckpointInterval {
     bytes:               u64,
     records:             u64,
     maximum_write_ratio: u64,
+}
+
+/// Whether a replay can refresh the checkpoint when the write budget is exceeded.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum OverBudgetRefresh {
+    /// Refresh when the appended records name finished history that a drift call does not load.
+    /// The refresh moves the checkpoint past these records, so they cause only one write.
+    ForNamedHistory,
+    /// Leave the refresh to the next ordinary command, because this process must end soon.
+    LeftToOrdinaryCommand,
 }
 
 /// Where a replay starts, and the checkpoint header it read there.
@@ -254,7 +268,8 @@ enum ObservedHeader {
 /// How many bytes a checkpoint refresh can write.
 #[derive(Clone, Copy)]
 enum WriteBudget {
-    /// The replay started at byte 0, so the refresh has no size limit.
+    /// The replay started at byte 0, or the refresh is an [`OverBudgetRefresh::ForNamedHistory`],
+    /// so it has no size limit.
     Unlimited,
     /// The journal bytes appended since the checkpoint, times the maximum write ratio.
     Limited(u64),
@@ -723,7 +738,20 @@ impl<'a> ReplayCheckpoint<'a> {
                 records:             REPLAY_CHECKPOINT_INTERVAL_RECORDS,
                 maximum_write_ratio: REPLAY_CHECKPOINT_MAXIMUM_WRITE_RATIO,
             },
+            over_budget_refresh: OverBudgetRefresh::LeftToOrdinaryCommand,
             write_temporary: <File as Write>::write_all,
+        }
+    }
+
+    /// This checkpoint for an ordinary command, which can refresh it above the write budget. A
+    /// tool hook cannot.
+    pub(super) fn for_ordinary_command(self) -> Self {
+        Self {
+            over_budget_refresh: match PreparationWait::for_this_process() {
+                PreparationWait::Unlimited => OverBudgetRefresh::ForNamedHistory,
+                PreparationWait::Until(_) => OverBudgetRefresh::LeftToOrdinaryCommand,
+            },
+            ..self
         }
     }
 
@@ -895,13 +923,26 @@ impl<'a> ReplayCheckpoint<'a> {
             .map_err(JournalError::at(journal_path))?;
         drop(decode);
         let growth = u64::from(replay.end_offset) - start_offset;
-        let write_budget = replay_start.write_budget(growth, self.interval.maximum_write_ratio);
+        let interval_reached = growth >= self.interval.bytes
+            || replay.record_count - start_record_count >= self.interval.records;
+        let mut write_budget = replay_start.write_budget(growth, self.interval.maximum_write_ratio);
+        if interval_reached
+            && policy == CheckpointPolicy::BestEffort
+            && matches!(write_budget, WriteBudget::Exceeded)
+            && self.over_budget_refresh == OverBudgetRefresh::ForNamedHistory
+            && self.drift_call_requests_history(
+                &mut journal_file,
+                &metadata,
+                &replay_start,
+                &appended,
+            )
+        {
+            write_budget = WriteBudget::Unlimited;
+        }
         let required = policy == CheckpointPolicy::Required;
         let rebuild =
             required && growth > 0 && matches!(replay_start, ReplayStart::Beginning { .. });
-        let refresh = !matches!(write_budget, WriteBudget::Exceeded)
-            && (growth >= self.interval.bytes
-                || replay.record_count - start_record_count >= self.interval.records);
+        let refresh = interval_reached && !matches!(write_budget, WriteBudget::Exceeded);
         if rebuild || refresh {
             if journal_lock == JournalLock::Free {
                 if required {
@@ -949,6 +990,47 @@ impl<'a> ReplayCheckpoint<'a> {
                 .map_err(FileOperationError::at("unlock the journal", journal_path))?;
         }
         Ok((replay, JournalReplaySource::new(journal_file, journal)))
+    }
+
+    /// Whether `appended`, the journal bytes after `replay_start`, makes a drift call load the
+    /// state again, because a record names finished history that its first load leaves out.
+    ///
+    /// The drift call of a worktree without finished history answers this. It reads the small
+    /// parts of the checkpoint again.
+    fn drift_call_requests_history(
+        &self,
+        journal_file: &mut File,
+        metadata: &Metadata,
+        replay_start: &ReplayStart,
+        appended: &[u8],
+    ) -> bool {
+        let (Some(body), start) = self.open_parts(
+            journal_file,
+            JournalFileIdentity::from(metadata),
+            metadata.len(),
+        ) else {
+            return false;
+        };
+        let (
+            ReplayStart::Checkpoint { header, .. },
+            ReplayStart::Checkpoint {
+                header: replayed, ..
+            },
+        ) = (&start, replay_start)
+        else {
+            return false;
+        };
+        // Another writer can replace the checkpoint after this process loaded it.
+        header == replayed
+            && body
+                .defer(header.end_offset)
+                .and_then(|deferred| {
+                    deferred
+                        .into_drift_replay(&BTreeSet::new(), appended)
+                        .ok()
+                        .flatten()
+                })
+                .is_some_and(|(replay, _)| replay.history_request() != HistoryRequest::Satisfied)
     }
 
     /// Read the reservation fold. An incursion in the tail needs every part.
@@ -1522,6 +1604,7 @@ mod tests {
     use super::CheckpointInterval;
     use super::HistoryLine;
     use super::JournalFileIdentity;
+    use super::OverBudgetRefresh;
     use super::PreparationWait;
     use super::ReplayCheckpoint;
     use super::ReplayStart;
@@ -2886,6 +2969,74 @@ mod tests {
                 reservation_in(fixture.drift_replay(&both)?),
                 reservation_in(Journal::replay_read_only(&fixture.journal_path)?)
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_ordinary_command_writes_above_the_budget_once_for_named_history()
+    -> Result<(), Box<dyn Error>> {
+        let events = journal::settled_history_events()?;
+        let naming = events
+            .iter()
+            .rfind(|event| {
+                matches!(
+                    event.operation,
+                    JournalOperation::EvidenceRevalidated { .. }
+                )
+            })
+            .ok_or("expected an evidence revalidation")?;
+        let unnamed = journal::fold_sequence_events()?
+            .into_iter()
+            .find(|event| matches!(event.operation, JournalOperation::Bypass { .. }))
+            .ok_or("expected an audit record")?;
+        let other_worktree = BTreeSet::from([WorktreeId::new()]);
+        for (over_budget_refresh, appended, writes) in [
+            (OverBudgetRefresh::ForNamedHistory, naming, true),
+            (OverBudgetRefresh::ForNamedHistory, &unnamed, false),
+            (OverBudgetRefresh::LeftToOrdinaryCommand, naming, false),
+        ] {
+            let fixture = CheckpointFixture::new()?;
+            fixture.journal.append_events(&events)?;
+            let initial = fixture.write_checkpoint()?;
+            for _ in 0..TEST_RECORD_INTERVAL {
+                fixture.append_operation(&naming.actor, appended.operation.clone())?;
+            }
+            // A ratio of one leaves no budget for the bytes that the checkpoint already has.
+            let checkpoint = ReplayCheckpoint {
+                interval: CheckpointInterval {
+                    records: TEST_RECORD_INTERVAL,
+                    maximum_write_ratio: 1,
+                    ..fixture.checkpoint().interval
+                },
+                over_budget_refresh,
+                write_temporary: counting_write,
+                ..fixture.checkpoint()
+            };
+
+            TEMPORARY_BYTES_WRITTEN.with(|bytes| bytes.set(0));
+            let mut replay = initial.clone();
+            for _ in 0..2 {
+                replay =
+                    Journal::replay_read_only_from_checkpoint(&fixture.journal_path, &checkpoint)?;
+            }
+            let (written, end_offset) = if writes {
+                (
+                    fs::metadata(&fixture.checkpoint_path)?.len(),
+                    replay.end_offset,
+                )
+            } else {
+                (0, initial.end_offset)
+            };
+            assert_eq!(TEMPORARY_BYTES_WRITTEN.with(Cell::get), written);
+            assert_eq!(fixture.header()?.end_offset, end_offset);
+            if writes {
+                assert_eq!(
+                    fixture.drift_replay(&other_worktree)?.history_request(),
+                    HistoryRequest::Satisfied,
+                    "the first load of a drift call must hold each fact"
+                );
+            }
         }
         Ok(())
     }

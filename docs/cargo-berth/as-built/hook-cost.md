@@ -27,6 +27,12 @@ Identical entries or an unchanged acting entry need no Git merge process.
 Missing entries, changes on both sides with different results, or uncertain history require the full comparison.
 For a different target, only paths that remain after the acting HEAD comparison need a target comparison.
 
+The merge base has a fast search that follows single parents and stops at the first merge commit.
+When that search finds no base, `SharedHistory` (`git/merge_base.rs`) reads the parent links of both commits.
+`RepositorySnapshot` keeps these links for the call, so the comparisons of one call read each commit one time.
+A failed read adds nothing and stops only its own comparison, which then uses the full merge.
+`holders_with_merges_share_one_read_of_each_commit` counts the commits that the comparisons read.
+
 When drift has changes to classify, the list uses the containment of the complete files, not only of the dirty files.
 Drift and this list compare only the holders whose protection touches a file of the comparison: a dirty file, a committed file of a reservation of this worktree, or a file that the last call changed (`ActingHeadContainment::observe_for_drift`).
 A holder that is not compared keeps its complete protection. That protection touches none of these files, so it can add no alert and no refusal.
@@ -271,6 +277,7 @@ In a worktree with no live reservation, `observe_edit_path` in `reconcile.rs` ca
   With one holder the memory is 16 MB and 17 MB. Lower limits were measured with one holder only, where the limit has no effect.
 - `reconcile.rs`: holder observation and `holder_group` leave out reservations whose lifecycle is `Released`. A released reservation costs no merge extent and no sibling share.
 - `reconcile.rs`, `ReservationEvidenceRead`: on `CompletedBashCall` the pass reads `LiveConstraints { invoking_worktree }`. It reads git evidence for a released reservation only when the reservation is in the invoking worktree or has a nonterminal dependent. A direct invocation and a session start read `AllRetained`.
+  For each released reservation that it reads, a pass also asks for the target commit of the checkpoint (`TargetIntegrationReachability::candidate_ancestors`). Work without a proof thus gets the same status in each scope, and a repeated call adds no journal record. `calls_of_two_scopes_record_one_status_for_lost_released_work` checks it.
 - `reconcile.rs`, `reservation_merge_extent`: `scope::ScopeContainmentIndex` indexes the reservation's scopes and its siblings' scopes by first path component and exact file path. Each observed path then tests only the trees under its own first component.
 - `board/rows.rs`: `AheadBehindWorktrees::for_occasion` counts ahead/behind for every worktree on a direct invocation (`EngineAnswerOccasion::DirectInvocation`). On `CompletedBashCall` and `OpeningSession` it counts only the invoking worktree. `hook_counts_history_only_for_the_invoking_worktree` checks it.
 - `scope/mod.rs`, `PathCase::component_eq`: an ASCII pair compares with `eq_ignore_ascii_case` and allocates nothing. A pair with `Σ` keeps the full `to_lowercase` compare for its final-sigma rule. Other pairs compare lowercase chars one by one.

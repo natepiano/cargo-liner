@@ -17,6 +17,7 @@ mod error;
 mod failed_merge;
 mod history;
 mod installation;
+mod merge_base;
 mod object;
 mod patch;
 mod paths;

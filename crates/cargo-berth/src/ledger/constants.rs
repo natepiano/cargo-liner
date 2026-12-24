@@ -11,6 +11,8 @@ pub(super) const HISTORY_COMPACTION_CHECK_FILE_NAME: &str = "history-compaction-
 pub(super) const JOURNAL_COMPACTION_REFUSAL_FILE_NAME: &str = "journal-compaction-refused.json";
 pub(super) const JOURNAL_COMPACTION_TEMPORARY_FILE_NAME: &str = "journal.ndjson.compact.tmp";
 pub(crate) const JOURNAL_FILE_NAME: &str = "journal.ndjson";
+/// The counts of the last compaction plan for each operation, which a person can read.
+pub(super) const JOURNAL_OPERATIONS_FILE_NAME: &str = "journal-operations.json";
 pub(super) const LOCK_FILE_NAME: &str = "mutation.lock";
 pub(super) const PROJECTION_FILE_NAME: &str = "reservations.json";
 pub(super) const PROJECTION_TEMPORARY_FILE_NAME: &str = "reservations.json.tmp";
