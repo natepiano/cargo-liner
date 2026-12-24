@@ -1,5 +1,6 @@
 //! Check which names and format captures a binding can reach.
 
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
 use super::EditRefusal;
@@ -8,9 +9,12 @@ use crate::binding::constants::STANDARD_EXPRESSION_MACROS;
 use crate::binding::patterns::BindingScope;
 use crate::binding::patterns::IdentifierMatch;
 use crate::binding::patterns::PatternKind;
+use crate::binding::presence;
 use crate::binding::scan;
 use crate::binding::scan::BindingScan;
+use crate::enclosing_items::OwnerBody;
 use crate::rename_admission::BindingRename;
+use crate::tokenizer::TokenKind;
 
 #[derive(Clone, Copy)]
 pub(super) enum CaptureEdit {
@@ -20,17 +24,77 @@ pub(super) enum CaptureEdit {
 
 impl BindingScan {
     pub(super) fn check_file_names(&self, rename: &BindingRename<'_>) -> Result<(), EditRefusal> {
-        if self
-            .words
-            .iter()
-            .any(|word| scan::plain(word) == rename.new)
+        if self.new_name_conflicts(rename) || self.has_glob() || self.names_item_or_type(rename.old)
         {
             return Err(EditRefusal::Unproved);
         }
-        if self.has_glob() {
-            return Err(EditRefusal::Unproved);
+        Ok(())
+    }
+
+    /// The file can hold the new name only as a local of a different function.
+    fn new_name_conflicts(&self, rename: &BindingRename<'_>) -> bool {
+        let raw_new = format!("r#{}", rename.new);
+        if self.words.contains(&raw_new) {
+            return true;
         }
-        let name = |index| scan::plain(self.word(index)) == rename.old;
+        let occurrences = self
+            .tokens
+            .iter()
+            .enumerate()
+            .filter_map(|(index, token)| {
+                (token.kind == TokenKind::Identifier && token.value == rename.new).then_some(index)
+            })
+            .collect::<Vec<_>>();
+        !occurrences.is_empty() && !self.only_other_function_locals(rename, &occurrences)
+    }
+
+    fn only_other_function_locals(
+        &self,
+        rename: &BindingRename<'_>,
+        occurrences: &[usize],
+    ) -> bool {
+        let (Ok(target), Ok(items)) = (self.locate(rename), self.items()) else {
+            return false;
+        };
+        if self.names_item_or_type(rename.new) {
+            return false;
+        }
+        let mut locals = BTreeMap::<usize, Vec<BindingScope>>::new();
+        occurrences.iter().all(|&index| {
+            if scan::contains(&target.ranges, index)
+                || self
+                    .macros
+                    .iter()
+                    .any(|&(start, end)| (start..end).contains(&index))
+            {
+                return false;
+            }
+            let owners = presence::owners(items, index);
+            let Some(owner) = owners.last() else {
+                return false;
+            };
+            if owner.kind != "fn"
+                || owner.tokens.contains(&target.declaration)
+                || matches!(owner.body, OwnerBody::Unproved(_))
+            {
+                return false;
+            }
+            let bindings = locals.entry(owner.tokens.start).or_default();
+            if let Ok(scope) = self.scope_at(index) {
+                bindings.push(scope);
+                return true;
+            }
+            self.name_word(index)
+                && !self.shorthand(index)
+                && !self.sites.iter().any(|site| site.pattern.contains(&index))
+                && bindings
+                    .iter()
+                    .any(|binding| scan::contains(&binding.ranges, index))
+        })
+    }
+
+    fn names_item_or_type(&self, wanted: &str) -> bool {
+        let name = |index| scan::plain(self.word(index)) == wanted;
         if self
             .attributes
             .iter()
@@ -39,14 +103,14 @@ impl BindingScan {
                 name(index) && (self.lead(index) == "::" || self.word(index + 1) == "::")
             })
         {
-            return Err(EditRefusal::Unproved);
+            return true;
         }
         let bindings = self
             .sites
             .iter()
             .flat_map(|site| {
                 site.pattern.clone().filter(|&index| {
-                    self.binding_word(site, index, rename.old, IdentifierMatch::ExactPlainName)
+                    self.binding_word(site, index, wanted, IdentifierMatch::ExactPlainName)
                 })
             })
             .collect::<BTreeSet<_>>();
@@ -91,10 +155,10 @@ impl BindingScan {
                 continue;
             };
             if (index + 1..finish).any(|position| name(position) && !bindings.contains(&position)) {
-                return Err(EditRefusal::Unproved);
+                return true;
             }
         }
-        Ok(())
+        false
     }
 
     fn literal_field_colon(&self, index: usize) -> bool {
@@ -223,13 +287,14 @@ mod tests {
 
     #[test]
     fn parameter_lists_and_file_names_have_separate_checks() -> Result<(), Box<dyn Error>> {
-        for (source, collision) in [
-            ("fn f(old: usize, number: usize) {}", true),
+        for (source, collision, file_accepts) in [
+            ("fn f(old: usize, number: usize) {}", true, false),
             (
                 "fn f() { let closure = |old: usize, number: usize| {}; }",
                 true,
+                false,
             ),
-            ("fn f(old: usize) {}\nfn g(number: usize) {}", false),
+            ("fn f(old: usize) {}\nfn g(number: usize) {}", false, true),
         ] {
             let scan = BindingScan::read(source.to_owned())?;
             let rename = BindingRename {
@@ -246,7 +311,11 @@ mod tests {
                 collision,
                 "{source}"
             );
-            assert!(scan.check_file_names(&rename).is_err());
+            assert_eq!(
+                scan.check_file_names(&rename).is_ok(),
+                file_accepts,
+                "{source}"
+            );
         }
         for text in [
             "fn f(old: usize, r#number: usize) {}",

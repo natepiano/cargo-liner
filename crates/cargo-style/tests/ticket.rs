@@ -461,8 +461,10 @@ class SharedConnectionTests(StylePlanFixture):
                 {"kind": "ticket_assign", "ticket": draft.reserved_id, "branch": owner.branch},
             ],
         }
+        # The move of the proposals to the List adds this argument.
+        proposals = (style_plan.live_proposals(),) if hasattr(style_plan, "live_proposals") else ()
         with mock.patch.object(ledger, "ticket_add", side_effect=lambda *_args, **_kwargs: draft.add(ledger._connection)):
-            return style_plan._publish_rust_reply(refill, reply, observed)
+            return style_plan._publish_rust_reply(refill, reply, observed, *proposals)
 
     def assert_writer_busy(self, database: Path) -> None:
         with self.assertRaises(sqlite3.OperationalError) as locked:
