@@ -32,6 +32,7 @@ pub(crate) use authorization::ResolvedEditAuthorization;
 pub(crate) use authorization::ResolvedJournalMutationActor;
 pub(crate) use compaction::JournalCompaction;
 pub(crate) use compaction::JournalCompactionError;
+pub(crate) use compaction::JournalRecords;
 #[cfg(test)]
 pub(crate) use compaction::superseded_bytes;
 pub(crate) use constants::CLAUDE_CODE_SESSION_ENVIRONMENT;
