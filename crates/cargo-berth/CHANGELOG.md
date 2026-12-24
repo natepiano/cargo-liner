@@ -88,6 +88,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Drift reads the checkpoints of all released siblings with one history walk. Before, each released sibling started its own walk (List 6127).
 
+- A Bash hook that compares dirty files with the committed work of other worktrees reads the complete history at most one time. Before, it read the complete history again for each holder whose branch has a merge commit. The answers stay the same (List 6127).
+
 - If a Bash hook records an incursion and then cannot verify the current incursions, it also states the other results of the check, for example an added claim. The next Bash call checks the same files again. Before, the hook stated only the stop (List 6127).
 
 - A Bash hook states the release and maintenance notices of its second reconciliation also when the first reconciliation had such a notice. Before, it lost them (List 6127).
