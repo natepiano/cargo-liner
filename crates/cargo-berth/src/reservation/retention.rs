@@ -2641,6 +2641,50 @@ impl ReservationFacts {
             })
     }
 
+    /// Remove each of `files` that an answer or its overlap names on the side of `worktree`.
+    ///
+    /// An answer names one reservation of a worktree, and a drift check can add the file to another
+    /// one or at a later time. Thus an answer keeps the file in each reservation of both worktrees.
+    /// A released reservation has no answers. Letter case is ignored, because a file that stays is
+    /// safe.
+    pub(crate) fn without_answered_files(
+        &self,
+        worktree: WorktreeId,
+        mut files: Vec<ReservationScope>,
+    ) -> Vec<ReservationScope> {
+        let holders = self
+            .iter()
+            .filter(|reservation| reservation.actor.worktree == worktree)
+            .map(|reservation| reservation.id)
+            .collect::<HashSet<_>>();
+        let acquired = self.iter().flat_map(|reservation| {
+            reservation
+                .authorizations
+                .iter()
+                .flat_map(ConflictAuthorization::overlaps)
+                .map(|overlap| (reservation.actor.worktree, overlap))
+        });
+        let answered = self.answer_records.iter().flat_map(|answer_record| {
+            answer_record
+                .overlap_coverage
+                .iter()
+                .flat_map(OverlapCoverage::overlaps)
+                .map(|overlap| (answer_record.worktree, overlap))
+        });
+        for (_, overlap) in acquired.chain(answered).filter(|(answering, overlap)| {
+            *answering == worktree || holders.contains(&overlap.reservation_id)
+        }) {
+            files.retain(|file| {
+                !overlap
+                    .scopes
+                    .as_slice()
+                    .iter()
+                    .any(|scope| scope.overlaps(file, PathCase::Insensitive))
+            });
+        }
+        files
+    }
+
     /// Select race protection locally and the complete merge protection of a foreign checkout.
     ///
     /// Unavailable derivations can retain different evidence for each holder. Replay keeps
@@ -5998,7 +6042,63 @@ mod tests {
         Ok(())
     }
 
-    /// A `narrow` record removes files that drift added. The scopes of the claim stay.
+    /// An answer names one reservation of a worktree. Its file stays in each reservation of both
+    /// worktrees, and it can leave again when the answering reservation is released.
+    #[test]
+    fn an_answer_keeps_its_file_in_every_reservation_of_both_worktrees()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let worktree = WORKTREE_ID.parse::<WorktreeId>()?;
+        let second_worktree = SECOND_WORKTREE_ID.parse::<WorktreeId>()?;
+        let holder_id = RESERVATION_ID.parse::<ReservationId>()?;
+        let files = test_scope_set(&[
+            ("shared.rs", ScopeKind::File),
+            ("other.rs", ScopeKind::File),
+        ])?;
+        let files = files.as_slice();
+        let shared = test_scope_set(&[("shared.rs", ScopeKind::File)])?;
+        let answer = ConflictAuthorization::Override {
+            overlaps: authorized_overlap(holder_id, &OverlapScopeRevision::from(&shared), &shared)
+                .into(),
+            blocker:  holder_id,
+            reason:   "both changes can stay".parse()?,
+        };
+        let holder = claim_event("presented")?;
+        let answered = file_claim_event(
+            FOREIGN_RESERVATION_ID,
+            SECOND_WORKTREE_ID,
+            &["shared.rs"],
+            &answer,
+        )?;
+        let release = journal_event(
+            3,
+            &json!({
+                "op": "release",
+                "reservation_id": FOREIGN_RESERVATION_ID,
+                "disposition": {"kind": "abandoned", "evidence": "the work is not needed"},
+            }),
+        )?;
+
+        let mut retained = RetainedReservationSet::replay(&[holder, answered])?;
+        for side in [worktree, second_worktree] {
+            assert_eq!(
+                retained.without_answered_files(side, files.to_vec()),
+                files[1..]
+            );
+        }
+        assert_eq!(
+            retained.without_answered_files(WorktreeId::new(), files.to_vec()),
+            files
+        );
+
+        retained.apply(&release)?;
+        assert_eq!(
+            retained.without_answered_files(worktree, files.to_vec()),
+            files
+        );
+        Ok(())
+    }
+
+    /// Only drift-added files can leave, and one scope always stays.
     #[test]
     fn a_narrow_removes_drift_files_but_never_the_last_scope()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -6019,16 +6119,16 @@ mod tests {
         };
         let widened = RetainedReservationSet::replay(&[claim.clone(), widen.clone()])?;
         let widened = widened.reservation(id)?;
-        let added = widened.drift_added.clone();
-        assert_eq!(added.len(), 1);
-        assert_eq!(added[0].path.as_str(), "added.rs");
+        let removable = widened.removable_drift_files().to_vec();
+        assert_eq!(removable.len(), 1);
+        assert_eq!(removable[0].path.as_str(), "added.rs");
 
         let narrowed =
-            RetainedReservationSet::replay(&[claim.clone(), widen.clone(), narrow(&added)?])?;
+            RetainedReservationSet::replay(&[claim.clone(), widen.clone(), narrow(&removable)?])?;
         let narrowed = narrowed.reservation(id)?;
         let declared = RetainedReservationSet::replay(std::slice::from_ref(&claim))?;
         assert_eq!(narrowed.scopes(), declared.reservation(id)?.scopes());
-        assert_eq!(narrowed.drift_added, []);
+        assert_eq!(narrowed.removable_drift_files(), []);
         assert_eq!(narrowed.last_activity_at, widened.last_activity_at);
 
         let emptied = narrow(widened.scopes().as_slice())?;

@@ -383,6 +383,14 @@ ten-second wait was exhausted, so nothing was decided. Run the command again by
 hand. Do not wrap it in another retry loop that multiplies the already-spent
 wait.
 
+### Known limit: a write during a drift check
+
+A drift check reads Git first and then waits for the ledger lock. It can remove
+a drift-added file that another process of the worktree changes in that time.
+The next drift check sees the change and adds the file again. When another
+worktree claimed the file in between, that check reports the conflict. No file
+content changes and no work is lost.
+
 ## Journal compaction
 
 Reconciliation journals a merge extent observation whenever a reservation's

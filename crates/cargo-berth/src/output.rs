@@ -4760,6 +4760,8 @@ impl OutputEnvelope {
                             &scope_paths(added_scopes.as_slice()),
                         ));
                     },
+                    // The removal of an unchanged file needs no action of the session.
+                    DriftEffect::Narrowed { .. } => {},
                     DriftEffect::Collision {
                         foreign_reservation_ids,
                         paths,
@@ -4817,9 +4819,7 @@ impl OutputEnvelope {
                 lines.extend(refusal);
                 lines
             },
-            DriftCondition::Unremarkable if !report.has_reportable_effect() && !refused => {
-                Vec::new()
-            },
+            DriftCondition::Unremarkable if !report.has_hook_effect() && !refused => Vec::new(),
             DriftCondition::UnprotectedIncursion
             | DriftCondition::ProtectedIncursion
             | DriftCondition::AttributionRequired
@@ -4875,7 +4875,9 @@ fn untold_incursion_blocks(
         }
         reported.extend(effects.as_slice().iter().filter_map(|effect| match effect {
             DriftEffect::Incursion { incident_id, .. } => Some(*incident_id),
-            DriftEffect::Widened { .. } | DriftEffect::Collision { .. } => None,
+            DriftEffect::Widened { .. }
+            | DriftEffect::Narrowed { .. }
+            | DriftEffect::Collision { .. } => None,
         }));
     }
     let mut untold = reservations
@@ -5001,7 +5003,9 @@ fn automatic_widening_lines(report: &DriftReport) -> Vec<String> {
                         &scope_paths(added_scopes.as_slice()),
                     ))
                 },
-                DriftEffect::Incursion { .. } | DriftEffect::Collision { .. } => None,
+                DriftEffect::Narrowed { .. }
+                | DriftEffect::Incursion { .. }
+                | DriftEffect::Collision { .. } => None,
             }),
             ReservationDriftResult::Unchanged { .. }
             | ReservationDriftResult::PhaseStartObjectUnknown { .. } => None,
@@ -5026,7 +5030,9 @@ fn collision_details(report: &DriftReport) -> Vec<String> {
                     foreign_reservation_ids,
                     paths,
                 )),
-                DriftEffect::Widened { .. } | DriftEffect::Incursion { .. } => None,
+                DriftEffect::Widened { .. }
+                | DriftEffect::Narrowed { .. }
+                | DriftEffect::Incursion { .. } => None,
             }),
             ReservationDriftResult::Unchanged { .. }
             | ReservationDriftResult::PhaseStartObjectUnknown { .. } => None,
@@ -5749,6 +5755,14 @@ fn drift_message(report: &DriftReport) -> String {
     message
 }
 
+fn file_scopes(scopes: &[ReservationScope]) -> String {
+    scopes
+        .iter()
+        .map(|scope| format!("file:{}", scope.path))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn drift_effect_message(report: &DriftReport) -> String {
     if !report.has_reportable_effect() {
         return if report.results.is_empty() {
@@ -5785,15 +5799,17 @@ fn drift_effect_message(report: &DriftReport) -> String {
             }
             match effect {
                 DriftEffect::Widened { added_scopes } => {
-                    let rendered = added_scopes
-                        .as_slice()
-                        .iter()
-                        .map(|scope| format!("file:{}", scope.path))
-                        .collect::<Vec<_>>()
-                        .join(", ");
                     let _ = write!(
                         message,
-                        "Widened reservation {reservation_id} to cover {rendered}."
+                        "Widened reservation {reservation_id} to cover {}.",
+                        file_scopes(added_scopes.as_slice())
+                    );
+                },
+                DriftEffect::Narrowed { removed_scopes } => {
+                    let _ = write!(
+                        message,
+                        "Reservation {reservation_id} no longer holds {}: no change since the start of the work.",
+                        file_scopes(removed_scopes.as_slice())
                     );
                 },
                 DriftEffect::Incursion {
@@ -6606,6 +6622,44 @@ mod tests {
             let notice = format!("Automatically released reservation {reservation_id}:");
             assert_eq!(detail.matches(&notice).count(), 1, "{detail}");
         }
+        Ok(())
+    }
+
+    /// The session has nothing to do about a file that left its reservation without work.
+    #[test]
+    fn a_hook_is_quiet_when_drift_only_removes_unchanged_files()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let id = ReservationId::new();
+        let report = serde_json::from_value(json!({
+            "comparison": "cheap_delta", "widening": {"status": "not_needed"},
+            "results": [{
+                "status": "changed",
+                "reservation_id": id,
+                "effects": [{
+                    "kind": "narrowed",
+                    "removed_scopes": [{"path": "src/lib.rs", "kind": "file"}]
+                }]
+            }],
+            "scope_acquisition": {"status": "permitted"}
+        }))?;
+        let output = OutputEnvelope::drift(DriftOutcome::Checked(Box::new(report)));
+
+        assert!(matches!(
+            output.post_tool_use_rendering(),
+            PostToolUseRendering::NoFeedback
+        ));
+        assert!(matches!(
+            output.post_tool_use_rendering_without_live_incursions(),
+            PostToolUseRendering::NoFeedback
+        ));
+        let envelope = serde_json::to_value(&output)?;
+        assert_eq!(envelope["status"], "clear");
+        assert_eq!(
+            envelope["message"],
+            format!(
+                "Reservation {id} no longer holds file:src/lib.rs: no change since the start of the work."
+            )
+        );
         Ok(())
     }
 

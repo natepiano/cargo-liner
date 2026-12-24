@@ -76,11 +76,13 @@ pub use std::process::Stdio;
 pub use std::thread;
 pub use std::time::Instant;
 
+use cargo_berth_test_support::AmbientHarnessSession;
 pub use cargo_berth_test_support::CLAUDE_CODE_SESSION_ENVIRONMENT;
 pub use cargo_berth_test_support::IntegrationRepository;
 pub use cargo_berth_test_support::assert_success;
 pub use cargo_berth_test_support::git_command;
 pub use cargo_berth_test_support::json;
+use cargo_berth_test_support::spawn_hook_verb;
 use lock_contention::LOCK_CONTENTION_TOLERANCE;
 use timing::LOCK_CONTENTION_TOLERANCE_ENVIRONMENT;
 use timing::POLL_INTERVAL;
@@ -128,6 +130,14 @@ const WORKTREE_ID_PATH: &str = ".git/cargo-berth-worktree-id";
 const TRACING_GIT_WRAPPER: &str = r#"#!/bin/sh
 if [ "$1" = "--no-optional-locks" ]; then
     printf '%s\n' "$2" >> "$CARGO_BERTH_TEST_GIT_TRACE"
+fi
+exec "$CARGO_BERTH_TEST_REAL_GIT" "$@"
+"#;
+
+const FAILED_LOG_GIT_WRAPPER: &str = r#"#!/bin/sh
+if [ "$1" = "--no-optional-locks" ] && [ "$2" = "log" ]; then
+    : >> "$CARGO_BERTH_TEST_GIT_TRACE"
+    exit 128
 fi
 exec "$CARGO_BERTH_TEST_REAL_GIT" "$@"
 "#;
@@ -1520,13 +1530,18 @@ impl TracedDrift {
 }
 
 fn traced_drift(repository_root: &Path, arguments: &[&str]) -> TracedDrift {
+    drift_with_git_wrapper(repository_root, arguments, TRACING_GIT_WRAPPER)
+}
+
+fn drift_with_git_wrapper(
+    repository_root: &Path,
+    arguments: &[&str],
+    wrapper: &str,
+) -> TracedDrift {
     let directory = cargo_berth_test_support::fixture_tempdir("drift-wrapper-");
     let wrapper_path = directory.path().join(GIT_BINARY);
     let trace_path = directory.path().join("trace");
-    cargo_berth_test_support::DirectorySnapshot::write_shared_shell_script(
-        &wrapper_path,
-        TRACING_GIT_WRAPPER,
-    );
+    cargo_berth_test_support::DirectorySnapshot::write_shared_shell_script(&wrapper_path, wrapper);
     let original_path = std::env::var_os("PATH").expect("test PATH should exist");
     let wrapped_path = std::env::join_paths(
         std::iter::once(directory.path().to_path_buf())
@@ -2510,6 +2525,747 @@ fn drift_does_not_widen_onto_a_path_the_worktree_restored() {
         .expect("drift should widen onto the path that carries work");
     assert_eq!(widen_event["reservation_id"], widening_id);
     assert_eq!(widen_event["added_scopes"][0]["path"], "other.md");
+}
+
+/// An active reservation of `file:claimed.txt` that drift widened onto edited tracked files.
+struct DriftAddedFiles {
+    repository:     TempDir,
+    reservation_id: String,
+}
+
+impl DriftAddedFiles {
+    /// Commit `files`, edit them after the claim, and let a cheap comparison add them.
+    fn new(files: &[&str]) -> Self {
+        let repository = initialized_repository();
+        let root = repository.path();
+        for file in files {
+            fs::write(root.join(file), "original\n").expect("tracked file should write");
+            git(root, &["add", file]);
+        }
+        git(root, &["commit", "--quiet", "-m", "tracked files"]);
+        let reservation_id = claim(root, "file:claimed.txt", FIRST_RUN);
+        assert_eq!(
+            json_output(&cheap_post_commit_drift(root))["status"],
+            "clear"
+        );
+        for file in files {
+            fs::write(root.join(file), "edited\n").expect("tracked file should edit");
+        }
+        assert_eq!(
+            json_output(&cheap_post_commit_drift(root))["status"],
+            "widened"
+        );
+        Self {
+            repository,
+            reservation_id,
+        }
+    }
+
+    fn root(&self) -> &Path { self.repository.path() }
+
+    fn restore(&self, file: &str) {
+        fs::write(self.root().join(file), "original\n").expect("tracked file should restore");
+    }
+
+    fn full_drift(&self) -> serde_json::Value {
+        json_output(&drift(
+            self.root(),
+            &["--full", "--reservation", &self.reservation_id],
+        ))
+    }
+
+    /// Claim `scope` in another worktree with one answer that names this reservation.
+    fn answer_from(&self, foreign_root: &Path, scope: &str, answer: &str) {
+        let answered = run_berth_with_run(
+            foreign_root,
+            &[
+                "claim",
+                scope,
+                answer,
+                &self.reservation_id,
+                "--overlap-why",
+                "the two changes are known",
+                "--json",
+            ],
+            SECOND_RUN,
+        );
+        assert!(
+            answered.status.success(),
+            "the claim with {answer} failed: {}",
+            String::from_utf8_lossy(&answered.stdout)
+        );
+    }
+
+    /// The board entry of this reservation.
+    fn board(&self) -> serde_json::Value {
+        let board = run_berth(
+            self.root(),
+            &["board", "--reservation", &self.reservation_id, "--json"],
+        );
+        json_output(&board)["payload"]["data"].clone()
+    }
+
+    fn holds(&self, file: &str) -> bool {
+        self.board()["race_extent"]["scopes"]
+            .as_array()
+            .expect("the board should list the scopes")
+            .contains(&serde_json::json!({ "path": file, "kind": "file" }))
+    }
+
+    /// The files of each removal record in the journal.
+    fn removals(&self) -> Vec<Vec<String>> {
+        journal_events(self.root())
+            .iter()
+            .filter(|event| event["op"] == "narrow")
+            .map(|event| {
+                assert_eq!(event["reservation_id"], self.reservation_id);
+                event["removed_scopes"]
+                    .as_array()
+                    .expect("a removal record should list its scopes")
+                    .iter()
+                    .map(|scope| {
+                        assert_eq!(scope["kind"], "file");
+                        scope["path"]
+                            .as_str()
+                            .expect("a removed scope should have a path")
+                            .to_owned()
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+}
+
+#[test]
+fn a_restored_drift_file_leaves_at_the_next_cheap_check_and_returns_with_new_work() {
+    let work = DriftAddedFiles::new(&["design.md", "other.md"]);
+    work.restore("design.md");
+
+    let narrowed = json_output(&cheap_post_commit_drift(work.root()));
+
+    assert_eq!(narrowed["payload"]["data"]["comparison"], "cheap_delta");
+    assert_eq!(narrowed["status"], "clear");
+    let effects = &narrowed["payload"]["data"]["results"][0]["effects"];
+    assert_eq!(effects.as_array().map(Vec::len), Some(1));
+    assert_eq!(effects[0]["kind"], "narrowed");
+    assert_eq!(effects[0]["removed_scopes"][0]["path"], "design.md");
+    assert!(
+        narrowed["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("no longer holds file:design.md"))
+    );
+    assert_eq!(work.removals(), [["design.md"]]);
+
+    fs::write(work.root().join("design.md"), "new work\n").expect("tracked file should edit");
+    let widened = json_output(&cheap_post_commit_drift(work.root()));
+
+    assert_eq!(widened["status"], "widened");
+    assert_eq!(
+        widened["payload"]["data"]["results"][0]["effects"][0]["added_scopes"],
+        serde_json::json!([{ "path": "design.md", "kind": "file" }]),
+    );
+    assert_eq!(work.removals(), [["design.md"]]);
+}
+
+#[test]
+fn a_full_check_removes_every_restored_file_with_one_record_and_one_log() {
+    let work = DriftAddedFiles::new(&["design.md", "other.md", "third.md"]);
+    let arguments = ["--full", "--reservation", work.reservation_id.as_str()];
+    let before = traced_drift(work.root(), &arguments).commands();
+    work.restore("design.md");
+    work.restore("third.md");
+
+    let narrowed = traced_drift(work.root(), &arguments);
+
+    assert_eq!(json_output(&narrowed.output)["status"], "clear");
+    assert_eq!(work.removals(), [["design.md", "third.md"]]);
+    let logs = |commands: &[String]| {
+        commands
+            .iter()
+            .filter(|command| command.as_str() == "log")
+            .count()
+    };
+    assert_eq!(logs(&narrowed.commands()), logs(&before) + 1);
+    let unchanged = traced_drift(work.root(), &arguments);
+    assert_eq!(
+        json_output(&unchanged.output)["payload"]["data"]["results"][0]["status"],
+        "unchanged"
+    );
+    assert_eq!(logs(&unchanged.commands()), logs(&before));
+    assert_eq!(work.removals().len(), 1);
+}
+
+#[test]
+fn a_declared_file_stays_without_a_change() {
+    let work = DriftAddedFiles::new(&["design.md"]);
+    fs::write(work.root().join("claimed.txt"), "work\n").expect("declared file should write");
+    assert_eq!(work.full_drift()["status"], "clear");
+    fs::remove_file(work.root().join("claimed.txt")).expect("declared file should remove");
+
+    assert_eq!(work.full_drift()["status"], "clear");
+
+    assert_eq!(work.removals(), Vec::<Vec<String>>::new());
+}
+
+#[test]
+fn a_file_with_staged_or_committed_work_stays() {
+    let work = DriftAddedFiles::new(&["design.md"]);
+    git(work.root(), &["add", "design.md"]);
+    work.restore("design.md");
+    assert_eq!(work.full_drift()["status"], "clear");
+    assert_eq!(work.removals(), Vec::<Vec<String>>::new());
+
+    git(work.root(), &["commit", "--quiet", "-m", "change"]);
+    git(work.root(), &["checkout", "--quiet", "--", "design.md"]);
+    assert_eq!(work.full_drift()["status"], "clear");
+    assert_eq!(work.removals(), Vec::<Vec<String>>::new());
+
+    // The file is the same as at the start again, but two commits of the holder touch it.
+    work.restore("design.md");
+    git(
+        work.root(),
+        &["commit", "--quiet", "-m", "change back", "design.md"],
+    );
+    assert_eq!(work.full_drift()["status"], "clear");
+    assert_eq!(work.removals(), Vec::<Vec<String>>::new());
+}
+
+#[test]
+fn a_file_that_a_status_does_not_show_stays() {
+    let work = DriftAddedFiles::new(&["design.md"]);
+    fs::write(work.root().join("ignored.txt"), "work\n").expect("untracked file should write");
+    assert_eq!(work.full_drift()["status"], "widened");
+    fs::write(work.root().join(".git/info/exclude"), "ignored.txt\n")
+        .expect("ignore rule should write");
+    git(
+        work.root(),
+        &["update-index", "--assume-unchanged", "design.md"],
+    );
+    assert_eq!(
+        git_stdout(work.root(), &["status", "--porcelain"]),
+        "",
+        "Git should show none of the two changed files"
+    );
+
+    assert_eq!(work.full_drift()["status"], "clear");
+    assert_eq!(work.removals(), Vec::<Vec<String>>::new());
+
+    fs::remove_file(work.root().join("ignored.txt")).expect("untracked file should remove");
+    assert_eq!(work.full_drift()["status"], "clear");
+    assert_eq!(work.removals(), [["ignored.txt"]]);
+}
+
+#[test]
+fn a_file_with_an_answer_of_another_holder_stays() {
+    for answer in ["--after", "--defer", "--override"] {
+        let work = DriftAddedFiles::new(&["design.md"]);
+        let (_worktree, foreign_root) = foreign_worktree(&work.repository, "answered");
+        work.answer_from(&foreign_root, "file:design.md", answer);
+        work.restore("design.md");
+
+        work.full_drift();
+
+        assert_eq!(work.removals(), Vec::<Vec<String>>::new(), "{answer}");
+    }
+}
+
+/// A removal makes no new overlap, so the answer of the other holder still covers the claimed file.
+#[test]
+fn a_removal_asks_no_answered_overlap_again() {
+    for answer in ["--after", "--defer", "--override"] {
+        let work = DriftAddedFiles::new(&["design.md"]);
+        fs::write(work.root().join("claimed.txt"), "work\n").expect("claimed file should write");
+        let (_worktree, foreign_root) = foreign_worktree(&work.repository, "answered");
+        work.answer_from(&foreign_root, "file:claimed.txt", answer);
+        let check = || {
+            let checked = run_berth_with_run(
+                &foreign_root,
+                &["check", "file:claimed.txt", "--json"],
+                SECOND_RUN,
+            );
+            assert!(checked.status.success(), "{answer}: {checked:?}");
+            json_output(&checked)["status"].clone()
+        };
+        let before = check();
+        work.restore("design.md");
+        work.full_drift();
+        assert_eq!(work.removals(), [["design.md"]], "{answer}");
+        let recorded = journal_events(work.root()).len();
+
+        assert_eq!(check(), before, "{answer}");
+
+        assert_eq!(journal_events(work.root()).len(), recorded, "{answer}");
+    }
+}
+
+/// The other holder answers for changed work before a drift check adds the file.
+#[test]
+fn a_file_with_an_order_from_before_its_drift_check_stays() {
+    let work = DriftAddedFiles::new(&["design.md"]);
+    let late = work.root().join("late.md");
+    fs::write(&late, "new\n").expect("untracked file should write");
+    let (_worktree, foreign_root) = foreign_worktree(&work.repository, "ordered");
+    work.answer_from(&foreign_root, "file:late.md", "--after");
+    assert_eq!(
+        json_output(&cheap_post_commit_drift(work.root()))["status"],
+        "widened"
+    );
+    fs::remove_file(late).expect("untracked file should remove");
+
+    work.full_drift();
+
+    assert_eq!(work.removals(), Vec::<Vec<String>>::new());
+}
+
+#[test]
+fn a_file_that_the_unit_declares_after_drift_added_it_stays() {
+    let work = DriftAddedFiles::new(&["design.md"]);
+    let declare = || {
+        json_output(&run_berth_with_run(
+            work.root(),
+            &[
+                "claim",
+                "file:design.md",
+                "--reservation",
+                &work.reservation_id,
+                "--json",
+            ],
+            FIRST_RUN,
+        ))["status"]
+            .clone()
+    };
+    assert_eq!(declare(), "widened");
+    let recorded = journal_events(work.root()).len();
+    declare();
+    assert_eq!(journal_events(work.root()).len(), recorded);
+    work.restore("design.md");
+
+    work.full_drift();
+
+    assert_eq!(work.removals(), Vec::<Vec<String>>::new());
+}
+
+#[test]
+fn a_failed_history_read_removes_no_file() {
+    let work = DriftAddedFiles::new(&["design.md"]);
+    work.restore("design.md");
+    let arguments = ["--full", "--reservation", work.reservation_id.as_str()];
+
+    let kept = drift_with_git_wrapper(work.root(), &arguments, FAILED_LOG_GIT_WRAPPER);
+
+    assert!(kept.trace_path.exists(), "the history read should have run");
+    assert_eq!(json_output(&kept.output)["status"], "clear");
+    assert_eq!(work.removals(), Vec::<Vec<String>>::new());
+
+    assert_eq!(work.full_drift()["status"], "clear");
+    assert_eq!(work.removals(), [["design.md"]]);
+}
+
+#[test]
+fn a_refused_run_removes_no_file_of_the_holder() {
+    let work = DriftAddedFiles::new(&["design.md"]);
+    work.restore("design.md");
+
+    post_commit_drift_under_run(work.root(), SECOND_RUN);
+
+    assert_eq!(work.removals(), Vec::<Vec<String>>::new());
+    post_commit_drift_under_run(work.root(), FIRST_RUN);
+    assert_eq!(work.removals(), [["design.md"]]);
+}
+
+/// The branch of the claim holds the work of the reservation. Another branch shows the file without
+/// that work, so the file stays.
+#[test]
+fn a_file_with_a_commit_on_the_branch_of_the_claim_stays_on_another_branch() {
+    let work = DriftAddedFiles::new(&["design.md"]);
+    let root = work.root();
+    commit_path_without_hooks(root, "design.md", "committed work\n");
+    git(root, &["switch", "--quiet", "--create", "other", "HEAD~1"]);
+    commit_path_without_hooks(root, "unrelated.txt", "unrelated\n");
+
+    work.full_drift();
+    assert_eq!(work.removals(), Vec::<Vec<String>>::new());
+
+    // The branch of the claim has the commit of `design.md`. It never had `unrelated.txt`.
+    git(root, &["switch", "--quiet", "main"]);
+    work.full_drift();
+    assert_eq!(work.removals(), [["unrelated.txt"]]);
+}
+
+/// One Bash call restores the file and changes the branch.
+#[test]
+fn a_file_restored_together_with_a_branch_switch_stays() {
+    let work = DriftAddedFiles::new(&["design.md"]);
+    let root = work.root();
+    git(root, &["branch", "other"]);
+    commit_path_without_hooks(root, "design.md", "committed work\n");
+    fs::write(root.join("design.md"), "more work\n").expect("tracked file should edit");
+    cheap_post_commit_drift(root);
+    git(root, &["checkout", "--quiet", "--", "design.md"]);
+    git(root, &["switch", "--quiet", "other"]);
+
+    cheap_post_commit_drift(root);
+
+    assert_eq!(work.removals(), Vec::<Vec<String>>::new());
+}
+
+#[test]
+fn a_detached_head_removes_no_file() {
+    let work = DriftAddedFiles::new(&["design.md"]);
+    work.restore("design.md");
+    git(work.root(), &["checkout", "--quiet", "--detach"]);
+
+    work.full_drift();
+    assert_eq!(work.removals(), Vec::<Vec<String>>::new());
+
+    git(work.root(), &["switch", "--quiet", "main"]);
+    work.full_drift();
+    assert_eq!(work.removals(), [["design.md"]]);
+}
+
+#[test]
+fn a_file_that_a_check_names_by_hand_stays() {
+    let named = ["check", "file:design.md", "--json"];
+    for selected in [false, true] {
+        let work = DriftAddedFiles::new(&["design.md"]);
+        let mut arguments = named.to_vec();
+        if selected {
+            arguments.extend(["--reservation", &work.reservation_id]);
+        }
+        let checked = run_berth_with_run(work.root(), &arguments, FIRST_RUN);
+        assert!(checked.status.success(), "{checked:?}");
+        let recorded = journal_events(work.root()).len();
+        run_berth_with_run(work.root(), &arguments, FIRST_RUN);
+        assert_eq!(journal_events(work.root()).len(), recorded);
+        work.restore("design.md");
+
+        work.full_drift();
+
+        assert_eq!(work.removals(), Vec::<Vec<String>>::new(), "{arguments:?}");
+    }
+}
+
+/// Name `design.md` with a check in `session`, restore the file, and run a full check.
+///
+/// The file must get one record in the reservation that holds it, and the session must keep its
+/// selection. Return the answer of the check.
+fn assert_a_check_declares_the_held_file(
+    work: &DriftAddedFiles,
+    session: &str,
+) -> serde_json::Value {
+    let root = work.root();
+    let selection = || {
+        serde_json::from_slice::<serde_json::Value>(
+            &fs::read(root.join(SESSION_MAPPING_PATH)).expect("the session index should read"),
+        )
+        .expect("the session index should decode")["identities"][session]["reservation_id"]
+            .clone()
+    };
+    let check = || {
+        let checked = berth_command(BERTH_EXECUTABLE)
+            .args(["check", "file:design.md", "--json"])
+            .current_dir(root)
+            .env_remove(RUN_ENVIRONMENT)
+            .env(SESSION_ENVIRONMENT, session)
+            .output()
+            .expect("the check should run");
+        assert!(checked.status.success(), "{checked:?}");
+        json_output(&checked)["payload"]["data"]["acquisition"].clone()
+    };
+    let declarations = || {
+        journal_events(root)
+            .iter()
+            .filter(|event| event["op"] == "widen" && event["cause"]["kind"] == "explicit")
+            .map(|event| {
+                (
+                    event["reservation_id"].clone(),
+                    event["added_scopes"][0]["path"].clone(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let selected = selection();
+
+    let acquisition = check();
+
+    let recorded = [(
+        serde_json::json!(work.reservation_id),
+        serde_json::json!("design.md"),
+    )];
+    assert_eq!(declarations(), recorded);
+    assert_eq!(selection(), selected);
+    assert_eq!(acquisition["kind"], "already_held");
+    assert_eq!(check(), acquisition);
+    assert_eq!(declarations(), recorded);
+    work.restore("design.md");
+    work.full_drift();
+    assert_eq!(work.removals(), Vec::<Vec<String>>::new());
+    acquisition
+}
+
+#[test]
+fn a_check_declares_a_file_that_another_reservation_of_the_run_holds() {
+    let work = DriftAddedFiles::new(&["design.md"]);
+    let selected = claim_with_session(work.root(), "file:second.txt", FIRST_RUN, "second");
+
+    let acquisition = assert_a_check_declares_the_held_file(&work, "second");
+
+    assert_eq!(acquisition["reservation_id"], selected);
+    assert_eq!(
+        acquisition["session_mapping_publication"]["status"],
+        "published"
+    );
+}
+
+#[test]
+fn a_check_of_an_unmapped_session_declares_the_held_file() {
+    let work = DriftAddedFiles::new(&["design.md"]);
+    claim_with_session(work.root(), "file:second.txt", FIRST_RUN, "other");
+
+    let acquisition = assert_a_check_declares_the_held_file(&work, "fresh");
+
+    assert_eq!(acquisition["reservation_id"], work.reservation_id);
+    assert_eq!(
+        acquisition["session_mapping_publication"]["status"],
+        "left_unmapped"
+    );
+}
+
+/// The edit hook adds a file before the edit. When no edit follows, a full check removes the file.
+#[test]
+fn a_file_that_the_edit_hook_added_without_an_edit_leaves() {
+    let work = DriftAddedFiles::new(&["design.md"]);
+    let payload = serde_json::json!({
+        "cwd": work.root(),
+        "session_id": "editor",
+        "tool_name": "Edit",
+        "tool_input": { "file_path": work.root().join("README.md") },
+    });
+    let edit = spawn_hook_verb(
+        Path::new(BERTH_EXECUTABLE),
+        work.root(),
+        "pre-tool-use",
+        &serde_json::to_vec(&payload).expect("payload should render"),
+        &AmbientHarnessSession::Absent,
+    )
+    .expect("the edit hook should run");
+    assert!(edit.status.success(), "{edit:?}");
+    assert!(work.holds("README.md"));
+
+    work.full_drift();
+
+    assert_eq!(work.removals(), [["README.md"]]);
+    assert!(work.holds("design.md"));
+}
+
+#[test]
+fn a_claim_with_other_letter_case_declares_the_held_file() {
+    let work = DriftAddedFiles::new(&["design.md"]);
+    git(work.root(), &["config", "core.ignoreCase", "true"]);
+    let claimed = run_berth_with_run(
+        work.root(),
+        &[
+            "claim",
+            "file:Design.md",
+            "--reservation",
+            &work.reservation_id,
+            "--json",
+        ],
+        FIRST_RUN,
+    );
+    assert_eq!(json_output(&claimed)["status"], "widened", "{claimed:?}");
+    let widen = journal_events(work.root())
+        .into_iter()
+        .rfind(|event| event["op"] == "widen")
+        .expect("the claim should record the file");
+    assert_eq!(
+        widen["added_scopes"],
+        serde_json::json!([{ "path": "design.md", "kind": "file" }])
+    );
+    work.restore("design.md");
+
+    work.full_drift();
+
+    assert_eq!(work.removals(), Vec::<Vec<String>>::new());
+}
+
+#[test]
+fn a_reservation_releases_after_a_removal() {
+    let work = DriftAddedFiles::new(&["design.md"]);
+    work.restore("design.md");
+    work.full_drift();
+    assert_eq!(work.removals(), [["design.md"]]);
+    commit_path_without_hooks(work.root(), "claimed.txt", "work\n");
+
+    let released = run_berth_with_run(
+        work.root(),
+        &["release", &work.reservation_id, "--json"],
+        FIRST_RUN,
+    );
+
+    assert!(released.status.success(), "{released:?}");
+    assert_eq!(
+        work.board()["lifecycle"]["status"],
+        "released_after_checkpoint"
+    );
+}
+
+/// One check reads the state of the worktree, so it removes the files of each active reservation.
+#[test]
+fn one_check_removes_the_files_of_two_reservations_in_the_worktree() {
+    let work = DriftAddedFiles::new(&["design.md"]);
+    let root = work.root();
+    let second = claim(root, "file:second.txt", FIRST_RUN);
+    assert_ne!(second, work.reservation_id);
+    fs::write(root.join("loose.txt"), "work\n").expect("untracked file should write");
+    let widened = json_output(&drift(root, &["--full", "--reservation", &second]));
+    assert_eq!(widened["status"], "widened", "{widened}");
+    cheap_post_commit_drift(root);
+    work.restore("design.md");
+    fs::remove_file(root.join("loose.txt")).expect("untracked file should remove");
+
+    cheap_post_commit_drift(root);
+
+    let removed = journal_events(root)
+        .iter()
+        .filter(|event| event["op"] == "narrow")
+        .map(|event| {
+            (
+                event["reservation_id"].clone(),
+                event["removed_scopes"][0]["path"].clone(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(removed.len(), 2, "{removed:?}");
+    assert!(removed.contains(&(
+        serde_json::json!(work.reservation_id),
+        serde_json::json!("design.md")
+    )));
+    assert!(removed.contains(&(serde_json::json!(second), serde_json::json!("loose.txt"))));
+}
+
+/// Assert that a rewrite of the branch moved the start of the work.
+fn assert_start_moved(work: &DriftAddedFiles) {
+    assert!(
+        journal_events(work.root())
+            .iter()
+            .any(|event| event["op"] == "resnapshot"
+                && event["reservation_id"] == work.reservation_id),
+    );
+}
+
+#[test]
+fn a_file_with_work_in_an_amended_start_commit_stays() {
+    let work = DriftAddedFiles::new(&["design.md"]);
+    git(
+        work.root(),
+        &["commit", "--quiet", "--all", "--amend", "--no-edit"],
+    );
+    assert_start_moved(&work);
+
+    work.full_drift();
+
+    assert_eq!(work.removals(), Vec::<Vec<String>>::new());
+}
+
+#[test]
+fn a_file_with_a_commit_that_a_reset_keeps_stays() {
+    let work = DriftAddedFiles::new(&["design.md"]);
+    let root = work.root();
+    git(root, &["commit", "--quiet", "--all", "-m", "first"]);
+    fs::write(root.join("claimed.txt"), "work\n").expect("claimed file should write");
+    git(root, &["add", "claimed.txt"]);
+    git(root, &["commit", "--quiet", "-m", "second"]);
+    git(root, &["reset", "--quiet", "--hard", "HEAD~1"]);
+    assert_start_moved(&work);
+
+    work.full_drift();
+
+    assert_eq!(work.removals(), Vec::<Vec<String>>::new());
+}
+
+/// A rebase moves the start. Only the file with a commit of the reservation stays.
+#[test]
+fn a_rebase_keeps_only_the_files_with_commits() {
+    let work = DriftAddedFiles::new(&["design.md", "other.md"]);
+    let root = work.root();
+    work.restore("other.md");
+    git(root, &["commit", "--quiet", "--all", "-m", "work"]);
+    git(root, &["switch", "--quiet", "--create", "base", "HEAD~1"]);
+    commit_path_without_hooks(root, "base.txt", "base\n");
+    git(root, &["switch", "--quiet", "main"]);
+    git(root, &["rebase", "--quiet", "base"]);
+    assert_start_moved(&work);
+
+    work.full_drift();
+
+    assert_eq!(work.removals(), [["other.md"]]);
+}
+
+/// One merge commit changes the file and the next one changes it back. No other commit touches it,
+/// and the user settings hide the changes of a merge.
+#[test]
+fn a_file_that_only_merge_commits_change_stays_with_hidden_merge_changes() {
+    let work = DriftAddedFiles::new(&["design.md"]);
+    let root = work.root();
+    git(root, &["config", "log.diffMerges", "off"]);
+    git(root, &["config", "log.follow", "true"]);
+    work.restore("design.md");
+    let merge_without_commit = |side: &str| {
+        git(root, &["switch", "--quiet", "--create", side]);
+        commit_path_without_hooks(root, &format!("{side}.txt"), "side\n");
+        git(root, &["switch", "--quiet", "main"]);
+        GIT.run_without_hooks(root, ["merge", "--quiet", "--no-ff", "--no-commit", side]);
+    };
+    merge_without_commit("first-side");
+    commit_path_without_hooks(root, "design.md", "merge work\n");
+    merge_without_commit("second-side");
+    git(root, &["checkout", "--quiet", "HEAD~1", "--", "design.md"]);
+    GIT.run_without_hooks(root, ["commit", "--quiet", "-m", "second merge"]);
+
+    work.full_drift();
+
+    assert_eq!(work.removals(), Vec::<Vec<String>>::new());
+}
+
+/// A merged commit that changes the file is a commit on the branch of the claim. The file stays.
+#[test]
+fn a_merge_keeps_only_the_files_that_it_changes() {
+    let work = DriftAddedFiles::new(&["design.md", "other.md"]);
+    let root = work.root();
+    work.restore("design.md");
+    work.restore("other.md");
+    git(root, &["switch", "--quiet", "--create", "side"]);
+    commit_path_without_hooks(root, "design.md", "merged work\n");
+    git(root, &["switch", "--quiet", "main"]);
+    GIT.run_without_hooks(root, ["merge", "--quiet", "--no-ff", "--no-edit", "side"]);
+
+    work.full_drift();
+
+    assert_eq!(work.removals(), [["other.md"]]);
+}
+
+#[test]
+fn a_compaction_keeps_the_removal() {
+    let work = DriftAddedFiles::new(&["design.md"]);
+    let root = work.root();
+    work.restore("design.md");
+    work.full_drift();
+    for file in ["first.txt", "second.txt", "claimed.txt"] {
+        fs::write(root.join(file), "work\n").expect("the new file should write");
+        assert!(run_berth(root, &["board", "--json"]).status.success());
+    }
+
+    let compacted = run_berth(root, &["init", "--compact-journal", "--json"]);
+
+    assert_eq!(
+        json_output(&compacted)["payload"]["data"]["status"],
+        "compacted",
+        "{compacted:?}"
+    );
+    assert_eq!(work.removals(), [["design.md"]]);
+    assert!(work.holds("claimed.txt"));
+    assert!(!work.holds("design.md"));
 }
 
 #[test]

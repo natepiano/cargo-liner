@@ -7,6 +7,7 @@ mod execution;
 mod fingerprint;
 mod git_output;
 mod identity;
+mod narrowing;
 mod observation;
 mod ordering;
 mod provenance;

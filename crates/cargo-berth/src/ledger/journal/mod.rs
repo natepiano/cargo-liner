@@ -1548,6 +1548,9 @@ nonempty_claim_text!(
 impl ExplicitWidenReason {
     /// The caller deliberately continued an explicitly selected claim.
     pub(crate) fn named_claim() -> Self { Self("claim --reservation".to_owned()) }
+
+    /// The caller named the paths of a check.
+    pub(crate) fn named_check() -> Self { Self("check --path".to_owned()) }
 }
 
 nonempty_claim_text!(
