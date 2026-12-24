@@ -84,6 +84,7 @@ impl FinishedHistory {
                 .collect(),
             JournalOperation::Claim { .. }
             | JournalOperation::Widen { .. }
+            | JournalOperation::Narrow { .. }
             | JournalOperation::Retarget { .. }
             | JournalOperation::UnrecordedTargetsPinned { .. }
             | JournalOperation::Renew { .. }
@@ -168,6 +169,7 @@ const fn owning_reservation(operation: &JournalOperation) -> Option<ReservationI
     match operation {
         JournalOperation::Claim { reservation_id, .. }
         | JournalOperation::Widen { reservation_id, .. }
+        | JournalOperation::Narrow { reservation_id, .. }
         | JournalOperation::Checkpoint { reservation_id, .. }
         | JournalOperation::Resnapshot { reservation_id, .. }
         | JournalOperation::Retarget { reservation_id, .. }

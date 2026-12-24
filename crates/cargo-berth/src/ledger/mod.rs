@@ -104,6 +104,7 @@ pub(crate) use journal::ReleaseSource;
 pub(crate) use journal::ReservationPurpose;
 pub(crate) use journal::ReservationScope;
 pub(crate) use journal::ReservationScopeAdditionSet;
+pub(crate) use journal::ReservationScopeRemovalSet;
 pub(crate) use journal::ReservationScopeSet;
 pub(crate) use journal::ReservationSnapshot;
 pub(crate) use journal::ScopeKind;

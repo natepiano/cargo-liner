@@ -350,6 +350,14 @@ impl ConflictAuthorization {
             .collect()
     }
 
+    /// The overlaps that this authorization names, or none for [`Self::NoConflict`].
+    pub(crate) fn overlaps(&self) -> &[AuthorizedOverlap] {
+        match self.overlap_coverage() {
+            ConflictOverlapCoverage::NoConflict => &[],
+            ConflictOverlapCoverage::Covered { overlaps, .. } => overlaps.as_slice(),
+        }
+    }
+
     const fn overlap_coverage(&self) -> ConflictOverlapCoverage<'_> {
         match self {
             Self::NoConflict => ConflictOverlapCoverage::NoConflict,
@@ -441,6 +449,9 @@ impl CoverageRule {
 }
 
 impl OverlapCoverage {
+    /// The bindings of the original authorization.
+    pub(crate) fn overlaps(&self) -> &[AuthorizedOverlap] { self.overlaps.as_slice() }
+
     /// Check this counterpart and scope with the rule from the original [`ConflictAuthorization`].
     pub(crate) fn coverage(
         &self,

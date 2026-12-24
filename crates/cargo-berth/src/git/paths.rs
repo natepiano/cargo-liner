@@ -24,10 +24,13 @@ use super::constants::GIT_DIFF_TREE_COMMAND;
 use super::constants::GIT_EXCLUDE_REVISION_PREFIX;
 use super::constants::GIT_FIRST_PARENT_ARG;
 use super::constants::GIT_FIRST_PARENT_MERGE_DIFF_ARG;
+use super::constants::GIT_FULL_HISTORY_ARG;
+use super::constants::GIT_HEAD_REVISION;
 use super::constants::GIT_LITERAL_TOP_PATHSPEC_PREFIX;
 use super::constants::GIT_LOG_COMMAND;
 use super::constants::GIT_MAX_COUNT_ARG_PREFIX;
 use super::constants::GIT_MERGE_BASE_COMMAND;
+use super::constants::GIT_MERGE_DIFF_PER_PARENT_ARG;
 use super::constants::GIT_NAME_ONLY_ARG;
 use super::constants::GIT_NAME_STATUS_ARG;
 use super::constants::GIT_NO_COMMIT_FORMAT_ARG;
@@ -1233,6 +1236,50 @@ pub(crate) fn incursion_path_log(
             .map(|path| format!("{GIT_LITERAL_TOP_PATHSPEC_PREFIX}{path}")),
     );
     command::query(repository_root, arguments)
+}
+
+/// Return the `files` that no commit between `start` and `HEAD` touches, with one Git call.
+///
+/// The range also holds the commits of `start` that `HEAD` does not contain. A file stays out of
+/// the result when a commit changed it and a later commit gave it back its first content.
+pub(crate) fn files_without_commits_since(
+    repository_root: &Path,
+    start: &GitObjectId,
+    mut files: Vec<ReservationScopePath>,
+) -> Result<Vec<ReservationScopePath>, GitError> {
+    let mut arguments = [
+        GIT_LOG_COMMAND,
+        GIT_NO_COMMIT_FORMAT_ARG,
+        GIT_FULL_HISTORY_ARG,
+        GIT_MERGE_DIFF_PER_PARENT_ARG,
+        GIT_NAME_ONLY_ARG,
+        GIT_NUL_TERMINATED_ARG,
+        GIT_NO_RENAMES_ARG,
+        GIT_ROOT_ARG,
+        "--no-show-signature",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    arguments.push(format!("{start}...{GIT_HEAD_REVISION}"));
+    arguments.push(GIT_PATHSPEC_SEPARATOR.to_owned());
+    arguments.extend(
+        files
+            .iter()
+            .map(|file| format!("{GIT_LITERAL_TOP_PATHSPEC_PREFIX}{file}")),
+    );
+    let reply = command::query(repository_root, arguments)?.success()?;
+    let touched = reply
+        .output
+        .stdout
+        .split(|byte| *byte == 0)
+        .map(|name| {
+            // Git puts a line end between a commit and its files.
+            let start = name.iter().take_while(|byte| **byte == b'\n').count();
+            &name[start..]
+        })
+        .collect::<HashSet<_>>();
+    files.retain(|file| !touched.contains(file.as_str().as_bytes()));
+    Ok(files)
 }
 
 /// The record boundary emitted by the batched incursion-attribution log.

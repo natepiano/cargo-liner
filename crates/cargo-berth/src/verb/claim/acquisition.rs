@@ -3558,7 +3558,11 @@ fn coverage(
         .as_slice()
         .iter()
         .filter(|candidate| {
-            !declares_scope(selected, candidate, context.path_case)
+            // The unit now declares a file that only a drift check added, so the journal records
+            // it.
+            let declared = declares_scope(selected, candidate, context.path_case)
+                && !selected.removable_drift_files().contains(candidate);
+            !declared
                 && !already_held
                     .iter()
                     .any(|held| held.scopes.as_slice().contains(candidate))

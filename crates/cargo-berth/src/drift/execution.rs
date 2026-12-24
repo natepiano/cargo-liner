@@ -21,6 +21,7 @@ use super::identity::DriftActingIdentity;
 use super::identity::DriftActingRun;
 use super::identity::DriftRunValidation;
 use super::identity::DriftScopeAcquisition;
+use super::narrowing::UnchangedDriftFiles;
 use super::observation;
 use super::observation::FingerprintObservation;
 use super::observation::ObservedDriftChanges;
@@ -103,6 +104,13 @@ use crate::verb::claim::ReservationAcquisition;
 struct PostWritePathAttribution {
     outcome: DriftPathAttributionOutcome,
     results: Vec<ReservationDriftResult>,
+}
+
+impl PostWritePathAttribution {
+    fn add_to(self, report: &mut DriftReport) {
+        report.path_attribution = self.outcome;
+        report.results.extend(self.results);
+    }
 }
 
 enum PreparedDriftExecution {
@@ -297,6 +305,7 @@ struct DriftMutationContext<'observation> {
     observation:                          &'observation FingerprintObservation,
     pre_lock_foreign_path_classification: &'observation PreLockForeignPathClassification,
     pre_lock_reservations:                &'observation PreLockReservations,
+    unchanged_drift_files:                &'observation UnchangedDriftFiles,
 }
 
 /// The reservations and the acting-head containment that drift reads before the lock.
@@ -852,16 +861,19 @@ fn execute_inner(
         &reconciliation_report.repository_snapshot,
         &initial_reservations,
     )?;
-    if !observation
-        .changes
-        .has_changes_for(initial_subjects.reporting.as_slice())
-    {
-        return Ok(Enrollment::Enrolled(unchanged_report(
-            repository,
-            &cache_path,
-            &observation,
-            initial_subjects.reporting.as_slice(),
-        )));
+    let reporting = initial_subjects.reporting.as_slice();
+    let unchanged_drift_files = find_unchanged_drift_files(
+        request,
+        worktree_context,
+        &initial_reservations,
+        reporting,
+        acting_identity,
+        &identity_validation,
+        &observation,
+    );
+    if unchanged_drift_files.is_empty() && !observation.changes.has_changes_for(reporting) {
+        let report = unchanged_report(repository, &cache_path, &observation, reporting);
+        return Ok(Enrollment::Enrolled(report));
     }
     // This branch returns before `transact_classification` decides refusal, stating
     // `DriftScopeAcquisition::Permitted` without asking. Two facts make that right; both are
@@ -880,12 +892,11 @@ fn execute_inner(
     // means no `Active` reservation exists here at all. Occupancy requires an `Active` holder,
     // so there is no incumbent for the question to find. Widening the reporting filter to ask
     // about the run would break that implication and this branch with it.
-    if initial_subjects.reporting.is_empty()
-        && matches!(
-            initial_subjects.post_write_first_touch,
-            PostWriteFirstTouchRequirement::Required
-        )
-    {
+    let first_touch_required = matches!(
+        initial_subjects.post_write_first_touch,
+        PostWriteFirstTouchRequirement::Required
+    );
+    if reporting.is_empty() && first_touch_required {
         ledger.discard_retained_replay();
         let report =
             claim_unassigned_changes(&observation, recovery_command_line, capacity_recovery)?;
@@ -905,7 +916,7 @@ fn execute_inner(
     let pre_lock_foreign_path_classification = classify_foreign_paths_before_lock(
         repository,
         &pre_lock_reservations.reservations,
-        initial_subjects.reporting.as_slice(),
+        reporting,
         &observation,
         acting_identity,
         &reconciliation_report.repository_snapshot,
@@ -922,15 +933,10 @@ fn execute_inner(
         observation: &observation,
         pre_lock_foreign_path_classification: &pre_lock_foreign_path_classification,
         pre_lock_reservations: &pre_lock_reservations,
+        unchanged_drift_files: &unchanged_drift_files,
     };
-    let (mut report, maintenance) = transact_classification(&drift_mutation_context)?;
+    let (mut report, maintenance) = classify_with_commit_names(&drift_mutation_context)?;
     maintenance.report_new_deletion(&reconciliation_report.retention_maintenance);
-    provenance::name_incursion_commits(
-        &pre_lock_reservations.reservations,
-        &observation.changes,
-        pre_lock_foreign_path_classification.committed_history(),
-        &mut report,
-    );
     // A refusal in `report.scope_acquisition` withholds every remaining acquisition: the
     // post-write first touch below, and the fingerprint publication that would move the
     // worktree's shared comparison baseline under the run that does occupy it. The previous
@@ -942,22 +948,47 @@ fn execute_inner(
     // The unchanged early return sits outside that account entirely. An observation that finds
     // no change for any reporting subject publishes the fingerprint and returns above, before
     // the lock that decides refusal, so such a run is never refused and never told it was.
-    let acquisition_permitted =
-        matches!(report.scope_acquisition, DriftScopeAcquisition::Permitted);
-    if acquisition_permitted
-        && matches!(
-            initial_subjects.post_write_first_touch,
-            PostWriteFirstTouchRequirement::Required
-        )
+    if matches!(report.scope_acquisition, DriftScopeAcquisition::Permitted) && first_touch_required
     {
         ledger.discard_retained_replay();
-        let attribution =
-            claim_post_write_paths(&observation, recovery_command_line, capacity_recovery)?;
-        report.path_attribution = attribution.outcome;
-        report.results.extend(attribution.results);
+        claim_post_write_paths(&observation, recovery_command_line, capacity_recovery)?
+            .add_to(&mut report);
     }
     finish_drift_fingerprint(repository, &report, &cache_path, &observation);
     Ok(Enrollment::Enrolled(report))
+}
+
+/// Find the files without work that this run can remove from the reporting reservations.
+///
+/// A run that may not widen a reservation may not remove a file from it. The ledger transaction
+/// asks the same question again.
+fn find_unchanged_drift_files(
+    request: DriftRequest,
+    worktree_context: &WorktreeContext,
+    reservations: &RetainedReservationSet,
+    reporting: &[ReservationId],
+    acting_identity: DriftActingIdentity,
+    identity_validation: &CoordinationIdentityValidationContext,
+    observation: &FingerprintObservation,
+) -> UnchangedDriftFiles {
+    let permitted = acting_identity
+        .run_for_mutation(request.reservation)
+        .is_ok()
+        && matches!(
+            DriftRunValidation::resolve(identity_validation.resolved_edit_authorization())
+                .authorize_scope_acquisition(reservations, worktree_context, identity_validation),
+            Ok(DriftScopeAcquisition::Permitted)
+        );
+    if !permitted {
+        return UnchangedDriftFiles::default();
+    }
+    UnchangedDriftFiles::find(
+        worktree_context.repository_root(),
+        reservations,
+        reporting,
+        acting_identity.worktree(),
+        observation,
+    )
 }
 
 /// Claim the changed paths for a worktree that has no active reservation.
@@ -1317,6 +1348,22 @@ fn paths_from_scopes(
     })
 }
 
+/// Classify under the ledger lock, then name the commits of each incursion in the report.
+fn classify_with_commit_names(
+    context: &DriftMutationContext<'_>,
+) -> Result<(DriftReport, RetentionMaintenance), DriftExecutionError> {
+    let (mut report, maintenance) = transact_classification(context)?;
+    provenance::name_incursion_commits(
+        &context.pre_lock_reservations.reservations,
+        &context.observation.changes,
+        context
+            .pre_lock_foreign_path_classification
+            .committed_history(),
+        &mut report,
+    );
+    Ok((report, maintenance))
+}
+
 /// Prepare classification before acquisition, then commit only against its journal generation.
 fn transact_classification(
     context: &DriftMutationContext<'_>,
@@ -1376,7 +1423,12 @@ fn transact_classification(
                 context.observation.comparison,
                 acquisition.widening_authorization(),
             ) {
-                Ok(decision) => {
+                Ok(mut decision) => {
+                    if matches!(acquisition, DriftScopeAcquisition::Permitted) {
+                        context
+                            .unchanged_drift_files
+                            .remove_from(&reservations, &mut decision);
+                    }
                     let mut report = decision.report;
                     // `DriftScopeAcquisition::RefusedToSecondRun` means the run holds nothing here,
                     // so no subject can carry its entry into the incumbent's own scopes:

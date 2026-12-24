@@ -85,6 +85,7 @@ fn introduces_ordering(operation: &JournalOperation) -> bool {
             subject: AnswerSubject::Unbound,
             ..
         }
+        | JournalOperation::Narrow { .. }
         | JournalOperation::MergeExtentObserved { .. }
         | JournalOperation::HolderMergeExtentObserved { .. }
         | JournalOperation::Checkpoint { .. }

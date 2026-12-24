@@ -51,11 +51,13 @@ use crate::ledger::IntegrationTarget;
 use crate::ledger::JournalActor;
 use crate::ledger::ProtectedPhaseStartHead;
 use crate::ledger::ReservationPurpose;
+use crate::ledger::ReservationScope;
 use crate::ledger::ReservationScopeSet;
 use crate::ledger::TargetSelectionOutcome;
 use crate::ledger::TargetSource;
 use crate::ledger::TrunkObservationAtClaim;
 use crate::ledger::WorktreeAdministrativeLocator;
+use crate::scope::PathCase;
 use crate::session::HarnessSessionId;
 
 /// One reservation retained for overlap, evidence, and audit decisions.
@@ -71,6 +73,8 @@ pub(crate) struct Reservation {
         SuccessorScopedPatchTargetEvaluationSchedule,
     /// Historical editing declarations; only Active makes this a live race extent.
     pub(super) race_scopes:                                       ReservationScopeSet,
+    /// The files of `race_scopes` that a drift check added and that the unit did not declare.
+    pub(super) drift_added:                                       Vec<ReservationScope>,
     /// Independently derived branch protection; widening never mutates this field.
     pub(super) merge_extent:                                      MergeExtent,
     pub(super) authorizations:                                    Vec<ConflictAuthorization>,
@@ -223,8 +227,9 @@ impl Reservation {
     /// Remove the answers of a released reservation.
     ///
     /// `partition` reads the answers of a requester that blocks edits and of the contributors to
-    /// blocking protection. `ReservationFacts::apply_widen` rejects a released reservation. No
-    /// other code reads this field. The `claim` and `widen` events keep each whole answer.
+    /// blocking protection. `ReservationFacts::apply_widen` rejects a released reservation.
+    /// `ReservationFacts::without_answered_files` reads the answers that still apply. No other code
+    /// reads this field. The `claim` and `widen` events keep each whole answer.
     pub(super) fn discard_authorizations(&mut self) { self.authorizations = Vec::new(); }
 
     /// Retain the current integration proof and advance its comparison subject.
@@ -425,6 +430,33 @@ impl Reservation {
 
     /// Borrow this run's declaration when acquiring additional editing paths.
     pub(crate) const fn declared_race_scopes(&self) -> &ReservationScopeSet { &self.race_scopes }
+
+    /// The files that a drift check can remove when they hold no work.
+    ///
+    /// A drift check added each of them, and the unit declared none. Empty unless the reservation
+    /// is active. `ReservationFacts::without_answered_files` removes the files that an answer
+    /// names.
+    ///
+    /// The scopes of a claim are never in this list, so one scope always stays.
+    pub(crate) fn removable_drift_files(&self) -> &[ReservationScope] {
+        if self.is_active() {
+            &self.drift_added
+        } else {
+            &[]
+        }
+    }
+
+    /// Keep each drift-added file that `scopes` cover, because the unit or an order names it.
+    ///
+    /// Replay does not know the path case of the repository. Letter case is ignored, because a
+    /// file that stays is safe.
+    pub(super) fn keep_drift_files(&mut self, scopes: &[ReservationScope]) {
+        self.drift_added.retain(|file| {
+            !scopes
+                .iter()
+                .any(|scope| scope.overlaps(file, PathCase::Insensitive))
+        });
+    }
 
     /// The branch surface observed independently of this run's editing scope.
     pub(crate) const fn merge_extent(&self) -> &MergeExtent { &self.merge_extent }
