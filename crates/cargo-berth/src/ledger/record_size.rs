@@ -131,6 +131,7 @@ impl<'input> From<&'input JournalOperation> for CallerJournalInput<'input> {
                 cause: WidenCause::Drift,
                 ..
             }
+            | JournalOperation::Narrow { .. }
             | JournalOperation::Checkpoint { .. }
             | JournalOperation::IntegrateAbsentHolder { .. }
             | JournalOperation::Resnapshot { .. }

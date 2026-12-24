@@ -11,6 +11,7 @@
 mod reader_compat_hooks;
 
 use std::error::Error;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
@@ -139,35 +140,20 @@ fn reader_replays_live_holder_integration_after_a_dirty_observation() -> TestRes
     let repository = fixture_repository()?;
     let root = repository.path();
     fs::remove_file(root.join("claimed.txt"))?;
-    let path = root.join(JOURNAL_PATH);
-    let journal = fs::read_to_string(&path)?;
-    let mut records = journal.lines();
-    let claim: Value = serde_json::from_str(records.next().ok_or("fixture needs a claim")?)?;
-    let previous: Value =
-        serde_json::from_str(records.last().ok_or("fixture needs a later record")?)?;
-    let reservation_id = claim["reservation_id"]
-        .as_str()
-        .ok_or("fixture claim needs a reservation ID")?;
+    let (claim, reservation_id) = fixture_claim()?;
     let head = &claim["head_snapshot"]["head"];
-    let previous_generation = previous["projection_generation"]
-        .as_u64()
-        .ok_or("fixture needs a projection generation")?;
-    let event = serde_json::json!({
-        "schema_version": previous["schema_version"],
-        "event_id": uuid::Uuid::now_v7().to_string(),
-        "actor": previous["actor"],
-        "identity_inputs": previous["identity_inputs"],
-        "at": previous["at"],
-        "projection_generation": previous_generation + 1,
-        "op": "integrate_absent_holder",
-        "reservation_id": reservation_id,
-        "evidence": {
-            "work_head": head,
-            "target": head,
-            "reason": "holder_head_integrated",
-        },
-    });
-    fs::write(path, format!("{journal}{event}\n"))?;
+    append_operations(
+        root,
+        &[serde_json::json!({
+            "op": "integrate_absent_holder",
+            "reservation_id": reservation_id,
+            "evidence": {
+                "work_head": head,
+                "target": head,
+                "reason": "holder_head_integrated",
+            },
+        })],
+    )?;
 
     let reader = Path::new(BUILT_EXECUTABLE);
     let repaired = run_reader(reader, root, &["init", "--repair-projection", "--json"])?;
@@ -175,7 +161,7 @@ fn reader_replays_live_holder_integration_after_a_dirty_observation() -> TestRes
     let board = run_reader(
         reader,
         root,
-        &["board", "--reservation", reservation_id, "--json"],
+        &["board", "--reservation", &reservation_id, "--json"],
     )?;
     require_readable(&board, "read the released reservation")?;
     let response: Value = serde_json::from_slice(&board.stdout)?;
@@ -183,6 +169,162 @@ fn reader_replays_live_holder_integration_after_a_dirty_observation() -> TestRes
         response["payload"]["data"]["lifecycle"]["status"],
         "released_without_checkpoint"
     );
+    Ok(())
+}
+
+/// A later program writes a `narrow` record, and it writes a `widen` record for a declared file
+/// that drift added before. This program reads both, and the reservation then takes each next step.
+#[test]
+fn reader_replays_narrow_records_and_continues_the_reservation() -> TestResult {
+    let repository = fixture_repository()?;
+    let root = repository.path();
+    let reader = Path::new(BUILT_EXECUTABLE);
+    let (_, reservation_id) = fixture_claim()?;
+    let file = |path: &str| serde_json::json!({"path": path, "kind": "file"});
+    let widen = |paths: &[&str], cause: Value| {
+        serde_json::json!({
+            "op": "widen",
+            "reservation_id": reservation_id,
+            "added_scopes": paths.iter().map(|path| file(path)).collect::<Vec<_>>(),
+            "cause": cause,
+            "authorization": {"kind": "no_conflict"},
+            "edit_blocking_status": "blocking",
+        })
+    };
+    append_operations(
+        root,
+        &[
+            widen(
+                &["restored.txt", "declared.txt"],
+                serde_json::json!({"kind": "drift"}),
+            ),
+            widen(
+                &["declared.txt"],
+                serde_json::json!({"kind": "explicit", "reason": "the unit declares the file"}),
+            ),
+            serde_json::json!({
+                "op": "narrow",
+                "reservation_id": reservation_id,
+                "removed_scopes": [file("restored.txt")],
+            }),
+        ],
+    )?;
+
+    let lifecycle = || board_reservation(root, &reservation_id);
+    assert_eq!(
+        lifecycle()?["race_extent"]["scopes"],
+        serde_json::json!([file("claimed.txt"), file("declared.txt")])
+    );
+
+    git(root, &["checkout", "--quiet", "-b", "work"])?;
+    let claim = run_reader(
+        reader,
+        root,
+        &[
+            "claim",
+            "--path",
+            "file:next.txt",
+            "--reservation",
+            &reservation_id,
+            "--json",
+        ],
+    )?;
+    require_readable(&claim, "claim a file after the narrow record")?;
+    assert_eq!(
+        lifecycle()?["race_extent"]["scopes"],
+        serde_json::json!([file("claimed.txt"), file("declared.txt"), file("next.txt")])
+    );
+
+    fs::write(root.join("next.txt"), "work after the narrow record\n")?;
+    git(root, &["add", "claimed.txt", "next.txt"])?;
+    git(
+        root,
+        &["commit", "--quiet", "-m", "work of the reservation"],
+    )?;
+    run_reader(reader, root, &["release", &reservation_id, "--json"])?;
+    assert_eq!(lifecycle()?["lifecycle"]["status"], "outstanding");
+
+    // The clone gives `main` an upstream, and the release reads the target there.
+    for target in ["refs/heads/main", "refs/remotes/origin/main"] {
+        git(root, &["update-ref", target, "HEAD"])?;
+    }
+    let released = run_reader(reader, root, &["release", &reservation_id, "--json"])?;
+    require_readable(&released, "release the integrated reservation")?;
+    assert_eq!(
+        lifecycle()?["lifecycle"]["status"],
+        "released_after_checkpoint"
+    );
+    Ok(())
+}
+
+/// A removal is no activity. A session claims a second reservation, and a removal then reaches
+/// its earlier one. The first release of the second reservation still takes a commit that changes
+/// files of both, because the session did not go back to the earlier reservation.
+#[test]
+fn a_removal_does_not_resume_an_earlier_reservation_of_the_session() -> TestResult {
+    let repository = fixture_repository()?;
+    let root = repository.path();
+    let reader = Path::new(BUILT_EXECUTABLE);
+    let (_, fixture_id) = fixture_claim()?;
+    let claim = |path: &str| -> TestResult<String> {
+        let claimed = berth_command(reader)
+            .args(["claim", "--path", path, "--json"])
+            .current_dir(root)
+            .env("CARGO_BERTH_SESSION_ID", SESSION)
+            .env_remove("CARGO_BERTH_RUN")
+            .env_remove("CARGO_BERTH_BYPASS")
+            .output()?;
+        require_readable(&claimed, "claim a file for the session")?;
+        let journal = fs::read_to_string(root.join(JOURNAL_PATH))?;
+        journal
+            .lines()
+            .map(serde_json::from_str::<Value>)
+            .collect::<Result<Vec<_>, _>>()?
+            .iter()
+            .rfind(|event| event["op"] == "claim")
+            .and_then(|event| event["reservation_id"].as_str())
+            .map(str::to_owned)
+            .ok_or_else(|| "the claim needs a record".into())
+    };
+    git(root, &["checkout", "--quiet", "-b", "work"])?;
+    let restored = serde_json::json!([{"path": "restored.txt", "kind": "file"}]);
+    let earlier = claim("file:earlier.txt")?;
+    append_operations(
+        root,
+        &[serde_json::json!({
+            "op": "widen",
+            "reservation_id": earlier,
+            "added_scopes": restored,
+            "cause": {"kind": "drift"},
+            "authorization": {"kind": "no_conflict"},
+            "edit_blocking_status": "blocking",
+        })],
+    )?;
+    let later = claim("file:later.txt")?;
+    assert_ne!(later, earlier);
+    // The narrow record takes the time of this renewal, which is later than the second claim.
+    let renewed = run_reader(reader, root, &["renew", &fixture_id, "--json"])?;
+    require_readable(&renewed, "advance the journal time")?;
+    append_operations(
+        root,
+        &[serde_json::json!({
+            "op": "narrow",
+            "reservation_id": earlier,
+            "removed_scopes": restored,
+        })],
+    )?;
+
+    for path in ["earlier.txt", "later.txt"] {
+        fs::write(root.join(path), "work of the session\n")?;
+    }
+    git(root, &["add", "earlier.txt", "later.txt"])?;
+    git(root, &["commit", "--quiet", "-m", "work of the session"])?;
+    run_reader(reader, root, &["release", &later, "--json"])?;
+    let status = |id: &str| -> TestResult<Value> {
+        Ok(board_reservation(root, id)?["lifecycle"]["status"].clone())
+    };
+    assert_eq!(status(&later)?, "outstanding");
+    assert_eq!(status(&earlier)?, "active");
     Ok(())
 }
 
@@ -223,6 +365,77 @@ fn compact_journal_leaves_the_frozen_fixture_unchanged() -> TestResult {
     }
     assert_session_start(root)?;
     assert_post_tool_use(root)
+}
+
+/// Read the frozen claim record and its reservation ID.
+fn fixture_claim() -> TestResult<(Value, String)> {
+    let claim: Value =
+        serde_json::from_str(JOURNAL.lines().next().ok_or("fixture needs a claim")?)?;
+    let reservation_id = claim["reservation_id"]
+        .as_str()
+        .ok_or("fixture claim needs a reservation ID")?
+        .to_owned();
+    Ok((claim, reservation_id))
+}
+
+/// Append one record for each operation, with the envelope of the last record.
+fn append_operations(root: &Path, operations: &[Value]) -> TestResult {
+    let path = root.join(JOURNAL_PATH);
+    let mut journal = fs::read_to_string(&path)?;
+    let previous: Value =
+        serde_json::from_str(journal.lines().last().ok_or("fixture needs a record")?)?;
+    let mut generation = previous["projection_generation"]
+        .as_u64()
+        .ok_or("fixture needs a projection generation")?;
+    for operation in operations {
+        generation += 1;
+        let mut event = serde_json::json!({
+            "schema_version": previous["schema_version"],
+            "event_id": uuid::Uuid::now_v7().to_string(),
+            "actor": previous["actor"],
+            "identity_inputs": previous["identity_inputs"],
+            "at": previous["at"],
+            "projection_generation": generation,
+        });
+        event
+            .as_object_mut()
+            .ok_or("a record is an object")?
+            .extend(
+                operation
+                    .as_object()
+                    .ok_or("an operation is an object")?
+                    .clone(),
+            );
+        writeln!(journal, "{event}")?;
+    }
+    fs::write(path, journal)?;
+    Ok(())
+}
+
+/// Read one reservation from the board.
+fn board_reservation(root: &Path, reservation_id: &str) -> TestResult<Value> {
+    let board = run_reader(
+        Path::new(BUILT_EXECUTABLE),
+        root,
+        &["board", "--reservation", reservation_id, "--json"],
+    )?;
+    require_readable(&board, "read one reservation")?;
+    let response: Value = serde_json::from_slice(&board.stdout)?;
+    Ok(response["payload"]["data"].clone())
+}
+
+fn git(root: &Path, arguments: &[&str]) -> TestResult {
+    let output = git_command(BUILT_EXECUTABLE)
+        .args([
+            "-c",
+            "user.name=Reader",
+            "-c",
+            "user.email=reader@example.com",
+        ])
+        .args(arguments)
+        .current_dir(root)
+        .output()?;
+    require_success(&output, &arguments.join(" "))
 }
 
 fn reader_executable() -> TestResult<PathBuf> {
@@ -410,6 +623,12 @@ fn require_readable(output: &Output, context: &str) -> TestResult {
             .into());
         }
     }
+    require_success(output, context)
+}
+
+fn require_success(output: &Output, context: &str) -> TestResult {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
     if !output.status.success() || !output.stderr.is_empty() {
         return Err(std::io::Error::other(format!(
             "{context}: status={} stdout={stdout} stderr={stderr}",
