@@ -15,7 +15,6 @@ use std::sync::Arc;
 use super::classification;
 use super::classification::PreLockForeignPathClassification;
 use super::classification::RefusedRunPathEntry;
-use super::constants::MAXIMUM_JUDGED_FILES;
 use super::fingerprint;
 use super::git_output::DriftFingerprintError;
 use super::identity::DriftActingIdentity;
@@ -70,7 +69,6 @@ use crate::ledger::ReconciliationValidation;
 use crate::ledger::ReplayPosition;
 use crate::ledger::ReservationScopeSet;
 use crate::ledger::ResolvedEditAuthorization;
-use crate::ledger::ScopeKind;
 use crate::ledger::WorktreeContext;
 use crate::output::CommandVerb;
 use crate::output::EngineAnswerOccasion;
@@ -83,7 +81,6 @@ use crate::reconcile::ReconciledDriftPreflight;
 use crate::reconcile::ReconciledJournalSnapshot;
 use crate::reconcile::ReconciliationReport;
 use crate::reservation::ActingHeadContainment;
-use crate::reservation::ReservationLifecycle;
 use crate::reservation::ReservationReplayError;
 use crate::reservation::RetainedReservationSet;
 use crate::scope::DeclaredReservationScopeSet;
@@ -791,9 +788,8 @@ fn record_bash_observation(
 /// Name the files whose state in another worktree can change the answer of this drift call.
 ///
 /// A cheap comparison judges its changed files and, for the files that a Bash hook must claim, each
-/// dirty file. It also names each file that a reservation of this worktree holds, because the next
-/// edit check of such a file trusts the recorded protection. A full comparison also judges
-/// committed files, so it needs the complete status.
+/// dirty file. The reconciliation adds the files that active reservations hold. A full comparison
+/// also judges committed files, so it needs the complete status.
 fn foreign_holder_read(
     repository: &crate::git::RepositorySnapshot,
     prepared: &Result<PreparedDriftExecution, DriftExecutionError>,
@@ -818,26 +814,8 @@ fn foreign_holder_read(
             .into_iter()
             .cloned(),
     );
-    let worktree = prepared.acting_identity.worktree();
-    for scope in prepared
-        .initial_reservations
-        .iter()
-        .filter(|reservation| {
-            reservation.actor().worktree == worktree
-                && matches!(reservation.lifecycle(), ReservationLifecycle::Active)
-        })
-        .flat_map(|reservation| reservation.scopes().as_slice())
-    {
-        match scope.kind {
-            ScopeKind::File => files.push(scope.path.clone()),
-            ScopeKind::Tree => return ForeignHolderRead::Complete,
-        }
-    }
     ordering::normalize_paths(&mut files);
-    if files.len() > MAXIMUM_JUDGED_FILES {
-        return ForeignHolderRead::Complete;
-    }
-    ForeignHolderRead::Files(files)
+    ForeignHolderRead::Judged(files)
 }
 
 fn execute_inner(
@@ -1625,6 +1603,7 @@ mod tests {
     use crate::reconcile::ForeignHolderRead;
     use crate::reconcile::ObservedReservationsStatus;
     use crate::reconcile::ReconciledDriftPreflight;
+    use crate::reservation::MergeExtent;
     use crate::scope::DeclaredReservationScopeSetError;
     use crate::verb::claim::ClaimCapacityRecovery;
 
@@ -2066,6 +2045,54 @@ mod tests {
         ledger
             .read_validated_journal()
             .expect("the journal and its projection should agree");
+    }
+
+    /// Another process claims a file after this call reads the reservations. The reconciliation
+    /// then prepares again, and that preparation must judge the file in each other worktree.
+    #[test]
+    fn a_claim_during_a_drift_call_adds_its_file_to_the_judged_files() {
+        let fixture = ChangedFileFixture::new();
+        fs::write(fixture.root().join(NEW_FILE), "new\n").expect("new file should write");
+        let directory = tempdir().expect("folder should be created");
+        let acting = directory.path().join("acting");
+        fixture_git(
+            fixture.root(),
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "--detach",
+                acting.to_str().expect("path should be UTF-8"),
+            ],
+        )
+        .expect("worktree should be added");
+
+        let preflight = reconcile::reconcile_for_drift(&acting, |_, _, _| {
+            append_file_claim(
+                fixture.root(),
+                WorktreeId::new(),
+                CoordinationRunId::new(),
+                NEW_FILE,
+            );
+            ((), ForeignHolderRead::Judged(Vec::new()))
+        });
+
+        assert!(matches!(preflight, Ok(Enrollment::Enrolled(_))));
+        let events = Ledger::open(fixture.root())
+            .expect("ledger should open")
+            .journal_events_for_test()
+            .expect("journal should decode");
+        let new_file = NEW_FILE.parse().expect("path should parse");
+        assert!(
+            events.iter().any(|event| matches!(
+                &event.operation,
+                JournalOperation::HolderMergeExtentObserved {
+                    extent: MergeExtent::Protected { scopes, .. },
+                    ..
+                } if scopes.as_slice().iter().any(|scope| scope.path == new_file)
+            )),
+            "the changed file of the other worktree should be recorded: {events:?}"
+        );
     }
 
     fn post_commit_request() -> DriftRequest {

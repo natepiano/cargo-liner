@@ -4814,14 +4814,11 @@ impl OutputEnvelope {
                                 commit_context,
                             )
                         };
-                        if is_told_without_commits(told_lines, &block("")) {
-                            lines.told_stop(StopCause::Incursion);
-                        } else {
-                            lines.stop(
-                                StopCause::Incursion,
-                                block(&render_incursion_commits(commits)),
-                            );
-                        }
+                        let line = told_line(told_lines, &block("")).map_or_else(
+                            || block(&render_incursion_commits(commits)),
+                            str::to_owned,
+                        );
+                        lines.stop(StopCause::Incursion, line);
                     },
                     DriftEffect::Widened { added_scopes } => {
                         lines.notice(presentation::automatic_widening_line(
@@ -4904,15 +4901,19 @@ impl OutputEnvelope {
     }
 }
 
-/// Whether a told line names the incident of `block` with the same paths and holders.
+/// The told line that names the incident of `block` with the same paths and holders.
 ///
 /// `block` is the line without a commit context. A commit of a stated incident is no new incident,
-/// but a new path or a new holder is a new fact.
-fn is_told_without_commits(told_lines: &BTreeSet<String>, block: &str) -> bool {
+/// but a new path or a new holder is a new fact. The answer uses the told line again, so the hook
+/// finds nothing new in it.
+fn told_line<'told>(told_lines: &'told BTreeSet<String>, block: &str) -> Option<&'told str> {
     let statement = block
         .split_once(" STOP.")
         .map_or(block, |(statement, _)| statement);
-    told_lines.iter().any(|line| line.starts_with(statement))
+    told_lines
+        .iter()
+        .map(String::as_str)
+        .find(|line| line.starts_with(statement))
 }
 
 /// State each open incident of the worktree of `report` that the report does not name and that the
@@ -6371,7 +6372,7 @@ fn integration_hold_message(
                             evidence: UnintegratedPredecessorEvidence::ObjectUnknown,
                         },
                 } => format!(
-                    "Git cannot verify reservation {predecessor} against {}. Restore the missing Git objects. Run `cargo-berth integrate {subject}`",
+                    "Berth cannot verify reservation {predecessor} against {}. Run `cargo-berth release {predecessor}` to read the cause and its repair. After the repair, run `cargo-berth integrate {subject}`",
                     ordering_target.branch_name()
                 ),
                 EdgeReadiness::Holding {
@@ -7026,7 +7027,7 @@ mod tests {
     }
 
     #[test]
-    fn refusal_recovery_object_unknown_ordering_refusal_names_object_repair()
+    fn refusal_recovery_object_unknown_ordering_refusal_asks_release_for_the_cause()
     -> Result<(), Box<dyn std::error::Error>> {
         let predecessor = ReservationId::new();
         let successor = ReservationId::new();
@@ -7057,10 +7058,11 @@ mod tests {
         assert_eq!(
             rendered,
             format!(
-                "Ordering edge {edge_id} waits on reservation {predecessor}; covered paths: file:src/shared.rs; recorded reason: predecessor first; recovery: Git cannot verify reservation {predecessor} against integration. Restore the missing Git objects. Run `cargo-berth integrate {successor}`."
+                "Ordering edge {edge_id} waits on reservation {predecessor}; covered paths: file:src/shared.rs; recorded reason: predecessor first; recovery: Berth cannot verify reservation {predecessor} against integration. Run `cargo-berth release {predecessor}` to read the cause and its repair. After the repair, run `cargo-berth integrate {successor}`."
             )
         );
         assert!(!rendered.contains(&format!("integrate {predecessor}")));
+        assert!(!rendered.contains("missing Git objects"));
         Ok(())
     }
 

@@ -339,11 +339,12 @@ The field is true when the check found a cause for a stop and the answer has a n
 An unavailable working directory gives a separate notice.
 SessionStart omits the `berth` field.
 
-The hook states each detail line once per reader.
-Three statements are exceptions, and the hook can repeat them: a check that did not finish, a failed store of the saved state, and the stop for incursions that the hook could not verify.
+The hook states each detail line once per reader. A stop with a new line is different: see below.
+Three more statements are exceptions, and the hook can repeat them: a check that did not finish, a failed store of the saved state, and the stop for incursions that the hook could not verify.
 The payload identifies the reader by `session_id` and optional `agent_id`.
 The ledger file `hook-told-<FNV-1a of session_id NUL agent_id>.json` lists the lines that reader received.
-The hook sends the original summary with new lines only.
+A notice has the original summary with new lines only.
+A stop with a new line states each of its lines again, so the reader finds in that answer what stops the run (List 6143).
 A `session_worktree_mismatch` message puts the changed files on their own line. The reader gets that line again only when the files change.
 When no new lines remain, the hook omits `systemMessage` and `additionalContext`.
 This includes a repeated stop instruction. The quiet response has this form when no other unit protects a dirty file.
@@ -372,7 +373,7 @@ The hook omits the key when it cannot check the state, including during a Git op
 If a later step fails, the hook keeps the list from the completed check.
 If a busy lock of the saved state stops the check of the current incursions after drift, the hook states each other result of drift, for example claims, widenings, releases, refusals, collisions and alerts. The next Bash call states the incursions. If drift found only incursions or nothing, the hook prints nothing. If another failure stops this check, for example an invalid policy, a failed Git read or a timeout of the mutation lock, the hook states each other result of drift. It adds a stop that says that it could not verify the incursions. It discards the baseline of the Bash call, so the next call checks the files again. The stop does not enter the told record, so each such call states it.
 An incident that such a call recorded has no statement yet. A later call that states an incursion therefore adds each open incident of the worktree whose id is in no told line of the reader. The added line says that an earlier check recorded the incident. After five added lines (`MAXIMUM_EARLIER_INCIDENTS`), one more line gives the number of the others and names `cargo-berth board`.
-A later report of a stated incident can add its commits, and the hook does not state it again. A new path or a new holder changes the statement, so the hook states the incident again.
+A later report of a stated incident can add its commits, and the hook does not state those commits. A new path or a new holder changes the statement, so the hook states the incident again.
 
 SessionStart removes the main agent's record for that session. It removes told records and quiet notes older than 24 hours.
 

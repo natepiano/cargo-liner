@@ -1227,7 +1227,7 @@
             },
             {
               "const": "object_unknown",
-              "description": "A commit involved in the check does not resolve; repair the repository.",
+              "description": "Berth cannot judge the predecessor; `cargo-berth release` on it names the cause.",
               "type": "string"
             }
           ]
@@ -6610,7 +6610,7 @@
             },
             {
               "const": "object_unknown",
-              "description": "A commit involved in the check does not resolve; repair the repository.",
+              "description": "Berth cannot judge the predecessor; `cargo-berth release` on it names the cause.",
               "type": "string"
             }
           ]
@@ -15315,7 +15315,7 @@
             },
             {
               "const": "object_unknown",
-              "description": "A commit involved in the check does not resolve; repair the repository.",
+              "description": "Berth cannot judge the predecessor; `cargo-berth release` on it names the cause.",
               "type": "string"
             }
           ]

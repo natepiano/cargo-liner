@@ -5280,10 +5280,10 @@ fn post_tool_use_states_its_stop_verdict_as_a_field() -> TestResult {
     assert_stop_causes(&widening, &[])
 }
 
-/// The reader gets each line one time, but a cause that the check finds again keeps its verdict
-/// beside a new line. An answer without a new line is quiet.
+/// A stop that the check finds again states its line beside a new line, so the reader finds the
+/// incident in that answer. An answer without a new line is quiet.
 #[test]
-fn a_stop_told_before_keeps_its_causes_beside_a_new_line() -> TestResult {
+fn a_stop_told_before_names_its_incident_beside_a_new_line() -> TestResult {
     let incursion = incursion_after_bash(1)?;
     let first = hook_feedback(
         &incursion.output,
@@ -5303,8 +5303,8 @@ fn a_stop_told_before_keeps_its_causes_beside_a_new_line() -> TestResult {
     );
     for told in first.additional_context.lines() {
         assert!(
-            !feedback.additional_context.contains(told),
-            "a line told before must stay absent: {feedback:?}"
+            feedback.additional_context.contains(told),
+            "the stop must name its incident again: {feedback:?}"
         );
     }
     assert_stop_causes(&second, &["incursion"])?;
@@ -5772,6 +5772,92 @@ fn post_tool_use_rejects_a_payload_it_cannot_read() -> TestResult {
             "a payload the verb cannot read and a working directory it cannot enter are different \
          conditions and must not share one detail"
         );
+    }
+    Ok(())
+}
+
+/// What a session that opens in `reader` reads, or an empty text when the hook says nothing.
+fn session_start_text(reader: &Path) -> TestResult<String> {
+    let output = run_session_start(
+        reader,
+        &session_start_payload(reader, Some(BOARD_SESSION)),
+        &AmbientHarnessSession::Absent,
+    )?;
+    require_success(&output, "session start beside an open incursion")?;
+    if output.stdout.is_empty() {
+        return Ok(String::new());
+    }
+    Ok(hook_feedback(
+        &output,
+        HookResponseEvent::SessionStart,
+        "session start beside an open incursion",
+    )?
+    .additional_context)
+}
+
+#[test]
+fn session_start_stops_only_the_worktree_that_entered_the_held_path() -> TestResult {
+    let incursion = incursion_after_bash(1)?;
+    let incident = format!("incident {}", incursion.incidents[0].incident_id);
+    let path_holder = incursion
+        .repository
+        .path()
+        .join(".git/fixture-worktrees/holder-0");
+
+    let owner = session_start_text(&incursion.straying_root)?;
+    assert!(
+        owner.contains(&incident) && owner.contains("STOP"),
+        "the straying worktree should get the stop: {owner}"
+    );
+    for (reader, name) in [
+        (path_holder.as_path(), "the holder of the entered path"),
+        (
+            incursion.repository.path(),
+            "a worktree without a reservation",
+        ),
+    ] {
+        let text = session_start_text(reader)?;
+        assert!(
+            !text.contains("INCURSION") && !text.contains("STOP"),
+            "{name} should not read another worktree's incident: {text}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn session_start_states_an_incursion_without_a_readable_owner_as_a_notice() -> TestResult {
+    enum Owner {
+        Moved,
+        Removed,
+    }
+    for owner in [Owner::Moved, Owner::Removed] {
+        let incursion = incursion_after_bash(1)?;
+        let root = incursion.repository.path();
+        match owner {
+            Owner::Moved => fs::rename(
+                &incursion.straying_root,
+                root.join(".git/fixture-worktrees/moved"),
+            )?,
+            Owner::Removed => {
+                fs::remove_dir_all(&incursion.straying_root)?;
+                run_git(root, &["worktree", "prune", "--expire", "now"])?;
+            },
+        }
+
+        let text = session_start_text(root)?;
+
+        let reservation_id = &incursion.straying_reservation_id;
+        let incident_id = &incursion.incidents[0].incident_id;
+        assert!(
+            text.contains(&format!(
+                "incident {incident_id}. No readable worktree holds reservation {reservation_id}"
+            )) && text.contains(&format!(
+                "`cargo-berth resolve {reservation_id} --incursion {incident_id}`"
+            )),
+            "an incident without a readable owner should reach this session: {text}"
+        );
+        assert!(!text.contains("STOP"), "{text}");
     }
     Ok(())
 }
@@ -7529,6 +7615,77 @@ fn a_bash_call_records_a_foreign_change_to_a_clean_file_that_the_session_holds()
     )
 }
 
+/// Two other worktrees meet in one file, and only a Bash call of a third worktree reconciles them.
+/// The edit check of the reserving worktree trusts the recorded protection.
+#[test]
+fn a_bash_call_records_a_change_to_a_file_that_a_third_worktree_reserves() -> TestResult {
+    for (scope, path) in [("own.rs", "own.rs"), ("tree:shared", "shared/own.rs")] {
+        let repository = INITIALIZED_REPOSITORY.instantiate();
+        let root = repository.path();
+        let (_reserving_directory, reserving) = add_worktree(&repository, "reserving")?;
+        let (_changing_directory, changing) = add_worktree(&repository, "changing")?;
+        let reserved =
+            run_berth_with_session(&reserving, &["claim", scope, "--json"], "reserving")?;
+        require_success(&reserved, "reserve the clean file")?;
+        let foreign =
+            run_berth_with_session(&changing, &["claim", "held.rs", "--json"], HOLDER_SESSION)?;
+        require_success(&foreign, "claim another file")?;
+        dirty_source(&changing, "held.rs")?;
+        let local = run_berth_with_session(root, &["claim", "seed.rs", "--json"], "reader")?;
+        require_success(&local, "claim of the reader")?;
+        let payload = begin_bash(root, "reader")?;
+        let permitted = run_pre_tool_use(
+            &changing,
+            &edit_payload(&changing, path, Some(HOLDER_SESSION)),
+        )?;
+        require_success(
+            &permitted,
+            "edit a file that is clean in its reserving worktree",
+        )?;
+        dirty_source(&changing, path)?;
+        fs::write(root.join("free.rs"), "local edit")?;
+
+        run_post_tool_use(root, &payload)?;
+
+        let edit = run_pre_tool_use(
+            &reserving,
+            &edit_payload(&reserving, path, Some("reserving")),
+        )?;
+        assert_refused_for_scope(
+            &edit,
+            path,
+            "an edit of a file that another worktree changed",
+        )?;
+    }
+    Ok(())
+}
+
+/// A path that has no UTF-8 name makes the complete status of a worktree unreadable. A Bash call
+/// that judges only other files still reads them.
+#[cfg(unix)]
+#[test]
+fn a_bash_call_reads_its_files_beside_an_unreadable_foreign_path() -> TestResult {
+    let repository = INITIALIZED_REPOSITORY.instantiate();
+    let root = repository.path();
+    // With `ignoreCase = true`, the default on macOS, each call reads the complete status.
+    git_configuration::append_git_configuration(root, "[core]\n\tignoreCase = false\n")?;
+    let (_directory, holder) = add_worktree(&repository, "peer")?;
+    let foreign = run_berth_with_session(&holder, &["claim", "held.rs", "--json"], HOLDER_SESSION)?;
+    require_success(&foreign, "peer claim")?;
+    dirty_source(&holder, "held.rs")?;
+    let local = run_berth_with_session(root, &["claim", "seed.rs", "--json"], "reader")?;
+    require_success(&local, "local claim")?;
+    let payload = begin_bash(root, "reader")?;
+    stage_path_without_utf8_name(&holder)?;
+    fs::write(root.join("held.rs"), "local edit")?;
+
+    assert_foreign_files(&run_post_tool_use(root, &payload)?, &["held.rs"])?;
+
+    run_berth(root, &["board", "--json"])?;
+    dirty_source(root, "seed.rs")?;
+    assert_foreign_files_unavailable(&run_post_tool_use(root, &payload)?)
+}
+
 #[test]
 fn post_tool_use_omits_foreign_files_until_the_holder_folder_is_readable() -> TestResult {
     let repository = INITIALIZED_REPOSITORY.instantiate();
@@ -9164,12 +9321,9 @@ fn baseline_truncated_json() -> TestResult {
     Ok(())
 }
 
+/// Stage `bad-\xff`. The Git index accepts path bytes that macOS rejects on disk.
 #[cfg(unix)]
-#[test]
-fn baseline_unrepresentable_path_at_init() -> TestResult {
-    let repository = GIT_REPOSITORY.instantiate();
-    let root = repository.path();
-    // The Git index accepts path bytes that macOS rejects on disk.
+fn stage_path_without_utf8_name(root: &Path) -> TestResult {
     let blob = git_revision(root, "HEAD:README.md")?;
     let path = std::ffi::OsStr::from_bytes(b"bad-\xff");
     let staged = git_command(BERTH_EXECUTABLE)
@@ -9194,6 +9348,15 @@ fn baseline_unrepresentable_path_at_init() -> TestResult {
             .split(|byte| *byte == 0)
             .any(|entry| entry == path.as_bytes())
     );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn baseline_unrepresentable_path_at_init() -> TestResult {
+    let repository = GIT_REPOSITORY.instantiate();
+    let root = repository.path();
+    stage_path_without_utf8_name(root)?;
     require_success(&run_berth(root, &["init", "--json"])?, "initialize ledger")?;
     let output = run_post_tool_use(root, &bash_payload(root, "index-reader"))?;
     assert_foreign_files_unavailable(&output)?;
