@@ -1,7 +1,7 @@
 //! The settings of one checkout that can change the answer of a merge.
 //!
 //! [`MergeSettings`] holds each input that can change the answer, with the [`AnswerForm`] of this
-//! program. If one of them has no cheap and certain value, there are no settings.
+//! program. If one of them has no cheap and certain value, the read gives [`UncertainSetting`].
 
 use std::collections::BTreeSet;
 use std::env;
@@ -26,6 +26,7 @@ use sha2::Sha256;
 use super::constants::ANSWER_VERSION;
 use super::constants::ATTRIBUTES_FILE;
 use super::constants::DEVELOPER_TOOLS_GIT;
+use super::constants::EXECUTE_PERMISSION_BITS;
 use super::constants::GIT_ATTRIBUTES_FILE_KEY;
 use super::constants::GIT_ATTRIBUTES_TREE_KEY;
 use super::constants::GIT_BINARY;
@@ -37,53 +38,56 @@ use super::reachability::BranchMergeSession;
 use super::read;
 use super::read::RepositoryRead;
 
+/// A setting has no cheap and certain value, so an answer that depends on it is not saved.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct UncertainSetting;
+
 /// A digest of the [`AnswerForm`], the Git program, the configuration and the attributes that one
 /// checkout merges with.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(super) struct MergeSettings(pub(super) [u8; 32]);
 
 impl MergeSettings {
-    pub(super) fn present(checkout: &Path) -> Option<Self> {
+    pub(super) fn present(checkout: &Path) -> Result<Self, UncertainSetting> {
         Self::read(checkout, AnswerForm::PRESENT)
     }
 
-    /// `None` means that a setting has no cheap and certain value.
-    fn read(checkout: &Path, form: AnswerForm) -> Option<Self> {
+    fn read(checkout: &Path, answer_form: AnswerForm) -> Result<Self, UncertainSetting> {
         if UNCERTAIN_ENVIRONMENT
             .iter()
             .any(|name| env::var_os(name).is_some())
         {
-            return None;
+            return Err(UncertainSetting);
         }
         let Ok(RepositoryRead::InProcess(repository)) = read::open(checkout) else {
-            return None;
+            return Err(UncertainSetting);
         };
         // The shallow file and the graft file change the merge base and not the commits.
-        if repository.is_shallow().ok()? || repository.common_dir().join("info/grafts").exists() {
-            return None;
-        }
-        let mut inputs = SettingInputs::default();
-        inputs.answer_form(form);
-        let program = inputs.git_program()?;
-        inputs.configuration(repository.config_snapshot().plumbing())?;
+        let Ok(RepositoryRead::InProcess(())) = read::history_overrides(&repository) else {
+            return Err(UncertainSetting);
+        };
+        let mut setting_inputs = SettingInputs::default();
+        setting_inputs.answer_form(answer_form);
+        let program = setting_inputs.git_program()?;
+        setting_inputs.configuration(repository.config_snapshot().plumbing())?;
         for directory in installation_directories(&program) {
             let file = directory.join("etc/gitattributes");
-            inputs.attributes(&file, &file)?;
+            setting_inputs.attributes(&file, &file)?;
         }
-        let file = user_attributes()?;
-        inputs.attributes(&file, &file)?;
+        let file = user_attributes().ok_or(UncertainSetting)?;
+        setting_inputs.attributes(&file, &file)?;
         let file = repository.common_dir().join("info/attributes");
-        inputs.attributes(&file, &file)?;
-        let index = repository.index_or_empty().ok()?;
+        setting_inputs.attributes(&file, &file)?;
+        let index = repository.index_or_empty().map_err(|_| UncertainSetting)?;
         let mut folders = BTreeSet::new();
         for entry in index.entries() {
             // A submodule merge reads another repository, and a sparse folder hides its files.
             if entry.mode == Mode::COMMIT || entry.mode == Mode::DIR {
-                return None;
+                return Err(UncertainSetting);
             }
             let path = Path::new(OsStr::from_bytes(entry.path(&index)));
             if path.file_name() == Some(OsStr::new(ATTRIBUTES_FILE)) {
-                inputs.add(Path::new("/index").join(path), entry.id.as_bytes());
+                setting_inputs.add(Path::new("/index").join(path), entry.id.as_bytes());
             }
             for folder in path.ancestors().skip(1) {
                 if !folders.insert(folder) {
@@ -94,10 +98,10 @@ impl MergeSettings {
         for folder in folders {
             // The relative name lets two checkouts with the same settings share an answer.
             let file = folder.join(ATTRIBUTES_FILE);
-            inputs.attributes(&file, &checkout.join(&file))?;
+            setting_inputs.attributes(&file, &checkout.join(&file))?;
         }
-        Some(Self(
-            Sha256::digest(format!("{:?}", inputs.0).as_bytes()).into(),
+        Ok(Self(
+            Sha256::digest(format!("{:?}", setting_inputs.0).as_bytes()).into(),
         ))
     }
 }
@@ -125,34 +129,36 @@ impl SettingInputs {
         self.0.push((name.into(), content.into().into()));
     }
 
-    fn answer_form(&mut self, form: AnswerForm) {
-        self.add("answer version", form.version.to_string());
-        self.add("arguments", form.arguments.join(" "));
+    fn answer_form(&mut self, answer_form: AnswerForm) {
+        self.add("answer version", answer_form.version.to_string());
+        self.add("arguments", answer_form.arguments.join(" "));
     }
 
     /// Find the Git program that a command starts, and use its file identity as the version.
-    fn git_program(&mut self) -> Option<PathBuf> {
-        let program = env::split_paths(&env::var_os("PATH")?)
+    fn git_program(&mut self) -> Result<PathBuf, UncertainSetting> {
+        let search_path = env::var_os("PATH").ok_or(UncertainSetting)?;
+        let program = env::split_paths(&search_path)
             .map(|directory| directory.join(GIT_BINARY))
             .find(|program| {
-                fs::metadata(program)
-                    .is_ok_and(|metadata| metadata.is_file() && metadata.mode() & 0o111 != 0)
-            })?;
+                fs::metadata(program).is_ok_and(|metadata| {
+                    metadata.is_file() && metadata.mode() & EXECUTE_PERMISSION_BITS != 0
+                })
+            })
+            .ok_or(UncertainSetting)?;
         if !program.is_absolute()
             || (cfg!(target_os = "macos") && program == Path::new(DEVELOPER_TOOLS_GIT))
         {
-            return None;
+            return Err(UncertainSetting);
         }
-        let resolved = fs::canonicalize(&program).ok()?;
+        let resolved = fs::canonicalize(&program).map_err(|_| UncertainSetting)?;
         let mut start = [0; SCRIPT_START.len()];
         fs::File::open(&resolved)
-            .ok()?
-            .read_exact(&mut start)
-            .ok()?;
+            .and_then(|mut file| file.read_exact(&mut start))
+            .map_err(|_| UncertainSetting)?;
         if start == SCRIPT_START {
-            return None;
+            return Err(UncertainSetting);
         }
-        let metadata = fs::metadata(&resolved).ok()?;
+        let metadata = fs::metadata(&resolved).map_err(|_| UncertainSetting)?;
         self.add(
             resolved,
             format!(
@@ -163,42 +169,49 @@ impl SettingInputs {
                 metadata.mtime_nsec()
             ),
         );
-        Some(program)
+        Ok(program)
     }
 
     /// Add each section that can change a merge, also one that this module does not know.
-    fn configuration(&mut self, configuration: &File) -> Option<()> {
+    fn configuration(&mut self, configuration: &File) -> Result<(), UncertainSetting> {
         // `core.attributesFile` and `attr.tree` name content that can change alone, and
         // `merge.renormalize` starts the filter programs of the user.
         if configuration.string(GIT_ATTRIBUTES_FILE_KEY).is_some()
             || configuration.string(GIT_ATTRIBUTES_TREE_KEY).is_some()
-            || configuration.boolean(GIT_MERGE_RENORMALIZE_KEY).ok()? == Some(true)
+            || configuration
+                .boolean(GIT_MERGE_RENORMALIZE_KEY)
+                .map_err(|_| UncertainSetting)?
+                == Some(true)
         {
-            return None;
+            return Err(UncertainSetting);
         }
         for section in configuration.sections() {
             let header = section.header();
-            let name = header.name().to_str().ok()?.to_ascii_lowercase();
+            let name = header
+                .name()
+                .to_str()
+                .map_err(|_| UncertainSetting)?
+                .to_ascii_lowercase();
             // A merge driver is a program of the user, and its answer can depend on anything.
             if name == "merge" && header.subsection_name().is_some() {
-                return None;
+                return Err(UncertainSetting);
             }
             if !UNRELATED_SECTIONS.contains(&name.as_str()) {
                 self.add(name, section.to_bstring());
             }
         }
-        Some(())
+        Ok(())
     }
 
     /// Add one attribute file. An absent file is one of the possible settings.
-    fn attributes(&mut self, name: &Path, file: &Path) -> Option<()> {
+    fn attributes(&mut self, name: &Path, file: &Path) -> Result<(), UncertainSetting> {
         match fs::read(file) {
             Ok(content) => self.add(name, content),
             Err(error)
                 if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {},
-            Err(_) => return None,
+            Err(_) => return Err(UncertainSetting),
         }
-        Some(())
+        Ok(())
     }
 }
 
@@ -235,7 +248,7 @@ mod tests {
         let repository = PatchEquivalenceFixture::new()?;
         let root = repository.root();
         let present = MergeSettings::present(root);
-        assert!(present.is_some());
+        assert!(present.is_ok());
         for changed in [
             AnswerForm {
                 arguments: MergeTreeMessages::Include.arguments(),
@@ -247,7 +260,7 @@ mod tests {
             },
         ] {
             let settings = MergeSettings::read(root, changed);
-            assert!(settings.is_some());
+            assert!(settings.is_ok());
             assert_ne!(settings, present);
         }
         assert_eq!(MergeSettings::read(root, AnswerForm::PRESENT), present);

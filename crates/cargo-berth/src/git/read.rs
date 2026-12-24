@@ -64,6 +64,7 @@ use super::constants::GIT_FILE_TYPE_MASK;
 use super::constants::GIT_FILESYSTEM_MONITOR_KEY;
 use super::constants::GIT_FOR_EACH_REF_COMMAND;
 use super::constants::GIT_GC_AUTO_KEY;
+use super::constants::GIT_GRAFTS_PATH;
 use super::constants::GIT_HEAD_REVISION;
 use super::constants::GIT_INHERITED_READ_ENVIRONMENT;
 use super::constants::GIT_LITERAL_TOP_PATHSPEC_PREFIX;
@@ -815,16 +816,28 @@ pub(crate) fn files_that_status_can_show(
     Ok(files)
 }
 
+/// Require Git for a history whose parent links the shallow file or [`GIT_GRAFTS_PATH`] replaces.
+pub(super) fn history_overrides(repository: &Repository) -> Result<RepositoryRead<()>, GitError> {
+    let shallow = repository
+        .is_shallow()
+        .map_err(|error| failure(repository.git_dir(), "read shallow boundary", error))?;
+    Ok(
+        if shallow || repository.common_dir().join(GIT_GRAFTS_PATH).exists() {
+            RepositoryRead::GitRequired(GitReadRequirement::HistoryOverrides)
+        } else {
+            RepositoryRead::InProcess(())
+        },
+    )
+}
+
 /// Verify both sides of a ref update without using cached parent links.
 pub(crate) fn has_complete_history(root: &Path, tips: &[&GitObjectId]) -> bool {
     let Ok(RepositoryRead::InProcess(repository)) = open(root) else {
         return false;
     };
-    if !repository.is_shallow().is_ok_and(|shallow| !shallow)
-        || repository.common_dir().join("info/grafts").exists()
-    {
+    let Ok(RepositoryRead::InProcess(())) = history_overrides(&repository) else {
         return false;
-    }
+    };
     let ids = tips
         .iter()
         .map(|tip| gix::ObjectId::from_hex(tip.to_string().as_bytes()))
@@ -1041,11 +1054,9 @@ pub(super) fn dirty_file_changes(
     let RepositoryRead::InProcess(repository) = open(root).map_err(|_| MergeRequired)? else {
         return Err(MergeRequired);
     };
-    if repository.is_shallow().map_err(|_| MergeRequired)?
-        || repository.common_dir().join("info/grafts").exists()
-    {
+    let Ok(RepositoryRead::InProcess(())) = history_overrides(&repository) else {
         return Err(MergeRequired);
-    }
+    };
     let oid = |id: &GitObjectId| {
         gix::ObjectId::from_hex(id.to_string().as_bytes()).map_err(|_| MergeRequired)
     };
@@ -1314,6 +1325,9 @@ mod tests {
     use crate::git::snapshot::RepositorySnapshot;
     use crate::git::worktree;
 
+    /// The one modification time of the files that a test compares by their metadata.
+    const FIXED_MODIFICATION_TIME: Duration = Duration::from_secs(1_000_000_000);
+
     enum EnvironmentTestRole {
         Child,
         ParentFinished,
@@ -1530,6 +1544,16 @@ mod tests {
         }
     }
 
+    fn set_fixed_modification_time(
+        fixture: &PatchEquivalenceFixture,
+        path: &str,
+    ) -> std::io::Result<()> {
+        std::fs::File::options()
+            .write(true)
+            .open(fixture.root().join(path))?
+            .set_modified(SystemTime::UNIX_EPOCH + FIXED_MODIFICATION_TIME)
+    }
+
     fn git_status(fixture: &PatchEquivalenceFixture) -> FixtureResult<Vec<u8>> {
         let output = command::git_output(
             fixture.root(),
@@ -1593,10 +1617,7 @@ mod tests {
         ] {
             fixture.write(path, "committed\n")?;
             // The index then proves an unchanged file by its metadata.
-            std::fs::File::options()
-                .write(true)
-                .open(fixture.root().join(path))?
-                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000))?;
+            set_fixed_modification_time(&fixture, path)?;
         }
         fixture.commit("before the changes")?;
         fixture.write(PRIMARY_PATH, "staged\n")?;
@@ -1710,19 +1731,12 @@ mod tests {
         let fixture = PatchEquivalenceFixture::new()?;
         // The change time of a file cannot be set, so the comparison must not read it.
         fixture.git(&["config", "core.trustctime", "false"])?;
-        let second = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
-        let set_modified = |path: &str| {
-            std::fs::File::options()
-                .write(true)
-                .open(fixture.root().join(path))?
-                .set_modified(second)
-        };
         fixture.write("racy", "before\n")?;
-        set_modified("racy")?;
+        set_fixed_modification_time(&fixture, "racy")?;
         fixture.commit("the file before the racy write")?;
         fixture.write("racy", "after!\n")?;
-        set_modified("racy")?;
-        set_modified(".git/index")?;
+        set_fixed_modification_time(&fixture, "racy")?;
+        set_fixed_modification_time(&fixture, ".git/index")?;
         let status = in_process(super::status_for_files(fixture.root(), &["racy".parse()?])?)?;
         assert_eq!(status.porcelain, b" M racy\0");
 

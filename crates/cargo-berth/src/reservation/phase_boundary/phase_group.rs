@@ -1,10 +1,11 @@
 //! Scope ownership for claims of one unit.
 
-use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::path::Path;
 
 use super::checkpoint;
+use super::checkpoint::EndedClaim;
+use super::own_line::OwnLine;
 use crate::git;
 use crate::git::CheckpointPathOwnership;
 use crate::git::CheckpointRefusal;
@@ -21,19 +22,19 @@ use crate::scope::PathCase;
 use crate::session;
 use crate::session::HarnessSessionId;
 
-/// Claims of one unit in one worktree.
-///
-/// Claims are of one unit when they share a unit part. A plain session ID names no unit. Two claims
-/// that have only plain session IDs are of one unit when they share a run. A claim that has only
-/// plain session IDs is also of one unit with a named claim of its run that the same Claude Code
-/// session made.
-pub(super) struct PhaseGroup<'claim> {
-    pub(super) reservation: &'claim Reservation,
-    members:                Vec<&'claim Reservation>,
-    resumed:                Vec<&'claim Reservation>,
+/// Whether the sessions of one claim name a unit.
+enum ClaimNaming {
+    /// Each `session::unit_part` of the claim is a plain session ID.
+    PlainSession,
+    /// At least one `session::unit_part` of the claim names a unit.
+    NamedUnit,
 }
 
-/// The sessions that select and made one claim.
+/// The names that show the unit of one claim.
+///
+/// `selected_unit` is the `session::unit_part` of the session that selects the claim.
+/// `claim_event` is the `JournalOperation::Claim` event, which records the session that made the
+/// claim.
 struct ClaimNames<'event> {
     selected_unit: &'event str,
     claim_event:   Option<&'event JournalEvent>,
@@ -60,19 +61,31 @@ impl<'event> ClaimNames<'event> {
             .any(|unit| other.units().any(|other_unit| other_unit == unit))
     }
 
-    /// Whether plain session IDs join two claims of one run.
+    /// Whether two claims with the same `run` in `Reservation::actor` are of one unit, although no
+    /// `session::unit_part` is the same.
+    ///
+    /// Two `ClaimNaming::PlainSession` claims are of one unit. A `ClaimNaming::PlainSession` claim
+    /// and a `ClaimNaming::NamedUnit` claim are of one unit only when `made` proves it. Two
+    /// `ClaimNaming::NamedUnit` claims are of different units.
     fn share_plain_session(&self, other: &Self) -> bool {
-        match (self.are_plain(), other.are_plain()) {
-            (true, true) => true,
-            (true, false) => self.made(other),
-            (false, true) => other.made(self),
-            (false, false) => false,
+        match (self.naming(), other.naming()) {
+            (ClaimNaming::PlainSession, ClaimNaming::PlainSession) => true,
+            (ClaimNaming::PlainSession, ClaimNaming::NamedUnit) => self.made(other),
+            (ClaimNaming::NamedUnit, ClaimNaming::PlainSession) => other.made(self),
+            (ClaimNaming::NamedUnit, ClaimNaming::NamedUnit) => false,
         }
     }
 
-    fn are_plain(&self) -> bool { self.units().all(session::is_plain_session_id) }
+    fn naming(&self) -> ClaimNaming {
+        if self.units().all(session::is_plain_session_id) {
+            ClaimNaming::PlainSession
+        } else {
+            ClaimNaming::NamedUnit
+        }
+    }
 
-    /// Whether the Claude Code session with one of these plain IDs made the `named` claim.
+    /// Whether the `JournalEvent::claude_code_session` of the `named` claim is one of the plain
+    /// session IDs that `units` gives.
     fn made(&self, named: &Self) -> bool {
         named
             .claim_event
@@ -95,85 +108,28 @@ pub(super) struct PhaseCheckpointRange<'commit> {
 pub(super) enum CheckpointScopeProof<'target> {
     ExcludeEarlierWork,
     RequireOwnership,
-    /// Require ownership, but accept an unreserved path that a commit on the unit's own line
-    /// changed. The only other open claims of the worktree are dormant. A dormant claim can hold
-    /// such a path, and the release names it.
+    /// Require ownership, but accept an unreserved path that a commit of `OwnLine` changed.
+    /// `OwnLine` holds the first-parent commits of the `PhaseCheckpointRange`. The only other open
+    /// claims of the worktree are `SiblingActivity::Dormant`. A dormant claim can hold such a path,
+    /// and the release names it.
     AcceptOwnLine {
         target: &'target GitObjectId,
         /// The claims outside the group that ended after the claim of the reservation.
-        ended:  &'target [&'target Reservation],
+        ended:  &'target [EndedClaim<'target>],
     },
 }
 
-/// The first-parent commits of a checkpoint range, read when a path is outside the group.
+/// Claims of one unit in one worktree.
 ///
-/// A fast-forward or a reset to another branch puts the commits of that branch on this line. The
-/// graph does not show who made a commit, so these commits count as commits of the unit.
-struct OwnLine<'range> {
-    repository_root: &'range Path,
-    range:           PhaseCheckpointRange<'range>,
-    target:          &'range GitObjectId,
-    ended:           &'range [&'range Reservation],
-    paths:           OnceCell<HashMap<GitObjectId, Vec<Vec<u8>>>>,
-}
-
-impl<'range> OwnLine<'range> {
-    const fn new(
-        repository_root: &'range Path,
-        range: PhaseCheckpointRange<'range>,
-        target: &'range GitObjectId,
-        ended: &'range [&'range Reservation],
-    ) -> Self {
-        Self {
-            repository_root,
-            range,
-            target,
-            ended,
-            paths: OnceCell::new(),
-        }
-    }
-
-    /// Whether `commit` is on the line and changed `path` against its first parent.
-    fn changed(&self, commit: &GitObjectId, path: &[u8]) -> Result<bool, CheckpointRefusal> {
-        let paths = if let Some(paths) = self.paths.get() {
-            paths
-        } else {
-            let paths = self.read()?;
-            self.paths.get_or_init(|| paths)
-        };
-        Ok(paths
-            .get(commit)
-            .is_some_and(|changed| changed.iter().any(|candidate| candidate == path)))
-    }
-
-    /// Read the line. Return no commit when an ended claim has work that is not on the target, or
-    /// when the line does not continue from the claim start.
-    fn read(&self) -> Result<HashMap<GitObjectId, Vec<Vec<u8>>>, CheckpointRefusal> {
-        if !self
-            .ended
-            .iter()
-            .all(|claim| checkpoint::ended_work_is_on(self.repository_root, claim, self.target))
-        {
-            return Ok(HashMap::new());
-        }
-        let PhaseCheckpointRange { start, tip, .. } = self.range;
-        let commits =
-            git::first_parent_commit_paths(self.repository_root, start, tip, self.target)?;
-        let Some(base) = commits
-            .first()
-            .and_then(|commit| commit.first_parent.as_ref())
-        else {
-            return Ok(HashMap::new());
-        };
-        // A merge can bring the claim start into a line that another branch made.
-        if !git::checkpoint_ancestry(self.repository_root, start, base)? {
-            return Ok(HashMap::new());
-        }
-        Ok(commits
-            .into_iter()
-            .map(|commit| (commit.id, commit.paths))
-            .collect())
-    }
+/// Claims are of one unit when they share a `session::unit_part`. A plain session ID names no unit.
+/// Two claims that have only plain session IDs are of one unit when they share the `run` of
+/// `Reservation::actor`. A claim that has only plain session IDs is also of one unit with a named
+/// claim of its `run` when the same Claude Code session made the named claim. The
+/// `JournalEvent::claude_code_session` of the named claim identifies that session.
+pub(super) struct PhaseGroup<'claim> {
+    pub(super) reservation: &'claim Reservation,
+    members:                Vec<&'claim Reservation>,
+    resumed:                Vec<&'claim Reservation>,
 }
 
 impl<'claim> PhaseGroup<'claim> {
@@ -353,6 +309,8 @@ mod tests {
     const OTHER_WORKTREE: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a21";
     const PLAIN: &str = "9ee6e5e4-3643-40d6-a006-ad72b92068ab";
     const OTHER_PLAIN: &str = "f08da3d7-5a71-4344-823a-2a748df480be.phase-1";
+    const NAMED: &str = "editor.2026-12-14.12:13:07";
+    const OTHER_NAMED: &str = "builder.2026-12-14.12:13:08";
 
     #[test]
     fn groups_claims_by_unit_part_in_one_worktree() -> Result<(), Box<dyn Error>> {
@@ -384,13 +342,13 @@ mod tests {
     #[test]
     fn groups_a_plain_session_id_with_a_named_claim_of_the_same_session()
     -> Result<(), Box<dyn Error>> {
-        let named = ("editor.2026-12-14.12:13:07", RUN, WORKTREE);
+        let named = (NAMED, RUN, WORKTREE);
         for (claimant, second, members) in [
             (PLAIN, (PLAIN, RUN, WORKTREE), 1),
             (OTHER_PLAIN, (PLAIN, RUN, WORKTREE), 0),
             (PLAIN, (PLAIN, OTHER_RUN, WORKTREE), 0),
             (PLAIN, (PLAIN, RUN, OTHER_WORKTREE), 0),
-            (PLAIN, ("builder.2026-12-14.12:13:08", RUN, WORKTREE), 0),
+            (PLAIN, (OTHER_NAMED, RUN, WORKTREE), 0),
         ] {
             let events = [
                 claim_event_of_session(claimant, FIRST_ID, named, 1)?,
@@ -404,8 +362,8 @@ mod tests {
     #[test]
     fn a_plain_selector_does_not_join_claims_of_two_named_units() -> Result<(), Box<dyn Error>> {
         let claims = [
-            claim_event(FIRST_ID, ("editor.2026-12-14.12:13:07", RUN, WORKTREE), 1)?,
-            claim_event(SECOND_ID, ("builder.2026-12-14.12:13:08", RUN, WORKTREE), 2)?,
+            claim_event(FIRST_ID, (NAMED, RUN, WORKTREE), 1)?,
+            claim_event(SECOND_ID, (OTHER_NAMED, RUN, WORKTREE), 2)?,
         ];
         let selections = [(FIRST_ID, PLAIN, 3), (SECOND_ID, OTHER_PLAIN, 4)]
             .into_iter()

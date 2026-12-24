@@ -857,8 +857,9 @@ fn record_bash_observation(
 /// Name the files whose state in another worktree can change the answer of this drift call.
 ///
 /// A cheap comparison judges its changed files and, for the files that a Bash hook must claim, each
-/// dirty file. The reconciliation adds the files that active reservations hold. A full comparison
-/// also judges committed files, so it needs the complete status.
+/// dirty file. `holder_read_in_worktree` of the `reconcile` module adds the files that active
+/// reservations hold. A full comparison also judges committed files, so it needs the complete
+/// status.
 fn foreign_holder_read(
     repository: &crate::git::RepositorySnapshot,
     prepared: &Result<PreparedDriftExecution, DriftExecutionError>,
@@ -1674,16 +1675,12 @@ impl From<CoordinationIdentityValidationError> for DriftExecutionError {
 )]
 mod tests {
     use std::fs;
-    use std::io;
     use std::io::ErrorKind;
     use std::os::unix::fs::MetadataExt as _;
     use std::path::Path;
     use std::path::PathBuf;
     use std::sync::Arc;
 
-    use cargo_berth_test_support::CommandDeadlineExt as _;
-    use cargo_berth_test_support::copy_git_repository_seed;
-    use cargo_berth_test_support::fixture_git_command;
     use serde_json::Value;
     use tempfile::TempDir;
     use tempfile::tempdir;
@@ -1695,7 +1692,6 @@ mod tests {
     use super::PreparedDriftExecution;
     use super::execute_inner;
     use super::prepare_drift_execution;
-    use crate::config::BerthConfig;
     use crate::config::Enrollment;
     use crate::coordination_identity::RecoveryCommandLine;
     use crate::drift::constants::DRIFT_CACHE_FILE_PREFIX;
@@ -1709,23 +1705,17 @@ mod tests {
     use crate::drift::selection::DriftRequest;
     use crate::drift::selection::DriftReservationSelection;
     use crate::drift::selection::PostCommitWideningSelection;
-    use crate::git;
-    use crate::ids::CoordinationRunId;
-    use crate::ids::ReservationId;
-    use crate::ids::WorktreeId;
     use crate::ledger;
     use crate::ledger::JournalOperation;
     use crate::ledger::Ledger;
     use crate::ledger::LedgerError;
-    use crate::ledger::LedgerTransactionOutcome;
-    use crate::ledger::TransactionValidation;
     use crate::ledger::WorktreeContext;
     use crate::output::OutputEnvelope;
     use crate::reconcile;
+    use crate::reconcile::ChangedFileFixture;
     use crate::reconcile::ForeignHolderRead;
     use crate::reconcile::ObservedReservationsStatus;
     use crate::reconcile::ReconciledDriftPreflight;
-    use crate::reservation::MergeExtent;
     use crate::scope::DeclaredReservationScopeSetError;
     use crate::verb::claim::ClaimCapacityRecovery;
 
@@ -1882,52 +1872,8 @@ mod tests {
         }
     }
 
-    const CHANGED_FILE: &str = "changed.txt";
-    const CLAIMED_FILE: &str = "claimed.txt";
-    const NEW_FILE: &str = "new.txt";
-
-    /// A repository with one active reservation and one changed file outside its scope.
-    struct ChangedFileFixture {
-        directory:      TempDir,
-        reservation_id: ReservationId,
-    }
-
+    /// Run drift for the active reservation of the fixture.
     impl ChangedFileFixture {
-        /// Reconcile the change one time, then store a checkpoint of the complete journal.
-        fn new() -> Self {
-            let directory = copy_git_repository_seed("drift-changed-file", build_changed_file_seed);
-            let root = directory.path();
-            Ledger::initialize(root).expect("ledger should initialize");
-            BerthConfig::exclude_from_git(&root.join(".git"))
-                .expect("configuration should be excluded");
-            let context = WorktreeContext::discover(root).expect("worktree should be discovered");
-            let worktree = ledger::worktree_identity(
-                context.administrative_directory(),
-                context.worktree_kind(),
-            )
-            .expect("worktree identity should be available");
-            let run = CoordinationRunId::new();
-            let reservation_id = append_file_claim(root, worktree.id, run, CLAIMED_FILE);
-            context
-                .publish_coordination_run_marker(run)
-                .expect("run marker should publish");
-            fs::write(root.join(CHANGED_FILE), "changed content\n").expect("file should change");
-            assert!(matches!(
-                reconcile::reconcile_for_drift(root, |_, _, _| ((), ForeignHolderRead::Complete)),
-                Ok(Enrollment::Enrolled(_))
-            ));
-            Ledger::open(root)
-                .expect("ledger should open")
-                .write_replay_checkpoint_for_test()
-                .expect("checkpoint should store");
-            Self {
-                directory,
-                reservation_id,
-            }
-        }
-
-        fn root(&self) -> &Path { self.directory.path() }
-
         const fn request(&self) -> DriftRequest {
             DriftRequest {
                 comparison:  DriftComparisonChoice::FullPhaseStart,
@@ -1986,67 +1932,9 @@ mod tests {
         }
     }
 
-    fn build_changed_file_seed(root: &Path) -> io::Result<()> {
-        fixture_git(root, &["init", "--quiet", "--initial-branch=main"])?;
-        fixture_git(root, &["config", "user.name", "Drift Test"])?;
-        fixture_git(root, &["config", "user.email", "drift@example.com"])?;
-        fs::write(root.join(CLAIMED_FILE), "claimed\n")?;
-        fs::write(root.join(CHANGED_FILE), "original\n")?;
-        fixture_git(root, &["add", "."])?;
-        fixture_git(root, &["commit", "--quiet", "-m", "initial"])
-    }
-
-    fn fixture_git(root: &Path, arguments: &[&str]) -> io::Result<()> {
-        let output = fixture_git_command()
-            .args(arguments)
-            .current_dir(root)
-            .bounded_output()?;
-        if output.status.success() {
-            Ok(())
-        } else {
-            Err(io::Error::other(
-                String::from_utf8_lossy(&output.stderr).into_owned(),
-            ))
-        }
-    }
-
-    /// Append a claim with a separate ledger handle, as another process does.
-    fn append_file_claim(
-        root: &Path,
-        worktree: WorktreeId,
-        run: CoordinationRunId,
-        path: &str,
-    ) -> ReservationId {
-        let reservation_id = ReservationId::new();
-        let head = git::head_object_id(root).expect("fixture HEAD should resolve");
-        let claim: JournalOperation = serde_json::from_value(serde_json::json!({
-            "op": "claim",
-            "reservation_id": reservation_id,
-            "scopes": [{"path": path, "kind": "file"}],
-            "source": {"kind": "explicit"},
-            "purpose": {"kind": "not_provided_by_caller"},
-            "trunk_at_claim": head,
-            "head_snapshot": {"kind": "branch", "full_ref": "refs/heads/main", "head": head},
-            "phase_start_head": head,
-            "worktree_root": root.canonicalize().expect("fixture root should canonicalize"),
-            "worktree_administrative_locator": ".",
-            "authorization": {"kind": "no_conflict"},
-            "coordination_identity_provenance": "presented"
-        }))
-        .expect("claim should decode");
-        let outcome = Ledger::open(root)
-            .expect("ledger should open")
-            .transact(worktree, run, |_| {
-                TransactionValidation::<()>::Append(Box::new(claim.clone()))
-            })
-            .expect("claim should append");
-        assert!(matches!(outcome, LedgerTransactionOutcome::Appended { .. }));
-        reservation_id
-    }
-
     #[test]
     fn a_changed_drift_call_decodes_the_complete_checkpoint_once() {
-        let fixture = ChangedFileFixture::new();
+        let fixture = ChangedFileFixture::new().expect("fixture should be created");
         let ledger = Ledger::open(fixture.root()).expect("ledger should open");
         let (journal, complete_decode) =
             ledger::count_checkpoint_part_decodes(|| ledger.read_validated_journal());
@@ -2062,7 +1950,7 @@ mod tests {
 
     #[test]
     fn drift_reads_an_append_after_its_observation_without_a_new_checkpoint_decode() {
-        let fixture = ChangedFileFixture::new();
+        let fixture = ChangedFileFixture::new().expect("fixture should be created");
         let preflight = fixture.observe();
         let Ok(PreparedDriftExecution::Observed(observed)) = &preflight.observation else {
             panic!("drift should observe the change");
@@ -2077,12 +1965,9 @@ mod tests {
             ),
             "the report should share the observed reservation set"
         );
-        append_file_claim(
-            fixture.root(),
-            WorktreeId::new(),
-            CoordinationRunId::new(),
-            CHANGED_FILE,
-        );
+        fixture
+            .append_foreign_file_claim(ChangedFileFixture::CHANGED_FILE)
+            .expect("claim should append");
 
         let (report, drift_decode) =
             ledger::count_checkpoint_part_decodes(|| fixture.execute(preflight));
@@ -2098,22 +1983,18 @@ mod tests {
     /// has no journal record. The new file shows that drift appends to the replacement.
     #[test]
     fn drift_reads_a_journal_that_was_replaced_after_its_observation() {
-        let fixture = ChangedFileFixture::new();
-        fs::write(fixture.root().join(NEW_FILE), "new\n").expect("new file should write");
+        let fixture = ChangedFileFixture::new().expect("fixture should be created");
+        fs::write(fixture.root().join(ChangedFileFixture::NEW_FILE), "new\n")
+            .expect("new file should write");
         let preflight = fixture.observe();
-        let foreign = append_file_claim(
-            fixture.root(),
-            WorktreeId::new(),
-            CoordinationRunId::new(),
-            CHANGED_FILE,
-        );
+        let foreign = fixture
+            .append_foreign_file_claim(ChangedFileFixture::CHANGED_FILE)
+            .expect("claim should append");
         let ledger = Ledger::open(fixture.root()).expect("ledger should open");
         let journal = ledger.journal_path();
         let inode = |path: &Path| fs::metadata(path).expect("journal should exist").ino();
         let observed_inode = inode(journal);
-        let replacement = journal.with_extension("replacement");
-        fs::copy(journal, &replacement).expect("replacement should copy");
-        fs::rename(&replacement, journal).expect("replacement should publish");
+        ledger::replace_journal(journal);
         let replaced_inode = inode(journal);
         assert_ne!(replaced_inode, observed_inode);
         let before = ledger
@@ -2140,7 +2021,9 @@ mod tests {
         assert_eq!(foreign_reservation_ids.as_slice(), [foreign]);
         assert_eq!(
             paths.as_slice(),
-            [CHANGED_FILE.parse().expect("path should parse")]
+            [ChangedFileFixture::CHANGED_FILE
+                .parse()
+                .expect("path should parse")]
         );
         let after = ledger
             .journal_events_for_test()
@@ -2162,59 +2045,11 @@ mod tests {
         assert_eq!(added_scopes, reported_scopes);
         assert_eq!(
             serde_json::to_value(added_scopes).expect("scopes should serialize"),
-            serde_json::json!([{"path": NEW_FILE, "kind": "file"}])
+            serde_json::json!([{"path": ChangedFileFixture::NEW_FILE, "kind": "file"}])
         );
         ledger
             .read_validated_journal()
             .expect("the journal and its projection should agree");
-    }
-
-    /// Another process claims a file after this call reads the reservations. The reconciliation
-    /// then prepares again, and that preparation must judge the file in each other worktree.
-    #[test]
-    fn a_claim_during_a_drift_call_adds_its_file_to_the_judged_files() {
-        let fixture = ChangedFileFixture::new();
-        fs::write(fixture.root().join(NEW_FILE), "new\n").expect("new file should write");
-        let directory = tempdir().expect("folder should be created");
-        let acting = directory.path().join("acting");
-        fixture_git(
-            fixture.root(),
-            &[
-                "worktree",
-                "add",
-                "--quiet",
-                "--detach",
-                acting.to_str().expect("path should be UTF-8"),
-            ],
-        )
-        .expect("worktree should be added");
-
-        let preflight = reconcile::reconcile_for_drift(&acting, |_, _, _| {
-            append_file_claim(
-                fixture.root(),
-                WorktreeId::new(),
-                CoordinationRunId::new(),
-                NEW_FILE,
-            );
-            ((), ForeignHolderRead::Judged(Vec::new()))
-        });
-
-        assert!(matches!(preflight, Ok(Enrollment::Enrolled(_))));
-        let events = Ledger::open(fixture.root())
-            .expect("ledger should open")
-            .journal_events_for_test()
-            .expect("journal should decode");
-        let new_file = NEW_FILE.parse().expect("path should parse");
-        assert!(
-            events.iter().any(|event| matches!(
-                &event.operation,
-                JournalOperation::HolderMergeExtentObserved {
-                    extent: MergeExtent::Protected { scopes, .. },
-                    ..
-                } if scopes.as_slice().iter().any(|scope| scope.path == new_file)
-            )),
-            "the changed file of the other worktree should be recorded: {events:?}"
-        );
     }
 
     fn post_commit_request() -> DriftRequest {

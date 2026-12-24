@@ -12,6 +12,8 @@ use std::process::Output;
 use std::process::Stdio;
 
 use cargo_berth_test_support::FIRST_RUN;
+use cargo_berth_test_support::SESSION_ENVIRONMENT;
+use cargo_berth_test_support::UNKNOWN_RESERVATION_ID;
 use cargo_berth_test_support::berth_command;
 use engine_instruction_templates::AMBIGUOUS_FIRST_TOUCH;
 use engine_instruction_templates::BERTH_EXECUTABLE;
@@ -26,7 +28,6 @@ use engine_instruction_templates::run_berth;
 use serde_json::Value;
 
 const CARGO_BERTH_RUN_ENVIRONMENT: &str = "CARGO_BERTH_RUN";
-const CARGO_BERTH_SESSION_ENVIRONMENT: &str = "CARGO_BERTH_SESSION_ID";
 const CHECK_LEDGER_UNREADABLE_SCENARIO: &str = "check ledger-unreadable";
 const CORRUPT_JOURNAL_RECORD: &[u8] = b"this journal record is not JSON\n";
 const JOURNAL_PATH: &str = ".git/cargo-berth/journal.ndjson";
@@ -34,7 +35,6 @@ const POST_TOOL_USE_INVALID_PAYLOAD_SCENARIO: &str = "post-tool-use invalid payl
 const POST_TOOL_USE_SCENARIO: &str = "post-tool-use coordination identity recovery";
 const PROJECTION_PATH: &str = ".git/cargo-berth/reservations.json";
 const SESSION_START_SCENARIO: &str = "session-start board report";
-const UNKNOWN_RESERVATION_ID: &str = "01991f4d-77d8-7f5f-9a1f-000000000001";
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -200,7 +200,7 @@ fn ambiguous_first_touch_envelope() -> TestResult<Value> {
         .args(["check", "file:shared/child.rs", "--json"])
         .current_dir(repository.path())
         .env_remove(CARGO_BERTH_RUN_ENVIRONMENT)
-        .env_remove(CARGO_BERTH_SESSION_ENVIRONMENT)
+        .env_remove(SESSION_ENVIRONMENT)
         .env_remove("CLAUDE_CODE_SESSION_ID")
         .output()?;
     require_exit_code(&ambiguous, 1, "ambiguous first-touch check")?;
@@ -323,7 +323,7 @@ fn run_hook_verb(repository: &Path, hook_event: &str, payload: &Value) -> TestRe
         .args(["hook", hook_event])
         .current_dir(repository)
         .env_remove(CARGO_BERTH_RUN_ENVIRONMENT)
-        .env_remove(CARGO_BERTH_SESSION_ENVIRONMENT)
+        .env_remove(SESSION_ENVIRONMENT)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

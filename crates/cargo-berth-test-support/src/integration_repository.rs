@@ -25,8 +25,12 @@ use crate::DirectorySnapshot;
 use crate::LedgerTemplate;
 use crate::RepositoryTemplate;
 use crate::berth_command;
+use crate::constants::CONFIGURATION_PATH;
 use crate::constants::FIRST_RUN;
+use crate::constants::JOURNAL_PATH;
+use crate::constants::RESERVATION_OPEN_EXIT_CODE;
 use crate::constants::SECOND_RUN;
+use crate::constants::SESSION_ENVIRONMENT;
 use crate::fixture_tempdir;
 use crate::git_driver::GitDriver;
 use crate::git_driver::OptionalLocks;
@@ -42,14 +46,11 @@ const REPOSITORY_DIRECTORY_NAME: &str = "repository";
 /// The linked checkouts within an integration pair build.
 const WORKTREES_DIRECTORY_NAME: &str = "worktrees";
 
-/// What `release` exits with when its reservation stays open.
-const RESERVATION_OPEN_EXIT_CODE: i32 = 8;
-
 /// Variables cleared before git runs, so a hook cannot inherit this process's
 /// coordination run, session, or repository location.
 const CLEARED_GIT_ENVIRONMENT: &[&str] = &[
     "CARGO_BERTH_RUN",
-    "CARGO_BERTH_SESSION_ID",
+    SESSION_ENVIRONMENT,
     "GIT_DIR",
     "GIT_COMMON_DIR",
 ];
@@ -175,15 +176,8 @@ impl IntegrationRepository {
         write_file(root, "README.md", "initial\n");
         git.run(root, ["add", "README.md"]);
         git.run(root, ["commit", "--quiet", "-m", "initial"]);
-        let initialized = berth_command::berth_command(executable)
-            .args(["init", "--json"])
-            .current_dir(root)
-            .env_remove("CARGO_BERTH_RUN")
-            .env_remove("CARGO_BERTH_SESSION_ID")
-            .bounded_output()
-            .expect("cargo-berth init should run");
-        assert_success(&initialized);
-        git.run(root, ["add", "--force", ".claude/config/berth.toml"]);
+        assert_success(&berth_output(executable, root, &["init", "--json"]));
+        git.run(root, ["add", "--force", CONFIGURATION_PATH]);
         // The gate's unreserved-trunk test proves these hooks write no state.
         git.run_without_hooks(
             root,
@@ -199,11 +193,7 @@ impl IntegrationRepository {
         let git = GitDriver {
             executable,
             optional_locks: OptionalLocks::Refused,
-            cleared_environment: &[
-                "CARGO_BERTH_RUN",
-                "CARGO_BERTH_SESSION_ID",
-                "CARGO_BERTH_BYPASS",
-            ],
+            cleared_environment: &[],
         };
         git.run(root, ["init", "--quiet", "--initial-branch=main"]);
         let configuration = root.join(".git/config");
@@ -218,7 +208,7 @@ impl IntegrationRepository {
             .args(["init", "--json"])
             .current_dir(root)
             .env("CARGO_BERTH_RUN", FIRST_RUN)
-            .env_remove("CARGO_BERTH_SESSION_ID")
+            .env_remove(SESSION_ENVIRONMENT)
             .env_remove("CARGO_BERTH_BYPASS")
             .bounded_output()
             .expect("fixture init should run");
@@ -227,7 +217,7 @@ impl IntegrationRepository {
             fs::read_to_string(&configuration).expect("initialized git config should read");
         contents.push_str("\n[core]\n hooksPath = /dev/null\n");
         fs::write(configuration, contents).expect("fixture hook policy should write");
-        git.run(root, ["add", "--force", ".claude/config/berth.toml"]);
+        git.run(root, ["add", "--force", CONFIGURATION_PATH]);
         git.run(root, ["commit", "--quiet", "-m", "configure berth"]);
     }
 
@@ -240,11 +230,7 @@ impl IntegrationRepository {
         let git = GitDriver {
             executable,
             optional_locks: OptionalLocks::Refused,
-            cleared_environment: &[
-                "CARGO_BERTH_RUN",
-                "CARGO_BERTH_SESSION_ID",
-                "CARGO_BERTH_BYPASS",
-            ],
+            cleared_environment: &[],
         };
         for branch in ["holder", "outsider"] {
             let checkout = root.join(".git/fixture-worktrees").join(branch);
@@ -327,7 +313,7 @@ impl IntegrationRepository {
         );
         git.run(root, ["config", "branch.cross-x.cargoBerthTarget", "main"]);
         let run = |checkout: &Path, arguments: &[&str]| {
-            let output = pair_command_output(executable, checkout, arguments);
+            let output = berth_output(executable, checkout, arguments);
             assert_success(&output);
             output
         };
@@ -387,7 +373,7 @@ impl IntegrationRepository {
         };
         git.run(&predecessor, ["add", "shared.txt"]);
         git.run(&predecessor, ["commit", "--quiet", "-m", "A work"]);
-        assert_reservation_open(&pair_command_output(
+        assert_reservation_open(&berth_output(
             executable,
             &predecessor,
             &["release", &predecessor_id, "--json"],
@@ -741,13 +727,7 @@ impl IntegrationRepository {
     /// Panics when `cargo-berth` cannot be started.
     #[must_use]
     pub fn run(&self, checkout: &Path, arguments: &[&str]) -> Output {
-        berth_command::berth_command(self.executable)
-            .args(arguments)
-            .current_dir(checkout)
-            .env_remove("CARGO_BERTH_RUN")
-            .env_remove("CARGO_BERTH_SESSION_ID")
-            .bounded_output()
-            .expect("cargo-berth runs")
+        berth_output(self.executable, checkout, arguments)
     }
 
     /// The `board --json` envelope, read from the main worktree.
@@ -844,13 +824,7 @@ impl IntegrationRepository {
     ///
     /// Panics when the journal cannot be read or an entry is not JSON.
     #[must_use]
-    pub fn journal(&self) -> Vec<Value> {
-        fs::read_to_string(self.root().join(".git/cargo-berth/journal.ndjson"))
-            .expect("journal reads")
-            .lines()
-            .map(|line| serde_json::from_str(line).expect("journal entry decodes"))
-            .collect()
-    }
+    pub fn journal(&self) -> Vec<Value> { read_journal(self.root()) }
 
     /// The journal's claim events whose source is a cover.
     ///
@@ -859,9 +833,9 @@ impl IntegrationRepository {
     /// Panics when the journal cannot be read or an entry is not JSON.
     #[must_use]
     pub fn cover_claims(&self) -> Vec<Value> {
-        self.journal()
+        journal_events(self.root(), "claim")
             .into_iter()
-            .filter(|event| event["op"] == "claim" && event["source"]["kind"] == "cover")
+            .filter(|event| event["source"]["kind"] == "cover")
             .collect()
     }
 
@@ -872,7 +846,7 @@ impl IntegrationRepository {
     /// Panics when the configuration cannot be read or written, or does not
     /// name `main` as its trunk.
     pub fn set_trunk(&self, branch: &str) {
-        let file = self.root().join(".claude/config/berth.toml");
+        let file = self.root().join(CONFIGURATION_PATH);
         let config = fs::read_to_string(&file).expect("berth configuration reads");
         let updated = config.replacen("trunk = \"main\"", &format!("trunk = \"{branch}\""), 1);
         assert_ne!(config, updated, "default trunk line exists");
@@ -909,24 +883,19 @@ impl IntegrationRepository {
 /// # Panics
 ///
 /// Panics when `output` reports failure.
-pub fn assert_success(output: &Output) {
-    assert!(
-        output.status.success(),
-        "stdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
+#[track_caller]
+pub fn assert_success(output: &Output) { assert_exit_code(output, 0); }
 
-/// Run one setup command of an integration pair, without this process's identity.
-fn pair_command_output(executable: &'static str, checkout: &Path, arguments: &[&str]) -> Output {
+/// Run `cargo-berth` in `checkout` without the `CARGO_BERTH_RUN` and `CARGO_BERTH_SESSION_ID` of
+/// this process.
+fn berth_output(executable: &'static str, checkout: &Path, arguments: &[&str]) -> Output {
     berth_command::berth_command(executable)
         .args(arguments)
         .current_dir(checkout)
         .env_remove("CARGO_BERTH_RUN")
-        .env_remove("CARGO_BERTH_SESSION_ID")
+        .env_remove(SESSION_ENVIRONMENT)
         .bounded_output()
-        .expect("pair command should run")
+        .expect("cargo-berth runs")
 }
 
 /// Assert `output` reports a reservation that stays open, showing both of its
@@ -940,13 +909,46 @@ fn pair_command_output(executable: &'static str, checkout: &Path, arguments: &[&
 /// Panics when `output` has a different exit code.
 #[track_caller]
 pub fn assert_reservation_open(output: &Output) {
+    assert_exit_code(output, RESERVATION_OPEN_EXIT_CODE);
+}
+
+/// Assert that `output` has `exit_code`, and show both of its streams when it does not.
+#[track_caller]
+fn assert_exit_code(output: &Output, exit_code: i32) {
     assert_eq!(
         output.status.code(),
-        Some(RESERVATION_OPEN_EXIT_CODE),
+        Some(exit_code),
         "stdout: {}\nstderr: {}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+/// Each event of `operation` in the journal of the repository at `root`, in recorded order.
+///
+/// # Panics
+///
+/// Panics when the journal cannot be read or an entry is not JSON.
+#[must_use]
+pub fn journal_events(root: &Path, operation: &str) -> Vec<Value> {
+    read_journal(root)
+        .into_iter()
+        .filter(|event| event["op"] == operation)
+        .collect()
+}
+
+/// Every event in the journal of the repository at `root`, in recorded order.
+///
+/// # Panics
+///
+/// Panics when the journal cannot be read or an entry is not JSON.
+#[must_use]
+pub fn read_journal(root: &Path) -> Vec<Value> {
+    fs::read_to_string(root.join(JOURNAL_PATH))
+        .expect("journal reads")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("journal entry decodes"))
+        .collect()
 }
 
 /// Parse `output`'s standard output as JSON.

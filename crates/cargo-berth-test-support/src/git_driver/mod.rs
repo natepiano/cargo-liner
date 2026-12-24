@@ -15,6 +15,7 @@ use crate::CommandDeadlineExt as _;
 use crate::FixtureCommand as Command;
 use crate::constants::CLAUDE_CODE_SESSION_ENVIRONMENT;
 use crate::constants::GIT_NO_OPTIONAL_LOCKS_ARG;
+use crate::constants::SESSION_ENVIRONMENT;
 
 /// Names a specific `cargo-berth` for a managed hook, ahead of the installed one.
 pub const EXECUTABLE_ENVIRONMENT: &str = "CARGO_BERTH_EXECUTABLE";
@@ -27,11 +28,8 @@ const AUTO_MAINTENANCE_DISABLED_CONFIGURATION: [(&str, &str); 2] =
     [("maintenance.auto", "false"), ("gc.auto", "0")];
 
 /// Variables that pass the test runner's Berth identity or bypass to a fixture.
-pub(crate) const BERTH_COORDINATION_ENVIRONMENT: [&str; 3] = [
-    "CARGO_BERTH_SESSION_ID",
-    "CARGO_BERTH_RUN",
-    "CARGO_BERTH_BYPASS",
-];
+pub(crate) const BERTH_COORDINATION_ENVIRONMENT: [&str; 3] =
+    [SESSION_ENVIRONMENT, "CARGO_BERTH_RUN", "CARGO_BERTH_BYPASS"];
 
 /// Keep git from leaving background maintenance in a test repository.
 pub(crate) fn disable_git_auto_maintenance(command: &mut Command) {
@@ -207,8 +205,11 @@ impl GitDriver {
     /// (`hooked_configuration_commit_on_an_unreserved_trunk_leaves_berth_state_unchanged`), and
     /// a switch to a new or existing branch
     /// (`hooked_branch_switches_of_the_recovery_fixture_leave_berth_state_unchanged`).
-    /// Any other commit keeps its hooks: the post-commit drift check records it,
+    /// Any other setup commit keeps its hooks: the post-commit drift check records it,
     /// even with no reservation in the ledger.
+    ///
+    /// A test can also call this function for a Git step that `cargo-berth` must not see.
+    /// The test then checks how a later command finds that step.
     ///
     /// # Panics
     ///
@@ -221,16 +222,26 @@ impl GitDriver {
         Arguments: IntoIterator<Item = Argument>,
         Argument: AsRef<OsStr>,
     {
-        let hooks_disabled =
-            [OsStr::new("-c"), OsStr::new(HOOKS_DISABLED_CONFIGURATION)].map(OsStr::to_owned);
-        self.run(
-            repository_root,
-            hooks_disabled.into_iter().chain(
-                arguments
-                    .into_iter()
-                    .map(|argument| argument.as_ref().to_owned()),
-            ),
-        );
+        self.run(repository_root, arguments_without_hooks(arguments));
+    }
+
+    /// Run git without running any hook, and return its captured result, whether it succeeded or
+    /// not.
+    ///
+    /// # Panics
+    ///
+    /// Panics when git cannot be started.
+    #[must_use]
+    pub fn output_without_hooks<Arguments, Argument>(
+        self,
+        repository_root: &Path,
+        arguments: Arguments,
+    ) -> Output
+    where
+        Arguments: IntoIterator<Item = Argument>,
+        Argument: AsRef<OsStr>,
+    {
+        self.output(repository_root, arguments_without_hooks(arguments))
     }
 
     /// Add a linked worktree at `worktree_root` on a new `branch` started from
@@ -295,6 +306,24 @@ impl GitDriver {
         }
         (command, arguments)
     }
+}
+
+/// Put the `HOOKS_DISABLED_CONFIGURATION` option before `arguments`.
+fn arguments_without_hooks<Arguments, Argument>(
+    arguments: Arguments,
+) -> impl Iterator<Item = OsString>
+where
+    Arguments: IntoIterator<Item = Argument>,
+    Argument: AsRef<OsStr>,
+{
+    [OsStr::new("-c"), OsStr::new(HOOKS_DISABLED_CONFIGURATION)]
+        .map(OsStr::to_owned)
+        .into_iter()
+        .chain(
+            arguments
+                .into_iter()
+                .map(|argument| argument.as_ref().to_owned()),
+        )
 }
 
 /// A known fixture reference can be read directly; every other expression stays Git's job.

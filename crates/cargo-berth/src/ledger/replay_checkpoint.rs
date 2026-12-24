@@ -215,16 +215,6 @@ enum JournalLock {
     Held,
 }
 
-/// A ledger's replay checkpoint file and the repository it belongs to.
-pub(super) struct ReplayCheckpoint<'a> {
-    path:                &'a Path,
-    repo_instance_id:    RepoInstanceId,
-    interval:            CheckpointInterval,
-    over_budget_refresh: OverBudgetRefresh,
-    /// Writes the encoded checkpoint to its temporary file. Tests supply one that counts bytes.
-    write_temporary:     fn(&mut File, &[u8]) -> io::Result<()>,
-}
-
 /// How far a replay folds past its start before it rewrites the checkpoint.
 #[derive(Clone, Copy)]
 struct CheckpointInterval {
@@ -241,6 +231,27 @@ enum OverBudgetRefresh {
     ForNamedHistory,
     /// Leave the refresh to the next ordinary command, because this process must end soon.
     LeftToOrdinaryCommand,
+}
+
+/// Whether the first load of a drift call holds each fact that the journal tail names.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum DriftFirstLoad {
+    /// The first load holds each fact.
+    Sufficient,
+    /// A record names finished history that the first load leaves out.
+    LeavesOutNamedHistory,
+    /// The checkpoint does not decode, or it is not the one that this process loaded.
+    NotKnown,
+}
+
+/// A ledger's replay checkpoint file and the repository it belongs to.
+pub(super) struct ReplayCheckpoint<'a> {
+    path:                &'a Path,
+    repo_instance_id:    RepoInstanceId,
+    interval:            CheckpointInterval,
+    over_budget_refresh: OverBudgetRefresh,
+    /// Writes the encoded checkpoint to its temporary file. Tests supply one that counts bytes.
+    write_temporary:     fn(&mut File, &[u8]) -> io::Result<()>,
 }
 
 /// Where a replay starts, and the checkpoint header it read there.
@@ -743,8 +754,8 @@ impl<'a> ReplayCheckpoint<'a> {
         }
     }
 
-    /// This checkpoint for an ordinary command, which can refresh it above the write budget. A
-    /// tool hook cannot.
+    /// This checkpoint for an ordinary command, which can refresh it at `WriteBudget::Exceeded`. A
+    /// tool hook has `PreparationWait::Until` and must end soon, so it cannot.
     pub(super) fn for_ordinary_command(self) -> Self {
         Self {
             over_budget_refresh: match PreparationWait::for_this_process() {
@@ -930,12 +941,8 @@ impl<'a> ReplayCheckpoint<'a> {
             && policy == CheckpointPolicy::BestEffort
             && matches!(write_budget, WriteBudget::Exceeded)
             && self.over_budget_refresh == OverBudgetRefresh::ForNamedHistory
-            && self.drift_call_requests_history(
-                &mut journal_file,
-                &metadata,
-                &replay_start,
-                &appended,
-            )
+            && self.drift_first_load(&mut journal_file, &metadata, &replay_start, &appended)
+                == DriftFirstLoad::LeavesOutNamedHistory
         {
             write_budget = WriteBudget::Unlimited;
         }
@@ -995,21 +1002,22 @@ impl<'a> ReplayCheckpoint<'a> {
     /// Whether `appended`, the journal bytes after `replay_start`, makes a drift call load the
     /// state again, because a record names finished history that its first load leaves out.
     ///
-    /// The drift call of a worktree without finished history answers this. It reads the small
-    /// parts of the checkpoint again.
-    fn drift_call_requests_history(
+    /// `DeferredReplay::into_drift_replay` with an empty worktree set answers this, as for a
+    /// worktree without finished history. It decodes the checkpoint again, but not the lines of
+    /// `HISTORY_PART`.
+    fn drift_first_load(
         &self,
         journal_file: &mut File,
         metadata: &Metadata,
         replay_start: &ReplayStart,
         appended: &[u8],
-    ) -> bool {
+    ) -> DriftFirstLoad {
         let (Some(body), start) = self.open_parts(
             journal_file,
             JournalFileIdentity::from(metadata),
             metadata.len(),
         ) else {
-            return false;
+            return DriftFirstLoad::NotKnown;
         };
         let (
             ReplayStart::Checkpoint { header, .. },
@@ -1018,19 +1026,26 @@ impl<'a> ReplayCheckpoint<'a> {
             },
         ) = (&start, replay_start)
         else {
-            return false;
+            return DriftFirstLoad::NotKnown;
         };
         // Another writer can replace the checkpoint after this process loaded it.
-        header == replayed
-            && body
-                .defer(header.end_offset)
-                .and_then(|deferred| {
-                    deferred
-                        .into_drift_replay(&BTreeSet::new(), appended)
-                        .ok()
-                        .flatten()
-                })
-                .is_some_and(|(replay, _)| replay.history_request() != HistoryRequest::Satisfied)
+        if header != replayed {
+            return DriftFirstLoad::NotKnown;
+        }
+        let Some((replay, _)) = body.defer(header.end_offset).and_then(|deferred| {
+            deferred
+                .into_drift_replay(&BTreeSet::new(), appended)
+                .ok()
+                .flatten()
+        }) else {
+            return DriftFirstLoad::NotKnown;
+        };
+        match replay.history_request() {
+            HistoryRequest::Satisfied => DriftFirstLoad::Sufficient,
+            HistoryRequest::Worktrees(_) | HistoryRequest::Complete => {
+                DriftFirstLoad::LeavesOutNamedHistory
+            },
+        }
     }
 
     /// Read the reservation fold. An incursion in the tail needs every part.
@@ -1611,7 +1626,6 @@ mod tests {
     use super::SavedState;
     use super::WriteBudget;
     use crate::ids::EdgeId;
-    use crate::ids::EventId;
     use crate::ids::ProjectionGeneration;
     use crate::ids::RepoInstanceId;
     use crate::ids::ReservationId;
@@ -1633,6 +1647,7 @@ mod tests {
     use crate::ledger::journal::JournalEvent;
     use crate::ledger::journal::JournalOperation;
     use crate::ledger::journal::JournalReplay;
+    use crate::ledger::test_support;
     use crate::reservation::LiveReservationFacts;
     use crate::reservation::ReservationReplayError;
     use crate::reservation::RetainedReservationSet;
@@ -1739,10 +1754,7 @@ mod tests {
         );
         assert_eq!(CHECKPOINT_PART_DECODES.get() - decodes_before, 2);
 
-        let bypass = events[..rejected]
-            .iter()
-            .find(|event| matches!(event.operation, JournalOperation::Bypass { .. }))
-            .ok_or("expected a bypass record")?;
+        let bypass = test_support::first_bypass(&events[..rejected]);
         let appended = JournalEvent::for_operation(
             bypass.actor.clone(),
             handle::next_projection_generation(whole.generation, fixture.directory.path())?,
@@ -2122,10 +2134,7 @@ mod tests {
         else {
             return Err("expected two claims".into());
         };
-        let bypass = events
-            .iter()
-            .find(|event| matches!(event.operation, JournalOperation::Bypass { .. }))
-            .ok_or("expected a bypass record")?;
+        let bypass = test_support::first_bypass(&events);
         let ordering = JournalEvent::for_operation(
             second.actor.clone(),
             handle::next_projection_generation(
@@ -2302,7 +2311,7 @@ mod tests {
         for (operation, projection_generation) in
             operations.zip(u64::from(release.projection_generation) + 1..)
         {
-            let mut event = copies_with_new_event_ids(&release, 1)
+            let mut event = test_support::copies_with_new_event_ids(&release, 1)
                 .pop()
                 .ok_or("one copy of the release")?;
             event.operation = serde_json::from_value(operation)?;
@@ -2416,13 +2425,16 @@ mod tests {
 
         fixture
             .journal
-            .append_events(&copies_with_new_event_ids(smallest, interval - 1))?;
+            .append_events(&test_support::copies_with_new_event_ids(
+                smallest,
+                interval - 1,
+            ))?;
         fixture.replay()?;
         assert!(!fixture.checkpoint_path.exists());
 
         fixture
             .journal
-            .append_events(&copies_with_new_event_ids(smallest, 1))?;
+            .append_events(&test_support::copies_with_new_event_ids(smallest, 1))?;
         let checkpointed = fixture.replay()?;
         assert!(
             u64::from(checkpointed.end_offset) < REPLAY_CHECKPOINT_INTERVAL_BYTES,
@@ -2432,7 +2444,10 @@ mod tests {
 
         fixture
             .journal
-            .append_events(&copies_with_new_event_ids(smallest, interval - 1))?;
+            .append_events(&test_support::copies_with_new_event_ids(
+                smallest,
+                interval - 1,
+            ))?;
         fixture.replay()?;
         assert_eq!(
             fixture.header()?.end_offset,
@@ -2442,7 +2457,7 @@ mod tests {
 
         fixture
             .journal
-            .append_events(&copies_with_new_event_ids(smallest, 1))?;
+            .append_events(&test_support::copies_with_new_event_ids(smallest, 1))?;
         let rewritten = fixture.replay()?;
         assert_eq!(fixture.header()?.end_offset, rewritten.end_offset);
         assert_eq!(
@@ -2469,16 +2484,18 @@ mod tests {
         );
         let fixture = CheckpointFixture::new()?;
 
-        fixture.journal.append_events(&copies_with_new_event_ids(
-            largest,
-            usize::try_from(records_to_interval - 1)?,
-        ))?;
+        fixture
+            .journal
+            .append_events(&test_support::copies_with_new_event_ids(
+                largest,
+                usize::try_from(records_to_interval - 1)?,
+            ))?;
         fixture.replay()?;
         assert!(!fixture.checkpoint_path.exists());
 
         fixture
             .journal
-            .append_events(&copies_with_new_event_ids(largest, 1))?;
+            .append_events(&test_support::copies_with_new_event_ids(largest, 1))?;
         let checkpointed = fixture.replay()?;
         assert_eq!(fixture.header()?.end_offset, checkpointed.end_offset);
         Ok(())
@@ -2487,11 +2504,9 @@ mod tests {
     #[test]
     fn a_large_checkpoint_limits_bytes_written_per_appended_record() -> Result<(), Box<dyn Error>> {
         let fixture = CheckpointFixture::new()?;
-        let event = journal::fold_sequence_events()?
-            .into_iter()
-            .find(|event| matches!(event.operation, JournalOperation::Bypass { .. }))
-            .ok_or("the sequence should contain a retained audit record")?;
-        append_audit_records(&fixture, &event, 0, RETAINED_RECORDS)?;
+        let events = journal::fold_sequence_events()?;
+        let event = test_support::first_bypass(&events);
+        append_audit_records(&fixture, event, 0, RETAINED_RECORDS)?;
         let initial = fixture.write_checkpoint()?;
         let initial_bytes = fs::metadata(&fixture.checkpoint_path)?.len();
         let checkpoint = ReplayCheckpoint {
@@ -2504,7 +2519,7 @@ mod tests {
         };
 
         TEMPORARY_BYTES_WRITTEN.with(|bytes| bytes.set(0));
-        append_audit_records(&fixture, &event, initial.record_count, TEST_RECORD_INTERVAL)?;
+        append_audit_records(&fixture, event, initial.record_count, TEST_RECORD_INTERVAL)?;
         let skipped =
             Journal::replay_read_only_from_checkpoint(&fixture.journal_path, &checkpoint)?;
         assert_eq!(
@@ -2528,7 +2543,7 @@ mod tests {
         let remaining_records = (growth_needed.div_ceil(record_bytes) + 1)
             .checked_sub(TEST_RECORD_INTERVAL)
             .ok_or("the records within budget must follow the skipped records")?;
-        append_audit_records(&fixture, &event, skipped.record_count, remaining_records)?;
+        append_audit_records(&fixture, event, skipped.record_count, remaining_records)?;
         let refreshed =
             Journal::replay_read_only_from_checkpoint(&fixture.journal_path, &checkpoint)?;
         assert_eq!(fixture.header()?.end_offset, refreshed.end_offset);
@@ -2559,7 +2574,7 @@ mod tests {
         previous_records: u64,
         count: u64,
     ) -> Result<(), Box<dyn Error>> {
-        let mut events = copies_with_new_event_ids(template, usize::try_from(count)?);
+        let mut events = test_support::copies_with_new_event_ids(template, usize::try_from(count)?);
         for (generation, event) in (previous_records + 1..).zip(&mut events) {
             event.projection_generation = ProjectionGeneration::from(generation);
         }
@@ -2940,15 +2955,7 @@ mod tests {
         let foreign_id = claimed_id(foreign)?;
         let own_worktree = BTreeSet::from([own.actor.worktree]);
         let both = BTreeSet::from([own.actor.worktree, foreign.actor.worktree]);
-        let revalidation = events
-            .iter()
-            .rfind(|event| {
-                matches!(
-                    event.operation,
-                    JournalOperation::EvidenceRevalidated { .. }
-                )
-            })
-            .ok_or("expected an evidence revalidation")?;
+        let revalidation = test_support::first_evidence_revalidation(&events[events.len() / 2..]);
         // The second record reuses the ID of the unloaded reservation.
         for named in [revalidation, foreign] {
             let fixture = CheckpointFixture::new()?;
@@ -2973,28 +2980,36 @@ mod tests {
         Ok(())
     }
 
+    /// What successive replays above the write budget do to the checkpoint file.
+    enum CheckpointRefresh {
+        Once,
+        Skipped,
+    }
+
     #[test]
     fn an_ordinary_command_writes_above_the_budget_once_for_named_history()
     -> Result<(), Box<dyn Error>> {
         let events = journal::settled_history_events()?;
-        let naming = events
-            .iter()
-            .rfind(|event| {
-                matches!(
-                    event.operation,
-                    JournalOperation::EvidenceRevalidated { .. }
-                )
-            })
-            .ok_or("expected an evidence revalidation")?;
-        let unnamed = journal::fold_sequence_events()?
-            .into_iter()
-            .find(|event| matches!(event.operation, JournalOperation::Bypass { .. }))
-            .ok_or("expected an audit record")?;
+        let naming = test_support::first_evidence_revalidation(&events[events.len() / 2..]);
+        let fold_sequence = journal::fold_sequence_events()?;
+        let unnamed = test_support::first_bypass(&fold_sequence);
         let other_worktree = BTreeSet::from([WorktreeId::new()]);
-        for (over_budget_refresh, appended, writes) in [
-            (OverBudgetRefresh::ForNamedHistory, naming, true),
-            (OverBudgetRefresh::ForNamedHistory, &unnamed, false),
-            (OverBudgetRefresh::LeftToOrdinaryCommand, naming, false),
+        for (over_budget_refresh, appended, checkpoint_refresh) in [
+            (
+                OverBudgetRefresh::ForNamedHistory,
+                naming,
+                CheckpointRefresh::Once,
+            ),
+            (
+                OverBudgetRefresh::ForNamedHistory,
+                unnamed,
+                CheckpointRefresh::Skipped,
+            ),
+            (
+                OverBudgetRefresh::LeftToOrdinaryCommand,
+                naming,
+                CheckpointRefresh::Skipped,
+            ),
         ] {
             let fixture = CheckpointFixture::new()?;
             fixture.journal.append_events(&events)?;
@@ -3020,22 +3035,22 @@ mod tests {
                 replay =
                     Journal::replay_read_only_from_checkpoint(&fixture.journal_path, &checkpoint)?;
             }
-            let (written, end_offset) = if writes {
-                (
-                    fs::metadata(&fixture.checkpoint_path)?.len(),
-                    replay.end_offset,
-                )
-            } else {
-                (0, initial.end_offset)
-            };
-            assert_eq!(TEMPORARY_BYTES_WRITTEN.with(Cell::get), written);
-            assert_eq!(fixture.header()?.end_offset, end_offset);
-            if writes {
-                assert_eq!(
-                    fixture.drift_replay(&other_worktree)?.history_request(),
-                    HistoryRequest::Satisfied,
-                    "the first load of a drift call must hold each fact"
-                );
+            let written = TEMPORARY_BYTES_WRITTEN.with(Cell::get);
+            let end_offset = fixture.header()?.end_offset;
+            match checkpoint_refresh {
+                CheckpointRefresh::Once => {
+                    assert_eq!(written, fs::metadata(&fixture.checkpoint_path)?.len());
+                    assert_eq!(end_offset, replay.end_offset);
+                    assert_eq!(
+                        fixture.drift_replay(&other_worktree)?.history_request(),
+                        HistoryRequest::Satisfied,
+                        "the first load of a drift call must hold each fact"
+                    );
+                },
+                CheckpointRefresh::Skipped => {
+                    assert_eq!(written, 0);
+                    assert_eq!(end_offset, initial.end_offset);
+                },
             }
         }
         Ok(())
@@ -3383,9 +3398,7 @@ mod tests {
                     checkpoint.repo_instance_id = RepoInstanceId::new();
                 },
                 Invalidation::JournalReplacedByCopy => {
-                    let copy_path = self.directory.path().join("journal copy");
-                    fs::copy(&self.journal_path, &copy_path)?;
-                    fs::rename(&copy_path, &self.journal_path)?;
+                    test_support::replace_journal(&self.journal_path);
                 },
                 Invalidation::JournalShortened => {
                     OpenOptions::new()
@@ -3400,7 +3413,7 @@ mod tests {
                         &journal_bytes[usize::try_from(last_record_offset)?..],
                     )?
                     .iter()
-                    .flat_map(|event| copies_with_new_event_ids(event, 1))
+                    .flat_map(|event| test_support::copies_with_new_event_ids(event, 1))
                     .collect::<Vec<_>>();
                     OpenOptions::new()
                         .write(true)
@@ -3440,15 +3453,5 @@ mod tests {
             );
             Ok(repaired)
         }
-    }
-
-    fn copies_with_new_event_ids(event: &JournalEvent, count: usize) -> Vec<JournalEvent> {
-        (0..count)
-            .map(|_| {
-                let mut copy = event.clone();
-                copy.event_id = EventId::new();
-                copy
-            })
-            .collect()
     }
 }
