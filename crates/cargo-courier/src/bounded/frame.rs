@@ -3,8 +3,7 @@
 use super::ReadError;
 
 /// Refuses a declared length above `cap`. Call it before the first read of the payload.
-#[cfg_attr(not(test), expect(dead_code, reason = "first user: the Claude route"))]
-fn check_length(declared: u64, cap: u64) -> Result<usize, ReadError> {
+pub(crate) fn check_length(declared: u64, cap: u64) -> Result<usize, ReadError> {
     if declared > cap {
         return Err(ReadError::TooLarge);
     }

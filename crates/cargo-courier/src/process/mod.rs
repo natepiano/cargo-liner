@@ -86,7 +86,6 @@ pub(crate) fn parent(pid: Pid, budget: &mut Budget) -> Result<Pid, ProcessError>
     platform::record(pid, budget).map(|record| record.parent)
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "first user: the Claude route"))]
 pub(crate) fn executable(pid: Pid) -> Result<PathBuf, ProcessError> { platform::executable(pid) }
 
 /// The process that connected the other end of `socket`.

@@ -1,9 +1,20 @@
-//! The form of a native Claude request, the characters that Claude reads as a message tag, and
-//! the limits of a connection and of the session records.
+//! The names and limits of the protocol with the Courier, the form of a native Claude request, and
+//! the characters that Claude reads as a message tag.
 
 use std::ops::RangeInclusive;
+use std::time::Duration;
 
 use crate::bounded::json_shape::ShapeLimits;
+use crate::cli::arguments::OptionForm;
+
+// command line
+pub(super) const GENERATION_OPTION: &str = "--generation";
+pub(super) const LISTEN_OPTIONS: [(&str, OptionForm); 2] = [
+    (GENERATION_OPTION, OptionForm::Value),
+    (SESSION_OPTION, OptionForm::Value),
+];
+pub(super) const OTHERWISE_OPTION: &str = "--otherwise";
+pub(super) const SESSION_OPTION: &str = "--session";
 
 // connection
 /// The largest reply that is read.
@@ -11,6 +22,30 @@ pub(super) const REPLY_BYTES: usize = 65_536;
 /// The bytes of one write. A socket takes a write of this size in one step, so an error of the
 /// first write proves that no byte left.
 pub(super) const WRITE_BYTES: usize = 4_096;
+
+// endpoint
+/// The folder of the Courier endpoints in the run root. Each generation has its own folder.
+pub(super) const COURIER_FOLDER: &str = "courier/claude";
+/// The processes between a tool call check and the Courier process, and the check itself.
+pub(super) const DESCENT_STEPS: usize = 4;
+pub(super) const ENDPOINT_FILE: &str = "endpoint.json";
+pub(super) const ENDPOINT_LIMITS: ShapeLimits = ShapeLimits {
+    bytes:  1_024,
+    depth:  1,
+    values: 8,
+};
+/// The name of the endpoint file before its publication.
+pub(super) const NEW_ENDPOINT_FILE: &str = "endpoint.json.new";
+pub(super) const WAKE_LIMITS: ShapeLimits = ShapeLimits {
+    bytes:  256,
+    depth:  1,
+    values: 4,
+};
+/// The bytes that the check of one wake can read, with the records of the processes.
+pub(super) const WAKE_READ_BYTES: u64 = 65_536;
+pub(super) const WAKE_SOCKET: &str = "wake.sock";
+/// The time that one sender has for its wake.
+pub(super) const WAKE_TIMEOUT: Duration = Duration::from_secs(2);
 
 // envelope
 /// The attributes of the envelope, in their order. Each one is optional.
@@ -26,6 +61,46 @@ pub(super) const ENVELOPE_CLOSE: &str = "\n</cross-session-message>";
 pub(super) const ENVELOPE_OPEN: &str = "<cross-session-message";
 /// Claude accepts 1,048,576 UTF-16 units. Each unit uses at most three UTF-8 bytes.
 pub(super) const MAX_FRAME_BYTES: usize = 3 * 1_048_576;
+
+// hook check
+/// JSON uses at most this number of bytes for one byte of the text.
+pub(super) const ESCAPED_BYTES: usize = 6;
+/// `serde_json` stops at this depth.
+pub(super) const HOOK_DEPTH: usize = 128;
+pub(super) const HOOK_EVENT: &str = "PreToolUse";
+/// The bytes of the hook input besides the message.
+pub(super) const HOOK_FIELD_BYTES: usize = 32_768;
+/// The hook input has room for three copies of the message.
+pub(super) const HOOK_MESSAGE_COPIES: usize = 3;
+pub(super) const SEND_TOOL: &str = "SendMessage";
+
+// HTTP
+pub(super) const CONFLICT: &str = "HTTP/1.1 409 Conflict";
+pub(super) const CONTENT_LENGTH: &str = "Content-Length";
+pub(super) const GET_REQUEST: &str = "GET /request HTTP/1.1";
+pub(super) const HEAD_END: &[u8] = b"\r\n\r\n";
+/// The largest message that is read, with its head.
+pub(super) const MESSAGE_BYTES: usize = 65_536;
+pub(super) const MESSAGE_CHUNK_BYTES: usize = 4_096;
+pub(super) const NOT_FOUND: &str = "HTTP/1.1 404 Not Found";
+pub(super) const OK: &str = "HTTP/1.1 200 OK";
+pub(super) const POST_VERIFY: &str = "POST /verify HTTP/1.1";
+
+// request
+pub(super) const DELIVER_SOCKET: &str = "deliver.sock";
+/// The version of the wake and of the request.
+pub(super) const PROTOCOL_VERSION: u64 = 1;
+pub(super) const REQUEST_SOCKET: &str = "request.sock";
+/// The folder in the run root that holds one folder for each open request.
+pub(super) const SEND_FOLDER: &str = "send";
+pub(super) const SUMMARY_CHARACTERS: usize = 120;
+/// The start of the address of a local socket in a tool call.
+pub(super) const UDS_PREFIX: &str = "uds:";
+pub(super) const VERIFY_LIMITS: ShapeLimits = ShapeLimits {
+    bytes:  MESSAGE_BYTES,
+    depth:  1,
+    values: 8,
+};
 
 // session records
 /// The records that one search reads.

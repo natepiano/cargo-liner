@@ -87,8 +87,7 @@ pub(crate) fn state_root() -> Result<PathBuf, HomeError> {
 }
 
 /// The folder of the sockets. It is inside the state root where no runtime folder exists.
-#[expect(dead_code, reason = "first user: the `listen` command")]
-fn run_root() -> Result<PathBuf, HomeError> {
+pub(crate) fn run_root() -> Result<PathBuf, HomeError> {
     path_variable(RUNTIME_DIRECTORY).map_or_else(
         || Ok(state_root()?.join(RUN_FOLDER)),
         |runtime| Ok(runtime.join(PROGRAM)),

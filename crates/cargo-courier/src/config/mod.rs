@@ -78,7 +78,7 @@ use crate::zone::Zone;
 #[derive(Debug)]
 pub(crate) struct Settings {
     alert_duty:                  String,
-    batch:                       Capacity,
+    pub(crate) batch:            Capacity,
     pub(crate) body_bytes:       u64,
     /// The bytes of the settings files and the zone file.
     pub(crate) bytes_read:       u64,

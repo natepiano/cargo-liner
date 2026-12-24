@@ -89,7 +89,6 @@ pub(super) enum SessionError {
 }
 
 /// Finds the one running process of the conversation `session` in the folder `sessions`.
-#[cfg_attr(not(test), expect(dead_code, reason = "first user: the Claude route"))]
 pub(super) fn find(
     sessions: &Path,
     session: &str,
