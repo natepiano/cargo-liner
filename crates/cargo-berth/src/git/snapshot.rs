@@ -1,14 +1,16 @@
 //! Repository facts owned by one observation pass, shared by its workers.
 
+const RESOLVE_WORKTREE_DIRECTORY: &str = "resolve the worktree directory";
+
 use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
-use std::process::Output;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 
 use super::command;
+use super::command::GitReply;
 use super::constants::GIT_HEAD_REVISION;
 use super::constants::GIT_LITERAL_TOP_PATHSPEC_PREFIX;
 use super::constants::GIT_NUL_TERMINATED_ARG;
@@ -16,7 +18,9 @@ use super::constants::GIT_PORCELAIN_ARG;
 use super::constants::GIT_SYMBOLIC_REF_COMMAND;
 use super::constants::GIT_WORKTREE_COMMAND;
 use super::constants::GIT_WORKTREE_LIST_ARG;
+use super::constants::MAXIMUM_STATUS_PATHSPECS;
 use super::error::GitError;
+use super::error::GitOutputSource;
 use super::object::CommitAvailability;
 use super::object::CommitObjectResolution;
 use super::object::OperationObjectReader;
@@ -34,6 +38,7 @@ use crate::scope::PathCase;
 /// Successful staged, unstaged and untracked path observations in porcelain format.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct CheckoutStatus {
+    pub(crate) source:    String,
     pub(crate) porcelain: Vec<u8>,
 }
 
@@ -59,6 +64,7 @@ struct TrunkAncestryKey {
 type TrunkAncestryFacts = HashMap<TrunkAncestryKey, Arc<RepositoryFact<ResolvedTrunkAncestry>>>;
 
 type BranchPathFacts = HashMap<BranchPathKey, Arc<RepositoryFact<Vec<ReservationScopePath>>>>;
+type HandMergedPathFacts = HashMap<GitObjectId, Arc<RepositoryFact<Vec<ReservationScopePath>>>>;
 type CheckoutStatusFacts = HashMap<PathBuf, Arc<RepositoryFact<CheckoutStatus>>>;
 
 /// A fact can be initialized once, including an unsuccessful read. Workers see
@@ -85,11 +91,17 @@ pub(crate) struct RepositorySnapshot {
     status:                Arc<RepositoryFact<CheckoutStatus>>,
     other_checkout_status: Arc<Mutex<CheckoutStatusFacts>>,
     branch_paths:          Arc<Mutex<BranchPathFacts>>,
+    hand_merged_paths:     Arc<Mutex<HandMergedPathFacts>>,
     trunk_ancestry:        Arc<Mutex<TrunkAncestryFacts>>,
     merge_sessions:        Arc<Mutex<HashMap<PathBuf, Arc<Mutex<BranchMergeSession>>>>>,
     head:                  Arc<RepositoryFact<GitObjectId>>,
     attachment:            Arc<RepositoryFact<HeadAttachment>>,
     objects:               OperationObjectReader,
+}
+
+fn canonical_checkout(checkout: &Path) -> Result<PathBuf, GitError> {
+    std::fs::canonicalize(checkout)
+        .map_err(|error| GitError::file_io(RESOLVE_WORKTREE_DIRECTORY, checkout, error))
 }
 
 impl RepositorySnapshot {
@@ -107,6 +119,7 @@ impl RepositorySnapshot {
             status: Arc::new(RepositoryFact::unread()),
             other_checkout_status: Arc::new(Mutex::new(HashMap::new())),
             branch_paths: Arc::new(Mutex::new(HashMap::new())),
+            hand_merged_paths: Arc::new(Mutex::new(HashMap::new())),
             trunk_ancestry: Arc::new(Mutex::new(HashMap::new())),
             merge_sessions: Arc::new(Mutex::new(HashMap::new())),
             head: Arc::new(RepositoryFact::unread()),
@@ -123,6 +136,7 @@ impl RepositorySnapshot {
             status:                Arc::new(RepositoryFact::unread()),
             other_checkout_status: Arc::new(Mutex::new(HashMap::new())),
             branch_paths:          Arc::clone(&self.branch_paths),
+            hand_merged_paths:     Arc::clone(&self.hand_merged_paths),
             trunk_ancestry:        Arc::clone(&self.trunk_ancestry),
             merge_sessions:        Arc::clone(&self.merge_sessions),
             head:                  Arc::new(RepositoryFact::unread()),
@@ -142,16 +156,17 @@ impl RepositorySnapshot {
         self.worktrees
             .read(|| {
                 worktree::worktrees(self.repository_root())?.or_git(|| {
-                    self.successful_output(
-                        GIT_WORKTREE_COMMAND,
-                        &[
+                    let reply = command::query(
+                        self.repository_root(),
+                        [
                             GIT_WORKTREE_COMMAND,
                             GIT_WORKTREE_LIST_ARG,
                             GIT_PORCELAIN_ARG,
                             GIT_NUL_TERMINATED_ARG,
                         ],
-                    )
-                    .map(|output| output.stdout)
+                    )?
+                    .success()?;
+                    Ok(reply.output.stdout)
                 })
             })
             .map(Vec::as_slice)
@@ -169,7 +184,7 @@ impl RepositorySnapshot {
         &self,
         checkout: &Path,
     ) -> Result<CheckoutStatus, GitError> {
-        let checkout = std::fs::canonicalize(checkout)?;
+        let checkout = canonical_checkout(checkout)?;
         if checkout == self.repository_root() {
             return self.working_tree_status().cloned();
         }
@@ -208,29 +223,48 @@ impl RepositorySnapshot {
         pathspecs: &[String],
     ) -> Result<CheckoutStatus, GitError> {
         read::status_for_pathspecs(checkout, pathspecs)?
-            .or_git(|| {
-                let output = command::command_output(
-                    command::git_command(checkout)?
-                        .args([
-                            "status",
-                            "--porcelain",
-                            "-z",
-                            "--no-renames",
-                            "--untracked-files=all",
-                            "--",
-                        ])
-                        .args(pathspecs),
-                )?;
-                if output.status.success() {
-                    Ok(output.stdout)
-                } else {
-                    Err(GitError::CommandFailed {
-                        command: "status",
-                        stderr:  String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-                    })
-                }
-            })
-            .map(|porcelain| CheckoutStatus { porcelain })
+            .or_git(|| Self::query_checkout_status(checkout, pathspecs))
+    }
+
+    /// Observe some literal paths of a checkout. The result can also name other changed paths.
+    pub(crate) fn file_status_at(
+        checkout: &Path,
+        files: &[ReservationScopePath],
+    ) -> Result<CheckoutStatus, GitError> {
+        read::status_for_files(checkout, files)?.or_git(|| {
+            let pathspecs = if files.len() > MAXIMUM_STATUS_PATHSPECS {
+                Vec::new()
+            } else {
+                files
+                    .iter()
+                    .map(|file| format!("{GIT_LITERAL_TOP_PATHSPEC_PREFIX}{file}"))
+                    .collect()
+            };
+            Self::query_checkout_status(checkout, &pathspecs)
+        })
+    }
+
+    fn query_checkout_status(
+        checkout: &Path,
+        pathspecs: &[String],
+    ) -> Result<CheckoutStatus, GitError> {
+        let args = [
+            "status",
+            "--porcelain",
+            "-z",
+            "--no-renames",
+            "--untracked-files=all",
+            "--",
+        ];
+        let reply = command::query(
+            checkout,
+            args.into_iter().chain(pathspecs.iter().map(String::as_str)),
+        )?
+        .success()?;
+        Ok(CheckoutStatus {
+            source:    reply.source,
+            porcelain: reply.output.stdout,
+        })
     }
 
     /// Keep immutable branch-path evidence across generation retries and holders sharing an
@@ -245,7 +279,7 @@ impl RepositorySnapshot {
             return Ok((Vec::new(), 0));
         }
         let key = BranchPathKey {
-            checkout: std::fs::canonicalize(checkout)?,
+            checkout: canonical_checkout(checkout)?,
             trunk:    trunk.clone(),
             head:     head.clone(),
         };
@@ -259,7 +293,7 @@ impl RepositorySnapshot {
         let mut queries = 0;
         let paths = fact.read(|| {
             let ancestry_key = TrunkAncestryKey {
-                checkout: std::fs::canonicalize(checkout)?,
+                checkout: canonical_checkout(checkout)?,
                 trunk:    trunk.clone(),
             };
             let ancestry = self
@@ -274,11 +308,7 @@ impl RepositorySnapshot {
             if matches!(ancestry, ResolvedTrunkAncestry::Reachable(ancestors) if ancestors.contains(head)) {
                 return Ok(Vec::new());
             }
-            let session = self.merge_sessions.lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .entry(std::fs::canonicalize(checkout)?)
-                .or_default()
-                .clone();
+            let session = self.merge_session(canonical_checkout(checkout)?);
             let observation = session.lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .paths(checkout, trunk, head)?;
@@ -286,6 +316,59 @@ impl RepositorySnapshot {
             Ok(observation.paths)
         })?;
         Ok((paths.clone(), queries))
+    }
+
+    /// Read the paths of a merge commit that differ from Git's own merge of its two parents.
+    /// Write selection and incursion provenance share one merge for each commit.
+    pub(crate) fn hand_merged_paths(
+        &self,
+        commit: &GitObjectId,
+        parents: [&GitObjectId; 2],
+    ) -> Result<Vec<ReservationScopePath>, GitError> {
+        let fact = self
+            .hand_merged_paths
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(commit.clone())
+            .or_insert_with(|| Arc::new(RepositoryFact::unread()))
+            .clone();
+        fact.read(|| {
+            self.merge_session(canonical_checkout(self.repository_root())?)
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .hand_merged_paths(self.repository_root(), commit, parents)
+        })
+        .cloned()
+    }
+
+    fn merge_session(&self, checkout: PathBuf) -> Arc<Mutex<BranchMergeSession>> {
+        self.merge_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(checkout)
+            .or_default()
+            .clone()
+    }
+
+    /// Return the requested dirty paths that remain after the merge and the Git query count.
+    pub(crate) fn dirty_file_remainders(
+        &self,
+        acting: &GitObjectId,
+        holder: &GitObjectId,
+        requested: &[&ReservationScopePath],
+    ) -> Result<(Vec<ReservationScopePath>, u64), GitError> {
+        if requested.is_empty() || acting == holder {
+            return Ok((Vec::new(), 0));
+        }
+        if let Ok(paths) =
+            read::dirty_file_changes(self.repository_root(), acting, holder, requested)
+        {
+            return Ok((paths, 0));
+        }
+        let (mut paths, queries) =
+            self.unmerged_branch_paths(self.repository_root(), acting, holder)?;
+        paths.retain(|path| requested.contains(&path));
+        Ok((paths, queries))
     }
 
     /// Inspect pair evaluation independently of process reuse in candidate-pruning tests.
@@ -297,7 +380,7 @@ impl RepositorySnapshot {
         head: &GitObjectId,
     ) -> Result<bool, GitError> {
         let key = BranchPathKey {
-            checkout: std::fs::canonicalize(checkout)?,
+            checkout: canonical_checkout(checkout)?,
             trunk:    trunk.clone(),
             head:     head.clone(),
         };
@@ -320,27 +403,26 @@ impl RepositorySnapshot {
     /// Resolve HEAD attachment once with Git's symbolic-ref and backend semantics.
     fn read_head_attachment(&self) -> Result<HeadAttachment, GitError> {
         read::attachment(self.repository_root())?.or_git(|| {
-            let output = command::git_output(
+            let reply = command::query(
                 self.repository_root(),
                 [GIT_SYMBOLIC_REF_COMMAND, "--quiet", GIT_HEAD_REVISION],
             )?;
-            if output.status.success() {
-                let reference =
-                    String::from_utf8(output.stdout).map_err(GitError::InvalidOutput)?;
-                return reference
-                    .trim()
-                    .parse()
-                    .map(|full_ref| HeadAttachment::Branch { full_ref })
-                    .map_err(|_| GitError::InvalidReferenceName { reference });
-            }
-            if output.status.code() == Some(1) {
-                return Ok(HeadAttachment::Detached);
-            }
-            Err(GitError::CommandFailed {
-                command: "symbolic-ref",
-                stderr:  String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-            })
+            Self::decode_attachment(reply)
         })
+    }
+
+    pub(super) fn decode_attachment(reply: GitReply) -> Result<HeadAttachment, GitError> {
+        if reply.output.status.success() {
+            let source = GitOutputSource::Child(&reply.source);
+            let reference = source.text(reply.output.stdout)?;
+            return source
+                .reference(reference.trim())
+                .map(|full_ref| HeadAttachment::Branch { full_ref });
+        }
+        if reply.output.status.code() == Some(1) {
+            return Ok(HeadAttachment::Detached);
+        }
+        Err(reply.failure())
     }
 
     pub(super) fn resolve_commit_objects(
@@ -359,31 +441,83 @@ impl RepositorySnapshot {
 
     /// Retain this operation's object child through a prepared journal action.
     pub(crate) fn object_reader(&self) -> OperationObjectReader { self.objects.clone() }
-
-    fn successful_output(
-        &self,
-        command: &'static str,
-        arguments: &[&str],
-    ) -> Result<Output, GitError> {
-        let output =
-            command::command_output(command::git_command(self.repository_root())?.args(arguments))?;
-        if output.status.success() {
-            Ok(output)
-        } else {
-            Err(GitError::CommandFailed {
-                command,
-                stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-            })
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::io::Error;
+
     use super::RepositorySnapshot;
     use crate::git::HeadAttachment;
     use crate::git::fixture::FixtureResult;
     use crate::git::fixture::PatchEquivalenceFixture;
+
+    #[test]
+    fn removed_holder_names_the_worktree_directory() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        let snapshot = RepositorySnapshot::discover(fixture.root())?;
+        let directory = tempfile::tempdir()?;
+        let holder = directory.path().to_owned();
+        directory.close()?;
+        let error = snapshot
+            .working_tree_status_at(&holder)
+            .err()
+            .ok_or("expected missing holder")?;
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Cannot resolve the worktree directory at {}: {}",
+                holder.display(),
+                Error::from_raw_os_error(libc::ENOENT),
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dirty_file_remainders_match_the_merge_without_unnecessary_children() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        let base = &fixture.phase_start_head;
+        let file = "src/primary.rs";
+        fixture.write(file, "holder")?;
+        let holder = fixture.commit("holder")?;
+        fixture.reset_to(base)?;
+        fixture.write("other.txt", "acting")?;
+        let unchanged = fixture.commit("unrelated change")?;
+        fixture.write(file, "holder")?;
+        let same = fixture.commit("same file")?;
+        fixture.write(file, "acting")?;
+        let different = fixture.commit("different file")?;
+        fixture.reset_to(base)?;
+        fixture.write("added.rs", "added")?;
+        let addition = fixture.commit("added file")?;
+        fixture.reset_to(base)?;
+        fixture.git(&["mv", file, "renamed.rs"])?;
+        let rename = fixture.commit("renamed file")?;
+        let mut direct_queries = Vec::new();
+        for (acting, tip, name, direct) in [
+            (&unchanged, &holder, file, true),
+            (&same, &holder, file, true),
+            (&different, &holder, file, false),
+            (&unchanged, &addition, "added.rs", false),
+            (&unchanged, &rename, "renamed.rs", false),
+        ] {
+            let path = name.parse()?;
+            let snapshot = RepositorySnapshot::discover(fixture.root())?;
+            let (actual, queries) = snapshot.dirty_file_remainders(acting, tip, &[&path])?;
+            let (merged, _) = snapshot.unmerged_branch_paths(fixture.root(), acting, tip)?;
+            assert_eq!(
+                actual.contains(&path),
+                merged.contains(&path),
+                "{name} at {acting}"
+            );
+            if direct {
+                direct_queries.push(queries);
+            }
+        }
+        assert_eq!(direct_queries, [0, 0]);
+        Ok(())
+    }
 
     #[test]
     fn one_merge_tree_process_answers_distinct_pairs_and_conflicts() -> FixtureResult {
@@ -461,6 +595,53 @@ mod tests {
             starts, 0,
             "an already integrated head needs no merge process"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn disjoint_enrollments_leave_no_merge_sessions_or_pair_history() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        let directory = tempfile::tempdir()?;
+        let linked = directory.path().join("linked");
+        fixture.git(&[
+            "worktree",
+            "add",
+            "-b",
+            "lane",
+            linked.to_str().ok_or("linked path is not UTF-8")?,
+        ])?;
+        fixture.git(&["switch", "-c", "topic"])?;
+        fixture.write("topic.txt", "topic")?;
+        fixture.commit("topic")?;
+        std::fs::write(linked.join("lane.txt"), "lane")?;
+        crate::ledger::Ledger::initialize(fixture.root())?;
+        let snapshot = RepositorySnapshot::discover(fixture.root())?;
+        let trunk = crate::ledger::IntegrationTarget::from_branch_argument("main")?;
+        let work = crate::test_work::WorkCounter::start();
+        let report = crate::worktree::enroll_worktrees(
+            &snapshot,
+            &trunk,
+            crate::config::BerthConfig::default().maximum_reservations,
+        )?;
+        let reads = work.finish().history_reads;
+        assert!(report.failures.is_empty(), "{:?}", report.failures);
+        assert_eq!(report.enrolled.len(), 2);
+        assert_eq!(report.overlaps, Vec::new());
+        assert!(
+            snapshot
+                .merge_sessions
+                .lock()
+                .map_err(|_| "merge sessions")?
+                .is_empty()
+        );
+        assert!(
+            snapshot
+                .trunk_ancestry
+                .lock()
+                .map_err(|_| "ancestry")?
+                .is_empty()
+        );
+        assert_eq!(reads, 0, "the merge base already establishes ancestry");
         Ok(())
     }
 

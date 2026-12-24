@@ -294,7 +294,7 @@ Ownership resolves through `Capture::select(pid)`: the lowest root index first, 
 
 - `board --reservation <id> --json` reports `Race extent` and `Merge extent` in `ReservationReport` (`board/report.rs`). An unresolvable trunk yields `unavailable` with the prior extent as `retained_evidence`.
   - The success variant is `Snapshot(Box<ReservationReportSnapshot>)`, which is untagged, so the JSON shape does not change.
-  - `docs/cargo-berth/generated/output-contract.json` carries the extent fields.
+  - `crates/cargo-berth/generated/output-contract.json` carries the extent fields.
 - `reconcile.rs`: `prepare_reconciliation_transaction` calls `derive_merge_extents` first and then `append_evidence_operations`. `prepare_gate_reconciliation` uses the same appender.
   - Every persisted evidence record derives `edit_blocking_status` through `Reservation::edit_blocking_status` (`reservation/record.rs`) on the post-transaction reservation from `with_merge_extent`.
   - `append_evidence_operations` takes out the scoped-patch scheduling operations, appends evidence, and puts them back, so retry priorities survive.

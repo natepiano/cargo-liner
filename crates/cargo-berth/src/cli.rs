@@ -27,7 +27,6 @@ use clap::Error;
 use clap::Parser;
 use clap::Subcommand;
 use clap::error::ErrorKind;
-use uuid::Uuid;
 
 use crate::answer::DeferAnswerRequest;
 use crate::answer::OrderingReplacement;
@@ -38,9 +37,11 @@ use crate::answer::PermissiveOverlapAuthorizationRequest;
 use crate::answer::SequencedBlocker;
 use crate::config::BerthConfig;
 use crate::config::Enrollment;
+use crate::constants::GATE_TIMINGS_ENVIRONMENT;
 use crate::constants::OVERLAP_WHY_ARGUMENT;
 use crate::constants::OVERLAP_WHY_ARGUMENT_ID;
 use crate::constants::OVERLAP_WHY_VALUE_NAME;
+use crate::coordination_identity::CoordinationIdentityRejection;
 use crate::coordination_identity::PresentedCoordinationRun;
 use crate::coordination_identity::RecoveryCommandLine;
 use crate::drift::DriftComparisonChoice;
@@ -61,7 +62,11 @@ use crate::gate::ReferenceTransaction;
 use crate::gate::ReferenceTransactionParseError;
 use crate::gate::ReferenceTransactionPhase;
 use crate::gate::TrunkReferencePresence;
+use crate::gate::install::ManagedHookActivationOutcome;
+use crate::gate::install::ManagedHookInactivity;
 use crate::gate::permit::EnvironmentBypassRetentionOutcome;
+use crate::gate_timing;
+use crate::gate_timing::GateStep;
 use crate::git;
 use crate::git::LocalBranchRenameTargetResolution;
 use crate::git::ReferenceLookup;
@@ -98,6 +103,7 @@ use crate::output;
 use crate::output::CommandVerb;
 use crate::output::OutputEnvelope;
 use crate::output::PostCommitRendering;
+use crate::reconcile::ReconcileError;
 use crate::recovery;
 use crate::recovery::IncursionAnswerScope;
 use crate::recovery::RenewRequest;
@@ -115,8 +121,6 @@ use crate::scope::DeclaredReservationScopeSet;
 use crate::scope::DeclaredReservationScopeSetError;
 use crate::session;
 use crate::session::HookHarnessSessionSelection;
-use crate::session::RebindError;
-use crate::session::RebindRequest;
 use crate::verb::board;
 use crate::verb::board::BoardDisplayOutcome;
 use crate::verb::board::BoardOutputSelection;
@@ -235,7 +239,7 @@ enum Command {
     /// Inspect reservations and integration constraints.
     #[command(long_about = BOARD_LONG_ABOUT)]
     Board(BoardArguments),
-    /// Check exact files or explicitly prefixed trees for foreign reservations.
+    /// Check paths for conflicts and acquire them for this session if all are clear.
     #[command(long_about = CHECK_LONG_ABOUT)]
     Check(CheckArguments),
     /// Run one public harness hook entry point.
@@ -340,35 +344,6 @@ enum IdentityCommand {
     /// Remove only the mapping of the current `CARGO_BERTH_SESSION_ID`, or of
     /// `CLAUDE_CODE_SESSION_ID` when the first is unset.
     ClearSession(JsonOutput),
-    /// Assign the director's source reservation to the recorded phase.
-    DelegatePhase {
-        #[arg(long)]
-        source:       ReservationId,
-        #[arg(long)]
-        phase_record: PathBuf,
-        #[command(flatten)]
-        json_output:  JsonOutput,
-    },
-    /// Rebind a phase session to an active reservation in this checkout.
-    Rebind {
-        #[arg(long)]
-        operation_id: Uuid,
-        #[arg(long)]
-        source:       ReservationId,
-        #[arg(long)]
-        target:       ReservationId,
-        #[arg(long)]
-        phase_record: PathBuf,
-        #[command(flatten)]
-        json_output:  JsonOutput,
-    },
-    /// Read the rebind receipt and current status.
-    RebindReceipt {
-        #[arg(long)]
-        operation_id: Uuid,
-        #[command(flatten)]
-        json_output:  JsonOutput,
-    },
 }
 
 /// Initialization arguments including explicit projection-only recovery.
@@ -436,16 +411,29 @@ enum ReferenceTransactionInputError {
     MalformedHookInput(ReferenceTransactionParseError),
 }
 
+impl ReferenceTransactionInputError {
+    fn operation_and_cause(&self) -> (&'static str, &dyn Display) {
+        match self {
+            Self::StandardInputUnreadable(error) => ("read", error),
+            Self::MalformedHookInput(error) => ("parse", error),
+        }
+    }
+
+    fn gate_refusal(&self) -> String {
+        let (operation, cause) = self.operation_and_cause();
+        format!(
+            "cargo-berth trunk gate cannot {operation} the Git reference transaction from standard input: {cause}. Run `cargo-berth board --json` before you retry the Git command. To proceed anyway, rerun the git command with CARGO_BERTH_BYPASS=1."
+        )
+    }
+}
+
 impl Display for ReferenceTransactionInputError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::StandardInputUnreadable(error) => {
-                write!(formatter, "standard input was unreadable: {error}")
-            },
-            Self::MalformedHookInput(error) => {
-                write!(formatter, "hook input was malformed: {error}")
-            },
-        }
+        let (operation, cause) = self.operation_and_cause();
+        write!(
+            formatter,
+            "Cannot {operation} the Git reference transaction from standard input: {cause}"
+        )
     }
 }
 
@@ -880,6 +868,11 @@ impl Cli {
     /// Execute the parsed command and return its published process exit status.
     fn run(self) -> ExitCode {
         self.command.invocation().select_harness_session();
+        if !self.command.prepares_ledger_itself()
+            && let Ok(directory) = env::current_dir()
+        {
+            ledger::engine::prepare(&directory);
+        }
         let command = match self.command {
             Command::ReferenceTransaction(arguments) => {
                 return run_reference_transaction(arguments.phase, arguments.trunk_reference);
@@ -910,7 +903,11 @@ impl CliInvocation {
             Self::Command(cli) => (*cli).run(),
             Self::Usage(error) => {
                 let berth_exit = exit_for_parser_error(&error);
-                if let Err(print_error) = error.print() {
+                if matches!(berth_exit, BerthExit::UsageError) {
+                    eprintln!(
+                        "{error}Run `cargo-berth --help` to check the command and arguments."
+                    );
+                } else if let Err(print_error) = error.print() {
                     eprintln!("{BINARY_NAME}: {print_error}");
                 }
                 berth_exit.into()
@@ -920,6 +917,24 @@ impl CliInvocation {
 }
 
 impl Command {
+    /// Whether this command prepares the ledger, so [`Cli::run`] does not.
+    ///
+    /// The two tool hooks do it inside their own time limit. An edit that uses
+    /// `CARGO_BERTH_BYPASS=1` does not do it.
+    const fn prepares_ledger_itself(&self) -> bool {
+        match self {
+            Self::Init(arguments) => matches!(
+                arguments.initialization_request(),
+                InitializationRequest::Initialize
+            ),
+            Self::Hook(arguments) => matches!(
+                arguments.command,
+                HookCommand::PreToolUse | HookCommand::PostToolUse
+            ),
+            _ => false,
+        }
+    }
+
     /// Execute this command after its output representation is resolved.
     fn execute(
         self,
@@ -971,11 +986,15 @@ impl Command {
                 Err(error) => OutputEnvelope::invalid_input(CommandVerb::Claim, &error),
             },
             Self::Drift(drift_arguments) => {
-                drift::execute(drift_arguments.into_drift_request(), recovery_command_line)
+                let recovery = recovery_command_line
+                    .clone()
+                    .with_reservation(drift_arguments.reservation);
+                drift::execute(drift_arguments.into_drift_request(), &recovery)
             },
             Self::Release(arguments) => match arguments.into_release_request() {
                 Ok(request) => release::execute(&request),
-                Err(error) => OutputEnvelope::invalid_input(CommandVerb::Release, &error),
+                Err(error) => OutputEnvelope::invalid_input(CommandVerb::Release, &error)
+                    .with_release_state_or_unknown(),
             },
             Self::Sequence(sequence_arguments) => {
                 match sequence_arguments.into_sequence_request() {
@@ -1003,9 +1022,7 @@ impl Command {
             Self::Retarget(arguments) => {
                 retarget::execute(arguments.reservation_id, &arguments.target)
             },
-            Self::Identity(identity_arguments) => {
-                execute_identity_command(&identity_arguments.command)
-            },
+            Self::Identity(_) => execute_identity_command(),
             Self::ReferenceTransaction(_) | Self::RefreshManagedHookAfterTrunkDeletion(_) => {
                 OutputEnvelope::invalid_input(
                     CommandVerb::Integrate,
@@ -1032,10 +1049,7 @@ impl Command {
             Self::Integrate(integrate_arguments) => integrate_arguments.json_output.output_format(),
             Self::Resolve(resolve_arguments) => resolve_arguments.json_output.output_format(),
             Self::Identity(identity_arguments) => match &identity_arguments.command {
-                IdentityCommand::ClearSession(json_output)
-                | IdentityCommand::DelegatePhase { json_output, .. }
-                | IdentityCommand::Rebind { json_output, .. }
-                | IdentityCommand::RebindReceipt { json_output, .. } => json_output.output_format(),
+                IdentityCommand::ClearSession(json_output) => json_output.output_format(),
             },
             Self::ReferenceTransaction(_) | Self::RefreshManagedHookAfterTrunkDeletion(_) => {
                 CliOutputFormat::Text
@@ -1115,15 +1129,6 @@ impl Command {
             Self::Identity(IdentityArguments {
                 command: IdentityCommand::ClearSession(_),
             }) => CommandLineRoute::IdentityClearSession,
-            Self::Identity(IdentityArguments {
-                command: IdentityCommand::DelegatePhase { .. },
-            }) => CommandLineRoute::IdentityDelegatePhase,
-            Self::Identity(IdentityArguments {
-                command: IdentityCommand::Rebind { .. },
-            }) => CommandLineRoute::IdentityRebind,
-            Self::Identity(IdentityArguments {
-                command: IdentityCommand::RebindReceipt { .. },
-            }) => CommandLineRoute::IdentityRebindReceipt,
             Self::ReferenceTransaction(_) => CommandLineRoute::ReferenceTransaction,
             Self::RefreshManagedHookAfterTrunkDeletion(_) => {
                 CommandLineRoute::RefreshManagedHookAfterTrunkDeletion
@@ -1183,12 +1188,6 @@ enum CommandLineRoute {
     Retarget,
     /// `identity clear-session` drops the process's disposable session mapping.
     IdentityClearSession,
-    /// `identity delegate-phase` records one assignment.
-    IdentityDelegatePhase,
-    /// `identity rebind` commits one rebind.
-    IdentityRebind,
-    /// `identity rebind-receipt` inspects one rebind.
-    IdentityRebindReceipt,
     /// The private dispatch git's installed `reference-transaction` hook invokes.
     ReferenceTransaction,
     /// The private worker scheduled after a committed trunk-ref deletion.
@@ -1218,7 +1217,9 @@ impl CheckArguments {
         if self.json_output.json {
             options.push("--json".into());
         }
-        self.path_arguments.recovery_command_line("check", options)
+        self.path_arguments
+            .recovery_command_line("check", options)
+            .with_reservation(self.reservation)
     }
 
     fn into_check_request(self, recovery: &RecoveryCommandLine) -> Result<CheckRequest, String> {
@@ -1323,7 +1324,9 @@ impl ClaimArguments {
         if self.json_output.json {
             options.push("--json".into());
         }
-        self.path_arguments.recovery_command_line("claim", options)
+        self.path_arguments
+            .recovery_command_line("claim", options)
+            .with_reservation(self.reservation)
     }
 
     /// Retain the typed CLI selections before domain validation consumes them.
@@ -1816,11 +1819,11 @@ impl ResolveArguments {
     }
 }
 
-fn execute_identity_command(identity_command: &IdentityCommand) -> OutputEnvelope {
-    let invocation_directory = match env::current_dir() {
+fn execute_identity_command() -> OutputEnvelope {
+    let invocation_directory = match ledger::current_directory() {
         Ok(directory) => directory,
         Err(error) => {
-            return OutputEnvelope::ledger_unreadable(CommandVerb::Identity, &error.to_string());
+            return OutputEnvelope::ledger_unreadable(CommandVerb::Identity, &error);
         },
     };
     let worktree = match crate::ledger::WorktreeContext::discover(&invocation_directory) {
@@ -1831,67 +1834,10 @@ fn execute_identity_command(identity_command: &IdentityCommand) -> OutputEnvelop
         Ok(ledger) => ledger,
         Err(error) => return OutputEnvelope::ledger_error(CommandVerb::Identity, &error),
     };
-    let rebind = match identity_command {
-        IdentityCommand::ClearSession(_) => {
-            return ledger.remove_current_session_mapping().map_or_else(
-                identity_transaction_error,
-                OutputEnvelope::current_session_mapping_removed,
-            );
-        },
-        IdentityCommand::DelegatePhase {
-            source,
-            phase_record,
-            ..
-        } => {
-            return session::delegate_phase(&ledger, &worktree, phase_record, *source)
-                .map_or_else(identity_rebind_error, OutputEnvelope::phase_delegation);
-        },
-        IdentityCommand::Rebind {
-            operation_id,
-            source,
-            target,
-            phase_record,
-            ..
-        } => session::execute_rebind(
-            &ledger,
-            &worktree,
-            &RebindRequest {
-                operation_id: *operation_id,
-                source:       *source,
-                target:       *target,
-                phase_record: phase_record.clone(),
-            },
-        ),
-        IdentityCommand::RebindReceipt { operation_id, .. } => {
-            session::query_rebind(&ledger, &worktree, *operation_id)
-        },
-    };
-    rebind.map_or_else(identity_rebind_error, OutputEnvelope::session_rebind)
-}
-
-fn identity_rebind_error(error: RebindError) -> OutputEnvelope {
-    match error {
-        RebindError::Transaction(error) => identity_transaction_error(error),
-        RebindError::Ledger(error) => OutputEnvelope::ledger_error(CommandVerb::Identity, &error),
-        error => OutputEnvelope::invalid_input(CommandVerb::Identity, &error.to_string()),
-    }
-}
-
-fn identity_transaction_error(error: LedgerTransactionError) -> OutputEnvelope {
-    match error {
-        LedgerTransactionError::LockContention => {
-            OutputEnvelope::contention(CommandVerb::Identity, &error.to_string())
-        },
-        LedgerTransactionError::LedgerUnreadable(error) => {
-            OutputEnvelope::ledger_error(CommandVerb::Identity, &error)
-        },
-        LedgerTransactionError::CorrectableInput(error) => {
-            OutputEnvelope::invalid_input(CommandVerb::Identity, &error.to_string())
-        },
-        LedgerTransactionError::DerivedRecordTooLarge { .. } => {
-            OutputEnvelope::ledger_unreadable(CommandVerb::Identity, &error.to_string())
-        },
-    }
+    ledger.remove_current_session_mapping().map_or_else(
+        |error| OutputEnvelope::transaction_error(CommandVerb::Identity, &error),
+        OutputEnvelope::current_session_mapping_removed,
+    )
 }
 
 enum TargetPinOutcome {
@@ -1921,7 +1867,7 @@ enum TargetPinRejection {
 
 enum TargetPinFailure {
     Configuration(String),
-    Ledger(String),
+    Ledger(LedgerTransactionError),
 }
 
 impl TargetPinFailure {
@@ -1936,11 +1882,11 @@ impl TargetPinFailure {
 fn pin_unrecorded_targets(
     context: &WorktreeContext,
     config: &BerthConfig,
-) -> Result<TargetPinOutcome, TargetPinFailure> {
+) -> Result<(TargetPinOutcome, IntegrationTarget), TargetPinFailure> {
     let ledger = Ledger::open_from_discovered_worktree(context)
-        .map_err(|error| TargetPinFailure::Ledger(error.to_string()))?;
+        .map_err(|error| TargetPinFailure::Ledger(error.into()))?;
     let actor = ledger::resolve_identity(context)
-        .map_err(|error| TargetPinFailure::Ledger(error.to_string()))?;
+        .map_err(|error| TargetPinFailure::Ledger(error.into()))?;
     let target = config
         .repository_trunk()
         .map_err(TargetPinFailure::Configuration)?;
@@ -1961,23 +1907,28 @@ fn pin_unrecorded_targets(
                 target: target.clone(),
             }))
         })
-        .map_err(|error| TargetPinFailure::Ledger(error.to_string()))?;
+        .map_err(TargetPinFailure::Ledger)?;
     match outcome {
-        LedgerTransactionOutcome::Appended { .. } => Ok(TargetPinOutcome::Pinned {
+        LedgerTransactionOutcome::Appended { .. } => Ok((
+            TargetPinOutcome::Pinned {
+                target:       target.clone(),
+                reservations: pinned_ids,
+            },
             target,
-            reservations: pinned_ids,
-        }),
+        )),
         LedgerTransactionOutcome::Rejected(TargetPinRejection::NothingToPin) => {
-            Ok(TargetPinOutcome::NothingToPin)
+            Ok((TargetPinOutcome::NothingToPin, target))
         },
         LedgerTransactionOutcome::Rejected(TargetPinRejection::Replay(error)) => {
-            Err(TargetPinFailure::Ledger(error.to_string()))
+            Err(TargetPinFailure::Ledger(
+                LedgerError::ReservationReplay(ledger.journal_path().to_owned(), error).into(),
+            ))
         },
     }
 }
 
 fn initialize_ledger(initialization_request: InitializationRequest) -> OutputEnvelope {
-    match env::current_dir() {
+    match ledger::current_directory() {
         Ok(invocation_directory) => {
             match git::RepositorySnapshot::discover(&invocation_directory) {
                 Ok(repository) => {
@@ -2008,7 +1959,7 @@ fn initialize_ledger(initialization_request: InitializationRequest) -> OutputEnv
                                     Err(error) => {
                                         return OutputEnvelope::ledger_unreadable(
                                             CommandVerb::Init,
-                                            &error.to_string(),
+                                            &error,
                                         );
                                     },
                                 };
@@ -2023,12 +1974,10 @@ fn initialize_ledger(initialization_request: InitializationRequest) -> OutputEnv
                         },
                     }
                 },
-                Err(error) => {
-                    OutputEnvelope::ledger_unreadable(CommandVerb::Init, &error.to_string())
-                },
+                Err(error) => OutputEnvelope::ledger_unreadable(CommandVerb::Init, &error),
             }
         },
-        Err(error) => OutputEnvelope::ledger_unreadable(CommandVerb::Init, &error.to_string()),
+        Err(error) => OutputEnvelope::ledger_unreadable(CommandVerb::Init, &error),
     }
 }
 
@@ -2036,7 +1985,7 @@ fn initialize_new_ledger(repository: &RepositorySnapshot) -> OutputEnvelope {
     // Initialization requires a readable Git registry. Enrollment below
     // consumes this same observation instead of starting Git again.
     if let Err(error) = repository.worktree_list_porcelain() {
-        return OutputEnvelope::ledger_unreadable(CommandVerb::Init, &error.to_string());
+        return OutputEnvelope::ledger_unreadable(CommandVerb::Init, &error);
     }
     match Ledger::initialize(repository.repository_root()) {
         Ok(initialization) => {
@@ -2067,17 +2016,23 @@ fn initialize_new_ledger(repository: &RepositorySnapshot) -> OutputEnvelope {
                     );
                 },
             };
-            let targets_pinned = match pin_unrecorded_targets(&worktree_context, &berth_config) {
-                Ok(targets_pinned) => targets_pinned,
-                Err(error) => return error.into_output(),
-            };
+            let (targets_pinned, repository_trunk) =
+                match pin_unrecorded_targets(&worktree_context, &berth_config) {
+                    Ok(targets_pinned) => targets_pinned,
+                    Err(error) => return error.into_output(),
+                };
             let trunk_reference = format!("refs/heads/{}", berth_config.trunk);
             let hook_installations = gate::install::install_managed_hooks(
                 worktree_context.common_git_directory(),
                 worktree_context.repository_root(),
                 &trunk_reference,
             );
-            let enrollment = match worktree::enroll_worktrees(repository, &berth_config) {
+            ledger::engine::record_installation(&worktree_context, &hook_installations);
+            let enrollment = match worktree::enroll_worktrees(
+                repository,
+                &repository_trunk,
+                berth_config.maximum_reservations,
+            ) {
                 Ok(enrollment) => enrollment,
                 Err(error) => return initialization_error(error),
             };
@@ -2132,15 +2087,24 @@ enum GateWorkerEvent {
 
 fn gate_total_deadline_diagnostic() -> String {
     format!(
-        "cargo-berth trunk gate exhausted its {}-second total deadline; no integration decision was made. Retry the git command, or set CARGO_BERTH_BYPASS=1 to proceed immediately.",
+        "cargo-berth trunk gate exhausted its {}-second total deadline; no integration decision was made. Run `cargo-berth board --json` before you retry the Git command. To bypass the gate, set CARGO_BERTH_BYPASS=1 to proceed immediately.",
         TOTAL_GATE_DEADLINE.as_secs(),
     )
 }
 
-fn gate_lock_deadline_diagnostic() -> String {
+fn gate_rewrite_diagnostic(directory: &Path, id: ReservationId) -> String {
     format!(
-        "cargo-berth trunk gate exhausted its {}-second lock deadline; the ledger was busy and no integration decision was made. Retry the git command, or set CARGO_BERTH_BYPASS=1 to proceed immediately.",
+        "cargo-berth trunk gate at {}: {} Run `cargo-berth board --json` before you retry the Git command. To bypass the gate, set CARGO_BERTH_BYPASS=1 to proceed immediately.",
+        directory.display(),
+        GateError::RewriteSubjectChanged(id)
+    )
+}
+
+fn gate_lock_deadline_diagnostic(path: &Path) -> String {
+    format!(
+        "cargo-berth trunk gate exhausted its {}-second lock deadline; the ledger was busy and no integration decision was made. Lock file: {}. Run `cargo-berth board --json` before you retry the Git command. To bypass the gate, set CARGO_BERTH_BYPASS=1 to proceed immediately.",
         MUTATING_VERB_CONTENTION_TOLERANCE.as_secs(),
+        path.display(),
     )
 }
 
@@ -2154,27 +2118,27 @@ fn run_reference_transaction(
     }
     let gate_deadline = GateDeadline::from_environment();
     let started_at = std::time::Instant::now();
+    gate_timing::start(started_at);
     let transaction = match read_reference_transaction(phase) {
         Ok(transaction) => transaction,
-        Err(ReferenceTransactionInputError::StandardInputUnreadable(error)) => {
-            write_reference_transaction_diagnostic(format_args!(
-                "cargo-berth trunk gate could not read git's transaction: {error}. To proceed anyway, rerun the git command with CARGO_BERTH_BYPASS=1."
-            ));
-            return BerthExit::LedgerUnreadable.into();
-        },
-        Err(ReferenceTransactionInputError::MalformedHookInput(error)) => {
-            write_reference_transaction_diagnostic(format_args!(
-                "cargo-berth trunk gate rejected malformed hook input: {error}. To proceed anyway, rerun the git command with CARGO_BERTH_BYPASS=1."
-            ));
-            return BerthExit::UsageError.into();
+        Err(error) => {
+            write_reference_transaction_diagnostic(format_args!("{}", error.gate_refusal()));
+            return match error {
+                ReferenceTransactionInputError::StandardInputUnreadable(_) => {
+                    BerthExit::LedgerUnreadable
+                },
+                ReferenceTransactionInputError::MalformedHookInput(_) => BerthExit::UsageError,
+            }
+            .into();
         },
     };
+    let _discovery = GateStep::Discovery.enter();
     let managed_trunk_deletion = transaction.managed_trunk_deletion(&trunk_reference);
     let invocation_directory = match env::current_dir() {
         Ok(invocation_directory) => invocation_directory,
         Err(error) => {
             write_reference_transaction_diagnostic(format_args!(
-                "cargo-berth trunk gate could not resolve its invocation directory: {error}. To proceed anyway, rerun the git command with CARGO_BERTH_BYPASS=1."
+                "cargo-berth trunk gate could not resolve its invocation directory: {error}. Enter an accessible worktree. Run `cargo-berth board --json` before you retry the Git command. To proceed anyway, rerun the git command with CARGO_BERTH_BYPASS=1."
             ));
             return BerthExit::LedgerUnreadable.into();
         },
@@ -2214,17 +2178,21 @@ fn run_reference_transaction(
                 }
             },
             Ok(GateWorkerEvent::Decided(Ok(results))) => break results,
-            Ok(GateWorkerEvent::Decided(Err(error))) => return reference_transaction_error(&error),
+            Ok(GateWorkerEvent::Decided(Err(error))) => {
+                return reference_transaction_error(&invocation_directory, &error);
+            },
             Err(RecvTimeoutError::Timeout) => {
                 write_reference_transaction_diagnostic(format_args!(
-                    "{}",
-                    gate_total_deadline_diagnostic()
+                    "{}\n{}",
+                    gate_total_deadline_diagnostic(),
+                    gate_timing::report()
                 ));
                 return BerthExit::BlockedByContention.into();
             },
             Err(RecvTimeoutError::Disconnected) => {
                 write_reference_transaction_diagnostic(format_args!(
-                    "cargo-berth trunk gate stopped before making a decision. Retry the git command, or set CARGO_BERTH_BYPASS=1 to proceed immediately."
+                    "cargo-berth trunk gate worker at {} disconnected before it sent a reference transaction decision. Run `cargo-berth board --json` before you retry the Git command. To bypass the gate, set CARGO_BERTH_BYPASS=1 to proceed immediately.",
+                    invocation_directory.display()
                 ));
                 return BerthExit::LedgerUnreadable.into();
             },
@@ -2232,9 +2200,13 @@ fn run_reference_transaction(
     };
     if gate_worker.join().is_err() {
         write_reference_transaction_diagnostic(format_args!(
-            "cargo-berth trunk gate stopped after reporting its decision. Retry the git command, or set CARGO_BERTH_BYPASS=1 to proceed immediately."
+            "cargo-berth trunk gate worker at {} panicked after it sent a reference transaction decision. Run `cargo-berth board --json` before you retry the Git command. To bypass the gate, set CARGO_BERTH_BYPASS=1 to proceed immediately.",
+            invocation_directory.display()
         ));
         return BerthExit::LedgerUnreadable.into();
+    }
+    if env::var_os(GATE_TIMINGS_ENVIRONMENT).is_some() {
+        write_reference_transaction_diagnostic(format_args!("{}", gate_timing::report()));
     }
     schedule_managed_hook_refresh_after_trunk_deletion(
         &invocation_directory,
@@ -2268,6 +2240,35 @@ fn replace_outdated_managed_hook(trunk_reference: &FullRefName) {
     }
 }
 
+fn missing_refresh_executable(deleted_reference: &impl Display, error: &std::io::Error) -> String {
+    format!(
+        "cargo-berth could not locate its executable for the managed-hook refresh after {deleted_reference} was deleted: {error}. The stale hook will invoke cargo-berth defensively until cargo berth init refreshes it."
+    )
+}
+
+fn refresh_spawn_failure(deleted_reference: &impl Display, error: &std::io::Error) -> String {
+    format!(
+        "cargo-berth could not start the managed-hook refresh worker after {deleted_reference} was deleted: {error}. The stale hook will invoke cargo-berth defensively until cargo berth init refreshes it."
+    )
+}
+
+fn refresh_directory_failure(deleted_reference: &impl Display, error: &std::io::Error) -> String {
+    format!(
+        "cargo-berth could not determine the current directory for the managed-hook refresh after {deleted_reference} was deleted: {error}"
+    )
+}
+
+fn inactive_hook_message(reference: &impl Display, reason: &ManagedHookInactivity) -> String {
+    let cause = match reason {
+        ManagedHookInactivity::PreservedUnmanaged => "An unmanaged hook already exists.",
+        ManagedHookInactivity::InstallationFailed { diagnostic } => diagnostic.as_str(),
+    };
+    format!(
+        "The reference-transaction hook remains inactive after the trunk rename to {reference}. {}. Correct the installation problem and run cargo berth init.",
+        cause.trim_end_matches('.')
+    )
+}
+
 fn schedule_managed_hook_refresh_after_trunk_deletion(
     invocation_directory: &Path,
     deletion: ManagedTrunkDeletion,
@@ -2283,7 +2284,8 @@ fn schedule_managed_hook_refresh_after_trunk_deletion(
         Ok(executable) => executable,
         Err(error) => {
             write_reference_transaction_diagnostic(format_args!(
-                "cargo-berth could not schedule its managed-hook refresh after {deleted_reference} was deleted: {error}. The stale hook will invoke cargo-berth defensively until cargo berth init refreshes it."
+                "{}",
+                missing_refresh_executable(&deleted_reference, &error)
             ));
             return;
         },
@@ -2306,7 +2308,8 @@ fn schedule_managed_hook_refresh_after_trunk_deletion(
     }) {
         Ok(Ok(refresh_worker)) => drop(refresh_worker),
         Ok(Err(error)) | Err(error) => write_reference_transaction_diagnostic(format_args!(
-            "cargo-berth could not schedule its managed-hook refresh after {deleted_reference} was deleted: {error}. The stale hook will invoke cargo-berth defensively until cargo berth init refreshes it."
+            "{}",
+            refresh_spawn_failure(&deleted_reference, &error)
         )),
     }
 }
@@ -2316,8 +2319,8 @@ fn run_managed_hook_refresh_worker(arguments: &ManagedHookRefreshArguments) -> E
         Ok(invocation_directory) => invocation_directory,
         Err(error) => {
             write_reference_transaction_diagnostic(format_args!(
-                "cargo-berth could not refresh its managed hook after {} was deleted: {error}",
-                arguments.deleted_reference
+                "{}",
+                refresh_directory_failure(&arguments.deleted_reference, &error)
             ));
             return BerthExit::Clear.into();
         },
@@ -2405,19 +2408,15 @@ fn refresh_managed_hook_after_trunk_deletion(
         worktree_context.repository_root(),
         &renamed_reference.to_string(),
     );
-    let refresh_failed = installations.iter().find(|installation| {
-        installation.name() == "reference-transaction"
-            && !matches!(
-                installation.activation(),
-                gate::install::ManagedHookActivationOutcome::Active { .. }
-            )
-    });
-    if let Some(refresh_failed) = refresh_failed {
-        write_reference_transaction_diagnostic(format_args!(
-            "cargo-berth could not refresh its {} hook after the trunk ref was renamed to {renamed_reference}: {:?}. The existing hook was left unchanged; rerun cargo berth init after correcting the installation failure.",
-            refresh_failed.name(),
-            refresh_failed.activation(),
-        ));
+    for installation in &installations {
+        if installation.name() == "reference-transaction"
+            && let ManagedHookActivationOutcome::Inactive { reason } = installation.activation()
+        {
+            write_reference_transaction_diagnostic(format_args!(
+                "{}",
+                inactive_hook_message(&renamed_reference, reason)
+            ));
+        }
     }
 }
 
@@ -2484,7 +2483,7 @@ fn retain_environment_bypass_audit(audit_basis: EnvironmentBypassAuditBasis) -> 
                 },
                 EnvironmentBypassAuditBasis::UnconfirmedTrunkReference(input_error) => {
                     write_reference_transaction_diagnostic(format_args!(
-                        "cargo-berth took the CARGO_BERTH_BYPASS=1 override but could not confirm whether the transaction named the trunk reference because {input_error}. It also could not resolve its invocation directory: {error}. The override could not be recorded here; this ref transaction remains permitted, and a marker is being left to report it later. Enter the repository from an existing directory, then rerun cargo berth init."
+                        "cargo-berth took the CARGO_BERTH_BYPASS=1 override but could not confirm whether the transaction named the trunk reference. {input_error}. It also could not resolve its invocation directory: {error}. The override could not be recorded here; this ref transaction remains permitted, and a marker is being left to report it later. Enter the repository from an existing directory, then rerun cargo berth init."
                     ));
                 },
             }
@@ -2502,10 +2501,10 @@ fn retain_environment_bypass_audit(audit_basis: EnvironmentBypassAuditBasis) -> 
         ) => BerthExit::Clear.into(),
         (
             EnvironmentBypassAuditBasis::ConfirmedTrunkReference,
-            EnvironmentBypassRetentionOutcome::Unrecorded,
+            EnvironmentBypassRetentionOutcome::Unrecorded { cause },
         ) => {
             write_reference_transaction_diagnostic(format_args!(
-                "cargo-berth took the CARGO_BERTH_BYPASS=1 override, but neither the journal nor a pending marker retained its audit fact. This ref transaction remains permitted. Restore repository write access, then rerun cargo berth init."
+                "cargo-berth took the CARGO_BERTH_BYPASS=1 override, but neither the journal nor a pending marker retained its audit fact. {cause}. This ref transaction remains permitted. Restore repository write access, then rerun cargo berth init."
             ));
             BerthExit::LedgerUnreadable.into()
         },
@@ -2515,7 +2514,7 @@ fn retain_environment_bypass_audit(audit_basis: EnvironmentBypassAuditBasis) -> 
             | EnvironmentBypassRetentionOutcome::PendingMarker,
         ) => {
             write_reference_transaction_diagnostic(format_args!(
-                "cargo-berth took the CARGO_BERTH_BYPASS=1 override but could not confirm whether the transaction named the trunk reference because {input_error}. The audit fact was retained without confirming the ref; this ref transaction remains permitted."
+                "cargo-berth took the CARGO_BERTH_BYPASS=1 override but could not confirm whether the transaction named the trunk reference. {input_error}. The audit fact was retained without confirming the ref; this ref transaction remains permitted."
             ));
             BerthExit::Clear.into()
         },
@@ -2524,16 +2523,16 @@ fn retain_environment_bypass_audit(audit_basis: EnvironmentBypassAuditBasis) -> 
             EnvironmentBypassRetentionOutcome::Unenrolled,
         ) => {
             write_reference_transaction_diagnostic(format_args!(
-                "cargo-berth took the CARGO_BERTH_BYPASS=1 override but could not confirm whether the transaction named the trunk reference because {input_error}. The repository is not enrolled, so no shared audit destination applies; this ref transaction remains permitted."
+                "cargo-berth took the CARGO_BERTH_BYPASS=1 override but could not confirm whether the transaction named the trunk reference. {input_error}. The repository is not enrolled, so no shared audit destination applies; this ref transaction remains permitted."
             ));
             BerthExit::Clear.into()
         },
         (
             EnvironmentBypassAuditBasis::UnconfirmedTrunkReference(input_error),
-            EnvironmentBypassRetentionOutcome::Unrecorded,
+            EnvironmentBypassRetentionOutcome::Unrecorded { cause },
         ) => {
             write_reference_transaction_diagnostic(format_args!(
-                "cargo-berth took the CARGO_BERTH_BYPASS=1 override but could not confirm whether the transaction named the trunk reference because {input_error}, and neither the journal nor a pending marker retained the audit fact. The override could not be recorded here; this ref transaction remains permitted, and a marker is being left to report it later. Restore repository write access, then rerun cargo berth init."
+                "cargo-berth took the CARGO_BERTH_BYPASS=1 override but could not confirm whether the transaction named the trunk reference. {input_error}. Neither the journal nor a pending marker retained the audit fact. {cause}. This ref transaction remains permitted. Restore repository write access, then rerun cargo berth init."
             ));
             BerthExit::LedgerUnreadable.into()
         },
@@ -2589,7 +2588,21 @@ fn observe_only_gate_line(target: &IntegrationTarget, held_reservations: usize) 
     )
 }
 
-fn reference_transaction_error(error: &GateError) -> ExitCode {
+fn gate_input_diagnostic(directory: &Path, error: &GateError) -> String {
+    format!(
+        "cargo-berth trunk gate at {} rejected invalid input: {error}. Run `cargo-berth board --json` before you retry the Git command. To proceed anyway, rerun the git command with CARGO_BERTH_BYPASS=1.",
+        directory.display()
+    )
+}
+
+fn gate_safety_diagnostic(directory: &Path, error: &GateError) -> String {
+    format!(
+        "cargo-berth trunk gate at {} could not prove this integration safe: {error}. Run `cargo-berth board --json` before you retry the Git command. To proceed anyway, rerun the git command with CARGO_BERTH_BYPASS=1.",
+        directory.display()
+    )
+}
+
+fn reference_transaction_error(directory: &Path, error: &GateError) -> ExitCode {
     match error {
         GateError::Config(_) => {
             write_reference_transaction_diagnostic(format_args!(
@@ -2597,16 +2610,32 @@ fn reference_transaction_error(error: &GateError) -> ExitCode {
             ));
             BerthExit::Clear.into()
         },
-        GateError::Transaction(LedgerTransactionError::LockContention) => {
+        GateError::Transaction(LedgerTransactionError::LockContention(path)) => {
             write_reference_transaction_diagnostic(format_args!(
-                "{}",
-                gate_lock_deadline_diagnostic()
+                "{}\n{}",
+                gate_lock_deadline_diagnostic(path),
+                gate_timing::report()
             ));
             BerthExit::BlockedByContention.into()
         },
-        GateError::HookReportedNoIssuingDirectory => {
+        GateError::RewriteSubjectChanged(id) => {
             write_reference_transaction_diagnostic(format_args!(
-                "cargo-berth trunk gate refused this ref transaction because the managed reference-transaction hook did not report the issuing worktree. Run cargo-berth init to reinstall the hook, then retry the git command. To proceed immediately, rerun the git command with CARGO_BERTH_BYPASS=1."
+                "{}",
+                gate_rewrite_diagnostic(directory, *id)
+            ));
+            BerthExit::BlockedByContention.into()
+        },
+        error @ GateError::HookReportedNoIssuingDirectory(_) => {
+            write_reference_transaction_diagnostic(format_args!(
+                "cargo-berth trunk gate refused this ref transaction because {error}. Run cargo-berth init to reinstall the hook, then retry the git command. To proceed immediately, rerun the git command with CARGO_BERTH_BYPASS=1."
+            ));
+            BerthExit::UsageError.into()
+        },
+        GateError::CoordinationIdentity(
+            rejection @ CoordinationIdentityRejection::SessionWorktreeMismatch(_),
+        ) => {
+            write_reference_transaction_diagnostic(format_args!(
+                "cargo-berth trunk gate: {rejection}"
             ));
             BerthExit::UsageError.into()
         },
@@ -2614,12 +2643,22 @@ fn reference_transaction_error(error: &GateError) -> ExitCode {
         | GateError::MultipleGatedReferences(_)
         | GateError::ReservationNotEntering(_)
         | GateError::NoHoldToForce(_)
-        | GateError::MissingSkippedHold
         | GateError::Transaction(LedgerTransactionError::CorrectableInput(_)) => {
             write_reference_transaction_diagnostic(format_args!(
-                "cargo-berth trunk gate rejected invalid input: {error}. To proceed anyway, rerun the git command with CARGO_BERTH_BYPASS=1."
+                "{}",
+                gate_input_diagnostic(directory, error)
             ));
             BerthExit::UsageError.into()
+        },
+        GateError::Transaction(LedgerTransactionError::ProposedOrderingCycle(..))
+        | GateError::Reconciliation(ReconcileError::Transaction(
+            LedgerTransactionError::ProposedOrderingCycle(..),
+        )) => {
+            write_reference_transaction_diagnostic(format_args!(
+                "cargo-berth trunk gate at {} rejected the reference transaction. {error}. Run `cargo-berth board --json` to inspect the ordering cycle.",
+                directory.display()
+            ));
+            BerthExit::BlockedByOrdering.into()
         },
         GateError::Ledger(_)
         | GateError::Transaction(
@@ -2633,7 +2672,8 @@ fn reference_transaction_error(error: &GateError) -> ExitCode {
         | GateError::Git(_)
         | GateError::PermitReplay(_) => {
             write_reference_transaction_diagnostic(format_args!(
-                "cargo-berth trunk gate could not prove this integration safe: {error}. To proceed anyway, rerun the git command with CARGO_BERTH_BYPASS=1."
+                "{}",
+                gate_safety_diagnostic(directory, error)
             ));
             BerthExit::LedgerUnreadable.into()
         },
@@ -2648,10 +2688,9 @@ fn compact_journal(repository_root: &Path) -> OutputEnvelope {
     {
         Ok(compaction) => OutputEnvelope::journal_compacted(compaction),
         Err(JournalCompactionError::Ledger(error)) => initialization_error(error),
-        Err(error @ JournalCompactionError::Refused(_)) => OutputEnvelope::ledger_unreadable(
-            CommandVerb::Init,
-            &format!("{error}; the journal is unchanged"),
-        ),
+        Err(error @ JournalCompactionError::Refused(..)) => {
+            OutputEnvelope::ledger_unreadable(CommandVerb::Init, &error)
+        },
     }
 }
 
@@ -2660,34 +2699,12 @@ fn repair_ordering_cycle(repository_root: &Path) -> OutputEnvelope {
     match Ledger::repair_ordering_cycle(repository_root) {
         Ok(repair) => OutputEnvelope::ordering_cycle_repaired(repair),
         Err(LedgerTransactionError::LedgerUnreadable(error)) => initialization_error(error),
-        Err(error @ LedgerTransactionError::LockContention) => {
-            OutputEnvelope::contention(CommandVerb::Init, &error.to_string())
-        },
-        Err(LedgerTransactionError::CorrectableInput(error)) => {
-            OutputEnvelope::invalid_input(CommandVerb::Init, &error.to_string())
-        },
-        Err(error @ LedgerTransactionError::DerivedRecordTooLarge { .. }) => {
-            OutputEnvelope::ledger_unreadable(CommandVerb::Init, &error.to_string())
-        },
+        Err(error) => OutputEnvelope::transaction_error(CommandVerb::Init, &error),
     }
 }
 
 fn initialization_error(error: LedgerError) -> OutputEnvelope {
-    match LedgerTransactionError::from(error) {
-        LedgerTransactionError::LockContention => OutputEnvelope::contention(
-            CommandVerb::Init,
-            &LedgerTransactionError::LockContention.to_string(),
-        ),
-        LedgerTransactionError::LedgerUnreadable(error) => {
-            OutputEnvelope::ledger_error(CommandVerb::Init, &error)
-        },
-        LedgerTransactionError::CorrectableInput(error) => {
-            OutputEnvelope::invalid_input(CommandVerb::Init, &error.to_string())
-        },
-        error @ LedgerTransactionError::DerivedRecordTooLarge { .. } => {
-            OutputEnvelope::ledger_unreadable(CommandVerb::Init, &error.to_string())
-        },
-    }
+    OutputEnvelope::transaction_error(CommandVerb::Init, &error.into())
 }
 
 /// Render one command's response and report the exit status its process publishes.
@@ -2803,6 +2820,7 @@ mod tests {
     use super::command_response_rendering;
     use super::exit_for_parser_error;
     use super::gate_lock_deadline_diagnostic;
+    use super::gate_rewrite_diagnostic;
     use super::gate_total_deadline_diagnostic;
     use super::without_subcommand_name;
     use crate::answer::OrderingReplacement;
@@ -2813,7 +2831,11 @@ mod tests {
     use crate::answer::SequencedBlocker;
     use crate::coordination_identity::RecoveryCommandLine;
     use crate::exit::BerthExit;
+    use crate::gate::GateError;
+    use crate::gate::install::ManagedHookInactivity;
     use crate::ids::ReservationId;
+    use crate::ledger::IntegrationTarget;
+    use crate::ledger::LedgerError;
     use crate::ledger::MUTATING_VERB_CONTENTION_TOLERANCE;
     use crate::ledger::OrderingDirection;
     use crate::output;
@@ -2828,7 +2850,7 @@ mod tests {
 
     impl CommandLineRoute {
         /// Every route the frozen interface publishes a result through, one row each.
-        const ALL: [Self; 20] = [
+        const ALL: [Self; 17] = [
             Self::Init,
             Self::Board,
             Self::Check,
@@ -2844,9 +2866,6 @@ mod tests {
             Self::Renew,
             Self::Retarget,
             Self::IdentityClearSession,
-            Self::IdentityDelegatePhase,
-            Self::IdentityRebind,
-            Self::IdentityRebindReceipt,
             Self::ReferenceTransaction,
             Self::RefreshManagedHookAfterTrunkDeletion,
         ];
@@ -2901,38 +2920,6 @@ mod tests {
                 Self::IdentityClearSession => {
                     vec![BINARY_NAME, "identity", "clear-session", "--json"]
                 },
-                Self::IdentityDelegatePhase => vec![
-                    BINARY_NAME,
-                    "identity",
-                    "delegate-phase",
-                    "--source",
-                    RESERVATION_ID,
-                    "--phase-record",
-                    "/phase/delegated_phase_reservation_state.json",
-                    "--json",
-                ],
-                Self::IdentityRebind => vec![
-                    BINARY_NAME,
-                    "identity",
-                    "rebind",
-                    "--operation-id",
-                    RESERVATION_ID,
-                    "--source",
-                    RESERVATION_ID,
-                    "--target",
-                    SECOND_RESERVATION_ID,
-                    "--phase-record",
-                    "/phase/delegated_phase_reservation_state.json",
-                    "--json",
-                ],
-                Self::IdentityRebindReceipt => vec![
-                    BINARY_NAME,
-                    "identity",
-                    "rebind-receipt",
-                    "--operation-id",
-                    RESERVATION_ID,
-                    "--json",
-                ],
                 Self::ReferenceTransaction => vec![
                     BINARY_NAME,
                     "__reference-transaction",
@@ -2971,10 +2958,7 @@ mod tests {
                 Self::Resolve => CommandResultReporting::Envelope(CommandVerb::Resolve),
                 Self::Renew => CommandResultReporting::Envelope(CommandVerb::Renew),
                 Self::Retarget => CommandResultReporting::Envelope(CommandVerb::Retarget),
-                Self::IdentityClearSession
-                | Self::IdentityDelegatePhase
-                | Self::IdentityRebind
-                | Self::IdentityRebindReceipt => {
+                Self::IdentityClearSession => {
                     CommandResultReporting::Envelope(CommandVerb::Identity)
                 },
                 Self::ReferenceTransaction | Self::RefreshManagedHookAfterTrunkDeletion => {
@@ -3047,21 +3031,131 @@ mod tests {
     }
 
     #[test]
-    fn gate_deadline_diagnostics_keep_production_budgets() {
+    fn hook_refresh_failures_explain_the_next_step() {
+        let error = std::io::Error::other("denied");
+        assert_eq!(
+            super::missing_refresh_executable(&"refs/heads/main", &error),
+            "cargo-berth could not locate its executable for the managed-hook refresh after refs/heads/main was deleted: denied. The stale hook will invoke cargo-berth defensively until cargo berth init refreshes it."
+        );
+        assert_eq!(
+            super::refresh_spawn_failure(&"refs/heads/main", &error),
+            "cargo-berth could not start the managed-hook refresh worker after refs/heads/main was deleted: denied. The stale hook will invoke cargo-berth defensively until cargo berth init refreshes it."
+        );
+        assert_eq!(
+            super::refresh_directory_failure(&"refs/heads/main", &error),
+            "cargo-berth could not determine the current directory for the managed-hook refresh after refs/heads/main was deleted: denied"
+        );
+
+        assert_eq!(
+            super::inactive_hook_message(
+                &"refs/heads/new",
+                &ManagedHookInactivity::PreservedUnmanaged
+            ),
+            "The reference-transaction hook remains inactive after the trunk rename to refs/heads/new. An unmanaged hook already exists. Correct the installation problem and run cargo berth init."
+        );
+        assert_eq!(
+            super::inactive_hook_message(
+                &"refs/heads/new",
+                &ManagedHookInactivity::InstallationFailed {
+                    diagnostic: "Access denied".into(),
+                }
+            ),
+            "The reference-transaction hook remains inactive after the trunk rename to refs/heads/new. Access denied. Correct the installation problem and run cargo berth init."
+        );
+    }
+
+    #[test]
+    fn standard_input_error_names_the_reference_transaction() {
+        let error = super::ReferenceTransactionInputError::StandardInputUnreadable(
+            std::io::Error::other("denied"),
+        );
+        assert_eq!(
+            error.to_string(),
+            "Cannot read the Git reference transaction from standard input: denied"
+        );
+    }
+
+    #[test]
+    fn refusal_recovery_gate_refusal_names_unreadable_input() {
+        let error = super::ReferenceTransactionInputError::StandardInputUnreadable(
+            std::io::Error::other("denied"),
+        );
+        assert_eq!(
+            error.gate_refusal(),
+            "cargo-berth trunk gate cannot read the Git reference transaction from standard input: denied. Run `cargo-berth board --json` before you retry the Git command. To proceed anyway, rerun the git command with CARGO_BERTH_BYPASS=1."
+        );
+    }
+
+    #[test]
+    fn refusal_recovery_gate_refusal_names_malformed_input() {
+        let error = super::ReferenceTransactionInputError::MalformedHookInput(
+            super::ReferenceTransactionParseError::FieldCount { line_number: 1 },
+        );
+        assert_eq!(
+            error.gate_refusal(),
+            "cargo-berth trunk gate cannot parse the Git reference transaction from standard input: reference-transaction line 1 must have exactly three fields. Run `cargo-berth board --json` before you retry the Git command. To proceed anyway, rerun the git command with CARGO_BERTH_BYPASS=1."
+        );
+    }
+
+    #[test]
+    fn refusal_recovery_gate_deadline_diagnostics_keep_production_budgets() {
         assert_eq!(
             gate_total_deadline_diagnostic(),
             format!(
-                "cargo-berth trunk gate exhausted its {}-second total deadline; no integration decision was made. Retry the git command, or set CARGO_BERTH_BYPASS=1 to proceed immediately.",
+                "cargo-berth trunk gate exhausted its {}-second total deadline; no integration decision was made. Run `cargo-berth board --json` before you retry the Git command. To bypass the gate, set CARGO_BERTH_BYPASS=1 to proceed immediately.",
                 TOTAL_GATE_DEADLINE.as_secs(),
             )
         );
         assert_eq!(
-            gate_lock_deadline_diagnostic(),
+            gate_lock_deadline_diagnostic(Path::new("/ledger/mutation.lock")),
             format!(
-                "cargo-berth trunk gate exhausted its {}-second lock deadline; the ledger was busy and no integration decision was made. Retry the git command, or set CARGO_BERTH_BYPASS=1 to proceed immediately.",
+                "cargo-berth trunk gate exhausted its {}-second lock deadline; the ledger was busy and no integration decision was made. Lock file: /ledger/mutation.lock. Run `cargo-berth board --json` before you retry the Git command. To bypass the gate, set CARGO_BERTH_BYPASS=1 to proceed immediately.",
                 MUTATING_VERB_CONTENTION_TOLERANCE.as_secs(),
             )
         );
+        let id = ReservationId::new();
+        assert_eq!(
+            gate_rewrite_diagnostic(Path::new("/repo"), id),
+            format!(
+                "cargo-berth trunk gate at /repo: Reservation {id} changed during rewrite acceptance. No integration decision was made. Run `cargo-berth board --json` before you retry the Git command. To bypass the gate, set CARGO_BERTH_BYPASS=1 to proceed immediately."
+            )
+        );
+    }
+
+    #[test]
+    fn refusal_recovery_gate_refusals_name_the_invocation_directory()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = Path::new("/repo");
+        let id = ReservationId::new();
+        for (error, reason) in [
+            (GateError::ReservationNotEntering(id), format!("reservation {id} is not newly reachable in the proposed target update")),
+            (GateError::NoHoldToForce(id), format!("reservation {id} has no integration hold to force")),
+            (GateError::MultipleGatedReferences(vec!["refs/heads/main".parse()?, "refs/heads/next".parse()?]), "one transaction would move multiple gated refs (refs/heads/main, refs/heads/next); move them one at a time".to_owned()),
+        ] {
+            assert_eq!(super::gate_input_diagnostic(root, &error), format!("cargo-berth trunk gate at /repo rejected invalid input: {reason}. Run `cargo-berth board --json` before you retry the Git command. To proceed anyway, rerun the git command with CARGO_BERTH_BYPASS=1."));
+        }
+        for (error, reason) in [
+            (
+                GateError::UnsupportedSymbolicTargetUpdate(
+                    IntegrationTarget::from_branch_argument("main")?,
+                ),
+                "target main received a symbolic-ref update instead of a commit update",
+            ),
+            (
+                GateError::Ledger(LedgerError::InvalidRepositoryTrunk(
+                    "target `refs/tags/v1` is not a local branch".into(),
+                )),
+                "invalid target in the Git reference transaction: target `refs/tags/v1` is not a local branch",
+            ),
+        ] {
+            assert_eq!(
+                super::gate_safety_diagnostic(root, &error),
+                format!(
+                    "cargo-berth trunk gate at /repo could not prove this integration safe: {reason}. Run `cargo-berth board --json` before you retry the Git command. To proceed anyway, rerun the git command with CARGO_BERTH_BYPASS=1."
+                )
+            );
+        }
+        Ok(())
     }
 
     #[test]

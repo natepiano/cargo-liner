@@ -1,7 +1,11 @@
+use std::collections::HashMap;
+use std::path::Path;
+
 use chrono::DateTime;
 use chrono::FixedOffset;
 use tui_pane::parse_rfc3339_timestamp;
 
+use super::paths;
 use super::run::LintRun;
 use super::run::LintRunFinishTime;
 use super::run::LintRunStatus;
@@ -85,10 +89,6 @@ impl CachedLintStatus {
     }
 }
 
-/// A `Running` lint run has no terminal outcome to cache.
-#[derive(Debug)]
-pub struct NotTerminalLintRun;
-
 impl TryFrom<&LintRun> for CachedLintStatus {
     type Error = NotTerminalLintRun;
 
@@ -119,6 +119,30 @@ impl TryFrom<&LintRun> for CachedLintStatus {
                 started_at,
             },
         ))
+    }
+}
+
+/// A `Running` lint run has no terminal outcome to cache.
+#[derive(Debug)]
+pub struct NotTerminalLintRun;
+
+pub(super) fn update_published_status(
+    statuses: &mut HashMap<String, CachedLintStatus>,
+    project_root: &Path,
+    status: &LintStatus,
+) {
+    let key = paths::project_key(project_root);
+    match status {
+        LintStatus::Passed(_) | LintStatus::Failed(_) | LintStatus::EnvUnavailable(_) => {
+            // `Passed`, `Failed` and `EnvUnavailable` lack the start time.
+            // Remove the entry from `statuses` so the next read loads the complete
+            // `LintRun` from disk without assuming a start time.
+            statuses.remove(&key);
+        },
+        LintStatus::NoLog => {
+            statuses.insert(key, CachedLintStatus::NoLog);
+        },
+        LintStatus::Running(..) | LintStatus::Stale | LintStatus::Waiting => {},
     }
 }
 

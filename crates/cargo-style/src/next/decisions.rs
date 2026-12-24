@@ -3,6 +3,7 @@
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::collections::HashMap;
 use std::collections::btree_map::Entry;
 use std::ffi::OsStr;
 use std::io;
@@ -39,6 +40,9 @@ use crate::outside_reads;
 use crate::outside_reads::Links;
 use crate::outside_reads::PathKind;
 use crate::queue::proposal_header::ProposalHeader;
+use crate::queue::proposals::Proposal;
+use crate::queue::proposals::ProposalSource;
+use crate::queue::proposals::SuppliedProposal;
 use crate::queue::request::QueueError;
 use crate::rule_snapshot;
 use crate::rule_snapshot::Family;
@@ -46,13 +50,33 @@ use crate::rule_snapshot::RuleFamily;
 use crate::sites;
 use crate::sites::Catalog;
 use crate::stage_times;
+use crate::stage_times::Miss;
+use crate::stage_times::Reuse;
 use crate::stage_times::Stage;
+use crate::tip_reads;
+
+pub(super) struct DecisionFiles {
+    documents:           DecisionDocuments,
+    pub(super) approved: Vec<ApprovedDecision>,
+}
+
+enum DecisionDocuments {
+    Files(FileDocuments),
+    /// The production adapter supplies each decision. A saved file is not live.
+    Supplied(HashMap<PathBuf, DecisionDocument>),
+}
 
 #[derive(Default)]
-pub(super) struct DecisionFiles {
-    files:               BTreeMap<PathBuf, ReadDecision>,
-    stores:              Vec<StoreRoot>,
-    pub(super) approved: Vec<ApprovedDecision>,
+struct FileDocuments {
+    files:  BTreeMap<PathBuf, ReadDecision>,
+    stores: Vec<StoreRoot>,
+}
+
+#[derive(Default)]
+struct StoreScan {
+    documents: FileDocuments,
+    paths:     BTreeSet<PathBuf>,
+    approved:  Vec<ApprovedDecision>,
 }
 
 struct ReadDecision {
@@ -77,9 +101,7 @@ enum DecisionReadSource {
     Direct,
 }
 
-pub(super) struct DecisionDocument {
-    text: String,
-}
+pub(super) struct DecisionDocument(Proposal);
 
 pub(super) enum DecisionPreflight<'a> {
     Ready(&'a str),
@@ -148,14 +170,7 @@ impl<'a> DecisionStore<'a> {
         source: &mut FindingSource<'_>,
     ) -> Result<Self, QueueError> {
         let staff = DecisionStaff::read()?;
-        let owner = match staff
-            .member(&state.queue.unit.staff_id)
-            .map(|unit| &unit.parent)
-        {
-            Some(Parent::ReportsTo(parent)) => parent.as_str(),
-            _ => state.production_id.as_str(),
-        };
-        let owner = owner.to_owned();
+        let owner = decision_owner(&staff, state).to_owned();
         let mut folders = registered_folders();
         for production in staff.productions() {
             let Some(doc) = &production.doc else { continue };
@@ -178,16 +193,9 @@ impl<'a> DecisionStore<'a> {
     fn decisions(&self, configured: &Path) -> DecisionFiles {
         let mut current = BTreeSet::from([canonical_folder(configured.to_owned())]);
         current.extend(self.folders.get(&self.owner).into_iter().flatten().cloned());
-        let mut files = DecisionFiles::default();
-        let mut paths = BTreeSet::new();
+        let mut scan = StoreScan::default();
         for folder in &current {
-            self.read_store(
-                folder,
-                &self.owner,
-                StoreLocation::Current,
-                &mut paths,
-                &mut files,
-            );
+            self.read_store(folder, &self.owner, StoreLocation::Current, &mut scan);
         }
         if self.staff.has_unit(&self.owner) {
             for (owner, folders) in self
@@ -196,18 +204,11 @@ impl<'a> DecisionStore<'a> {
                 .filter(|(owner, _)| *owner != &self.owner)
             {
                 for folder in folders.difference(&current) {
-                    self.read_store(folder, owner, StoreLocation::Former, &mut paths, &mut files);
+                    self.read_store(folder, owner, StoreLocation::Former, &mut scan);
                 }
             }
         }
-        files.approved.sort_by(|left, right| {
-            (&left.date, left.path.file_name(), &left.path).cmp(&(
-                &right.date,
-                right.path.file_name(),
-                &right.path,
-            ))
-        });
-        files
+        DecisionFiles::new(DecisionDocuments::Files(scan.documents), scan.approved)
     }
 
     fn read_store(
@@ -215,11 +216,10 @@ impl<'a> DecisionStore<'a> {
         folder: &Path,
         owner: &str,
         location: StoreLocation,
-        paths: &mut BTreeSet<PathBuf>,
-        files: &mut DecisionFiles,
+        scan: &mut StoreScan,
     ) {
-        let store = files.stores.len();
-        files.stores.push(StoreRoot {
+        let store = scan.documents.stores.len();
+        scan.documents.stores.push(StoreRoot {
             path: folder.to_owned(),
             production: self
                 .staff
@@ -228,9 +228,9 @@ impl<'a> DecisionStore<'a> {
                 .map(|doc| doc.path.clone()),
             location,
         });
-        self.read_folder(folder, ArchiveSearch::Direct, store, paths, files);
+        self.read_folder(folder, ArchiveSearch::Direct, store, scan);
         for archive in archives(folder) {
-            self.read_folder(&archive, ArchiveSearch::Recursive, store, paths, files);
+            self.read_folder(&archive, ArchiveSearch::Recursive, store, scan);
         }
     }
 
@@ -239,8 +239,7 @@ impl<'a> DecisionStore<'a> {
         folder: &Path,
         search: ArchiveSearch,
         store: usize,
-        paths: &mut BTreeSet<PathBuf>,
-        files: &mut DecisionFiles,
+        scan: &mut StoreScan,
     ) {
         let Ok(entries) = outside_reads::read_dir(folder) else {
             return;
@@ -248,58 +247,27 @@ impl<'a> DecisionStore<'a> {
         for entry in entries {
             let path = entry.path;
             if matches!(search, ArchiveSearch::Recursive) && entry.kind == PathKind::Folder {
-                self.read_folder(&path, search, store, paths, files);
+                self.read_folder(&path, search, store, scan);
                 continue;
             }
-            self.read_decision(&path, store, paths, files);
+            self.read_decision(&path, store, scan);
         }
     }
 
-    fn read_decision(
-        &self,
-        path: &Path,
-        store: usize,
-        paths: &mut BTreeSet<PathBuf>,
-        files: &mut DecisionFiles,
-    ) {
-        let location = files.stores[store].location;
+    fn read_decision(&self, path: &Path, store: usize, scan: &mut StoreScan) {
+        let location = scan.documents.stores[store].location;
         if path
             .file_name()
             .is_some_and(|name| name.as_encoded_bytes().ends_with(b".md"))
-            && !paths.contains(path)
+            && !scan.paths.contains(path)
             && outside_reads::is_file(path)
-            && paths.insert(path.to_owned())
-            && let Some(doc) = files.read_document(path, Some(store))
-            && let Some(decision) = self.approved_decision(doc, path, location)
+            && scan.paths.insert(path.to_owned())
+            && let Some(doc) = scan.documents.read(path, Some(store))
+            && let Some(decision) = doc.approved_decision(path, self.catalog, self.families)
+            && self.owns_proposal(&doc.header(), path, location)
         {
-            files.approved.push(decision);
+            scan.approved.push(decision);
         }
-    }
-
-    fn approved_decision(
-        &self,
-        doc: &DecisionDocument,
-        path: &Path,
-        location: StoreLocation,
-    ) -> Option<ApprovedDecision> {
-        let header = doc.header();
-        if !is_open_decision(&header) || !is_approved(&header) {
-            return None;
-        }
-        let rule = header.value("style_rule");
-        let definition = self.catalog.rule(rule_snapshot::base_rule(rule)).ok()?;
-        let RuleFamily::Known(family) = definition.policy.family else {
-            return None;
-        };
-        if !self.families.contains(&family) || !self.owns_proposal(&header, path, location) {
-            return None;
-        }
-        Some(ApprovedDecision {
-            path: path.to_owned(),
-            family,
-            rule: rule.to_owned(),
-            date: header.value("date_created").to_owned(),
-        })
     }
 
     fn owns_proposal(
@@ -338,29 +306,82 @@ impl<'a> DecisionStore<'a> {
 }
 
 impl DecisionFiles {
+    fn new(documents: DecisionDocuments, mut approved: Vec<ApprovedDecision>) -> Self {
+        approved.sort_by(|left, right| {
+            (&left.date, left.path.file_name(), &left.path).cmp(&(
+                &right.date,
+                right.path.file_name(),
+                &right.path,
+            ))
+        });
+        Self {
+            documents,
+            approved,
+        }
+    }
+
     pub(super) fn read(
         state: &NextState,
         catalog: &Catalog,
         source: &mut FindingSource<'_>,
     ) -> Result<Self, QueueError> {
+        if let ProposalSource::Supplied(proposals) = &state.queue.proposals {
+            return Self::supplied(proposals, state, catalog);
+        }
         match &state.proposals_folder {
             ProposalsFolder::Configured(folder) if !folder.as_os_str().is_empty() => Ok(
                 DecisionStore::read(state, catalog, &state.queue.families, source)?
                     .decisions(folder),
             ),
-            _ => Ok(Self::default()),
+            _ => Ok(Self::new(
+                DecisionDocuments::Files(FileDocuments::default()),
+                Vec::new(),
+            )),
         }
     }
 
-    pub(super) fn document(&mut self, path: &Path) -> Option<&DecisionDocument> {
-        self.read_document(path, None)
+    fn supplied(
+        proposals: &HashMap<PathBuf, SuppliedProposal>,
+        state: &NextState,
+        catalog: &Catalog,
+    ) -> Result<Self, QueueError> {
+        let staff = DecisionStaff::read()?;
+        let owner = decision_owner(&staff, state);
+        let documents: HashMap<_, _> = proposals
+            .iter()
+            .map(|(path, proposal)| {
+                let document = DecisionDocument(Proposal::Supplied(proposal.clone()));
+                (path.clone(), document)
+            })
+            .collect();
+        let approved = documents
+            .iter()
+            .filter(|(_, document)| document.header().value("production_id") == owner)
+            .filter_map(|(path, document)| {
+                document.approved_decision(path, catalog, &state.queue.families)
+            })
+            .collect();
+        Ok(Self::new(DecisionDocuments::Supplied(documents), approved))
     }
 
-    fn read_document(
-        &mut self,
-        path: &Path,
-        scanned_store: Option<usize>,
-    ) -> Option<&DecisionDocument> {
+    pub(super) fn document(&mut self, path: &Path) -> Option<&DecisionDocument> {
+        match &mut self.documents {
+            DecisionDocuments::Files(files) => files.read(path, None),
+            DecisionDocuments::Supplied(documents) => documents.get(path),
+        }
+    }
+
+    /// The files that this read opened. The adapter checks the proposals that it supplied.
+    pub(super) fn into_reads(self) -> Result<Vec<DecisionRead>, QueueError> {
+        match self.documents {
+            DecisionDocuments::Files(files) => files.into_reads(),
+            DecisionDocuments::Supplied(_) => Ok(Vec::new()),
+        }
+    }
+}
+
+impl FileDocuments {
+    fn read(&mut self, path: &Path, scanned_store: Option<usize>) -> Option<&DecisionDocument> {
         let read = match self.files.entry(path.to_owned()) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
@@ -368,7 +389,7 @@ impl DecisionFiles {
                 let sha256 = facts::hexadecimal(&Sha256::digest(&bytes));
                 let document = String::from_utf8(bytes)
                     .ok()
-                    .map(|text| DecisionDocument { text });
+                    .map(|text| DecisionDocument(Proposal::File(text)));
                 entry.insert(ReadDecision {
                     document,
                     sha256,
@@ -379,7 +400,7 @@ impl DecisionFiles {
         read.document.as_ref()
     }
 
-    pub(super) fn into_reads(self) -> Result<Vec<DecisionRead>, QueueError> {
+    fn into_reads(self) -> Result<Vec<DecisionRead>, QueueError> {
         let mut reads = BTreeMap::new();
         for (path, file) in self.files {
             let path = read_path(&path)?;
@@ -443,7 +464,30 @@ fn read_path(path: &Path) -> Result<String, QueueError> {
 }
 
 impl DecisionDocument {
-    fn header(&self) -> ProposalHeader<'_> { ProposalHeader::from(self.text.as_str()) }
+    fn header(&self) -> ProposalHeader<'_> { self.0.header() }
+
+    fn approved_decision(
+        &self,
+        path: &Path,
+        catalog: &Catalog,
+        families: &[Family],
+    ) -> Option<ApprovedDecision> {
+        let header = self.header();
+        if !is_open_decision(&header) || !is_approved(&header) {
+            return None;
+        }
+        let rule = header.value("style_rule");
+        let definition = catalog.rule(rule_snapshot::base_rule(rule)).ok()?;
+        let RuleFamily::Known(family) = definition.policy.family else {
+            return None;
+        };
+        families.contains(&family).then(|| ApprovedDecision {
+            path: path.to_owned(),
+            family,
+            rule: rule.to_owned(),
+            date: header.value("date_created").to_owned(),
+        })
+    }
 
     pub(super) fn approved(&self) -> bool { is_approved(&self.header()) }
 
@@ -462,14 +506,14 @@ impl DecisionDocument {
     pub(super) fn rule(&self) -> &str { self.header().value("style_rule") }
 
     pub(super) fn preflight(&self) -> DecisionPreflight<'_> {
-        let parent = self.text.lines().find_map(|line| {
+        let text = self.0.text();
+        let parent = text.lines().find_map(|line| {
             line.strip_prefix(PARENT_LINE)
                 .filter(|parent| !parent.is_empty())
         });
-        let body = self
-            .text
+        let body = text
             .find(GENERATED_START)
-            .zip(self.text.find(GENERATED_END))
+            .zip(text.find(GENERATED_END))
             .is_some_and(|(start, end)| start <= end);
         match (body, parent) {
             (true, Some(parent)) => DecisionPreflight::Ready(parent),
@@ -477,6 +521,16 @@ impl DecisionDocument {
             (true, None) => DecisionPreflight::MissingParent,
             (false, None) => DecisionPreflight::MissingBodyAndParent,
         }
+    }
+}
+
+fn decision_owner<'a>(staff: &'a DecisionStaff, state: &'a NextState) -> &'a str {
+    match staff
+        .member(&state.queue.unit.staff_id)
+        .map(|unit| &unit.parent)
+    {
+        Some(Parent::ReportsTo(parent)) => parent.as_str(),
+        _ => state.production_id.as_str(),
     }
 }
 
@@ -568,22 +622,35 @@ fn document_history_paths(
     let document = doc.to_string_lossy();
     let stable = finding_source::history_is_stable(parent);
     let history = HistorySnapshot::read(parent, stable);
-    if let HistorySnapshot::Pinned(pinned) = &history
-        && let CachedFact::Found(stored) = source.cached_document_history(&document, &pinned.key)
-        && let Ok(paths) = serde_json::from_str::<BTreeSet<String>>(&stored)
-    {
-        return paths;
-    }
+    let reason = match &history {
+        HistorySnapshot::Pinned(pinned) => {
+            match source.cached_document_history(&document, &pinned.key) {
+                CachedFact::Found(stored) => {
+                    if let Ok(paths) = serde_json::from_str::<BTreeSet<String>>(&stored) {
+                        Reuse::DocumentHistory.hit();
+                        return paths;
+                    }
+                    Miss::InvalidData
+                },
+                CachedFact::Missing => Miss::NoEntry,
+                CachedFact::Unavailable => Miss::Unavailable,
+            }
+        },
+        HistorySnapshot::Unkeyed => Miss::Unkeyed,
+    };
+    Reuse::DocumentHistory.miss(reason);
     let Ok((output, history)) = history.read_log(parent, name) else {
-        outside_reads::unrecordable();
+        tip_reads::outside();
         return BTreeSet::new();
     };
     if !output.status.success() {
-        outside_reads::unrecordable();
+        if matches!(history, HistorySnapshot::Pinned(_)) {
+            tip_reads::outside();
+        }
         return BTreeSet::new();
     }
     let Ok(text) = std::str::from_utf8(&output.stdout) else {
-        outside_reads::unrecordable();
+        tip_reads::outside();
         return BTreeSet::new();
     };
     let paths: BTreeSet<String> = text
@@ -599,7 +666,7 @@ fn document_history_paths(
             source.store_document_history(&document, &pinned.key, &encoded);
         }
     } else if matches!(history, HistorySnapshot::Pinned(_)) || !stable {
-        outside_reads::unrecordable();
+        tip_reads::outside();
     }
     paths
 }
@@ -663,7 +730,7 @@ impl HistorySnapshot {
         stage_times::during!(Stage::Git, || match self {
             Self::Pinned(pinned) => pinned.start_log(&mut log(), name).map_or_else(
                 |_| {
-                    outside_reads::unrecordable();
+                    tip_reads::outside();
                     unkeyed_log()
                 },
                 |child| {

@@ -1,8 +1,10 @@
 //! Claim rejections and error output.
 
+use std::error::Error;
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
+use std::path::PathBuf;
 
 use super::incomplete_answer::IncompleteClaimAnswerRejection;
 use super::phase_candidate::PhaseReservationCandidate;
@@ -31,8 +33,8 @@ impl From<ClaimRunValidationError> for ClaimRejection {
             ClaimRunValidationError::CoordinationIdentity(rejection) => {
                 Self::CoordinationIdentity(rejection)
             },
-            ClaimRunValidationError::InvalidCanonicalWorktreeRoot => {
-                Self::InvalidCanonicalWorktreeRoot
+            ClaimRunValidationError::InvalidCanonicalWorktreeRoot(path) => {
+                Self::InvalidCanonicalWorktreeRoot(path)
             },
         }
     }
@@ -52,7 +54,7 @@ pub(super) enum ClaimRejection {
     NothingToReplace(Vec<ReservationId>),
     Replay(ReservationReplayError),
     CoordinationIdentity(CoordinationIdentityRejection),
-    InvalidCanonicalWorktreeRoot,
+    InvalidCanonicalWorktreeRoot(PathBuf),
     ReservationLimitReached(u32),
     OrderingEdgeLimitReached(u32),
     EdgeReplay(EdgeReplayError),
@@ -60,87 +62,113 @@ pub(super) enum ClaimRejection {
 
 #[derive(Debug)]
 pub(crate) enum ClaimError {
-    FullReconciliationRequired,
+    FullReconciliationRequired(PathBuf),
     CapacityRecovery(Box<ReconcileError>),
     InvalidTarget(TargetRefusal),
     InvalidRepositoryTrunk(String),
-    Io(std::io::Error),
     Git(GitError),
     Config(ConfigError),
     Ledger(LedgerError),
     PathCase(PathCaseError),
     Transaction(LedgerTransactionError),
-    ReservationReplay(ReservationReplayError),
-    EdgeReplay(EdgeReplayError),
+    ReservationReplay(PathBuf, ReservationReplayError),
     CoordinationIdentity(CoordinationIdentityRejection),
     InvalidGitObjectId(InvalidGitObjectId),
-    InvalidHeadReference,
-    InvalidTrunkReference,
-    MissingReference(String),
-    InvalidStoredReference(String),
+    InvalidHeadReference(PathBuf, String),
+    MissingReference(PathBuf, String),
+    InvalidStoredReference(PathBuf, String),
     SymbolicReferenceDepthExceeded {
+        root:      PathBuf,
         reference: String,
         maximum:   u8,
     },
-    NonUtf8WorktreeRoot,
-    InvalidCanonicalWorktreeRoot,
+    NonUtf8WorktreeRoot(PathBuf),
+    InvalidCanonicalWorktreeRoot(PathBuf),
     IneligibleExplicitReservation(ReservationId),
     AmbiguousActiveRunReservations {
-        candidates: Vec<PhaseReservationCandidate>,
+        /// The checkout in which these reservations are active.
+        repository_root: PathBuf,
+        candidates:      Vec<PhaseReservationCandidate>,
     },
 }
 
 impl Display for ClaimError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
-            Self::FullReconciliationRequired => {
-                formatter.write_str("this edit requires a complete repository observation")
+            Self::FullReconciliationRequired(root) => {
+                write!(
+                    formatter,
+                    "this edit requires a complete repository observation at {}",
+                    root.display()
+                )
             },
             Self::CapacityRecovery(error) => Display::fmt(error, formatter),
             Self::InvalidTarget(error) => formatter.write_str(&error.message()),
             Self::InvalidRepositoryTrunk(error) => formatter.write_str(error),
-            Self::Io(error) => write!(formatter, "claim I/O failed: {error}"),
             Self::Git(error) => error.fmt(formatter),
             Self::Config(error) => error.fmt(formatter),
             Self::Ledger(error) => error.fmt(formatter),
             Self::PathCase(error) => error.fmt(formatter),
             Self::Transaction(error) => error.fmt(formatter),
-            Self::ReservationReplay(error) => {
-                write!(formatter, "reservation replay failed: {error}")
-            },
-            Self::EdgeReplay(error) => write!(formatter, "ordering replay failed: {error}"),
-            Self::CoordinationIdentity(rejection) => rejection.fmt(formatter),
-            Self::InvalidGitObjectId(error) => error.fmt(formatter),
-            Self::InvalidHeadReference => {
-                formatter.write_str("git returned an invalid full HEAD reference")
-            },
-            Self::InvalidTrunkReference => {
-                formatter.write_str("the configured trunk is not a valid full git reference")
-            },
-            Self::MissingReference(reference) => {
-                write!(formatter, "git reference {reference} does not exist")
-            },
-            Self::InvalidStoredReference(reference) => {
+            Self::ReservationReplay(path, error) => {
                 write!(
                     formatter,
-                    "git reference {reference} does not contain a full object id"
+                    "reservation replay failed for {}: {error}",
+                    path.display()
                 )
             },
-            Self::SymbolicReferenceDepthExceeded { reference, maximum } => write!(
-                formatter,
-                "git symbolic reference resolution reached its maximum depth of {maximum} at {reference}"
-            ),
-            Self::NonUtf8WorktreeRoot => {
-                formatter.write_str("the canonical worktree root is not UTF-8")
+
+            Self::CoordinationIdentity(rejection) => rejection.fmt(formatter),
+            Self::InvalidGitObjectId(error) => error.fmt(formatter),
+            Self::InvalidHeadReference(path, reference) => {
+                write!(
+                    formatter,
+                    "invalid HEAD reference in {}: {reference:?}",
+                    path.display()
+                )
             },
-            Self::InvalidCanonicalWorktreeRoot => {
-                formatter.write_str("the worktree root is not a canonical absolute path")
+            Self::MissingReference(root, reference) => {
+                write!(
+                    formatter,
+                    "Reference lookup at {}: git reference {reference} does not exist",
+                    root.display()
+                )
+            },
+            Self::InvalidStoredReference(root, reference) => {
+                write!(
+                    formatter,
+                    "Reference lookup at {}: git reference {reference} does not contain a full object id",
+                    root.display()
+                )
+            },
+            Self::SymbolicReferenceDepthExceeded {
+                root,
+                reference,
+                maximum,
+            } => write!(
+                formatter,
+                "git symbolic reference resolution reached its maximum depth of {maximum} at {reference} in {}",
+                root.display()
+            ),
+            Self::NonUtf8WorktreeRoot(path) => {
+                write!(
+                    formatter,
+                    "worktree root {} is not UTF-8",
+                    path.as_os_str().as_encoded_bytes().escape_ascii()
+                )
+            },
+            Self::InvalidCanonicalWorktreeRoot(path) => {
+                write!(
+                    formatter,
+                    "worktree root {} must be an absolute normalized UTF-8 path",
+                    path.as_os_str().as_encoded_bytes().escape_ascii()
+                )
             },
             Self::IneligibleExplicitReservation(reservation_id) => write!(
                 formatter,
                 "reservation {reservation_id} is not active work held by the acting coordination run and worktree"
             ),
-            Self::AmbiguousActiveRunReservations { candidates } => write!(
+            Self::AmbiguousActiveRunReservations { candidates, .. } => write!(
                 formatter,
                 "first-touch reservation selection is ambiguous among active reservations {}",
                 candidates
@@ -153,32 +181,19 @@ impl Display for ClaimError {
     }
 }
 
-impl std::error::Error for ClaimError {}
+impl Error for ClaimError {}
 
 impl ClaimError {
     pub(crate) fn into_output(self, command_verb: CommandVerb) -> OutputEnvelope {
         match self {
             Self::CapacityRecovery(error) => error.into_output(command_verb),
             Self::InvalidTarget(error) => {
-                OutputEnvelope::invalid_input(command_verb, &error.message())
+                OutputEnvelope::invalid_with_recovery(command_verb, &error.message())
             },
             Self::InvalidRepositoryTrunk(error) => {
                 OutputEnvelope::invalid_input(command_verb, &error)
             },
-            Self::Transaction(error) => match error {
-                LedgerTransactionError::CorrectableInput(error) => {
-                    OutputEnvelope::invalid_input(command_verb, &error.to_string())
-                },
-                LedgerTransactionError::LockContention => {
-                    OutputEnvelope::contention(command_verb, &error.to_string())
-                },
-                LedgerTransactionError::LedgerUnreadable(error) => {
-                    OutputEnvelope::ledger_error(command_verb, &error)
-                },
-                error @ LedgerTransactionError::DerivedRecordTooLarge { .. } => {
-                    OutputEnvelope::ledger_unreadable(command_verb, &error.to_string())
-                },
-            },
+            Self::Transaction(error) => OutputEnvelope::transaction_error(command_verb, &error),
             Self::CoordinationIdentity(rejection) => {
                 OutputEnvelope::coordination_identity_rejected(command_verb, rejection)
             },
@@ -186,23 +201,28 @@ impl ClaimError {
                 OutputEnvelope::ledger_error(command_verb, &LedgerError::Config(error))
             },
             Self::Ledger(error) => OutputEnvelope::ledger_error(command_verb, &error),
-            Self::ReservationReplay(error) => OutputEnvelope::replay_failure(command_verb, &error),
-            Self::IneligibleExplicitReservation(reservation_id) => OutputEnvelope::invalid_input(
-                command_verb,
-                &format!(
-                    "reservation {reservation_id} is not active work held by the acting coordination run and worktree"
-                ),
-            ),
-            Self::AmbiguousActiveRunReservations { candidates } => {
-                OutputEnvelope::ambiguous_active_run_reservations(command_verb, &candidates)
+            Self::ReservationReplay(path, error) => {
+                OutputEnvelope::replay_failure(command_verb, &path, &error)
             },
-            error => OutputEnvelope::ledger_unreadable(command_verb, &error.to_string()),
+            Self::IneligibleExplicitReservation(reservation_id) => {
+                OutputEnvelope::invalid_with_recovery(
+                    command_verb,
+                    &format!(
+                        "reservation {reservation_id} is not active work held by the acting coordination run and worktree. Run `cargo-berth board --json` to list active reservations."
+                    ),
+                )
+            },
+            Self::AmbiguousActiveRunReservations {
+                candidates,
+                repository_root,
+            } => OutputEnvelope::ambiguous_active_run_reservations(
+                command_verb,
+                &candidates,
+                &repository_root,
+            ),
+            error => OutputEnvelope::ledger_unreadable(command_verb, &error),
         }
     }
-}
-
-impl From<std::io::Error> for ClaimError {
-    fn from(error: std::io::Error) -> Self { Self::Io(error) }
 }
 
 impl From<GitError> for ClaimError {
@@ -223,4 +243,47 @@ impl From<PathCaseError> for ClaimError {
 
 impl From<LedgerTransactionError> for ClaimError {
     fn from(error: LedgerTransactionError) -> Self { Self::Transaction(error) }
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStrExt;
+
+    use super::ClaimError;
+
+    #[test]
+    fn claim_names_invalid_references_and_roots() {
+        let event = crate::ids::EventId::new();
+        let error = ClaimError::Ledger(super::LedgerError::OrderingReplay(
+            "/ledger/journal.ndjson".into(),
+            super::EdgeReplayError::MissingDeclaration(event),
+        ));
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "ordering replay failed for /ledger/journal.ndjson: ordering edge declaration {event} is absent from the journal"
+            )
+        );
+        assert_eq!(
+            ClaimError::InvalidHeadReference(
+                "/repo/.git/HEAD".into(),
+                "refs/heads/bad name".into()
+            )
+            .to_string(),
+            r#"invalid HEAD reference in /repo/.git/HEAD: "refs/heads/bad name""#
+        );
+        assert_eq!(
+            ClaimError::InvalidCanonicalWorktreeRoot("relative".into()).to_string(),
+            "worktree root relative must be an absolute normalized UTF-8 path"
+        );
+        #[cfg(unix)]
+        {
+            let root = std::ffi::OsStr::from_bytes(b"/repo/\xff");
+            assert_eq!(
+                ClaimError::NonUtf8WorktreeRoot(root.into()).to_string(),
+                r"worktree root /repo/\xff is not UTF-8"
+            );
+        }
+    }
 }

@@ -2,6 +2,8 @@
 
 #[path = "support/ledger_revision.rs"]
 mod ledger_revision;
+#[path = "support/search.rs"]
+mod search;
 #[path = "../src/stage_times_constants.rs"]
 mod stage_times_constants;
 #[path = "support/parity.rs"]
@@ -16,30 +18,23 @@ use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Output;
-use std::time::Duration;
 
 use cargo_berth_test_support::FixtureCommand;
-use cargo_berth_test_support::fixture_tempdir;
 use ledger_revision::observed_revision;
 use rusqlite::Connection;
 use serde::Deserialize;
-use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Map;
 use serde_json::Value;
 use serde_json::json;
 use stage_times_constants::STAGE_TIMES_ENV;
 use stage_times_constants::STAGE_TIMES_SCHEMA;
-use support::ParityCheckout;
-use support::ParityPython;
 use support::STATE_DIRECTORY;
 use support::TestResult;
 use support::output_with_input;
-use support::parity_checkout;
 use support::process::start;
+use tempfile::TempDir;
 
-const ORACLE: &[u8] = include_bytes!("next/oracle.py");
-const GIT_REPLAY_DELAY: Duration = Duration::from_secs(2);
 const STAGE_ROUNDING_TOLERANCE_SECONDS: f64 = 1e-9;
 
 #[derive(Deserialize)]
@@ -47,18 +42,13 @@ struct StageReport {
     schema:        u32,
     total_seconds: f64,
     stages:        Vec<StageTime>,
+    reuse:         Value,
 }
 
 #[derive(Deserialize)]
 struct StageTime {
     name:    String,
     seconds: f64,
-}
-
-#[derive(Debug)]
-enum ProgramRecordFormat {
-    WithKind,
-    Legacy,
 }
 
 #[derive(Deserialize)]
@@ -119,6 +109,9 @@ enum ExpectedResult {
     OutcomeOnly {
         outcome: Value,
     },
+    SyncWait {
+        reason_prefix: String,
+    },
 }
 
 #[derive(Debug, Deserialize, Eq, PartialEq)]
@@ -137,7 +130,7 @@ struct Projection {
     decision_files:    BTreeMap<PathBuf, Vec<u8>>,
 }
 
-#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Debug, Deserialize, Eq, PartialEq)]
 struct FindingRow {
     path:                 String,
     line:                 usize,
@@ -218,7 +211,6 @@ enum Effect {
     },
     Waive {
         finding_ids: Vec<String>,
-        reason:      String,
     },
     Close {
         issue:  String,
@@ -284,26 +276,6 @@ struct SiteCoordinate {
     line: usize,
 }
 
-struct DecisionReplay<'a> {
-    checkout: &'a ParityPython,
-    root:     &'a Path,
-    case:     &'a Path,
-}
-
-#[derive(Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-enum DecisionReplayEffect<'a> {
-    Refresh {
-        issue:  &'a str,
-        parent: &'a str,
-    },
-    Waive {
-        finding_ids: &'a [String],
-        reason:      &'a str,
-        updated_at:  &'a str,
-    },
-}
-
 #[derive(Debug, Eq, PartialEq)]
 enum Entry {
     Directory,
@@ -311,12 +283,37 @@ enum Entry {
     Symlink(PathBuf),
 }
 
+// SQLite synchronizes each new cache and ledger. Keep those writes on tmpfs when
+// the fixture can also execute its Git and SSH scripts there.
+fn next_directory(prefix: &str) -> TempDir {
+    #[cfg(target_os = "linux")]
+    if env::var_os("CARGO_BERTH_TEST_SCRATCH_ROOT").is_none()
+        && fs::read_to_string("/proc/self/mounts").is_ok_and(|mounts| {
+            mounts.lines().any(|line| {
+                let mut fields = line.split_whitespace().skip(1);
+                fields.next() == Some("/dev/shm")
+                    && fields.next() == Some("tmpfs")
+                    && fields
+                        .next()
+                        .is_some_and(|flags| !flags.split(',').any(|flag| flag == "noexec"))
+            })
+        })
+        && let Ok(directory) = tempfile::Builder::new()
+            .prefix(prefix)
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in("/dev/shm")
+    {
+        return directory;
+    }
+    cargo_berth_test_support::fixture_tempdir(prefix)
+}
+
 #[test]
 fn next_selects_new_retained_and_structure_tickets() -> TestResult<()> { compare_group("selected") }
 
 #[test]
 fn next_reports_exclusive_stage_times_without_changing_the_reply() -> TestResult<()> {
-    let fixture = fixture_tempdir("cargo-style-next-timing-");
+    let fixture = next_directory("cargo-style-next-timing-");
     let root = fixture.path();
     let reports = root.join("reports");
     fs::create_dir(&reports)?;
@@ -334,18 +331,14 @@ fn next_reports_exclusive_stage_times_without_changing_the_reply() -> TestResult
         &["request", "reply"],
     )?;
 
-    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
-        return Ok(());
-    };
-    let cases = oracle_cases(&checkout, root, "selected")?;
+    let cases = oracle_cases(root, "selected")?;
     let selected = cases
         .iter()
         .find(|case| case.name == "new-read")
         .ok_or("no new-read case")?;
     let directory = root.join(&selected.name);
     let mut command = next_command(root, &directory, &selected.unit, StaffSource::Local)?;
-    install_replay_git_wrapper(&mut command, root, &directory.join("repo"))?;
-    check_stage_report(
+    let (cold_reply, cold) = check_stage_report(
         &mut command,
         &reports,
         fresh_stores,
@@ -353,67 +346,33 @@ fn next_reports_exclusive_stage_times_without_changing_the_reply() -> TestResult
         &["request", "ledger", "git", "cache", "selection", "reply"],
     )?;
 
-    let answers = StoredAnswers {
-        root,
-        directory: &directory,
-        unit: &selected.unit,
-        store: &timed,
-    };
-    answers.mark_reply()?;
-    command.env("FIXTURE_GIT_DELAY", GIT_REPLAY_DELAY.as_secs().to_string());
-    for format in [ProgramRecordFormat::WithKind, ProgramRecordFormat::Legacy] {
-        if matches!(format, ProgramRecordFormat::Legacy) {
-            answers.remove_saved_program_kinds()?;
-        }
-        let (stored, report) = check_stage_report(
-            &mut command,
-            &reports,
-            [&timed; 3],
-            0,
-            &["request", "ledger", "git", "cache", "reply"],
-        )?;
-        assert_eq!(stored, STORED_MARK_LINE, "{format:?}");
-        let stages: BTreeMap<_, _> = report
-            .stages
-            .iter()
-            .map(|stage| (stage.name.as_str(), stage.seconds))
-            .collect();
-        let delay = GIT_REPLAY_DELAY.as_secs_f64();
-        assert!(stages["git"] >= delay, "{format:?}: {stages:?}");
-        assert!(stages["cache"] < delay, "{format:?}: {stages:?}");
-    }
-    Ok(())
-}
+    assert_eq!(cold.reuse["cells"]["misses"], 1);
+    assert_eq!(cold.reuse["cells"]["reasons"]["unavailable"], 1);
 
-fn install_replay_git_wrapper(
-    command: &mut FixtureCommand,
-    root: &Path,
-    repo: &Path,
-) -> TestResult<()> {
-    let bin = root.join("replay-git");
-    fs::create_dir(&bin)?;
-    let git = bin.join("git");
-    fs::write(
-        &git,
-        format!(
-            r#"#!/bin/sh
-export PATH="$FIXTURE_GIT_PATH"
-if [ -n "${{FIXTURE_GIT_DELAY:-}}" ] && [ -n "${{{STAGE_TIMES_ENV}:-}}" ] &&
-    [ "$#" -eq 3 ] && [ "$1" = "-C" ] && [ "$2" = "$FIXTURE_REPLAY_REPO" ] && [ "$3" = "remote" ]; then
-    sleep "$FIXTURE_GIT_DELAY" || exit
-fi
-exec git "$@"
-"#
-        ),
+    for store in fresh_stores {
+        Connection::open(store.join("repo/selection.sqlite"))?
+            .execute_batch("DELETE FROM cell_summaries")?;
+    }
+    let (missing_reply, missing) = check_stage_report(
+        &mut command,
+        &reports,
+        fresh_stores,
+        0,
+        &["request", "ledger", "git", "cache", "selection", "reply"],
     )?;
-    fs::set_permissions(&git, fs::Permissions::from_mode(0o700))?;
-    let path = env::var_os("PATH").ok_or("PATH is unset")?;
-    let search_path = env::join_paths(std::iter::once(bin).chain(env::split_paths(&path)))?;
-    command
-        .env("PATH", search_path)
-        .env("FIXTURE_GIT_PATH", path)
-        .env("FIXTURE_REPLAY_REPO", repo)
-        .env_remove("FIXTURE_GIT_DELAY");
+    assert_eq!(cold_reply, missing_reply);
+    assert_eq!(missing.reuse["cells"]["misses"], 1);
+    assert_eq!(missing.reuse["cells"]["reasons"]["no_entry"], 1);
+    let (warm_reply, warm) = check_stage_report(
+        &mut command,
+        &reports,
+        [&timed; 3],
+        0,
+        &["request", "ledger", "git", "cache", "selection", "reply"],
+    )?;
+    assert_eq!(cold_reply, warm_reply);
+    assert_eq!(warm.reuse["cells"]["hits"], 1);
+    assert_eq!(warm.reuse["cells"]["misses"], 0);
     Ok(())
 }
 
@@ -528,12 +487,111 @@ fn next_records_sync_waits_and_rechecks_the_board() -> TestResult<()> {
 }
 
 #[test]
+fn next_does_not_register_the_same_wait_after_the_board_read() -> TestResult<()> {
+    let fixture = next_directory("cargo-style-board-");
+    let root = fixture.path();
+    let case = oracle_cases(root, "sync-second-board")?
+        .pop()
+        .ok_or("missing board case")?;
+    let directory = root.join(case.name);
+    let path = directory.join("state.json");
+    let mut state: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    state["wait_registered"] = json!(true);
+    fs::write(path, serde_json::to_vec(&state)?)?;
+    let output = run_next(root, &directory, &case.unit, case.staff_source)?;
+    let reply: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(reply["status"], "selected");
+    assert_eq!(reply["effects"][0]["kind"], "advance_ticket_counter");
+    Ok(())
+}
+
+#[test]
 fn next_reports_structure_style_branch_and_family_waits() -> TestResult<()> {
     compare_groups([
         "idle-structure",
         "idle-style-branch",
         "idle-family-and-board",
     ])
+}
+
+#[test]
+fn next_assigns_stale_structure_after_the_modules_unit_merges_style() -> TestResult<()> {
+    compare_group("modules-style-merge")
+}
+
+#[test]
+fn next_skips_decisions_with_paths_held_by_peer_tickets() -> TestResult<()> {
+    compare_group("decision-peer-reservation-paths")
+}
+
+#[test]
+fn next_assigns_stale_names_after_the_unit_merges_style_and_syncs() -> TestResult<()> {
+    compare_group("names-style-merge-then-sync")
+}
+
+#[test]
+fn next_fault_wait_for_style_and_unit_sync() -> TestResult<()> {
+    compare_group("names-wait-for-style-and-unit-sync")
+}
+
+#[test]
+fn next_fault_require_synced_tip_when_branches_diverge() -> TestResult<()> {
+    compare_group("names-synced-tip-with-diverged-branches")
+}
+
+#[test]
+fn next_fault_reissue_after_crate_inputs_change_at_the_unit_tip() -> TestResult<()> {
+    compare_group("names-reissue-after-unit-crate-inputs-change")
+}
+
+#[test]
+fn next_fault_reissue_judgment_outside_unit_tip() -> TestResult<()> {
+    compare_group("names-reissue-judgment-outside-unit")
+}
+
+#[test]
+fn next_fault_reissue_judgment_outside_style_tip() -> TestResult<()> {
+    compare_group("names-reissue-judgment-outside-style")
+}
+
+#[test]
+fn next_fault_unreadable_candidate_keeps_checkpoint_wait() -> TestResult<()> {
+    compare_group("unreadable-candidate-checkpoint")
+}
+
+#[test]
+fn next_fault_build_turn_reads_after_a_sync_wait() -> TestResult<()> {
+    compare_group("build-turn-read-after-sync")
+}
+
+#[test]
+fn next_fault_structure_ignores_unsynced_source_changes() -> TestResult<()> {
+    compare_group("blocking-structure-unsynced")
+}
+
+#[test]
+fn next_fault_reserved_structure_refills_once() -> TestResult<()> {
+    compare_group("reserved-structure-refill-once")
+}
+
+#[test]
+fn next_fault_fills_one_rule_across_decisions() -> TestResult<()> {
+    compare_group("same-rule-batch-exclusions")
+}
+
+#[test]
+fn next_fault_queued_proposal_waits_for_unreadable_main() -> TestResult<()> {
+    compare_group("queued-proposal-unreadable-main")
+}
+
+#[test]
+fn next_fault_uncertain_queued_proposal_allows_structure() -> TestResult<()> {
+    compare_group("structure-after-uncertain-queued-proposal")
+}
+
+#[test]
+fn next_waits_for_sync_without_a_stored_style_branch() -> TestResult<()> {
+    compare_group("names-sync-without-style-branch")
 }
 
 #[test]
@@ -638,6 +696,11 @@ fn next_refuses_invalid_rename_plans_during_selection_and_cleanup() -> TestResul
 }
 
 #[test]
+fn next_skips_an_unparsed_rename_when_it_forms_new_work() -> TestResult<()> {
+    compare_group("new-proposal-skips-unparsed-rename")
+}
+
+#[test]
 fn next_selects_a_read_after_a_waiver_releases_rank() -> TestResult<()> {
     compare_group("waiver-releases-rank")
 }
@@ -675,6 +738,26 @@ fn next_checks_the_followed_site_before_taking_a_queued_proposal() -> TestResult
 #[test]
 fn next_keeps_a_queued_proposal_when_another_unit_holds_its_need() -> TestResult<()> {
     compare_group("queued-proposal-blocked-need")
+}
+
+#[test]
+fn next_keeps_a_queued_rename_when_another_unit_holds_its_destination() -> TestResult<()> {
+    let fixture = next_directory("cargo-style-queued-rename-");
+    let root = fixture.path();
+    let [case] = oracle_cases(root, "queued-proposal-blocked-need")?
+        .try_into()
+        .map_err(|_: Vec<NextCase>| "expected one queued proposal")?;
+    // Replace the explicit need with a move to the same path. The peer still holds that path.
+    let ledger = Connection::open(root.join(&case.name).join("ledger.sqlite"))?;
+    assert_eq!(ledger.execute("DELETE FROM blocked_finding_needs", [])?, 1);
+    let changed = ledger.execute(
+        "UPDATE held_findings SET before='module',after='Rename keep.rs to other.rs.',kind='rename'
+         WHERE build_ticket='7'",
+        [],
+    )?;
+    assert_eq!(changed, 1);
+    drop(ledger);
+    compare_case(root, case)
 }
 
 #[test]
@@ -767,16 +850,13 @@ fn next_refuses_a_missing_pushed_branch_point() -> TestResult<()> {
 
 #[test]
 fn next_checks_decision_store_ownership() -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
-        return Ok(());
-    };
-    let fixture = fixture_tempdir("cargo-style-decision-stores-");
+    let fixture = next_directory("cargo-style-decision-stores-");
     let root = fixture.path();
-    for case in oracle_cases(&checkout, root, "decision-stores")? {
+    for case in oracle_cases(root, "decision-stores")? {
         if case.name == "decision-in-former-store" {
             check_document_history_without_temp(root, &root.join(&case.name), &case.unit)?;
         }
-        compare_case(&checkout, root, case)?;
+        compare_case(root, case)?;
     }
     Ok(())
 }
@@ -809,12 +889,12 @@ fn check_document_history_without_temp(
     )?;
     fs::remove_dir_all(directory.join("showrunners/review-folders"))?;
 
-    let fallback = output_with_input(
+    let fallback = start(
         next_command(root, directory, unit, StaffSource::Local)?
             .env("TMPDIR", root.join("missing-temp"))
             .env(STATE_DIRECTORY, root.join("fallback-state")),
-        &[],
-    )?;
+    )?
+    .output_with_input(&[])?;
     assert_eq!(fallback.stderr, registered.stderr);
     assert_eq!(fallback.status, registered.status);
     assert_eq!(fallback.stdout, registered.stdout);
@@ -853,14 +933,11 @@ fn next_resolves_relative_decision_stores_from_the_checkout() -> TestResult<()> 
 
 #[test]
 fn next_resolves_relative_decision_stores_with_git_work_tree() -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
-        return Ok(());
-    };
-    let fixture = fixture_tempdir("cargo-style-decision-work-tree-");
+    let fixture = next_directory("cargo-style-decision-work-tree-");
     let root = fixture.path();
-    for case in oracle_cases(&checkout, root, "relative-decision-store")? {
+    for case in oracle_cases(root, "relative-decision-store")? {
         let work_tree = root.join(&case.name).join("repo");
-        compare_case_with_work_tree(&checkout, root, case, Some(&work_tree))?;
+        compare_case_with_work_tree(root, case, Some(&work_tree))?;
     }
     Ok(())
 }
@@ -868,6 +945,42 @@ fn next_resolves_relative_decision_stores_with_git_work_tree() -> TestResult<()>
 #[test]
 fn next_keeps_legacy_decisions_when_staff_has_a_visitor() -> TestResult<()> {
     compare_group("visitor-staff")
+}
+
+// Keep the connection open until next finishes so SQLite retains the WAL files.
+fn open_wal(directory: &Path) -> TestResult<Connection> {
+    let ledger = Connection::open(directory.join("ledger.sqlite"))?;
+    ledger.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE wal_probe (id INTEGER);")?;
+    assert!(directory.join("ledger.sqlite-wal").is_file());
+    Ok(ledger)
+}
+
+#[test]
+fn next_reads_wal_with_remote_staff() -> TestResult<()> {
+    let fixture = next_directory("cargo-style-remote-wal-");
+    let root = fixture.path();
+    let case = oracle_cases(root, "remote-staff")?
+        .into_iter()
+        .find(|case| case.name == "staff-authority-unreachable")
+        .ok_or("missing remote staff case")?;
+    let _ledger = open_wal(&root.join(&case.name))?;
+    compare_case(root, case)
+}
+
+#[test]
+fn next_reads_wal_with_an_alternate_home() -> TestResult<()> {
+    with_next_fixture("relative-decision-store", |answers| {
+        let home = answers.root.join("another-home");
+        fs::create_dir(&home)?;
+        let _ledger = open_wal(answers.directory)?;
+        let output = answers.next_under(&home, &answers.root.join("fresh-state"))?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    })
 }
 
 #[test]
@@ -904,20 +1017,17 @@ fn next_advances_the_ticket_counter_and_refuses_legacy_ids() -> TestResult<()> {
 }
 
 #[test]
-fn next_returns_a_stored_answer_only_while_its_inputs_hold() -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
-        return Ok(());
-    };
-    let fixture = fixture_tempdir("cargo-style-next-");
+fn next_preserves_the_reply_when_it_removes_the_old_table() -> TestResult<()> {
+    let fixture = next_directory("cargo-style-next-");
     let root = fixture.path();
-    let case = oracle_cases(&checkout, root, "selected")?
+    let case = oracle_cases(root, "selected")?
         .into_iter()
         .find(|case| {
             matches!(case.staff_source, StaffSource::Local)
                 && matches!(case.expected, ExpectedResult::Parity { .. })
         })
         .ok_or("the selected group has no parity case with local staff")?;
-    let answers = StoredAnswers {
+    let answers = NextFixture {
         root,
         directory: &root.join(&case.name),
         unit: &case.unit,
@@ -937,44 +1047,18 @@ fn next_returns_a_stored_answer_only_while_its_inputs_hold() -> TestResult<()> {
         String::from_utf8_lossy(&first.stderr)
     );
     assert_eq!(first.stdout, second.stdout, "two cold requests at once");
-    answers.assert_stored_answer_is_the_reply()?;
-
-    let other = answers.next("another-unit")?;
-    assert_ne!(
-        other.stdout, STORED_MARK_LINE,
-        "another unit read the stored answer"
-    );
-    answers.assert_stored_answer_is_the_reply()?;
-
-    answers.change_staff_field("paused", json!(true))?;
-    let unchanged = answers.next(&case.unit)?;
-    assert_eq!(
-        unchanged.stdout, STORED_MARK_LINE,
-        "the staff pause keeps the stored answer"
-    );
-
-    for change in [
-        AnswerInput::StateFile,
-        AnswerInput::StaffParent,
-        AnswerInput::LedgerRevision,
-        AnswerInput::BranchTip,
-        AnswerInput::DamagedRow,
-        AnswerInput::ObsoleteProgram,
-    ] {
-        answers.change(change)?;
-        let changed = answers.next(&case.unit)?;
-        assert!(
-            changed.status.success(),
-            "{change:?}: {}",
-            String::from_utf8_lossy(&changed.stderr)
-        );
-        let fresh = answers.next_without_store()?;
-        assert_eq!(
-            changed.stdout, fresh.stdout,
-            "{change:?}: the reply after the change"
-        );
-        answers.assert_stored_answer_is_the_reply()?;
-    }
+    let database = answers.database()?;
+    database.execute_batch("CREATE TABLE next_answers (unit TEXT PRIMARY KEY, reply BLOB)")?;
+    let repeated = answers.next(&case.unit)?;
+    assert_eq!(first.status, repeated.status);
+    assert_eq!(first.stdout, repeated.stdout);
+    assert_eq!(first.stderr, repeated.stderr);
+    let remains: bool = database.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='next_answers')",
+        [],
+        |row| row.get(0),
+    )?;
+    assert!(!remains);
     Ok(())
 }
 
@@ -1049,7 +1133,6 @@ fn follow_memo_invalidates_changed_tip_reads() -> TestResult<()> {
         let baseline = answers.memo_tip()?;
         for (change, read) in changes.into_iter().zip(recorded) {
             answers.sync_to(&baseline)?;
-            answers.clear_answer()?;
             let _ = answers.next(answers.unit)?;
             answers.mark_follow_memo()?;
             answers.add_memo_read(read)?;
@@ -1058,7 +1141,6 @@ fn follow_memo_invalidates_changed_tip_reads() -> TestResult<()> {
             answers.check_follow_memo(FollowMemoResult::Replaced)?;
         }
         answers.sync_to(&baseline)?;
-        answers.clear_answer()?;
         let _ = answers.next(answers.unit)?;
         answers.mark_follow_memo()?;
         let manifest = answers.directory.join("repo/Cargo.toml");
@@ -1075,7 +1157,7 @@ fn follow_memo_invalidates_changed_tip_reads() -> TestResult<()> {
     with_follow_memo(check_replayed_rename_reads)
 }
 
-fn check_replayed_rename_reads(answers: &StoredAnswers<'_>) -> TestResult<()> {
+fn check_replayed_rename_reads(answers: &NextFixture<'_>) -> TestResult<()> {
     let path = answers.memo_path()?;
     let dependency = "crates/alpha/src/dependency.rs";
     let tip = answers.commit_after(
@@ -1119,7 +1201,6 @@ fn check_replayed_rename_reads(answers: &StoredAnswers<'_>) -> TestResult<()> {
         [],
     )?;
     assert_eq!(inserted, 1);
-    answers.clear_answer()?;
     let database = answers.database()?;
     database.execute_batch("DELETE FROM follow_memos")?;
     let output = answers.next(answers.unit)?;
@@ -1185,7 +1266,6 @@ fn follow_memo_rejects_unproved_tip_history() -> TestResult<()> {
             (pruned.as_str(), baseline.as_str()),
         ] {
             answers.sync_to(&baseline)?;
-            answers.clear_answer()?;
             let _ = answers.next(answers.unit)?;
             answers.mark_follow_memo()?;
             answers.add_memo_read(json!({"read": "path", "path": path}))?;
@@ -1227,14 +1307,6 @@ fn follow_memo_checks_fixed_inputs() -> TestResult<()> {
             .execute("UPDATE follow_memos SET reads = ?1", [extended.to_string()])?;
         assert_eq!(changed, 1);
         answers.check_follow_memo(FollowMemoResult::Reused)?;
-        let commits: String = answers.database()?.query_row(
-            "SELECT commits FROM next_answers WHERE unit = ?1",
-            [answers.unit],
-            |row| row.get(0),
-        )?;
-        let commits: Value = serde_json::from_str(&commits)?;
-        assert_eq!(commits[&anchor], json!({"Resolved": anchor}));
-
         let (prefix, suffix) = anchor.split_at(2);
         fs::remove_file(repo.join(".git/objects").join(prefix).join(suffix))?;
         answers.check_follow_memo(FollowMemoResult::Replaced)?;
@@ -1252,7 +1324,6 @@ fn follow_memo_checks_fixed_inputs() -> TestResult<()> {
         assert_eq!(changed, 1);
         answers.check_follow_memo(FollowMemoResult::Replaced)?;
         let _ = ledger.execute("UPDATE held_findings SET line = line - 1", [])?;
-        answers.clear_answer()?;
         let _ = answers.next(answers.unit)?;
 
         answers.check_built_and_approval_inputs(&ledger)?;
@@ -1284,11 +1355,6 @@ fn follow_memo_checks_same_tip_ancestry() -> TestResult<()> {
             ),
         )?;
         answers.check_follow_memo(FollowMemoResult::Bypassed)?;
-        assert_eq!(
-            answers.answer_count()?,
-            0,
-            "shallow history stored an answer"
-        );
         assert_eq!(answers.memo_tip()?, tip);
         fs::remove_file(shallow)?;
         answers.check_follow_memo(FollowMemoResult::Reused)
@@ -1311,7 +1377,6 @@ fn follow_memo_rechecks_a_pruned_removal_at_the_same_tip() -> TestResult<()> {
             [&removal],
         )?;
         assert_eq!(inserted, 1);
-        answers.clear_answer()?;
         let filled = answers.next(answers.unit)?;
         assert!(
             filled.status.success(),
@@ -1330,7 +1395,6 @@ fn follow_memo_rechecks_a_pruned_removal_at_the_same_tip() -> TestResult<()> {
         answers.mark_follow_memo()?;
         answers.check_follow_memo(FollowMemoResult::Reused)?;
 
-        answers.assert_stored_answer_is_the_reply()?;
         let (prefix, suffix) = removal.split_at(2);
         fs::remove_file(repo.join(".git/objects").join(prefix).join(suffix))?;
         let warm = answers.next(answers.unit)?;
@@ -1345,9 +1409,7 @@ fn follow_memo_rechecks_a_pruned_removal_at_the_same_tip() -> TestResult<()> {
 
 #[test]
 fn document_history_rechecks_its_inputs() -> TestResult<()> {
-    with_follow_memo(|answers| {
-        let doc = answers.root.join("production.md");
-        let current = fs::read_to_string(&doc)?;
+    with_document_history(|answers| {
         let home = answers.root.join("home");
         let alternate = answers.root.join("another-home");
         let first_target = answers.root.join("first-store");
@@ -1357,6 +1419,49 @@ fn document_history_rechecks_its_inputs() -> TestResult<()> {
         }
         symlink(&first_target, home.join("historic"))?;
         symlink(&second_target, alternate.join("historic"))?;
+        answers.record_former_store()?;
+        let warm = answers.next_under(&alternate, answers.store)?;
+        let fresh_store = tempfile::tempdir_in(answers.root)?;
+        let fresh = answers.next_under(&alternate, fresh_store.path())?;
+        assert_eq!(warm.status, fresh.status);
+        assert_eq!(warm.stdout, fresh.stdout);
+        assert_eq!(warm.stderr, fresh.stderr);
+
+        fs::remove_file(alternate.join("historic"))?;
+        symlink(&first_target, alternate.join("historic"))?;
+        let warm = answers.next_under(&alternate, answers.store)?;
+        let fresh_store = tempfile::tempdir_in(answers.root)?;
+        let fresh = answers.next_under(&alternate, fresh_store.path())?;
+        assert_eq!(warm.status, fresh.status);
+        assert_eq!(warm.stdout, fresh.stdout);
+        assert_eq!(warm.stderr, fresh.stderr);
+
+        Ok(())
+    })
+}
+
+#[test]
+fn document_history_rechecks_shallow_and_ref_inputs() -> TestResult<()> {
+    with_document_history(|answers| {
+        answers.record_former_store()?;
+        let current_tip = git(answers.root, &["rev-parse", "HEAD"])?;
+        let shallow = answers.root.join(".git/shallow");
+        fs::write(&shallow, format!("{current_tip}\n"))?;
+        let warm = answers.next(answers.unit)?;
+        let fresh = answers.next_without_store()?;
+        assert_eq!(warm.status, fresh.status);
+        assert_eq!(warm.stdout, fresh.stdout);
+        assert_eq!(warm.stderr, fresh.stderr);
+        fs::remove_file(shallow)?;
+
+        answers.check_document_history_ref_change(&current_tip)
+    })
+}
+
+impl NextFixture<'_> {
+    fn record_former_store(&self) -> TestResult<()> {
+        let doc = self.root.join("production.md");
+        let current = fs::read_to_string(&doc)?;
         fs::write(
             &doc,
             format!(
@@ -1365,25 +1470,24 @@ fn document_history_rechecks_its_inputs() -> TestResult<()> {
 "
             ),
         )?;
-        let _ = git(answers.root, &["add", "--", "production.md"])?;
+        let _ = git(self.root, &["add", "--", "production.md"])?;
         let _ = git(
-            answers.root,
+            self.root,
             &["commit", "-qm", "Record the former proposal store"],
         )?;
         fs::write(&doc, &current)?;
         let _ = git(
-            answers.root,
+            self.root,
             &["commit", "-qam", "Remove the former store setting"],
         )?;
 
-        answers.clear_answer()?;
-        let initial = answers.next(answers.unit)?;
+        let initial = self.next(self.unit)?;
         assert!(
             initial.status.success(),
             "{}",
             String::from_utf8_lossy(&initial.stderr)
         );
-        let history: String = answers.database()?.query_row(
+        let history: String = self.database()?.query_row(
             "SELECT folders FROM document_histories WHERE document = ?1",
             [&doc.to_string_lossy()],
             |row| row.get(0),
@@ -1392,55 +1496,9 @@ fn document_history_rechecks_its_inputs() -> TestResult<()> {
             serde_json::from_str::<Value>(&history)?,
             json!(["~/historic"])
         );
-        answers.assert_answer_read(&first_target)?;
+        Ok(())
+    }
 
-        answers.clear_answer()?;
-        let warm = answers.next_under(&alternate, answers.store)?;
-        let fresh_store = fixture_tempdir("cargo-style-fresh-history-");
-        let fresh = answers.next_under(&alternate, fresh_store.path())?;
-        assert_eq!(warm.status, fresh.status);
-        assert_eq!(warm.stdout, fresh.stdout);
-        assert_eq!(warm.stderr, fresh.stderr);
-        answers.assert_answer_read(&second_target)?;
-
-        fs::remove_file(alternate.join("historic"))?;
-        symlink(&first_target, alternate.join("historic"))?;
-        answers.clear_answer()?;
-        let warm = answers.next_under(&alternate, answers.store)?;
-        let fresh_store = fixture_tempdir("cargo-style-fresh-history-");
-        let fresh = answers.next_under(&alternate, fresh_store.path())?;
-        assert_eq!(warm.status, fresh.status);
-        assert_eq!(warm.stdout, fresh.stdout);
-        assert_eq!(warm.stderr, fresh.stderr);
-        answers.assert_answer_read(&first_target)?;
-
-        let current_tip = git(answers.root, &["rev-parse", "HEAD"])?;
-        let shallow = answers.root.join(".git/shallow");
-        fs::write(
-            &shallow,
-            format!(
-                "{current_tip}
-"
-            ),
-        )?;
-        answers.clear_answer()?;
-        let warm = answers.next(answers.unit)?;
-        let fresh = answers.next_without_store()?;
-        assert_eq!(warm.status, fresh.status);
-        assert_eq!(warm.stdout, fresh.stdout);
-        assert_eq!(warm.stderr, fresh.stderr);
-        assert_eq!(
-            answers.answer_count()?,
-            0,
-            "shallow document history stored an answer"
-        );
-        fs::remove_file(shallow)?;
-
-        answers.check_document_history_ref_change(&current_tip)
-    })
-}
-
-impl StoredAnswers<'_> {
     fn check_document_history_ref_change(&self, current_tip: &str) -> TestResult<()> {
         let next_tip = git(
             self.root,
@@ -1495,7 +1553,6 @@ exec git "$@"
         fs::set_permissions(&git_script, fs::Permissions::from_mode(0o700))?;
         let path = env::var_os("PATH").ok_or("PATH is unset")?;
         let search_path = env::join_paths(std::iter::once(bin).chain(env::split_paths(&path)))?;
-        self.clear_answer()?;
         let mut command = next_command(self.root, self.directory, self.unit, StaffSource::Local)?;
         Ok(start(
             command
@@ -1512,12 +1569,16 @@ exec git "$@"
 
 #[test]
 fn document_history_reads_the_pinned_commits_during_a_ref_race() -> TestResult<()> {
-    with_follow_memo(|answers| {
+    with_document_history(|answers| {
         let head = answers.commit_document_baseline()?;
         let other = answers.commit_document_path("intervening-store")?;
         let _ = git(answers.root, &["reset", "--hard", "-q", &head])?;
-        let fresh_store = fixture_tempdir("cargo-style-fresh-history-");
-        let expected = answers.next_under(&answers.root.join("home"), fresh_store.path())?;
+        let expected = answers.next(answers.unit)?;
+        assert!(
+            expected.status.success(),
+            "{}",
+            String::from_utf8_lossy(&expected.stderr)
+        );
         let raced = answers.read_during_history_ref_change(&other, &head)?;
         assert_eq!(
             fs::read_to_string(answers.root.join("log-race"))?.trim(),
@@ -1534,12 +1595,21 @@ fn document_history_reads_the_pinned_commits_during_a_ref_race() -> TestResult<(
 
 #[test]
 fn document_history_rechecks_patch_inputs() -> TestResult<()> {
-    with_follow_memo(|answers| {
+    check_patch_inputs(".git/info/attributes")
+}
+
+#[test]
+fn document_history_rechecks_global_patch_inputs() -> TestResult<()> {
+    check_patch_inputs("global-attributes")
+}
+
+fn check_patch_inputs(path: &str) -> TestResult<()> {
+    with_document_history(|answers| {
         let head = answers.commit_document_baseline()?;
         let former = answers.commit_document_path("historic-store")?;
         let _ = git(answers.root, &["update-ref", "refs/heads/former", &former])?;
         let _ = git(answers.root, &["reset", "--hard", "-q", &head])?;
-        let info = answers.root.join(".git/info/attributes");
+        let attributes = answers.root.join(path);
         let global = answers.root.join("global-attributes");
         let _ = git(
             answers.root,
@@ -1550,30 +1620,26 @@ fn document_history_rechecks_patch_inputs() -> TestResult<()> {
             ],
         )?;
         let expected = BTreeSet::from(["~/historic-store".to_owned()]);
-        for attributes in [info, global] {
-            fs::create_dir_all(attributes.parent().ok_or("no attributes folder")?)?;
-            answers.clear_answer()?;
-            let output = answers.next(answers.unit)?;
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert_eq!(answers.document_history_paths()?, expected);
-            fs::write(&attributes, "production.md -diff\n")?;
-            let warm = answers.next(answers.unit)?;
-            let fresh = answers.next_without_store()?;
-            assert_eq!(warm.status, fresh.status);
-            assert_eq!(warm.stdout, fresh.stdout);
-            assert_eq!(warm.stderr, fresh.stderr);
-            assert_eq!(answers.document_history_paths()?, BTreeSet::new());
-            fs::remove_file(attributes)?;
-        }
+        fs::create_dir_all(attributes.parent().ok_or("no attributes folder")?)?;
+        let output = answers.next(answers.unit)?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(answers.document_history_paths()?, expected);
+        fs::write(&attributes, "production.md -diff\n")?;
+        let warm = answers.next(answers.unit)?;
+        let fresh = answers.next_without_store()?;
+        assert_eq!(warm.status, fresh.status);
+        assert_eq!(warm.stdout, fresh.stdout);
+        assert_eq!(warm.stderr, fresh.stderr);
+        assert_eq!(answers.document_history_paths()?, BTreeSet::new());
         Ok(())
     })
 }
 
-impl StoredAnswers<'_> {
+impl NextFixture<'_> {
     fn commit_document_baseline(&self) -> TestResult<String> {
         let _ = git(self.root, &["add", "--", "production.md"])?;
         let _ = git(self.root, &["commit", "-qm", "Record the current document"])?;
@@ -1657,24 +1723,42 @@ fn follow_memo_keeps_outside_refusal_evidence() -> TestResult<()> {
     })
 }
 
-fn with_follow_memo(check: impl FnOnce(&StoredAnswers<'_>) -> TestResult<()>) -> TestResult<()> {
+fn with_follow_memo(check: impl FnOnce(&NextFixture<'_>) -> TestResult<()>) -> TestResult<()> {
     with_follow_memo_case("followed-rename-new-build-time", check)
 }
 
 fn with_follow_memo_case(
     group: &str,
-    check: impl FnOnce(&StoredAnswers<'_>) -> TestResult<()>,
+    check: impl FnOnce(&NextFixture<'_>) -> TestResult<()>,
 ) -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
-        return Ok(());
-    };
-    let fixture = fixture_tempdir("cargo-style-follow-memo-");
+    with_next_fixture(group, |answers| {
+        let output = answers.next(answers.unit)?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        answers.mark_follow_memo()?;
+        check(answers)
+    })
+}
+
+fn with_document_history(check: impl FnOnce(&NextFixture<'_>) -> TestResult<()>) -> TestResult<()> {
+    // Exercise production.md through a decision scan without a declaration rename.
+    with_next_fixture("linked-decision-archive", check)
+}
+
+fn with_next_fixture(
+    group: &str,
+    check: impl FnOnce(&NextFixture<'_>) -> TestResult<()>,
+) -> TestResult<()> {
+    let fixture = next_directory("cargo-style-next-");
     let root = fixture.path();
-    let case = oracle_cases(&checkout, root, group)?
+    let case = oracle_cases(root, group)?
         .into_iter()
         .next()
-        .ok_or("no follow fixture")?;
-    let answers = StoredAnswers {
+        .ok_or("no next fixture")?;
+    let answers = NextFixture {
         root,
         directory: &root.join(&case.name),
         unit: &case.unit,
@@ -1684,17 +1768,10 @@ fn with_follow_memo_case(
         "CREATE TABLE IF NOT EXISTS ledger_revision (id INTEGER PRIMARY KEY, revision INTEGER NOT NULL);
          INSERT OR IGNORE INTO ledger_revision VALUES (1, 1);",
     )?;
-    let output = answers.next(answers.unit)?;
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    answers.mark_follow_memo()?;
     check(&answers)
 }
 
-impl StoredAnswers<'_> {
+impl NextFixture<'_> {
     fn check_built_and_approval_inputs(&self, ledger: &Connection) -> TestResult<()> {
         let proposal: String = ledger.query_row(
             "SELECT proposal FROM held_findings WHERE state = 'filed'",
@@ -1740,30 +1817,6 @@ impl StoredAnswers<'_> {
         Ok(start(command.env("HOME", home).env(STATE_DIRECTORY, state))?.output_with_input(&[])?)
     }
 
-    fn answer_count(&self) -> TestResult<i64> {
-        Ok(self
-            .database()?
-            .query_row("SELECT count(*) FROM next_answers", [], |row| row.get(0))?)
-    }
-
-    fn assert_answer_read(&self, path: &Path) -> TestResult<()> {
-        let reads: String = self.database()?.query_row(
-            "SELECT reads FROM next_answers WHERE unit = ?1",
-            [self.unit],
-            |row| row.get(0),
-        )?;
-        assert!(
-            reads.contains(path.to_str().ok_or("path is not UTF-8")?),
-            "{reads}"
-        );
-        Ok(())
-    }
-
-    fn clear_answer(&self) -> TestResult<()> {
-        self.database()?.execute_batch("DELETE FROM next_answers")?;
-        Ok(())
-    }
-
     fn memo_tip(&self) -> TestResult<String> {
         Ok(self
             .database()?
@@ -1806,7 +1859,6 @@ impl StoredAnswers<'_> {
 
     #[track_caller]
     fn check_follow_memo(&self, expected: FollowMemoResult) -> TestResult<()> {
-        self.clear_answer()?;
         let warm = self.next(self.unit)?;
         let fresh = self.next_without_store()?;
         assert_eq!(warm.status, fresh.status);
@@ -1871,29 +1923,14 @@ impl StoredAnswers<'_> {
     }
 }
 
-/// A reply that only a stored answer can give.
-const STORED_MARK: &str = r#"{"stored":"mark"}"#;
-const STORED_MARK_LINE: &[u8] = b"{\"stored\":\"mark\"}\n";
-
-/// One input of a stored answer, changed alone.
-#[derive(Clone, Copy, Debug)]
-enum AnswerInput {
-    StateFile,
-    StaffParent,
-    LedgerRevision,
-    BranchTip,
-    DamagedRow,
-    ObsoleteProgram,
-}
-
-struct StoredAnswers<'a> {
+struct NextFixture<'a> {
     root:      &'a Path,
     directory: &'a Path,
     unit:      &'a str,
     store:     &'a Path,
 }
 
-impl StoredAnswers<'_> {
+impl NextFixture<'_> {
     fn next(&self, unit: &str) -> TestResult<Output> {
         let mut command = next_command(self.root, self.directory, unit, StaffSource::Local)?;
         Ok(start(command.env(STATE_DIRECTORY, self.store))?.output_with_input(&[])?)
@@ -1906,135 +1943,6 @@ impl StoredAnswers<'_> {
     fn database(&self) -> TestResult<Connection> {
         Ok(Connection::open(self.store.join("repo/selection.sqlite"))?)
     }
-
-    /// Replace the stored reply with a mark, and prove that the next request returns the mark.
-    fn assert_stored_answer_is_the_reply(&self) -> TestResult<()> {
-        self.mark_reply()?;
-        let output = self.next(self.unit)?;
-        assert_eq!(
-            output.stdout,
-            STORED_MARK_LINE,
-            "the stored answer: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        Ok(())
-    }
-
-    fn mark_reply(&self) -> TestResult<()> {
-        let marked = self.database()?.execute(
-            "UPDATE next_answers SET reply = CAST(?1 AS BLOB) WHERE unit = ?2",
-            [STORED_MARK, self.unit],
-        )?;
-        assert_eq!(marked, 1, "one stored answer for {}", self.unit);
-        Ok(())
-    }
-
-    fn remove_saved_program_kinds(&self) -> TestResult<()> {
-        let database = self.database()?;
-        let reads: String = database.query_row(
-            "SELECT reads FROM next_answers WHERE unit = ?1",
-            [self.unit],
-            |row| row.get(0),
-        )?;
-        let mut reads: Value = serde_json::from_str(&reads)?;
-        for read in reads["outside"]
-            .as_array_mut()
-            .ok_or("no saved outside reads")?
-        {
-            if read["read"] == "program"
-                && let Some(fields) = read.as_object_mut()
-            {
-                let _ = fields.remove("kind");
-            }
-        }
-        let _ = database.execute(
-            "UPDATE next_answers SET reads = ?1 WHERE unit = ?2",
-            [serde_json::to_string(&reads)?.as_str(), self.unit],
-        )?;
-        Ok(())
-    }
-
-    fn change(&self, input: AnswerInput) -> TestResult<()> {
-        match input {
-            AnswerInput::StateFile => append_line(&self.directory.join("state.json")),
-            AnswerInput::StaffParent => self.change_staff_field("parent", Value::Null),
-            AnswerInput::LedgerRevision => {
-                let _ = Connection::open(self.directory.join("ledger.sqlite"))?
-                    .execute("UPDATE ticket_counter SET value = value WHERE id = 1", [])?;
-                Ok(())
-            },
-            AnswerInput::BranchTip => self.move_a_resolved_ref(),
-            AnswerInput::DamagedRow => {
-                let _ = self
-                    .database()?
-                    .execute("UPDATE next_answers SET reads = 'damaged'", [])?;
-                Ok(())
-            },
-            AnswerInput::ObsoleteProgram => {
-                let _ = self
-                    .database()?
-                    .execute("UPDATE next_answers SET program_version = 'obsolete'", [])?;
-                Ok(())
-            },
-        }
-    }
-
-    fn change_staff_field(&self, field: &str, value: Value) -> TestResult<()> {
-        let path = self.root.join("staff.json");
-        let mut staff: Value = serde_json::from_slice(&fs::read(&path)?)?;
-        let row = staff["rows"]
-            .as_array_mut()
-            .ok_or("no staff rows")?
-            .iter_mut()
-            .find(|row| row["id"] == self.unit)
-            .ok_or("no staff row for the unit")?;
-        assert_ne!(row[field], value, "{field} must change");
-        row[field] = value;
-        Ok(fs::write(path, serde_json::to_vec(&staff)?)?)
-    }
-
-    /// Move one ref that the stored answer resolved to a new commit with the same tree.
-    fn move_a_resolved_ref(&self) -> TestResult<()> {
-        let commits: String = self.database()?.query_row(
-            "SELECT commits FROM next_answers WHERE unit = ?1",
-            [self.unit],
-            |row| row.get(0),
-        )?;
-        let commits: BTreeMap<String, Value> = serde_json::from_str(&commits)?;
-        let repository = self.directory.join("repo");
-        let (reference, commit) = commits
-            .iter()
-            .find_map(|(revision, resolution)| {
-                let commit = resolution.get("Resolved")?.as_str()?;
-                let reference = git(
-                    &repository,
-                    &["rev-parse", "--symbolic-full-name", revision],
-                )
-                .ok()
-                .filter(|reference| reference.starts_with("refs/"))?;
-                Some((reference, commit.to_owned()))
-            })
-            .ok_or("the stored answer resolved no ref")?;
-        let moved = git(
-            &repository,
-            &[
-                "commit-tree",
-                &format!("{commit}^{{tree}}"),
-                "-p",
-                &commit,
-                "-m",
-                "moved",
-            ],
-        )?;
-        let _ = git(&repository, &["update-ref", &reference, &moved])?;
-        Ok(())
-    }
-}
-
-fn append_line(path: &Path) -> TestResult<()> {
-    let mut bytes = fs::read(path)?;
-    bytes.push(b'\n');
-    Ok(fs::write(path, bytes)?)
 }
 
 fn git(repository: &Path, arguments: &[&str]) -> TestResult<String> {
@@ -2062,33 +1970,36 @@ fn compare_groups<const N: usize>(groups: [&str; N]) -> TestResult<()> {
 }
 
 fn compare_group(group: &str) -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
-        return Ok(());
-    };
-    let fixture = fixture_tempdir("cargo-style-next-");
+    let fixture = next_directory("cargo-style-next-");
     let root = fixture.path();
-    for case in oracle_cases(&checkout, root, group)? {
-        compare_case(&checkout, root, case)?;
+    for case in oracle_cases(root, group)? {
+        compare_case(root, case)?;
     }
     Ok(())
 }
 
 /// Build the fixtures of one oracle group under `root` and return its cases.
-fn oracle_cases(checkout: &ParityPython, root: &Path, group: &str) -> TestResult<Vec<NextCase>> {
+fn oracle_cases(root: &Path, group: &str) -> TestResult<Vec<NextCase>> {
     fs::create_dir(root.join("home"))?;
-    let output = output_with_input(
-        oracle_command(checkout, root)?
-            .arg("-")
-            .arg(root)
-            .arg(group),
-        ORACLE,
-    )?;
+    let output = support::restore(root, &format!("next/{group}"))?;
     assert!(
         output.status.success(),
         "Python next oracle ({group}): {}",
         String::from_utf8_lossy(&output.stderr)
     );
     let cases: Vec<NextCase> = serde_json::from_slice(&output.stdout)?;
+    // Prepare remote settings before the read-only check records the case files.
+    for case in &cases {
+        if matches!(
+            case.staff_source,
+            StaffSource::Remote | StaffSource::RemoteNamedHome(_) | StaffSource::RemoteEmptyHome(_)
+        ) {
+            fs::copy(
+                root.join("home/.claude/config/build_folders.conf"),
+                root.join(&case.name).join("config/build_folders.conf"),
+            )?;
+        }
+    }
     assert!(
         !cases.is_empty(),
         "Python returned no next cases for {group}"
@@ -2096,30 +2007,28 @@ fn oracle_cases(checkout: &ParityPython, root: &Path, group: &str) -> TestResult
     Ok(cases)
 }
 
-fn oracle_command(checkout: &ParityPython, root: &Path) -> TestResult<FixtureCommand> {
-    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
-    let helpers = env::join_paths([tests.join("queue"), tests.join("oracle")])?;
-    let mut command = checkout.command();
-    command
-        .env("HOME", root.join("home"))
-        .env("XDG_CACHE_HOME", root.join("python-cache"))
-        .env("XDG_CONFIG_HOME", root.join("xdg-config"))
-        .env("CONF_DIR", root.join("config"))
-        .env("STYLE_HISTORY_NATE_STYLE_DIR", root.join("global-rules"))
-        .env("STYLE_TEST_READER_SOURCE", "python")
-        .env("PYTHONPATH", helpers)
-        .env("PYTHONDONTWRITEBYTECODE", "1")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null");
-    Ok(command)
+fn compare_case(root: &Path, case: NextCase) -> TestResult<()> {
+    compare_case_with_work_tree(root, case, None)
 }
 
-fn compare_case(checkout: &ParityPython, root: &Path, case: NextCase) -> TestResult<()> {
-    compare_case_with_work_tree(checkout, root, case, None)
+// The saved notes omit the waiting family. Read it once from the unit's ordered ranks.
+fn add_waiting_family(directory: &Path, notes: &mut [Value]) -> TestResult<()> {
+    if !notes.iter().any(|note| note["kind"] == "rank_wait") {
+        return Ok(());
+    }
+    let state: Value = serde_json::from_slice(&fs::read(directory.join("state.json"))?)?;
+    let families = state["families"].as_array().ok_or("missing families")?;
+    let family = ["types", "values", "names", "modules"]
+        .into_iter()
+        .find(|name| families.contains(&json!(name)))
+        .ok_or("missing waiting family")?;
+    for note in notes.iter_mut().filter(|note| note["kind"] == "rank_wait") {
+        note["family"] = json!(family);
+    }
+    Ok(())
 }
 
 fn compare_case_with_work_tree(
-    checkout: &ParityPython,
     root: &Path,
     case: NextCase,
     git_work_tree: Option<&Path>,
@@ -2175,6 +2084,10 @@ fn compare_case_with_work_tree(
     assert!(diagnostic.is_empty(), "{name}: {diagnostic}");
     assert_eq!(reply.remove("schema"), Some(json!(1)), "{name}");
     check_decisions_read(&name, &mut reply, decisions_read)?;
+    // The saved selection cases contain only classified rules.
+    if reply.get("status") == Some(&json!("selected")) {
+        assert_eq!(reply.remove("count"), Some(json!(0)), "{name}");
+    }
     let observed = reply
         .remove("observed")
         .ok_or_else(|| format!("{name}: missing observed data"))?;
@@ -2192,23 +2105,19 @@ fn compare_case_with_work_tree(
             before,
             after,
             effects: expected,
-            notes: expected_notes,
+            notes: mut expected_notes,
         } => {
             assert_eq!(Value::Object(reply), outcome, "{name} outcome");
             expected_observed["ledger_revision"] =
                 observed_revision(&directory.join("ledger.sqlite"))?;
             assert_eq!(observed, expected_observed, "{name} observed data");
             assert_eq!(effects, Value::Array(expected), "{name} effects");
+            add_waiting_family(&directory, &mut expected_notes)?;
             assert_eq!(notes, Value::Array(expected_notes), "{name} notes");
             before.assert_decision_files()?;
             let effects = serde_json::from_value::<Vec<Effect>>(effects)?;
-            let decision_replay = DecisionReplay {
-                checkout,
-                root,
-                case: &directory,
-            };
             assert_eq!(
-                before.apply(effects, &decision_replay)?,
+                before.apply(effects, &directory)?,
                 *after,
                 "{name} final state"
             );
@@ -2217,8 +2126,31 @@ fn compare_case_with_work_tree(
             assert_eq!(Value::Object(reply), outcome, "{name} outcome");
             assert_eq!(effects, json!([]), "{name} effects");
         },
+        ExpectedResult::SyncWait { reason_prefix } => {
+            check_sync_wait(&name, &unit, &reply, &effects, &reason_prefix)?;
+        },
         ExpectedResult::Refusal { .. } => return Err("a refusal cannot return a reply".into()),
     }
+    Ok(())
+}
+
+fn check_sync_wait(
+    name: &str,
+    unit: &str,
+    reply: &Map<String, Value>,
+    effects: &Value,
+    reason_prefix: &str,
+) -> TestResult<()> {
+    assert_eq!(reply["status"], "sync_wait", "{name}: {reply:?}");
+    let reason = reply["reason"]
+        .as_str()
+        .ok_or("expected a sync wait reason")?;
+    assert!(reason.starts_with(reason_prefix), "{name}: {reason}");
+    assert_eq!(
+        effects,
+        &json!([{"kind": "wait_for_sync", "unit": unit}]),
+        "{name}"
+    );
     Ok(())
 }
 
@@ -2256,7 +2188,7 @@ fn run_read_only_next(
     if let Some(work_tree) = git_work_tree {
         command.env("GIT_WORK_TREE", work_tree);
     }
-    let output = output_with_input(&mut command, &[])?;
+    let output = next_with_fresh_state(root, &mut command)?;
     let mut after = BTreeMap::new();
     read_entries(directory, &mut after)?;
     assert!(after == before, "{name}: next changed its input files");
@@ -2269,7 +2201,15 @@ fn run_next(
     unit: &str,
     staff_source: StaffSource,
 ) -> TestResult<Output> {
-    output_with_input(&mut next_command(root, directory, unit, staff_source)?, &[])
+    next_with_fresh_state(
+        root,
+        &mut next_command(root, directory, unit, staff_source)?,
+    )
+}
+
+fn next_with_fresh_state(root: &Path, command: &mut FixtureCommand) -> TestResult<Output> {
+    let state = tempfile::tempdir_in(root)?;
+    Ok(start(command.env(STATE_DIRECTORY, state.path()))?.output_with_input(&[])?)
 }
 
 fn next_command(
@@ -2278,10 +2218,29 @@ fn next_command(
     unit: &str,
     staff_source: StaffSource,
 ) -> TestResult<FixtureCommand> {
+    next_command_with_state(
+        root,
+        directory,
+        unit,
+        staff_source,
+        &directory.join("state.json"),
+    )
+}
+
+fn next_command_with_state(
+    root: &Path,
+    directory: &Path,
+    unit: &str,
+    staff_source: StaffSource,
+    state: &Path,
+) -> TestResult<FixtureCommand> {
     let mut command = FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"));
     command
         .current_dir(directory)
+        .env("PATH", search::path()?)
         .env("HOME", root.join("home"))
+        .env("CONF_DIR", root.join("home/.claude/config"))
+        .env("TMPDIR", root.join("temp"))
         .env("XDG_CONFIG_HOME", root.join("xdg-config"))
         .env("SHOWRUNNER_STATE_DIR", directory.join("showrunners"))
         .env("STYLE_HISTORY_NATE_STYLE_DIR", root.join("global-rules"))
@@ -2292,7 +2251,7 @@ fn next_command(
         .arg("--ledger")
         .arg(directory.join("ledger.sqlite"))
         .args(["--unit", unit, "--state"])
-        .arg(directory.join("state.json"));
+        .arg(state);
     configure_staff(&mut command, root, directory, staff_source)?;
     Ok(command)
 }
@@ -2343,7 +2302,7 @@ impl Projection {
         Ok(())
     }
 
-    fn apply(mut self, effects: Vec<Effect>, replay: &DecisionReplay<'_>) -> TestResult<Self> {
+    fn apply(mut self, effects: Vec<Effect>, directory: &Path) -> TestResult<Self> {
         for (index, effect) in effects.into_iter().enumerate() {
             // Match the replay clock in next/oracle.py.
             let updated_at = format!("2100-01-01T00:00:00.{index:06}+00:00");
@@ -2387,10 +2346,9 @@ impl Projection {
                         row.follow(&tip, reading, &updated_at)?;
                     }
                 },
-                Effect::Waive {
-                    finding_ids,
-                    reason,
-                } => self.waive(replay, &finding_ids, &reason, &updated_at)?,
+                Effect::Waive { finding_ids, .. } => {
+                    self.waive(directory, index, &finding_ids, &updated_at)?;
+                },
                 Effect::Close { issue, reason } => {
                     self.decision_commands.push(vec![
                         "close".into(),
@@ -2404,13 +2362,7 @@ impl Projection {
                         .decision_files
                         .get_mut(Path::new(&issue))
                         .ok_or_else(|| format!("missing decision {issue}"))?;
-                    *saved = replay.apply(
-                        &DecisionReplayEffect::Refresh {
-                            issue:  &issue,
-                            parent: &parent,
-                        },
-                        &self.findings,
-                    )?;
+                    *saved = recorded_result(directory, index)?;
                     self.decision_commands.push(vec![
                         "refresh".into(),
                         issue,
@@ -2441,19 +2393,12 @@ impl Projection {
 
     fn waive(
         &mut self,
-        replay: &DecisionReplay<'_>,
+        directory: &Path,
+        index: usize,
         finding_ids: &[String],
-        reason: &str,
         updated_at: &str,
     ) -> TestResult<()> {
-        self.judgments = replay.apply(
-            &DecisionReplayEffect::Waive {
-                finding_ids,
-                reason,
-                updated_at,
-            },
-            &self.findings,
-        )?;
+        self.judgments = recorded_result(directory, index)?;
         for id in finding_ids {
             let row = self.finding(id)?;
             row.state = "waived".into();
@@ -2517,31 +2462,14 @@ impl Projection {
     }
 }
 
-impl DecisionReplay<'_> {
-    fn apply<T: DeserializeOwned>(
-        &self,
-        effect: &DecisionReplayEffect<'_>,
-        findings: &BTreeMap<String, FindingRow>,
-    ) -> TestResult<T> {
-        let output = output_with_input(
-            oracle_command(self.checkout, self.root)?
-                .arg("-")
-                .arg(self.case)
-                .arg("replay-effect")
-                .arg(serde_json::to_string(&json!({
-                    "effect": effect,
-                    "findings": findings,
-                }))?),
-            ORACLE,
-        )?;
-        assert!(
-            output.status.success(),
-            "Python decision replay in {}: {}",
-            self.case.display(),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        Ok(serde_json::from_slice(&output.stdout)?)
-    }
+// The test compares the full ordered effect list before it uses these Python results.
+fn recorded_result<T: DeserializeOwned>(directory: &Path, index: usize) -> TestResult<T> {
+    let mut results: BTreeMap<usize, Value> =
+        serde_json::from_slice(&fs::read(directory.join("replay.json"))?)?;
+    let value = results
+        .remove(&index)
+        .ok_or_else(|| format!("missing result for effect {index}"))?;
+    Ok(serde_json::from_value(value)?)
 }
 
 impl FindingRow {

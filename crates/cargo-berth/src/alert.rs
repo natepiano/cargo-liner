@@ -168,7 +168,7 @@ impl Display for Alert {
                 waiting_reservations,
             } => write!(
                 formatter,
-                "Target {} has no registered worktree cover; reservations {} remain outstanding.",
+                "Target {} has no registered worktree cover; reservations {} remain outstanding. Register a worktree for the target. Run `cargo-berth board --json` to verify coverage.",
                 target.short_name(),
                 waiting_reservations
                     .iter()
@@ -250,6 +250,16 @@ enum AlertConcern {
     NoLiveHolder,
 }
 
+/// How one response states an outstanding incursion to its reader.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum IncursionStatement {
+    /// The reader must resolve the incident before it changes more files.
+    Stop,
+    /// No readable worktree holds the straying reservation, so any reader can answer the
+    /// incident, but its own work continues.
+    OwnerlessNotice,
+}
+
 /// Which alerts one response delivers, decided by the [`EngineAnswerOccasion`] it answers on.
 ///
 /// A verb run by hand answers for the whole repository, so it delivers every alert. A harness
@@ -295,6 +305,27 @@ impl AlertRouting {
                 self.concern(reservation_ids),
                 AlertConcern::InvokingWorktree | AlertConcern::NoLiveHolder
             ),
+        }
+    }
+
+    /// How this response states an incident of this straying reservation, or `None` when the
+    /// live worktree that holds the reservation states it instead.
+    pub(crate) fn incursion_statement(
+        &self,
+        straying_reservation_id: ReservationId,
+    ) -> Option<IncursionStatement> {
+        match (self.occasion, self.concern(&[straying_reservation_id])) {
+            (EngineAnswerOccasion::DirectInvocation, _) | (_, AlertConcern::InvokingWorktree) => {
+                Some(IncursionStatement::Stop)
+            },
+            (EngineAnswerOccasion::OpeningSession, AlertConcern::NoLiveHolder) => {
+                Some(IncursionStatement::OwnerlessNotice)
+            },
+            (
+                EngineAnswerOccasion::CompletedBashCall,
+                AlertConcern::LiveHolderElsewhere | AlertConcern::NoLiveHolder,
+            )
+            | (EngineAnswerOccasion::OpeningSession, AlertConcern::LiveHolderElsewhere) => None,
         }
     }
 
@@ -881,6 +912,7 @@ mod tests {
     use super::AlertHolder;
     use super::AlertRouting;
     use super::BranchRefStatus;
+    use super::IncursionStatement;
     use super::LostEvidenceRecovery;
     use super::LostEvidenceRecoveryCommand;
     use super::LostEvidenceRetirementCommand;
@@ -1270,6 +1302,36 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn an_opening_session_states_each_incursion_by_its_owner() {
+        let reservations = RoutedReservations::new();
+        let routing = reservations.routing(EngineAnswerOccasion::OpeningSession);
+        assert_eq!(
+            routing.incursion_statement(reservations.held_here),
+            Some(IncursionStatement::Stop)
+        );
+        assert_eq!(
+            routing.incursion_statement(reservations.held_elsewhere),
+            None
+        );
+        for ownerless in reservations
+            .held_by_absent
+            .iter()
+            .copied()
+            .chain([ReservationId::new()])
+        {
+            assert_eq!(
+                routing.incursion_statement(ownerless),
+                Some(IncursionStatement::OwnerlessNotice)
+            );
+        }
+        let by_hand = reservations.routing(EngineAnswerOccasion::DirectInvocation);
+        assert_eq!(
+            by_hand.incursion_statement(reservations.held_elsewhere),
+            Some(IncursionStatement::Stop)
+        );
     }
 
     #[test]

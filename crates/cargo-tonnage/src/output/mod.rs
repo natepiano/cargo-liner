@@ -10,6 +10,8 @@ pub(crate) use self::drive_report::DriveReport;
 pub(crate) use self::drive_report::DriveState;
 pub(crate) use self::drive_report::ReportUpdate;
 pub(crate) use self::drive_report::WalkHistory;
+#[cfg(test)]
+pub(crate) use self::folder_sizes::FolderSampleLookup;
 pub(crate) use self::folder_sizes::FolderSizes;
 pub(crate) use self::folder_sizes::IndexFolder;
 pub(crate) use self::folder_sizes::IndexProgress;

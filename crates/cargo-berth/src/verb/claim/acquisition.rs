@@ -2,6 +2,7 @@
 
 use std::convert::Infallible;
 use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use schemars::JsonSchema;
@@ -32,6 +33,7 @@ use crate::answer::AuthorizedOverlapSet;
 use crate::answer::ClaimSequenceBinding;
 use crate::answer::ConflictAuthorization;
 use crate::answer::ContradictedOrdering;
+use crate::answer::OrderingReplacement;
 use crate::answer::OverlapApprover;
 use crate::answer::OverlapAuthorizationRequest;
 use crate::answer::PermissiveOverlapAuthorizationRequest;
@@ -65,6 +67,7 @@ use crate::ledger::JournalRelease;
 use crate::ledger::Ledger;
 use crate::ledger::LedgerCommittedActionError;
 use crate::ledger::LedgerCommittedActionOutcome;
+use crate::ledger::LedgerError;
 use crate::ledger::LedgerTransactionOutcome;
 use crate::ledger::ProtectedPhaseStartHead;
 use crate::ledger::RefusedVerb;
@@ -110,6 +113,8 @@ use crate::scope::PathCase;
 use crate::session;
 use crate::session::FirstTouchSessionReservationMapping;
 use crate::session::HarnessSessionIdentity;
+use crate::session::PreparedSessionMappingPublication;
+use crate::session::PreparedSessionSelection;
 use crate::session::SessionIdentityMappingPublication;
 use crate::session::SessionReservationIdentity;
 use crate::verb::refusal;
@@ -163,7 +168,7 @@ pub(crate) fn execute(
     let invocation_directory = match session::command_directory() {
         Ok(invocation_directory) => invocation_directory,
         Err(error) => {
-            return OutputEnvelope::ledger_unreadable(CommandVerb::Claim, &error.to_string());
+            return OutputEnvelope::ledger_unreadable(CommandVerb::Claim, &error);
         },
     };
     let reconciliation_report =
@@ -197,6 +202,8 @@ pub(crate) fn execute(
         acquire(claim_request, recovery_command_line, &mut capacity_recovery),
         reservation_selection,
         &answer_recovery,
+        recovery_command_line,
+        &invocation_directory,
     ));
     capacity_recovery.into_output(output)
 }
@@ -206,6 +213,8 @@ fn claim_acquisition_output(
     outcome: Result<Enrollment<ClaimExecution>, ClaimError>,
     reservation_selection: ClaimReservationSelection,
     answer_recovery: &ClaimRecoveryCommand,
+    recovery_command_line: &RecoveryCommandLine,
+    directory: &Path,
 ) -> OutputEnvelope {
     match outcome {
         Ok(Enrollment::Enrolled(ClaimExecution::Selected {
@@ -252,40 +261,45 @@ fn claim_acquisition_output(
             )
         },
         Ok(Enrollment::Enrolled(ClaimExecution::AnsweredWithoutOverlap(blockers))) => {
-            OutputEnvelope::invalid_input(
+            OutputEnvelope::invalid_with_recovery(
                 CommandVerb::Claim,
                 &format!(
-                    "No foreign reservation overlaps the requested paths, so the overlap answer naming {} has nothing to authorize. Claim the same paths again with no overlap answer.",
-                    named_reservations(&blockers)
+                    "No foreign reservation overlaps the requested paths, so the overlap answer naming {} has nothing to authorize. Run `{}` without the overlap answer.",
+                    named_reservations(&blockers),
+                    answer_recovery.leading_arguments().join(" ")
                 ),
             )
         },
         Ok(Enrollment::Enrolled(ClaimExecution::ContradictsLiveOrdering(contradicted))) => {
-            OutputEnvelope::claim_contradicts_live_ordering(contradicted)
+            OutputEnvelope::claim_contradicts_live_ordering(
+                contradicted,
+                &recovery_command_line.claim_with_replacement(OrderingReplacement::Replace),
+            )
         },
         Ok(Enrollment::Enrolled(ClaimExecution::OrderingCycle(cycle))) => {
             OutputEnvelope::ordering_cycle_refused(CommandVerb::Claim, &cycle)
         },
         Ok(Enrollment::Enrolled(ClaimExecution::NothingToReplace(blockers))) => {
-            OutputEnvelope::invalid_input(
+            OutputEnvelope::invalid_with_recovery(
                 CommandVerb::Claim,
                 &format!(
-                    "--replace found no live ordering edge between {} and {} that points the other way, so it has nothing to replace. Claim the same paths again without --replace.",
+                    "--replace found no live ordering edge between {} and {} that points the other way, so it has nothing to replace. Run `{}` without --replace.",
                     named_reservations(&blockers),
                     match reservation_selection {
                         ClaimReservationSelection::NewReservation =>
                             "an earlier reservation of this run in this worktree".to_owned(),
                         ClaimReservationSelection::Existing(id) =>
                             format!("selected reservation {id}"),
-                    }
+                    },
+                    recovery_command_line.claim_with_replacement(OrderingReplacement::Keep)
                 ),
             )
         },
         Ok(Enrollment::Enrolled(ClaimExecution::ReservationLimitReached(maximum))) => {
-            OutputEnvelope::reservation_limit_reached(maximum)
+            OutputEnvelope::reservation_limit_reached(maximum, directory)
         },
         Ok(Enrollment::Enrolled(ClaimExecution::OrderingEdgeLimitReached(maximum))) => {
-            OutputEnvelope::claim_ordering_edge_limit_reached(maximum)
+            OutputEnvelope::claim_ordering_edge_limit_reached(maximum, directory)
         },
         Ok(Enrollment::Unconfigured {
             expected_configuration_path,
@@ -374,7 +388,7 @@ pub(crate) struct ReservationAcquisition {
     /// The target retained by the acquired reservation.
     target:                                 Box<TargetView>,
     /// The coordination run that owns the reservation.
-    coordination_run_id:                    CoordinationRunId,
+    pub(crate) coordination_run_id:         CoordinationRunId,
     /// The original phase-start commit retained by the reservation.
     #[schemars(with = "String", length(min = 1))]
     phase_start_head:                       ProtectedPhaseStartHead,
@@ -780,7 +794,7 @@ enum FirstTouchClaimRejection {
     },
     Replay(ReservationReplayError),
     CoordinationIdentity(CoordinationIdentityRejection),
-    InvalidCanonicalWorktreeRoot,
+    InvalidCanonicalWorktreeRoot(PathBuf),
     ReservationLimitReached(u32),
     IneligibleExplicitReservation(ReservationId),
     AmbiguousActiveRunReservations {
@@ -970,7 +984,7 @@ fn audited_claim_rejection_execution(
     requester: ResolvedJournalMutationActor,
     scopes: &ReservationScopeSet,
 ) -> Result<ClaimExecution, ClaimError> {
-    let execution = claim_rejection_execution(rejection, approver)?;
+    let execution = claim_rejection_execution(rejection, worktree_context, approver)?;
     record_refusal(&execution, worktree_context, requester, scopes);
     Ok(execution)
 }
@@ -1043,20 +1057,19 @@ impl FirstTouchRepositoryObservation<'_> {
         else {
             return Ok(None);
         };
+        let required =
+            || ClaimError::FullReconciliationRequired(repository.repository_root().to_owned());
         let [scope] = edit_scopes.as_slice() else {
-            return Err(ClaimError::FullReconciliationRequired);
+            return Err(required());
         };
         if scope.kind != ScopeKind::File {
-            return Err(ClaimError::FullReconciliationRequired);
+            return Err(required());
         }
         let acting_worktree = ledger::resolve_identity(repository.context())?.worktree_id;
         let proof = ledger.with_validated_reservation_facts(|reservations, position| {
             let reservations = reservations.ok()?;
             // Full reconciliation can give an ended holder a new extent.
-            if authorization::count_reaches_limit(
-                reservations.unreleased_count(),
-                maximum_reservations,
-            ) {
+            if reservations.unreleased_limit_reached(maximum_reservations) {
                 return None;
             }
             reconcile::observe_edit_path(
@@ -1069,9 +1082,7 @@ impl FirstTouchRepositoryObservation<'_> {
                 position,
             )
         })?;
-        proof
-            .map(Some)
-            .ok_or(ClaimError::FullReconciliationRequired)
+        proof.map(Some).ok_or_else(required)
     }
 
     fn read_facts(
@@ -1161,7 +1172,7 @@ fn acquire_first_touch_with_reservation_selection(
     let ledger = if let Some(ledger) = check_ledger {
         ledger
     } else {
-        opened_ledger = Ledger::open_from_discovered_worktree(&worktree_context)?;
+        opened_ledger = Ledger::open_without_compaction(&worktree_context)?;
         &opened_ledger
     };
     let path_case = PathCase::read(worktree_context.common_git_directory())?;
@@ -1292,8 +1303,9 @@ fn first_touch_edit_identity(
     let caller = ledger::resolve_identity(worktree)?;
     let selected = if matches!(selection, CheckReservationSelection::EditHook) {
         ledger.with_validated_reservation_facts(|reservations, _| {
-            let reservations =
-                reservations.map_err(|error| ClaimError::ReservationReplay(error.clone()))?;
+            let reservations = reservations.map_err(|error| {
+                ClaimError::ReservationReplay(worktree.journal_path(), error.clone())
+            })?;
             edit_hook_authorization(
                 reservations,
                 caller,
@@ -1301,7 +1313,10 @@ fn first_touch_edit_identity(
                 path_case,
                 &worktree.ledger_directory(),
             )
-            .map_err(|candidates| ClaimError::AmbiguousActiveRunReservations { candidates })
+            .map_err(|candidates| ClaimError::AmbiguousActiveRunReservations {
+                repository_root: worktree.repository_root().to_path_buf(),
+                candidates,
+            })
         })??
     } else {
         caller
@@ -1474,6 +1489,22 @@ fn record_first_touch_default_answer(
     })
 }
 
+/// The ledger lock protects the explicit choice until the check publishes it.
+fn publish_explicit_check(
+    worktree: &WorktreeContext,
+    run: CoordinationRunId,
+    id: ReservationId,
+) -> SessionIdentityMappingPublication {
+    let directory = worktree.ledger_directory();
+    match session::PreparedSessionSelection::prepare(&directory, run, id) {
+        PreparedSessionSelection::Current(PreparedSessionMappingPublication::Ready { .. }) => {
+            publish_selected_reservation(worktree, run, id)
+        },
+        PreparedSessionSelection::Current(publication)
+        | PreparedSessionSelection::Change { publication, .. } => publication.publish(&directory),
+    }
+}
+
 fn first_touch_execution_from_outcome(
     outcome: LedgerCommittedActionOutcome<
         FirstTouchClaimRejection,
@@ -1491,12 +1522,24 @@ fn first_touch_execution_from_outcome(
         | LedgerCommittedActionOutcome::AlreadySatisfied {
             output,
             session_mapping_publication,
-        } => Ok(first_touch_acquired_execution(
-            output,
-            coordination_run_id,
-            publish_coordination_run_marker(worktree_context, coordination_run_id),
-            reservation_selection.reported_session_mapping_publication(session_mapping_publication),
-        )),
+        } => {
+            let publication = if let CheckReservationSelection::Explicit(id) = reservation_selection
+            {
+                session_mapping_publication.merge(publish_explicit_check(
+                    worktree_context,
+                    coordination_run_id,
+                    id,
+                ))
+            } else {
+                session_mapping_publication
+            };
+            Ok(first_touch_acquired_execution(
+                output,
+                coordination_run_id,
+                publish_coordination_run_marker(worktree_context, coordination_run_id),
+                reservation_selection.reported_session_mapping_publication(publication),
+            ))
+        },
         LedgerCommittedActionOutcome::Rejected(FirstTouchClaimRejection::AlreadyHeld {
             acquisition: output,
             session_mapping,
@@ -1531,19 +1574,24 @@ fn first_touch_execution_from_outcome(
         ) => Err(ClaimError::IneligibleExplicitReservation(reservation_id)),
         LedgerCommittedActionOutcome::Rejected(
             FirstTouchClaimRejection::AmbiguousActiveRunReservations { candidates },
-        ) => Err(ClaimError::AmbiguousActiveRunReservations { candidates }),
+        ) => Err(ClaimError::AmbiguousActiveRunReservations {
+            repository_root: worktree_context.repository_root().to_path_buf(),
+            candidates,
+        }),
         LedgerCommittedActionOutcome::Rejected(
             FirstTouchClaimRejection::FullReconciliationRequired,
-        ) => Err(ClaimError::FullReconciliationRequired),
-        LedgerCommittedActionOutcome::Rejected(FirstTouchClaimRejection::Replay(error)) => {
-            Err(ClaimError::ReservationReplay(error))
-        },
+        ) => Err(ClaimError::FullReconciliationRequired(
+            worktree_context.repository_root().to_owned(),
+        )),
+        LedgerCommittedActionOutcome::Rejected(FirstTouchClaimRejection::Replay(error)) => Err(
+            ClaimError::ReservationReplay(worktree_context.journal_path(), error),
+        ),
         LedgerCommittedActionOutcome::Rejected(FirstTouchClaimRejection::CoordinationIdentity(
             rejection,
         )) => Err(ClaimError::CoordinationIdentity(rejection)),
         LedgerCommittedActionOutcome::Rejected(
-            FirstTouchClaimRejection::InvalidCanonicalWorktreeRoot,
-        ) => Err(ClaimError::InvalidCanonicalWorktreeRoot),
+            FirstTouchClaimRejection::InvalidCanonicalWorktreeRoot(path),
+        ) => Err(ClaimError::InvalidCanonicalWorktreeRoot(path)),
         LedgerCommittedActionOutcome::Rejected(
             FirstTouchClaimRejection::ReservationLimitReached(maximum),
         ) => Ok(FirstTouchClaimExecution::ReservationLimitReached(maximum)),
@@ -1694,6 +1742,7 @@ fn claim_execution_from_outcome(
 
 fn claim_rejection_execution(
     rejection: ClaimRejection,
+    worktree_context: &WorktreeContext,
     approver: Option<OverlapApprover>,
 ) -> Result<ClaimExecution, ClaimError> {
     match rejection {
@@ -1718,13 +1767,19 @@ fn claim_rejection_execution(
         ClaimRejection::NothingToReplace(blockers) => {
             Ok(ClaimExecution::NothingToReplace(blockers))
         },
-        ClaimRejection::Replay(error) => Err(ClaimError::ReservationReplay(error)),
-        ClaimRejection::EdgeReplay(error) => Err(ClaimError::EdgeReplay(error)),
+        ClaimRejection::Replay(error) => Err(ClaimError::ReservationReplay(
+            worktree_context.journal_path(),
+            error,
+        )),
+        ClaimRejection::EdgeReplay(error) => Err(ClaimError::Ledger(LedgerError::OrderingReplay(
+            worktree_context.journal_path(),
+            error,
+        ))),
         ClaimRejection::CoordinationIdentity(rejection) => {
             Err(ClaimError::CoordinationIdentity(rejection))
         },
-        ClaimRejection::InvalidCanonicalWorktreeRoot => {
-            Err(ClaimError::InvalidCanonicalWorktreeRoot)
+        ClaimRejection::InvalidCanonicalWorktreeRoot(path) => {
+            Err(ClaimError::InvalidCanonicalWorktreeRoot(path))
         },
         ClaimRejection::ReservationLimitReached(maximum) => {
             Ok(ClaimExecution::ReservationLimitReached(maximum))
@@ -1802,7 +1857,7 @@ fn validate_claim_transaction(
             Some(*request)
         },
     };
-    if authorization::count_reaches_limit(reservations.nonterminal_count(), maximum_reservations) {
+    if reservations.reservation_limit_reached(maximum_reservations, 0) {
         return TransactionValidation::Reject(ClaimRejection::ReservationLimitReached(
             maximum_reservations,
         ));
@@ -1814,10 +1869,15 @@ fn validate_claim_transaction(
         },
     };
     match permissive_request {
-        None if conflicts.is_empty() => TransactionValidation::Append(Box::new(
-            prepared_claim.into_operation(ConflictAuthorization::NoConflict),
-        )),
-        None => TransactionValidation::Reject(ClaimRejection::Conflict(conflicts)),
+        None => {
+            match plain_claim_authorization(&reservations, conflicts, answering_worktree, path_case)
+            {
+                Ok(authorization) => TransactionValidation::Append(Box::new(
+                    prepared_claim.into_operation(authorization),
+                )),
+                Err(rejection) => TransactionValidation::Reject(rejection),
+            }
+        },
         Some(request) => {
             let ordering_context = OrderingContext {
                 ordering_graph,
@@ -1834,6 +1894,26 @@ fn validate_claim_transaction(
             )
         },
     }
+}
+
+/// Authorize a claim that gives no answer.
+///
+/// The refusal names each holder, also one that a recorded answer covers, because an answer to the
+/// refusal must name exactly the holders of the overlaps.
+fn plain_claim_authorization(
+    reservations: &RetainedReservationSet,
+    conflicts: Vec<ReservationConflict>,
+    answering_worktree: AnsweringWorktree,
+    path_case: PathCase,
+) -> Result<ConflictAuthorization, ClaimRejection> {
+    reservations
+        .authorization_from_recorded_answers(
+            conflicts,
+            answering_worktree.coordination_run_id,
+            answering_worktree.worktree_id,
+            path_case,
+        )
+        .map_err(ClaimRejection::Conflict)
 }
 
 /// Complete scope inspected by one locked claim decision, before containment narrows it.
@@ -2126,10 +2206,7 @@ fn acquire_first_touch_phase(
             conflicts,
             already_held,
         } => {
-            if authorization::count_reaches_limit(
-                reservations.nonterminal_count(),
-                maximum_reservations,
-            ) {
+            if reservations.reservation_limit_reached(maximum_reservations, 0) {
                 CommittedActionValidation::Reject(
                     FirstTouchClaimRejection::ReservationLimitReached(maximum_reservations),
                 )
@@ -2359,12 +2436,7 @@ fn acquire_checkpoint_gap_holds(
             session_mapping: AlreadyHeldSessionMapping::PreserveUnmappedSession,
         });
     };
-    if authorization::count_reaches_limit(
-        reservations
-            .nonterminal_count()
-            .saturating_add(operations.len()),
-        maximum_reservations,
-    ) {
+    if reservations.reservation_limit_reached(maximum_reservations, operations.len()) {
         return CommittedActionValidation::Reject(
             FirstTouchClaimRejection::ReservationLimitReached(maximum_reservations),
         );
@@ -2624,21 +2696,12 @@ fn append_unheld_first_touch_scopes(
             context.path_case,
         ) {
             FirstTouchProtectedScopeOwnership::AlreadyHeld(holder) => {
-                // The edit refusal's recovery identity joins the holder, so the next edit adopts
-                // it. Another fresh phase identity stays unmapped until it opens its own phase.
-                let session_mapping = if session::runs_under_worktree_recovery_session(
-                    &context.worktree_id.to_string(),
-                ) {
-                    AlreadyHeldSessionMapping::PublishSelectedReservation
-                } else {
-                    AlreadyHeldSessionMapping::PreserveUnmappedSession
-                };
                 return already_held_first_touch(
                     holder,
                     repository_trunk,
                     protected_scopes,
                     conflicts,
-                    session_mapping,
+                    AlreadyHeldSessionMapping::PreserveUnmappedSession,
                 );
             },
             FirstTouchProtectedScopeOwnership::Residual(scopes) => scopes,
@@ -2816,7 +2879,7 @@ fn widen_first_touch_reservation(
 }
 
 /// Whether `reservation` declares every scope of `scopes`.
-pub(in crate::verb) fn declares_scopes(
+fn declares_scopes(
     reservation: &Reservation,
     scopes: &ReservationScopeSet,
     path_case: PathCase,
@@ -3018,8 +3081,8 @@ fn validate_first_touch_run(
         Err(ClaimRunValidationError::CoordinationIdentity(rejection)) => {
             Err(FirstTouchClaimRejection::CoordinationIdentity(rejection))
         },
-        Err(ClaimRunValidationError::InvalidCanonicalWorktreeRoot) => {
-            Err(FirstTouchClaimRejection::InvalidCanonicalWorktreeRoot)
+        Err(ClaimRunValidationError::InvalidCanonicalWorktreeRoot(path)) => {
+            Err(FirstTouchClaimRejection::InvalidCanonicalWorktreeRoot(path))
         },
     }
 }
@@ -3030,7 +3093,7 @@ fn checked_claim_operation(
     operation: JournalOperation,
 ) -> Result<CycleFreeOrderingOperation, ClaimRejection> {
     CycleFreeOrderingOperation::check(state, operation).map_err(|error| match error {
-        OrderingDeclarationError::Cycle(cycle) => ClaimRejection::OrderingCycle(cycle),
+        OrderingDeclarationError::Cycle { cycle, .. } => ClaimRejection::OrderingCycle(cycle),
         OrderingDeclarationError::Replay(error) => ClaimRejection::EdgeReplay(error),
     })
 }
@@ -3270,6 +3333,7 @@ fn consume_named(
         },
         (_, LedgerCommittedActionOutcome::Rejected(rejection)) => claim_rejection_execution(
             rejection,
+            &context.worktree_context,
             config.overlap_approver(context.worktree_context.repository_root()),
         ),
     }
@@ -3355,7 +3419,10 @@ fn validate_named(
     if additions.is_empty()
         && (matches!(
             authorization,
-            NamedAuthorization::Acquire(ConflictAuthorization::NoConflict)
+            NamedAuthorization::Acquire(
+                ConflictAuthorization::NoConflict
+                    | ConflictAuthorization::ExistingAnswersCoverEveryOverlap { .. }
+            )
         ) || ordering_is_already_satisfied(&authorization, state, id, context.path_case))
     {
         let action = acquisition(ReservationAcquisitionKind::AlreadyHeld, scopes);
@@ -3549,6 +3616,23 @@ fn locked_reservations(
             context.worktree_id,
         )
     else {
+        // Report a mapped session refusal before rejecting the named reservation.
+        if let ClaimRunValidation::ResolvedIdentityRequired(identity) = context.run_validation
+            && matches!(
+                identity.edit_authorization(),
+                EditAuthorization::Session { .. }
+            )
+        {
+            context
+                .run_validation
+                .validate(
+                    recorded,
+                    context.repository.context(),
+                    context.worktree_id,
+                    &context.recovery_command_line,
+                )
+                .map_err(ClaimRejection::from)?;
+        }
         return Err(ClaimRejection::IneligibleExplicitReservation(id));
     };
     let target = match selected.target() {
@@ -3691,15 +3775,7 @@ fn authorization(
             )
             .map(NamedAuthorization::Answer)
         },
-        ClaimAnswerPolicy::CallerRequest(OverlapAuthorizationRequest::Absent)
-        | ClaimAnswerPolicy::RepositoryDefault(_)
-            if conflicts.is_empty() =>
-        {
-            Ok(NamedAuthorization::Acquire(
-                ConflictAuthorization::NoConflict,
-            ))
-        },
-        ClaimAnswerPolicy::RepositoryDefault(default_answer) => {
+        ClaimAnswerPolicy::RepositoryDefault(default_answer) if !conflicts.is_empty() => {
             authorization::bind_answer_authorizations(
                 AnswerKind::Override,
                 authorization::default_answer_request(*default_answer, &conflicts),
@@ -3707,8 +3783,13 @@ fn authorization(
             )
             .map(NamedAuthorization::Answer)
         },
-        ClaimAnswerPolicy::CallerRequest(OverlapAuthorizationRequest::Absent) => {
-            Err(ClaimRejection::Conflict(conflicts))
-        },
+        ClaimAnswerPolicy::CallerRequest(OverlapAuthorizationRequest::Absent)
+        | ClaimAnswerPolicy::RepositoryDefault(_) => plain_claim_authorization(
+            reservations,
+            conflicts,
+            answering_worktree,
+            context.path_case,
+        )
+        .map(NamedAuthorization::Acquire),
     }
 }

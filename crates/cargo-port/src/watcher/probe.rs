@@ -27,6 +27,22 @@ use crate::scan::ProjectDiscoveryOutcome;
 use crate::scan::ProjectGitLayout;
 use crate::scan::SourceMeasurements;
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ProjectDirectorySearch {
+    Candidate(AbsolutePath),
+    NoDiscoveryCandidate,
+}
+
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Pass the discovered RootItem to the watcher without allocating a box"
+)]
+pub(super) enum ProjectProbeOutcome {
+    Discovered(RootItem),
+    RustDiscoveryUnavailable,
+    IneligibleDirectory,
+}
+
 pub(super) fn spawn_project_refresh(
     background_tx: Sender<BackgroundMsg>,
     project_root: AbsolutePath,
@@ -72,10 +88,11 @@ pub(super) enum FolderProbeOutcome {
 /// without launching enrichment or delayed refresh work.
 #[cfg(test)]
 pub(super) fn probe_folder(dir: &AbsolutePath, non_rust: NonRustInclusion) -> FolderProbeOutcome {
-    probe_project(dir, non_rust).map_or_else(
-        || FolderProbeOutcome::NotProject(dir.clone()),
-        |item| project_probe_outcome(&item),
-    )
+    match probe_project(dir, non_rust) {
+        ProjectProbeOutcome::Discovered(item) => project_probe_outcome(&item),
+        ProjectProbeOutcome::RustDiscoveryUnavailable
+        | ProjectProbeOutcome::IneligibleDirectory => FolderProbeOutcome::NotProject(dir.clone()),
+    }
 }
 
 fn project_probe_outcome(item: &RootItem) -> FolderProbeOutcome {
@@ -145,7 +162,7 @@ pub(super) fn probe_new_projects(
         if discovered.contains(&dir) {
             continue;
         }
-        if let Some(item) = probe_project(&dir, non_rust) {
+        if let ProjectProbeOutcome::Discovered(item) = probe_project(&dir, non_rust) {
             discovered.insert(dir.clone());
             let abs_path = AbsolutePath::from(item.path().to_path_buf());
             outcomes.push(project_probe_outcome(&item));
@@ -203,7 +220,7 @@ pub(super) fn project_level_dir(
     event_path: &Path,
     watch_roots: &[AbsolutePath],
     project_parents: &HashSet<AbsolutePath>,
-) -> Option<AbsolutePath> {
+) -> ProjectDirectorySearch {
     if let Some(root) = watch_roots.iter().find(|root| {
         event_path == root.as_path()
             || event_path.parent() == Some(root.as_path())
@@ -211,12 +228,14 @@ pub(super) fn project_level_dir(
                     .file_name()
                     .is_some_and(|name| name == CARGO_TOML || name == GIT_DIR)
     }) {
-        return Some(root.clone());
+        return ProjectDirectorySearch::Candidate(root.clone());
     }
     let mut path = event_path.to_path_buf();
     let mut marker_candidate: Option<AbsolutePath> = None;
     loop {
-        let parent = path.parent()?;
+        let Some(parent) = path.parent() else {
+            return ProjectDirectorySearch::NoDiscoveryCandidate;
+        };
         if path.join(CARGO_TOML).exists() || path.join(GIT_DIR).exists() {
             marker_candidate = Some(AbsolutePath::from(path.clone()));
         }
@@ -224,10 +243,12 @@ pub(super) fn project_level_dir(
             // Return the outermost `marker_candidate` beneath the known project-parent boundary,
             // falling back to `path`; choosing an outer marker avoids discovering workspace members
             // as standalone projects while a new workspace worktree emits nested file events.
-            return Some(marker_candidate.unwrap_or_else(|| AbsolutePath::from(path)));
+            return ProjectDirectorySearch::Candidate(
+                marker_candidate.unwrap_or_else(|| AbsolutePath::from(path)),
+            );
         }
         if !watch_roots.iter().any(|r| path.starts_with(r.as_path())) {
-            return None;
+            return ProjectDirectorySearch::NoDiscoveryCandidate;
         }
         path = parent.to_path_buf();
     }
@@ -235,16 +256,16 @@ pub(super) fn project_level_dir(
 
 /// Check if a directory is a project (has `Cargo.toml`, or `.git` when
 /// `include_non_rust` is enabled).
-pub(super) fn probe_project(dir: &Path, non_rust: NonRustInclusion) -> Option<RootItem> {
+pub(super) fn probe_project(dir: &Path, non_rust: NonRustInclusion) -> ProjectProbeOutcome {
     let cargo_toml = dir.join(CARGO_TOML);
     if cargo_toml.exists() {
         return match scan::discover_project_item(dir) {
-            ProjectDiscoveryOutcome::Discovered(item) => Some(item),
-            ProjectDiscoveryOutcome::Unavailable => None,
+            ProjectDiscoveryOutcome::Discovered(item) => ProjectProbeOutcome::Discovered(item),
+            ProjectDiscoveryOutcome::Unavailable => ProjectProbeOutcome::RustDiscoveryUnavailable,
         };
     }
     if non_rust == NonRustInclusion::Include && dir.join(GIT_DIR).is_dir() {
-        return Some(NonRust(project::from_git_dir(dir)));
+        return ProjectProbeOutcome::Discovered(NonRust(project::from_git_dir(dir)));
     }
-    None
+    ProjectProbeOutcome::IneligibleDirectory
 }

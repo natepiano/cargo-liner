@@ -13,6 +13,7 @@ use crate::finding_source::FindingSource;
 use crate::finding_source::FindingSourceFailure;
 use crate::git_objects;
 use crate::outside_reads;
+use crate::tip_reads;
 
 #[derive(Default)]
 pub(super) enum WorktreeEnd {
@@ -53,7 +54,7 @@ impl WorktreeEnd {
         if finding_source::git_text("symbolic-ref", &branch_at_head)?.trim() != branch {
             return Ok(Self::Committed);
         }
-        outside_reads::unrecordable();
+        tip_reads::outside();
         Ok(Self::Snapshot(WorktreeSnapshot::read(
             worktree, head, paths,
         )?))

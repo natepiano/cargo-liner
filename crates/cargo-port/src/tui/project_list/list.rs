@@ -49,8 +49,6 @@ use crate::project::CratesIoReleaseState;
 use crate::project::DiskMeasurement;
 use crate::project::DisplayPath;
 use crate::project::EntryRepository;
-use crate::project::GitHubInfo;
-use crate::project::GitHubMetadata;
 use crate::project::GitRepo;
 use crate::project::GitStatus;
 use crate::project::HeadBranch;
@@ -65,7 +63,6 @@ use crate::project::ProjectFields;
 use crate::project::ProjectInfo;
 use crate::project::ProjectPrData;
 use crate::project::ProjectPrInfo;
-use crate::project::ProjectTestCountScan;
 use crate::project::PullRequestInfoAccess;
 use crate::project::RepoInfo;
 use crate::project::RootItem;
@@ -85,6 +82,7 @@ use crate::tui::app::SelectionPaths;
 use crate::tui::app::SelectionSync;
 use crate::tui::columns::LintColumnStatus;
 use crate::tui::columns::ProjectListWidths;
+use crate::tui::columns::RowLifecycle;
 use crate::tui::dismiss_target::DismissTarget;
 use crate::tui::panes;
 use crate::tui::panes::GitReadHealth;
@@ -1290,9 +1288,27 @@ impl ProjectList {
     }
 
     pub(in crate::tui) fn is_deleted(&self, path: &Path) -> bool {
+        self.row_lifecycle(path) == RowLifecycle::Deleted
+    }
+
+    pub(in crate::tui) fn row_lifecycle(&self, path: &Path) -> RowLifecycle {
         match self.at_path(path) {
-            ProjectPathLookup::Found(project) => project.visibility == Visibility::Deleted,
-            ProjectPathLookup::UnknownPath | ProjectPathLookup::StaleRoute => false,
+            ProjectPathLookup::Found(project) => match project.visibility {
+                Visibility::Deleted => RowLifecycle::Deleted,
+                Visibility::Visible | Visibility::Dismissed => RowLifecycle::Present,
+            },
+            ProjectPathLookup::UnknownPath | ProjectPathLookup::StaleRoute => RowLifecycle::Present,
+        }
+    }
+
+    pub(in crate::tui) fn descendant_row_lifecycle(
+        &self,
+        ancestor_lifecycle: RowLifecycle,
+        path: &Path,
+    ) -> RowLifecycle {
+        match ancestor_lifecycle {
+            RowLifecycle::Deleted => RowLifecycle::Deleted,
+            RowLifecycle::Present => self.row_lifecycle(path),
         }
     }
 
@@ -1896,6 +1912,23 @@ impl ProjectList {
         let rows = self.visible_rows();
         let selected = self.cursor();
         rows.get(selected).copied()
+    }
+
+    pub(in crate::tui) fn editor_path<'a>(&'a self, selected_path: &'a Path) -> &'a Path {
+        let workspace = self.iter().find_map(|item| match &item.root_item {
+            RootItem::Rust(RustProject::Workspace(workspace))
+                if workspace.groups().iter().any(|group| {
+                    group
+                        .members()
+                        .iter()
+                        .any(|member| member.path() == selected_path)
+                }) =>
+            {
+                Some(workspace.path().as_path())
+            },
+            _ => None,
+        });
+        workspace.unwrap_or(selected_path)
     }
 
     pub(in crate::tui) fn selected_project_path(&self) -> Option<&Path> {
@@ -2845,7 +2878,7 @@ impl ProjectList {
         for (path, counts) in entries {
             match self.at_path_mut(path.as_path()) {
                 ProjectPathLookup::Found(project) => {
-                    project.test_counts = ProjectTestCountScan::Counted(counts);
+                    project.test_counts.store(counts);
                 },
                 ProjectPathLookup::UnknownPath | ProjectPathLookup::StaleRoute => {},
             }
@@ -2872,7 +2905,7 @@ impl ProjectList {
         description: Option<String>,
     ) {
         if let Some(repo) = self.ensure_git_repo_for(path) {
-            repo.github_info = GitHubMetadata::Loaded(GitHubInfo { stars, description });
+            repo.github_info.store(stars, description);
         }
     }
 

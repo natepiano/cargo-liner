@@ -28,7 +28,7 @@ use crate::ids::SchemaVersion;
 use crate::ledger::ClaimTarget;
 
 /// The claim fields the ordering graph consumes, or a complete ordering operation.
-#[derive(Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(in crate::ledger) enum CheckpointOrderingRecord {
     Claim {
         event_id:      EventId,
@@ -38,7 +38,21 @@ pub(in crate::ledger) enum CheckpointOrderingRecord {
 }
 
 impl CheckpointOrderingRecord {
-    pub(in crate::ledger) fn replay_record(
+    /// Join the ordering records with their claim IDs. A record without its ID, or an ID without
+    /// its record, returns nothing.
+    pub(in crate::ledger) fn replay_records<'records>(
+        records: &'records [Self],
+        claim_ids: &[ReservationId],
+    ) -> Option<Vec<OrderingReplayRecord<'records>>> {
+        let mut claim_ids = claim_ids.iter().copied();
+        let records = records
+            .iter()
+            .map(|record| record.replay_record(&mut claim_ids))
+            .collect::<Option<Vec<_>>>()?;
+        claim_ids.next().is_none().then_some(records)
+    }
+
+    fn replay_record(
         &self,
         claim_ids: &mut impl Iterator<Item = ReservationId>,
     ) -> Option<OrderingReplayRecord<'_>> {

@@ -12,12 +12,9 @@ pub(crate) use actions::LintsAction;
 pub(crate) use actions::OutputAction;
 pub(crate) use actions::PackageAction;
 pub(crate) use actions::ProjectListAction;
-pub(crate) use actions::SccacheAction;
 pub(crate) use actions::TargetsAction;
 pub(crate) use canonical::canonical_code;
 pub(crate) use canonical::canonical_event_code_and_mods;
-pub(crate) use load::KeymapError;
-pub(crate) use load::KeymapErrorReason;
 #[cfg(test)]
 pub(crate) use load::KeymapPathOverrideGuard;
 pub(crate) use load::keymap_path;
@@ -31,3 +28,5 @@ pub(crate) use load::override_keymap_path_for_test_if_absent;
 pub(crate) use resolved_keymap::ResolvedKeymap;
 pub(crate) use scope_map::ScopeMap;
 pub(crate) use tui_pane::KeyBind;
+pub(crate) use tui_pane::ScopeBindingError as KeymapError;
+pub(crate) use tui_pane::ScopeBindingErrorReason as KeymapErrorReason;

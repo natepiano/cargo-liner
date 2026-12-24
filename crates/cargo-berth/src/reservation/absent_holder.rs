@@ -13,8 +13,10 @@ use super::ScopeChangeEvidence;
 use crate::git;
 use crate::git::GitError;
 use crate::git::Reachability;
+use crate::git::ReferenceLookup;
 use crate::git::RepositorySnapshot;
 use crate::ids::GitObjectId;
+use crate::ledger::ClaimHeadSnapshot;
 use crate::scope::PathCase;
 use crate::worktree::HolderIdentityPresence;
 use crate::worktree::WorktreeHead;
@@ -186,13 +188,8 @@ fn scoped_clean_live_head(
     if git::head_object_id(root)? != head {
         return Err(HolderIntegrationRefusal::CheckpointRequired);
     }
-    let changes = HolderScopeChanges::from_working_tree(&status.porcelain, &head)?;
-    let path_case = PathCase::read(repository.common_directory()).map_err(|error| {
-        GitError::RepositoryReadFailed {
-            activity:   "read Git path case policy",
-            diagnostic: error.to_string(),
-        }
-    })?;
+    let changes = HolderScopeChanges::from_working_tree(&status, &head)?;
+    let path_case = PathCase::read(repository.common_directory()).map_err(GitError::PathCase)?;
     if matches!(
         changes.for_scopes(reservation.scopes(), path_case),
         ScopeChangeEvidence::Changed
@@ -211,6 +208,41 @@ pub(crate) enum RecordedWorkHead<'reservation> {
 }
 
 impl Reservation {
+    /// A surviving branch can contain work after the last holder observation.
+    pub(crate) fn claim_branch_at_target(
+        &self,
+        repository_root: &Path,
+        target: &GitObjectId,
+    ) -> Result<Reachability, GitError> {
+        if let ClaimHeadSnapshot::Branch { full_ref, .. } = self.head_snapshot()
+            && let ReferenceLookup::Present(branch_tip) =
+                git::reference_lookup(repository_root, &full_ref.to_string())?
+        {
+            return git::reachability(repository_root, &branch_tip, target);
+        }
+        Ok(Reachability::Ancestor)
+    }
+
+    /// Give recovery steps when the absent holder lacks a clean recorded HEAD.
+    pub(crate) fn absent_holder_checkpoint_refusal(&self) -> String {
+        let id = self.id();
+        let root = self.worktree_root();
+        let observation = self.merge_extent().last_observed_key().map_or_else(
+            || "Berth has no record of the pending path count.".to_owned(),
+            |key| {
+                let count =
+                    key.working_tree.tracked_paths.len() + key.working_tree.untracked_paths.len();
+                let noun = if count == 1 { "path" } else { "paths" };
+                format!("The last observation recorded {count} pending {noun}.")
+            },
+        );
+        format!(
+            "Cannot checkpoint reservation {id}. No record confirms a clean HEAD for the holder at {root}. {observation} \
+             Recover surviving work with `cargo-berth resolve {id} --recovered` from a replacement worktree. \
+             If the owner confirms the work landed or is not needed, run `cargo-berth resolve {id} --retire-orphan --why <reason>`."
+        )
+    }
+
     /// Read the last successful observation instead of the immutable claim head.
     pub(crate) const fn recorded_work_head(&self) -> RecordedWorkHead<'_> {
         let Some(key) = self.merge_extent().last_observed_key() else {

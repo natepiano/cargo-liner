@@ -5,21 +5,28 @@
 
 //! A director can coordinate parallel phases without combining their reservations.
 
+#[path = "support/reader_compat_hooks.rs"]
+#[expect(dead_code, reason = "This test uses only the Bash helpers.")]
+mod reader_compat_hooks;
+
+use reader_compat_hooks::begin_bash_with;
+
 #[path = "support/parallel_templates.rs"]
 mod parallel_templates;
 
 use std::fs;
-use std::io::Write;
 use std::path::Path;
 use std::process::Output;
-use std::process::Stdio;
 
+use cargo_berth_test_support::AmbientHarnessSession;
 use cargo_berth_test_support::GitDriver;
 use cargo_berth_test_support::OptionalLocks;
+use cargo_berth_test_support::assert_reservation_open;
 use cargo_berth_test_support::assert_success;
 use cargo_berth_test_support::berth_command;
 use cargo_berth_test_support::json;
 use cargo_berth_test_support::reservation_row;
+use cargo_berth_test_support::spawn_hook_verb;
 use parallel_templates::Phase16InitialCoverage;
 use parallel_templates::SiblingPhases;
 use serde_json::Value;
@@ -98,10 +105,19 @@ fn a_director_runs_two_phases_each_with_its_own_reservation() {
         r16
     );
 
+    let payload = begin_bash_with(Path::new(BERTH_EXECUTABLE), root, DIRECTOR_SESSION)
+        .expect("Bash baseline succeeds");
     fs::write(root.join("c.rs"), "// unheld Bash write\n")
         .expect("Bash's unheld file should write");
     let before_hook = journal_events(root);
-    let hook = run_post_tool_use(root);
+    let hook = spawn_hook_verb(
+        Path::new(BERTH_EXECUTABLE),
+        root,
+        "post-tool-use",
+        &serde_json::to_vec(&payload).expect("Bash payload encodes"),
+        &AmbientHarnessSession::Absent,
+    )
+    .expect("Bash post hook finishes");
     assert_success(&hook);
     let after_hook = journal_events(root);
     assert!(
@@ -126,13 +142,13 @@ fn a_director_runs_two_phases_each_with_its_own_reservation() {
 
 fn assert_unclaimed_work_keeps_phase_outstanding(root: &Path, r15: &str, r16: &str) {
     let checkpoint = run_berth_with_session(root, &["release", r15, "--json"], "dir-sid.phase-15");
-    assert_success(&checkpoint);
+    assert_reservation_open(&checkpoint);
     let checkpoint = json(&checkpoint);
     assert_eq!(checkpoint["status"], "outstanding", "{checkpoint}");
     assert_eq!(checkpoint["payload"]["data"]["status"], "checkpointed");
 
     let pending = run_berth_with_session(root, &["release", r15, "--json"], "dir-sid.phase-15");
-    assert_success(&pending);
+    assert_reservation_open(&pending);
     let pending = json(&pending);
     assert_eq!(pending["status"], "outstanding", "{pending}");
     assert_eq!(pending["payload"]["data"]["status"], "outstanding");
@@ -357,7 +373,7 @@ fn checkpointing_each_phase_names_its_dirty_or_unmerged_own_paths() {
         (&second, "dir-sid.phase-2", "b.rs"),
     ] {
         let checkpoint = run_berth_with_session(root, &["release", id, "--json"], session);
-        assert_success(&checkpoint);
+        assert_reservation_open(&checkpoint);
         let checkpoint = json(&checkpoint);
         assert_eq!(checkpoint["status"], "outstanding", "{checkpoint}");
         assert_eq!(checkpoint["payload"]["data"]["status"], "checkpointed");
@@ -369,7 +385,7 @@ fn checkpointing_each_phase_names_its_dirty_or_unmerged_own_paths() {
             checkpoint["message"]
                 .as_str()
                 .expect("checkpoint message")
-                .ends_with(&format!("; pending paths: {path}.")),
+                .ends_with(&format!("; pending paths: {path}. The checkpoint still needs integration. Run `cargo-berth integrate {id}`.")),
             "{checkpoint}"
         );
     }
@@ -446,7 +462,7 @@ fn assert_reconciliation_retains_pending_own_path(commit_pending: bool) {
     let tip = GIT.stdout(unit, ["rev-parse", "HEAD"]);
     let checkpoint =
         run_berth_with_session(unit, &["release", &first, "--json"], "dir-sid.phase-1");
-    assert_success(&checkpoint);
+    assert_reservation_open(&checkpoint);
     fs::write(unit.join("a.rs"), "// later own work\n").expect("pending own work");
     fs::write(unit.join("b.rs"), "// sibling work\n").expect("sibling work");
     if commit_pending {
@@ -491,7 +507,7 @@ fn patch_equivalent_own_paths_settle_without_adopting_unmerged_sibling_work() {
     let trunk = repository.path();
     let unit = unit.as_path();
     let protected_tip = GIT.stdout(unit, ["rev-parse", "HEAD"]);
-    assert_success(&run_berth_with_session(
+    assert_reservation_open(&run_berth_with_session(
         unit,
         &["release", &first, "--json"],
         "dir-sid.phase-1",
@@ -608,14 +624,14 @@ fn parallel_phases_release_in_one_call_after_their_own_work_is_clean_and_merged(
 
     let first_checkpoint =
         run_berth_with_session(unit, &["release", &first, "--json"], "dir-sid.phase-1");
-    assert_success(&first_checkpoint);
+    assert_reservation_open(&first_checkpoint);
     assert_eq!(
         json(&first_checkpoint)["payload"]["data"]["status"],
         "checkpointed"
     );
     let second_checkpoint =
         run_berth_with_session(unit, &["release", &second, "--json"], "dir-sid.phase-2");
-    assert_success(&second_checkpoint);
+    assert_reservation_open(&second_checkpoint);
     let second_checkpoint = json(&second_checkpoint);
     assert_eq!(
         second_checkpoint["status"], "outstanding",
@@ -642,7 +658,7 @@ fn parallel_phases_release_in_one_call_after_their_own_work_is_clean_and_merged(
 
     let second_pending =
         run_berth_with_session(unit, &["release", &second, "--json"], "dir-sid.phase-2");
-    assert_success(&second_pending);
+    assert_reservation_open(&second_pending);
     let second_pending = json(&second_pending);
     assert_eq!(second_pending["status"], "outstanding", "{second_pending}");
     assert_eq!(
@@ -764,7 +780,7 @@ fn a_phase_checkpoint_does_not_adopt_an_outstanding_siblings_committed_paths() {
     } = recorded_history::read(trunk);
     let checkpoint =
         run_berth_with_session(&unit, &["release", &first, "--json"], "dir-sid.phase-1");
-    assert_success(&checkpoint);
+    assert_reservation_open(&checkpoint);
     let checkpoint = json(&checkpoint);
     assert_eq!(
         checkpoint["status"], "outstanding",
@@ -833,7 +849,7 @@ fn a_siblings_checkpoint_keeps_only_its_own_paths() {
     ));
     let checkpoint =
         run_berth_with_session(&unit, &["release", &second, "--json"], "dir-sid.phase-2");
-    assert_success(&checkpoint);
+    assert_reservation_open(&checkpoint);
     let checkpoint = json(&checkpoint);
     assert_eq!(
         checkpoint["payload"]["data"]["status"], "checkpointed",
@@ -947,7 +963,7 @@ fn releasing_one_phase_retires_only_its_session_mapping() {
     );
 
     let released = run_berth_with_session(root, &["release", &r15, "--json"], "dir-sid.phase-15");
-    assert_success(&released);
+    assert_reservation_open(&released);
     let after = session_mappings(root);
     assert!(
         after["identities"].get("dir-sid.phase-15").is_none(),
@@ -1207,7 +1223,7 @@ fn named_claim_inactive_selection_is_mutation_free() {
     let fixture = NamedPhaseOverlap::new();
     let root = fixture.root();
     let ended = open_phase(root, "file:ended.rs", "ended-phase");
-    assert_success(&run_berth_with_session(
+    assert_reservation_open(&run_berth_with_session(
         root,
         &["release", &ended, "--json"],
         "ended-phase",
@@ -1572,6 +1588,291 @@ fn ordinary_claim_still_appends_and_legacy_defer_uses_the_oldest_phase() {
     );
 }
 
+/// The edit hook front end runs a plain claim before it runs the check. A recorded answer binds
+/// the worktree, so the claim must accept it under each session key, as the check does.
+#[test]
+fn a_plain_claim_accepts_the_answer_another_session_recorded_in_the_worktree() {
+    let fixture = NamedPhaseOverlap::with_phase16_holding_overlap();
+    let root = fixture.root();
+    let work_session = "style.2026-12-23.07:11:57";
+    assert_success(&fixture.answer(&fixture.r16, "--override", &[]));
+    let events = journal_events(root);
+    let answer = events.last().expect("the recorded answer");
+    assert_eq!(answer["op"], "answer");
+    assert_eq!(answer["reservation_id"], fixture.r16);
+    assert_eq!(answer["selected_session"], DIRECTOR_SESSION);
+
+    let checked =
+        run_berth_with_session(root, &["check", "file:shared.rs", "--json"], work_session);
+    assert_success(&checked);
+
+    let before = journal_events(root);
+    let head = GIT.stdout(root, ["rev-parse", "HEAD"]);
+    let claimed = run_berth_with_session(
+        root,
+        &["claim", "--head", &head, "file:shared.rs", "--json"],
+        work_session,
+    );
+    let events = journal_events(root);
+    assert!(
+        !events[before.len()..]
+            .iter()
+            .any(|event| event["op"] == "overlap_refused"),
+        "the claim must not refuse an answered path: {}",
+        json(&claimed)
+    );
+    assert_success(&claimed);
+    assert_eq!(json(&claimed)["status"], "claimed");
+    let claim = events[before.len()..]
+        .iter()
+        .find(|event| event["op"] == "claim")
+        .expect("the claim event");
+    assert_eq!(
+        claim["authorization"]["kind"],
+        "existing_answers_cover_every_overlap"
+    );
+}
+
+/// A named claim that gives no answer uses the recorded one: it widens a phase that does not hold
+/// the path, and it adds nothing to the phase that holds it.
+#[test]
+fn a_named_plain_claim_accepts_a_recorded_answer() {
+    let fixture = NamedPhaseOverlap::with_phase16_holding_overlap();
+    let root = fixture.root();
+    assert_success(&fixture.answer(&fixture.r16, "--override", &[]));
+    let claim = |reservation: &str| {
+        let claimed = run_berth_with_session(
+            root,
+            &[
+                "claim",
+                "file:shared.rs",
+                "--reservation",
+                reservation,
+                "--json",
+            ],
+            DIRECTOR_SESSION,
+        );
+        json(&claimed)["status"].clone()
+    };
+
+    let before = journal_events(root);
+    assert_eq!(
+        claim(&fixture.r16),
+        "scope_acquisition_refused",
+        "phase 16 already holds the path"
+    );
+    assert_eq!(journal_events(root), before);
+    assert_eq!(claim(&fixture.r15), "widened");
+}
+
+/// An answer binds the worktree that recorded it, so a claim in a third worktree is refused.
+#[test]
+fn a_plain_claim_refuses_an_answer_of_another_worktree() {
+    let fixture = NamedPhaseOverlap::with_phase16_holding_overlap();
+    let root = fixture.root();
+    assert_success(&fixture.answer(&fixture.r16, "--override", &[]));
+    let third = fixture.worktrees.join("third");
+    let third_path = third.to_str().expect("worktree path");
+    GIT.run_without_hooks(
+        root,
+        ["worktree", "add", "--quiet", "-b", "third", third_path],
+    );
+
+    let refused = run_berth_with_session(
+        &third,
+        &["claim", "file:shared.rs", "--json"],
+        "third-session",
+    );
+    assert_eq!(json(&refused)["status"], "blocked_by_overlap");
+}
+
+/// The holder writes a path of phase 15, and no session answers. A later widening of phase 15 to
+/// a free path must not become the answer.
+#[test]
+fn a_widening_gives_no_answer_for_an_older_overlap() {
+    let fixture = NamedPhaseOverlap::new();
+    let root = fixture.root();
+    fs::write(
+        fixture.worktrees.join("holder").join("a.rs"),
+        "// foreign work on phase 15's path\n",
+    )
+    .expect("holder's work on the path of phase 15");
+    let _ = phase_board(root);
+    let widened = run_berth_with_session(
+        root,
+        &[
+            "check",
+            "file:free.rs",
+            "--reservation",
+            &fixture.r15,
+            "--json",
+        ],
+        DIRECTOR_SESSION,
+    );
+    assert_success(&widened);
+    let events = journal_events(root);
+    assert!(
+        events
+            .iter()
+            .any(|event| event["op"] == "widen" && event["reservation_id"] == fixture.r15),
+        "the free path should widen phase 15: {}",
+        json(&widened)
+    );
+
+    let claimed =
+        run_berth_with_session(root, &["claim", "file:a.rs", "--json"], "another-session");
+    assert_eq!(json(&claimed)["status"], "blocked_by_overlap");
+    let checked = run_berth_with_session(root, &["check", "file:a.rs", "--json"], DIRECTOR_SESSION);
+    assert_eq!(json(&checked)["status"], "blocked_by_overlap");
+}
+
+/// Drift widens phase 15 to a free path while an older path of phase 15 overlaps the holder. No
+/// session answered that overlap, so the widening gives no permission for it.
+#[test]
+fn a_widening_by_drift_gives_no_answer_for_an_older_overlap() {
+    let fixture = NamedPhaseOverlap::new();
+    let root = fixture.root();
+    fs::write(
+        fixture.worktrees.join("holder").join("a.rs"),
+        "// foreign work on phase 15's path\n",
+    )
+    .expect("holder's work on the path of phase 15");
+    let _ = phase_board(root);
+    fs::write(root.join("free.rs"), "// new file of phase 15\n").expect("free path");
+    assert_success(&run_berth_with_session(
+        root,
+        &["drift", "--full", "--reservation", &fixture.r15, "--json"],
+        DIRECTOR_SESSION,
+    ));
+    let events = journal_events(root);
+    let widen = events
+        .iter()
+        .rev()
+        .find(|event| event["op"] == "widen" && event["reservation_id"] == fixture.r15)
+        .expect("drift should widen phase 15");
+    assert_eq!(widen["cause"]["kind"], "drift");
+    assert_eq!(widen["authorization"]["kind"], "no_conflict");
+
+    let claimed =
+        run_berth_with_session(root, &["claim", "file:a.rs", "--json"], "another-session");
+    assert_eq!(json(&claimed)["status"], "blocked_by_overlap");
+}
+
+/// A plain claim uses the answer of phase 16. After phase 16 ends, its answer permits no claim and
+/// no edit, also not through the record of the plain claim.
+#[test]
+fn a_plain_claim_loses_the_permission_when_the_answered_reservation_ends() {
+    let fixture = NamedPhaseOverlap::new();
+    let root = fixture.root();
+    assert_success(&fixture.answer(&fixture.r16, "--override", &[]));
+    let permitted = |session: &str, verb: &str| {
+        json(&run_berth_with_session(
+            root,
+            &[verb, "file:shared.rs", "--json"],
+            session,
+        ))["status"]
+            .clone()
+    };
+    assert_eq!(permitted("another-session", "claim"), "claimed");
+    assert_ne!(permitted("another-session", "check"), "blocked_by_overlap");
+
+    assert_success(&run_berth_with_session(
+        root,
+        &[
+            "resolve",
+            &fixture.r16,
+            "--abandon",
+            "--why",
+            "phase 16 is not needed",
+            "--json",
+        ],
+        DIRECTOR_SESSION,
+    ));
+    assert_eq!(permitted("another-session", "check"), "blocked_by_overlap");
+    assert_eq!(permitted("third-session", "claim"), "blocked_by_overlap");
+}
+
+/// An answer for one path gives no permission for another path of the same holder.
+#[test]
+fn a_plain_claim_refuses_a_path_that_the_recorded_answer_does_not_name() {
+    let fixture = NamedPhaseOverlap::with_phase16_holding_overlap();
+    let root = fixture.root();
+    fixture.hold_extra_path();
+    assert_success(&fixture.answer(&fixture.r16, "--override", &[]));
+    let before = journal_events(root);
+
+    for paths in [
+        ["file:extra.rs"].as_slice(),
+        ["file:shared.rs", "file:extra.rs"].as_slice(),
+    ] {
+        let mut arguments = vec!["claim", "--json"];
+        arguments.extend_from_slice(paths);
+        let refused = run_berth_with_session(root, &arguments, "another-session");
+        assert_eq!(json(&refused)["status"], "blocked_by_overlap");
+    }
+    let events = journal_events(root);
+    assert!(
+        !events[before.len()..]
+            .iter()
+            .any(|event| matches!(event["op"].as_str(), Some("claim" | "widen" | "answer"))),
+        "a refused claim must acquire no path: {events:?}"
+    );
+}
+
+/// A sibling holds one of the two answered paths, so the claim widens only the other path. The
+/// answer must still cover both paths.
+#[test]
+fn named_override_covers_the_path_a_sibling_holds_when_it_widens_another() {
+    let fixture = NamedPhaseOverlap::new();
+    let root = fixture.root();
+    fs::write(
+        fixture.worktrees.join("holder").join("a.rs"),
+        "// foreign work on the sibling's path\n",
+    )
+    .expect("holder's work on the sibling's path");
+    let _ = phase_board(root);
+    let blocked = run_berth_with_session(root, &["check", "file:a.rs", "--json"], DIRECTOR_SESSION);
+    assert_eq!(
+        json(&blocked)["status"],
+        "blocked_by_overlap",
+        "the holder must protect the sibling's path before the answer"
+    );
+
+    let before = journal_events(root);
+    let answered = run_berth_with_session(
+        root,
+        &[
+            "claim",
+            "file:a.rs",
+            "file:shared.rs",
+            "--reservation",
+            &fixture.r16,
+            "--override",
+            &fixture.holder,
+            "--overlap-why",
+            "both paths are safe to edit",
+            "--json",
+        ],
+        DIRECTOR_SESSION,
+    );
+    assert_success(&answered);
+    let events = journal_events(root);
+    let widen = events[before.len()..]
+        .iter()
+        .find(|event| event["op"] == "widen")
+        .expect("the free path should widen phase 16");
+    assert_eq!(widen["reservation_id"], fixture.r16);
+    assert_eq!(
+        widen["added_scopes"],
+        serde_json::json!([{"kind":"file", "path":"shared.rs"}])
+    );
+
+    for path in ["file:shared.rs", "file:a.rs"] {
+        let checked = run_berth_with_session(root, &["check", path, "--json"], DIRECTOR_SESSION);
+        assert_success(&checked);
+    }
+}
+
 /// Two active phases and a real foreign holder, with the director selecting phase 15.
 struct NamedPhaseOverlap {
     repository: TempDir,
@@ -1879,33 +2180,6 @@ fn run_berth_with_session(root: &Path, arguments: &[&str], session_id: &str) -> 
         .env("CARGO_BERTH_SESSION_ID", session_id)
         .output()
         .expect("cargo-berth should run")
-}
-
-fn run_post_tool_use(root: &Path) -> Output {
-    let payload = serde_json::json!({
-        "tool_name": "Bash",
-        "cwd": root,
-        "tool_input": {"command": "printf '// unheld Bash write\\n' > c.rs"},
-        "session_id": DIRECTOR_SESSION,
-    });
-    let mut child = berth_command(BERTH_EXECUTABLE)
-        .args(["hook", "post-tool-use"])
-        .current_dir(root)
-        .env_remove("CARGO_BERTH_RUN")
-        .env_remove("CARGO_BERTH_SESSION_ID")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("post-tool-use hook should start");
-    let mut stdin = child.stdin.take().expect("hook stdin should be piped");
-    stdin
-        .write_all(&serde_json::to_vec(&payload).expect("Bash payload should serialize"))
-        .expect("Bash payload should reach the hook");
-    drop(stdin);
-    child
-        .wait_with_output()
-        .expect("post-tool-use hook should finish")
 }
 
 fn journal_events(root: &Path) -> Vec<Value> {

@@ -85,11 +85,6 @@ pub struct LintRun {
     pub archive_bytes: u64,
 }
 
-pub(super) enum LintRunTimestamp {
-    Recorded(DateTime<FixedOffset>),
-    Unavailable,
-}
-
 impl LintRun {
     pub(super) fn effective_timestamp(&self) -> LintRunTimestamp {
         let finished_at = match &self.finished_at {
@@ -163,6 +158,11 @@ impl LintRun {
     }
 }
 
+pub(super) enum LintRunTimestamp {
+    Recorded(DateTime<FixedOffset>),
+    Unavailable,
+}
+
 #[cfg(test)]
 pub(super) fn lint_run_fixture(status: LintRunStatus) -> LintRun {
     LintRun {
@@ -172,6 +172,36 @@ pub(super) fn lint_run_fixture(status: LintRunStatus) -> LintRun {
         duration_ms: LintRunDuration::MeasuredMilliseconds(17_000),
         status,
         commands: Vec::new(),
+        archive_bytes: 0,
+    }
+}
+
+#[cfg(test)]
+pub(super) fn run_with_commands(run_id: &str, started_at: &str) -> LintRun {
+    LintRun {
+        run_id:        run_id.to_string(),
+        started_at:    started_at.to_string(),
+        finished_at:   LintRunFinishTime::Recorded(started_at.to_string()),
+        duration_ms:   LintRunDuration::MeasuredMilliseconds(5_000),
+        status:        LintRunStatus::Passed,
+        commands:      vec![
+            LintCommand {
+                name:        "clippy".to_string(),
+                command:     "cargo clippy".to_string(),
+                status:      LintCommandStatus::Passed,
+                duration_ms: LintCommandDuration::MeasuredMilliseconds(3_000),
+                exit_code:   LintCommandExitCode::Recorded(0),
+                log_file:    "clippy-latest.log".to_string(),
+            },
+            LintCommand {
+                name:        "mend".to_string(),
+                command:     "cargo mend".to_string(),
+                status:      LintCommandStatus::Passed,
+                duration_ms: LintCommandDuration::MeasuredMilliseconds(2_000),
+                exit_code:   LintCommandExitCode::Recorded(0),
+                log_file:    "mend-latest.log".to_string(),
+            },
+        ],
         archive_bytes: 0,
     }
 }
@@ -209,14 +239,6 @@ mod tests {
             run.duration_ms,
             LintRunDuration::MeasuredMilliseconds(u64::MAX)
         );
-        assert_eq!(
-            run.commands[0].duration_ms,
-            LintCommandDuration::MeasuredMilliseconds(0)
-        );
-        assert_eq!(
-            run.commands[0].exit_code,
-            LintCommandExitCode::Recorded(i32::MIN)
-        );
         assert_eq!(serde_json::to_value(run)?, legacy);
         Ok(())
     }
@@ -244,14 +266,6 @@ mod tests {
         assert_eq!(absent, explicit);
         assert_eq!(absent.finished_at, LintRunFinishTime::NotRecorded);
         assert_eq!(absent.duration_ms, LintRunDuration::NotRecorded);
-        assert_eq!(
-            absent.commands[0].duration_ms,
-            LintCommandDuration::NotRecorded
-        );
-        assert_eq!(
-            absent.commands[0].exit_code,
-            LintCommandExitCode::NotRecorded
-        );
         let serialized = serde_json::to_value(absent)?;
         assert!(serialized["finished_at"].is_null());
         assert!(serialized["duration_ms"].is_null());

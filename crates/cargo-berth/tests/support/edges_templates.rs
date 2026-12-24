@@ -9,6 +9,7 @@ use cargo_berth_test_support::FIRST_RUN;
 use cargo_berth_test_support::GitDriver;
 use cargo_berth_test_support::OptionalLocks;
 use cargo_berth_test_support::SECOND_RUN;
+use cargo_berth_test_support::assert_reservation_open;
 use cargo_berth_test_support::claim_id;
 use cargo_berth_test_support::deferring_run_scope;
 use cargo_berth_test_support::write_file;
@@ -175,11 +176,10 @@ pub fn build_rewritten_successor(
         &["commit", "--quiet", "-m", "protected predecessor"],
     );
     let protected_tip = git_stdout(&predecessor_root, &["rev-parse", "HEAD"]);
-    assert!(
-        run_berth(&predecessor_root, &["release", &predecessor_id, "--json"])
-            .status
-            .success()
-    );
+    assert_reservation_open(&run_berth(
+        &predecessor_root,
+        &["release", &predecessor_id, "--json"],
+    ));
 
     if successor_is_equivalent {
         fs::write(successor_root.join("src/lib.rs"), rewritten_content)
@@ -615,11 +615,10 @@ fn build_predecessor_history(root: &Path, predecessor_count: usize) {
                 &format!("protected predecessor {predecessor_index}"),
             ],
         );
-        assert!(
-            run_berth(predecessor_root, &["release", &predecessor_id, "--json"])
-                .status
-                .success()
-        );
+        assert_reservation_open(&run_berth(
+            predecessor_root,
+            &["release", &predecessor_id, "--json"],
+        ));
     }
 
     // Observe every cold predecessor together, before ordinary reconciliation can settle one.

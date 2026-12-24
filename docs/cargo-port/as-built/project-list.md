@@ -19,7 +19,7 @@ Root replacement retains expansion keys that still identify expandable rows.
 
 `ProjectList::press_row(row, NonRustInclusion) -> RowPressResult` calls the shared model.
 It recomputes visibility after `RowPressResult::Toggled`.
-`tui/interaction.rs` routes a normal left click through this operation.
+`tui/interaction/click_mode.rs` routes a normal left click through this operation.
 `ClickMode::FocusOnly` changes focus without toggling expansion.
 There is no application copy of the shared toggle algorithm.
 

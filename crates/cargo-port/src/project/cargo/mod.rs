@@ -3,13 +3,14 @@ mod constants;
 mod crates_io_release;
 mod manifest_fingerprint;
 mod member_group;
-mod metadata_store;
 mod package;
 mod parse;
 mod rust_info;
 mod rust_project;
 mod vendored_package;
 mod workspace;
+mod workspace_metadata;
+mod workspace_metadata_store;
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
@@ -28,14 +29,6 @@ pub(crate) use manifest_fingerprint::FINGERPRINT_CAPTURES;
 pub(crate) use manifest_fingerprint::FileStamp;
 pub(crate) use manifest_fingerprint::ManifestFingerprint;
 pub(crate) use member_group::MemberGroup;
-pub(crate) use metadata_store::CheckoutMetadataCoverage;
-pub(crate) use metadata_store::PackageMetadataLookup;
-pub(crate) use metadata_store::PackageRecord;
-pub(crate) use metadata_store::PublishPolicy;
-#[cfg(test)]
-pub(crate) use metadata_store::TargetRecord;
-pub(crate) use metadata_store::WorkspaceMetadata;
-pub(crate) use metadata_store::WorkspaceMetadataStore;
 pub(crate) use package::Package;
 pub(crate) use parse::CargoParseResult;
 pub(crate) use parse::ManifestTargets;
@@ -47,6 +40,14 @@ use serde::Deserialize;
 use serde::Serialize;
 pub(crate) use vendored_package::VendoredPackage;
 pub(crate) use workspace::Workspace;
+pub(crate) use workspace_metadata::PackageRecord;
+pub(crate) use workspace_metadata::PublishPolicy;
+#[cfg(test)]
+pub(crate) use workspace_metadata::TargetRecord;
+pub(crate) use workspace_metadata::WorkspaceMetadata;
+pub(crate) use workspace_metadata_store::CheckoutMetadataCoverage;
+pub(crate) use workspace_metadata_store::PackageMetadataLookup;
+pub(crate) use workspace_metadata_store::WorkspaceMetadataStore;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]

@@ -1,4 +1,4 @@
-//! Scope ownership for claims with the same base session.
+//! Scope ownership for claims of one unit.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -7,7 +7,6 @@ use super::checkpoint;
 use crate::git;
 use crate::git::CheckpointPathOwnership;
 use crate::git::CheckpointRefusal;
-use crate::git::Reachability;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationId;
 use crate::ledger::JournalEvent;
@@ -20,7 +19,10 @@ use crate::scope::PathCase;
 use crate::session;
 use crate::session::HarnessSessionId;
 
-/// Claims in one worktree with the same base session.
+/// Claims of one unit in one worktree.
+///
+/// Claims are of one unit when they share a unit part. A plain session ID names no unit,
+/// so two claims that have only plain session IDs are of one unit when they share a run.
 pub(super) struct PhaseGroup<'claim> {
     pub(super) reservation: &'claim Reservation,
     members:                Vec<&'claim Reservation>,
@@ -30,17 +32,17 @@ pub(super) struct PhaseGroup<'claim> {
 /// The start and protected tip of the checkpoint range.
 #[derive(Clone, Copy)]
 pub(super) struct PhaseCheckpointRange<'commit> {
-    pub(super) start: &'commit GitObjectId,
-    pub(super) tip:   &'commit GitObjectId,
+    pub(super) start:        &'commit GitObjectId,
+    pub(super) tip:          &'commit GitObjectId,
+    /// The claim with the same start. The range can hold a commit that both claims protect.
+    pub(super) shared_start: Option<&'commit Reservation>,
 }
 
 /// Which paths the checkpoint must prove.
 #[derive(Clone, Copy)]
-pub(super) enum CheckpointScopeProof<'history> {
+pub(super) enum CheckpointScopeProof {
     ExcludeEarlierWork,
-    RequireOwnership {
-        landed: &'history [&'history GitObjectId],
-    },
+    RequireOwnership,
 }
 
 impl<'claim> PhaseGroup<'claim> {
@@ -61,21 +63,36 @@ impl<'claim> PhaseGroup<'claim> {
         if checkout_claims.is_empty() {
             return group;
         }
-        let selections = coordination_events
+        let worktree_events = coordination_events
             .iter()
             .rev()
-            .filter(|event| event.actor.worktree == reservation.actor().worktree)
-            .filter_map(reservation_session);
+            .filter(|event| event.actor.worktree == reservation.actor().worktree);
+        let claimed_units: HashMap<_, _> = worktree_events
+            .clone()
+            .filter(|event| matches!(event.operation, JournalOperation::Claim { .. }))
+            .filter_map(reservation_session)
+            .map(|(id, session)| (id, session::unit_part(session.as_str())))
+            .collect();
+        let selections = worktree_events.filter_map(reservation_session);
         let Some(session) = selections
             .clone()
             .find_map(|(id, session)| (id == reservation.id()).then_some(session))
         else {
             return group;
         };
-        let base = session::phase_session_base(session.as_str());
+        let selected_unit = session::unit_part(session.as_str());
+        let claimed_unit = claimed_units.get(&reservation.id()).copied();
+        let units = [Some(selected_unit), claimed_unit];
+        let run_names_unit = only_plain_ids(selected_unit, claimed_unit);
         for (reservation_id, claim_session) in selections {
+            let selected_unit = session::unit_part(claim_session.as_str());
+            let claimed_unit = claimed_units.get(&reservation_id).copied();
             if let Some(claim) = checkout_claims.remove(&reservation_id)
-                && session::phase_session_base(claim_session.as_str()) == base
+                && (units.contains(&Some(selected_unit))
+                    || claimed_unit.is_some_and(|unit| units.contains(&Some(unit)))
+                    || run_names_unit
+                        && claim.actor().run == reservation.actor().run
+                        && only_plain_ids(selected_unit, claimed_unit))
             {
                 group.members.push(claim);
                 // Activity can resume an earlier active claim in the same session.
@@ -118,26 +135,27 @@ impl<'claim> PhaseGroup<'claim> {
         &self,
         repository_root: &Path,
         range: PhaseCheckpointRange<'_>,
-        proof: CheckpointScopeProof<'_>,
+        proof: CheckpointScopeProof,
+        landed: &[&GitObjectId],
         path_case: PathCase,
         protecting_claim: impl Fn(&ReservationScope) -> Option<ReservationId>,
     ) -> Result<(), CheckpointRefusal> {
         if range.start == range.tip {
             return Ok(());
         }
-        match git::reachability(repository_root, range.start, range.tip) {
-            Ok(Reachability::Ancestor) => {},
-            Ok(Reachability::NotAncestor | Reachability::ObjectUnknown) | Err(_) => {
-                return Err(CheckpointRefusal::UnavailableEvidence);
-            },
-        }
+        git::require_checkpoint_ancestry(repository_root, range.start, range.tip)?;
         let assess = |path: &[u8]| {
-            let scope =
-                checkpoint::file_scope(path).ok_or(CheckpointRefusal::UnavailableEvidence)?;
-            if matches!(proof, CheckpointScopeProof::RequireOwnership { .. })
+            let scope = checkpoint::file_scope(path)?;
+            if matches!(proof, CheckpointScopeProof::RequireOwnership)
                 && !self.owns_scope(&scope, path_case)
+                && !range
+                    .shared_start
+                    .is_some_and(|shared| checkpoint::owns_scope(shared, &scope, path_case))
             {
-                return Ok(CheckpointPathOwnership::OutsideGroup(scope.path));
+                return Ok(CheckpointPathOwnership::OutsideGroup {
+                    protecting_claim: protecting_claim(&scope),
+                    path:             scope.path,
+                });
             }
             let reservation_id = protecting_claim(&scope).or_else(|| {
                 self.resumed
@@ -153,25 +171,15 @@ impl<'claim> PhaseGroup<'claim> {
                 None => CheckpointPathOwnership::Owned,
             })
         };
-        match proof {
-            CheckpointScopeProof::ExcludeEarlierWork => {
-                CheckpointPathOwnership::prove_commit_diffs(
-                    repository_root,
-                    range.start,
-                    range.tip,
-                    std::convert::identity,
-                    assess,
-                )
-            },
-            CheckpointScopeProof::RequireOwnership { landed } => git::unlanded_commit_paths_fit(
-                repository_root,
-                range.start,
-                range.tip,
-                landed,
-                assess,
-            ),
-        }
+        // A trunk merge can import paths that an earlier claim protects.
+        git::unlanded_commit_paths_fit(repository_root, range.start, range.tip, landed, assess)
     }
+}
+
+/// Whether neither the selecting nor the claiming session names a unit.
+fn only_plain_ids(selected_unit: &str, claimed_unit: Option<&str>) -> bool {
+    session::is_plain_session_id(selected_unit)
+        && claimed_unit.is_none_or(session::is_plain_session_id)
 }
 
 fn reservation_session(event: &JournalEvent) -> Option<(ReservationId, &HarnessSessionId)> {
@@ -184,5 +192,142 @@ fn reservation_session(event: &JournalEvent) -> Option<(ReservationId, &HarnessS
             session_id,
         } => Some((*reservation_id, session_id)),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+
+    use serde_json::Error as JsonError;
+    use serde_json::json;
+
+    use super::PhaseGroup;
+    use crate::ledger::JournalEvent;
+    use crate::reservation::RetainedReservationSet;
+
+    const FIRST_ID: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1b";
+    const SECOND_ID: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1c";
+    const RUN: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1f";
+    const OTHER_RUN: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a20";
+    const WORKTREE: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1e";
+    const OTHER_WORKTREE: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a21";
+    const PLAIN: &str = "9ee6e5e4-3643-40d6-a006-ad72b92068ab";
+    const OTHER_PLAIN: &str = "f08da3d7-5a71-4344-823a-2a748df480be.phase-1";
+
+    #[test]
+    fn groups_claims_by_unit_part_in_one_worktree() -> Result<(), Box<dyn Error>> {
+        let first = "editor.tools.2026-12-14.12:13:07";
+        for (second, members) in [
+            ("editor.tools.2026-12-14.12:13:08", 1),
+            ("harness-id.phase-one", 0),
+            ("builder.tools.2026-12-14.12:13:08", 0),
+            (PLAIN, 0),
+        ] {
+            assert_pair_groups(first, (second, RUN, WORKTREE), members)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn groups_plain_session_ids_by_run_in_one_worktree() -> Result<(), Box<dyn Error>> {
+        for (second, members) in [
+            ((OTHER_PLAIN, RUN, WORKTREE), 1),
+            ((OTHER_PLAIN, OTHER_RUN, WORKTREE), 0),
+            ((OTHER_PLAIN, RUN, OTHER_WORKTREE), 0),
+            (("harness-id.phase-one", RUN, WORKTREE), 0),
+        ] {
+            assert_pair_groups(PLAIN, second, members)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_plain_selector_does_not_join_claims_of_two_named_units() -> Result<(), Box<dyn Error>> {
+        let claims = [
+            claim_event(FIRST_ID, ("editor.2026-12-14.12:13:07", RUN, WORKTREE), 1)?,
+            claim_event(SECOND_ID, ("builder.2026-12-14.12:13:08", RUN, WORKTREE), 2)?,
+        ];
+        let selections = [(FIRST_ID, PLAIN, 3), (SECOND_ID, OTHER_PLAIN, 4)]
+            .into_iter()
+            .map(|(id, session, generation)| selection_event(id, session, generation))
+            .collect::<Result<Vec<_>, _>>()?;
+        let events: Vec<_> = claims.into_iter().chain(selections).collect();
+        assert_group_sizes(&events, 0)
+    }
+
+    fn assert_pair_groups(
+        first: &str,
+        second: (&str, &str, &str),
+        members: usize,
+    ) -> Result<(), Box<dyn Error>> {
+        let events = [
+            claim_event(FIRST_ID, (first, RUN, WORKTREE), 1)?,
+            claim_event(SECOND_ID, second, 2)?,
+        ];
+        assert_group_sizes(&events, members)
+    }
+
+    fn assert_group_sizes(events: &[JournalEvent], members: usize) -> Result<(), Box<dyn Error>> {
+        let reservations = RetainedReservationSet::replay(events)?;
+        assert_eq!(reservations.iter().count(), 2);
+        for reservation in reservations.iter() {
+            let group = PhaseGroup::from_claims(&reservations, reservation, events);
+            assert_eq!(group.members.len(), members, "{events:?}");
+        }
+        Ok(())
+    }
+
+    fn selection_event(
+        id: &str,
+        session: &str,
+        generation: u64,
+    ) -> Result<JournalEvent, JsonError> {
+        serde_json::from_value(json!({
+            "schema_version": 2,
+            "event_id": format!("01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0b{generation:02}"),
+            "actor": {
+                "repository": "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1d",
+                "worktree": WORKTREE,
+                "run": RUN
+            },
+            "at": "2026-12-14T12:14:08.000Z",
+            "projection_generation": generation,
+            "op": "select_session_reservation",
+            "reservation_id": id,
+            "session_id": session
+        }))
+    }
+
+    fn claim_event(
+        id: &str,
+        (name, run, worktree): (&str, &str, &str),
+        generation: u64,
+    ) -> Result<JournalEvent, JsonError> {
+        let head = "1111111111111111111111111111111111111111";
+        serde_json::from_value(json!({
+            "schema_version": 2,
+            "event_id": id,
+            "actor": {
+                "repository": "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1d",
+                "worktree": worktree,
+                "run": run
+            },
+            "at": "2026-12-14T12:13:08.000Z",
+            "projection_generation": generation,
+            "resolved_session": {"status": "available", "session_id": name},
+            "op": "claim",
+            "reservation_id": id,
+            "scopes": [{"path": format!("{generation}.rs"), "kind": "file"}],
+            "source": {"kind": "explicit"},
+            "purpose": {"kind": "not_provided_by_caller"},
+            "trunk_at_claim": head,
+            "head_snapshot": {"kind": "branch", "full_ref": "refs/heads/unit", "head": head},
+            "phase_start_head": head,
+            "worktree_root": "/repo",
+            "worktree_administrative_locator": ".",
+            "authorization": {"kind": "no_conflict"},
+            "coordination_identity_provenance": "presented"
+        }))
     }
 }

@@ -22,12 +22,16 @@ use super::writes;
 use super::writes::PhaseCommitOrigin;
 use crate::config::BerthConfig;
 use crate::git;
+use crate::git::CheckoutStatus;
 use crate::git::CommitCandidateReachability;
 use crate::git::CommitTargetReachability;
 use crate::git::PhaseStartTargetFirstParentHistories;
 use crate::git::Reachability;
 use crate::git::RepositorySnapshot;
 use crate::git::TrunkMergeIndex;
+use crate::hook;
+use crate::hook::PriorBaseline;
+use crate::ids::CoordinationRunId;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationId;
 use crate::ids::ReservationScopePath;
@@ -210,9 +214,12 @@ impl ObservedDriftChanges {
         changes.authorship = CommittedHistoryAuthorship::UnitFirstParent;
         for (id, history) in &mut changes.committed {
             if let FullReservationPhaseHistory::Compared(committed) = history {
-                let reservation = reservations
-                    .reservation(*id)
-                    .map_err(|error| DriftFingerprintError::Reservation(error.to_string()))?;
+                let reservation = reservations.reservation(*id).map_err(|error| {
+                    DriftFingerprintError::Reservation(format!(
+                        "reservation replay failed for {}: {error}",
+                        repository.context().journal_path().display()
+                    ))
+                })?;
                 if let Some(selected) = by_phase_start.get(reservation.phase_start_head().as_ref())
                 {
                     committed.0.retain(|path| selected.contains(path));
@@ -285,6 +292,20 @@ impl ObservedDriftChanges {
         let mut paths = self.observed_paths();
         if let Self::Full(changes) = self {
             paths.extend(changes.head_commit.as_slice().iter().cloned());
+            ordering::normalize_paths(&mut paths);
+        }
+        paths
+    }
+
+    /// Every path that this comparison gives for a reservation or for the acting run.
+    pub(super) fn changed_paths(&self) -> Vec<ReservationScopePath> {
+        let mut paths = self.acting_run_attributable_paths();
+        if let Self::Full(changes) = self {
+            for history in changes.committed.values() {
+                if let FullReservationPhaseHistory::Compared(committed) = history {
+                    paths.extend(committed.as_slice().iter().cloned());
+                }
+            }
             ordering::normalize_paths(&mut paths);
         }
         paths
@@ -414,6 +435,50 @@ pub(super) struct FingerprintObservation {
 }
 
 impl FingerprintObservation {
+    /// Filter the dirty paths without changing the drift cache or the commit comparison.
+    pub(super) fn filter_bash_writes(
+        &mut self,
+        repository: &RepositorySnapshot,
+        first_touch: bool,
+        prior: &mut PriorBaseline,
+        checked_and_held: impl Fn(&ReservationScopePath, CoordinationRunId) -> bool,
+    ) -> Result<(), DriftFingerprintError> {
+        let current = &self.cache_value;
+        let Some(mut excluded) =
+            hook::unchanged_files(repository, current, prior, checked_and_held)
+        else {
+            return Ok(());
+        };
+        let modified = current.modified_paths();
+        if first_touch && modified.len() > excluded.len() {
+            // A checkout can finish while we read the files. Only claim paths still dirty.
+            let fresh = RepositorySnapshot::new(repository.context().clone());
+            let status = observe_working_tree_status(&fresh)?;
+            let mut dirty = status.tracked();
+            dirty.extend(status.untracked);
+            let dirty: HashSet<_> = dirty.into_iter().collect();
+            excluded.extend(
+                modified
+                    .into_iter()
+                    .filter(|path| !dirty.contains(*path))
+                    .cloned(),
+            );
+        }
+        let keep = |path: &ReservationScopePath| !excluded.contains(path);
+        match &mut self.changes {
+            ObservedDriftChanges::Cheap(delta) => {
+                delta.tracked.0.retain(keep);
+                delta.untracked.0.retain(keep);
+            },
+            ObservedDriftChanges::Full(full) => {
+                full.staged.0.retain(keep);
+                full.unstaged.0.retain(keep);
+                full.untracked.0.retain(keep);
+            },
+        }
+        Ok(())
+    }
+
     /// The observed paths a post-write first-touch claim may acquire.
     ///
     /// A cheap comparison answers "which paths moved since the last observation",
@@ -546,9 +611,12 @@ fn observe_full(
     let mut reservation_anchors = HashMap::new();
     let mut anchors = Vec::new();
     for reservation_id in reservation_ids {
-        let reservation = reservations
-            .reservation(*reservation_id)
-            .map_err(|error| DriftFingerprintError::Reservation(error.to_string()))?;
+        let reservation = reservations.reservation(*reservation_id).map_err(|error| {
+            DriftFingerprintError::Reservation(format!(
+                "reservation replay failed for {}: {error}",
+                repository.context().journal_path().display()
+            ))
+        })?;
         let phase_start = reservation.phase_start_head().as_ref().clone();
         if !anchors.contains(&phase_start) {
             anchors.push(phase_start.clone());
@@ -560,10 +628,12 @@ fn observe_full(
         let working_tree_status_worker = scope.spawn(|| observe_working_tree_status(repository));
         (
             join_full_observation_worker(
+                repository.repository_root(),
                 phase_history_worker,
                 FullDriftObservationActivity::PhaseHistory,
             ),
             join_full_observation_worker(
+                repository.repository_root(),
                 working_tree_status_worker,
                 FullDriftObservationActivity::WorkingTreeStatus,
             ),
@@ -592,15 +662,17 @@ fn observe_full(
                         | IncursionAttributionAnchorState::NotAncestorOfHead,
                     ) => FullReservationPhaseHistory::Compared(CommittedPhaseChanges(
                         committed_by_anchor.get(&anchor).cloned().ok_or_else(|| {
-                            DriftFingerprintError::MalformedGitOutput(format!(
-                                "phase comparison omitted requested anchor {anchor}"
-                            ))
+                            DriftFingerprintError::History(
+                                repository.repository_root().to_owned(),
+                                format!("phase comparison omitted requested anchor {anchor}"),
+                            )
                         })?,
                     )),
                     None => {
-                        return Err(DriftFingerprintError::MalformedGitOutput(format!(
-                            "phase reachability omitted requested anchor {anchor}"
-                        )));
+                        return Err(DriftFingerprintError::History(
+                            repository.repository_root().to_owned(),
+                            format!("phase reachability omitted requested anchor {anchor}"),
+                        ));
                     },
                 };
                 Ok((reservation_id, phase_history))
@@ -651,8 +723,27 @@ pub(crate) fn observe_merge_working_tree(
     let output = repository
         .working_tree_status_at(repository_root)
         .map_err(|error| error.to_string())?;
-    let mut status = git_output::parse_working_tree_status(&output.porcelain)
+    merge_fingerprint(&output, repository_root, trunk)
+}
+
+/// Read only `files` of a holder checkout, with the rules of [`observe_merge_working_tree`].
+pub(crate) fn observe_merge_files(
+    repository_root: &Path,
+    trunk: &GitObjectId,
+    files: &[ReservationScopePath],
+) -> Result<WorkingTreeFingerprint, String> {
+    let output = RepositorySnapshot::file_status_at(repository_root, files)
         .map_err(|error| error.to_string())?;
+    merge_fingerprint(&output, repository_root, trunk)
+}
+
+fn merge_fingerprint(
+    output: &CheckoutStatus,
+    repository_root: &Path,
+    trunk: &GitObjectId,
+) -> Result<WorkingTreeFingerprint, String> {
+    let mut status = git_output::parse_working_tree_status(&output.porcelain)
+        .map_err(|error| error.output_at(&output.source).to_string())?;
     if !status.staged.is_empty()
         && let TrunkMergeIndex::Pending { own_paths } =
             git::TrunkMergeIndex::observe(repository_root, trunk)
@@ -678,17 +769,27 @@ pub(crate) fn observe_merge_working_tree(
 fn observe_working_tree_status(
     repository: &RepositorySnapshot,
 ) -> Result<WorkingTreeChangePartition, DriftFingerprintError> {
-    let status = repository.working_tree_status()?;
+    let status = repository
+        .working_tree_status()
+        .map_err(DriftFingerprintError::query_at(
+            "read worktree changes",
+            repository.repository_root(),
+        ))?;
     git_output::parse_working_tree_status(&status.porcelain)
+        .map_err(|error| error.output_at(&status.source))
 }
 
 fn join_full_observation_worker<T>(
+    root: &Path,
     worker: ScopedJoinHandle<'_, Result<T, DriftFingerprintError>>,
     activity: FullDriftObservationActivity,
 ) -> Result<T, DriftFingerprintError> {
     worker
         .join()
-        .map_err(|_| DriftFingerprintError::WorkerPanicked { activity })?
+        .map_err(|_| DriftFingerprintError::WorkerPanicked {
+            activity,
+            root: root.to_owned(),
+        })?
 }
 
 fn observe_phase_history(
@@ -702,23 +803,28 @@ fn observe_phase_history(
             head_commit:         HeadCommitOwnAttribution::CommittedHistoryNotRead,
         });
     }
-    let observation = git::head_commit_reachability(repository, anchors)?;
+    let observation = git::head_commit_reachability(repository, anchors).map_err(
+        DriftFingerprintError::query_at("read commit history", repository.repository_root()),
+    )?;
     let (target, reachability) = match observation.reachability {
         CommitTargetReachability::Resolved { target, candidates } => (target, candidates),
         CommitTargetReachability::Missing => {
-            return Err(DriftFingerprintError::MalformedGitOutput(
+            return Err(DriftFingerprintError::History(
+                repository.repository_root().to_owned(),
                 "HEAD did not resolve to an object".to_owned(),
             ));
         },
         CommitTargetReachability::Ambiguous => {
-            return Err(DriftFingerprintError::MalformedGitOutput(
+            return Err(DriftFingerprintError::History(
+                repository.repository_root().to_owned(),
                 "HEAD resolved ambiguously".to_owned(),
             ));
         },
         CommitTargetReachability::WrongType { object_type } => {
-            return Err(DriftFingerprintError::MalformedGitOutput(format!(
-                "HEAD resolved to {object_type}, not a commit"
-            )));
+            return Err(DriftFingerprintError::History(
+                repository.repository_root().to_owned(),
+                format!("HEAD resolved to {object_type}, not a commit"),
+            ));
         },
     };
     let anchor_states = anchors
@@ -748,10 +854,10 @@ fn observe_phase_history(
     }
     let execution =
         git::phase_committed_path_diffs(repository.repository_root(), &requested_anchors, &target);
-    let output =
-        git_output::completed_git_output(execution, &["diff-tree", "batched phase starts"])?;
+    let output = git_output::completed_git_output(execution)?;
     let mut committed_by_anchor =
-        git_output::parse_phase_committed_paths(&output.stdout, &requested_anchors)?;
+        git_output::parse_phase_committed_paths(&output.output.stdout, &requested_anchors)
+            .map_err(|error| error.output_at(&output.source))?;
     // The record keyed by the target answers what `HEAD` introduced on its own, not what any
     // range carries. A phase start already standing at the target has an empty range by
     // construction, so swapping that empty range in leaves both answers correct whether or not
@@ -800,11 +906,151 @@ fn symmetric_difference(
 
 /// All dirty paths, including configuration, for a scope-emptiness proof.
 pub(crate) fn working_tree_changed_paths(
-    porcelain: &[u8],
+    checkout: &CheckoutStatus,
 ) -> Result<Vec<ReservationScopePath>, String> {
-    let status =
-        git_output::parse_working_tree_status(porcelain).map_err(|error| error.to_string())?;
+    let status = git_output::parse_working_tree_status(&checkout.porcelain)
+        .map_err(|error| error.output_at(&checkout.source).to_string())?;
     let mut paths = status.tracked();
     paths.extend(status.untracked);
     Ok(paths)
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(target_os = "linux")]
+    use std::os::unix::ffi::OsStrExt as _;
+
+    use super::CommittedHistoryAuthorship;
+    use super::CommittedPhaseChanges;
+    use super::DriftComparisonMode;
+    use super::FullPhaseHistoryObservation;
+    use super::FullPhaseStartChanges;
+    use super::FullReservationPhaseHistory;
+    use super::HashMap;
+    use super::HeadCommitOwnAttribution;
+    use super::HeadCommitOwnChanges;
+    use super::ObservedDriftChanges;
+    use super::RepositorySnapshot;
+    use super::ReservationId;
+    use super::ReservationScopePath;
+    use super::RetainedReservationSet;
+    use super::StagedWorkingTreeChanges;
+    use super::UnstagedWorkingTreeChanges;
+    use super::UntrackedWorkingTreeChanges;
+    use crate::git;
+
+    #[test]
+    fn drift_names_the_journal_and_unborn_head() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        git::query(&root, ["init", "--quiet"])?.success()?;
+        let repository = RepositorySnapshot::discover(&root)?;
+        let id = ReservationId::new();
+        let reservations = RetainedReservationSet::replay(&[])?;
+        let error = super::observe_full(
+            &repository,
+            &reservations,
+            &[id],
+            DriftComparisonMode::FullPhaseStart,
+        )
+        .err()
+        .ok_or("expected unknown reservation")?;
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "reservation replay failed for {}: journal operation names unknown reservation {id}",
+                repository.context().journal_path().display()
+            )
+        );
+        let anchor = "1111111111111111111111111111111111111111".parse()?;
+        let error = super::observe_phase_history(&repository, &[anchor])
+            .err()
+            .ok_or("expected unborn HEAD")?;
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Cannot compare phase history at {}: HEAD did not resolve to an object",
+                root.display()
+            )
+        );
+        Ok(())
+    }
+
+    /// Drift reads only the holders of these files, so a missing file could hide an incursion.
+    #[test]
+    fn changed_paths_hold_the_committed_files_of_each_phase()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let paths = |names: &[&str]| -> Result<Vec<ReservationScopePath>, _> {
+            names.iter().map(|name| name.parse()).collect()
+        };
+        let missing = "1111111111111111111111111111111111111111".parse()?;
+        let changes = ObservedDriftChanges::Full(FullPhaseStartChanges {
+            committed:   HashMap::from([
+                (
+                    ReservationId::new(),
+                    FullReservationPhaseHistory::Compared(CommittedPhaseChanges(paths(&[
+                        "first.rs", "head.rs",
+                    ])?)),
+                ),
+                (
+                    ReservationId::new(),
+                    FullReservationPhaseHistory::Compared(CommittedPhaseChanges(paths(&[
+                        "second.rs",
+                    ])?)),
+                ),
+                (
+                    ReservationId::new(),
+                    FullReservationPhaseHistory::PhaseStartObjectUnknown(missing),
+                ),
+            ]),
+            authorship:  CommittedHistoryAuthorship::Unclassified,
+            head_commit: HeadCommitOwnAttribution::Read(HeadCommitOwnChanges(paths(&["head.rs"])?)),
+            history:     FullPhaseHistoryObservation::NoReservationAnchor,
+            staged:      StagedWorkingTreeChanges(paths(&["staged.rs"])?),
+            unstaged:    UnstagedWorkingTreeChanges(paths(&["unstaged.rs"])?),
+            untracked:   UntrackedWorkingTreeChanges(paths(&["untracked.rs"])?),
+        });
+
+        assert_eq!(
+            changes.acting_run_attributable_paths(),
+            paths(&["head.rs", "staged.rs", "unstaged.rs", "untracked.rs"])?
+        );
+        assert_eq!(
+            changes.changed_paths(),
+            paths(&[
+                "first.rs",
+                "head.rs",
+                "second.rs",
+                "staged.rs",
+                "unstaged.rs",
+                "untracked.rs",
+            ])?
+        );
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unsupported_name_identifies_the_status_reader() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path().canonicalize()?;
+        git::query(&root, ["init", "--quiet"])?.success()?;
+        let name = std::ffi::OsStr::from_bytes(b"bad\xff.rs");
+        std::fs::write(root.join(name), "")?;
+        let cause = std::str::from_utf8(name.as_bytes())
+            .err()
+            .ok_or("expected invalid path")?;
+        let repository = RepositorySnapshot::discover(&root)?;
+        let error = super::observe_working_tree_status(&repository)
+            .err()
+            .ok_or("expected unsupported path")?;
+        assert_eq!(
+            error.to_string(),
+            format!(
+                r"Cannot parse drift paths from git status at {} (in-process): unsupported non-UTF-8 path bad\xff.rs: {cause}",
+                root.display()
+            )
+        );
+        Ok(())
+    }
 }

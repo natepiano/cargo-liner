@@ -17,7 +17,6 @@ pub(super) use tui_pane::PopupFrame;
 
 use super::finder::FinderPane;
 use super::integration::AppPaneId;
-use super::sccache::SccachePane;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum FinderMode {
@@ -26,43 +25,23 @@ enum FinderMode {
     Visible,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum SccacheMode {
-    #[default]
-    Hidden,
-    Visible,
-}
-
 #[derive(Default)]
 pub(super) struct Overlays {
-    finder:           FinderMode,
-    sccache:          SccacheMode,
-    finder_return:    Option<FocusedPane<AppPaneId>>,
-    inline_error:     Option<String>,
-    status_flash:     Option<(String, Instant)>,
-    pub finder_pane:  FinderPane,
-    pub sccache_pane: SccachePane,
+    finder:          FinderMode,
+    finder_return:   Option<FocusedPane<AppPaneId>>,
+    inline_error:    Option<String>,
+    status_flash:    Option<(String, Instant)>,
+    pub finder_pane: FinderPane,
 }
 
 impl Overlays {
     pub(super) fn new() -> Self { Self::default() }
-
-    // `is_finder_open`, `open_finder` and `close_finder` manage `FinderMode`; the corresponding
-    // sccache methods manage `SccacheMode`.
 
     pub(super) const fn is_finder_open(&self) -> bool { matches!(self.finder, FinderMode::Visible) }
 
     pub(super) const fn open_finder(&mut self) { self.finder = FinderMode::Visible; }
 
     pub(super) const fn close_finder(&mut self) { self.finder = FinderMode::Hidden; }
-
-    pub(super) const fn is_sccache_open(&self) -> bool {
-        matches!(self.sccache, SccacheMode::Visible)
-    }
-
-    pub(super) const fn open_sccache(&mut self) { self.sccache = SccacheMode::Visible; }
-
-    pub(super) const fn close_sccache(&mut self) { self.sccache = SccacheMode::Hidden; }
 
     pub(super) const fn set_finder_return(&mut self, focused_pane: FocusedPane<AppPaneId>) {
         self.finder_return = Some(focused_pane);
@@ -97,6 +76,4 @@ impl Overlays {
     pub(super) fn set_status_flash(&mut self, message: String, at: Instant) {
         self.status_flash = Some((message, at));
     }
-
-    // `finder_pane` and `sccache_pane` store overlay render state directly on `Overlays`.
 }

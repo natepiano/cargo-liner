@@ -208,3 +208,103 @@ fn admit(selected: &mut Vec<Admitted>, finding: Admitted, lengths: &HashMap<Stri
         selected.push(finding);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    use super::Admitted;
+    use super::StructureLimit;
+    use super::admit;
+    use crate::queue::slices::Limits;
+    use crate::queue::slices::SliceKind;
+
+    const FIRST: &str = "src/a.rs";
+    const SECOND: &str = "src/b.rs";
+
+    #[test]
+    fn secondary_structure_findings_preserve_a_primary_batch_above_the_structure_line_cap() {
+        let structure = Limits::from(SliceKind::Structure);
+        let lines = structure.lines / 2 + 1;
+        let lengths = HashMap::from([(FIRST.to_owned(), lines), (SECOND.to_owned(), lines)]);
+        let mut selected = Vec::new();
+        admit(&mut selected, rename(FIRST), &lengths);
+        admit(&mut selected, rename(SECOND), &lengths);
+        admit(&mut selected, structure_finding(FIRST), &lengths);
+        admit(&mut selected, structure_finding(SECOND), &lengths);
+        assert_eq!(ids(&selected), [FIRST, SECOND]);
+
+        let mut later = Vec::new();
+        admit(&mut later, structure_finding(FIRST), &lengths);
+        admit(&mut later, structure_finding(SECOND), &lengths);
+        assert_eq!(ids(&later), [format!("structure:{FIRST}")]);
+    }
+
+    #[test]
+    fn secondary_structure_findings_count_each_shared_file_and_its_lines_once() {
+        let structure = Limits::from(SliceKind::Structure);
+        let lengths = HashMap::from([
+            (FIRST.to_owned(), structure.lines / 2),
+            (SECOND.to_owned(), structure.lines - structure.lines / 2),
+        ]);
+        let mut selected = Vec::new();
+        admit(&mut selected, rename(FIRST), &lengths);
+        admit(&mut selected, rename(SECOND), &lengths);
+        admit(&mut selected, structure_finding(FIRST), &lengths);
+        admit(&mut selected, structure_finding(SECOND), &lengths);
+
+        assert_eq!(
+            ids(&selected),
+            [
+                FIRST.to_owned(),
+                SECOND.to_owned(),
+                format!("structure:{FIRST}"),
+                format!("structure:{SECOND}"),
+            ],
+        );
+    }
+
+    #[test]
+    fn unselected_structure_findings_keep_the_rename_file_limit() {
+        let structure = Limits::from(SliceKind::Structure);
+        let files: Vec<_> = (0..=structure.files)
+            .map(|index| format!("src/part_{index:02}.rs"))
+            .collect();
+        let last = "src/z.rs";
+        let mut lengths: HashMap<_, _> = files.iter().cloned().map(|path| (path, 1)).collect();
+        let _ = lengths.insert(last.to_owned(), structure.lines + 1);
+        let mut selected = Vec::new();
+        for path in &files {
+            admit(&mut selected, rename(path), &lengths);
+        }
+        admit(&mut selected, structure_finding(last), &lengths);
+        for path in &files {
+            admit(&mut selected, structure_finding(path), &lengths);
+        }
+
+        assert_eq!(ids(&selected), files);
+    }
+
+    fn ids(selected: &[Admitted]) -> Vec<&str> {
+        selected.iter().map(|finding| finding.id.as_str()).collect()
+    }
+
+    fn rename(path: &str) -> Admitted {
+        Admitted {
+            issue:       PathBuf::from("first.md"),
+            id:          path.to_owned(),
+            path:        path.to_owned(),
+            restructure: StructureLimit::DoesNotApply,
+        }
+    }
+
+    fn structure_finding(path: &str) -> Admitted {
+        Admitted {
+            issue:       PathBuf::from("second.md"),
+            id:          format!("structure:{path}"),
+            path:        path.to_owned(),
+            restructure: StructureLimit::Applies,
+        }
+    }
+}

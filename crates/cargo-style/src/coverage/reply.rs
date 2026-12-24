@@ -6,10 +6,13 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use super::catalog::CoverageRule;
+use super::completion;
 use super::membership::CoverageComponent;
 use super::membership::CoveredPath;
 use crate::ledger_read::LedgerRevision;
+use crate::rule_snapshot;
 use crate::rule_snapshot::RuleFamily;
+use crate::sites::Catalog;
 use crate::sites::RuleInputScope;
 use crate::sites::Tier;
 
@@ -80,6 +83,8 @@ struct RuleCounts<'a> {
     rule_id:     &'a str,
     tier:        Tier,
     input_scope: RuleInputScope,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    complete:    Option<bool>,
     #[serde(flatten)]
     counts:      StateCounts,
 }
@@ -187,6 +192,7 @@ impl<'a> CoverageTotals<'a> {
             rule_id:     tally.identity,
             tier:        tally.rule.policy.tier,
             input_scope: tally.rule.policy.input_scope,
+            complete:    None,
             counts:      tally.counts,
         };
         self.rules.extend(std::iter::repeat_n(row, discoveries));
@@ -227,4 +233,26 @@ pub(super) struct CoverageReply<'a> {
     pub(super) schema:   u32,
     pub(super) observed: Observation<'a>,
     pub(super) coverage: CoverageAnswer<'a>,
+}
+
+impl CoverageReport<'_> {
+    pub(super) fn order_for_ticket(&mut self, catalog: &Catalog) {
+        for row in &mut self.rules {
+            let counts = &row.counts;
+            row.complete = Some(completion::complete(
+                counts.stale,
+                counts.open,
+                counts.awaiting_merge,
+            ));
+        }
+        let mut order = BTreeMap::new();
+        for (index, rule) in catalog.classified_rules().enumerate() {
+            order.entry(rule.id.as_str()).or_insert(index);
+        }
+        self.rules
+            .sort_by_key(|row| order.get(row.rule_id).copied());
+        if let CellProjection::IncludeCells(cells) = &mut self.cells {
+            cells.sort_by_key(|cell| order.get(rule_snapshot::base_rule(&cell.rule)).copied());
+        }
+    }
 }

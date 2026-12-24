@@ -1,5 +1,7 @@
 //! Branch-owned index paths during a pending merge of the target branch.
 
+const READ_MERGE_STATE: &str = "read the merge state";
+
 use std::collections::HashSet;
 use std::fs;
 use std::io::ErrorKind;
@@ -14,6 +16,7 @@ use super::constants::GIT_NO_RENAMES_ARG;
 use super::constants::GIT_NUL_TERMINATED_ARG;
 use super::constants::GIT_PATHSPEC_SEPARATOR;
 use super::error::GitError;
+use super::error::GitOutputSource;
 use super::reachability;
 use super::reachability::Reachability;
 use super::worktree_operation::WorktreeOperation;
@@ -45,18 +48,17 @@ impl TrunkMergeIndex {
         {
             return Ok(Self::Absent);
         }
-        let contents = match fs::read_to_string(
-            worktree_context
-                .administrative_directory()
-                .join(GIT_MERGE_STATE_PATH),
-        ) {
+        let path = worktree_context
+            .administrative_directory()
+            .join(GIT_MERGE_STATE_PATH);
+        let contents = match fs::read_to_string(&path) {
             Ok(contents) => contents,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Self::Absent),
-            Err(error) => return Err(error.into()),
+            Err(error) => return Err(GitError::file_io(READ_MERGE_STATE, &path, error)),
         };
         let parents = contents
             .split_whitespace()
-            .map(|parent| parent.parse().map_err(GitError::InvalidObjectId))
+            .map(|parent| GitOutputSource::File(&path).object_id(parent))
             .collect::<Result<Vec<GitObjectId>, _>>()?;
         let [parent] = parents.as_slice() else {
             return Ok(Self::Absent);
@@ -65,7 +67,7 @@ impl TrunkMergeIndex {
             return Ok(Self::Absent);
         }
         let parent = parent.to_string();
-        let output = command::git_output(
+        let reply = command::query(
             root,
             [
                 GIT_DIFF_COMMAND,
@@ -76,17 +78,14 @@ impl TrunkMergeIndex {
                 &parent,
                 GIT_PATHSPEC_SEPARATOR,
             ],
-        )?;
-        if !output.status.success() {
-            return Err(GitError::CommandFailed {
-                command: GIT_DIFF_COMMAND,
-                stderr:  String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-            });
-        }
-        let own_paths = String::from_utf8(output.stdout)
-            .map_err(GitError::InvalidOutput)?
+        )?
+        .success()?;
+        let output = reply.output;
+        let source = GitOutputSource::Child(&reply.source);
+        let own_paths = source
+            .text(output.stdout)?
             .split_terminator('\0')
-            .map(|path| path.parse().map_err(GitError::InvalidReservationPath))
+            .map(|path| source.path(path))
             .collect::<Result<HashSet<_>, _>>()?;
         Ok(Self::Pending { own_paths })
     }

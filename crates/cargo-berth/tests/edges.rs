@@ -65,6 +65,7 @@ mod edges_templates;
 #[path = "support/recorded_history.rs"]
 mod recorded_history;
 
+use cargo_berth_test_support::assert_reservation_open;
 pub use cargo_berth_test_support::deferring_run_path;
 use cargo_berth_test_support::json;
 pub use cargo_berth_test_support::reservation_row;
@@ -394,7 +395,7 @@ fn assert_cycle_claim_refused(root: &Path, output: &Output, before: &[u8], cycle
         .expect("refusal should explain the cycle");
     let traversal = message
         .strip_prefix("The requested ordering would create cycle ")
-        .and_then(|message| message.strip_suffix(". No ordering was recorded."))
+        .and_then(|message| message.strip_suffix(". No ordering was recorded. Run `cargo-berth board --json` to inspect the reservations and their order."))
         .expect("refusal should name a complete cycle")
         .split(" -> ")
         .collect::<Vec<_>>();
@@ -594,7 +595,8 @@ fn assert_explicit_witness_evidence(
     witness: &str,
 ) {
     let released = run_berth_with_git_trace(root, &["release", reservation_id, "--json"], "");
-    assert!(released.output.status.success());
+    let expected_exit = if status == "integrated" { 0 } else { 2 };
+    assert_eq!(released.output.status.code(), Some(expected_exit));
     assert_eq!(scoped_patch_comparison_count(&released), 0);
     let output = json_output(&released.output);
     assert_eq!(output["payload"]["data"]["status"], "already_settled");
@@ -1557,7 +1559,7 @@ fn cross_target_edge_is_fulfilled_when_successor_merges_outstanding_predecessor(
     assert_success(&deferred);
     let successor_id = claim_id(&deferred);
     repo.commit_file(&predecessor, "shared.txt", "A\n", "A work");
-    assert_success(&repo.run(&predecessor, &["release", &predecessor_id, "--json"]));
+    assert_reservation_open(&repo.run(&predecessor, &["release", &predecessor_id, "--json"]));
     repo.git(&successor, &["merge", "--no-edit", "early-a"]);
     let ordered = sequence(repo.root(), &predecessor_id, &successor_id, "X contains A");
     assert_success(&ordered);
@@ -1732,6 +1734,20 @@ fn deferred_ordering_is_replayable_and_duplicate_or_reverse_resolution_is_reject
     let reverse_json = json_output(&reverse);
     assert_eq!(reverse_json["status"], "ordering_cycle");
     assert_eq!(reverse_json["exit_code"], 2);
+    let message = &reverse_json["message"];
+    let traversals = [
+        format!("{holder_id} -> {requester_id} -> {holder_id}"),
+        format!("{requester_id} -> {holder_id} -> {requester_id}"),
+    ];
+    assert!(
+        traversals.iter().any(|cycle| {
+            *message
+                == format!(
+                    "The requested ordering would create cycle {cycle}. No ordering was recorded. Run `cargo-berth board --json` to inspect the reservations and their order."
+                )
+        }),
+        "{message}"
+    );
     assert_eq!(reverse_json["blocked_by"], serde_json::json!([holder_id]));
     assert_eq!(resolve_defer_count(repository.path()), 1);
 }
@@ -1765,16 +1781,15 @@ fn sequence_rejects_each_invalid_identity_and_carries_alerts() {
     assert_coordination_identity_rejection(
         &rejected_json,
         "session_worktree_mismatch",
-        &["rerun_from_holding_worktree", "claim_separately_here"],
+        &["rerun_from_holding_worktree"],
     );
     assert_eq!(resolve_defer_count(repository.path()), 0);
     let mapping_path = repository.path().join(SESSION_MAPPING_PATH);
     let stale_mapping = fs::read(&mapping_path).expect("session mapping should read");
-    assert!(
-        run_berth(&third_root, &["release", &mapped_reservation_id, "--json"])
-            .status
-            .success()
-    );
+    assert_reservation_open(&run_berth(
+        &third_root,
+        &["release", &mapped_reservation_id, "--json"],
+    ));
     // Complete automatic settlement before restoring a deliberately stale mapping.
     assert!(
         run_berth(repository.path(), &["board", "--json"])
@@ -2463,14 +2478,10 @@ fn released_predecessor_ref_retires_only_after_every_successor_is_terminal() {
     let repair_subject = claim(repository.path(), "tree:tests", THIRD_RUN);
     let repair_subject_id = reservation_id(&repair_subject);
     dirty_source(repository.path(), "tests/repair.rs");
-    assert!(
-        run_berth(
-            repository.path(),
-            &["release", &repair_subject_id, "--json"]
-        )
-        .status
-        .success()
-    );
+    assert_reservation_open(&run_berth(
+        repository.path(),
+        &["release", &repair_subject_id, "--json"],
+    ));
     let repair_ref = reservation_ref(&repair_subject_id);
     git(repository.path(), &["update-ref", "-d", &repair_ref]);
     assert!(!reference_exists(repository.path(), &repair_ref));

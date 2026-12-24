@@ -351,3 +351,78 @@ pub(super) enum LastSettledCellGeometry {
         grid:   Grid,
     },
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::tiles::grid::*;
+
+    #[test]
+    fn a_growing_resident_uses_the_current_frames_whole_row_count() {
+        let content = TileContent::<u32>::Summary;
+        let rect = Rect::new(0, 0, 40, 10);
+        let area = draw::content_area(frame_inner(rect));
+        let mut usage = Vec::new();
+        measure_frame_row_usage(&mut usage, &content, area, &mut |_, area| {
+            if area.height == u16::MAX { 9 } else { 6 }
+        });
+        let piece = BandPiece {
+            column:   0,
+            motion:   BandPieceMotion::Resident {
+                before: Rect::new(0, 0, 40, 9),
+                after:  Rect::new(0, 0, 40, 12),
+            },
+            progress: PROGRESS_SCALE / 2,
+            drawn:    CellAppearance {
+                identity: match &content {
+                    TileContent::Group(id) => CellIdentity::Slot(Slot::Group(*id)),
+                    _ => CellIdentity::Summary,
+                },
+                content,
+                focused: false,
+            },
+        };
+
+        assert!(
+            !HeightSnap::Frame {
+                row_usage: &usage,
+                path:      PieceHeightPath::AdvanceFrom(&[]),
+            }
+            .accepts(&piece, rect)
+        );
+    }
+
+    #[test]
+    fn a_widening_resident_uses_its_current_widths_whole_row_count() {
+        let content = TileContent::<u32>::Summary;
+        let rect = Rect::new(0, 0, 40, 10);
+        let area = draw::content_area(frame_inner(rect));
+        let mut usage = Vec::new();
+        measure_frame_row_usage(&mut usage, &content, area, &mut |_, area| {
+            if area.height == u16::MAX { 9 } else { 6 }
+        });
+        let piece = BandPiece {
+            column:   0,
+            motion:   BandPieceMotion::Resident {
+                before: Rect::new(0, 0, 30, 10),
+                after:  Rect::new(0, 0, 50, 10),
+            },
+            progress: PROGRESS_SCALE / 2,
+            drawn:    CellAppearance {
+                identity: match &content {
+                    TileContent::Group(id) => CellIdentity::Slot(Slot::Group(*id)),
+                    _ => CellIdentity::Summary,
+                },
+                content,
+                focused: false,
+            },
+        };
+
+        assert!(
+            !HeightSnap::Frame {
+                row_usage: &usage,
+                path:      PieceHeightPath::AdvanceFrom(&[]),
+            }
+            .accepts(&piece, rect)
+        );
+    }
+}

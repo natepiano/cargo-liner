@@ -1,5 +1,8 @@
 //! The native worktree registry and its shared reference snapshot.
 
+const READ_LINKED_WORKTREE_REGISTRATION: &str = "read the linked worktree registration";
+
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::path::Path;
 use std::path::PathBuf;
@@ -24,14 +27,14 @@ pub(super) fn worktrees(root: &Path) -> Result<RepositoryRead<Vec<u8>>, GitError
     };
     let main = repository
         .main_repo()
-        .map_err(|error| read::failure("read main worktree", error))?;
+        .map_err(|error| read::failure(root, "read main worktree", error))?;
     let main_root = std::fs::canonicalize(main.workdir().unwrap_or_else(|| main.git_dir()))
-        .map_err(|error| read::failure("resolve main worktree", error))?;
+        .map_err(|error| read::failure(root, "resolve main worktree", error))?;
     // Reuse the packed refs from the replacement-ref check in `read::open`.
     let snapshot = repository
         .refs
         .cached_packed_buffer()
-        .map_err(|error| read::failure("read packed worktree refs", error))?;
+        .map_err(|error| read::failure(root, "read packed worktree refs", error))?;
     let packed = snapshot.as_deref().map(|snapshot| &**snapshot);
 
     let mut bytes = Vec::new();
@@ -50,7 +53,7 @@ pub(super) fn worktrees(root: &Path) -> Result<RepositoryRead<Vec<u8>>, GitError
     let mut linked = Vec::new();
     for proxy in main
         .worktrees()
-        .map_err(|error| read::failure("read worktree registry", error))?
+        .map_err(|error| read::failure(root, "read worktree registry", error))?
     {
         let Ok(registration) = LinkedWorktree::read(proxy.git_dir()) else {
             return Ok(RepositoryRead::GitRequired(
@@ -63,7 +66,7 @@ pub(super) fn worktrees(root: &Path) -> Result<RepositoryRead<Vec<u8>>, GitError
     for (registration, proxy) in linked {
         let id = proxy
             .id()
-            .map_err(|error| read::failure("read worktree registration name", error))?;
+            .map_err(|error| read::failure(root, "read worktree registration name", error))?;
         let mut head_name = b"worktrees/".to_vec();
         head_name.extend_from_slice(id.as_ref());
         head_name.extend_from_slice(b"/HEAD");
@@ -90,6 +93,78 @@ pub(super) fn worktrees(root: &Path) -> Result<RepositoryRead<Vec<u8>>, GitError
     Ok(RepositoryRead::InProcess(bytes))
 }
 
+/// Keep all matches so a duplicate registration cannot prove absence.
+#[derive(Default)]
+pub(crate) struct RegistrationDirectories {
+    by_root: BTreeMap<PathBuf, Vec<PathBuf>>,
+}
+
+impl RegistrationDirectories {
+    pub(crate) fn lookup(&self, common: &Path, root: &Path) -> Result<PathBuf, String> {
+        if common == root.join(".git") {
+            return Ok(common.to_path_buf());
+        }
+        match self.by_root.get(root).map_or(&[][..], Vec::as_slice) {
+            [directory] => Ok(directory.clone()),
+            [] => Err("unknown Git directory".to_owned()),
+            matches => {
+                let mut names = matches
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>();
+                names.sort();
+                Err(format!("multiple Git directories: {}", names.join(", ")))
+            },
+        }
+    }
+}
+
+/// Record each read error once. Other registrations can still identify their own blockers.
+pub(crate) fn registration_directory(
+    common: &Path,
+    blockers: &mut Vec<String>,
+) -> RegistrationDirectories {
+    let worktrees = common.join("worktrees");
+    let mut directories = RegistrationDirectories::default();
+    let entries = match std::fs::read_dir(&worktrees) {
+        Ok(entries) => entries,
+        Err(error) => {
+            blockers.push(format!("cannot read {}: {error}.", worktrees.display()));
+            return directories;
+        },
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                blockers.push(format!("cannot read {}: {error}.", worktrees.display()));
+                continue;
+            },
+        };
+        let directory = entry.path();
+        match entry.file_type() {
+            Ok(kind) if kind.is_file() => continue,
+            Ok(_) => {},
+            Err(error) => {
+                blockers.push(format!(
+                    "cannot read the file type of {}: {error}.",
+                    directory.display()
+                ));
+                continue;
+            },
+        }
+        match LinkedWorktree::read(&directory) {
+            Ok(registration) => directories
+                .by_root
+                .entry(registration.root)
+                .or_default()
+                .push(directory),
+            Err(error) => blockers.push(format!("{error}.")),
+        }
+    }
+    directories
+}
+
 struct LinkedWorktree {
     root:    PathBuf,
     dot_git: PathBuf,
@@ -97,11 +172,18 @@ struct LinkedWorktree {
 
 impl LinkedWorktree {
     fn read(administration: &Path) -> Result<Self, GitError> {
-        let gitdir = std::fs::read(administration.join("gitdir"))?;
+        let registration = administration.join("gitdir");
+        let gitdir = std::fs::read(&registration).map_err(|error| {
+            GitError::file_io(READ_LINKED_WORKTREE_REGISTRATION, &registration, error)
+        })?;
         let path = gix::path::from_bstr(gitdir.trim_ascii_end().as_bstr())
-            .map_err(|error| read::failure("read linked worktree path", error))?;
+            .map_err(|error| read::failure(administration, "read linked worktree path", error))?;
         if path.as_os_str().is_empty() {
-            return Err(read::failure("read linked worktree path", "empty gitdir"));
+            return Err(read::failure(
+                administration,
+                "read linked worktree path",
+                "empty gitdir",
+            ));
         }
         let root = if path.file_name() == Some(OsStr::new(".git")) {
             path.parent().unwrap_or_else(|| path.as_ref())
@@ -115,8 +197,9 @@ impl LinkedWorktree {
             });
         }
         let resolve = |path: &Path| {
-            gix::path::realpath(administration.join(path))
-                .map_err(|error| read::failure("resolve relative worktree path", error))
+            gix::path::realpath(administration.join(path)).map_err(|error| {
+                read::failure(administration, "resolve relative worktree path", error)
+            })
         };
         Ok(Self {
             root:    resolve(root)?,
@@ -141,7 +224,7 @@ fn append_worktree_head(
     let Some(head) = main
         .refs
         .try_find_packed(head_name, packed)
-        .map_err(|error| read::failure("read worktree HEAD", error))?
+        .map_err(|error| read::failure(main.git_dir(), "read worktree HEAD", error))?
     else {
         return Ok(RepositoryRead::GitRequired(
             GitReadRequirement::ExtendedWorktreeRegistration,
@@ -161,7 +244,7 @@ fn append_worktree_head(
             let reference = main
                 .refs
                 .try_find_packed(&branch, packed)
-                .map_err(|error| read::failure("read worktree branch", error))?;
+                .map_err(|error| read::failure(main.git_dir(), "read worktree branch", error))?;
             let head_id = match reference.map(|reference| reference.target) {
                 Some(Target::Object(id)) => id,
                 Some(Target::Symbolic(_)) => {
@@ -186,6 +269,7 @@ fn append_worktree_head(
 
 #[cfg(test)]
 mod tests {
+    use super::LinkedWorktree;
     use super::worktrees;
     use crate::git::RepositorySnapshot;
     use crate::git::command;
@@ -311,6 +395,22 @@ mod tests {
             command::git_output(fixture.root(), ["worktree", "list", "--porcelain", "-z"])?;
         assert!(expected.status.success());
         assert_eq!(in_process(worktrees(fixture.root())?)?, expected.stdout);
+        Ok(())
+    }
+    #[test]
+    fn empty_registration_names_the_linked_worktree() -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        std::fs::write(directory.path().join("gitdir"), "")?;
+        let error = LinkedWorktree::read(directory.path())
+            .err()
+            .ok_or("expected an empty registration")?;
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "could not read linked worktree path: {}: empty gitdir",
+                directory.path().display()
+            )
+        );
         Ok(())
     }
 }

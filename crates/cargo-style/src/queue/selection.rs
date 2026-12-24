@@ -51,7 +51,7 @@ pub(crate) struct Selection<'a> {
 pub(crate) struct SelectionWork {
     pub(crate) queue:           CandidateQueue,
     pub(crate) ranked:          RankedWork,
-    pub(crate) rank_notes:      BTreeMap<String, Family>,
+    pub(crate) rank_notes:      BTreeMap<String, (Family, Family)>,
     pub(crate) blocked_crates:  Vec<String>,
     pub(crate) repeated:        Vec<Cell>,
     pub(crate) structure_files: HashSet<String>,
@@ -148,7 +148,15 @@ impl Selection<'_> {
                 filing,
             },
         )?;
-        let held = held::unchanged(source, self.synced, cells, rows, findings, pins)?;
+        let held = held::unchanged(
+            source,
+            self.synced,
+            cells,
+            rows,
+            findings,
+            pins,
+            &self.state.proposals,
+        )?;
         let (repeated, absent) = match self.unit {
             CommitResolution::Unresolved => (HashSet::new(), HashSet::new()),
             CommitResolution::Resolved(base) => {
@@ -223,7 +231,11 @@ impl Selection<'_> {
     }
 }
 
-fn rank_notes(state: &QueueState, ranked: &RankedWork, cells: &[Cell]) -> BTreeMap<String, Family> {
+fn rank_notes(
+    state: &QueueState,
+    ranked: &RankedWork,
+    cells: &[Cell],
+) -> BTreeMap<String, (Family, Family)> {
     let families = &state.families;
     families.iter().min_by_key(|&&family| ranking::family_rank(family))
             .map_or_else(BTreeMap::new, |&family| {
@@ -232,7 +244,7 @@ fn rank_notes(state: &QueueState, ranked: &RankedWork, cells: &[Cell]) -> BTreeM
                     && matches!(cell.family, RuleFamily::Known(family) if families.contains(&family)))
                     .filter_map(|cell| match ranked.admits(family, &cell.path) {
                         RankAdmission::Ready => None,
-                        RankAdmission::WaitFor(higher) => Some((cell.path.clone(), higher)),
+                        RankAdmission::WaitFor(higher) => Some((cell.path.clone(), (family, higher))),
                     }).collect()
             })
 }

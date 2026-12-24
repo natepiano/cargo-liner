@@ -72,6 +72,10 @@ no separate evidence-refresh call is needed. With parallel phases in one
 worktree, each reservation is judged on its own paths, while unclaimed dirty
 or unmerged paths keep every phase outstanding. Repeating `release` is safe.
 
+`release` exits with 0 only when the reservation ended. It exits with 8 when the
+reservation is still open, for example after a checkpoint. It exits with 9 when
+Berth cannot judge the open reservation, and the message gives the reason.
+
 `integrate` never checkpoints and `release` never moves trunk. Keeping them
 separate is what lets a reservation hold a pinned commit while trunk moves
 underneath it.
@@ -92,7 +96,7 @@ Reservation 01a0371f-ff36-75a3-ad13-b1dee3820f97 is outstanding at protected tip
 $ cargo berth integrate 01a0371f-ff36-75a3-ad13-b1dee3820f97
 Integrated reservation 01a0371f-ff36-75a3-ad13-b1dee3820f97; the ordering gate was clear.
 $ cargo berth release 01a0371f-ff36-75a3-ad13-b1dee3820f97
-Reservation 01a0371f-ff36-75a3-ad13-b1dee3820f97 recorded disposition Integrated.
+Reservation 01a0371f-ff36-75a3-ad13-b1dee3820f97 released. The work reached its integration target.
 $ cargo berth board --json | jq -c '{status, lifecycle: .payload.data.resolved.entries[0].lifecycle}'
 {"status":"board_ready","lifecycle":{"stage":"released","disposition":{"kind":"integrated"}}}
 ```
@@ -105,9 +109,14 @@ The full verb set is:
 - `check`: ask whether proposed file paths collide with a foreign reservation.
 - `hook pre-tool-use`: read a raw Claude Code `PreToolUse` payload from standard
   input and emit the complete edit-authorization hook response.
-- `hook post-tool-use`: read a raw Claude Code `PostToolUse` payload from
-  standard input, run the drift comparison and any live incursion board that
-  answer needs, and emit the complete post-Bash hook response.
+- `hook post-tool-use` reads a Claude Code `PostToolUse` payload from standard input.
+  It returns one JSON object for each completed foreground Bash call that it checks.
+  If it needs a lock that another process holds, it prints nothing.
+  If it ends without a check and the last write of the saved state failed, it says so.
+  After its first ledger record, it waits at most 20 seconds for the lock.
+  Then it states what it recorded, and that the check did not finish.
+  The next Bash call checks again.
+  A background launch produces no output.
 - `hook session-start`: read a raw Claude Code `SessionStart` payload from
   standard input, reconcile the repository once, and emit the complete session
   response.
@@ -135,15 +144,18 @@ satisfied. A caller does not need an editor integration for that protection.
 The shipped configuration uses `gate_mode = "observe"`: violations are reported
 and the update is permitted. Set `gate_mode = "enforce"` to reject them.
 
-Editing has a different boundary. `cargo-berth hook pre-tool-use` reads a raw
-Claude Code `PreToolUse` payload from standard input, resolves its edit target,
-and runs the reservation check. It emits nothing for an ordinary allow, emits
-an allow notice on standard output when the engine supplied rendered blocks,
-and writes the engine-rendered refusal to standard error with exit code 2 when
-the edit is blocked. At check exit code 4, an unconfigured repository carries
-deliberate silence, while an unreadable configured ledger carries a rendered
-fail-open notice. A missing blocking presentation fails closed with a hook
-diagnostic instead.
+`cargo-berth hook pre-tool-use` reads a Claude Code `PreToolUse` payload from
+standard input. It resolves the edit path before it checks reservations.
+Inside the worktree, files in a Git directory need no reservation.
+This rule includes nested repositories. The hook exits 0 without output or
+journal changes. It refuses edits to the `cargo-berth` folder in that Git
+directory with exit 2. Use cargo-berth commands to change those files.
+
+For ordinary edits, the hook allows the edit silently or writes an allow
+notice to standard output. It writes refusals to standard error and exits 2.
+When `check` exits 4, the hook allows the edit. It stays silent for an
+unconfigured repository and reports an unreadable configured ledger.
+If the engine omits the refusal detail, the hook blocks the edit and reports the error.
 
 The edit check covers only Claude Code's `Edit`, `Write`, and `NotebookEdit`
 tools; the hook answers every other tool name with no check. A write made by a
@@ -152,15 +164,18 @@ berth is advisory: reservations and answers record intent, and nothing stops the
 write. Git merges remain the real conflict check.
 
 Two further harness events are answered by the engine, one process each.
-`cargo berth hook post-tool-use` reads a `PostToolUse` payload for a Bash call
-that has already finished, performs the drift comparison, and reads the live
-incursion board only when the drift answer depends on it. `cargo berth hook
-session-start` reads a `SessionStart` payload and reconciles the repository
-once. Neither can stop anything — the Bash call is already done, and a session
-start begins no work — so both always exit 0 and speak only through their
-response object, emitting nothing at all when the engine has nothing to raise.
-Both publish the text the engine rendered, word for word; neither reclassifies
-the facts beside it.
+`cargo berth hook post-tool-use` runs drift and checks the current incursions only when drift needs them.
+The Codex shell hook reads `hookSpecificOutput.berth.stop`. No hook reads `hookSpecificOutput.berth.foreign_held_files` now.
+When `stop` is true, `hookSpecificOutput.berth.stop_causes` names each cause of the stop, for example `incursion` or `scope_overlap`.
+`foreign_held_files` contains each dirty path that another unit protects, once, in sorted order relative to the repository root.
+An empty list means no other unit protects a dirty path.
+The hook ignores the session’s own claims across worktrees. A shared path stays in the list when another unit also protects it.
+The hook omits the list if it cannot check protection, including when the repository lacks a configuration or a Git comparison fails.
+When the reader has no new lines, the response keeps `continue` true and sets `stop` to false.
+It omits `systemMessage` and `additionalContext`. A quiet answer does not clear an earlier stop.
+
+`cargo berth hook session-start` reads a `SessionStart` payload and reconciles the repository once.
+It emits nothing when it has no message. Both hooks exit 0.
 
 `hook session-start` takes one deliberate position on identity that is worth
 stating outright. It takes its harness session identity from the payload alone: a
@@ -494,17 +509,19 @@ The meanings in this table are the executable's public contract:
 | ---: | --- |
 | 0 | The command may proceed. |
 | 1 | A reservation overlap blocks the command. |
-| 2 | An unsatisfied ordering edge blocks the command, or `hook pre-tool-use` refuses the edit. |
+| 2 | An unsatisfied ordering edge blocks the command, or `hook pre-tool-use` refuses the edit. For `release`: the reservation ended before, and its target lost the integrated commit. |
 | 4 | The ledger cannot be read. Edit paths fail open; `integrate` fails closed. |
 | 5 | The command line is invalid. |
 | 6 | Another mutation holds the ledger lock; retry the command. |
 | 7 | The board was handed a terminal and the terminal failed. |
+| 8 | `release` finished, and the reservation stays open until its work is integrated. |
+| 9 | `release` cannot judge the open reservation. The `cause` in the JSON payload gives the reason. |
 
 `hook post-tool-use` and `hook session-start` always exit 0. They report on work
 that is already finished and block nothing, so their whole answer is in the
 response object and never in the process status.
 
-Every JSON response has the common envelope fields `output_contract_version`,
+Each command envelope has the common fields `output_contract_version`,
 `verb`, `status`, `exit_code`, `reservations`, `blocked_by`, `message`, and
 `presentation`, followed by a typed `payload`. The payload variants are in
 [JSON and journal contract](https://github.com/natepiano/cargo-liner/blob/main/docs/cargo-berth/as-built/json-contract.md).

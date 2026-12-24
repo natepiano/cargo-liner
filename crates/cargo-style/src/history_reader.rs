@@ -70,35 +70,26 @@ mod tests {
     use std::os::unix::fs::symlink;
     use std::path::Path;
 
-    use cargo_berth_test_support::FixtureCommand;
-    use cargo_berth_test_support::fixture_tempdir;
-
     use super::HistoryReader;
     use crate::commit_ancestry::Ancestry;
+    use crate::test_process;
     use crate::tree_changes::TreeChanges;
 
     type TestResult<T> = Result<T, Box<dyn Error>>;
 
-    /// Run `git` without the user's configuration, which can sign commits or start background
-    /// maintenance that holds the output pipe open.
     fn git(repository: &Path, arguments: &[&str]) -> TestResult<(bool, Vec<u8>)> {
-        let output = FixtureCommand::new("git")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .arg("-C")
-            .arg(repository)
-            .args([
-                "-c",
-                "user.name=fixture",
-                "-c",
-                "user.email=fixture@example.com",
-                "-c",
-                "gc.auto=0",
-                "-c",
-                "maintenance.auto=false",
-            ])
-            .args(arguments)
-            .output()?;
+        let output = test_process::output(
+            test_process::git_command()
+                .arg("-C")
+                .arg(repository)
+                .args([
+                    "-c",
+                    "user.name=fixture",
+                    "-c",
+                    "user.email=fixture@example.com",
+                ])
+                .args(arguments),
+        )?;
         Ok((output.status.success(), output.stdout))
     }
 
@@ -153,7 +144,7 @@ mod tests {
 
     #[test]
     fn ancestry_and_changed_paths_match_git_for_every_pair() -> TestResult<()> {
-        let directory = fixture_tempdir("cargo-style-history-");
+        let directory = test_process::private_directory("cargo-style-history-");
         let repository = directory.path();
         let commits = history(repository)?;
         let mut history = reader(repository)?;
@@ -184,7 +175,7 @@ mod tests {
 
     #[test]
     fn objects_the_database_cannot_prove_go_to_git() -> TestResult<()> {
-        let directory = fixture_tempdir("cargo-style-history-unproved-");
+        let directory = test_process::private_directory("cargo-style-history-unproved-");
         let repository = directory.path();
         let commits = history(repository)?;
         let mut history = reader(repository)?;
@@ -228,7 +219,7 @@ mod tests {
 
     #[test]
     fn a_replacement_ref_or_a_graft_sends_history_to_git() -> TestResult<()> {
-        let directory = fixture_tempdir("cargo-style-history-git-");
+        let directory = test_process::private_directory("cargo-style-history-git-");
         let repository = directory.path();
         let _ = history(repository)?;
         assert!(matches!(

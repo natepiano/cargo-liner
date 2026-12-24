@@ -26,20 +26,18 @@ pub use fade::CellReadoutFade;
 use fade::CellReadoutInk;
 pub use foot::SummaryFoot;
 use foot::SummaryFootDrawOutcome;
-use foot::draw_summary_foot;
-pub(super) use measurements::TileMeasurements;
 pub(super) use measurements::add_readout_rows;
+pub(super) use measurements::has_visible_body_row;
 #[cfg(test)]
 use measurements::measurement_widths;
 pub(super) use measurements::prepare_covered_grid;
 use measurements::prepare_grid;
+pub(super) use paint::TileMeasurements;
 #[cfg(test)]
 use paint::draw_cell;
 pub(super) use paint::draw_placements;
 pub use paint::draw_tile_cell;
 pub use paint::draw_tile_grid;
-pub(super) use paint::has_visible_body_row;
-pub(super) use paint::name_row_is_visible;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Color;
@@ -62,6 +60,10 @@ use rows::readout_row;
 use rows::rows_readout_height;
 #[cfg(test)]
 use rows::rows_readout_lines;
+#[cfg(test)]
+pub(super) use tests::StubCells;
+#[cfg(test)]
+pub(super) use tests::TITLE_AREA;
 
 use super::constants::TILE_FOOT_GAP;
 use super::constants::TILE_FOOT_LEFT_INSET;

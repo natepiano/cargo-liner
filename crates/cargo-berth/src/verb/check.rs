@@ -25,11 +25,9 @@ use crate::coordination_identity::CoordinationIdentityValidationError;
 use crate::coordination_identity::PresentedCoordinationRun;
 use crate::coordination_identity::RecoveryCommandLine;
 use crate::git::RepositorySnapshot;
-use crate::ids::CoordinationRunId;
-use crate::ids::ReservationId;
+use crate::hook;
 use crate::ids::WorktreeId;
 use crate::ledger;
-use crate::ledger::EditAuthorization;
 use crate::ledger::Ledger;
 use crate::ledger::LedgerError;
 use crate::ledger::RefusedVerb;
@@ -41,7 +39,6 @@ use crate::output::CommandVerb;
 use crate::output::OutputEnvelope;
 use crate::reconcile;
 use crate::reservation::ActingHeadContainment;
-use crate::reservation::Reservation;
 use crate::reservation::ReservationConflict;
 use crate::reservation::ReservationFacts;
 use crate::reservation::ReservationReplayError;
@@ -49,8 +46,6 @@ use crate::scope::DeclaredReservationScopeSet;
 use crate::scope::PathCase;
 use crate::scope::PathCaseError;
 use crate::session;
-use crate::session::EditPhaseAdoption;
-use crate::session::EditPhaseHolding;
 
 /// A parsed edit check with lexically valid requested paths.
 pub(crate) struct CheckRequest {
@@ -99,28 +94,30 @@ impl From<CoordinationIdentityValidationError> for CheckDecisionError {
             CoordinationIdentityValidationError::Rejected(rejection) => {
                 Self::CoordinationIdentity(rejection)
             },
-            CoordinationIdentityValidationError::InvalidCanonicalWorktreeRoot => {
-                Self::Ledger(LedgerError::InvalidCanonicalWorktreeRoot)
+            CoordinationIdentityValidationError::InvalidCanonicalWorktreeRoot(path) => {
+                Self::Ledger(LedgerError::InvalidCanonicalWorktreeRoot(path))
             },
         }
     }
 }
 
 impl CheckDecisionError {
-    fn into_output(self) -> OutputEnvelope {
+    fn into_output(self, context: &WorktreeContext) -> OutputEnvelope {
         match self {
             Self::Ledger(error) => OutputEnvelope::ledger_error(CommandVerb::Check, &error),
-            Self::PathCase(error) => {
-                OutputEnvelope::ledger_unreadable(CommandVerb::Check, &error.to_string())
-            },
+            Self::PathCase(error) => OutputEnvelope::ledger_unreadable(CommandVerb::Check, &error),
             Self::ReservationReplay(error) => {
-                OutputEnvelope::replay_failure(CommandVerb::Check, &error)
+                OutputEnvelope::replay_failure(CommandVerb::Check, &context.journal_path(), &error)
             },
             Self::CoordinationIdentity(rejection) => {
                 OutputEnvelope::coordination_identity_rejected(CommandVerb::Check, rejection)
             },
             Self::AmbiguousEditHookOwners(candidates) => {
-                OutputEnvelope::ambiguous_active_run_reservations(CommandVerb::Check, &candidates)
+                OutputEnvelope::ambiguous_active_run_reservations(
+                    CommandVerb::Check,
+                    &candidates,
+                    context.repository_root(),
+                )
             },
         }
     }
@@ -134,7 +131,7 @@ pub(crate) fn execute(
     let invocation_directory = match session::command_directory() {
         Ok(invocation_directory) => invocation_directory,
         Err(error) => {
-            return OutputEnvelope::ledger_unreadable(CommandVerb::Check, &error.to_string());
+            return OutputEnvelope::ledger_unreadable(CommandVerb::Check, &error);
         },
     };
     execute_at(&invocation_directory, check_request, recovery_command_line)
@@ -157,6 +154,7 @@ fn execute_at(
     } else {
         Ledger::for_command_check(repository.context())
     };
+    let scopes = check_request.declared_scopes.clone();
     let mut capacity_recovery = ClaimCapacityRecovery::default();
     let output = execute_with_capacity_recovery(
         &ledger,
@@ -165,7 +163,11 @@ fn execute_at(
         recovery_command_line,
         &mut capacity_recovery,
     );
-    capacity_recovery.into_output(output)
+    let answer = capacity_recovery.into_output(output);
+    if let Some(run) = answer.checked_run() {
+        hook::mark_hooked(&repository, scopes, run);
+    }
+    answer
 }
 
 fn execute_with_capacity_recovery(
@@ -188,7 +190,7 @@ fn execute_with_capacity_recovery(
         }) => {
             return OutputEnvelope::unconfigured(CommandVerb::Check, &expected_configuration_path);
         },
-        Err(error) => return error.into_output(),
+        Err(error) => return error.into_output(repository.context()),
     };
     if let CheckAcquisitionDecision::HeldBySelectedReservation(held) = first_decision.acquisition {
         let (acquisition, scopes) = held.publish(repository.context());
@@ -212,7 +214,7 @@ fn execute_with_capacity_recovery(
                 recovery_command_line,
                 capacity_recovery,
             );
-            if !matches!(acquisition, Err(ClaimError::FullReconciliationRequired)) {
+            if !matches!(acquisition, Err(ClaimError::FullReconciliationRequired(_))) {
                 return render_acquisition(
                     acquisition,
                     first_decision.approver,
@@ -304,7 +306,7 @@ fn reconcile_and_retry(
         },
         Err(error) => {
             return error
-                .into_output()
+                .into_output(repository.context())
                 .with_alerts(reconciliation_report.alerts)
                 .with_retention_maintenance(&reconciliation_report.retention_maintenance)
                 .with_automatic_releases(&reconciliation_report.settlements);
@@ -398,84 +400,13 @@ fn render_acquisition(
             OutputEnvelope::blocked_check(scopes, conflicts, approver)
         },
         Ok(Enrollment::Enrolled(FirstTouchClaimExecution::ReservationLimitReached(maximum))) => {
-            OutputEnvelope::check_reservation_limit_reached(maximum)
+            OutputEnvelope::check_reservation_limit_reached(maximum, ledger.journal_path())
         },
         Ok(Enrollment::Unconfigured {
             expected_configuration_path,
         }) => OutputEnvelope::unconfigured(CommandVerb::Check, &expected_configuration_path),
         Err(error) => error.into_output(CommandVerb::Check),
     }
-}
-
-/// Resolve the caller's identity, under the phase identity that holds the issuing worktree.
-///
-/// An edit hook whose session maps to a reservation that is not active in the issuing
-/// worktree (active in another worktree, released or absent) runs under the session's
-/// phase identity that holds a reservation active there. With several, it runs under the one
-/// whose scope holds every edited scope. When none or several do, the holders are returned
-/// with the identity, so the refusal can offer the check under each of them.
-fn resolve_caller_identity(
-    reservations: &ReservationFacts,
-    worktree_context: &WorktreeContext,
-    reservation_selection: &CheckReservationSelection,
-    edited_scopes: &ReservationScopeSet,
-    path_case: PathCase,
-) -> Result<(ResolvedEditAuthorization, EditPhaseAdoption), CheckDecisionError> {
-    let caller_identity =
-        ledger::resolve_identity(worktree_context).map_err(CheckDecisionError::Ledger)?;
-    let EditAuthorization::Session {
-        coordination_run_id,
-        reservation_id,
-        worktree_id,
-    } = caller_identity.edit_authorization()
-    else {
-        return Ok((caller_identity, EditPhaseAdoption::Settled));
-    };
-    if !matches!(reservation_selection, CheckReservationSelection::EditHook)
-        || active_in_worktree(
-            reservations,
-            reservation_id,
-            coordination_run_id,
-            worktree_id,
-        )
-        .is_some()
-    {
-        return Ok((caller_identity, EditPhaseAdoption::Settled));
-    }
-    let adoption =
-        session::adopt_phase_session_for_edit(&worktree_context.ledger_directory(), |identity| {
-            match active_in_worktree(
-                reservations,
-                identity.reservation_id(),
-                identity.coordination_run_id(),
-                worktree_id,
-            ) {
-                None => EditPhaseHolding::Elsewhere,
-                Some(reservation)
-                    if claim::declares_scopes(reservation, edited_scopes, path_case) =>
-                {
-                    EditPhaseHolding::EditedPath
-                },
-                Some(_) => EditPhaseHolding::Worktree,
-            }
-        });
-    let caller_identity =
-        ledger::resolve_identity(worktree_context).map_err(CheckDecisionError::Ledger)?;
-    Ok((caller_identity, adoption))
-}
-
-/// The reservation `reservation_id` when it is active for the run in `worktree_id`.
-fn active_in_worktree(
-    reservations: &ReservationFacts,
-    reservation_id: ReservationId,
-    coordination_run_id: CoordinationRunId,
-    worktree_id: WorktreeId,
-) -> Option<&Reservation> {
-    reservations.iter().find(|reservation| {
-        reservation.id() == reservation_id
-            && reservation
-                .is_active_for_coordination_run_and_worktree(coordination_run_id, worktree_id)
-    })
 }
 
 fn decide(
@@ -510,13 +441,8 @@ fn decide(
     let scopes = declared_scopes.into_minimal_antichain(path_case);
     let reservations = reservations.map_err(CheckDecisionError::ReservationReplay)?;
     let edit_hook = matches!(reservation_selection, CheckReservationSelection::EditHook);
-    let (caller_identity, phase_adoption) = resolve_caller_identity(
-        &reservations,
-        worktree_context,
-        &reservation_selection,
-        &acquisition_scopes,
-        path_case,
-    )?;
+    let caller_identity =
+        ledger::resolve_identity(worktree_context).map_err(CheckDecisionError::Ledger)?;
     let edit_authorization = if edit_hook {
         claim::edit_hook_authorization(
             &reservations,
@@ -538,12 +464,10 @@ fn decide(
         path_case,
     );
     let reservations = reservations.with_acting_head_containment(acting_head_containment);
-    let identity_validation = identity_validation_context(
-        &reservation_selection,
+    let identity_validation = CoordinationIdentityValidationContext::for_user_command(
         caller_identity,
         worktree_context,
         recovery_command_line,
-        phase_adoption,
     );
     coordination_identity::validate_coordination_identity(&reservations, &identity_validation)
         .map_err(CheckDecisionError::from)?;
@@ -581,35 +505,6 @@ fn decide(
         requester: resolved_edit_authorization
             .journal_mutation_actor_for(resolved_edit_authorization.coordination_run_id),
     }))
-}
-
-/// The edit hook recovers under a phase identity; a user command keeps its own.
-fn identity_validation_context(
-    reservation_selection: &CheckReservationSelection,
-    caller_identity: ResolvedEditAuthorization,
-    worktree_context: &WorktreeContext,
-    recovery_command_line: &RecoveryCommandLine,
-    phase_adoption: EditPhaseAdoption,
-) -> CoordinationIdentityValidationContext {
-    match reservation_selection {
-        CheckReservationSelection::EditHook => {
-            CoordinationIdentityValidationContext::for_edit_hook(
-                caller_identity,
-                worktree_context,
-                recovery_command_line,
-                phase_adoption,
-            )
-        },
-        CheckReservationSelection::Explicit(_)
-        | CheckReservationSelection::SessionMappingOrNew
-        | CheckReservationSelection::SessionMappingOrSingleActive => {
-            CoordinationIdentityValidationContext::for_user_command(
-                caller_identity,
-                worktree_context,
-                recovery_command_line,
-            )
-        },
-    }
 }
 
 /// A live holder in another worktree requires a merge observation.
@@ -690,6 +585,9 @@ mod cost_tests {
     use crate::config::Enrollment;
     use crate::coordination_identity::RecoveryCommandLine;
     use crate::exit::BerthExit;
+    use crate::gate;
+    use crate::gate::IssuingCheckout;
+    use crate::gate::ReferenceTransactionPhase;
     use crate::git::RepositorySnapshot;
     use crate::hook::pre_tool_use;
     use crate::ids::CoordinationRunId;
@@ -1082,6 +980,62 @@ mod cost_tests {
     }
 
     #[test]
+    fn prepared_gate_reads_each_registration_once_and_keeps_both_dirty_paths()
+    -> Result<(), Box<dyn Error>> {
+        run_edit_observation_test(
+            "verb::check::cost_tests::prepared_gate_reads_each_registration_once_and_keeps_both_dirty_paths",
+            || {
+                let fixture = EditCheckFixture::new()?;
+                let root = fixture.root();
+                let answer = edit_check(root, UNRESERVED_PATH)?;
+                assert_eq!(answer.exit_code(), BerthExit::Clear);
+                fixture.commit_holder()?;
+                fs::write(fixture.foreign.join(HELD_PATH), "inside the update\n")?;
+                fs::write(root.join(UNRESERVED_PATH), "outside the update\n")?;
+                let previous = RepositorySnapshot::discover(root)?
+                    .head_object_id()?
+                    .clone();
+                let proposed = RepositorySnapshot::discover(&fixture.foreign)?
+                    .head_object_id()?
+                    .clone();
+                let transaction = gate::parse_reference_transaction(
+                    ReferenceTransactionPhase::Prepared,
+                    &format!("{previous} {proposed} refs/heads/main\n"),
+                )?;
+                let before = ledger::WorktreeContext::registered_path_reads();
+                let results = gate::evaluate_reference_transaction(
+                    root,
+                    IssuingCheckout::Reported(root),
+                    &transaction,
+                    &"refs/heads/main".parse()?,
+                )?;
+                let reads = ledger::WorktreeContext::registered_path_reads() - before;
+                assert_eq!(results.len(), 1);
+                assert!(matches!(
+                    results[0].decision,
+                    gate::GateDecision::Clear { .. }
+                ));
+                let holders = Ledger::open(root)?.read_validated_live_reservations()??;
+                assert_eq!(holders.len(), 2);
+                let foreign = fixture.holder_reservation_id()?;
+                for holder in &holders {
+                    let key = holder
+                        .merge_extent()
+                        .last_observed_key()
+                        .ok_or("missing merge evidence")?;
+                    if holder.id() == foreign {
+                        assert_eq!(key.working_tree.tracked_paths, [HELD_PATH.parse()?]);
+                    } else {
+                        assert_eq!(key.working_tree.untracked_paths, [UNRESERVED_PATH.parse()?]);
+                    }
+                }
+                assert_eq!(reads, holders.len());
+                Ok(())
+            },
+        )
+    }
+
+    #[test]
     fn edit_hook_observes_a_foreign_change_outside_the_foreign_claim() -> Result<(), Box<dyn Error>>
     {
         run_edit_observation_test(
@@ -1265,8 +1219,9 @@ mod cost_tests {
                     UNRESERVED_PATH,
                     CheckReservationSelection::SessionMappingOrSingleActive,
                 )?)?;
-                let expected =
-                    serde_json::to_value(OutputEnvelope::check_reservation_limit_reached(1))?;
+                let expected = serde_json::to_value(
+                    OutputEnvelope::check_reservation_limit_reached(1, ledger.journal_path()),
+                )?;
                 assert_eq!(edit["status"], expected["status"], "{edit}");
                 assert_eq!(
                     edit["payload"]["data"], expected["payload"]["data"],

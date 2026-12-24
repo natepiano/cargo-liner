@@ -60,14 +60,16 @@ pub(super) fn repair(
         .map_err(LedgerError::from)?;
     let journal = Journal::open_existing(&paths.journal).map_err(LedgerError::from)?;
     let mut replay = Journal::replay_read_only(&paths.journal).map_err(LedgerError::from)?;
-    identity::validate_journal_repository(actor.repository, &replay)?;
-    replay
+    identity::validate_journal_repository(&paths.journal, actor.repository, &replay)?;
+    let reservations = replay
         .reservations
         .as_ref()
         .map_err(Clone::clone)
-        .map_err(LedgerError::ReservationReplay)?;
+        .map_err(|error| LedgerError::ReservationReplay(paths.journal.clone(), error))?;
+    let ordering_error = |error| LedgerError::OrderingReplay(paths.journal.clone(), error);
     let OrderingCycleRepairPlan::Retire(edge) =
-        OrderingGraph::cycle_repair_plan(&replay.coordination_events).map_err(LedgerError::from)?
+        OrderingGraph::cycle_repair_plan(&replay.coordination_events, reservations.checkpoint())
+            .map_err(ordering_error)?
     else {
         return Ok(OrderingCycleRepair::AlreadyAcyclic);
     };
@@ -77,20 +79,20 @@ pub(super) fn repair(
         .find(|event| event.event_id() == edge.declaration_event_id)
         .cloned()
         .ok_or_else(|| {
-            LedgerError::OrderingReplay(EdgeReplayError::MissingDeclaration(
+            ordering_error(EdgeReplayError::MissingDeclaration(
                 edge.declaration_event_id,
             ))
         })?;
     let retirement = JournalEvent::for_operation(
         actor,
-        handle::next_projection_generation(replay.generation)?,
+        handle::next_projection_generation(replay.generation, &paths.directory)?,
         JournalOperation::RetireCyclicOrderingEdge { edge: edge.clone() },
     );
-    let claim = claim_origin(&declaration, &replay.coordination_events)?;
+    let claim = claim_origin(&declaration, &replay.coordination_events).map_err(ordering_error)?;
     let mut repaired_events = replay.coordination_events.clone();
     repaired_events.push(retirement.clone());
     // A second independent cycle or any malformed relationship leaves the journal untouched.
-    OrderingGraph::replay(&repaired_events).map_err(LedgerError::from)?;
+    OrderingGraph::replay(&repaired_events, reservations.checkpoint()).map_err(ordering_error)?;
     // All validation precedes even a partial-tail repair.
     journal
         .advance_repairing_tail(&mut replay)
@@ -101,7 +103,10 @@ pub(super) fn repair(
     journal
         .advance_repairing_tail(&mut replay)
         .map_err(LedgerError::from)?;
-    replay_checkpoint::remove(&paths.replay_checkpoint).map_err(LedgerError::from)?;
+    replay_checkpoint::remove(&paths.replay_checkpoint).map_err(LedgerError::io_at(
+        "remove the replay checkpoint",
+        &paths.replay_checkpoint,
+    ))?;
     Projection::from_replay(retirement.actor.repository, &replay)
         .publish(&paths.directory, &paths.projection)
         .map_err(LedgerError::from)?;
@@ -117,7 +122,7 @@ pub(super) fn repair(
 fn claim_origin(
     declaration: &JournalEvent,
     events: &[JournalEvent],
-) -> Result<OrderingClaimOrigin, LedgerError> {
+) -> Result<OrderingClaimOrigin, EdgeReplayError> {
     let reservation = match &declaration.operation {
         JournalOperation::Claim { reservation_id, .. }
         | JournalOperation::Widen { reservation_id, .. }
@@ -138,7 +143,7 @@ fn claim_origin(
             },
             _ => None,
         })
-        .ok_or_else(|| EdgeReplayError::MissingDeclaration(declaration.event_id()).into())
+        .ok_or_else(|| EdgeReplayError::MissingDeclaration(declaration.event_id()))
 }
 
 #[cfg(test)]
@@ -263,11 +268,11 @@ mod tests {
         let ledger = Ledger::open(repository.path())?;
         let before = fs::read(&ledger.paths.journal)?;
         let events = journal::complete_record_events(&before)?;
+        let reservations = RetainedReservationSet::replay(&events)?;
         assert!(matches!(
-            OrderingGraph::replay(&events),
+            OrderingGraph::replay(&events, reservations.checkpoint()),
             Err(EdgeReplayError::Cycle)
         ));
-        let reservations = RetainedReservationSet::replay(&events)?;
         let OrderingCycleRepair::Retired {
             edge,
             declaration,
@@ -294,7 +299,7 @@ mod tests {
             retirement_event_id
         );
         assert_eq!(RetainedReservationSet::replay(&repaired)?, reservations);
-        let graph = OrderingGraph::replay(&repaired)?;
+        let graph = OrderingGraph::replay(&repaired, reservations.checkpoint())?;
         assert_eq!(graph.edge_count(), edges.len() - 1);
         let mut endpoints = graph
             .predecessors()

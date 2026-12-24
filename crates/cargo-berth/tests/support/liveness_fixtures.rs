@@ -14,6 +14,7 @@ pub(super) use cargo_berth_test_support::OptionalLocks;
 pub(super) use cargo_berth_test_support::RepositoryTemplate;
 pub(super) use cargo_berth_test_support::SECOND_RUN;
 pub(super) use cargo_berth_test_support::TemplateBuildTiming;
+use cargo_berth_test_support::assert_reservation_open;
 pub(super) use cargo_berth_test_support::assert_success;
 pub(super) use cargo_berth_test_support::berth_command;
 pub(super) use cargo_berth_test_support::json;
@@ -77,11 +78,7 @@ pub(super) fn record_terminal_recovery_dispositions(repository: &Path) -> (Strin
         &["claim", "file:abandoned", "--run", FIRST_RUN, "--json"],
     );
     let abandoned_id = reservation_id(&abandoned_claim);
-    assert!(
-        run_berth(repository, &["release", &abandoned_id])
-            .status
-            .success()
-    );
+    assert_reservation_open(&run_berth(repository, &["release", &abandoned_id]));
     let abandoned = run_berth(
         repository,
         &[
@@ -103,11 +100,7 @@ pub(super) fn record_terminal_recovery_dispositions(repository: &Path) -> (Strin
         &["claim", "file:retired", "--run", FIRST_RUN, "--json"],
     );
     let retired_id = reservation_id(&retired_claim);
-    assert!(
-        run_berth(repository, &["release", &retired_id])
-            .status
-            .success()
-    );
+    assert_reservation_open(&run_berth(repository, &["release", &retired_id]));
     let retired = run_berth(
         repository,
         &[
@@ -276,7 +269,7 @@ fn build_before_released_integration_target_witness_can_be_replaced(destination:
         .to_owned();
     repo.commit_file(lane, "replacement.txt", "work\n", "protected work");
     let checkpoint = repo.run(lane, &["release", &id, "--json"]);
-    assert_success(&checkpoint);
+    assert_reservation_open(&checkpoint);
     let target_before = loose_refs::read_loose_ref(repo.root(), "refs/heads/integration");
     repo.commit_file(
         &repo.integration,
@@ -324,7 +317,7 @@ fn build_before_orphan_alert_and_manual_recovery_use_the_reservation_target(dest
         .to_owned();
     repo.commit_file(&lane, "orphan.txt", "work\n", "orphan work");
     let checkpoint = repo.run(&lane, &["release", &id, "--json"]);
-    assert_success(&checkpoint);
+    assert_reservation_open(&checkpoint);
     let protected_tip = repo.git_stdout(&lane, &["rev-parse", "HEAD"]);
     repo.commit_file(&lane, "later.txt", "later\n", "later lane work");
     let later_head = repo.git_stdout(&lane, &["rev-parse", "HEAD"]);
@@ -380,11 +373,7 @@ fn build_before_rewritten_integration_replacement_validates_evidence(destination
         &["claim", "file:rewritten", "--run", FIRST_RUN, "--json"],
     );
     let rewritten_id = reservation_id(&rewritten_claim);
-    assert!(
-        run_berth(repository, &["release", &rewritten_id])
-            .status
-            .success()
-    );
+    assert_reservation_open(&run_berth(repository, &["release", &rewritten_id]));
     GIT.run_without_hooks(repository, ["switch", "--quiet", "main"]);
 
     recorded_history::save(
@@ -421,7 +410,7 @@ fn build_before_release_recognizes_a_checkpoint_on_the_reservation_target(destin
         .to_owned();
     repo.commit_file(&lane, "released.txt", "landed\n", "release work");
     let checkpoint = repo.run(&lane, &["release", &id, "--json"]);
-    assert_success(&checkpoint);
+    assert_reservation_open(&checkpoint);
     assert_eq!(
         json(&checkpoint)["payload"]["data"]["status"],
         "checkpointed"
@@ -469,7 +458,7 @@ fn build_before_unresolved_trunk_alert_survives_and_defers_integrated_as_recover
         ("integrated", "already_settled"),
     ] {
         let release = run_berth(repository.path(), &["release", &reservation_id, "--json"]);
-        assert!(release.status.success());
+        assert_success(&release);
         assert_eq!(json_output(&release)["status"], expected_status);
         assert_eq!(
             json_output(&release)["payload"]["data"]["status"],
@@ -510,7 +499,7 @@ fn build_history_direct_release_waits_for_a_cover_at_a_present_integration_targe
         .to_owned();
     repo.commit_file(&lane, "lane.txt", "landed\n", "lane work");
     let checkpoint = repo.run(&lane, &["release", &id, "--json"]);
-    assert_success(&checkpoint);
+    assert_reservation_open(&checkpoint);
     let waiting = json(&checkpoint);
     assert_eq!(waiting["status"], "outstanding", "{waiting}");
     assert_eq!(waiting["payload"]["data"]["status"], "checkpointed");
@@ -577,11 +566,10 @@ fn build_history_assert_stale_marker_check_and_new_claim(destination: &Path) {
         &["claim", "file:a", "--run", FIRST_RUN, "--json"],
     );
     let first_reservation_id = reservation_id(&first_claim);
-    assert!(
-        run_berth(repository.path(), &["release", &first_reservation_id])
-            .status
-            .success()
-    );
+    assert_reservation_open(&run_berth(
+        repository.path(),
+        &["release", &first_reservation_id],
+    ));
     fs::write(
         repository.path().join(MARKER_PATH),
         format!("{FIRST_RUN}\n"),
@@ -617,14 +605,10 @@ fn build_history_assert_check_session_rejections(destination: &Path) {
     let mapped_reservation_id = reservation_id(&mapped_claim);
     let mapping_path = repository.path().join(SESSION_MAPPING_PATH);
     let stale_mapping = fs::read(&mapping_path).expect("session mapping should read");
-    assert!(
-        run_berth(
-            repository.path(),
-            &["release", &mapped_reservation_id, "--json"],
-        )
-        .status
-        .success()
-    );
+    assert_reservation_open(&run_berth(
+        repository.path(),
+        &["release", &mapped_reservation_id, "--json"],
+    ));
     fs::write(&mapping_path, stale_mapping).expect("stale mapping should write");
 
     recorded_history::save(
@@ -672,7 +656,9 @@ pub(super) const HISTORY_MANUAL_ORPHAN_RECOVERY_ACCEPTS_THE_RESERVATION_TARGET:
         assert_eq!(refusal["status"], "invalid_input");
         assert_eq!(
             refusal["message"],
-            "the --integrated-as commit must resolve in this repository and be reachable from the reservation's target"
+            format!(
+                "Cargo-berth could not verify --integrated-as commit {main_only} for reservation {id}. Use a commit reachable from integration target {target_before}. Run `git log --oneline {target_before}`."
+            )
         );
 
         recorded_history::save(
@@ -933,7 +919,7 @@ pub(super) const HISTORY_MISSING_TARGET_RECOVERY: cargo_berth_test_support::Ledg
             .to_owned();
         repo.commit_file(&lane, "recovered.txt", "work\n", "protected work");
         let checkpoint = repo.run(&lane, &["release", &id, "--json"]);
-        assert_success(&checkpoint);
+        assert_reservation_open(&checkpoint);
         repo.commit_file(&lane, "later.txt", "later\n", "later lane work");
         repo.git(
             repo.root(),
@@ -988,7 +974,9 @@ pub(super) fn assert_retire_orphan_is_already_resolved(repository: &Path, reserv
     assert_eq!(refused_json["status"], "invalid_input");
     assert_eq!(
         refused_json["message"],
-        "the reservation is already resolved"
+        format!(
+            "Reservation {reservation_id} is already resolved. Run `cargo-berth board --reservation {reservation_id} --json` to inspect the disposition."
+        )
     );
 }
 
@@ -1073,7 +1061,7 @@ pub(super) const ROUND_THREE_RELEASE_USES_TRUNK_AFTER_THE_RESERVATION_TARGET_DIS
             .to_owned();
         repo.commit_file(&lane, "landed.txt", "landed\n", "lane work");
         let checkpoint = repo.run(&lane, &["release", &id, "--json"]);
-        assert_success(&checkpoint);
+        assert_reservation_open(&checkpoint);
         repo.merge_by_commit("missing-target-release-lane");
         let first_release = repo.run(&lane, &["release", &id, "--json"]);
         assert_success(&first_release);
@@ -1112,7 +1100,7 @@ pub(super) const ROUND_THREE_RETARGET_REFUSES_RELEASED_RESERVATION:
             .expect("claim reservation ID")
             .to_owned();
         let release = repo.run(&lane, &["release", &reservation_id, "--json"]);
-        assert_success(&release);
+        assert_reservation_open(&release);
         repo.merge_fast_forward("released-retarget-lane");
         let settled = repo.run(repo.root(), &["board", "--json"]);
         assert_success(&settled);
@@ -1157,7 +1145,7 @@ pub(super) const ROUND_THREE_PRUNABLE_AND_PRUNED_WORKTREES_KEEP_BLOCKING_AND_PRU
     );
     let reservation_id = reservation_id(&claim);
     let checkpoint = run_berth(&phase_worktree, &["release", &reservation_id, "--json"]);
-    assert!(checkpoint.status.success());
+    assert_reservation_open(&checkpoint);
     let protected_tip = json_output(&checkpoint)["payload"]["data"]["protected_tip"]
         .as_str()
         .expect("checkpoint should report a protected tip")

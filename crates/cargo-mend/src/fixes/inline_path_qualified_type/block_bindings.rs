@@ -20,6 +20,7 @@ use syn::punctuated::Punctuated;
 use super::scope;
 use crate::fixes::imports;
 use crate::fixes::imports::UseBinding;
+use crate::rust_syntax;
 
 pub(super) enum BlockBindings {
     Named(BTreeSet<String>),
@@ -244,11 +245,10 @@ fn meta_binding(meta: &Meta) -> BlockBinding {
     let builtin = match name.as_str() {
         "cfg_attr" => meta
             .require_list()
-            .and_then(|list| list.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated))
-            .is_ok_and(|entries| {
-                entries
+            .and_then(rust_syntax::parse_cfg_attr)
+            .is_ok_and(|(_, attributes)| {
+                attributes
                     .iter()
-                    .skip(1)
                     .all(|meta| meta_binding(meta) == BlockBinding::Absent)
             }),
         "derive" => meta
@@ -300,6 +300,10 @@ mod tests {
             }",
             "{
                 #[cfg_attr(test, deprecated, derive(Clone, Copy))]
+                struct Marker;
+            }",
+            "{
+                #[cfg_attr(true, derive(Clone))]
                 struct Marker;
             }",
             "{

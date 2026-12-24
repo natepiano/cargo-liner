@@ -24,6 +24,7 @@ use super::answers::ReleasedOverlapAnswerCount;
 use super::error::BoardError;
 use super::overview;
 use crate::alert::AlertRouting;
+use crate::alert::IncursionStatement;
 use crate::answer::OverlapAuthorizationReason;
 use crate::edge::DeferralOrigin;
 use crate::edge::EdgeDeclaration;
@@ -33,6 +34,7 @@ use crate::edge::EdgeReadiness;
 use crate::edge::IntegrationConstraintProjection;
 use crate::edge::IntegrationDeferralStatus;
 use crate::edge::JudgedTargetTip;
+use crate::edge::OrderingGraph;
 use crate::edge::OrderingReason;
 use crate::edge::RepositoryReservationEvidence;
 use crate::edge::RepositorySnapshot;
@@ -52,9 +54,10 @@ use crate::ids::WorktreeId;
 use crate::ledger::CanonicalWorktreeRoot;
 use crate::ledger::ClaimHeadSnapshot;
 use crate::ledger::ClaimSource;
+use crate::ledger::CoordinationEvents;
 use crate::ledger::FullRefName;
-use crate::ledger::IncursionIncidentId;
 use crate::ledger::IntegrationTarget;
+use crate::ledger::JournalEvent;
 use crate::ledger::JournalPosition;
 use crate::ledger::PendingBypassMarkerId;
 use crate::ledger::ReservationPurpose;
@@ -138,16 +141,6 @@ impl BoardReportRendering {
     }
 }
 
-/// Exclusive live-board membership for one drift-reported incursion incident.
-pub(crate) enum LiveIncursionMembership {
-    /// The incident remains outstanding and still requires feedback.
-    Outstanding,
-    /// A recorded answer resolved the incident before feedback rendering.
-    Recorded,
-    /// The board omitted the incident or represented it in both sections.
-    Unverifiable,
-}
-
 #[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 pub(super) struct BoardJournalPosition {
     generation:          ProjectionGeneration,
@@ -213,11 +206,7 @@ impl BoardReservationSnapshot {
         let session = match &self.session {
             BoardReservationSession::Mapped { primary, aliases } => std::iter::once(primary)
                 .chain(aliases)
-                .map(|session| {
-                    overview_short_id(session.as_str())
-                        .escape_debug()
-                        .to_string()
-                })
+                .map(|session| session.as_str().escape_debug().to_string())
                 .collect::<Vec<_>>()
                 .join(", "),
             BoardReservationSession::RunOnly(run) => {
@@ -244,7 +233,7 @@ impl BoardReservationSnapshot {
             RaceExtent::Ended => "(ended)".to_owned(),
         };
         [
-            overview_short_id(&self.reservation_id.to_string()),
+            overview_short_id(&self.reservation_id.to_string()).to_owned(),
             session,
             stage.to_owned(),
             blocking.to_owned(),
@@ -253,12 +242,8 @@ impl BoardReservationSnapshot {
     }
 }
 
-/// Keep an identity's final group and phase suffix readable in compact table columns.
-fn overview_short_id(id: &str) -> String {
-    let phase_start = id.find(session::PHASE_SESSION_INFIX).unwrap_or(id.len());
-    let (identity, phase) = id.split_at(phase_start);
-    format!("{}{phase}", identity.rsplit('-').next().unwrap_or(identity))
-}
+/// Keep the final group of a run or reservation ID.
+fn overview_short_id(id: &str) -> &str { id.rsplit('-').next().unwrap_or(id) }
 
 /// Whether human board presentations show reservation targets.
 #[derive(Clone, Copy)]
@@ -568,28 +553,6 @@ impl BoardModel {
         )
     }
 
-    /// Classify one incident across the board's mutually exclusive live sections.
-    pub(crate) fn live_incursion_membership(
-        &self,
-        incident_id: IncursionIncidentId,
-    ) -> LiveIncursionMembership {
-        let is_outstanding = self
-            .outstanding_incursions
-            .entries
-            .iter()
-            .any(|incident| incident.incident_id == incident_id);
-        let is_recorded = self
-            .recorded_incursion_answers
-            .entries
-            .iter()
-            .any(|incident| incident.incident_id == incident_id);
-        match (is_outstanding, is_recorded) {
-            (true, false) => LiveIncursionMembership::Outstanding,
-            (false, true) => LiveIncursionMembership::Recorded,
-            (false, false) | (true, true) => LiveIncursionMembership::Unverifiable,
-        }
-    }
-
     /// Render the actionable notices `alert_routing` delivers, then the board as `rendering`
     /// states it.
     ///
@@ -616,18 +579,27 @@ impl BoardModel {
     }
 
     fn actionable_notice_blocks(&self, alert_routing: &AlertRouting) -> Vec<RenderedOutputBlock> {
-        let mut immediate_stop_details = self
-            .outstanding_incursions
-            .entries
-            .iter()
-            .map(alerts::outstanding_incursion_detail)
-            .collect::<Vec<_>>();
+        let mut immediate_stop_details = Vec::new();
+        let mut ownerless_incursion_details = Vec::new();
+        for incursion in &self.outstanding_incursions.entries {
+            let Some(statement) =
+                alert_routing.incursion_statement(incursion.straying_reservation_id())
+            else {
+                continue;
+            };
+            let detail = alerts::outstanding_incursion_detail(incursion, statement);
+            match statement {
+                IncursionStatement::Stop => immediate_stop_details.push(detail),
+                IncursionStatement::OwnerlessNotice => ownerless_incursion_details.push(detail),
+            }
+        }
         let actionable_notice_details = self
             .recovered_bypasses_this_invocation
             .0
             .iter()
             .map(PendingBypassMarkerId::file_name)
             .map(presentation::recovered_bypass_block)
+            .chain(ownerless_incursion_details)
             .chain(
                 self.alerts
                     .entries
@@ -653,24 +625,26 @@ impl BoardModel {
 
     /// Project the reconciled repository observation and its exact locked journal replay.
     pub(crate) fn build(
-        repository_root: &Path,
+        invocation_directory: &Path,
+        report: &ReconciliationReport,
+    ) -> Result<Self, BoardError> {
+        Self::project(invocation_directory, report).map_err(|error| error.at(invocation_directory))
+    }
+
+    fn project(
+        invocation_directory: &Path,
         report: &ReconciliationReport,
     ) -> Result<Self, BoardError> {
         let position = BoardJournalPosition {
             generation:          report.journal_snapshot.generation(),
             journal_byte_offset: report.journal_snapshot.journal_end_offset(),
         };
-        let events = report.journal_snapshot.coordination_events();
+        let events = coordination_events(report)?;
         let reservations = report.journal_snapshot.reservations();
-        if report.constraints.generation != position.generation {
-            return Err(BoardError::MismatchedProjectionGeneration {
-                replay:      position.generation,
-                constraints: report.constraints.generation,
-            });
-        }
+        let constraints = integration_constraints(report)?;
         let observed_at = RecordedAt::now();
         let (reservation_snapshots, ahead_behind_computations) = board_reservation_snapshots(
-            repository_root,
+            invocation_directory,
             reservations,
             &report.repository_snapshot,
             &observed_at,
@@ -680,13 +654,13 @@ impl BoardModel {
             ),
         )?;
         let BoardCoordinationProjection { ordering, answers } =
-            BoardCoordinationProjection::from_report(report)?;
+            BoardCoordinationProjection::from_constraints(report, &constraints)?;
         let DeclaredOrderingConstraints {
             holds,
             settled,
             constrained_reservations,
         } = ordering;
-        let unresolved_overlaps = unresolved_overlaps(&report.constraints)?;
+        let unresolved_overlaps = unresolved_overlaps(&constraints)?;
         let PlacedReservationSections {
             ready_now,
             waiting,
@@ -715,12 +689,12 @@ impl BoardModel {
         let targets = board_targets(reservations, &report.repository_snapshot);
         let git_cost = alerts::board_git_cost(
             reservations,
-            &report.constraints,
+            &constraints,
             &report.repository_snapshot,
             ahead_behind_computations,
             &report.git_cost,
         );
-        let integration_order = if report.constraints.ordering_constraints.is_empty() {
+        let integration_order = if constraints.ordering_constraints.is_empty() {
             IntegrationOrderDeclaration::Undeclared
         } else {
             IntegrationOrderDeclaration::ConstraintsRecorded
@@ -811,6 +785,33 @@ impl<Entry> BoardSection<Entry> {
     }
 }
 
+/// Borrow the coordination records that every board answer derives from.
+///
+/// Only a Bash hook reconciles without them, and it builds no board from its own report.
+fn coordination_events(report: &ReconciliationReport) -> Result<&[JournalEvent], BoardError> {
+    match report.journal_snapshot.coordination_events() {
+        CoordinationEvents::Loaded(events) => Ok(events),
+        CoordinationEvents::NotLoaded => Err(BoardError::CoordinationEventsNotLoaded),
+    }
+}
+
+/// Derive the edge and answer state from the locked replay of the report.
+///
+/// Only the board reads this state, so reconciliation does not calculate it for other callers.
+fn integration_constraints(
+    report: &ReconciliationReport,
+) -> Result<IntegrationConstraintProjection, BoardError> {
+    let journal_snapshot = &report.journal_snapshot;
+    let reservations = journal_snapshot.reservations();
+    let ordering_graph =
+        OrderingGraph::replay(coordination_events(report)?, reservations.checkpoint())?;
+    Ok(ordering_graph.integration_constraints(
+        reservations,
+        &report.repository_snapshot,
+        journal_snapshot.generation(),
+    )?)
+}
+
 /// The shared edge and live-answer derivation for complete and selected board reports.
 pub(super) struct BoardCoordinationProjection {
     ordering: DeclaredOrderingConstraints,
@@ -819,6 +820,13 @@ pub(super) struct BoardCoordinationProjection {
 
 impl BoardCoordinationProjection {
     pub(super) fn from_report(report: &ReconciliationReport) -> Result<Self, BoardError> {
+        Self::from_constraints(report, &integration_constraints(report)?)
+    }
+
+    fn from_constraints(
+        report: &ReconciliationReport,
+        constraints: &IntegrationConstraintProjection,
+    ) -> Result<Self, BoardError> {
         let active_ids = report
             .journal_snapshot
             .reservations()
@@ -829,10 +837,10 @@ impl BoardCoordinationProjection {
             .map(Reservation::id)
             .collect();
         Ok(Self {
-            ordering: declared_ordering_constraints(&report.constraints, &active_ids),
+            ordering: declared_ordering_constraints(constraints, &active_ids),
             answers:  answers::board_overlap_answers(
-                report.journal_snapshot.coordination_events(),
-                &report.constraints,
+                coordination_events(report)?,
+                constraints,
                 &active_ids,
             )?,
         })
@@ -1077,15 +1085,15 @@ fn board_targets(
 }
 
 fn board_reservation_snapshots(
-    repository_root: &Path,
+    invocation_directory: &Path,
     reservations: &RetainedReservationSet,
     snapshot: &RepositorySnapshot,
     observed_at: &RecordedAt,
     worktrees: AheadBehindWorktrees,
 ) -> Result<(Vec<BoardReservationSnapshot>, u64), BoardError> {
     let (ahead_by_worktree, ahead_behind_computations) =
-        ahead_behind_by_worktree(repository_root, reservations, snapshot, worktrees)?;
-    let mut sessions = board_reservation_sessions(repository_root, reservations);
+        ahead_behind_by_worktree(invocation_directory, reservations, snapshot, worktrees)?;
+    let mut sessions = board_reservation_sessions(invocation_directory, reservations);
     let mut reservation_snapshots = Vec::new();
     for reservation in reservations.iter() {
         let repository_reservation = snapshot.reservation(reservation.id())?;
@@ -1154,10 +1162,10 @@ fn board_reservation_snapshots(
 
 /// Read disposable labels once per run, matching both the reservation and its actor.
 fn board_reservation_sessions(
-    repository_root: &Path,
+    invocation_directory: &Path,
     reservations: &RetainedReservationSet,
 ) -> HashMap<ReservationId, BoardReservationSession> {
-    let Ok(context) = WorktreeContext::discover(repository_root) else {
+    let Ok(context) = WorktreeContext::discover(invocation_directory) else {
         return HashMap::new();
     };
     let mut sessions_by_run = HashMap::new();
@@ -1203,7 +1211,7 @@ impl AheadBehindWorktrees {
 }
 
 fn ahead_behind_by_worktree(
-    repository_root: &Path,
+    invocation_directory: &Path,
     reservations: &RetainedReservationSet,
     snapshot: &RepositorySnapshot,
     worktrees: AheadBehindWorktrees,
@@ -1237,7 +1245,7 @@ fn ahead_behind_by_worktree(
         .iter()
         .map(|(_, worktree_head)| worktree_head.clone())
         .collect::<Vec<_>>();
-    let ahead_behind = git::ahead_behind_for_heads(repository_root, trunk, &heads);
+    let ahead_behind = git::ahead_behind_for_heads(invocation_directory, trunk, &heads);
     Ok((
         worktree_heads
             .into_iter()

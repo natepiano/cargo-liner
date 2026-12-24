@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use rusqlite::Connection;
+use serde_json::Value;
 
 use super::constants::GITHUB_HTTPS_PREFIX;
 use super::constants::GITHUB_SSH_PREFIX;
@@ -16,7 +17,6 @@ use super::constants::NOTHING_LEFT;
 use super::decisions::DecisionFiles;
 use super::decisions::DecisionPreflight;
 use super::follow_memo::FollowMemos;
-use super::follow_memo::MemoRecall;
 use super::reply::Effect;
 use super::reply::FollowNoteRefusal;
 use super::reply::FollowOutcome;
@@ -26,6 +26,7 @@ use super::reply::Note;
 use crate::declaration_reading::Answer;
 use crate::declaration_reading::ApprovalSnapshot;
 use crate::declaration_reading::DeclarationAnswer;
+use crate::declaration_reading::DeclarationFailure;
 use crate::declaration_reading::DeclarationOutcome;
 use crate::declaration_reading::OutsideEvidence;
 use crate::declaration_source::StatementRefusal;
@@ -52,6 +53,7 @@ use crate::relocation_ledger::LinkedBuild;
 use crate::rule_snapshot;
 use crate::rule_snapshot::RuleSnapshot;
 use crate::site_ledger::SiteRows;
+use crate::stage_times::Reuse;
 use crate::tip_reads;
 use crate::tokenizer;
 
@@ -150,6 +152,86 @@ impl BuiltHistory {
     }
 }
 
+pub(super) struct FollowReader {
+    memos:  FollowMemos,
+    reader: RuleFindingReader,
+}
+
+impl FollowReader {
+    pub(super) fn prepare_endpoints(
+        &mut self,
+        source: &mut FindingSource<'_>,
+        tip: &str,
+    ) -> Result<Value, DeclarationFailure> {
+        self.reader.prepare_endpoints(source, tip)
+    }
+
+    pub(super) fn locked(
+        pins: RuleSnapshot,
+        approvals: ApprovalSnapshot,
+        built: Vec<BuiltRow>,
+    ) -> Self {
+        Self {
+            memos:  FollowMemos::disabled(),
+            reader: RuleFindingReader::new(pins, approvals, built),
+        }
+    }
+
+    pub(super) fn new(
+        pins: &RuleSnapshot,
+        approvals: ApprovalSnapshot,
+        built: Vec<BuiltRow>,
+    ) -> Self {
+        Self {
+            memos:  FollowMemos::load(pins, &approvals, &built),
+            reader: RuleFindingReader::new(pins.clone(), approvals, built),
+        }
+    }
+
+    pub(super) fn revalidate(
+        &mut self,
+        source: &mut FindingSource<'_>,
+        site: &HeldSite,
+        tip: &str,
+    ) -> Result<FollowResult, QueueError> {
+        let (anchor, answer, outside) = self.reader.declaration(site, tip, source)?;
+        Ok(FollowResult {
+            anchor,
+            answer,
+            outside_refusal: outside.into(),
+        })
+    }
+
+    pub(super) fn prove<T>(
+        &mut self,
+        source: &mut FindingSource<'_>,
+        id: &str,
+        site: &HeldSite,
+        tip: &str,
+        save: impl FnOnce(&[u8]) -> Result<T, QueueError>,
+    ) -> Result<(FollowResult, T), QueueError> {
+        let key = self.memos.key(site);
+        Ok(match self.memos.recall(source, id, &key, tip) {
+            Ok(item) => {
+                Reuse::FollowMemos.hit();
+                let span = save(&serde_json::to_vec(&item)?)?;
+                (*item, span)
+            },
+            Err(reason) => {
+                Reuse::FollowMemos.miss(reason);
+                tip_reads::start(tip);
+                let read = self.revalidate(source, site, tip);
+                let reads = tip_reads::finish();
+                let item = read?;
+                let bytes = serde_json::to_vec(&item)?;
+                let span = save(&bytes)?;
+                FollowMemos::keep(source, id, key, tip, reads, bytes);
+                (item, span)
+            },
+        })
+    }
+}
+
 impl FollowInputs<'_> {
     pub(super) fn run(
         &mut self,
@@ -160,17 +242,18 @@ impl FollowInputs<'_> {
         ids: Vec<String>,
     ) -> Result<FollowRun, QueueError> {
         let spool = Rc::new(FollowSpool::open()?);
-        let followed = self.read(connection, source, pins, tip, ids, &spool)?;
+        let mut followed = self.read(connection, source, pins, tip, ids, &spool)?;
         let mut run = FollowRun::default();
         self.check_decisions(&followed, &mut run);
+        followed.retain(|item| {
+            !run.skipped
+                .contains(&self.rows.findings[item.index].proposal)
+        });
         let writes = followed.iter().any(|item| item.writes);
         let mut sites = writes.then(|| SiteRows::prepare(connection)).transpose()?;
         let mut outcomes = Vec::new();
         for RecordedFollow { index, span, .. } in followed {
             let row = &mut self.rows.findings[index];
-            if writes && run.skipped.contains(&row.proposal) {
-                continue;
-            }
             let item: FollowResult = serde_json::from_slice(&spool.read(span)?)?;
             if !matches!(
                 item.answer.declaration,
@@ -269,36 +352,15 @@ impl FollowInputs<'_> {
                 }),
         );
         let built = self.built.ordered(connection, &positions)?.to_vec();
-        let mut memos = FollowMemos::load(pins, &approvals, &built);
-        let mut reader = RuleFindingReader::new(pins.clone(), approvals, built);
+        let mut reader = FollowReader::new(pins, approvals, built);
         let mut followed = Vec::new();
         for id in ids {
             let (Some(&index), Some(site)) = (positions.get(id.as_str()), self.held.get(&id))
             else {
                 continue;
             };
-            let key = memos.key(site);
-            let (item, span) = match memos.recall(source, &id, &key, tip) {
-                MemoRecall::Hit(item) => {
-                    let span = spool.append(&serde_json::to_vec(&item)?)?;
-                    (*item, span)
-                },
-                MemoRecall::Miss => {
-                    tip_reads::start(tip);
-                    let read = reader.declaration(site, tip, source);
-                    let reads = tip_reads::finish();
-                    let (anchor, answer, outside) = read?;
-                    let item = FollowResult {
-                        anchor,
-                        answer,
-                        outside_refusal: outside.into(),
-                    };
-                    let bytes = serde_json::to_vec(&item)?;
-                    let span = spool.append(&bytes)?;
-                    FollowMemos::keep(source, &id, key, tip, reads, bytes);
-                    (item, span)
-                },
-            };
+            let (item, span) =
+                reader.prove(source, &id, site, tip, |bytes| Ok(spool.append(bytes)?))?;
             followed.push(RecordedFollow {
                 index,
                 span,

@@ -30,6 +30,7 @@ use rustix::fs::open;
 use rustix::io::Errno;
 use rustix::net;
 use rustix::net::AddressFamily;
+use rustix::net::Shutdown;
 use rustix::net::SocketAddrUnix;
 use rustix::net::SocketFlags;
 use rustix::net::SocketType;
@@ -180,6 +181,13 @@ impl ControlSocket {
             .context("listen on the control socket")
     }
 
+    pub(crate) fn stop(&self) { let _ = net::shutdown(&self.listener, Shutdown::Read); }
+
+    #[cfg(test)]
+    pub(crate) fn listener_handle(&self) -> io::Result<OwnedFd> {
+        Ok(rustix::io::dup(&self.listener)?)
+    }
+
     /// Answer each request without waiting for other clients.
     pub(crate) fn answer_each(
         &self,
@@ -189,6 +197,11 @@ impl ControlSocket {
     ) {
         thread::scope(|scope| {
             for client in self.listener.incoming() {
+                if let Err(error) = &client
+                    && error.kind() == ErrorKind::InvalidInput
+                {
+                    break;
+                }
                 let started = client.and_then(|client| {
                     let deadline = Instant::now() + CONTROL_CLIENT_TIMEOUT;
                     thread::Builder::new().spawn_scoped(scope, move || {
@@ -368,7 +381,7 @@ mod tests {
 
     #[test]
     fn a_refused_rewalk_keeps_the_workers_on_the_current_layout() -> anyhow::Result<()> {
-        let directory = tempfile::tempdir()?;
+        let directory = crate::fixture::tempdir()?;
         let outer = directory.path().to_path_buf();
         let inner = outer.join("inner");
         let roots = [&outer, &inner].map(|path| RootConfig {
@@ -414,7 +427,7 @@ mod tests {
 
     #[test]
     fn the_control_socket_has_private_mode_before_listening() -> anyhow::Result<()> {
-        let runtime = tempfile::tempdir()?;
+        let runtime = crate::fixture::tempdir()?;
         let bound = BoundControlSocket::bind(runtime.path())?;
         let mode = fs::symlink_metadata(&bound.socket.path)?
             .permissions()

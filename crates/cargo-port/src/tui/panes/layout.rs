@@ -15,7 +15,18 @@ use super::lang;
 use super::spec::PaneId;
 use super::targets;
 use crate::project::LanguageStats;
-use crate::tui::columns::ProjectColumnLayout;
+use crate::tui::columns::LintColumnStatus;
+
+/// Set the Projects width and preserve space for the Lint column.
+#[derive(Clone, Copy)]
+pub(in crate::tui) struct ProjectColumnLayout {
+    pub preferred_width: u16,
+    pub minimum_width:   u16,
+    /// The width that displays all visible names in full.
+    /// Other panes can reduce the Projects width to this value.
+    pub shown_width:     u16,
+    pub lint_column:     LintColumnStatus,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::tui) enum BottomRow {
@@ -273,12 +284,9 @@ fn resolve_pane_area(
         PaneId::Lints => rows[2].intersection(project_col),
         PaneId::CiRuns => rows[2].intersection(right_col),
         PaneId::Output if matches!(bottom_row, BottomRow::Output) => rows[2],
-        PaneId::Output
-        | PaneId::Toasts
-        | PaneId::Settings
-        | PaneId::Finder
-        | PaneId::Keymap
-        | PaneId::Sccache => Rect::ZERO,
+        PaneId::Output | PaneId::Toasts | PaneId::Settings | PaneId::Finder | PaneId::Keymap => {
+            Rect::ZERO
+        },
     }
 }
 

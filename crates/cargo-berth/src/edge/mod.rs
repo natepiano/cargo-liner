@@ -24,6 +24,8 @@ pub(crate) use graph::OrderingReplayRecord;
 pub(crate) use graph::PreparedOrderingEdge;
 #[cfg(test)]
 pub(crate) use graph::ordering_work;
+#[cfg(test)]
+pub(crate) use graph::released_cycle_events;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
@@ -34,6 +36,7 @@ pub(crate) use snapshot::EdgeOrderingTarget;
 pub(crate) use snapshot::JudgedTargetTip;
 pub(crate) use snapshot::MissingReadinessFact;
 pub(crate) use snapshot::PredecessorSuccessorIncorporation;
+pub(crate) use snapshot::ReadinessError;
 pub(crate) use snapshot::RepositoryReservationEvidence;
 pub(crate) use snapshot::RepositoryReservationSnapshot;
 pub(crate) use snapshot::RepositorySnapshot;

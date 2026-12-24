@@ -3,6 +3,8 @@
 #[path = "support/ledger_revision.rs"]
 mod ledger_revision;
 mod support;
+#[path = "support/ticket_proofs.rs"]
+mod ticket_proofs;
 
 use std::path::Path;
 use std::process::Output;
@@ -13,15 +15,10 @@ use ledger_revision::observed_revision;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
-use support::ParityCheckout;
-use support::ParityPython;
 use support::TestResult;
 use support::git;
-use support::output_with_input;
-use support::parity_checkout;
+use support::parity::output_with_input;
 
-const ORACLE: &[u8] = include_bytes!("oracle/outside_rename.py");
-const RELOCATION_ORACLE: &[u8] = include_bytes!("oracle/same_declaration.py");
 const REPAIR_CASES: &[&str] = &[
     "nested_trait_crate",
     "raw_cfg_argument",
@@ -51,9 +48,6 @@ struct OracleReplies {
 
 #[test]
 fn outside_rename_matches_python_in_request_order() -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
-        return Ok(());
-    };
     let temporary = fixture_tempdir("cargo-style-outside-rename-");
     let root = temporary.path();
     let repo = root.join("repo");
@@ -68,7 +62,7 @@ fn outside_rename_matches_python_in_request_order() -> TestResult<()> {
         ],
     )?;
 
-    let oracle = oracle_replies(&checkout, root)?;
+    let oracle = oracle_replies(root)?;
     for name in REPAIR_CASES {
         assert!(
             oracle.cases.iter().any(|case| case.name == *name),
@@ -84,26 +78,10 @@ fn outside_rename_matches_python_in_request_order() -> TestResult<()> {
     Ok(())
 }
 
-fn oracle_replies(checkout: &ParityPython, root: &Path) -> TestResult<OracleReplies> {
+fn oracle_replies(root: &Path) -> TestResult<OracleReplies> {
     let home = root.join("home");
     std::fs::create_dir(&home)?;
-    std::fs::write(root.join("same_declaration.py"), RELOCATION_ORACLE)?;
-    let output = output_with_input(
-        checkout
-            .command()
-            .env("HOME", home)
-            .env("XDG_CACHE_HOME", root.join("python-cache"))
-            .env("CONF_DIR", root.join("config"))
-            .env("STYLE_HISTORY_NATE_STYLE_DIR", root.join("global-rules"))
-            .env("STYLE_TEST_READER_SOURCE", "python")
-            .env("PYTHONPATH", root)
-            .env("PYTHONDONTWRITEBYTECODE", "1")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .arg("-")
-            .arg(root),
-        ORACLE,
-    )?;
+    let output = support::restore(root, "oracle/outside_rename")?;
     assert!(
         output.status.success(),
         "The Python outside rename oracle failed: {}",
@@ -148,6 +126,27 @@ fn assert_outside_reply<'a>(root: &Path, oracle: &'a OracleReplies) -> TestResul
     );
     assert_eq!(output.stderr.as_slice(), b"");
     let mut reply: Value = serde_json::from_slice(&output.stdout)?;
+    let batch = ticket_proofs::read(
+        root,
+        &root.join("ledger.sqlite"),
+        &json!({"operation":"outside_rename","rules":root.join("rules.json"),"ids":ids}),
+    )?;
+    assert!(
+        batch.status.success(),
+        "{}",
+        String::from_utf8_lossy(&batch.stderr)
+    );
+    let ticket: Value = serde_json::from_slice(&batch.stdout)?;
+    assert_eq!(ticket["observed"], reply["observed"]);
+    let rows = ticket["findings"]
+        .as_array()
+        .ok_or("missing ticket proofs")?;
+    assert_eq!(rows.len(), oracle.cases.len());
+    for (row, case) in rows.iter().zip(&oracle.cases) {
+        for (key, value) in case.answer.as_object().ok_or("missing oracle fields")? {
+            assert_eq!(&row[key], value, "{} {key}", case.name);
+        }
+    }
     let findings = reply["findings"]
         .as_array_mut()
         .ok_or("missing finding replies")?;
@@ -193,6 +192,15 @@ fn assert_missing_candidate_source(
     let missing = &oracle.missing_source;
     let (directory, file) = missing.blob.split_at_checked(2).ok_or("invalid blob id")?;
     std::fs::remove_file(root.join("repo/.git/objects").join(directory).join(file))?;
+    let failed = ticket_proofs::read(
+        root,
+        &root.join("ledger.sqlite"),
+        &json!({"operation":"outside_rename","rules":root.join("rules.json"),"ids":[first_id,missing.id]}),
+    )?;
+    assert!(!failed.status.success());
+    assert_eq!(failed.stdout.as_slice(), b"");
+    let ticket_error = String::from_utf8(failed.stderr)?;
+    assert!(ticket_error.contains(&missing.blob), "{ticket_error}");
     let output = finding(root, &[first_id, &missing.id])?;
     assert!(
         !output.status.success(),
@@ -215,6 +223,7 @@ fn assert_missing_candidate_source(
         missing.blob.as_str(),
     ] {
         assert!(diagnostic.contains(expected), "{diagnostic}");
+        assert!(ticket_error.contains(expected), "{ticket_error}");
     }
     Ok(())
 }

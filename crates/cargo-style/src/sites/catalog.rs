@@ -8,11 +8,15 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 use serde::Serialize;
+use serde_json::Value;
+use serde_json::json;
 
+use super::evaluation;
 use super::frontmatter;
 use super::frontmatter::Field;
 use super::frontmatter::Fields;
 use crate::blob_reader::BlobReader;
+use crate::footprint;
 use crate::outside_reads;
 use crate::outside_reads::FolderEntry;
 use crate::outside_reads::Links;
@@ -51,6 +55,9 @@ pub(crate) struct Rule {
     pub(crate) mechanism: String,
     pub(crate) identity:  String,
     pub(crate) mode:      ProposalMode,
+    fields:               Fields,
+    title:                String,
+    body_identity:        String,
     path:                 PathBuf,
     origin:               Origin,
 }
@@ -94,7 +101,7 @@ impl From<RuleInputScope> for InputScope {
     }
 }
 
-#[derive(Clone, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 pub(crate) enum Reach {
     Repository,
@@ -105,7 +112,7 @@ impl Reach {
     pub(crate) fn includes(&self, path: &str) -> bool {
         match self {
             Self::Repository => true,
-            Self::Member(directory) => tip_view::under(path, directory),
+            Self::Member(directory) => footprint::under(path, directory),
         }
     }
 }
@@ -164,10 +171,21 @@ pub(super) enum Exclusion {
     Pattern(String),
 }
 
-#[derive(Clone, Copy)]
-enum Origin {
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Origin {
     Global,
     Local,
+}
+
+impl Origin {
+    fn id(self, relative: &Path) -> String {
+        let prefix = match self {
+            Self::Global => "global",
+            Self::Local => "local",
+        };
+        format!("{prefix}:{}", relative.display())
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -192,21 +210,46 @@ pub(crate) enum CatalogFailure {
 impl Catalog {
     pub(crate) fn read(checkout: &Path) -> Result<Self, CatalogFailure> {
         let checkout = canonical(checkout)?;
-        let global = global_root()?;
-        let docs = checkout.join("docs");
+        Self::read_at(&global_root()?, Some(&checkout))
+    }
+
+    pub(crate) fn read_at(
+        global: &Path,
+        repository: Option<&Path>,
+    ) -> Result<Self, CatalogFailure> {
+        Self::read_matching(global, repository, &[])
+    }
+
+    pub(crate) fn read_matching(
+        global: &Path,
+        repository: Option<&Path>,
+        names: &[String],
+    ) -> Result<Self, CatalogFailure> {
         let mut rules = Vec::new();
-        load_directory(
-            &global.join("rust"),
-            &global,
-            Origin::Global,
-            &Reach::Repository,
-            &mut rules,
-        )?;
+        if names.is_empty() || names.iter().any(|name| name.starts_with("global:")) {
+            load_directory(
+                &global.join("rust"),
+                global,
+                Origin::Global,
+                &Reach::Repository,
+                names,
+                &mut rules,
+            )?;
+        }
+        let Some(checkout) = repository else {
+            return Ok(Self {
+                checkout: String::new(),
+                global: global.display().to_string(),
+                rules,
+            });
+        };
+        let docs = checkout.join("docs");
         load_directory(
             &docs.join("style"),
-            &checkout,
+            checkout,
             Origin::Local,
             &Reach::Repository,
+            names,
             &mut rules,
         )?;
 
@@ -216,9 +259,9 @@ impl Catalog {
             .filter(|path| outside_reads::is_dir(path))
             .collect::<Vec<_>>();
         if !directories.is_empty() {
-            let members = checkout_members(&checkout)?;
+            let members = checkout_members(checkout)?;
             for directory in directories {
-                let paths = markdown(&directory)?;
+                let paths = markdown(&directory, checkout, Origin::Local, names)?;
                 if paths.is_empty() {
                     continue;
                 }
@@ -242,7 +285,7 @@ impl Catalog {
                     })?;
                 add_rules(
                     paths,
-                    &checkout,
+                    checkout,
                     Origin::Local,
                     &Reach::Member(reach.directory.clone()),
                     &mut rules,
@@ -278,7 +321,7 @@ impl Catalog {
 
     pub(crate) fn rules(&self) -> impl Iterator<Item = &Rule> { self.rules.iter() }
 
-    pub(super) fn listing_pins(&self) -> impl Iterator<Item = (&str, &str)> {
+    pub(crate) fn listing_pins(&self) -> impl Iterator<Item = (&str, &str)> {
         self.rules
             .iter()
             .filter(|rule| !matches!(rule.listing, Listing::NoSites))
@@ -325,9 +368,12 @@ impl Rule {
             source,
         })?;
         let text = std::str::from_utf8(&bytes).map_err(|error| fail(error.to_string()))?;
-        let fields = frontmatter::parse(text).map_err(fail)?;
+        let fields = frontmatter::parse(text)
+            .map_err(|reason| fail(frontmatter::diagnostic(&path, &reason)))?;
         let (policy, listing) = classify(&fields, origin, &path).map_err(fail)?;
-        let mechanism = scalar(&fields, "mechanism", "").map_err(fail)?.to_owned();
+        let mechanism = scalar(&fields, "mechanism", "")
+            .unwrap_or_default()
+            .to_owned();
         let mode = if scalar(&fields, "mode", "").map_err(fail)? == "propose" {
             ProposalMode::Restructure
         } else {
@@ -336,14 +382,13 @@ impl Rule {
         let pin = gix::objs::compute_hash(gix::hash::Kind::Sha1, gix::objs::Kind::Blob, &bytes)
             .map_err(|error| fail(error.to_string()))?
             .to_string();
-        let prefix = match origin {
-            Origin::Global => "global",
-            Origin::Local => "local",
-        };
         Ok(Self {
-            id: format!("{prefix}:{}", relative.display()),
+            id: origin.id(relative),
             pin,
             reach: reach.clone(),
+            fields,
+            title: evaluation::title(&path, text).to_owned(),
+            body_identity: rule_snapshot::body_identity(text),
             policy,
             listing,
             mechanism,
@@ -352,6 +397,33 @@ impl Rule {
                 .map_err(|error| fail(error.to_string()))?,
             path,
             origin,
+        })
+    }
+
+    pub(crate) fn catalog_entry(&self) -> Value {
+        let path = &self.path;
+        let member = match self.reach {
+            Reach::Repository => None,
+            Reach::Member(_) => path
+                .parent()
+                .and_then(Path::parent)
+                .and_then(Path::file_name)
+                .and_then(|name| name.to_str()),
+        };
+        json!({
+            "classified": self.policy.tier != Tier::Unclassified,
+            "uncovered": (self.policy.tier == Tier::B
+                && self.policy.surface == CandidateSurface::Declared(Surface::Partial))
+                .then(|| format!("{}#uncovered", self.id)),
+            "path": path, "rule_id": self.id, "blob": self.pin, "tier": self.policy.tier,
+            "family": self.policy.family, "input_scope": self.policy.input_scope,
+            "surface": self.policy.surface, "member": member, "directory": self.reach,
+            "mode_propose": self.mode == ProposalMode::Restructure,
+            "approval": matches!(self.fields.get("approval"), Some(Field::Scalar(_))),
+            "metadata": evaluation::metadata(path, &self.title, &self.fields),
+            "body_identity": self.body_identity, "judgment_identity": self.identity,
+            "origin": match self.origin { Origin::Global => "global", Origin::Local => "local" },
+            "name": path.file_stem().and_then(|name| name.to_str()),
         })
     }
 
@@ -364,10 +436,14 @@ impl Rule {
     }
 
     pub(crate) fn historical_identity(&self, pin: &str) -> String {
-        self.read_historical_identity(pin).unwrap_or_default()
+        self.origin
+            .historical_identity(&self.path, pin)
+            .unwrap_or_default()
     }
+}
 
-    fn read_historical_identity(&self, pin: &str) -> Option<String> {
+impl Origin {
+    pub(super) fn historical_identity(self, path: &Path, pin: &str) -> Option<String> {
         if pin.len() != 40
             || !pin
                 .bytes()
@@ -375,13 +451,17 @@ impl Rule {
         {
             return None;
         }
-        let root = self.path.ancestors().skip(1).find(|path| {
+        let root = path.ancestors().skip(1).find(|path| {
             outside_reads::path_kind(&path.join(".git"), Links::Follow) != PathKind::Absent
         })?;
         let bytes = BlobReader::open(root).ok()?.raw_bytes(pin).ok()??;
-        let text = std::str::from_utf8(&bytes).ok()?;
+        self.validate_pin(path, &bytes)
+    }
+
+    pub(super) fn validate_pin(self, path: &Path, bytes: &[u8]) -> Option<String> {
+        let text = std::str::from_utf8(bytes).ok()?;
         let fields = frontmatter::parse(text).ok()?;
-        let _ = classify(&fields, self.origin, &self.path).ok()?;
+        let _ = classify(&fields, self, path).ok()?;
         rule_snapshot::judgment_identity(text).ok()
     }
 }
@@ -399,9 +479,16 @@ fn load_directory(
     root: &Path,
     origin: Origin,
     reach: &Reach,
+    names: &[String],
     rules: &mut Vec<Rule>,
 ) -> Result<(), CatalogFailure> {
-    add_rules(markdown(directory)?, root, origin, reach, rules)
+    add_rules(
+        markdown(directory, root, origin, names)?,
+        root,
+        origin,
+        reach,
+        rules,
+    )
 }
 
 fn add_rules(
@@ -467,12 +554,42 @@ fn entries(directory: &Path) -> Result<Vec<FolderEntry>, CatalogFailure> {
     Ok(entries)
 }
 
-fn markdown(directory: &Path) -> Result<Vec<PathBuf>, CatalogFailure> {
+fn markdown(
+    directory: &Path,
+    root: &Path,
+    origin: Origin,
+    names: &[String],
+) -> Result<Vec<PathBuf>, CatalogFailure> {
+    // A direct global file has repository reach even if another entry links to it.
+    if let (Origin::Global, [name]) = (origin, names) {
+        let name = rule_snapshot::base_rule(name);
+        if let Some(file) = name
+            .strip_prefix("global:rust/")
+            .filter(|file| !file.contains('/'))
+        {
+            let path = directory.join(file);
+            if path.extension().is_some_and(|extension| extension == "md")
+                && outside_reads::is_file(&path)
+                && outside_reads::canonicalize(&path).is_ok_and(|absolute| absolute == path)
+            {
+                return Ok(vec![path]);
+            }
+        }
+    }
     Ok(children(directory)?
         .into_iter()
         .filter(|path| {
             path.extension().is_some_and(|extension| extension == "md")
                 && outside_reads::is_file(path)
+                && (names.is_empty()
+                    || outside_reads::canonicalize(path).is_ok_and(|absolute| {
+                        absolute.strip_prefix(root).is_ok_and(|relative| {
+                            let id = origin.id(relative);
+                            names
+                                .iter()
+                                .any(|name| rule_snapshot::base_rule(name) == id)
+                        })
+                    }))
         })
         .collect())
 }
@@ -485,7 +602,7 @@ fn scalar<'a>(fields: &'a Fields, key: &str, default: &'a str) -> Result<&'a str
     }
 }
 
-fn values(fields: &Fields, key: &str) -> Result<Vec<String>, String> {
+pub(super) fn values(fields: &Fields, key: &str) -> Result<Vec<String>, String> {
     match fields.get(key) {
         None => Ok(Vec::new()),
         Some(Field::Scalar(value)) => Ok(vec![value.clone()]),

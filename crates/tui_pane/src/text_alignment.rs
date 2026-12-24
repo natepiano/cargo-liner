@@ -1,4 +1,39 @@
+use ratatui::style::Color;
+use ratatui::style::Style;
+use ratatui::text::Line;
+use ratatui::text::Span;
 use unicode_width::UnicodeWidthStr;
+
+use crate::label_color;
+
+/// Align the label on the left without a colon. Align the text on the right in `value_color`.
+#[must_use]
+pub fn value_line(
+    label: &str,
+    value_text: String,
+    value_color: Color,
+    width: u16,
+) -> Line<'static> {
+    value_span_line(
+        label,
+        Span::styled(value_text, Style::default().fg(value_color)),
+        width,
+    )
+}
+
+/// Align a label and a styled span at opposite ends of a line with one space on each side.
+#[must_use]
+pub fn value_span_line(label: &str, value: Span<'static>, width: u16) -> Line<'static> {
+    let space_count = usize::from(width)
+        .saturating_sub(label.len().saturating_add(value.width()).saturating_add(2));
+    Line::from(vec![
+        Span::raw(" "),
+        Span::styled(label.to_string(), Style::default().fg(label_color())),
+        Span::raw(" ".repeat(space_count)),
+        value,
+        Span::raw(" "),
+    ])
+}
 
 /// Measure the width of text in terminal cells.
 #[must_use]
@@ -20,6 +55,16 @@ pub fn pad_left(text: &str, target: usize) -> String {
     format!("{}{text}", " ".repeat(pad))
 }
 
+/// Keep as much leading indentation as fits with the remaining text.
+#[must_use]
+pub fn fit_leading_indent(text: &str, width: usize) -> String {
+    let content = text.trim_start();
+    let content_width = display_width(content);
+    let indent = display_width(text) - content_width;
+    let kept_indent = indent.min(width.saturating_sub(content_width));
+    format!("{}{content}", " ".repeat(kept_indent))
+}
+
 /// Add spaces on both sides to center the text.
 #[must_use]
 pub fn pad_center(text: &str, target: usize) -> String {
@@ -28,6 +73,36 @@ pub fn pad_center(text: &str, target: usize) -> String {
     let left = total_pad / 2;
     let right = total_pad - left;
     format!("{}{text}{}", " ".repeat(left), " ".repeat(right))
+}
+
+/// Apply the strike style outside exempt spans and surrounding whitespace.
+#[must_use]
+pub fn cross_out_text(
+    spans: Vec<Span<'static>>,
+    exempt_indices: &[usize],
+    strike: Style,
+) -> Vec<Span<'static>> {
+    spans
+        .into_iter()
+        .enumerate()
+        .flat_map(|(index, span)| {
+            if exempt_indices.contains(&index) {
+                return vec![span];
+            }
+            let text = span.content.as_ref();
+            let content = text.trim();
+            if content.is_empty() {
+                return vec![span];
+            }
+            let start = text.len() - text.trim_start().len();
+            let end = start + content.len();
+            vec![
+                Span::styled(text[..start].to_string(), span.style),
+                Span::styled(content.to_string(), span.style.patch(strike)),
+                Span::styled(text[end..].to_string(), span.style),
+            ]
+        })
+        .collect()
 }
 
 #[cfg(test)]

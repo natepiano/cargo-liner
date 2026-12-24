@@ -9,9 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- A folder tree and a fanotify watch that update allocated sizes after a walk.
+- A compact inode index for roots with `follow = "index"`.
+- A memory test for the `/build` index and rewalk.
 - Tracked roots with a configured depth and a choice of index or measure mode.
 - A time limit and a processor share limit for each tracked folder in measure mode.
+- Exact folder sample paths and a list of refused reads in `sizes.json`.
+- A per-root `attempt_id` in version 2 of `sizes.json`.
 
 ### Changed
 
@@ -21,6 +24,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The `[measure]` table holds the required `interval_seconds` and `processor_share` settings.
 
 ### Fixed
+
+- A write through an excluded hard-link name updates its indexed holder
+  during an ownership rewalk.
 
 - Root ownership follows bind mounts and updates when a root opens on rewalk.
 - A rewalk reads a replacement root at its configured path in both modes.

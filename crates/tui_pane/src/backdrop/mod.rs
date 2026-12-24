@@ -50,6 +50,8 @@ pub use desktop::CaptureWindowSelectionMethod;
 use desktop::CaptureWindowTarget;
 pub use desktop::CompletedCaptureAttemptDiagnostic;
 use desktop::Desktop;
+#[cfg(target_os = "linux")]
+pub use desktop::KWinEvaluationFailure;
 use desktop::Placement;
 pub use desktop::TerminalWindowCandidateSource;
 use desktop::TerminalWindowSearchOutcome;

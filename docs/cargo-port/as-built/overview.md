@@ -38,7 +38,6 @@ The backdrop feature is optional and is not enabled by cargo-port itself.
 | `watcher/` | Registers subscriptions, filters events, and schedules refreshes. |
 | `enrichment.rs` | Measures disk, source, language, and test data after discovery. |
 | `process_observation/` | Measures disk reads of the current task. |
-| `sccache.rs` | Runs sccache queries and parses their results. |
 | `support.rs` | Supplies operating-system process helpers. |
 | `themes/` | Defines application palettes and user-theme paths. |
 | `test_support.rs` | Supplies private fixtures, Git seeds, and measurement helpers. |
@@ -61,14 +60,13 @@ The backdrop feature is optional and is not enabled by cargo-port itself.
 | `tui/app/render_registry.rs` | Supplies the framework's pane registry. |
 | `tui/terminal/` | Owns terminal setup, event processing, child commands, and tree persistence. |
 | `tui/input/` | Routes keys and launches editors or terminals. |
-| `tui/interaction.rs` | Routes clicks, focus, and hover interactions. |
+| `tui/interaction/` | `hit_resolution.rs` identifies the target. `click_mode.rs` routes clicks and focus. `viewport.rs` updates cursor and hover positions. |
 | `tui/hit_test.rs` | Defines `HoverTarget` and hit-test order. |
 | `tui/integration/` | Adapts application actions and panes to framework interfaces. |
 | `tui/keymap/` | Loads defaults, migrations, overrides, and resolved actions. |
 | `tui/keymap_ui/` | Supplies keymap editor policy. |
-| `tui/overlays/` | Owns Finder and sccache visibility and return focus. |
+| `tui/overlays/` | Owns Finder visibility and return focus. |
 | `tui/finder/` | Builds search results and dispatches selected results. |
-| `tui/sccache/` | Owns summary polling and the statistics popup. |
 | `tui/settings.rs` | Supplies application settings to the framework settings interface. |
 | `tui/startup_services.rs` | Selects production services or quiet test substitutes. |
 | `tui/messages.rs` | Defines asynchronous completion protocols. |

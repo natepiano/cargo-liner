@@ -12,15 +12,21 @@ use sha2::Sha256;
 const PROGRAM_ROOTS: &[&str] = &["build.rs", "Cargo.toml", "src"];
 
 fn main() -> Result<(), Box<dyn Error>> {
+    let root = if env!("CARGO_PKG_NAME") == "cargo-style-ticket" {
+        Path::new("../../..")
+    } else {
+        Path::new("")
+    };
     let mut program_sources = Vec::new();
-    for root in PROGRAM_ROOTS {
-        println!("cargo:rerun-if-changed={root}");
-        collect_files(Path::new(root), &mut program_sources)?;
+    for entry in PROGRAM_ROOTS {
+        let path = root.join(entry);
+        println!("cargo:rerun-if-changed={}", path.display());
+        collect_files(&path, &mut program_sources)?;
     }
     program_sources.sort();
     println!(
         "cargo:rustc-env=CARGO_STYLE_PROGRAM_VERSION={}",
-        digest(&program_sources)?
+        digest(root, &program_sources)?
     );
     Ok(())
 }
@@ -36,11 +42,11 @@ fn collect_files(path: &Path, files: &mut Vec<PathBuf>) -> Result<(), Box<dyn Er
     Ok(())
 }
 
-fn digest(sources: &[PathBuf]) -> Result<String, Box<dyn Error>> {
+fn digest(root: &Path, sources: &[PathBuf]) -> Result<String, Box<dyn Error>> {
     let mut digest = Sha256::new();
     for source in sources {
         let bytes = fs::read(source)?;
-        digest.update(source.to_string_lossy().as_bytes());
+        digest.update(source.strip_prefix(root)?.to_string_lossy().as_bytes());
         digest.update([0]);
         digest.update(u64::try_from(bytes.len())?.to_le_bytes());
         digest.update(bytes);

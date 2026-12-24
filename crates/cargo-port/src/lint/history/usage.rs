@@ -29,22 +29,22 @@ fn retained_cache_usage_under(cache_root: &Path) -> CacheUsage {
 #[expect(clippy::expect_used, reason = "history test operations must succeed")]
 mod tests {
     use super::retained_cache_usage_under;
-    use crate::lint::history::CacheRetentionPolicy;
+    use crate::lint::CacheRetentionLimit;
     use crate::lint::history::records;
+    use crate::lint::latest_lint_record;
     use crate::lint::run::LintRun;
     use crate::lint::run::LintRunDuration;
     use crate::lint::run::LintRunFinishTime;
     use crate::lint::run::LintRunStatus;
-    use crate::lint::runtime;
 
-    fn run(status: LintRunStatus) -> LintRun {
+    fn run(lint_run_status: LintRunStatus) -> LintRun {
         LintRun {
-            run_id: "run-1".to_string(),
-            started_at: "2026-03-30T14:22:01-05:00".to_string(),
-            finished_at: LintRunFinishTime::Recorded("2026-03-30T14:22:18-05:00".to_string()),
-            duration_ms: LintRunDuration::MeasuredMilliseconds(17_000),
-            status,
-            commands: Vec::new(),
+            run_id:        "run-1".to_string(),
+            started_at:    "2026-03-30T14:22:01-05:00".to_string(),
+            finished_at:   LintRunFinishTime::Recorded("2026-03-30T14:22:18-05:00".to_string()),
+            duration_ms:   LintRunDuration::MeasuredMilliseconds(17_000),
+            status:        lint_run_status,
+            commands:      Vec::new(),
             archive_bytes: 0,
         }
     }
@@ -53,15 +53,19 @@ mod tests {
     fn retained_cache_usage_counts_latest_and_history_bytes() {
         let cache_dir = tempfile::tempdir().expect("tempdir");
         let project_dir = tempfile::tempdir().expect("tempdir");
-        let completed = run(LintRunStatus::Passed);
+        let completed_lint_run = run(LintRunStatus::Passed);
 
-        runtime::write_latest_under(cache_dir.path(), project_dir.path(), &completed)
-            .expect("write latest");
+        latest_lint_record::write_latest_under(
+            cache_dir.path(),
+            project_dir.path(),
+            &completed_lint_run,
+        )
+        .expect("write latest");
         records::append_history_under(
             cache_dir.path(),
             project_dir.path(),
-            &completed,
-            CacheRetentionPolicy::Unlimited,
+            &completed_lint_run,
+            CacheRetentionLimit::Unlimited,
         )
         .expect("append history");
 

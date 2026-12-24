@@ -20,19 +20,23 @@ use std::process::Command;
 use std::process::ExitStatus;
 use std::sync::Barrier;
 use std::thread;
+use std::time::Duration;
 use std::time::SystemTime;
 
 use serde_json::Value;
 
 use self::support::BINARY;
-use self::support::RESPONSE_LIMIT;
 use self::support::ServicePaths;
 use self::support::TRACKED_DEPTH;
 use self::support::TonnageProcess;
 use self::support::exit_output;
 use self::support::parse_sizes;
-use self::support::within_response_limit;
+use self::support::wait_for_progress;
 
+#[path = "support/fixture.rs"]
+mod fixture;
+#[path = "support/namespace_test.rs"]
+mod namespace_test;
 mod support;
 
 impl ServicePaths {
@@ -41,7 +45,7 @@ impl ServicePaths {
     fn connect(&self) -> UnixStream {
         let socket = UnixStream::connect(self.socket_path()).expect("connect to the service");
         socket
-            .set_read_timeout(Some(RESPONSE_LIMIT))
+            .set_read_timeout(Some(Duration::from_millis(800)))
             .expect("set the socket read timeout");
         socket
     }
@@ -84,7 +88,10 @@ fn drive_record<'a>(sizes: &'a Value, paths: &ServicePaths, depth: u8) -> &'a Va
             "state",
             "walked_at",
             "error",
-            "folders"
+            "folders",
+            "folder_samples",
+            "refusals",
+            "attempt_id",
         ]
     );
     let mount = paths.drive.to_str().expect("get the UTF-8 drive path");
@@ -95,6 +102,7 @@ fn drive_record<'a>(sizes: &'a Value, paths: &ServicePaths, depth: u8) -> &'a Va
         ["bytes", "measured_at"]
     );
     assert!(drive["folders"][mount]["bytes"].is_u64(), "{drive}");
+    assert!(drive["refusals"].as_array().is_some_and(Vec::is_empty));
     drive
 }
 
@@ -185,12 +193,16 @@ fn concurrent_starts_leave_one_reachable_service() {
         let second = start();
         (first.join().expect("start the other service"), second)
     });
-    let (loser, status) = within_response_limit("reject one of the services", || {
-        first
-            .exited()
-            .map(|status| (0, status))
-            .or_else(|| second.exited().map(|status| (1, status)))
-    });
+    let (loser, status) = wait_for_progress(
+        "reject one of the services",
+        || paths.read_sizes(),
+        || {
+            first
+                .exited()
+                .map(|status| (0, status))
+                .or_else(|| second.exited().map(|status| (1, status)))
+        },
+    );
     let (loser, winner) = if loser == 0 {
         (&mut first, &mut second)
     } else {
@@ -243,7 +255,7 @@ fn restart_replaces_the_stale_socket_and_publishes_a_whole_file() {
 
     paths.write_settings(&paths.settings(REPLACEMENT_DEPTH));
     let mut replacement = TonnageProcess::start(&mut paths.command(&["serve"]));
-    let next = within_response_limit("read the replacement sizes file", || {
+    let next = paths.wait_for_progress(&mut replacement, "read the replacement sizes file", || {
         let bytes = fs::read(&file).expect("the path stays readable during replacement");
         let sizes = parse_sizes(&bytes);
         (sizes != previous).then_some(sizes)
@@ -314,6 +326,9 @@ fn count_open_attempts(trace_path: &Path) -> usize {
 #[test]
 fn a_drive_without_admin_rights_reports_an_error_and_retries_on_rewalk() {
     let paths = ServicePaths::new();
+    let mut settings = paths.settings(TRACKED_DEPTH);
+    "0.02".clone_into(&mut settings[3].1);
+    paths.write_settings(&settings);
     let mut command = service_without_admin(&paths);
     let trace_path = paths.directory.path().join("open-tree.trace");
     let probe = Command::new("strace")
@@ -329,6 +344,7 @@ fn a_drive_without_admin_rights_reports_an_error_and_retries_on_rewalk() {
     let sizes = paths.first_sizes(&mut service);
     let drive = drive_record(&sizes, &paths, TRACKED_DEPTH);
     assert_eq!(drive["state"], "error", "{sizes}");
+    assert_eq!(drive["attempt_id"], 1);
     assert!(drive["walked_at"].is_null(), "{drive}");
     let error = drive["error"].as_str().expect("get the open error");
     assert!(error.starts_with("cannot open the drive"), "{error}");
@@ -359,44 +375,31 @@ fn a_drive_without_admin_rights_reports_an_error_and_retries_on_rewalk() {
     let (status, stderr) = exit_output(paths.command(&["rewalk"]).arg("--root").arg(&paths.drive));
     assert!(status.success(), "{stderr}");
     if trace_available {
-        within_response_limit("retry the failed drive open", || {
+        paths.wait_for_progress(&mut service, "retry the failed drive open", || {
             (count_open_attempts(&trace_path) == 2).then_some(())
         });
     }
+    let retried = paths.wait_for_progress(&mut service, "publish the failed rewalk", || {
+        let sizes = paths.read_sizes()?;
+        let root = support::single_drive(&sizes, &paths.drive);
+        (root["attempt_id"] == 2).then_some(sizes)
+    });
+    let root = support::single_drive(&retried, &paths.drive);
+    assert_eq!(root["state"], "error");
+    assert_eq!(root["error"], error);
 }
 
 #[test]
 fn a_first_walk_reports_its_mount_and_null_history() {
-    let paths = ServicePaths::new();
-    if !support::can_unshare("the first walk") {
-        return;
-    }
-
-    let mut command = Command::new("sh");
-    command
-        .args([
-            "-c",
-            r#"mount -t tmpfs tmpfs "$1" && exec "$2" serve --config "$3""#,
-            "tonnage-test",
-        ])
-        .arg(&paths.drive)
-        .arg(BINARY)
-        .arg(paths.config_path());
-    let mut service = TonnageProcess::start(&mut support::user_mount_namespace(&command));
-    let sizes = paths.first_sizes(&mut service);
-    let drive = drive_record(&sizes, &paths, TRACKED_DEPTH);
-    if drive["state"] == "error"
-        && drive["error"]
-            .as_str()
-            .is_some_and(support::mark_permission_error)
-        && support::kernel_predates_namespace_tmpfs_marks()
-    {
-        eprintln!(
-            "Skip the first walk. The kernel refuses the filesystem mark on namespace-owned tmpfs."
-        );
-        return;
-    }
-    assert_eq!(drive["state"], "walking", "{sizes}");
-    assert!(drive["walked_at"].is_null(), "{drive}");
-    assert!(drive["error"].is_null(), "{drive}");
+    support::in_namespace("a_first_walk_reports_its_mount_and_null_history", || {
+        let paths = ServicePaths::new();
+        let _mounted = namespace_test::Tmpfs::mount(&paths.drive);
+        let mut service = TonnageProcess::start(&mut paths.command(&["serve"]));
+        let sizes = paths.first_sizes(&mut service);
+        let drive = drive_record(&sizes, &paths, TRACKED_DEPTH);
+        assert_eq!(drive["state"], "walking", "{sizes}");
+        assert_eq!(drive["attempt_id"], 1);
+        assert!(drive["walked_at"].is_null(), "{drive}");
+        assert!(drive["error"].is_null(), "{drive}");
+    });
 }

@@ -22,7 +22,6 @@ use crate::tui::project_list::ProjectPathLookup::StaleRoute;
 use crate::tui::project_list::ProjectPathLookup::UnknownPath;
 use crate::tui::project_list::ReplacementExpansion;
 use crate::tui::project_list_state::ProjectList;
-use crate::tui::sccache;
 
 impl App {
     /// Use `BackgroundMsg::detail_relevance` to find messages that affect detail per path.
@@ -329,12 +328,6 @@ impl App {
                 self.mark_startup_tests_seen(&entries);
                 self.project_list.handle_test_counts_batch(entries);
                 self.scan.bump_generation();
-            },
-            BackgroundMsg::SccacheStats { request_id, result } => {
-                self.overlays.sccache_pane.apply_result(request_id, result);
-            },
-            BackgroundMsg::SccacheSummary(result) => {
-                sccache::apply_summary(self, result);
             },
             BackgroundMsg::CargoMetadata {
                 workspace_root,

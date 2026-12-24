@@ -1,6 +1,11 @@
 //! Size samples for the tracked folders of a root.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::fmt;
+use std::fmt::Display;
+use std::fmt::Formatter;
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -88,8 +93,58 @@ impl Serialize for SizeSample {
 /// The root folder and the sizes of its tracked descendants.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FolderSizes {
-    root:    PathBuf,
-    samples: BTreeMap<PathBuf, FolderSample>,
+    root:     PathBuf,
+    samples:  BTreeMap<PathBuf, FolderSample>,
+    refusals: BTreeMap<PathBuf, String>,
+}
+
+/// An absolute path encoded as lowercase hexadecimal bytes.
+struct PathBytes<'a>(&'a Path);
+
+impl Display for PathBytes<'_> {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        for byte in self.0.as_os_str().as_bytes() {
+            write!(formatter, "{byte:02x}")?;
+        }
+        Ok(())
+    }
+}
+
+impl Serialize for PathBytes<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+pub(super) struct ExactSamples<'a>(pub(super) &'a FolderSizes);
+
+impl Serialize for ExactSamples<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(
+            self.0
+                .samples
+                .iter()
+                .map(|(path, record)| (PathBytes(path), &record.size)),
+        )
+    }
+}
+
+pub(super) struct Refusals<'a>(pub(super) &'a FolderSizes);
+
+impl Serialize for Refusals<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Refusal<'a> {
+            path:       Cow<'a, str>,
+            path_bytes: PathBytes<'a>,
+            cause:      &'a str,
+        }
+        serializer.collect_seq(self.0.refusals.iter().map(|(path, cause)| Refusal {
+            path: path.to_string_lossy(),
+            path_bytes: PathBytes(path),
+            cause,
+        }))
+    }
 }
 
 /// The identity of an index folder across walks of one root.
@@ -108,6 +163,7 @@ pub(crate) enum IndexProgress {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SampleOrigin {
     Measure,
+    UnreadIndex,
     Index {
         folder:   IndexFolder,
         progress: IndexProgress,
@@ -120,18 +176,68 @@ struct FolderSample {
     origin: SampleOrigin,
 }
 
+/// Whether a path has a sample in this root.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum FolderSampleLookup<'a> {
+    Present(&'a SizeSample),
+    OutsideReport,
+}
+
 impl FolderSizes {
-    pub(crate) fn unread(root: &Path) -> Self {
+    pub(crate) fn unread(root: &Path) -> Self { Self::first(root, SampleOrigin::Measure) }
+
+    #[cfg(test)]
+    pub(crate) fn memory_bytes(&self) -> (usize, usize) {
+        // The BTreeMap does not expose its capacity.
+        let paths = self.root.capacity()
+            + self
+                .samples
+                .keys()
+                .map(|path| size_of::<(PathBuf, FolderSample)>() + path.capacity())
+                .sum::<usize>();
+        let charges = self
+            .samples
+            .values()
+            .map(|sample| match &sample.size {
+                SizeSample::Unread => 0,
+                SizeSample::Measured { allocation, .. } => allocation.memory_bytes(),
+            })
+            .sum();
+        (paths, charges)
+    }
+
+    pub(crate) fn unread_index(root: &Path) -> Self { Self::first(root, SampleOrigin::UnreadIndex) }
+
+    fn first(root: &Path, origin: SampleOrigin) -> Self {
         Self {
-            root:    root.to_path_buf(),
-            samples: BTreeMap::from([(
+            root:     root.to_path_buf(),
+            refusals: BTreeMap::new(),
+            samples:  BTreeMap::from([(
                 root.to_path_buf(),
                 FolderSample {
-                    size:   SizeSample::Unread,
-                    origin: SampleOrigin::Measure,
+                    size: SizeSample::Unread,
+                    origin,
                 },
             )]),
         }
+    }
+
+    pub(crate) fn refuse(&mut self, path: PathBuf, cause: String) {
+        if roots::absolute_root(&path) && path.starts_with(&self.root) {
+            self.refusals.insert(path, cause);
+        }
+    }
+
+    pub(super) fn clear_samples(&mut self) {
+        self.samples.clear();
+        self.set(self.root.clone(), SizeSample::Unread);
+    }
+
+    pub(super) fn retain_owned_refusals(&mut self, excluded: &[PathBuf]) {
+        self.refusals.retain(|path, _| {
+            path.strip_prefix(&self.root)
+                .is_ok_and(|relative| !excluded.iter().any(|child| relative.starts_with(child)))
+        });
     }
 
     /// Set a sample if its path belongs to this root.
@@ -165,18 +271,25 @@ impl FolderSizes {
 
     pub(super) fn path(&self) -> &Path { &self.root }
 
-    pub(crate) fn get(&self, path: &Path) -> Option<&SizeSample> {
-        self.samples.get(path).map(|record| &record.size)
+    pub(crate) fn get(&self, path: &Path) -> FolderSampleLookup<'_> {
+        self.samples
+            .get(path)
+            .map_or(FolderSampleLookup::OutsideReport, |record| {
+                FolderSampleLookup::Present(&record.size)
+            })
     }
 
     pub(super) fn root_is_unread(&self) -> bool {
-        matches!(self.get(&self.root), Some(SizeSample::Unread))
+        matches!(
+            self.get(&self.root),
+            FolderSampleLookup::Present(SizeSample::Unread)
+        )
     }
 
     pub(super) fn retain_unread(&mut self, previous: &Self) {
         for (path, sample) in &mut self.samples {
             if matches!(sample.size, SizeSample::Unread)
-                && let Some(previous) = previous.get(path)
+                && let FolderSampleLookup::Present(previous) = previous.get(path)
             {
                 sample.size = previous.clone();
             }
@@ -235,9 +348,11 @@ impl FolderSizes {
     }
 
     pub(crate) fn with_child(&mut self, relative: &Path, child: &Self) {
-        if let Some(sample) = child.get(&child.root) {
+        if let FolderSampleLookup::Present(sample) = child.get(&child.root) {
             for path in relative.ancestors().skip(1) {
-                if let Some(record) = self.samples.get_mut(&self.root.join(path))
+                if let Some(record) = self
+                    .samples
+                    .get_mut(&roots::join_relative(&self.root, path))
                     && let parent @ SizeSample::Measured { .. } = &mut record.size
                 {
                     match sample {

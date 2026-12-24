@@ -12,6 +12,7 @@ use serde::Serialize;
 use super::LedgerReadFailure;
 use super::constants::TICKET_COLUMNS;
 use super::invalid_row;
+use super::peers;
 use crate::queue::reply::ProposalDecisions;
 use crate::queue::reply::RuleCoordinate;
 use crate::queue::reply::Ticket;
@@ -54,6 +55,17 @@ pub(crate) enum TicketState {
     Dropped,
 }
 
+impl TicketState {
+    pub(crate) fn read(connection: &Connection, id: &str) -> Result<Self, LedgerReadFailure> {
+        let mut statement = connection.prepare_cached("SELECT state FROM tickets WHERE id=?1")?;
+        let mut rows = statement.query([id])?;
+        let row = rows
+            .next()?
+            .ok_or_else(|| invalid_row("tickets", id, "id", &"unknown ticket"))?;
+        text_field(row, "state", id)
+    }
+}
+
 impl UnitTickets {
     pub(crate) fn read(connection: &Connection, unit: &str) -> Result<Self, LedgerReadFailure> {
         let mut statement = connection.prepare(&format!(
@@ -92,15 +104,8 @@ impl StoredTicket {
         &self,
         connection: &Connection,
     ) -> Result<Vec<String>, LedgerReadFailure> {
-        let mut statement = connection.prepare_cached(
-            "SELECT peer.checkpoint FROM ticket_predecessors p JOIN tickets peer
-             ON peer.id=CASE WHEN p.ticket=?1 THEN p.predecessor ELSE p.ticket END
-             WHERE (p.ticket=?1 OR p.predecessor=?1) AND peer.checkpoint<>''",
-        )?;
-        let commits = statement
-            .query_map([&self.id], |row| row.get(0))?
-            .collect::<Result<_, _>>()?;
-        Ok(commits)
+        let mut statement = connection.prepare_cached(peers::CHECKPOINTS)?;
+        Ok(peers::checkpoints(&mut statement, &self.id)?)
     }
 
     fn read(connection: &Connection, row: &Row<'_>) -> Result<Self, LedgerReadFailure> {

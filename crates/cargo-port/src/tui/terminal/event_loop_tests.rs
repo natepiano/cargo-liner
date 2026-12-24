@@ -54,7 +54,6 @@ use crate::project::WorkspaceMetadata;
 use crate::scan::BackgroundMsg;
 use crate::scan::CargoMetadataError;
 use crate::scan::ProjectStorage;
-use crate::sccache::StatsResult;
 use crate::tui::app::App;
 use crate::tui::app::ConfirmAction;
 use crate::tui::app::ROW_PRESENTATION_BUILDS;
@@ -709,41 +708,6 @@ fn unselected_disk_batch_does_not_invalidate_selected_details() {
         },
     );
     assert_eq!(app.scan.generation(), generation);
-}
-
-#[test]
-fn identical_sccache_replies_preserve_frame_and_width_inputs() {
-    let mut app = test_support::make_app(&[project("/tmp/phase3-sccache")]);
-    app.ensure_visible_rows_cached();
-    app.ensure_fit_widths_cached();
-    let builds = app.project_list.fit_width_builds.get();
-    let generation = app.project_list.row_generation;
-    let now = Instant::now();
-    let mut frames = FrameState::default();
-    assert!(frames.needs_draw(&app, now));
-    let reported = || {
-        BackgroundMsg::SccacheSummary(StatsResult::Ready(vec![
-            "Cache size   2 GiB".into(),
-            "Cache hits rate   50%".into(),
-        ]))
-    };
-    queue(&mut app, reported());
-    assert!(frames.needs_draw(&app, now));
-    queue(&mut app, reported());
-    assert!(!frames.needs_draw(&app, now));
-    queue(
-        &mut app,
-        BackgroundMsg::SccacheSummary(StatsResult::Failed(Vec::new())),
-    );
-    assert!(frames.needs_draw(&app, now));
-    queue(
-        &mut app,
-        BackgroundMsg::SccacheSummary(StatsResult::Failed(Vec::new())),
-    );
-    assert!(!frames.needs_draw(&app, now));
-    app.ensure_fit_widths_cached();
-    assert_eq!(app.project_list.row_generation, generation);
-    assert_eq!(app.project_list.fit_width_builds.get(), builds);
 }
 
 #[test]

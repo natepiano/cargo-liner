@@ -127,7 +127,7 @@ pub(in crate::next) struct DecisionLoop {
 }
 
 pub(in crate::next) enum QueuedRenamePlan {
-    Valid,
+    Valid(Vec<FileRenamePlan>),
     Refused { reason: String },
     ReadFailure(QueueError),
 }
@@ -732,7 +732,7 @@ impl DecisionSelection<'_, '_> {
             .into_iter()
             .collect::<Vec<_>>();
         if reused.is_empty() {
-            QueuedRenamePlan::Valid
+            QueuedRenamePlan::Valid(plans)
         } else {
             QueuedRenamePlan::Refused {
                 reason: format!(
@@ -833,7 +833,7 @@ impl DecisionSelection<'_, '_> {
     pub(in crate::next) fn decision_rank_notes(
         &self,
         work: &DecisionWork,
-        notes: &mut BTreeMap<String, Family>,
+        notes: &mut BTreeMap<String, (Family, Family)>,
     ) {
         let Some(family) = self
             .state
@@ -847,7 +847,7 @@ impl DecisionSelection<'_, '_> {
         };
         for path in &work.rank_paths {
             if let RankAdmission::WaitFor(higher) = self.work.ranked.admits(family, path) {
-                let _ = notes.insert(path.clone(), higher);
+                let _ = notes.insert(path.clone(), (family, higher));
             }
         }
     }
@@ -1125,7 +1125,8 @@ impl DecisionSelection<'_, '_> {
                             !matches!(self.busy.availability(file), FileAvailability::Free)
                         })
                         .map(|file| format!("edits {file}, busy"))
-                });
+                })
+                .map_or_else(|| self.single_rename_refusal(id), |reason| Ok(Some(reason)))?;
             if let Some(reason) = reason {
                 *waits.entry((path.to_owned(), reason)).or_insert(0) += 1;
             } else {
@@ -1134,6 +1135,16 @@ impl DecisionSelection<'_, '_> {
             }
         }
         Ok(result)
+    }
+
+    /// The refusal of one finding's own file renames, as Python `ticket_file_renames` of one
+    /// finding.
+    fn single_rename_refusal(&self, id: &str) -> Result<Option<String>, QueueError> {
+        match self.queued_rename_plan(&BTreeSet::from([id.to_owned()])) {
+            QueuedRenamePlan::Valid(_) => Ok(None),
+            QueuedRenamePlan::Refused { reason } => Ok(Some(reason)),
+            QueuedRenamePlan::ReadFailure(error) => Err(error),
+        }
     }
 
     fn decision_ticket_wait(

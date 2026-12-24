@@ -255,14 +255,6 @@ pub(crate) const CAPTURE_PROGRESS_TITLE: &str = "Capturing cargo progress";
 pub(crate) const PROFILE_LABEL_OPEN: &str = "[";
 /// Closing delimiter around a command's non-default build profile.
 pub(crate) const PROFILE_LABEL_CLOSE: &str = "]";
-/// Cells of the summary cell's top border the sccache label never
-/// gets: the two corner glyphs, and one line cell kept between the
-/// label and the right corner so the two do not run together.
-pub(crate) const SUMMARY_LABEL_BORDER_RESERVE: u16 = 3;
-/// Cells between the sccache label's last character and the summary
-/// cell's top-right corner -- the corner glyph itself, and the line
-/// cell kept clear in front of it.
-pub(crate) const SUMMARY_LABEL_RIGHT_INSET: u16 = 2;
 
 // process arguments
 pub(crate) const CARGO_JSON_FORMAT_PREFIX: &str = "json";
@@ -463,6 +455,7 @@ pub(crate) const RUSTC_PRINT_FLAG: &str = "--print";
 pub(crate) const RUSTC_DEPENDENCY_EMIT: &str = "dep-info";
 /// The cache asks the compiler for these output names.
 pub(crate) const RUSTC_OUTPUT_NAMES_PRINT: &str = "file-names";
+pub(crate) const SCCACHE_BINARY: &str = "sccache";
 /// The cache writes dependency discovery to this file.
 pub(crate) const SCCACHE_DEPENDENCY_FILENAME: &str = "deps.d";
 /// Diagnostic options that do not identify a compile request.
@@ -1088,43 +1081,6 @@ pub(crate) const LOCK_WAIT_MARKER: &str = "waiting for file lock on build direct
 /// profile beside it in a hyperlink escape -- and which profile it
 /// names varies with the command.
 pub(crate) const BUILD_FINISHED_MARKER: &str = "target(s) in ";
-
-// sccache
-/// The sccache executable: what the stats read runs, and the process
-/// name a scan recognises a running server by. `sccache --show-stats`
-/// starts a server when none is up, so the scan's answer is what keeps
-/// the read from creating the thing it reports on.
-pub(crate) const SCCACHE_BINARY: &str = "sccache";
-/// Word naming the cache span on the summary cell's border. The words
-/// there are the border's own, not sccache's: they are set beside the
-/// figures in a colour of their own and have to fit a top line.
-pub(crate) const SCCACHE_CACHE_WORD: &str = "cache";
-/// `sccache --show-stats` label for compiles served from the cache.
-pub(crate) const SCCACHE_HITS_LABEL: &str = "Cache hits";
-/// Word naming the hits figure on the summary cell's border.
-pub(crate) const SCCACHE_HITS_WORD: &str = "hits";
-/// `sccache --show-stats` label for the overall hit rate. The
-/// per-language rates are printed under labels of their own, which is
-/// why a field is matched on the whole label rather than a prefix.
-pub(crate) const SCCACHE_HIT_RATE_LABEL: &str = "Cache hits rate";
-/// Word naming the hit rate on the summary cell's border.
-pub(crate) const SCCACHE_HIT_RATE_WORD: &str = "hit rate";
-/// `sccache --show-stats` label for the cache's ceiling, past which it
-/// evicts.
-pub(crate) const SCCACHE_MAX_SIZE_LABEL: &str = "Max cache size";
-/// `sccache --show-stats` label for compiles that had to run.
-pub(crate) const SCCACHE_MISSES_LABEL: &str = "Cache misses";
-/// Word naming the misses figure on the summary cell's border.
-pub(crate) const SCCACHE_MISSES_WORD: &str = "misses";
-/// Gap between two `sccache --show-stats` reads. The figures are
-/// cumulative over a server's whole life, so they move slowly enough
-/// that reading them at the process poll's cadence would spend a
-/// process a quarter second to redraw the same line.
-pub(crate) const SCCACHE_POLL_SECONDS: u64 = 10;
-/// `sccache --show-stats` label for the disk the cache occupies.
-pub(crate) const SCCACHE_SIZE_LABEL: &str = "Cache size";
-/// The argument that makes sccache report its statistics.
-pub(crate) const SCCACHE_STATS_ARG: &str = "--show-stats";
 
 /// Shared displayed pid lets consumer fixtures vary lifetime without varying presentation.
 #[cfg(test)]

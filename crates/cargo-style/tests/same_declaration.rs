@@ -3,6 +3,8 @@
 #[path = "support/ledger_revision.rs"]
 mod ledger_revision;
 mod support;
+#[path = "support/ticket_proofs.rs"]
+mod ticket_proofs;
 
 use std::path::Path;
 use std::process::Output;
@@ -13,14 +15,9 @@ use ledger_revision::observed_revision;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
-use support::ParityCheckout;
-use support::ParityPython;
 use support::TestResult;
 use support::git;
-use support::output_with_input;
-use support::parity_checkout;
-
-const ORACLE_SOURCE: &[u8] = include_bytes!("oracle/same_declaration.py");
+use support::parity::output_with_input;
 
 #[derive(Deserialize)]
 struct FindingCase {
@@ -50,9 +47,6 @@ struct OracleReplies {
 
 #[test]
 fn same_declaration_matches_python_in_request_order() -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
-        return Ok(());
-    };
     let directory = fixture_tempdir("cargo-style-same-declaration-");
     let root = directory.path();
     let repository = root.join("repo");
@@ -66,7 +60,7 @@ fn same_declaration_matches_python_in_request_order() -> TestResult<()> {
             "--initial-branch=main",
         ],
     )?;
-    let oracle = oracle_replies(&checkout, root)?;
+    let oracle = oracle_replies(root)?;
     let ledger = root.join("ledger.sqlite");
     let before = std::fs::read(&ledger)?;
     assert_relocation_reply(root, &oracle)?;
@@ -92,24 +86,10 @@ fn same_declaration_matches_python_in_request_order() -> TestResult<()> {
     Ok(())
 }
 
-fn oracle_replies(checkout: &ParityPython, root: &Path) -> TestResult<OracleReplies> {
+fn oracle_replies(root: &Path) -> TestResult<OracleReplies> {
     let home = root.join("home");
     std::fs::create_dir(&home)?;
-    let output = output_with_input(
-        checkout
-            .command()
-            .env("HOME", home)
-            .env("XDG_CACHE_HOME", root.join("python-cache"))
-            .env("CONF_DIR", root.join("config"))
-            .env("STYLE_HISTORY_NATE_STYLE_DIR", root.join("global-rules"))
-            .env("STYLE_TEST_READER_SOURCE", "python")
-            .env("PYTHONDONTWRITEBYTECODE", "1")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .arg("-")
-            .arg(root),
-        ORACLE_SOURCE,
-    )?;
+    let output = support::restore(root, "oracle/same_declaration")?;
     assert!(
         output.status.success(),
         "Python relocation oracle: {}",
@@ -154,6 +134,27 @@ fn assert_relocation_reply(root: &Path, oracle: &OracleReplies) -> TestResult<()
     );
     assert_eq!(output.stderr.as_slice(), b"");
     let mut reply: Value = serde_json::from_slice(&output.stdout)?;
+    let batch = ticket_proofs::read(
+        root,
+        &root.join("ledger.sqlite"),
+        &json!({"operation":"outside_rename","rules":root.join("rules.json"),"ids":ids}),
+    )?;
+    assert!(
+        batch.status.success(),
+        "{}",
+        String::from_utf8_lossy(&batch.stderr)
+    );
+    let ticket: Value = serde_json::from_slice(&batch.stdout)?;
+    assert_eq!(ticket["observed"], reply["observed"]);
+    let rows = ticket["findings"]
+        .as_array()
+        .ok_or("missing ticket proofs")?;
+    assert_eq!(rows.len(), oracle.cases.len());
+    for (row, case) in rows.iter().zip(&oracle.cases) {
+        for (key, value) in case.answer.as_object().ok_or("missing oracle fields")? {
+            assert_eq!(&row[key], value, "{} {key}", case.name);
+        }
+    }
     let findings = reply["findings"]
         .as_array_mut()
         .ok_or("missing finding replies")?;

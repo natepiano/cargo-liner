@@ -35,10 +35,10 @@ impl BindingScan {
             })
             .collect::<BTreeSet<_>>();
         if candidates.len() != 1 {
-            return Err(EditRefusal);
+            return Err(EditRefusal::Unproved);
         }
-        self.scope_at(candidates.into_iter().next().ok_or(EditRefusal)?)
-            .map_err(|_| EditRefusal)
+        self.scope_at(candidates.into_iter().next().ok_or(EditRefusal::Unproved)?)
+            .map_err(|_| EditRefusal::Unproved)
     }
 }
 
@@ -56,8 +56,8 @@ fn nearest_line(lines: impl Iterator<Item = (usize, usize)>) -> Result<usize, Ed
         }
     }
     if tied {
-        Err(EditRefusal)
+        Err(EditRefusal::Unproved)
     } else {
-        nearest.map(|(_, line)| line).ok_or(EditRefusal)
+        nearest.map(|(_, line)| line).ok_or(EditRefusal::Unproved)
     }
 }

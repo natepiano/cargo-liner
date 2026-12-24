@@ -4,9 +4,11 @@
 //! reservations can be ordered, whether an `Override` answer joins them or no answer does.
 
 use std::cell::RefCell;
+use std::error::Error;
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
+use std::path::PathBuf;
 
 use crate::config::BerthConfig;
 use crate::config::ConfigError;
@@ -17,10 +19,12 @@ use crate::coordination_identity::CoordinationIdentityValidationContext;
 use crate::coordination_identity::CoordinationIdentityValidationError;
 use crate::coordination_identity::RecoveryCommandLine;
 use crate::edge::EdgeDeclarationRejection;
-use crate::edge::EdgeReplayError;
+use crate::edge::MissingReadinessFact;
 use crate::edge::OrderingEdge;
 use crate::edge::OrderingReason;
 use crate::edge::PreparedOrderingEdge;
+use crate::edge::ReadinessError;
+use crate::edge::RepositorySnapshot;
 use crate::ids::ReservationId;
 use crate::ledger;
 use crate::ledger::Ledger;
@@ -50,10 +54,10 @@ pub(crate) fn execute(
     sequence_request: &SequenceRequest,
     recovery_command_line: &RecoveryCommandLine,
 ) -> OutputEnvelope {
-    let invocation_directory = match std::env::current_dir() {
+    let invocation_directory = match ledger::current_directory() {
         Ok(invocation_directory) => invocation_directory,
         Err(error) => {
-            return OutputEnvelope::ledger_unreadable(CommandVerb::Sequence, &error.to_string());
+            return OutputEnvelope::ledger_unreadable(CommandVerb::Sequence, &error);
         },
     };
     let reconciliation_report = match reconcile::reconcile_for_sequence(
@@ -72,13 +76,15 @@ pub(crate) fn execute(
         },
         Err(error) => return error.into_output(CommandVerb::Sequence),
     };
-    let output_envelope = match execute_sequence(sequence_request, recovery_command_line) {
+    let output_envelope = match execute_sequence(
+        sequence_request,
+        recovery_command_line,
+        &reconciliation_report.repository_snapshot,
+    ) {
         Ok(Enrollment::Enrolled(edge)) => {
             match edge.readiness(&reconciliation_report.repository_snapshot) {
                 Ok(readiness) => OutputEnvelope::sequenced(edge, readiness),
-                Err(error) => {
-                    OutputEnvelope::ledger_unreadable(CommandVerb::Sequence, &error.to_string())
-                },
+                Err(error) => OutputEnvelope::ledger_unreadable(CommandVerb::Sequence, &error),
             }
         },
         Ok(Enrollment::Unconfigured {
@@ -112,32 +118,19 @@ pub(crate) fn execute(
         Err(SequenceError::Rejected(SequenceRejection::CoordinationIdentity(rejection))) => {
             OutputEnvelope::coordination_identity_rejected(CommandVerb::Sequence, rejection)
         },
-        Err(SequenceError::Rejected(SequenceRejection::ReservationReplay(error))) => {
-            OutputEnvelope::replay_failure(CommandVerb::Sequence, &error)
+        Err(SequenceError::Rejected(SequenceRejection::ReservationReplay(path, error))) => {
+            OutputEnvelope::replay_failure(CommandVerb::Sequence, &path, &error)
         },
-        Err(SequenceError::Rejected(SequenceRejection::InvalidCanonicalWorktreeRoot)) => {
-            OutputEnvelope::ledger_unreadable(
-                CommandVerb::Sequence,
-                "the current worktree root is not canonical UTF-8",
-            )
+        Err(SequenceError::Transaction(error)) => {
+            OutputEnvelope::transaction_error(CommandVerb::Sequence, &error)
         },
-        Err(SequenceError::Transaction(LedgerTransactionError::LockContention)) => {
-            OutputEnvelope::contention(
-                CommandVerb::Sequence,
-                &LedgerTransactionError::LockContention.to_string(),
-            )
+        Err(SequenceError::Ledger(error)) => {
+            OutputEnvelope::ledger_error(CommandVerb::Sequence, &error)
         },
-        Err(SequenceError::Transaction(LedgerTransactionError::CorrectableInput(error))) => {
-            OutputEnvelope::invalid_input(CommandVerb::Sequence, &error.to_string())
-        },
-        Err(
-            SequenceError::Ledger(error)
-            | SequenceError::Transaction(LedgerTransactionError::LedgerUnreadable(error)),
-        ) => OutputEnvelope::ledger_error(CommandVerb::Sequence, &error),
         Err(SequenceError::Config(error)) => {
             OutputEnvelope::ledger_error(CommandVerb::Sequence, &LedgerError::Config(error))
         },
-        Err(error) => OutputEnvelope::ledger_unreadable(CommandVerb::Sequence, &error.to_string()),
+        Err(error) => OutputEnvelope::ledger_unreadable(CommandVerb::Sequence, &error),
     };
     reconciliation_report.into_output(output_envelope)
 }
@@ -145,8 +138,9 @@ pub(crate) fn execute(
 fn execute_sequence(
     sequence_request: &SequenceRequest,
     recovery_command_line: &RecoveryCommandLine,
+    repository_snapshot: &RepositorySnapshot,
 ) -> Result<Enrollment<OrderingEdge>, SequenceError> {
-    let invocation_directory = std::env::current_dir()?;
+    let invocation_directory = ledger::current_directory()?;
     let worktree_context = WorktreeContext::discover(&invocation_directory)?;
     let resolved_edit_authorization = ledger::resolve_identity(&worktree_context)?;
     let journal_mutation_actor = resolved_edit_authorization
@@ -176,6 +170,7 @@ fn execute_sequence(
                 Ok(reservations) => reservations,
                 Err(error) => {
                     return TransactionValidation::Reject(SequenceRejection::ReservationReplay(
+                        ledger.journal_path().to_owned(),
                         error,
                     ));
                 },
@@ -188,8 +183,8 @@ fn execute_sequence(
                     CoordinationIdentityValidationError::Rejected(rejection) => {
                         SequenceRejection::CoordinationIdentity(rejection)
                     },
-                    CoordinationIdentityValidationError::InvalidCanonicalWorktreeRoot => {
-                        SequenceRejection::InvalidCanonicalWorktreeRoot
+                    CoordinationIdentityValidationError::InvalidCanonicalWorktreeRoot(path) => {
+                        SequenceRejection::Ledger(LedgerError::InvalidCanonicalWorktreeRoot(path))
                     },
                 };
                 return TransactionValidation::Reject(rejection);
@@ -197,7 +192,9 @@ fn execute_sequence(
             let ordering_graph = match state.ordering_graph() {
                 Ok(ordering_graph) => ordering_graph,
                 Err(error) => {
-                    return TransactionValidation::Reject(SequenceRejection::EdgeReplay(error));
+                    return TransactionValidation::Reject(SequenceRejection::Ledger(
+                        LedgerError::OrderingReplay(ledger.journal_path().to_owned(), error),
+                    ));
                 },
             };
             let edge = match ordering_graph.prepare_edge(
@@ -220,6 +217,11 @@ fn execute_sequence(
                     berth_config.maximum_ordering_edges,
                 ));
             }
+            if let Err(fact) = require_observed(repository_snapshot, sequence_request) {
+                return TransactionValidation::Reject(SequenceRejection::NotObserved(
+                    ReadinessError::at(worktree_context.repository_root(), fact),
+                ));
+            }
             let operation = edge.operation();
             prepared_edge.replace(PreparedEdgeState::Prepared(edge));
             TransactionValidation::Append(Box::new(operation))
@@ -228,12 +230,24 @@ fn execute_sequence(
     match outcome {
         LedgerTransactionOutcome::Appended { event, .. } => {
             let PreparedEdgeState::Prepared(edge) = prepared_edge.into_inner() else {
-                return Err(SequenceError::MissingPreparedEdge);
+                return Err(SequenceError::MissingPreparedEdge(
+                    ledger.journal_path().to_owned(),
+                ));
             };
             Ok(Enrollment::Enrolled(edge.into_edge(event.event_id())))
         },
         LedgerTransactionOutcome::Rejected(rejection) => Err(SequenceError::Rejected(rejection)),
     }
+}
+
+/// Require the observation of both reservations, because the answer after the record needs it.
+fn require_observed(
+    repository_snapshot: &RepositorySnapshot,
+    sequence_request: &SequenceRequest,
+) -> Result<(), MissingReadinessFact> {
+    repository_snapshot.reservation(sequence_request.first)?;
+    repository_snapshot.reservation(sequence_request.then)?;
+    Ok(())
 }
 
 enum PreparedEdgeState {
@@ -243,34 +257,37 @@ enum PreparedEdgeState {
 
 #[derive(Debug)]
 enum SequenceRejection {
-    ReservationReplay(ReservationReplayError),
-    EdgeReplay(EdgeReplayError),
+    ReservationReplay(PathBuf, ReservationReplayError),
+
     Declaration(EdgeDeclarationRejection),
     EdgeLimitReached(u32),
     CoordinationIdentity(CoordinationIdentityRejection),
-    InvalidCanonicalWorktreeRoot,
+    NotObserved(ReadinessError),
+    Ledger(LedgerError),
 }
 
 #[derive(Debug)]
 enum SequenceError {
-    Io(std::io::Error),
     Config(ConfigError),
     Ledger(LedgerError),
     Transaction(LedgerTransactionError),
     Rejected(SequenceRejection),
-    MissingPreparedEdge,
+    MissingPreparedEdge(PathBuf),
 }
 
 impl Display for SequenceError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io(error) => write!(formatter, "sequence I/O failed: {error}"),
             Self::Config(error) => error.fmt(formatter),
             Self::Ledger(error) => error.fmt(formatter),
             Self::Transaction(error) => error.fmt(formatter),
             Self::Rejected(rejection) => rejection.fmt(formatter),
-            Self::MissingPreparedEdge => {
-                formatter.write_str("the appended sequence operation lost its prepared edge")
+            Self::MissingPreparedEdge(path) => {
+                write!(
+                    formatter,
+                    "the sequence operation appended to {} lost its prepared edge",
+                    path.display()
+                )
             },
         }
     }
@@ -279,26 +296,20 @@ impl Display for SequenceError {
 impl Display for SequenceRejection {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
-            Self::ReservationReplay(error) => error.fmt(formatter),
-            Self::EdgeReplay(error) => error.fmt(formatter),
+            Self::ReservationReplay(_, error) => error.fmt(formatter),
             Self::Declaration(error) => error.fmt(formatter),
             Self::EdgeLimitReached(maximum) => write!(
                 formatter,
                 "the configured maximum of {maximum} ordering edges has been reached"
             ),
             Self::CoordinationIdentity(rejection) => rejection.fmt(formatter),
-            Self::InvalidCanonicalWorktreeRoot => {
-                formatter.write_str("the current worktree root is not canonical UTF-8")
-            },
+            Self::NotObserved(error) => error.fmt(formatter),
+            Self::Ledger(error) => error.fmt(formatter),
         }
     }
 }
 
-impl std::error::Error for SequenceError {}
-
-impl From<std::io::Error> for SequenceError {
-    fn from(error: std::io::Error) -> Self { Self::Io(error) }
-}
+impl Error for SequenceError {}
 
 impl From<ConfigError> for SequenceError {
     fn from(error: ConfigError) -> Self { Self::Config(error) }
@@ -310,4 +321,103 @@ impl From<LedgerError> for SequenceError {
 
 impl From<LedgerTransactionError> for SequenceError {
     fn from(error: LedgerTransactionError) -> Self { Self::Transaction(error) }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::collections::HashMap;
+    use std::error::Error;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::path::Path;
+    use std::path::PathBuf;
+
+    use super::ReadinessError;
+    use super::RepositorySnapshot;
+    use super::SequenceError;
+    use super::SequenceRejection;
+    use super::SequenceRequest;
+    use crate::edge::CrossTargetPredecessorEvidence;
+    use crate::edge::EdgeReplayError;
+    use crate::edge::RepositoryReservationEvidence;
+    use crate::edge::RepositoryReservationSnapshot;
+    use crate::ids::ReservationId;
+    use crate::ledger::IntegrationTarget;
+    use crate::ledger::LedgerError;
+    use crate::worktree::WorktreeHead;
+    use crate::worktree::WorktreeLiveness;
+
+    fn snapshot_of(observed: &[ReservationId]) -> Result<RepositorySnapshot, Box<dyn Error>> {
+        Ok(RepositorySnapshot::new(
+            IntegrationTarget::from_branch_argument("main")?,
+            BTreeMap::new(),
+            HashMap::new(),
+            observed
+                .iter()
+                .map(|reservation_id| RepositoryReservationSnapshot {
+                    reservation_id:    *reservation_id,
+                    worktree_liveness: WorktreeLiveness::Live,
+                    worktree_head:     WorktreeHead::Unavailable,
+                    evidence:          RepositoryReservationEvidence::Active,
+                })
+                .collect(),
+            Vec::new(),
+            CrossTargetPredecessorEvidence::default(),
+        ))
+    }
+
+    #[test]
+    fn sequence_requires_the_observation_of_both_reservations() -> Result<(), Box<dyn Error>> {
+        let request = SequenceRequest {
+            first:  ReservationId::new(),
+            then:   ReservationId::new(),
+            reason: "the second work uses the first".parse()?,
+        };
+        super::require_observed(&snapshot_of(&[request.first, request.then])?, &request)?;
+        for (observed, absent) in [(request.first, request.then), (request.then, request.first)] {
+            let fact = super::require_observed(&snapshot_of(&[observed])?, &request)
+                .err()
+                .ok_or("an absent row must stop the sequence")?;
+            assert_eq!(
+                SequenceError::Rejected(SequenceRejection::NotObserved(ReadinessError::at(
+                    Path::new("/repo"),
+                    fact,
+                )))
+                .to_string(),
+                format!(
+                    "Cannot determine readiness at /repo: repository snapshot has no reservation {absent}"
+                )
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sequence_names_the_invalid_root_and_the_path_requirements() {
+        assert_eq!(
+            SequenceError::MissingPreparedEdge("/repo/journal".into()).to_string(),
+            "the sequence operation appended to /repo/journal lost its prepared edge"
+        );
+        let event = crate::ids::EventId::new();
+        let rejection =
+            SequenceError::Rejected(SequenceRejection::Ledger(LedgerError::OrderingReplay(
+                "/ledger/journal.ndjson".into(),
+                EdgeReplayError::MissingDeclaration(event),
+            )));
+        assert_eq!(
+            rejection.to_string(),
+            format!(
+                "ordering replay failed for /ledger/journal.ndjson: ordering edge declaration {event} is absent from the journal"
+            )
+        );
+        let path = PathBuf::from(OsStr::from_bytes(b"/repo/w\xff"));
+        let error = SequenceError::Rejected(SequenceRejection::Ledger(
+            LedgerError::InvalidCanonicalWorktreeRoot(path),
+        ));
+        assert_eq!(
+            error.to_string(),
+            r"worktree root /repo/w\xff must be an absolute normalized UTF-8 path"
+        );
+    }
 }

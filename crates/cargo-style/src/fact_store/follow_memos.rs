@@ -1,6 +1,7 @@
 //! Store the current follow memos of each unit.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::Error as IoError;
 use std::io::Read as _;
@@ -24,7 +25,6 @@ use crate::constants::DROP_OLD_MEMO_TABLE;
 use crate::constants::INSERT_MEMO;
 use crate::constants::MEMO_SCHEMA_CURRENT;
 use crate::constants::SELECT_MEMO;
-use crate::constants::SELECT_MEMO_IDS;
 
 /// Bytes of one finding in the temporary follow file.
 #[derive(Clone, Copy)]
@@ -79,7 +79,7 @@ impl FollowSpool {
 
 /// A stored follow memo: the result of one finding's follow, the tip it was read at, and the
 /// tip reads that the result depends on.
-pub(crate) struct StoredMemo {
+pub(crate) struct FollowMemo {
     pub(crate) finding_id: String,
     pub(crate) key:        String,
     pub(crate) tip:        String,
@@ -87,11 +87,18 @@ pub(crate) struct StoredMemo {
     pub(crate) result:     Vec<u8>,
 }
 
+/// The change for one finding after a consistent ledger read.
+pub(crate) enum MemoUpdate {
+    Store(FollowMemo),
+    Remove(String),
+}
+
 /// Record each memo until the ledger confirms that its snapshot stayed current.
 #[derive(Default)]
 pub(crate) struct PendingMemos {
-    spool: Option<FollowSpool>,
-    rows:  BTreeMap<String, PendingMemo>,
+    spool:    Option<FollowSpool>,
+    rows:     BTreeMap<String, PendingMemo>,
+    removals: BTreeSet<String>,
 }
 
 struct PendingMemo {
@@ -102,7 +109,18 @@ struct PendingMemo {
 }
 
 impl PendingMemos {
-    pub(crate) fn keep(&mut self, memo: StoredMemo) -> Result<(), FollowSpoolFailure> {
+    pub(crate) fn is_empty(&self) -> bool { self.rows.is_empty() && self.removals.is_empty() }
+
+    pub(crate) fn discard(&mut self, id: &str) { let _ = self.rows.remove(id); }
+
+    pub(crate) fn keep(&mut self, memo: MemoUpdate) -> Result<(), FollowSpoolFailure> {
+        let memo = match memo {
+            MemoUpdate::Store(memo) => memo,
+            MemoUpdate::Remove(id) => {
+                let _ = self.removals.insert(id);
+                return Ok(());
+            },
+        };
         if self.spool.is_none() {
             self.spool = Some(FollowSpool::open()?);
         }
@@ -122,17 +140,15 @@ impl PendingMemos {
 }
 
 impl FactCache {
-    pub(crate) fn lookup_memo(&mut self, unit: &str, finding: &str) -> Option<StoredMemo> {
-        let Self::Open(store) = self else {
-            return None;
-        };
-        match store.lookup_memo(unit, finding) {
-            Ok(found) => found,
-            Err(reason) => {
-                *self = Self::Unavailable(reason);
-                None
-            },
-        }
+    #[cfg(test)]
+    pub(crate) fn memo_fixture() -> Result<Self, CacheFailure> {
+        let database = Connection::open_in_memory()?;
+        database.execute_batch(CREATE_MEMOS)?;
+        Ok(Self::Open(FactStore::fixture(database)?))
+    }
+
+    pub(crate) fn lookup_memo(&mut self, unit: &str, finding: &str) -> Option<FollowMemo> {
+        self.lookup(None, |store| store.lookup_memo(unit, finding))
     }
 
     pub(crate) fn store_memos(&mut self, unit: &str, pending: &PendingMemos) {
@@ -145,16 +161,15 @@ impl FactCache {
 }
 
 impl FactStore {
-    fn lookup_memo(&self, unit: &str, finding: &str) -> Result<Option<StoredMemo>, CacheFailure> {
+    fn lookup_memo(&self, unit: &str, finding: &str) -> Result<Option<FollowMemo>, CacheFailure> {
         if matches!(self.tables.memos, StoreTable::Absent) {
             return Ok(None);
         }
-        self.access.verify()?;
         let memos = self
             .database
             .prepare_cached(SELECT_MEMO)?
             .query_row(params![unit, ProgramVersion::CURRENT.0, finding], |row| {
-                Ok(StoredMemo {
+                Ok(FollowMemo {
                     finding_id: finding.to_owned(),
                     key:        row.get(0)?,
                     tip:        row.get(1)?,
@@ -163,37 +178,38 @@ impl FactStore {
                 })
             })
             .optional()?;
-        self.access.verify()?;
         Ok(memos)
     }
 
     fn insert_memos(&mut self, unit: &str, pending: &PendingMemos) -> Result<(), CacheFailure> {
+        if pending.is_empty() {
+            return Ok(());
+        }
         let transaction = self
             .database
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        {
-            let stored = transaction
-                .prepare_cached(SELECT_MEMO_IDS)?
-                .query_map([unit], |row| row.get::<_, String>(0))?
-                .collect::<Result<Vec<_>, _>>()?;
+        if !pending.removals.is_empty() {
             let mut delete = transaction.prepare_cached(DELETE_MEMO)?;
-            for id in stored.iter().filter(|id| !pending.rows.contains_key(*id)) {
+            for id in &pending.removals {
                 let _ = delete.execute(params![unit, id])?;
             }
+        }
+        if let Some(spool) = &pending.spool {
             let mut insert = transaction.prepare_cached(INSERT_MEMO)?;
-            if let Some(spool) = &pending.spool {
-                for (id, row) in &pending.rows {
-                    let reads = spool.read(row.reads)?;
-                    let _ = insert.execute(params![
-                        unit,
-                        id,
-                        ProgramVersion::CURRENT.0,
-                        row.key,
-                        row.tip,
-                        std::str::from_utf8(&reads).map_err(IoError::other)?,
-                        spool.read(row.result)?
-                    ])?;
+            for (id, row) in &pending.rows {
+                if pending.removals.contains(id) {
+                    continue;
                 }
+                let reads = spool.read(row.reads)?;
+                let _ = insert.execute(params![
+                    unit,
+                    id,
+                    ProgramVersion::CURRENT.0,
+                    row.key,
+                    row.tip,
+                    std::str::from_utf8(&reads).map_err(IoError::other)?,
+                    spool.read(row.result)?
+                ])?;
             }
         }
         transaction.commit()?;
@@ -216,26 +232,71 @@ pub(super) fn memo_schema(database: &Connection) -> Result<StoreTable, CacheFail
     )
 }
 
-pub(super) fn prepare_memos(database: &mut Connection) -> Result<(), CacheFailure> {
+pub(super) fn prepare_memos(database: &Connection) -> Result<(), CacheFailure> {
     if matches!(memo_schema(database)?, StoreTable::Absent) {
-        let transaction = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if matches!(memo_schema(&transaction)?, StoreTable::Absent) {
-            transaction.execute_batch(DROP_OLD_MEMO_TABLE)?;
-            transaction.execute_batch(CREATE_MEMOS)?;
-        }
-        transaction.commit()?;
+        database.execute_batch(DROP_OLD_MEMO_TABLE)?;
+        database.execute_batch(CREATE_MEMOS)?;
     }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::error::Error;
     use std::fs::File;
     use std::io;
 
+    use super::FollowMemo;
     use super::FollowSpool;
     use super::FollowSpoolFailure;
+    use super::MemoUpdate;
+    use super::PendingMemos;
+    use crate::fact_store::FactCache;
     use crate::queue::request::QueueError;
+
+    #[test]
+    fn follow_memos_survive_other_pending_sets() -> Result<(), Box<dyn Error>> {
+        let mut cache = FactCache::memo_fixture()?;
+        for (unit, finding, key) in [
+            ("names", "first", "original"),
+            ("types", "first", "other unit"),
+            ("names", "second", "independent"),
+            ("names", "first", "updated"),
+        ] {
+            let mut pending = PendingMemos::default();
+            pending.keep(MemoUpdate::Store(FollowMemo {
+                finding_id: finding.to_owned(),
+                key:        key.to_owned(),
+                tip:        "tip".to_owned(),
+                reads:      "[]".to_owned(),
+                result:     key.as_bytes().to_vec(),
+            }))?;
+            cache.store_memos(unit, &pending);
+        }
+        cache.store_memos("names", &PendingMemos::default());
+        for (unit, finding, expected) in [
+            ("names", "second", "independent"),
+            ("names", "first", "updated"),
+            ("types", "first", "other unit"),
+        ] {
+            let Some(memo) = cache.lookup_memo(unit, finding) else {
+                return Err(format!("missing memo for {unit}/{finding}").into());
+            };
+            assert_eq!(memo.key, expected);
+            assert_eq!(memo.result, expected.as_bytes());
+        }
+        let mut pending = PendingMemos::default();
+        pending.keep(MemoUpdate::Remove("first".to_owned()))?;
+        let first = cache
+            .lookup_memo("names", "first")
+            .ok_or("missing first memo")?;
+        pending.keep(MemoUpdate::Store(first))?;
+        cache.store_memos("names", &pending);
+        assert!(cache.lookup_memo("names", "first").is_none());
+        assert!(cache.lookup_memo("names", "second").is_some());
+        assert!(cache.lookup_memo("types", "first").is_some());
+        Ok(())
+    }
 
     #[test]
     fn failed_spool_append_names_the_operation() -> io::Result<()> {

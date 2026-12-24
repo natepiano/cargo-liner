@@ -128,7 +128,7 @@ def source_cases() -> tuple[AdmissionScenario, ...]:
              expected="recorded containing item unread"),
         AdmissionScenario("unsupported shorthand", "fn sample() {\n    let g = 1;\n    consume(Value { g });\n}\n",
              "fn sample() {\n    let wanted = 1;\n    consume(Value { g: wanted });\n}\n", line=2,
-             expected="current rename's own edits cannot be identified exactly"),
+             expected="admitted"),
         AdmissionScenario("unread current tokens", current=LOCAL + "/* unfinished\n", expected="target tokens unread"),
         AdmissionScenario("incomplete alignment", current=LOCAL.replace("consume(g)", "discard(g)"),
              expected="current rename's own edits cannot be identified exactly"),

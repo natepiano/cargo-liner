@@ -94,9 +94,7 @@ pub(super) const GIT_SPLIT_INDEX_KEY: &str = "core.splitIndex";
 /// Bits distinguishing regular files, symlinks, trees and gitlinks.
 pub(super) const GIT_FILE_TYPE_MASK: u32 = 0o170_000;
 
-// Command spellings: `GIT_BINARY` through `GIT_WORKTREE_COMMAND`.
-/// The git executable.
-pub(super) const GIT_BINARY: &str = "git";
+// Git subcommands
 /// The `cat-file` subcommand.
 pub(super) const GIT_CAT_FILE_COMMAND: &str = "cat-file";
 /// The `diff` subcommand.
@@ -167,8 +165,6 @@ pub(super) const GIT_NO_COMMIT_FORMAT_ARG: &str = "--format=";
 pub(super) const GIT_NO_MERGES_ARG: &str = "--no-merges";
 /// Omit `merge-tree`'s informational messages, leaving the tree id and conflicted paths.
 pub(super) const GIT_NO_MESSAGES_ARG: &str = "--no-messages";
-/// Disable git's optional locks for read-only calls.
-pub(super) const GIT_NO_OPTIONAL_LOCKS_ARG: &str = "--no-optional-locks";
 /// Compare renames as their deletion and addition patches.
 pub(super) const GIT_NO_RENAMES_ARG: &str = "--no-renames";
 /// Terminate each porcelain field with NUL so worktree paths remain verbatim.
@@ -222,9 +218,16 @@ pub(super) const GIT_RANGE_COMMIT_RECORD_MARKER: &str = "cargo-berth-range-commi
 /// Prefix `--left-right` gives a commit found only on the right side.
 pub(super) const GIT_RIGHT_COMMIT_MARK: char = '>';
 
-// Pathspec spelling: `GIT_LITERAL_TOP_PATHSPEC_PREFIX`.
+// Status of some files: `GIT_LITERAL_TOP_PATHSPEC_PREFIX` through `MAXIMUM_STATUS_PATHSPECS`.
 /// Prefix that makes a repository-root-relative pathspec literal.
 pub(super) const GIT_LITERAL_TOP_PATHSPEC_PREFIX: &str = ":(top,literal)";
+/// The largest number of files that a status finds in the trees of `HEAD` one by one. In a checkout
+/// of 4,000 files, the complete status costs as much as about 500 files.
+pub(super) const MAXIMUM_HEAD_LOOKUPS: usize = 500;
+/// The largest number of files that one status names as pathspecs. Each pathspec is compared with
+/// each index entry. In a checkout of 4,000 files, the complete status costs as much as about 75
+/// files.
+pub(super) const MAXIMUM_STATUS_PATHSPECS: usize = 75;
 
 // Reference spellings: `GIT_ANCESTOR_RANGE_INFIX` through `RESERVATION_RETENTION_REF_PREFIX`.
 /// Infix selecting the commits reachable from the second revision but not the first.
@@ -284,7 +287,8 @@ pub(super) const PROCESS_DESCRIPTORS_DIRECTORY: &str = "fd";
 #[cfg(target_os = "linux")]
 pub(super) const PROCESS_DIRECTORY: &str = "/proc";
 
-/// Only deferrable maintenance yields immediately when another ref writer holds a lock.
+/// Recorded HEAD edits and deferrable maintenance yield immediately when another ref writer holds a
+/// lock.
 pub(super) const RETENTION_MAINTENANCE_CONFIG: &[(&str, &str)] = &[
     ("core.hooksPath", "/dev/null"),
     ("core.packedRefsTimeout", "0"),

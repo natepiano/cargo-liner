@@ -9,6 +9,7 @@ and this crate adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.h
 
 ### Added
 
+- `Toasts::select_active_card` selects an active toast by ID and returns its row. `Framework::select_framework_overlay_row` selects a row in the keymap, settings or global shortcuts overlay. `Framework::set_hovered_row` marks the row under the pointer in the toast pane, keymap or settings.
 - `render_toasts_over_grid` draws the framework's toasts over a `TileGrid` and keeps their cards out of the protected frame feet.
 - Grid animations hold their position during pause and continue from that position on resume.
 - `FullScreenView` and `FullScreenCell` keep one tile's identity, motion clock and app policy state on its way to and from the full pane. `FullScreenStep` and `FullScreenSettle` tell the app what to draw. Clicks and pointer regions read the drawn full-screen tile first.
@@ -17,7 +18,6 @@ and this crate adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.h
 - Show the process CPU beside uptime in each framework status line. Update both once each second.
 - Add `Framework::tick_status` and `Framework::status_visual_deadline` so an app with its own event loop keeps the status line current.
 
-- `PopupBorder` and `PopupFrame::render_with_border` let a popup select a thick border in both colour modes.
 - `StatusLine::with_hint_notes` draws mode notes in the enabled shortcut label ink. Other notes keep their styles.
 - Global shortcut hints can show toggle values independently of shortcut availability.
 
@@ -76,7 +76,6 @@ and this crate adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.h
 - Draw normal toast page marks in the theme's default text colour so the footer remains readable.
 
 - Cut pane titles keep a blank cell before the corner or joint.
-- Status lines keep whole hint groups by default. `StatusLine::with_individual_note_hints` enables individual hint fitting and a three-cell gap before notes. With this policy, narrow rows drop whole hints from the right. Rows without notes keep whole hint groups.
 
 - Pane titles use their trailing padding cell before they cut text.
 - Progress rows keep whole labels and reduce bars or counts first.

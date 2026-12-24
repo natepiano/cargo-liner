@@ -1,4 +1,5 @@
 use super::AbsolutePath;
+use super::CARGO_TOML;
 use super::HashMap;
 use super::HashSet;
 use super::Itertools;
@@ -10,10 +11,19 @@ use super::ProjectFields;
 use super::RootItem;
 use super::RustInfo;
 use super::RustProject;
+use super::Table;
+use super::Value;
 use super::extract_vendored_new;
 use super::merge_worktrees_new;
 use super::normalize_workspace_path;
-use super::workspace_member_paths_new;
+
+enum WorkspaceMembershipPolicy {
+    AllNestedCandidates,
+    ManifestPatterns {
+        members:  Vec<String>,
+        excludes: Vec<String>,
+    },
+}
 
 /// Build a project tree from a flat list of discovered `RootItem`s.
 ///
@@ -87,7 +97,7 @@ pub(crate) fn build_tree(items: &[RootItem], inline_dirs: &[String]) -> Vec<Root
             })
             .collect();
 
-        all_members.sort_by(|a, b| a.package_name().as_str().cmp(b.package_name().as_str()));
+        all_members.sort_by(|a, b| a.package_label().as_str().cmp(b.package_label().as_str()));
 
         let groups = group_members_new(&ws_path, all_members, inline_dirs);
 
@@ -153,6 +163,62 @@ fn group_members_new(
     });
 
     groups
+}
+
+fn workspace_member_paths_new(workspace_path: &Path, items: &[RootItem]) -> HashSet<AbsolutePath> {
+    let policy = load_workspace_membership_policy(&workspace_path.join(CARGO_TOML));
+    items
+        .iter()
+        .map(RootItem::path)
+        .filter(|path| path.starts_with(workspace_path) && path.as_path() != workspace_path)
+        .filter(|path| match &policy {
+            WorkspaceMembershipPolicy::AllNestedCandidates => true,
+            WorkspaceMembershipPolicy::ManifestPatterns { members, excludes } => {
+                path.strip_prefix(workspace_path).is_ok_and(|relative| {
+                    let relative = normalize_workspace_path(relative);
+                    let matches =
+                        |pattern: &String| tui_pane::path_glob_matches(pattern, &relative);
+                    members.iter().any(matches) && !excludes.iter().any(matches)
+                })
+            },
+        })
+        .cloned()
+        .collect()
+}
+
+fn load_workspace_membership_policy(manifest_path: &Path) -> WorkspaceMembershipPolicy {
+    let Some(table) = std::fs::read_to_string(manifest_path)
+        .ok()
+        .and_then(|contents| contents.parse::<Table>().ok())
+    else {
+        return WorkspaceMembershipPolicy::AllNestedCandidates;
+    };
+    let Some(workspace_table) = table.get("workspace").and_then(Value::as_table) else {
+        return WorkspaceMembershipPolicy::AllNestedCandidates;
+    };
+    let members = workspace_table
+        .get("members")
+        .and_then(Value::as_array)
+        .map_or_default(|entries| {
+            entries
+                .iter()
+                .filter_map(Value::as_str)
+                .map(std::string::ToString::to_string)
+                .collect()
+        });
+
+    let excludes = workspace_table
+        .get("exclude")
+        .and_then(Value::as_array)
+        .map_or_default(|entries| {
+            entries
+                .iter()
+                .filter_map(Value::as_str)
+                .map(std::string::ToString::to_string)
+                .collect()
+        });
+
+    WorkspaceMembershipPolicy::ManifestPatterns { members, excludes }
 }
 
 #[cfg(test)]

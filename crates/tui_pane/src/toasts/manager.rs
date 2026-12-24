@@ -114,6 +114,12 @@ impl<Ctx: AppContext> Default for Toasts<Ctx> {
 }
 
 impl<Ctx: AppContext> Toasts<Ctx> {
+    /// A task can accept more observations while it still has tracked items.
+    #[must_use]
+    pub fn can_reuse_task(&self, task: crate::ToastTaskId) -> bool {
+        self.tracked_item_count(task) > 0
+    }
+
     /// Create an empty toast manager with default settings.
     #[must_use]
     pub fn new() -> Self { Self::with_settings(ToastSettings::default()) }
@@ -268,6 +274,19 @@ mod tests {
     }
 
     fn toasts() -> Toasts<TestApp> { Toasts::new() }
+
+    #[test]
+    fn select_active_card_preserves_selection_when_a_card_expires() {
+        let mut toasts = toasts();
+        let _ = toasts.push("first", "body");
+        let second = toasts.push("second", "body");
+        let _ = toasts.push("third", "body");
+        assert_eq!(toasts.select_active_card(second), Some(1));
+        assert_eq!(toasts.viewport.pos(), 1);
+        let expired = toasts.push_timed("expired", "body", Duration::ZERO, 1);
+        assert_eq!(toasts.select_active_card(expired), None);
+        assert_eq!(toasts.viewport.pos(), 1);
+    }
 
     #[test]
     fn timed_toast_expires_at_timeout() {

@@ -2,7 +2,11 @@
 
 mod admission;
 mod edits;
+#[cfg(test)]
+mod local_tests;
 mod location;
+#[cfg(test)]
+mod proof_tests;
 mod visibility;
 
 use std::collections::BTreeMap;
@@ -21,7 +25,9 @@ use crate::rename_admission::PolicyInput;
 use crate::rename_admission::RenameRefusal;
 
 pub(crate) struct BindingProof {
-    checks: BTreeMap<OwnedRename, BindingOutcome>,
+    pub(crate) explained: bool,
+    pub(crate) line_map:  BTreeMap<usize, usize>,
+    checks:               BTreeMap<OwnedRename, BindingOutcome>,
 }
 
 pub(crate) enum AppliedCompanions<'a> {
@@ -40,7 +46,9 @@ impl AppliedCompanions<'_> {
                 .checks
                 .iter()
                 .filter_map(|(rename, outcome)| match outcome {
-                    BindingOutcome::Applied => Some(rename.names()),
+                    BindingOutcome::Applied | BindingOutcome::InlineModule { .. } => {
+                        Some(rename.names())
+                    },
                     _ => None,
                 })
         })
@@ -50,7 +58,8 @@ impl AppliedCompanions<'_> {
 #[derive(Clone)]
 pub(crate) enum BindingOutcome {
     Applied,
-    Unchanged,
+    InlineModule { parent_modules: Vec<String> },
+    NotApplied,
     Unchecked,
     Blocked(OuterBinding),
     Unproved(RenameRefusal),
@@ -66,7 +75,10 @@ enum ComparedSource {
     Absent,
 }
 
-struct EditRefusal;
+enum EditRefusal {
+    Unproved,
+    MissedUse,
+}
 
 impl BindingScan {
     /// Prove a local binding on the nearest finding line that the whole-file name checks admit.
@@ -118,15 +130,38 @@ impl BindingProof {
                     Presence::Refused(PresenceRefusal::MissingPolicyFlag) => {
                         BindingOutcome::Unproved(policy.missing_flag()?)
                     },
-                    Presence::Clear => match edits.get(&key) {
+                    Presence::Clear => match edits.checks.get(&key) {
                         Some(Ok(EditProof::Applied(_))) => BindingOutcome::Applied,
-                        Some(Ok(EditProof::Unchanged)) => BindingOutcome::Unchanged,
+                        Some(Ok(EditProof::InlineModule { parent_modules })) => {
+                            BindingOutcome::InlineModule {
+                                parent_modules: parent_modules.clone(),
+                            }
+                        },
+                        Some(Ok(EditProof::Unchanged) | Err(EditRefusal::MissedUse)) => {
+                            BindingOutcome::NotApplied
+                        },
                         _ => BindingOutcome::Unchecked,
                     },
                 };
             checks.insert(key, outcome);
         }
-        Ok(Self { checks })
+        Ok(Self {
+            explained: edits.explained
+                && !checks.values().any(|outcome| {
+                    matches!(
+                        outcome,
+                        BindingOutcome::Blocked(_) | BindingOutcome::Unproved(_)
+                    )
+                }),
+            line_map: edits.line_map,
+            checks,
+        })
+    }
+
+    pub(crate) fn has_applied_binding(&self) -> bool {
+        self.checks
+            .values()
+            .any(|outcome| matches!(outcome, BindingOutcome::Applied))
     }
 
     pub(crate) fn check(&self, rename: &OwnedRename) -> BindingOutcome {
@@ -134,5 +169,91 @@ impl BindingProof {
             .get(rename)
             .cloned()
             .unwrap_or(BindingOutcome::Unchecked)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+
+    use cargo_berth_test_support::fixture_tempdir;
+
+    use super::BindingOutcome;
+    use super::BindingProof;
+    use super::BindingScan;
+    use super::ComparisonSource;
+    use crate::rename_admission::BindingRename;
+    use crate::rename_admission::MissingPolicyFlag;
+    use crate::rename_admission::OwnedRename;
+    use crate::rename_admission::PolicyInput;
+
+    const MODULE: &str = "#[cfg(test)]\nmod crates_io_tests { pub fn run() {} }\n\
+        fn check() { self::crates_io_tests::run(); }\n";
+    const RENAME: BindingRename<'_> = BindingRename {
+        line: 2,
+        text: "mod crates_io_tests { pub fn run() {} }",
+        old:  "crates_io_tests",
+        new:  "tests",
+    };
+
+    fn inline_module_outcome(target: String) -> Result<BindingOutcome, MissingPolicyFlag> {
+        let proof = BindingProof::read(
+            ComparisonSource::Text(MODULE.to_owned()),
+            ComparisonSource::Text(target),
+            &[RENAME],
+            &PolicyInput::ErrorOnMissingFlag,
+        )?;
+        Ok(proof.check(&OwnedRename::from(&RENAME)))
+    }
+
+    #[test]
+    fn resolution_does_not_relax_the_file_name_check() -> Result<(), Box<dyn Error>> {
+        let directory = fixture_tempdir("strict-rename-");
+        let path = directory.path().join("policy.toml");
+        std::fs::write(&path, "inert_attributes = []\nstd_macros = []\n")?;
+        let policy = PolicyInput::from(path);
+        for header in ["type old = usize;", "fn g() { let fresh = 2; }"] {
+            let source = format!("{header}\nfn f() {{\n let old = 1;\n let _ = old + 1;\n}}\n");
+            let rename = BindingRename {
+                line: 3,
+                text: " let old = 1;",
+                old:  "old",
+                new:  "fresh",
+            };
+            let key = OwnedRename::from(&rename);
+            let scan = BindingScan::read(source.clone())?;
+            assert!(scan.locate(&rename).is_ok());
+            assert!(scan.check_file_names(&rename).is_err());
+            assert!(!scan.proves_local_binding(&rename));
+            let edited = source.replace("let old", "let fresh");
+            let proof = BindingProof::read(
+                ComparisonSource::Text(source),
+                ComparisonSource::Text(edited),
+                &[rename],
+                &policy,
+            )?;
+            assert!(
+                matches!(proof.check(&key), BindingOutcome::Unchecked),
+                "{header}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn proves_a_bare_inline_module_rename() -> Result<(), MissingPolicyFlag> {
+        let outcome = inline_module_outcome(MODULE.replace("crates_io_tests", "tests"))?;
+        assert!(matches!(
+            outcome,
+            BindingOutcome::InlineModule { parent_modules } if parent_modules.is_empty()
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_an_inline_module_rename_with_an_old_path() -> Result<(), MissingPolicyFlag> {
+        let outcome = inline_module_outcome(MODULE.replace("mod crates_io_tests", "mod tests"))?;
+        assert!(matches!(outcome, BindingOutcome::Unchecked));
+        Ok(())
     }
 }

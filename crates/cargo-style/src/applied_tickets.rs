@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::btree_map::Entry;
 use std::collections::hash_map;
+use std::error::Error;
 use std::rc::Rc;
 
 use rusqlite::CachedStatement;
@@ -13,6 +14,8 @@ use rusqlite::Row;
 use rusqlite::params;
 use serde_json::Error as JsonError;
 
+use crate::binding;
+use crate::binding::Pair;
 use crate::facts;
 use crate::ledger_read;
 use crate::ledger_read::LedgerReadFailure;
@@ -130,6 +133,40 @@ impl<'a> AppliedTickets<'a> {
         }
     }
 
+    pub(crate) fn binding_renames(
+        &self,
+        id: &str,
+        paths: &[String],
+    ) -> Result<BTreeMap<String, Vec<OwnedRename>>, Box<dyn Error>> {
+        let projection = Projection::DirectTicket;
+        let mut statement = projection.prepare(self.connection)?;
+        let mut rows = statement.query([id])?;
+        let ticket = EligibleTicket::read(
+            rows.next()?.ok_or_else(|| format!("unknown ticket {id}"))?,
+            &projection,
+        )?;
+        let mut groups = BTreeMap::new();
+        for path in paths {
+            if groups.contains_key(path) {
+                continue;
+            }
+            let mut renames = Vec::new();
+            for member in ticket.members(self.connection, self.target, path)? {
+                if let Pair::Local(rename) = binding::read_pair(
+                    &member.kind,
+                    &member.before,
+                    &member.after,
+                    member.line,
+                    &member.text,
+                ) {
+                    renames.push(OwnedRename::from(&rename));
+                }
+            }
+            groups.insert(path.clone(), renames);
+        }
+        Ok(groups)
+    }
+
     /// The lowest merged ticket at the target checkpoint that holds `finding`.
     fn linked_ticket(
         &mut self,
@@ -178,6 +215,15 @@ impl<'a> AppliedTickets<'a> {
             };
             ticket
         } else {
+            if let Some(ticket) = self
+                .comparisons
+                .get(&(build_ticket.to_owned(), path.to_owned()))
+            {
+                return Ok(BuildComparison::Ticket {
+                    ticket: Rc::clone(ticket),
+                    rename: OwnedRename::from(rename),
+                });
+            }
             let projection = Projection::DirectTicket;
             let mut statement = projection.prepare(self.connection)?;
             let mut rows = statement
@@ -195,31 +241,7 @@ impl<'a> AppliedTickets<'a> {
         let comparison = match self.comparisons.entry(key) {
             Entry::Occupied(entry) => Rc::clone(entry.get()),
             Entry::Vacant(entry) => {
-                let at_checkpoint = ticket.checkpoint == self.target;
-                let rules = if at_checkpoint {
-                    ticket.serialized_rules()?
-                } else {
-                    String::new()
-                };
-                let mut statement = Projection::Members.prepare(self.connection)?;
-                let mut rows = statement
-                    .query(params![
-                        path,
-                        ticket.id,
-                        at_checkpoint,
-                        ticket.base,
-                        ticket.branch,
-                        self.target,
-                        rules
-                    ])
-                    .map_err(|source| Projection::Members.failure(source))?;
-                let mut members = Vec::new();
-                while let Some(row) = rows
-                    .next()
-                    .map_err(|source| Projection::Members.failure(source))?
-                {
-                    members.push(TicketRename::read(row)?);
-                }
+                let members = ticket.members(self.connection, self.target, path)?;
                 let comparison = Rc::new(TicketComparison {
                     id: ticket.id.clone(),
                     base: ticket.base.clone(),
@@ -250,6 +272,41 @@ impl EligibleTicket {
             checkpoint,
             rules,
         })
+    }
+
+    fn members(
+        &self,
+        connection: &Connection,
+        target: &str,
+        path: &str,
+    ) -> Result<Vec<TicketRename>, LedgerReadFailure> {
+        let ticket = self;
+        let at_checkpoint = ticket.checkpoint == target;
+        let rules = if at_checkpoint {
+            ticket.serialized_rules()?
+        } else {
+            String::new()
+        };
+        let mut statement = Projection::Members.prepare(connection)?;
+        let mut rows = statement
+            .query(params![
+                path,
+                ticket.id,
+                at_checkpoint,
+                ticket.base,
+                ticket.branch,
+                target,
+                rules
+            ])
+            .map_err(|source| Projection::Members.failure(source))?;
+        let mut members = Vec::new();
+        while let Some(row) = rows
+            .next()
+            .map_err(|source| Projection::Members.failure(source))?
+        {
+            members.push(TicketRename::read(row)?);
+        }
+        Ok(members)
     }
 
     fn serialized_rules(&self) -> Result<String, LedgerReadFailure> {

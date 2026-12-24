@@ -4,42 +4,51 @@
 mod cache_constants;
 #[path = "support/cell_summary.rs"]
 mod cell_summary;
-#[path = "support/parity_checkout.rs"]
-mod parity_checkout;
+#[path = "../src/child_wait.rs"]
+mod child_wait;
+#[path = "support/fixed.rs"]
+mod fixed;
+#[path = "support/search.rs"]
+mod search;
 #[path = "../src/state_directory.rs"]
 mod state_directory;
+#[path = "../src/test_process.rs"]
+#[expect(dead_code, reason = "This test uses only part of the process runner.")]
+mod test_process;
 #[path = "support/wal.rs"]
 mod wal;
 
 use std::fs;
 use std::path::Path;
+use std::process::Command;
 use std::process::Output;
 use std::time::Duration;
 
 use cache_constants::FACT_DATABASE_NAME;
 use cache_constants::PARSE_COUNT_ENV;
-use cargo_berth_test_support::FixtureCommand;
-use cargo_berth_test_support::fixture_git_command;
-use cargo_berth_test_support::fixture_output_with_deadline;
-use cargo_berth_test_support::fixture_tempdir;
 use cell_summary::clear_summaries;
 use cell_summary::drop_ledger_revision;
 use cell_summary::set_commits;
 use cell_summary::set_ledger_revision;
 use cell_summary::set_summaries;
 use cell_summary::stored_summaries;
-use parity_checkout::ParityCheckout;
-use parity_checkout::ParityPython;
-use parity_checkout::parity_checkout;
+use rayon::ThreadBuilder;
+use rayon::ThreadPoolBuilder;
+use rayon::prelude::IntoParallelRefIterator as _;
+use rayon::prelude::ParallelIterator as _;
 use rusqlite::Connection;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
 use state_directory::STATE_DIRECTORY;
+use test_process::git_command;
+use test_process::output;
+use test_process::output_within;
+use test_process::private_directory;
 use wal::read_wal;
 
+const CASE_WORKERS: usize = 4;
 const CARGO_STYLE_CASE_DEADLINE: Duration = Duration::from_secs(30);
-const ORACLE: &str = include_str!("coverage/oracle.py");
 
 type TestResult<T> = Result<T, Box<dyn std::error::Error>>;
 
@@ -56,14 +65,6 @@ impl CoverageGroup {
             Self::Judgments => "judgments",
             Self::Membership => "membership",
             Self::Refresh => "refresh",
-        }
-    }
-
-    const fn snapshot(self) -> &'static [u8] {
-        match self {
-            Self::Judgments => include_bytes!("coverage/judgments.json.gz"),
-            Self::Membership => include_bytes!("coverage/membership.json.gz"),
-            Self::Refresh => include_bytes!("coverage/refresh.json.gz"),
         }
     }
 }
@@ -108,17 +109,22 @@ fn coverage_membership_matches_python() -> TestResult<()> {
 fn coverage_refresh_matches_python() -> TestResult<()> { compare_group(CoverageGroup::Refresh) }
 
 fn compare_group(group: CoverageGroup) -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
-        return Ok(());
-    };
-    let fixture = fixture_tempdir("cargo-style-coverage-");
+    let fixture = private_directory("cargo-style-coverage-");
     let home = fixture.path().join("home");
     fs::create_dir(&home)?;
-    let cases = oracle_cases(&checkout, fixture.path(), group)?;
-    for case in cases {
-        let state = fixture_tempdir("cargo-style-coverage-state-");
-        compare_case(fixture.path(), state.path(), &case)?;
-    }
+    let cases = oracle_cases(fixture.path(), group)?;
+    // Cases share read-only ledgers. Each child owns a separate state folder.
+    ThreadPoolBuilder::new()
+        .num_threads(CASE_WORKERS)
+        .build_scoped(ThreadBuilder::run, |workers| {
+            workers.install(|| {
+                cases.par_iter().try_for_each(|case| {
+                    let state = private_directory("cargo-style-coverage-state-");
+                    compare_case(fixture.path(), state.path(), case)
+                        .map_err(|error| format!("{}: {error}", case.name))
+                })
+            })
+        })??;
     Ok(())
 }
 
@@ -126,15 +132,12 @@ fn compare_group(group: CoverageGroup) -> TestResult<()> {
 /// ledger without `ledger_revision` stores no reply.
 #[test]
 fn coverage_summaries_serve_and_replace_stored_replies() -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
-        return Ok(());
-    };
-    let fixture = fixture_tempdir("cargo-style-coverage-summary-");
+    let fixture = private_directory("cargo-style-coverage-summary-");
     let root = fixture.path();
     fs::create_dir(root.join("home"))?;
     let state = root.join("state");
     let database = state.join("repo").join(FACT_DATABASE_NAME);
-    let cases = oracle_cases(&checkout, root, CoverageGroup::Judgments)?;
+    let cases = oracle_cases(root, CoverageGroup::Judgments)?;
     let replies: Vec<&CoverageCase> = cases
         .iter()
         .filter(|case| matches!(case.result, ExpectedCoverage::Reply { .. }))
@@ -238,13 +241,10 @@ enum ComparisonCache {
 }
 
 fn check_comparison_blob_availability(cache: ComparisonCache) -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
-        return Ok(());
-    };
-    let fixture = fixture_tempdir("cargo-style-identity-availability-");
+    let fixture = private_directory("cargo-style-identity-availability-");
     let root = fixture.path();
     fs::create_dir(root.join("home"))?;
-    let case = repository_coverage_case(&checkout, root)?;
+    let case = repository_coverage_case(root)?;
     let ledger = root.join(&case.ledger);
     let state = root.join("state");
     compare_case(root, &state, &case)?;
@@ -291,7 +291,7 @@ fn check_comparison_blob_availability(cache: ComparisonCache) -> TestResult<()> 
     let (prefix, suffix) = blob.split_at(2);
     fs::remove_file(repo.join(".git/objects").join(prefix).join(suffix))?;
     let warm = run_case(root, &state, &case)?;
-    let fresh_store = fixture_tempdir("cargo-style-fresh-coverage-");
+    let fresh_store = private_directory("cargo-style-fresh-coverage-");
     let fresh = run_case(root, fresh_store.path(), &case)?;
     assert!(!fresh.status.success());
     let diagnostic = String::from_utf8(fresh.stderr)?;
@@ -329,13 +329,10 @@ fn comparison_history(repo: &Path) -> TestResult<(String, String, String)> {
 
 #[test]
 fn cell_summary_tracks_only_its_commit_reads() -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
-        return Ok(());
-    };
-    let fixture = fixture_tempdir("cargo-style-cell-commits-");
+    let fixture = private_directory("cargo-style-cell-commits-");
     let root = fixture.path();
     fs::create_dir(root.join("home"))?;
-    let case = repository_coverage_case(&checkout, root)?;
+    let case = repository_coverage_case(root)?;
     set_ledger_revision(&root.join(&case.ledger), 1)?;
     let state = root.join("state");
     compare_case(root, &state, &case)?;
@@ -373,7 +370,7 @@ fn cell_summary_tracks_only_its_commit_reads() -> TestResult<()> {
          CREATE TRIGGER count_cell_replacements AFTER INSERT ON cell_summaries
          BEGIN INSERT INTO summary_replacements VALUES (NEW.request); END;",
     )?;
-    let fresh_store = fixture_tempdir("cargo-style-fresh-coverage-");
+    let fresh_store = private_directory("cargo-style-fresh-coverage-");
     let warm = run_case(root, &state, &case)?;
     let fresh = run_case(root, fresh_store.path(), &case)?;
     assert_eq!(warm.status, fresh.status);
@@ -388,7 +385,7 @@ fn cell_summary_tracks_only_its_commit_reads() -> TestResult<()> {
     assert_eq!(writes, 0);
 
     let _ = coverage_git(&repo, &["update-ref", reference, &moved])?;
-    let fresh_store = fixture_tempdir("cargo-style-fresh-coverage-");
+    let fresh_store = private_directory("cargo-style-fresh-coverage-");
     let warm = run_case(root, &state, &case)?;
     let fresh = run_case(root, fresh_store.path(), &case)?;
     assert_eq!(warm.status, fresh.status);
@@ -407,19 +404,15 @@ fn cell_summary_tracks_only_its_commit_reads() -> TestResult<()> {
     Ok(())
 }
 
-fn repository_coverage_case(checkout: &ParityPython, root: &Path) -> TestResult<CoverageCase> {
-    oracle_cases(checkout, root, CoverageGroup::Judgments)?
+fn repository_coverage_case(root: &Path) -> TestResult<CoverageCase> {
+    oracle_cases(root, CoverageGroup::Judgments)?
         .into_iter()
         .find(|case| case.name == "repository coverage")
         .ok_or_else(|| "no repository coverage case".into())
 }
 
 fn coverage_git(repo: &Path, arguments: &[&str]) -> TestResult<String> {
-    let output = fixture_git_command()
-        .arg("-C")
-        .arg(repo)
-        .args(arguments)
-        .output()?;
+    let output = output(git_command().arg("-C").arg(repo).args(arguments))?;
     assert!(
         output.status.success(),
         "git {arguments:?}: {}",
@@ -428,47 +421,9 @@ fn coverage_git(repo: &Path, arguments: &[&str]) -> TestResult<String> {
     Ok(String::from_utf8(output.stdout)?.trim().to_owned())
 }
 
-fn oracle_cases(
-    checkout: &ParityPython,
-    root: &Path,
-    group: CoverageGroup,
-) -> TestResult<Vec<CoverageCase>> {
-    // Use the same deadline as the Python oracle and snapshot refresh.
-    let python_oracle_deadline = ORACLE
-        .lines()
-        .find_map(|line| line.strip_prefix("LIVE_GROUP_DEADLINE = "))
-        .and_then(|seconds| seconds.trim().parse().ok())
-        .map(Duration::from_secs)
-        .ok_or("invalid or missing LIVE_GROUP_DEADLINE in coverage/oracle.py")?;
-    let oracle = root.join("oracle.py");
-    let snapshot = root.join("oracle.json.gz");
-    fs::write(&oracle, ORACLE)?;
-    fs::write(&snapshot, group.snapshot())?;
+fn oracle_cases(root: &Path, group: CoverageGroup) -> TestResult<Vec<CoverageCase>> {
     let name = group.name();
-    let mut python = checkout.command();
-    let output = fixture_output_with_deadline(
-        checkout
-            .pin_interpreter(python.env_clear())
-            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-            .env("HOME", root.join("home"))
-            .env(STATE_DIRECTORY, root.join("python-state"))
-            .env("XDG_CACHE_HOME", root.join("python-cache"))
-            .env("XDG_CONFIG_HOME", root.join("xdg-config"))
-            .env("CONF_DIR", root.join("config"))
-            .env("STYLE_HISTORY_NATE_STYLE_DIR", root.join("global-rules"))
-            .env("STYLE_TEST_READER_SOURCE", "python")
-            .env("PYTHONHASHSEED", "0")
-            .env("PYTHONUTF8", "1")
-            .env("LC_ALL", "C")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .args(["-B", "-s"])
-            .arg(oracle)
-            .arg(root)
-            .arg(name)
-            .arg(snapshot),
-        python_oracle_deadline,
-    )?;
+    let output = fixed::command(root, &format!("coverage/{name}"))?.output()?;
     assert!(
         output.status.success(),
         "Python coverage oracle ({name}): {}",
@@ -507,9 +462,12 @@ fn run_case(root: &Path, state: &Path, case: &CoverageCase) -> TestResult<Output
     let ledger = root.join(&case.ledger);
     let before = fs::read(&ledger)?;
     let wal_before = read_wal(&ledger)?;
-    let mut command = FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cargo-style"));
     command
+        .env("PATH", search::path()?)
         .env("HOME", root.join("home"))
+        .env_remove("CONF_DIR")
+        .env("TMPDIR", root.join("temp"))
         .env(STATE_DIRECTORY, state)
         .env_remove(PARSE_COUNT_ENV)
         .env("XDG_CONFIG_HOME", root.join("xdg-config"))
@@ -528,8 +486,7 @@ fn run_case(root: &Path, state: &Path, case: &CoverageCase) -> TestResult<Output
     if matches!(case.command, OracleCommand::Coverage) {
         command.arg("--rules").arg(root.join(&case.rules));
     }
-    let output =
-        fixture_output_with_deadline(command.args(&case.flags), CARGO_STYLE_CASE_DEADLINE)?;
+    let output = output_within(command.args(&case.flags), CARGO_STYLE_CASE_DEADLINE)?;
     assert_eq!(
         fs::read(&ledger)?,
         before,

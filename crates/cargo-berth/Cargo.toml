@@ -18,6 +18,7 @@ workspace = true
 clap          = { workspace = true }
 crossterm     = { workspace = true }
 gix           = { workspace = true, features = ["sha1", "status"] }
+libc          = { workspace = true }
 ratatui       = { workspace = true }
 rustix        = { workspace = true, features = ["event", "process"] }
 schemars      = { workspace = true }
@@ -27,9 +28,6 @@ sha2          = { workspace = true }
 tui_pane      = { workspace = true }
 unicode-width = { workspace = true }
 uuid          = { workspace = true }
-
-[target.'cfg(target_os = "macos")'.dependencies]
-libc = { workspace = true }
 
 [dev-dependencies]
 cargo-berth-test-support = { workspace = true }

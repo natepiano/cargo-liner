@@ -21,11 +21,19 @@ The problem was measured on natedev in `hana_catalyst-inspectors` (17 worktrees,
 
 ### Two callers, one engine
 
-- **Claude Code.** `hook/pre_tool_use.rs::execute` resolves the edit target, `set_current_dir`s to the repository root, selects the payload's harness session id, and builds a `CheckRequest` with `CheckReservationSelection::SessionMappingOrSingleActive`. It calls `check::execute`. `render_pre_tool_use_answer` maps the exit code to a hook result:
+- **Native Claude Code hook.** `hook/pre_tool_use.rs::execute` resolves the edit
+  target. Inside a Git directory in the worktree, the hook refuses ledger edits
+  and silently allows other files. Neither result calls `check` or takes its lock.
+  For worktree files, the hook enters the root. It selects the session name in the
+  payload and calls `check::execute` with `CheckReservationSelection::EditHook`.
+  `render_pre_tool_use_answer` maps the exit code to a hook result:
   - `Clear` allows the edit.
   - `LedgerUnreadable` (4) fails open: the edit is allowed with a notice.
-  - `BlockedByOverlap`, `BlockedByOrdering`, `UsageError`, `BlockedByContention` (6) and `TerminalViewFailed` refuse. The hook writes the engine's rendered blocks to stderr and exits 2.
-- **Codex seats.** The Codex pre-edit hook (`~/.claude/scripts/hooks/pre-tool-use-berth.py`) runs `~/.claude/scripts/direct/phase_reservation.py`, which runs `cargo-berth check <scopes> --json` from the repository root with `CARGO_BERTH_SESSION_ID=<director session>.phase-<n>` and `CHECK_TIMEOUT_SECONDS = 25`. The CLI parses a bare check to `SessionMappingOrNew` and `--reservation <id>` to `Explicit(id)`.
+  - `BlockedByOverlap`, `BlockedByOrdering`, `UsageError`, `BlockedByContention` (6), `TerminalViewFailed`, `ReservationOpen` (8) and `ReservationUnjudged` (9) refuse. `check` does not return 8 or 9. The hook writes the engine's rendered blocks to stderr and exits 2.
+- **Phase edit caller.** The Python hook calls `cargo-berth check <scopes> --json`
+  in the worktree with the stored work name in `CARGO_BERTH_SESSION_ID`.
+  The CLI parses a bare check to `SessionMappingOrNew` and
+  `--reservation <id>` to `Explicit(id)`.
 
 Both callers reach `verb/check.rs`:
 
@@ -67,7 +75,7 @@ pub(crate) fn execute(
 `reconcile_and_retry(invocation_directory, repository, declared_scopes, reservation_selection, recovery_command_line, capacity_recovery)`:
 
 1. Runs `reconcile::reconcile_for_check(repository)`.
-2. On failure, returns `error.into_output(CommandVerb::Check)`.
+2. If reconciliation fails, return `error.into_output(CommandVerb::Check)`.
 3. Otherwise calls `decide` again.
 4. With no conflicts, or a configured `default_answer`, runs the locked `acquire_first_touch`; otherwise records the refusal through `refusal::record` and answers `blocked_check`. Reconcile alerts, retention maintenance and automatic releases are attached to either answer.
 
@@ -86,7 +94,7 @@ pub(in crate::verb) fn selected_reservation_check_acquisition(
 
 | Selection | Identity | Result |
 | --- | --- | --- |
-| `SessionMappingOrSingleActive` / `SessionMappingOrNew` | `EditAuthorization::Session { reservation_id, .. }` | the mapped reservation |
+| `EditHook` / `SessionMappingOrSingleActive` / `SessionMappingOrNew` | `EditAuthorization::Session { reservation_id, .. }` | the mapped reservation |
 | same | anything else (unmapped session, `CARGO_BERTH_RUN`, marker) | `NeedsLockedDecision` |
 | `Explicit(id)` | `Session { reservation_id }` with `reservation_id == id` | `id` |
 | `Explicit(id)` | harness session `Unavailable` | `id` |
@@ -139,9 +147,9 @@ impl ReconcileError {
 
 | Failure | Answer |
 | --- | --- |
-| `Transaction(LockContention)` | `OutputEnvelope::contention`: status `contention`, exit 6, empty `blocked_by` and `reservations`; message "another cargo-berth operation is still running; wait for it to finish, then retry" |
+| `Transaction(LockContention(path))` | The response has status `contention`, exit code 6 and empty `blocked_by` and `reservations` arrays. The timeout message names the lock path and tells the caller to retry. |
 | `RewriteSubjectChanged` | `contention` |
-| `Git`, `WorktreeRegistry`, `EdgeReplay`, `MissingReadinessFact` | `ledger_unreadable`, exit 4 |
+| `Git`, `WorktreeRegistry`, `MissingReadinessFact` | `ledger_unreadable`, exit 4 |
 | `Config`, `Ledger` | `ledger_error` |
 | `Replay` | `replay_failure` |
 | `CorrectableInput` | `invalid_input` |
@@ -182,7 +190,7 @@ The hook's contention presentation leads with "cargo-berth rejected this edit be
   - Collection releases the lock before it waits for output. After the child exits, `git/child.rs` stops the child's process group and polls the kept pipe read ends (`rustix::event::poll`, zero timeout). Pipe EOF is a kernel fact, so a slow drain thread loses no output. A writer that is still open fails the command with "child exited with inherited pipe writers still open"; a descendant that closed its pipes is not an error.
   - Tests: `installation_probe_seals_its_pipes_before_another_git_child_starts` (`git/read.rs`) pauses the probe and checks that another Git spawn cannot pass it. `fixture_commands_cannot_spawn_during_another_commands_pipe_setup` (test support `berth_command.rs`) checks the same for fixture starts. `exited_child_output_survives_a_delayed_drain` and `exited_child_output_ignores_descendants_that_closed_their_pipes` (`git/child.rs`) cover the EOF check.
 - **Product-cost regressions count work.** `src/test_work.rs` has test-only, per-thread counters at the operations themselves: scope keys, pairwise comparisons, incursion reservation scans, ancestry-parent reads, history object decodes, history reads, mutation-lock attempts and mutation-lock waits. The retention, antichain, batched reachability and lock tests bound those counts, not elapsed time. `queued_writer_acquires_without_a_retry_sleep_after_release` (`ledger/lock.rs`) asserts one try-lock and one kernel-queued wait (`MutationLockRequest::{Granted, Queued}`). `check_reuses_merge_pairs_across_decision_passes` (`verb/check.rs`) asserts that a second decision pass starts no merge-tree query. Lock-contention, concurrent-progress and process-cleanup deadlines still test their own behavior.
-- **Fixture isolation.** Shared Git seeds are built through `prepare_fixture_build` under `target/tmp/cargo-berth-templates`; each test receives private files, index and refs. Recorded templates are built by the nextest setup script `tests/setup-recorded-templates.sh`. Seeds cache setup history, while commands whose behavior a test asserts still execute in that test. A seed-isolation regression changes one copy's staged content and branch tip and verifies another copy remains unchanged.
+- **Fixture isolation.** The nextest wrappers use `/dev/shm/cargo-berth-<uid>/<device>-<inode>/build-<key>` when Linux provides usable tmpfs. The device and inode identify the Cargo target directory. The key identifies the executable artifacts for the profile. The disk fallback is `<target>/tmp/cargo-berth-templates`. `prepare_fixture_build` builds shared Git seeds in the cache. `tests/setup-recorded-templates.sh` builds recorded templates there. Each test restores private files, an index, and refs under the cache's `private` directory by default. Each test runs the commands it checks. The seed isolation test changes one copy's staged content and branch tip. It verifies that the other copy keeps its original state.
 - **Process-start pin.** `tests/process_start_budget.json` holds ceilings from a complete cold Mac capture of the suite and setup: 42,291 starts in all, 17,184 `product_git`, 6,215 `fixture_git`, 14,265 `other`, 3,341 `berth`, 1,258 `hook_berth`, 9 `hook_git`, 1 `berth_worker` and 18 `lock_diagnostic`, with at least 1,306 tests, plus a ceiling for each listed expensive test. `completed_process_report_obeys_budget` (`tests/process_start_budget.rs`) checks a reduced report only when `CARGO_BERTH_PROCESS_COUNT_REPORT` names one; it also requires zero product starts with no known caller. An ordinary test run cannot count its peer processes. A change that adds process starts updates the pin from a new complete capture. Product Git reads that `gix` can answer start no process: exact commit objects, commit history (`git/history.rs`) and merge-result tree paths. A repository with replacement refs, a shallow boundary or legacy grafts keeps the Git child (`GitReadRequirement::HistoryOverrides`), and revision expressions keep the Git batch reader.
 - **Lock diagnostics.** On macOS a lock refusal runs one `/usr/sbin/lsof` scan, with its own `lock_diagnostic` origin and ceiling of 18. Spawn-to-reap took 133–277 ms in an instrumented capture.
 - **Timings and limits.**
@@ -190,8 +198,8 @@ The hook's contention presentation leads with "cargo-berth rejected this edit be
   - The edit hook's limit and the seat launcher's check limit (`CHECK_TIMEOUT_SECONDS` in `phase_reservation.py`) are 25 s, so a request now reaches the caller's limit before the lock deadline.
   - At a load average near 30 each holder's `git status` costs about 10 ms, so the concurrency gain shows only under heavier load.
   - Concurrency launches up to one `git status` per live holder key at once, about 20 processes in hana.
-- **Remaining costs.** One checkpoint decode measured 135 ms (hana: 356 MB journal, 25 MB `replay-checkpoint.json`). The fast path still pays one decode, plus `PathCase::read` and head-containment reads, which touch git only when a foreign holder keeps keyed committed protection.
-- **Stale holder state.** The fast path trusts retained foreign protection. If a foreign worktree dirtied a held path since the last reconcile, this edit does not see it; the next reconcile finds it, and resolving it falls to the foreign holder as an incursion.
+- **Remaining costs.** The fast path decodes the checkpoint parts that the edit needs. A synthetic repository with a 77 MB journal and a 50 MB `replay-checkpoint.json` gave these peak values: an edit of a held path 36 MB, a Bash hook with no change 36 MB, a Bash hook with a changed held file 58–81 MB, a first-touch claim about 163 MB. A new incursion loads the small state two times, with a peak of 86–88 MB. A rebuild without a usable checkpoint used 505 MB and 5 s with a 301 MB journal, in one process. A request that compares commits keeps one ancestor set for each tip. Each set holds one bit for each commit of the history that the request loaded. The fast path also pays for `PathCase::read` and head-containment reads, which touch git only when a foreign holder keeps keyed committed protection.
+- **Stale holder state.** The fast path trusts retained foreign protection. If a foreign worktree dirtied a held path since the last reconcile, this edit does not see it; the next reconcile finds it, and resolving it falls to the foreign holder as an incursion. A Bash call with a valid quiet note does not reconcile, so the note can delay that reconcile by up to five minutes. "The quiet note" in [worktree-coordination.md](worktree-coordination.md) gives an example with two units that hold one file.
 - The fast path reports `published` only after the file sync and the directory sync. A sync failure reports `unavailable` with a diagnostic. The session index uses its own publication lock to preserve concurrent updates.
 - **Sibling coverage answers with the caller's reservation.** A path held by a same-run sibling answers `already_held` naming the caller's mapped reservation, not the sibling, as the locked path does.
 - Sibling coverage for an unmapped session reports `left_unmapped`. A mapped session reports `already_held` under its selected reservation. A plan shrink hold leaves the reservation unmapped and reports `left_unmapped` when a harness session exists.
@@ -204,10 +212,12 @@ The hook's contention presentation leads with "cargo-berth rejected this edit be
 - **A lock deadline hides real conflicts.** A check whose lock-free snapshot showed a real conflict answers `contention` at the lock deadline, not `blocked_by_overlap`.
 - **Git failure fails open.** A reconcile git failure (missing git, broken marker) answers `ledger_unreadable`, exit 4, which the Claude Code hook renders as fail-open with a notice.
 - **Clippy.** `needless_collect` rejects the `map(spawn).collect()` form, so the spawn loop pushes handles into a `Vec` explicitly.
-- **Held-lock fixture.** The test process opens `.git/cargo-berth/mutation.lock`, takes it with `File::try_lock`, and runs `check` with `CARGO_BERTH_TEST_LOCK_CONTENTION_TOLERANCE_MS`. "Took the fast path" becomes a timing-free assertion: success while the lock is held.
-  - The variable only shortens the deadline, and only in debug builds.
-  - `check_at_held_mutation_lock` (`tests/lifecycle.rs`) uses 50 ms with a 500 ms bound on the whole run; the hook test uses the same pair.
-  - `a_session_checks_its_held_path_without_waiting_for_the_mutation_lock` uses 100 ms, asserting the held path answers under 500 ms and the unheld path waits at least the deadline.
+- **Held-lock fixture.** The test holds `.git/cargo-berth/mutation.lock` until the command exits. In debug builds, `CARGO_BERTH_TEST_LOCK_CONTENTION_TOLERANCE_MS` can shorten the lock timeout.
+  - The tests check the response and read the lock records after the command exits. `CARGO_BERTH_TEST_MUTATION_LOCK_READY_PATH` records the timeout for each queued wait. Its `.acquisitions` sibling records each lock attempt.
+  - In `tests/lifecycle.rs`, fast checks and stale session mapping rejections must record zero lock attempts. The held-path check must also give the same response as the check with the lock free.
+  - Contended commands must record one lock attempt and one queued wait. Lifecycle uses 50 ms for `init`, `release`, and most contended checks. The unheld-path check uses 100 ms.
+  - In `tests/liveness.rs`, the competing `claim` and `identity clear-session` must report contention after one 300 ms wait.
+  - The contended tests also check that elapsed time reaches the configured timeout. Scheduling delays can only increase that time.
 - **Locked references.** A check with the lock free is not a locked reference, because the fast path answers first whenever it applies. A locked reference needs a state the fast path declines.
   - `fast_path_envelope_equals_the_locked_already_held_answer` gets its locked `already_held` from an explicit `--reservation` for a session not yet mapped, which must lock to publish the mapping.
   - The repeat under the held lock must equal it field for field, with journal and mappings unchanged.
@@ -215,9 +225,11 @@ The hook's contention presentation leads with "cargo-berth rejected this edit be
 - **Concurrency proof.** `merge_extent_observations_run_concurrently_in_holder_order` uses three holder keys plus a sibling sharing one key. The three observers meet at a `Barrier::new(3)` inside an injected observer, and the result is received with a 400 ms timeout; a serial run would deadlock at the barrier and fail at the timeout. It also checks sibling grouping, operation order and summed costs (3 status, 6 path).
 - **Equivalence proof.** `concurrent_merge_extents_match_serial_targets_and_unavailable_holder` builds a real Git fixture with `merge_extent_comparison_fixture` (two holders on one worktree with different targets, plus one unavailable holder) and compares the concurrent output with `serial_merge_extent_reference`, which calls the real `observe_merge_extent` serially. Operations JSON, observed holder extents, and costs all match.
 - **Hook tests.**
-  - `pre_tool_use_allows_a_held_claude_edit_while_the_mutation_lock_is_held` gives the session id through the hook payload, with environment ids removed.
-  - `pre_tool_use_reports_reconcile_contention_as_busy_without_naming_a_holder` asserts the refusal names neither the foreign reservation id, nor "Holder", nor "overlap".
-- **Test cost.** Each of these tests takes 0.02–0.27 s.
+  - The held-edit hook test supplies the session id in the payload. It checks for silent success and zero lock attempts while the test holds the lock.
+  - The reconciliation contention test checks one 5 ms wait each for `check` and the hook. It checks that the refusal omits the holder and overlap.
+  - `run_contended_hook` checks one 25 ms wait while the test holds the lock. Its callers check the response for each hook event.
+  - The tests read `CARGO_BERTH_TEST_MUTATION_LOCK_READY_PATH` and its `.acquisitions` sibling after the hook exits. The assertions use the recorded timeout and lock attempts.
+  - Nextest setup prepares the held edit, busy ledger, and unborn repository fixtures. The tests run the commands that produce the checked responses.
 
 ## Why
 

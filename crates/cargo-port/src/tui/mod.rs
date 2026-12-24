@@ -10,14 +10,12 @@ mod input;
 mod integration;
 mod interaction;
 mod keymap;
-mod keymap_ui;
 mod overlays;
 mod panes;
 mod project_list;
 mod project_list_state;
 mod render;
 mod render_context;
-mod sccache;
 mod settings;
 #[cfg(test)]
 mod settings_readability_tests;

@@ -86,12 +86,12 @@ impl LintCommand {
             status:      LintCommandStatus::Pending,
             duration_ms: LintCommandDuration::NotRecorded,
             exit_code:   LintCommandExitCode::NotRecorded,
-            log_file:    format!("{log_name}-latest.log"),
+            log_file:    rolling_log_file_name(&log_name),
         }
     }
 
-    pub(super) fn log_name(name: &str, index: usize) -> String {
-        command_log_name(CommandLabel::from(name), index)
+    pub(super) fn rolling_log_file_name(name: &str, index: usize) -> String {
+        rolling_log_file_name(&command_log_name(CommandLabel::from(name), index))
     }
 
     pub(super) const fn record_completion(
@@ -117,7 +117,7 @@ impl LintCommand {
             status: LintCommandStatus::Failed,
             duration_ms: duration,
             exit_code,
-            log_file: format!("{ENV_PROBE_NAME}-latest.log"),
+            log_file: rolling_log_file_name(ENV_PROBE_NAME),
         }
     }
 
@@ -157,5 +157,55 @@ fn command_log_name(label: CommandLabel<'_>, index: usize) -> String {
         format!("command-{}", index + 1)
     } else {
         sanitized
+    }
+}
+
+fn rolling_log_file_name(log_name: &str) -> String { format!("{log_name}-latest.log") }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::LintCommand;
+    use super::LintCommandDuration;
+    use super::LintCommandExitCode;
+
+    #[test]
+    fn named_fields_preserve_legacy_json_values() -> serde_json::Result<()> {
+        let legacy = json!({
+            "name": "check",
+            "command": "cargo check",
+            "status": "passed",
+            "duration_ms": 0,
+            "exit_code": i32::MIN,
+            "log_file": "check.log"
+        });
+        let command: LintCommand = serde_json::from_value(legacy.clone())?;
+        assert_eq!(
+            command.duration_ms,
+            LintCommandDuration::MeasuredMilliseconds(0)
+        );
+        assert_eq!(command.exit_code, LintCommandExitCode::Recorded(i32::MIN));
+        assert_eq!(serde_json::to_value(command)?, legacy);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_and_null_fields_remain_unrecorded() -> serde_json::Result<()> {
+        let missing = json!({
+            "name": "check",
+            "command": "cargo check",
+            "status": "pending",
+            "log_file": "check.log"
+        });
+        let mut null_fields = missing.clone();
+        null_fields["duration_ms"] = json!(null);
+        null_fields["exit_code"] = json!(null);
+        let absent: LintCommand = serde_json::from_value(missing)?;
+        let explicit: LintCommand = serde_json::from_value(null_fields)?;
+        assert_eq!(absent, explicit);
+        assert_eq!(absent.duration_ms, LintCommandDuration::NotRecorded);
+        assert_eq!(absent.exit_code, LintCommandExitCode::NotRecorded);
+        Ok(())
     }
 }

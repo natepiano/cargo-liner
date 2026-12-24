@@ -88,7 +88,8 @@ impl DriftRunValidation {
                         Ok(DriftScopeAcquisition::RefusedToSecondRun { rejection })
                     },
                     Err(
-                        error @ CoordinationIdentityValidationError::InvalidCanonicalWorktreeRoot,
+                        error
+                        @ CoordinationIdentityValidationError::InvalidCanonicalWorktreeRoot(_),
                     ) => Err(error),
                 }
             },

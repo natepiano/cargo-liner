@@ -1,6 +1,7 @@
 //! Validation that a registered worktree still represents the recorded holder.
 
 use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
 
 use crate::ids::RepoInstanceId;
@@ -17,15 +18,42 @@ use crate::ledger::WorktreeContext;
 pub(super) enum RegisteredWorktreeIdentity {
     /// The administrative directory contained a valid worktree identity.
     Resolved(WorktreeId),
-    /// The administrative directory did not yield a valid worktree identity.
+    /// The administrative directory has no identity file.
+    Missing,
+    /// The identity file was unreadable or invalid.
     Unavailable,
 }
 
 impl RegisteredWorktreeIdentity {
     /// Read the identity once for every consumer of one registry snapshot.
     pub(super) fn observe(candidate: &WorktreeContext) -> Self {
-        ledger::read_worktree_identity(candidate.administrative_directory())
-            .map_or(Self::Unavailable, Self::Resolved)
+        Self::read(candidate.administrative_directory())
+    }
+
+    /// A broken link or a lost Git directory also gives `NotFound`.
+    pub(super) fn prunable(directory: &Path) -> Self {
+        let identity = Self::read(directory);
+        if matches!(identity, Self::Missing) {
+            let file = directory.join(ledger::WORKTREE_ID_FILE_NAME);
+            if !file
+                .symlink_metadata()
+                .is_err_and(|error| error.kind() == ErrorKind::NotFound)
+                || !directory.is_dir()
+            {
+                return Self::Unavailable;
+            }
+        }
+        identity
+    }
+
+    fn read(directory: &Path) -> Self {
+        match ledger::read_worktree_identity(directory) {
+            Ok(identity) => Self::Resolved(identity),
+            Err(LedgerError::Io(error)) if error.cause().kind() == ErrorKind::NotFound => {
+                Self::Missing
+            },
+            Err(_) => Self::Unavailable,
+        }
     }
 }
 
@@ -90,15 +118,17 @@ pub(super) fn validate_same_owner(
         )
         || !matches!(observed.backlink, RegisteredWorktreeBacklink::Matches)
     {
-        return Err(LedgerError::WorktreeIdentityMismatch);
+        return Err(LedgerError::WorktreeHolderUnverified {
+            path:   observed.context.repository_root().to_path_buf(),
+            holder: recorded.worktree,
+        });
     }
-    let current_root = observed
-        .context
-        .repository_root()
+    let root = observed.context.repository_root();
+    let current_root = root
         .to_str()
-        .ok_or(LedgerError::NonUtf8AdministrativePath)?
+        .ok_or_else(|| LedgerError::NonUtf8GitPath(root.to_path_buf()))?
         .parse()
-        .map_err(|_| LedgerError::InvalidCanonicalWorktreeRoot)?;
+        .map_err(|_| LedgerError::InvalidCanonicalWorktreeRoot(root.to_path_buf()))?;
     if &current_root == recorded.root {
         Ok(ValidatedWorktreeOwner::RecordedRoot)
     } else {
@@ -112,7 +142,11 @@ fn backlink_matches(candidate: &WorktreeContext) -> Result<bool, LedgerError> {
             Ok(candidate.administrative_directory() == candidate.common_git_directory())
         },
         WorktreeKind::Linked => {
-            let backlink = fs::read_to_string(candidate.administrative_directory().join("gitdir"))?;
+            let locator = candidate.administrative_directory().join("gitdir");
+            let backlink = fs::read_to_string(&locator).map_err(LedgerError::io_at(
+                "read the linked worktree Git locator",
+                &locator,
+            ))?;
             let backlink = Path::new(backlink.trim());
             let backlink = if backlink.is_absolute() {
                 backlink.to_path_buf()
@@ -123,7 +157,46 @@ fn backlink_matches(candidate: &WorktreeContext) -> Result<bool, LedgerError> {
             if backlink == registered_git_file {
                 return Ok(true);
             }
-            Ok(fs::canonicalize(backlink)? == fs::canonicalize(registered_git_file)?)
+            let canonical_backlink = fs::canonicalize(&backlink).map_err(LedgerError::io_at(
+                "resolve the linked worktree Git backlink",
+                &backlink,
+            ))?;
+            let canonical_git_file =
+                fs::canonicalize(&registered_git_file).map_err(LedgerError::io_at(
+                    "resolve the registered worktree Git file",
+                    &registered_git_file,
+                ))?;
+            Ok(canonical_backlink == canonical_git_file)
         },
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::fs;
+    use std::io;
+    use std::os::unix::fs::symlink;
+
+    use tempfile::tempdir;
+
+    use super::RegisteredWorktreeIdentity;
+    use crate::ledger::WORKTREE_ID_FILE_NAME;
+
+    #[test]
+    fn a_broken_identity_link_or_a_lost_git_directory_prevents_verification() -> io::Result<()> {
+        let parent = tempdir()?;
+        let directory = parent.path().join("registration");
+        fs::create_dir(&directory)?;
+        symlink("missing", directory.join(WORKTREE_ID_FILE_NAME))?;
+        assert!(matches!(
+            RegisteredWorktreeIdentity::prunable(&directory),
+            RegisteredWorktreeIdentity::Unavailable
+        ));
+        fs::remove_dir_all(&directory)?;
+        assert!(matches!(
+            RegisteredWorktreeIdentity::prunable(&directory),
+            RegisteredWorktreeIdentity::Unavailable
+        ));
+        Ok(())
     }
 }

@@ -114,6 +114,16 @@ pub fn shell_command_display(command_line: &str, project_root: &Path) -> String 
         .join(" ")
 }
 
+/// Quote a path as one shell argument with single quotes.
+#[must_use]
+pub fn shell_escape_path(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    if path.is_empty() {
+        return "''".to_string();
+    }
+    format!("'{}'", path.replace('\'', "'\\''"))
+}
+
 #[cfg(all(test, not(windows)))]
 #[expect(clippy::expect_used, reason = "fixture creation must succeed")]
 mod tests {

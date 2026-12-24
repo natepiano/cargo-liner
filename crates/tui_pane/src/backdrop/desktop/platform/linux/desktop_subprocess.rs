@@ -23,50 +23,6 @@ pub(super) enum DesktopReadFailure {
     Failed(String),
 }
 
-/// Read one desktop command with the same cleanup for every backend, bounded by `deadline`.
-pub(super) fn read_desktop_command(
-    command: &mut Command,
-    deadline: Duration,
-) -> Result<Vec<u8>, DesktopReadFailure> {
-    let deadline = Instant::now() + deadline;
-    let mut process = DesktopSubprocess::spawn(command)
-        .map_err(|error| DesktopReadFailure::Failed(error.to_string()))?;
-    read_desktop_process(&mut process, |delay| wait_for_desktop_read(deadline, delay))
-}
-
-/// Poll without holding the desktop state lock, terminating failed or expired reads before retry.
-fn read_desktop_process(
-    process: &mut impl DesktopProcess,
-    mut wait: impl FnMut(Duration) -> ControlFlow<()>,
-) -> Result<Vec<u8>, DesktopReadFailure> {
-    let failure = loop {
-        match process.try_read() {
-            Ok(ControlFlow::Break(read)) => return Ok(read),
-            Ok(ControlFlow::Continue(())) => {},
-            Err(error) => break DesktopReadFailure::Failed(error.to_string()),
-        }
-        if wait(DESKTOP_READ_POLL_INTERVAL).is_break() {
-            break DesktopReadFailure::Expired;
-        }
-    };
-    let _ = process.kill();
-    let _ = process.reap();
-    Err(failure)
-}
-
-/// Stop at the deadline, including when the final polling sleep consumes its remaining time.
-fn wait_for_desktop_read(deadline: Instant, delay: Duration) -> ControlFlow<()> {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if !remaining.is_zero() {
-        thread::sleep(delay.min(remaining));
-    }
-    if Instant::now() >= deadline {
-        ControlFlow::Break(())
-    } else {
-        ControlFlow::Continue(())
-    }
-}
-
 /// Subprocess operations used by a desktop read and its deterministic expiry tests.
 trait DesktopProcess {
     /// Read available stdout and report a completed stdout only after the child has exited.
@@ -134,6 +90,50 @@ impl DesktopProcess for DesktopSubprocess {
     fn kill(&mut self) -> io::Result<()> { self.child.kill() }
 
     fn reap(&mut self) -> io::Result<()> { self.child.wait().map(|_| ()) }
+}
+
+/// Read one desktop command with the same cleanup for every backend, bounded by `deadline`.
+pub(super) fn read_desktop_command(
+    command: &mut Command,
+    deadline: Duration,
+) -> Result<Vec<u8>, DesktopReadFailure> {
+    let deadline = Instant::now() + deadline;
+    let mut process = DesktopSubprocess::spawn(command)
+        .map_err(|error| DesktopReadFailure::Failed(error.to_string()))?;
+    read_desktop_process(&mut process, |delay| wait_for_desktop_read(deadline, delay))
+}
+
+/// Poll without holding the desktop state lock, terminating failed or expired reads before retry.
+fn read_desktop_process(
+    process: &mut impl DesktopProcess,
+    mut wait: impl FnMut(Duration) -> ControlFlow<()>,
+) -> Result<Vec<u8>, DesktopReadFailure> {
+    let failure = loop {
+        match process.try_read() {
+            Ok(ControlFlow::Break(read)) => return Ok(read),
+            Ok(ControlFlow::Continue(())) => {},
+            Err(error) => break DesktopReadFailure::Failed(error.to_string()),
+        }
+        if wait(DESKTOP_READ_POLL_INTERVAL).is_break() {
+            break DesktopReadFailure::Expired;
+        }
+    };
+    let _ = process.kill();
+    let _ = process.reap();
+    Err(failure)
+}
+
+/// Stop at the deadline, including when the final polling sleep consumes its remaining time.
+fn wait_for_desktop_read(deadline: Instant, delay: Duration) -> ControlFlow<()> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if !remaining.is_zero() {
+        thread::sleep(delay.min(remaining));
+    }
+    if Instant::now() >= deadline {
+        ControlFlow::Break(())
+    } else {
+        ControlFlow::Continue(())
+    }
 }
 
 #[cfg(test)]

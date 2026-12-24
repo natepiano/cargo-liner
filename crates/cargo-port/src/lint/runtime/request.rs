@@ -35,49 +35,99 @@ pub fn project_is_eligible(
     if !is_rust {
         return false;
     }
-    should_watch_project(
+    watch_eligibility(
         lint_config,
         &RegisterProjectRequest::new(project_label, AbsolutePath::from(abs_path)),
-    )
+    ) == WatchEligibility::Eligible
 }
 
-pub(super) fn should_watch_project(lint: &LintConfig, request: &RegisterProjectRequest) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ProjectAvailability {
+    Runnable,
+    Unavailable,
+}
+
+pub(super) fn project_availability(project_root: &Path) -> ProjectAvailability {
+    if project_root.is_dir() && project_root.join(CARGO_TOML).is_file() {
+        ProjectAvailability::Runnable
+    } else {
+        ProjectAvailability::Unavailable
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WatchEligibility {
+    Eligible,
+    Ineligible,
+}
+
+pub(super) fn watch_eligibility(
+    lint: &LintConfig,
+    request: &RegisterProjectRequest,
+) -> WatchEligibility {
     if !request.abs_path.join(CARGO_TOML).is_file() {
-        return false;
+        return WatchEligibility::Ineligible;
     }
-    if !request_matches_prefixes(&lint.include, request, false) {
-        return false;
+    if request_matches_prefixes(&lint.include, request, EmptyPrefixPolicy::Reject)
+        == PrefixMatch::Unmatched
+    {
+        return WatchEligibility::Ineligible;
     }
-    !request_matches_prefixes(&lint.exclude, request, false)
+    match request_matches_prefixes(&lint.exclude, request, EmptyPrefixPolicy::Reject) {
+        PrefixMatch::Matched => WatchEligibility::Ineligible,
+        PrefixMatch::Unmatched => WatchEligibility::Eligible,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum EmptyPrefixPolicy {
+    #[cfg(test)]
+    Match,
+    Reject,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrefixMatch {
+    Matched,
+    Unmatched,
 }
 
 fn request_matches_prefixes(
     prefixes: &[String],
     request: &RegisterProjectRequest,
-    empty_means_match: bool,
-) -> bool {
-    matches_prefixes(
+    empty_policy: EmptyPrefixPolicy,
+) -> PrefixMatch {
+    if matches_prefixes(
         prefixes,
         &request.project_label,
         &request.abs_path,
-        empty_means_match,
-    ) || request.linked_primary_root.as_ref().is_some_and(|root| {
-        let label = project::home_relative_path(root);
-        matches_prefixes(prefixes, &label, root, false)
-    })
+        empty_policy,
+    ) == PrefixMatch::Matched
+    {
+        return PrefixMatch::Matched;
+    }
+    let Some(root) = &request.linked_primary_root else {
+        return PrefixMatch::Unmatched;
+    };
+    let label = project::home_relative_path(root);
+    matches_prefixes(prefixes, &label, root, EmptyPrefixPolicy::Reject)
 }
 
 fn matches_prefixes(
     prefixes: &[String],
     project_label: &str,
     abs_path: &Path,
-    empty_means_match: bool,
-) -> bool {
+    empty_policy: EmptyPrefixPolicy,
+) -> PrefixMatch {
     if prefixes.is_empty() {
-        return empty_means_match;
+        return match empty_policy {
+            #[cfg(test)]
+            EmptyPrefixPolicy::Match => PrefixMatch::Matched,
+            EmptyPrefixPolicy::Reject => PrefixMatch::Unmatched,
+        };
     }
     let abs = abs_path.to_string_lossy();
-    prefixes.iter().any(|prefix| {
+    if prefixes.iter().any(|prefix| {
         project_label.starts_with(prefix)
             || abs.starts_with(prefix)
             || project_label
@@ -87,7 +137,11 @@ fn matches_prefixes(
                 .components()
                 .filter_map(|component| component.as_os_str().to_str())
                 .any(|part| !part.is_empty() && part.starts_with(prefix))
-    })
+    }) {
+        PrefixMatch::Matched
+    } else {
+        PrefixMatch::Unmatched
+    }
 }
 
 #[cfg(test)]
@@ -97,11 +151,31 @@ fn matches_prefixes(
 )]
 mod tests {
     use super::AbsolutePath;
+    use super::EmptyPrefixPolicy;
     use super::LintConfig;
+    use super::PrefixMatch;
     use super::RegisterProjectRequest;
+    use super::WatchEligibility;
     use super::project_is_eligible;
-    use super::should_watch_project;
+    use super::request_matches_prefixes;
+    use super::watch_eligibility;
     use crate::config::LintIndicator;
+
+    #[test]
+    fn empty_prefix_policy_controls_request_matching() {
+        let request = RegisterProjectRequest::new(
+            "~/rust/demo",
+            AbsolutePath::from(std::env::temp_dir().as_path()),
+        );
+        assert_eq!(
+            request_matches_prefixes(&[], &request, EmptyPrefixPolicy::Match),
+            PrefixMatch::Matched
+        );
+        assert_eq!(
+            request_matches_prefixes(&[], &request, EmptyPrefixPolicy::Reject),
+            PrefixMatch::Unmatched
+        );
+    }
 
     #[test]
     fn non_rust_projects_are_never_watched() {
@@ -132,13 +206,13 @@ mod tests {
 
         let req =
             RegisterProjectRequest::new("~/rust/demo", AbsolutePath::from(project_dir.path()));
-        assert!(!should_watch_project(&lint, &req));
+        assert_eq!(watch_eligibility(&lint, &req), WatchEligibility::Ineligible);
 
         let lint = LintConfig {
             exclude: Vec::new(),
             ..lint
         };
-        assert!(should_watch_project(&lint, &req));
+        assert_eq!(watch_eligibility(&lint, &req), WatchEligibility::Eligible);
     }
 
     #[test]
@@ -162,8 +236,14 @@ mod tests {
         let direct = RegisterProjectRequest::new("~/rust/bevy_lagrange", abs_path.clone());
         let worktree = RegisterProjectRequest::new("~/rust/bevy_lagrange_style_fix", abs_path);
 
-        assert!(should_watch_project(&lint, &direct));
-        assert!(should_watch_project(&lint, &worktree));
+        assert_eq!(
+            watch_eligibility(&lint, &direct),
+            WatchEligibility::Eligible
+        );
+        assert_eq!(
+            watch_eligibility(&lint, &worktree),
+            WatchEligibility::Eligible
+        );
     }
 
     #[test]
@@ -183,11 +263,14 @@ mod tests {
             commands: Vec::new(),
             ..LintConfig::default()
         };
-        let request =
+        let register_project_request =
             RegisterProjectRequest::new("~/rust/test", AbsolutePath::from(project_dir.path()))
                 .with_linked_primary_root(Some(primary_root));
 
-        assert!(should_watch_project(&lint, &request));
+        assert_eq!(
+            watch_eligibility(&lint, &register_project_request),
+            WatchEligibility::Eligible
+        );
     }
 
     #[test]
@@ -200,6 +283,9 @@ mod tests {
         .expect("write manifest");
         let req =
             RegisterProjectRequest::new("~/rust/demo", AbsolutePath::from(project_dir.path()));
-        assert!(!should_watch_project(&LintConfig::default(), &req));
+        assert_eq!(
+            watch_eligibility(&LintConfig::default(), &req),
+            WatchEligibility::Ineligible
+        );
     }
 }

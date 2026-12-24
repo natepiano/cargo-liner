@@ -2,6 +2,7 @@
 
 mod catalog;
 mod comparison;
+mod completion;
 mod constants;
 mod judgment;
 mod ledger;
@@ -10,6 +11,7 @@ mod membership;
 mod reply;
 mod summary;
 mod superseding;
+mod ticket;
 
 use std::collections::BTreeMap;
 use std::collections::HashSet;
@@ -17,6 +19,7 @@ use std::collections::btree_map::Entry;
 use std::ffi::OsString;
 use std::io;
 use std::io::Write as _;
+use std::path::Path;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::rc::Rc;
@@ -38,7 +41,6 @@ use judgment::RepetitionTarget;
 use ledger::CoverageLedger;
 use ledger::StyleBranch;
 use lint::LintCoverage;
-use lint::LintTool;
 use membership::CellMembership;
 use membership::CoverageComponent;
 use membership::CoveredPath;
@@ -56,7 +58,10 @@ use serde::de::IgnoredAny;
 use summary::CellSummary;
 use summary::SummaryInputs;
 use summary::SummaryRequest;
+pub(crate) use ticket::TicketCoverage;
 
+pub(crate) use self::lint::LintTool;
+pub(crate) use self::lint::config_digest;
 pub(crate) use self::reply::Cell;
 pub(crate) use self::reply::CellState;
 use crate::constants::CHECKOUT_FLAG;
@@ -80,6 +85,10 @@ use crate::sites::SiteMembership;
 use crate::sites::SiteProjection;
 use crate::sites::SitesFailure;
 use crate::sites::Tier;
+use crate::stage_times;
+use crate::stage_times::Miss;
+use crate::stage_times::Reuse;
+use crate::stage_times::Stage;
 
 enum RuleFilter {
     All,
@@ -254,11 +263,12 @@ impl CoverageRequest {
     fn answer(self) -> Result<(), CoverageError> {
         let rules = CoverageCatalog::read(&self.rules)?;
         let native = Catalog::read(self.checkout.path(&self.repo))?;
-        let mut source = FindingSource::open(&self.repo)?;
+        let source = FindingSource::open(&self.repo)?;
         let json = source.read_ledger(&self.ledger, |source, connection| {
             let synced_tip = ledger_read::read_synced_tip(connection)?;
             let ledger = CoverageLedger::read(connection, &synced_tip)?;
-            self.reply(ledger, &rules, &native, source)
+            self.filter
+                .reply(&self.repo, ledger, &rules, &native, source)
         })?;
         let mut stdout = io::stdout().lock();
         stdout
@@ -266,10 +276,13 @@ impl CoverageRequest {
             .and_then(|()| stdout.write_all(b"\n"))
             .map_err(CoverageError::Output)
     }
+}
 
+impl CoverageFilter {
     /// Serve a stored summary while its inputs hold. A fresh calculation replaces it.
     fn reply(
         &self,
+        repo: &Path,
         ledger: CoverageLedger<'_>,
         rules: &RuleInputs,
         native: &Catalog,
@@ -279,7 +292,7 @@ impl CoverageRequest {
         let membership = native.membership_key(source, &synced_tip)?;
         let summary = CellSummary::new(
             ledger.connection,
-            &SummaryRequest::coverage(&self.filter),
+            &SummaryRequest::coverage(self),
             &SummaryInputs {
                 membership: &membership,
                 rules:      &rules.digest,
@@ -289,16 +302,17 @@ impl CoverageRequest {
         if let Some(stored) = summary.cached(source)?
             && serde_json::from_slice::<IgnoredAny>(&stored).is_ok()
         {
-            native.confirm_stored_tree(&self.repo, source, &synced_tip)?;
+            native.confirm_stored_tree(repo, source, &synced_tip)?;
             return Ok(stored);
         }
-        let reply = self.fresh_reply(ledger, rules, native, source)?;
+        let reply = self.fresh_reply(repo, ledger, rules, native, source)?;
         summary.store(source, reply.clone());
         Ok(reply)
     }
 
     fn fresh_reply(
         &self,
+        repo: &Path,
         ledger: CoverageLedger<'_>,
         rules: &RuleInputs,
         native: &Catalog,
@@ -307,7 +321,7 @@ impl CoverageRequest {
         let synced_tip = ledger.sync.commit.clone();
         let tip = source.tip(&synced_tip)?;
         let sites = native.membership(
-            &self.repo,
+            repo,
             ledger.connection,
             &synced_tip,
             source,
@@ -320,19 +334,18 @@ impl CoverageRequest {
             pins: &rules.pins,
             sites: &sites,
         };
-        let coverage = CoverageAnswer::Available(self.filter.report(ledger, source, inputs)?);
-        Ok(serde_json::to_vec(&CoverageReply {
-            schema: COVERAGE_REPLY_SCHEMA,
-            observed: Observation {
-                synced_tip:      &synced_tip,
-                ledger_revision: LedgerRevision::Absent,
-            },
-            coverage,
-        })?)
+        let coverage = CoverageAnswer::Available(self.report(ledger, source, inputs)?);
+        Ok(stage_times::during!(Stage::Reply, || serde_json::to_vec(
+            &CoverageReply {
+                schema: COVERAGE_REPLY_SCHEMA,
+                observed: Observation {
+                    synced_tip:      &synced_tip,
+                    ledger_revision: LedgerRevision::Absent,
+                },
+                coverage,
+            }
+        ))?)
     }
-}
-
-impl CoverageFilter {
     fn selected_rules<'a>(
         &self,
         catalog: &'a CoverageCatalog,
@@ -476,12 +489,7 @@ pub(crate) fn project_cells(
     pins: &RuleSnapshot,
     sites: &SiteMembership,
 ) -> Result<Vec<Cell>, CoverageError> {
-    let catalog = CoverageCatalog {
-        rules: native
-            .classified_rules()
-            .map(|rule| (rule.id.clone(), CoverageRule::from_native(rule)))
-            .collect(),
-    };
+    let catalog = CoverageCatalog::from_native(native);
     let filter = CoverageFilter {
         rule_filter:  RuleFilter::All,
         crate_filter: CrateFilter::WholeRepository,
@@ -502,10 +510,12 @@ pub(crate) fn project_cells(
             synced_tip,
         },
     )?;
-    if let Some(stored) = summary.cached(source)?
-        && let Ok(cells) = serde_json::from_slice(&stored)
-    {
-        return Ok(cells);
+    if let Some(stored) = summary.cached(source)? {
+        if let Ok(cells) = serde_json::from_slice(&stored) {
+            Reuse::Cells.hit();
+            return Ok(cells);
+        }
+        Reuse::Cells.miss(Miss::InvalidData);
     }
     let ledger = CoverageLedger::read(connection, synced_tip)?;
     let report = filter.report(ledger, source, inputs)?;
@@ -586,7 +596,8 @@ impl BaseJudgments<'_> {
                 scope:    path.judgment_scope(cell.tier, rule.policy.input_scope),
                 family:   cell.family,
             };
-            if reader.repeats_at_base(&mut ledger, source, policy, &cell.path, &merged, target)? {
+            let rows = ledger.judgments(&cell.rule, &cell.path)?;
+            if reader.repeats_at_base(&rows, source, policy, &cell.path, &merged, target)? {
                 let _ = repeated.insert((cell.rule.as_str(), cell.path.as_str()));
             }
         }
@@ -664,4 +675,5 @@ pub(crate) fn run(arguments: impl Iterator<Item = OsString>) -> ExitCode {
     }
 }
 pub(crate) use self::superseding::NewerJudgment;
+pub(crate) use self::superseding::SupersedingJudgment;
 pub(crate) use self::superseding::SupersedingJudgments;

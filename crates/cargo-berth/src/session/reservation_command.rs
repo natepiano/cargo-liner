@@ -12,6 +12,7 @@ use crate::ids::ReservationId;
 use crate::ledger;
 use crate::ledger::EditAuthorization;
 use crate::ledger::Ledger;
+use crate::ledger::LedgerError;
 use crate::ledger::WorktreeContext;
 use crate::output::CommandVerb;
 use crate::output::OutputEnvelope;
@@ -28,10 +29,12 @@ struct OwnedReservationCommand {
 /// The directory a command discovers its worktree from: the selected holder's
 /// root, or else the process directory. The journal still records the process
 /// directory.
-pub(crate) fn command_directory() -> std::io::Result<PathBuf> {
+pub(crate) fn command_directory() -> Result<PathBuf, LedgerError> {
     COMMAND_RESERVATION
         .get()
-        .map_or_else(std::env::current_dir, |command| Ok(command.root.clone()))
+        .map_or_else(ledger::current_directory, |command| {
+            Ok(command.root.clone())
+        })
 }
 
 pub(super) fn selected_identity(ledger_directory: &Path) -> Option<SessionReservationIdentity> {
@@ -43,7 +46,8 @@ pub(super) fn selected_identity(ledger_directory: &Path) -> Option<SessionReserv
 
 /// Route a command to the holder of an active reservation.
 ///
-/// A check with no run identity can select a phase in its own worktree.
+/// A check can select an active reservation of its own worktree when its session has no run
+/// identity, or when the session selects a reservation in another worktree.
 pub(crate) fn select_owned_reservation(
     reservation_id: ReservationId,
     verb: CommandVerb,
@@ -54,19 +58,17 @@ pub(crate) fn select_owned_reservation(
     else {
         return Ok(());
     };
-    let directory = std::env::current_dir()
-        .map_err(|error| OutputEnvelope::ledger_unreadable(verb, &error.to_string()))?;
+    let directory = ledger::current_directory()
+        .map_err(|error| OutputEnvelope::ledger_unreadable(verb, &error))?;
     let context = WorktreeContext::discover(&directory)
         .map_err(|error| OutputEnvelope::ledger_error(verb, &error))?;
     let ledger_directory = context.ledger_directory();
-    let store = SessionIdentityStore::read_for_removal(
-        &ledger_directory.join(SessionIdentityStore::FILE_NAME),
-    )
-    .map_err(|error| OutputEnvelope::ledger_unreadable(verb, &error.to_string()))?;
+    let store = SessionIdentityStore::read_current(&ledger_directory)
+        .map_err(|error| OutputEnvelope::ledger_unreadable(verb, &error))?;
     let reservations = Ledger::open_from_discovered_worktree(&context)
         .and_then(|ledger| ledger.read_validated_live_reservations())
         .map_err(|error| OutputEnvelope::ledger_error(verb, &error))?
-        .map_err(|error| OutputEnvelope::replay_failure(verb, &error))?;
+        .map_err(|error| OutputEnvelope::replay_failure(verb, &context.journal_path(), &error))?;
     // Let the existing validator report a stale current selection.
     if store
         .identities
@@ -84,12 +86,26 @@ pub(crate) fn select_owned_reservation(
         .owned_reservations
         .get(&harness_session_id)
         .and_then(|owned| owned.get(&reservation_id))
-        .copied();
+        .copied()
+        .or_else(|| {
+            store
+                .owned_by_unit_keys(&harness_session_id)
+                .remove(&reservation_id)
+        });
     let local_check = if owned_run.is_none() && matches!(verb, CommandVerb::Check) {
         let caller = ledger::resolve_identity(&context)
             .map_err(|error| OutputEnvelope::ledger_error(verb, &error))?;
-        matches!(caller.edit_authorization(), EditAuthorization::Unidentified)
-            .then_some(caller.worktree_id)
+        let selects_other_worktree = matches!(
+            caller.edit_authorization(),
+            EditAuthorization::Session { reservation_id: selected, .. }
+                if reservations.iter().any(|reservation| {
+                    reservation.id() == selected
+                        && reservation.actor().worktree != caller.worktree_id
+                })
+        );
+        (selects_other_worktree
+            || matches!(caller.edit_authorization(), EditAuthorization::Unidentified))
+        .then_some(caller.worktree_id)
     } else {
         None
     };
@@ -117,9 +133,9 @@ pub(crate) fn select_owned_reservation(
     if holder_id != reservation.actor().worktree
         || holder.common_git_directory() != context.common_git_directory()
     {
-        return Err(Box::new(OutputEnvelope::invalid_input(
+        return Err(Box::new(OutputEnvelope::invalid_with_recovery(
             verb,
-            "the requested reservation holder identity has changed",
+            &holder_changed(reservation_id, holder.repository_root()),
         )));
     }
     let command = OwnedReservationCommand {
@@ -128,9 +144,48 @@ pub(crate) fn select_owned_reservation(
         identity: SessionReservationIdentity::new(reservation.actor().run, reservation_id),
     };
     COMMAND_RESERVATION.set(command).map_err(|_| {
-        Box::new(OutputEnvelope::invalid_input(
+        Box::new(OutputEnvelope::invalid_with_recovery(
             verb,
-            "this command already selected a reservation",
+            &already_selected(reservation_id, holder.repository_root()),
         ))
     })
+}
+
+fn holder_changed(id: ReservationId, root: &Path) -> String {
+    format!(
+        "The holder identity for reservation {id} changed at {}. Run `cargo-berth board --json` to verify the holder.",
+        root.display()
+    )
+}
+
+fn already_selected(id: ReservationId, root: &Path) -> String {
+    format!(
+        "Cannot select reservation {id} at {}. This command already selected a reservation. Run `cargo-berth board --json` to select one reservation per command.",
+        root.display()
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use crate::ids::ReservationId;
+
+    #[test]
+    fn selection_failures_identify_the_requested_holder() {
+        let id = ReservationId::new();
+        let root = Path::new("/holder");
+        assert_eq!(
+            super::holder_changed(id, root),
+            format!(
+                "The holder identity for reservation {id} changed at /holder. Run `cargo-berth board --json` to verify the holder."
+            )
+        );
+        assert_eq!(
+            super::already_selected(id, root),
+            format!(
+                "Cannot select reservation {id} at /holder. This command already selected a reservation. Run `cargo-berth board --json` to select one reservation per command."
+            )
+        );
+    }
 }

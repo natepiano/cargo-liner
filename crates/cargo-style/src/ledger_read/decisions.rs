@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use rusqlite::Connection;
 use rusqlite::OptionalExtension as _;
 use rusqlite::Row;
+use serde::Deserialize;
 
 use super::LedgerReadFailure;
 use super::invalid_row;
@@ -59,7 +60,8 @@ pub(crate) enum DecisionFindingState {
     Withdrawn(Withdrawal),
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub(crate) enum Withdrawal {
     RuleBodyChanged(String),
     FoldUndone(String),
@@ -79,16 +81,73 @@ impl DecisionRows {
     }
 
     pub(crate) fn read(connection: &Connection) -> Result<Self, LedgerReadFailure> {
-        let mut statement = connection.prepare(
+        Self::read_ordered(connection, "", "h.created_at,h.finding_id", [])
+    }
+
+    pub(crate) fn read_for_proposal_withdrawal(
+        connection: &Connection,
+        pending_issues: &str,
+    ) -> Result<Self, LedgerReadFailure> {
+        Self::read_ordered(
+            connection,
+            "WHERE h.proposal IN (
+                SELECT DISTINCT proposal FROM held_findings
+                WHERE state='withdrawn' AND proposal<>''
+                UNION SELECT value FROM json_each(?1)
+            )",
+            "h.proposal,h.finding_id",
+            [pending_issues],
+        )
+    }
+
+    /// Read changed-body findings and unfiled findings with a candidate judgment.
+    pub(crate) fn read_for_withdrawal(
+        connection: &Connection,
+        pins: &str,
+    ) -> Result<Self, LedgerReadFailure> {
+        Self::read_ordered(
+            connection,
+            "WHERE h.rowid IN (
+                SELECT f.rowid FROM json_each(?1) pin
+                CROSS JOIN held_findings f
+                LEFT JOIN tickets owner ON owner.id=f.ticket
+                WHERE f.rule=json_extract(pin.value,'$[0]')
+                    AND f.rule_blob=json_extract(pin.value,'$[1]')
+                    AND f.state IN ('unfiled','filed')
+                    AND CASE json_extract(pin.value,'$[2]') WHEN 'changed' THEN 1
+                        ELSE f.state='unfiled'
+                            AND COALESCE(owner.state,'') NOT IN ('assigned','checkpointed')
+                            AND EXISTS (
+                                SELECT 1 FROM active_judgments j
+                                WHERE j.rule=f.rule AND j.ticket!=f.ticket
+                                    AND j.verdict!='removed'
+                                    AND j.recorded_at>CASE WHEN f.followed_at!=''
+                                        THEN f.updated_at ELSE f.created_at END
+                                    AND (json_extract(pin.value,'$[2]')='manifest' OR j.path=f.path)
+                            )
+                    END
+            )",
+            "h.rule,h.rule_blob,h.created_at,h.finding_id",
+            [pins],
+        )
+    }
+
+    fn read_ordered(
+        connection: &Connection,
+        filter: &str,
+        order: &str,
+        parameters: impl rusqlite::Params,
+    ) -> Result<Self, LedgerReadFailure> {
+        let mut statement = connection.prepare(&format!(
             "SELECT h.finding_id,h.rule,h.rule_blob,h.path,h.line,h.text,h.ticket,h.proposal,h.kind,
                     h.build_ticket,h.state,h.followed_at,h.created_at,h.updated_at,h.withdrawn_by,
                     h.duplicate_of,h.declaration_gone_at,w.rule_blob AS rule_body,u.unfolded_at
              FROM held_findings h
              LEFT JOIN rule_body_withdrawals w ON w.finding_id=h.finding_id
              LEFT JOIN fold_withdrawals u ON u.finding_id=h.finding_id
-             ORDER BY h.created_at,h.finding_id",
-        )?;
-        let mut rows = statement.query([])?;
+             {filter} ORDER BY {order}",
+        ))?;
+        let mut rows = statement.query(parameters)?;
         let mut findings = Vec::new();
         while let Some(row) = rows.next()? {
             findings.push(DecisionFinding::read(row)?);

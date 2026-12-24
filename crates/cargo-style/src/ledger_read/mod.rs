@@ -1,12 +1,15 @@
 //! Read one ledger snapshot for finding proofs and ticket selection.
 
+mod capture;
 mod constants;
 pub(crate) mod decisions;
 pub(crate) mod held;
+mod peers;
 mod selection;
 pub(crate) mod tickets;
 
 use std::error::Error;
+use std::ffi::OsStr;
 use std::fmt::Display;
 use std::fs;
 use std::io;
@@ -20,9 +23,12 @@ use rusqlite::Row;
 use rusqlite::types::FromSql;
 use serde::Serialize;
 
+use self::capture::Capture;
+use self::constants::LEDGER_FILE;
 pub(crate) use self::selection::OpenFinding;
 pub(crate) use self::selection::OpenFindingState;
 pub(crate) use self::selection::SelectionRows;
+pub(crate) use self::selection::historical_pins;
 use crate::applied_tickets::AppliedTickets;
 use crate::applied_tickets::BuildComparison;
 use crate::binding;
@@ -36,6 +42,7 @@ use crate::site_ledger::SiteRows;
 use crate::sqlite_read;
 use crate::sqlite_read::DatabaseFiles;
 use crate::sqlite_read::DatabaseReadMode;
+use crate::tip_reads;
 
 const LEDGER_READ_ATTEMPTS: usize = 3;
 
@@ -273,6 +280,8 @@ impl JudgingRevisions {
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum LedgerReadFailure {
+    #[error("cannot prepare the ledger capture in the build folder")]
+    BuildFolder(#[source] io::Error),
     #[error("missing ledger at {0}")]
     Missing(PathBuf),
     #[error("unsupported ledger schema: {0}")]
@@ -307,22 +316,30 @@ impl LedgerSnapshot<HeldRename, (), FindingSync> {
         target: &RenameProofTarget,
     ) -> Result<Self, LedgerReadFailure> {
         LedgerSnapshot::read_projection(path, |connection| {
-            let synced_tip = match StoredSync::read(connection)? {
-                StoredSync::Present { tip, .. } => FindingSync::Recorded(tip),
-                StoredSync::Absent => FindingSync::NoSync,
-            };
-            let mut tickets =
-                AppliedTickets::new(connection, target.commit(synced_tip.context(target)?));
-            let ledger_revision = LedgerRevision::read(connection)?;
-            let findings = read_findings(connection, ids, |row, id| {
-                read_rename(connection, row, id, &mut tickets)
-            })?;
-            Ok(Self {
-                synced_tip,
-                ledger_revision,
-                findings,
-                beside: (),
-            })
+            Self::read_renames_in(connection, ids, target)
+        })
+    }
+
+    pub(crate) fn read_renames_in(
+        connection: &Connection,
+        ids: &[String],
+        target: &RenameProofTarget,
+    ) -> Result<Self, LedgerReadFailure> {
+        let synced_tip = match StoredSync::read(connection)? {
+            StoredSync::Present { tip, .. } => FindingSync::Recorded(tip),
+            StoredSync::Absent => FindingSync::NoSync,
+        };
+        let mut tickets =
+            AppliedTickets::new(connection, target.commit(synced_tip.context(target)?));
+        let ledger_revision = LedgerRevision::read(connection)?;
+        let findings = read_findings(connection, ids, |row, id| {
+            read_rename(connection, row, id, &mut tickets)
+        })?;
+        Ok(Self {
+            synced_tip,
+            ledger_revision,
+            findings,
+            beside: (),
         })
     }
 }
@@ -427,7 +444,12 @@ impl<T, B> LedgerSnapshot<T, B> {
 
 impl LedgerRevision {
     pub(crate) fn read(connection: &Connection) -> Result<Self, LedgerReadFailure> {
-        if !has_table(connection, "ledger_revision")? {
+        if !(has_table(connection, "ledger_revision")?
+            || connection.path().unwrap_or_default().is_empty() && connection.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='view' AND name='ledger_revision')",
+                [], |row| row.get::<_, bool>(0),
+            )?)
+        {
             return Ok(Self::Absent);
         }
         let revision = one_integer(connection, "ledger_revision", "revision")?;
@@ -450,6 +472,14 @@ impl LedgerSnapshot<()> {
 
     pub(crate) fn read_projection<R, E: From<LedgerReadFailure>>(
         path: &Path,
+        read: impl FnMut(&Connection) -> Result<R, E>,
+    ) -> Result<R, E> {
+        Self::read_projection_with(path, Capture::create, read)
+    }
+
+    fn read_projection_with<R, E: From<LedgerReadFailure>>(
+        path: &Path,
+        capture: impl Fn(&OsStr) -> io::Result<Capture>,
         mut read: impl FnMut(&Connection) -> Result<R, E>,
     ) -> Result<R, E> {
         let absolute = fs::canonicalize(path).map_err(|error| {
@@ -467,8 +497,16 @@ impl LedgerSnapshot<()> {
                     return result;
                 }
             } else if files.uses_wal() {
-                let directory = tempfile::tempdir().map_err(LedgerReadFailure::from)?;
-                let copy = directory.path().join("ledger.sqlite");
+                let repository = absolute.parent().and_then(Path::file_name).ok_or_else(|| {
+                    LedgerReadFailure::BuildFolder(io::Error::other(format!(
+                        "missing ledger repository name for {}",
+                        absolute.display()
+                    )))
+                })?;
+                // The capture location does not affect the ledger values in the follow memo.
+                let directory = tip_reads::unrecorded(|| capture(repository))
+                    .map_err(LedgerReadFailure::BuildFolder)?;
+                let copy = directory.path().join(LEDGER_FILE);
                 let copied = files.copy_wal_database(&absolute, &copy);
                 if files == DatabaseFiles::read(&absolute).map_err(LedgerReadFailure::from)? {
                     copied.map_err(LedgerReadFailure::from)?;
@@ -525,7 +563,7 @@ fn one_integer(
     table: &'static str,
     column: &'static str,
 ) -> Result<i64, LedgerReadFailure> {
-    let mut statement = connection.prepare(&format!("SELECT {column} FROM {table}"))?;
+    let mut statement = connection.prepare_cached(&format!("SELECT {column} FROM {table}"))?;
     let mut rows = statement.query([])?;
     let Some(row) = rows.next()? else {
         return Err(invalid_row(table, "1", column, &"missing row"));
@@ -554,7 +592,8 @@ pub(crate) fn read_synced_tip(connection: &Connection) -> Result<String, LedgerR
 
 impl StoredSync {
     pub(crate) fn read(connection: &Connection) -> Result<Self, LedgerReadFailure> {
-        let mut statement = connection.prepare("SELECT tip,style_branch FROM sync WHERE id = 1")?;
+        let mut statement =
+            connection.prepare_cached("SELECT tip,style_branch FROM sync WHERE id = 1")?;
         let mut rows = statement.query([])?;
         let Some(row) = rows.next()? else {
             return Ok(Self::Absent);
@@ -578,7 +617,7 @@ fn read_findings<T>(
     ids: &[String],
     mut read: impl FnMut(&Row<'_>, &str) -> Result<T, LedgerReadFailure>,
 ) -> Result<Vec<FindingLookup<T>>, LedgerReadFailure> {
-    let mut statement = connection.prepare(
+    let mut statement = connection.prepare_cached(
         "SELECT h.path, h.line, h.text, h.followed_at, h.anchor_commit, h.ticket, \
                 h.rule, h.rule_blob, h.kind, h.before, h.after, h.followed_from, \
                 h.followed_from_line, h.followed_from_commit, h.build_ticket, h.state, h.proposal, \
@@ -772,13 +811,7 @@ fn read_evidence(row: &Row<'_>, id: &str) -> Result<AnchorEvidence, LedgerReadFa
     if judging.is_some() {
         let checkpoint = read_revision(row, "tickets", &ticket, "checkpoint")?;
         let base = read_revision(row, "tickets", &ticket, "base")?;
-        let revisions = match (checkpoint.is_empty(), base.is_empty()) {
-            (true, true) => return Ok(AnchorEvidence::NoJudgingTicket),
-            (true, false) => JudgingCommits::One(base),
-            (false, true) => JudgingCommits::One(checkpoint),
-            (false, false) => JudgingCommits::CheckpointAndBase([checkpoint, base]),
-        };
-        return Ok(AnchorEvidence::Judging(JudgingRevisions(revisions)));
+        return Ok(AnchorEvidence::judging(checkpoint, base));
     }
     Ok(AnchorEvidence::NoJudgingTicket)
 }
@@ -816,5 +849,139 @@ pub(crate) fn invalid_row(
         table,
         key: key.to_owned(),
         detail: format!("{column}: {reason}"),
+    }
+}
+
+impl AnchorEvidence {
+    pub(crate) fn judging(checkpoint: String, base: String) -> Self {
+        let revisions = match (checkpoint.is_empty(), base.is_empty()) {
+            (true, true) => return Self::NoJudgingTicket,
+            (true, false) => JudgingCommits::One(base),
+            (false, true) => JudgingCommits::One(checkpoint),
+            (false, false) => JudgingCommits::CheckpointAndBase([checkpoint, base]),
+        };
+        Self::Judging(JudgingRevisions(revisions))
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::expect_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod tests {
+    use std::fs;
+    use std::path::Path;
+    use std::path::PathBuf;
+
+    use rusqlite::Connection;
+
+    use super::LedgerReadFailure;
+    use super::LedgerSnapshot;
+    use super::capture::Capture;
+    use super::constants::BUILD_CONFIG;
+    use super::constants::BUILD_ROOT;
+    use super::constants::CAPTURE_FOLDER;
+    use super::constants::LEDGER_FILE;
+    use crate::constants::LEDGER_SCHEMA_VERSIONS;
+
+    fn open_writer(directory: &Path) -> (PathBuf, Connection) {
+        let build = directory.join("build");
+        fs::create_dir(&build).expect("create build folder");
+        fs::create_dir(directory.join("temp")).expect("create temporary folder");
+        fs::write(
+            directory.join(BUILD_CONFIG),
+            format!("{BUILD_ROOT}={}\n", build.display()),
+        )
+        .expect("write build settings");
+        let repository = directory.join("fixture-repo");
+        fs::create_dir(&repository).expect("create repository folder");
+        let path = repository.join(LEDGER_FILE);
+        let writer = Connection::open(&path).expect("create ledger");
+        writer
+            .execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE schema_version(version INTEGER);")
+            .expect("create schema in WAL");
+        writer
+            .execute(
+                "INSERT INTO schema_version VALUES (?1)",
+                [LEDGER_SCHEMA_VERSIONS[0]],
+            )
+            .expect("write schema version");
+        (path, writer)
+    }
+
+    fn read_fixture<R>(
+        path: &Path,
+        read: impl FnMut(&Connection) -> Result<R, LedgerReadFailure>,
+    ) -> Result<R, LedgerReadFailure> {
+        let root = path.parent().and_then(Path::parent).expect("fixture root");
+        LedgerSnapshot::read_projection_with(
+            path,
+            |repository| Capture::create_in(repository, root, &root.join("temp")),
+            read,
+        )
+    }
+
+    fn read_copy_path(path: &Path) -> PathBuf {
+        read_fixture(path, |connection| {
+            let copy = PathBuf::from(connection.path().expect("read SQLite path"));
+            assert_ne!(copy, path);
+            assert!(copy.is_file());
+            Ok::<_, LedgerReadFailure>(copy)
+        })
+        .expect("read WAL snapshot")
+    }
+
+    #[test]
+    fn wal_capture_avoids_system_temp() {
+        let directory = tempfile::tempdir().expect("create ledger folder");
+        let (path, _writer) = open_writer(directory.path());
+        let copy = read_copy_path(&path);
+        assert!(
+            copy.starts_with(
+                directory
+                    .path()
+                    .join("build")
+                    .canonicalize()
+                    .expect("resolve build folder")
+            ),
+            "copy at {}",
+            copy.display()
+        );
+        let captures = copy
+            .parent()
+            .and_then(Path::parent)
+            .expect("capture folder");
+        assert!(
+            captures.ends_with(Path::new("fixture-repo/fixture-repo-style").join(CAPTURE_FOLDER))
+        );
+        assert!(!copy.exists());
+    }
+
+    #[test]
+    fn wal_capture_keeps_an_active_copy() {
+        let directory = tempfile::tempdir().expect("create ledger folder");
+        let (path, _writer) = open_writer(directory.path());
+        read_fixture(&path, |connection| {
+            let active = Path::new(connection.path().expect("read SQLite path"));
+            let second = read_copy_path(&path);
+            assert_ne!(active, second);
+            assert!(active.is_file());
+            Ok::<_, LedgerReadFailure>(())
+        })
+        .expect("read overlapping snapshots");
+    }
+
+    #[test]
+    fn wal_capture_leaves_an_abandoned_copy_unchanged() {
+        let directory = tempfile::tempdir().expect("create ledger folder");
+        let (path, _writer) = open_writer(directory.path());
+        let copy = read_copy_path(&path);
+        fs::create_dir(copy.parent().expect("snapshot folder")).expect("restore snapshot folder");
+        fs::write(&copy, b"partial").expect("write abandoned copy");
+
+        let second = read_copy_path(&path);
+        assert!(!second.exists());
+        assert_eq!(fs::read(copy).expect("read abandoned copy"), b"partial");
     }
 }

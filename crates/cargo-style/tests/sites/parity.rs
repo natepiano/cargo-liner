@@ -1,5 +1,7 @@
 //! Run a sites oracle and compare its results with cargo-style.
 
+#[path = "../support/search.rs"]
+mod search;
 #[path = "../support/wal.rs"]
 mod wal;
 
@@ -13,8 +15,6 @@ use serde_json::Value;
 use wal::read_wal;
 
 use crate::support;
-use crate::support::ParityCheckout;
-use crate::support::ParityPython;
 use crate::support::TestResult;
 
 #[derive(Deserialize)]
@@ -37,9 +37,12 @@ impl SitesParityCase {
         let ledger = root.join(&self.ledger);
         let before = std::fs::read(&ledger)?;
         let wal_before = read_wal(&ledger)?;
-        let output = support::output_with_input(
+        let output = support::parity::output_with_input(
             FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"))
+                .env("PATH", search::path()?)
                 .env("HOME", root.join("home"))
+                .env_remove("CONF_DIR")
+                .env("TMPDIR", root.join("temp"))
                 .env("STYLE_HISTORY_NATE_STYLE_DIR", root.join("style"))
                 .env("GIT_CONFIG_NOSYSTEM", "1")
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -66,11 +69,7 @@ impl SitesParityCase {
     }
 }
 
-fn oracle_cases(
-    checkout: &ParityPython,
-    root: &Path,
-    oracle: &[u8],
-) -> TestResult<Vec<SitesParityCase>> {
+fn oracle_cases(root: &Path, oracle: &str) -> TestResult<Vec<SitesParityCase>> {
     let repo = root.join("repo");
     std::fs::create_dir(&repo)?;
     let _ = support::git(
@@ -84,23 +83,7 @@ fn oracle_cases(
     )?;
     let home = root.join("home");
     std::fs::create_dir(&home)?;
-    let helpers = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/sites");
-    let output = support::output_with_input(
-        checkout
-            .command()
-            .env("HOME", home)
-            .env("XDG_CACHE_HOME", root.join("python-cache"))
-            .env("CONF_DIR", root.join("config"))
-            .env("STYLE_TEST_READER_SOURCE", "python")
-            .env("STYLE_HISTORY_NATE_STYLE_DIR", root.join("style"))
-            .env("PYTHONPATH", helpers)
-            .env("PYTHONDONTWRITEBYTECODE", "1")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .arg("-")
-            .arg(root),
-        oracle,
-    )?;
+    let output = support::restore(root, oracle)?;
     assert!(
         output.status.success(),
         "Python sites oracle: {}",
@@ -109,14 +92,13 @@ fn oracle_cases(
     Ok(serde_json::from_slice(&output.stdout)?)
 }
 
-pub(super) fn run_sites_parity(oracle: &[u8], directory_prefix: &str) -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = support::parity_checkout()? else {
-        return Ok(());
-    };
+pub(super) fn run_sites_parity(oracle: &str, directory_prefix: &str) -> TestResult<()> {
     let directory = fixture_tempdir(directory_prefix);
     let root = directory.path();
     let mut mismatches = Vec::new();
-    for case in oracle_cases(&checkout, root, oracle)? {
+    let cases = oracle_cases(root, oracle)?;
+    assert!(!cases.is_empty(), "empty group {oracle}");
+    for case in cases {
         let output = case.run(root)?;
         let name = case.name;
         let diagnostic = String::from_utf8_lossy(&output.stderr);

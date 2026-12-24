@@ -1,90 +1,7 @@
 #[cfg(test)]
 use std::time::Duration;
 
-use super::config_reload;
-use super::config_reload::ConfigHandler;
-use super::config_reload::ConfigKey;
-use super::framework_keymap::AppPaneId;
-
-// `config_reload::collect_reload_actions` applies `CONFIG_HANDLERS` to changed `ConfigKey` values.
-pub(super) const CONFIG_HANDLERS: &[ConfigHandler] = &[
-    ConfigHandler {
-        key:  ConfigKey::CpuPollMs,
-        mark: config_reload::mark_refresh_cpu,
-    },
-    ConfigHandler {
-        key:  ConfigKey::CpuLowUtilizationMax,
-        mark: config_reload::mark_refresh_cpu,
-    },
-    ConfigHandler {
-        key:  ConfigKey::CpuMediumUtilizationMax,
-        mark: config_reload::mark_refresh_cpu,
-    },
-    ConfigHandler {
-        key:  ConfigKey::InlineDirs,
-        mark: config_reload::mark_regroup_members,
-    },
-    ConfigHandler {
-        key:  ConfigKey::IncludeNonRust,
-        mark: config_reload::mark_include_non_rust,
-    },
-    ConfigHandler {
-        key:  ConfigKey::CiRunCount,
-        mark: config_reload::mark_full_rescan,
-    },
-    ConfigHandler {
-        key:  ConfigKey::MainBranch,
-        mark: config_reload::mark_full_rescan,
-    },
-    ConfigHandler {
-        key:  ConfigKey::OtherPrimaryBranches,
-        mark: config_reload::mark_full_rescan,
-    },
-    ConfigHandler {
-        key:  ConfigKey::IncludeDirs,
-        mark: config_reload::mark_full_rescan,
-    },
-    ConfigHandler {
-        key:  ConfigKey::ExcludeDirs,
-        mark: config_reload::mark_full_rescan,
-    },
-    ConfigHandler {
-        key:  ConfigKey::CacheRoot,
-        mark: config_reload::mark_full_rescan,
-    },
-    ConfigHandler {
-        key:  ConfigKey::CacheRoot,
-        mark: config_reload::mark_refresh_lint_runtime,
-    },
-    ConfigHandler {
-        key:  ConfigKey::LintEnabled,
-        mark: config_reload::mark_refresh_lint_runtime,
-    },
-    ConfigHandler {
-        key:  ConfigKey::LintInclude,
-        mark: config_reload::mark_refresh_lint_runtime,
-    },
-    ConfigHandler {
-        key:  ConfigKey::LintExclude,
-        mark: config_reload::mark_refresh_lint_runtime,
-    },
-    ConfigHandler {
-        key:  ConfigKey::LintCommands,
-        mark: config_reload::mark_refresh_lint_runtime,
-    },
-    ConfigHandler {
-        key:  ConfigKey::LintCacheSize,
-        mark: config_reload::mark_refresh_lint_runtime,
-    },
-    ConfigHandler {
-        key:  ConfigKey::LintOnDiscovery,
-        mark: config_reload::mark_refresh_lint_runtime,
-    },
-    ConfigHandler {
-        key:  ConfigKey::LintIdleBeforeLintSecs,
-        mark: config_reload::mark_refresh_lint_runtime,
-    },
-];
+use super::app_pane_id::AppPaneId;
 
 // `framework_keymap` uses the tab-order constants and `KEYMAP_OVERLAY_PANE_ORDER` to order pane
 // navigation and help sections.
@@ -104,7 +21,6 @@ pub(super) const KEYMAP_OVERLAY_PANE_ORDER: &[AppPaneId] = &[
     AppPaneId::CiRuns,
     AppPaneId::Output,
     AppPaneId::Finder,
-    AppPaneId::Sccache,
 ];
 pub(super) const LANG_TAB_ORDER: i16 = 3;
 pub(super) const LINTS_TAB_ORDER: i16 = 6;

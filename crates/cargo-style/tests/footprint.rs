@@ -16,14 +16,10 @@ mod ledger_revision;
 mod support;
 
 use ledger_revision::observed_revision;
-use support::ParityCheckout;
-use support::ParityPython;
 use support::TestResult;
 use support::git;
-use support::output_with_input;
-use support::parity_checkout;
+use support::parity::output_with_input;
 
-const ORACLE_SOURCE: &[u8] = include_bytes!("oracle/footprint.py");
 const LEDGER: &str = "ledger #1.sqlite";
 
 #[derive(Deserialize)]
@@ -79,7 +75,7 @@ struct FootprintFixture {
 }
 
 impl FootprintFixture {
-    fn create(checkout: &ParityPython) -> TestResult<Self> {
+    fn create() -> TestResult<Self> {
         let directory = fixture_tempdir("cargo-style-footprint-");
         let root = directory.path();
         let repository = root.join("repo");
@@ -95,21 +91,7 @@ impl FootprintFixture {
         )?;
         let home = root.join("home");
         fs::create_dir(&home)?;
-        let output = output_with_input(
-            checkout
-                .command()
-                .env("HOME", home)
-                .env("XDG_CACHE_HOME", root.join("python-cache"))
-                .env("CONF_DIR", root.join("config"))
-                .env("STYLE_HISTORY_NATE_STYLE_DIR", root.join("rules"))
-                .env("STYLE_TEST_READER_SOURCE", "python")
-                .env("PYTHONDONTWRITEBYTECODE", "1")
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .arg("-")
-                .arg(root),
-            ORACLE_SOURCE,
-        )?;
+        let output = support::restore(root, "oracle/footprint")?;
         assert!(
             output.status.success(),
             "Python footprint oracle: {}",
@@ -225,10 +207,7 @@ impl FootprintFixture {
 
 #[test]
 fn finding_footprints_match_python_in_request_order() -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
-        return Ok(());
-    };
-    let fixture = FootprintFixture::create(&checkout)?;
+    let fixture = FootprintFixture::create()?;
     fixture.assert_review_rows()?;
     let oracle = &fixture.oracle;
     fixture.assert_rows(

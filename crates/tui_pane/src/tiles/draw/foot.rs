@@ -1,7 +1,3 @@
-#[cfg(test)]
-#[path = "foot_tests.rs"]
-mod tests;
-
 use ratatui::widgets::Widget;
 
 use super::Buffer;
@@ -12,6 +8,13 @@ use super::ReadoutRow;
 use super::Rect;
 use super::TILE_FOOT_LEFT_INSET;
 use super::readout_row;
+
+/// Whether the summary foot was drawn without clipping.
+pub(super) enum SummaryFootDrawOutcome {
+    NotDrawn,
+    DrawnWhole { width: u16 },
+}
+
 /// What the app writes at the left end of the summary cell's readout row.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SummaryFoot {
@@ -28,14 +31,31 @@ pub enum SummaryFoot {
     },
 }
 
-/// Whether the summary foot was drawn without clipping.
-pub(super) enum SummaryFootDrawOutcome {
-    NotDrawn,
-    DrawnWhole { width: u16 },
+impl SummaryFoot {
+    pub(super) fn draw(
+        &self,
+        buffer: &mut Buffer,
+        inner: Rect,
+        ink: CellReadoutInk,
+    ) -> SummaryFootDrawOutcome {
+        match self {
+            Self::Empty => SummaryFootDrawOutcome::NotDrawn,
+            Self::Text(line) => draw_summary_foot(buffer, inner, line, ink),
+            Self::WithOptionalSuffix { prefix, suffix } => {
+                let mut line = prefix.clone();
+                if prefix.width().saturating_add(suffix.width())
+                    <= usize::from(inner.width.saturating_sub(TILE_FOOT_LEFT_INSET))
+                {
+                    line.spans.extend(suffix.spans.iter().cloned());
+                }
+                draw_summary_foot(buffer, inner, &line, ink)
+            },
+        }
+    }
 }
 
 /// Draw the app's whole text at the left end of the readout row, or nothing.
-pub(super) fn draw_summary_foot(
+fn draw_summary_foot(
     buffer: &mut Buffer,
     inner: Rect,
     line: &Line<'static>,
@@ -59,3 +79,7 @@ pub(super) fn draw_summary_foot(
     );
     SummaryFootDrawOutcome::DrawnWhole { width }
 }
+
+#[cfg(test)]
+#[path = "foot_tests.rs"]
+mod tests;

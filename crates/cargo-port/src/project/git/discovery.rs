@@ -1,8 +1,9 @@
 use std::path::Path;
 
 use crate::constants::GIT_DIR;
-use crate::project::info::WorktreeHealth;
 use crate::project::paths::AbsolutePath;
+#[cfg(test)]
+use crate::test_support;
 
 /// Whether a project path lives inside a git repository.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,8 +71,13 @@ pub(crate) enum GitRepositoryRoot {
 }
 
 pub(crate) fn git_repo_root(project_dir: &Path) -> GitRepositoryRoot {
-    project_dir
-        .ancestors()
+    let mut ancestors = project_dir.ancestors();
+    #[cfg(test)]
+    let mut ancestors = {
+        let ceiling = test_support::git_ceiling(project_dir);
+        ancestors.by_ref().take_while(move |dir| *dir != ceiling)
+    };
+    ancestors
         .find(|dir| {
             let git_path = dir.join(GIT_DIR);
             git_path.is_dir() || git_path.is_file()
@@ -170,6 +176,16 @@ pub(super) fn linked_primary_root(repo_root: &Path) -> Option<AbsolutePath> {
         return None;
     }
     common_git_dir.as_path().parent().map(AbsolutePath::from)
+}
+
+/// Whether a worktree's `.git` file points to a valid gitdir.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum WorktreeHealth {
+    /// Not a worktree, or health not yet checked.
+    #[default]
+    Normal,
+    /// The `.git` file's gitdir target does not exist on disk.
+    Broken,
 }
 
 /// Check if a project directory is a broken worktree — `.git` is a file whose

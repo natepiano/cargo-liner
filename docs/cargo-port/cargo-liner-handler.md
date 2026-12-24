@@ -1352,7 +1352,7 @@ The copies are deleted. No source changes.
 - A failed write or sync reports `unavailable` with its diagnostic.
 - A `PlanShrink` hold under a harness session reports `left_unmapped`. With no harness session, it reports `published`, because no entry is needed.
 - The fast check path takes no ledger mutation lock. `HeldCheckAcquisition` keeps its committed acquisition in a box for Clippy's large-variant lint.
-- `docs/cargo-berth/generated/output-contract.json` and the as-built pages `check-under-load.md`, `json-contract.md`, `phase-reservations.md` and `worktree-coordination.md` describe the new behavior.
+- `crates/cargo-berth/generated/output-contract.json` and the as-built pages `check-under-load.md`, `json-contract.md`, `phase-reservations.md` and `worktree-coordination.md` describe the new behavior.
 
 **Files:**
 - `crates/cargo-berth/src/ledger/publication.rs`, `ledger/mod.rs`, `ledger/worktree_context.rs` — durable publication.
@@ -1408,7 +1408,7 @@ The copies are deleted. No source changes.
 - `crates/cargo-berth/src/session/` — `mod.rs`, `rebind.rs` (new)
 - `crates/cargo-berth/src/ledger/` — `handle.rs`, `history.rs`, `mod.rs`, `record_size.rs`, `ordering_repair.rs`, `journal/mod.rs`, `journal/checkpoint_coordination.rs`, `compaction/journal_compaction.rs`
 - `crates/cargo-berth/src/` — `cli.rs`, `output.rs`, `board/answers.rs`, `edge/declaration.rs`, `edge/graph.rs`, `reservation/retention.rs`, `verb/check.rs`, `verb/claim/acquisition.rs`, `verb/claim/authorization.rs`
-- `docs/cargo-berth/as-built/` — `json-contract.md`, `parallel-phases.md`, `phase-reservations.md`, `worktree-coordination.md`; `docs/cargo-berth/generated/output-contract.json`
+- `docs/cargo-berth/as-built/` — `json-contract.md`, `parallel-phases.md`, `phase-reservations.md`, `worktree-coordination.md`; `crates/cargo-berth/generated/output-contract.json`
 
 
 ### Phase 64 — cargo-liner builds on Rust 1.100.1  · status: done
@@ -1473,11 +1473,13 @@ The copies are deleted. No source changes.
 #### As-built
 
 - When the session mapping names a reservation that is not active in the issuing worktree, the edit check reads the session's phase identities (`<session>.phase-<label>`) in the session store (`session/mod.rs`). When exactly one maps to a reservation active in the issuing worktree, the hook runs under that identity, and the edit records against its reservation.
-- With no such identity, the `session_worktree_mismatch` refusal offers one recovery, `claim_under_phase_identity`: the same check in the issuing root under `CARGO_BERTH_SESSION_ID=<session>.phase-<issuing worktree id>`. It offers no `clear-session` and no holding-worktree rerun.
-- The output contract, `json-contract.md` and `worktree-coordination.md` name the new action.
+- For a named reservation or a Git hook, the `session_worktree_mismatch` refusal names both work folders.
+  Run the step from the session that has that work.
+  For unit work, dispatch the step to the worker of that phase.
+- The current recovery commands are in `docs/cargo-berth/as-built/json-contract.md` and `docs/cargo-berth/as-built/worktree-coordination.md`.
 - Commit: dba5b5aea (checkpoint), merged to main as 438badb9e.
 
-**Files:** `crates/cargo-berth/src/` — `coordination_identity.rs`, `session/mod.rs`, `session/rebind.rs`, `verb/check.rs`, `board/rows.rs`; `tests/hooks.rs`; `docs/cargo-berth/as-built/json-contract.md`, `worktree-coordination.md`; `docs/cargo-berth/generated/output-contract.json`
+**Files:** `crates/cargo-berth/src/` — `coordination_identity.rs`, `session/mod.rs`, `session/rebind.rs`, `verb/check.rs`, `board/rows.rs`; `tests/hooks.rs`; `docs/cargo-berth/as-built/json-contract.md`, `worktree-coordination.md`; `crates/cargo-berth/generated/output-contract.json`
 
 **Ruled out:** `identity clear-session` as a recovery — on 2026-11-26 it opened a duplicate reservation.
 

@@ -32,25 +32,11 @@ fn project_dir_bytes(project_dir: &Path) -> u64 { tui_pane::total_bytes_under(pr
 )]
 mod tests {
     use super::reclaim_project_cache_under;
-    use crate::lint::LintRunDuration;
-    use crate::lint::LintRunFinishTime;
+    use crate::lint::CacheRetentionLimit;
     use crate::lint::history;
-    use crate::lint::history::CacheRetentionPolicy;
     use crate::lint::paths;
-    use crate::lint::run::LintRun;
+    use crate::lint::run;
     use crate::lint::run::LintRunStatus;
-
-    fn run(status: LintRunStatus) -> LintRun {
-        LintRun {
-            run_id: "run-1".to_string(),
-            started_at: "2026-03-30T14:22:01-05:00".to_string(),
-            finished_at: LintRunFinishTime::Recorded("2026-03-30T14:22:18-05:00".to_string()),
-            duration_ms: LintRunDuration::MeasuredMilliseconds(17_000),
-            status,
-            commands: Vec::new(),
-            archive_bytes: 0,
-        }
-    }
 
     #[test]
     fn project_cache_removes_existing_directory() {
@@ -60,8 +46,8 @@ mod tests {
         history::append_history_under(
             cache_dir.path(),
             project_dir.path(),
-            &run(LintRunStatus::Passed),
-            CacheRetentionPolicy::Unlimited,
+            &run::lint_run_fixture(LintRunStatus::Passed),
+            CacheRetentionLimit::Unlimited,
         )
         .expect("append history");
         let project_cache = paths::project_dir_under(cache_dir.path(), project_dir.path());

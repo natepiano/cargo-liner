@@ -355,3 +355,137 @@ pub(super) fn measure_cell_retained_rows<Id>(
         .retained
         .get_or_init(|| rows_kept(&cell.content, area).min(area.height))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use ratatui::buffer::Buffer;
+    use ratatui::style::Color;
+
+    use crate::ColorMode;
+    use crate::TileCells;
+    use crate::TileDemand;
+    use crate::TileGridContents;
+    use crate::TileView;
+    use crate::draw_tile_grid;
+    use crate::tiles::constants::LARGE_CONTENT_TEST_GROUPS;
+    use crate::tiles::constants::LARGE_CONTENT_TEST_HEIGHT;
+    use crate::tiles::constants::LARGE_CONTENT_TEST_INITIAL_ROWS;
+    use crate::tiles::constants::LARGE_CONTENT_TEST_MEASUREMENT_BOUND;
+    use crate::tiles::constants::LARGE_CONTENT_TEST_ROW_STEP;
+    use crate::tiles::constants::LARGE_CONTENT_TEST_ROWS;
+    use crate::tiles::constants::LARGE_CONTENT_TEST_WIDTHS;
+    use crate::tiles::constants::LENDING_TEST_SUMMARY_TITLE;
+    use crate::tiles::draw::content_area;
+    use crate::tiles::grid::*;
+
+    #[derive(Debug, Eq, PartialEq)]
+    struct ContentAllocationQuery {
+        content:  TileContent<u32>,
+        width:    u16,
+        height:   u16,
+        retained: bool,
+    }
+
+    struct CountedRowCells {
+        rows:           u16,
+        maximum_height: u16,
+        queries:        RefCell<Vec<ContentAllocationQuery>>,
+    }
+
+    impl CountedRowCells {
+        fn measure(&self, content: &TileContent<u32>, area: Rect, retained: bool) -> u16 {
+            assert!(
+                area.height == u16::MAX || area.height <= self.maximum_height,
+                "measurement exceeds the frame's content height: {} > {}",
+                area.height,
+                self.maximum_height
+            );
+            let mut queries = self.queries.borrow_mut();
+            let key = ContentAllocationQuery {
+                content: content.clone(),
+                width: area.width,
+                height: area.height,
+                retained,
+            };
+            assert!(
+                !queries.contains(&key),
+                "repeated content allocation: {key:?}"
+            );
+            queries.push(key);
+            let count = queries
+                .iter()
+                .filter(|query| &query.content == content)
+                .count();
+            assert!(
+                count <= LARGE_CONTENT_TEST_MEASUREMENT_BOUND,
+                "content exceeds the frame measurement bound: {content:?}"
+            );
+            match content {
+                TileContent::Summary => {
+                    area.height.min(self.rows) / LARGE_CONTENT_TEST_ROW_STEP
+                        * LARGE_CONTENT_TEST_ROW_STEP
+                },
+                TileContent::Group(_) => area.height.min(1),
+                TileContent::Empty(_) => 0,
+            }
+        }
+    }
+
+    impl TileCells<u32> for CountedRowCells {
+        fn summary_title(&self) -> &str { LENDING_TEST_SUMMARY_TITLE }
+        fn demands(&self, _: &[(TileContent<u32>, u16)]) -> TileDemands<u32> {
+            TileDemands {
+                summary:       usize::from(self.rows),
+                summary_width: 0,
+                groups:        (1..=LARGE_CONTENT_TEST_GROUPS)
+                    .map(|id| TileDemand {
+                        id,
+                        rows: usize::from(self.rows),
+                    })
+                    .collect(),
+            }
+        }
+        fn rows_drawn(&self, content: &TileContent<u32>, area: Rect) -> u16 {
+            self.measure(content, area, false)
+        }
+        fn rows_kept(&self, content: &TileContent<u32>, area: Rect) -> u16 {
+            self.measure(content, area, true)
+        }
+        fn draw(&self, _: &mut Buffer, _: &TileContent<u32>, _: Rect, _: Color) {}
+    }
+
+    #[test]
+    fn a_large_cell_frame_measures_each_content_allocation_once() {
+        for width in LARGE_CONTENT_TEST_WIDTHS {
+            for rows in LARGE_CONTENT_TEST_ROWS {
+                let area = Rect::new(0, 0, width, LARGE_CONTENT_TEST_HEIGHT);
+                let cells = CountedRowCells {
+                    rows,
+                    maximum_height: content_area(frame_inner(area)).height,
+                    queries: RefCell::new(Vec::new()),
+                };
+                let mut grid = TileGrid::new();
+                grid.set_view(TileView::Cells);
+                let growth = TileGrowth {
+                    initial_rows: LARGE_CONTENT_TEST_INITIAL_ROWS,
+                    ..TileGrowth::default()
+                };
+                let mut buffer = Buffer::empty(area);
+                draw_tile_grid(
+                    &mut buffer,
+                    &mut grid,
+                    area,
+                    growth,
+                    TileGridContents::Shown,
+                    &cells,
+                    ColorMode::Colored,
+                );
+                let display = std::thread::scope(|readers| readers.spawn(|| grid.display()).join());
+                assert!(matches!(display, Ok(GridDisplay::Cells)));
+                assert!(!cells.queries.borrow().is_empty());
+            }
+        }
+    }
+}

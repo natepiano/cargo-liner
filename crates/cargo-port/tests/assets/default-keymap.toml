@@ -22,7 +22,6 @@ prev_pane             = "shift-tab"
 quit                  = "q"
 rescan                = "ctrl-r"
 restart               = "R"
-sccache_stats         = "S"
 
 [navigation]
 down           = "down"
@@ -70,9 +69,6 @@ select_all = "ctrl-a"
 [finder]
 activate = "enter"
 cancel   = "escape"
-
-[sccache]
-cancel = "escape"
 
 [overlay]
 cancel     = "escape"

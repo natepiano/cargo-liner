@@ -2,7 +2,11 @@
 
 ## What it is
 
-Two or more phase reservations (harness sessions `<sid>.phase-N` in one coordination run) can hold paths in the same worktree at once. Each one's merge extent and integration are judged on that reservation's own paths. A sibling receives only its share of the worktree's merge extent, not the whole surface. A phase cannot release as integrated through `protected_tip_ancestor` while its own paths are dirty or unmerged, even after a sibling's merge puts the shared checkpoint HEAD into trunk. After the merge, one `release` call answers `released`.
+Two or more phases in one coordination run can hold paths in the same worktree.
+Each phase has its own work name and reservation.
+Cargo-berth judges each reservation's merge extent and integration on its own paths.
+After a sibling merges the shared checkpoint, a phase stays outstanding while its own paths are dirty or unmerged.
+After the phase merges and its paths are clean, one `release` call returns `released`.
 
 ## How it works
 
@@ -10,7 +14,7 @@ Two or more phase reservations (harness sessions `<sid>.phase-N` in one coordina
 
 A phase's committed range can contain work merged from its integration target. Incursion authorship excludes commits reachable from the local target or its upstream ref already available locally; no fetch occurs. An absent upstream or unavailable upstream object falls back to the local target alone. Committed-only paths carried entirely by those commits raise no incursion. History is also read for paths that are both committed and dirty, while present working-tree writes still count as writes.
 
-Committed write selection (`CommittedWriteSelection`, `src/drift/selection.rs`, built in `src/drift/writes.rs`) applies the same rule before classification. It keeps only paths from commits outside the history of every recorded integration target, the repository trunk and child targets alike, at their local tips and available upstreams. A fast-forward onto integrated commits is therefore not a write. A merge of a branch that is not a recorded target is judged by `PhaseCommitOrigin`, read from first-parent ancestry in the parent graph reconciliation already reads: `UnitWritten`, `ReceivedFromMergeBranch` or `Unclassified`. Paths only the merged side brings in are received, not written, for both write selection and incursion provenance. A conflict resolution written in the merge commit stays a unit write, work that enters with the merge being judged now is judged at its post-commit boundary, and unknown ancestry stays conservative.
+Committed write selection (`CommittedWriteSelection`, `src/drift/selection.rs`, built in `src/drift/writes.rs`) applies the same rule before classification. It keeps only paths from commits outside the history of every recorded integration target, the repository trunk and child targets alike, at their local tips and available upstreams. A fast-forward onto integrated commits is therefore not a write. A merge of a branch that is not a recorded target is judged by `PhaseCommitOrigin`, read from first-parent ancestry in the parent graph reconciliation already reads: `UnitWritten`, `ReceivedFromMergeBranch` or `Unclassified`. Paths only the merged side brings in are received, not written, for both write selection and incursion provenance. A conflict resolution or another hand change written in the merge commit stays a unit write, a file equal to Git's own merge of the two parents is not a write, work that enters with the merge being judged now is judged at its post-commit boundary, and unknown ancestry stays conservative.
 
 This authorship filter does not choose the commit that proves integration. Release and settlement read the target's integration proof commit: its upstream when one is configured, else the local branch ([rebase-settlement.md](rebase-settlement.md)).
 
@@ -65,19 +69,19 @@ Callers:
   - `judge_live_integration` judges each `Outstanding` repository snapshot again against the planned extent, or the stored one if none is planned. It rewrites a non-orphan snapshot's `integration_status` so board and hook readers agree with the journal. It leaves an orphaned snapshot's `integration_status` untouched, so the protected-tip ancestry or scoped-work proof reaches the orphan alert through `OrphanIntegrationEvidence::from(&snapshot.evidence)`: an orphan whose work landed on trunk gets the `VerifyResolvedTrunk` suggestion, and one whose work did not land keeps the unproven alert. For every snapshot, orphans included, it then replaces any planned `ReconciledEvidence` for that id with the full judgment, adding one only when the result differs from the materialized status. The orphan's journal judgment against its unavailable extent therefore stays conservative, and the orphan cannot settle automatically.
   - `settlement_selection` returns `Release` only when all three hold: the lifecycle is `Outstanding`, the judgment is `Integrated`, and its `trunk_oid` equals the resolved actual target tip. A `ProtectedTipAncestor` proof becomes `Integrated`. `ScopedPatchEquivalent` and `RewrittenWitnessAncestor` become `RewrittenIntegration(witness.resolve(trunk))`. `append_settlement_operations` then appends `EvidenceRevalidated` and `Release` with source `Reconciliation`.
   - `append_merged_run_endings` handles an active run that did work, has an `Empty` extent, and has a head that is an ancestor of trunk. It appends `Checkpoint`, `EvidenceRevalidated` and `Release`, but only when `judge_integration` returns `Integrated`.
-- **`verb/release.rs`.** `outstanding_operation` calls it (see below).
+- **`verb/release/mod.rs`.** `outstanding_operation` calls it (see below).
 
-### One-call integrated release (`crates/cargo-berth/src/verb/release.rs`, `crates/cargo-berth/src/ledger/handle.rs`)
+### One-call integrated release (`crates/cargo-berth/src/verb/release/mod.rs`, `crates/cargo-berth/src/ledger/handle.rs`)
 
 `execute` runs `reconcile::reconcile` first, then `release_reconciled_request`, which checks in this order:
 
 1. If this reconcile settled the id, it answers `Released` with that disposition.
 2. A `--keep-work` or `--abandon` request goes straight to `execute_release` with `AnyRetainedLifecycle` and judges no integration ([rebase-settlement.md](rebase-settlement.md)).
 3. If the evidence is integrated but the cover is missing, it answers `TargetUncovered`.
-4. If the reservation was already released and the evidence changed, it answers `EvidenceRevalidated`.
+4. If a reservation with a checkpoint was already released and the evidence changed, it answers `EvidenceRevalidated`. A verified integration without a checkpoint continues to step 5, which answers `AlreadySettled`.
 5. Otherwise it runs `execute_release` under the ledger lock. It tries `ActiveCheckpointOnly` first, and retries with `AnyRetainedLifecycle` on `RequiresReconcileFirst`.
 
-`validate_release_transaction` can reject a release before it appends an operation. An accepted release returns `CommittedActionValidation::AppendWithPrerequisites { prerequisites: Vec<JournalOperation>, operation: Box<JournalOperation>, action }`. The ledger handle appends the prerequisites and the operation in that order in one transaction. It merges their session-mapping publication results before the committed action runs.
+`validate_release_transaction` can reject a release before it appends an operation. If the reservation ended before and the journal needs no record (`ReleasePlan::AlreadyEnded`), it returns `CommittedActionValidation::AlreadySatisfied` and appends nothing. Each other accepted release returns `CommittedActionValidation::AppendWithPrerequisites { prerequisites: Vec<JournalOperation>, operation: Box<JournalOperation>, action }`. The ledger handle appends the prerequisites and the operation in that order in one transaction. It merges their session-mapping publication results before the committed action runs.
 
 `operation_for_state` uses the share from `reservation.merge_extent()` for pending paths. Reconciliation records that share before the release.
 
@@ -86,35 +90,38 @@ Callers:
   - `Integrated`: `integrated_release_operation` builds the `Release` with disposition `Integrated` and `RetainProtectedTip` for an `EvaluatedTrunk` witness, or `RewrittenIntegration` and `RetainIntegrationWitness` for a `Historical` witness. An `EvidenceRevalidated { status: judgment.evidence_status(), .. }` prerequisite is pushed ahead of it. The answer is `released`.
   - `Outstanding { pending_paths }`: if the evidence is not `ObjectUnknown`, the call comes from the holder worktree, and HEAD has moved past the protected tip, it runs `resnapshot_operation`, whose seed derives `ReleasePendingPaths` from the stored extent. Otherwise `judged_evidence_operation` appends `EvidenceRevalidated` with the payload `Outstanding { pending_paths }`.
   - `NotIntegrated`, `TrunkRewritten` or `ObjectUnknown`: it resnapshots if the materialized evidence was not integrated, the call comes from the holder worktree, the evidence is `NotIntegrated` or `TrunkRewritten`, and HEAD moved. This fallback goes through the same `resnapshot_operation`, so an `Unavailable` or `NotDerived` extent answers `ResnapshottedPendingPathsUnavailable`, never an empty list. Otherwise it answers `evidence_revalidated`.
-- **Released reservation: `released_evidence_operation`** answers `AlreadySettled`.
+- **Released reservation: `released_evidence_plan`** answers `AlreadySettled`. It revalidates an integration disposition and appends the evidence. For each other disposition, and for each reservation that ended without a checkpoint, `ReleasePlan::AlreadyEnded` appends nothing. A verified integration without a checkpoint reports the evidence that the reconciliation recorded.
+
+`OutputEnvelope::release_in_state` selects the exit code from `FinishedRelease`: 0 for `EndedNow` and `AlreadyEnded`, 8 for `Open`, and 9 for `Unjudged`. `FinishedRelease` has no value for a release that failed. A reservation that ended and lost its integration evidence keeps exit code 2. `execute` gives the state `Unknown` to each failure that names no state. See [Release outcomes](json-contract.md#release-outcomes).
 
 `evidence_revalidated` is therefore the answer only when the evidence changes without settling the reservation and no pending paths are known.
 
 ### Pending paths in release answers (`crates/cargo-berth/src/output.rs`)
 
-`ReleasePendingPaths` (in `verb/release.rs`) is `Observed(Vec<ReservationScopePath>)` or `Unavailable`. `From<&MergeExtent>` maps `Protected` to `Observed(scopes)`, `Empty` to `Observed(vec![])`, and `NotDerived` or `Unavailable` to `Unavailable`. Both checkpoint and resnapshot seeds carry this type. `ReleasePayloadSeed::into_payload` turns `Observed` into `Checkpointed` or `Resnapshotted`, and `Unavailable` into `CheckpointedPendingPathsUnavailable` or `ResnapshottedPendingPathsUnavailable`. The private `release_message(&ReleasePayload)` in `output.rs` composes every release message; `OutputEnvelope::released` calls it and stays under clippy's line limit. No release message ends "pending paths: .".
+`ReleasePendingPaths` carries observed paths or an unavailable result with the holder worktree path and a cause. A `Protected` extent supplies its paths. An `Empty` extent supplies an empty list. A `NotDerived` extent reports that the ledger has no observation. An `Unavailable` extent reports the observation failure. Both checkpoint and resnapshot use this result to build the release message.
 
 | `ReleasePayload` variant | `payload.data.status` | envelope `status` | `pending_paths` | message |
 |---|---|---|---|---|
-| `Checkpointed` | `checkpointed` | `outstanding` | yes, possibly `[]` | `checkpoint_release_message`: "Reservation <id> is outstanding at protected tip <tip>." plus "; pending paths: a, b." when the list is non-empty |
-| `CheckpointedPendingPathsUnavailable` | `checkpointed_pending_paths_unavailable` | `outstanding` | member absent | "...at protected tip <tip>; pending paths unavailable." |
-| `Outstanding` | `outstanding` | `outstanding` | yes | "Reservation <id> remains outstanding; pending paths: <paths>." |
-| `Resnapshotted` | `resnapshotted` | `outstanding` | yes, possibly `[]` | "Reservation <id> now retains protected tip <tip>." plus "; pending paths: a, b." when the list is non-empty |
-| `ResnapshottedPendingPathsUnavailable` | `resnapshotted_pending_paths_unavailable` | `outstanding` | member absent | "Reservation <id> now retains protected tip <tip>; pending paths unavailable." |
+| `Checkpointed` | `checkpointed` | `outstanding` | yes, possibly `[]` | `checkpoint_release_message`: "Reservation <id> is outstanding at protected tip <tip>." plus "; pending paths: a, b." when the list is non-empty. The message ends with "The checkpoint still needs integration. Run `cargo-berth integrate <id>`." |
+| `CheckpointedPendingPathsUnavailable` | `checkpointed_pending_paths_unavailable` | `outstanding` | member absent | "Reservation <id> is outstanding at protected tip <tip>. Cannot list pending paths for worktree <path> because <cause>. Restore access to the worktree. Run `cargo-berth release <id>`." |
+| `Outstanding` | `outstanding` | `outstanding` | yes | "Reservation <id> remains outstanding; pending paths: <paths>. Integrate the pending changes. Run `cargo-berth release <id>`." |
+| `Resnapshotted` | `resnapshotted` | `outstanding` | yes, possibly `[]` | "Reservation <id> now retains protected tip <tip>." plus "; pending paths: a, b." when the list is non-empty. The message ends with "The checkpoint still needs integration. Run `cargo-berth integrate <id>`." |
+| `ResnapshottedPendingPathsUnavailable` | `resnapshotted_pending_paths_unavailable` | `outstanding` | member absent | "Reservation <id> now retains protected tip <tip>. Cannot list pending paths for worktree <path> because <cause>. Restore access to the worktree. Run `cargo-berth release <id>`." |
 
-On both checkpoint variants, `message_with_session_mapping_publication` appends the session-mapping note after the pending-path clause. `docs/cargo-berth/generated/output-contract.json` is generated from the DTO schemas in the test binary (`src/output_contract.rs`), and tests require an exact byte match, so any payload change means regenerating it.
+On both checkpoint variants, `message_with_session_mapping_publication` appends the session-mapping note after the pending-path clause. `crates/cargo-berth/generated/output-contract.json` is generated from the DTO schemas in the test binary (`src/output_contract.rs`), and tests require an exact byte match, so any payload change means regenerating it.
 
 ### Board Overview Reservations table (`crates/cargo-berth/src/board/rows.rs`, `crates/cargo-berth/src/board/tui.rs`)
 
 - `BoardReservationSnapshot` carries `session: BoardReservationSession` under `#[serde(skip)]`. The variants are `Mapped { primary: HarnessSessionId, aliases: Vec<HarnessSessionId> }`, `RunOnly(CoordinationRunId)` and `Unavailable` (the `Default`).
 - `board_reservation_sessions(repository_root, reservations) -> HashMap<ReservationId, BoardReservationSession>` reads `session::phase_reservation_sessions(ledger_directory, run)` once per coordination run and caches it per run. The first label is `primary` and the rest are `aliases`. In `board_reservation_snapshots`, a reservation without a mapping falls back to `RunOnly(actor.run)`. A failed `WorktreeContext::discover` or store read also ends at `RunOnly`.
 - `overview_cells() -> [String; 5]` fills ID, Session, Stage, Blocking and Race paths:
-  - ID and Session go through `overview_short_id`. Session is shown as `primary, aliases…`, as `run <short>`, or as `unavailable`.
+  - Session shows the full primary name and each full alias.
+    The fallback is `run <short>` or `unavailable`.
   - Stage is `active`, `outstanding` or `released`.
   - Blocking is `blocking` or `clear`.
   - Race paths are the `RaceExtent::Editing` scopes joined with ", ", or `(ended)`.
   - Session labels and paths are passed through `escape_debug`.
-- `overview_short_id` keeps the last `-`-separated group of the identity before any `.phase-` suffix, then appends the suffix. For example, `…-123.phase-2` becomes `123.phase-2`.
+- `overview_short_id` keeps the last group of a run or reservation UUID.
 - `overview_reservation_table(model)` collects rows from `ready_now`, `waiting` and `unconstrained_reservations`, drops `BoardReservationVisibility::ResolvedAudit` (terminal) rows, then sorts and dedups by id, so a waiting reservation with several holds appears once. Columns are padded by Unicode width under the title "Reservations". An empty table gets a "no reservations" row.
 - `BoardPaneDocuments::from_model` makes the Reservations table the entire Overview document. It removes `journal_position`, `recovered_bypasses_this_invocation`, `integration_order`, `targets`, and `git_cost` by name before assigning the remaining fields to panes, and removes each section's nested `journal_position`. Unassigned fields still fail document construction; `board --json` retains every field.
 - `event_loop` polls events until a monotonic one-second deadline and checks that deadline even under sustained input. `ReconciledBoardSource` owns the invocation directory; its position read uses `Ledger::current_journal_position` without reconciliation. Only a changed journal rebuilds through reconciliation and `BoardModel::build`. The application publishes documents and their position together after a successful rebuild, preserving pane selection and clamping each pane's scroll offsets when it is drawn. A failure keeps the last good board and position, displays the failure in the status line, and retries at the next check.
@@ -159,6 +166,8 @@ Key end-to-end tests:
 
 ## Calibration / gotchas
 
+- **Missing holder worktree.** Git ancestry alone cannot settle a checkpoint when Berth cannot verify the remaining edits. The reservation keeps its protection. The release message names the holder path and says “Restore access to the holder worktree.” The `object_unknown` status alone does not prove that Git lacks an object.
+
 - **Only a fresh `MergeExtent::Protected` names pending paths.** A `NotDerived` or `Unavailable` extent, even one that retains `Empty` evidence, judges as `ObjectUnknown`, or `TrunkRewritten` when the evidence says so. It never reports a clean phase and never reaches `Outstanding` (`unobserved_and_unavailable_extents_do_not_report_pending_paths`).
 - **Release judges against the stored extent.** It is correct only because the reconcile at the top of `execute` has just written a fresh share to the journal. A release path that skips that reconcile would judge against a stale share.
 - **An unclaimed dirty or committed file keeps every sibling's extent non-empty**, so every sibling stays outstanding until someone claims, commits or reverts it.
@@ -190,17 +199,6 @@ selection. Clearing it adds `clear_session_selection`. These operations leave
 ownership unchanged. Session index recovery uses journal facts and preserves
 valid legacy entries. It uses each record's session identity.
 
-`identity rebind` selects an active reservation for the phase session and
-appends a receipt. It leaves both reservations and their owners unchanged.
-The source needs a direct phase claim, a recorded director assignment, or an
-earlier receipt. Use `identity delegate-phase` to record a director assignment
-when the phase accepts the claim. A sibling phase's recorded or selected
-reservation cannot serve as the source or target.
-The target must belong to the source run and the invoking checkout.
-The reservation must cover every required path from the phase's `files`.
-
-The phase controller holds the phase lock across admission and completion.
-cargo-berth takes the ledger lock before the session publication lock.
-The durable rebind event commits the selection. The session index follows
-that event. The phase controller uses the receipt for its checkout and log
-publication. A later release supersedes the receipt's binding.
+Replay reads legacy `rebind_session_reservation` and
+`delegate_phase_reservation` records. A rebind receipt updates the session
+mapping during replay.

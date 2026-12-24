@@ -3096,7 +3096,7 @@ fn claude_pid(environment: &[OsString]) -> Option<u32> {
 #[cfg(target_os = "linux")]
 fn read_windows() -> Option<Vec<WindowEntry>> {
     startup_log::startup_stage("kwin_evaluate", || {
-        desktop::parse_windows(&tui_pane::kwin_evaluate(WINDOW_LIST_EXPRESSION)?)
+        desktop::parse_windows(&tui_pane::kwin_evaluate(WINDOW_LIST_EXPRESSION).ok()?)
     })
 }
 
@@ -3324,11 +3324,11 @@ mod tests {
     use std::process::Child;
     use std::time::Duration;
 
-    #[cfg(unix)]
-    use census_test_support::StdinEchoExecutable;
     use chrono::DateTime;
     use serde_json::json;
     use tempfile::TempDir;
+    #[cfg(unix)]
+    use tui_pane::StdinEchoExecutable;
 
     use super::*;
     use crate::census::Account;
@@ -3553,8 +3553,7 @@ mod tests {
             }
         }
         let directory = tempfile::tempdir()?;
-        let executable =
-            census_test_support::StdinEchoExecutable::copy_to(directory.path(), "codex")?;
+        let executable = StdinEchoExecutable::copy_to(directory.path(), "codex")?;
         let binary = executable.path();
         let mut child =
             ChildUntilDrop(same_pid_exec_launcher(&executable, directory.path()).spawn()?);

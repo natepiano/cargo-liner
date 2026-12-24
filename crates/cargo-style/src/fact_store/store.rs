@@ -10,22 +10,22 @@ use std::time::Instant;
 
 use rusqlite::Connection;
 use rusqlite::ErrorCode;
-use rusqlite::OptionalExtension;
+use rusqlite::TransactionBehavior;
+use tempfile::TempDir;
 
 use super::follow_memos;
 use crate::cache_constants::FACT_DATABASE_NAME;
-use crate::constants::ANSWER_TABLE;
 use crate::constants::BUSY_TIMEOUT;
 use crate::constants::CELL_TABLE;
 use crate::constants::CODE_IDENTITY_TABLE;
-use crate::constants::CREATE_ANSWERS;
 use crate::constants::CREATE_CELLS;
 use crate::constants::CREATE_CODE_IDENTITIES;
 use crate::constants::CREATE_HISTORIES;
 use crate::constants::CREATE_MEMBERSHIP;
+use crate::constants::DROP_OLD_ANSWERS;
 use crate::constants::HISTORY_TABLE;
 use crate::constants::MEMBERSHIP_TABLE;
-use crate::constants::SELECT_TABLE;
+use crate::constants::SELECT_TABLES;
 use crate::constants::WAL_RETRY_INTERVAL;
 use crate::home_path;
 use crate::home_path::HomePathError;
@@ -36,78 +36,146 @@ use crate::state_directory::STATE_DIRECTORY;
 
 pub(crate) struct FactStore {
     pub(super) database: Connection,
-    pub(super) access:   FactStoreAccess,
     pub(super) tables:   StoreTables,
 }
 
 /// Whether the database holds a table. An older cache lacks it.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum StoreTable {
     Present,
     Absent,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct StoreTables {
     pub(super) membership: StoreTable,
     pub(super) cells:      StoreTable,
-    pub(super) answers:    StoreTable,
     pub(super) memos:      StoreTable,
+    old_answers:           StoreTable,
     pub(super) histories:  StoreTable,
     pub(super) identities: StoreTable,
 }
 
 impl StoreTables {
     const CREATED: Self = Self {
-        membership: StoreTable::Present,
-        cells:      StoreTable::Present,
-        answers:    StoreTable::Present,
-        memos:      StoreTable::Present,
-        histories:  StoreTable::Present,
-        identities: StoreTable::Present,
+        membership:  StoreTable::Present,
+        cells:       StoreTable::Present,
+        memos:       StoreTable::Present,
+        old_answers: StoreTable::Absent,
+        histories:   StoreTable::Present,
+        identities:  StoreTable::Present,
     };
 
     fn read(database: &Connection) -> Result<Self, CacheFailure> {
-        let state = |name: &str| -> Result<StoreTable, CacheFailure> {
-            Ok(
-                if database
-                    .query_row(SELECT_TABLE, [name], |_| Ok(()))
-                    .optional()?
-                    .is_some()
-                {
-                    StoreTable::Present
-                } else {
-                    StoreTable::Absent
-                },
-            )
+        let mut tables = Self {
+            membership:  StoreTable::Absent,
+            cells:       StoreTable::Absent,
+            memos:       follow_memos::memo_schema(database)?,
+            histories:   StoreTable::Absent,
+            identities:  StoreTable::Absent,
+            old_answers: StoreTable::Absent,
         };
-        Ok(Self {
-            membership: state(MEMBERSHIP_TABLE)?,
-            cells:      state(CELL_TABLE)?,
-            answers:    state(ANSWER_TABLE)?,
-            memos:      follow_memos::memo_schema(database)?,
-            histories:  state(HISTORY_TABLE)?,
-            identities: state(CODE_IDENTITY_TABLE)?,
-        })
+        let mut statement = database.prepare(SELECT_TABLES)?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            match row.get::<_, String>(0)?.as_str() {
+                MEMBERSHIP_TABLE => tables.membership = StoreTable::Present,
+                CELL_TABLE => tables.cells = StoreTable::Present,
+                HISTORY_TABLE => tables.histories = StoreTable::Present,
+                CODE_IDENTITY_TABLE => tables.identities = StoreTable::Present,
+                "next_answers" => tables.old_answers = StoreTable::Present,
+                _ => {},
+            }
+        }
+        Ok(tables)
     }
 }
 
-pub(super) enum FactStoreAccess {
-    Writable,
-    QuietCache {
-        path:  PathBuf,
-        files: Box<DatabaseFiles>,
-    },
+pub(crate) struct FactReader {
+    path:     PathBuf,
+    snapshot: Option<Box<Snapshot>>,
 }
 
-impl FactStoreAccess {
-    pub(super) fn verify(&self) -> Result<(), CacheFailure> {
-        if let Self::QuietCache { path, files } = self
-            && DatabaseFiles::read(path)? != **files
-        {
+struct Snapshot {
+    store:      FactStore,
+    files:      DatabaseFiles,
+    _directory: Option<TempDir>,
+}
+
+impl Snapshot {
+    fn open(path: &Path, files: DatabaseFiles) -> Result<Self, CacheFailure> {
+        let result = Self::connect(path, &files);
+        if !files.snapshot_valid(&DatabaseFiles::read(path)?) {
             return Err(CacheFailure::CacheChanged);
         }
-        Ok(())
+        let (store, directory) = result?;
+        Ok(Self {
+            store,
+            files,
+            _directory: directory,
+        })
+    }
+
+    fn connect(
+        path: &Path,
+        files: &DatabaseFiles,
+    ) -> Result<(FactStore, Option<TempDir>), CacheFailure> {
+        let (database, directory) = if files.is_quiet() {
+            (
+                sqlite_read::open_read_only(path, DatabaseReadMode::Immutable)?,
+                None,
+            )
+        } else {
+            let directory = tempfile::tempdir()?;
+            let view = directory.path().join(FACT_DATABASE_NAME);
+            // SQLite checks the private file mode when it opens the WAL.
+            fs::File::create(&view)?;
+            files.copy_wal(path, &view)?;
+            let database = sqlite_read::open_read_only(&view, DatabaseReadMode::PrivateWal(path))?;
+            // Keep the WAL index in memory. SQLite can share an index by inode even across paths.
+            database.execute_batch("PRAGMA locking_mode=EXCLUSIVE")?;
+            (database, Some(directory))
+        };
+        database.execute_batch("BEGIN")?;
+        let tables = StoreTables::read(&database)?;
+        Ok((FactStore { database, tables }, directory))
+    }
+}
+
+impl FactReader {
+    fn read<T>(
+        &mut self,
+        lookup: impl Fn(&FactStore) -> Result<T, CacheFailure>,
+    ) -> Result<T, CacheFailure> {
+        for _ in 0..3 {
+            let files = DatabaseFiles::read(&self.path)?;
+            if files.has_rollback() {
+                continue;
+            }
+            // A new lookup must see commits since the previous lookup.
+            if self
+                .snapshot
+                .as_ref()
+                .is_none_or(|view| view.files != files)
+            {
+                self.snapshot = None;
+                match Snapshot::open(&self.path, files) {
+                    Err(CacheFailure::CacheChanged) => continue,
+                    Ok(view) => self.snapshot = Some(Box::new(view)),
+                    Err(error) => return Err(error),
+                }
+            }
+            if let Some(view) = &self.snapshot {
+                // A checkpoint can replace main pages during the lookup.
+                // Discard even a query error if the files changed.
+                let result = lookup(&view.store);
+                if view.files.snapshot_valid(&DatabaseFiles::read(&self.path)?) {
+                    return result;
+                }
+                self.snapshot = None;
+            }
+        }
+        Err(CacheFailure::CacheChanged)
     }
 }
 
@@ -121,6 +189,7 @@ impl ProgramVersion {
 /// The cache connection or the first failure that prevents its use.
 pub(crate) enum FactCache {
     Open(FactStore),
+    Reader(FactReader),
     Unavailable(CacheFailure),
 }
 
@@ -156,10 +225,40 @@ impl FactCache {
     }
 
     pub(crate) fn open_existing(common_dir: &Path) -> Self {
-        match FactStore::open_existing(common_dir) {
-            Ok(store) => Self::Open(store),
-            Err(reason) => Self::Unavailable(reason),
+        match database_path(common_dir).and_then(|path| path.canonicalize()) {
+            Ok(path) => Self::Reader(FactReader {
+                path,
+                snapshot: None,
+            }),
+            Err(error) => Self::Unavailable(error.into()),
         }
+    }
+
+    pub(super) fn lookup<T>(
+        &mut self,
+        unavailable: T,
+        lookup: impl Fn(&FactStore) -> Result<T, CacheFailure>,
+    ) -> T {
+        let result = match self {
+            Self::Open(store) => lookup(store),
+            Self::Reader(reader) => reader.read(lookup),
+            Self::Unavailable(_) => return unavailable,
+        };
+        match result {
+            Ok(value) => value,
+            // Another lookup can succeed after a busy writer finishes.
+            Err(CacheFailure::CacheChanged) => unavailable,
+            Err(reason) => {
+                *self = Self::Unavailable(reason);
+                unavailable
+            },
+        }
+    }
+
+    pub(crate) fn has_old_answers(&mut self) -> bool {
+        self.lookup(false, |store| {
+            Ok(matches!(store.tables.old_answers, StoreTable::Present))
+        })
     }
 
     pub(crate) fn finish(self) {
@@ -178,42 +277,28 @@ impl FactStore {
         let mut database = Connection::open(path)?;
         database.busy_timeout(BUSY_TIMEOUT)?;
         enable_wal(&database)?;
-        database.execute_batch(CREATE_MEMBERSHIP)?;
-        database.execute_batch(CREATE_CELLS)?;
-        database.execute_batch(CREATE_ANSWERS)?;
-        follow_memos::prepare_memos(&mut database)?;
-        database.execute_batch(CREATE_HISTORIES)?;
-        database.execute_batch(CREATE_CODE_IDENTITIES)?;
+        let tables = StoreTables::read(&database)?;
+        if tables != StoreTables::CREATED {
+            let transaction = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            transaction.execute_batch(CREATE_MEMBERSHIP)?;
+            transaction.execute_batch(CREATE_CELLS)?;
+            transaction.execute_batch(DROP_OLD_ANSWERS)?;
+            follow_memos::prepare_memos(&transaction)?;
+            transaction.execute_batch(CREATE_HISTORIES)?;
+            transaction.execute_batch(CREATE_CODE_IDENTITIES)?;
+            transaction.commit()?;
+        }
         Ok(Self {
             database,
-            access: FactStoreAccess::Writable,
             tables: StoreTables::CREATED,
         })
     }
 
-    fn open_existing(common_dir: &Path) -> Result<Self, CacheFailure> {
-        let path = database_path(common_dir)?.canonicalize()?;
-        let files = DatabaseFiles::read(&path)?;
-        if !files.is_quiet() {
-            return Err(CacheFailure::CacheChanged);
-        }
-        let database = sqlite_read::open_read_only(&path, DatabaseReadMode::Immutable)?;
-        let tables = StoreTables::read(&database)?;
-        Ok(Self {
-            database,
-            access: FactStoreAccess::QuietCache {
-                path,
-                files: Box::new(files),
-            },
-            tables,
-        })
-    }
     #[cfg(test)]
     pub(super) fn fixture(database: Connection) -> Result<Self, CacheFailure> {
         Ok(Self {
             tables: StoreTables::read(&database)?,
             database,
-            access: FactStoreAccess::Writable,
         })
     }
 }
@@ -268,13 +353,183 @@ pub(super) fn enable_wal(database: &Connection) -> Result<(), CacheFailure> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::env;
     use std::error::Error;
     use std::path::Path;
+    use std::process::Command;
 
-    use cargo_berth_test_support::FixtureCommand;
+    use rusqlite::Connection;
 
+    use super::CachedFact;
+    use super::FactCache;
+    use super::FactReader;
     use super::expand_home;
+    use crate::state_directory::STATE_DIRECTORY;
+    use crate::test_process;
+
+    #[test]
+    fn cache_survives_a_writer_commit() -> Result<(), Box<dyn Error>> {
+        const PROBE: &str = "CARGO_STYLE_TEST_LIVE_WRITER";
+        if let Some(directory) = env::var_os(PROBE) {
+            let common = Path::new(&directory).join("repo/.git");
+            std::fs::create_dir_all(&common)?;
+            {
+                let mut seed = FactCache::open(&common);
+                seed.store_membership("key", "before");
+            }
+            let mut reader = FactCache::open_existing(&common);
+            assert!(
+                matches!(reader.lookup_membership("key"), CachedFact::Found(row) if row == "before")
+            );
+            let mut writer = FactCache::open(&common);
+            writer.store_membership("key", "after");
+            assert!(
+                matches!(writer.lookup_membership("key"), CachedFact::Found(row) if row == "after")
+            );
+            assert!(
+                matches!(reader.lookup_membership("key"), CachedFact::Found(row) if row == "after")
+            );
+            let shm = super::database_path(&common)?.with_extension("sqlite-shm");
+            let marks = std::fs::read(&shm)?;
+            let mut second = FactCache::open_existing(&common);
+            assert!(
+                matches!(second.lookup_membership("key"), CachedFact::Found(row) if row == "after")
+            );
+            assert_eq!(marks, std::fs::read(shm)?);
+            drop(writer);
+            assert!(
+                matches!(reader.lookup_membership("key"), CachedFact::Found(row) if row == "after")
+            );
+            return Ok(());
+        }
+
+        let directory = test_process::private_directory("live-writer-");
+        let output = test_process::output(
+            Command::new(env::current_exe()?)
+                .args([
+                    "--exact",
+                    "fact_store::store::tests::cache_survives_a_writer_commit",
+                ])
+                .env(PROBE, directory.path())
+                .env(STATE_DIRECTORY, directory.path().join("state")),
+        )?;
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cache_hits_during_continuous_wal_appends() -> Result<(), Box<dyn Error>> {
+        let directory = test_process::private_directory("wal-appends-");
+        let path = directory.path().join("facts.sqlite");
+        let writer = Connection::open(&path)?;
+        super::enable_wal(&writer)?;
+        writer.execute_batch(crate::constants::CREATE_MEMBERSHIP)?;
+        let insert = crate::constants::INSERT_MEMBERSHIP;
+        let version = super::ProgramVersion::CURRENT.0;
+        let _ = writer.execute(insert, ["key", version, "stored"])?;
+        let mut reader = FactReader {
+            path,
+            snapshot: None,
+        };
+        for index in 0..32 {
+            let row = reader.read(|store| {
+                // Commit during every attempt, including retries.
+                let _ = writer.execute(insert, ["other", version, &index.to_string()])?;
+                store
+                    .database
+                    .query_row(
+                        crate::constants::SELECT_MEMBERSHIP,
+                        ["key", version],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .map_err(Into::into)
+            })?;
+            assert_eq!(row, "stored");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn retry_a_wal_restart_after_a_completed_checkpoint() -> Result<(), Box<dyn Error>> {
+        let directory = test_process::private_directory("wal-restart-");
+        let path = directory.path().join("facts.sqlite");
+        let writer = Connection::open(&path)?;
+        super::enable_wal(&writer)?;
+        writer.execute_batch(
+            "CREATE TABLE probe(value INTEGER);
+             INSERT INTO probe VALUES(1);
+             PRAGMA wal_checkpoint(TRUNCATE);
+             UPDATE probe SET value=2;
+             PRAGMA wal_checkpoint(RESTART);",
+        )?;
+        let mut reader = FactReader {
+            path,
+            snapshot: None,
+        };
+        let attempts = Cell::new(0);
+        let value = reader.read(|store| {
+            let value: i64 = store
+                .database
+                .query_row("SELECT value FROM probe", [], |row| row.get(0))?;
+            attempts.set(attempts.get() + 1);
+            if attempts.get() == 1 {
+                assert_eq!(value, 2);
+                writer.execute_batch("UPDATE probe SET value=3")?;
+            }
+            Ok(value)
+        })?;
+        assert_eq!(value, 3);
+        assert_eq!(attempts.get(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn retry_a_checkpoint_during_lookup() -> Result<(), Box<dyn Error>> {
+        #[cfg(target_os = "linux")]
+        let directory = tempfile::tempdir_in("/dev/shm")?;
+        #[cfg(not(target_os = "linux"))]
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("test + facts.sqlite");
+        let writer = Connection::open(&path)?;
+        super::enable_wal(&writer)?;
+        writer.execute_batch(
+            "CREATE TABLE probe(value INTEGER);
+             INSERT INTO probe VALUES(1);
+             PRAGMA wal_checkpoint(TRUNCATE);
+             UPDATE probe SET value=2;",
+        )?;
+        let mut reader = FactReader {
+            path,
+            snapshot: None,
+        };
+        let attempts = Cell::new(0);
+        let pair = reader.read(|store| {
+            let value = || {
+                store
+                    .database
+                    .query_row("SELECT value FROM probe", [], |row| row.get::<_, i64>(0))
+            };
+            let first = value()?;
+            attempts.set(attempts.get() + 1);
+            if attempts.get() == 1 {
+                assert_eq!(first, 2);
+                writer.execute_batch("UPDATE probe SET value=3")?;
+                let busy: i64 =
+                    writer.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+                assert_eq!(busy, 0);
+            }
+            Ok((first, value()?))
+        })?;
+        assert_eq!(pair, (3, 3));
+        assert_eq!(attempts.get(), 2);
+        Ok(())
+    }
 
     #[test]
     fn an_empty_home_expands_a_tilde_from_the_root() -> Result<(), Box<dyn Error>> {
@@ -284,14 +539,15 @@ mod tests {
             return Ok(());
         }
 
-        let output = FixtureCommand::new(env::current_exe()?)
-            .args([
-                "--exact",
-                "fact_store::store::tests::an_empty_home_expands_a_tilde_from_the_root",
-            ])
-            .env(EMPTY_HOME_PROBE, "1")
-            .env("HOME", "")
-            .output()?;
+        let output = test_process::output(
+            Command::new(env::current_exe()?)
+                .args([
+                    "--exact",
+                    "fact_store::store::tests::an_empty_home_expands_a_tilde_from_the_root",
+                ])
+                .env(EMPTY_HOME_PROBE, "1")
+                .env("HOME", ""),
+        )?;
         assert!(
             output.status.success(),
             "{}\n{}",

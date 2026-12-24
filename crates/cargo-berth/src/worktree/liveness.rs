@@ -1,11 +1,13 @@
 //! Typed worktree liveness derived from git's porcelain registry and opaque identity.
 
+use std::cell::OnceCell;
 use std::error::Error;
 #[cfg(unix)]
 use std::ffi::OsStr;
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
+use std::io::ErrorKind;
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
@@ -29,6 +31,7 @@ use super::identity::RegisteredWorktreeBacklink;
 use super::identity::RegisteredWorktreeIdentity;
 use super::identity::RegisteredWorktreeOwnerObservation;
 use super::identity::ValidatedWorktreeOwner;
+use crate::git;
 use crate::git::GitError;
 use crate::git::RepositorySnapshot;
 use crate::ids::CoordinationRunId;
@@ -37,6 +40,7 @@ use crate::ids::InvalidGitObjectId;
 use crate::ids::RepoInstanceId;
 use crate::ids::WorktreeId;
 use crate::ledger::CanonicalWorktreeRoot;
+use crate::ledger::ClaimHeadSnapshot;
 use crate::ledger::FullRefName;
 use crate::ledger::LedgerError;
 use crate::ledger::RegisteredWorktreeAvailability;
@@ -69,6 +73,13 @@ pub(crate) enum HolderIdentityPresence {
     Unverifiable,
 }
 
+/// Release and rehome need the reasons from the same observation as the decision.
+pub(crate) enum ReservationHolderPresence {
+    Live,
+    Absent,
+    Unverifiable(String),
+}
+
 /// The holder commit included in the one repository worktree-list observation.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum WorktreeHead {
@@ -98,7 +109,7 @@ pub(crate) struct WorktreeLivenessObservation {
     pub(crate) head:       WorktreeHead,
 }
 
-/// Parsed registered worktrees from one `git worktree list --porcelain` call.
+/// Worktrees from one registry read.
 pub(crate) struct WorktreeRegistry {
     registrations: Vec<WorktreeRegistration>,
 }
@@ -152,7 +163,9 @@ impl WorktreeMarkerSweepContext {
                 RegisteredWorktreeIdentity::Resolved(worktree_id) => {
                     is_active(worktree_id, coordination_run_id)
                 },
-                RegisteredWorktreeIdentity::Unavailable => false,
+                RegisteredWorktreeIdentity::Missing | RegisteredWorktreeIdentity::Unavailable => {
+                    false
+                },
             })
     }
 }
@@ -164,12 +177,118 @@ enum WorktreeRegistrationState {
     Prunable,
 }
 
+impl WorktreeRegistration {
+    /// Compare the identity from the registry read. This does not read a file.
+    fn holds_identity(&self, holder: WorktreeId) -> bool {
+        self.resolved_identity() == Some(holder)
+    }
+
+    /// The identity from the registry read, when the checkout has a valid one.
+    const fn resolved_identity(&self) -> Option<WorktreeId> {
+        match self.location {
+            RegisteredWorktreeLocation::Discovered {
+                identity: RegisteredWorktreeIdentity::Resolved(identity),
+                ..
+            } => Some(identity),
+            RegisteredWorktreeLocation::Discovered { .. }
+            | RegisteredWorktreeLocation::Unavailable => None,
+        }
+    }
+
+    fn confirm_checkout_removal(&self) -> Result<(), String> {
+        match self.root.symlink_metadata() {
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!("cannot check the checkout folder: {error}")),
+            Ok(_) => Err("the checkout path still exists".to_owned()),
+        }
+    }
+
+    fn holder_presence(
+        &self,
+        lookup: impl FnOnce(&Path) -> Result<PathBuf, String>,
+        reservation: &Reservation,
+    ) -> ReservationHolderPresence {
+        let root = self.root.display();
+        let directory;
+        let (admin, identity) = match &self.location {
+            RegisteredWorktreeLocation::Discovered {
+                context, identity, ..
+            } => (context.administrative_directory(), *identity),
+            RegisteredWorktreeLocation::Unavailable => {
+                directory = match lookup(&self.root) {
+                    Ok(path) => path,
+                    Err(reason) => {
+                        return ReservationHolderPresence::Unverifiable(format!(
+                            "{reason} (worktree {root}): cannot verify the Git directory."
+                        ));
+                    },
+                };
+                let identity = if matches!(self.state, WorktreeRegistrationState::Prunable) {
+                    // Git also marks a registration as prunable when it cannot read the checkout's
+                    // .git file.
+                    if let Err(reason) = self.confirm_checkout_removal() {
+                        return ReservationHolderPresence::Unverifiable(format!(
+                            "{} (worktree {root}): {reason}.",
+                            directory.display()
+                        ));
+                    }
+                    RegisteredWorktreeIdentity::prunable(&directory)
+                } else {
+                    RegisteredWorktreeIdentity::Unavailable
+                };
+                (directory.as_path(), identity)
+            },
+        };
+        let reason = match identity {
+            RegisteredWorktreeIdentity::Resolved(id) => {
+                if id != reservation.actor().worktree {
+                    return ReservationHolderPresence::Absent;
+                }
+                if !matches!(self.state, WorktreeRegistrationState::Prunable) {
+                    return ReservationHolderPresence::Live;
+                }
+                "the registration retains the recorded holder identity".to_owned()
+            },
+            RegisteredWorktreeIdentity::Unavailable => {
+                "cannot read the cargo-berth identity".to_owned()
+            },
+            RegisteredWorktreeIdentity::Missing => {
+                let holder: &Path = reservation.worktree_root().as_ref();
+                if self.root == holder {
+                    "no cargo-berth identity at the recorded holder path".to_owned()
+                } else if let (
+                    ClaimHeadSnapshot::Branch { full_ref, .. },
+                    WorktreeBranchAttachment::Attached(branch),
+                ) = (reservation.head_snapshot(), &self.attachment)
+                    && full_ref == branch
+                {
+                    format!("no cargo-berth identity on the recorded holder branch {branch}")
+                } else {
+                    return ReservationHolderPresence::Absent;
+                }
+            },
+        };
+        let advice = if matches!(identity, RegisteredWorktreeIdentity::Missing)
+            && matches!(self.location, RegisteredWorktreeLocation::Discovered { .. })
+            && self.root.is_dir()
+        {
+            " Run `cargo-berth board` in this worktree to create the missing identity."
+        } else {
+            ""
+        };
+        ReservationHolderPresence::Unverifiable(format!(
+            "{} (worktree {root}): {reason}.{advice}",
+            admin.display()
+        ))
+    }
+}
+
 impl WorktreeRegistry {
     /// Read and parse the repository's registered worktrees once.
     pub(crate) fn read(snapshot: &RepositorySnapshot) -> Result<Self, WorktreeRegistryError> {
         let worktree_context = snapshot.context();
         let porcelain = snapshot.worktree_list_porcelain()?;
-        let mut registry = Self::parse(porcelain)?;
+        let mut registry = Self::parse(worktree_context.repository_root(), porcelain)?;
         for registration in &mut registry.registrations {
             if matches!(registration.state, WorktreeRegistrationState::Prunable) {
                 continue;
@@ -182,10 +301,45 @@ impl WorktreeRegistry {
         Ok(registry)
     }
 
-    /// Search every registration, including a moved or locked holder.
+    /// Integration without a checkpoint counts every registration, including one with
+    /// `RegisteredWorktreeIdentity::Missing`.
     pub(crate) fn holder_identity_presence(&self, holder: WorktreeId) -> HolderIdentityPresence {
-        let mut presence = HolderIdentityPresence::Absent;
+        Self::identity_presence(self.registrations.iter(), holder)
+    }
+
+    /// Release, rehome and integration guidance inspect the Git directories of prunable worktrees.
+    pub(crate) fn reservation_holder_presence(
+        &self,
+        common: &Path,
+        reservation: &Reservation,
+    ) -> ReservationHolderPresence {
+        let mut blockers = Vec::new();
+        let directories = OnceCell::new();
         for registration in &self.registrations {
+            let lookup = |root: &Path| {
+                directories
+                    .get_or_init(|| git::registration_directory(common, &mut blockers))
+                    .lookup(common, root)
+            };
+            match registration.holder_presence(lookup, reservation) {
+                ReservationHolderPresence::Live => return ReservationHolderPresence::Live,
+                ReservationHolderPresence::Absent => {},
+                ReservationHolderPresence::Unverifiable(detail) => blockers.push(detail),
+            }
+        }
+        if blockers.is_empty() {
+            ReservationHolderPresence::Absent
+        } else {
+            ReservationHolderPresence::Unverifiable(blockers.join(" "))
+        }
+    }
+
+    fn identity_presence<'a>(
+        registrations: impl Iterator<Item = &'a WorktreeRegistration>,
+        holder: WorktreeId,
+    ) -> HolderIdentityPresence {
+        let mut presence = HolderIdentityPresence::Absent;
+        for registration in registrations {
             match &registration.location {
                 RegisteredWorktreeLocation::Discovered {
                     identity: RegisteredWorktreeIdentity::Resolved(identity),
@@ -196,7 +350,8 @@ impl WorktreeRegistry {
                     ..
                 } => {},
                 RegisteredWorktreeLocation::Discovered {
-                    identity: RegisteredWorktreeIdentity::Unavailable,
+                    identity:
+                        RegisteredWorktreeIdentity::Missing | RegisteredWorktreeIdentity::Unavailable,
                     ..
                 }
                 | RegisteredWorktreeLocation::Unavailable => {
@@ -246,71 +401,95 @@ impl WorktreeRegistry {
         common_git_directory: &Path,
         reservation: &Reservation,
     ) -> WorktreeLivenessObservation {
+        let validate = |registration: &WorktreeRegistration| {
+            Self::validate_registration(
+                ledger_repository,
+                common_git_directory,
+                reservation,
+                registration,
+            )
+        };
+        // A lock changes liveness but preserves the verified HEAD and relocation.
+        let apply_lock = |registration: &WorktreeRegistration,
+                          mut validated: WorktreeLivenessObservation| {
+            if matches!(registration.state, WorktreeRegistrationState::Locked) {
+                validated.liveness = WorktreeLiveness::Unavailable;
+            }
+            validated
+        };
         if let Some(registration) = self
             .registrations
             .iter()
             .find(|registration| registration.root == reservation.worktree_root().as_ref())
         {
+            // A different checkout can use the recorded root after Git moves the holder. A checkout
+            // without a valid identity can be the holder itself, so it starts no search.
+            let holder = reservation.actor().worktree;
+            if registration
+                .resolved_identity()
+                .is_some_and(|identity| identity != holder)
+                && let Some(moved) = self.only_registration_with_identity(holder)
+            {
+                let validated = validate(moved);
+                if matches!(validated.liveness, WorktreeLiveness::Live) {
+                    return apply_lock(moved, validated);
+                }
+            }
             return match registration.state {
-                WorktreeRegistrationState::Locked => {
-                    // Preserve the locked-registration state while exposing a usable HEAD
-                    // only when the checkout proves it is still the recorded holder.
-                    let mut validated = Self::validate_registration(
-                        ledger_repository,
-                        common_git_directory,
-                        reservation,
-                        registration,
-                    );
-                    validated.liveness = WorktreeLiveness::Unavailable;
-                    validated
-                },
                 WorktreeRegistrationState::Prunable => {
                     observation(WorktreeLiveness::OrphanCandidate, registration.head.clone())
                 },
-                WorktreeRegistrationState::Available => Self::validate_registration(
-                    ledger_repository,
-                    common_git_directory,
-                    reservation,
-                    registration,
-                ),
+                WorktreeRegistrationState::Available | WorktreeRegistrationState::Locked => {
+                    apply_lock(registration, validate(registration))
+                },
             };
         }
 
         for registration in self.registrations.iter().filter(|registration| {
-            matches!(registration.state, WorktreeRegistrationState::Available)
+            matches!(
+                registration.state,
+                WorktreeRegistrationState::Available | WorktreeRegistrationState::Locked
+            )
         }) {
-            let validated = Self::validate_registration(
-                ledger_repository,
-                common_git_directory,
-                reservation,
-                registration,
-            );
+            let validated = validate(registration);
             if matches!(validated.liveness, WorktreeLiveness::Live) {
-                return validated;
+                return apply_lock(registration, validated);
             }
         }
         observation(WorktreeLiveness::Orphaned, WorktreeHead::Unavailable)
     }
 
-    /// Check whether a different worktree identity now owns the same Git registration.
-    pub(crate) fn proves_holder_registration_replaced(
+    /// Find the one checkout with this identity. Two checkouts with it do not prove a holder.
+    fn only_registration_with_identity(&self, holder: WorktreeId) -> Option<&WorktreeRegistration> {
+        let mut registrations = self
+            .registrations
+            .iter()
+            .filter(|registration| registration.holds_identity(holder));
+        let registration = registrations.next()?;
+        registrations.next().is_none().then_some(registration)
+    }
+
+    /// Find a different checkout at the recorded holder path.
+    pub(crate) fn replacement_at_holder_path(
         &self,
         common_git_directory: &Path,
         reservation: &Reservation,
-    ) -> bool {
-        self.registrations.iter().any(|registration| {
-            registration.root == reservation.worktree_root().as_ref()
-                && matches!(
-                    &registration.location,
-                    RegisteredWorktreeLocation::Discovered {
-                        context,
-                        identity: RegisteredWorktreeIdentity::Resolved(identity),
-                        backlink: RegisteredWorktreeBacklink::Matches,
-                    } if context.common_git_directory() == common_git_directory
-                        && context.administrative_locator() == reservation.worktree_locator()
-                        && *identity != reservation.actor().worktree
-                )
-        })
+    ) -> Option<(WorktreeId, &WorktreeContext)> {
+        self.registrations
+            .iter()
+            .find_map(|registration| match &registration.location {
+                RegisteredWorktreeLocation::Discovered {
+                    context,
+                    identity: RegisteredWorktreeIdentity::Resolved(identity),
+                    backlink: RegisteredWorktreeBacklink::Matches,
+                } if registration.root == reservation.worktree_root().as_ref()
+                    && context.common_git_directory() == common_git_directory
+                    && *identity != reservation.actor().worktree =>
+                {
+                    Some((*identity, context))
+                },
+                _ => None,
+            })
     }
 
     /// Discover contexts whose administrative directories are eligible for marker sweeping.
@@ -382,7 +561,7 @@ impl WorktreeRegistry {
         }
     }
 
-    fn parse(porcelain: &[u8]) -> Result<Self, WorktreeRegistryError> {
+    fn parse(repository_root: &Path, porcelain: &[u8]) -> Result<Self, WorktreeRegistryError> {
         let mut registrations = Vec::new();
         let mut fields = porcelain.split(|byte| *byte == b'\0');
         while let Some(root_field) = fields.next() {
@@ -391,13 +570,15 @@ impl WorktreeRegistry {
             }
             let root = root_field
                 .strip_prefix(WORKTREE_FIELD_PREFIX.as_bytes())
-                .ok_or(WorktreeRegistryError::MissingRoot)?;
+                .ok_or_else(|| WorktreeRegistryError::MissingRoot(repository_root.to_path_buf()))?;
             #[cfg(unix)]
             let root = PathBuf::from(OsStr::from_bytes(root));
             #[cfg(not(unix))]
             let root = String::from_utf8(root.to_vec())
                 .map(PathBuf::from)
-                .map_err(WorktreeRegistryError::InvalidPathEncoding)?;
+                .map_err(|error| {
+                    WorktreeRegistryError::InvalidPathEncoding(repository_root.to_owned(), error)
+                })?;
             let mut state = WorktreeRegistrationState::Available;
             let mut head = WorktreeHead::Unavailable;
             let mut attachment = WorktreeBranchAttachment::Unreported;
@@ -406,13 +587,15 @@ impl WorktreeRegistry {
                     break;
                 }
                 if let Some(head_field) = field.strip_prefix(HEAD_FIELD_PREFIX.as_bytes()) {
-                    let head_text = std::str::from_utf8(head_field)
-                        .map_err(WorktreeRegistryError::InvalidHeadEncoding)?;
-                    head = WorktreeHead::Resolved(
-                        head_text
-                            .parse()
-                            .map_err(WorktreeRegistryError::InvalidHead)?,
-                    );
+                    let head_text = std::str::from_utf8(head_field).map_err(|error| {
+                        WorktreeRegistryError::InvalidHeadEncoding(
+                            repository_root.to_owned(),
+                            error,
+                        )
+                    })?;
+                    head = WorktreeHead::Resolved(head_text.parse().map_err(|error| {
+                        WorktreeRegistryError::InvalidHead(repository_root.to_owned(), error)
+                    })?);
                 } else if let Some(branch) = field.strip_prefix(BRANCH_FIELD_PREFIX.as_bytes()) {
                     attachment = std::str::from_utf8(branch)
                         .ok()
@@ -483,26 +666,30 @@ pub(crate) enum WorktreeRegistryError {
     /// Git could not list registered worktrees.
     Git(GitError),
     /// The isolated registry observer stopped before returning a result.
-    ObservationWorkerPanicked,
+    ObservationWorkerPanicked(PathBuf),
     /// A readable registered root produced an invalid administrative context.
     InvalidRegisteredWorktreeContext { root: PathBuf, error: LedgerError },
     /// One porcelain record did not begin with its required worktree root.
-    MissingRoot,
+    MissingRoot(PathBuf),
     /// A porcelain HEAD field was not UTF-8.
-    InvalidHeadEncoding(Utf8Error),
+    InvalidHeadEncoding(PathBuf, Utf8Error),
     /// A porcelain HEAD field was not a full git object id.
-    InvalidHead(InvalidGitObjectId),
+    InvalidHead(PathBuf, InvalidGitObjectId),
     /// A non-Unix platform could not decode git's worktree root representation.
     #[cfg(not(unix))]
-    InvalidPathEncoding(FromUtf8Error),
+    InvalidPathEncoding(PathBuf, FromUtf8Error),
 }
 
 impl Display for WorktreeRegistryError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Self::Git(error) => error.fmt(formatter),
-            Self::ObservationWorkerPanicked => {
-                formatter.write_str("the worktree registry observer stopped unexpectedly")
+            Self::ObservationWorkerPanicked(root) => {
+                write!(
+                    formatter,
+                    "the worktree registry observer stopped unexpectedly in {}",
+                    root.display()
+                )
             },
             Self::InvalidRegisteredWorktreeContext { root, error } => {
                 write!(
@@ -511,20 +698,29 @@ impl Display for WorktreeRegistryError {
                     root.display()
                 )
             },
-            Self::MissingRoot => {
-                formatter.write_str("git worktree porcelain omitted a worktree root")
-            },
-            Self::InvalidHeadEncoding(error) => {
+            Self::MissingRoot(root) => {
                 write!(
                     formatter,
-                    "git worktree porcelain returned a non-UTF-8 HEAD: {error}"
+                    "the worktree registry lacks a worktree root in {}",
+                    root.display()
                 )
             },
-            Self::InvalidHead(error) => error.fmt(formatter),
+            Self::InvalidHeadEncoding(root, error) => write!(
+                formatter,
+                "the worktree registry at {} returned a non-UTF-8 HEAD: {error}",
+                root.display()
+            ),
+            Self::InvalidHead(root, error) => write!(
+                formatter,
+                "the worktree registry at {} returned an invalid HEAD: {error}",
+                root.display()
+            ),
             #[cfg(not(unix))]
-            Self::InvalidPathEncoding(error) => {
-                write!(formatter, "git returned an invalid worktree path: {error}")
-            },
+            Self::InvalidPathEncoding(root, error) => write!(
+                formatter,
+                "the worktree registry at {} returned an invalid worktree path: {error}",
+                root.display()
+            ),
         }
     }
 }
@@ -545,12 +741,205 @@ mod tests {
     use std::path::Path;
 
     use cargo_berth_test_support::CommandDeadlineExt as _;
+    use serde_json::json;
     use tempfile::tempdir;
 
     use super::RegisteredWorktreeLocation;
+    use super::WorktreeHead;
+    use super::WorktreeLiveness;
+    use super::WorktreeLivenessObservation;
+    use super::WorktreeRegistry;
+    use super::WorktreeRegistryError;
+    use super::WorktreeRelocation;
+    use super::observation;
     use super::registered_worktree_location;
     use crate::ids::WorktreeKind;
+    use crate::ledger::JournalEvent;
+    use crate::ledger::WORKTREE_ID_FILE_NAME;
     use crate::ledger::WorktreeContext;
+    use crate::reservation::RetainedReservationSet;
+
+    const HOLDER_HEAD: &str = "2222222222222222222222222222222222222222";
+    const HOLDER_ID: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1d";
+    const OTHER_HEAD: &str = "3333333333333333333333333333333333333333";
+    const OTHER_ID: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1e";
+
+    /// A linked checkout, with its folder and its Git directory in one test parent.
+    struct LinkedCheckout {
+        folder:       &'static str,
+        registration: &'static str,
+        identity:     &'static str,
+        head:         &'static str,
+        /// The porcelain fields of `git worktree list` after the HEAD.
+        state:        &'static str,
+    }
+
+    const HOLDER_AT_RECORDED_ROOT: LinkedCheckout = LinkedCheckout {
+        folder:       "recorded",
+        registration: "holder",
+        identity:     HOLDER_ID,
+        head:         HOLDER_HEAD,
+        state:        "",
+    };
+    const MOVED_HOLDER: LinkedCheckout = LinkedCheckout {
+        folder:       "moved",
+        registration: "holder",
+        identity:     HOLDER_ID,
+        head:         HOLDER_HEAD,
+        state:        "",
+    };
+    const REPLACEMENT: LinkedCheckout = LinkedCheckout {
+        folder:       "recorded",
+        registration: "replacement",
+        identity:     OTHER_ID,
+        head:         OTHER_HEAD,
+        state:        "",
+    };
+    const IDENTITY_COPY: LinkedCheckout = LinkedCheckout {
+        folder:       "copy",
+        registration: "copy",
+        identity:     HOLDER_ID,
+        head:         OTHER_HEAD,
+        state:        "",
+    };
+
+    #[test]
+    fn a_moved_holder_is_live_when_another_checkout_uses_its_recorded_root() {
+        let parent = tempdir().expect("create the checkout parent");
+        let root = fs::canonicalize(parent.path()).expect("resolve the checkout parent");
+        assert_eq!(
+            classify_holder(&root, &[REPLACEMENT, MOVED_HOLDER]),
+            moved_holder(&root, WorktreeLiveness::Live)
+        );
+    }
+
+    #[test]
+    fn a_locked_moved_holder_is_unavailable_when_another_checkout_uses_its_recorded_root() {
+        let parent = tempdir().expect("create the checkout parent");
+        let root = fs::canonicalize(parent.path()).expect("resolve the checkout parent");
+        let locked = LinkedCheckout {
+            state: "locked\0",
+            ..MOVED_HOLDER
+        };
+        assert_eq!(
+            classify_holder(&root, &[REPLACEMENT, locked]),
+            moved_holder(&root, WorktreeLiveness::Unavailable)
+        );
+    }
+
+    /// The checkout at the recorded root can be the holder, so a copy does not replace it.
+    #[test]
+    fn a_checkout_without_a_valid_identity_at_the_recorded_root_starts_no_search() {
+        let parent = tempdir().expect("create the checkout parent");
+        let root = fs::canonicalize(parent.path()).expect("resolve the checkout parent");
+        let unidentified = LinkedCheckout {
+            identity: "invalid",
+            ..REPLACEMENT
+        };
+        assert_eq!(
+            classify_holder(&root, &[unidentified, MOVED_HOLDER]),
+            observation(WorktreeLiveness::Unknown, WorktreeHead::Unavailable)
+        );
+    }
+
+    #[test]
+    fn a_replaced_holder_is_unknown_when_no_checkout_has_its_identity() {
+        let parent = tempdir().expect("create the checkout parent");
+        let root = fs::canonicalize(parent.path()).expect("resolve the checkout parent");
+        assert_eq!(
+            classify_holder(&root, &[REPLACEMENT]),
+            observation(WorktreeLiveness::Unknown, WorktreeHead::Unavailable)
+        );
+    }
+
+    #[test]
+    fn a_replaced_holder_is_unknown_when_two_checkouts_have_its_identity() {
+        let parent = tempdir().expect("create the checkout parent");
+        let root = fs::canonicalize(parent.path()).expect("resolve the checkout parent");
+        assert_eq!(
+            classify_holder(&root, &[REPLACEMENT, MOVED_HOLDER, IDENTITY_COPY]),
+            observation(WorktreeLiveness::Unknown, WorktreeHead::Unavailable)
+        );
+    }
+
+    #[test]
+    fn a_holder_at_its_recorded_root_stays_live_beside_an_identity_copy() {
+        let parent = tempdir().expect("create the checkout parent");
+        let root = fs::canonicalize(parent.path()).expect("resolve the checkout parent");
+        assert_eq!(
+            classify_holder(&root, &[IDENTITY_COPY, HOLDER_AT_RECORDED_ROOT]),
+            observation(
+                WorktreeLiveness::Live,
+                WorktreeHead::Resolved(HOLDER_HEAD.parse().expect("parse the HEAD"))
+            )
+        );
+    }
+
+    #[test]
+    fn duplicate_registrations_name_both_git_directories() {
+        let common = tempdir().expect("create the common Git directory");
+        let root = common.path().join("checkout");
+        let entries = common.path().join("worktrees");
+        let first = entries.join("first");
+        let second = entries.join("second");
+        for directory in [&first, &second] {
+            fs::create_dir_all(directory).expect("create the registration");
+            fs::write(
+                directory.join("gitdir"),
+                root.join(".git").as_os_str().as_encoded_bytes(),
+            )
+            .expect("record the same checkout");
+        }
+        let mut blockers = Vec::new();
+        let directories = super::git::registration_directory(common.path(), &mut blockers);
+        assert!(blockers.is_empty(), "{blockers:?}");
+        assert_eq!(
+            directories.lookup(common.path(), &root),
+            Err(format!(
+                "multiple Git directories: {}, {}",
+                first.display(),
+                second.display()
+            ))
+        );
+    }
+
+    #[test]
+    fn registry_failures_name_the_repository() {
+        let root = Path::new("/recorded/repository");
+        let bytes = u8::MAX.to_ne_bytes();
+        let cause = std::str::from_utf8(&bytes).expect_err("invalid HEAD");
+        for (field, expected) in [
+            (bytes.as_slice(), format!("the worktree registry at /recorded/repository returned a non-UTF-8 HEAD: {cause}")),
+            (b"bad".as_slice(), "the worktree registry at /recorded/repository returned an invalid HEAD: invalid lowercase full git object identifier: bad".to_owned())
+        ] {
+            let record = [b"worktree /repo\0HEAD ".as_slice(), field].concat();
+            assert_eq!(
+                WorktreeRegistry::parse(root, &record).err().map(|error| error.to_string()),
+                Some(expected)
+            );
+        }
+        #[cfg(not(unix))]
+        {
+            let cause = String::from_utf8(bytes.to_vec()).expect_err("invalid path");
+            assert_eq!(
+                WorktreeRegistry::parse(root, b"worktree \xff")
+                    .err()
+                    .map(|error| error.to_string()),
+                Some(format!(
+                    "the worktree registry at /recorded/repository returned an invalid worktree path: {cause}"
+                ))
+            );
+        }
+        let result = WorktreeRegistry::parse(root, b"HEAD unknown\0");
+        assert_eq!(
+            result.as_ref().err().map(ToString::to_string).as_deref(),
+            Some("the worktree registry lacks a worktree root in /recorded/repository"),
+        );
+        assert_eq!(
+            WorktreeRegistryError::ObservationWorkerPanicked(root.to_path_buf()).to_string(),
+            "the worktree registry observer stopped unexpectedly in /recorded/repository",
+        );
+    }
 
     #[test]
     fn registered_separate_git_directory_main_worktree_is_readable_as_main() {
@@ -599,6 +988,98 @@ mod tests {
                         == fs::canonicalize(repository_root)
                             .expect("repository root should canonicalize")
         ));
+    }
+
+    /// The result for the holder in its new folder.
+    fn moved_holder(root: &Path, liveness: WorktreeLiveness) -> WorktreeLivenessObservation {
+        WorktreeLivenessObservation {
+            liveness,
+            relocation: WorktreeRelocation::Relocated {
+                current_root: root
+                    .join(MOVED_HOLDER.folder)
+                    .to_str()
+                    .expect("read the moved root")
+                    .parse()
+                    .expect("parse the moved root"),
+            },
+            head: WorktreeHead::Resolved(HOLDER_HEAD.parse().expect("parse the HEAD")),
+        }
+    }
+
+    /// Classify a reservation that `HOLDER_ID` claimed at `HOLDER_AT_RECORDED_ROOT`.
+    fn classify_holder(root: &Path, checkouts: &[LinkedCheckout]) -> WorktreeLivenessObservation {
+        let common = root.join("common");
+        let mut porcelain = Vec::new();
+        for checkout in checkouts {
+            let folder = root.join(checkout.folder);
+            let administrative = common.join("worktrees").join(checkout.registration);
+            fs::create_dir_all(&folder).expect("create the checkout");
+            fs::create_dir_all(&administrative).expect("create the Git directory");
+            for (path, text) in [
+                (
+                    folder.join(".git"),
+                    format!("gitdir: {}\n", administrative.display()),
+                ),
+                (
+                    administrative.join("gitdir"),
+                    format!("{}\n", folder.join(".git").display()),
+                ),
+                (administrative.join("commondir"), "../..\n".to_owned()),
+                (
+                    administrative.join(WORKTREE_ID_FILE_NAME),
+                    format!("{}\n", checkout.identity),
+                ),
+            ] {
+                fs::write(path, text).expect("write the registration");
+            }
+            porcelain.extend_from_slice(
+                format!(
+                    "worktree {}\0HEAD {}\0{}\0",
+                    folder.display(),
+                    checkout.head,
+                    checkout.state
+                )
+                .as_bytes(),
+            );
+        }
+        let mut registry =
+            WorktreeRegistry::parse(root, &porcelain).expect("parse the registrations");
+        for registration in &mut registry.registrations {
+            registration.location = registered_worktree_location(&registration.root, &common)
+                .expect("read the registration");
+        }
+        let claim: JournalEvent = serde_json::from_value(json!({
+            "schema_version": 2,
+            "event_id": "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1b",
+            "actor": {
+                "repository": "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1c",
+                "worktree": HOLDER_ID,
+                "run": "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1f",
+            },
+            "at": "2026-12-23T00:00:00.000Z",
+            "projection_generation": 1,
+            "op": "claim",
+            "reservation_id": "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a20",
+            "scopes": [{"path": "src", "kind": "tree"}],
+            "source": {"kind": "explicit"},
+            "purpose": {"kind": "not_provided_by_caller"},
+            "trunk_at_claim": HOLDER_HEAD,
+            "head_snapshot": {
+                "kind": "branch",
+                "full_ref": "refs/heads/phase",
+                "head": HOLDER_HEAD,
+            },
+            "phase_start_head": HOLDER_HEAD,
+            "worktree_root": root.join(HOLDER_AT_RECORDED_ROOT.folder),
+            "worktree_administrative_locator":
+                format!("worktrees/{}", HOLDER_AT_RECORDED_ROOT.registration),
+            "authorization": {"kind": "no_conflict"},
+            "coordination_identity_provenance": "presented",
+        }))
+        .expect("read the claim");
+        let reservations = RetainedReservationSet::replay(&[claim]).expect("replay the claim");
+        let reservation = reservations.iter().next().expect("find the reservation");
+        registry.classify(reservation.actor().repository, &common, reservation)
     }
 
     fn run_git(repository_root: &Path, arguments: &[&str]) {

@@ -1,15 +1,16 @@
 //! Read the committed files and crate scopes that a judgment covers.
 
-use std::cmp::Reverse;
+#[path = "tree_inventory/workspace.rs"]
+mod workspace;
 use std::collections::BTreeMap;
-use std::collections::HashSet;
-use std::path::Path;
 use std::rc::Rc;
 
-use regex::Regex;
 use serde_json::Error as JsonError;
 use toml::Table;
 use toml::Value;
+use workspace::FilePattern;
+use workspace::Manifest;
+pub(crate) use workspace::path_parts;
 
 use crate::constants::IGNORE_FILES;
 use crate::facts;
@@ -20,6 +21,7 @@ use crate::finding_source::SourceText;
 use crate::finding_source::TreeBlobs;
 use crate::finding_source::TreeEntries;
 use crate::finding_source::TreeEntry;
+use crate::footprint;
 use crate::site_ledger::InputScope;
 use crate::site_ledger::ReadScope;
 use crate::sites;
@@ -126,7 +128,7 @@ impl RepositoryTip {
     pub(crate) fn crate_of(&self, path: &str) -> &str {
         self.crates
             .iter()
-            .find(|directory| under(path, directory))
+            .find(|directory| footprint::under(path, directory))
             .map_or(".", String::as_str)
     }
 
@@ -211,7 +213,7 @@ impl RepositoryTip {
                                     && self.crates.iter().any(|member| member == parent(name)))
                         },
                         InputScope::Crate if crate_dir == "." => self.crate_of(name) == ".",
-                        InputScope::Crate => under(name, crate_dir),
+                        InputScope::Crate => footprint::under(name, crate_dir),
                     }
             })
             .map(|(name, entry)| (name.as_str(), entry))
@@ -255,14 +257,6 @@ pub(crate) fn is_rust_path(path: &str) -> bool { path.as_bytes().ends_with(b".rs
 
 pub(crate) fn is_markdown_path(path: &str) -> bool { path.as_bytes().ends_with(b".md") }
 
-pub(crate) fn under(path: &str, directory: &str) -> bool {
-    directory == "."
-        || path == directory
-        || path
-            .strip_prefix(directory.trim_end_matches('/'))
-            .is_some_and(|part| part.starts_with('/'))
-}
-
 /// Join a repository directory and a name, as Python `PurePosixPath(directory) / name` does.
 pub(crate) fn join_repo(directory: &str, name: &str) -> String {
     if matches!(directory, "." | "") {
@@ -275,10 +269,6 @@ pub(crate) fn join_repo(directory: &str, name: &str) -> String {
 fn parent(path: &str) -> &str {
     path.rsplit_once('/')
         .map_or(".", |(directory, _)| directory)
-}
-
-fn table<'a>(key: &str, parent: &'a Table) -> Option<&'a Table> {
-    parent.get(key).and_then(Value::as_table)
 }
 
 fn strings(value: &Value) -> impl Iterator<Item = &str> {
@@ -383,7 +373,7 @@ impl IgnorePattern {
     }
 
     fn matches(&self, path: &str) -> bool {
-        under(path, &self.prefix)
+        footprint::under(path, &self.prefix)
             || self.matcher.matches(path)
             || matches!(&self.root, RootIgnore::AlsoMatch(pattern) if pattern.matches(path))
     }
@@ -412,69 +402,31 @@ pub(crate) fn workspace_members(
     manifests: &BTreeMap<String, String>,
 ) -> Result<Vec<WorkspaceMember>, WorkspaceReadFailure> {
     let root = read_workspace_manifest(".", manifests.get(".").map_or("", String::as_str))?;
-    let workspace = table("workspace", &root);
-    let patterns = workspace
-        .and_then(|workspace| workspace.get("members"))
-        .into_iter()
-        .flat_map(strings)
-        .filter(|pattern| !pattern.starts_with('/'))
-        .map(WorkspacePattern::new)
-        .collect::<Result<Vec<_>, _>>()?;
-    let exclusions = workspace
-        .and_then(|workspace| workspace.get("exclude"))
-        .into_iter()
-        .flat_map(strings)
-        .filter(|pattern| !pattern.starts_with('/'))
-        .map(WorkspacePattern::new)
-        .collect::<Result<Vec<_>, _>>()?;
-    let inherited = workspace.and_then(|workspace| table("dependencies", workspace));
-    let mut pending: Vec<String> = manifests
-        .keys()
-        .filter(|directory| {
-            *directory == "." || patterns.iter().any(|pattern| pattern.matches(directory))
-        })
-        .cloned()
-        .collect();
-    let mut visited = HashSet::new();
-    let mut members = Vec::new();
-    while let Some(directory) = pending.pop() {
-        if !visited.insert(directory.clone())
-            || ancestors(&directory)
-                .any(|path| exclusions.iter().any(|pattern| pattern.matches(path)))
-        {
-            continue;
-        }
-        let parsed;
-        let manifest = if directory == "." {
-            &root
-        } else {
-            parsed = read_workspace_manifest(&directory, &manifests[&directory])?;
-            &parsed
-        };
-        let Some(package) = table("package", manifest)
-            .and_then(|package| package.get("name"))
-            .and_then(Value::as_str)
-        else {
-            continue;
-        };
-        let targets = table("target", manifest)
+    workspace::members(
+        &root,
+        manifests.keys().map(String::as_str),
+        |directory| read_workspace_manifest(directory, &manifests[directory]),
+        |pattern, source| WorkspaceReadFailure::Pattern { pattern, source },
+    )
+    .map(|members| {
+        members
             .into_iter()
-            .flat_map(Table::values)
-            .filter_map(Value::as_table);
-        for owner in std::iter::once(manifest).chain(targets) {
-            add_dependencies(owner, &directory, inherited, manifests, &mut pending);
-        }
-        members.push(WorkspaceMember {
-            directory,
-            package: package.to_owned(),
-        });
+            .map(|(directory, package)| WorkspaceMember { directory, package })
+            .collect()
+    })
+}
+
+impl Manifest for Table {
+    fn child(&self, key: &str) -> Option<&Self> { self.get(key).and_then(Value::as_table) }
+    fn text(&self, key: &str) -> Option<&str> { self.get(key).and_then(Value::as_str) }
+    fn inherited(&self) -> bool { self.get("workspace").and_then(Value::as_bool) == Some(true) }
+    fn tables(&self) -> impl Iterator<Item = (&str, &Self)> {
+        self.iter()
+            .filter_map(|(name, value)| value.as_table().map(|table| (name.as_str(), table)))
     }
-    members.sort_by(|left, right| {
-        Reverse(path_parts(&left.directory).count())
-            .cmp(&Reverse(path_parts(&right.directory).count()))
-            .then_with(|| left.directory.cmp(&right.directory))
-    });
-    Ok(members)
+    fn patterns(&self, key: &str) -> impl Iterator<Item = &str> {
+        self.get(key).into_iter().flat_map(strings)
+    }
 }
 
 fn read_workspace_manifest(directory: &str, text: &str) -> Result<Table, WorkspaceReadFailure> {
@@ -488,224 +440,12 @@ fn read_workspace_manifest(directory: &str, text: &str) -> Result<Table, Workspa
     })
 }
 
-fn add_dependencies(
-    owner: &Table,
-    directory: &str,
-    inherited: Option<&Table>,
-    manifests: &BTreeMap<String, String>,
-    pending: &mut Vec<String>,
-) {
-    for kind in ["dependencies", "dev-dependencies", "build-dependencies"] {
-        for (name, dependency) in table(kind, owner).into_iter().flatten() {
-            let Some(dependency) = dependency.as_table() else {
-                continue;
-            };
-            let (dependency, base) =
-                if dependency.get("workspace").and_then(Value::as_bool) == Some(true) {
-                    (inherited.and_then(|parent| table(name, parent)), ".")
-                } else {
-                    (Some(dependency), directory)
-                };
-            if let Some(path) = dependency
-                .and_then(|fields| fields.get("path"))
-                .and_then(Value::as_str)
-                && !path.starts_with('/')
-                && let Some(path) = normalized_dependency(base, path)
-                && manifests.contains_key(path.as_str())
-            {
-                pending.push(path);
-            }
-        }
-    }
-}
-
-fn normalized_dependency(base: &str, path: &str) -> Option<String> {
-    let mut parts = Vec::new();
-    for part in path_parts(base).chain(path_parts(path)) {
-        if part == ".." {
-            parts.pop()?;
-        } else {
-            parts.push(part);
-        }
-    }
-    Some(if parts.is_empty() {
-        ".".to_owned()
-    } else {
-        parts.join("/")
-    })
-}
-
-fn ancestors(path: &str) -> impl Iterator<Item = &str> {
-    Path::new(path)
-        .ancestors()
-        .map(|path| path.to_str().filter(|path| !path.is_empty()).unwrap_or("."))
-}
-
-/// The parts of a `/` path, without empty and `.` parts.
-pub(crate) fn path_parts(path: &str) -> impl Iterator<Item = &str> {
-    path.split('/').filter(|part| !matches!(*part, "" | "."))
-}
-
-struct WorkspacePattern(Vec<WorkspacePart>);
-
-enum WorkspacePart {
-    AnyDepth,
-    Component(FilePattern),
-}
-
-impl WorkspacePattern {
-    fn new(pattern: &str) -> Result<Self, WorkspaceReadFailure> {
-        path_parts(pattern)
-            .map(|part| match part {
-                "**" => Ok(WorkspacePart::AnyDepth),
-                part => FilePattern::new(part).map(WorkspacePart::Component),
-            })
-            .collect::<Result<_, _>>()
-            .map(Self)
-            .map_err(|source| WorkspaceReadFailure::Pattern {
-                pattern: pattern.to_owned(),
-                source,
-            })
-    }
-
-    fn matches(&self, directory: &str) -> bool {
-        fn matches(parts: &[&str], patterns: &[WorkspacePart]) -> bool {
-            match (parts, patterns) {
-                (_, []) => parts.is_empty(),
-                (_, [WorkspacePart::AnyDepth, rest @ ..]) => {
-                    matches(parts, rest)
-                        || parts
-                            .split_first()
-                            .is_some_and(|(_, tail)| matches(tail, patterns))
-                },
-                ([part, tail @ ..], [WorkspacePart::Component(pattern), rest @ ..]) => {
-                    pattern.matches(part) && matches(tail, rest)
-                },
-                _ => false,
-            }
-        }
-        matches(&path_parts(directory).collect::<Vec<_>>(), &self.0)
-    }
-}
-
-enum FilePattern {
-    Literal(String),
-    Glob(Regex),
-}
-
-impl FilePattern {
-    fn new(pattern: &str) -> Result<Self, regex::Error> {
-        if !pattern.contains(['*', '?', '[']) {
-            return Ok(Self::Literal(pattern.to_owned()));
-        }
-        let mut regex = String::from("(?s)\\A");
-        push_fnmatch(&mut regex, pattern, GlobWildcards::AnyCharacter);
-        regex.push_str("\\z");
-        Regex::new(&regex).map(Self::Glob)
-    }
-
-    fn matches(&self, name: &str) -> bool {
-        match self {
-            Self::Literal(literal) => name == literal,
-            Self::Glob(glob) => glob.is_match(name),
-        }
-    }
-}
-
 #[derive(Clone, Copy)]
 pub(crate) enum GlobWildcards {
-    AnyCharacter,
     PathComponent,
 }
-
 pub(crate) fn push_fnmatch(regex: &mut String, pattern: &str, wildcards: GlobWildcards) {
-    let (star, question) = match wildcards {
-        GlobWildcards::AnyCharacter => (".*", "."),
-        GlobWildcards::PathComponent => ("[^/]*", "[^/]"),
-    };
-    let words: Vec<_> = pattern.chars().collect();
-    let mut cursor = 0;
-    while let Some(&word) = words.get(cursor) {
-        cursor += 1;
-        match word {
-            '*' if cursor > 1 && words[cursor - 2] == '*' => {},
-            '*' => regex.push_str(star),
-            '?' => regex.push_str(question),
-            '[' if let Some(end) = class_end(&words, cursor) => {
-                write_class(&words[cursor..end], regex);
-                cursor = end + 1;
-            },
-            _ => regex.push_str(&regex::escape(word.encode_utf8(&mut [0; 4]))),
-        }
-    }
-}
-
-fn class_end(chars: &[char], mut cursor: usize) -> Option<usize> {
-    if chars.get(cursor) == Some(&'!') {
-        cursor += 1;
-    }
-    if chars.get(cursor) == Some(&']') {
-        cursor += 1;
-    }
-    (cursor..chars.len()).find(|&index| chars[index] == ']')
-}
-
-fn write_class(chars: &[char], regex: &mut String) {
-    let chunks = class_chunks(chars);
-    let mut class = String::new();
-    for (index, members) in chunks.iter().enumerate() {
-        if index != 0 {
-            class.push('-');
-        }
-        write_class_members(members, &mut class);
-    }
-    match class.as_str() {
-        "" => regex.push_str(r"[^\s\S]"),
-        "!" => regex.push('.'),
-        _ => {
-            regex.push('[');
-            if let Some(members) = class.strip_prefix('!') {
-                regex.push('^');
-                regex.push_str(members);
-            } else {
-                regex.push_str(&class);
-            }
-            regex.push(']');
-        },
-    }
-}
-
-fn class_chunks(chars: &[char]) -> Vec<Vec<char>> {
-    let mut chunks = Vec::new();
-    let mut start = 0;
-    let mut next = 1 + usize::from(chars.first() == Some(&'!'));
-    while let Some(range) = (next..chars.len()).find(|&index| chars[index] == '-') {
-        chunks.push(chars[start..range].to_vec());
-        start = range + 1;
-        next = range + 3;
-    }
-    if start < chars.len() {
-        chunks.push(chars[start..].to_vec());
-    } else if let Some(last) = chunks.last_mut() {
-        last.push('-');
-    }
-    // Python removes reversed ranges from right to left and joins the remaining members.
-    for index in (1..chunks.len()).rev() {
-        if chunks[index - 1].last() > chunks[index].first() {
-            let right = chunks.remove(index);
-            let left = &mut chunks[index - 1];
-            left.pop();
-            left.extend_from_slice(&right[1..]);
-        }
-    }
-    chunks
-}
-
-fn write_class_members(members: &[char], regex: &mut String) {
-    for &character in members {
-        if matches!(character, '\\' | '[' | ']' | '^' | '&' | '~' | '|' | '-') {
-            regex.push('\\');
-        }
-        regex.push(character);
+    match wildcards {
+        GlobWildcards::PathComponent => workspace::append_pattern(regex, pattern, "[^/]*", "[^/]"),
     }
 }

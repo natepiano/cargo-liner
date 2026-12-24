@@ -261,3 +261,21 @@ pub(super) const FULL_SCREEN_COLLAPSE_KEY: &str = "esc";
 
 /// The label of the full-screen collapse hint.
 pub(super) const FULL_SCREEN_COLLAPSE_LABEL: &str = "collapse";
+
+#[cfg(test)]
+pub(super) const NARROW_TREE_WIDTH: u16 = 60;
+
+#[cfg(test)]
+pub(super) const NARROW_SUMMARY_ROWS: u16 = 28;
+
+#[cfg(test)]
+pub(super) const WIDE_SUMMARY_ROWS: u16 = 22;
+
+#[cfg(test)]
+pub(super) const COMPRESSED_TREE_ROWS: u16 = 4;
+
+#[cfg(test)]
+pub(super) const FULL_TREE_ROWS: u16 = 6;
+
+#[cfg(test)]
+pub(super) const SUMMARY_PREFERRED_WIDTH: u16 = 78;

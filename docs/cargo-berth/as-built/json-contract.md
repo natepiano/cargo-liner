@@ -8,7 +8,7 @@ with the binary; `output_contract_version` names its generation and rises
 whenever a field or section is renamed or removed.
 
 The machine-readable contract is
-[`generated/output-contract.json`](../generated/output-contract.json). It is
+[`crates/cargo-berth/generated/output-contract.json`](../../../crates/cargo-berth/generated/output-contract.json). It is
 generated in the `cargo-berth` test binary from the serialized DTO schemas.
 Ordinary tests regenerate it in memory and require an exact byte match.
 
@@ -89,7 +89,7 @@ bypass:
 
 ```json
 {
-  "output_contract_version": 6,
+  "output_contract_version": 7,
   "verb": "board",
   "status": "board_ready",
   "exit_code": 0,
@@ -262,12 +262,19 @@ bypass:
 }
 ```
 
-The binary reports top-level `output_contract_version = 6`. It identifies the
+The binary reports top-level `output_contract_version = 7`. It identifies the
 contract generation that produced the response and has the same value as the
 generated contract's top-level `version`; both values come from one binary
 constant. This is reported information and gates nothing: no consumer refuses
 an envelope because its reported version differs from the one it was written
 against.
+
+Version 7 changed the exit code of `release`. Exit code 0 now means that the
+reservation ended. Exit code 8 means that the reservation is still open. Exit
+code 9 means that Berth cannot judge the open reservation. Version 7 also added
+`reservation_state` to the payload of each `release` response. It added `cause`
+to each response with exit code 9. The `evidence` member of `already_settled`
+is now optional. See [Release outcomes](#release-outcomes).
 
 Version 6 changed `scope_revision` in `exact_approved_scopes` entries and
 `overlap_scope_revision` in conflicts from an array of scopes to a scope
@@ -434,7 +441,9 @@ The sections mean:
   reservation holds (`authorization.kind = "no_conflict"`), or whose overlaps
   earlier answers already cover (`existing_answers_cover_every_overlap`), is
   scope growth: the row's `scopes` show it and the journal keeps the `widen`
-  record, but it is never listed as an answer. An answer leaves the list when
+  record, but it is never listed as an answer. A `claim` without an answer whose
+  overlaps earlier answers cover records the same kind. That record gives no permission: only
+  the earlier answers do. An answer leaves the list when
   the reservation that recorded it is released: `reservation_id`, or `deferred`
   for `ordering_created_from_deferral`. Any constraint it left behind stays
   under `waiting`, `settled_ordering_constraints`, or `unresolved_overlaps`.
@@ -565,9 +574,13 @@ worktree (`AlertRouting` in `src/alert.rs`). A `PostToolUse` drift's `payload.al
 carries only alerts whose reservation the invoking worktree holds; `TargetUncovered` counts as
 held when any of its `waiting_reservations` is. A `SessionStart` board states, among its notice
 blocks, those alerts and also alerts no live worktree holds (every holder is `unavailable`,
-`orphan_candidate`, `orphaned` or `unknown`); after its notice blocks it states an
-overview of the integration-order sections. A `board --json` response read by hand or after a
-Bash call states only its notice blocks: `payload` carries the complete board, so the
+`orphan_candidate`, `orphaned` or `unknown`). It routes each outstanding incursion the same way,
+by the reservation that entered the paths (`AlertRouting::incursion_statement`): the worktree that
+holds that reservation gets `STOP` and the resolve commands, a session elsewhere gets nothing while
+that worktree is live, and when no live worktree holds it each opening session gets a notice without
+`STOP`. After its notice blocks it states an
+overview of the integration-order sections. A `board --json` response read by hand
+states only its notice blocks: `payload` carries the complete board, so the
 presentation repeats none of it. The board's `payload.data.alerts.entries[]` stays unfiltered. A
 verb run by hand, including `drift` under the post-commit hook, carries every alert.
 
@@ -640,7 +653,8 @@ named reservation behind an existing edge can yield several answers with the
 same `edge_id`; all are retained, with their separate approved scopes. The
 rendered presentation appends `Ordering edges` and then `Overlap answers` as
 arrays after the lifecycle and extent details. These additive payload fields
-retain output contract version 6 under the rename/removal versioning rule.
+did not change the output contract version, under the rename/removal versioning
+rule.
 
 An unknown id returns `status = "invalid_input"`, `exit_code = 5`, and the same
 envelope reservation-id rules. Its typed payload is:
@@ -668,6 +682,17 @@ Journal `claim.target` is absent only on records written before claims recorded 
 
 A clear first-touch `check` that the repository's `default_answer = "first_ready"` permitted carries `payload.data.answered`: the reservation ids of every holder the recorded answer authorized the edit against, with no integration order recorded. The field is absent when no foreign holder overlapped. A `claim` that the default answered reports status `answered` with the same payload shape as an explicit answer claim.
 
+When a new claim records only answers, its message says that this worktree may
+edit those paths. The message gives the command form that acquires a reservation.
+
+```text
+cargo-berth claim --head <phase start> --after <holder-id> --overlap-why "<reason>" --path <file> ... --json
+```
+
+The message fills in one `--after` argument for each holder ID.
+Use `--before` for each holder this work must precede.
+Supply the phase-start commit, the overlap reason, and the paths.
+
 ## Initialization enrollment report
 
 `cargo-berth init --json` returns `payload.kind = "init"`. Beside `ledger`,
@@ -683,9 +708,12 @@ enrollment. `enrollment` is optional when decoding and defaults to three empty a
   `shared_scopes` is a non-empty scope array. `sequence_commands` holds exactly
   two runnable commands, one per order.
 - `failures[]`: `{ "worktree_root", "reason", "diagnostic" }`. `reason` is
-  `operation_in_progress`, `no_merge_base`, `git_failure`, `configuration`,
-  `unavailable`, or `record_too_large`. One candidate's failure does not stop
-  the others.
+  `operation_in_progress`, `no_merge_base`, `git_failure`,
+  `unavailable`, `record_too_large`, or `reservation_limit_reached`.
+  Enrollment continues after each failure.
+
+If the limit blocks any worktree, `init` returns status `reservation_limit_reached` and exit code 1.
+The report includes each blocked worktree and each successful enrollment.
 
 ## Journal compaction report
 
@@ -702,7 +730,7 @@ tagged by `status`:
   records the compacted journal holds. Byte counts include each record's newline.
 
 A refused compaction returns status `ledger_unreadable` and exit code `4`, with
-a `message` that names the cause and ends `the journal is unchanged`. Lock
+a `message` that names the cause and ends with `The journal is unchanged.`. Lock
 contention and I/O failures report as they do for any other `init` request.
 
 ## Coordination identity rejections
@@ -731,61 +759,34 @@ The rejection object is one of these tagged alternatives:
   `reservation_id`, `holding_worktree_id`, `issuing_worktree_id`,
   `holding_root`, `issuing_root`, and `recovery_actions`.
 
-`recovery_actions` is always a non-empty array. Every action contains a
-non-empty `argv` array holding the complete executable and arguments, plus a
-canonical absolute `cwd`. Every published `argv` is directly executable without
-argument substitution. An action whose complete command cannot be represented
-as text is omitted instead of being published in a degraded form. The action
-alternatives are:
+`recovery_actions` is an array of executable actions.
+Each action contains a non-empty `argv` and a canonical absolute `cwd`.
+Run the action in its `cwd`.
 
-- `clear_session_mapping`, whose command is
-  `["cargo-berth", "identity", "clear-session", "--json"]`;
-- `reconcile_and_sweep_marker`, whose command is
-  `["cargo-berth", "board", "--json"]`;
-- `rerun_from_holding_worktree`, whose command is the original process argv and
-  whose `cwd` is `holding_root`;
-- `release_incumbent_reservation`, whose command is
-  `["cargo-berth", "release", "<incumbent-reservation-id>", "--json"]` and whose
-  `cwd` is the occupied worktree;
-- `claim_separately_here`, whose command is
-  `["cargo-berth", "identity", "clear-session", "--json"]` and whose `cwd` is
-  `issuing_root`. After it succeeds, the caller starts a separate harness
-  session, claims work in that checkout, and reruns the rejected command.
-- `claim_under_phase_identity`, whose command is `["env",
-  "CARGO_BERTH_SESSION_ID=<session>.phase-<label>"]` followed by the edit
-  hook's check argv, and whose `cwd` is `issuing_root`. It claims the edited
-  path under that phase identity of the session.
+- `clear_session_mapping` runs `cargo-berth identity clear-session --json` in the session that selected the finished or abandoned work.
+- `reconcile_and_sweep_marker` runs `cargo-berth board --json` before work starts in the checkout.
+- `release_incumbent_reservation` runs `cargo-berth release <incumbent-reservation-id> --json` in the occupied worktree. If the incumbent still works there, start work in a separate checkout.
+- `rerun_from_holding_worktree` runs the rejected command in the session's holding worktree when the caller intends to continue the mapped work.
 
-A stale session mapping has only `clear_session_mapping`; a stale marker has
-only `reconcile_and_sweep_marker`; a worktree held by another run has only
-`release_incumbent_reservation`, which checkpoints the incumbent out of `Active`
-and so ends the occupancy the refusal names, and when the incumbent is still
-working the remedy is a separate checkout, which the message states and no argv
-performs; and a worktree mismatch has both `rerun_from_holding_worktree` and
-`claim_separately_here`, in that order. A
-consumer executes the supplied argv in the supplied cwd without adding flags or
-paths. A managed reference-transaction hook cannot replay Git's stdin-backed
-private command. Its mismatch response therefore supplies only
-`clear_session_mapping`; after the repair succeeds, the user retries the
-original Git command. If the original process argv contains an argument that is
-not text, `rerun_from_holding_worktree` is omitted and the mismatch response
-supplies only the always-runnable `claim_separately_here` action.
+Only a `session_worktree_mismatch` can have an empty `recovery_actions` array.
+A mismatch can publish only `rerun_from_holding_worktree`.
+A Git hook mismatch has an empty array.
+A command that explicitly names a reservation in a different checkout also has an empty array.
+In both cases, the message names the session's work folder and the step's work folder.
+Run the step from the session that has that work.
+For unit work, dispatch the step to the worker of that phase.
+If a command argument contains non-text bytes, the array omits the rerun action.
+The mismatch message names the mapped reservation, both checkouts, and the session keys that select the mapped reservation.
 
-An edit hook's mismatch response has only `claim_under_phase_identity`
-actions. The edited path is in the issuing worktree, so a rerun in the holding
-worktree checks another file, and clearing the session mapping strands the
-session's other phase. When the session's mapped reservation is not active in
-the issuing worktree (active in another worktree, released or absent), the edit
-hook first looks for the phase identities `<session>.phase-<label>` of the same
-session that map to a reservation active in the issuing worktree. With exactly
-one, or with exactly one whose reservation scope holds every edited path, the
-edit runs under that identity and records against its reservation. With
-several and none or several holding the paths, the response has one
-`claim_under_phase_identity` action for each of them, in session order. With
-none, the response has one action, under
-`<session>.phase-<issuing-worktree-id>`. When that recovery check finds the
-paths already held by a reservation of its run in the issuing worktree, it maps
-the identity to that reservation, so the next edit adopts it.
+The work-start command uses the unit run directory and work ID.
+Cargo-berth fills in the checkout when it knows it.
+
+```sh
+~/.claude/scripts/lib/py ~/.claude/scripts/direct/phase_reservation.py claim --session-dir <unit run directory> --phase <work id> --repo <folder>
+```
+
+For phase work, the caller supplies the stored work name with
+`CARGO_BERTH_SESSION_ID`.
 
 `cargo-berth identity clear-session --json` returns `verb = "identity"` and
 `payload.kind = "identity"`. A removed or already-absent mapping returns
@@ -793,49 +794,13 @@ the identity to that reservation, so the next edit adopts it.
 `payload.data.status = "session_mapping_removed"` or
 `"session_mapping_already_absent"`. The command selects the current harness
 session from `CARGO_BERTH_SESSION_ID`, or from `CLAUDE_CODE_SESSION_ID` when the
-first is unset; a set but unusable `CARGO_BERTH_SESSION_ID` selects none. When
-no usable session is selected, the repair did not run: the response has
+first is unset. An unusable `CARGO_BERTH_SESSION_ID` selects no session.
+With no usable session, the response tells the caller to clear the mapping from the session that selected the work.
+It has
 `status = "session_mapping_unavailable"`, `exit_code = 5`, and
 `payload.data.status = "current_session_unavailable"`. A removal appends
 `clear_session_selection` for the selected session. The reservation and its
 ownership stay the same.
-
-## Rebind a phase session
-
-Run the rebind from the target checkout as the phase director's harness session.
-Hold the phase lock while you run the command.
-If the director claimed the source under its bare session, first record the
-assignment from the source checkout when the phase accepts the acquisition.
-`identity delegate-phase --source ID --phase-record PATH --json` records the
-assignment. It reports `phase_delegation_recorded` with
-`payload.data.status = "delegated"` and `payload.data.delegation`.
-
-```sh
-cargo-berth identity rebind --operation-id "$operation" --source "$source" \
-  --target "$target" --phase-record "$phase_record" --json
-cargo-berth identity rebind-receipt --operation-id "$operation" --json
-```
-
-The operation ID is a UUID. The phase record is the absolute path to
-`delegated_phase_reservation_state.json`. Its directory contains `phase_baseline`
-and `files`. A path that ends with `/` requires a tree scope.
-
-Both commands return `verb = "identity"` and `payload.kind = "identity"`.
-
-| Envelope status | Payload status | Exit code | Meaning |
-| --- | --- | --- | --- |
-| `session_rebind_uncommitted` | `uncommitted` | 0 | The journal has no receipt for the ID. |
-| `session_rebind_committed` | `committed` | 0 | The immutable receipt exists and its binding is current. |
-| `session_rebind_superseded` | `superseded` | 5 | The immutable receipt exists and its binding has ended or changed. |
-
-The two receipt states include `payload.data.receipt`. It contains
-`operation_id`, `caller`, `session_id`, `phase_record`, `source`, `target`,
-`run`, `worktree_id`, `checkout`, `baseline`, and `scopes`.
-Reusing an operation ID with different arguments returns `invalid_input`.
-The receipt query confirms journal durability and checks the current target.
-A retry of the move also publishes the session index.
-A failed publication can leave a durable receipt. Query the operation ID
-before you apply any admission checks for a new move.
 
 ## Ambiguous first-touch reservation selection
 
@@ -864,20 +829,12 @@ that same list, while `blocked_by` is empty because the candidates are not
 foreign conflicts. This outcome appends or widens no reservation and publishes
 no harness-session mapping.
 
-The response names
-`cargo-berth check --reservation <reservation-id> <path>...` as the recovery
-command. The pre-tool-use edit hook keeps its mapping-or-single-reservation
-selection and can also return this ambiguity under a usable, unmapped session.
-When `CARGO_BERTH_SESSION_ID` named the refusing invocation's harness
-session, the command is prefixed with `CARGO_BERTH_SESSION_ID=<session>`, quoted
-for `sh`, so it runs verbatim from a plain shell that names none. When Claude
-Code named the session, through a `cargo-berth hook` payload's `session_id` or
-through `CLAUDE_CODE_SESSION_ID`, the command is printed without the prefix:
-Claude Code runs each Bash command of that session with `CLAUDE_CODE_SESSION_ID`
-set to the same id, so the plain command already binds it. An invocation with
-no harness session also prints it without the prefix. The user chooses an id
-from `candidate_reservation_ids`; the named reservation must already be active
-for the acting coordination run and worktree. A valid explicit selection
+The response gives the work-start command for the repository folder.
+The user can select a candidate for the edit with `cargo-berth check --reservation <reservation-id> --path <path>`.
+The pre-tool-use hook can also report this ambiguity under a usable, unmapped session.
+It lists a check command for each candidate and fills in the edit scope.
+Choose an ID from `candidate_reservation_ids`.
+The reservation must already be active for the acting coordination run and worktree. A valid explicit selection
 publishes the harness-session mapping onto that reservation, so the next
 ordinary `check` under that session selects it without returning this ambiguity.
 A usable session id with no mapping instead opens a new reservation in the
@@ -987,12 +944,18 @@ code `5`.
 
 ## Ordering cycle refusal
 
-A `claim`, including one that widens a reservation, or a `sequence` whose new
-ordering edges would close a cycle with the live edges returns
-`status = "ordering_cycle"` and exit code `2`, and appends nothing. One claim checks all its new edges together. The
-`message` names the cycle in order as reservation ids joined by ` -> `. A
-`claim` carries `payload.kind = "no_facts"`; a `sequence` keeps its rejected
-sequence payload.
+A `claim` or `sequence` that would close a cycle returns `ordering_cycle` and
+exit code `2`. The command appends nothing. A claim checks all new edges
+together, including edges that widen a reservation.
+
+During command validation, `message` lists the reservation IDs in cycle order
+with ` -> ` between them. A `claim` returns `payload.kind = "no_facts"`.
+A `sequence` keeps its rejected sequence payload.
+
+If transaction validation detects the proposed cycle, it returns the same
+status and exit code with `payload.kind = "no_facts"`. The message reads
+``proposed ordering edge X -> Y creates a cycle. Run `cargo-berth board --json` to inspect the reservations and their order.``. A cycle already in the
+journal causes a replay failure with `ledger_unreadable` and exit code `4`.
 
 `cargo-berth init --repair-ordering-cycle --json` returns `verb = "init"`,
 `status = "clear"`, exit code `0`, and `payload.kind = "no_facts"`. It appends
@@ -1002,15 +965,89 @@ declared it. On an acyclic ledger the message says the journal is unchanged.
 When the graph still has a cycle with that edge retired, the command appends
 nothing and reports the ledger error.
 
+## PostToolUse answers
+
+The hook returns `hookSpecificOutput.berth` for each completed foreground Bash call that it checks.
+If it needs a lock that another process holds, it exits with code 0 and prints nothing. If the last store of the saved state failed, it states that. After its first journal record, it waits at most 20 seconds for the lock. Then it states what drift recorded, and that the check did not finish. These statements have `stop: false`. The next Bash call checks again.
+`stop: true` means that this check found a cause for a stop and that the answer has a new line. The hook does not repeat a line that the reader already received.
+Three stops are different: `payload_unreadable`, `folder_unavailable` and `incursion_unverified`. The hook gives each of them with the same line on each call, so a caller must expect repeated stops.
+The hook also repeats two notices: a check that did not finish, and a failed store of the saved state.
+**`stop: false` does not clear an earlier stop.**
+
+`stop_causes` gives each cause of the stop one time. The field is present only with `stop: true`.
+A front end reads the cause from this field and not from the text. One text line can have more than one cause.
+
+| Value | Cause | Text line |
+| --- | --- | --- |
+| `incursion` | The command wrote a path that another holder protects. | `INCURSION`, `POST-WRITE INCURSION` |
+| `scope_overlap` | A reservation could not widen, because another run holds the path. | `COLLISION` |
+| `attribution_required` | More than one reservation can own the changed paths. | `DRIFT ATTRIBUTION REQUIRED` |
+| `scope_acquisition_refused` | A second run cannot take or widen a reservation in this worktree. | `SCOPE ACQUISITION REFUSED`, or the refusal inside a different line |
+| `incursion_unverified` | The hook could not confirm that a recorded incursion is still open. | the notice of an incursion that has no check |
+| `history_unreadable` | The reservation history is not valid. | the recovery text of the history |
+| `payload_unreadable` | The hook could not use its input: it is not valid JSON, it names no tool or a different tool, it has no usable `session_id`, or its `cwd` is not text. | the notice of the input |
+| `folder_unavailable` | The hook could not enter the folder of the command. | the notice of the folder |
+
+An alert, a widening or a different notice is no cause.
+If the check finds a cause again and the answer has a new line, the answer has `stop: true` and names each cause.
+The check finds an incursion again only when its file changes again or the check compares the complete phase.
+A stop from an incursion deletes the saved fingerprint, so the next check compares the complete phase.
+The check can then find an incursion that came through a commit again, without a file change.
+The line of a cause is then absent if the reader already received it.
+An answer with `incursion_unverified` shows each new line of the other results and then the notice of that cause. It does not show the incursion. The field names each cause, also when the reader already received its line.
+`incursion_unverified` occurs only in one of these conditions:
+
+- The hook cannot find the folder of the command.
+- The second reconciliation fails. For example, the wait for the mutation lock ends, the journal is not valid or a Git read fails.
+- The repository has no configuration.
+- The drift answer is not a checked report.
+- The reservations do not contain the incident.
+
+A board that cannot be read is not a cause. The hook does not read the board. If a busy lock stops the second reconciliation, the answer has no `incursion_unverified`, and the next Bash call states the incursion.
+
+If the answer has no new line, it has `stop: false` and no `stop_causes`.
+
+`foreign_held_files` lists dirty files that another unit protects.
+A complete check reads the protection after reconciliation in this call.
+An unchanged call with a quiet note does no reconciliation. It gives the list of an earlier check that is at most five minutes old.
+The hook excludes the caller’s journal claims in every worktree, including plan-shrink claims and claims that still protect work after a checkpoint.
+It uses the session key on each claim even without a session index or run marker.
+Enrollment and cover claims do not belong to the caller.
+A claim that records only `CARGO_BERTH_RUN` has no session key.
+The hook lists its protected dirty files as foreign in another worktree.
+A stop can accompany an empty list.
+For example, a session writes a file in one worktree that its own claim protects in another worktree.
+Drift tells the caller to stop. The list excludes that session’s claim.
+A shared path stays in the list if another unit also protects it.
+The list has no length limit. Each repository-relative path appears once in sorted order.
+An empty list means that the check found no such files. A configured repository with no ledger directory has an empty list.
+The hook omits the field when it cannot check protection. Examples include a missing configuration, an invalid UTF-8 path and a failed Git comparison.
+For dirty files, the hook omits the field if it cannot read a foreign holder’s folder or determine whether the folder exists.
+This applies even when the last known protection covers none of the dirty files.
+If the folder no longer exists, the hook uses the last known protection because the folder cannot contain uncommitted files.
+
 ## Drift outcomes
+
+When a session selects a reservation in another worktree, drift checks for an active local claim by the same session key.
+Without one, it checks for an active local claim by another key with the same unit part, for example the key of one phase.
+Exactly one such claim lets drift use that reservation without changing the session selection. Otherwise, the command returns `session_worktree_mismatch` with exit code 5.
+After a completed Bash call, this refusal reads the Git status of the current folder and fills `foreign_held_files`.
+Its message then ends with one line: `No active claim in <folder> covers these changed files: "a.rs", "b.rs".`
+The line names each changed file one time in sorted order. The message has no such line when active claims in that folder cover all changed files.
+A file that a claim of a different session in the same folder covers is not in the line. `foreign_held_files` lists it when that claim has a different coordination run.
+A `drift` command that a person runs does not read the status and has no such line.
+This substitution applies only to active session selections.
+It does not override `--reservation` or a run that `CARGO_BERTH_RUN` selects.
+A drift widening preserves an existing session selection, even for `drift --reservation`.
 
 A drift response carries `payload.kind = "drift"`. When the worktree's own git
 directory holds `index.lock`, drift compares nothing: the envelope has
 `status = "git_operation_in_progress"`, `exit_code = 0`, empty `reservations`
 and `blocked_by`, and `presentation` `not_provided`, and `payload.data` is
 `{ "not_checked": "git_operation_in_progress" }`. That response writes no
-journal record, fingerprint, or told-once record. The `PostToolUse` hook shows
-nothing for it, and the post-commit hook prints its message as a warning.
+journal record, fingerprint, or told-once record. The `PostToolUse` hook returns
+a quiet answer with `stop: false` and omits `foreign_held_files`.
+The post-commit hook prints its message as a warning.
 
 A checked drift response has the report below. Each
 `payload.data.results[]` entry uses `status = "unchanged"`, `changed`, or
@@ -1067,7 +1104,48 @@ accepts any reservation of the incident's run in its worktree.
 
 ## Release outcomes
 
-A successful `release` response carries `payload.kind = "release"`.
+Each `release` response states what is known about the reservation in
+`payload.reservation_state`. A refusal states it too. The exit code of the
+process is equal to `exit_code`. A command line that the parser refuses gives
+exit code 5 and no JSON.
+
+| `reservation_state` | Meaning | `exit_code` |
+|---|---|---|
+| `ended_now` | This release ended the reservation. | 0 |
+| `already_ended` | The reservation ended before this release. | 0, 2 when the integration evidence is lost, or 5 for a second disposition |
+| `open` without `cause` | The reservation is still open. | 8, or 5 when the release was refused |
+| `open` with `cause` | Berth cannot judge the open reservation. | 9 |
+| `not_found` | No reservation has this ID. | 5 |
+| `unknown` | The command failed and does not know the state. | 4, 5 or 6 |
+
+With `unknown` and exit code 4, the ledger can already have the release. The
+write of the projection can fail after the journal has the record. Run
+`cargo-berth board --reservation <id> --json` to read the state. A second
+`release` is not a read. It can save a checkpoint of an open reservation.
+
+[Journal compaction](worktree-coordination.md#journal-compaction) removes the
+records of a finished reservation after 24 hours when no retained record needs
+them. A `release` of that ID then returns `not_found` and exit code 5.
+
+A response can publish `cargo-berth release <id> --json` as a recovery action.
+That action returns exit code 8 when it works and the reservation stays open.
+
+`payload.cause` is present only with exit code 9. Its `kind` has one of these
+values:
+
+- `holder_unavailable`: Berth cannot read the holder worktree. It carries
+  `holder_path`.
+- `target_uncovered`: the integration target has no fresh cover. It carries
+  `target`.
+- `object_missing`: Git confirmed that a required object is absent. It carries
+  `object_id`.
+- `git_inconclusive`: Git gave no conclusive answer. It carries `detail`.
+
+A checkpoint that cannot list its pending paths has exit code 8. Its status
+ends with `_pending_paths_unavailable`, and `pending_paths` is absent. An absent
+list is not an empty list.
+
+A completed `release` response carries `payload.kind = "release"`.
 `payload.data` carries `reservation_id` and one of these status values.
 
 - `checkpointed`: an active reservation recorded its checkpoint. It carries
@@ -1075,20 +1153,23 @@ A successful `release` response carries `payload.kind = "release"`.
   `pending_paths`, the paths in the reservation's freshly observed merge
   extent (`[]` when that extent is empty).
 - `checkpointed_pending_paths_unavailable`: the same checkpoint when the
-  extent was not freshly observed. It has no `pending_paths` member.
+  extent has no current observation. The message gives the holder worktree path and the cause. The payload omits `pending_paths`.
 - `outstanding`: the reservation's own merge extent still holds work. It
   carries `pending_paths` and `marker`.
 - `resnapshotted`: the holder's HEAD moved past the protected tip, so the
   checkpoint moved to it. It carries `protected_tip`, `trunk_oid`, `marker`,
   and `pending_paths` (`[]` when the observed extent is empty).
 - `resnapshotted_pending_paths_unavailable`: the same resnapshot when the
-  extent was not freshly observed. It has no `pending_paths` member.
+  extent has no current observation. The message gives the holder worktree path and the cause. The payload omits `pending_paths`.
 - `target_uncovered`: integration is proved but the present non-trunk target
   has no fresh cover. It carries `target`.
 - `evidence_revalidated`: the evidence changed without settling and no
   pending paths are known. It carries `evidence` and `marker`.
 - `already_settled`: the reservation already carried its disposition. It
-  carries `disposition` and `evidence`.
+  carries `disposition` and `evidence`. `evidence` is absent when Git cannot
+  verify the disposition: `kept_on_branch`, `abandoned`, `retired_orphan` and
+  `unchanged_scopes`. The envelope status is then `released`, and the exit code
+  is 0.
 - `released`: a disposition was appended, or the leading reconcile settled
   the reservation. It carries `disposition`, `marker`, and
   `session_mapping_publication`.
@@ -1096,6 +1177,19 @@ A successful `release` response carries `payload.kind = "release"`.
 The first six have envelope `status = "outstanding"`. `evidence_revalidated`
 and `already_settled` take the envelope status from `evidence` (`integrated`,
 `outstanding` for `not_integrated`, `trunk_rewritten`, or `object_unknown`).
+For `already_settled` and `evidence_revalidated`, a prior
+`integrated` or `rewritten_integration`
+disposition with current `trunk_rewritten` or `not_integrated` evidence
+returns exit 2. The message names the recorded target and the missing commit.
+Restore the commit to the target. Run `cargo-berth release <id>` again.
+Current `integrated` evidence still returns exit 0.
+
+For a reservation that ended, `object_unknown` returns exit 0. For an open
+reservation, it returns exit 9 with `cause`. The `message` names the
+unavailable holder worktree or describes the failed check. Only a confirmed
+missing object ID warrants “Restore the missing Git objects.”
+The payload and journal keep the same fields.
+
 `released` has `integrated` for an `integrated` or `rewritten_integration`
 disposition and `released` otherwise.
 
@@ -1121,12 +1215,52 @@ contain both types of entry.
 - A path entry has `path`, `commit`, `check`, and `command`. The check is
   `ordinary_commit`, `merge_conflict`, `merge_resolution`, `merge_attribution`,
   `merge_first_parent`, `later_claim_suffix`, or `protected_by_other_work`.
+  The `merge_conflict` check also covers unowned paths that conflict in the
+  inherited replay.
   For `protected_by_other_work`, `reservation_id` names the protecting
-  reservation and the command releases it with `--keep-work`. Other path
-  entries give a command to request scope. Several entries can name the same
-  path.
+  reservation. For a renewed claim in the same phase group, `command`
+  gives the release command with `--keep-work`. When the checkpoint needs
+  separate work, `command` gives `git show --stat <commit>`. This command
+  leaves both reservations unchanged. The message gives the recovery steps.
+  When only older open claims of the same checkout protect the paths and no
+  steps can separate one shared commit, `command` gives
+  `cargo-berth release <id>` for the refused reservation. The message names
+  each older claim, path and commit one time. The release passes when the
+  target contains the commits. Run `command` only after that. An earlier run
+  gets the same refusal.
+  Other path entries give a command to request scope. Several entries can
+  name the same path.
 - A `foreign_work` entry has `check = "foreign_work"`, `reservation_id` for the
   blocking reservation, and `commit` for the shared unlanded commit.
+
+Release runs the scope proof before it checks for shared work. The ownership
+refusal includes the path findings from the proof and any shared work. If the
+scope proof returns unavailable evidence, sharing an unlanded commit with an
+open reservation still causes an ownership refusal. This case requires a shared
+commit that the releasing reservation's target does not reach.
+
+If cargo-berth cannot verify a holder’s identity, the first checkpoint checks the holder’s reserved paths unless Git proves a replacement.
+An overlap or a failed path check gives a holder HEAD refusal.
+The `message` names the holder’s reservation and the worktree.
+It gives the first overlapping path and commit or the path check error.
+The message ends with `cargo-berth release <id>` for the retry.
+This refusal adds no `checkpoint_ownership` findings.
+
+When no finding names an open owner, the steps use the branch that judges
+the checkpoint. This branch can be the repository trunk if the target is missing.
+For a single ordinary commit above the checkpoint start, active claims with
+the same start can split the work by path in claim order.
+Otherwise the steps use `git cherry-pick -x` on a new branch if the phase
+group permits the replay. For other ranges, the steps call for a review.
+
+An open owner that also protects a path gets a read-only
+`git show --stat <commit>` command for that path.
+For an open reservation, the message gives its ID and tip. It gives the unit if
+the claim records one. The tip can be later than the shared commit. The message
+tells the user to create a new branch from the branch that judges the checkpoint.
+If the target is missing, this branch is the repository trunk.
+The user takes only their own commits to the new branch.
+The message also gives the command to abandon the old claim.
 
 ## The journal record
 
@@ -1243,8 +1377,8 @@ The operation union is:
 | `relocate_worktree` | `reservation_id`, `worktree_id`, `previous_root`, `current_root` |
 | `select_session_reservation` | `session_id`, `reservation_id` |
 | `clear_session_selection` | `session_id` |
-| `rebind_session_reservation` | `receipt` |
-| `delegate_phase_reservation` | `delegation` |
+| `rebind_session_reservation` (legacy) | `receipt` |
+| `delegate_phase_reservation` (legacy) | `delegation` |
 
 These operation fields use the following tagged values:
 
@@ -1297,11 +1431,11 @@ These operation fields use the following tagged values:
   replay does not hold makes the journal unreadable. The earlier reservation
   stays live; only its edge to that holder retires. `enrollment` binds every counterpart observed when `init`
   enrolled the claim and holds integration for each pair until `sequence`
-  orders it. `scope_revision` is required on every entry, but only
-  `existing_answers_cover_every_overlap` compares it when deciding edit
-  coverage; `enrollment`, `sequence`, `sequence_per_holder`, `defer`, and
-  `override` cover their `scopes` whatever the counterpart's revision has
-  become.
+  orders it. `scope_revision` is required on every entry. `enrollment`,
+  `sequence`, `sequence_per_holder`, `defer`, and `override` cover their
+  `scopes` whatever the counterpart's revision has become. A widen or claim
+  with `existing_answers_cover_every_overlap` records which earlier answers
+  covered it, and permits no edit and no claim.
 - `retire_cyclic_ordering_edge` `edge` is `{ "edge_id": <uuid-v7>,
   "declaration_event_id": <uuid-v7>, "predecessor": <uuid-v7>, "successor":
   <uuid-v7> }`: the one live edge that `init --repair-ordering-cycle` retired,

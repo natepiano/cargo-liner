@@ -15,6 +15,7 @@ use gix::open::Options;
 use super::child;
 use super::child::ChildProcess;
 use super::command;
+use super::constants::GIT_BINARY;
 
 static INSTALLATION_CONFIGURATION: OnceLock<GitInstallationConfiguration> = OnceLock::new();
 
@@ -38,9 +39,9 @@ pub(super) fn open_options() -> io::Result<Options> {
             let configuration = discover()?;
             let _ = INSTALLATION_CONFIGURATION.set(configuration);
         }
-        let configuration = INSTALLATION_CONFIGURATION
-            .get()
-            .ok_or_else(|| io::Error::other("installation configuration was not discovered"))?;
+        let configuration = INSTALLATION_CONFIGURATION.get().ok_or_else(|| {
+            io::Error::other("Cannot read the installation configuration from git config at /")
+        })?;
         let mut permissions = gix::open::Permissions::default();
         let mut options = gix::open::Options::default().strict_config(true);
         if let GitInstallationConfiguration::File { path, scope } = configuration {
@@ -53,6 +54,12 @@ pub(super) fn open_options() -> io::Result<Options> {
             options = options.git_installation_config_path(path);
         }
         Ok(options.permissions(permissions))
+    })
+    .map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("Cannot acquire the spawn lock for git config at /: {error}"),
+        )
     })?
 }
 
@@ -100,7 +107,7 @@ fn discover() -> io::Result<GitInstallationConfiguration> {
 }
 
 fn probe(show_scope: bool) -> io::Result<Output> {
-    let mut command = Command::new("git");
+    let mut command = Command::new(GIT_BINARY);
     command.args(["config", "-lz", "--show-origin", "--no-includes"]);
     if show_scope {
         command.arg("--show-scope");
@@ -112,12 +119,15 @@ fn probe(show_scope: bool) -> io::Result<Output> {
         "GIT_OBJECT_DIRECTORY",
         "GIT_ALTERNATE_OBJECT_DIRECTORIES",
         "GIT_COMMON_DIR",
-        "GIT_CONFIG_SYSTEM",
         "GIT_CONFIG_NOSYSTEM",
         "GIT_CONFIG_COUNT",
         "GIT_CONFIG_PARAMETERS",
     ] {
         command.env_remove(variable);
+    }
+    // An empty system config needs no machine file during discovery.
+    if std::env::var_os("GIT_CONFIG_SYSTEM").as_deref() != Some(std::ffi::OsStr::new("/dev/null")) {
+        command.env_remove("GIT_CONFIG_SYSTEM");
     }
     command
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -127,5 +137,41 @@ fn probe(show_scope: bool) -> io::Result<Output> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     // open_options owns the spawn lock, including this dependency-replacement probe.
-    ChildProcess::spawn(&mut command)?.output(Vec::new(), child::GIT_COMMAND_DEADLINE, |_| {})
+    run_probe(&mut command)
+}
+
+fn run_probe(command: &mut Command) -> io::Result<Output> {
+    ChildProcess::spawn(command)
+        .and_then(|process| process.output(Vec::new(), child::GIT_COMMAND_DEADLINE, |_| {}))
+        .map_err(|error| command::command_error(command, error))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Error;
+    use std::process::Command;
+
+    #[test]
+    fn non_executable_git_names_the_configuration_probe() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let directory = tempfile::tempdir()?;
+        std::fs::write(directory.path().join("git"), b"")?;
+        let mut command = Command::new("git");
+        command
+            .env("PATH", directory.path())
+            .current_dir("/")
+            .args(["config", "-lz"]);
+        let error = super::command::with_spawn_lock(|| super::run_probe(&mut command))?
+            .err()
+            .ok_or("expected permission denial")?;
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Cannot run git config at /: {}",
+                Error::from_raw_os_error(libc::EACCES)
+            )
+        );
+        Ok(())
+    }
 }

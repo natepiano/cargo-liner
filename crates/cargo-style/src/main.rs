@@ -10,6 +10,7 @@ mod applied_tickets;
 mod binding;
 mod blob_reader;
 mod cache_constants;
+mod child_wait;
 mod commit_ancestry;
 mod constants;
 mod coverage;
@@ -28,6 +29,7 @@ mod git_objects;
 mod history_reader;
 mod home_path;
 mod ledger_read;
+mod machine_config;
 mod module_scan;
 mod module_sites;
 mod name_sites;
@@ -37,6 +39,7 @@ mod outside_bindings;
 mod outside_mapping;
 mod outside_reads;
 mod outside_rename;
+mod proposal_withdrawal;
 mod queue;
 mod relocation_ledger;
 mod rename_admission;
@@ -54,6 +57,12 @@ mod sqlite_read;
 mod stage_times;
 mod stage_times_constants;
 mod state_directory;
+#[cfg(test)]
+mod test_process;
+#[cfg(test)]
+mod test_process_tests;
+mod ticket;
+mod ticket_work;
 mod tip_reads;
 mod tip_view;
 mod tokenizer;
@@ -85,8 +94,11 @@ enum ReaderCommand {
     Facts,
     Finding(IntoIter<OsString>),
     Next(IntoIter<OsString>),
+    ProposalWithdrawal(IntoIter<OsString>),
     Queue(IntoIter<OsString>),
     Sites(IntoIter<OsString>),
+    Ticket(IntoIter<OsString>),
+    TicketWork(IntoIter<OsString>),
     Version,
 }
 
@@ -108,8 +120,15 @@ impl From<Vec<OsString>> for ReaderCommand {
                 Self::Finding(arguments)
             },
             Some(argument) if argument == OsStr::new(next::SUBCOMMAND) => Self::Next(arguments),
+            Some(argument) if argument == OsStr::new(proposal_withdrawal::SUBCOMMAND) => {
+                Self::ProposalWithdrawal(arguments)
+            },
             Some(argument) if argument == OsStr::new(queue::SUBCOMMAND) => Self::Queue(arguments),
             Some(argument) if argument == OsStr::new(SITES_SUBCOMMAND) => Self::Sites(arguments),
+            Some(argument) if argument == OsStr::new(ticket::SUBCOMMAND) => Self::Ticket(arguments),
+            Some(argument) if argument == OsStr::new(ticket_work::SUBCOMMAND) => {
+                Self::TicketWork(arguments)
+            },
             _ => Self::Facts,
         }
     }
@@ -123,7 +142,10 @@ fn main() -> ExitCode {
     match ReaderCommand::from(std::env::args_os().skip(1).collect::<Vec<_>>()) {
         ReaderCommand::Coverage(arguments) => return coverage::run(arguments),
         ReaderCommand::Next(arguments) => return stage_times::record(|| next::run(arguments)),
+        ReaderCommand::ProposalWithdrawal(arguments) => return proposal_withdrawal::run(arguments),
         ReaderCommand::Queue(arguments) => return queue::run(arguments),
+        ReaderCommand::Ticket(arguments) => return ticket::run(arguments),
+        ReaderCommand::TicketWork(arguments) => return ticket_work::run(arguments),
         ReaderCommand::Version => {
             println!(
                 "cargo-style {} protocol {PROTOCOL_VERSION}",

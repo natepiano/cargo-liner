@@ -8,6 +8,22 @@ use crate::tiles::constants::MIN_TILE_HEIGHT;
 use crate::tiles::draw::tests::*;
 use crate::tiles::draw::*;
 
+struct SourceCutCells {
+    cells:  StubCells,
+    extent: CellContentExtent,
+}
+
+impl TileCells<u32> for SourceCutCells {
+    fn summary_title(&self) -> &str { self.cells.summary_title() }
+    fn demands(&self, widths: &[(TileContent<u32>, u16)]) -> TileDemands<u32> {
+        self.cells.demands(widths)
+    }
+    fn draw(&self, buffer: &mut Buffer, content: &TileContent<u32>, inner: Rect, ground: Color) {
+        self.cells.draw(buffer, content, inner, ground);
+    }
+    fn content_extent(&self, _: &TileContent<u32>) -> CellContentExtent { self.extent }
+}
+
 #[test]
 #[expect(clippy::expect_used, reason = "test row fixtures must be valid")]
 fn selected_rows_readout_checks_bounds_and_preserves_count_text() {
@@ -436,4 +452,38 @@ impl TileCells<u32> for WrappedSelectedRows {
         RowsReadout::selected(NonZeroUsize::MIN, 1).expect("one selectable account")
     }
     fn draw(&self, _: &mut Buffer, _: &TileContent<u32>, _: Rect, _: Color) {}
+}
+
+#[test]
+fn a_cell_cut_at_its_source_never_reads_whole() {
+    let area = Rect::new(0, 0, 80, 20);
+    for (extent, ink) in [
+        (CellContentExtent::Measured, success_color()),
+        (CellContentExtent::CutAtSource, error_color()),
+    ] {
+        let cells = SourceCutCells {
+            cells: StubCells::new([]),
+            extent,
+        };
+        let mut grid = TileGrid::new();
+        let mut buffer = Buffer::empty(area);
+        draw_tile_grid(
+            &mut buffer,
+            &mut grid,
+            area,
+            TileGrowth::default(),
+            TileGridContents::Shown,
+            &cells,
+            ColorMode::Colored,
+        );
+        let y = area.bottom() - 2;
+        let line: String = (0..area.width).map(|x| buffer[(x, y)].symbol()).collect();
+        let actual = line.find("content rows: 1").and_then(|byte| {
+            let byte = byte + "content rows: ".len();
+            u16::try_from(line[..byte].chars().count())
+                .ok()
+                .map(|x| buffer[(x, y)].fg)
+        });
+        assert_eq!(actual, Some(ink));
+    }
 }

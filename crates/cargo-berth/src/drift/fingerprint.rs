@@ -35,6 +35,20 @@ impl WorkingTreeFingerprint {
             .collect()
     }
 
+    /// Whether each of `files` has the same state in both fingerprints.
+    pub(crate) fn agrees_on(&self, other: &Self, files: &[ReservationScopePath]) -> bool {
+        let files = files.iter().collect::<HashSet<_>>();
+        let select = |paths: &[ReservationScopePath]| {
+            paths
+                .iter()
+                .filter(|path| files.contains(path))
+                .cloned()
+                .collect::<HashSet<_>>()
+        };
+        select(&self.tracked_paths) == select(&other.tracked_paths)
+            && select(&self.untracked_paths) == select(&other.untracked_paths)
+    }
+
     pub(super) fn normalized(mut self) -> Self {
         ordering::normalize_paths(&mut self.tracked_paths);
         ordering::normalize_paths(&mut self.untracked_paths);
@@ -66,7 +80,7 @@ pub(super) fn publish_fingerprint(path: &Path, working_tree_fingerprint: &Workin
 /// A refused acquisition must be compared in full again, even if its path sets stay empty.
 pub(super) fn invalidate_fingerprint(path: &Path) { std::mem::drop(fs::remove_file(path)); }
 
-pub(super) fn fingerprint_cache_path(
+pub(crate) fn fingerprint_cache_path(
     common_git_directory: &Path,
     worktree_id: WorktreeId,
 ) -> PathBuf {

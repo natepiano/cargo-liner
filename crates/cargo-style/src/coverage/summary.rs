@@ -17,6 +17,8 @@ use crate::ledger_read::LedgerRevision;
 use crate::outside_reads;
 use crate::sites;
 use crate::sites::SummaryKey;
+use crate::stage_times::Miss;
+use crate::stage_times::Reuse;
 
 /// The request shape that one stored summary answers. Each shape keeps one row, so two
 /// ledgers of one repository replace each other's rows; the ledger revision keeps each row
@@ -114,7 +116,10 @@ impl CellSummary {
     ) -> Result<Option<Vec<u8>>, CoverageError> {
         Ok(match self {
             Self::Keyed { request, key } => source.cached_cells(request, key)?,
-            Self::Unkeyed => None,
+            Self::Unkeyed => {
+                Reuse::Cells.miss(Miss::Unkeyed);
+                None
+            },
         })
     }
 

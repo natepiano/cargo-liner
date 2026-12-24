@@ -4,10 +4,10 @@ use std::collections::HashSet;
 
 use rusqlite::Connection;
 use rusqlite::OptionalExtension as _;
-use serde::Deserialize;
-use serde::Serialize;
 use serde_json::Error as JsonError;
 
+use super::paths;
+use super::paths::OpenTicketReservations;
 use crate::facts;
 use crate::finding_source::FindingSource;
 use crate::finding_source::FindingSourceFailure;
@@ -15,103 +15,27 @@ use crate::finding_source::NamingSearch;
 use crate::finding_source::SearchFiles;
 use crate::ledger_read;
 use crate::ledger_read::LedgerReadFailure;
-use crate::tip_view;
+
+#[path = "ledger_plan.rs"]
+mod ledger_plan;
+#[cfg(test)]
+use self::ledger_plan::PathAttributes;
+#[cfg(test)]
+use self::ledger_plan::ReservationBase;
+#[cfg(test)]
+use self::ledger_plan::ReservationRole;
+#[cfg(test)]
+use self::ledger_plan::ReservedMove;
+use self::ledger_plan::ReservedPath;
+pub(crate) use self::ledger_plan::TicketReservation;
+
+#[path = "reservation_plan.rs"]
+mod reservation_plan;
+pub(crate) use self::reservation_plan::ReservationRequest;
 
 #[cfg(test)]
 #[path = "reservations_tests.rs"]
 mod tests;
-
-/// The saved reservation with its paths, moves, names and roots in ledger order.
-#[derive(Deserialize, Serialize)]
-pub(crate) struct TicketReservation {
-    #[serde(default)]
-    base:       ReservationBase,
-    paths:      Vec<ReservedPath>,
-    #[serde(default)]
-    moves:      Vec<ReservedMove>,
-    #[serde(default)]
-    names:      Vec<String>,
-    #[serde(default)]
-    attributes: PathAttributes,
-    roots:      Vec<String>,
-}
-
-/// The commit used to plan the reservation, if recorded.
-#[derive(Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(from = "String")]
-enum ReservationBase {
-    Recorded(String),
-    #[default]
-    Unrecorded,
-}
-
-impl From<String> for ReservationBase {
-    fn from(commit: String) -> Self {
-        if commit.is_empty() {
-            Self::Unrecorded
-        } else {
-            Self::Recorded(commit)
-        }
-    }
-}
-
-impl Serialize for ReservationBase {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(match self {
-            Self::Recorded(commit) => commit,
-            Self::Unrecorded => "",
-        })
-    }
-}
-
-/// A path and its role in the reservation.
-#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
-struct ReservedPath(String, ReservationRole);
-
-/// The source and destination of a move in the reservation.
-#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
-struct ReservedMove(String, String);
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(from = "bool")]
-#[serde(into = "bool")]
-enum PathAttributes {
-    Scan,
-    #[default]
-    Skip,
-}
-
-impl From<bool> for PathAttributes {
-    fn from(scan: bool) -> Self { if scan { Self::Scan } else { Self::Skip } }
-}
-
-impl From<PathAttributes> for bool {
-    fn from(attributes: PathAttributes) -> Self { matches!(attributes, PathAttributes::Scan) }
-}
-
-#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-enum ReservationRole {
-    Source,
-    #[serde(rename = "existing destination")]
-    ExistingDestination,
-    #[serde(rename = "new destination")]
-    NewDestination,
-    #[serde(rename = "reference update")]
-    ReferenceUpdate,
-    #[serde(rename = "recorded need")]
-    RecordedNeed,
-    #[serde(rename = "widened path")]
-    WidenedPath,
-    #[serde(rename = "checkpoint edit")]
-    CheckpointEdit,
-}
-
-#[derive(Clone, Default)]
-pub(crate) struct OpenTicketReservations {
-    paths: HashSet<String>,
-    roots: HashSet<String>,
-}
 
 impl OpenTicketReservations {
     pub(crate) fn read(connection: &Connection, unit: &str) -> Result<Self, LedgerReadFailure> {
@@ -138,35 +62,6 @@ impl OpenTicketReservations {
             reservations.roots.extend(plan.roots);
         }
         Ok(reservations)
-    }
-
-    pub(crate) fn overlaps(&self, paths: &HashSet<String>, roots: &[&str]) -> HashSet<String> {
-        paths
-            .iter()
-            .filter(|path| self.contains(path.as_str()))
-            .cloned()
-            .chain(
-                self.paths
-                    .iter()
-                    .filter(|path| roots.iter().any(|root| tip_view::under(path, root)))
-                    .cloned(),
-            )
-            .chain(roots.iter().flat_map(|root| {
-                self.roots.iter().filter_map(move |saved| {
-                    if tip_view::under(saved, root) {
-                        Some(saved.clone())
-                    } else if tip_view::under(root, saved) {
-                        Some((*root).to_owned())
-                    } else {
-                        None
-                    }
-                })
-            }))
-            .collect()
-    }
-
-    pub(crate) fn contains(&self, path: &str) -> bool {
-        self.paths.contains(path) || covers_crate(path, &self.roots)
     }
 }
 
@@ -202,41 +97,13 @@ impl TicketReservation {
     )]
     pub(crate) fn encode(&self) -> Result<String, JsonError> { facts::spaced_python_json(self) }
 
-    pub(crate) fn reserved_paths(&self) -> HashSet<String> {
-        self.paths
-            .iter()
-            .map(|ReservedPath(path, _)| path.clone())
-            .collect()
-    }
-
-    pub(crate) fn into_open_reservations(self) -> OpenTicketReservations {
-        OpenTicketReservations {
-            paths: self
-                .paths
-                .into_iter()
-                .map(|ReservedPath(path, _)| path)
-                .collect(),
-            roots: self.roots.into_iter().collect(),
-        }
-    }
-
     pub(crate) fn crate_overlaps<'a>(
         &'a self,
         other: &'a Self,
         own_paths: &'a HashSet<String>,
         other_paths: &'a HashSet<String>,
     ) -> impl Iterator<Item = String> + 'a {
-        own_paths
-            .iter()
-            .chain(&self.roots)
-            .filter(move |path| covers_crate(path, &other.roots))
-            .chain(
-                other_paths
-                    .iter()
-                    .chain(&other.roots)
-                    .filter(move |path| covers_crate(path, &self.roots)),
-            )
-            .cloned()
+        crate_overlaps(own_paths, &self.roots, other_paths, &other.roots)
     }
 
     pub(crate) fn add_references<'a>(
@@ -245,13 +112,23 @@ impl TicketReservation {
         commits: impl IntoIterator<Item = &'a str>,
         paths: &mut HashSet<String>,
     ) -> Result<(), FindingSourceFailure> {
+        Self::extend_paths(source, commits, &self.names, self.attributes.into(), paths)
+    }
+
+    pub(crate) fn extend_paths<'a>(
+        source: &mut FindingSource<'_>,
+        commits: impl IntoIterator<Item = &'a str>,
+        reference_names: &[String],
+        scan_attributes: bool,
+        paths: &mut impl Extend<String>,
+    ) -> Result<(), FindingSourceFailure> {
         let names = NamingSearch::Footprint(SearchFiles::RustAndMarkdown);
         let attributes = NamingSearch::Footprint(SearchFiles::Rust);
         for commit in commits {
-            for name in &self.names {
+            for name in reference_names {
                 paths.extend(source.paths_naming(commit, name, names)?.iter().cloned());
             }
-            if matches!(self.attributes, PathAttributes::Scan) {
+            if scan_attributes {
                 paths.extend(
                     source
                         .paths_naming(commit, "path", attributes)?
@@ -264,6 +141,20 @@ impl TicketReservation {
     }
 }
 
-fn covers_crate<'a>(path: &str, roots: impl IntoIterator<Item = &'a String>) -> bool {
-    roots.into_iter().any(|root| tip_view::under(path, root))
+fn crate_overlaps<'a>(
+    own: &'a HashSet<String>,
+    roots: &'a [String],
+    other: &'a HashSet<String>,
+    other_roots: &'a [String],
+) -> impl Iterator<Item = String> + 'a {
+    own.iter()
+        .chain(roots)
+        .filter(move |path| paths::covers_crate(path, other_roots))
+        .chain(
+            other
+                .iter()
+                .chain(other_roots)
+                .filter(move |path| paths::covers_crate(path, roots)),
+        )
+        .cloned()
 }

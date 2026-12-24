@@ -9,7 +9,6 @@ use super::AbsolutePath;
 use super::Arc;
 use super::AtomicBool;
 use super::BackgroundMsg;
-use super::CARGO_TOML;
 use super::CachedLintStatus;
 use super::CargoPortConfig;
 use super::ChildSlot;
@@ -24,9 +23,11 @@ use super::Instant;
 use super::JoinHandle;
 use super::LINT_DEBOUNCE;
 use super::LatestLintRecord;
+use super::LintChildOwnership;
 use super::LintCommandConfig;
 use super::LintConfig;
 use super::LintEventKind;
+use super::LintPause;
 use super::LintRunStatus;
 use super::LintStatus;
 use super::LintTriggerEvent;
@@ -36,29 +37,34 @@ use super::Mutex;
 use super::Ordering;
 use super::Path;
 use super::PauseState;
+use super::ProjectPause;
 use super::RecvTimeoutError;
 use super::RegisterProjectRequest;
 use super::RunAttempt;
 use super::RunCommandsConfig;
-use super::RuntimeHandle;
 use super::STOP_POLL;
 use super::Sender;
 use super::StdReceiver;
 use super::StdSender;
-use super::SupervisorMsg;
-use super::artifacts;
 use super::handle::DispatchedTrigger;
-use super::handle::LintChildOwnership;
+use super::handle::StartupLintRequestTime;
+use super::handle::SupervisorMsg;
+use super::latest_lint_record;
 use super::mpsc;
 use super::paths;
 use super::publish_status;
 use super::request;
+use super::request::ProjectAvailability;
+use super::request::WatchEligibility;
 use super::run_commands_for_project;
 use super::run_origin;
 use super::run_origin::LintRunOrigin;
 use super::status;
 use super::thread;
+use crate::config;
+use crate::config::CacheRetentionPolicy;
 use crate::lint;
+use crate::lint::CacheRetentionLimit;
 #[cfg(test)]
 use crate::lint::LintRunDuration;
 #[cfg(test)]
@@ -74,9 +80,9 @@ use crate::lint::constants::RUNTIME_TEST_DELETE_DEBOUNCE;
 use crate::lint::constants::RUNTIME_TEST_IDLE;
 #[cfg(test)]
 use crate::lint::constants::RUNTIME_TEST_STOP_POLL;
-use crate::lint::history::CacheRetentionPolicy;
+use crate::lint::latest_status;
 use crate::lint::run_lock;
-use crate::lint::run_lock::LintRunExclusion;
+use crate::lint::run_lock::HeldRunLock;
 use crate::lint::run_lock::RunLockAttempt;
 
 /// Debounce, quiet-time and poll intervals for lint workers. [`spawn`] builds
@@ -220,7 +226,7 @@ pub(super) struct ProjectWorker {
 pub(super) struct WorkerConfig {
     pub(super) cache_root:      AbsolutePath,
     pub(super) commands:        Vec<LintCommandConfig>,
-    pub(super) cache_retention: CacheRetentionPolicy,
+    pub(super) cache_retention: CacheRetentionLimit,
     pub(super) status_cache:    Arc<Mutex<HashMap<String, CachedLintStatus>>>,
     /// Every worker reads this before starting a run and bails mid-run when a
     /// global or project pause kills its child.
@@ -237,6 +243,15 @@ enum ForeignLintCoverage {
     CoversRequest(LintStatus),
 }
 
+/// Whether `RunClaim::Run` holds the project lock during lint.
+enum LintRunExclusion {
+    /// `HeldRunLock` holds the project lock for the entire run.
+    Held { _lock: HeldRunLock },
+    /// `try_acquire` could not open or lock the file.
+    /// Run lint even if another instance repeats the work.
+    Unprotected,
+}
+
 /// What [`WorkerContext::claim_run`] decided for one scheduled run.
 enum RunClaim {
     /// Run the commands under this exclusion, kept for the whole run.
@@ -247,12 +262,17 @@ enum RunClaim {
     Cancelled,
 }
 
+enum RunClaimPhase {
+    Uncontended,
+    WaitingForForeignRun,
+}
+
 struct WorkerContext {
     project_root:    AbsolutePath,
     project_label:   String,
     cache_root:      AbsolutePath,
     commands:        Vec<LintCommandConfig>,
-    cache_retention: CacheRetentionPolicy,
+    cache_retention: CacheRetentionLimit,
     status_cache:    Arc<Mutex<HashMap<String, CachedLintStatus>>>,
     child_slot:      ChildSlot,
     background_tx:   Sender<BackgroundMsg>,
@@ -359,11 +379,11 @@ impl WorkerContext {
     /// and `RunClaim::Cancelled` when this worker was stopped or paused while
     /// waiting.
     fn claim_run(&self, scheduled: ScheduledLintRun) -> RunClaim {
-        let mut waited = false;
+        let mut phase = RunClaimPhase::Uncontended;
         loop {
             match run_lock::try_acquire(&self.cache_root, &self.project_root) {
                 Ok(RunLockAttempt::Acquired(lock)) => {
-                    if waited
+                    if matches!(phase, RunClaimPhase::WaitingForForeignRun)
                         && let ForeignLintCoverage::CoversRequest(status) = covering_status(
                             &self.cache_root,
                             &self.project_root,
@@ -382,8 +402,8 @@ impl WorkerContext {
                     return RunClaim::Run(LintRunExclusion::Held { _lock: lock });
                 },
                 Ok(RunLockAttempt::Busy) => {
-                    if !waited {
-                        waited = true;
+                    if matches!(phase, RunClaimPhase::Uncontended) {
+                        phase = RunClaimPhase::WaitingForForeignRun;
                         self.publish_foreign_run(scheduled.origin);
                     }
                 },
@@ -400,7 +420,7 @@ impl WorkerContext {
             if self.stop.load(Ordering::Relaxed) {
                 return RunClaim::Cancelled;
             }
-            if self.pause_state.is_project_paused(&self.project_root) {
+            if self.pause_state.project_pause(&self.project_root) == ProjectPause::Paused {
                 self.hold_for_pause(scheduled.origin);
                 return RunClaim::Cancelled;
             }
@@ -411,7 +431,7 @@ impl WorkerContext {
     /// waiting for it. Nothing is published unless `latest.json` reads as
     /// `Running`.
     fn publish_foreign_run(&self, origin: LintRunOrigin) {
-        let status = status::read_status_under(&self.cache_root, &self.project_root);
+        let status = latest_status::read_status_under(&self.cache_root, &self.project_root);
         if matches!(status, LintStatus::Running(..)) {
             publish_status(
                 &self.status_cache,
@@ -428,11 +448,13 @@ impl WorkerContext {
     /// lint the project during the wait.
     fn run_due(&self, scheduled: ScheduledLintRun) -> LintRunSchedule {
         let origin = scheduled.origin;
-        if self.pause_state.is_project_paused(&self.project_root) {
+        if self.pause_state.project_pause(&self.project_root) == ProjectPause::Paused {
             self.hold_for_pause(origin);
             return LintRunSchedule::Unscheduled;
         }
-        if self.stop.load(Ordering::Relaxed) || !project_still_runnable(&self.project_root) {
+        if self.stop.load(Ordering::Relaxed)
+            || request::project_availability(&self.project_root) == ProjectAvailability::Unavailable
+        {
             return LintRunSchedule::Unscheduled;
         }
         let RunClaim::Run(_run_exclusion) = self.claim_run(scheduled) else {
@@ -459,10 +481,10 @@ impl WorkerContext {
             &self.child_slot,
             origin,
         );
-        // If `PauseState::is_project_paused` reports a mid-run pause,
+        // If `PauseState::project_pause` reports a mid-run pause,
         // `remember_catch_up` queues `project_root` in `catch_up` for resume
         // after its child was killed.
-        if self.pause_state.is_project_paused(&self.project_root) {
+        if self.pause_state.project_pause(&self.project_root) == ProjectPause::Paused {
             remember_catch_up(&self.catch_up, &self.project_root);
         }
         tracing::trace!(
@@ -480,11 +502,107 @@ impl WorkerContext {
     }
 }
 
-pub struct SpawnResult {
-    pub handle:            Option<RuntimeHandle>,
-    pub warning:           Option<String>,
-    #[cfg(test)]
-    pub(crate) supervisor: Option<JoinHandle<()>>,
+#[derive(Clone)]
+pub struct RuntimeHandle {
+    pub(super) supervisor_sender: StdSender<SupervisorMsg>,
+    pub(super) pause_state:       Arc<PauseState>,
+}
+
+impl RuntimeHandle {
+    pub fn sync_projects(&self, projects: Vec<RegisterProjectRequest>) {
+        let _ = self
+            .supervisor_sender
+            .send(SupervisorMsg::SyncProjects { projects });
+    }
+
+    pub fn register_project(&self, project: RegisterProjectRequest) {
+        let _ = self
+            .supervisor_sender
+            .send(SupervisorMsg::RegisterProject { project });
+    }
+
+    pub fn unregister_project(&self, abs_path: AbsolutePath) {
+        let _ = self
+            .supervisor_sender
+            .send(SupervisorMsg::UnregisterProject { abs_path });
+    }
+
+    pub fn lint_trigger(&self, event: LintTriggerEvent) {
+        let _ = self.supervisor_sender.send(SupervisorMsg::LintTriggered {
+            trigger: DispatchedTrigger::now(event),
+        });
+    }
+
+    /// Pause all lint work: kill every in-flight run and hold new runs until
+    /// [`Self::resume`]. Projects whose runs are killed or whose triggers
+    /// arrive while paused are remembered and re-linted on resume.
+    pub fn pause(&self) {
+        self.pause_state.pause_all();
+        let _ = self.supervisor_sender.send(SupervisorMsg::Pause);
+    }
+
+    /// Resume lint work and re-dispatch the catch-up runs accumulated while
+    /// paused (same `CatchUp` origin as the startup staleness sweep).
+    pub fn resume(&self) {
+        self.pause_state.resume_all();
+        let _ = self.supervisor_sender.send(SupervisorMsg::Resume);
+    }
+
+    /// Pause lint work for one workspace or standalone package. The selected
+    /// project root is held independently of the global pause toggle.
+    pub fn pause_project(&self, project_root: AbsolutePath) {
+        self.pause_state.pause_project(&project_root);
+        let _ = self
+            .supervisor_sender
+            .send(SupervisorMsg::PauseProject { project_root });
+    }
+
+    /// Resume lint work for one workspace or standalone package. A global
+    /// pause, when active, still holds this project's catch-up work.
+    pub fn resume_project(&self, project_root: AbsolutePath) {
+        self.pause_state.resume_project(&project_root);
+        let _ = self
+            .supervisor_sender
+            .send(SupervisorMsg::ResumeProject { project_root });
+    }
+
+    pub fn global_pause(&self) -> LintPause { self.pause_state.global_pause() }
+
+    pub fn project_pause(&self, project_root: &AbsolutePath) -> ProjectPause {
+        self.pause_state.project_pause(project_root)
+    }
+
+    /// Schedule a lint run for a project the app's post-startup staleness
+    /// check flagged (source newer than the last run, or never linted under
+    /// immediate discovery). Routed through the same `LintTriggered` path as
+    /// watcher events so the worker debounces and coalesces it normally.
+    ///
+    /// `SourceChangedAt` carries the newest source mtime from the check.
+    /// The worker can adopt a foreign run that started after that change.
+    /// `AtRequest` uses the time when the handle sends the request.
+    pub fn request_startup_lint(
+        &self,
+        project_root: AbsolutePath,
+        request_time: StartupLintRequestTime,
+    ) {
+        let event = LintTriggerEvent {
+            project_root,
+            trigger: LintTriggerKind::Startup,
+            event_kind: LintEventKind::CreateOrModify,
+        };
+        let _ = self.supervisor_sender.send(SupervisorMsg::LintTriggered {
+            trigger: DispatchedTrigger::changed_at(event, request_time),
+        });
+    }
+}
+
+pub enum SpawnResult {
+    Disabled,
+    Running {
+        handle:     RuntimeHandle,
+        #[cfg(test)]
+        supervisor: JoinHandle<()>,
+    },
 }
 
 pub fn spawn(
@@ -501,22 +619,14 @@ pub(super) fn spawn_with_timing(
     timing: LintTiming,
 ) -> SpawnResult {
     if !bool::from(cargo_port_config.lint.enabled) {
-        return SpawnResult {
-            handle:                  None,
-            warning:                 None,
-            #[cfg(test)]
-            supervisor:              None,
-        };
+        return SpawnResult::Disabled;
     }
 
     let cache_root = paths::lint_runs_root_for(cargo_port_config);
-    let cache_retention = cargo_port_config
-        .lint
-        .cache_size_bytes()
-        .unwrap_or(None)
-        .map_or(CacheRetentionPolicy::Unlimited, |bytes| {
-            CacheRetentionPolicy::Limited { bytes }
-        });
+    let cache_retention = match config::parse_cache_size(&cargo_port_config.lint.cache_size) {
+        Ok(CacheRetentionPolicy::Limited { bytes, .. }) => CacheRetentionLimit::Bytes(bytes),
+        Ok(CacheRetentionPolicy::Unlimited { .. }) | Err(_) => CacheRetentionLimit::Unlimited,
+    };
     let lint = cargo_port_config.lint.clone();
     let (supervisor_sender, supervisor_receiver) = mpsc::channel();
     let pause_state = Arc::new(PauseState::default());
@@ -532,16 +642,13 @@ pub(super) fn spawn_with_timing(
             timing,
         );
     });
-    #[cfg(test)]
-    let supervisor = Some(supervisor);
     #[cfg(not(test))]
     drop(supervisor);
-    SpawnResult {
-        handle: Some(RuntimeHandle {
+    SpawnResult::Running {
+        handle: RuntimeHandle {
             supervisor_sender,
             pause_state,
-        }),
-        warning: None,
+        },
         #[cfg(test)]
         supervisor,
     }
@@ -551,7 +658,7 @@ fn supervisor_loop(
     supervisor_receiver: &StdReceiver<SupervisorMsg>,
     cache_root: &AbsolutePath,
     lint: &LintConfig,
-    cache_retention: CacheRetentionPolicy,
+    cache_retention: CacheRetentionLimit,
     background_tx: &Sender<BackgroundMsg>,
     pause_state: &Arc<PauseState>,
     timing: LintTiming,
@@ -592,15 +699,15 @@ fn supervisor_loop(
             },
             Ok(SupervisorMsg::RegisterProject { project }) => {
                 let abs_path = project.abs_path.clone();
-                let accepted = request::should_watch_project(lint, &project);
+                let eligibility = request::watch_eligibility(lint, &project);
                 tracing::trace!(
                     target: PERF_LOG_TARGET,
                     path = %abs_path.display(),
                     label = %project.project_label,
-                    accepted,
+                    accepted = eligibility == WatchEligibility::Eligible,
                     "lint_supervisor_register_project"
                 );
-                if accepted {
+                if eligibility == WatchEligibility::Eligible {
                     sync_persisted_project_pause(pause_state, cache_root, &abs_path);
                     workers.entry(abs_path.clone()).or_insert_with(|| {
                         spawn_project_worker(
@@ -686,10 +793,7 @@ fn sync_persisted_project_pauses<'a>(
         })
         .cloned()
         .collect();
-    let Ok(mut paused_projects) = pause_state.paused_projects.lock() else {
-        return;
-    };
-    *paused_projects = persisted_pauses;
+    pause_state.replace_persisted_pauses(persisted_pauses);
 }
 
 /// Refresh one persisted project pause before its newly discovered worker can
@@ -743,7 +847,7 @@ pub(super) fn desired_projects(
 ) -> HashMap<AbsolutePath, RegisterProjectRequest> {
     projects
         .iter()
-        .filter(|request| request::should_watch_project(lint, request))
+        .filter(|request| request::watch_eligibility(lint, request) == WatchEligibility::Eligible)
         .cloned()
         .map(|request| (request.abs_path.clone(), request))
         .collect()
@@ -888,7 +992,7 @@ fn resume_catch_up_workers(
         .lock()
         .map_or_default(|mut set| std::mem::take(&mut *set));
     for project_root in pending {
-        if pause_state.is_project_paused(&project_root) {
+        if pause_state.project_pause(&project_root) == ProjectPause::Paused {
             remember_catch_up(catch_up, &project_root);
             continue;
         }
@@ -952,7 +1056,7 @@ fn covering_status(
     requested_at: DateTime<FixedOffset>,
 ) -> ForeignLintCoverage {
     let LatestLintRecord::Readable(run) =
-        artifacts::read_latest_file(&paths::latest_path_under(cache_root, project_root))
+        latest_lint_record::read_latest_file(&paths::latest_path_under(cache_root, project_root))
     else {
         return ForeignLintCoverage::DoesNotCoverRequest;
     };
@@ -967,10 +1071,6 @@ fn covering_status(
     } else {
         ForeignLintCoverage::DoesNotCoverRequest
     }
-}
-
-pub(super) fn project_still_runnable(project_root: &Path) -> bool {
-    project_root.is_dir() && project_root.join(CARGO_TOML).is_file()
 }
 
 #[cfg(test)]
@@ -997,11 +1097,9 @@ mod tests {
     use crate::config::LintIndicator;
     use crate::lint::LintRun;
     use crate::lint::LintTriggerDecision;
-    use crate::lint::StartupLintRequestTime;
     use crate::lint::constants::DEFER_EXIT_CODE;
     use crate::lint::history;
-    use crate::lint::run_lock::HeldRunLock;
-    use crate::lint::runtime;
+    use crate::lint::latest_lint_record::write_latest_under;
     use crate::lint::trigger::LintEventKind::CreateOrModify;
     use crate::lint::trigger::LintEventKind::Remove;
     use crate::lint::trigger::LintTriggerKind::RustSource;
@@ -1009,6 +1107,47 @@ mod tests {
 
     fn request(path: &str, abs_path: &Path) -> RegisterProjectRequest {
         RegisterProjectRequest::new(path, AbsolutePath::from(abs_path))
+    }
+
+    impl RuntimeHandle {
+        /// Spawn a runtime whose workers debounce and poll on `LintTiming::for_test`.
+        pub(crate) fn spawn_for_test(
+            cargo_port_config: &CargoPortConfig,
+            background_tx: Sender<BackgroundMsg>,
+        ) -> SpawnResult {
+            spawn_with_timing(cargo_port_config, background_tx, LintTiming::for_test())
+        }
+
+        /// Wait for worker initialization and inspect its actual initial schedule.
+        pub(crate) fn assert_idle_worker_for_test(&self, project_root: &Path) {
+            let (starts, _) = self
+                .pause_state
+                .worker_started
+                .wait_timeout_while(
+                    self.pause_state
+                        .worker_starts
+                        .lock()
+                        .expect("worker starts lock"),
+                    Duration::from_secs(5),
+                    |starts| !starts.contains_key(project_root),
+                )
+                .expect("worker startup signal");
+            assert!(
+                matches!(starts.get(project_root), Some(WorkerStart::Idle)),
+                "worker should initialize without a scheduled lint: {}",
+                project_root.display()
+            );
+            drop(starts);
+        }
+    }
+
+    impl SpawnResult {
+        pub(crate) fn expect_handle(self) -> RuntimeHandle {
+            match self {
+                Self::Running { handle, .. } => handle,
+                Self::Disabled => panic!("expected a running lint runtime"),
+            }
+        }
     }
 
     #[test]
@@ -1231,25 +1370,66 @@ mod tests {
         }
     }
 
+    enum StatusMatch {
+        Matched,
+        KeepWaiting,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum StatusWait {
+        Matched,
+        EndedWithoutMatch,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum ExpectedStatusObservation {
+        Pending,
+        Observed,
+    }
+
+    fn match_running(status: &LintStatus) -> StatusMatch {
+        match status {
+            LintStatus::Running(..) => StatusMatch::Matched,
+            _ => StatusMatch::KeepWaiting,
+        }
+    }
+
+    fn match_passed(status: &LintStatus) -> StatusMatch {
+        match status {
+            LintStatus::Passed(_) => StatusMatch::Matched,
+            _ => StatusMatch::KeepWaiting,
+        }
+    }
+
+    fn match_waiting(status: &LintStatus) -> StatusMatch {
+        match status {
+            LintStatus::Waiting => StatusMatch::Matched,
+            _ => StatusMatch::KeepWaiting,
+        }
+    }
+
     fn wait_for_status(
         background_rx: &Receiver<BackgroundMsg>,
         project_root: &Path,
-        matches_status: impl Fn(&LintStatus) -> bool,
-    ) -> bool {
+        matches_status: impl Fn(&LintStatus) -> StatusMatch,
+    ) -> StatusWait {
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
             let remaining = deadline.saturating_duration_since(Instant::now());
             match background_rx.recv_timeout(remaining) {
                 Ok(BackgroundMsg::LintStatus { path, status, .. })
-                    if path.as_path() == project_root && matches_status(&status) =>
+                    if path.as_path() == project_root
+                        && matches!(matches_status(&status), StatusMatch::Matched) =>
                 {
-                    return true;
+                    return StatusWait::Matched;
                 },
                 Ok(_) => {},
-                Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => return false,
+                Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {
+                    return StatusWait::EndedWithoutMatch;
+                },
             }
         }
-        false
+        StatusWait::EndedWithoutMatch
     }
 
     #[derive(Debug)]
@@ -1282,9 +1462,8 @@ mod tests {
         project_root: &Path,
     ) -> (RuntimeHandle, Receiver<BackgroundMsg>) {
         let (background_tx, background_rx) = channel::unbounded();
-        let runtime = RuntimeHandle::spawn_for_test(cargo_port_config, background_tx)
-            .handle
-            .expect("runtime handle");
+        let spawn = RuntimeHandle::spawn_for_test(cargo_port_config, background_tx);
+        let runtime = spawn.expect_handle();
         let request = request("~/rust/demo", project_root);
         runtime.sync_projects(vec![request.clone()]);
         runtime.register_project(request);
@@ -1314,7 +1493,7 @@ mod tests {
         else {
             panic!("lock is free");
         };
-        runtime::write_latest_under(
+        write_latest_under(
             cache_root.as_path(),
             project_root,
             &foreign_run(LintRunStatus::Running, foreign_started_at),
@@ -1323,11 +1502,9 @@ mod tests {
 
         let (runtime, background_rx) = spawn_registered(cargo_port_config, project_root);
         trigger(&runtime, project_root);
-        assert!(
-            wait_for_status(&background_rx, project_root, |status| matches!(
-                status,
-                LintStatus::Running(..)
-            )),
+        assert_eq!(
+            wait_for_status(&background_rx, project_root, match_running),
+            StatusWait::Matched,
             "a worker waiting on a foreign run should show it as running"
         );
         (foreign_lock, runtime, background_rx)
@@ -1344,7 +1521,7 @@ mod tests {
             source_trigger,
         );
 
-        runtime::write_latest_under(
+        write_latest_under(
             cache_root.as_path(),
             project_dir.path(),
             &foreign_run(LintRunStatus::Passed, Local::now().fixed_offset()),
@@ -1352,11 +1529,9 @@ mod tests {
         .expect("write foreign terminal run");
         drop(foreign_lock);
 
-        assert!(
-            wait_for_status(&background_rx, project_dir.path(), |status| matches!(
-                status,
-                LintStatus::Passed(_)
-            )),
+        assert_eq!(
+            wait_for_status(&background_rx, project_dir.path(), match_passed),
+            StatusWait::Matched,
             "the waiting worker should publish the foreign result"
         );
         let history = history::read_history_under(cache_root.as_path(), project_dir.path());
@@ -1378,7 +1553,7 @@ mod tests {
             source_trigger,
         );
 
-        runtime::write_latest_under(
+        write_latest_under(
             cache_root.as_path(),
             project_dir.path(),
             &foreign_run(LintRunStatus::Passed, foreign_started_at),
@@ -1386,11 +1561,9 @@ mod tests {
         .expect("write foreign terminal run");
         drop(foreign_lock);
 
-        assert!(
-            wait_for_status(&background_rx, project_dir.path(), |status| matches!(
-                status,
-                LintStatus::Passed(_)
-            )),
+        assert_eq!(
+            wait_for_status(&background_rx, project_dir.path(), match_passed),
+            StatusWait::Matched,
             "the waiting worker should finish its own run"
         );
         let history = history::read_history_under(cache_root.as_path(), project_dir.path());
@@ -1424,7 +1597,7 @@ mod tests {
             },
         );
 
-        runtime::write_latest_under(
+        write_latest_under(
             cache_root.as_path(),
             project_dir.path(),
             &foreign_run(LintRunStatus::Passed, foreign_started_at),
@@ -1432,11 +1605,9 @@ mod tests {
         .expect("write foreign terminal run");
         drop(foreign_lock);
 
-        assert!(
-            wait_for_status(&background_rx, project_dir.path(), |status| matches!(
-                status,
-                LintStatus::Passed(_)
-            )),
+        assert_eq!(
+            wait_for_status(&background_rx, project_dir.path(), match_passed),
+            StatusWait::Matched,
             "the waiting worker should publish the foreign result"
         );
         let history = history::read_history_under(cache_root.as_path(), project_dir.path());
@@ -1452,7 +1623,7 @@ mod tests {
         let (project_dir, _cache_dir, cargo_port_config) = single_project_fixture();
         let cache_root = paths::lint_runs_root_for(&cargo_port_config);
         let prior_started_at = Local::now().fixed_offset() - chrono::Duration::seconds(5);
-        runtime::write_latest_under(
+        write_latest_under(
             cache_root.as_path(),
             project_dir.path(),
             &foreign_run(LintRunStatus::Passed, prior_started_at),
@@ -1473,7 +1644,7 @@ mod tests {
                     name:    "policy".to_string(),
                     command: format!("exit {DEFER_EXIT_CODE}"),
                 }],
-                cache_retention: CacheRetentionPolicy::Unlimited,
+                cache_retention: CacheRetentionLimit::Unlimited,
                 pause_state:     &pause_state,
             },
             &Arc::new(Mutex::new(HashMap::new())),
@@ -1511,11 +1682,9 @@ mod tests {
         let (runtime, background_rx) = spawn_registered(&cargo_port_config, project_dir.path());
         source_trigger(&runtime, project_dir.path());
 
-        assert!(
-            wait_for_status(&background_rx, project_dir.path(), |status| matches!(
-                status,
-                LintStatus::Waiting
-            )),
+        assert_eq!(
+            wait_for_status(&background_rx, project_dir.path(), match_waiting),
+            StatusWait::Matched,
             "a deferred run should show Waiting"
         );
         let next = next_status(&background_rx, project_dir.path());
@@ -1523,11 +1692,9 @@ mod tests {
             matches!(next, NextLintStatus::Received(LintStatus::Running(..))),
             "Waiting should hold until the retry starts: {next:?}"
         );
-        assert!(
-            wait_for_status(&background_rx, project_dir.path(), |status| matches!(
-                status,
-                LintStatus::Passed(_)
-            )),
+        assert_eq!(
+            wait_for_status(&background_rx, project_dir.path(), match_passed),
+            StatusWait::Matched,
             "the retry should pass"
         );
         let history = history::read_history_under(cache_root.as_path(), project_dir.path());
@@ -1544,7 +1711,7 @@ mod tests {
         // a held `HeldRunLock` to model a previous process exiting mid-run.
         let (project_dir, _cache_dir, cargo_port_config) = single_project_fixture();
         let cache_root = paths::lint_runs_root_for(&cargo_port_config);
-        runtime::write_latest_under(
+        write_latest_under(
             cache_root.as_path(),
             project_dir.path(),
             &foreign_run(
@@ -1560,11 +1727,9 @@ mod tests {
             StartupLintRequestTime::SourceChangedAt(SystemTime::now() - Duration::from_secs(10)),
         );
 
-        assert!(
-            wait_for_status(&background_rx, project_dir.path(), |status| matches!(
-                status,
-                LintStatus::Passed(_)
-            )),
+        assert_eq!(
+            wait_for_status(&background_rx, project_dir.path(), match_passed),
+            StatusWait::Matched,
             "the restarted instance should finish the interrupted lint"
         );
         let history = history::read_history_under(cache_root.as_path(), project_dir.path());
@@ -1630,7 +1795,7 @@ mod tests {
 
         let (background_tx, background_rx) = channel::unbounded();
         let spawn = RuntimeHandle::spawn_for_test(&cargo_port_config, background_tx);
-        let runtime = spawn.handle.expect("runtime handle");
+        let runtime = spawn.expect_handle();
         let request = request("~/rust/demo", project_dir.path());
         runtime.sync_projects(vec![request.clone()]);
         runtime.register_project(request);
@@ -1641,7 +1806,7 @@ mod tests {
         });
 
         let deadline = Instant::now() + Duration::from_secs(5);
-        let mut saw_passed = false;
+        let mut observation = ExpectedStatusObservation::Pending;
         while Instant::now() < deadline {
             let remaining = deadline.saturating_duration_since(Instant::now());
             match background_rx.recv_timeout(remaining) {
@@ -1653,7 +1818,7 @@ mod tests {
                     && matches!(status, LintStatus::Passed(_))
                     && origin == LintRunOrigin::Normal =>
                 {
-                    saw_passed = true;
+                    observation = ExpectedStatusObservation::Observed;
                     break;
                 },
                 Ok(_) => {},
@@ -1663,8 +1828,9 @@ mod tests {
             }
         }
 
-        assert!(
-            saw_passed,
+        assert_eq!(
+            observation,
+            ExpectedStatusObservation::Observed,
             "expected watcher-originated lint trigger to run lint"
         );
     }
@@ -1690,7 +1856,7 @@ mod tests {
 
         let (background_tx, background_rx) = channel::unbounded();
         let spawn = RuntimeHandle::spawn_for_test(&cargo_port_config, background_tx);
-        let runtime = spawn.handle.expect("runtime handle");
+        let runtime = spawn.expect_handle();
         let request = request("~/rust/demo", project_dir.path());
         runtime.sync_projects(vec![request.clone()]);
         runtime.register_project(request);
@@ -1702,7 +1868,7 @@ mod tests {
         });
 
         let deadline = Instant::now() + Duration::from_secs(5);
-        let mut saw_stale = false;
+        let mut observation = ExpectedStatusObservation::Pending;
         while Instant::now() < deadline {
             let remaining = deadline.saturating_duration_since(Instant::now());
             match background_rx.recv_timeout(remaining) {
@@ -1714,7 +1880,7 @@ mod tests {
                         "a paused trigger must not start or finish a run, got {status:?}"
                     );
                     if matches!(status, LintStatus::Stale) {
-                        saw_stale = true;
+                        observation = ExpectedStatusObservation::Observed;
                         break;
                     }
                 },
@@ -1723,8 +1889,9 @@ mod tests {
             }
         }
 
-        assert!(
-            saw_stale,
+        assert_eq!(
+            observation,
+            ExpectedStatusObservation::Observed,
             "a trigger that arrives while paused should publish Stale"
         );
     }
@@ -1758,29 +1925,31 @@ mod tests {
             commands:      Vec::new(),
             archive_bytes: 0,
         };
-        runtime::write_latest_under(cache_root.as_path(), project_dir.path(), &cached_run)
+        write_latest_under(cache_root.as_path(), project_dir.path(), &cached_run)
             .expect("write cached latest");
 
         let (background_tx, background_rx) = channel::unbounded();
         let spawn = spawn(&cargo_port_config, background_tx);
-        let runtime = spawn.handle.expect("runtime handle");
+        let SpawnResult::Running {
+            handle: runtime,
+            supervisor,
+        } = spawn
+        else {
+            panic!("expected a running lint runtime");
+        };
         runtime.sync_projects(vec![request("~/rust/demo", project_dir.path())]);
 
         runtime.assert_idle_worker_for_test(project_dir.path());
         drop(runtime);
-        spawn
-            .supervisor
-            .expect("supervisor handle")
-            .join()
-            .expect("supervisor exits");
-        let mut saw_cached_passed = false;
+        supervisor.join().expect("supervisor exits");
+        let mut observation = ExpectedStatusObservation::Pending;
         for message in background_rx.try_iter() {
             match message {
                 BackgroundMsg::LintStartupStatus { path, status }
                     if path.as_path() == project_dir.path()
                         && matches!(status.clone().into_lint_status(), LintStatus::Passed(_)) =>
                 {
-                    saw_cached_passed = true;
+                    observation = ExpectedStatusObservation::Observed;
                 },
                 BackgroundMsg::LintStatus { path, status, .. }
                     if path.as_path() == project_dir.path() =>
@@ -1791,8 +1960,9 @@ mod tests {
             }
         }
 
-        assert!(
-            saw_cached_passed,
+        assert_eq!(
+            observation,
+            ExpectedStatusObservation::Observed,
             "sync should publish the cached terminal startup lint status"
         );
     }
@@ -1818,24 +1988,26 @@ mod tests {
 
         let (background_tx, background_rx) = channel::unbounded();
         let spawn = spawn(&cargo_port_config, background_tx);
-        let runtime = spawn.handle.expect("runtime handle");
+        let SpawnResult::Running {
+            handle: runtime,
+            supervisor,
+        } = spawn
+        else {
+            panic!("expected a running lint runtime");
+        };
         runtime.sync_projects(vec![request("~/rust/demo", project_dir.path())]);
 
         runtime.assert_idle_worker_for_test(project_dir.path());
         drop(runtime);
-        spawn
-            .supervisor
-            .expect("supervisor handle")
-            .join()
-            .expect("supervisor exits");
-        let mut saw_nolog = false;
+        supervisor.join().expect("supervisor exits");
+        let mut observation = ExpectedStatusObservation::Pending;
         for message in background_rx.try_iter() {
             match message {
                 BackgroundMsg::LintStartupStatus { path, status }
                     if path.as_path() == project_dir.path()
                         && matches!(status, CachedLintStatus::NoLog) =>
                 {
-                    saw_nolog = true;
+                    observation = ExpectedStatusObservation::Observed;
                 },
                 BackgroundMsg::LintStatus { path, status, .. }
                     if path.as_path() == project_dir.path() =>
@@ -1846,8 +2018,9 @@ mod tests {
             }
         }
 
-        assert!(
-            saw_nolog,
+        assert_eq!(
+            observation,
+            ExpectedStatusObservation::Observed,
             "sync should hydrate the uncached startup status as NoLog"
         );
     }
@@ -1873,11 +2046,11 @@ mod tests {
 
         let (background_tx, background_rx) = channel::unbounded();
         let spawn = spawn(&cargo_port_config, background_tx);
-        let runtime = spawn.handle.expect("runtime handle");
+        let runtime = spawn.expect_handle();
         runtime.register_project(request("~/rust/demo", project_dir.path()));
 
         let deadline = Instant::now() + Duration::from_secs(5);
-        let mut saw_passed = false;
+        let mut observation = ExpectedStatusObservation::Pending;
         while Instant::now() < deadline {
             let remaining = deadline.saturating_duration_since(Instant::now());
             match background_rx.recv_timeout(remaining) {
@@ -1889,7 +2062,7 @@ mod tests {
                     && matches!(status, LintStatus::Passed(_))
                     && origin == LintRunOrigin::Normal =>
                 {
-                    saw_passed = true;
+                    observation = ExpectedStatusObservation::Observed;
                     break;
                 },
                 Ok(_) => {},
@@ -1897,8 +2070,9 @@ mod tests {
             }
         }
 
-        assert!(
-            saw_passed,
+        assert_eq!(
+            observation,
+            ExpectedStatusObservation::Observed,
             "new project discovery should still honor immediate lint runs"
         );
     }
@@ -1914,7 +2088,7 @@ mod tests {
         let config = WorkerConfig {
             cache_root:      cache_dir.path().into(),
             commands:        Vec::new(),
-            cache_retention: CacheRetentionPolicy::Unlimited,
+            cache_retention: CacheRetentionLimit::Unlimited,
             status_cache:    Arc::new(Mutex::new(HashMap::new())),
             pause_state:     Arc::new(PauseState::default()),
             catch_up:        Arc::new(Mutex::new(HashSet::new())),
@@ -1957,7 +2131,7 @@ mod tests {
         let config = WorkerConfig {
             cache_root:      cache_dir.path().into(),
             commands:        Vec::new(),
-            cache_retention: CacheRetentionPolicy::Unlimited,
+            cache_retention: CacheRetentionLimit::Unlimited,
             status_cache:    Arc::new(Mutex::new(HashMap::new())),
             pause_state:     Arc::new(PauseState::default()),
             catch_up:        Arc::new(Mutex::new(HashSet::new())),

@@ -1,0 +1,3192 @@
+//! Checkpoint, resnapshot, release, and evidence revalidation.
+
+use std::fmt;
+use std::fmt::Display;
+use std::fmt::Formatter;
+use std::fmt::Write as _;
+use std::io::Write;
+use std::path::Path;
+use std::path::PathBuf;
+
+use crate::config::BerthConfig;
+use crate::config::ConfigError;
+use crate::config::Enrollment;
+use crate::coordination_identity;
+use crate::coordination_identity::RecoveryCommandLine;
+use crate::edge;
+use crate::edge::EdgeReplayError;
+use crate::edge::JudgedTargetTip;
+use crate::edge::OrderingGraph;
+use crate::edge::RepositoryReservationEvidence;
+use crate::exit::BerthExit;
+use crate::git;
+use crate::git::CheckpointEvidenceStep;
+use crate::git::CheckpointOwnershipCheck;
+use crate::git::CheckpointRefusal;
+use crate::git::GitError;
+use crate::git::OperationObjectReader;
+use crate::git::Reachability;
+use crate::git::RepositorySnapshot;
+use crate::git::ReservationCheckpointCommits;
+use crate::ids::CoordinationRunId;
+use crate::ids::GitObjectId;
+use crate::ids::ReservationId;
+use crate::ids::ReservationScopePath;
+use crate::ids::WorktreeId;
+use crate::ledger;
+use crate::ledger::CanonicalWorktreeRoot;
+use crate::ledger::CommittedActionValidation;
+use crate::ledger::CoordinationRunMarkerRemoval;
+use crate::ledger::IntegrationTarget;
+use crate::ledger::JournalEvent;
+use crate::ledger::JournalOperation;
+use crate::ledger::JournalRelease;
+use crate::ledger::Ledger;
+use crate::ledger::LedgerCommittedActionError;
+use crate::ledger::LedgerCommittedActionOutcome;
+use crate::ledger::LedgerError;
+use crate::ledger::LedgerTransactionError;
+use crate::ledger::ProtectedPhaseStartHead;
+use crate::ledger::ReleaseSource;
+use crate::ledger::ReplayedLedgerState;
+use crate::ledger::ReservationJudgingBranch;
+use crate::ledger::ReservationScopeSet;
+use crate::ledger::ReservationSnapshot;
+use crate::ledger::WorktreeContext;
+use crate::output::CheckpointForeignWorkFinding;
+use crate::output::CheckpointOwnershipFinding;
+use crate::output::CheckpointOwnershipPath;
+use crate::output::CommandVerb;
+use crate::output::CoordinationRunMarkerRetirement;
+use crate::output::OutputEnvelope;
+use crate::output::PendingPathsUnavailableCause;
+use crate::output::ProtectedPathAdvice;
+use crate::output::ReleaseDiagnostic;
+use crate::output::ReleaseReservationState;
+use crate::reconcile;
+use crate::reconcile::ReconciliationReport;
+use crate::reconcile::RecoveredBypassReporting;
+use crate::reservation;
+use crate::reservation::AbandonmentReason;
+use crate::reservation::EditBlockingStatus;
+use crate::reservation::HolderIntegration;
+use crate::reservation::IntegrationEvidenceStatus;
+use crate::reservation::IntegrationProof;
+use crate::reservation::IntegrationWitness;
+use crate::reservation::KeptWork;
+use crate::reservation::KeptWorkReason;
+use crate::reservation::KeptWorkRelease;
+use crate::reservation::MergeExtent;
+use crate::reservation::PriorIntegrationStatus;
+use crate::reservation::ProtectedReservationTip;
+use crate::reservation::RecordedWorkHead;
+use crate::reservation::ReleaseDisposition;
+use crate::reservation::ReleaseRevalidationSubject;
+use crate::reservation::Reservation;
+use crate::reservation::ReservationEvidenceState;
+use crate::reservation::ReservationIntegrationJudgment;
+use crate::reservation::ReservationLifecycle;
+use crate::reservation::ReservationReplayError;
+use crate::reservation::RetainedReservationSet;
+use crate::reservation::RewrittenIntegrationTrunkCommit;
+use crate::scope::PathCase;
+use crate::session::SessionIdentityMappingPublication;
+use crate::worktree::WorktreeHead;
+use crate::worktree::WorktreeLiveness;
+use crate::worktree::WorktreeRegistry;
+use crate::worktree::liveness::ReservationHolderPresence;
+
+mod checkpoint_recovery;
+
+use checkpoint_recovery::CheckpointRecovery;
+use checkpoint_recovery::checkpoint_recovery;
+
+/// A parsed request to checkpoint or explicitly end one reservation.
+pub(crate) struct ReleaseRequest {
+    /// The reservation named at the command line.
+    pub(crate) reservation_id: ReservationId,
+    /// Whether the work landed, is kept for later, or is deliberately discarded.
+    pub(crate) selection:      ReleaseSelection,
+}
+
+/// The mutually exclusive meanings of a release request.
+pub(crate) enum ReleaseSelection {
+    /// Checkpoint the work and release only with verified integration evidence.
+    IntegrationCheckpoint,
+    /// End coordination while leaving unintegrated work on its branch.
+    KeepWork(KeptWorkReason),
+    /// End coordination because the caller deliberately discarded the work.
+    Abandon(AbandonmentReason),
+}
+
+#[derive(Clone, Copy)]
+struct ReleaseTransactionContext<'context> {
+    repository:           &'context RepositorySnapshot,
+    repository_trunk:     &'context IntegrationTarget,
+    coordination_events:  &'context [JournalEvent],
+    reservation_id:       ReservationId,
+    invoking_worktree_id: WorktreeId,
+    lifecycle_admission:  ReleaseLifecycleAdmission,
+    selection:            &'context ReleaseSelection,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ReleaseLifecycleAdmission {
+    ActiveCheckpointOnly,
+    AnyRetainedLifecycle,
+}
+
+/// Execute the release lifecycle operation and map every failure to the public envelope.
+pub(crate) fn execute(release_request: &ReleaseRequest) -> OutputEnvelope {
+    release(release_request).with_release_state_or_unknown()
+}
+
+fn release(release_request: &ReleaseRequest) -> OutputEnvelope {
+    let invocation_directory = match ledger::current_directory() {
+        Ok(invocation_directory) => invocation_directory,
+        Err(error) => {
+            return OutputEnvelope::ledger_unreadable(CommandVerb::Release, &error);
+        },
+    };
+    let reconciliation = if matches!(
+        release_request.selection,
+        ReleaseSelection::IntegrationCheckpoint
+    ) {
+        reconcile::reconcile_for_release(&invocation_directory, release_request.reservation_id)
+    } else {
+        reconcile::reconcile(&invocation_directory, RecoveredBypassReporting::Defer)
+    };
+    let reconciliation_report = match reconciliation {
+        Ok(Enrollment::Enrolled(reconciliation_report)) => reconciliation_report,
+        Ok(Enrollment::Unconfigured {
+            expected_configuration_path,
+        }) => {
+            return OutputEnvelope::unconfigured(
+                CommandVerb::Release,
+                &expected_configuration_path,
+            );
+        },
+        Err(error) => return error.into_output(CommandVerb::Release),
+    };
+    let maintenance = reconciliation_report.retention_maintenance.clone();
+    release_reconciled_request(release_request, reconciliation_report)
+        .with_retention_maintenance(&maintenance)
+}
+
+/// Complete a release request using the settlements and evidence just revalidated.
+fn release_reconciled_request(
+    release_request: &ReleaseRequest,
+    mut reconciliation_report: ReconciliationReport,
+) -> OutputEnvelope {
+    for settlement in &reconciliation_report.settlements {
+        if settlement.reservation_id == release_request.reservation_id {
+            reconciliation_report
+                .alerts
+                .retain(|alert| alert.reservation_id() != release_request.reservation_id);
+            return OutputEnvelope::released(
+                release_request.reservation_id,
+                settlement.disposition.clone(),
+                CoordinationRunMarkerRetirement::AlreadyAbsent,
+                reconciliation_report.session_mapping_publication,
+            )
+            .with_alerts(reconciliation_report.alerts);
+        }
+    }
+    if !matches!(
+        release_request.selection,
+        ReleaseSelection::IntegrationCheckpoint
+    ) {
+        let output = explicit_release_output(release_request);
+        if output.exit_code == BerthExit::Clear {
+            reconciliation_report
+                .alerts
+                .retain(|alert| alert.reservation_id() != release_request.reservation_id);
+        }
+        return output.with_alerts(reconciliation_report.alerts);
+    }
+    let evidence = match observed_evidence(
+        &reconciliation_report.repository_snapshot,
+        reconciliation_report.journal_snapshot.reservations(),
+        release_request.reservation_id,
+    ) {
+        Ok(evidence) => evidence,
+        Err(error) => return release_error_output(error).with_alerts(reconciliation_report.alerts),
+    };
+    let target = reconciliation_report
+        .repository_snapshot
+        .recorded_target(release_request.reservation_id);
+    if matches!(
+        evidence,
+        Some(RepositoryReservationEvidence::Outstanding {
+            integration_status: IntegrationEvidenceStatus::Integrated { .. },
+            ..
+        })
+    ) && reconciliation_report.cover_is_missing(release_request.reservation_id)
+    {
+        return OutputEnvelope::release_target_uncovered(
+            release_request.reservation_id,
+            target.clone(),
+        )
+        .with_alerts(reconciliation_report.alerts);
+    }
+    if let Some(output) = reconciled_release_output(
+        &reconciliation_report,
+        release_request.reservation_id,
+        target,
+    ) {
+        return output.with_alerts(reconciliation_report.alerts);
+    }
+    let release_result = match execute_release(
+        release_request,
+        ReleaseLifecycleAdmission::ActiveCheckpointOnly,
+    ) {
+        Err(ReleaseError::RequiresReconcileFirst(_)) => execute_release(
+            release_request,
+            ReleaseLifecycleAdmission::AnyRetainedLifecycle,
+        ),
+        result => result,
+    };
+    let output_envelope = match release_result {
+        Ok(Enrollment::Enrolled(release_output)) => {
+            if release_output.records_release() {
+                reconciliation_report
+                    .alerts
+                    .retain(|alert| alert.reservation_id() != release_request.reservation_id);
+            }
+            release_output
+        },
+        Ok(Enrollment::Unconfigured {
+            expected_configuration_path,
+        }) => OutputEnvelope::unconfigured(CommandVerb::Release, &expected_configuration_path),
+        Err(error) => release_error_output(error),
+    };
+    output_envelope.with_alerts(reconciliation_report.alerts)
+}
+
+/// Borrow the observed evidence of a retained reservation.
+///
+/// An unknown reservation has no evidence, and the release transaction reports it. A retained
+/// reservation without a row is an internal defect, so the release stops.
+fn observed_evidence<'snapshot>(
+    repository_snapshot: &'snapshot edge::RepositorySnapshot,
+    reservations: &RetainedReservationSet,
+    reservation_id: ReservationId,
+) -> Result<Option<&'snapshot RepositoryReservationEvidence>, ReleaseError> {
+    match repository_snapshot.reservation(reservation_id) {
+        Ok(observed) => Ok(Some(&observed.evidence)),
+        Err(_) if reservations.reservation(reservation_id).is_ok() => {
+            Err(ReleaseError::NotObserved(reservation_id))
+        },
+        Err(_) => Ok(None),
+    }
+}
+
+fn reconciled_release_output(
+    reconciliation_report: &ReconciliationReport,
+    reservation_id: ReservationId,
+    target: &IntegrationTarget,
+) -> Option<OutputEnvelope> {
+    // Already settled reservations still report a changed proof without another lifecycle edit.
+    if let Ok(snapshot) = reconciliation_report
+        .repository_snapshot
+        .reservation(reservation_id)
+        && let RepositoryReservationEvidence::Released {
+            protected_tip,
+            disposition,
+            ..
+        } = &snapshot.evidence
+        && let Some(evidence) = reconciliation_report
+            .evidence
+            .iter()
+            .find(|evidence| evidence.reservation_id == reservation_id)
+    {
+        let diagnostic = if matches!(evidence.status, IntegrationEvidenceStatus::ObjectUnknown) {
+            let commit = match disposition.revalidation_subject() {
+                ReleaseRevalidationSubject::RewrittenIntegration(witness) => witness.as_ref(),
+                ReleaseRevalidationSubject::ProtectedTip | ReleaseRevalidationSubject::None => {
+                    protected_tip.as_ref()
+                },
+            };
+            let objects = &reconciliation_report.object_reader;
+            match reconciliation_report.target_for(reservation_id) {
+                JudgedTargetTip::Resolved(trunk) => git_diagnostic(
+                    objects,
+                    &[commit, trunk],
+                    format!(
+                        "Git could not verify commit {commit} against {}",
+                        target.reference()
+                    ),
+                ),
+                JudgedTargetTip::ObjectUnknown => ReleaseDiagnostic::GitFailure(
+                    reservation::current_trunk(objects, target.short_name()).map_or_else(
+                        |error| error.to_string(),
+                        |_| {
+                            format!(
+                                "Git could not resolve {} during reconciliation",
+                                target.reference()
+                            )
+                        },
+                    ),
+                ),
+            }
+        } else {
+            ReleaseDiagnostic::Conclusive
+        };
+        return Some(OutputEnvelope::release_reconciled_evidence(
+            reservation_id,
+            disposition,
+            evidence.status.clone(),
+            target,
+            protected_tip,
+            &diagnostic,
+        ));
+    }
+    None
+}
+
+fn release_error_output(error: ReleaseError) -> OutputEnvelope {
+    match error {
+        ReleaseError::UnknownReservation(reservation_id) => OutputEnvelope::invalid_with_recovery(
+            CommandVerb::Release,
+            &format!(
+                "reservation {reservation_id} does not exist. Run `cargo-berth board --json` to list reservations."
+            ),
+        )
+        .with_release_state(ReleaseReservationState::NotFound),
+        ReleaseError::AlreadyReleased(reservation_id) => OutputEnvelope::invalid_with_recovery(
+            CommandVerb::Release,
+            &format!(
+                "reservation {reservation_id} already has a final disposition. Run `cargo-berth board --reservation {reservation_id} --json` to inspect it."
+            ),
+        )
+        .with_release_state(ReleaseReservationState::AlreadyEnded),
+        ReleaseError::ForeignActiveReservation(message) => {
+            OutputEnvelope::invalid_with_recovery(CommandVerb::Release, &message)
+                .with_release_state(ReleaseReservationState::OPEN)
+        },
+        ReleaseError::Checkpoint {
+            recovery,
+            reservation_id,
+            target,
+            refusal,
+        } => {
+            let mut message = std::fmt::from_fn(|formatter| {
+                fmt_checkpoint_refusal(formatter, &reservation_id, &target, &refusal, &recovery)
+            })
+            .to_string();
+            let action = match &refusal {
+                CheckpointRefusal::UnavailableEvidence(evidence) => match evidence.step {
+                    Some(
+                        CheckpointEvidenceStep::MissingHolderCommit { .. }
+                        | CheckpointEvidenceStep::LaterClaimBoundary,
+                    ) => None,
+                    Some(CheckpointEvidenceStep::UnknownHolderPaths) => {
+                        let _ = write!(
+                            message,
+                            " After that, run `cargo-berth release {reservation_id}`."
+                        );
+                        None
+                    },
+                    Some(CheckpointEvidenceStep::ClaimBoundary) => {
+                        Some("Verify the claim boundaries and separate the commits by owner.")
+                    },
+                    Some(CheckpointEvidenceStep::TargetBranch) => Some(
+                        "Restore the target branch and verify that it contains the claim branch.",
+                    ),
+                    Some(CheckpointEvidenceStep::WorktreeRegistry) => {
+                        Some("Verify the holder path and its Git registration.")
+                    },
+                    _ => Some("Restore the checkpoint evidence."),
+                },
+                CheckpointRefusal::UnsupportedGit { .. } => {
+                    Some("Install Git with merge replay support.")
+                },
+                CheckpointRefusal::Ownership { .. } => None,
+            };
+            if let Some(action) = action {
+                let _ = write!(
+                    message,
+                    " {action} Run `cargo-berth release {reservation_id}`."
+                );
+            }
+            let output = OutputEnvelope::invalid_with_recovery(CommandVerb::Release, &message)
+                .with_release_state(ReleaseReservationState::OPEN);
+            checkpoint_ownership_output(output, reservation_id, *target, refusal, &recovery)
+        },
+        ReleaseError::Transaction(error) => {
+            OutputEnvelope::transaction_error(CommandVerb::Release, &error)
+        },
+        ReleaseError::Config(error) => {
+            OutputEnvelope::ledger_error(CommandVerb::Release, &LedgerError::Config(error))
+        },
+        ReleaseError::Ledger(error) => OutputEnvelope::ledger_error(CommandVerb::Release, &error),
+        ReleaseError::ReservationReplay(path, error) => {
+            OutputEnvelope::replay_failure(CommandVerb::Release, &path, &error)
+        },
+        error => OutputEnvelope::ledger_unreadable(CommandVerb::Release, &error),
+    }
+}
+
+fn checkpoint_ownership_output(
+    output: OutputEnvelope,
+    reservation_id: ReservationId,
+    target: IntegrationTarget,
+    refusal: CheckpointRefusal,
+    recovery: &CheckpointRecovery,
+) -> OutputEnvelope {
+    let CheckpointRefusal::Ownership {
+        unowned_paths,
+        foreign_work,
+    } = refusal
+    else {
+        return output;
+    };
+    let mut findings = Vec::with_capacity(unowned_paths.len() + foreign_work.len());
+    for finding in unowned_paths {
+        let Some(command) = checkpoint_recovery_command(
+            reservation_id,
+            finding.check,
+            &finding.path,
+            &finding.commit,
+            recovery,
+        ) else {
+            let refusal = CheckpointEvidenceStep::RecoveryCommand.refusal(
+                &finding.path,
+                format_args!(
+                    "the path in commit {} cannot be rendered as a shell argument",
+                    finding.commit
+                ),
+            );
+            return release_error_output(ReleaseError::Checkpoint {
+                recovery: CheckpointRecovery::Standard,
+                reservation_id,
+                target: Box::new(target),
+                refusal,
+            });
+        };
+        findings.push(CheckpointOwnershipFinding::Path(CheckpointOwnershipPath {
+            path: finding.path,
+            commit: finding.commit,
+            check: finding.check,
+            command,
+        }));
+    }
+    findings.extend(foreign_work.into_iter().map(|finding| {
+        CheckpointOwnershipFinding::Foreign(CheckpointForeignWorkFinding::ForeignWork {
+            commit:         finding.commit,
+            reservation_id: finding.reservation_id,
+        })
+    }));
+    let advice = match recovery {
+        CheckpointRecovery::Standard => ProtectedPathAdvice::PerPath,
+        CheckpointRecovery::OpenOwner => ProtectedPathAdvice::OpenOwner,
+        CheckpointRecovery::Review | CheckpointRecovery::Replay(_) => ProtectedPathAdvice::Numbered,
+        CheckpointRecovery::OlderClaims(_) => ProtectedPathAdvice::Stated,
+    };
+    output.with_checkpoint_ownership(
+        findings,
+        advice,
+        &recovery.instructions(reservation_id, &target),
+    )
+}
+
+fn checkpoint_recovery_command(
+    reservation_id: ReservationId,
+    check: CheckpointOwnershipCheck,
+    path: &ReservationScopePath,
+    commit: &GitObjectId,
+    recovery: &CheckpointRecovery,
+) -> Option<String> {
+    if matches!(recovery, CheckpointRecovery::OlderClaims(_)) {
+        return Some(format!("cargo-berth release {reservation_id}"));
+    }
+    if let CheckpointOwnershipCheck::ProtectedByOtherWork { reservation_id } = check {
+        if !matches!(recovery, CheckpointRecovery::Standard) {
+            return Some(format!("git show --stat {commit}"));
+        }
+        return Some(format!(
+            "cargo-berth release {reservation_id} --keep-work --why {}",
+            coordination_identity::shell_quote("Preserve the work on its branch")
+        ));
+    }
+    RecoveryCommandLine::scope_command(
+        std::iter::empty(),
+        "check",
+        vec!["--reservation".into(), reservation_id.to_string().into()],
+        [&PathBuf::from(path.as_str())],
+    )
+    .render()
+}
+
+fn execute_release(
+    release_request: &ReleaseRequest,
+    lifecycle_admission: ReleaseLifecycleAdmission,
+) -> Result<Enrollment<OutputEnvelope>, ReleaseError> {
+    let invocation_directory = ledger::current_directory()?;
+    let worktree_context = WorktreeContext::discover(&invocation_directory)?;
+    let berth_config = match BerthConfig::read(&worktree_context.configuration_lookup())? {
+        Enrollment::Enrolled(berth_config) => berth_config,
+        Enrollment::Unconfigured {
+            expected_configuration_path,
+        } => {
+            return Ok(Enrollment::Unconfigured {
+                expected_configuration_path,
+            });
+        },
+    };
+    let ledger = Ledger::open_from_discovered_worktree(&worktree_context)?;
+    let repository_trunk = berth_config
+        .repository_trunk()
+        .map_err(ConfigError::InvalidTrunk)?;
+    if lifecycle_admission == ReleaseLifecycleAdmission::ActiveCheckpointOnly {
+        let worktree_identity = ledger::worktree_identity(
+            worktree_context.administrative_directory(),
+            worktree_context.worktree_kind(),
+        )?;
+        sweep_current_marker_against_active_reservations(
+            &worktree_context,
+            &ledger,
+            worktree_identity.id,
+            CoordinationRunId::new(),
+        )?;
+    }
+    let journal_mutation_actor = ledger::resolve_identity(&worktree_context)?;
+    let repository = git::RepositorySnapshot::new(worktree_context.clone());
+    let outcome = ledger
+        .transact_with_committed_action(
+            journal_mutation_actor.worktree_id,
+            journal_mutation_actor.coordination_run_id,
+            |state| {
+                validate_release_transaction(
+                    &state,
+                    ReleaseTransactionContext {
+                        repository: &repository,
+                        repository_trunk: &repository_trunk,
+                        coordination_events: state.coordination_events(),
+                        reservation_id: release_request.reservation_id,
+                        invoking_worktree_id: journal_mutation_actor.worktree_id,
+                        lifecycle_admission,
+                        selection: &release_request.selection,
+                    },
+                )
+            },
+            |committed_action| {
+                committed_action.commit(worktree_context.repository_root(), &worktree_context)
+            },
+        )
+        .map_err(|error| match error {
+            LedgerCommittedActionError::Transaction(error) => ReleaseError::Transaction(error),
+            LedgerCommittedActionError::Action(error) => error,
+        })?;
+    match outcome {
+        LedgerCommittedActionOutcome::Appended {
+            output,
+            session_mapping_publication,
+        }
+        | LedgerCommittedActionOutcome::AlreadySatisfied {
+            output,
+            session_mapping_publication,
+        } => Ok(Enrollment::Enrolled(
+            output.into_output(session_mapping_publication),
+        )),
+        LedgerCommittedActionOutcome::Rejected(ReleaseRejection::UnknownReservation) => Err(
+            ReleaseError::UnknownReservation(release_request.reservation_id),
+        ),
+        LedgerCommittedActionOutcome::Rejected(ReleaseRejection::AlreadyReleased) => Err(
+            ReleaseError::AlreadyReleased(release_request.reservation_id),
+        ),
+        LedgerCommittedActionOutcome::Rejected(ReleaseRejection::ForeignActiveReservation(
+            message,
+        )) => Err(ReleaseError::ForeignActiveReservation(message)),
+        LedgerCommittedActionOutcome::Rejected(ReleaseRejection::Checkpoint {
+            recovery,
+            target,
+            refusal,
+        }) => Err(ReleaseError::Checkpoint {
+            recovery,
+            reservation_id: release_request.reservation_id,
+            target: Box::new(target),
+            refusal,
+        }),
+        LedgerCommittedActionOutcome::Rejected(ReleaseRejection::RequiresReconcileFirst) => Err(
+            ReleaseError::RequiresReconcileFirst(release_request.reservation_id),
+        ),
+        LedgerCommittedActionOutcome::Rejected(ReleaseRejection::Replay(error)) => Err(
+            ReleaseError::ReservationReplay(ledger.journal_path().to_owned(), error),
+        ),
+        LedgerCommittedActionOutcome::Rejected(ReleaseRejection::Git(error)) => {
+            Err(ReleaseError::Git(error))
+        },
+        LedgerCommittedActionOutcome::Rejected(ReleaseRejection::EdgeReplay(error)) => Err(
+            ReleaseError::EdgeReplay(ledger.journal_path().to_owned(), error),
+        ),
+    }
+}
+
+fn sweep_current_marker_against_active_reservations(
+    worktree_context: &WorktreeContext,
+    ledger: &Ledger,
+    worktree_id: WorktreeId,
+    coordination_run_id: CoordinationRunId,
+) -> Result<(), ReleaseError> {
+    let outcome = ledger
+        .transact_with_committed_action(
+            worktree_id,
+            coordination_run_id,
+            |state| match state.reservations() {
+                Ok(reservations) => CommittedActionValidation::AlreadySatisfied(
+                    reservations
+                        .iter()
+                        .filter(|reservation| {
+                            reservation.is_active_for_coordination_run_and_worktree(
+                                reservation.actor().run,
+                                worktree_id,
+                            )
+                        })
+                        .map(|reservation| reservation.actor().run)
+                        .collect::<Vec<_>>(),
+                ),
+                Err(error) => CommittedActionValidation::Reject(ReleaseError::ReservationReplay(
+                    ledger.journal_path().to_owned(),
+                    error,
+                )),
+            },
+            |active_runs| {
+                worktree_context
+                    .sweep_coordination_run_marker(|run| active_runs.contains(&run))
+                    .map_err(ReleaseError::Ledger)
+            },
+        )
+        .map_err(|error| match error {
+            LedgerCommittedActionError::Transaction(error) => ReleaseError::Transaction(error),
+            LedgerCommittedActionError::Action(error) => error,
+        })?;
+    match outcome {
+        LedgerCommittedActionOutcome::AlreadySatisfied { output, .. }
+        | LedgerCommittedActionOutcome::Appended { output, .. } => Ok(output),
+        LedgerCommittedActionOutcome::Rejected(error) => Err(error),
+    }
+}
+
+fn validate_release_transaction(
+    state: &ReplayedLedgerState<'_>,
+    context: ReleaseTransactionContext<'_>,
+) -> CommittedActionValidation<ReleaseRejection, ReleaseCommittedAction> {
+    let reservations = match state.reservations() {
+        Ok(reservations) => reservations,
+        Err(error) => return CommittedActionValidation::Reject(ReleaseRejection::Replay(error)),
+    };
+    let ordering_graph = match state.ordering_graph() {
+        Ok(ordering_graph) => ordering_graph,
+        Err(error) => {
+            return CommittedActionValidation::Reject(ReleaseRejection::EdgeReplay(error));
+        },
+    };
+    let reservation = match reservations.reservation(context.reservation_id) {
+        Ok(reservation) => reservation,
+        Err(ReservationReplayError::UnknownReservation(_)) => {
+            return CommittedActionValidation::Reject(ReleaseRejection::UnknownReservation);
+        },
+        Err(error) => return CommittedActionValidation::Reject(ReleaseRejection::Replay(error)),
+    };
+    let marker_plan = marker_plan_for(
+        reservations,
+        reservation.actor().run,
+        reservation.actor().worktree,
+        context.invoking_worktree_id,
+        context.reservation_id,
+    );
+    let release_append = match release_operation_for_request(reservations, reservation, context) {
+        Ok(ReleasePlan::Append(append)) => *append,
+        Ok(ReleasePlan::AlreadyEnded(payload_seed)) => {
+            return CommittedActionValidation::AlreadySatisfied(ReleaseCommittedAction {
+                payload_seed,
+                retention_plan: ReleaseRetentionPlan::Preserve,
+                marker_plan,
+                retention_deletions: Vec::new(),
+            });
+        },
+        Err(error) => return CommittedActionValidation::Reject(error),
+    };
+    let retention_deletions = match release_retention_deletions(
+        &release_append.operation,
+        ordering_graph,
+        context.reservation_id,
+        reservations,
+    ) {
+        Ok(retention_deletions) => retention_deletions,
+        Err(error) => return CommittedActionValidation::Reject(error),
+    };
+    CommittedActionValidation::AppendWithPrerequisites {
+        prerequisites: release_append.prerequisites,
+        operation:     Box::new(release_append.operation),
+        action:        ReleaseCommittedAction {
+            payload_seed: release_append.payload_seed,
+            retention_plan: release_append.retention_plan,
+            marker_plan,
+            retention_deletions,
+        },
+    }
+}
+
+/// Explicit decisions end active or outstanding holds without asserting integration.
+fn release_operation_for_request(
+    reservations: &RetainedReservationSet,
+    reservation: &Reservation,
+    context: ReleaseTransactionContext<'_>,
+) -> Result<ReleasePlan, ReleaseRejection> {
+    let disposition = match context.selection {
+        ReleaseSelection::KeepWork(reason) => ReleaseDisposition::KeptOnBranch(reason.clone()),
+        ReleaseSelection::Abandon(reason) => ReleaseDisposition::Abandoned(reason.clone()),
+        ReleaseSelection::IntegrationCheckpoint => {
+            let target = reservations
+                .target_of(context.reservation_id, context.repository_trunk)
+                .map_err(|_| ReleaseRejection::UnknownReservation)?;
+            let judging_branch = target
+                .judging_branch(
+                    context.repository.repository_root(),
+                    context.repository_trunk,
+                )
+                .map_err(ReleaseRejection::Git)?;
+            let evidence = reservation
+                .evidence_state()
+                .map_err(ReleaseRejection::Replay)?;
+            if context.lifecycle_admission == ReleaseLifecycleAdmission::ActiveCheckpointOnly
+                && !matches!(evidence, ReservationEvidenceState::Active { .. })
+            {
+                return Err(ReleaseRejection::RequiresReconcileFirst);
+            }
+            return operation_for_state(
+                context,
+                judging_branch,
+                reservations,
+                reservation,
+                evidence,
+            );
+        },
+    };
+    if matches!(
+        reservation.lifecycle(),
+        ReservationLifecycle::Released { .. }
+    ) {
+        return Err(ReleaseRejection::AlreadyReleased);
+    }
+    let recorded = disposition.clone().map_kept(|reason| KeptWorkRelease {
+        reason,
+        work: kept_work_tip(context, reservation).map_or(KeptWork::Unknown, KeptWork::Known),
+    });
+    Ok(ReleasePlan::from(ReleaseAppend {
+        prerequisites:  Vec::new(),
+        operation:      JournalOperation::Release {
+            reservation_id: reservation.id(),
+            release:        JournalRelease::new(recorded, Some(ReleaseSource::Command)),
+        },
+        payload_seed:   ReleasePayloadSeed::Released {
+            reservation_id: reservation.id(),
+            disposition,
+        },
+        retention_plan: ReleaseRetentionPlan::Preserve,
+    }))
+}
+
+fn kept_work_tip(
+    context: ReleaseTransactionContext<'_>,
+    reservation: &Reservation,
+) -> Option<GitObjectId> {
+    if context.invoking_worktree_id == reservation.actor().worktree {
+        return context.repository.object_reader().commit("HEAD").ok();
+    }
+    let registry = WorktreeRegistry::read(context.repository).ok()?;
+    let holder = registry.classify(
+        reservation.actor().repository,
+        context.repository.context().common_git_directory(),
+        reservation,
+    );
+    match (holder.liveness, holder.head) {
+        (WorktreeLiveness::Live | WorktreeLiveness::Unavailable, WorktreeHead::Resolved(tip)) => {
+            Some(tip)
+        },
+        _ => None,
+    }
+}
+
+fn explicit_release_output(request: &ReleaseRequest) -> OutputEnvelope {
+    match execute_release(request, ReleaseLifecycleAdmission::AnyRetainedLifecycle) {
+        Ok(Enrollment::Enrolled(output)) => output,
+        Ok(Enrollment::Unconfigured {
+            expected_configuration_path,
+        }) => OutputEnvelope::unconfigured(CommandVerb::Release, &expected_configuration_path),
+        Err(error) => release_error_output(error),
+    }
+}
+
+fn release_retention_deletions(
+    operation: &JournalOperation,
+    ordering_graph: &OrderingGraph,
+    terminal_successor: ReservationId,
+    reservations: &RetainedReservationSet,
+) -> Result<Vec<ReservationId>, ReleaseRejection> {
+    if !matches!(operation, JournalOperation::Release { .. }) {
+        return Ok(Vec::new());
+    }
+    ordering_graph
+        .retention_refs_retired_by_terminal(terminal_successor, reservations)
+        .map_err(ReleaseRejection::Replay)
+}
+
+fn operation_for_state(
+    context: ReleaseTransactionContext<'_>,
+    judging_branch: ReservationJudgingBranch<'_>,
+    reservations: &RetainedReservationSet,
+    reservation: &Reservation,
+    evidence_state: ReservationEvidenceState,
+) -> Result<ReleasePlan, ReleaseRejection> {
+    let release_repository_context = ReleaseRepositoryContext {
+        repository: context.repository,
+        repository_trunk: context.repository_trunk,
+        coordination_events: context.coordination_events,
+        reservations,
+        judging_branch,
+        holder_worktree: HolderWorktree::classify(
+            context.invoking_worktree_id,
+            reservation.actor().worktree,
+        ),
+        phase_start_head: reservation.phase_start_head(),
+        scopes: reservation.scopes(),
+        merge_extent: reservation.merge_extent(),
+    };
+    match evidence_state {
+        ReservationEvidenceState::Active { .. } => {
+            checkpoint_operation(&release_repository_context, reservation).map(ReleasePlan::from)
+        },
+        ReservationEvidenceState::Outstanding {
+            protected_tip,
+            trunk_snapshot,
+            integration_status,
+        } => Ok(ReleasePlan::from(outstanding_operation(
+            &release_repository_context,
+            reservation,
+            &protected_tip,
+            &trunk_snapshot,
+            &integration_status,
+        ))),
+        ReservationEvidenceState::Released {
+            protected_tip,
+            disposition,
+            integration_status,
+            ..
+        } => Ok(released_evidence_plan(
+            &release_repository_context,
+            reservation,
+            &protected_tip,
+            disposition,
+            &integration_status,
+        )),
+        ReservationEvidenceState::ReleasedWithoutCheckpoint { disposition } => Ok(
+            ReleasePlan::ended_without_evidence(reservation.id(), disposition),
+        ),
+        ReservationEvidenceState::IntegrationVerifiedWithoutCheckpoint {
+            integration,
+            integration_status,
+        } => Ok(verified_without_checkpoint_plan(
+            context,
+            reservation,
+            integration,
+            integration_status,
+        )),
+    }
+}
+
+/// Report the proof of an integration that has no checkpoint.
+///
+/// Reconciliation records a changed proof before this step, so the plan appends nothing.
+fn verified_without_checkpoint_plan(
+    context: ReleaseTransactionContext<'_>,
+    reservation: &Reservation,
+    integration: HolderIntegration,
+    evidence: IntegrationEvidenceStatus,
+) -> ReleasePlan {
+    let target = reservation.target().or_trunk(context.repository_trunk);
+    let diagnostic = if matches!(evidence, IntegrationEvidenceStatus::ObjectUnknown) {
+        let witness = integration.target.as_ref();
+        git_diagnostic(
+            &context.repository.object_reader(),
+            &[witness],
+            format!(
+                "Git could not verify commit {witness} against {}",
+                target.reference()
+            ),
+        )
+    } else {
+        ReleaseDiagnostic::Conclusive
+    };
+    ReleasePlan::AlreadyEnded(ReleasePayloadSeed::AlreadySettled {
+        diagnostic,
+        target: target.clone(),
+        work_commit: integration.work_head,
+        reservation_id: reservation.id(),
+        disposition: ReleaseDisposition::RewrittenIntegration(integration.target),
+        evidence,
+    })
+}
+
+fn checkpoint_operation(
+    release_repository_context: &ReleaseRepositoryContext<'_>,
+    reservation: &Reservation,
+) -> Result<ReleaseAppend, ReleaseRejection> {
+    if release_repository_context.holder_worktree == HolderWorktree::Different {
+        return absent_holder_checkpoint(release_repository_context, reservation);
+    }
+    let checkpoint_commits: ReservationCheckpointCommits = git::reservation_checkpoint_commits(
+        release_repository_context.repository,
+        release_repository_context
+            .judging_branch
+            .target()
+            .short_name(),
+    )
+    .map_err(ReleaseRejection::Git)?;
+    let repository = release_repository_context.repository;
+    let reservations = release_repository_context.reservations;
+    let target = reservation
+        .target()
+        .or_trunk(release_repository_context.repository_trunk);
+    let reject_checkpoint = |refusal| ReleaseRejection::Checkpoint {
+        recovery: checkpoint_recovery(
+            release_repository_context,
+            reservation,
+            &checkpoint_commits,
+            &refusal,
+        ),
+        target: release_repository_context.judging_branch.target().clone(),
+        refusal,
+    };
+    let tip = reservation::phase_boundary::first_checkpoint_tip(
+        repository,
+        reservations,
+        reservation,
+        &checkpoint_commits.protected_tip,
+        &checkpoint_commits.trunk,
+        release_repository_context.repository_trunk,
+        release_repository_context.coordination_events,
+    )
+    .map_err(reject_checkpoint)?;
+    if tip != checkpoint_commits.protected_tip
+        && matches!(
+            release_repository_context.judging_branch,
+            ReservationJudgingBranch::MissingTargetFallback(_)
+        )
+    {
+        return Err(reject_checkpoint(
+            CheckpointEvidenceStep::TargetBranch.refusal(
+                target.reference(),
+                format_args!("the branch is missing and the checkpoint ends at {tip} before HEAD"),
+            ),
+        ));
+    }
+    let reservation_id = reservation.id();
+    let protected_tip = ProtectedReservationTip::from(tip);
+    let trunk_oid = checkpoint_commits.trunk;
+    Ok(ReleaseAppend::new(
+        JournalOperation::Checkpoint {
+            reservation_id,
+            protected_tip: protected_tip.clone(),
+            trunk_snapshot: trunk_oid.clone(),
+        },
+        ReleasePayloadSeed::Checkpointed {
+            reservation_id,
+            protected_tip: protected_tip.clone(),
+            trunk_oid,
+            pending_paths: ReleasePendingPaths::from_extent(
+                release_repository_context.merge_extent,
+                reservation.worktree_root(),
+            ),
+        },
+        reservation_id,
+        protected_tip,
+    ))
+}
+
+fn require_absent_holder(
+    repository: &RepositorySnapshot,
+    reservation: &Reservation,
+) -> Result<WorktreeRegistry, ReleaseRejection> {
+    let holder: &Path = reservation.worktree_root().as_ref();
+    let id = reservation.id();
+    let refuse = ReleaseRejection::ForeignActiveReservation;
+    let registry = WorktreeRegistry::read(repository).map_err(|error| {
+        refuse(format!("Cannot verify the holder of reservation {id} at {}. Cannot read the Git worktree registry. {error}. Restore registry access. Run `cargo-berth release {id}`.", holder.display()))
+    })?;
+    match registry
+        .reservation_holder_presence(repository.context().common_git_directory(), reservation)
+    {
+        ReservationHolderPresence::Live => Err(refuse(format!(
+            "reservation {id} is active in another worktree and must be checkpointed from its holder. In {}, run `cargo-berth release {id}`.",
+            holder.display()
+        ))),
+        ReservationHolderPresence::Unverifiable(blockers) => {
+            let path_state = match holder.try_exists() {
+                Ok(false) => "was not found".to_owned(),
+                Ok(true) => "still exists".to_owned(),
+                Err(error) => format!("could not be checked ({error})"),
+            };
+            Err(refuse(format!(
+                "The recorded holder path {} for reservation {id} {path_state}. \
+                 Cannot confirm that the holder is absent. {blockers} \
+                 Remove unused registrations with `git worktree remove` or `git worktree prune`. \
+                 Run `cargo-berth release {id}` again.",
+                holder.display()
+            )))
+        },
+        ReservationHolderPresence::Absent => Ok(registry),
+    }
+}
+
+/// Checkpoint the recorded holder head only when the holder is absent and trunk contains its work.
+fn absent_holder_checkpoint(
+    context: &ReleaseRepositoryContext<'_>,
+    reservation: &Reservation,
+) -> Result<ReleaseAppend, ReleaseRejection> {
+    let repository = context.repository;
+    let root = repository.repository_root();
+    let holder: &Path = reservation.worktree_root().as_ref();
+    let id = reservation.id();
+    let refuse = ReleaseRejection::ForeignActiveReservation;
+    let registry = require_absent_holder(repository, reservation)?;
+    let RecordedWorkHead::Clean(head) = reservation.recorded_work_head() else {
+        return Err(refuse(reservation.absent_holder_checkpoint_refusal()));
+    };
+    let ReservationJudgingBranch::RepositoryTrunk(trunk) = context.judging_branch else {
+        return Err(refuse(format!(
+            "Cannot checkpoint reservation {id} without its holder at {}. The checkpoint requires the repository trunk as the judging branch. Run `cargo-berth board --reservation {id} --json` to check the target.",
+            holder.display()
+        )));
+    };
+    let reject = |refusal| ReleaseRejection::Checkpoint {
+        recovery: CheckpointRecovery::Standard,
+        target: trunk.clone(),
+        refusal,
+    };
+    if let Some((replacement, _)) = registry
+        .replacement_at_holder_path(repository.context().common_git_directory(), reservation)
+    {
+        return Err(refuse(format!(
+            "A replacement checkout with identity {replacement} occupies {}. \
+             Reservation {id} belongs to the previous holder {}. \
+             The reservation remains active. \
+             Run `git merge-base --is-ancestor {head} {}`. \
+             If Git exits with code 0, move or remove the replacement checkout from `{0}`. \
+             Once that path no longer exists, run `cargo-berth release {id}`.",
+            holder.display(),
+            reservation.actor().worktree,
+            coordination_identity::shell_quote(trunk.short_name())
+        )));
+    }
+    if !matches!(holder.try_exists(), Ok(false)) {
+        return Err(reject(CheckpointEvidenceStep::WorktreeRegistry.refusal(
+            holder.display(),
+            "the old holder identity is absent but Git cannot confirm an unused path",
+        )));
+    }
+    let trunk_oid = reservation::current_trunk(&repository.object_reader(), trunk.short_name())
+        .map_err(ReleaseRejection::Git)?;
+    git::require_checkpoint_ancestry(root, head, &trunk_oid).map_err(reject)?;
+    if !matches!(
+        reservation
+            .claim_branch_at_target(root, &trunk_oid)
+            .map_err(ReleaseRejection::Git)?,
+        Reachability::Ancestor
+    ) {
+        return Err(reject(CheckpointEvidenceStep::TargetBranch.refusal(
+            trunk.reference(),
+            "the claim branch lacks proof of integration",
+        )));
+    }
+    let reservation_id = reservation.id();
+    let protected_tip = ProtectedReservationTip::from(head.clone());
+    let witness = IntegrationWitness::EvaluatedTrunk;
+    let mut append = integrated_release_operation(reservation_id, &protected_tip, &witness);
+    append.prerequisites.push(JournalOperation::Checkpoint {
+        reservation_id,
+        protected_tip,
+        trunk_snapshot: trunk_oid.clone(),
+    });
+    append
+        .prerequisites
+        .push(JournalOperation::EvidenceRevalidated {
+            reservation_id,
+            status: IntegrationEvidenceStatus::Integrated {
+                trunk_oid,
+                proof: IntegrationProof::ProtectedTipAncestor,
+                witness,
+            },
+            edit_blocking_status: EditBlockingStatus::Clear,
+        });
+    Ok(append)
+}
+
+fn git_diagnostic(
+    objects: &OperationObjectReader,
+    required: &[&GitObjectId],
+    error: String,
+) -> ReleaseDiagnostic {
+    for oid in required {
+        if matches!(
+            objects.commit(&oid.to_string()),
+            Err(GitError::MissingCommitExpression { .. })
+        ) {
+            return ReleaseDiagnostic::MissingObject((*oid).clone());
+        }
+    }
+    ReleaseDiagnostic::GitFailure(error)
+}
+
+type ReleaseEvidence = Result<IntegrationEvidenceStatus, ReleaseDiagnostic>;
+
+fn release_evidence(result: ReleaseEvidence) -> (IntegrationEvidenceStatus, ReleaseDiagnostic) {
+    match result {
+        Ok(status) => (status, ReleaseDiagnostic::Conclusive),
+        Err(diagnostic) => (IntegrationEvidenceStatus::ObjectUnknown, diagnostic),
+    }
+}
+
+impl ReleaseRepositoryContext<'_> {
+    fn current_trunk(&self) -> Result<GitObjectId, ReleaseDiagnostic> {
+        reservation::current_trunk(
+            &self.repository.object_reader(),
+            self.judging_branch.target().short_name(),
+        )
+        .map_err(|error| ReleaseDiagnostic::GitFailure(error.to_string()))
+    }
+
+    fn check_tip(
+        &self,
+        tip: &ProtectedReservationTip,
+        previous: &GitObjectId,
+        current: &GitObjectId,
+        prior: PriorIntegrationStatus,
+    ) -> ReleaseEvidence {
+        let result = reservation::outstanding_integration_status(
+            self.repository.repository_root(),
+            self.phase_start_head,
+            self.scopes,
+            tip,
+            previous,
+            current,
+            prior,
+        );
+        match result {
+            Ok(IntegrationEvidenceStatus::ObjectUnknown) => Err(git_diagnostic(
+                &self.repository.object_reader(),
+                &[tip.as_ref(), current, self.phase_start_head.as_ref()],
+                format!("Git could not compare the scoped patches for {tip} and {current}"),
+            )),
+            Err((error, subject)) => Err(git_diagnostic(
+                &self.repository.object_reader(),
+                &[subject, current],
+                error.to_string(),
+            )),
+            Ok(status) => Ok(status),
+        }
+    }
+
+    fn witness_ancestry(
+        &self,
+        witness: &GitObjectId,
+        current: &GitObjectId,
+    ) -> Result<Reachability, ReleaseDiagnostic> {
+        Reachability::for_release(self.repository.repository_root(), witness, current).map_err(
+            |error| {
+                git_diagnostic(
+                    &self.repository.object_reader(),
+                    &[witness, current],
+                    error.to_string(),
+                )
+            },
+        )
+    }
+}
+
+fn outstanding_operation(
+    release_repository_context: &ReleaseRepositoryContext<'_>,
+    reservation: &Reservation,
+    protected_tip: &ProtectedReservationTip,
+    trunk_snapshot: &GitObjectId,
+    materialized_status: &IntegrationEvidenceStatus,
+) -> ReleaseAppend {
+    let reservation_id = reservation.id();
+    let current_trunk = match release_repository_context.current_trunk() {
+        Ok(trunk) => trunk,
+        Err(diagnostic) => {
+            return judged_evidence_operation(
+                release_repository_context.judging_branch.target(),
+                reservation,
+                reservation::judge_integration(
+                    &IntegrationEvidenceStatus::ObjectUnknown,
+                    release_repository_context.merge_extent,
+                ),
+                protected_tip.clone(),
+                diagnostic,
+            );
+        },
+    };
+    let (evidence, mut diagnostic) = release_evidence(
+        if matches!(
+            materialized_status,
+            IntegrationEvidenceStatus::Integrated { .. }
+        ) {
+            revalidate_proven_integration(
+                release_repository_context,
+                protected_tip,
+                &current_trunk,
+                materialized_status,
+            )
+        } else {
+            release_repository_context.check_tip(
+                protected_tip,
+                trunk_snapshot,
+                &current_trunk,
+                PriorIntegrationStatus::Unproven,
+            )
+        },
+    );
+    let observed_target_path_case = match release_repository_context.judging_branch {
+        ReservationJudgingBranch::MissingTargetFallback(_) => None,
+        ReservationJudgingBranch::RepositoryTrunk(_)
+        | ReservationJudgingBranch::ReservationTarget(_) => PathCase::read(
+            release_repository_context
+                .repository
+                .context()
+                .common_git_directory(),
+        )
+        .ok(),
+    };
+    let judgment = reservation::judge_checkpoint_integration(
+        &evidence,
+        release_repository_context.merge_extent,
+        protected_tip,
+        reservation.scopes(),
+        observed_target_path_case,
+    );
+    if let ReservationIntegrationJudgment::Integrated { witness, .. } = &judgment {
+        let mut append = integrated_release_operation(reservation_id, protected_tip, witness);
+        append
+            .prerequisites
+            .push(JournalOperation::EvidenceRevalidated {
+                reservation_id,
+                status: judgment.evidence_status(),
+                edit_blocking_status: EditBlockingStatus::Clear,
+            });
+        return append;
+    }
+    if matches!(
+        evidence,
+        IntegrationEvidenceStatus::NotIntegrated | IntegrationEvidenceStatus::TrunkRewritten
+    ) && !matches!(
+        materialized_status,
+        IntegrationEvidenceStatus::Integrated { .. }
+    ) && let Some(append) = resnapshot_operation(
+        release_repository_context,
+        reservation,
+        protected_tip,
+        &current_trunk,
+    ) {
+        return append;
+    }
+    if matches!(judgment, ReservationIntegrationJudgment::ObjectUnknown)
+        && matches!(diagnostic, ReleaseDiagnostic::Conclusive)
+    {
+        diagnostic = ReleasePendingPaths::from_extent(
+            release_repository_context.merge_extent,
+            reservation.worktree_root(),
+        )
+        .diagnostic();
+    }
+    judged_evidence_operation(
+        release_repository_context.judging_branch.target(),
+        reservation,
+        judgment,
+        protected_tip.clone(),
+        diagnostic,
+    )
+}
+
+/// Settle integrated checkpoint work while retaining the commit that witnesses integration.
+fn integrated_release_operation(
+    reservation_id: ReservationId,
+    protected_tip: &ProtectedReservationTip,
+    witness: &IntegrationWitness,
+) -> ReleaseAppend {
+    let (disposition, retention_plan) = match witness {
+        IntegrationWitness::EvaluatedTrunk => (
+            ReleaseDisposition::Integrated,
+            ReleaseRetentionPlan::RetainProtectedTip {
+                reservation_id,
+                protected_tip: protected_tip.clone(),
+            },
+        ),
+        IntegrationWitness::Historical(witness) => (
+            ReleaseDisposition::RewrittenIntegration(witness.clone()),
+            ReleaseRetentionPlan::RetainIntegrationWitness {
+                reservation_id,
+                witness: witness.clone(),
+            },
+        ),
+    };
+    let presentation = disposition.presentation();
+    ReleaseAppend {
+        prerequisites: Vec::new(),
+        operation: JournalOperation::Release {
+            reservation_id,
+            release: JournalRelease::new(disposition, Some(ReleaseSource::Command)),
+        },
+        payload_seed: ReleasePayloadSeed::Released {
+            reservation_id,
+            disposition: presentation,
+        },
+        retention_plan,
+    }
+}
+
+/// Revalidate prior integration using its historical witness before replaying current trunk.
+fn revalidate_proven_integration(
+    release_repository_context: &ReleaseRepositoryContext<'_>,
+    protected_tip: &ProtectedReservationTip,
+    current_trunk: &GitObjectId,
+    materialized_status: &IntegrationEvidenceStatus,
+) -> ReleaseEvidence {
+    revalidate_integrated_evidence(
+        materialized_status,
+        current_trunk,
+        |witness| release_repository_context.witness_ancestry(witness, current_trunk),
+        || {
+            release_repository_context.check_tip(
+                protected_tip,
+                current_trunk,
+                current_trunk,
+                PriorIntegrationStatus::Proven,
+            )
+        },
+    )
+}
+
+/// Preserve a certified historical witness while it remains reachable from current trunk.
+fn revalidate_integrated_evidence(
+    materialized_status: &IntegrationEvidenceStatus,
+    current_trunk: &GitObjectId,
+    witness_reachability: impl FnOnce(&GitObjectId) -> Result<Reachability, ReleaseDiagnostic>,
+    evaluate_current_trunk: impl FnOnce() -> ReleaseEvidence,
+) -> ReleaseEvidence {
+    if let IntegrationEvidenceStatus::Integrated {
+        witness: IntegrationWitness::Historical(witness),
+        ..
+    } = materialized_status
+    {
+        let ancestry = witness_reachability(witness.as_ref())?;
+        let revalidated = witness.revalidate_ancestry(current_trunk, |_| ancestry);
+        if !matches!(revalidated, IntegrationEvidenceStatus::TrunkRewritten) {
+            return Ok(revalidated);
+        }
+    }
+    evaluate_current_trunk()
+}
+
+fn resnapshot_operation(
+    release_repository_context: &ReleaseRepositoryContext<'_>,
+    reservation: &Reservation,
+    protected_tip: &ProtectedReservationTip,
+    current_trunk: &GitObjectId,
+) -> Option<ReleaseAppend> {
+    if release_repository_context.holder_worktree == HolderWorktree::Different {
+        return None;
+    }
+    let repository = release_repository_context.repository;
+    let head = repository.head_object_id().ok()?;
+    let repository_root = repository.repository_root();
+    if head == protected_tip.as_ref()
+        || !matches!(
+            git::reachability(repository_root, protected_tip.as_ref(), head),
+            Ok(Reachability::Ancestor)
+        )
+    {
+        return None;
+    }
+    let path_case = PathCase::read(repository.context().common_git_directory()).ok()?;
+    let other_scopes: Vec<_> = release_repository_context
+        .reservations
+        .iter()
+        .filter(|other| {
+            other.id() != reservation.id()
+                && other.actor().worktree == reservation.actor().worktree
+                && (other.claimed_at() >= reservation.claimed_at()
+                    || !matches!(other.lifecycle(), ReservationLifecycle::Released { .. }))
+        })
+        .flat_map(|other| other.scopes().as_slice())
+        .collect();
+    let proof =
+        git::commit_range_touches_only(repository_root, protected_tip.as_ref(), head, |path| {
+            let file_scope = reservation::phase_boundary::file_scope(path)?;
+            Ok(reservation
+                .scopes()
+                .as_slice()
+                .iter()
+                .any(|scope| scope.contains(&file_scope, path_case))
+                && !other_scopes
+                    .iter()
+                    .any(|scope| scope.overlaps(&file_scope, path_case)))
+        });
+    if !resnapshot_paths_are_owned(
+        &proof,
+        reservation.id(),
+        protected_tip,
+        &mut std::io::stderr(),
+    ) {
+        return None;
+    }
+    if !reservation::phase_boundary::foreign_ranges_are_disjoint(
+        repository,
+        release_repository_context.reservations,
+        reservation,
+        protected_tip.as_ref(),
+        head,
+        current_trunk,
+        release_repository_context.repository_trunk,
+    ) {
+        return None;
+    }
+    let reservation_id = reservation.id();
+    let replacement_tip = ProtectedReservationTip::from(head.clone());
+    Some(ReleaseAppend::new(
+        JournalOperation::Resnapshot {
+            reservation_id,
+            snapshot: ReservationSnapshot::Outstanding {
+                phase_start_head: None,
+                protected_tip:    replacement_tip.clone(),
+                trunk_oid:        current_trunk.clone(),
+            },
+        },
+        ReleasePayloadSeed::Resnapshotted {
+            pending_paths: ReleasePendingPaths::from_extent(
+                release_repository_context.merge_extent,
+                reservation.worktree_root(),
+            ),
+            reservation_id,
+            protected_tip: replacement_tip.clone(),
+            trunk_oid: current_trunk.clone(),
+        },
+        reservation_id,
+        replacement_tip,
+    ))
+}
+
+fn resnapshot_paths_are_owned(
+    proof: &Result<bool, CheckpointRefusal>,
+    reservation_id: ReservationId,
+    protected_tip: &ProtectedReservationTip,
+    diagnostic: &mut impl Write,
+) -> bool {
+    if let Err(CheckpointRefusal::UnavailableEvidence(evidence)) = proof {
+        let _ = writeln!(
+            diagnostic,
+            "cargo-berth kept protected tip {protected_tip} for reservation {reservation_id}. {evidence}."
+        );
+    }
+    matches!(proof, Ok(true))
+}
+
+fn released_evidence_plan(
+    release_repository_context: &ReleaseRepositoryContext<'_>,
+    reservation: &Reservation,
+    protected_tip: &ProtectedReservationTip,
+    disposition: ReleaseDisposition,
+    materialized_status: &IntegrationEvidenceStatus,
+) -> ReleasePlan {
+    let current_trunk = release_repository_context.current_trunk();
+    let result = match disposition.revalidation_subject() {
+        ReleaseRevalidationSubject::ProtectedTip => current_trunk.and_then(|current_trunk| {
+            revalidate_proven_integration(
+                release_repository_context,
+                protected_tip,
+                &current_trunk,
+                materialized_status,
+            )
+        }),
+        ReleaseRevalidationSubject::RewrittenIntegration(trunk_commit) => {
+            current_trunk.and_then(|current_trunk| {
+                let ancestry = release_repository_context
+                    .witness_ancestry(trunk_commit.as_ref(), &current_trunk)?;
+                Ok(trunk_commit.revalidate_ancestry(&current_trunk, |_| ancestry))
+            })
+        },
+        ReleaseRevalidationSubject::None => {
+            return ReleasePlan::ended_without_evidence(reservation.id(), disposition);
+        },
+    };
+    let (evidence, diagnostic) = release_evidence(result);
+    ReleasePlan::from(already_settled_operation(
+        reservation,
+        release_repository_context.repository_trunk,
+        &disposition,
+        evidence,
+        protected_tip,
+        diagnostic,
+    ))
+}
+
+/// Revalidate a reservation that already carries its disposition.
+///
+/// The durable record is the same evidence revalidation a live reservation
+/// appends; only the reported outcome differs. A settled reservation that
+/// reported its evidence the way a live one does left the caller unable to tell
+/// a release that acted from one that found the work already done.
+fn already_settled_operation(
+    reservation: &Reservation,
+    repository_trunk: &IntegrationTarget,
+    disposition: &ReleaseDisposition,
+    evidence: IntegrationEvidenceStatus,
+    protected_tip: &ProtectedReservationTip,
+    diagnostic: ReleaseDiagnostic,
+) -> ReleaseAppend {
+    let reservation_id = reservation.id();
+    let retention_plan = match (&evidence, disposition.revalidation_subject()) {
+        (IntegrationEvidenceStatus::ObjectUnknown, _) => ReleaseRetentionPlan::Preserve,
+        (_, ReleaseRevalidationSubject::RewrittenIntegration(witness)) => {
+            ReleaseRetentionPlan::RetainIntegrationWitness {
+                reservation_id,
+                witness: witness.clone(),
+            }
+        },
+        (
+            IntegrationEvidenceStatus::Integrated {
+                witness: IntegrationWitness::Historical(_),
+                ..
+            },
+            ReleaseRevalidationSubject::ProtectedTip,
+        ) => {
+            // Historical ancestry does not establish that the original checkpoint still exists.
+            // Ordinary reconciliation maintains retention for this unchanged disposition.
+            ReleaseRetentionPlan::Preserve
+        },
+        (_, ReleaseRevalidationSubject::ProtectedTip | ReleaseRevalidationSubject::None) => {
+            ReleaseRetentionPlan::RetainProtectedTip {
+                reservation_id,
+                protected_tip: protected_tip.clone(),
+            }
+        },
+    };
+    ReleaseAppend {
+        prerequisites: Vec::new(),
+        operation: JournalOperation::EvidenceRevalidated {
+            reservation_id,
+            status: evidence.clone(),
+            edit_blocking_status: reservation.edit_blocking_status(),
+        },
+        payload_seed: ReleasePayloadSeed::AlreadySettled {
+            diagnostic,
+            target: reservation.target().or_trunk(repository_trunk).clone(),
+            work_commit: protected_tip.as_ref().clone(),
+            reservation_id,
+            disposition: disposition.clone(),
+            evidence,
+        },
+        retention_plan,
+    }
+}
+
+struct ReleaseRepositoryContext<'repository> {
+    repository:          &'repository RepositorySnapshot,
+    repository_trunk:    &'repository IntegrationTarget,
+    coordination_events: &'repository [JournalEvent],
+    reservations:        &'repository RetainedReservationSet,
+    judging_branch:      ReservationJudgingBranch<'repository>,
+    holder_worktree:     HolderWorktree,
+    phase_start_head:    &'repository ProtectedPhaseStartHead,
+    scopes:              &'repository ReservationScopeSet,
+    /// The observed paths used when the target lacks the protected tip.
+    merge_extent:        &'repository MergeExtent,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum HolderWorktree {
+    Invoking,
+    Different,
+}
+
+impl HolderWorktree {
+    fn classify(invoking_worktree_id: WorktreeId, holder_worktree_id: WorktreeId) -> Self {
+        if invoking_worktree_id == holder_worktree_id {
+            Self::Invoking
+        } else {
+            Self::Different
+        }
+    }
+}
+
+/// Keep known pending paths visible even when the committed-work proof is unavailable.
+fn judged_evidence_operation(
+    target: &IntegrationTarget,
+    reservation: &Reservation,
+    judgment: ReservationIntegrationJudgment,
+    protected_tip: ProtectedReservationTip,
+    diagnostic: ReleaseDiagnostic,
+) -> ReleaseAppend {
+    let mut append = evidence_operation(
+        target,
+        reservation,
+        judgment.evidence_status(),
+        protected_tip,
+        diagnostic,
+    );
+    if let ReservationIntegrationJudgment::Outstanding { pending_paths, .. } = judgment {
+        append.payload_seed = ReleasePayloadSeed::Outstanding {
+            reservation_id: reservation.id(),
+            pending_paths,
+        };
+    }
+    append
+}
+
+fn evidence_operation(
+    target: &IntegrationTarget,
+    reservation: &Reservation,
+    evidence: IntegrationEvidenceStatus,
+    protected_tip: ProtectedReservationTip,
+    diagnostic: ReleaseDiagnostic,
+) -> ReleaseAppend {
+    let reservation_id = reservation.id();
+    ReleaseAppend::new(
+        JournalOperation::EvidenceRevalidated {
+            reservation_id,
+            status: evidence.clone(),
+            edit_blocking_status: reservation.edit_blocking_status(),
+        },
+        ReleasePayloadSeed::EvidenceRevalidated {
+            diagnostic,
+            target: target.clone(),
+            protected_tip: protected_tip.clone(),
+            reservation_id,
+            evidence,
+        },
+        reservation_id,
+        protected_tip,
+    )
+}
+
+fn marker_plan_for(
+    reservations: &RetainedReservationSet,
+    holder_run_id: CoordinationRunId,
+    holder_worktree_id: WorktreeId,
+    invoking_worktree_id: WorktreeId,
+    reservation_id: ReservationId,
+) -> CoordinationRunMarkerPlan {
+    if holder_worktree_id != invoking_worktree_id {
+        CoordinationRunMarkerPlan::PreserveDifferentWorktree
+    } else if reservations.has_other_active_reservation(holder_run_id, reservation_id) {
+        CoordinationRunMarkerPlan::PreserveForActiveReservation
+    } else {
+        CoordinationRunMarkerPlan::Remove(holder_run_id)
+    }
+}
+
+/// What an admitted release does to the journal.
+enum ReleasePlan {
+    /// Record the result.
+    Append(Box<ReleaseAppend>),
+    /// The reservation ended before this release. The journal needs no record.
+    AlreadyEnded(ReleasePayloadSeed),
+}
+
+impl ReleasePlan {
+    /// Report an earlier disposition that Git cannot verify.
+    const fn ended_without_evidence(
+        reservation_id: ReservationId,
+        disposition: ReleaseDisposition,
+    ) -> Self {
+        Self::AlreadyEnded(ReleasePayloadSeed::EndedWithoutEvidence {
+            reservation_id,
+            disposition,
+        })
+    }
+}
+
+impl From<ReleaseAppend> for ReleasePlan {
+    fn from(append: ReleaseAppend) -> Self { Self::Append(Box::new(append)) }
+}
+
+struct ReleaseAppend {
+    prerequisites:  Vec<JournalOperation>,
+    operation:      JournalOperation,
+    payload_seed:   ReleasePayloadSeed,
+    retention_plan: ReleaseRetentionPlan,
+}
+
+impl ReleaseAppend {
+    const fn new(
+        operation: JournalOperation,
+        payload_seed: ReleasePayloadSeed,
+        reservation_id: ReservationId,
+        protected_tip: ProtectedReservationTip,
+    ) -> Self {
+        Self {
+            prerequisites: Vec::new(),
+            operation,
+            payload_seed,
+            retention_plan: ReleaseRetentionPlan::RetainProtectedTip {
+                reservation_id,
+                protected_tip,
+            },
+        }
+    }
+}
+
+/// The retention ref action admitted before appending release evidence.
+enum ReleaseRetentionPlan {
+    /// Keep the ref unchanged when its evidence subject could not be resolved.
+    Preserve,
+    /// Retain a known checkpoint after the append succeeds.
+    RetainProtectedTip {
+        /// The reservation whose ref retains the commit.
+        reservation_id: ReservationId,
+        /// The checkpoint to retain.
+        protected_tip:  ProtectedReservationTip,
+    },
+    /// Retain the settled integration location after the append succeeds.
+    RetainIntegrationWitness {
+        /// The reservation whose ref retains the integration witness.
+        reservation_id: ReservationId,
+        /// The trunk commit that witnessed the complete integration.
+        witness:        RewrittenIntegrationTrunkCommit,
+    },
+}
+
+impl ReleaseRetentionPlan {
+    fn commit(self, repository_root: &Path) -> Result<(), GitError> {
+        match self {
+            Self::Preserve => Ok(()),
+            Self::RetainProtectedTip {
+                reservation_id,
+                protected_tip,
+            } => reservation::retain_protected_tip(repository_root, reservation_id, &protected_tip),
+            Self::RetainIntegrationWitness {
+                reservation_id,
+                witness,
+            } => git::write_reservation_retention_ref(
+                repository_root,
+                reservation_id,
+                witness.as_ref(),
+            ),
+        }
+    }
+}
+
+struct ReleaseCommittedAction {
+    payload_seed:        ReleasePayloadSeed,
+    retention_plan:      ReleaseRetentionPlan,
+    marker_plan:         CoordinationRunMarkerPlan,
+    retention_deletions: Vec<ReservationId>,
+}
+
+impl ReleaseCommittedAction {
+    fn commit(
+        self,
+        repository_root: &Path,
+        worktree_context: &WorktreeContext,
+    ) -> Result<ReleasePayloadPreparation, ReleaseError> {
+        git::delete_reservation_retention_refs(repository_root, &self.retention_deletions)?;
+        self.retention_plan.commit(repository_root)?;
+        let marker = self.marker_plan.finish(worktree_context);
+        Ok(ReleasePayloadPreparation {
+            payload_seed: self.payload_seed,
+            marker,
+        })
+    }
+}
+
+struct ReleasePayloadPreparation {
+    payload_seed: ReleasePayloadSeed,
+    marker:       CoordinationRunMarkerRetirement,
+}
+
+impl ReleasePayloadPreparation {
+    fn into_output(
+        self,
+        session_mapping_publication: SessionIdentityMappingPublication,
+    ) -> OutputEnvelope {
+        self.payload_seed
+            .into_output(self.marker, session_mapping_publication)
+    }
+}
+
+/// Whether release has a current observation of the reservation's pending work.
+enum ReleasePendingPaths {
+    /// An observed empty extent has no pending paths; a protected extent names every path.
+    Observed(Vec<ReservationScopePath>),
+    /// An acquisition declaration or retained observation cannot describe current pending work.
+    Unavailable {
+        worktree_root: CanonicalWorktreeRoot,
+        cause:         PendingPathsUnavailableCause,
+    },
+}
+
+impl ReleasePendingPaths {
+    fn diagnostic(self) -> ReleaseDiagnostic {
+        match self {
+            Self::Observed(_) => ReleaseDiagnostic::Conclusive,
+            Self::Unavailable {
+                worktree_root,
+                cause: PendingPathsUnavailableCause::MergeExtentObservationFailed { failure },
+            } if failure == MergeExtent::holder_unavailable(&worktree_root) => {
+                ReleaseDiagnostic::HolderUnavailable(worktree_root)
+            },
+            Self::Unavailable { cause, .. } => ReleaseDiagnostic::ExtentUnavailable(cause),
+        }
+    }
+
+    fn into_resnapshotted_output(
+        self,
+        reservation_id: ReservationId,
+        protected_tip: ProtectedReservationTip,
+        trunk_oid: GitObjectId,
+        marker: CoordinationRunMarkerRetirement,
+    ) -> OutputEnvelope {
+        match self {
+            Self::Observed(pending_paths) => OutputEnvelope::release_resnapshotted(
+                pending_paths,
+                reservation_id,
+                protected_tip,
+                trunk_oid,
+                marker,
+            ),
+            Self::Unavailable {
+                worktree_root,
+                cause,
+            } => OutputEnvelope::resnapshotted_without_pending_paths(
+                reservation_id,
+                protected_tip,
+                trunk_oid,
+                marker,
+                &worktree_root,
+                &cause,
+            ),
+        }
+    }
+
+    fn from_extent(extent: &MergeExtent, worktree_root: &CanonicalWorktreeRoot) -> Self {
+        match extent {
+            MergeExtent::Protected { scopes, .. } => Self::Observed(
+                scopes
+                    .as_slice()
+                    .iter()
+                    .map(|scope| scope.path.clone())
+                    .collect(),
+            ),
+            MergeExtent::Empty { .. } => Self::Observed(Vec::new()),
+            MergeExtent::NotDerived { .. } => Self::Unavailable {
+                worktree_root: worktree_root.clone(),
+                cause:         PendingPathsUnavailableCause::MergeExtentNotDerived,
+            },
+            MergeExtent::Unavailable { failure, .. } => Self::Unavailable {
+                worktree_root: worktree_root.clone(),
+                cause:         PendingPathsUnavailableCause::MergeExtentObservationFailed {
+                    failure: failure.clone(),
+                },
+            },
+        }
+    }
+}
+
+enum ReleasePayloadSeed {
+    Outstanding {
+        reservation_id: ReservationId,
+        pending_paths:  Vec<ReservationScopePath>,
+    },
+    Checkpointed {
+        reservation_id: ReservationId,
+        protected_tip:  ProtectedReservationTip,
+        trunk_oid:      GitObjectId,
+        pending_paths:  ReleasePendingPaths,
+    },
+    Resnapshotted {
+        pending_paths:  ReleasePendingPaths,
+        reservation_id: ReservationId,
+        protected_tip:  ProtectedReservationTip,
+        trunk_oid:      GitObjectId,
+    },
+    EvidenceRevalidated {
+        diagnostic:     ReleaseDiagnostic,
+        target:         IntegrationTarget,
+        protected_tip:  ProtectedReservationTip,
+        reservation_id: ReservationId,
+        evidence:       IntegrationEvidenceStatus,
+    },
+    AlreadySettled {
+        diagnostic:     ReleaseDiagnostic,
+        target:         IntegrationTarget,
+        /// The protected tip, or the holder's work head when no checkpoint exists.
+        work_commit:    GitObjectId,
+        reservation_id: ReservationId,
+        disposition:    ReleaseDisposition,
+        evidence:       IntegrationEvidenceStatus,
+    },
+    EndedWithoutEvidence {
+        reservation_id: ReservationId,
+        disposition:    ReleaseDisposition,
+    },
+    Released {
+        reservation_id: ReservationId,
+        disposition:    ReleaseDisposition,
+    },
+}
+
+impl ReleasePayloadSeed {
+    fn into_output(
+        self,
+        marker: CoordinationRunMarkerRetirement,
+        session_mapping_publication: SessionIdentityMappingPublication,
+    ) -> OutputEnvelope {
+        match self {
+            Self::Outstanding {
+                reservation_id,
+                pending_paths,
+            } => OutputEnvelope::release_outstanding(reservation_id, pending_paths, marker),
+            Self::Checkpointed {
+                reservation_id,
+                protected_tip,
+                trunk_oid,
+                pending_paths,
+            } => match pending_paths {
+                ReleasePendingPaths::Observed(pending_paths) => {
+                    OutputEnvelope::release_checkpointed(
+                        pending_paths,
+                        reservation_id,
+                        protected_tip,
+                        trunk_oid,
+                        marker,
+                        session_mapping_publication,
+                    )
+                },
+                ReleasePendingPaths::Unavailable {
+                    worktree_root,
+                    cause,
+                } => OutputEnvelope::checkpointed_without_pending_paths(
+                    reservation_id,
+                    protected_tip,
+                    trunk_oid,
+                    marker,
+                    session_mapping_publication,
+                    &worktree_root,
+                    &cause,
+                ),
+            },
+            Self::Resnapshotted {
+                pending_paths,
+                reservation_id,
+                protected_tip,
+                trunk_oid,
+            } => pending_paths.into_resnapshotted_output(
+                reservation_id,
+                protected_tip,
+                trunk_oid,
+                marker,
+            ),
+            Self::EvidenceRevalidated {
+                diagnostic,
+                target,
+                protected_tip,
+                reservation_id,
+                evidence,
+            } => OutputEnvelope::release_evidence_revalidated(
+                reservation_id,
+                evidence,
+                marker,
+                &target,
+                &protected_tip,
+                &diagnostic,
+            ),
+            Self::AlreadySettled {
+                diagnostic,
+                target,
+                work_commit,
+                reservation_id,
+                disposition,
+                evidence,
+            } => OutputEnvelope::release_already_settled(
+                reservation_id,
+                disposition,
+                evidence,
+                &target,
+                &work_commit,
+                &diagnostic,
+            ),
+            Self::EndedWithoutEvidence {
+                reservation_id,
+                disposition,
+            } => OutputEnvelope::release_ended_without_evidence(reservation_id, disposition),
+            Self::Released {
+                reservation_id,
+                disposition,
+            } => OutputEnvelope::released(
+                reservation_id,
+                disposition,
+                marker,
+                session_mapping_publication,
+            ),
+        }
+    }
+}
+
+enum CoordinationRunMarkerPlan {
+    Remove(CoordinationRunId),
+    PreserveForActiveReservation,
+    PreserveDifferentWorktree,
+}
+
+impl CoordinationRunMarkerPlan {
+    fn finish(&self, worktree_context: &WorktreeContext) -> CoordinationRunMarkerRetirement {
+        match self {
+            Self::PreserveForActiveReservation => {
+                CoordinationRunMarkerRetirement::PreservedForActiveReservation
+            },
+            Self::PreserveDifferentWorktree => {
+                CoordinationRunMarkerRetirement::PreservedDifferentWorktree
+            },
+            Self::Remove(coordination_run_id) => worktree_context
+                .remove_coordination_run_marker(*coordination_run_id)
+                .map_or_else(
+                    |error| CoordinationRunMarkerRetirement::Unavailable {
+                        diagnostic: error.to_string(),
+                    },
+                    CoordinationRunMarkerRetirement::from,
+                ),
+        }
+    }
+}
+
+impl From<CoordinationRunMarkerRemoval> for CoordinationRunMarkerRetirement {
+    fn from(removal: CoordinationRunMarkerRemoval) -> Self {
+        match removal {
+            CoordinationRunMarkerRemoval::Removed => Self::Removed,
+            CoordinationRunMarkerRemoval::AlreadyAbsent => Self::AlreadyAbsent,
+            CoordinationRunMarkerRemoval::PreservedDifferentRun => Self::PreservedDifferentRun,
+            CoordinationRunMarkerRemoval::PreservedMalformed => Self::PreservedMalformed,
+        }
+    }
+}
+
+enum ReleaseRejection {
+    UnknownReservation,
+    AlreadyReleased,
+    ForeignActiveReservation(String),
+    Checkpoint {
+        recovery: CheckpointRecovery,
+        target:   IntegrationTarget,
+        refusal:  CheckpointRefusal,
+    },
+    RequiresReconcileFirst,
+    Replay(ReservationReplayError),
+    Git(GitError),
+    EdgeReplay(EdgeReplayError),
+}
+
+#[derive(Debug)]
+enum ReleaseError {
+    Config(ConfigError),
+    Git(GitError),
+    Ledger(LedgerError),
+    Transaction(LedgerTransactionError),
+    ReservationReplay(PathBuf, ReservationReplayError),
+    UnknownReservation(ReservationId),
+    NotObserved(ReservationId),
+    AlreadyReleased(ReservationId),
+    ForeignActiveReservation(String),
+    Checkpoint {
+        recovery:       CheckpointRecovery,
+        reservation_id: ReservationId,
+        target:         Box<IntegrationTarget>,
+        refusal:        CheckpointRefusal,
+    },
+    RequiresReconcileFirst(ReservationId),
+    EdgeReplay(PathBuf, EdgeReplayError),
+}
+
+impl Display for ReleaseError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Config(error) => error.fmt(formatter),
+            Self::Git(error) => error.fmt(formatter),
+            Self::Ledger(error) => error.fmt(formatter),
+            Self::Transaction(error) => error.fmt(formatter),
+            Self::ReservationReplay(path, error) => {
+                write!(
+                    formatter,
+                    "reservation replay failed for {}: {error}",
+                    path.display()
+                )
+            },
+            Self::UnknownReservation(reservation_id) => {
+                write!(formatter, "reservation {reservation_id} does not exist")
+            },
+            Self::NotObserved(reservation_id) => write!(
+                formatter,
+                "The repository observation has no row for reservation {reservation_id}. The reservation was not released"
+            ),
+            Self::AlreadyReleased(reservation_id) => {
+                write!(
+                    formatter,
+                    "reservation {reservation_id} is already released"
+                )
+            },
+            Self::ForeignActiveReservation(message) => formatter.write_str(message),
+            Self::Checkpoint {
+                recovery,
+                reservation_id,
+                target,
+                refusal,
+            } => fmt_checkpoint_refusal(formatter, reservation_id, target, refusal, recovery),
+            Self::RequiresReconcileFirst(id) => {
+                write!(formatter, "reservation {id} requires reconciliation")
+            },
+            Self::EdgeReplay(path, error) => write!(
+                formatter,
+                "ordering replay failed for {}: {error}",
+                path.display()
+            ),
+        }
+    }
+}
+
+fn fmt_checkpoint_refusal(
+    formatter: &mut Formatter<'_>,
+    reservation_id: &ReservationId,
+    target: &IntegrationTarget,
+    refusal: &CheckpointRefusal,
+    recovery: &CheckpointRecovery,
+) -> fmt::Result {
+    match refusal {
+        CheckpointRefusal::Ownership {
+            unowned_paths,
+            foreign_work,
+        } => {
+            write!(
+                formatter,
+                "Cannot prove a separate checkpoint for reservation {reservation_id}. The reservation remains active."
+            )?;
+            if let CheckpointRecovery::OlderClaims(older) = recovery {
+                return older.fmt_refusal(formatter, *reservation_id, target);
+            }
+            for finding in unowned_paths {
+                write!(
+                    formatter,
+                    " Cannot prove ownership of path {:?} in commit {}.",
+                    finding.path.as_str(),
+                    finding.commit,
+                )?;
+                if let CheckpointOwnershipCheck::ProtectedByOtherWork { reservation_id } =
+                    finding.check
+                {
+                    write!(
+                        formatter,
+                        " Reservation {reservation_id} protects this path."
+                    )?;
+                }
+            }
+            let mut has_open_owner = false;
+            for finding in foreign_work {
+                let Some(owner) = &finding.open_owner else {
+                    write!(
+                        formatter,
+                        " The checkpoint range shares unlanded commit {} with reservation {}.",
+                        finding.commit, finding.reservation_id,
+                    )?;
+                    continue;
+                };
+                has_open_owner = true;
+                write!(
+                    formatter,
+                    " The checkpoint range shares unlanded commit {} with open reservation {} (",
+                    finding.commit, finding.reservation_id,
+                )?;
+                if let Some(unit) = &owner.unit {
+                    write!(formatter, "unit {unit}, ")?;
+                }
+                write!(formatter, "tip {}).", owner.tip)?;
+            }
+            if has_open_owner {
+                write!(
+                    formatter,
+                    " Create a new branch from `{}` with only your own commits. Abandon the old claims. For this claim, run `cargo-berth release {reservation_id} --abandon --why 'Rebuilt on a new branch'`.",
+                    target.short_name(),
+                )?;
+            }
+            Ok(())
+        },
+        CheckpointRefusal::UnavailableEvidence(evidence) => fmt_unavailable_evidence(
+            formatter,
+            reservation_id,
+            evidence.step,
+            &evidence.opening,
+            &evidence.diagnostic,
+        ),
+        CheckpointRefusal::UnsupportedGit { version } => write!(
+            formatter,
+            "Git {version} cannot replay merges for the checkpoint of reservation {reservation_id}. The reservation remains active."
+        ),
+    }
+}
+
+fn fmt_unavailable_evidence(
+    formatter: &mut Formatter<'_>,
+    reservation_id: &ReservationId,
+    step: Option<CheckpointEvidenceStep>,
+    opening: &str,
+    diagnostic: &str,
+) -> fmt::Result {
+    formatter.write_str(opening)?;
+    if let Some(
+        CheckpointEvidenceStep::MergeBases { holder }
+        | CheckpointEvidenceStep::MissingHolderCommit { holder },
+    ) = step
+    {
+        write!(
+            formatter,
+            " (holder reservation {holder}) for requesting reservation {reservation_id}"
+        )?;
+    } else {
+        write!(formatter, " for reservation {reservation_id}")?;
+    }
+    write!(formatter, ": {diagnostic}. The reservation remains active.")?;
+    if let Some(CheckpointEvidenceStep::MissingHolderCommit { holder }) = step {
+        write!(
+            formatter,
+            " If the holder's worktree and branch are both gone, the holder's owner can run `cargo-berth resolve {holder} --retire-orphan --why <why>`."
+        )?;
+    }
+    Ok(())
+}
+
+impl std::error::Error for ReleaseError {}
+
+impl From<ConfigError> for ReleaseError {
+    fn from(error: ConfigError) -> Self { Self::Config(error) }
+}
+
+impl From<GitError> for ReleaseError {
+    fn from(error: GitError) -> Self { Self::Git(error) }
+}
+
+impl From<LedgerError> for ReleaseError {
+    fn from(error: LedgerError) -> Self { Self::Ledger(error) }
+}
+
+impl From<LedgerTransactionError> for ReleaseError {
+    fn from(error: LedgerTransactionError) -> Self { Self::Transaction(error) }
+}
+
+#[cfg(test)]
+mod checkpoint_ownership_tests;
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::collections::BTreeMap;
+    use std::collections::HashMap;
+    use std::error::Error;
+
+    use cargo_berth_test_support::CommandDeadlineExt as _;
+    use serde_json::Value;
+    use serde_json::json;
+
+    use super::ReleaseError;
+    use super::ReleasePayloadSeed;
+    use super::ReleasePendingPaths;
+    use super::ReleaseRetentionPlan;
+    use super::integrated_release_operation;
+    use super::resnapshot_paths_are_owned;
+    use super::revalidate_integrated_evidence;
+    use crate::edge::CrossTargetPredecessorEvidence;
+    use crate::git::CheckpointEvidenceStep;
+    use crate::git::CheckpointRefusal;
+    use crate::git::Reachability;
+    use crate::ids::GitObjectId;
+    use crate::ids::ReservationId;
+    use crate::ledger::IntegrationTarget;
+    use crate::ledger::JournalOperation;
+    use crate::ledger::ReleaseSource;
+    use crate::output::CoordinationRunMarkerRetirement;
+    use crate::reservation::IntegrationEvidenceStatus;
+    use crate::reservation::IntegrationProof;
+    use crate::reservation::IntegrationWitness;
+    use crate::reservation::MergeExtent;
+    use crate::reservation::ProtectedReservationTip;
+    use crate::reservation::ReleaseDisposition;
+    use crate::reservation::RewrittenIntegrationTrunkCommit;
+    use crate::scope::PathCase;
+    use crate::session::SessionIdentityMappingPublication;
+
+    #[derive(Clone, Copy)]
+    enum EvidenceCase {
+        MissingHolder,
+        MissingTip,
+        TreeAsTip,
+    }
+
+    fn checkpoint_events(
+        id: ReservationId,
+        head: &GitObjectId,
+        tip: &str,
+    ) -> Result<[super::JournalEvent; 2], serde_json::Error> {
+        let event = |generation: u64,
+                     mut fields: Value|
+         -> Result<super::JournalEvent, serde_json::Error> {
+            fields["schema_version"] = json!(2);
+            fields["event_id"] = json!(ReservationId::new());
+            fields["actor"] = json!({"repository": id, "worktree": id, "run": id});
+            fields["at"] = json!("2026-12-14T12:13:08.000Z");
+            fields["projection_generation"] = json!(generation);
+            fields["reservation_id"] = json!(id);
+            serde_json::from_value(fields)
+        };
+        let scopes = json!([{"kind":"file","path":"pending.rs"}]);
+        Ok([
+            event(
+                1,
+                json!({
+                    "op":"claim", "scopes":scopes, "source":{"kind":"explicit"},
+                    "purpose":{"kind":"not_provided_by_caller"}, "trunk_at_claim":head,
+                    "head_snapshot":{"kind":"branch","full_ref":"refs/heads/holder","head":head},
+                    "phase_start_head":head, "worktree_root":"/repo/absent",
+                    "worktree_administrative_locator":".", "authorization":{"kind":"no_conflict"},
+                    "coordination_identity_provenance":"presented",
+                }),
+            )?,
+            event(
+                2,
+                json!({"op":"checkpoint","protected_tip":tip,"trunk_snapshot":head}),
+            )?,
+        ])
+    }
+
+    /// Only an open reservation reports that Berth cannot judge its evidence.
+    #[track_caller]
+    fn assert_unjudged_evidence_answer(envelope: &Value, case: EvidenceCase, settled: bool) {
+        if settled {
+            assert_eq!(envelope["exit_code"], 0, "{envelope}");
+            assert_eq!(envelope["payload"]["reservation_state"], "already_ended");
+            return;
+        }
+        let kind = match case {
+            EvidenceCase::MissingHolder => "holder_unavailable",
+            EvidenceCase::MissingTip => "object_missing",
+            EvidenceCase::TreeAsTip => "git_inconclusive",
+        };
+        assert_eq!(envelope["exit_code"], 9, "{envelope}");
+        assert_eq!(envelope["payload"]["reservation_state"], "open");
+        assert_eq!(envelope["payload"]["cause"]["kind"], kind, "{envelope}");
+    }
+
+    fn release_diagnostic(case: EvidenceCase, settled: bool) -> Result<String, Box<dyn Error>> {
+        let checkout = tempfile::tempdir()?;
+        let git = |args: &[&str]| -> Result<String, Box<dyn Error>> {
+            let output = cargo_berth_test_support::fixture_git_command()
+                .current_dir(checkout.path())
+                .args(args)
+                .bounded_output()?;
+            cargo_berth_test_support::assert_success(&output);
+            Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+        };
+        git(&["init", "-q", "-b", "main"])?;
+        git(&[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "base",
+        ])?;
+        let repository = super::RepositorySnapshot::discover(checkout.path())?;
+        let head = repository.head_object_id()?.clone();
+        let tip = match case {
+            EvidenceCase::MissingHolder => head.to_string(),
+            EvidenceCase::MissingTip => "a".repeat(40),
+            EvidenceCase::TreeAsTip => git(&["rev-parse", "HEAD^{tree}"])?,
+        };
+        let id = ReservationId::new();
+        let events = checkpoint_events(id, &head, &tip)?;
+        let scopes = json!([{"kind":"file","path":"pending.rs"}]);
+        let reservations = super::RetainedReservationSet::replay(&events)?;
+        let reservation = reservations.reservation(id)?;
+        let key = json!({"trunk":head,"head":head,"working_tree":{"tracked_paths":[],"untracked_paths":[]}});
+        let extent: MergeExtent = if matches!(case, EvidenceCase::MissingHolder) {
+            let observed: MergeExtent =
+                serde_json::from_value(json!({"status":"protected","key":key,"scopes":scopes}))?;
+            observed.unavailable(
+                "cannot derive merge extent: holder worktree /repo/absent is unavailable"
+                    .to_owned(),
+            )
+        } else {
+            serde_json::from_value(json!({"status":"empty","key":key}))?
+        };
+        let target = IntegrationTarget::from_branch_argument("main")?;
+        let context = super::ReleaseRepositoryContext {
+            repository:          &repository,
+            repository_trunk:    &target,
+            coordination_events: &events,
+            reservations:        &reservations,
+            judging_branch:      super::ReservationJudgingBranch::RepositoryTrunk(&target),
+            holder_worktree:     super::HolderWorktree::Different,
+            phase_start_head:    reservation.phase_start_head(),
+            scopes:              reservation.scopes(),
+            merge_extent:        &extent,
+        };
+        let tip = tip.parse()?;
+        let prior = IntegrationEvidenceStatus::NotIntegrated;
+        let append = if settled {
+            let super::ReleasePlan::Append(append) = super::released_evidence_plan(
+                &context,
+                reservation,
+                &tip,
+                ReleaseDisposition::Integrated,
+                &prior,
+            ) else {
+                return Err("an integrated disposition must revalidate its evidence".into());
+            };
+            *append
+        } else {
+            let append = super::outstanding_operation(&context, reservation, &tip, &head, &prior);
+            assert!(matches!(
+                append.operation,
+                JournalOperation::EvidenceRevalidated {
+                    edit_blocking_status: super::EditBlockingStatus::Blocking,
+                    ..
+                }
+            ));
+            assert!(matches!(
+                append.retention_plan,
+                ReleaseRetentionPlan::RetainProtectedTip { .. }
+            ));
+            append
+        };
+        let output = append.payload_seed.into_output(
+            CoordinationRunMarkerRetirement::AlreadyAbsent,
+            SessionIdentityMappingPublication::Published,
+        );
+        let envelope = serde_json::to_value(output)?;
+        assert_eq!(envelope["status"], "object_unknown");
+        assert_unjudged_evidence_answer(&envelope, case, settled);
+        Ok(envelope["message"]
+            .as_str()
+            .ok_or("no message")?
+            .replace(&id.to_string(), "<id>"))
+    }
+
+    #[test]
+    fn release_diagnostic_missing_holder() -> Result<(), Box<dyn Error>> {
+        let message = release_diagnostic(EvidenceCase::MissingHolder, false)?;
+        assert_eq!(
+            message,
+            "Reservation <id> remains outstanding. Berth cannot derive the merge extent because the holder worktree /repo/absent is unavailable. Berth cannot verify its remaining edits. Restore access to the holder worktree. Run `cargo-berth release <id>` again."
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn release_diagnostic_missing_object() -> Result<(), Box<dyn Error>> {
+        let message = release_diagnostic(EvidenceCase::MissingTip, false)?;
+        assert!(
+            message.contains(&format!(
+                "Git object {} is missing. Restore the missing Git objects.",
+                "a".repeat(40)
+            )),
+            "{message}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn release_diagnostic_inconclusive() -> Result<(), Box<dyn Error>> {
+        let message = release_diagnostic(EvidenceCase::TreeAsTip, false)?;
+        assert!(
+            message.contains("No Git object is known to be missing."),
+            "{message}"
+        );
+        assert!(message.contains("merge-base"), "{message}");
+        assert!(!message.contains("missing Git objects"));
+        Ok(())
+    }
+
+    #[test]
+    fn release_diagnostic_settled() -> Result<(), Box<dyn Error>> {
+        let message = release_diagnostic(EvidenceCase::TreeAsTip, true)?;
+        assert!(message.contains("was already released"));
+        assert!(!message.contains("missing Git objects"), "{message}");
+        assert!(message.contains("merge-base"), "{message}");
+        let missing = release_diagnostic(EvidenceCase::MissingTip, true)?;
+        assert!(missing.contains(&format!(
+            "Git object {} is missing. Restore the missing Git objects.",
+            "a".repeat(40)
+        )));
+        Ok(())
+    }
+
+    #[test]
+    fn refusal_recovery_checkpoint_evidence() -> Result<(), Box<dyn Error>> {
+        let id = ReservationId::new();
+        let failure = ReleaseError::Checkpoint {
+            recovery:       super::CheckpointRecovery::Standard,
+            reservation_id: id,
+            target:         Box::new(IntegrationTarget::from_branch_argument("main")?),
+            refusal:        CheckpointRefusal::unresolved_holder_head("/repo"),
+        };
+        let output = super::release_error_output(failure);
+        assert_release_refusal(&output, "open")?;
+        assert_eq!(
+            output.render_text(),
+            format!(
+                "Cannot read the holder HEAD at /repo for reservation {id}: the worktree registry has no resolved HEAD. The reservation remains active. Restore the checkpoint evidence. Run `cargo-berth release {id}`."
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn refusal_recovery_release_id() -> Result<(), Box<dyn Error>> {
+        let id = ReservationId::new();
+        let output = super::release_error_output(ReleaseError::UnknownReservation(id));
+        assert_release_refusal(&output, "not_found")?;
+        assert_eq!(
+            output.render_text(),
+            format!(
+                "reservation {id} does not exist. Run `cargo-berth board --json` to list reservations."
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_second_disposition_is_refused_for_a_reservation_that_ended() -> Result<(), Box<dyn Error>>
+    {
+        let output =
+            super::release_error_output(ReleaseError::AlreadyReleased(ReservationId::new()));
+        assert_release_refusal(&output, "already_ended")
+    }
+
+    #[track_caller]
+    fn assert_release_refusal(
+        output: &super::OutputEnvelope,
+        state: &str,
+    ) -> Result<(), Box<dyn Error>> {
+        let envelope = serde_json::to_value(output)?;
+        assert_eq!(envelope["exit_code"], 5, "{envelope}");
+        assert_eq!(
+            envelope["payload"]["reservation_state"], state,
+            "{envelope}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn release_refuses_a_retained_reservation_without_an_observation() -> Result<(), Box<dyn Error>>
+    {
+        let retained = ReservationId::new();
+        let head = "1".repeat(40);
+        let events = checkpoint_events(retained, &head.parse()?, &head)?;
+        let reservations = super::RetainedReservationSet::replay(&events)?;
+        let snapshot = super::edge::RepositorySnapshot::new(
+            IntegrationTarget::from_branch_argument("main")?,
+            BTreeMap::new(),
+            HashMap::new(),
+            Vec::new(),
+            Vec::new(),
+            CrossTargetPredecessorEvidence::default(),
+        );
+
+        let error = super::observed_evidence(&snapshot, &reservations, retained)
+            .err()
+            .ok_or("a retained reservation without a row must stop the release")?;
+        let output = super::release_error_output(error);
+        assert_eq!(output.exit_code, super::BerthExit::LedgerUnreadable);
+        assert_eq!(
+            output.render_text(),
+            format!(
+                "cargo-berth release failed. The repository observation has no row for reservation {retained}. The reservation was not released. Check the repository and ledger with `cargo-berth board --json`."
+            )
+        );
+        assert!(matches!(
+            super::observed_evidence(&snapshot, &reservations, ReservationId::new()),
+            Ok(None)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn release_errors_name_the_journal_or_reservation() {
+        let id = crate::ids::ReservationId::new();
+        let event = crate::ids::EventId::new();
+        let error = super::ReservationReplayError::UnknownReservation(id);
+        assert_eq!(
+            super::ReleaseError::ReservationReplay("/ledger/journal.ndjson".into(), error)
+                .to_string(),
+            format!(
+                "reservation replay failed for /ledger/journal.ndjson: journal operation names unknown reservation {id}"
+            )
+        );
+        assert_eq!(
+            super::ReleaseError::EdgeReplay(
+                "/ledger/journal.ndjson".into(),
+                super::EdgeReplayError::MissingDeclaration(event)
+            )
+            .to_string(),
+            format!(
+                "ordering replay failed for /ledger/journal.ndjson: ordering edge declaration {event} is absent from the journal"
+            )
+        );
+        assert_eq!(
+            super::ReleaseError::RequiresReconcileFirst(id).to_string(),
+            format!("reservation {id} requires reconciliation")
+        );
+    }
+
+    #[test]
+    fn resnapshot_warns_only_when_the_path_proof_fails() -> Result<(), Box<dyn Error>> {
+        let reservation: ReservationId = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1f".parse()?;
+        let tip: ProtectedReservationTip = "2222222222222222222222222222222222222222".parse()?;
+        let mut diagnostic = Vec::new();
+        assert!(!resnapshot_paths_are_owned(
+            &Ok(false),
+            reservation,
+            &tip,
+            &mut diagnostic
+        ));
+        assert_eq!(diagnostic, [] as [u8; 0]);
+
+        let refusal = CheckpointEvidenceStep::PathScope.refusal(
+            r#""bad\xff.rs""#,
+            "invalid utf-8 sequence of 1 bytes from index 3",
+        );
+        assert!(!resnapshot_paths_are_owned(
+            &Err(refusal),
+            reservation,
+            &tip,
+            &mut diagnostic
+        ));
+        assert_eq!(
+            String::from_utf8(diagnostic)?,
+            format!(
+                "cargo-berth kept protected tip {tip} for reservation {reservation}. Cannot read the reservation scope for path \"bad\\xff.rs\": invalid utf-8 sequence of 1 bytes from index 3.\n"
+            ),
+        );
+        Ok(())
+    }
+
+    macro_rules! checkpoint_evidence_message {
+        ($test:ident, $step:ident, $subject:literal, $diagnostic:literal, $opening:literal) => {
+            #[test]
+            fn $test() -> Result<(), Box<dyn Error>> {
+                let reservation_id = ReservationId::new();
+                let failure = ReleaseError::Checkpoint {
+                    recovery: super::CheckpointRecovery::Standard,
+                    reservation_id,
+                    target: Box::new(IntegrationTarget::from_branch_argument("main")?),
+                    refusal: CheckpointEvidenceStep::$step.refusal($subject, $diagnostic),
+                };
+                assert_eq!(
+                    failure.to_string(),
+                    format!(
+                        "{} for reservation {reservation_id}: {}. The reservation remains active.",
+                        $opening, $diagnostic,
+                    ),
+                );
+                Ok(())
+            }
+        };
+    }
+
+    checkpoint_evidence_message!(
+        checkpoint_ancestry_message,
+        Ancestry,
+        "tip from base",
+        "git merge-base --is-ancestor exited 128",
+        "Cannot verify the ancestry of tip from base"
+    );
+    checkpoint_evidence_message!(
+        checkpoint_claim_boundary_message,
+        ClaimBoundary,
+        "base",
+        "reservations A and B also start at this commit",
+        "Cannot select a claim boundary from base"
+    );
+    checkpoint_evidence_message!(
+        checkpoint_commit_paths_message,
+        CommitPaths,
+        "base..tip",
+        "git log exited 128",
+        "Cannot read the changed paths in base..tip"
+    );
+    checkpoint_evidence_message!(
+        checkpoint_git_version_message,
+        GitVersion,
+        "/repo",
+        "git --version returned no version",
+        "Cannot read the Git version in /repo"
+    );
+    checkpoint_evidence_message!(
+        checkpoint_holder_head_message,
+        HolderHead,
+        "/repo/holder",
+        "the worktree registry has no resolved HEAD",
+        "Cannot read the holder HEAD at /repo/holder"
+    );
+    checkpoint_evidence_message!(
+        checkpoint_inherited_commit_message,
+        InheritedCommit,
+        "parent A and tree B",
+        "git hash-object exited 128",
+        "Cannot write an inherited commit for parent A and tree B"
+    );
+    checkpoint_evidence_message!(
+        checkpoint_inherited_tree_message,
+        InheritedTree,
+        "base^{tree}",
+        "git rev-parse exited 128",
+        "Cannot read the inherited tree of base^{tree}"
+    );
+    checkpoint_evidence_message!(
+        checkpoint_kept_commit_message,
+        KeptCommit,
+        "tip",
+        "git commit expression \"tip\" does not resolve",
+        "Cannot read the kept commit tip"
+    );
+
+    #[test]
+    fn other_merge_base_failures_omit_the_retirement_command() -> Result<(), Box<dyn Error>> {
+        let requester = ReservationId::new();
+        let holder = ReservationId::new();
+        let failure = ReleaseError::Checkpoint {
+            recovery:       super::CheckpointRecovery::Standard,
+            reservation_id: requester,
+            target:         Box::new(IntegrationTarget::from_branch_argument("main")?),
+            refusal:        CheckpointEvidenceStep::MergeBases { holder }.refusal(
+                "A and B",
+                "git merge-base exited 128: fatal: Not a valid commit name A",
+            ),
+        };
+        assert_eq!(
+            failure.to_string(),
+            format!(
+                "Cannot read the merge bases of A and B (holder reservation {holder}) for requesting reservation {requester}: git merge-base exited 128: fatal: Not a valid commit name A. The reservation remains active."
+            ),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn missing_holder_commit_names_both_reservations_and_the_owner_command()
+    -> Result<(), Box<dyn Error>> {
+        let requester = ReservationId::new();
+        let holder = ReservationId::new();
+        let missing = "08e87b0bfb87f95bb0dca375ea28c0323b9ed8d5";
+        let failure = ReleaseError::Checkpoint {
+            recovery:       super::CheckpointRecovery::Standard,
+            reservation_id: requester,
+            target:         Box::new(IntegrationTarget::from_branch_argument("main")?),
+            refusal:        CheckpointEvidenceStep::MissingHolderCommit { holder }.refusal(
+                format_args!("A and {missing}"),
+                format_args!("git merge-base exited 128: fatal: Not a valid commit name {missing}"),
+            ),
+        };
+        assert_eq!(
+            failure.to_string(),
+            format!(
+                "Cannot read the merge bases of A and {missing} (holder reservation {holder}) for requesting reservation {requester}: git merge-base exited 128: fatal: Not a valid commit name {missing}. The reservation remains active. If the holder's worktree and branch are both gone, the holder's owner can run `cargo-berth resolve {holder} --retire-orphan --why <why>`."
+            ),
+        );
+        Ok(())
+    }
+
+    checkpoint_evidence_message!(
+        checkpoint_merge_conflicts_message,
+        MergeConflicts,
+        "merge and replay tree A",
+        "git merge-tree omitted conflict messages",
+        "Cannot verify merge conflict paths for merge and replay tree A"
+    );
+    checkpoint_evidence_message!(
+        checkpoint_merge_history_message,
+        MergeHistory,
+        "tip ^base",
+        "git rev-list exited 128",
+        "Cannot read the merge history of tip ^base"
+    );
+    checkpoint_evidence_message!(
+        checkpoint_merge_replay_message,
+        MergeReplay,
+        "tip with parents A and B",
+        "git merge-tree failed: missing object",
+        "Cannot replay merge tip with parents A and B"
+    );
+
+    #[test]
+    fn checkpoint_path_case_message() -> Result<(), Box<dyn Error>> {
+        let common = tempfile::tempdir()?;
+        let path = common.path().join("config");
+        std::fs::write(&path, "[core]\nignoreCase = unknown\n")?;
+        let error = PathCase::read(common.path())
+            .err()
+            .ok_or("expected a parse failure")?;
+        let reservation_id = ReservationId::new();
+        let failure = ReleaseError::Checkpoint {
+            recovery: super::CheckpointRecovery::Standard,
+            reservation_id,
+            target: Box::new(IntegrationTarget::from_branch_argument("main")?),
+            refusal: CheckpointRefusal::path_case(&error),
+        };
+        assert_eq!(
+            failure.to_string(),
+            format!(
+                "Cannot parse the Git path-case policy at {} for reservation {reservation_id}: invalid core.ignoreCase Boolean value: unknown. The reservation remains active.",
+                path.display()
+            )
+        );
+        Ok(())
+    }
+
+    checkpoint_evidence_message!(
+        checkpoint_path_scope_message,
+        PathScope,
+        "\"bad\\xff.rs\"",
+        "invalid utf-8 sequence of 1 bytes from index 3",
+        "Cannot read the reservation scope for path \"bad\\xff.rs\""
+    );
+    checkpoint_evidence_message!(
+        checkpoint_recovery_command_message,
+        RecoveryCommand,
+        "file.rs",
+        "the path in commit tip cannot be rendered as a shell argument",
+        "Cannot render the recovery command for path file.rs"
+    );
+    checkpoint_evidence_message!(
+        checkpoint_target_branch_message,
+        TargetBranch,
+        "refs/heads/integration",
+        "the branch is missing and the checkpoint ends at tip before HEAD",
+        "Cannot verify the checkpoint against target branch refs/heads/integration"
+    );
+    checkpoint_evidence_message!(
+        checkpoint_tree_changes_message,
+        TreeChanges,
+        "A and B",
+        "git diff-tree exited 128",
+        "Cannot read the tree changes between A and B"
+    );
+    checkpoint_evidence_message!(
+        checkpoint_unlanded_commit_message,
+        UnlandedCommit,
+        "tip ^base",
+        "git rev-list exited 128",
+        "Cannot read a shared unlanded commit in tip ^base"
+    );
+    checkpoint_evidence_message!(
+        checkpoint_worktree_registry_message,
+        WorktreeRegistry,
+        "/repo",
+        "git worktree failed: missing worktree",
+        "Cannot read the worktree registry in /repo"
+    );
+
+    #[test]
+    fn checkpoint_paths_distinguish_fresh_observations_from_unavailable_extents()
+    -> Result<(), Box<dyn Error>> {
+        let key = serde_json::json!({
+            "trunk": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "working_tree": {"tracked_paths": [], "untracked_paths": []},
+        });
+        let declaration = serde_json::json!({
+            "status": "not_derived",
+            "protection": [{"kind": "file", "path": "pending.rs"}],
+        });
+        let protected = serde_json::json!({
+            "status": "protected", "key": key,
+            "scopes": [{"kind": "file", "path": "pending.rs"}],
+        });
+        let empty = serde_json::json!({"status": "empty", "key": key});
+        let unavailable = |retained| {
+            serde_json::json!({
+                "status": "unavailable", "retained_evidence": retained, "failure": "git unavailable",
+            })
+        };
+        for (extent, expected_paths, expected_cause) in [
+            (
+                declaration.clone(),
+                Value::Null,
+                "the ledger has no merge extent observation",
+            ),
+            (
+                unavailable(declaration),
+                Value::Null,
+                "the merge extent observation failed: git unavailable",
+            ),
+            (
+                unavailable(protected.clone()),
+                Value::Null,
+                "the merge extent observation failed: git unavailable",
+            ),
+            (
+                unavailable(empty.clone()),
+                Value::Null,
+                "the merge extent observation failed: git unavailable",
+            ),
+            (empty, serde_json::json!([]), ""),
+            (protected, serde_json::json!(["pending.rs"]), ""),
+        ] {
+            let extent: MergeExtent = serde_json::from_value(extent)?;
+            let reservation_id = ReservationId::new();
+            let output = ReleasePayloadSeed::Checkpointed {
+                reservation_id,
+                protected_tip: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".parse()?,
+                trunk_oid: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".parse()?,
+                pending_paths: ReleasePendingPaths::from_extent(&extent, &"/repo/phase".parse()?),
+            }
+            .into_output(
+                CoordinationRunMarkerRetirement::AlreadyAbsent,
+                SessionIdentityMappingPublication::Published,
+            );
+            let envelope = serde_json::to_value(output)?;
+            let data = &envelope["payload"]["data"];
+            assert_eq!(envelope["status"], "outstanding");
+            assert_eq!(data["pending_paths"], expected_paths);
+            assert_eq!(envelope["exit_code"], 8, "{envelope}");
+            assert_eq!(envelope["payload"]["reservation_state"], "open");
+            assert!(envelope["payload"].get("cause").is_none(), "{envelope}");
+            if expected_paths.is_null() {
+                assert_eq!(data["status"], "checkpointed_pending_paths_unavailable");
+                assert!(data.get("pending_paths").is_none());
+                assert_eq!(
+                    envelope["message"],
+                    format!(
+                        "Reservation {reservation_id} is outstanding at protected tip bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb. Cannot list pending paths for worktree /repo/phase because {expected_cause}. Restore access to the worktree. Run `cargo-berth release {reservation_id}`."
+                    )
+                );
+            } else {
+                assert_eq!(data["status"], "checkpointed");
+                let suffix = if expected_paths == serde_json::json!([]) {
+                    "."
+                } else {
+                    "; pending paths: pending.rs."
+                };
+                assert_eq!(
+                    envelope["message"],
+                    format!(
+                        "Reservation {reservation_id} is outstanding at protected tip bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb{suffix} The checkpoint still needs integration. Run `cargo-berth integrate {reservation_id}`."
+                    )
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn resnapshot_message_names_why_pending_paths_are_unavailable() -> Result<(), Box<dyn Error>> {
+        let declaration = serde_json::json!({
+            "status": "not_derived",
+            "protection": [{"kind": "file", "path": "pending.rs"}],
+        });
+        let unavailable = serde_json::json!({
+            "status": "unavailable",
+            "retained_evidence": declaration,
+            "failure": "Git could not compare /repo/phase with the integration target",
+        });
+        for (extent, expected_cause) in [
+            (declaration, "the ledger has no merge extent observation"),
+            (
+                unavailable,
+                "the merge extent observation failed: Git could not compare /repo/phase with the integration target",
+            ),
+        ] {
+            let extent: MergeExtent = serde_json::from_value(extent)?;
+            let reservation_id = ReservationId::new();
+            let output = ReleasePayloadSeed::Resnapshotted {
+                reservation_id,
+                protected_tip: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".parse()?,
+                trunk_oid: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".parse()?,
+                pending_paths: ReleasePendingPaths::from_extent(&extent, &"/repo/phase".parse()?),
+            }
+            .into_output(
+                CoordinationRunMarkerRetirement::AlreadyAbsent,
+                SessionIdentityMappingPublication::Published,
+            );
+            let envelope = serde_json::to_value(output)?;
+            assert_eq!(envelope["status"], "outstanding");
+            let data = &envelope["payload"]["data"];
+            assert_eq!(envelope["exit_code"], 8, "{envelope}");
+            assert_eq!(envelope["payload"]["reservation_state"], "open");
+            assert!(envelope["payload"].get("cause").is_none(), "{envelope}");
+            assert_eq!(data["status"], "resnapshotted_pending_paths_unavailable");
+            assert!(data.get("pending_paths").is_none());
+            assert_eq!(
+                envelope["message"],
+                format!(
+                    "Reservation {reservation_id} now retains protected tip bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb. Cannot list pending paths for worktree /repo/phase because {expected_cause}. Restore access to the worktree. Run `cargo-berth release {reservation_id}`."
+                )
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn empty_extent_release_retains_the_historical_witness_in_its_disposition_and_action()
+    -> Result<(), Box<dyn Error>> {
+        let reservation_id = ReservationId::new();
+        let protected_tip: ProtectedReservationTip =
+            "1111111111111111111111111111111111111111".parse()?;
+        let historical: RewrittenIntegrationTrunkCommit =
+            "2222222222222222222222222222222222222222".parse()?;
+        for (witness, expected_disposition, expected_retained_commit) in [
+            (
+                IntegrationWitness::EvaluatedTrunk,
+                ReleaseDisposition::Integrated,
+                protected_tip.as_ref(),
+            ),
+            (
+                IntegrationWitness::Historical(historical.clone()),
+                ReleaseDisposition::RewrittenIntegration(historical.clone()),
+                historical.as_ref(),
+            ),
+        ] {
+            let release = integrated_release_operation(reservation_id, &protected_tip, &witness);
+            assert!(matches!(
+                release.operation,
+                JournalOperation::Release { reservation_id: id, release }
+                    if id == reservation_id
+                        && release.disposition() == expected_disposition
+                        && release.source() == Some(ReleaseSource::Command)
+            ));
+            assert!(matches!(
+                release.payload_seed,
+                ReleasePayloadSeed::Released { reservation_id: id, disposition }
+                    if id == reservation_id && disposition == expected_disposition
+            ));
+            let (retained_id, retained_commit) = match release.retention_plan {
+                ReleaseRetentionPlan::RetainProtectedTip {
+                    reservation_id,
+                    protected_tip,
+                } => (reservation_id, protected_tip.as_ref().clone()),
+                ReleaseRetentionPlan::RetainIntegrationWitness {
+                    reservation_id,
+                    witness,
+                } => (reservation_id, witness.as_ref().clone()),
+                ReleaseRetentionPlan::Preserve => {
+                    return Err("a release must retain its integration evidence".into());
+                },
+            };
+            assert_eq!(retained_id, reservation_id);
+            assert_eq!(&retained_commit, expected_retained_commit);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn release_preserves_reachable_historical_evidence_without_current_trunk_replay()
+    -> Result<(), Box<dyn Error>> {
+        let historical: GitObjectId = "1111111111111111111111111111111111111111".parse()?;
+        let current_trunk = "2222222222222222222222222222222222222222".parse()?;
+        for proof in [
+            IntegrationProof::ScopedPatchEquivalent,
+            IntegrationProof::RewrittenWitnessAncestor,
+        ] {
+            let witness = IntegrationWitness::Historical(historical.clone().into());
+            let materialized = IntegrationEvidenceStatus::Integrated {
+                trunk_oid: historical.clone(),
+                proof,
+                witness: witness.clone(),
+            };
+            let replayed = Cell::new(false);
+            let evidence = revalidate_integrated_evidence(
+                &materialized,
+                &current_trunk,
+                |commit| {
+                    assert_eq!(commit, &historical);
+                    Ok(Reachability::Ancestor)
+                },
+                || {
+                    replayed.set(true);
+                    Ok(IntegrationEvidenceStatus::TrunkRewritten)
+                },
+            )
+            .map_err(|_| "unexpected Git error")?;
+            assert_eq!(
+                evidence,
+                IntegrationEvidenceStatus::Integrated {
+                    trunk_oid: current_trunk.clone(),
+                    proof: IntegrationProof::RewrittenWitnessAncestor,
+                    witness,
+                }
+            );
+            assert!(!replayed.get());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn release_replays_current_trunk_only_for_evaluated_trunk_or_unreachable_witness()
+    -> Result<(), Box<dyn Error>> {
+        let historical: GitObjectId = "1111111111111111111111111111111111111111".parse()?;
+        let current_trunk: GitObjectId = "2222222222222222222222222222222222222222".parse()?;
+        let historical_witness = IntegrationWitness::Historical(historical.clone().into());
+        let fallback = IntegrationEvidenceStatus::Integrated {
+            trunk_oid: current_trunk.clone(),
+            proof:     IntegrationProof::ProtectedTipAncestor,
+            witness:   IntegrationWitness::EvaluatedTrunk,
+        };
+        for (witness, reachability, expected, should_replay, should_check_witness) in [
+            (
+                historical_witness.clone(),
+                Reachability::NotAncestor,
+                fallback.clone(),
+                true,
+                true,
+            ),
+            (
+                historical_witness,
+                Reachability::ObjectUnknown,
+                IntegrationEvidenceStatus::ObjectUnknown,
+                false,
+                true,
+            ),
+            (
+                IntegrationWitness::EvaluatedTrunk,
+                Reachability::Ancestor,
+                fallback.clone(),
+                true,
+                false,
+            ),
+        ] {
+            let materialized = IntegrationEvidenceStatus::Integrated {
+                trunk_oid: historical.clone(),
+                proof: IntegrationProof::ScopedPatchEquivalent,
+                witness,
+            };
+            let replayed = Cell::new(false);
+            let checked_witness = Cell::new(false);
+            let evidence = revalidate_integrated_evidence(
+                &materialized,
+                &current_trunk,
+                |_| {
+                    checked_witness.set(true);
+                    Ok(reachability)
+                },
+                || {
+                    replayed.set(true);
+                    Ok(fallback.clone())
+                },
+            )
+            .map_err(|_| "unexpected Git error")?;
+            assert_eq!(evidence, expected);
+            assert_eq!(replayed.get(), should_replay);
+            assert_eq!(checked_witness.get(), should_check_witness);
+        }
+        Ok(())
+    }
+}

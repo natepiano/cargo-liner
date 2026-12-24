@@ -3,14 +3,14 @@ use super::crates_io_release::CratesIoReleaseState;
 use crate::project::ProjectFields;
 use crate::project::ProjectInfo;
 use crate::project::git::CheckoutInfo;
+use crate::project::git::WorktreeHealth;
 use crate::project::git::WorktreeStatus;
-use crate::project::info::Visibility;
-use crate::project::info::WorktreeHealth;
 use crate::project::paths;
 use crate::project::paths::AbsolutePath;
 use crate::project::paths::DisplayPath;
-use crate::project::paths::PackageName;
+use crate::project::paths::PackageLabel;
 use crate::project::paths::RootDirectoryName;
+use crate::project::status::Visibility;
 
 /// A crate vendored under a parent Rust project.
 ///
@@ -29,8 +29,8 @@ pub(crate) struct VendoredPackage {
 }
 
 impl VendoredPackage {
-    pub(crate) fn package_name(&self) -> PackageName {
-        PackageName(self.name.as_deref().map_or_else(
+    pub(crate) fn package_label(&self) -> PackageLabel {
+        PackageLabel(self.name.as_deref().map_or_else(
             || paths::directory_leaf(self.path.as_path()),
             str::to_string,
         ))

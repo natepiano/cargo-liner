@@ -13,7 +13,6 @@ use crate::ids::CoordinationRunId;
 use crate::ledger;
 use crate::ledger::Ledger;
 use crate::ledger::LedgerCommittedActionError;
-use crate::ledger::LedgerError;
 use crate::ledger::LedgerReconciliationOutcome;
 use crate::ledger::ReconciliationValidation;
 use crate::ledger::WorktreeContext;
@@ -27,15 +26,16 @@ pub(super) fn commit_forced_permit_audits(
     update: &ProposedTargetMove,
     issuing_directory: &Path,
 ) -> Result<(), GateError> {
+    let root = worktree_context.repository_root();
     let purpose = GatePurpose::Hook {
         phase:             ReferenceTransactionPhase::Committed,
         issuing_directory: issuing_directory.to_path_buf(),
     };
     purpose.identity_validation()?;
-    let ledger = Ledger::open_for_reference_transaction(worktree_context)?;
+    let ledger = Ledger::open_without_compaction(worktree_context)?;
     let repository_trunk = berth_config
         .repository_trunk()
-        .map_err(|reason| GateError::Ledger(LedgerError::InvalidRepositoryTrunk(reason)))?;
+        .map_err(GateError::invalid_trunk)?;
     let ledger_repository = ledger.repository_identity()?;
     let journal_mutation_actor = ledger::resolve_identity(worktree_context)?
         .journal_mutation_actor_for(CoordinationRunId::new());
@@ -63,10 +63,7 @@ pub(super) fn commit_forced_permit_audits(
                         Ok(prepared) => prepared,
                         Err(error) => return ReconciliationValidation::Reject(error),
                     };
-                    let newly_reachable = match decision::newly_reachable_commits(
-                        worktree_context.repository_root(),
-                        update,
-                    ) {
+                    let newly_reachable = match decision::newly_reachable_commits(root, update) {
                         Ok(newly_reachable) => newly_reachable,
                         Err(error) => {
                             return ReconciliationValidation::Reject(
@@ -81,6 +78,7 @@ pub(super) fn commit_forced_permit_audits(
                         &repository_trunk,
                     );
                     let (_, operations) = match decision::decide(
+                        root,
                         state.coordination_events(),
                         prepared.constraints(),
                         &entering,

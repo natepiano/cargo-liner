@@ -42,6 +42,7 @@ use super::constants::SOURCE_DIR_TESTS;
 use super::sweep_counters;
 use crate::reporting::AllFeaturesCoverage;
 use crate::rust_syntax;
+use crate::rust_syntax::CfgPredicate;
 use crate::rust_syntax::LexicalRegions;
 use crate::rust_syntax::ModuleDirectories;
 use crate::rust_syntax::PathAnchor;
@@ -538,30 +539,43 @@ fn attribute_meta_all_features_coverage(meta: &Meta) -> AllFeaturesCoverage {
 }
 
 fn cfg_predicates_all_features_coverage(list: &MetaList) -> AllFeaturesCoverage {
-    let Ok(metas) = rust_syntax::parse_meta_list(list) else {
-        return AllFeaturesCoverage::NotGuaranteed;
-    };
-    metas
-        .iter()
-        .fold(AllFeaturesCoverage::Superset, |coverage, meta| {
-            coverage.merge(cfg_predicate_all_features_coverage(
-                meta,
-                PredicatePolarity::Positive,
-            ))
+    rust_syntax::parse_cfg_predicates(list)
+        .map_or(AllFeaturesCoverage::NotGuaranteed, |predicates| {
+            operands_all_features_coverage(&predicates, PredicatePolarity::Positive)
         })
 }
 
 fn cfg_attr_all_features_coverage(list: &MetaList) -> AllFeaturesCoverage {
-    let Ok(metas) = rust_syntax::parse_meta_list(list) else {
+    let Ok((predicate, attributes)) = rust_syntax::parse_cfg_attr(list) else {
         return AllFeaturesCoverage::NotGuaranteed;
     };
-    let Some(predicate) = metas.first() else {
-        return AllFeaturesCoverage::NotGuaranteed;
-    };
-    metas.iter().skip(1).fold(
-        cfg_predicate_all_features_coverage(predicate, PredicatePolarity::Positive),
+    let attribute_coverage = attributes.iter().fold(
+        cfg_predicate_all_features_coverage(&predicate, PredicatePolarity::Positive),
         |coverage, meta| coverage.merge(attribute_meta_all_features_coverage(meta)),
-    )
+    );
+    if attributes.iter().any(attribute_can_remove_code) {
+        // A feature that applies the attribute can hide code that the build has without it.
+        attribute_coverage.merge(cfg_predicate_all_features_coverage(
+            &predicate,
+            PredicatePolarity::Negated,
+        ))
+    } else {
+        attribute_coverage
+    }
+}
+
+/// Whether the attribute can take its item out of a build or replace the file of a module.
+fn attribute_can_remove_code(meta: &Meta) -> bool {
+    let path = meta.path();
+    if path.is_ident("cfg") || path.is_ident("path") {
+        return true;
+    }
+    let Meta::List(list) = meta else {
+        return false;
+    };
+    path.is_ident("cfg_attr")
+        && rust_syntax::parse_cfg_attr(list)
+            .is_ok_and(|(_, attributes)| attributes.iter().any(attribute_can_remove_code))
 }
 
 #[derive(Clone, Copy)]
@@ -571,30 +585,42 @@ enum PredicatePolarity {
 }
 
 fn cfg_predicate_all_features_coverage(
-    meta: &Meta,
+    predicate: &CfgPredicate,
     predicate_polarity: PredicatePolarity,
 ) -> AllFeaturesCoverage {
-    if meta.path().is_ident("feature") {
-        return match predicate_polarity {
-            PredicatePolarity::Positive => AllFeaturesCoverage::Superset,
-            PredicatePolarity::Negated => AllFeaturesCoverage::NotGuaranteed,
-        };
+    match (predicate, predicate_polarity) {
+        (CfgPredicate::NameValue { name, .. }, PredicatePolarity::Negated) if name == "feature" => {
+            AllFeaturesCoverage::NotGuaranteed
+        },
+        (CfgPredicate::Opaque(_), _) => AllFeaturesCoverage::NotGuaranteed,
+        (
+            CfgPredicate::Always
+            | CfgPredicate::Never
+            | CfgPredicate::Name(_)
+            | CfgPredicate::NameValue { .. }
+            | CfgPredicate::Function(_),
+            _,
+        ) => AllFeaturesCoverage::Superset,
+        (CfgPredicate::All(operands) | CfgPredicate::Any(operands), _) => {
+            operands_all_features_coverage(operands, predicate_polarity)
+        },
+        (CfgPredicate::Not(operand), _) => {
+            cfg_predicate_all_features_coverage(operand, PredicatePolarity::Negated)
+        },
     }
-    let Meta::List(list) = meta else {
-        return AllFeaturesCoverage::Superset;
-    };
-    let Ok(metas) = rust_syntax::parse_meta_list(list) else {
-        return AllFeaturesCoverage::NotGuaranteed;
-    };
-    let nested_polarity = if meta.path().is_ident("not") {
-        PredicatePolarity::Negated
-    } else {
-        predicate_polarity
-    };
-    metas
-        .iter()
-        .fold(AllFeaturesCoverage::Superset, |coverage, nested| {
-            coverage.merge(cfg_predicate_all_features_coverage(nested, nested_polarity))
+}
+
+fn operands_all_features_coverage<'a>(
+    operands: impl IntoIterator<Item = &'a CfgPredicate>,
+    predicate_polarity: PredicatePolarity,
+) -> AllFeaturesCoverage {
+    operands
+        .into_iter()
+        .fold(AllFeaturesCoverage::Superset, |coverage, operand| {
+            coverage.merge(cfg_predicate_all_features_coverage(
+                operand,
+                predicate_polarity,
+            ))
         })
 }
 
@@ -960,6 +986,12 @@ mod tests {
         assert_crate_cache_includes_declared_module("#[cfg(test)]\nmod tests;\n", "tests.rs")
     }
 
+    /// `CfgExcludedReferences` keeps an item visible when a file outside this build names it.
+    #[test]
+    fn crate_cache_includes_switched_off_module_without_sibling_binary() -> Result<()> {
+        assert_crate_cache_includes_declared_module("#[cfg(false)]\nmod hidden;\n", "hidden.rs")
+    }
+
     #[test]
     fn macro_body_negated_feature_prevents_all_features_coverage() -> Result<()> {
         assert_macro_body_coverage(
@@ -990,24 +1022,87 @@ emit!();
         )
     }
 
+    #[test]
+    fn constant_predicates_preserve_all_features_coverage() -> Result<()> {
+        for attribute in [
+            "#[cfg(false)]",
+            "#[cfg(true)]",
+            "#[cfg(not(false))]",
+            "#[cfg(any(false, feature = \"hidden\"))]",
+            "#[cfg_attr(false, inline)]",
+            "#[cfg_attr(feature = \"hidden\", inline)]",
+            "#[cfg_attr(unix, cfg(windows))]",
+            "#[cfg_attr(false, cfg(windows))]",
+        ] {
+            for source in attribute_sources(attribute) {
+                assert_eq!(
+                    crate_root_coverage(&source)?,
+                    AllFeaturesCoverage::Superset,
+                    "{source}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn negated_or_unreadable_predicates_prevent_all_features_coverage() -> Result<()> {
+        for attribute in [
+            "#[cfg(not(feature = \"hidden\"))]",
+            "#[cfg(any(false, not(feature = \"hidden\")))]",
+            "#[cfg(not(any(unix, feature = \"hidden\")))]",
+            "#[cfg_attr(not(feature = \"hidden\"), inline)]",
+            "#[cfg_attr(false, cfg(not(feature = \"hidden\")))]",
+            "#[cfg_attr(feature = \"hidden\", cfg(windows))]",
+            "#[cfg_attr(all(unix, feature = \"hidden\"), inline, cfg(windows))]",
+            "#[cfg_attr(unix, cfg_attr(feature = \"hidden\", cfg(windows)))]",
+            "#[cfg_attr(feature = \"hidden\", cfg_attr(unix, cfg(windows)))]",
+            "#[cfg_attr(feature = \"hidden\", path = \"other.rs\")]",
+            "#[cfg(version(\"1.90\"))]",
+        ] {
+            for source in attribute_sources(attribute) {
+                assert_eq!(
+                    crate_root_coverage(&source)?,
+                    AllFeaturesCoverage::NotGuaranteed,
+                    "{source}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// The same attribute on an item and inside a macro body.
+    fn attribute_sources(attribute: &str) -> [String; 2] {
+        [
+            format!("{attribute}\nfn item() {{}}\n"),
+            format!(
+                "macro_rules! emit {{\n    () => {{ {attribute} fn item() {{}} }};\n}}\nemit!();\n"
+            ),
+        ]
+    }
+
     fn assert_macro_body_coverage(
         crate_root_source: &str,
         expected_all_features_coverage: AllFeaturesCoverage,
     ) -> Result<()> {
+        assert_eq!(
+            crate_root_coverage(crate_root_source)?,
+            expected_all_features_coverage
+        );
+        Ok(())
+    }
+
+    fn crate_root_coverage(crate_root_source: &str) -> Result<AllFeaturesCoverage> {
         let temp_dir = tempdir()?;
         let source_directory = temp_dir.path().join(SOURCE_DIR_SRC);
         fs::create_dir_all(&source_directory)?;
         let crate_root = source_directory.join("lib.rs");
         fs::write(&crate_root, crate_root_source)?;
 
-        let source_cache =
-            SourceCache::build_crate(&crate_root, std::slice::from_ref(&crate_root))?;
-
-        assert_eq!(
-            source_cache.all_features_coverage(),
-            expected_all_features_coverage
-        );
-        Ok(())
+        Ok(
+            SourceCache::build_crate(&crate_root, std::slice::from_ref(&crate_root))?
+                .all_features_coverage(),
+        )
     }
 
     fn assert_crate_cache_includes_declared_module(

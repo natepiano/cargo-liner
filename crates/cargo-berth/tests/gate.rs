@@ -5,11 +5,15 @@
 
 //! Behavior tests for gate.
 
+#[path = "support/identity_refusals.rs"]
+mod identity_refusals;
+
 #[path = "support/gate_fixtures.rs"]
 mod gate_fixtures;
 
 use cargo_berth_test_support::DirectorySnapshot;
 use cargo_berth_test_support::LedgerTemplate;
+use cargo_berth_test_support::assert_reservation_open;
 use cargo_berth_test_support::fixture_tempdir;
 use edges_templates::INITIAL_INTEGRATION_PAIR;
 use gate_fixtures::AssertReferenceTransactionRejectsSessionWorktreeMismatchHistory;
@@ -165,6 +169,9 @@ mod gate_templates;
 #[path = "support/recorded_history.rs"]
 mod recorded_history;
 
+#[path = "support/stale_session_index.rs"]
+mod stale_session_index;
+
 #[path = "support/history_restore.rs"]
 mod history_restore;
 
@@ -230,6 +237,7 @@ const SCRATCH_REPOSITORY: RepositoryTemplate = RepositoryTemplate {
 
 pub use std::collections::BTreeMap;
 pub use std::ffi::OsStr;
+use std::io::Error as IoError;
 pub use std::os::unix::fs::MetadataExt;
 pub use std::panic;
 pub use std::thread;
@@ -692,19 +700,32 @@ fn assert_reference_transaction_rejects_session_worktree_mismatch(mismatch_repos
         run_private_hook_with_session(&second_root, "prepared", &mismatch_input, mismatch_session);
     let mismatch_diagnostic = String::from_utf8_lossy(&mismatch_rejection.stderr);
     assert_eq!(mismatch_rejection.status.code(), Some(5));
-    assert!(mismatch_diagnostic.contains("active in"));
-    assert!(mismatch_diagnostic.contains("cd "));
-    assert!(mismatch_diagnostic.contains("cargo-berth identity clear-session --json"));
-    assert!(mismatch_diagnostic.contains("retry the original git command"));
-    assert!(!mismatch_diagnostic.contains("__reference-transaction"));
-    assert!(
-        mismatch_diagnostic.contains(
-            mismatch_repository
-                .path()
-                .canonicalize()
-                .expect("repository root should canonicalize")
-                .to_str()
-                .expect("repository root should be UTF-8")
+    let holding_root = mismatch_repository
+        .path()
+        .canonicalize()
+        .expect("canonical holder");
+    let issuing_root = second_root.canonicalize().expect("canonical issuer");
+    let mapping: serde_json::Value = serde_json::from_slice(
+        &fs::read(holding_root.join(SESSION_MAPPING_PATH)).expect("session mapping should read"),
+    )
+    .expect("session mapping should decode");
+    let mapped_id = mapping["identities"][mismatch_session]["reservation_id"]
+        .as_str()
+        .expect("mapped reservation");
+    let holding_worktree_id =
+        fs::read_to_string(holding_root.join(WORKTREE_IDENTITY_PATH)).expect("holder worktree id");
+    let issuing_git_dir = git_stdout(&issuing_root, &["rev-parse", "--absolute-git-dir"]);
+    let issuing_worktree_id =
+        fs::read_to_string(Path::new(&issuing_git_dir).join("cargo-berth-worktree-id"))
+            .expect("issuing worktree id");
+    let holding_root = holding_root.display();
+    let issuing_root = issuing_root.display();
+    assert_eq!(
+        mismatch_diagnostic,
+        format!(
+            "cargo-berth trunk gate: Reservation {mapped_id} for coordination run {THIRD_RUN} is active in {holding_root} ({}). This command ran in {issuing_root} ({}). Session key {mismatch_session:?} selects this reservation. This session works under the work name of {holding_root}. The step belongs to the work in {issuing_root}. Run the step from the session that has that work. For unit work, dispatch the step to the worker of that phase. Run `cargo-berth board --json` in that session to verify the reservation. No state changed.\n",
+            holding_worktree_id.trim(),
+            issuing_worktree_id.trim(),
         )
     );
 }
@@ -1033,7 +1054,10 @@ fn board_reservation_snapshot<'board>(
         .expect("reservation should have a board row")
 }
 
-fn run_gate_with_blocked_mutation_lock(deadline_environment: &str, deadline: Duration) -> Output {
+fn run_gate_with_blocked_mutation_lock(
+    deadline_environment: &str,
+    deadline: Duration,
+) -> (Output, PathBuf) {
     let repository = HISTORY_LOCK_DEADLINE.instantiate();
     let gate_fixtures::LockDeadlineHistory { base, feature_head } =
         recorded_history::read(repository.path());
@@ -1104,7 +1128,14 @@ fn run_gate_with_blocked_mutation_lock(deadline_environment: &str, deadline: Dur
         "gate took too long: {elapsed:?}"
     );
     drop(lock_file);
-    blocked
+    (
+        blocked,
+        repository
+            .path()
+            .canonicalize()
+            .expect("repository root")
+            .join(LOCK_PATH),
+    )
 }
 
 fn run_installed_prepared_hook(repository_root: &Path, input: &str) -> Output {
@@ -1913,7 +1944,6 @@ fn assert_integration_identity_rejection(
     let actions = envelope["payload"]["data"]["reason"]["recovery_actions"]
         .as_array()
         .expect("identity rejection should carry recovery actions");
-    assert_ne!(actions.as_slice(), [] as [serde_json::Value; 0]);
     assert_eq!(
         actions
             .iter()
@@ -2399,7 +2429,7 @@ fn gate_targets_tracks_live_recorded_targets_and_default_is_empty() {
     assert_success(&repository.run(repository.root(), &["board", "--json"]));
     assert_eq!(gate_targets(repository.root()), ["refs/heads/integration"]);
     repository.commit_file(&lane, "listed.txt", "listed\n", "listed work");
-    assert_success(&repository.run(&lane, &["release", &id, "--json"]));
+    assert_reservation_open(&repository.run(&lane, &["release", &id, "--json"]));
     repository.merge_fast_forward("target-list-lane");
     assert_success(&repository.run(repository.root(), &["board", "--json"]));
     assert_eq!(gate_targets(repository.root()), [] as [String; 0]);
@@ -3235,15 +3265,20 @@ fn trunk_gate_remembers_first_target_landing_after_target_revalidation() {
     );
 
     assert_ne!(first_landing, second_landing);
-    assert_success(&repository.run(repository.root(), &["board", "--json"]));
-    assert!(
-        repository.journal().iter().any(|event| {
-            event["op"] == "evidence_revalidated"
-                && event["reservation_id"] == predecessor_id
-                && event["status"]["trunk_oid"] == second_landing
-        }),
-        "A must revalidate at I2 after I1 reaches main"
+    assert_eq!(
+        repository.git_stdout(repository.root(), &["rev-parse", "integration"]),
+        second_landing
     );
+    assert_success(&repository.run(repository.root(), &["board", "--json"]));
+    let journal = repository.journal();
+    let evidence = journal
+        .iter()
+        .rfind(|event| {
+            event["op"] == "evidence_revalidated" && event["reservation_id"] == predecessor_id
+        })
+        .expect("the predecessor should have an integration proof");
+    assert_eq!(evidence["status"]["proof"], "protected_tip_ancestor");
+    assert_eq!(evidence["status"]["trunk_oid"], first_landing);
 
     assert!(!GIT.succeeds(
         repository.root(),
@@ -3415,11 +3450,7 @@ fn uninterrupted_apply_rebase_reanchors_active_reservation_above_unrelated_trunk
     }));
 
     let checkpointed = run_berth(&holder, &["release", &id, "--json"]);
-    assert!(
-        checkpointed.status.success(),
-        "{}",
-        json_output(&checkpointed)
-    );
+    assert_reservation_open(&checkpointed);
     assert_eq!(json_output(&checkpointed)["status"], "outstanding");
     let checkpoint = journal_text(root)
         .lines()
@@ -3470,7 +3501,7 @@ fn active_lower_reservation_keeps_both_split_commits_after_update_refs() {
 
     git(&holder, &["switch", "--quiet", "lower"]);
     let checkpoint = run_berth(&holder, &["release", &id, "--json"]);
-    assert!(checkpoint.status.success(), "{}", json_output(&checkpoint));
+    assert_reservation_open(&checkpoint);
     assert_eq!(json_output(&checkpoint)["status"], "outstanding");
     assert_split_checkpoint_interval(root, &id, &trunk, &first_split, &second_split);
 }
@@ -3582,10 +3613,14 @@ fn init_reports_hook_installation_failure_without_claiming_the_ledger_is_unreada
         payload["payload"]["data"]["hooks"][0]["activation"]["reason"]["kind"],
         "installation_failed"
     );
-    assert!(
-        payload["payload"]["data"]["hooks"][0]["activation"]["reason"]["diagnostic"]
-            .as_str()
-            .is_some_and(|diagnostic| diagnostic.contains("managed hook installation failed"))
+    let cause =
+        fs::create_dir_all(&occupied_hooks_path).expect_err("a file occupies the directory");
+    assert_eq!(
+        payload["payload"]["data"]["hooks"][0]["activation"]["reason"]["diagnostic"],
+        format!(
+            "Cannot create the hook directory at {}: {cause}",
+            occupied_hooks_path.display()
+        )
     );
 }
 
@@ -3665,7 +3700,7 @@ fn session_mapping_authorizes_only_its_live_claim_and_retires_at_checkpoint() {
         &["release", &reservation_id, "--json"],
         session_id,
     );
-    assert!(checkpointed.status.success());
+    assert_reservation_open(&checkpointed);
     assert_eq!(
         json_output(&checkpointed)["payload"]["data"]["session_mapping_publication"]["status"],
         "published"
@@ -3695,7 +3730,8 @@ fn session_mapping_authorizes_only_its_live_claim_and_retires_at_checkpoint() {
 
     fs::write(
         repository.path().join(SESSION_MAPPING_PATH),
-        mapping_before_checkpoint,
+        stale_session_index::without_journal_position(&mapping_before_checkpoint)
+            .expect("index with a journal position"),
     )
     .expect("stale mapping should write");
     let stale = run_berth_with_session(
@@ -3785,9 +3821,7 @@ fn session_mapping_selects_its_reservation_while_marker_only_check_is_ambiguous(
         .join(", ");
     assert_eq!(
         marker_envelope["message"],
-        format!(
-            "No session names one phase's reservation among {candidates}. Run `cargo-berth check --reservation <reservation-id> --path <path>` with one candidate id to select it. No reservation was appended or widened, and no session was mapped to one."
-        )
+        identity_refusals::ambiguous_first_touch_message(repository.path(), &candidates)
     );
     assert_eq!(
         marker_envelope["payload"]["data"]["candidate_reservation_ids"],
@@ -3844,7 +3878,7 @@ fn mapping_publication_failures_are_reported_by_claim_and_checkpoint() {
         &["release", &reservation_id, "--json"],
         "checkpoint-publication-failure",
     );
-    assert!(checkpointed.status.success());
+    assert_reservation_open(&checkpointed);
     assert_eq!(
         json_output(&checkpointed)["payload"]["data"]["session_mapping_publication"]["status"],
         "unavailable"
@@ -3889,17 +3923,37 @@ fn integrate_rejects_every_invalid_coordination_identity() {
         session_id,
     );
     assert_eq!(rejected.status.code(), Some(5));
-    assert_integration_identity_rejection(
-        &json_output(&rejected),
-        "session_worktree_mismatch",
-        &["rerun_from_holding_worktree", "claim_separately_here"],
+    let mismatch = json_output(&rejected);
+    assert_integration_identity_rejection(&mismatch, "session_worktree_mismatch", &[]);
+    let message = mismatch["message"]
+        .as_str()
+        .expect("read the mismatch message");
+    let integration_root = integration_root
+        .canonicalize()
+        .expect("canonical integration root");
+    let holding_root = repository.path().canonicalize().expect("canonical holder");
+    let reason = &mismatch["payload"]["data"]["reason"];
+    let holding_worktree_id = reason["holding_worktree_id"]
+        .as_str()
+        .expect("holder worktree id");
+    let issuing_worktree_id = reason["issuing_worktree_id"]
+        .as_str()
+        .expect("issuing worktree id");
+    let holding_root = holding_root.display();
+    let integration_folder = integration_root.display();
+    assert_eq!(
+        message,
+        format!(
+            "Reservation {mapped_id} for coordination run {FIRST_RUN} is active in {holding_root} ({holding_worktree_id}). This command ran in {integration_folder} ({issuing_worktree_id}). Session key {session_id:?} selects this reservation. This session works under the work name of {holding_root}. The step belongs to the work in {integration_folder} for reservation {integrating_id}. Run the step from the session that has that work. For unit work, dispatch the step to the worker of that phase. Run `cargo-berth board --json` in that session to verify the reservation. No state changed."
+        )
     );
 
-    assert!(
-        run_berth(repository.path(), &["release", &mapped_id, "--json"])
-            .status
-            .success()
-    );
+    assert_reservation_open(&run_berth(
+        repository.path(),
+        &["release", &mapped_id, "--json"],
+    ));
+    let stale_mapping = stale_session_index::without_journal_position(&stale_mapping)
+        .expect("index with a journal position");
     fs::write(&mapping_path, stale_mapping).expect("stale session mapping should write");
     let rejected = run_berth_with_session(
         &integration_root,
@@ -4017,7 +4071,7 @@ fn a_trunk_fast_forward_under_only_the_claude_code_session_is_not_that_sessions_
         git_stdout(repository.path(), &["rev-parse", "refs/heads/main"]),
         fast_forward.lane_tip
     );
-    assert!(!diagnostic.contains("but this command ran in"));
+    assert!(!diagnostic.contains("This command ran in"));
 }
 
 /// A trunk fast-forward under `CARGO_BERTH_SESSION_ID` is still that session's command.
@@ -4043,10 +4097,7 @@ fn a_trunk_fast_forward_under_the_berth_session_still_reports_the_session_worktr
         "the gate permitted a fast-forward run outside the session's worktree"
     );
     assert!(diagnostic.contains("is active in"), "{diagnostic}");
-    assert!(
-        diagnostic.contains("but this command ran in"),
-        "{diagnostic}"
-    );
+    assert!(diagnostic.contains("This command ran in"), "{diagnostic}");
     assert_eq!(
         git_stdout(repository.path(), &["rev-parse", "refs/heads/main"]),
         fast_forward.trunk_before
@@ -4103,7 +4154,7 @@ fn a_managed_hook_that_does_not_report_its_issuing_directory_requires_reinitiali
     assert!(diagnostic.contains("cargo-berth init"));
     assert!(diagnostic.contains("CARGO_BERTH_BYPASS=1"));
     assert!(!diagnostic.contains("is active in"));
-    assert!(!diagnostic.contains("but this command ran in"));
+    assert!(!diagnostic.contains("This command ran in"));
 }
 
 #[test]
@@ -4254,7 +4305,7 @@ fn retention_ref_writes_and_deletions_suppress_the_repository_root_hook() {
     let retention_ref = format!("refs/cargo-berth/reservations/{reservation_id}");
 
     let checkpointed = run_berth(repository.path(), &["release", &reservation_id, "--json"]);
-    assert!(checkpointed.status.success());
+    assert_reservation_open(&checkpointed);
     assert_eq!(
         json_output(&checkpointed)["payload"]["data"]["status"],
         "checkpointed"
@@ -4964,10 +5015,8 @@ fn managed_hook_fails_open_and_marks_a_bypass_for_an_unavailable_binary() {
 
     let permitted = run_hook_script(repository.path(), "prepared", &input, ReleaseValve::Unset);
     assert!(permitted.status.success());
-    let diagnostic = String::from_utf8_lossy(&permitted.stderr);
-    assert!(diagnostic.contains("executable is unavailable"));
-    assert!(diagnostic.contains("permitting this ref transaction"));
-    assert!(diagnostic.contains("Rerun cargo berth init"));
+    let expected = "cargo-berth trunk gate executable is unavailable at /missing/cargo-berth. The hook permits this ref transaction. Rerun cargo berth init after restoring cargo-berth. CARGO_BERTH_BYPASS=1 remains the explicit override.\n";
+    assert_eq!(String::from_utf8_lossy(&permitted.stderr), expected);
 
     let bypassed = run_hook_script_with_bypassed_merge_identity(
         repository.path(),
@@ -4977,9 +5026,7 @@ fn managed_hook_fails_open_and_marks_a_bypass_for_an_unavailable_binary() {
         "inherited-\"quoted\\identity",
     );
     assert!(bypassed.status.success());
-    let diagnostic = String::from_utf8_lossy(&bypassed.stderr);
-    assert!(diagnostic.contains("executable is unavailable"));
-    assert!(diagnostic.contains("Rerun cargo berth init"));
+    assert_eq!(String::from_utf8_lossy(&bypassed.stderr), expected);
     assert_eq!(pending_bypass_count(repository.path()), 1);
     let marker = pending_bypass_marker(repository.path());
     let bypassed_merge = marker["cause"]["bypassed_merge"]
@@ -4991,6 +5038,73 @@ fn managed_hook_fails_open_and_marks_a_bypass_for_an_unavailable_binary() {
             .chars()
             .all(|character| character.is_ascii_alphanumeric() || matches!(character, '-' | '_'))
     );
+}
+
+fn repository_with_bypass_record() -> (TempDir, String) {
+    let repository = initialized_repository();
+    let root = repository.path();
+    let base = git_stdout(root, &["rev-parse", "main"]);
+    let input = format!("{} {base} refs/heads/main\n", "0".repeat(40));
+    let bypass = run_hook_script(root, "prepared", &input, ReleaseValve::Set);
+    assert!(bypass.status.success());
+    (repository, input)
+}
+
+#[test]
+fn init_prepares_a_missing_checkpoint_below_the_refresh_interval() {
+    let (repository, _) = repository_with_bypass_record();
+    let root = repository.path();
+    let checkpoint = root
+        .join(JOURNAL_PATH)
+        .with_file_name("replay-checkpoint.json");
+    assert!(!checkpoint.exists());
+    let result = run_berth(root, &["init"]);
+    assert!(result.status.success(), "{result:?}");
+    assert!(checkpoint.is_file());
+}
+
+#[test]
+fn init_reports_a_failed_checkpoint_write() {
+    let (repository, _) = repository_with_bypass_record();
+    let root = repository.path();
+    let checkpoint = root
+        .join(JOURNAL_PATH)
+        .with_file_name("replay-checkpoint.json");
+    fs::create_dir(checkpoint).expect("block checkpoint publication");
+    let result = run_berth(root, &["init", "--json"]);
+    assert!(!result.status.success());
+    let envelope = json_output(&result);
+    assert_eq!(envelope["status"], "ledger_unreadable");
+    assert!(
+        envelope["message"]
+            .as_str()
+            .expect("diagnostic")
+            .contains("store the replay checkpoint")
+    );
+}
+
+#[test]
+fn init_after_install_replaces_an_invalid_checkpoint_before_the_next_gate() {
+    let (repository, input) = repository_with_bypass_record();
+    let root = repository.path();
+    let journal = root.join(JOURNAL_PATH);
+    let length = fs::metadata(&journal).expect("journal metadata").len();
+    assert!(length > 0);
+    let checkpoint = journal.with_file_name("replay-checkpoint.json");
+    fs::write(&checkpoint, "invalid").expect("damage the checkpoint");
+
+    let installed = run_berth(root, &["init"]);
+    assert!(installed.status.success(), "{installed:?}");
+    let contents = fs::read_to_string(&checkpoint).expect("read the checkpoint");
+    let header: serde_json::Value =
+        serde_json::from_str(contents.lines().next().expect("checkpoint header"))
+            .expect("init must replace the invalid checkpoint");
+    assert_eq!(header["end_offset"], length);
+
+    let start = Instant::now();
+    let gate = run_private_hook(root, "prepared", &input);
+    assert!(gate.status.success(), "{gate:?}");
+    assert!(start.elapsed() < Duration::from_secs(10));
 }
 
 #[test]
@@ -5233,11 +5347,22 @@ fn an_unrecorded_binary_bypass_warns_without_blocking_the_ref_update() {
     );
 
     assert_eq!(bypassed.status.code(), Some(4));
-    let diagnostic = String::from_utf8_lossy(&bypassed.stderr);
-    assert!(diagnostic.contains("took the CARGO_BERTH_BYPASS=1 override"));
-    assert!(diagnostic.contains("neither the journal nor a pending marker"));
-    assert!(diagnostic.contains("ref transaction remains permitted"));
-    assert!(diagnostic.contains("rerun cargo berth init"));
+    let invocation_directory = non_repository
+        .path()
+        .canonicalize()
+        .expect("canonical directory");
+    assert_eq!(
+        String::from_utf8_lossy(&bypassed.stderr),
+        format!(
+            "cargo-berth took the CARGO_BERTH_BYPASS=1 override but could not confirm whether the \
+             transaction named the trunk reference. Cannot parse the Git reference transaction from standard input: \
+             reference-transaction line 1 must have exactly three fields. Neither the journal nor \
+             a pending marker retained the audit fact. no containing git worktree could be found \
+             for {}. This ref transaction remains permitted. Restore repository write access, \
+             then rerun cargo berth init.\n",
+            invocation_directory.display()
+        )
+    );
 }
 
 #[test]
@@ -5870,11 +5995,10 @@ fn committed_hook_persists_one_scoped_patch_evaluation_record() {
         ],
     );
     let protected_tip = git_stdout(repository.path(), &["rev-parse", "HEAD"]);
-    assert!(
-        run_berth(repository.path(), &["release", &reservation_id, "--json"])
-            .status
-            .success()
-    );
+    assert_success(&run_berth(
+        repository.path(),
+        &["release", &reservation_id, "--json"],
+    ));
     git(
         repository.path(),
         &[
@@ -6285,11 +6409,18 @@ fn hook_boundary_reports_missing_and_corrupt_ledgers_with_exit_four() {
 
 #[test]
 fn hook_lock_contention_uses_one_shortened_lock_deadline() {
-    let blocked = run_gate_with_blocked_mutation_lock(
+    let (blocked, lock) = run_gate_with_blocked_mutation_lock(
         LOCK_CONTENTION_TOLERANCE_ENVIRONMENT,
         LOCK_CONTENTION_TOLERANCE,
     );
     let diagnostic = String::from_utf8_lossy(&blocked.stderr);
+    assert_eq!(
+        diagnostic.lines().next().expect("lock timeout"),
+        format!(
+            "cargo-berth trunk gate exhausted its 60-second lock deadline; the ledger was busy and no integration decision was made. Lock file: {}. Run `cargo-berth board --json` before you retry the Git command. To bypass the gate, set CARGO_BERTH_BYPASS=1 to proceed immediately.",
+            lock.display()
+        )
+    );
     assert!(
         diagnostic.contains("lock deadline; the ledger was busy"),
         "{diagnostic}"
@@ -6301,13 +6432,15 @@ fn hook_lock_contention_uses_one_shortened_lock_deadline() {
 
 #[test]
 fn hook_outer_gate_deadline_expires_while_worker_waits_on_the_mutation_lock() {
-    let blocked = run_gate_with_blocked_mutation_lock(GATE_DEADLINE_ENVIRONMENT, GATE_DEADLINE);
+    let (blocked, _) =
+        run_gate_with_blocked_mutation_lock(GATE_DEADLINE_ENVIRONMENT, GATE_DEADLINE);
     let diagnostic = String::from_utf8_lossy(&blocked.stderr);
     assert!(
         diagnostic
             .contains("exhausted its 10-second total deadline; no integration decision was made"),
         "{diagnostic}"
     );
+    assert!(diagnostic.contains("active=LockWait"), "{diagnostic}");
     assert!(diagnostic.contains("CARGO_BERTH_BYPASS=1"));
 }
 
@@ -6408,17 +6541,12 @@ fn batched_git_path_distinguishes_spawn_failure_from_completed_failure() {
     );
     let unavailable_envelope = json_output(&unavailable);
     assert_eq!(unavailable_envelope["status"], "ledger_unreadable");
-    // Assert the spawn failure, not which git call happened to hit the removed wrapper first.
-    // Drift issues its fingerprint commands concurrently, so under a loaded suite the first
-    // call to find the wrapper gone is whichever the scheduler let through --- observed as
-    // `could not run drift fingerprint` alone and as `git cat-file failed while computing
-    // drift` under load. Both are the same event: the engine could not spawn git at all, which
-    // is what this test distinguishes from a git that ran and exited non-zero. Pinning one
-    // subcommand pinned the scheduler.
+    let missing = IoError::from_raw_os_error(libc::ENOENT).to_string();
+    // Drift starts Git commands concurrently. Any command can lose the wrapper first.
     assert!(
         unavailable_envelope["message"]
             .as_str()
-            .is_some_and(|message| message.contains("No such file or directory")),
+            .is_some_and(|message| message.contains(&missing)),
         "spawn failure did not retain its typed diagnostic: {unavailable_envelope}"
     );
     assert!(
@@ -6458,10 +6586,13 @@ fn batched_git_path_distinguishes_spawn_failure_from_completed_failure() {
         "completed failure did not retain its typed diagnostic: {failed_envelope}"
     );
     assert_eq!(git_command_count(&failed_trace, "diff-tree"), 1);
+    let description = missing
+        .split_once(" (")
+        .map_or(missing.as_str(), |(text, _)| text);
     assert!(
         !failed_envelope["message"]
             .as_str()
-            .is_some_and(|message| message.contains("No such file or directory")),
+            .is_some_and(|message| message.contains(description)),
         "a git that ran and exited non-zero must not read as a spawn failure: {failed_envelope}"
     );
     assert_ne!(unavailable_envelope["message"], failed_envelope["message"]);
@@ -6560,7 +6691,37 @@ fn incursion_report_survives_origin_classification_failure() {
 }
 
 #[test]
-fn deleting_the_retention_ref_leaves_no_hook_owned_reference() {
+fn claim_writes_the_recorded_head_in_process() {
+    let repository = initialized_repository();
+    let trace = trace_recorded_head_claim(repository.path());
+    assert_eq!(git_command_count(&trace, "update-ref"), 0, "{trace:#?}");
+}
+
+#[test]
+fn claim_uses_git_when_gix_cannot_lock_packed_refs() {
+    let repository = initialized_repository();
+    let root = repository.path();
+    git(root, &["pack-refs", "--all"]);
+    let lock = root.join(".git/packed-refs.lock");
+    fs::write(&lock, "busy").expect("hold packed references");
+    let trace = trace_recorded_head_claim(root);
+    assert_one_suppressed_ref_transaction(&trace);
+    assert_eq!(fs::read_to_string(lock).expect("read the lock"), "busy");
+}
+
+fn trace_recorded_head_claim(root: &Path) -> Vec<RawGitInvocation> {
+    let (output, trace) =
+        run_berth_with_raw_git_trace(root, &["claim", "file:held", "--run", FIRST_RUN, "--json"]);
+    assert!(output.status.success(), "{output:?}");
+    let id = reservation_id(&output);
+    let tip = git_stdout(root, &["rev-parse", "HEAD"]);
+    let reference = format!("refs/cargo-berth/heads/{id}/{tip}");
+    assert_eq!(git_stdout(root, &["rev-parse", &reference]), tip);
+    trace
+}
+
+#[test]
+fn deleting_the_retention_and_recorded_head_refs_leaves_no_hook_owned_reference() {
     let repository = initialized_repository();
     let worktrees = tempdir().expect("worktree parent should exist");
     let predecessor_root = add_worktree(repository.path(), worktrees.path(), "prunable");
@@ -6580,11 +6741,10 @@ fn deleting_the_retention_ref_leaves_no_hook_owned_reference() {
         "prunable",
     );
     let predecessor_id = reservation_id(&predecessor);
-    assert!(
-        run_berth(&predecessor_root, &["release", &predecessor_id, "--json"])
-            .status
-            .success()
-    );
+    assert_reservation_open(&run_berth(
+        &predecessor_root,
+        &["release", &predecessor_id, "--json"],
+    ));
     git(
         repository.path(),
         &[
@@ -6598,6 +6758,8 @@ fn deleting_the_retention_ref_leaves_no_hook_owned_reference() {
     );
     git(repository.path(), &["branch", "-D", "prunable"]);
     let retention_ref = format!("refs/cargo-berth/reservations/{predecessor_id}");
+    let recorded_head = format!("refs/cargo-berth/heads/{predecessor_id}/{protected_tip}");
+    git(repository.path(), &["update-ref", "-d", &recorded_head]);
     git(repository.path(), &["update-ref", "-d", &retention_ref]);
     assert!(!reference_exists(repository.path(), &retention_ref));
     git(

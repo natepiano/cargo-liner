@@ -194,6 +194,13 @@ pub(crate) fn judge_checkpoint_integration(
     declared_scopes: &ReservationScopeSet,
     observed_target_path_case: Option<PathCase>,
 ) -> ReservationIntegrationJudgment {
+    // An unavailable checkout cannot erase a known negative result for the protected tip.
+    if matches!(evidence, IntegrationEvidenceStatus::NotIntegrated)
+        && matches!(extent, MergeExtent::Unavailable { .. })
+        && extent.observed_unmerged_work()
+    {
+        return ReservationIntegrationJudgment::NotIntegrated;
+    }
     if let (
         IntegrationEvidenceStatus::Integrated {
             trunk_oid,
@@ -281,7 +288,28 @@ pub(crate) fn integration_status(
     trunk_oid: &GitObjectId,
     prior_integration_status: PriorIntegrationStatus,
 ) -> Result<IntegrationEvidenceStatus, GitError> {
-    match git::reachability(repository_root, protected_tip.as_ref(), trunk_oid)? {
+    let ancestry = git::reachability(repository_root, protected_tip.as_ref(), trunk_oid)?;
+    integration_from_ancestry(
+        repository_root,
+        phase_start_head,
+        scopes,
+        protected_tip,
+        trunk_oid,
+        prior_integration_status,
+        ancestry,
+    )
+}
+
+fn integration_from_ancestry(
+    repository_root: &Path,
+    phase_start_head: &ProtectedPhaseStartHead,
+    scopes: &ReservationScopeSet,
+    protected_tip: &ProtectedReservationTip,
+    trunk_oid: &GitObjectId,
+    prior_integration_status: PriorIntegrationStatus,
+    ancestry: Reachability,
+) -> Result<IntegrationEvidenceStatus, GitError> {
+    match ancestry {
         Reachability::Ancestor => Ok(IntegrationEvidenceStatus::Integrated {
             trunk_oid: trunk_oid.clone(),
             proof:     IntegrationProof::ProtectedTipAncestor,
@@ -310,26 +338,35 @@ pub(crate) fn integration_status(
 }
 
 /// Revalidate an outstanding tip and distinguish trunk replacement from ordinary non-integration.
-pub(crate) fn outstanding_integration_status(
+pub(crate) fn outstanding_integration_status<'a>(
     repository_root: &Path,
-    phase_start_head: &ProtectedPhaseStartHead,
+    phase_start_head: &'a ProtectedPhaseStartHead,
     scopes: &ReservationScopeSet,
-    protected_tip: &ProtectedReservationTip,
-    previous_trunk_oid: &GitObjectId,
+    protected_tip: &'a ProtectedReservationTip,
+    previous_trunk_oid: &'a GitObjectId,
     current_trunk_oid: &GitObjectId,
-) -> Result<IntegrationEvidenceStatus, GitError> {
-    let status = integration_status(
+    prior: PriorIntegrationStatus,
+) -> Result<IntegrationEvidenceStatus, (GitError, &'a GitObjectId)> {
+    let ancestry =
+        Reachability::for_release(repository_root, protected_tip.as_ref(), current_trunk_oid)
+            .map_err(|error| (error, protected_tip.as_ref()))?;
+    let status = integration_from_ancestry(
         repository_root,
         phase_start_head,
         scopes,
         protected_tip,
         current_trunk_oid,
-        PriorIntegrationStatus::Unproven,
-    )?;
+        prior,
+        ancestry,
+    )
+    .map_err(|error| (error, phase_start_head.as_ref()))?;
     if !matches!(status, IntegrationEvidenceStatus::NotIntegrated) {
         return Ok(status);
     }
-    match git::reachability(repository_root, previous_trunk_oid, current_trunk_oid)? {
+    let previous =
+        Reachability::for_release(repository_root, previous_trunk_oid, current_trunk_oid)
+            .map_err(|error| (error, previous_trunk_oid))?;
+    match previous {
         Reachability::Ancestor => Ok(IntegrationEvidenceStatus::NotIntegrated),
         Reachability::NotAncestor => Ok(IntegrationEvidenceStatus::TrunkRewritten),
         Reachability::ObjectUnknown => Ok(IntegrationEvidenceStatus::ObjectUnknown),

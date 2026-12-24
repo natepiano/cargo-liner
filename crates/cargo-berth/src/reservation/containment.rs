@@ -6,6 +6,7 @@
 //! uncommitted paths.
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
@@ -15,6 +16,7 @@ use super::lifecycle::ReservationLifecycle;
 use super::merge_extent::MergeExtent;
 use super::merge_extent::ReservationProtection;
 use super::merge_extent::RetainedMergeEvidence;
+use super::record::RecordedTarget;
 use super::record::Reservation;
 use super::retention::ReservationFacts;
 use crate::config::BerthConfig;
@@ -29,10 +31,17 @@ use crate::ledger::IntegrationTarget;
 use crate::ledger::ReservationScope;
 use crate::ledger::ReservationScopeSet;
 use crate::ledger::ResolvedEditAuthorization;
+use crate::ledger::ScopeKind;
 use crate::ledger::TargetSelectionRequest;
 use crate::ledger::WorktreeContext;
 use crate::scope::PathCase;
 use crate::verb::claim;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ContainmentEvidence {
+    Complete,
+    Incomplete,
+}
 
 /// What each observed foreign holder head would still bring to the acting checkout's HEAD.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -40,6 +49,7 @@ pub(crate) struct ActingHeadContainment {
     acting_worktree: WorktreeId,
     target:          ContainmentTarget,
     holder_heads:    Vec<HolderHeadRemainder>,
+    evidence:        ContainmentEvidence,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -66,18 +76,167 @@ enum CrossTargetRemainder {
     Paths(HashSet<ReservationScopePath>),
 }
 
+enum ContainmentPaths<'a> {
+    All,
+    Dirty(Vec<&'a ReservationScopePath>),
+}
+
+struct HolderComparison<'a> {
+    head:    &'a GitObjectId,
+    targets: Vec<&'a RecordedTarget>,
+    paths:   ContainmentPaths<'a>,
+}
+
+enum ComparisonScope<'a> {
+    All,
+    Dirty(&'a ReservationScopeSet, PathCase),
+}
+
+struct HolderSelection<'a> {
+    holders: &'a [&'a Reservation],
+    scope:   ComparisonScope<'a>,
+}
+
+impl<'a> HolderSelection<'a> {
+    const fn all(holders: &'a [&'a Reservation]) -> Self {
+        Self {
+            holders,
+            scope: ComparisonScope::All,
+        }
+    }
+
+    fn comparisons(&self, worktree: WorktreeId) -> Vec<HolderComparison<'a>> {
+        let mut heads = HashMap::new();
+        let mut comparisons: Vec<HolderComparison<'a>> = Vec::new();
+        for &holder in self.holders {
+            if holder.actor().worktree == worktree {
+                continue;
+            }
+            let (MergeExtent::Protected { key, .. }
+            | MergeExtent::Unavailable {
+                retained_evidence: RetainedMergeEvidence::Protected { key, .. },
+                ..
+            }) = holder.merge_extent()
+            else {
+                continue;
+            };
+            let index = heads.entry(&key.head).or_insert_with(|| {
+                comparisons.push(HolderComparison {
+                    head:    &key.head,
+                    targets: Vec::new(),
+                    paths:   match self.scope {
+                        ComparisonScope::All => ContainmentPaths::All,
+                        ComparisonScope::Dirty(..) => ContainmentPaths::Dirty(Vec::new()),
+                    },
+                });
+                comparisons.len() - 1
+            });
+            let comparison = &mut comparisons[*index];
+            comparison.targets.push(holder.target());
+            if let ComparisonScope::Dirty(requested, path_case) = self.scope
+                && let ContainmentPaths::Dirty(paths) = &mut comparison.paths
+                && let ReservationProtection::Protected(scopes) =
+                    holder.protection_in_worktree(worktree)
+            {
+                for scope in scopes.as_slice() {
+                    if !key.working_tree.tracked_paths.contains(&scope.path)
+                        && !key.working_tree.untracked_paths.contains(&scope.path)
+                        && requested
+                            .as_slice()
+                            .iter()
+                            .any(|path| scope.overlaps(path, path_case))
+                    {
+                        paths.push(&scope.path);
+                    }
+                }
+            }
+        }
+        comparisons
+    }
+}
+
+/// The files that one drift comparison names, with the key of each file and of each parent folder.
+///
+/// One comparison can name thousands of files, and a holder can protect hundreds. The keys answer
+/// each protected scope with one lookup and not with one comparison for each file.
+struct ChangedFiles {
+    files:   HashSet<Vec<String>>,
+    folders: HashSet<Vec<String>>,
+}
+
+impl ChangedFiles {
+    fn new(paths: &[ReservationScopePath], path_case: PathCase) -> Self {
+        let mut files = HashSet::new();
+        let mut folders = HashSet::new();
+        for path in paths {
+            let key = ReservationScope {
+                path: path.clone(),
+                kind: ScopeKind::File,
+            }
+            .component_keys(path_case);
+            for end in 1..key.len() {
+                if !folders.contains(&key[..end]) {
+                    folders.insert(key[..end].to_vec());
+                }
+            }
+            files.insert(key);
+        }
+        Self { files, folders }
+    }
+
+    fn overlap(&self, held: &ReservationScope, path_case: PathCase) -> bool {
+        let key = held.component_keys(path_case);
+        self.files.contains(&key)
+            || (matches!(held.kind, ScopeKind::Tree) && self.folders.contains(&key))
+    }
+}
+
 impl ActingHeadContainment {
-    /// Select the current checkout's recorded target, or its automatic branch target.
-    pub(crate) fn observe_for_actor(
-        retained_reservation_set: &ReservationFacts,
-        repository_snapshot: &RepositorySnapshot,
-        resolved_edit_authorization: ResolvedEditAuthorization,
+    pub(crate) const fn evidence(&self) -> ContainmentEvidence { self.evidence }
+
+    /// Only the Bash list can use a partial comparison. Working tree paths always remain.
+    pub(crate) fn observe_for_dirty_files(
+        reservations: &ReservationFacts,
+        repository: &RepositorySnapshot,
+        authorization: ResolvedEditAuthorization,
+        requested: &ReservationScopeSet,
+        path_case: PathCase,
     ) -> Self {
+        let worktree = authorization.worktree_id;
+        let holders = overlapping_holders(reservations, worktree, |held| {
+            overlaps_requested(held, requested, path_case)
+        });
         Self::observe_for_actor_holders(
-            retained_reservation_set,
-            repository_snapshot,
-            resolved_edit_authorization,
-            &retained_reservation_set.iter().collect::<Vec<_>>(),
+            reservations,
+            repository,
+            authorization,
+            &HolderSelection {
+                holders: &holders,
+                scope:   ComparisonScope::Dirty(requested, path_case),
+            },
+        )
+    }
+
+    /// Observe only holders whose complete protection touches a file of this drift comparison.
+    ///
+    /// `changed` holds every file that the caller judges against the result. A holder that is not
+    /// observed keeps its complete protection, and that protection touches none of these files.
+    pub(crate) fn observe_for_drift(
+        reservations: &ReservationFacts,
+        repository: &RepositorySnapshot,
+        authorization: ResolvedEditAuthorization,
+        changed: &[ReservationScopePath],
+        path_case: PathCase,
+    ) -> Self {
+        let changed = ChangedFiles::new(changed, path_case);
+        let holders = overlapping_holders(reservations, authorization.worktree_id, |held| {
+            changed.overlap(held, path_case)
+        });
+        Self::observe_for_actor_holders(
+            reservations,
+            repository,
+            authorization,
+            &HolderSelection::all(&holders),
         )
     }
 
@@ -90,20 +249,23 @@ impl ActingHeadContainment {
         requested: &ReservationScopeSet,
         path_case: PathCase,
     ) -> Self {
-        let holders = requested_holders(
+        let holders = overlapping_holders(reservations, authorization.worktree_id, |held| {
+            overlaps_requested(held, requested, path_case)
+        });
+        Self::observe_for_actor_holders(
             reservations,
-            authorization.worktree_id,
-            requested,
-            path_case,
-        );
-        Self::observe_for_actor_holders(reservations, repository, authorization, &holders)
+            repository,
+            authorization,
+            &HolderSelection::all(&holders),
+        )
     }
 
+    /// Select the current checkout's recorded target, or its automatic branch target.
     fn observe_for_actor_holders(
         reservations: &ReservationFacts,
         repository: &RepositorySnapshot,
         authorization: ResolvedEditAuthorization,
-        holders: &[&Reservation],
+        holders: &HolderSelection<'_>,
     ) -> Self {
         let context = repository.context();
         let acting_worktree = authorization.worktree_id;
@@ -155,6 +317,7 @@ impl ActingHeadContainment {
             acting_worktree,
             target: ContainmentTarget::Unavailable,
             holder_heads: Vec::new(),
+            evidence: ContainmentEvidence::Incomplete,
         }
     }
     /// Apply the same candidate-first rule during locked acquisition validation.
@@ -167,9 +330,11 @@ impl ActingHeadContainment {
         requested: &ReservationScopeSet,
         path_case: PathCase,
     ) -> Self {
-        let holders = requested_holders(reservations, acting_worktree, requested, path_case);
+        let holders = overlapping_holders(reservations, acting_worktree, |held| {
+            overlaps_requested(held, requested, path_case)
+        });
         Self::observe_holders(
-            &holders,
+            &HolderSelection::all(&holders),
             repository,
             acting_worktree,
             acting_target,
@@ -178,28 +343,15 @@ impl ActingHeadContainment {
     }
 
     fn observe_holders(
-        holders: &[&Reservation],
+        holders: &HolderSelection<'_>,
         repository: &RepositorySnapshot,
         acting_worktree: WorktreeId,
         acting_target: &IntegrationTarget,
         repository_trunk: &IntegrationTarget,
     ) -> Self {
-        let mut keys = holders
-            .iter()
-            .filter(|holder| holder.actor().worktree != acting_worktree)
-            .filter_map(|holder| match holder.merge_extent() {
-                MergeExtent::Protected { key, .. }
-                | MergeExtent::Unavailable {
-                    retained_evidence: RetainedMergeEvidence::Protected { key, .. },
-                    ..
-                } => Some(key),
-                MergeExtent::NotDerived { .. }
-                | MergeExtent::Empty { .. }
-                | MergeExtent::Unavailable { .. } => None,
-            })
-            .peekable();
+        let comparisons = holders.comparisons(acting_worktree);
         let holder_heads = Vec::new();
-        if keys.peek().is_none() {
+        if comparisons.is_empty() {
             return Self {
                 acting_worktree,
                 target: ContainmentTarget::Known {
@@ -207,6 +359,7 @@ impl ActingHeadContainment {
                     repository_trunk: repository_trunk.clone(),
                 },
                 holder_heads,
+                evidence: ContainmentEvidence::Complete,
             };
         }
         let Ok(acting_head) = repository.head_object_id() else {
@@ -217,10 +370,11 @@ impl ActingHeadContainment {
                     repository_trunk: repository_trunk.clone(),
                 },
                 holder_heads,
+                evidence: ContainmentEvidence::Incomplete,
             };
         };
         Self::observe_holders_at_head(
-            holders,
+            comparisons,
             repository,
             repository.context(),
             acting_worktree,
@@ -241,7 +395,8 @@ impl ActingHeadContainment {
         acting_head: &GitObjectId,
     ) -> Self {
         Self::observe_holders_at_head(
-            &reservations.iter().collect::<Vec<_>>(),
+            HolderSelection::all(&reservations.iter().collect::<Vec<_>>())
+                .comparisons(acting_worktree),
             repository,
             context,
             acting_worktree,
@@ -252,7 +407,7 @@ impl ActingHeadContainment {
     }
 
     fn observe_holders_at_head(
-        holders: &[&Reservation],
+        comparisons: Vec<HolderComparison<'_>>,
         repository: &RepositorySnapshot,
         context: &WorktreeContext,
         acting_worktree: WorktreeId,
@@ -260,23 +415,6 @@ impl ActingHeadContainment {
         repository_trunk: &IntegrationTarget,
         acting_head: &GitObjectId,
     ) -> Self {
-        let keys: Vec<_> = holders
-            .iter()
-            .filter(|holder| holder.actor().worktree != acting_worktree)
-            .filter_map(|holder| {
-                let holder_target = holder.target().or_trunk(repository_trunk);
-                match holder.merge_extent() {
-                    MergeExtent::Protected { key, .. }
-                    | MergeExtent::Unavailable {
-                        retained_evidence: RetainedMergeEvidence::Protected { key, .. },
-                        ..
-                    } => Some((&key.head, holder_target)),
-                    MergeExtent::NotDerived { .. }
-                    | MergeExtent::Empty { .. }
-                    | MergeExtent::Unavailable { .. } => None,
-                }
-            })
-            .collect();
         let mut holder_heads: Vec<HolderHeadRemainder> = Vec::new();
         let effective_target = match claim::reference_tip_from_files(
             context.common_git_directory(),
@@ -295,33 +433,53 @@ impl ActingHeadContainment {
             Ok(None) => None,
             Err(()) => return Self::unavailable(acting_worktree),
         };
-        for &(head, _) in &keys {
-            if holder_heads.iter().any(|observed| observed.head == *head) {
+        let mut evidence = ContainmentEvidence::Complete;
+        for HolderComparison {
+            head,
+            targets,
+            paths,
+        } in comparisons
+        {
+            let compare = |base, requested: &[&ReservationScopePath]| match &paths {
+                ContainmentPaths::All => {
+                    repository.unmerged_branch_paths(context.repository_root(), base, head)
+                },
+                ContainmentPaths::Dirty(_) => {
+                    repository.dirty_file_remainders(base, head, requested)
+                },
+            };
+            let requested = match &paths {
+                ContainmentPaths::All => &[][..],
+                ContainmentPaths::Dirty(files) => files.as_slice(),
+            };
+            let Ok((remaining, _)) = compare(acting_head, requested) else {
+                evidence = ContainmentEvidence::Incomplete;
                 continue;
-            }
-            let committed_paths = match repository.unmerged_branch_paths(
-                context.repository_root(),
-                acting_head,
-                head,
-            ) {
-                Ok((paths, _)) => paths.into_iter().collect(),
-                Err(_) => continue,
             };
             let outside_target = match effective_target.as_ref() {
                 Some((target, tip))
-                    if keys.iter().any(|(candidate_head, holder_target)| {
-                        *candidate_head == head && *holder_target != target
-                    }) =>
+                    if targets
+                        .iter()
+                        .any(|recorded| recorded.or_trunk(repository_trunk) != target) =>
                 {
-                    repository
-                        .unmerged_branch_paths(context.repository_root(), tip, head)
-                        .map_or_else(
-                            |_| CrossTargetRemainder::Unavailable,
-                            |(paths, _)| CrossTargetRemainder::Paths(paths.into_iter().collect()),
-                        )
+                    let result = match paths {
+                        ContainmentPaths::All => compare(tip, &[]),
+                        ContainmentPaths::Dirty(_) if remaining.is_empty() => Ok((Vec::new(), 0)),
+                        ContainmentPaths::Dirty(_) => {
+                            compare(tip, &remaining.iter().collect::<Vec<_>>())
+                        },
+                    };
+                    result.map_or_else(
+                        |_| {
+                            evidence = ContainmentEvidence::Incomplete;
+                            CrossTargetRemainder::Unavailable
+                        },
+                        |(paths, _)| CrossTargetRemainder::Paths(paths.into_iter().collect()),
+                    )
                 },
                 Some(_) | None => CrossTargetRemainder::NotApplicable,
             };
+            let committed_paths = remaining.into_iter().collect();
             holder_heads.push(HolderHeadRemainder {
                 head: head.clone(),
                 committed_paths,
@@ -336,6 +494,7 @@ impl ActingHeadContainment {
                 repository_trunk: repository_trunk.clone(),
             },
             holder_heads,
+            evidence,
         }
     }
 
@@ -455,15 +614,25 @@ fn committed_path_remains(
             })
 }
 
+fn overlaps_requested(
+    held: &ReservationScope,
+    requested: &ReservationScopeSet,
+    path_case: PathCase,
+) -> bool {
+    requested
+        .as_slice()
+        .iter()
+        .any(|scope| held.overlaps(scope, path_case))
+}
+
 /// Query the complete unnarrowed protection of each foreign checkout. Once a checkout
 /// matches, retain all its contributors: containment can change which sibling represents
 /// the union in an overlap answer, even when that sibling's own paths are disjoint.
-fn requested_holders<'a>(
-    reservations: &'a ReservationFacts,
+fn overlapping_holders(
+    reservations: &ReservationFacts,
     acting_worktree: WorktreeId,
-    requested: &ReservationScopeSet,
-    path_case: PathCase,
-) -> Vec<&'a Reservation> {
+    overlaps: impl Fn(&ReservationScope) -> bool,
+) -> Vec<&Reservation> {
     let candidates: HashSet<_> = reservations
         .iter()
         .filter(|holder| {
@@ -472,12 +641,7 @@ fn requested_holders<'a>(
                 && match holder.protection_in_worktree(acting_worktree) {
                     ReservationProtection::Clear => false,
                     ReservationProtection::Protected(scopes) => {
-                        scopes.as_slice().iter().any(|held| {
-                            requested
-                                .as_slice()
-                                .iter()
-                                .any(|scope| held.overlaps(scope, path_case))
-                        })
+                        scopes.as_slice().iter().any(&overlaps)
                     },
                 }
         })
@@ -504,12 +668,17 @@ mod tests {
     use tempfile::tempdir;
 
     use super::ActingHeadContainment;
+    use super::ChangedFiles;
+    use super::ComparisonScope;
+    use super::ContainmentEvidence;
     use super::ContainmentTarget;
     use super::CrossTargetRemainder;
     use super::HolderHeadRemainder;
+    use super::HolderSelection;
     use super::HolderTargetRelation;
     use super::automatically_selected_target;
     use super::committed_path_remains;
+    use crate::answer::ConflictAuthorization;
     use crate::git::RepositorySnapshot;
     use crate::ids::CoordinationRunId;
     use crate::ids::EventId;
@@ -521,12 +690,18 @@ mod tests {
     use crate::ledger::IntegrationTarget;
     use crate::ledger::JournalEvent;
     use crate::ledger::ReservationScope;
+    use crate::ledger::ReservationScopeAdditionSet;
     use crate::ledger::ReservationScopeSet;
     use crate::ledger::ResolvedEditAuthorization;
     use crate::ledger::ScopeKind;
+    use crate::reservation::DriftBlockingCoverage;
+    use crate::reservation::DriftCoverageProbe;
     use crate::reservation::MergeExtent;
+    use crate::reservation::ReservationConflict;
     use crate::reservation::RetainedReservationSet;
+    use crate::reservation::WidenScopeBinding;
     use crate::reservation::record::RecordedTarget;
+    use crate::scope::DeclaredReservationScopeSet;
     use crate::scope::PathCase;
 
     fn paths(values: &[&str]) -> Result<HashSet<ReservationScopePath>, Box<dyn std::error::Error>> {
@@ -592,26 +767,63 @@ mod tests {
         });
         let repository = RepositorySnapshot::discover(root.path())?;
         let trunk = repository.object_reader().commit("main")?;
-        let mut events = Vec::new();
         let sibling_worktree = WorktreeId::new();
-        for (branch, path) in [("first", "src/first.rs"), ("second", "src/second.rs")] {
+        let holders =
+            [("first", "src/first.rs"), ("second", "src/second.rs")].map(|(branch, path)| {
+                BranchHolder {
+                    branch,
+                    worktree: match layout {
+                        HolderLayout::Independent => WorktreeId::new(),
+                        HolderLayout::Siblings => sibling_worktree,
+                    },
+                    claimed: serde_json::json!([{"path": path, "kind": "file"}]),
+                    derived: vec![path],
+                }
+            });
+        let reservations = replay_holders(&repository, &trunk, &holders)?;
+        let authorization = ResolvedEditAuthorization::for_edit_authorization(
+            WorktreeId::new(),
+            EditAuthorization::Unidentified,
+        );
+        Ok((root, reservations, authorization))
+    }
+
+    /// One reservation of another worktree that has a branch checked out.
+    struct BranchHolder {
+        branch:   &'static str,
+        worktree: WorktreeId,
+        claimed:  Value,
+        /// The files of the derived merge extent. Without files, no merge extent is recorded.
+        derived:  Vec<&'static str>,
+    }
+
+    fn replay_holders(
+        repository: &RepositorySnapshot,
+        trunk: &GitObjectId,
+        holders: &[BranchHolder],
+    ) -> Result<RetainedReservationSet, Box<dyn std::error::Error>> {
+        let mut events = Vec::new();
+        for BranchHolder {
+            branch,
+            worktree,
+            claimed,
+            derived,
+        } in holders
+        {
             let head = repository.object_reader().commit(branch)?;
             let id = ReservationId::new();
             let actor = serde_json::json!({
                 "repository": "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1c",
-                "worktree": match layout {
-                    HolderLayout::Independent => WorktreeId::new(),
-                    HolderLayout::Siblings => sibling_worktree,
-                },
+                "worktree": worktree,
                 "run": CoordinationRunId::new(),
             });
-            let event = |operation: Value| -> Result<JournalEvent, Error> {
+            let event = |operation: Value, generation: usize| -> Result<JournalEvent, Error> {
                 let mut value = serde_json::json!({
                     "schema_version": 2,
                     "event_id": EventId::new(),
                     "actor": actor,
                     "at": "2026-10-28T17:34:54.123Z",
-                    "projection_generation": events.len() + 1,
+                    "projection_generation": generation,
                 });
                 if let (Some(value), Some(operation)) =
                     (value.as_object_mut(), operation.as_object())
@@ -620,29 +832,354 @@ mod tests {
                 }
                 serde_json::from_value(value)
             };
-            let claim = event(serde_json::json!({
+            let claim = serde_json::json!({
                 "op": "claim", "reservation_id": id,
-                "scopes": [{"path": path, "kind": "file"}],
+                "scopes": claimed,
                 "source": {"kind": "explicit"}, "purpose": {"kind": "not_provided_by_caller"},
                 "trunk_at_claim": trunk,
                 "head_snapshot": {"kind": "branch", "full_ref": format!("refs/heads/{branch}"), "head": head},
                 "phase_start_head": trunk,
-                "worktree_root": root.path(), "worktree_administrative_locator": ".",
+                "worktree_root": repository.repository_root(), "worktree_administrative_locator": ".",
                 "authorization": {"kind": "no_conflict"}, "coordination_identity_provenance": "presented",
-            }))?;
-            let observed = event(serde_json::json!({
+            });
+            events.push(event(claim, events.len() + 1)?);
+            if derived.is_empty() {
+                continue;
+            }
+            let scopes = derived
+                .iter()
+                .map(|path| serde_json::json!({"path": path, "kind": "file"}))
+                .collect::<Vec<_>>();
+            let observed = serde_json::json!({
                 "op": "merge_extent_observed", "reservation_id": id,
-                "extent": {"status": "protected", "scopes": [{"path": path, "kind": "file"}],
+                "extent": {"status": "protected", "scopes": scopes,
                     "key": {"head": head, "trunk": trunk, "working_tree": {"tracked_paths": [], "untracked_paths": []}}},
-            }))?;
-            events.extend([claim, observed]);
+            });
+            events.push(event(observed, events.len() + 1)?);
         }
-        let reservations = RetainedReservationSet::replay(&events)?;
+        Ok(RetainedReservationSet::replay(&events)?)
+    }
+
+    /// Make one branch for each kind of holder. The acting branch contains `contained`.
+    fn drift_repository() -> TempDir {
+        cargo_berth_test_support::copy_git_repository_seed("drift-holder-containment", |root| {
+            let git = |args: &[&str]| -> Result<(), Box<dyn std::error::Error>> {
+                let output = cargo_berth_test_support::fixture_git_command()
+                    .arg("-C")
+                    .arg(root)
+                    .args(args)
+                    .bounded_output()?;
+                if !output.status.success() {
+                    return Err(String::from_utf8_lossy(&output.stderr).into_owned().into());
+                }
+                Ok(())
+            };
+            git(&["init", "--quiet", "--initial-branch", "main"])?;
+            git(&["config", "user.name", "Test"])?;
+            git(&["config", "user.email", "test@example.com"])?;
+            for folder in ["src", "docs", "area"] {
+                fs::create_dir_all(root.join(folder))?;
+            }
+            fs::write(root.join("docs/old.md"), "one\ntwo\nthree\nfour\n")?;
+            git(&["add", "."])?;
+            git(&["commit", "--quiet", "-m", "base"])?;
+            for (branch, base, path) in [
+                ("renamed", "main", None),
+                ("folder", "main", Some("area/inside.rs")),
+                ("added", "main", Some("src/added.rs")),
+                ("contained", "main", Some("src/contained.rs")),
+                ("unrelated", "main", Some("src/unrelated.rs")),
+                ("acting", "contained", Some("src/acting.rs")),
+            ] {
+                git(&["checkout", "--quiet", "-b", branch, base])?;
+                if let Some(path) = path {
+                    fs::create_dir_all(root.join(path).parent().ok_or("the folder of the file")?)?;
+                    fs::write(root.join(path), branch)?;
+                } else {
+                    git(&["mv", "docs/old.md", "docs/new.md"])?;
+                }
+                git(&["add", "."])?;
+                git(&["commit", "--quiet", "-m", branch])?;
+            }
+            fs::create_dir_all(root.join(".claude/config"))?;
+            fs::write(root.join(".claude/config/berth.toml"), "trunk = \"main\"\n")?;
+            Ok::<(), Box<dyn std::error::Error>>(())
+        })
+    }
+
+    /// One holder of each kind, and the reservation of the acting worktree.
+    fn drift_holders(acting: WorktreeId) -> [BranchHolder; 6] {
+        let file = |path: &str| serde_json::json!([{"path": path, "kind": "file"}]);
+        [
+            (
+                "renamed",
+                file("docs/old.md"),
+                vec!["docs/new.md", "docs/old.md"],
+            ),
+            ("added", file("src/added.rs"), vec!["src/added.rs"]),
+            (
+                "contained",
+                file("src/contained.rs"),
+                vec!["src/contained.rs"],
+            ),
+            (
+                "unrelated",
+                file("src/unrelated.rs"),
+                vec!["src/unrelated.rs"],
+            ),
+            (
+                "folder",
+                serde_json::json!([{"path": "area", "kind": "tree"}]),
+                Vec::new(),
+            ),
+            ("acting", file("src/acting.rs"), Vec::new()),
+        ]
+        .map(|(branch, claimed, derived)| BranchHolder {
+            branch,
+            worktree: if branch == "acting" {
+                acting
+            } else {
+                WorktreeId::new()
+            },
+            claimed,
+            derived,
+        })
+    }
+
+    /// The holders that each consumer of a drift comparison finds for the changed files.
+    #[derive(Debug, PartialEq)]
+    struct DriftAnswers {
+        edit:          Vec<(ReservationId, ReservationScopeSet)>,
+        foreign_files: Vec<Vec<ReservationId>>,
+        drift:         Vec<Vec<ReservationId>>,
+        widen:         Result<ConflictAuthorization, Vec<ReservationId>>,
+    }
+
+    impl DriftAnswers {
+        fn read(
+            reservations: &RetainedReservationSet,
+            containment: ActingHeadContainment,
+            authorization: ResolvedEditAuthorization,
+            requested: &ReservationScopeSet,
+        ) -> Result<Self, Box<dyn std::error::Error>> {
+            let foreign_files = holders_by_file(
+                &reservations
+                    .foreign_file_probe(authorization, &containment, PathCase::Sensitive)
+                    .map_err(|_| "a complete comparison")?,
+                requested,
+            )?;
+            let reservations = reservations
+                .clone()
+                .with_acting_head_containment(containment);
+            let subject = reservations
+                .iter()
+                .find(|reservation| reservation.actor().worktree == authorization.worktree_id)
+                .ok_or("the reservation of the acting worktree")?;
+            let ids = |conflicts: Vec<ReservationConflict>| {
+                conflicts
+                    .into_iter()
+                    .map(|conflict| conflict.reservation_id)
+                    .collect()
+            };
+            let added = ReservationScopeAdditionSet::try_from(requested.as_slice().to_vec())?;
+            Ok(Self {
+                edit: reservations
+                    .conflicts_for_edit(requested, authorization, PathCase::Sensitive)
+                    .into_iter()
+                    .map(|conflict| (conflict.reservation_id, conflict.overlapping_scopes))
+                    .collect(),
+                foreign_files,
+                drift: holders_by_file(
+                    &reservations.drift_coverage_probe(
+                        subject.actor().worktree,
+                        subject.actor().run,
+                        PathCase::Sensitive,
+                    ),
+                    requested,
+                )?,
+                widen: match reservations.bind_widened_scopes(subject, &added, PathCase::Sensitive)
+                {
+                    WidenScopeBinding::Authorized(authorization) => Ok(authorization),
+                    WidenScopeBinding::Blocked(conflicts) => Err(ids(conflicts)),
+                },
+            })
+        }
+    }
+
+    /// The foreign holders of each requested file, in the order of the files.
+    fn holders_by_file(
+        probe: &DriftCoverageProbe<'_>,
+        requested: &ReservationScopeSet,
+    ) -> Result<Vec<Vec<ReservationId>>, Box<dyn std::error::Error>> {
+        requested
+            .as_slice()
+            .iter()
+            .map(|scope| {
+                let file = ReservationScopeSet::try_from(vec![scope.clone()])?;
+                Ok(match probe.coverage(&file) {
+                    DriftBlockingCoverage::Foreign(conflicts) => conflicts
+                        .into_iter()
+                        .map(|conflict| conflict.reservation_id)
+                        .collect(),
+                    DriftBlockingCoverage::NoForeignStanding | DriftBlockingCoverage::Unclaimed => {
+                        Vec::new()
+                    },
+                })
+            })
+            .collect()
+    }
+
+    /// Git cannot read the commit of a holder that protects no changed file.
+    #[test]
+    fn a_failed_comparison_of_an_unrelated_holder_keeps_the_foreign_files()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = drift_repository();
+        let repository = RepositorySnapshot::discover(root.path())?;
+        let trunk = repository.object_reader().commit("main")?;
+        let unrelated = repository.object_reader().commit("unrelated")?.to_string();
+        let acting = WorktreeId::new();
+        let reservations = replay_holders(&repository, &trunk, &drift_holders(acting))?;
         let authorization = ResolvedEditAuthorization::for_edit_authorization(
-            WorktreeId::new(),
+            acting,
             EditAuthorization::Unidentified,
         );
-        Ok((root, reservations, authorization))
+        let (folder, object) = unrelated.split_at(2);
+        fs::remove_file(root.path().join(".git/objects").join(folder).join(object))?;
+
+        let changed = ["docs/new.md".parse()?];
+        let limited = ActingHeadContainment::observe_for_drift(
+            &reservations,
+            &RepositorySnapshot::discover(root.path())?,
+            authorization,
+            &changed,
+            PathCase::Sensitive,
+        );
+        assert_eq!(limited.evidence(), ContainmentEvidence::Complete);
+        let requested = DeclaredReservationScopeSet::from_file_paths(changed.to_vec())
+            .map_err(|_| "one changed file")?
+            .into_exact_file_antichain(PathCase::Sensitive);
+        let answers = DriftAnswers::read(&reservations, limited, authorization, &requested)?;
+        assert_eq!(answers.foreign_files.concat().len(), 1);
+
+        let all = ActingHeadContainment::observe_for_actor_holders(
+            &reservations,
+            &RepositorySnapshot::discover(root.path())?,
+            authorization,
+            &HolderSelection::all(&reservations.iter().collect::<Vec<_>>()),
+        );
+        assert_eq!(all.evidence(), ContainmentEvidence::Incomplete);
+        assert!(
+            reservations
+                .foreign_file_probe(authorization, &all, PathCase::Sensitive)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    /// Compare each answer of a drift check with the answer that reads every holder.
+    #[test]
+    fn drift_with_only_overlapping_holders_gives_the_answers_of_all_holders()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let root = drift_repository();
+        let repository = RepositorySnapshot::discover(root.path())?;
+        let trunk = repository.object_reader().commit("main")?;
+        let acting = WorktreeId::new();
+        let reservations = replay_holders(&repository, &trunk, &drift_holders(acting))?;
+        let authorization = ResolvedEditAuthorization::for_edit_authorization(
+            acting,
+            EditAuthorization::Unidentified,
+        );
+        for (changed, held, compared) in [
+            (vec!["docs/old.md"], 1, 1),
+            (vec!["docs/new.md"], 1, 1),
+            (vec!["src/added.rs"], 1, 1),
+            (vec!["src/contained.rs"], 0, 1),
+            // A claimed folder without a merge extent has no head to compare.
+            (vec!["area/inside.rs"], 1, 0),
+            (vec!["area/deep/new.rs"], 1, 0),
+            (vec!["src/free.rs", "area.rs"], 0, 0),
+            (
+                vec![
+                    "docs/new.md",
+                    "area/new.rs",
+                    "src/contained.rs",
+                    "src/free.rs",
+                ],
+                2,
+                2,
+            ),
+        ] {
+            let changed = changed
+                .into_iter()
+                .map(str::parse)
+                .collect::<Result<Vec<ReservationScopePath>, _>>()?;
+            let snapshot = RepositorySnapshot::discover(root.path())?;
+            let limited = ActingHeadContainment::observe_for_drift(
+                &reservations,
+                &snapshot,
+                authorization,
+                &changed,
+                PathCase::Sensitive,
+            );
+            assert_eq!(limited.holder_heads.len(), compared, "{changed:?}");
+            let all = ActingHeadContainment::observe_for_actor_holders(
+                &reservations,
+                &RepositorySnapshot::discover(root.path())?,
+                authorization,
+                &HolderSelection::all(&reservations.iter().collect::<Vec<_>>()),
+            );
+            assert_eq!(all.holder_heads.len(), 4);
+            let requested = DeclaredReservationScopeSet::from_file_paths(changed.clone())
+                .map_err(|_| "at least one changed file")?
+                .into_exact_file_antichain(PathCase::Sensitive);
+            let answers = DriftAnswers::read(&reservations, limited, authorization, &requested)?;
+            assert_eq!(
+                answers,
+                DriftAnswers::read(&reservations, all, authorization, &requested)?,
+                "{changed:?}"
+            );
+            assert_eq!(answers.edit.len(), held, "{changed:?}");
+            assert_eq!(answers.widen.is_err(), held > 0, "{changed:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn changed_files_overlap_as_the_scopes_do() -> Result<(), Box<dyn std::error::Error>> {
+        let changed = ["Src/Main.rs", "docs/a/b.md"]
+            .into_iter()
+            .map(str::parse)
+            .collect::<Result<Vec<ReservationScopePath>, _>>()?;
+        for path_case in [PathCase::Sensitive, PathCase::Insensitive] {
+            let index = ChangedFiles::new(&changed, path_case);
+            for path in [
+                "src",
+                "Src",
+                "src/main.rs",
+                "Src/Main.rs",
+                "docs/a",
+                "docs/a/b.md",
+                "doc",
+            ] {
+                for kind in [ScopeKind::File, ScopeKind::Tree] {
+                    let held = ReservationScope {
+                        path: path.parse()?,
+                        kind,
+                    };
+                    let expected = changed.iter().any(|file| {
+                        held.overlaps(
+                            &ReservationScope {
+                                path: file.clone(),
+                                kind: ScopeKind::File,
+                            },
+                            path_case,
+                        )
+                    });
+                    assert_eq!(index.overlap(&held, path_case), expected, "{path} {kind:?}");
+                }
+            }
+        }
+        Ok(())
     }
 
     fn requested_scopes(path: &str) -> Result<ReservationScopeSet, Box<dyn std::error::Error>> {
@@ -771,6 +1308,30 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let (root, reservations, authorization) = containment_fixture(HolderLayout::Siblings)?;
         let repository = RepositorySnapshot::discover(root.path())?;
+        // The acting branch contains first. The second target lacks its file.
+        let dirty = requested_scopes("src/first.rs")?;
+        let holders = reservations.iter().collect::<Vec<_>>();
+        let selection = HolderSelection {
+            holders: &holders,
+            scope:   ComparisonScope::Dirty(&dirty, PathCase::Sensitive),
+        };
+        let first = repository.object_reader().commit("first")?;
+        let second = repository.object_reader().commit("second")?;
+        let observed = ActingHeadContainment::observe_holders(
+            &selection,
+            &repository,
+            authorization.worktree_id,
+            &IntegrationTarget::from_branch_argument("second")?,
+            &IntegrationTarget::from_branch_argument("main")?,
+        );
+        let contained = observed
+            .holder_heads
+            .iter()
+            .find(|entry| entry.head == first)
+            .ok_or("first head")?;
+        assert!(contained.committed_paths.is_empty());
+        assert!(!repository.merge_pair_was_observed(root.path(), &second, &first)?);
+
         let requested = requested_scopes("src/second.rs")?;
         let containment = ActingHeadContainment::observe_for_edit(
             &reservations,

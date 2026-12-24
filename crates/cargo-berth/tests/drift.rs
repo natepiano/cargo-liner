@@ -7,6 +7,7 @@
 
 #[path = "support/drift_fixtures.rs"]
 mod drift_fixtures;
+use cargo_berth_test_support::assert_reservation_open;
 use drift_fixtures::BERTH_EXECUTABLE;
 use drift_fixtures::BYPASS_ENVIRONMENT;
 use drift_fixtures::COMMITTED_INCURSION;
@@ -51,6 +52,9 @@ use drift_fixtures::tempdir;
 
 #[path = "support/recorded_history.rs"]
 mod recorded_history;
+
+#[path = "support/stale_session_index.rs"]
+mod stale_session_index;
 
 use std::fmt::Write as _;
 
@@ -147,7 +151,7 @@ if [ "$1" = "--no-optional-locks" ] && [ "$2" = "diff-tree" ] \
         cd "$CARGO_BERTH_TEST_MARKER_RELEASE_ROOT"
         PATH="$CARGO_BERTH_TEST_REAL_PATH" \
             "$CARGO_BERTH_TEST_BINARY" release \
-            "$CARGO_BERTH_TEST_MARKER_RELEASE_RESERVATION" --json
+            "$CARGO_BERTH_TEST_MARKER_RELEASE_RESERVATION" --json || [ "$?" -eq 8 ]
     ) > "$CARGO_BERTH_TEST_MARKER_RELEASE_OUTPUT"
 fi
 exec "$CARGO_BERTH_TEST_REAL_GIT" "$@"
@@ -1348,6 +1352,20 @@ fn claim_unreadable_phase_start_reservation(
             &phase_start_parent,
         ],
     );
+    // The claim also records this checkout's HEAD for the other reservations.
+    let recorded_heads = git_stdout(
+        repository_root,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "--points-at",
+            &phase_start,
+            "refs/cargo-berth/heads/",
+        ],
+    );
+    for reference in recorded_heads.lines() {
+        git(repository_root, &["update-ref", "-d", reference]);
+    }
     delete_reservation_retention_and_prune(repository_root, &reservation_id);
     let object_status = git_output(
         repository_root,
@@ -2176,14 +2194,12 @@ fn drift_rejects_every_invalid_coordination_identity_with_executable_recovery() 
     );
     let mapping_path = session_repository.path().join(SESSION_MAPPING_PATH);
     let stale_mapping = fs::read(&mapping_path).expect("session mapping should read");
-    assert!(
-        run_berth(
-            session_repository.path(),
-            &["release", &session_reservation_id, "--json"],
-        )
-        .status
-        .success()
-    );
+    assert_reservation_open(&run_berth(
+        session_repository.path(),
+        &["release", &session_reservation_id, "--json"],
+    ));
+    let stale_mapping = stale_session_index::without_journal_position(&stale_mapping)
+        .expect("index with a journal position");
     fs::write(&mapping_path, stale_mapping).expect("stale mapping should write");
     let session_rejection = run_berth_with_session(
         session_repository.path(),
@@ -2222,7 +2238,7 @@ fn drift_rejects_every_invalid_coordination_identity_with_executable_recovery() 
     assert_coordination_identity_rejection(
         &json_output(&mismatch_rejection),
         "session_worktree_mismatch",
-        &["rerun_from_holding_worktree", "claim_separately_here"],
+        &["rerun_from_holding_worktree"],
     );
 }
 
@@ -2339,7 +2355,7 @@ fn explicit_reservation_widens_its_holder_until_release() {
     );
     assert!(board.status.success(), "{board:?}");
     let released = run_berth(&owned.second_root, &["release", second, "--json"]);
-    assert!(released.status.success(), "{released:?}");
+    assert_reservation_open(&released);
     let refused = run_berth_with_session(
         owned.repository.path(),
         &["drift", "--full", "--reservation", second, "--json"],
@@ -2598,6 +2614,171 @@ fn a_cheap_comparison_without_a_baseline_claims_nothing_and_still_catches_the_ne
     );
 }
 
+/// Another worktree changed a file, and no hook of that worktree recorded it. A cheap comparison
+/// that judges the same file still names the holder.
+#[test]
+fn a_cheap_comparison_reports_an_unrecorded_foreign_change_to_its_own_file() {
+    let fixture = recorded_foreign_change();
+    dirty_source(&fixture.foreign_root, "shared/loose.rs");
+    dirty_source(fixture.repository.path(), "shared/loose.rs");
+
+    let observed = cheap_post_commit_drift(fixture.repository.path());
+    let envelope = json_output(&observed);
+
+    assert_eq!(envelope["payload"]["data"]["comparison"], "cheap_delta");
+    assert_eq!(envelope["status"], "incursion", "{observed:?}");
+    assert_eq!(
+        envelope["blocked_by"],
+        serde_json::json!([fixture.foreign_id])
+    );
+}
+
+/// Another worktree restored a file that its recorded extent still names. A cheap comparison that
+/// judges this file reserves it for the acting worktree.
+#[test]
+fn a_cheap_comparison_frees_a_file_that_the_other_worktree_restored() {
+    let fixture = recorded_foreign_change();
+    fs::remove_file(fixture.foreign_root.join("shared/recorded.rs"))
+        .expect("the foreign file should be removed");
+    dirty_source(fixture.repository.path(), "shared/recorded.rs");
+
+    let observed = cheap_post_commit_drift(fixture.repository.path());
+    let envelope = json_output(&observed);
+
+    assert_eq!(envelope["payload"]["data"]["comparison"], "cheap_delta");
+    assert_eq!(envelope["status"], "widened", "{observed:?}");
+    assert_eq!(envelope["blocked_by"], serde_json::json!([]));
+}
+
+/// A change in another worktree that the comparison does not judge waits for a complete read.
+/// A file system that ignores letter case always gets the complete read.
+#[test]
+fn a_cheap_comparison_leaves_other_foreign_changes_to_a_complete_read() {
+    let fixture = recorded_foreign_change();
+    let root = fixture.repository.path();
+    let ignores_case = root.join(".GIT").exists();
+    dirty_source(&fixture.foreign_root, "shared/other.rs");
+    dirty_source(root, "own.rs");
+
+    let observed = cheap_post_commit_drift(root);
+    let envelope = json_output(&observed);
+    assert_eq!(envelope["payload"]["data"]["comparison"], "cheap_delta");
+    assert_eq!(envelope["status"], "widened", "{observed:?}");
+    assert_eq!(
+        observed_merge_extent_names(root, "shared/other.rs"),
+        ignores_case
+    );
+
+    let board = run_berth(root, &["board", "--json"]);
+    assert!(board.status.success(), "{board:?}");
+    assert!(observed_merge_extent_names(root, "shared/other.rs"));
+
+    dirty_source(&fixture.foreign_root, "shared/later.rs");
+    drift(root, &["--full"]);
+    assert!(observed_merge_extent_names(root, "shared/later.rs"));
+}
+
+/// A recorded extent for an earlier commit of the other worktree gets the complete read.
+#[test]
+fn a_cheap_comparison_reads_the_complete_status_after_a_foreign_commit() {
+    let fixture = recorded_foreign_change();
+    let root = fixture.repository.path();
+    commit_path_without_hooks(
+        &fixture.foreign_root,
+        "shared/committed.rs",
+        "committed work\n",
+    );
+    dirty_source(&fixture.foreign_root, "shared/other.rs");
+    dirty_source(root, "own.rs");
+
+    let observed = cheap_post_commit_drift(root);
+    let envelope = json_output(&observed);
+    assert_eq!(envelope["payload"]["data"]["comparison"], "cheap_delta");
+    assert_eq!(envelope["status"], "widened", "{observed:?}");
+    assert!(observed_merge_extent_names(root, "shared/other.rs"));
+}
+
+/// Two reservations share another worktree, and a claim moves the only recorded file of the first
+/// one to the second one. A cheap comparison then reads the complete status, so the unrecorded file
+/// of the first reservation stays protected.
+#[test]
+fn a_cheap_comparison_reads_the_complete_status_when_a_recorded_file_changes_its_reservation() {
+    let repository = initialized_repository();
+    let root = repository.path();
+    let worktrees = tempdir().expect("worktree parent should exist");
+    let foreign_root = add_worktree(root, worktrees.path(), "shared-holder");
+    dirty_source(&foreign_root, "shared/loose.rs");
+    let first_id = claim(&foreign_root, "file:shared/first.rs", FIRST_RUN);
+    let second_id = claim(&foreign_root, "file:shared/second.rs", FIRST_RUN);
+    assert_ne!(first_id, second_id);
+    // A standing file of the acting worktree makes the first comparison publish a baseline.
+    dirty_source(root, "standing.rs");
+    cheap_post_commit_drift(root);
+    let widened = run_berth_with_run(
+        &foreign_root,
+        &[
+            "claim",
+            "--reservation",
+            &second_id,
+            "file:shared/loose.rs",
+            "--json",
+        ],
+        FIRST_RUN,
+    );
+    assert!(widened.status.success(), "{widened:?}");
+    dirty_source(&foreign_root, "shared/first.rs");
+    dirty_source(root, "own.rs");
+
+    let observed = cheap_post_commit_drift(root);
+    let envelope = json_output(&observed);
+
+    assert_eq!(envelope["payload"]["data"]["comparison"], "cheap_delta");
+    assert_eq!(envelope["status"], "widened", "{observed:?}");
+    assert!(observed_merge_extent_names(root, "shared/first.rs"));
+}
+
+/// A holder in another worktree with one recorded uncommitted file outside its claim, and a
+/// baseline for the cheap comparison of the acting worktree.
+struct RecordedForeignChange {
+    repository:   TempDir,
+    _worktrees:   TempDir,
+    foreign_root: PathBuf,
+    foreign_id:   String,
+}
+
+fn recorded_foreign_change() -> RecordedForeignChange {
+    let repository = initialized_repository();
+    let worktrees = tempdir().expect("worktree parent should exist");
+    let foreign_root = add_worktree(repository.path(), worktrees.path(), "recorded-holder");
+    dirty_source(&foreign_root, "shared/held.rs");
+    dirty_source(&foreign_root, "shared/recorded.rs");
+    let foreign_id = claim(&foreign_root, "file:shared/held.rs", FIRST_RUN);
+    // A standing file of the acting worktree makes the first comparison publish a baseline.
+    dirty_source(repository.path(), "shared/held.rs");
+    let baseline = cheap_post_commit_drift(repository.path());
+    assert_eq!(json_output(&baseline)["status"], "clear", "{baseline:?}");
+    assert!(observed_merge_extent_names(
+        repository.path(),
+        "shared/recorded.rs"
+    ));
+    RecordedForeignChange {
+        repository,
+        _worktrees: worktrees,
+        foreign_root,
+        foreign_id,
+    }
+}
+
+/// Whether a recorded merge extent of a holder names `path`.
+fn observed_merge_extent_names(root: &Path, path: &str) -> bool {
+    let path = serde_json::json!(path);
+    journal_events(root).iter().any(|event| {
+        event["extent"]["scopes"]
+            .as_array()
+            .is_some_and(|scopes| scopes.iter().any(|scope| scope["path"] == path))
+    })
+}
+
 #[test]
 fn incursion_incident_round_trip_deduplicates_and_resolves() {
     let incursion_repository = initialized_repository();
@@ -2797,7 +2978,7 @@ fn linked_worktree_resolve_reports_recorded_same_actor_and_foreign_actor_outcome
     assert_eq!(
         mismatch_envelope["message"],
         format!(
-            "incursion incident {incident_id} does not belong to reservation {wrong_subject_id}"
+            "incursion incident {incident_id} does not belong to reservation {wrong_subject_id}. Run `cargo-berth board --json` to check the incident owner."
         )
     );
 
@@ -3748,6 +3929,139 @@ fn a_resolution_in_an_unrecorded_merge_branch_merge_still_enters_the_held_path()
     );
 }
 
+/// A lane that merges main. Git merges `held.txt` and `free.txt` by itself; `claimed.txt`
+/// conflicts.
+struct ConflictedMerge {
+    repository: TempDir,
+    _directory: TempDir,
+    lane:       PathBuf,
+    lane_id:    String,
+}
+
+impl ConflictedMerge {
+    /// Commit the sides of both branches; main's checkout holds and still edits `held.txt`.
+    fn new() -> Self {
+        let repository = initialized_repository();
+        let main = repository.path();
+        for path in ["held.txt", "free.txt"] {
+            commit_path_without_hooks(main, path, &file_with_sides("base", "base", "base"));
+        }
+        let (directory, lane) = foreign_worktree(&repository, "merging-lane");
+        commit_path_without_hooks(&lane, "free.txt", &file_with_sides("lane", "base", "base"));
+        let lane_id = claim(&lane, "file:claimed.txt", SECOND_RUN);
+        claim(main, "file:held.txt", FIRST_RUN);
+        commit_path_without_hooks(&lane, "held.txt", &file_with_sides("lane", "base", "base"));
+        commit_path_without_hooks(&lane, "claimed.txt", "lane\n");
+        for path in ["held.txt", "free.txt"] {
+            commit_path_without_hooks(main, path, &file_with_sides("base", "base", "main"));
+        }
+        commit_path_without_hooks(main, "claimed.txt", "main\n");
+        dirty_source(main, "held.txt");
+        Self {
+            repository,
+            _directory: directory,
+            lane,
+            lane_id,
+        }
+    }
+
+    /// Answer the incursion of the lane's own commit to `held.txt`, which is not under test.
+    fn answer_own_entry(&self) {
+        let observed = json(&post_commit_drift(&self.lane, &[]));
+        assert_eq!(observed["status"], "incursion", "{observed}");
+        let incident_id = self.events("incursion")[0]["incident_id"]
+            .as_str()
+            .expect("incident id")
+            .to_owned();
+        let resolved = resolve_incursion(&self.lane, &self.lane_id, &incident_id);
+        assert_successful_incursion_resolution(
+            &resolved,
+            &self.lane_id,
+            &incident_id,
+            "recorded_now",
+        );
+    }
+
+    /// Resolve `claimed.txt`, write `by_hand`, commit the merge and return it with its drift.
+    fn merge_main(&self, by_hand: &[&str]) -> (String, serde_json::Value) {
+        let merge = git_output(
+            &self.lane,
+            &[
+                "-c",
+                "core.hooksPath=/dev/null",
+                "merge",
+                "--no-edit",
+                "main",
+            ],
+        );
+        assert!(!merge.status.success(), "claimed.txt must conflict");
+        for path in ["held.txt", "free.txt"] {
+            assert_eq!(
+                fs::read_to_string(self.lane.join(path)).expect("merged file reads"),
+                file_with_sides("lane", "base", "main"),
+                "Git must merge {path} by itself"
+            );
+        }
+        for path in by_hand {
+            fs::write(
+                self.lane.join(path),
+                file_with_sides("lane", "hand", "main"),
+            )
+            .expect("hand change writes");
+            git(&self.lane, &["add", path]);
+        }
+        let commit = commit_entering_path(&self.lane, "claimed.txt", "resolved\n");
+        (commit, json(&post_commit_drift(&self.lane, &[])))
+    }
+
+    fn events(&self, operation: &str) -> Vec<serde_json::Value> {
+        journal_events(self.repository.path())
+            .into_iter()
+            .filter(|event| event["op"] == operation)
+            .collect()
+    }
+}
+
+/// Three lines that separate branches can change with no conflict.
+fn file_with_sides(first: &str, middle: &str, last: &str) -> String {
+    let gap = "same\n".repeat(4);
+    format!("{first}\n{gap}{middle}\n{gap}{last}\n")
+}
+
+#[test]
+fn files_that_git_merged_in_a_conflicted_merge_are_not_unit_writes() {
+    let fixture = ConflictedMerge::new();
+    fixture.answer_own_entry();
+    let widens = fixture.events("widen").len();
+
+    let (_, response) = fixture.merge_main(&[]);
+
+    assert_eq!(response["status"], "clear", "{response}");
+    assert_eq!(fixture.events("incursion").len(), 1, "{response}");
+    assert_eq!(fixture.events("widen").len(), widens, "{response}");
+}
+
+#[test]
+fn a_hand_change_in_a_file_that_git_merged_is_a_unit_write() {
+    let fixture = ConflictedMerge::new();
+    fixture.answer_own_entry();
+    let widens = fixture.events("widen").len();
+
+    let (merge, response) = fixture.merge_main(&["held.txt", "free.txt"]);
+
+    assert_eq!(response["status"], "incursion", "{response}");
+    let entered = incursion_for(&incursion_effects(&response), "held.txt");
+    assert!(
+        entered["commits"]
+            .as_array()
+            .expect("entering commits")
+            .iter()
+            .any(|commit| commit["commit"] == merge),
+        "{response}"
+    );
+    assert_eq!(fixture.events("widen").len(), widens + 1, "{response}");
+}
+
 #[test]
 fn a_merge_keeps_the_units_own_committed_paths() {
     let (repo, lane, _) = integrated_merge_fixture();
@@ -4081,16 +4395,14 @@ fn post_commit_refuses_another_run_here_and_reports_another_worktree_as_foreign(
     assert!(same_worktree_warning.contains(SECOND_RUN));
     assert!(
         same_worktree_warning.contains(&format!(
-            "Acquisition is all this refuses: no reservation was taken or widened for \
+            "No reservation was taken or widened for \
              coordination run {SECOND_RUN}."
         )),
         "the refusal should name what it refused, not claim the invocation recorded nothing: \
          {same_worktree_warning}"
     );
     assert!(
-        same_worktree_warning.contains(
-            "Whatever else this invocation reports, it observed and recorded regardless."
-        ),
+        same_worktree_warning.contains("This command still reports any observations it recorded."),
         "the refusal should say the observation it did not condition still stands: \
          {same_worktree_warning}"
     );
@@ -4969,11 +5281,7 @@ fn unchanged_full_drift_carries_reconciliation_alerts() {
     git(&orphan_root, &["add", "orphan.txt"]);
     git(&orphan_root, &["commit", "--quiet", "-m", "orphan work"]);
     let orphan_id = claim(&orphan_root, "file:orphan.txt", SECOND_RUN);
-    assert!(
-        run_berth(&orphan_root, &["release", &orphan_id, "--json"])
-            .status
-            .success()
-    );
+    assert_reservation_open(&run_berth(&orphan_root, &["release", &orphan_id, "--json"]));
     fs::remove_dir_all(&orphan_root).expect("orphan worktree should remove");
     git(repository.path(), &["worktree", "prune", "--expire", "now"]);
 
@@ -4989,6 +5297,68 @@ fn unchanged_full_drift_carries_reconciliation_alerts() {
         .find(|alert| alert["kind"] == "orphaned_outstanding")
         .expect("the missing worktree retains its orphan alert");
     assert_eq!(orphan["data"]["reservation_id"], orphan_id);
+}
+
+#[derive(Clone, Copy)]
+enum LocalTarget {
+    Present,
+    Removed,
+}
+
+fn released_tip_alert(local: LocalTarget, trunk_start: &str) -> Option<serde_json::Value> {
+    let repository = initialized_repository();
+    let root = repository.path();
+    let id = claim(root, "file:released.txt", FIRST_RUN);
+    let tip = commit_entering_path(root, "released.txt", "released work\n");
+    let release = run_berth(root, &["release", &id, "--json"]);
+    assert_success(&release);
+    assert_eq!(json_output(&release)["status"], "integrated");
+
+    git(
+        root,
+        &[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "switch",
+            "-c",
+            "trunk",
+            trunk_start,
+        ],
+    );
+    let path = root.join(CONFIGURATION_PATH);
+    let config = fs::read_to_string(&path).expect("read the trunk configuration");
+    fs::write(path, config.replace("\"main\"", "\"trunk\"")).expect("select the new trunk");
+    configure_local_target_upstream(root, &tip);
+    git(root, &["update-ref", "-d", "refs/remotes/origin/main"]);
+    if matches!(local, LocalTarget::Removed) {
+        git(root, &["update-ref", "-d", "refs/heads/main"]);
+    }
+
+    // The first board records the evidence. The second board confirms any loss.
+    assert_success(&run_berth(root, &["board", "--json"]));
+    let board = run_berth(root, &["board", "--json"]);
+    assert_success(&board);
+    json_output(&board)["payload"]["data"]["alerts"]["entries"]
+        .as_array()?
+        .iter()
+        .find(|alert| alert["kind"] == "lost_integration_evidence" && alert["reservation_id"] == id)
+        .cloned()
+}
+
+#[test]
+fn released_tip_on_trunk_survives_a_missing_upstream() {
+    assert_eq!(released_tip_alert(LocalTarget::Present, "HEAD"), None);
+}
+
+#[test]
+fn released_tip_on_trunk_survives_a_missing_branch_and_upstream() {
+    assert_eq!(released_tip_alert(LocalTarget::Removed, "HEAD"), None);
+}
+
+#[test]
+fn released_tip_outside_trunk_keeps_the_alert_without_branch_or_upstream() {
+    let alert = released_tip_alert(LocalTarget::Removed, "HEAD^").expect("lost evidence");
+    assert_eq!(alert["kind"], "lost_integration_evidence");
 }
 
 /// A trunk rewrite is reported by the drift reconciliation that agrees with the one before it, not
@@ -5022,7 +5392,7 @@ fn drift_after_a_trunk_rewrite_reports_lost_released_evidence_once_confirmed() {
         ("integrated", "already_settled"),
     ] {
         let release = run_berth(repository.path(), &["release", &released_id, "--json"]);
-        assert!(release.status.success());
+        assert_success(&release);
         assert_eq!(json_output(&release)["status"], expected_status);
         assert_eq!(
             json_output(&release)["payload"]["data"]["status"],

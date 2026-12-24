@@ -13,7 +13,6 @@ use super::grid::TileContent;
 use super::grid::TileGrid;
 use crate::AppContext;
 use crate::CycleDirection;
-use crate::Framework;
 use crate::FrameworkHit;
 use crate::FrameworkOverlayId;
 use crate::Hittable;
@@ -215,7 +214,7 @@ where
             }
         },
         Some(TilePick::OverlayRow { id, row }) => {
-            select_framework_overlay_row(app.framework_mut(), id, row);
+            app.framework_mut().select_framework_overlay_row(id, row);
         },
         Some(TilePick::RetiredCell) | None => (),
     }
@@ -316,21 +315,6 @@ pub(super) fn painted_regions(frame: crate::PaneFrame) -> Vec<Rect> {
     vec![content, title]
 }
 
-/// Move a framework overlay's selection to the row that was clicked.
-fn select_framework_overlay_row<Ctx: AppContext>(
-    framework: &mut Framework<Ctx>,
-    id: FrameworkOverlayId,
-    row: usize,
-) {
-    match id {
-        FrameworkOverlayId::Settings => framework.settings_pane.select_row(row),
-        FrameworkOverlayId::Keymap => framework.keymap_pane.viewport_mut().set_pos(row),
-        FrameworkOverlayId::GlobalShortcuts => {
-            framework.global_shortcuts_pane.viewport_mut().set_pos(row);
-        },
-    }
-}
-
 #[cfg(test)]
 #[expect(
     clippy::expect_used,
@@ -343,6 +327,7 @@ mod tests {
 
     use super::*;
     use crate::FocusedPane;
+    use crate::Framework;
     use crate::HitTestRegistry;
     use crate::ModalHit;
     use crate::TABLE_CELL;
@@ -517,27 +502,6 @@ mod tests {
         ];
         for (hit, pick) in cases {
             assert_eq!(TilePick::from_framework_hit(hit), pick, "{hit:?}");
-        }
-    }
-
-    #[test]
-    fn an_overlay_row_pick_selects_that_row_in_each_overlay() {
-        for id in [
-            FrameworkOverlayId::Settings,
-            FrameworkOverlayId::Keymap,
-            FrameworkOverlayId::GlobalShortcuts,
-        ] {
-            let mut app = two_cell_app();
-            select_framework_overlay_row(&mut app.framework, id, ROW);
-
-            let viewport = match id {
-                FrameworkOverlayId::Settings => app.framework.settings_pane.viewport(),
-                FrameworkOverlayId::Keymap => app.framework.keymap_pane.viewport(),
-                FrameworkOverlayId::GlobalShortcuts => {
-                    app.framework.global_shortcuts_pane.viewport()
-                },
-            };
-            assert_eq!(viewport.pos(), ROW, "{id:?}");
         }
     }
 

@@ -344,32 +344,41 @@ fn keymap_toml_with_pending<Ctx: KeymapEditContext>(
 ) -> String {
     let mut out = String::from(Ctx::KEYMAP_TOML_HEADER);
     for (scope, action_keys) in keymap.keymap_toml_scope_keys(ctx.keymap_pane_display_order()) {
-        let _ = writeln!(out, "[{scope}]");
-        let mut entries: Vec<(&'static str, Vec<KeySequence>)> = action_keys
+        let mut entries: Vec<_> = action_keys
             .into_iter()
-            .map(|action_key| (action_key, binds_for(ctx, keymap, scope, action_key)))
+            .map(|action_key| {
+                let binds = binds_for(ctx, keymap, scope, action_key);
+                let value = pending
+                    .filter(|pending| pending.scope == scope && pending.action == action_key)
+                    .map_or_else(
+                        || toml_value(&binds),
+                        |pending| toml_value(std::slice::from_ref(&pending.bind)),
+                    );
+                (action_key, value)
+            })
             .collect();
-        entries.sort_by_key(|(name, _)| *name);
-        let width = entries
-            .iter()
-            .map(|(name, _)| name.len())
-            .max()
-            .unwrap_or(0);
-        for (action_key, binds) in &entries {
-            let value = pending
-                .filter(|pending| pending.scope == scope && pending.action == *action_key)
-                .map_or_else(
-                    || toml_value(binds),
-                    |pending| toml_value(std::slice::from_ref(&pending.bind)),
-                );
-            let _ = writeln!(out, "{action_key:<width$} = {value}");
-        }
-        out.push('\n');
+        write_keymap_toml_section(&mut out, scope, &mut entries);
     }
     if out.ends_with("\n\n") {
         out.pop();
     }
     out
+}
+
+/// Sort the action keys and write their formatted TOML values.
+/// Append a blank line after the section.
+pub fn write_keymap_toml_section(out: &mut String, scope: &str, entries: &mut [(&str, String)]) {
+    let _ = writeln!(out, "[{scope}]");
+    entries.sort_by_key(|(action_key, _)| *action_key);
+    let width = entries
+        .iter()
+        .map(|(action_key, _)| action_key.len())
+        .max()
+        .unwrap_or(0);
+    for (action_key, value) in entries {
+        let _ = writeln!(out, "{action_key:<width$} = {value}");
+    }
+    out.push('\n');
 }
 
 /// Every bind currently resolving to one scope's action key, with the

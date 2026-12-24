@@ -10,6 +10,7 @@ use serde::Deserializer;
 use serde::Serialize;
 use serde::Serializer;
 
+use crate::alert::IncursionStatement;
 use crate::verb::claim::PhaseReservationCandidate;
 
 /// Whether an envelope supplies render-ready output blocks.
@@ -179,17 +180,15 @@ pub(crate) fn ambiguous_first_touch_block(
     }
 }
 
-/// Render the recovery action selected by coordination-identity validation.
+/// Render the message from coordination-identity validation.
 pub(crate) fn coordination_identity_block(
     summary: &str,
     rejection_kind: &str,
-    recovery_action: &str,
+    message: &str,
 ) -> RenderedOutputBlock {
     RenderedOutputBlock {
         summary: summary.to_owned(),
-        detail:  format!(
-            "COORDINATION IDENTITY: {rejection_kind} requires one recovery action before continuing: {recovery_action}"
-        ),
+        detail:  format!("COORDINATION IDENTITY: {rejection_kind}. {message}"),
     }
 }
 
@@ -198,11 +197,12 @@ pub(crate) fn replay_failure_block(
     summary: &str,
     reason: &str,
     subject: &str,
+    journal: &str,
 ) -> RenderedOutputBlock {
     RenderedOutputBlock {
         summary: summary.to_owned(),
         detail:  format!(
-            "REPLAY HARD STOP: {reason} for {subject}. Review the cargo-berth journal. If the retained order is invalid and may be discarded, run `cargo-berth init --reinitialize-after-review --json`."
+            "REPLAY HARD STOP: {reason} for {subject}. Review the cargo-berth journal at {journal}. If the retained order is invalid and may be discarded, run `cargo-berth init --reinitialize-after-review --json`."
         ),
     }
 }
@@ -264,6 +264,7 @@ pub(crate) fn outstanding_board_incursion_block(
     foreign_reservation_ids: &[String],
     incident_id: &str,
     resolution: &IncursionResolutionGuidance<'_>,
+    statement: IncursionStatement,
 ) -> String {
     let incident = format!(
         "INCURSION: reservation {reservation_id} entered {}, held by {}; incident {incident_id}.",
@@ -274,10 +275,18 @@ pub(crate) fn outstanding_board_incursion_block(
         1 => "1 outstanding incursion".to_owned(),
         outstanding_count => format!("{outstanding_count} outstanding incursions"),
     };
-    format!(
-        "{incident} STOP. Reservation {reservation_id} has {outstanding_incursions}. Resolve this incident with `cargo-berth {}` or every outstanding incursion with `cargo-berth {}` before making more changes.",
+    let commands = format!(
+        "Resolve this incident with `cargo-berth {}` or every outstanding incursion with `cargo-berth {}`",
         resolution.incident_action, resolution.every_action
-    )
+    );
+    match statement {
+        IncursionStatement::Stop => format!(
+            "{incident} STOP. Reservation {reservation_id} has {outstanding_incursions}. {commands} before making more changes."
+        ),
+        IncursionStatement::OwnerlessNotice => format!(
+            "{incident} No readable worktree holds reservation {reservation_id}, which has {outstanding_incursions}. {commands} after reviewing the work."
+        ),
+    }
 }
 
 /// Render one bypass marker recovered and filed during the current board read.
@@ -307,7 +316,7 @@ pub(crate) fn degraded_session_mapping_block(detail: &str) -> RenderedOutputBloc
     }
 }
 
-/// Render the refusal used when a live board cannot establish incursion membership.
+/// Render the stop used when nothing confirms whether a reported incursion is outstanding.
 pub(crate) fn unverifiable_incursion_block() -> RenderedOutputBlock {
     RenderedOutputBlock {
         summary: "cargo-berth could not verify the live incursion state.".to_owned(),
@@ -442,11 +451,11 @@ mod tests {
         let block = coordination_identity_block(
             "Identity rejected.",
             "stale_session_mapping",
-            "`cargo-berth identity clear-session --json`",
+            "Clear the mapping only after the work ends.",
         );
         assert_eq!(
             block.detail,
-            "COORDINATION IDENTITY: stale_session_mapping requires one recovery action before continuing: `cargo-berth identity clear-session --json`"
+            "COORDINATION IDENTITY: stale_session_mapping. Clear the mapping only after the work ends."
         );
     }
 
@@ -456,6 +465,11 @@ mod tests {
             "Invalid history.",
             "unknown_reservation",
             "reservation reservation-a",
+            "/ledger/journal",
+        );
+        assert_eq!(
+            block.detail,
+            "REPLAY HARD STOP: unknown_reservation for reservation reservation-a. Review the cargo-berth journal at /ledger/journal. If the retained order is invalid and may be discarded, run `cargo-berth init --reinitialize-after-review --json`."
         );
         assert!(
             block
@@ -639,24 +653,12 @@ mod tests {
     }
 
     #[test]
-    fn corpus_coordination_recovery_matches_the_named_engine_block() -> Result<(), String> {
-        let block = coordination_identity_block(
-            "cargo-berth rejected drift under the current coordination identity.",
-            "stale_session_mapping",
-            "`cd '{FIXTURE_ROOT}/repository' && 'cargo-berth' 'identity' 'clear-session' '--json'`",
-        );
-        assert_corpus_stdout_block(
-            "test_hooks_render_coordination_identity_recovery_actions_without_message#2",
-            &block,
-        )
-    }
-
-    #[test]
     fn corpus_replay_failure_matches_the_named_engine_block() -> Result<(), String> {
         let block = replay_failure_block(
             "cargo-berth stopped on invalid reservation history after Bash.",
             "unknown_reservation",
             "reservation 01991f4d-77d8-7f5f-9a1f-000000000001",
+            "/ledger/journal",
         );
         assert_corpus_stdout_block(
             "test_typed_replay_failure_routes_without_message_in_every_consumer#2",

@@ -5,6 +5,10 @@
 //! while newer consumers use `payload` instead of scraping `message`.
 
 use std::collections::BTreeSet;
+use std::collections::HashSet;
+use std::fmt;
+use std::fmt::Display;
+use std::fmt::Formatter;
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::OnceLock;
@@ -24,12 +28,14 @@ use crate::answer::OverlapApprover;
 use crate::board;
 use crate::board::BoardModel;
 use crate::board::BoardReportRendering;
-use crate::board::LiveIncursionMembership;
 use crate::board::RecordedOverlapAnswer;
 use crate::board::ReservationOrderingEdge;
 use crate::config::DefaultAnswer;
 use crate::config::InitializationState;
+use crate::constants::LIST_RESERVATIONS;
 use crate::constants::RETENTION_MAINTENANCE_DEFERRED_SUMMARY;
+use crate::constants::REVIEW_JOURNAL;
+use crate::constants::REVIEW_ORDER;
 use crate::coordination_identity;
 use crate::coordination_identity::CoordinationIdentityRejection;
 use crate::drift::DriftEffect;
@@ -51,13 +57,18 @@ use crate::edge::OrderingCycle;
 use crate::edge::OrderingEdge;
 use crate::edge::UnintegratedPredecessorEvidence;
 use crate::exit::BerthExit;
+use crate::feedback_effect::FeedbackEffect;
+use crate::feedback_effect::FeedbackLines;
+use crate::feedback_effect::StopCause;
+use crate::gate::GateError;
 use crate::gate::IntegrationViolation;
 use crate::gate::install::ActiveManagedHookInstallation;
 use crate::gate::install::ManagedHookActivationOutcome;
 use crate::gate::install::ManagedHookInstallation;
 use crate::gate::permit::ForcedIntegrationPermitReplayError;
 use crate::git::CheckpointOwnershipCheck;
-use crate::git::GitLockRefusal;
+use crate::git::DeferredMaintenance;
+use crate::git::GitError;
 use crate::git::RetentionMaintenance;
 use crate::ids::CoordinationRunId;
 use crate::ids::EventId;
@@ -69,17 +80,19 @@ use crate::ids::ReservationId;
 use crate::ids::ReservationScopePath;
 use crate::ids::WireOrderedReservationIds;
 use crate::ids::WorktreeId;
+use crate::ledger::CanonicalWorktreeRoot;
 use crate::ledger::ClaimSource;
 use crate::ledger::ClaimTarget;
 use crate::ledger::CollisionPathSet;
 use crate::ledger::ForeignReservationIdSet;
-use crate::ledger::HARNESS_SESSION_ENVIRONMENT;
 use crate::ledger::IncursionIncidentId;
 use crate::ledger::IntegrationTarget;
 use crate::ledger::JournalCompaction;
+use crate::ledger::JournalCompactionError;
 use crate::ledger::JournalOperation;
 use crate::ledger::LedgerError;
 use crate::ledger::LedgerInitialization;
+use crate::ledger::LedgerTransactionError;
 use crate::ledger::MUTATING_VERB_CONTENTION_TOLERANCE;
 use crate::ledger::OrderingClaimOrigin;
 use crate::ledger::OrderingCycleRepair;
@@ -98,6 +111,8 @@ use crate::presentation::NonEmptyRenderedBlocks;
 use crate::presentation::RenderedOutputBlock;
 use crate::reconcile::ReconciledSettlement;
 use crate::reservation::EffectiveMergeExtent;
+use crate::reservation::IncursionIncident;
+use crate::reservation::IncursionIncidentStatus;
 use crate::reservation::IntegrationEvidenceStatus;
 use crate::reservation::IntegrationTrunkSnapshot;
 use crate::reservation::LifecycleTransitionError;
@@ -105,16 +120,12 @@ use crate::reservation::ProtectedReservationTip;
 use crate::reservation::RaceExtent;
 use crate::reservation::RecordedTarget;
 use crate::reservation::ReleaseDisposition;
+use crate::reservation::ReleaseRevalidationSubject;
 use crate::reservation::ReservationConflict;
 use crate::reservation::ReservationLifecycleSnapshot;
 use crate::reservation::ReservationReplayError;
-use crate::session;
+use crate::reservation::RetainedReservationSet;
 use crate::session::CurrentSessionMappingRemoval;
-use crate::session::HarnessSessionIdentity;
-use crate::session::HarnessSessionSource;
-use crate::session::PhaseDelegation;
-use crate::session::RebindReceipt;
-use crate::session::RebindStatus;
 use crate::session::SessionIdentityMappingPublication;
 use crate::verb::claim::ClaimAnswerPolicy;
 use crate::verb::claim::PhaseReservationCandidate;
@@ -131,30 +142,6 @@ const BOARD_READY_MESSAGE: &str =
 const AMBIGUOUS_RESERVATION_RECOVERY_COMMAND: &str =
     "cargo-berth check --reservation <reservation-id> --path <path>";
 
-/// The command that selects one candidate, runnable verbatim by whoever reads the refusal.
-///
-/// Without the refused session the explicit selection binds nothing and the next edit is
-/// refused identically, so the command must run under that session. A session Claude Code
-/// named is already bound by each Bash command that session runs, so the command stays
-/// plain: an environment assignment in front of it would take it outside a
-/// `Bash(cargo-berth *)` permission rule. A session `HARNESS_SESSION_ENVIRONMENT` named is
-/// not carried by a plain shell, so the command names it, quoted for `sh`.
-fn ambiguous_reservation_recovery_command(command: &str) -> String {
-    match session::current_process_harness_session() {
-        HarnessSessionIdentity::Available {
-            harness_session_id,
-            source: HarnessSessionSource::CargoBerthEnvironment,
-        } => format!(
-            "{HARNESS_SESSION_ENVIRONMENT}={} {command}",
-            coordination_identity::shell_quote(harness_session_id.as_str())
-        ),
-        HarnessSessionIdentity::Available {
-            source: HarnessSessionSource::ClaudeCode,
-            ..
-        }
-        | HarnessSessionIdentity::Unavailable => command.to_owned(),
-    }
-}
 /// The one sentence a fail-open edit decision states, wherever it is rendered.
 pub(crate) const LEDGER_UNREADABLE_FAIL_OPEN_MESSAGE: &str = "cargo-berth could not establish edit safety; editing is allowed because ledger loss fails open.";
 const CHECK_REJECTED_REQUEST_SUMMARY: &str =
@@ -167,8 +154,6 @@ const LEDGER_LOCK_DEADLINE_CONDITION: &str = "cargo-berth exhausted its ledger-l
 /// The summary a drift response states when it could not settle which reservation to compare.
 const DRIFT_SELECTION_SUMMARY: &str =
     "cargo-berth could not select or validate the drift reservation.";
-/// The command a rejected drift selection tells the reader to run by hand.
-const DRIFT_SELECTION_RECOVERY: &str = "Run `cargo-berth drift --reservation <id> --json` by hand.";
 /// The command an unreadable board ledger tells the reader to run once it is repaired.
 const BOARD_LEDGER_RECOVERY: &str =
     "Run `cargo-berth board --json` again after repairing the ledger.";
@@ -182,11 +167,13 @@ const UNSTATED_CONDITION_SUMMARY: &str = "cargo-berth could not inspect this Bas
 /// the report all ran, and only the taking was withheld.
 const SCOPE_ACQUISITION_REFUSED_SUMMARY: &str =
     "cargo-berth refused this run's scope acquisition in a worktree another run occupies.";
+/// The largest number of earlier open incidents that one Bash answer states with a line each.
+const MAXIMUM_EARLIER_INCIDENTS: usize = 5;
 #[cfg(test)]
 const UNIMPLEMENTED_MESSAGE: &str = "The reservation engine is not implemented.";
 
 /// The generated-output contract version reported by every response envelope.
-pub(crate) const OUTPUT_CONTRACT_VERSION: u32 = 6;
+pub(crate) const OUTPUT_CONTRACT_VERSION: u32 = 7;
 
 /// The JSON Schema extension that records a failed closed-value selector transform.
 pub(crate) const CLOSED_VALUE_SELECTOR_TRANSFORM_FAILURE_KEY: &str =
@@ -440,7 +427,21 @@ impl Serialize for OutputEnvelope {
 enum MaintenanceNotice {
     #[default]
     None,
-    Deferred(Box<GitLockRefusal>),
+    Deferred(Box<DeferredMaintenance>),
+}
+
+/// How one drift check ended.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DriftCheckEnd {
+    /// The check compared each reservation that it had to compare, and no other run refused its
+    /// claim.
+    Completed,
+    /// `session_worktree_mismatch` refused the check. The same state gives the same refusal.
+    WorktreeMismatch,
+    /// The check ended, but another run holds the scope, and the next call must ask for it again.
+    ClaimRefused,
+    /// The check covered nothing for another reason, also when a hook shows no text.
+    NotCompleted,
 }
 
 /// Trusted rendering produced inside the installed `PostToolUse` engine process.
@@ -448,13 +449,31 @@ pub(crate) enum PostToolUseRendering {
     /// The hook has no feedback to publish.
     NoFeedback,
     /// The hook can publish this complete typed feedback without another validator process.
-    Feedback { summary: String, detail: String },
+    Feedback {
+        summary: String,
+        detail:  String,
+        effect:  FeedbackEffect,
+    },
     /// What the response carries is decided by the live state of the reported incursions.
     ///
     /// A drift answer alone cannot say whether an incursion it observed still needs an
-    /// answer, because the incident may already have been resolved. The engine reads the
-    /// board and renders again against that live state before it states anything.
+    /// answer, because the incident may already have been resolved. The engine reconciles
+    /// again and renders against that live state before it states anything.
     FeedbackDecidedByLiveIncursionState,
+}
+
+/// Which incursions of a drift response its rendering states.
+#[derive(Clone, Copy)]
+enum IncursionStatements<'answer> {
+    /// The incidents of these reservations decide which incursions are still outstanding.
+    DecidedBy {
+        reservations: &'answer RetainedReservationSet,
+        /// The lines that the reader of the answer was told.
+        told_lines:   &'answer BTreeSet<String>,
+    },
+    /// The hook could not read the current incidents, so the hook of the next Bash call states
+    /// them.
+    LeftToNextCall,
 }
 
 /// A verb named in a JSON response.
@@ -488,6 +507,25 @@ pub(crate) enum CommandVerb {
     Identity,
 }
 
+impl CommandVerb {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Init => "init",
+            Self::Board => "board",
+            Self::Check => "check",
+            Self::Claim => "claim",
+            Self::Drift => "drift",
+            Self::Release => "release",
+            Self::Sequence => "sequence",
+            Self::Integrate => "integrate",
+            Self::Resolve => "resolve",
+            Self::Renew => "renew",
+            Self::Retarget => "retarget",
+            Self::Identity => "identity",
+        }
+    }
+}
+
 /// Whether the post-commit hook should stay silent or print a warning.
 pub(crate) enum PostCommitRendering {
     /// The full comparison found nothing the hook needs to report.
@@ -519,9 +557,12 @@ enum ReplayFailureEffect {
 }
 
 /// A typed ledger replay failure that does not require parsing `message`.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[schemars(rename = "replay_failure")]
 pub(crate) struct ReplayFailurePayload {
+    /// The hook uses the journal path before serialization.
+    #[serde(skip)]
+    journal: String,
     /// The exact replay invariant that rejected the journal.
     reason:  ReplayFailureReason,
     /// The reservation or incursion incident identified by that invariant.
@@ -601,8 +642,8 @@ macro_rules! declare_output_contract_metadata {
             $($permit_failure,)+
         }
 
-        impl From<&ReservationReplayError> for ReplayFailurePayload {
-            fn from(error: &ReservationReplayError) -> Self {
+        impl From<(&Path, &ReservationReplayError)> for ReplayFailurePayload {
+            fn from((path, error): (&Path, &ReservationReplayError)) -> Self {
                 let (reason, subject) = match error {
                     $(
                         ReservationReplayError::$reservation_failure(reservation_id) => (
@@ -633,13 +674,14 @@ macro_rules! declare_output_contract_metadata {
                 Self {
                     reason,
                     subject,
+                    journal: path.display().to_string(),
                     effect: ReplayFailureEffect::HardStop,
                 }
             }
         }
 
-        impl From<&ForcedIntegrationPermitReplayError> for ReplayFailurePayload {
-            fn from(error: &ForcedIntegrationPermitReplayError) -> Self {
+        impl From<(&Path, &ForcedIntegrationPermitReplayError)> for ReplayFailurePayload {
+            fn from((path, error): (&Path, &ForcedIntegrationPermitReplayError)) -> Self {
                 let (reason, permit_id) = match error {
                     $(
                         ForcedIntegrationPermitReplayError::$permit_failure(permit_id) => (
@@ -651,6 +693,7 @@ macro_rules! declare_output_contract_metadata {
                 Self {
                     reason,
                     subject: ReplayFailureSubject::ForcedIntegrationPermit(permit_id),
+                    journal: path.display().to_string(),
                     effect: ReplayFailureEffect::HardStop,
                 }
             }
@@ -721,13 +764,13 @@ declare_output_contract_metadata! {
         /// The requested directed edge would make the graph cyclic.
         OrderingCycle => ("ordering_cycle", BlockedByOrdering);
         /// The reservation now has a protected checkpoint awaiting integration.
-        Outstanding => ("outstanding", Clear);
+        Outstanding => ("outstanding", ReservationOpen);
         /// The reservation's integration target contains its integration evidence.
         Integrated => ("integrated", Clear);
         /// The reservation's integration target no longer contains previously verified evidence.
-        TrunkRewritten => ("trunk_rewritten", Clear);
+        TrunkRewritten => ("trunk_rewritten", ReservationOpen);
         /// Git could not resolve an object needed to verify integration.
-        ObjectUnknown => ("object_unknown", Clear);
+        ObjectUnknown => ("object_unknown", ReservationUnjudged);
         /// A user-confirmed non-integration disposition ended the reservation.
         Released => ("released", Clear);
         /// A replacement worktree now owns surviving reservation work.
@@ -740,14 +783,6 @@ declare_output_contract_metadata! {
         SessionMappingCleared => ("session_mapping_cleared", Clear);
         /// No harness-session identifier selected a mapping to remove.
         SessionMappingUnavailable => ("session_mapping_unavailable", UsageError);
-        /// The director assigned the source reservation to the phase.
-        PhaseDelegationRecorded => ("phase_delegation_recorded", Clear);
-        /// No rebind event has this operation ID.
-        SessionRebindUncommitted => ("session_rebind_uncommitted", Clear);
-        /// The rebind committed and the target remains active.
-        SessionRebindCommitted => ("session_rebind_committed", Clear);
-        /// The rebind committed and its binding is no longer current.
-        SessionRebindSuperseded => ("session_rebind_superseded", UsageError);
         /// A user disposition answered one outstanding incursion incident.
         IncursionResolved => ("incursion_resolved", Clear);
     }
@@ -805,6 +840,106 @@ struct OutputPayload {
     /// Ownership findings that prevent a release checkpoint.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     checkpoint_ownership: Vec<CheckpointOwnershipFinding>,
+    /// What `release` knows about its reservation. Every `release` response states it.
+    #[serde(flatten, default, skip_serializing_if = "Option::is_none")]
+    release_state:        Option<ReleaseReservationState>,
+}
+
+/// What `release` knows about the reservation when it returns.
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[schemars(rename = "release_reservation_state")]
+#[serde(tag = "reservation_state", rename_all = "snake_case")]
+pub(crate) enum ReleaseReservationState {
+    /// This release ended the reservation.
+    EndedNow,
+    /// The reservation ended before this release.
+    AlreadyEnded,
+    /// The reservation is still open.
+    Open {
+        /// Why Berth cannot judge the reservation. Exit code 9 always has it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cause: Option<UnjudgedCause>,
+    },
+    /// The command failed and does not know the state. The ledger can already have the release.
+    Unknown,
+    /// No reservation has the requested ID.
+    NotFound,
+}
+
+impl ReleaseReservationState {
+    /// An open reservation without a cause that prevents its judgment.
+    pub(crate) const OPEN: Self = Self::Open { cause: None };
+}
+
+/// The state of the reservation after a release that finished. It selects the exit code.
+enum FinishedRelease {
+    /// This release ended the reservation.
+    EndedNow,
+    /// The reservation ended before this release.
+    AlreadyEnded,
+    /// The reservation is still open.
+    Open,
+    /// Berth cannot judge the open reservation.
+    Unjudged(UnjudgedCause),
+}
+
+impl FinishedRelease {
+    const fn exit_code(&self) -> BerthExit {
+        match self {
+            Self::EndedNow | Self::AlreadyEnded => BerthExit::Clear,
+            Self::Open => BerthExit::ReservationOpen,
+            Self::Unjudged(_) => BerthExit::ReservationUnjudged,
+        }
+    }
+}
+
+impl From<FinishedRelease> for ReleaseReservationState {
+    fn from(finished: FinishedRelease) -> Self {
+        match finished {
+            FinishedRelease::EndedNow => Self::EndedNow,
+            FinishedRelease::AlreadyEnded => Self::AlreadyEnded,
+            FinishedRelease::Open => Self::OPEN,
+            FinishedRelease::Unjudged(cause) => Self::Open { cause: Some(cause) },
+        }
+    }
+}
+
+/// Why Berth cannot judge an open reservation.
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[schemars(rename = "unjudged_cause")]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum UnjudgedCause {
+    /// Berth cannot read the holder worktree.
+    HolderUnavailable {
+        /// The folder of the holder worktree.
+        holder_path: CanonicalWorktreeRoot,
+    },
+    /// The integration target lacks a current cover.
+    TargetUncovered {
+        /// The branch that lacks the cover.
+        target: IntegrationTarget,
+    },
+    /// Git confirmed that a required object is absent.
+    ObjectMissing {
+        /// The absent object.
+        #[schemars(with = "String")]
+        object_id: GitObjectId,
+    },
+    /// Git gave no conclusive answer.
+    GitInconclusive {
+        /// What Git or the ledger reported.
+        detail: String,
+    },
+}
+
+/// Where the refusal explains how to recover a protected path.
+#[derive(Clone, Copy)]
+pub(crate) enum ProtectedPathAdvice {
+    PerPath,
+    OpenOwner,
+    Numbered,
+    /// The refusal text already names each path and its step.
+    Stated,
 }
 
 /// Evidence that prevents a release checkpoint.
@@ -1346,14 +1481,6 @@ pub(crate) enum IdentityPayload {
     SessionMappingAlreadyAbsent,
     /// The process supplied no usable harness session identifier.
     CurrentSessionUnavailable,
-    /// The source assignment is durable.
-    Delegated { delegation: Box<PhaseDelegation> },
-    /// No receipt exists for the operation ID.
-    Uncommitted,
-    /// The journal contains the receipt and the target remains active.
-    Committed { receipt: Box<RebindReceipt> },
-    /// The journal contains the historical receipt.
-    Superseded { receipt: Box<RebindReceipt> },
 }
 
 impl From<CurrentSessionMappingRemoval> for IdentityPayload {
@@ -1524,7 +1651,7 @@ impl SequenceRejectionKind {
         first: ReservationId,
         then: ReservationId,
     ) -> (OutputStatus, BerthExit, String) {
-        match self {
+        let (status, exit, message) = match self {
             Self::Duplicate => (
                 OutputStatus::DuplicateOrderingEdge,
                 BerthExit::BlockedByOrdering,
@@ -1538,7 +1665,9 @@ impl SequenceRejectionKind {
             Self::OrderingEdgeLimitReached { maximum } => (
                 OutputStatus::OrderingEdgeLimitReached,
                 BerthExit::BlockedByOrdering,
-                format!("The configured maximum of {maximum} ordering edges has been reached."),
+                format!(
+                    "Cannot order {first} before {then}. The configured limit is {maximum} ordering edges."
+                ),
             ),
             Self::UnknownEndpoint { reservation_id } => (
                 OutputStatus::InvalidInput,
@@ -1548,7 +1677,9 @@ impl SequenceRejectionKind {
             Self::SameEndpoint => (
                 OutputStatus::InvalidInput,
                 BerthExit::UsageError,
-                "An ordering edge requires two different reservations.".to_owned(),
+                format!(
+                    "Cannot order reservation {first} before itself. An ordering edge requires two different reservations."
+                ),
             ),
             Self::TerminalEndpoint { reservation_id } => (
                 OutputStatus::InvalidInput,
@@ -1562,7 +1693,8 @@ impl SequenceRejectionKind {
                 BerthExit::UsageError,
                 format!("Reservations {first} and {then} recorded deferrals in both directions."),
             ),
-        }
+        };
+        (status, exit, format!("{message} {REVIEW_ORDER}"))
     }
 }
 
@@ -1628,6 +1760,89 @@ enum FirstTouchReservationSelectionPayload {
     },
 }
 
+/// Detail for the release message only. The journal still records `ObjectUnknown`.
+#[derive(Debug)]
+pub(crate) enum ReleaseDiagnostic {
+    /// The evidence needs no failure message.
+    Conclusive,
+    /// The holder cannot supply the merge extent.
+    HolderUnavailable(CanonicalWorktreeRoot),
+    /// Another observation failed.
+    ExtentUnavailable(PendingPathsUnavailableCause),
+    /// The object reader confirmed the missing ID.
+    MissingObject(GitObjectId),
+    /// Git could not verify integration.
+    GitFailure(String),
+}
+
+impl ReleaseDiagnostic {
+    /// Name what prevents the judgment of an open reservation.
+    fn unjudged_cause(&self) -> UnjudgedCause {
+        match self {
+            Self::HolderUnavailable(root) => UnjudgedCause::HolderUnavailable {
+                holder_path: root.clone(),
+            },
+            Self::MissingObject(oid) => UnjudgedCause::ObjectMissing {
+                object_id: oid.clone(),
+            },
+            Self::ExtentUnavailable(cause) => UnjudgedCause::GitInconclusive {
+                detail: cause.to_string(),
+            },
+            Self::GitFailure(error) => UnjudgedCause::GitInconclusive {
+                detail: error.clone(),
+            },
+            Self::Conclusive => UnjudgedCause::GitInconclusive {
+                detail: "Berth could not verify integration".to_owned(),
+            },
+        }
+    }
+
+    fn message(&self, id: ReservationId, state: &str) -> String {
+        let detail = match self {
+            Self::HolderUnavailable(root) => format!(
+                "Berth cannot derive the merge extent because the holder worktree {root} is unavailable. Berth cannot verify its remaining edits. Restore access to the holder worktree."
+            ),
+            Self::ExtentUnavailable(cause) => {
+                format!("Berth cannot verify the remaining edits because {cause}.")
+            },
+            Self::MissingObject(oid) => {
+                format!("Git object {oid} is missing. Restore the missing Git objects.")
+            },
+            Self::GitFailure(error) => format!(
+                "{}. No Git object is known to be missing.",
+                error.trim_end_matches('.')
+            ),
+            Self::Conclusive => {
+                "Berth could not verify integration. No Git object is known to be missing."
+                    .to_owned()
+            },
+        };
+        format!("Reservation {id} {state}. {detail} Run `cargo-berth release {id}` again.")
+    }
+}
+
+/// Why release has no current list of pending paths.
+#[derive(Debug)]
+pub(crate) enum PendingPathsUnavailableCause {
+    /// The ledger has no merge extent observation for this reservation.
+    MergeExtentNotDerived,
+    /// The latest merge extent observation failed.
+    MergeExtentObservationFailed { failure: String },
+}
+
+impl Display for PendingPathsUnavailableCause {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MergeExtentNotDerived => {
+                formatter.write_str("the ledger has no merge extent observation")
+            },
+            Self::MergeExtentObservationFailed { failure } => {
+                write!(formatter, "the merge extent observation failed: {failure}")
+            },
+        }
+    }
+}
+
 /// Typed state transitions and evidence results returned by `release`.
 ///
 /// A target branch that no longer resolves is judged by trunk instead, and `trunk` in these wire
@@ -1635,7 +1850,7 @@ enum FirstTouchReservationSelectionPayload {
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[schemars(rename = "release_payload")]
 #[serde(tag = "status", rename_all = "snake_case")]
-pub(crate) enum ReleasePayload {
+enum ReleasePayload {
     /// Current reservation paths still contain uncommitted or unintegrated work.
     Outstanding {
         reservation_id: ReservationId,
@@ -1718,8 +1933,10 @@ pub(crate) enum ReleasePayload {
         reservation_id: ReservationId,
         /// The disposition it already retains.
         disposition:    ReleaseDisposition,
-        /// What the reservation's integration target still proves about it.
-        evidence:       IntegrationEvidenceStatus,
+        /// What the reservation's integration target still proves about it. Absent when Git cannot
+        /// verify the disposition.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        evidence:       Option<IntegrationEvidenceStatus>,
     },
     /// A verified or user-confirmed disposition was appended.
     Released {
@@ -1757,10 +1974,17 @@ impl ReleasePayload {
             | Self::CheckpointedPendingPathsUnavailable { .. }
             | Self::Resnapshotted { .. }
             | Self::ResnapshottedPendingPathsUnavailable { .. } => OutputStatus::Outstanding,
-            Self::EvidenceRevalidated { evidence, .. } | Self::AlreadySettled { evidence, .. } => {
-                integration_evidence_status(evidence)
-            },
-            Self::Released { disposition, .. } => release_disposition_status(disposition),
+            Self::EvidenceRevalidated { evidence, .. }
+            | Self::AlreadySettled {
+                evidence: Some(evidence),
+                ..
+            } => integration_evidence_status(evidence),
+            Self::AlreadySettled {
+                evidence: None,
+                disposition,
+                ..
+            }
+            | Self::Released { disposition, .. } => release_disposition_status(disposition),
         }
     }
 }
@@ -1774,6 +1998,65 @@ const fn integration_evidence_status(evidence: &IntegrationEvidenceStatus) -> Ou
         IntegrationEvidenceStatus::TrunkRewritten => OutputStatus::TrunkRewritten,
         IntegrationEvidenceStatus::ObjectUnknown => OutputStatus::ObjectUnknown,
     }
+}
+
+fn lost_integration_message(
+    reservation_id: ReservationId,
+    disposition: &ReleaseDisposition,
+    evidence: &IntegrationEvidenceStatus,
+    target: &IntegrationTarget,
+    work_commit: &GitObjectId,
+) -> Option<String> {
+    let status = match evidence {
+        IntegrationEvidenceStatus::TrunkRewritten => "trunk_rewritten",
+        IntegrationEvidenceStatus::NotIntegrated => "not_integrated",
+        IntegrationEvidenceStatus::Integrated { .. } | IntegrationEvidenceStatus::ObjectUnknown => {
+            return None;
+        },
+    };
+    let commit = match disposition.revalidation_subject() {
+        ReleaseRevalidationSubject::ProtectedTip => work_commit,
+        ReleaseRevalidationSubject::RewrittenIntegration(witness) => witness.as_ref(),
+        ReleaseRevalidationSubject::None => return None,
+    };
+    let target = target.reference().as_str();
+    Some(format!(
+        "Reservation {reservation_id} was already released. Integration evidence is now lost ({status}). Recorded target {target} lacks commit {commit}. Restore the commit to the target. Run cargo-berth release {reservation_id} again."
+    ))
+}
+
+fn release_outcome(disposition: &ReleaseDisposition) -> String {
+    match disposition {
+        ReleaseDisposition::Integrated => "The work reached its integration target".to_owned(),
+        ReleaseDisposition::RewrittenIntegration(commit) => {
+            format!("Commit {} contains the rewritten work", commit.as_ref())
+        },
+        ReleaseDisposition::UnchangedScopes(evidence) => format!(
+            "The reserved paths match target commit {}",
+            evidence.target_commit()
+        ),
+        ReleaseDisposition::KeptOnBranch(reason) => {
+            format!("The work remains on its branch: {reason}")
+        },
+        ReleaseDisposition::Abandoned(reason) => format!("The owner abandoned the work: {reason}"),
+        ReleaseDisposition::RetiredOrphan(reason) => {
+            format!("cargo-berth retired the orphaned reservation: {reason}")
+        },
+    }
+}
+
+fn already_released_message(id: ReservationId, disposition: &ReleaseDisposition) -> String {
+    format!(
+        "Reservation {id} was already released. {}. This release changed nothing. Run `cargo-berth board --reservation {id} --json` to inspect the disposition.",
+        release_outcome(disposition)
+    )
+}
+
+fn release_message(id: ReservationId, disposition: &ReleaseDisposition) -> String {
+    format!(
+        "Reservation {id} released. {}.",
+        release_outcome(disposition)
+    )
 }
 
 const fn release_disposition_status(disposition: &ReleaseDisposition) -> OutputStatus {
@@ -1812,9 +2095,46 @@ pub(crate) enum CoordinationRunMarkerRetirement {
     },
 }
 
+fn ordering_cycle_message(cycle: &OrderingCycle) -> String {
+    format!(
+        "The requested ordering would create cycle {cycle}. No ordering was recorded. {REVIEW_ORDER}"
+    )
+}
+
+fn ordering_refusal_presentation(message: &str) -> EnvelopePresentation {
+    engine_result_presentation(
+        "cargo-berth did not record the requested ordering.",
+        message,
+    )
+}
+
 impl OutputEnvelope {
     /// Return the process exit status selected by the engine.
     pub(crate) const fn exit_code(&self) -> BerthExit { self.exit_code }
+
+    /// Return how the drift check of this response ended.
+    pub(crate) const fn drift_check_end(&self) -> DriftCheckEnd {
+        match &self.payload.facts {
+            OutputFacts::Drift(DriftOutcome::Checked(report)) => match &report.scope_acquisition {
+                DriftScopeAcquisition::Permitted => DriftCheckEnd::Completed,
+                DriftScopeAcquisition::RefusedToSecondRun { .. } => DriftCheckEnd::ClaimRefused,
+            },
+            OutputFacts::CoordinationIdentity(
+                CoordinationIdentityRejection::SessionWorktreeMismatch(_),
+            ) => DriftCheckEnd::WorktreeMismatch,
+            _ => DriftCheckEnd::NotCompleted,
+        }
+    }
+
+    /// Return the run that acquired coverage for a successful check.
+    pub(crate) const fn checked_run(&self) -> Option<CoordinationRunId> {
+        match &self.payload.facts {
+            OutputFacts::Check(CheckPayload::Clear { acquisition, .. }) => {
+                Some(acquisition.coordination_run_id)
+            },
+            _ => None,
+        }
+    }
 
     /// Render the output selected by the engine, including deferred maintenance.
     pub(crate) fn presentation(&self) -> EnvelopePresentation { self.published_presentation() }
@@ -1895,7 +2215,9 @@ impl OutputEnvelope {
             exit_code:                 BerthExit::UsageError,
             reservations:              vec![reservation_id],
             blocked_by:                Vec::new(),
-            message:                   format!("Reservation {reservation_id} does not exist."),
+            message:                   format!(
+                "Reservation {reservation_id} does not exist. {LIST_RESERVATIONS}"
+            ),
             presentation:              EnvelopePresentation::NotProvided,
             payload:                   OutputPayload::from_facts(OutputFacts::Reservation(
                 ReservationLifecycleQueryPayload::Rejected(rejection),
@@ -1908,21 +2230,28 @@ impl OutputEnvelope {
         board: BoardModel,
         alert_routing: &AlertRouting,
         rendering: BoardReportRendering,
+        directory: &Path,
         diagnostic: &str,
     ) -> Self {
         let mut output_envelope = Self::board(board, alert_routing, rendering);
         output_envelope
             .message
-            .push_str("\nThe terminal view could not open: ");
-        output_envelope.message.push_str(diagnostic);
-        output_envelope
-            .message
-            .push_str(". Run `cargo-berth board --json` instead.");
+            .push_str(&Self::terminal_opening_notice(directory, diagnostic));
         output_envelope
     }
 
+    fn terminal_opening_notice(directory: &Path, diagnostic: &str) -> String {
+        format!(
+            "\nCannot open the terminal board at {}: {diagnostic}. Run `cargo-berth board --json` instead.",
+            directory.display()
+        )
+    }
+
     /// Build an internal-failure response after the terminal board was visible.
-    pub(crate) fn terminal_view_failed_after_board_opened(diagnostic: &str) -> Self {
+    pub(crate) fn terminal_view_failed_after_board_opened(
+        directory: &Path,
+        diagnostic: &str,
+    ) -> Self {
         Self {
             output_contract_version:   OUTPUT_CONTRACT_VERSION,
             maintenance_notice:        MaintenanceNotice::None,
@@ -1933,14 +2262,15 @@ impl OutputEnvelope {
             reservations:              Vec::new(),
             blocked_by:                Vec::new(),
             message:                   format!(
-                "The terminal view failed after it opened: {diagnostic}. Run `cargo-berth board --json` instead."
+                "The terminal board at {} failed after it opened: {diagnostic}. Run `cargo-berth board --json` instead.",
+                directory.display()
             ),
             presentation:              EnvelopePresentation::NotProvided,
             payload:                   OutputPayload::from_facts(OutputFacts::NoFacts),
         }
     }
 
-    /// Build the successful response for completed initialization.
+    /// Report initialization and any worktrees that could not enroll.
     pub(crate) fn initialized(
         initialization: LedgerInitialization,
         hook_installations: &[ManagedHookInstallation],
@@ -1952,6 +2282,25 @@ impl OutputEnvelope {
             .map(InitializedManagedHook::from)
             .collect::<Vec<_>>();
         let message = initialization_message(&hooks, &enrollment);
+        let limit_reached = enrollment.reservation_limit_reached();
+        let facts = OutputFacts::Init(InitializationPayload {
+            ledger: initialization.ledger.into(),
+            configuration: initialization.configuration.into(),
+            hooks,
+            enrollment,
+            targets_pinned: targets_pinned.map(|(target, reservations)| TargetsPinnedPayload {
+                target,
+                reservations,
+            }),
+        });
+        if limit_reached {
+            return Self::limit_response(
+                CommandVerb::Init,
+                message,
+                EnvelopePresentation::NotProvided,
+                facts,
+            );
+        }
         Self {
             output_contract_version: OUTPUT_CONTRACT_VERSION,
             maintenance_notice: MaintenanceNotice::None,
@@ -1963,16 +2312,7 @@ impl OutputEnvelope {
             blocked_by: Vec::new(),
             message,
             presentation: EnvelopePresentation::NotProvided,
-            payload: OutputPayload::from_facts(OutputFacts::Init(InitializationPayload {
-                ledger: initialization.ledger.into(),
-                configuration: initialization.configuration.into(),
-                hooks,
-                enrollment,
-                targets_pinned: targets_pinned.map(|(target, reservations)| TargetsPinnedPayload {
-                    target,
-                    reservations,
-                }),
-            })),
+            payload: OutputPayload::from_facts(facts),
         }
     }
 
@@ -2216,9 +2556,34 @@ impl OutputEnvelope {
         }
     }
 
+    /// Give each transaction failure the same status across commands.
+    pub(crate) fn transaction_error(verb: CommandVerb, error: &LedgerTransactionError) -> Self {
+        match error {
+            LedgerTransactionError::ProposedOrderingCycle(..) => {
+                Self::ordering_refusal(verb, format!("{error}. {REVIEW_ORDER}"))
+            },
+            LedgerTransactionError::LedgerUnreadable(error) => Self::ledger_error(verb, error),
+            LedgerTransactionError::LockContention(_) => Self::contention(
+                verb,
+                &format!(
+                    "{error} After the lock clears, run `cargo-berth board --json` to check the ledger."
+                ),
+            ),
+            LedgerTransactionError::CorrectableInput(error) => {
+                Self::invalid_input(verb, &error.to_string())
+            },
+            LedgerTransactionError::DerivedRecordTooLarge { .. } => {
+                Self::ledger_unreadable(verb, error)
+            },
+        }
+    }
+
     /// Build a ledger-unreadable response without adding a new process outcome.
-    pub(crate) fn ledger_unreadable(command_verb: CommandVerb, diagnostic: &str) -> Self {
-        Self::ledger_unreadable_stated_as(command_verb, diagnostic, LedgerReadFailureAudience::All)
+    pub(crate) fn ledger_unreadable(
+        command_verb: CommandVerb,
+        error: &(dyn std::error::Error + 'static),
+    ) -> Self {
+        Self::ledger_unreadable_stated_as(command_verb, error, LedgerReadFailureAudience::All)
     }
 
     /// Build the same response, choosing whether a harness hook states it.
@@ -2229,10 +2594,27 @@ impl OutputEnvelope {
     /// puts a sentence in front of a user who did not ask a question.
     fn ledger_unreadable_stated_as(
         command_verb: CommandVerb,
-        diagnostic: &str,
+        error: &(dyn std::error::Error + 'static),
         audience: LedgerReadFailureAudience,
     ) -> Self {
-        let message = format!("The reservation ledger could not be read: {diagnostic}");
+        let mut message = format!("cargo-berth {} failed. {error}", command_verb.as_str());
+        let recovery = error
+            .downcast_ref::<LedgerError>()
+            .and_then(LedgerError::recovery)
+            .or_else(|| error.downcast_ref::<GateError>().map(GateError::recovery))
+            .unwrap_or_else(|| match command_verb {
+                CommandVerb::Init if error.is::<GitError>() => "Restore access to Git. Run `git worktree list`.",
+                _ if error.is::<GitError>() => "Run `git status` to inspect the checkout. Verify the objects with `git fsck --full`.",
+                CommandVerb::Init if error.is::<JournalCompactionError>() => "Check the original journal with `cargo-berth board --json` before you retry compaction.",
+                CommandVerb::Init => "Restore access to the ledger. Run `cargo-berth init`.",
+                _ => "Check the repository and ledger with `cargo-berth board --json`.",
+            });
+        if !recovery.is_empty() {
+            if !message.ends_with('.') {
+                message.push('.');
+            }
+            let _ = write!(message, " {recovery}");
+        }
         let presentation = match audience {
             LedgerReadFailureAudience::All => hook_facing_presentation(
                 command_verb,
@@ -2261,23 +2643,26 @@ impl OutputEnvelope {
     /// Build a typed hard-stop response for a rejected reservation replay.
     pub(crate) fn replay_failure(
         command_verb: CommandVerb,
+        path: &Path,
         error: &ReservationReplayError,
     ) -> Self {
+        let message = format!(
+            "reservation replay failed for {}: {error}. {REVIEW_JOURNAL}",
+            path.display()
+        );
         let mut output_envelope = Self {
-            output_contract_version:   OUTPUT_CONTRACT_VERSION,
-            maintenance_notice:        MaintenanceNotice::None,
+            output_contract_version: OUTPUT_CONTRACT_VERSION,
+            maintenance_notice: MaintenanceNotice::None,
             automatic_release_notices: Vec::new(),
-            verb:                      command_verb,
-            status:                    OutputStatus::LedgerUnreadable,
-            exit_code:                 BerthExit::LedgerUnreadable,
-            reservations:              Vec::new(),
-            blocked_by:                Vec::new(),
-            message:                   format!(
-                "The reservation ledger could not be replayed: {error}"
-            ),
-            presentation:              EnvelopePresentation::NotProvided,
-            payload:                   OutputPayload::from_facts(OutputFacts::ReplayFailure(
-                ReplayFailurePayload::from(error),
+            verb: command_verb,
+            status: OutputStatus::LedgerUnreadable,
+            exit_code: BerthExit::LedgerUnreadable,
+            reservations: Vec::new(),
+            blocked_by: Vec::new(),
+            message,
+            presentation: EnvelopePresentation::NotProvided,
+            payload: OutputPayload::from_facts(OutputFacts::ReplayFailure(
+                ReplayFailurePayload::from((path, error)),
             )),
         };
         output_envelope.refresh_post_tool_use_presentation();
@@ -2286,6 +2671,7 @@ impl OutputEnvelope {
 
     /// Build a typed hard-stop response for invalid forced-integration permit history.
     pub(crate) fn forced_integration_permit_replay_failure(
+        path: &Path,
         error: &ForcedIntegrationPermitReplayError,
     ) -> Self {
         let mut output_envelope = Self {
@@ -2298,11 +2684,12 @@ impl OutputEnvelope {
             reservations:              Vec::new(),
             blocked_by:                Vec::new(),
             message:                   format!(
-                "The forced-integration permit journal could not be replayed: {error}"
+                "forced-integration permit replay failed for {}: {error}. {REVIEW_JOURNAL}",
+                path.display()
             ),
             presentation:              EnvelopePresentation::NotProvided,
             payload:                   OutputPayload::from_facts(OutputFacts::ReplayFailure(
-                ReplayFailurePayload::from(error),
+                ReplayFailurePayload::from((path, error)),
             )),
         };
         output_envelope.refresh_post_tool_use_presentation();
@@ -2347,10 +2734,10 @@ impl OutputEnvelope {
     /// Someone who runs a verb by hand still reads it, in `message`.
     pub(crate) fn ledger_error(command_verb: CommandVerb, error: &LedgerError) -> Self {
         let audience = match error {
-            LedgerError::RepositoryNotFound => LedgerReadFailureAudience::DirectCallerOnly,
+            LedgerError::RepositoryNotFound(_) => LedgerReadFailureAudience::DirectCallerOnly,
             _ => LedgerReadFailureAudience::All,
         };
-        Self::ledger_unreadable_stated_as(command_verb, &error.to_string(), audience)
+        Self::ledger_unreadable_stated_as(command_verb, error, audience)
     }
 
     /// Report a named claim while preserving its acquisition and sibling coverage.
@@ -2395,9 +2782,11 @@ impl OutputEnvelope {
 
     /// Refuse a claim whose selected reservation already declares every requested scope.
     pub(crate) fn claim_scopes_already_held(id: ReservationId) -> Self {
-        let mut output = Self::invalid_input(
+        let mut output = Self::invalid_with_recovery(
             CommandVerb::Claim,
-            &format!("Reservation {id} already holds every requested scope. No scope was added."),
+            &format!(
+                "Reservation {id} already holds every requested scope. No scope was added. Run `cargo-berth board --reservation {id} --json` to check its scopes."
+            ),
         );
         output.status = OutputStatus::ScopeAcquisitionRefused;
         output.reservations = vec![id];
@@ -2508,27 +2897,27 @@ impl OutputEnvelope {
         answer_policy: ClaimAnswerPolicy,
     ) -> Self {
         let scope_count = scopes.as_slice().len();
-        let blocker_list = blockers
+        let blocker_ids = blockers
             .as_slice()
             .iter()
             .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(", ");
-        let (message, summary) = match answer_policy {
+            .collect::<Vec<_>>();
+        let blocker_list = blocker_ids.join(", ");
+        let (mut message, summary) = match answer_policy {
             ClaimAnswerPolicy::CallerRequest(()) => {
                 let message = reservation_id.map_or_else(
                     || format!(
-                        "Deferred the integration order with {blocker_list} on {scope_count} reservation scope(s). No reservation was acquired: this worktree may edit those paths, and nothing is held at integration."
+                        "Deferred the integration order with {blocker_list} on {scope_count} reservation scope(s). The answer means this worktree may edit those paths. It acquired no reservation and holds no work at integration."
                     ),
                     |reservation_id| format!(
-                        "Deferred the integration order with {blocker_list} on {scope_count} reservation scope(s). No reservation was acquired: this worktree may edit those paths, and reservation {reservation_id} is held against each holder at integration until the order is sequenced."
+                        "Deferred the integration order with {blocker_list} on {scope_count} reservation scope(s). The answer means this worktree may edit those paths. It acquired no reservation. Reservation {reservation_id} waits at integration until you set its order with each holder."
                     ),
                 );
                 (message, "cargo-berth recorded a deferred overlap answer.")
             },
             ClaimAnswerPolicy::RepositoryDefault(default_answer) => {
                 let message = format!(
-                    "{} Authorized editing against {blocker_list} on {scope_count} reservation scope(s) with no integration order. No reservation was acquired: this worktree may edit those paths, nothing is held at integration, and whichever checkpoint is ready first merges first; the other lane merges that work in.",
+                    "{} The answer covers {blocker_list} on {scope_count} reservation scope(s). It acquired no reservation, and this worktree may edit those paths. The answer sets no hold at integration. The first ready checkpoint merges first. Each other worktree merges that checkpoint into its work.",
                     default_answer_preface(default_answer)
                 );
                 (
@@ -2537,6 +2926,13 @@ impl OutputEnvelope {
                 )
             },
         };
+        message.push_str(
+            " Use `--before` in place of `--after` for each holder this work must precede. To acquire a reservation, run `cargo-berth claim --head <phase start>",
+        );
+        for id in blocker_ids {
+            let _ = write!(message, " --after {id}");
+        }
+        message.push_str(" --overlap-why \"<reason>\" --path <file> ... --json`.");
         Self {
             output_contract_version: OUTPUT_CONTRACT_VERSION,
             maintenance_notice: MaintenanceNotice::None,
@@ -2565,19 +2961,13 @@ impl OutputEnvelope {
             },
         };
         let has_incursion = report.results.iter().any(|result| {
-            result_has_effect(result, |effect| {
-                matches!(effect, DriftEffect::Incursion { .. })
-            })
+            result.has_effect(|effect| matches!(effect, DriftEffect::Incursion { .. }))
         });
         let has_collision = report.results.iter().any(|result| {
-            result_has_effect(result, |effect| {
-                matches!(effect, DriftEffect::Collision { .. })
-            })
+            result.has_effect(|effect| matches!(effect, DriftEffect::Collision { .. }))
         });
         let has_widen = report.results.iter().any(|result| {
-            result_has_effect(result, |effect| {
-                matches!(effect, DriftEffect::Widened { .. })
-            })
+            result.has_effect(|effect| matches!(effect, DriftEffect::Widened { .. }))
         });
         let has_unknown_phase_start = report.results.iter().any(|result| {
             matches!(
@@ -2677,44 +3067,61 @@ impl OutputEnvelope {
     }
 
     /// Build a typed rejection when no additional live reservation is permitted.
-    pub(crate) fn reservation_limit_reached(maximum: u32) -> Self {
-        let message =
-            format!("The configured maximum of {maximum} live reservations has been reached.");
+    pub(crate) fn reservation_limit_reached(maximum: u32, directory: &Path) -> Self {
+        let message = format!(
+            "Cannot claim at {}. The repository has reached its limit of {maximum} live reservations. {REVIEW_ORDER}",
+            directory.display()
+        );
         let presentation = engine_result_presentation(&message, &message);
+        Self::limit_response(
+            CommandVerb::Claim,
+            message,
+            presentation,
+            OutputFacts::Claim(ClaimPayload::ReservationLimitReached { maximum }),
+        )
+    }
+
+    /// Report the same reservation limit under the check command's typed payload.
+    pub(crate) fn check_reservation_limit_reached(maximum: u32, journal: &Path) -> Self {
+        let message = format!(
+            "Cannot reserve paths during check. The journal at {} has reached the limit of {maximum} live reservations. {REVIEW_ORDER}",
+            journal.display()
+        );
+        let presentation = engine_result_presentation(CHECK_REJECTED_REQUEST_SUMMARY, &message);
+        Self::limit_response(
+            CommandVerb::Check,
+            message,
+            presentation,
+            OutputFacts::Check(CheckPayload::ReservationLimitReached { maximum }),
+        )
+    }
+
+    const fn limit_response(
+        verb: CommandVerb,
+        message: String,
+        presentation: EnvelopePresentation,
+        facts: OutputFacts,
+    ) -> Self {
         Self {
             output_contract_version: OUTPUT_CONTRACT_VERSION,
             maintenance_notice: MaintenanceNotice::None,
             automatic_release_notices: Vec::new(),
-            verb: CommandVerb::Claim,
+            verb,
             status: OutputStatus::ReservationLimitReached,
             exit_code: BerthExit::BlockedByOverlap,
             reservations: Vec::new(),
             blocked_by: Vec::new(),
             message,
             presentation,
-            payload: OutputPayload::from_facts(OutputFacts::Claim(
-                ClaimPayload::ReservationLimitReached { maximum },
-            )),
+            payload: OutputPayload::from_facts(facts),
         }
     }
 
-    /// Report the same reservation limit under the check command's typed payload.
-    pub(crate) fn check_reservation_limit_reached(maximum: u32) -> Self {
-        let mut output = Self::reservation_limit_reached(maximum);
-        output.verb = CommandVerb::Check;
-        output.payload =
-            OutputPayload::from_facts(OutputFacts::Check(CheckPayload::ReservationLimitReached {
-                maximum,
-            }));
-        output.presentation = engine_result_presentation(
-            CHECK_REJECTED_REQUEST_SUMMARY,
-            &format!("repository policy permits at most {maximum} live reservations"),
-        );
-        output
-    }
-
     /// Build a claim rejection naming each live edge the sequence answer contradicts.
-    pub(crate) fn claim_contradicts_live_ordering(contradicted: Vec<ContradictedOrdering>) -> Self {
+    pub(crate) fn claim_contradicts_live_ordering(
+        contradicted: Vec<ContradictedOrdering>,
+        command: &str,
+    ) -> Self {
         let mut blocked_by = Vec::<ReservationId>::new();
         for contradicted_ordering in &contradicted {
             if !blocked_by.contains(&contradicted_ordering.reservation_id) {
@@ -2734,7 +3141,7 @@ impl OutputEnvelope {
             .collect::<Vec<_>>()
             .join("; ");
         let message = format!(
-            "This answer orders the opposite way to a live ordering edge this run already recorded in this worktree: {edges}. Re-run the claim with --replace to overturn the earlier order."
+            "This answer orders the opposite way to a live ordering edge this run already recorded in this worktree: {edges}. To replace the earlier order, run `{command}`."
         );
         let presentation = engine_result_presentation(&message, &message);
         Self {
@@ -2755,9 +3162,10 @@ impl OutputEnvelope {
     }
 
     /// Build a typed claim rejection when no additional ordering edge is permitted.
-    pub(crate) fn claim_ordering_edge_limit_reached(maximum: u32) -> Self {
+    pub(crate) fn claim_ordering_edge_limit_reached(maximum: u32, directory: &Path) -> Self {
         let message = format!(
-            "The configured maximum of {maximum} ordering edges leaves no room for the edges this answer records."
+            "Cannot record the claim answer at {}. Its edges would exceed the limit of {maximum} ordering edges. {REVIEW_ORDER}",
+            directory.display()
         );
         let presentation = engine_result_presentation(&message, &message);
         Self {
@@ -2807,23 +3215,32 @@ impl OutputEnvelope {
         }
     }
 
-    /// Refuse a complete claim edge set using the existing ordering-cycle envelope.
-    pub(crate) fn ordering_cycle_refused(verb: CommandVerb, cycle: &OrderingCycle) -> Self {
-        let mut output = Self::invalid_input(verb, "ordering cycle");
-        output.status = OutputStatus::OrderingCycle;
-        output.exit_code = BerthExit::BlockedByOrdering;
-        output.describe_ordering_cycle(cycle);
-        output
+    /// Refuse a proposed ordering before the journal changes.
+    fn ordering_refusal(verb: CommandVerb, message: String) -> Self {
+        Self {
+            output_contract_version: OUTPUT_CONTRACT_VERSION,
+            maintenance_notice: MaintenanceNotice::None,
+            automatic_release_notices: Vec::new(),
+            verb,
+            status: OutputStatus::OrderingCycle,
+            exit_code: BerthExit::BlockedByOrdering,
+            reservations: Vec::new(),
+            blocked_by: Vec::new(),
+            presentation: ordering_refusal_presentation(&message),
+            message,
+            payload: OutputPayload::from_facts(OutputFacts::NoFacts),
+        }
     }
 
-    /// Describe the closed traversal without extending the output schema.
+    /// Refuse all the proposed claim edges together.
+    pub(crate) fn ordering_cycle_refused(verb: CommandVerb, cycle: &OrderingCycle) -> Self {
+        Self::ordering_refusal(verb, ordering_cycle_message(cycle))
+    }
+
+    /// Keep the sequence payload and describe the closed traversal.
     pub(crate) fn describe_ordering_cycle(&mut self, cycle: &OrderingCycle) {
-        self.message =
-            format!("The requested ordering would create cycle {cycle}. No ordering was recorded.");
-        self.presentation = engine_result_presentation(
-            "cargo-berth did not record the requested ordering.",
-            &self.message,
-        );
+        self.message = ordering_cycle_message(cycle);
+        self.presentation = ordering_refusal_presentation(&self.message);
     }
 
     /// Build a locked semantic rejection for a requested ordering edge.
@@ -2922,7 +3339,7 @@ impl OutputEnvelope {
             CurrentSessionMappingRemoval::CurrentSessionUnavailable => (
                 OutputStatus::SessionMappingUnavailable,
                 BerthExit::UsageError,
-                "No usable CARGO_BERTH_SESSION_ID or CLAUDE_CODE_SESSION_ID selected a session mapping. Run this recovery command from the harness session that supplied the rejected command; no session mapping changed.",
+                "This command had no usable harness session. In the session that selected the finished or abandoned work, run `cargo-berth identity clear-session --json`. No session mapping changed.",
             ),
         };
         Self {
@@ -2940,64 +3357,6 @@ impl OutputEnvelope {
         }
     }
 
-    /// Report a durable assignment of a director's reservation to a phase.
-    pub(crate) fn phase_delegation(delegation: PhaseDelegation) -> Self {
-        Self::identity_mutation(
-            OutputStatus::PhaseDelegationRecorded,
-            BerthExit::Clear,
-            "The director assigned the source reservation to the phase.",
-            IdentityPayload::Delegated {
-                delegation: Box::new(delegation),
-            },
-        )
-    }
-
-    /// Report the rebind receipt and its current status.
-    pub(crate) fn session_rebind(rebind: RebindStatus) -> Self {
-        let (status, exit_code, message, payload) = match rebind {
-            RebindStatus::Uncommitted => (
-                OutputStatus::SessionRebindUncommitted,
-                BerthExit::Clear,
-                "The journal has no receipt for this operation ID.",
-                IdentityPayload::Uncommitted,
-            ),
-            RebindStatus::Committed { receipt } => (
-                OutputStatus::SessionRebindCommitted,
-                BerthExit::Clear,
-                "The rebind committed and its target is active.",
-                IdentityPayload::Committed { receipt },
-            ),
-            RebindStatus::Superseded { receipt } => (
-                OutputStatus::SessionRebindSuperseded,
-                BerthExit::UsageError,
-                "The rebind committed, but its binding is no longer current.",
-                IdentityPayload::Superseded { receipt },
-            ),
-        };
-        Self::identity_mutation(status, exit_code, message, payload)
-    }
-
-    fn identity_mutation(
-        status: OutputStatus,
-        exit_code: BerthExit,
-        message: &str,
-        payload: IdentityPayload,
-    ) -> Self {
-        Self {
-            output_contract_version: OUTPUT_CONTRACT_VERSION,
-            maintenance_notice: MaintenanceNotice::None,
-            automatic_release_notices: Vec::new(),
-            verb: CommandVerb::Identity,
-            status,
-            exit_code,
-            reservations: Vec::new(),
-            blocked_by: Vec::new(),
-            message: message.to_owned(),
-            presentation: EnvelopePresentation::NotProvided,
-            payload: OutputPayload::from_facts(OutputFacts::Identity(payload)),
-        }
-    }
-
     /// Build a claim rejection that names every foreign holder and who chooses the answer.
     pub(crate) fn blocked_claim(
         conflicts: Vec<ReservationConflict>,
@@ -3007,7 +3366,7 @@ impl OutputEnvelope {
             .iter()
             .map(|conflict| conflict.reservation_id)
             .collect();
-        let message = blocked_message(&conflicts);
+        let message = blocked_message(&conflicts, approver.as_ref());
         let refusal_detail = blocked_claim_refusal_detail(&conflicts, approver.as_ref());
         let presentation = presentation::blocked_edit_refusal_block(&refusal_detail).into();
         Self {
@@ -3134,6 +3493,7 @@ impl OutputEnvelope {
     pub(crate) fn ambiguous_active_run_reservations(
         command_verb: CommandVerb,
         candidates: &[PhaseReservationCandidate],
+        repository_root: &Path,
     ) -> Self {
         let candidate_reservation_ids = WireOrderedReservationIds::sorted(
             candidates
@@ -3146,10 +3506,9 @@ impl OutputEnvelope {
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join(", ");
-        let recovery_command =
-            ambiguous_reservation_recovery_command(AMBIGUOUS_RESERVATION_RECOVERY_COMMAND);
+        let work_start = coordination_identity::work_start_command(Some(repository_root));
         let message = format!(
-            "No session names one phase's reservation among {rendered_candidates}. Run `{recovery_command}` with one candidate id to select it. No reservation was appended or widened, and no session was mapped to one."
+            "No session names one phase's reservation among {rendered_candidates}. Start work with `{work_start}`. To select a candidate for this edit, run `{AMBIGUOUS_RESERVATION_RECOVERY_COMMAND}`. No reservation was appended or widened, and no session was mapped to one."
         );
         let presentation = presentation::ambiguous_first_touch_block(&message, candidates).into();
         Self {
@@ -3183,7 +3542,7 @@ impl OutputEnvelope {
             .map(|reservation| {
                 let command =
                     format!("cargo-berth check --reservation {reservation} --path {path}");
-                format!("- `{}`", ambiguous_reservation_recovery_command(&command))
+                format!("- `{command}`")
             })
             .collect::<Vec<_>>()
             .join("\n");
@@ -3200,7 +3559,7 @@ impl OutputEnvelope {
             .iter()
             .map(|conflict| conflict.reservation_id)
             .collect();
-        let message = blocked_message(&conflicts);
+        let message = blocked_message(&conflicts, approver.as_ref());
         let refusal_detail = blocked_edit_refusal_detail(&scopes, &conflicts, approver.as_ref());
         let presentation = presentation::blocked_edit_refusal_block(&refusal_detail).into();
         Self {
@@ -3224,6 +3583,24 @@ impl OutputEnvelope {
 
     /// Build a caller-correctable request rejection.
     pub(crate) fn invalid_input(command_verb: CommandVerb, diagnostic: &str) -> Self {
+        let diagnostic = diagnostic.trim_end_matches('.');
+        let message = match command_verb {
+            CommandVerb::Board
+            | CommandVerb::Drift
+            | CommandVerb::Renew
+            | CommandVerb::Retarget => format!("{diagnostic}. {LIST_RESERVATIONS}"),
+            CommandVerb::Init => format!(
+                "{diagnostic}. Correct the configured trunk in berth.toml. Run `cargo-berth init`."
+            ),
+            _ => format!(
+                "{diagnostic}. Run `cargo-berth {} --help` to check the arguments.",
+                command_verb.as_str()
+            ),
+        };
+        Self::invalid_with_recovery(command_verb, &message)
+    }
+
+    pub(crate) fn invalid_with_recovery(command_verb: CommandVerb, diagnostic: &str) -> Self {
         Self {
             output_contract_version:   OUTPUT_CONTRACT_VERSION,
             maintenance_notice:        MaintenanceNotice::None,
@@ -3246,7 +3623,35 @@ impl OutputEnvelope {
     pub(crate) fn with_checkpoint_ownership(
         mut self,
         findings: Vec<CheckpointOwnershipFinding>,
+        advice: ProtectedPathAdvice,
+        instructions: &str,
     ) -> Self {
+        for finding in &findings {
+            if let CheckpointOwnershipFinding::Path(path) = finding
+                && !matches!(advice, ProtectedPathAdvice::Stated)
+                && !matches!(path.check, CheckpointOwnershipCheck::LaterClaimSuffix)
+                && (!matches!(advice, ProtectedPathAdvice::Numbered)
+                    || !matches!(
+                        path.check,
+                        CheckpointOwnershipCheck::ProtectedByOtherWork { .. }
+                    ))
+            {
+                let action = match (advice, &path.check) {
+                    (
+                        ProtectedPathAdvice::OpenOwner,
+                        CheckpointOwnershipCheck::ProtectedByOtherWork { .. },
+                    ) => "with",
+                    _ => "before you run",
+                };
+                let _ = write!(
+                    self.message,
+                    " For {:?}, review ownership {action} `{}`.",
+                    path.path.as_str(),
+                    path.command
+                );
+            }
+        }
+        self.message.push_str(instructions);
         self.payload.checkpoint_ownership = findings;
         self
     }
@@ -3254,9 +3659,7 @@ impl OutputEnvelope {
     /// Convert a drift envelope into the commit hook's silent-or-warning behavior.
     pub(crate) fn post_commit_rendering(&self) -> PostCommitRendering {
         let message = self.published_message();
-        if matches!(self.status, OutputStatus::Clear)
-            && matches!(self.maintenance_notice, MaintenanceNotice::Deferred(_))
-        {
+        if matches!(self.status, OutputStatus::Clear) && self.has_deferred_maintenance() {
             return PostCommitRendering::Warning(message);
         }
         match self.status {
@@ -3308,10 +3711,6 @@ impl OutputEnvelope {
             | OutputStatus::Retargeted
             | OutputStatus::SessionMappingCleared
             | OutputStatus::SessionMappingUnavailable
-            | OutputStatus::PhaseDelegationRecorded
-            | OutputStatus::SessionRebindUncommitted
-            | OutputStatus::SessionRebindCommitted
-            | OutputStatus::SessionRebindSuperseded
             | OutputStatus::IncursionResolved => PostCommitRendering::Warning(format!(
                 "cargo-berth could not complete the post-commit drift check. {message} Run `cargo-berth drift --full` by hand; this commit remains in place."
             )),
@@ -3338,11 +3737,329 @@ impl OutputEnvelope {
         }
     }
 
-    /// Build a successful release lifecycle or evidence response.
-    pub(crate) fn released(release_payload: ReleasePayload) -> Self {
+    pub(crate) fn release_outstanding(
+        reservation_id: ReservationId,
+        pending_paths: Vec<ReservationScopePath>,
+        marker: CoordinationRunMarkerRetirement,
+    ) -> Self {
+        let message = format!(
+            "Reservation {reservation_id} remains outstanding; pending paths: {}. Integrate the pending changes. Run `cargo-berth release {reservation_id}`.",
+            pending_paths
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        Self::release_in_state(
+            ReleasePayload::Outstanding {
+                reservation_id,
+                pending_paths,
+                marker,
+            },
+            FinishedRelease::Open,
+            message,
+        )
+    }
+
+    pub(crate) fn release_target_uncovered(
+        reservation_id: ReservationId,
+        target: IntegrationTarget,
+    ) -> Self {
+        let message = format!(
+            "Target {} is uncovered; reservation {reservation_id} remains outstanding. Register a worktree for the target. Run `cargo-berth release {reservation_id}`.",
+            target.short_name()
+        );
+        let state = FinishedRelease::Unjudged(UnjudgedCause::TargetUncovered {
+            target: target.clone(),
+        });
+        Self::release_in_state(
+            ReleasePayload::TargetUncovered {
+                reservation_id,
+                target,
+            },
+            state,
+            message,
+        )
+    }
+
+    pub(crate) fn release_checkpointed(
+        pending_paths: Vec<ReservationScopePath>,
+        reservation_id: ReservationId,
+        protected_tip: ProtectedReservationTip,
+        trunk_oid: GitObjectId,
+        marker: CoordinationRunMarkerRetirement,
+        session_mapping_publication: SessionIdentityMappingPublication,
+    ) -> Self {
+        let message = checkpoint_release_message(
+            reservation_id,
+            &protected_tip,
+            &pending_paths,
+            &session_mapping_publication,
+        );
+        Self::release_in_state(
+            ReleasePayload::Checkpointed {
+                pending_paths,
+                reservation_id,
+                protected_tip,
+                trunk_oid,
+                marker,
+                session_mapping_publication,
+            },
+            FinishedRelease::Open,
+            message,
+        )
+    }
+
+    pub(crate) fn release_resnapshotted(
+        pending_paths: Vec<ReservationScopePath>,
+        reservation_id: ReservationId,
+        protected_tip: ProtectedReservationTip,
+        trunk_oid: GitObjectId,
+        marker: CoordinationRunMarkerRetirement,
+    ) -> Self {
+        let message = if pending_paths.is_empty() {
+            format!(
+                "Reservation {reservation_id} now retains protected tip {protected_tip}. The checkpoint still needs integration. Run `cargo-berth integrate {reservation_id}`."
+            )
+        } else {
+            format!(
+                "Reservation {reservation_id} now retains protected tip {protected_tip}; pending paths: {}. The checkpoint still needs integration. Run `cargo-berth integrate {reservation_id}`.",
+                pending_paths
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
+        Self::release_in_state(
+            ReleasePayload::Resnapshotted {
+                pending_paths,
+                reservation_id,
+                protected_tip,
+                trunk_oid,
+                marker,
+            },
+            FinishedRelease::Open,
+            message,
+        )
+    }
+
+    /// Report the evidence of an open reservation.
+    pub(crate) fn release_evidence_revalidated(
+        reservation_id: ReservationId,
+        evidence: IntegrationEvidenceStatus,
+        marker: CoordinationRunMarkerRetirement,
+        target: &IntegrationTarget,
+        protected_tip: &ProtectedReservationTip,
+        diagnostic: &ReleaseDiagnostic,
+    ) -> Self {
+        let state = match evidence {
+            IntegrationEvidenceStatus::ObjectUnknown => {
+                FinishedRelease::Unjudged(diagnostic.unjudged_cause())
+            },
+            IntegrationEvidenceStatus::NotIntegrated
+            | IntegrationEvidenceStatus::Integrated { .. }
+            | IntegrationEvidenceStatus::TrunkRewritten => FinishedRelease::Open,
+        };
+        Self::release_evidence_in_state(
+            reservation_id,
+            evidence,
+            marker,
+            state,
+            target,
+            protected_tip,
+            diagnostic,
+        )
+    }
+
+    fn release_evidence_in_state(
+        reservation_id: ReservationId,
+        evidence: IntegrationEvidenceStatus,
+        marker: CoordinationRunMarkerRetirement,
+        state: FinishedRelease,
+        target: &IntegrationTarget,
+        protected_tip: &ProtectedReservationTip,
+        diagnostic: &ReleaseDiagnostic,
+    ) -> Self {
+        let target = target.reference();
+        let message = match &evidence {
+            IntegrationEvidenceStatus::NotIntegrated => format!(
+                "Reservation {reservation_id} remains outstanding; its protected tip {protected_tip} is absent from {target}. Run `cargo-berth integrate {reservation_id}`."
+            ),
+            IntegrationEvidenceStatus::Integrated { trunk_oid, .. } => format!(
+                "Reservation {reservation_id} has integration evidence in integration target commit {trunk_oid}."
+            ),
+            IntegrationEvidenceStatus::TrunkRewritten => format!(
+                "Reservation {reservation_id} is blocking again because {target} no longer contains protected tip {protected_tip}. Restore the tip on the target. Run `cargo-berth release {reservation_id}`."
+            ),
+            IntegrationEvidenceStatus::ObjectUnknown => {
+                diagnostic.message(reservation_id, "remains outstanding")
+            },
+        };
+        Self::release_in_state(
+            ReleasePayload::EvidenceRevalidated {
+                reservation_id,
+                evidence,
+                marker,
+            },
+            state,
+            message,
+        )
+    }
+
+    pub(crate) fn release_reconciled_evidence(
+        reservation_id: ReservationId,
+        disposition: &ReleaseDisposition,
+        evidence: IntegrationEvidenceStatus,
+        target: &IntegrationTarget,
+        protected_tip: &ProtectedReservationTip,
+        diagnostic: &ReleaseDiagnostic,
+    ) -> Self {
+        let marker = CoordinationRunMarkerRetirement::AlreadyAbsent;
+        if let Some(message) = lost_integration_message(
+            reservation_id,
+            disposition,
+            &evidence,
+            target,
+            protected_tip.as_ref(),
+        ) {
+            return Self::release_response(
+                ReleasePayload::EvidenceRevalidated {
+                    reservation_id,
+                    evidence,
+                    marker,
+                },
+                ReleaseReservationState::AlreadyEnded,
+                message,
+                BerthExit::BlockedByOrdering,
+            );
+        }
+        if matches!(evidence, IntegrationEvidenceStatus::ObjectUnknown) {
+            return Self::release_in_state(
+                ReleasePayload::EvidenceRevalidated {
+                    reservation_id,
+                    evidence,
+                    marker,
+                },
+                FinishedRelease::AlreadyEnded,
+                diagnostic.message(reservation_id, "was already released"),
+            );
+        }
+        Self::release_evidence_in_state(
+            reservation_id,
+            evidence,
+            marker,
+            FinishedRelease::AlreadyEnded,
+            target,
+            protected_tip,
+            diagnostic,
+        )
+    }
+
+    pub(crate) fn release_already_settled(
+        reservation_id: ReservationId,
+        disposition: ReleaseDisposition,
+        evidence: IntegrationEvidenceStatus,
+        target: &IntegrationTarget,
+        work_commit: &GitObjectId,
+        diagnostic: &ReleaseDiagnostic,
+    ) -> Self {
+        let lost =
+            lost_integration_message(reservation_id, &disposition, &evidence, target, work_commit);
+        let (exit_code, message) = match (&evidence, lost) {
+            (_, Some(message)) => (BerthExit::BlockedByOrdering, message),
+            (IntegrationEvidenceStatus::Integrated { trunk_oid, .. }, None) => (
+                BerthExit::Clear,
+                format!(
+                    "Reservation {reservation_id} was already released. {}. Integration target commit {trunk_oid} still carries its integration evidence. This release changed nothing.",
+                    release_outcome(&disposition)
+                ),
+            ),
+            (IntegrationEvidenceStatus::ObjectUnknown, None) => (
+                BerthExit::Clear,
+                diagnostic.message(reservation_id, "was already released"),
+            ),
+            (_, None) => (
+                BerthExit::Clear,
+                already_released_message(reservation_id, &disposition),
+            ),
+        };
+        Self::release_response(
+            ReleasePayload::AlreadySettled {
+                reservation_id,
+                disposition,
+                evidence: Some(evidence),
+            },
+            ReleaseReservationState::AlreadyEnded,
+            message,
+            exit_code,
+        )
+    }
+
+    /// Report a release of a reservation whose earlier disposition Git cannot verify.
+    pub(crate) fn release_ended_without_evidence(
+        reservation_id: ReservationId,
+        disposition: ReleaseDisposition,
+    ) -> Self {
+        let message = already_released_message(reservation_id, &disposition);
+        Self::release_in_state(
+            ReleasePayload::AlreadySettled {
+                reservation_id,
+                disposition,
+                evidence: None,
+            },
+            FinishedRelease::AlreadyEnded,
+            message,
+        )
+    }
+
+    pub(crate) fn released(
+        reservation_id: ReservationId,
+        disposition: ReleaseDisposition,
+        marker: CoordinationRunMarkerRetirement,
+        session_mapping_publication: SessionIdentityMappingPublication,
+    ) -> Self {
+        let message = message_with_session_mapping_publication(
+            release_message(reservation_id, &disposition),
+            &session_mapping_publication,
+        );
+        Self::release_in_state(
+            ReleasePayload::Released {
+                reservation_id,
+                disposition,
+                marker,
+                session_mapping_publication,
+            },
+            FinishedRelease::EndedNow,
+            message,
+        )
+    }
+
+    pub(crate) const fn records_release(&self) -> bool {
+        matches!(
+            self.payload.facts,
+            OutputFacts::Release(ReleasePayload::Released { .. })
+        )
+    }
+
+    /// Build the response of a finished release. The state selects the exit code.
+    fn release_in_state(
+        release_payload: ReleasePayload,
+        state: FinishedRelease,
+        message: String,
+    ) -> Self {
+        let exit_code = state.exit_code();
+        Self::release_response(release_payload, state.into(), message, exit_code)
+    }
+
+    fn release_response(
+        release_payload: ReleasePayload,
+        state: ReleaseReservationState,
+        message: String,
+        exit_code: BerthExit,
+    ) -> Self {
         let reservation_id = release_payload.reservation_id();
         let status = release_payload.output_status();
-        let message = release_message(&release_payload);
         let summary = format!("cargo-berth updated reservation {reservation_id}.");
         let presentation = engine_result_presentation(&summary, &message);
         Self {
@@ -3351,13 +4068,81 @@ impl OutputEnvelope {
             automatic_release_notices: Vec::new(),
             verb: CommandVerb::Release,
             status,
-            exit_code: BerthExit::Clear,
+            exit_code,
             reservations: vec![reservation_id],
             blocked_by: Vec::new(),
             message,
             presentation,
             payload: OutputPayload::from_facts(OutputFacts::Release(release_payload)),
         }
+        .with_release_state(state)
+    }
+
+    /// State what `release` knows about its reservation.
+    pub(crate) fn with_release_state(mut self, state: ReleaseReservationState) -> Self {
+        self.payload.release_state = Some(state);
+        self
+    }
+
+    /// Give a `release` failure without a reservation state the state `unknown`.
+    pub(crate) fn with_release_state_or_unknown(mut self) -> Self {
+        self.payload
+            .release_state
+            .get_or_insert(ReleaseReservationState::Unknown);
+        self
+    }
+
+    /// Report a checkpoint when release cannot list the pending paths.
+    pub(crate) fn checkpointed_without_pending_paths(
+        reservation_id: ReservationId,
+        protected_tip: ProtectedReservationTip,
+        trunk_oid: GitObjectId,
+        marker: CoordinationRunMarkerRetirement,
+        session_mapping_publication: SessionIdentityMappingPublication,
+        worktree_root: &CanonicalWorktreeRoot,
+        cause: &PendingPathsUnavailableCause,
+    ) -> Self {
+        let message = message_with_session_mapping_publication(
+            format!(
+                "Reservation {reservation_id} is outstanding at protected tip {protected_tip}. Cannot list pending paths for worktree {worktree_root} because {cause}. Restore access to the worktree. Run `cargo-berth release {reservation_id}`."
+            ),
+            &session_mapping_publication,
+        );
+        Self::release_in_state(
+            ReleasePayload::CheckpointedPendingPathsUnavailable {
+                reservation_id,
+                protected_tip,
+                trunk_oid,
+                marker,
+                session_mapping_publication,
+            },
+            FinishedRelease::Open,
+            message,
+        )
+    }
+
+    /// Report a replacement checkpoint when release cannot list the pending paths.
+    pub(crate) fn resnapshotted_without_pending_paths(
+        reservation_id: ReservationId,
+        protected_tip: ProtectedReservationTip,
+        trunk_oid: GitObjectId,
+        marker: CoordinationRunMarkerRetirement,
+        worktree_root: &CanonicalWorktreeRoot,
+        cause: &PendingPathsUnavailableCause,
+    ) -> Self {
+        let message = format!(
+            "Reservation {reservation_id} now retains protected tip {protected_tip}. Cannot list pending paths for worktree {worktree_root} because {cause}. Restore access to the worktree. Run `cargo-berth release {reservation_id}`."
+        );
+        Self::release_in_state(
+            ReleasePayload::ResnapshottedPendingPathsUnavailable {
+                reservation_id,
+                protected_tip,
+                trunk_oid,
+                marker,
+            },
+            FinishedRelease::Open,
+            message,
+        )
     }
 
     /// Build a successful recovery response.
@@ -3437,9 +4222,9 @@ impl OutputEnvelope {
                         | ReleaseDisposition::RewrittenIntegration(_)
                         | ReleaseDisposition::Abandoned(_)
                         | ReleaseDisposition::RetiredOrphan(_)
-                        | ReleaseDisposition::UnchangedScopes(_) => format!(
-                            "Reservation {reservation_id} recorded disposition {disposition:?}."
-                        ),
+                        | ReleaseDisposition::UnchangedScopes(_) => {
+                            release_message(*reservation_id, disposition)
+                        },
                     },
                     session_mapping_publication,
                 ),
@@ -3472,7 +4257,7 @@ impl OutputEnvelope {
         resolved_at: RecordedAt,
     ) -> Self {
         let message = format!(
-            "Incursion incident {incident_id} was already resolved by worktree {resolving_worktree_id} in coordination run {resolving_coordination_run_id}, event {resolution_event_id} at {resolved_at}."
+            "Incursion incident {incident_id} was already resolved by worktree {resolving_worktree_id} in coordination run {resolving_coordination_run_id}, event {resolution_event_id} at {resolved_at}. Run `cargo-berth board --reservation {reservation_id} --json` to inspect the resolution."
         );
         let presentation = engine_result_presentation(
             "cargo-berth rejected a duplicate incursion resolution.",
@@ -3552,6 +4337,12 @@ impl OutputEnvelope {
     #[cfg(test)]
     pub(crate) const fn verb(&self) -> CommandVerb { self.verb }
 
+    /// Whether a lock deferred the maintenance of a retention ref, so the next reconciliation must
+    /// try it again.
+    pub(crate) const fn has_deferred_maintenance(&self) -> bool {
+        matches!(self.maintenance_notice, MaintenanceNotice::Deferred(_))
+    }
+
     /// Keep maintenance typed until the selected output boundary renders it.
     pub(crate) fn with_retention_maintenance(mut self, maintenance: &RetentionMaintenance) -> Self {
         if matches!(self.maintenance_notice, MaintenanceNotice::None)
@@ -3621,7 +4412,9 @@ impl OutputEnvelope {
             PostToolUseRendering::NoFeedback => {
                 self.presentation = EnvelopePresentation::nothing_to_show();
             },
-            PostToolUseRendering::Feedback { summary, detail } => {
+            PostToolUseRendering::Feedback {
+                summary, detail, ..
+            } => {
                 self.presentation
                     .replace_with(presentation::engine_message_block(&summary, &detail));
             },
@@ -3650,7 +4443,7 @@ impl OutputEnvelope {
                     | OutputFacts::Retarget(_)
                     | OutputFacts::CoordinationIdentity(_)
                     | OutputFacts::Identity(_) => engine_result_presentation(
-                        "cargo-berth rejected an unexpected live-board presentation request.",
+                        "cargo-berth rejected an unexpected live-incursion presentation request.",
                         &self.message,
                     ),
                 };
@@ -3736,22 +4529,24 @@ impl OutputEnvelope {
                     summary,
                     &failure.rendered_reason(),
                     &failure.rendered_subject(),
+                    &failure.journal,
                 );
                 PostToolUseRendering::Feedback {
                     summary: block.summary,
                     detail:  block.detail,
+                    effect:  FeedbackEffect::stop(StopCause::HistoryUnreadable),
                 }
             },
             OutputFacts::CoordinationIdentity(rejection) => {
-                let recovery_actions = rejection.rendered_recovery_actions();
                 let block = presentation::coordination_identity_block(
                     self.coordination_identity_summary(),
                     rejection.wire_kind(),
-                    &recovery_actions,
+                    &self.message,
                 );
                 PostToolUseRendering::Feedback {
                     summary: block.summary,
                     detail:  block.detail,
+                    effect:  FeedbackEffect::Notice,
                 }
             },
             OutputFacts::FirstTouchReservationSelection(
@@ -3760,6 +4555,7 @@ impl OutputEnvelope {
                 summary: "cargo-berth could not select one active reservation for first-touch attribution."
                     .to_owned(),
                 detail:  format!("DRIFT ATTRIBUTION REQUIRED: {}", self.message),
+                effect:  FeedbackEffect::stop(StopCause::AttributionRequired),
             },
             OutputFacts::NoFacts if matches!(self.status, OutputStatus::Unconfigured) => {
                 PostToolUseRendering::NoFeedback
@@ -3782,6 +4578,7 @@ impl OutputEnvelope {
             | OutputFacts::Identity(_) => PostToolUseRendering::Feedback {
                 summary: "cargo-berth rejected an unexpected PostToolUse response.".to_owned(),
                 detail:  self.message.clone(),
+                effect:  FeedbackEffect::Notice,
             },
         }
     }
@@ -3803,10 +4600,16 @@ impl OutputEnvelope {
                     "cargo-berth released a reservation automatically.".to_owned()
                 },
                 detail:  notice,
+                effect:  FeedbackEffect::Notice,
             },
-            PostToolUseRendering::Feedback { summary, detail } => PostToolUseRendering::Feedback {
+            PostToolUseRendering::Feedback {
+                summary,
+                detail,
+                effect,
+            } => PostToolUseRendering::Feedback {
                 summary,
                 detail: format!("{detail}\n{notice}"),
+                effect,
             },
             PostToolUseRendering::FeedbackDecidedByLiveIncursionState => {
                 PostToolUseRendering::FeedbackDecidedByLiveIncursionState
@@ -3838,40 +4641,69 @@ impl OutputEnvelope {
                 PostToolUseRendering::Feedback {
                     summary: stated_block.summary,
                     detail:  stated_block.detail,
+                    effect:  FeedbackEffect::Notice,
                 }
             },
             EnvelopePresentation::NotProvided => PostToolUseRendering::Feedback {
                 summary: UNSTATED_CONDITION_SUMMARY.to_owned(),
                 detail:  self.message.clone(),
+                effect:  FeedbackEffect::Notice,
             },
         }
     }
 
-    /// Render drift-reported incursions against a board read taken after that drift response.
-    pub(crate) fn post_tool_use_rendering_with_live_board(
+    /// Render drift-reported incursions against the reservations of a later reconciliation.
+    ///
+    /// The rendering also states each other open incident of this worktree that `told_lines` does
+    /// not name: an earlier call can record an incident and then fail to state it. A later report
+    /// of that incident can add its commits, and the rendering does not state it again. The
+    /// incursions stay undecided when these reservations have no record of one of them.
+    pub(crate) fn post_tool_use_rendering_with_live_incursions(
         &self,
-        live_board: &Self,
+        reservations: &RetainedReservationSet,
+        told_lines: &BTreeSet<String>,
     ) -> PostToolUseRendering {
-        let (OutputFacts::Drift(DriftOutcome::Checked(report)), OutputFacts::Board(board)) =
-            (&self.payload.facts, &live_board.payload.facts)
-        else {
-            return unverifiable_live_incursion_rendering();
+        let OutputFacts::Drift(DriftOutcome::Checked(report)) = &self.payload.facts else {
+            return PostToolUseRendering::FeedbackDecidedByLiveIncursionState;
         };
-        let mut immediate_stop_messages = Vec::new();
-        let mut notice_messages = Vec::new();
-        append_live_path_attribution_rendering(
-            &report.path_attribution,
-            &mut immediate_stop_messages,
-            &mut notice_messages,
-        );
-        append_scope_acquisition_rendering(&report.scope_acquisition, &mut immediate_stop_messages);
+        self.with_maintenance_rendering(self.drift_effects_rendering(
+            report,
+            IncursionStatements::DecidedBy {
+                reservations,
+                told_lines,
+            },
+        ))
+    }
+
+    /// Render everything a drift response states except its incursions, when the hook cannot read
+    /// the current incidents.
+    pub(crate) fn post_tool_use_rendering_without_live_incursions(&self) -> PostToolUseRendering {
+        let OutputFacts::Drift(DriftOutcome::Checked(report)) = &self.payload.facts else {
+            return self.with_maintenance_rendering(PostToolUseRendering::NoFeedback);
+        };
+        self.with_maintenance_rendering(
+            self.drift_effects_rendering(report, IncursionStatements::LeftToNextCall),
+        )
+    }
+
+    fn drift_effects_rendering(
+        &self,
+        report: &DriftReport,
+        incursion_statements: IncursionStatements<'_>,
+    ) -> PostToolUseRendering {
+        let mut lines = FeedbackLines::default();
+        append_live_path_attribution_rendering(&report.path_attribution, &mut lines);
+        if let Some(refusal) = scope_acquisition_refusal_line(&report.scope_acquisition) {
+            lines.stop(StopCause::ScopeAcquisitionRefused, refusal);
+        }
         for result in &report.results {
-            let ReservationDriftResult::Changed {
-                reservation_id,
-                effects,
-            } = result
-            else {
-                continue;
+            let (reservation_id, effects) = match result {
+                ReservationDriftResult::Changed {
+                    reservation_id,
+                    effects,
+                } => (reservation_id, effects),
+                ReservationDriftResult::Unchanged { .. }
+                | ReservationDriftResult::PhaseStartObjectUnknown { .. } => continue,
             };
             for effect in effects.as_slice() {
                 match effect {
@@ -3880,35 +4712,50 @@ impl OutputEnvelope {
                         foreign_reservation_ids,
                         paths,
                         commits,
-                    } => match board.live_incursion_membership(*incident_id) {
-                        LiveIncursionMembership::Outstanding => {
-                            let entered_paths = paths
-                                .as_slice()
-                                .iter()
-                                .map(ToString::to_string)
-                                .collect::<Vec<_>>();
-                            let foreign_reservation_ids = foreign_reservation_ids
-                                .as_slice()
-                                .iter()
-                                .map(ToString::to_string)
-                                .collect::<Vec<_>>();
-                            immediate_stop_messages.push(
-                                presentation::outstanding_incursion_block(
-                                    &reservation_id.to_string(),
-                                    &entered_paths,
-                                    &foreign_reservation_ids,
-                                    &incident_id.to_string(),
-                                    &render_incursion_commits(commits),
-                                ),
-                            );
-                        },
-                        LiveIncursionMembership::Recorded => {},
-                        LiveIncursionMembership::Unverifiable => {
-                            return unverifiable_live_incursion_rendering();
-                        },
+                    } => {
+                        let IncursionStatements::DecidedBy {
+                            reservations,
+                            told_lines,
+                        } = incursion_statements
+                        else {
+                            continue;
+                        };
+                        let Some(incident) = reservations
+                            .incursion_incidents()
+                            .find(|incident| incident.id() == *incident_id)
+                        else {
+                            return PostToolUseRendering::FeedbackDecidedByLiveIncursionState;
+                        };
+                        if !matches!(incident.status(), IncursionIncidentStatus::Outstanding) {
+                            continue;
+                        }
+                        let entered_paths = paths
+                            .as_slice()
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>();
+                        let foreign_reservation_ids = foreign_reservation_ids
+                            .as_slice()
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>();
+                        let block = |commit_context: &str| {
+                            presentation::outstanding_incursion_block(
+                                &reservation_id.to_string(),
+                                &entered_paths,
+                                &foreign_reservation_ids,
+                                &incident_id.to_string(),
+                                commit_context,
+                            )
+                        };
+                        let line = told_line(told_lines, &block("")).map_or_else(
+                            || block(&render_incursion_commits(commits)),
+                            str::to_owned,
+                        );
+                        lines.stop(StopCause::Incursion, line);
                     },
                     DriftEffect::Widened { added_scopes } => {
-                        notice_messages.push(presentation::automatic_widening_line(
+                        lines.notice(presentation::automatic_widening_line(
                             &reservation_id.to_string(),
                             &scope_paths(added_scopes.as_slice()),
                         ));
@@ -3916,49 +4763,40 @@ impl OutputEnvelope {
                     DriftEffect::Collision {
                         foreign_reservation_ids,
                         paths,
-                    } => immediate_stop_messages.push(collision_detail(
-                        *reservation_id,
-                        foreign_reservation_ids,
-                        paths,
-                    )),
+                    } => lines.stop(
+                        StopCause::ScopeOverlap,
+                        collision_detail(*reservation_id, foreign_reservation_ids, paths),
+                    ),
                 }
             }
         }
-        let rendering = post_tool_use_feedback(
-            immediate_stop_messages,
-            notice_messages,
-            &self.payload.alerts,
-        );
-        match self.maintenance_notice {
-            MaintenanceNotice::None if self.automatic_release_notices.is_empty() => {
-                live_board.with_maintenance_rendering(rendering)
-            },
-            MaintenanceNotice::None | MaintenanceNotice::Deferred(_) => {
-                self.with_maintenance_rendering(rendering)
-            },
+        if let IncursionStatements::DecidedBy {
+            reservations,
+            told_lines,
+        } = incursion_statements
+        {
+            for block in untold_incursion_blocks(report, reservations, told_lines) {
+                lines.stop(StopCause::Incursion, block);
+            }
         }
+        let (stop_causes, messages) = lines.into_causes_and_lines();
+        post_tool_use_feedback(stop_causes, &messages, &self.payload.alerts)
     }
 
     fn post_tool_use_drift_rendering(&self, report: &DriftReport) -> PostToolUseRendering {
         if report.results.iter().any(|result| {
-            result_has_effect(result, |effect| {
-                matches!(effect, DriftEffect::Incursion { .. })
-            })
+            result.has_effect(|effect| matches!(effect, DriftEffect::Incursion { .. }))
         }) {
             return PostToolUseRendering::FeedbackDecidedByLiveIncursionState;
         }
         let observed_effect = ObservedDriftEffect::from(report.results.as_slice());
         let condition = DriftCondition::observed(&report.path_attribution, observed_effect);
         // `DriftScopeAcquisition::RefusedToSecondRun` requires the run to stop acting in this
-        // worktree whatever else was observed, so it both earns a message and makes it a stop.
+        // worktree whatever else was observed, so it always earns a message.
         // The `DriftCondition` arms below that build their own lines never quote `self.message`,
         // so they add `refusal` as its own line.
-        let mut refusal = Vec::new();
-        append_scope_acquisition_rendering(&report.scope_acquisition, &mut refusal);
-        let refused = !refusal.is_empty();
-        let immediate_stop = condition.stops()
-            || refused
-            || matches!(observed_effect, ObservedDriftEffect::Collision);
+        let refusal = scope_acquisition_refusal_line(&report.scope_acquisition);
+        let refused = refusal.is_some();
         let messages = match &condition {
             DriftCondition::FirstTouch {
                 acquisition,
@@ -3989,23 +4827,109 @@ impl OutputEnvelope {
                 vec![format!("{}{}", condition.label(), self.message)]
             },
         };
-        if immediate_stop {
-            post_tool_use_feedback(messages, Vec::new(), &self.payload.alerts)
-        } else {
-            post_tool_use_feedback(Vec::new(), messages, &self.payload.alerts)
+        post_tool_use_feedback(
+            report.stop_causes_beside_incursion_effects(),
+            &messages,
+            &self.payload.alerts,
+        )
+    }
+}
+
+/// The told line that names the incident of `block` with the same paths and holders.
+///
+/// `block` is the line without a commit context. A commit of a stated incident is no new incident,
+/// but a new path or a new holder is a new fact. The answer uses the told line again, so the hook
+/// finds nothing new in it.
+fn told_line<'told>(told_lines: &'told BTreeSet<String>, block: &str) -> Option<&'told str> {
+    let statement = block
+        .split_once(" STOP.")
+        .map_or(block, |(statement, _)| statement);
+    told_lines
+        .iter()
+        .map(String::as_str)
+        .find(|line| line.starts_with(statement))
+}
+
+/// State each open incident of the worktree of `report` that the report does not name and that the
+/// reader was not told.
+///
+/// After [`MAXIMUM_EARLIER_INCIDENTS`] lines, one more line counts the others. A later answer that
+/// states an incursion gives the next lines.
+fn untold_incursion_blocks(
+    report: &DriftReport,
+    reservations: &RetainedReservationSet,
+    told_lines: &BTreeSet<String>,
+) -> Vec<String> {
+    let mut reported = HashSet::new();
+    let mut worktrees = HashSet::new();
+    for result in &report.results {
+        let ReservationDriftResult::Changed {
+            reservation_id,
+            effects,
+        } = result
+        else {
+            continue;
+        };
+        if let Ok(reservation) = reservations.reservation(*reservation_id) {
+            worktrees.insert(reservation.actor().worktree);
         }
+        reported.extend(effects.as_slice().iter().filter_map(|effect| match effect {
+            DriftEffect::Incursion { incident_id, .. } => Some(*incident_id),
+            DriftEffect::Widened { .. } | DriftEffect::Collision { .. } => None,
+        }));
     }
+    let mut untold = reservations
+        .outstanding_incursion_incidents()
+        .filter(|incident| {
+            !reported.contains(&incident.id())
+                && reservations
+                    .reservation(incident.reservation_id())
+                    .is_ok_and(|entering| worktrees.contains(&entering.actor().worktree))
+                && {
+                    let incident_id = incident.id().to_string();
+                    !told_lines.iter().any(|line| line.contains(&incident_id))
+                }
+        });
+    let mut blocks = untold
+        .by_ref()
+        .take(MAXIMUM_EARLIER_INCIDENTS)
+        .map(earlier_incursion_block)
+        .collect::<Vec<_>>();
+    let unstated = untold.count();
+    if unstated > 0 {
+        blocks.push(format!(
+            "INCURSION: this worktree has {unstated} more open incidents from earlier checks. STOP. Run `cargo-berth board` to read them."
+        ));
+    }
+    blocks
 }
 
-fn unverifiable_live_incursion_rendering() -> PostToolUseRendering {
-    let block = presentation::unverifiable_incursion_block();
-    PostToolUseRendering::Feedback {
-        summary: block.summary,
-        detail:  block.detail,
-    }
+/// State an open incident that an earlier check recorded and the present report does not name.
+///
+/// The incident has no record of its commits, so the text differs from the line of a report.
+fn earlier_incursion_block(incident: &IncursionIncident) -> String {
+    let blocked_paths = incident.blocked_paths();
+    presentation::outstanding_incursion_block(
+        &incident.reservation_id().to_string(),
+        &blocked_paths
+            .paths()
+            .as_slice()
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        &blocked_paths
+            .holders()
+            .as_slice()
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        &incident.id().to_string(),
+        " An earlier check recorded it.",
+    )
 }
 
-/// Render the stored presentation for a drift response whose feedback a live board decides.
+/// Render the stored presentation for a drift response whose feedback the current incursions
+/// decide.
 ///
 /// A withheld acquisition gets a block of its own, ahead of everything else. It shares no
 /// heading with the widening detail because the two cannot both be true of one summary: a
@@ -4018,8 +4942,6 @@ fn drift_non_incursion_presentation(
     report: &DriftReport,
     alerts: &[Alert],
 ) -> EnvelopePresentation {
-    let mut refusal_details = Vec::new();
-    append_scope_acquisition_rendering(&report.scope_acquisition, &mut refusal_details);
     let mut widening_details = automatic_widening_lines(report);
     let lost_evidence_details = alerts
         .iter()
@@ -4027,10 +4949,10 @@ fn drift_non_incursion_presentation(
         .map(ToString::to_string)
         .collect::<Vec<_>>();
     let mut blocks = Vec::new();
-    if !refusal_details.is_empty() {
+    if let Some(refusal) = scope_acquisition_refusal_line(&report.scope_acquisition) {
         blocks.push(presentation::engine_message_block(
             SCOPE_ACQUISITION_REFUSED_SUMMARY,
-            &refusal_details.join("\n"),
+            &refusal,
         ));
     }
     match (
@@ -4140,6 +5062,7 @@ impl OutputPayload {
             facts,
             alerts: Vec::new(),
             checkpoint_ownership: Vec::new(),
+            release_state: None,
         }
     }
 
@@ -4172,7 +5095,10 @@ const fn default_answer_preface(default_answer: DefaultAnswer) -> &'static str {
     }
 }
 
-fn blocked_message(conflicts: &[ReservationConflict]) -> String {
+fn blocked_message(
+    conflicts: &[ReservationConflict],
+    approver: Option<&OverlapApprover>,
+) -> String {
     let mut message = overlap_holder_description(conflicts);
     match first_touch_disposition_description(conflicts) {
         FirstTouchHolderRecoveryDescription::NotApplicable => {},
@@ -4181,6 +5107,11 @@ fn blocked_message(conflicts: &[ReservationConflict]) -> String {
             message.push_str(&disposition);
         },
     }
+    let _ = write!(
+        message,
+        " Run `cargo-berth board --json` to inspect the holders.\n\n{}",
+        blocked_edit_answer_guidance(conflicts, approver)
+    );
     message
 }
 
@@ -4422,11 +5353,9 @@ fn drift_presentation(condition: &HookFacingCondition<'_>) -> EnvelopePresentati
             ),
         )
         .into(),
-        HookFacingCondition::InvalidInput { diagnostic } => presentation::engine_message_block(
-            DRIFT_SELECTION_SUMMARY,
-            &format!("{diagnostic} {DRIFT_SELECTION_RECOVERY}"),
-        )
-        .into(),
+        HookFacingCondition::InvalidInput { diagnostic } => {
+            presentation::engine_message_block(DRIFT_SELECTION_SUMMARY, diagnostic).into()
+        },
     }
 }
 
@@ -4702,105 +5631,6 @@ fn overlap_holder_description(conflicts: &[ReservationConflict]) -> String {
     }
 }
 
-fn release_message(release_payload: &ReleasePayload) -> String {
-    let reservation_id = release_payload.reservation_id();
-    match release_payload {
-        ReleasePayload::Outstanding { pending_paths, .. } => format!(
-            "Reservation {reservation_id} remains outstanding; pending paths: {}.",
-            pending_paths
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-        ReleasePayload::TargetUncovered { target, .. } => format!(
-            "Target {} is uncovered; reservation {reservation_id} remains outstanding.",
-            target.short_name()
-        ),
-        ReleasePayload::Checkpointed {
-            protected_tip,
-            pending_paths,
-            session_mapping_publication,
-            ..
-        } => checkpoint_release_message(
-            reservation_id,
-            protected_tip,
-            pending_paths,
-            session_mapping_publication,
-        ),
-        ReleasePayload::CheckpointedPendingPathsUnavailable {
-            protected_tip,
-            session_mapping_publication,
-            ..
-        } => message_with_session_mapping_publication(
-            format!(
-                "Reservation {reservation_id} is outstanding at protected tip {protected_tip}; pending paths unavailable."
-            ),
-            session_mapping_publication,
-        ),
-        ReleasePayload::Resnapshotted {
-            protected_tip,
-            pending_paths,
-            ..
-        } if pending_paths.is_empty() => {
-            format!("Reservation {reservation_id} now retains protected tip {protected_tip}.")
-        },
-        ReleasePayload::Resnapshotted {
-            protected_tip,
-            pending_paths,
-            ..
-        } => {
-            format!(
-                "Reservation {reservation_id} now retains protected tip {protected_tip}; pending paths: {}.",
-                pending_paths
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
-        },
-        ReleasePayload::ResnapshottedPendingPathsUnavailable { protected_tip, .. } => format!(
-            "Reservation {reservation_id} now retains protected tip {protected_tip}; pending paths unavailable."
-        ),
-        ReleasePayload::EvidenceRevalidated { evidence, .. } => match evidence {
-            IntegrationEvidenceStatus::NotIntegrated => format!(
-                "Reservation {reservation_id} remains outstanding; its protected tip is not in its integration target."
-            ),
-            IntegrationEvidenceStatus::Integrated { trunk_oid, .. } => format!(
-                "Reservation {reservation_id} has integration evidence in integration target commit {trunk_oid}."
-            ),
-            IntegrationEvidenceStatus::TrunkRewritten => format!(
-                "Reservation {reservation_id} is blocking again because its integration target no longer contains its verified evidence."
-            ),
-            IntegrationEvidenceStatus::ObjectUnknown => format!(
-                "Reservation {reservation_id} is blocking because git could not resolve its integration evidence."
-            ),
-        },
-        ReleasePayload::AlreadySettled {
-            disposition,
-            evidence,
-            ..
-        } => match evidence {
-            IntegrationEvidenceStatus::Integrated { trunk_oid, .. } => format!(
-                "Reservation {reservation_id} was already released with disposition {disposition:?}; integration target commit {trunk_oid} still carries its integration evidence. This release changed nothing."
-            ),
-            IntegrationEvidenceStatus::NotIntegrated
-            | IntegrationEvidenceStatus::TrunkRewritten
-            | IntegrationEvidenceStatus::ObjectUnknown => format!(
-                "Reservation {reservation_id} was already released with disposition {disposition:?}. This release changed nothing."
-            ),
-        },
-        ReleasePayload::Released {
-            disposition,
-            session_mapping_publication,
-            ..
-        } => message_with_session_mapping_publication(
-            format!("Reservation {reservation_id} recorded disposition {disposition:?}."),
-            session_mapping_publication,
-        ),
-    }
-}
-
 fn checkpoint_release_message(
     reservation_id: ReservationId,
     protected_tip: &ProtectedReservationTip,
@@ -4808,10 +5638,12 @@ fn checkpoint_release_message(
     session_mapping_publication: &SessionIdentityMappingPublication,
 ) -> String {
     let checkpoint = if pending_paths.is_empty() {
-        format!("Reservation {reservation_id} is outstanding at protected tip {protected_tip}.")
+        format!(
+            "Reservation {reservation_id} is outstanding at protected tip {protected_tip}. The checkpoint still needs integration. Run `cargo-berth integrate {reservation_id}`."
+        )
     } else {
         format!(
-            "Reservation {reservation_id} is outstanding at protected tip {protected_tip}; pending paths: {}.",
+            "Reservation {reservation_id} is outstanding at protected tip {protected_tip}; pending paths: {}. The checkpoint still needs integration. Run `cargo-berth integrate {reservation_id}`.",
             pending_paths
                 .iter()
                 .map(ToString::to_string)
@@ -4856,19 +5688,6 @@ fn session_mapping_publication_presentation(
         }
         | SessionIdentityMappingPublication::Unavailable { .. } => {
             presentation::degraded_session_mapping_block(message).into()
-        },
-    }
-}
-
-fn result_has_effect(
-    result: &ReservationDriftResult,
-    matches_effect: impl Fn(&DriftEffect) -> bool,
-) -> bool {
-    match result {
-        ReservationDriftResult::Unchanged { .. }
-        | ReservationDriftResult::PhaseStartObjectUnknown { .. } => false,
-        ReservationDriftResult::Changed { effects, .. } => {
-            effects.as_slice().iter().any(matches_effect)
         },
     }
 }
@@ -5007,7 +5826,7 @@ fn drift_effect_message(report: &DriftReport) -> String {
                 } => {
                     let _ = write!(
                         message,
-                        "Reservation {reservation_id} could not widen to {} because foreign reservation(s) {} acquired an edit-blocking overlap. Stop and resolve the collision.",
+                        "Reservation {reservation_id} could not widen to {} because foreign reservation(s) {} acquired an edit-blocking overlap. Stop and resolve the collision. Run `cargo-berth board --json` to identify the holders. Run `cargo-berth drift --reservation {reservation_id}` after resolution.",
                         paths
                             .as_slice()
                             .iter()
@@ -5030,25 +5849,30 @@ fn drift_effect_message(report: &DriftReport) -> String {
 
 fn append_live_path_attribution_rendering(
     attribution: &DriftPathAttributionOutcome,
-    immediate_stop_messages: &mut Vec<String>,
-    notice_messages: &mut Vec<String>,
+    lines: &mut FeedbackLines,
 ) {
     match attribution {
         DriftPathAttributionOutcome::FirstTouchReserved {
             acquisition,
             scopes,
-        } => notice_messages.push(first_touch_line(acquisition, scopes)),
+        } => lines.notice(first_touch_line(acquisition, scopes)),
         DriftPathAttributionOutcome::IncursionDetected { .. } => {
-            immediate_stop_messages.push(format!(
-                "POST-WRITE INCURSION: {}",
-                drift_path_attribution_message(attribution)
-            ));
+            lines.stop(
+                StopCause::Incursion,
+                format!(
+                    "POST-WRITE INCURSION: {}",
+                    drift_path_attribution_message(attribution)
+                ),
+            );
         },
         DriftPathAttributionOutcome::Ambiguous { .. } => {
-            immediate_stop_messages.push(format!(
-                "DRIFT ATTRIBUTION REQUIRED: {}",
-                drift_path_attribution_message(attribution)
-            ));
+            lines.stop(
+                StopCause::AttributionRequired,
+                format!(
+                    "DRIFT ATTRIBUTION REQUIRED: {}",
+                    drift_path_attribution_message(attribution)
+                ),
+            );
         },
         DriftPathAttributionOutcome::NotNeeded | DriftPathAttributionOutcome::Attributed { .. } => {
         },
@@ -5070,9 +5894,7 @@ impl From<&[ReservationDriftResult]> for ObservedDriftEffect {
     /// A collision outranks a widen, so it is the effect the prefix announces when both appear.
     fn from(results: &[ReservationDriftResult]) -> Self {
         let carries = |wanted: fn(&DriftEffect) -> bool| {
-            results
-                .iter()
-                .any(|result| result_has_effect(result, wanted))
+            results.iter().any(|result| result.has_effect(wanted))
         };
         if carries(|effect| matches!(effect, DriftEffect::Collision { .. })) {
             Self::Collision
@@ -5133,17 +5955,6 @@ impl<'report> DriftCondition<'report> {
         }
     }
 
-    /// Whether this condition stops the run that made the observation.
-    const fn stops(&self) -> bool {
-        matches!(
-            self,
-            Self::UnprotectedIncursion
-                | Self::ProtectedIncursion
-                | Self::AttributionRequired
-                | Self::Collision
-        )
-    }
-
     /// The label the engine message is stated under when no line of its own names the condition.
     const fn label(&self) -> &'static str {
         match self {
@@ -5156,27 +5967,25 @@ impl<'report> DriftCondition<'report> {
 }
 
 /// State a withheld scope acquisition as its own stop, wherever drift detail is assembled.
-fn append_scope_acquisition_rendering(
-    scope_acquisition: &DriftScopeAcquisition,
-    immediate_stop_messages: &mut Vec<String>,
-) {
+fn scope_acquisition_refusal_line(scope_acquisition: &DriftScopeAcquisition) -> Option<String> {
     match scope_acquisition {
-        DriftScopeAcquisition::Permitted => {},
+        DriftScopeAcquisition::Permitted => None,
         DriftScopeAcquisition::RefusedToSecondRun { rejection } => {
-            immediate_stop_messages.push(format!("SCOPE ACQUISITION REFUSED: {rejection}"));
+            Some(format!("SCOPE ACQUISITION REFUSED: {rejection}"))
         },
     }
 }
 
-/// Assemble `PostToolUse` feedback from the lines that stop the run, the lines that only inform
-/// it, and the protection alerts addressed to this worktree.
+/// Assemble `PostToolUse` feedback from the causes that stop the run, the lines to state, the
+/// lines of a stop first, and the protection alerts addressed to this worktree.
 ///
-/// A stop and lost integration evidence keep their fixed headings. Any other feedback gives the
-/// user the session's own lines, with each alert named by `Alert::summary` in place of its
-/// recovery line, so each reader is told each fact once.
+/// The causes come from the facts of the check, because one line can state more than one of them.
+/// An alert is no cause. A stop and lost integration evidence keep their fixed headings. Any other
+/// feedback gives the user the session's own lines, with each alert named by `Alert::summary` in
+/// place of its recovery line, so each reader is told each fact once.
 fn post_tool_use_feedback(
-    mut immediate_stop_messages: Vec<String>,
-    notice_messages: Vec<String>,
+    stop_causes: BTreeSet<StopCause>,
+    messages: &[String],
     alerts: &[Alert],
 ) -> PostToolUseRendering {
     let protection_alerts = alerts
@@ -5191,23 +6000,20 @@ fn post_tool_use_feedback(
             )
         })
         .collect::<Vec<_>>();
-    if immediate_stop_messages.is_empty()
-        && notice_messages.is_empty()
-        && protection_alerts.is_empty()
-    {
+    if messages.is_empty() && protection_alerts.is_empty() {
         return PostToolUseRendering::NoFeedback;
     }
-    let stated_lines = notice_messages
-        .iter()
-        .cloned()
-        .chain(protection_alerts.iter().map(|alert| alert.summary()))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let stops = !immediate_stop_messages.is_empty();
-    immediate_stop_messages.extend(notice_messages);
-    immediate_stop_messages.extend(protection_alerts.iter().map(ToString::to_string));
-    let detail = immediate_stop_messages.join("\n");
-    let summary = if stops {
+    let lines_with_alerts = |alert_line: fn(&Alert) -> String| {
+        messages
+            .iter()
+            .cloned()
+            .chain(protection_alerts.iter().map(|alert| alert_line(alert)))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let detail = lines_with_alerts(ToString::to_string);
+    let effect = FeedbackEffect::from(stop_causes);
+    let summary = if matches!(effect, FeedbackEffect::Stop(_)) {
         "cargo-berth detected drift that requires an immediate stop.".to_owned()
     } else if protection_alerts
         .iter()
@@ -5215,9 +6021,13 @@ fn post_tool_use_feedback(
     {
         presentation::lost_integration_evidence_block(&detail).summary
     } else {
-        stated_lines
+        lines_with_alerts(Alert::summary)
     };
-    PostToolUseRendering::Feedback { summary, detail }
+    PostToolUseRendering::Feedback {
+        summary,
+        detail,
+        effect,
+    }
 }
 
 /// State what one post-write first touch did with the changed paths.
@@ -5296,7 +6106,7 @@ fn drift_path_attribution_message(attribution: &DriftPathAttributionOutcome) -> 
             protection,
         } => {
             let incursion = format!(
-                "Post-write detection found changed paths {} inside foreign reservations {}. The write already happened; stop and resolve the incursion before making more changes.",
+                "Post-write detection found changed paths {} inside foreign reservations {}. The write already happened; stop and resolve the incursion before making more changes. Run `cargo-berth board --json` to identify the affected reservations.",
                 paths
                     .as_slice()
                     .iter()
@@ -5467,7 +6277,7 @@ fn integration_hold_message(
                         },
                 } => match ordering_target {
                     EdgeOrderingTarget::CrossTarget { predecessor, trunk } => format!(
-                        "land {} on {} before integrating this reservation",
+                        "land {} on {} before integrating this reservation. Run `cargo-berth integrate {subject}`",
                         predecessor.short_name(),
                         trunk.short_name()
                     ),
@@ -5475,12 +6285,11 @@ fn integration_hold_message(
                         format!("run cargo-berth integrate {predecessor}")
                     },
                     EdgeOrderingTarget::SharedTarget(target) => format!(
-                        "integrate reservation {predecessor} into {}",
+                        "integrate reservation {predecessor} into {}. In its worktree, run `cargo-berth integrate {predecessor}`",
                         target.short_name()
                     ),
                     EdgeOrderingTarget::Unavailable => format!(
-                        "integrate reservation {predecessor} into {}",
-                        ordering_target.branch_name()
+                        "check the missing ordering target with `cargo-berth board --reservation {predecessor} --json`"
                     ),
                 },
                 EdgeReadiness::Holding {
@@ -5496,11 +6305,14 @@ fn integration_hold_message(
                         EdgeHold::PredecessorNotOnOrderingTarget {
                             evidence: UnintegratedPredecessorEvidence::ObjectUnknown,
                         },
-                } => "repair the unresolvable git object, then rerun the integration".to_owned(),
+                } => format!(
+                    "Git cannot verify reservation {predecessor} against {}. Restore the missing Git objects. Run `cargo-berth integrate {subject}`",
+                    ordering_target.branch_name()
+                ),
                 EdgeReadiness::Holding {
                     hold: EdgeHold::AwaitingSuccessorIncorporation,
                 } => format!(
-                    "rebase this worktree onto current {} so it incorporates the predecessor",
+                    "rebase this worktree onto current {} so it incorporates the predecessor. Run `cargo-berth integrate {subject}`",
                     ordering_target.branch_name()
                 ),
                 EdgeReadiness::Cancelled | EdgeReadiness::Fulfilled => {
@@ -5692,23 +6504,36 @@ fn append_enrollment_message(message: &mut String, enrollment: &WorktreeEnrollme
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+    use std::path::Path;
     use std::path::PathBuf;
 
+    use serde_json::Error;
+    use serde_json::Value;
     use serde_json::json;
 
     use super::CommandVerb;
+    use super::IntegrationEvidenceStatus;
     use super::LEDGER_UNREADABLE_FAIL_OPEN_MESSAGE;
     use super::OutputEnvelope;
     use super::OutputStatus;
     use super::PostCommitRendering;
+    use super::PostToolUseRendering;
+    use super::ReconciledSettlement;
+    use super::ReleaseDisposition;
+    use super::RetainedReservationSet;
+    use super::SequenceRejectionKind;
+    use super::SessionIdentityMappingPublication;
     use crate::config::ConfigError;
     use crate::config::InitializationState;
+    use crate::drift::DriftOutcome;
     use crate::edge::EdgeHold;
     use crate::edge::EdgeOrderingTarget;
     use crate::edge::EdgeReadiness;
     use crate::edge::IntegrationHold;
     use crate::edge::OrderingReason;
     use crate::edge::UnintegratedPredecessorEvidence;
+    use crate::exit::BerthExit;
     use crate::ids::EdgeId;
     use crate::ids::ReservationId;
     use crate::ids::ReservationScopePath;
@@ -5724,13 +6549,425 @@ mod tests {
 
     const REPLAY_RESERVATION_ID: &str = "01991f4d-77d8-7f5f-9a1f-000000000001";
 
+    fn assert_recovery(output: &OutputEnvelope, expected: &str) -> Result<(), Error> {
+        assert_eq!(output.render_text(), expected);
+        assert_eq!(serde_json::to_value(output)?["message"], expected);
+        Ok(())
+    }
+
+    #[track_caller]
+    fn assert_release_answer(
+        output: &OutputEnvelope,
+        exit_code: BerthExit,
+        state: &str,
+    ) -> Result<(), Error> {
+        let envelope = serde_json::to_value(output)?;
+        assert_eq!(envelope["exit_code"], u8::from(exit_code), "{envelope}");
+        assert_eq!(
+            envelope["payload"]["reservation_state"], state,
+            "{envelope}"
+        );
+        assert_eq!(
+            envelope["payload"].get("cause").is_some(),
+            exit_code == BerthExit::ReservationUnjudged,
+            "{envelope}"
+        );
+        Ok(())
+    }
+
+    /// A checked drift response with `results` that states one release of each of two
+    /// reconciliations.
+    fn drift_after_two_releases(
+        results: &Value,
+    ) -> Result<(OutputEnvelope, [ReservationId; 2]), Box<dyn std::error::Error>> {
+        let report = serde_json::from_value(json!({
+            "comparison": "cheap_delta", "widening": {"status": "not_needed"},
+            "results": results, "scope_acquisition": {"status": "permitted"}
+        }))?;
+        let released = [ReservationId::new(), ReservationId::new()];
+        let mut output = OutputEnvelope::drift(DriftOutcome::Checked(Box::new(report)));
+        for reservation_id in released {
+            output = output.with_automatic_releases(&[ReconciledSettlement {
+                reservation_id,
+                disposition: ReleaseDisposition::RetiredOrphan("worktree gone".parse()?),
+            }]);
+        }
+        Ok((output, released))
+    }
+
+    fn assert_states_each_release(
+        rendering: PostToolUseRendering,
+        released: [ReservationId; 2],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let PostToolUseRendering::Feedback { detail, .. } = rendering else {
+            return Err("the hook should state the releases".into());
+        };
+        for reservation_id in released {
+            let notice = format!("Automatically released reservation {reservation_id}:");
+            assert_eq!(detail.matches(&notice).count(), 1, "{detail}");
+        }
+        Ok(())
+    }
+
     #[test]
-    fn object_unknown_ordering_refusal_names_object_repair()
+    fn live_incursions_keep_the_releases_of_both_reconciliations()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (output, released) = drift_after_two_releases(&json!([]))?;
+
+        assert_states_each_release(
+            output.post_tool_use_rendering_with_live_incursions(
+                &RetainedReservationSet::default(),
+                &BTreeSet::new(),
+            ),
+            released,
+        )
+    }
+
+    /// The hook then states only what drift recorded, and no later call finds the releases again.
+    #[test]
+    fn an_absent_incident_keeps_the_releases_of_both_reconciliations()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (output, released) = drift_after_two_releases(&json!([{
+            "status": "changed",
+            "reservation_id": ReservationId::new(),
+            "effects": [{
+                "kind": "incursion",
+                "incident_id": REPLAY_RESERVATION_ID,
+                "foreign_reservation_ids": [ReservationId::new()],
+                "paths": ["path-0.rs"],
+                "commits": []
+            }]
+        }]))?;
+
+        assert!(matches!(
+            output.post_tool_use_rendering_with_live_incursions(
+                &RetainedReservationSet::default(),
+                &BTreeSet::new(),
+            ),
+            PostToolUseRendering::FeedbackDecidedByLiveIncursionState
+        ));
+        assert_states_each_release(
+            output.post_tool_use_rendering_without_live_incursions(),
+            released,
+        )
+    }
+
+    #[test]
+    fn refusal_recovery_pending_paths() -> Result<(), Box<dyn std::error::Error>> {
+        let id = ReservationId::new();
+        let output = OutputEnvelope::release_outstanding(
+            id,
+            vec!["src/lib.rs".parse()?],
+            super::CoordinationRunMarkerRetirement::Removed,
+        );
+        assert_release_answer(&output, BerthExit::ReservationOpen, "open")?;
+        assert_recovery(
+            &output,
+            &format!(
+                "Reservation {id} remains outstanding; pending paths: src/lib.rs. Integrate the pending changes. Run `cargo-berth release {id}`."
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn refusal_recovery_uncovered_target() -> Result<(), Box<dyn std::error::Error>> {
+        let id = ReservationId::new();
+        let output = OutputEnvelope::release_target_uncovered(
+            id,
+            IntegrationTarget::from_branch_argument("main")?,
+        );
+        assert_release_answer(&output, BerthExit::ReservationUnjudged, "open")?;
+        assert_eq!(
+            serde_json::to_value(&output)?["payload"]["cause"],
+            serde_json::json!({"kind": "target_uncovered", "target": "refs/heads/main"})
+        );
+        assert_recovery(
+            &output,
+            &format!(
+                "Target main is uncovered; reservation {id} remains outstanding. Register a worktree for the target. Run `cargo-berth release {id}`."
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn refusal_recovery_board() -> Result<(), Error> {
+        let id = ReservationId::new();
+        let output = OutputEnvelope::reservation_lifecycle_query_rejected(
+            super::ReservationLifecycleQueryRejection::UnknownReservation { reservation_id: id },
+        );
+        assert_recovery(
+            &output,
+            &format!(
+                "Reservation {id} does not exist. Run `cargo-berth board --json` to list reservations."
+            ),
+        )
+    }
+
+    #[test]
+    fn refusal_recovery_replay() -> Result<(), Error> {
+        let id = ReservationId::new();
+        let output = OutputEnvelope::replay_failure(
+            CommandVerb::Board,
+            Path::new("/repo/journal"),
+            &ReservationReplayError::UnknownReservation(id),
+        );
+        assert_recovery(
+            &output,
+            &format!(
+                "reservation replay failed for /repo/journal: journal operation names unknown reservation {id}. Review the journal. If the retained order is invalid and you can discard it, run `cargo-berth init --reinitialize-after-review --json`."
+            ),
+        )
+    }
+
+    #[test]
+    fn refusal_recovery_contention() -> Result<(), Error> {
+        let output = OutputEnvelope::transaction_error(
+            CommandVerb::Claim,
+            &super::LedgerTransactionError::LockContention("/repo/lock".into()),
+        );
+        let error = super::LedgerTransactionError::LockContention("/repo/lock".into());
+        assert_recovery(
+            &output,
+            &format!(
+                "{error} After the lock clears, run `cargo-berth board --json` to check the ledger."
+            ),
+        )
+    }
+
+    #[test]
+    fn refusal_recovery_arguments() -> Result<(), Error> {
+        for verb in [
+            CommandVerb::Check,
+            CommandVerb::Claim,
+            CommandVerb::Release,
+            CommandVerb::Sequence,
+            CommandVerb::Integrate,
+            CommandVerb::Resolve,
+        ] {
+            let output = OutputEnvelope::invalid_input(verb, "Invalid argument.");
+            assert_recovery(
+                &output,
+                &format!(
+                    "Invalid argument. Run `cargo-berth {} --help` to check the arguments.",
+                    verb.as_str()
+                ),
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn refusal_recovery_selection() -> Result<(), Error> {
+        for verb in [
+            CommandVerb::Board,
+            CommandVerb::Drift,
+            CommandVerb::Renew,
+            CommandVerb::Retarget,
+        ] {
+            let output = OutputEnvelope::invalid_input(verb, "Unknown reservation.");
+            assert_recovery(
+                &output,
+                "Unknown reservation. Run `cargo-berth board --json` to list reservations.",
+            )?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn refusal_recovery_claim() -> Result<(), Error> {
+        let id = ReservationId::new();
+        assert_recovery(
+            &OutputEnvelope::claim_scopes_already_held(id),
+            &format!(
+                "Reservation {id} already holds every requested scope. No scope was added. Run `cargo-berth board --reservation {id} --json` to check its scopes."
+            ),
+        )
+    }
+
+    #[test]
+    fn refusal_recovery_checkpoint() -> Result<(), Box<dyn std::error::Error>> {
+        let id = ReservationId::new();
+        let tip = "a".repeat(40);
+        let output = OutputEnvelope::release_checkpointed(
+            Vec::new(),
+            id,
+            tip.parse()?,
+            "b".repeat(40).parse()?,
+            super::CoordinationRunMarkerRetirement::Removed,
+            SessionIdentityMappingPublication::Published,
+        );
+        assert_release_answer(&output, BerthExit::ReservationOpen, "open")?;
+        assert_recovery(
+            &output,
+            &format!(
+                "Reservation {id} is outstanding at protected tip {tip}. The checkpoint still needs integration. Run `cargo-berth integrate {id}`."
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn refusal_recovery_unknown_evidence() -> Result<(), Box<dyn std::error::Error>> {
+        let id = ReservationId::new();
+        let tip = "a".repeat(40);
+        let target = IntegrationTarget::from_branch_argument("main")?;
+        let output = OutputEnvelope::release_already_settled(
+            id,
+            ReleaseDisposition::Integrated,
+            IntegrationEvidenceStatus::ObjectUnknown,
+            &target,
+            &tip.parse()?,
+            &super::ReleaseDiagnostic::GitFailure(
+                "Git could not compare the scoped patches".to_owned(),
+            ),
+        );
+        assert_release_answer(&output, BerthExit::Clear, "already_ended")?;
+        assert_recovery(
+            &output,
+            &format!(
+                "Reservation {id} was already released. Git could not compare the scoped patches. No Git object is known to be missing. Run `cargo-berth release {id}` again."
+            ),
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn settled_release_reports_lost_evidence_after_trunk_rewrite()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert_lost_evidence(
+            IntegrationEvidenceStatus::TrunkRewritten,
+            OutputStatus::TrunkRewritten,
+        )
+    }
+
+    #[test]
+    fn settled_release_reports_lost_evidence_when_not_integrated()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert_lost_evidence(
+            IntegrationEvidenceStatus::NotIntegrated,
+            OutputStatus::Outstanding,
+        )
+    }
+
+    fn assert_lost_evidence(
+        evidence: IntegrationEvidenceStatus,
+        status: OutputStatus,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let commit = "b".repeat(40);
+        let target = IntegrationTarget::from_branch_argument("init/catalyst")?;
+        let settled = OutputEnvelope::release_already_settled(
+            ReservationId::new(),
+            ReleaseDisposition::Integrated,
+            evidence,
+            &target,
+            &commit.parse()?,
+            &super::ReleaseDiagnostic::Conclusive,
+        );
+        assert_eq!(settled.status, status);
+        assert_release_answer(&settled, BerthExit::BlockedByOrdering, "already_ended")?;
+        assert!(settled.message.contains("Integration evidence is now lost"));
+        assert!(
+            !settled
+                .message
+                .contains("The work reached its integration target")
+        );
+        assert!(settled.message.contains("refs/heads/init/catalyst"));
+        assert!(settled.message.contains(&commit));
+        assert!(settled.message.contains("Restore the commit"));
+        Ok(())
+    }
+
+    #[test]
+    fn release_messages_describe_the_outcome() -> Result<(), Box<dyn std::error::Error>> {
+        let id = ReservationId::new();
+        let oid = "a".repeat(40);
+        let evidence = IntegrationEvidenceStatus::Integrated {
+            trunk_oid: oid.parse()?,
+            proof:     crate::reservation::IntegrationProof::default(),
+            witness:   crate::reservation::IntegrationWitness::default(),
+        };
+        let target = IntegrationTarget::from_branch_argument("main")?;
+        let commit = oid.parse()?;
+        let settled = OutputEnvelope::release_already_settled(
+            id,
+            ReleaseDisposition::Integrated,
+            evidence,
+            &target,
+            &commit,
+            &super::ReleaseDiagnostic::Conclusive,
+        );
+        assert_release_answer(&settled, BerthExit::Clear, "already_ended")?;
+        assert_eq!(
+            settled.message,
+            format!(
+                "Reservation {id} was already released. The work reached its integration target. Integration target commit {oid} still carries its integration evidence. This release changed nothing."
+            )
+        );
+        let settled = OutputEnvelope::release_already_settled(
+            id,
+            ReleaseDisposition::KeptOnBranch("later".parse()?),
+            IntegrationEvidenceStatus::NotIntegrated,
+            &target,
+            &commit,
+            &super::ReleaseDiagnostic::Conclusive,
+        );
+        assert_eq!(
+            settled.message,
+            format!(
+                "Reservation {id} was already released. The work remains on its branch: later. This release changed nothing. Run `cargo-berth board --reservation {id} --json` to inspect the disposition."
+            )
+        );
+        let unchanged = serde_json::from_value(serde_json::json!({"target_commit":oid}))?;
+        for (disposition, outcome) in [
+            (
+                ReleaseDisposition::Integrated,
+                "The work reached its integration target".to_owned(),
+            ),
+            (
+                ReleaseDisposition::RewrittenIntegration(oid.parse()?),
+                format!("Commit {oid} contains the rewritten work"),
+            ),
+            (
+                ReleaseDisposition::UnchangedScopes(unchanged),
+                format!("The reserved paths match target commit {oid}"),
+            ),
+            (
+                ReleaseDisposition::Abandoned("obsolete".parse()?),
+                "The owner abandoned the work: obsolete".to_owned(),
+            ),
+            (
+                ReleaseDisposition::RetiredOrphan("gone".parse()?),
+                "cargo-berth retired the orphaned reservation: gone".to_owned(),
+            ),
+        ] {
+            let expected = format!("Reservation {id} released. {outcome}.");
+            let released = OutputEnvelope::released(
+                id,
+                disposition.clone(),
+                super::CoordinationRunMarkerRetirement::Removed,
+                SessionIdentityMappingPublication::Published,
+            );
+            assert_eq!(released.message, expected);
+            let resolved = OutputEnvelope::resolved(super::ResolvePayload::Released {
+                reservation_id: id,
+                disposition,
+                session_mapping_publication: SessionIdentityMappingPublication::Published,
+            });
+            assert_eq!(resolved.message, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn refusal_recovery_object_unknown_ordering_refusal_names_object_repair()
     -> Result<(), Box<dyn std::error::Error>> {
         let predecessor = ReservationId::new();
         let successor = ReservationId::new();
+        let edge_id = EdgeId::new();
         let hold = IntegrationHold::OrderingEdge {
-            edge_id: EdgeId::new(),
+            edge_id,
             predecessor,
             successor,
             ordering_target: EdgeOrderingTarget::SharedTarget(
@@ -5752,8 +6989,11 @@ mod tests {
             &hold,
             super::IntegrationPathListing::Listed,
         );
-        assert!(
-            rendered.contains("repair the unresolvable git object, then rerun the integration")
+        assert_eq!(
+            rendered,
+            format!(
+                "Ordering edge {edge_id} waits on reservation {predecessor}; covered paths: file:src/shared.rs; recorded reason: predecessor first; recovery: Git cannot verify reservation {predecessor} against integration. Restore the missing Git objects. Run `cargo-berth integrate {successor}`."
+            )
         );
         assert!(!rendered.contains(&format!("integrate {predecessor}")));
         Ok(())
@@ -5809,7 +7049,11 @@ mod tests {
                 "integration_proof_subject_mismatch",
             ),
         ] {
-            let envelope = OutputEnvelope::replay_failure(CommandVerb::Release, &error);
+            let envelope = OutputEnvelope::replay_failure(
+                CommandVerb::Release,
+                super::Path::new("/ledger/journal.ndjson"),
+                &error,
+            );
             let serialized = serde_json::to_value(envelope)?;
             assert_eq!(
                 serialized["payload"]["data"],
@@ -5870,8 +7114,43 @@ mod tests {
     }
 
     #[test]
-    fn failed_init_has_no_initialization_facts() {
-        let output_envelope = OutputEnvelope::ledger_unreadable(CommandVerb::Init, "bad journal");
+    fn refusal_recovery_current_directory_failure_names_the_command_and_operation() {
+        let error = LedgerError::current_directory(std::io::Error::other("directory removed"));
+        for (verb, command) in [
+            (CommandVerb::Board, "board"),
+            (CommandVerb::Check, "check"),
+            (CommandVerb::Claim, "claim"),
+            (CommandVerb::Drift, "drift"),
+            (CommandVerb::Identity, "identity"),
+            (CommandVerb::Init, "init"),
+            (CommandVerb::Integrate, "integrate"),
+            (CommandVerb::Release, "release"),
+            (CommandVerb::Renew, "renew"),
+            (CommandVerb::Resolve, "resolve"),
+            (CommandVerb::Retarget, "retarget"),
+            (CommandVerb::Sequence, "sequence"),
+        ] {
+            assert_eq!(
+                OutputEnvelope::ledger_unreadable(verb, &error).message,
+                format!(
+                    "cargo-berth {command} failed. Cannot resolve the current directory: directory removed. Enter an accessible worktree. Run `git status`."
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn refusal_recovery_failed_init_has_no_initialization_facts() {
+        let error = LedgerError::io(
+            "read the journal",
+            std::path::Path::new("/repo/.git/cargo-berth/journal.ndjson"),
+            std::io::Error::other("permission denied"),
+        );
+        let output_envelope = OutputEnvelope::ledger_unreadable(CommandVerb::Init, &error);
+        assert_eq!(
+            output_envelope.message,
+            "cargo-berth init failed. Cannot read the journal at /repo/.git/cargo-berth/journal.ndjson: permission denied. Restore access to the ledger. Run `cargo-berth init`."
+        );
 
         assert_eq!(output_envelope.payload.facts, super::OutputFacts::NoFacts);
         assert!(
@@ -5929,7 +7208,9 @@ mod tests {
 
         assert_eq!(unreadable.status, OutputStatus::LedgerUnreadable);
         assert_eq!(unreadable.presentation, EnvelopePresentation::NotProvided);
-        assert!(unreadable.message.ends_with(&malformed.to_string()));
+        assert!(unreadable.message.ends_with(
+            "Correct the branch or configuration in berth.toml. Run `cargo-berth board --json`."
+        ));
         assert!(
             unreadable
                 .message
@@ -5955,9 +7236,67 @@ mod tests {
     }
 
     #[test]
+    fn refusal_recovery_limits_and_ordering_rejections_name_the_subject() {
+        let first = ReservationId::new();
+        let then = ReservationId::new();
+        assert_eq!(
+            OutputEnvelope::sequence_rejected(first, first, SequenceRejectionKind::SameEndpoint)
+                .message,
+            format!(
+                "Cannot order reservation {first} before itself. An ordering edge requires two different reservations. Run `cargo-berth board --json` to inspect the reservations and their order."
+            )
+        );
+        assert_eq!(
+            OutputEnvelope::sequence_rejected(first, then, SequenceRejectionKind::Duplicate)
+                .message,
+            format!(
+                "Ordering edge {first} before {then} already exists. Run `cargo-berth board --json` to inspect the reservations and their order."
+            )
+        );
+        assert_eq!(
+            OutputEnvelope::sequence_rejected(
+                first,
+                then,
+                SequenceRejectionKind::AmbiguousDeferral
+            )
+            .message,
+            format!(
+                "Reservations {first} and {then} recorded deferrals in both directions. Run `cargo-berth board --json` to inspect the reservations and their order."
+            )
+        );
+        assert_eq!(
+            OutputEnvelope::sequence_rejected(
+                first,
+                then,
+                SequenceRejectionKind::OrderingEdgeLimitReached { maximum: 2 }
+            )
+            .message,
+            format!(
+                "Cannot order {first} before {then}. The configured limit is 2 ordering edges. Run `cargo-berth board --json` to inspect the reservations and their order."
+            )
+        );
+        let directory = Path::new("/repo");
+        assert_eq!(
+            OutputEnvelope::reservation_limit_reached(2, directory).message,
+            "Cannot claim at /repo. The repository has reached its limit of 2 live reservations. Run `cargo-berth board --json` to inspect the reservations and their order."
+        );
+        assert_eq!(
+            OutputEnvelope::check_reservation_limit_reached(2, Path::new("/ledger/journal"))
+                .message,
+            "Cannot reserve paths during check. The journal at /ledger/journal has reached the limit of 2 live reservations. Run `cargo-berth board --json` to inspect the reservations and their order."
+        );
+        assert_eq!(
+            OutputEnvelope::claim_ordering_edge_limit_reached(2, directory).message,
+            "Cannot record the claim answer at /repo. Its edges would exceed the limit of 2 ordering edges. Run `cargo-berth board --json` to inspect the reservations and their order."
+        );
+    }
+
+    #[test]
     fn terminal_view_failure_has_its_own_status_and_exit_code() {
-        let output_envelope =
-            OutputEnvelope::terminal_view_failed_after_board_opened("terminal disconnected");
+        let output_envelope = OutputEnvelope::terminal_view_failed_after_board_opened(
+            Path::new("/repo"),
+            "terminal disconnected",
+        );
 
         assert_eq!(output_envelope.status, OutputStatus::TerminalViewFailed);
         assert_eq!(
@@ -5965,7 +7304,13 @@ mod tests {
             crate::exit::BerthExit::TerminalViewFailed
         );
         assert_eq!(output_envelope.payload.facts, super::OutputFacts::NoFacts);
-        assert!(output_envelope.message.contains("terminal disconnected"));
-        assert!(output_envelope.message.contains("cargo-berth board --json"));
+        assert_eq!(
+            OutputEnvelope::terminal_opening_notice(Path::new("/repo"), "offline"),
+            "\nCannot open the terminal board at /repo: offline. Run `cargo-berth board --json` instead."
+        );
+        assert_eq!(
+            output_envelope.message,
+            "The terminal board at /repo failed after it opened: terminal disconnected. Run `cargo-berth board --json` instead."
+        );
     }
 }

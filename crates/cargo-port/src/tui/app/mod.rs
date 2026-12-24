@@ -53,7 +53,6 @@ mod finder_state;
 mod hovered_pane_row;
 mod lint_registration;
 mod manifest_metadata;
-mod navigation;
 mod pending_clean;
 mod phase_state;
 mod poll_background_stats;
@@ -132,8 +131,8 @@ use tui_pane::Framework;
 use tui_pane::FrameworkFocusId;
 use tui_pane::FrameworkOverlayId;
 use tui_pane::GlobalAction;
-use tui_pane::KeyBind;
 use tui_pane::Keymap as FrameworkKeymap;
+use tui_pane::NavigationChord;
 use tui_pane::PERF_LOG_TARGET;
 use tui_pane::PaneFocusState;
 use tui_pane::SystemClipboard;
@@ -172,8 +171,11 @@ use super::app_render_state::FinderSplit;
 use super::app_render_state::RenderBorrows;
 use super::app_render_state::RenderRegistry;
 use super::background::Background;
+use super::columns;
+use super::columns::COL_DISK;
 #[cfg(test)]
 use super::columns::LintCell;
+use super::columns::LintColumnStatus;
 #[cfg(test)]
 use super::columns::StyledSegment;
 use super::constants::STARTUP_PHASE_CRATES_IO;
@@ -193,6 +195,8 @@ use super::overlays::Overlays;
 use super::panes;
 use super::panes::BottomRow;
 use super::panes::DescriptionState;
+use super::panes::DetailCacheKey;
+use super::panes::DetailCacheState;
 use super::panes::DetailPaneData;
 use super::panes::EmptyDescriptionBehavior;
 use super::panes::OutputCopyAvailability;
@@ -213,10 +217,11 @@ use super::project_list::ProjectPathLookup::UnknownPath;
 #[cfg(test)]
 use super::project_list::ReplacementExpansion;
 use super::project_list::VisibleRow;
+use super::project_list_state::FitWidthsCacheKey;
 use super::project_list_state::ProjectList;
+use super::render;
 use super::render_context::PaneRenderCtx;
 use super::render_context::RenderProjectSelection;
-use super::sccache::SccacheStatusLine;
 use super::settings;
 use super::settings::SettingOption;
 use super::settings::SettingsRenderPreparation;
@@ -257,14 +262,15 @@ use crate::http::ServiceKind;
 use crate::lint;
 use crate::lint::CacheUsage;
 use crate::lint::CachedLintStatus;
+use crate::lint::LintPause;
 use crate::lint::LintRunOrigin;
 use crate::lint::LintRuns;
 use crate::lint::LintStatus;
 use crate::lint::LintStatusKind;
 use crate::lint::PersistedLintPause;
+use crate::lint::ProjectPause;
 use crate::project;
 use crate::project::AbsolutePath;
-use crate::project::DiskMeasurement;
 #[cfg(test)]
 use crate::project::GitStatus;
 use crate::project::LanguageStats;
@@ -281,6 +287,7 @@ use crate::scan::BackgroundMsg;
 use crate::scan::DirSizes;
 use crate::scan::MetadataDispatchContext;
 use crate::scan::ProjectStorage;
+use crate::tui;
 
 /// Ordered events for one Cargo Port-owned run.
 ///
@@ -393,10 +400,6 @@ pub(super) struct App {
     pub(super) overlays:             Overlays,
     /// The only owner of a [`ConfirmAction`] and its [`ConfirmationReadiness`].
     confirmation_modal_state:        ConfirmationModalState,
-    /// sccache segment on the right of the status line. Owns the last
-    /// `sccache --show-stats` summary and the poll cycle that refreshes it;
-    /// the segment is absent until sccache reports both fields.
-    pub(super) sccache_status_line:  SccacheStatusLine,
     pub(super) animation_started:    Instant,
     /// Time the project-volume capacity was last requested. This refreshes on
     /// disk-watch updates and at a low fixed cadence for external disk use.
@@ -423,7 +426,7 @@ pub(super) struct App {
     /// `keymap` field; the legacy path remains authoritative for broad
     /// key dispatch.
     pub(super) framework_keymap:     Rc<FrameworkKeymap<Self>>,
-    pub(super) pending_nav_chord:    Vec<KeyBind>,
+    pub(super) pending_nav_chord:    NavigationChord,
     /// The stored row presentation. A frame batch compares its rows with it,
     /// and the fit check closes the batch with its own build.
     row_presentation:                RowPresentationState,
@@ -488,6 +491,121 @@ impl ProjectListPresentation {
 }
 
 impl App {
+    pub(in crate::tui) fn ensure_visible_rows_cached(&mut self) {
+        let include_non_rust = bool::from(self.config.include_non_rust());
+        self.project_list.recompute_visibility(include_non_rust);
+    }
+
+    /// Return the cached visible rows. Must call `ensure_visible_rows_cached()` first.
+    pub(in crate::tui) fn visible_rows(&self) -> &[VisibleRow] { self.project_list.visible_rows() }
+
+    /// Build the row presentation once for the frame. It closes the frame
+    /// batch, keys the fit widths, and stays stored for the next batch.
+    pub(in crate::tui) fn ensure_fit_widths_cached(&mut self) {
+        let presentation = self.project_row_presentation();
+        self.close_row_batch(&presentation);
+        self.refresh_fit_widths(&presentation);
+        self.row_presentation = RowPresentationState::Built(presentation);
+    }
+
+    fn refresh_fit_widths(&mut self, presentation: &ProjectListPresentation) {
+        let desired = FitWidthsCacheKey {
+            presentation:     presentation.width_inputs(),
+            summary_bytes:    self.project_list.visible_disk_total(),
+            visible_rows:     self.visible_rows().to_vec(),
+            include_non_rust: bool::from(self.config.include_non_rust()),
+            lint_enabled:     self.config.lint_enabled().into(),
+            storage:          self.project_list.project_storage(),
+        };
+        if self.project_list.fit_widths_state.is_current(&desired) {
+            return;
+        }
+        let root_labels = self
+            .project_list
+            .resolved_root_labels(bool::from(self.config.include_non_rust()));
+        let widths = panes::compute_project_list_widths(
+            &self.project_list,
+            &self.scan.manifest_metadata,
+            &root_labels,
+            LintColumnStatus::from(self.config.current().lint.enabled),
+            0,
+        );
+        let mut widths = widths;
+        widths.set_shown_name_width(presentation.shown_name_width(self.visible_rows()));
+        let total = self
+            .project_list
+            .visible_disk_total()
+            .total()
+            .map_or_else(|| "…".to_string(), render::format_bytes);
+        widths.observe(COL_DISK, columns::display_width(&total));
+        if let ProjectStorage::Available(bytes) = self.project_list.project_storage() {
+            widths.observe(
+                COL_DISK,
+                columns::display_width(&render::format_bytes(bytes)),
+            );
+        }
+        self.project_list.set_fit_widths(desired, widths);
+    }
+
+    pub(in crate::tui) fn ensure_disk_cache(&mut self) {
+        let desired = self.project_list.disk_cache_key();
+        if self.project_list.disk_cache_state.is_current(&desired) {
+            return;
+        }
+        let sorted = panes::compute_disk_cache(&desired);
+        self.project_list.set_disk_cache(desired, sorted);
+    }
+
+    /// Ensure per-pane data on `PaneManager` is up to date for the selected
+    /// project. Short-circuits when neither the selected row nor the app's
+    /// data generation has changed since the last build — both are the only
+    /// inputs to `build_selected_pane_data`, so a matching stamp means the
+    /// stored detail is still correct.
+    pub(in crate::tui) fn ensure_detail_cached(&mut self) {
+        let desired = match self.project_list.selected_row() {
+            Some(row) => DetailCacheState::Current(DetailCacheKey {
+                visible_row: row,
+                generation:  self.scan.generation(),
+            }),
+            None => DetailCacheState::Cleared,
+        };
+        if self.panes.pane_data.detail_is_current(desired) {
+            return;
+        }
+        let started = std::time::Instant::now();
+        let pane_started = std::time::Instant::now();
+        let pane = match desired {
+            DetailCacheState::Current(key) => self.build_selected_pane_data(key.visible_row),
+            DetailCacheState::Cleared => SelectedPaneData::Unavailable,
+        };
+        let pane_ms = tui_pane::perf_log_ms(pane_started.elapsed().as_millis());
+        if let (DetailCacheState::Current(key), SelectedPaneData::Available(data)) = (desired, pane)
+        {
+            let ci_started = std::time::Instant::now();
+            let ci = tui::panes::build_ci_data(self);
+            let ci_ms = tui_pane::perf_log_ms(ci_started.elapsed().as_millis());
+            let lints_started = std::time::Instant::now();
+            let lints = tui::panes::build_lints_data(self);
+            let lints_ms = tui_pane::perf_log_ms(lints_started.elapsed().as_millis());
+            self.ci.set_content(ci);
+            self.lint.set_content(lints);
+            self.panes
+                .set_detail_data(key, data.package, data.git, data.targets);
+            tracing::trace!(
+                target: PERF_LOG_TARGET,
+                total_ms = tui_pane::perf_log_ms(started.elapsed().as_millis()),
+                pane_ms,
+                ci_ms,
+                lints_ms,
+                "detail_build_breakdown"
+            );
+        } else {
+            self.ci.clear_content();
+            self.lint.clear_content();
+            self.panes.clear_detail_data(desired);
+        }
+    }
+
     /// Reuse the row renderer for change detection so diagnostic markers, Git
     /// state and width inputs have one presentation owner. Freeze animation time.
     fn project_row_presentation(&self) -> ProjectListPresentation {
@@ -1002,10 +1120,10 @@ impl App {
         let Some(project_root) = self.selected_lint_owner_path() else {
             return;
         };
-        if runtime.is_globally_paused() {
+        if runtime.global_pause() == LintPause::Paused {
             return;
         }
-        if runtime.is_project_paused(&project_root) {
+        if runtime.project_pause(&project_root) == ProjectPause::Paused {
             self.resume_project_lints(&project_root);
         } else {
             self.open_confirmation(
@@ -1022,7 +1140,7 @@ impl App {
         let Some(runtime) = self.lint.runtime().cloned() else {
             return;
         };
-        if runtime.is_globally_paused() {
+        if runtime.global_pause() == LintPause::Paused {
             self.resume_all_lints();
         } else {
             self.open_confirmation(ConfirmAction::PauseAllLints, ConfirmationReadiness::Ready);
@@ -1069,7 +1187,9 @@ impl App {
         let Some(runtime) = self.lint.runtime() else {
             return;
         };
-        if runtime.is_globally_paused() || runtime.is_project_paused(project_root) {
+        if runtime.global_pause() == LintPause::Paused
+            || runtime.project_pause(project_root) == ProjectPause::Paused
+        {
             return;
         }
         runtime.pause_project(project_root.to_owned());
@@ -1108,7 +1228,9 @@ impl App {
         let Some(runtime) = self.lint.runtime() else {
             return;
         };
-        if runtime.is_globally_paused() || !runtime.is_project_paused(project_root) {
+        if runtime.global_pause() == LintPause::Paused
+            || runtime.project_pause(project_root) == ProjectPause::Active
+        {
             return;
         }
         runtime.resume_project(project_root.to_owned());
@@ -2006,11 +2128,11 @@ impl App {
     fn apply_disk_usage_breakdown(&mut self, path: &Path, sizes: DirSizes) {
         self.apply_disk_usage(path, sizes.total);
         if let Found(project) = self.project_list.at_path_mut(path) {
-            project.disk = DiskMeasurement::Measured {
-                total:  sizes.total,
-                target: sizes.in_project_target,
-                other:  sizes.in_project_non_target,
-            };
+            project.disk.update_breakdown(
+                sizes.total,
+                sizes.in_project_target,
+                sizes.in_project_non_target,
+            );
         }
     }
     fn apply_disk_usage(&mut self, path: &Path, bytes: u64) {
@@ -2019,11 +2141,7 @@ impl App {
         let mut lint_runtime_changed = false;
         match self.project_list.at_path_mut(path) {
             Found(project) => {
-                if !matches!(project.disk, DiskMeasurement::Measured { .. })
-                    || (bytes == 0 && !path.exists())
-                {
-                    project.disk = DiskMeasurement::TotalOnly(bytes);
-                }
+                project.disk.update_total(path, bytes);
                 // Periodic probes also include dismissed roots. Their result must
                 // not undo the user's explicit dismissal of a deleted project.
                 if project.visibility == Dismissed {
@@ -5501,25 +5619,6 @@ mod tests {
             ));
         }
 
-        #[test]
-        fn esc_with_sccache_open_closes_sccache_and_keeps_run_going() {
-            let project = super::make_project(Some("demo"), "~/demo");
-            let mut app = make_app_with_keymap_toml(&[project], "");
-            app.inflight
-                .set_example_output(vec!["line one".to_string()]);
-            app.inflight.set_example_running(Some("demo".to_string()));
-            app.overlays.open_sccache();
-
-            press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
-
-            assert!(!app.overlays.is_sccache_open(), "Esc should close sccache");
-            assert!(app.inflight.example_running().is_some());
-            assert!(!matches!(
-                app.inflight.owned_run_termination(),
-                crate::tui::state::OwnedRunTermination::RequestPending { .. }
-            ));
-        }
-
         // ── Keymap UI backed by framework keymap ──────────────────────────
 
         #[test]
@@ -5616,6 +5715,65 @@ mod tests {
             );
             assert!(saved.contains("[overlay]"));
             assert!(saved.contains("start_edit = \"f2\""));
+        }
+
+        fn keymap_warning_text(app: &App) -> Vec<String> {
+            app.framework
+                .toasts
+                .active_now()
+                .into_iter()
+                .filter(|toast| toast.title() == "Keymap warnings")
+                .map(|toast| toast.body().to_owned())
+                .collect()
+        }
+
+        fn assert_old_keymap(entry: &str, expected: &str) {
+            let clean = include_str!("../../../tests/assets/default-keymap.toml");
+            let old = clean
+                .replace("[navigation]", &format!("{entry}\n[navigation]"))
+                .replace(
+                    "[output]\ncancel     = \"escape\"",
+                    "[output]\ncancel = \"z\"",
+                );
+            let assert_binding = |app: &App| {
+                assert_eq!(
+                    app.framework_keymap
+                        .key_for_toml_key(AppPaneId::Output, OutputAction::Cancel.toml_key()),
+                    Some(tui_pane::KeySequence::from(KeyBind::from('z'))),
+                );
+            };
+            let mut app = make_app_with_keymap_toml(&[], clean);
+            fs::write(app.keymap_path(), &old).expect("write old keymap");
+            app.maybe_reload_keymap_from_disk();
+            assert_binding(&app);
+            assert_eq!(keymap_warning_text(&app), [expected], "live reload");
+
+            fs::write(app.keymap_path(), clean).expect("restore clean keymap");
+            app.maybe_reload_keymap_from_disk();
+            let after_exit = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            app.framework.toasts.prune(after_exit);
+            assert_eq!(keymap_warning_text(&app), Vec::<String>::new());
+            drop(app);
+
+            let app = make_app_with_keymap_toml(&[], &old);
+            assert_binding(&app);
+            assert_eq!(keymap_warning_text(&app), [expected], "startup");
+        }
+
+        #[test]
+        fn old_keymap_action_warns_at_startup_and_reload() {
+            assert_old_keymap(
+                "sccache_stats = \"S\"",
+                "unknown action 'sccache_stats' in [global] (ignored)",
+            );
+        }
+
+        #[test]
+        fn old_keymap_scope_warns_at_startup_and_reload() {
+            assert_old_keymap(
+                "[sccache]\ncancel = \"escape\"",
+                "unknown scope [sccache] (ignored)",
+            );
         }
 
         #[test]
@@ -9494,12 +9652,10 @@ mod tests {
 
         #[test]
         fn clean_confirm_popup_shows_resolved_out_of_tree_target_dir() {
-            let tmp = tempfile::tempdir().expect("create test tempdir");
-            let project_dir = tmp.path().join("demo");
-            std::fs::create_dir_all(&project_dir).expect("create test directory");
+            let project_dir = PathBuf::from("/projects/demo");
             let mut app = make_app(&[test_support::make_package("demo", &project_dir)]);
 
-            let custom_target = tmp.path().join("out-of-tree-target");
+            let custom_target = PathBuf::from("/projects/out-of-tree-target");
             app.scan
                 .metadata_store_handle()
                 .lock()
@@ -9794,15 +9950,9 @@ mod tests {
 
         #[test]
         fn clean_confirm_popup_lists_affected_siblings_on_shared_target() {
-            let tmp = tempfile::tempdir().expect("create test tempdir");
-            let primary_dir = tmp.path().join("main");
-            let sibling_dir = tmp.path().join("feat");
-            let target_dir = tmp.path().join("shared-target");
-            for dir in [&primary_dir, &sibling_dir] {
-                std::fs::create_dir_all(dir).expect("create test directory");
-            }
-            std::fs::create_dir_all(&target_dir).expect("create test directory");
-
+            let primary_dir = PathBuf::from("/projects/main");
+            let sibling_dir = PathBuf::from("/projects/feat");
+            let target_dir = PathBuf::from("/projects/shared-target");
             let mut app = make_app(&[
                 test_support::make_package("main", &primary_dir),
                 test_support::make_package("feat", &sibling_dir),
@@ -9832,9 +9982,7 @@ mod tests {
 
         #[test]
         fn clean_confirm_popup_falls_back_to_in_tree_target_without_metadata() {
-            let tmp = tempfile::tempdir().expect("create test tempdir");
-            let project_dir = tmp.path().join("demo");
-            std::fs::create_dir_all(&project_dir).expect("create test directory");
+            let project_dir = PathBuf::from("/projects/demo");
             let mut app = make_app(&[test_support::make_package("demo", &project_dir)]);
 
             app.open_ready_confirmation_for_test(ConfirmAction::Clean(AbsolutePath::from(
@@ -9856,14 +10004,9 @@ mod tests {
             // confirm popup with every checkout listed — the UX regression
             // was that the WorktreeGroup arm was stubbed out so the popup
             // never appeared at all.
-            let tmp = tempfile::tempdir().expect("create test tempdir");
-            let primary = tmp.path().join("main");
-            let linked_a = tmp.path().join("feat-a");
-            let linked_b = tmp.path().join("feat-b");
-            for dir in [&primary, &linked_a, &linked_b] {
-                std::fs::create_dir_all(dir).expect("create test directory");
-            }
-
+            let primary = PathBuf::from("/projects/main");
+            let linked_a = PathBuf::from("/projects/feat-a");
+            let linked_b = PathBuf::from("/projects/feat-b");
             let mut app = make_app(&[]);
             app.open_ready_confirmation_for_test(ConfirmAction::CleanGroup {
                 primary: AbsolutePath::from(primary.clone()),

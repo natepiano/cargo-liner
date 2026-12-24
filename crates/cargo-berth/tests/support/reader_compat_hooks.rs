@@ -1,11 +1,39 @@
 //! Hook response construction and invocation shared by acceptance and reader checks.
 
 use std::error::Error;
+use std::path::Path;
 use std::process::Output;
 
+use cargo_berth_test_support::AmbientHarnessSession;
+use cargo_berth_test_support::spawn_hook_verb;
 use serde_json::Value;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+
+pub(crate) fn bash_payload(working_directory: &Path, session_id: &str) -> Value {
+    serde_json::json!({
+        "tool_name": "Bash",
+        "cwd": working_directory,
+        "tool_input": {"command": "true"},
+        "session_id": session_id,
+    })
+}
+
+/// Save the worktree fingerprint before the test writes a file.
+pub(crate) fn begin_bash_with(executable: &Path, root: &Path, session: &str) -> TestResult<Value> {
+    let payload = bash_payload(root, session);
+    let output = spawn_hook_verb(
+        executable,
+        root,
+        "post-tool-use",
+        &serde_json::to_vec(&payload)?,
+        &AmbientHarnessSession::Absent,
+    )?;
+    if !output.status.success() {
+        return Err(failure(format!("Bash baseline failed: {output:?}")));
+    }
+    Ok(payload)
+}
 
 /// The harness event one hook response answers, and the continuation field it states.
 ///

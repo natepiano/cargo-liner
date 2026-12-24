@@ -12,20 +12,17 @@ use std::process::Command;
 use std::process::ExitStatus;
 use std::process::Stdio;
 use std::thread;
-use std::time::Duration;
-use std::time::Instant;
 
 use serde_json::Value;
 use tempfile::TempDir;
 
+use crate::fixture;
+
 mod namespace;
-pub(super) use namespace::kernel_predates_namespace_tmpfs_marks;
-pub(super) use namespace::user_mount_namespace;
+pub(super) use namespace::in_namespace;
 
 pub(super) const BINARY: &str = env!("CARGO_BIN_EXE_cargo-tonnage");
 pub(super) const TRACKED_DEPTH: u8 = 2;
-pub(super) const RESPONSE_LIMIT: Duration = Duration::from_millis(800);
-const RETRY_INTERVAL: Duration = Duration::from_millis(2);
 
 pub(super) struct ServicePaths {
     pub(super) directory: TempDir,
@@ -35,7 +32,7 @@ pub(super) struct ServicePaths {
 
 impl ServicePaths {
     pub(super) fn new() -> Self {
-        let directory = tempfile::tempdir().expect("create the test directory");
+        let directory = fixture::tempdir().expect("create the test directory");
         let drive = directory.path().join("drive folder");
         let runtime = directory.path().join("run");
         fs::create_dir(&drive).expect("create the drive folder");
@@ -88,14 +85,25 @@ impl ServicePaths {
     }
 
     pub(super) fn first_sizes(&self, service: &mut TonnageProcess) -> Value {
-        within_response_limit("publish the first sizes file", || {
-            assert!(
-                service.exited().is_none(),
-                "service exited: {}",
-                service.stderr()
-            );
+        self.wait_for_progress(service, "publish the first sizes file", || {
             self.read_sizes()
         })
+    }
+
+    pub(super) fn wait_for_progress<T>(
+        &self,
+        service: &mut TonnageProcess,
+        operation: &str,
+        mut observe: impl FnMut() -> Option<T>,
+    ) -> T {
+        wait_for_progress(
+            operation,
+            || self.read_sizes(),
+            || {
+                service.check_running(operation);
+                observe()
+            },
+        )
     }
 
     pub(super) fn read_sizes(&self) -> Option<Value> {
@@ -124,6 +132,15 @@ impl TonnageProcess {
         self.0.try_wait().expect("check the subprocess")
     }
 
+    pub(super) fn check_running(&mut self, operation: &str) {
+        let status = self.exited();
+        assert!(
+            status.is_none(),
+            "service exited with {status:?} while waiting to {operation}: {}",
+            self.stderr()
+        );
+    }
+
     pub(super) fn stderr(&mut self) -> String {
         let mut text = String::new();
         self.0
@@ -143,26 +160,23 @@ impl Drop for TonnageProcess {
     }
 }
 
-pub(super) fn within_response_limit<T>(
+pub(super) fn wait_for_progress<T>(
     operation: &str,
+    last_report: impl Fn() -> Option<Value>,
     mut observe: impl FnMut() -> Option<T>,
 ) -> T {
-    let start = Instant::now();
-    loop {
-        if let Some(result) = observe() {
-            return result;
+    fixture::progress(operation, last_report, |retry| {
+        let result = observe();
+        if result.is_none() {
+            thread::sleep(retry);
         }
-        assert!(
-            start.elapsed() < RESPONSE_LIMIT,
-            "timed out waiting to {operation}"
-        );
-        thread::sleep(RETRY_INTERVAL);
-    }
+        result
+    })
 }
 
 pub(super) fn exit_output(command: &mut Command) -> (ExitStatus, String) {
     let mut process = TonnageProcess::start(command);
-    let status = within_response_limit("exit", || process.exited());
+    let status = wait_for_progress("exit", || None, || process.exited());
     (status, process.stderr())
 }
 
@@ -181,19 +195,6 @@ pub(super) fn single_drive<'a>(report: &'a Value, root: &Path) -> &'a Value {
     drive
 }
 
-pub(super) fn can_unshare(test: &str) -> bool {
-    let probe = user_mount_namespace(&Command::new("true")).output();
-    if probe.as_ref().is_ok_and(|output| output.status.success()) {
-        return true;
-    }
-    let reason = match probe {
-        Ok(output) => String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-        Err(error) => error.to_string(),
-    };
-    eprintln!("Skip {test}. unshare -Urm failed. {reason}");
-    false
-}
-
 pub(super) fn traced(command: &Command, trace_path: &Path, options: &[&str]) -> Command {
     let mut trace = Command::new("strace");
     trace
@@ -204,9 +205,4 @@ pub(super) fn traced(command: &Command, trace_path: &Path, options: &[&str]) -> 
         .arg(command.get_program())
         .args(command.get_args());
     trace
-}
-
-pub(super) fn mark_permission_error(error: &str) -> bool {
-    error.starts_with("cannot mark the filesystem with fanotify:")
-        && error.contains(&io::Error::from_raw_os_error(libc::EPERM).to_string())
 }

@@ -21,7 +21,8 @@ use self::normalized_source::NormalizedSource;
 pub(crate) use self::statement_location::StatementLocation;
 pub(crate) use self::statement_location::StatementRefusal;
 use self::statement_location::StatementTokens;
-use crate::constants::PROOF_SOURCE_BYTES;
+use crate::constants::DECLARATION_SOURCE_BYTES;
+use crate::declaration_reading::refill;
 use crate::declarations;
 use crate::declarations::DeclarationAt;
 use crate::declarations::DeclarationIndexAt;
@@ -89,7 +90,7 @@ pub(crate) struct DeclarationFile {
 impl Default for DeclarationSource {
     fn default() -> Self {
         Self {
-            files:   RetainedReads::new(PROOF_SOURCE_BYTES),
+            files:   RetainedReads::new(DECLARATION_SOURCE_BYTES),
             empty:   OnceCell::new(),
             modules: HashMap::new(),
         }
@@ -112,6 +113,7 @@ impl DeclarationSource {
                     .get_or_init(|| Rc::new(DeclarationFile::read(""))),
             ));
         };
+        refill::declaration(location.commit, location.path, &blob);
         let file = self.files.read(blob, |blob| {
             let text = source
                 .source(blob)
@@ -257,4 +259,9 @@ impl From<DeclarationText> for DeclarationFile {
             readable_bodies: OnceCell::new(),
         }
     }
+}
+
+#[cfg(test)]
+impl From<&str> for DeclarationFile {
+    fn from(source: &str) -> Self { Self::read(source) }
 }

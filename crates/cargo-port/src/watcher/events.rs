@@ -12,6 +12,7 @@ use super::WatchDrainResult;
 use super::WatchState;
 use super::WatcherLoopState;
 use super::probe;
+use super::probe::ProjectDirectorySearch;
 use super::refresh;
 use super::roots;
 use super::roots::RegisteredRoots;
@@ -663,7 +664,7 @@ fn schedule_discovery_probe(
     // With no match in `ctx.projects`, `probe::project_level_dir` walks up from `event_path` to
     // the level of existing projects. `ctx.project_parents` contains directories already owning a
     // known project, such as ~/rust/.
-    let Some(candidate) =
+    let ProjectDirectorySearch::Candidate(candidate) =
         probe::project_level_dir(event_path, ctx.watch_roots, ctx.project_parents)
     else {
         return;

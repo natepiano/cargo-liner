@@ -11,9 +11,12 @@ use std::path::PathBuf;
 
 use rusqlite::Connection;
 use serde::Serialize;
+use serde_json::Value;
 
 use super::constants::FINDING_LEDGER_FLAG;
 use super::constants::FINDING_REPO_FLAG;
+use super::withdrawal::FINDING_WITHDRAW_FLAG;
+use super::withdrawal::WithdrawalReply;
 use crate::binding::AppliedCompanions;
 use crate::constants::FINDING_APPROVALS_FLAG;
 use crate::constants::FINDING_BASE_FLAG;
@@ -23,6 +26,7 @@ use crate::constants::FINDING_RENAME_POLICY_FLAG;
 use crate::constants::FINDING_RENAME_TARGET_FLAG;
 use crate::constants::FINDING_REPLY_SCHEMA;
 use crate::constants::FINDING_RULES_FLAG;
+use crate::coverage::CoverageError;
 use crate::declaration_reading::ApprovalFailure;
 use crate::declaration_reading::ApprovalSnapshot;
 use crate::declaration_reading::DeclarationAnswer;
@@ -30,6 +34,7 @@ use crate::declaration_reading::DeclarationFailure;
 use crate::declaration_reading::DeclarationInput;
 use crate::declaration_reading::DeclarationReader;
 use crate::declaration_reading::FilingEligibility;
+use crate::declaration_reading::refill;
 use crate::finding_anchor::FindingAnchor;
 use crate::finding_anchor::NeedsJudgmentReason;
 use crate::finding_source::CommitResolution;
@@ -55,6 +60,7 @@ use crate::original_site::SiteReader;
 use crate::outside_rename::OutsideReader;
 use crate::outside_rename::OutsideRename;
 use crate::outside_rename::OutsideSourceFailure;
+use crate::relocation_ledger::LinkedBuild;
 use crate::rename_admission;
 use crate::rename_admission::AdmissionError;
 use crate::rename_admission::PolicyInput;
@@ -65,9 +71,12 @@ use crate::rename_applied::AppliedReading;
 use crate::rename_applied::RenameApplied;
 use crate::rule_snapshot::RuleSnapshot;
 use crate::rule_snapshot::RuleSnapshotFailure;
+use crate::same_declaration::NotReadCause;
 use crate::same_declaration::RelocationFailure;
 use crate::same_declaration::RelocationReader;
 use crate::same_declaration::SameDeclaration;
+use crate::sites::CatalogFailure;
+use crate::stage_times;
 
 /// The repository, ledger, and ordered IDs requested by `cargo style finding`.
 pub(crate) struct FindingRequest {
@@ -81,6 +90,7 @@ pub(crate) struct FindingRequest {
 }
 
 enum FindingScope {
+    Withdraw,
     RenameOnly,
     Anchor,
     OriginalSite {
@@ -142,7 +152,7 @@ impl RequestedBase {
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum FindingFailure {
     #[error(
-        "usage: cargo style finding --repo <path> --ledger <ledger.sqlite> [--rules <rules.json> [--approvals <approvals.json>]] [--rename-policy <rename_policy.toml>] [--base <commit> | --rename-only] [--rename-target <commit>] <finding id>..."
+        "usage: cargo style finding --repo <path> --ledger <ledger.sqlite> {{ --withdraw | [--rules <rules.json> [--approvals <approvals.json>]] [--rename-policy <rename_policy.toml>] [--base <commit> | --rename-only] [--rename-target <commit>] <finding id>... }}"
     )]
     Usage,
     #[error("cannot resolve finding base {0:?} to a commit")]
@@ -155,6 +165,10 @@ pub(crate) enum FindingFailure {
     Source(#[from] FindingSourceFailure),
     #[error(transparent)]
     Rules(#[from] RuleSnapshotFailure),
+    #[error(transparent)]
+    Catalog(#[from] CatalogFailure),
+    #[error(transparent)]
+    SupersedingJudgment(#[from] CoverageError),
     #[error(transparent)]
     Site(#[from] SiteProofError),
     #[error(transparent)]
@@ -216,6 +230,7 @@ impl FindingRequest {
         let mut base = RequestedBase::SyncedOnly;
         let mut target = RequestedRenameTarget::SyncedTip;
         let mut rename_only = false;
+        let mut withdraw = false;
         let mut ids = Vec::new();
         while let Some(argument) = arguments.next() {
             match argument.to_str() {
@@ -254,6 +269,7 @@ impl FindingRequest {
                     base = RequestedBase::Revision(revision_argument(arguments.next())?);
                 },
                 Some(FINDING_RENAME_ONLY_FLAG) if !rename_only => rename_only = true,
+                Some(FINDING_WITHDRAW_FLAG) if !withdraw => withdraw = true,
                 Some(FINDING_RENAME_TARGET_FLAG)
                     if matches!(target, RequestedRenameTarget::SyncedTip) =>
                 {
@@ -263,19 +279,26 @@ impl FindingRequest {
                 _ => return Err(FindingFailure::Usage),
             }
         }
-        let scope = match (rename_only, rules, approvals) {
-            (true, None, None) if matches!(base, RequestedBase::SyncedOnly) => {
+        let scope = match (withdraw, rename_only, rules, approvals) {
+            (true, false, None, None)
+                if matches!(base, RequestedBase::SyncedOnly)
+                    && matches!(target, RequestedRenameTarget::SyncedTip)
+                    && matches!(policy, PolicyInput::ErrorOnMissingFlag) =>
+            {
+                FindingScope::Withdraw
+            },
+            (false, true, None, None) if matches!(base, RequestedBase::SyncedOnly) => {
                 FindingScope::RenameOnly
             },
-            (false, None, None) => FindingScope::Anchor,
-            (false, Some(rules), approvals) => FindingScope::OriginalSite {
+            (false, false, None, None) => FindingScope::Anchor,
+            (false, false, Some(rules), approvals) => FindingScope::OriginalSite {
                 rules,
                 approvals: approvals.map_or(ApprovalSource::NoFile, ApprovalSource::File),
             },
             _ => return Err(FindingFailure::Usage),
         };
         match (repo, ledger) {
-            (Some(repo), Some(ledger)) if !ids.is_empty() => Ok(Self {
+            (Some(repo), Some(ledger)) if ids.is_empty() == withdraw => Ok(Self {
                 repo,
                 ledger,
                 scope,
@@ -288,8 +311,32 @@ impl FindingRequest {
         }
     }
 
+    pub(crate) fn rename_proofs(
+        source: &mut FindingSource<'_>,
+        db: &Connection,
+        ids: Vec<String>,
+        policy: Option<PathBuf>,
+        commit: Option<String>,
+    ) -> Result<impl Serialize + use<>, FindingFailure> {
+        let policy = policy.map_or(PolicyInput::ErrorOnMissingFlag, PolicyInput::from);
+        let target = match commit {
+            Some(revision) => {
+                RequestedRenameTarget::Revision(revision_argument(Some(revision.into()))?)
+            },
+            None => RequestedRenameTarget::SyncedTip,
+        };
+        let target = target.resolve(source)?;
+        let snapshot = stage_times::proof("snapshot", || {
+            LedgerSnapshot::read_renames_in(db, &ids, &target)
+        })?;
+        rename_reply(source, ids, snapshot, &target, &policy)
+    }
+
     pub(crate) fn answer(self) -> Result<(), FindingFailure> {
         let proof = match self.scope {
+            FindingScope::Withdraw => {
+                return write_reply(&WithdrawalReply::read(&self.repo, &self.ledger)?);
+            },
             FindingScope::RenameOnly => FindingProof::RenameOnly,
             FindingScope::Anchor => FindingProof::Anchor,
             FindingScope::OriginalSite { rules, approvals } => {
@@ -308,11 +355,15 @@ impl FindingRequest {
             self.base,
             self.target,
         )?;
-        let mut stdout = io::stdout().lock();
-        serde_json::to_writer(&mut stdout, &reply)?;
-        writeln!(stdout)?;
-        Ok(())
+        write_reply(&reply)
     }
+}
+
+fn write_reply(reply: &impl Serialize) -> Result<(), FindingFailure> {
+    let mut stdout = io::stdout().lock();
+    serde_json::to_writer(&mut stdout, reply)?;
+    writeln!(stdout)?;
+    Ok(())
 }
 
 fn revision_argument(argument: Option<OsString>) -> Result<String, FindingFailure> {
@@ -326,6 +377,25 @@ enum FindingProof {
     RenameOnly,
     Anchor,
     WithSite(SiteReader, ApprovalSnapshot),
+}
+
+fn rename_reply(
+    source: &mut FindingSource<'_>,
+    ids: Vec<String>,
+    snapshot: LedgerSnapshot<HeldRename, (), FindingSync>,
+    target: &RenameProofTarget,
+    policy: &PolicyInput,
+) -> Result<FindingReply, FindingFailure> {
+    let commit = target
+        .commit(snapshot.synced_tip.context(target)?)
+        .to_owned();
+    let mut renames = RenameProofReader::new(policy);
+    reply(FINDING_REPLY_SCHEMA, ids, snapshot, |id, finding| {
+        let anchor =
+            stage_times::proof("anchor", || FindingAnchor::prove(&finding.anchor, source))?;
+        let rename = renames.prove(&id, &finding, &anchor, &commit, source)?;
+        Ok(FindingAnswer::RenameOnly { id, anchor, rename })
+    })
 }
 
 impl FindingProof {
@@ -343,15 +413,7 @@ impl FindingProof {
         match self {
             Self::RenameOnly => {
                 let snapshot = LedgerSnapshot::read_renames(ledger, &ids, &target)?;
-                let commit = target
-                    .commit(snapshot.synced_tip.context(&target)?)
-                    .to_owned();
-                let mut renames = RenameProofReader::new(policy);
-                reply(FINDING_REPLY_SCHEMA, ids, snapshot, |id, finding| {
-                    let anchor = FindingAnchor::prove(&finding.anchor, &mut source)?;
-                    let rename = renames.prove(&id, &finding, &anchor, &commit, &mut source)?;
-                    Ok(FindingAnswer::RenameOnly { id, anchor, rename })
-                })
+                rename_reply(&mut source, ids, snapshot, &target, policy)
             },
             Self::Anchor => {
                 let snapshot = LedgerSnapshot::read_renames(ledger, &ids, &target)?;
@@ -494,6 +556,15 @@ pub(crate) fn eligible_filing_sites(
 }
 
 impl RuleFindingReader {
+    pub(crate) fn prepare_endpoints(
+        &mut self,
+        source: &mut FindingSource<'_>,
+        tip: &str,
+    ) -> Result<Value, DeclarationFailure> {
+        self.declarations
+            .prepare_endpoints(source, &mut self.relocation, tip)
+    }
+
     pub(crate) fn new(
         rules: RuleSnapshot,
         approvals: ApprovalSnapshot,
@@ -505,6 +576,21 @@ impl RuleFindingReader {
             outside:      OutsideReader::default(),
             declarations: DeclarationReader::new(approvals, built),
         }
+    }
+
+    pub(crate) fn outside_proof(
+        &mut self,
+        held: &HeldSite,
+        tip: &str,
+        source: &mut FindingSource<'_>,
+    ) -> Result<impl Serialize + use<>, FindingFailure> {
+        let (anchor, proof) = self.prove(held, tip, source)?;
+        Ok(OutsideProof {
+            anchor,
+            original_site: proof.original_site,
+            same_declaration: proof.same_declaration,
+            outside_rename: proof.outside_rename,
+        })
     }
 
     pub(crate) fn declaration(
@@ -550,27 +636,44 @@ impl RuleFindingReader {
         let synced = SiteReader::read_synced_tip(source, tip)?;
         let finding = &held.finding.anchor;
         let anchor = Self::prove_anchor(finding, source)?;
-        let original_site = self
-            .site
-            .prove(source, &synced, finding, &anchor, &held.site)?;
+        let (site, site_reads) = refill::site(|| {
+            self.site
+                .prove(source, &synced, finding, &anchor, &held.site)
+        });
+        let original_site = site?;
         let read = match &anchor {
             FindingAnchor::Anchored(anchor) => anchor.commit.as_str(),
             FindingAnchor::NeedsJudgment { .. } => tip,
         };
-        let same_declaration = self
-            .relocation
-            .prove(source, tip, finding, &anchor, &held.relocation)
-            .map_err(|source| FindingFailure::Relocation {
-                path:       finding.path.clone(),
-                commit:     read.to_owned(),
-                synced_tip: tip.to_owned(),
-                source:     Box::new(source),
-            })?;
+        let mut removed_file = DeclarationReader::missing_rename_source(source, tip, held)
+            .map_err(RelocationFailure::from)
+            .map_err(relocation_failure(finding, read, tip))?;
+        let same_declaration = if removed_file.is_some() {
+            match &held.relocation.build {
+                LinkedBuild::NoOpenBuild => Ok(SameDeclaration::NotRead {
+                    cause: NotReadCause::Unread,
+                }),
+                LinkedBuild::Open { ticket } => {
+                    removed_file = None;
+                    Ok(SameDeclaration::OpenBuild {
+                        ticket: ticket.clone(),
+                    })
+                },
+                LinkedBuild::Missing { ticket } => {
+                    Err(RelocationFailure::UnknownBuild(ticket.clone()))
+                },
+            }
+        } else {
+            self.relocation
+                .prove(source, tip, finding, &anchor, &held.relocation)
+        }
+        .map_err(relocation_failure(finding, read, tip))?;
         let input = DeclarationInput {
             held,
             anchor: &anchor,
             original_site: &original_site,
             same: &same_declaration,
+            removed_file,
         };
         let (outside_rename, declaration) = self
             .declarations
@@ -592,6 +695,14 @@ impl RuleFindingReader {
                     }
                 },
             })?;
+        if matches!(
+            declaration.declaration,
+            crate::declaration_reading::DeclarationOutcome::FindingSite
+                | crate::declaration_reading::DeclarationOutcome::InPlace
+                | crate::declaration_reading::DeclarationOutcome::NotRead
+        ) {
+            refill::include_site(site_reads);
+        }
         let answers = RuleFindingAnswers {
             original_site,
             same_declaration: Box::new(same_declaration),
@@ -599,6 +710,19 @@ impl RuleFindingReader {
             declaration,
         };
         Ok((anchor, answers))
+    }
+}
+
+fn relocation_failure<'a>(
+    finding: &'a HeldAnchor,
+    read: &'a str,
+    tip: &'a str,
+) -> impl FnOnce(RelocationFailure) -> FindingFailure + 'a {
+    move |source| FindingFailure::Relocation {
+        path:       finding.path.clone(),
+        commit:     read.to_owned(),
+        synced_tip: tip.to_owned(),
+        source:     Box::new(source),
     }
 }
 
@@ -623,16 +747,20 @@ impl<'a> RenameProofReader<'a> {
         target: &str,
         source: &mut FindingSource<'_>,
     ) -> Result<RenameAnswers, FindingFailure> {
-        let applied = prove_applied(&mut self.applied, id, finding, target, source, self.policy)?;
-        let admission = prove_rename(
-            id,
-            finding,
-            anchor,
-            target,
-            source,
-            self.policy,
-            &applied.companions,
-        )?;
+        let applied = stage_times::proof("applied", || {
+            prove_applied(&mut self.applied, id, finding, target, source, self.policy)
+        })?;
+        let admission = stage_times::proof("admission", || {
+            prove_rename(
+                id,
+                finding,
+                anchor,
+                target,
+                source,
+                self.policy,
+                &applied.companions,
+            )
+        })?;
         Ok(RenameAnswers {
             rename_admission: admission,
             rename_applied:   applied.outcome,
@@ -712,9 +840,9 @@ struct FindingReply {
 }
 
 #[derive(Serialize)]
-struct ObservedLedger {
-    synced_tip:      FindingSync,
-    ledger_revision: LedgerRevision,
+pub(super) struct ObservedLedger {
+    pub(super) synced_tip:      FindingSync,
+    pub(super) ledger_revision: LedgerRevision,
 }
 
 #[derive(Serialize)]
@@ -747,6 +875,15 @@ enum FindingAnswer {
         id:     String,
         status: UnknownStatus,
     },
+}
+
+#[derive(Serialize)]
+struct OutsideProof {
+    #[serde(flatten)]
+    anchor:           FindingAnchor,
+    original_site:    OriginalSite,
+    same_declaration: Box<SameDeclaration>,
+    outside_rename:   OutsideRename,
 }
 
 #[derive(Serialize)]

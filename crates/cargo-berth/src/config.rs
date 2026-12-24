@@ -69,6 +69,8 @@ pub(crate) enum ConfigurationLookup<'a> {
 pub(crate) struct BerthConfig {
     /// The local branch considered trunk.
     pub(crate) trunk:                  String,
+    /// The file that supplies the trunk when the command reads the policy.
+    trunk_path:                        Option<PathBuf>,
     /// The maximum number of live reservations the graph may contain.
     pub(crate) maximum_reservations:   u32,
     /// The maximum number of declared ordering edges the graph may contain.
@@ -130,6 +132,7 @@ pub(crate) enum InitializationState {
 impl Default for BerthConfig {
     fn default() -> Self {
         Self {
+            trunk_path:             None,
             trunk:                  DEFAULT_TRUNK.to_owned(),
             maximum_reservations:   DEFAULT_MAXIMUM_RESERVATIONS,
             maximum_ordering_edges: DEFAULT_MAXIMUM_ORDERING_EDGES,
@@ -158,7 +161,7 @@ impl BerthConfig {
         let contents = match fs::read(&exclude_path) {
             Ok(contents) => contents,
             Err(error) if error.kind() == ErrorKind::NotFound => Vec::new(),
-            Err(error) => return Err(ConfigError::Io(error)),
+            Err(error) => return Err(ConfigError::io("read", &exclude_path, error)),
         };
         let configuration_path = Self::relative_path().to_string_lossy().replace('\\', "/");
         if contents.split(|byte| *byte == b'\n').any(|line| {
@@ -168,18 +171,23 @@ impl BerthConfig {
             return Ok(());
         }
 
-        fs::create_dir_all(info_directory)?;
+        fs::create_dir_all(&info_directory)
+            .map_err(|error| ConfigError::io("create", &info_directory, error))?;
         let mut exclude_file = OpenOptions::new()
             .append(true)
             .create(true)
-            .open(exclude_path)?;
+            .open(&exclude_path)
+            .map_err(|error| ConfigError::io("open for append", &exclude_path, error))?;
         let separator = if contents.is_empty() || contents.ends_with(b"\n") {
             ""
         } else {
             "\n"
         };
-        writeln!(exclude_file, "{separator}/{configuration_path}")?;
-        exclude_file.sync_all()?;
+        writeln!(exclude_file, "{separator}/{configuration_path}")
+            .map_err(|error| ConfigError::io("append to", &exclude_path, error))?;
+        exclude_file
+            .sync_all()
+            .map_err(|error| ConfigError::io("sync", &exclude_path, error))?;
         Ok(())
     }
 
@@ -210,7 +218,8 @@ impl BerthConfig {
         let configuration_parent = configuration_path
             .parent()
             .ok_or_else(|| ConfigError::InvalidPath(configuration_path.clone()))?;
-        fs::create_dir_all(configuration_parent)?;
+        fs::create_dir_all(configuration_parent)
+            .map_err(|error| ConfigError::io("create", configuration_parent, error))?;
 
         let mut configuration_file = match OpenOptions::new()
             .write(true)
@@ -219,14 +228,19 @@ impl BerthConfig {
         {
             Ok(configuration_file) => configuration_file,
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-                let contents = fs::read_to_string(&configuration_path)?;
-                Self::from_toml(&contents)?;
+                let contents = fs::read_to_string(&configuration_path)
+                    .map_err(|error| ConfigError::io("read", &configuration_path, error))?;
+                Self::parse_file(&configuration_path, &contents)?;
                 return Ok(InitializationState::Existing);
             },
-            Err(error) => return Err(ConfigError::Io(error)),
+            Err(error) => return Err(ConfigError::io("create", &configuration_path, error)),
         };
-        configuration_file.write_all(configuration.to_toml().as_bytes())?;
-        configuration_file.sync_all()?;
+        configuration_file
+            .write_all(configuration.to_toml().as_bytes())
+            .map_err(|error| ConfigError::io("write", &configuration_path, error))?;
+        configuration_file
+            .sync_all()
+            .map_err(|error| ConfigError::io("sync", &configuration_path, error))?;
         Ok(InitializationState::Created)
     }
 
@@ -261,7 +275,10 @@ impl BerthConfig {
                 configuration.gate_mode = main.gate_mode;
                 configuration.approver = main.approver;
                 configuration.default_answer = main.default_answer;
+                configuration.trunk_path = Some(Self::path(main_repository_root));
+                return Ok(Enrollment::Enrolled(configuration));
             }
+            configuration.trunk_path = Some(own_path);
             return Ok(Enrollment::Enrolled(configuration));
         }
         match *lookup {
@@ -279,7 +296,17 @@ impl BerthConfig {
 
     /// The local branch selected as repository trunk.
     pub(crate) fn repository_trunk(&self) -> Result<IntegrationTarget, String> {
-        IntegrationTarget::from_branch_argument(&self.trunk).map_err(|reason| reason.to_string())
+        IntegrationTarget::from_branch_argument(&self.trunk).map_err(|reason| {
+            self.trunk_path.as_ref().map_or_else(
+                || reason.to_string(),
+                |path| {
+                    format!(
+                        "Cannot parse the configured trunk branch at {}: {reason}",
+                        path.display()
+                    )
+                },
+            )
+        })
     }
 
     /// Name the configured approver relative to a caller working in `caller_worktree_root`.
@@ -292,11 +319,12 @@ impl BerthConfig {
     /// Read and validate one configuration file, or report that it does not exist.
     fn read_file(configuration_path: &Path) -> Result<ConfigurationFilePresence, ConfigError> {
         match fs::read_to_string(configuration_path) {
-            Ok(contents) => Self::from_toml(&contents).map(ConfigurationFilePresence::Present),
+            Ok(contents) => Self::parse_file(configuration_path, &contents)
+                .map(ConfigurationFilePresence::Present),
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 Ok(ConfigurationFilePresence::Missing)
             },
-            Err(error) => Err(ConfigError::Io(error)),
+            Err(error) => Err(ConfigError::io("read", configuration_path, error)),
         }
     }
 
@@ -320,6 +348,11 @@ impl BerthConfig {
             "{TRUNK_KEY} = \"{}\"\n{MAXIMUM_RESERVATIONS_KEY} = {}\n{MAXIMUM_ORDERING_EDGES_KEY} = {}\n{GATE_MODE_KEY} = \"{gate_mode}\"\n{approver}{default_answer}",
             self.trunk, self.maximum_reservations, self.maximum_ordering_edges
         )
+    }
+
+    fn parse_file(path: &Path, contents: &str) -> Result<Self, ConfigError> {
+        Self::from_toml(contents)
+            .map_err(|error| ConfigError::FileSyntax(path.to_owned(), Box::new(error)))
     }
 
     fn from_toml(contents: &str) -> Result<Self, ConfigError> {
@@ -372,6 +405,7 @@ impl ParsedConfigValues {
     fn finish(self) -> BerthConfig {
         let BerthConfig {
             trunk,
+            trunk_path,
             maximum_reservations,
             maximum_ordering_edges,
             gate_mode,
@@ -379,12 +413,13 @@ impl ParsedConfigValues {
             default_answer,
         } = BerthConfig::default();
         BerthConfig {
-            trunk:                  self.trunk.into_or(trunk),
-            maximum_reservations:   self.maximum_reservations.into_or(maximum_reservations),
+            trunk_path,
+            trunk: self.trunk.into_or(trunk),
+            maximum_reservations: self.maximum_reservations.into_or(maximum_reservations),
             maximum_ordering_edges: self.maximum_ordering_edges.into_or(maximum_ordering_edges),
-            gate_mode:              self.gate_mode.into_or(gate_mode),
-            approver:               self.approver.into_or(approver),
-            default_answer:         self.default_answer.into_or(default_answer),
+            gate_mode: self.gate_mode.into_or(gate_mode),
+            approver: self.approver.into_or(approver),
+            default_answer: self.default_answer.into_or(default_answer),
         }
     }
 }
@@ -499,9 +534,20 @@ pub(crate) enum ConfigError {
     /// The configuration path had no parent directory.
     InvalidPath(PathBuf),
     /// Filesystem access failed.
-    Io(std::io::Error),
+    Io {
+        /// The operation that failed.
+        operation: &'static str,
+        /// The path the operation used.
+        path:      PathBuf,
+        /// The filesystem error.
+        error:     std::io::Error,
+    },
+    /// The file contains invalid configuration.
+    FileSyntax(PathBuf, Box<Self>),
     /// A line was not in the supported key/value form.
     InvalidSyntax(String),
+    /// The trunk diagnostic includes the source file when available.
+    InvalidTrunk(String),
     /// A known key contained an invalid value.
     InvalidValue {
         /// The invalid key.
@@ -527,10 +573,18 @@ impl Display for ConfigError {
                     path.display()
                 )
             },
-            Self::Io(error) => write!(formatter, "configuration I/O failed: {error}"),
+            Self::Io {
+                operation,
+                path,
+                error,
+            } => {
+                write!(formatter, "Cannot {operation} {}: {error}", path.display())
+            },
+            Self::FileSyntax(path, error) => write!(formatter, "{}: {error}", path.display()),
             Self::InvalidSyntax(line) => {
                 write!(formatter, "invalid berth configuration syntax: {line}")
             },
+            Self::InvalidTrunk(reason) => formatter.write_str(reason),
             Self::InvalidValue { key, value } => {
                 write!(formatter, "invalid value for {key}: {value}")
             },
@@ -550,8 +604,14 @@ impl Display for ConfigError {
 
 impl std::error::Error for ConfigError {}
 
-impl From<std::io::Error> for ConfigError {
-    fn from(error: std::io::Error) -> Self { Self::Io(error) }
+impl ConfigError {
+    fn io(operation: &'static str, path: &Path, error: std::io::Error) -> Self {
+        Self::Io {
+            operation,
+            path: path.to_path_buf(),
+            error,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -573,6 +633,11 @@ mod tests {
     use super::Enrollment;
     use super::GateMode;
     use super::InitializationState;
+    use crate::gate::GateError;
+    use crate::ledger::LedgerError;
+    use crate::output::CommandVerb;
+    use crate::output::OutputEnvelope;
+    use crate::reconcile::ReconcileError;
 
     #[test]
     fn default_configuration_round_trips() {
@@ -700,8 +765,9 @@ mod tests {
         let parent = configuration_path
             .parent()
             .ok_or_else(|| ConfigError::InvalidPath(configuration_path.clone()))?;
-        fs::create_dir_all(parent)?;
-        fs::write(configuration_path, format!("trunk = \"{trunk}\"\n"))?;
+        fs::create_dir_all(parent).map_err(|error| ConfigError::io("create", parent, error))?;
+        fs::write(&configuration_path, format!("trunk = \"{trunk}\"\n"))
+            .map_err(|error| ConfigError::io("write", &configuration_path, error))?;
         Ok(())
     }
 
@@ -801,14 +867,46 @@ mod tests {
         fs::write(&path, "unknown = 1\n")?;
         assert!(matches!(
             BerthConfig::read_file(&path),
-            Err(ConfigError::UnknownKey(_))
+            Err(ConfigError::FileSyntax(ref file, ref error)) if file == &path && matches!(**error, ConfigError::UnknownKey(_))
         ));
+        for (contents, reason) in [
+            ("broken", "invalid berth configuration syntax: broken"),
+            (
+                "gate_mode = \"bad\"",
+                "invalid value for gate_mode: \"bad\"",
+            ),
+            (
+                "trunk = \"bad",
+                "unterminated berth configuration string: trunk = \"bad",
+            ),
+            (
+                "trunk = \"one\"\ntrunk = \"two\"",
+                "duplicate berth configuration key: trunk",
+            ),
+            ("unknown = 1", "unknown berth configuration key: unknown"),
+        ] {
+            fs::write(&path, contents)?;
+            assert_eq!(
+                BerthConfig::read_file(&path)
+                    .err()
+                    .ok_or("expected an invalid config")?
+                    .to_string(),
+                format!("{}: {reason}", path.display())
+            );
+        }
         fs::remove_file(&path)?;
         fs::create_dir(&path)?;
-        assert!(matches!(
-            BerthConfig::read_file(&path),
-            Err(ConfigError::Io(_))
-        ));
+        let Err(error @ ConfigError::Io { .. }) = BerthConfig::read_file(&path) else {
+            return Err("expected a configuration read error".into());
+        };
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Cannot read {}: {}",
+                path.display(),
+                Error::from_raw_os_error(libc::EISDIR)
+            )
+        );
         Ok(())
     }
 
@@ -818,6 +916,7 @@ mod tests {
         let main = tempdir()?;
         let linked = tempdir()?;
         let berth_config = BerthConfig {
+            trunk_path:             None,
             trunk:                  "release".to_owned(),
             maximum_reservations:   17,
             maximum_ordering_edges: 29,
@@ -886,7 +985,7 @@ mod tests {
                 repository_root:      linked.path(),
                 main_repository_root: main.path(),
             }),
-            Err(ConfigError::InvalidValue { .. })
+            Err(ConfigError::FileSyntax(_, ref error)) if matches!(**error, ConfigError::InvalidValue { .. })
         ));
         assert_eq!(
             BerthConfig::read_file(&BerthConfig::path(main.path()))?,
@@ -937,6 +1036,83 @@ mod tests {
     }
 
     #[test]
+    fn invalid_trunk_keeps_one_diagnostic_for_each_caller() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let config = BerthConfig {
+            trunk: "bad branch".to_owned(),
+            trunk_path: Some(PathBuf::from("/repo/.claude/config/berth.toml")),
+            ..BerthConfig::default()
+        };
+        let reason = config
+            .repository_trunk()
+            .err()
+            .ok_or("expected an invalid trunk")?;
+        let expected = "Cannot parse the configured trunk branch at /repo/.claude/config/berth.toml: target `bad branch` is not a valid local branch";
+        for verb in [
+            CommandVerb::Init,
+            CommandVerb::Claim,
+            CommandVerb::Integrate,
+        ] {
+            let output = OutputEnvelope::invalid_input(verb, &reason);
+            assert!(output.render_text().starts_with(expected));
+            assert_eq!(
+                serde_json::to_value(&output)?["message"],
+                output.render_text()
+            );
+        }
+        let error = || ConfigError::InvalidTrunk(reason.clone());
+        let ledger = LedgerError::Config(error());
+        for (verb, name) in [
+            (CommandVerb::Release, "release"),
+            (CommandVerb::Resolve, "resolve"),
+        ] {
+            let output = OutputEnvelope::ledger_error(verb, &ledger);
+            assert_eq!(
+                serde_json::to_value(output)?["message"],
+                format!(
+                    "cargo-berth {name} failed. {expected}. Correct the branch or configuration in berth.toml. Run `cargo-berth board --json`."
+                )
+            );
+        }
+        let output = ReconcileError::Config(error()).into_output(CommandVerb::Board);
+        assert_eq!(
+            serde_json::to_value(output)?["message"],
+            format!(
+                "cargo-berth board failed. {expected}. Correct the branch or configuration in berth.toml. Run `cargo-berth board --json`."
+            )
+        );
+        let gate = GateError::invalid_trunk(reason);
+        assert_eq!(gate.to_string(), expected);
+        assert!(matches!(gate, GateError::Ledger(_)));
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_trunk_names_the_file_that_supplied_it() -> Result<(), Box<dyn std::error::Error>> {
+        let main = tempdir()?;
+        let linked = tempdir()?;
+        for root in [linked.path(), main.path()] {
+            write_configuration(root, "bad branch")?;
+            let Enrollment::Enrolled(config) =
+                BerthConfig::read(&ConfigurationLookup::OwnThenMain {
+                    repository_root:      linked.path(),
+                    main_repository_root: main.path(),
+                })?
+            else {
+                return Err("missing config".into());
+            };
+            assert_eq!(
+                config.repository_trunk(),
+                Err(format!(
+                    "Cannot parse the configured trunk branch at {}: target `bad branch` is not a valid local branch",
+                    BerthConfig::path(root).display()
+                ))
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a_linked_worktree_with_its_own_file_uses_the_main_worktree_trunk()
     -> Result<(), Box<dyn std::error::Error>> {
         let main = tempdir()?;
@@ -977,15 +1153,20 @@ mod tests {
     }
 
     #[test]
-    fn io_error_conversion_preserves_the_error_kind() {
-        let config_error = ConfigError::from(Error::new(
-            ErrorKind::PermissionDenied,
-            "configuration access denied",
-        ));
+    fn io_error_preserves_the_operation_path_and_error_kind() {
+        let config_error = ConfigError::io(
+            "write",
+            Path::new("/repo/.claude/berth.toml"),
+            Error::new(ErrorKind::PermissionDenied, "configuration access denied"),
+        );
 
+        assert_eq!(
+            config_error.to_string(),
+            "Cannot write /repo/.claude/berth.toml: configuration access denied"
+        );
         assert!(matches!(
             config_error,
-            ConfigError::Io(error) if error.kind() == ErrorKind::PermissionDenied
+            ConfigError::Io { error, .. } if error.kind() == ErrorKind::PermissionDenied
         ));
     }
 }

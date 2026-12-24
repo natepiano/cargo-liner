@@ -2,13 +2,20 @@
 
 ## What it is
 
-One unit director can run several phases of a plan side by side in one worktree, each with its own cargo-berth reservation and its own checkpoint. All of a director's reservations share one coordination run. Each phase runs its checks under its own harness session id, `CARGO_BERTH_SESSION_ID=<director sid>.phase-<N>`, so a phase's paths stay in that phase's reservation and release with that phase's checkpoint instead of folding into whichever phase opened first. Overlap answers can name the phase they belong to, and an overlap refusal names the holder's run so it never reads as the requester's. Refusals name what to run: an ambiguous edit labels each candidate reservation with its sessions, and an overlap answer that leaves a holder out prints the one claim that answers every holder.
+One unit director can run several phases in one worktree.
+The phases share one coordination run.
+Each phase has its own work name, reservation and checkpoint.
+An overlap refusal names the holder's run.
+An ambiguous edit names each candidate reservation and its sessions.
 
 ## How it works
 
 ### The caller pattern
 
-- Open a phase: `CARGO_BERTH_SESSION_ID=<sid>.phase-<N> cargo-berth check <paths>`. The first check under that session opens a new reservation in the director's run; later checks under it widen that reservation.
+- Open the phase with
+  `~/.claude/scripts/lib/py ~/.claude/scripts/direct/phase_reservation.py claim --session-dir <unit-run-directory> --phase <work-id> --repo <worktree>`.
+  The caller gives cargo-berth the stored work name in `CARGO_BERTH_SESSION_ID`
+  when it claims and checks paths.
 - Answer an overlap for one phase: `cargo-berth claim <paths> --reservation <id> --<before|after|defer|override> <holder> --overlap-why "<why>"`.
 - Checkpoint one phase: `cargo-berth drift --full --reservation <id>`, then release it. The phase's merge extent and integration are judged on its own paths: `release` answers `outstanding` with the pending paths while its share of the worktree holds work, and `released` in one call once its work is merged and clean. [parallel-phases.md](parallel-phases.md) covers the share split, the judgment and the board's Overview table.
 - The director's own Bash calls go through the post-tool-use hook, which never widens one phase with another phase's files.
@@ -17,16 +24,28 @@ The director skills (`/unit:direct`, `/unit:checkpoint`) carry this pattern; the
 
 ### Identity
 
+New work names use `<unit>.<YYYY-MM-DD>.<HH:MM:SS>` with the UTC start time.
+The unit part is the text before the fixed 20-character timestamp suffix.
+A unit name can contain dots.
+If there is no timestamp suffix, `unit_part` takes the text before the
+last `.phase-` in a legacy `<session>.phase-<label>` name.
+A name with neither form is its own unit part.
+A plain session ID (a UUID) names no unit.
+
 `ledger::resolve_identity` resolves the run once per invocation: session mapping, then `CARGO_BERTH_RUN`, then the worktree's coordination-run marker. A phase session id that has no mapping yet falls through to the marker, so it resolves to the director's run. That is what puts every phase reservation in the same run.
 
 ### Bare `check`: mapping, else a new reservation
 
-`CheckArguments::into_check_request` (`src/cli.rs`) maps a bare `check` to `CheckReservationSelection::SessionMappingOrNew` and `check --reservation <id>` to `Explicit(id)`. The pre-tool-use edit hook builds its own `CheckRequest` with `SessionMappingOrSingleActive`.
+`CheckArguments::into_check_request` (`src/cli.rs`) maps a bare `check` to
+`CheckReservationSelection::SessionMappingOrNew`. It maps
+`check --reservation <id>` to `Explicit(id)`. The native pre-tool-use hook uses
+`EditHook` with the session name in its payload.
 
 ```rust
 // src/verb/claim/acquisition.rs
 pub(crate) enum CheckReservationSelection {
-    SessionMappingOrSingleActive, // edit hook
+    EditHook,                     // native pre-tool-use hook
+    SessionMappingOrSingleActive, // post-write acquisition
     SessionMappingOrNew,          // bare check
     Explicit(ReservationId),      // check --reservation
 }
@@ -78,14 +97,19 @@ A full checkpoint drift for phase B can see phase A's last commit inside B's pha
 
 ### Release beside an active sibling
 
-`PhaseGroup` (`src/reservation/phase_boundary/phase_group.rs`) groups reservations in one worktree by base session ID. For each reservation, it uses the latest claim or explicit session selection in that worktree. `phase_session_base` removes the final `.phase-<label>` suffix. A director's selected reservation can join the group. Phases can also form a group on their own.
+`PhaseGroup` (`src/reservation/phase_boundary/phase_group.rs`) groups claims in one worktree when they share a unit part.
+For each claim, it uses the session recorded at the claim and the session from its latest explicit selection, if present.
+A director's selection can add a shared unit part.
+Two claims that have only plain session IDs, at the claim and at the selection, are one group when they also share a run.
+Thus a new session of a unit can release its work when an older session of that unit reserved one of the files.
+A plain session ID and a unit name never match.
 
 `first_checkpoint_tip` (`src/reservation/phase_boundary/checkpoint.rs`) selects the tip that a first release protects. `same_checkout_checkpoint_tip` uses claim heads to select the range. It skips group members when it selects a boundary or checks for pending work. Each group member records its own checkpoint and can record the same protected tip as another member.
 
 - A later claim outside the group supplies the boundary. Release uses the combined group scopes before that boundary. After the boundary, the later claim must own each changed path and the path must be outside the group scopes.
 - `prove_checkout_scopes` selects `RequireOwnership` for a phase group, a later claim, or an earlier checkpoint that landed on its own target. The ownership proof uses the combined scopes. It excludes commits that the phase start, the target, the local trunk, or the trunk upstream reaches.
 - `ExcludeEarlierWork` checks for overlap with earlier claims when only earlier unsettled work affects the range. Release allows overlap with the scopes of an earlier claim whose checkpoint landed. It still protects paths that a renewed earlier claim in the same session can hold.
-- If a sibling outside the group has the same claim head, `split_shared_start` examines the first-parent commits that the target does not reach. Each commit must fit either the combined group scopes or the sibling's scopes. The earlier work must come first. The tip is the first parent of the later claim's first commit. Release refuses ambiguous ownership, interleaved work, equal claim times, a second shared start, or a separate later claim.
+- If a sibling outside the group has the same claim head, `split_shared_start` examines the first-parent commits that the target does not reach. Each commit must fit either the combined group scopes or the sibling's scopes. A commit that changes a file of each side belongs to both, also when all its files fit only one side. Then each claim protects it, and `PhaseCheckpointRange::shared_start` lets the ownership proof accept the sibling's files. Of the other commits, those of the earlier claim must come first. The tip of the earlier claim is its last commit, so it can contain a previous commit of only the sibling. The range of the later claim starts before its first commit. Release refuses a commit that fits neither side, interleaved work, equal claim times, a second shared start, or a separate later claim.
 - A dormant sibling is skipped (`sibling_activity`). It has no claim, widen or renew after the releasing claim, the session that claimed it now selects the releasing reservation, and no session selects it (`session::claim_handoff`). A claim made outside a session has no owner, so it is never dormant.
 
 `unlanded_commit_paths_fit` returns `Result<(), CheckpointRefusal>`. It checks commits that the checkpoint tip reaches, excluding the history of the phase start and the landed tips. One `git log --no-renames` lists changes against each ordinary commit's parent. The list includes edits that later commits revert and all paths in root commits.
@@ -96,23 +120,34 @@ The proof also keeps an inherited tree for each parent. A parent reached by the 
 
 The proof compares the real replay with the inherited replay. Every path that depends on work inside the range must fit the scopes. This detects a trunk rename that carries a phase edit outside the scopes. A pre-start phase rename and edits from landed parents remain in the inherited trees. Release can accept the effects of those imports outside the scopes.
 
-Release refuses when Git cannot replay the merge, conflict evidence is incomplete, or a merge has more than two parents. A conflict outside the scopes in the inherited replay leaves attribution unproved. The proof uses merge messages only for conflict evidence. It writes temporary Git objects without changing refs or the index.
+Release refuses when Git cannot replay the merge, conflict evidence is incomplete, or a merge has more than two parents. Release reports a `merge_conflict` path entry for a conflict outside the scopes in the inherited replay. The proof uses merge messages only for conflict evidence. It writes temporary Git objects without changing refs or the index.
 
-`CheckpointRefusal` distinguishes `UnsupportedGit`, `UnavailableEvidence`, and `Ownership`. Each refusal leaves the reservation active. An ownership refusal reports all path findings in `payload.checkpoint_ownership`. Each path entry names the commit, the check, the path, and a recovery command. Different checks can report the same path. Other work can also add a `foreign_work` entry with its reservation ID and one shared unlanded commit.
+`CheckpointRefusal` distinguishes `UnsupportedGit`, `UnavailableEvidence`, and `Ownership`. Each refusal leaves the reservation active. An ownership refusal reports its findings in `payload.checkpoint_ownership`. Each path entry names the commit, the check, the path, and a recovery command. Different checks can report the same path. A `foreign_work` entry names the other reservation and one shared unlanded commit.
 
-A `protected_by_other_work` entry names the protecting reservation in `reservation_id`. Its command releases that reservation with `--keep-work`. The release clears the path protection and preserves the record of the work. Other path entries give a command to request scope under the normal overlap rules. A path that starts with a hyphen uses `--path=<path>`.
+A `protected_by_other_work` entry names the protecting reservation in `reservation_id`. For a renewed claim in the same phase group, `--keep-work` clears the path protection. The group excludes its own members from the shared commit check. Outside the group, `--keep-work` can record the same commit that the next checkpoint must exclude. In that case, the command shows the commit with `git show --stat`. When older open claims protect every path and no steps can separate a shared commit, the command is the release command for the refused reservation. Other path entries give a command to request scope under the normal overlap rules. A path that starts with a hyphen uses `--path=<path>`.
+
+The steps name the branch that judges the checkpoint. If the target branch is missing, the steps name the repository trunk. Automatic recovery requires one nonempty ordinary commit at HEAD directly above the checkpoint start. The new branch keeps the same tree. The original branch keeps its tip. Run the commands in this worktree with no uncommitted changes.
+
+- When two active claims share a start, each changed path must belong to exactly one side for a split. Check for changes with `git status --short`. The restore steps overwrite uncommitted changes even in files outside the commit. The steps use `git restore` with literal pathspecs and `git commit -C` to create two commits in claim order. The other claim stays active.
+- When the split cannot work, the steps use `git cherry-pick -x` only if the phase group permits the replay. A group with other members must own every path. Only the holder of an active protecting claim can approve and run the first step with `--keep-work`. Wait for that step to succeed. For a closed claim, the steps start with the branch switch.
+- When no steps apply and an older open claim outside the phase group protects every unowned path, `OlderClaimWork` writes the message. It names each older claim with its phase, each path and each commit one time. A scope request cannot make this release pass, so the step is `cargo-berth release <id>` when the commits are on the target. The `check` value of each finding does not change.
+- For a merge or another range that the steps cannot isolate, the message asks the user to review ownership and rebuild the changes.
 
 An ownership proof accepts a range of empty commits. An exclusion-only proof needs at least one changed path when the start differs from the tip. Both proofs accept a range whose start is its tip.
 
 ### Release beside a claim in another worktree
 
-After it selects the tip, `first_checkpoint_tip` checks each active claim and each claim with pending work in another worktree. `foreign_checkpoint_work` checks for shared unlanded commits. For a Git-reported head, it skips commits that the target, local trunk, or trunk upstream reaches. For a recorded tip, it uses the target and any proved landed checkpoint. An outstanding checkpoint stays pending until its own target reaches it. A kept release can protect commits that reached trunk and still need to reach the target. Release refuses when the candidate range contains pending work from the other claim. The claim's tip comes from its worktree liveness.
+After it selects the tip, `first_checkpoint_tip` runs the scope proof. It then checks each active claim and each claim with pending work in another worktree. `foreign_checkpoint_work` checks for shared unlanded commits. For a Git-reported head, it skips commits that the target, local trunk, or trunk upstream reaches. For a recorded tip, it uses the target and any proved landed checkpoint. An outstanding checkpoint stays pending until its own target reaches it. A kept release can protect commits that reached trunk and still need to reach the target. Release refuses when the candidate range shares pending work with the other claim. The claim's tip comes from its worktree liveness.
+
+An ownership refusal reports any path findings from the scope proof together with the shared work findings. If the scope proof returns unavailable evidence, a shared commit with an open reservation can still cause an ownership refusal. The releasing reservation's target must not reach that commit.
 
 | Liveness | Tip |
 | --- | --- |
 | `Live`, `Unavailable` | the head that Git reports for the checkout; no head refuses |
 | `OrphanCandidate`, `Orphaned` | `recorded_claim_tip`: the head of the last successful merge extent observation (`MergeExtent::last_observed_key`), else the claim start |
-| `Unknown` | `recorded_claim_tip` if Git proves the exact registration was replaced. Release refuses without that proof. |
+| `Unknown` | `recorded_claim_tip` if Git proves the exact registration was replaced. Without that proof, the first checkpoint can proceed if no unlanded commit touches the holder's reserved files or folders. An overlap or a failed path check causes refusal. |
+
+For an unknown holder, the first checkpoint refusal names the first overlapping path and the commit that changes it. A later commit that restores the path does not remove the overlap. The user can restore access to the holder’s worktree. With the holder’s agreement, the user can instead remove the changes to that path from each unlanded commit. If the path check fails, the refusal gives the cause. The refusal ends with the command to retry the release. A live or unavailable holder without a resolved HEAD retains the instruction to restore the checkpoint evidence.
 
 A claim without a checkout adds no commits, so its recorded tip is its last work. A claim start as tip has no work in the range.
 
@@ -173,7 +208,7 @@ Without `--reservation`, a permissive claim opens a new reservation and an ordin
 - Some holder left unnamed: `The answer names <named> but not <unnamed>, which also holds paths that overlap the requested paths; one claim answers every holder.` (`hold` when several are unnamed).
 - Every current holder named, plus ids that no longer overlap: `The answer names <named>, including reservations that no longer overlap the requested paths; one claim answers every holder.`
 - Each named id that no longer overlaps appends `<id> no longer overlaps the requested paths, so the command leaves it out.`
-- Then `` Run: `<command>` ``. A `--override` while more than one holder overlaps gets `--override settles one holder; narrow the requested scopes until one holder remains, or answer every holder with --before, --after or --defer.` and no command. A stale `--override` with one current holder gets a command overriding that holder.
+- Then `` Run: `<command>` ``. A `--override` while more than one holder overlaps gets `--override settles one holder; narrow the requested scopes until one holder remains, or answer every holder with --before, --after or --defer.` and the command `cargo-berth board --json` to inspect the holders. A stale `--override` with one current holder gets a command overriding that holder.
 
 `complete_command` builds the claim to copy:
 
@@ -194,11 +229,11 @@ With several active reservations and no selecting mapping, `from_unmapped_active
 - `` `<id>` (no session) ``
 - `` `<id>` `` bare, when the store cannot be read or decoded; `(no session)` would claim more than an unread store shows. A missing store reads as no mappings.
 
-`OutputEnvelope::ambiguous_active_run_reservations` (`src/output.rs`) writes the message, candidates comma-joined in wire order:
-
-`` No session names one phase's reservation among <candidates>. Run `<command>` with one candidate id to select it. No reservation was appended or widened, and no session was mapped to one. ``
-
-`<command>` is `cargo-berth check --reservation <reservation-id> <path>...`, prefixed with `CARGO_BERTH_SESSION_ID=<quoted sid> ` when that variable named the refused session (`ambiguous_reservation_recovery_command`). The presentation detail appends `Reservations named by this response:` and one `- <candidate>` line per candidate, in the same forms. Status `ambiguous_active_run_reservations`, exit 1; `candidate_reservation_ids` and the envelope's `reservations` list the bare ids.
+`OutputEnvelope::ambiguous_active_run_reservations` lists the candidate reservations and the work-start command for the checkout.
+To select a candidate for the edit, run `cargo-berth check --reservation <reservation-id> --path <path>`.
+The edit hook lists one check command per candidate and fills in the edit scope.
+The response has status `ambiguous_active_run_reservations` and exit code 1.
+The `candidate_reservation_ids` field and the envelope's `reservations` field list the IDs.
 
 ### Key files
 
@@ -216,7 +251,7 @@ With several active reservations and no selecting mapping, `from_unmapped_active
 | `src/drift/classification.rs`, `src/drift/observation.rs` | released-sibling checkpoint guard |
 | `src/reservation/phase_boundary/checkpoint.rs`, `src/git/paths.rs` | Select the release boundary, check which claim owns each path, and check for pending work in other worktrees. |
 | `src/reservation/phase_boundary/phase_group.rs` | `PhaseGroup`, `PhaseCheckpointRange`, and `CheckpointScopeProof`. |
-| `src/git/reachability.rs`, `src/verb/release.rs` | Replay merges, check the Git version, and render refusal messages and recovery commands. |
+| `src/git/reachability.rs`, `src/verb/release/mod.rs` | Replay merges, check the Git version, and render refusal messages and recovery commands. |
 | `src/reservation/merge_extent.rs` | `MergeExtent::last_observed_key` |
 | `src/edge/graph.rs` | `bind_claim_sequence` |
 | `src/output.rs` | `overlap_holder_description`, `selected_claim`, `check_reservation_limit_reached`, `blocked_claim_with_answer_recovery`, `ambiguous_active_run_reservations` |
@@ -229,7 +264,7 @@ With several active reservations and no selecting mapping, `from_unmapped_active
 ## Invariants
 
 - A bare `check` under a usable, unmapped session id never joins an existing reservation; it opens a new one in the acting run or reports `already_held` and stays unmapped. A `check` with no usable session id still joins the run's only active reservation.
-- The edit hook keeps `SessionMappingOrSingleActive`. Changing what bare `check` selects must not change the edit hook.
+- The native edit hook uses `EditHook`. It can use an active reservation in the issuing worktree that already holds the edit.
 - A path an active reservation of the same run and worktree declares is never added to a sibling, by `check`, named `claim` or drift.
 - `left_unmapped` writes no mapping. A fresh session whose paths siblings already hold must stay free to open its own reservation later.
 - The post-tool-use hook never reads the session mapping to choose a widening target. Explicit drift and post-commit drift keep honoring it, so a phase session can attribute its own files (`session_mapping_attributes_post_commit_widening_with_two_active_reservations` in `tests/drift.rs` pins this).
@@ -240,8 +275,8 @@ With several active reservations and no selecting mapping, `from_unmapped_active
 - An incomplete answer keeps `blocked_by_overlap`, exit 1 and the blocked payload, writes no journal record and moves no mapping.
 - The claim to copy is rendered from `ClaimArguments::answer_recovery`, never from process argv.
 - An unreadable session store leaves ambiguity candidates bare; only a read store can say `(no session)`.
-- At a shared start outside the group, each commit must fit exactly one side's scopes. A selected sibling outside the group stays eligible to protect work.
-- `already_held` on the wire is additive and absent when empty; `answered` and `left_unmapped` are values in `docs/cargo-berth/generated/output-contract.json`.
+- At a shared start outside the group, each commit must fit the scopes of at least one side. A release never answers `integrated` for a commit that changes a file of the claim and is not on the target. A selected sibling outside the group stays eligible to protect work.
+- `already_held` on the wire is additive and absent when empty; `answered` and `left_unmapped` are values in `crates/cargo-berth/generated/output-contract.json`.
 
 ## Gotchas
 
@@ -255,8 +290,8 @@ With several active reservations and no selecting mapping, `from_unmapped_active
 
 ## Why
 
-- **A session id is the phase boundary.** If a bare `check` from any session with one active reservation widened it and mapped the new session onto it, a second phase's paths would release with the first phase's checkpoint. The run cannot distinguish phases; the session id can, and the director already has one per phase by suffixing its own.
-- **Only a usable, unmapped session opens new work.** A hand-run `check` with no session has nothing to key a new phase on, so joining the sole reservation stays the right answer there. The edit hook uses `SessionMappingOrSingleActive` because its session is the director's real one, not a phase.
+- **The stored work name identifies the phase.** Separate names give phases in one run separate reservations and checkpoints.
+- **Bare `check` uses the work name to open a separate reservation.** With no usable session, it can join the only active reservation.
 - **A new phase takes only free paths.** Reusing `partition_first_touch_protected_scopes` keeps one owner per path within a run. Overlapping phases are ordered through overlap answers, not by giving both phases the path.
 - **`left_unmapped` instead of mapping to the sibling.** Mapping a fresh phase session onto the sibling that holds its paths would make its next check widen that sibling and tie the new phase's paths to the sibling's checkpoint.
 - **The post-tool-use hook ignores the mapping.** It runs under the director's real session, which gets mapped as soon as any widen lands under it; following the mapping would widen that one phase with every unheld changed path even with another active. Reporting ambiguity names the candidates and moves nothing. Explicit and post-commit drift keep the mapping because there the session is the phase session naming its phase.

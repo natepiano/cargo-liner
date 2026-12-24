@@ -248,4 +248,71 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn split_paths_use_the_nearest_named_folder_or_crate_root() -> Result<(), Error> {
+        let reader = RenameClassifiers::new()?;
+        for (path, name, destination) in [
+            (
+                "crates/port/src/scan/recurse.rs",
+                "collect.rs",
+                "crates/port/src/scan/collect.rs",
+            ),
+            (
+                "crates/port/src/scan.rs",
+                "src/collect.rs",
+                "crates/port/src/collect.rs",
+            ),
+            (
+                "crates/port/src/tests/a.rs",
+                "tests/b.rs",
+                "crates/port/tests/b.rs",
+            ),
+            (
+                "crates/port/src/scan.rs",
+                "benches/collect.rs",
+                "crates/port/benches/collect.rs",
+            ),
+            (
+                "crates/port/src/scan.rs",
+                "examples/collect.rs",
+                "crates/port/examples/collect.rs",
+            ),
+            (
+                "crates/port/src/scan.rs",
+                "crates/port/src/collect.rs",
+                "crates/port/src/collect.rs",
+            ),
+            (
+                "crates/port/src/scan/nested/scan/a.rs",
+                "scan/b.rs",
+                "crates/port/src/scan/nested/scan/b.rs",
+            ),
+            (
+                "crates/outer/src/inner/src/a.rs",
+                "new/b.rs",
+                "crates/outer/src/inner/src/new/b.rs",
+            ),
+            ("tools/nested/a.rs", "tools/b.rs", "tools/b.rs"),
+            ("tools/nested/a.rs", "support/b.rs", "support/b.rs"),
+            ("src/a.rs", "tests/b.rs", "tests/b.rs"),
+        ] {
+            let edit = FindingEdit {
+                kind:   FindingKind::Restructure,
+                before: String::new(),
+                after:  format!("Move the function into {name}."),
+            };
+            assert_eq!(
+                reader.split_destinations(path, &edit)?,
+                [destination],
+                "{path} {name}"
+            );
+        }
+        let edit = FindingEdit {kind: FindingKind::Restructure, before: String::new(),after: "Move language_enrichment_job unchanged into scan/language_stats/collect.rs beside language_measurement_job.".to_owned()};
+        assert_eq!(
+            reader.split_destinations("crates/cargo-port/src/enrichment.rs", &edit)?,
+            ["crates/cargo-port/src/scan/language_stats/collect.rs"]
+        );
+        Ok(())
+    }
 }

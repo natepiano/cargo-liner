@@ -10,7 +10,9 @@ use std::env;
 use std::fs;
 use std::fs::File;
 use std::fs::OpenOptions;
+use std::io::Error;
 use std::io::Write;
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::path::PathBuf;
@@ -19,36 +21,56 @@ use std::thread;
 use std::time::Duration;
 use std::time::Instant;
 
-use rustix::mount;
+use rustix::event;
+use rustix::event::PollFd;
+use rustix::event::PollFlags;
+use rustix::event::Timespec;
+use rustix::fs::inotify;
+use rustix::io::Errno;
 use serde_json::Value;
 
+use self::fixture::HANG_LIMIT;
 use self::support::ServicePaths;
 use self::support::TRACKED_DEPTH;
 use self::support::TonnageProcess;
 
+#[path = "support/fixture.rs"]
+mod fixture;
+#[path = "follow/index.rs"]
+mod index;
 #[path = "follow/measure.rs"]
 mod measure;
+#[path = "support/namespace_test.rs"]
+mod namespace_test;
 mod support;
 
-const UPDATE_LIMIT: Duration = Duration::from_secs(5);
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(10);
 const FILE_DATA: [u8; 8192] = [1; 8192];
-const NAMESPACE_CHILD: &str = "CARGO_TONNAGE_FOLLOW_NAMESPACE";
+
 const EXT4_DIR: &str = "CARGO_TONNAGE_EXT4_DIR";
 
 #[test]
 fn a_refused_filesystem_mark_reports_an_error_and_retries_on_rewalk() {
-    if !support::can_unshare("the watch permission test") {
-        return;
-    }
+    support::in_namespace(
+        "a_refused_filesystem_mark_reports_an_error_and_retries_on_rewalk",
+        check_mark_refusal,
+    );
+}
+
+fn check_mark_refusal() {
     let paths = ServicePaths::new();
     let trace = paths.directory.path().join("mark.trace");
-    let command = support::traced(
-        &paths.command(&["serve"]),
-        &trace,
-        &["-e", "trace=fanotify_mark"],
-    );
-    let mut service = TonnageProcess::start(&mut support::user_mount_namespace(&command));
+    File::create(&trace).expect("create the mark trace");
+    let trace_changes = inotify::init(inotify::CreateFlags::CLOEXEC).expect("start inotify");
+    inotify::add_watch(&trace_changes, &trace, inotify::WatchFlags::MODIFY)
+        .expect("watch the mark trace");
+    let mut options = vec!["-Z", "-e", "trace=fanotify_mark"];
+    // Root can mark the host filesystem. Reproduce the refusal under sudo.
+    if env::var_os("CARGO_TONNAGE_SUDO").is_some() {
+        options.extend(["-e", "inject=fanotify_mark:error=EPERM"]);
+    }
+    let mut command = support::traced(&paths.command(&["serve"]), &trace, &options);
+    let mut service = TonnageProcess::start(&mut command);
     let report = paths.first_sizes(&mut service);
     let error = mark_error(support::single_drive(&report, &paths.drive));
     let attempts = || {
@@ -61,9 +83,20 @@ fn a_refused_filesystem_mark_reports_an_error_and_retries_on_rewalk() {
     assert_eq!(attempts(), 1);
 
     rewalk(&paths);
-    support::within_response_limit("retry the filesystem mark", || {
-        (attempts() == 2).then_some(())
-    });
+    let deadline = Instant::now() + HANG_LIMIT;
+    while attempts() < 2 {
+        assert!(
+            file_event(
+                &mut service,
+                &trace_changes,
+                deadline,
+                "retry the filesystem mark"
+            ) || attempts() == 2,
+            "timed out waiting to retry the filesystem mark. Last report: {:?}",
+            paths.read_sizes()
+        );
+    }
+    assert_eq!(attempts(), 2);
     assert!(service.exited().is_none(), "the service still runs");
     let next = paths.read_sizes().expect("read the current sizes");
     assert_eq!(
@@ -72,11 +105,44 @@ fn a_refused_filesystem_mark_reports_an_error_and_retries_on_rewalk() {
     );
 }
 
+/// Wait for a change on the watched file or directory.
+fn file_event(
+    service: &mut TonnageProcess,
+    notifications: &OwnedFd,
+    deadline: Instant,
+    operation: &str,
+) -> bool {
+    let mut events = [PollFd::new(notifications, PollFlags::IN)];
+    loop {
+        service.check_running(operation);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        let timeout = Timespec::try_from(remaining.min(SAMPLE_INTERVAL))
+            .expect("set the file event deadline");
+        let ready = match event::poll(&mut events, Some(&timeout)) {
+            Err(Errno::INTR) if Instant::now() < deadline => continue,
+            Err(Errno::INTR) => return false,
+            result => result.expect("wait for a file notification"),
+        };
+        if ready == 0 {
+            continue;
+        }
+        rustix::io::read(notifications, &mut [0; 4096]).expect("consume the file notification");
+        return true;
+    }
+}
+
 fn mark_error(record: &Value) -> &str {
     assert_eq!(record["state"], "error", "{record}");
     assert!(record["walked_at"].is_null(), "{record}");
     let error = record["error"].as_str().expect("get the mark error");
-    assert!(support::mark_permission_error(error), "{error}");
+    assert!(
+        error.starts_with("cannot mark the filesystem with fanotify:")
+            && error.contains(&Error::from_raw_os_error(libc::EPERM).to_string()),
+        "{error}"
+    );
     assert!(!error.contains(['\n', '\r']), "{error}");
     error
 }
@@ -100,48 +166,13 @@ fn a_filesystem_watch_keeps_live_sizes_equal_to_du() {
         assert!(filesystem.status.success(), "{filesystem:?}");
         assert_eq!(filesystem.stdout, b"ext4\n");
         follow_changes(directory.path(), attribute_blocks);
-    } else if env::var_os(NAMESPACE_CHILD).is_some() {
-        let directory = tempfile::tempdir().expect("create the mount point");
-        let _mount = Tmpfs::mount(directory.path());
-        follow_changes(directory.path(), |_| {});
     } else {
-        let mut command = Command::new(env::current_exe().expect("locate the test binary"));
-        command.args([
-            "--ignored",
-            "--exact",
-            "a_filesystem_watch_keeps_live_sizes_equal_to_du",
-            "--nocapture",
-        ]);
-        let result = support::user_mount_namespace(&command)
-            .env(NAMESPACE_CHILD, "1")
-            .output()
-            .expect("start the test in a user and mount namespace");
-        let kernel_note = if support::kernel_predates_namespace_tmpfs_marks() {
-            "The tmpfs watch requires Linux 6.16 or later.\n"
-        } else {
-            ""
-        };
-        assert!(
-            result.status.success(),
-            "{kernel_note}{}\n{}",
-            String::from_utf8_lossy(&result.stdout),
-            String::from_utf8_lossy(&result.stderr)
-        );
+        support::in_namespace("a_filesystem_watch_keeps_live_sizes_equal_to_du", || {
+            let directory = fixture::tempdir().expect("create the mount point");
+            let _mount = namespace_test::Tmpfs::mount(directory.path());
+            follow_changes(directory.path(), |_| {});
+        });
     }
-}
-
-struct Tmpfs<'a>(&'a Path);
-
-impl<'a> Tmpfs<'a> {
-    fn mount(path: &'a Path) -> Self {
-        mount::mount("tmpfs", path, "tmpfs", mount::MountFlags::empty(), None)
-            .expect("mount a namespace-owned tmpfs");
-        Self(path)
-    }
-}
-
-impl Drop for Tmpfs<'_> {
-    fn drop(&mut self) { let _ = mount::unmount(self.0, mount::UnmountFlags::DETACH); }
 }
 
 type FolderSizes = BTreeMap<PathBuf, u64>;
@@ -179,22 +210,18 @@ impl LiveDrive {
         mut accepts: impl FnMut(&Value) -> bool,
     ) -> Value {
         loop {
-            assert!(
-                self.service.exited().is_none(),
-                "service exited: {}",
-                self.service.stderr()
-            );
+            self.service.check_running(reason);
             let latest = self.paths.read_sizes();
             if let Some(report) = &latest {
                 let drive = support::single_drive(report, self.root());
                 assert_ne!(drive["state"], "error", "{drive}");
                 if accepts(drive) {
-                    assert!(started.elapsed() <= UPDATE_LIMIT, "{reason}: {drive}");
+                    assert!(started.elapsed() <= HANG_LIMIT, "{reason}: {drive}");
                     return drive.clone();
                 }
             }
             assert!(
-                started.elapsed() < UPDATE_LIMIT,
+                started.elapsed() < HANG_LIMIT,
                 "timed out waiting for {reason}. Latest report: {latest:?}"
             );
             thread::sleep(SAMPLE_INTERVAL);
@@ -452,8 +479,10 @@ fn move_during_rewalk(drive: &mut LiveDrive, trace: &Path, history: &Value) {
     rewalk(&drive.paths);
 
     // Use the lane that the rewalk reads first as the destination.
-    let (from, to) =
-        support::within_response_limit("read the first lane during the rewalk", || {
+    let (from, to) = drive.paths.wait_for_progress(
+        &mut drive.service,
+        "read the first lane during the rewalk",
+        || {
             let log = fs::read_to_string(trace).expect("read the folder trace");
             log[offset..].lines().find_map(|line| {
                 if !line.contains("getdents64(") || !line.contains(" = 0 ") {
@@ -465,7 +494,8 @@ fn move_during_rewalk(drive: &mut LiveDrive, trace: &Path, history: &Value) {
                     line.contains("/right>").then_some(("left", "right"))
                 }
             })
-        });
+        },
+    );
     let destination = drive.root().join(to).join("relocated");
     fs::rename(drive.root().join(from).join("payload"), &destination)
         .expect("move a known folder into the lane already read");

@@ -28,6 +28,10 @@ use crate::ledger_read::FindingEdit;
 use crate::ledger_read::FindingKind;
 use crate::tokenizer;
 
+#[cfg(test)]
+#[path = "file_rename_tests.rs"]
+mod tests;
+
 /// The complete list of moves in instruction order.
 pub(crate) struct FileRenamePlan {
     pub(crate) first:      FileRename,
@@ -39,10 +43,41 @@ impl FileRenamePlan {
         if !matches!(edit.kind, FindingKind::Rename) {
             return FileMoveParse::NotFileMove;
         }
+        // A file side contains a dot. An instruction verb requires a space.
+        if !edit.before.contains('.')
+            && !edit.after.contains('.')
+            && !edit.after.contains(tokenizer::python_space)
+        {
+            return FileMoveParse::NotFileMove;
+        }
         let Ok(patterns) = INSTRUCTIONS.as_ref() else {
             return FileMoveParse::Invalid;
         };
         patterns.read(path, edit).unwrap_or(FileMoveParse::Invalid)
+    }
+
+    pub(crate) fn missing_source(
+        path: &str,
+        edit: &FindingEdit,
+        mut exists: impl FnMut(&str) -> bool,
+    ) -> Option<String> {
+        if let FileMoveParse::Parsed(plan) = Self::read(path, edit) {
+            return std::iter::once(plan.first)
+                .chain(plan.companions)
+                .find_map(|moved| (!exists(&moved.old)).then_some(moved.old));
+        }
+        let before = edit.before.trim_matches(tokenizer::python_space);
+        let patterns = INSTRUCTIONS.as_ref().ok()?;
+        if !patterns.file_side.is_match(before).unwrap_or(false) {
+            return None;
+        }
+        let name = before.trim_matches('`');
+        let source = if file_prefix(path, name).is_some() {
+            path.to_owned()
+        } else {
+            parent(path).join(name).to_string_lossy().into_owned()
+        };
+        (!exists(&source)).then_some(source)
     }
 
     pub(crate) fn moves(&self) -> impl Iterator<Item = &FileRename> {
@@ -169,7 +204,7 @@ impl InstructionPatterns {
             ))?,
             description: regex(&format!("(?i){RENAME_DESCRIPTION}"))?,
             reference:   regex(&format!(
-                r"(?i)\A(?:{SENTENCE_SEPARATOR}|{PAIR_SEPARATOR})(?:keep the\s+{REFERENCE_NAME}\s+cluster together and\s+)?update\s+{target}(?:{REFERENCE_SEPARATOR}{target})*(?:\s+crate-w[iİı]de)?"
+                r"(?i)\A(?:{SENTENCE_SEPARATOR}|{PAIR_SEPARATOR})(?:keep the\s+{REFERENCE_NAME}\s+cluster together and\s+)?update\s+{target}(?:{REFERENCE_SEPARATOR}{target})*(?:\s+[iİı]n\s+(?:\x60{CASE_INSENSITIVE_RUST_FILE}\x60|{CASE_INSENSITIVE_RUST_FILE}))?(?:\s+crate-w[iİı]de)?"
             ))?,
             end:         regex(&format!("(?i){END_OF_RENAME}"))?,
             file_verb:   regex(&format!("(?i){FILE_INSTRUCTION_VERB}"))?,

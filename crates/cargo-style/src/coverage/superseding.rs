@@ -1,7 +1,9 @@
 //! Test whether a newer judgment read a decision finding's current inputs.
 
 use rusqlite::Connection;
+use serde::Serialize;
 
+use super::CoverageError;
 use super::comparison::InputComparison;
 use super::comparison::JudgmentComparison;
 use super::ledger::CoverageLedger;
@@ -10,16 +12,23 @@ use crate::finding_source::CommitResolution;
 use crate::finding_source::FindingSource;
 use crate::ledger_read::decisions::DecisionFinding;
 use crate::ledger_read::decisions::JudgmentObservation;
-use crate::queue::request::QueueError;
 use crate::rule_snapshot::RuleSnapshot;
 use crate::site_ledger::InputScope;
 use crate::sites::Rule;
 use crate::sites::RuleInputScope;
 use crate::sites::Tier;
+use crate::tip_view;
 
 pub(crate) enum NewerJudgment {
-    Settled(i64),
+    Settled(SupersedingJudgment),
     NotJudgedAgain,
+}
+
+#[derive(Serialize)]
+pub(crate) struct SupersedingJudgment {
+    pub(crate) judgment_id: i64,
+    verdict:                Verdict,
+    rule_blob:              String,
 }
 
 pub(crate) struct SupersedingJudgments<'a> {
@@ -28,7 +37,7 @@ pub(crate) struct SupersedingJudgments<'a> {
 }
 
 impl<'a> SupersedingJudgments<'a> {
-    pub(crate) fn read(connection: &'a Connection, tip: &str) -> Result<Self, QueueError> {
+    pub(crate) fn read(connection: &'a Connection, tip: &str) -> Result<Self, CoverageError> {
         Ok(Self {
             ledger: CoverageLedger::read(connection, tip)?,
             inputs: InputComparison::default(),
@@ -41,7 +50,7 @@ impl<'a> SupersedingJudgments<'a> {
         pins: &RuleSnapshot,
         finding: &DecisionFinding,
         rule: &Rule,
-    ) -> Result<NewerJudgment, QueueError> {
+    ) -> Result<NewerJudgment, CoverageError> {
         let JudgmentObservation::RecordedAt(observed_at) = &finding.observation else {
             return Ok(NewerJudgment::NotJudgedAgain);
         };
@@ -89,9 +98,8 @@ impl<'a> SupersedingJudgments<'a> {
         let scope = match (rule.policy.tier, rule.policy.input_scope) {
             (Tier::D, RuleInputScope::File) if path == tip.crate_of(path) => InputScope::Crate,
             (Tier::D, scope)
-                if path
-                    .rsplit_once('.')
-                    .is_some_and(|(_, extension)| extension == "rs")
+                if tip_view::is_rust_path(path)
+                    && path != tip.crate_of(path)
                     && scope != RuleInputScope::Manifest =>
             {
                 InputScope::Module
@@ -107,7 +115,11 @@ impl<'a> SupersedingJudgments<'a> {
             family: rule.policy.family,
         };
         Ok(if self.inputs.matches(source, path, comparison)? {
-            NewerJudgment::Settled(row.id)
+            NewerJudgment::Settled(SupersedingJudgment {
+                judgment_id: row.id,
+                verdict:     row.verdict,
+                rule_blob:   row.pin.clone(),
+            })
         } else {
             NewerJudgment::NotJudgedAgain
         })

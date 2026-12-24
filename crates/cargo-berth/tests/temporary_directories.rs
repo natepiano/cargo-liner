@@ -8,6 +8,7 @@
 use std::env;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::fs::symlink;
 use std::os::unix::process::ExitStatusExt as _;
 use std::panic;
@@ -19,10 +20,12 @@ use std::time::Instant;
 
 use cargo_berth_test_support::CommandDeadlineExt as _;
 use cargo_berth_test_support::DirectorySnapshot;
+use cargo_berth_test_support::FIXTURE_CACHE_ROOT_ENV;
 use cargo_berth_test_support::FixtureCommand as Command;
 use cargo_berth_test_support::IntegrationRepository;
 use cargo_berth_test_support::TestProcessGroup;
 use cargo_berth_test_support::copy_git_repository_seed;
+use cargo_berth_test_support::fixture_cache_root;
 use cargo_berth_test_support::fixture_git_command;
 
 const EXPECTED_SCRATCH_PARENT: &str = "CARGO_BERTH_SCRATCH_EXPECTED_PARENT";
@@ -30,6 +33,24 @@ const FIXTURE_EXIT_ENVIRONMENT: &str = "CARGO_BERTH_TEMPORARY_FIXTURE_EXIT";
 const FIXTURE_PANIC: &str = "exercise repository cleanup while unwinding";
 const SCRATCH_PARENT_OVERRIDE: &str = "CARGO_BERTH_TEST_SCRATCH_PARENT";
 const TEST_NAME: &str = "repository_builders_leave_no_temporary_directory_after_return_or_panic";
+
+#[test]
+fn template_setup_preserves_builder_failure_when_home_cleanup_fails()
+-> Result<(), Box<dyn std::error::Error>> {
+    let proof = cargo_berth_test_support::fixture_tempdir("template-home-proof-");
+    let builder = proof.path().join("builder");
+    fs::write(&builder, "#!/bin/sh\n: > \"$HOME/leaked\"\nexit 7\n")?;
+    fs::set_permissions(&builder, fs::Permissions::from_mode(0o700))?;
+    let setup = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/setup-recorded-templates.sh");
+    let output = Command::new("bash")
+        .arg(setup)
+        .env("CARGO_BERTH_TEMPLATE_BUILDER", &builder)
+        .env(FIXTURE_CACHE_ROOT_ENV, proof.path().join("cache"))
+        .bounded_output()?;
+    assert_eq!(output.status.code(), Some(7), "{output:?}");
+    assert!(String::from_utf8(output.stderr)?.contains("Directory not empty"));
+    Ok(())
+}
 
 #[test]
 fn scratch_wrapper_names_leaks_and_preserves_clean_panics() -> Result<(), Box<dyn std::error::Error>>
@@ -49,10 +70,11 @@ fn scratch_wrapper_names_leaks_and_preserves_clean_panics() -> Result<(), Box<dy
         let executable = binaries.join("proof-test");
         symlink(env::current_exe()?, &executable)?;
         let proof_root = fs::canonicalize(proof.path())?;
+        let fixture_cache = proof_root.join("fixture-cache");
         let mut command = Command::new(&wrapper);
         let expected_parent = if mode == "tmp" {
             command.env_remove(SCRATCH_PARENT_OVERRIDE);
-            proof_root.join("tmp/cargo-berth-templates/private")
+            fixture_cache.join("private")
         } else {
             let override_parent = proof_root.join("override");
             command.env(SCRATCH_PARENT_OVERRIDE, &override_parent);
@@ -62,7 +84,22 @@ fn scratch_wrapper_names_leaks_and_preserves_clean_panics() -> Result<(), Box<dy
             .arg(executable)
             .args(["--exact", NAME, "--nocapture"])
             .env(CHILD_MODE, mode)
+            .env(FIXTURE_CACHE_ROOT_ENV, fixture_cache)
             .env("NEXTEST_TEST_NAME", format!("{NAME}::{mode}"))
+            .env("HOME", &proof_root)
+            .env("XDG_CONFIG_HOME", &proof_root)
+            .env("GIT_CONFIG", proof_root.join("ambient-git-config"))
+            .env(
+                "GIT_CONFIG_GLOBAL",
+                proof_root.join("ambient-global-config"),
+            )
+            .env(
+                "GIT_CONFIG_SYSTEM",
+                proof_root.join("ambient-system-config"),
+            )
+            .env("GIT_CONFIG_NOSYSTEM", "0")
+            .env("GIT_CONFIG_PARAMETERS", "invalid ambient config")
+            .env("GIT_CONFIG_COUNT", "invalid ambient count")
             .env(EXPECTED_SCRATCH_PARENT, &expected_parent);
         let output = command.bounded_output()?;
         let stderr = String::from_utf8(output.stderr)?;
@@ -114,6 +151,23 @@ fn run_scratch_proof_child(mode: &str) -> Result<(), Box<dyn std::error::Error>>
         Some(Path::new(&expected_parent)),
         "scratch parent for {mode}"
     );
+    assert_eq!(
+        env::var_os("HOME").as_deref(),
+        Some(env::temp_dir().as_os_str())
+    );
+    assert_eq!(
+        env::var_os("XDG_CONFIG_HOME").as_deref(),
+        Some(env::temp_dir().as_os_str()),
+    );
+    for variable in [
+        "GIT_CONFIG",
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_NOSYSTEM",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+    ] {
+        assert!(env::var_os(variable).is_none(), "{variable} reached Git");
+    }
     if mode == "panic" {
         let temporary = tempfile::tempdir()?;
         let fixture = cargo_berth_test_support::fixture_tempdir("panic-fixture-");
@@ -141,7 +195,7 @@ fn run_scratch_proof_child(mode: &str) -> Result<(), Box<dyn std::error::Error>>
         },
         _ => return Err("unknown scratch proof mode".into()),
     };
-    let discovery = Command::new("git")
+    let discovery = cargo_berth_test_support::fixture_git_command()
         .args(["rev-parse", "--show-toplevel"])
         .current_dir(&root)
         .bounded_output()?;
@@ -154,7 +208,9 @@ fn run_scratch_proof_child(mode: &str) -> Result<(), Box<dyn std::error::Error>>
 #[test]
 fn shared_shell_scripts_use_the_repository_fixture_cache_root() {
     // This assertion checks hard links on the cache filesystem.
-    let parent = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cargo-berth-templates/private");
+    let executable = env::current_exe().expect("test executable should resolve");
+    let cache = fixture_cache_root(&executable);
+    let parent = cache.join("private");
     fs::create_dir_all(&parent).expect("cache fixture parent should exist");
     let temporary = tempfile::Builder::new()
         .prefix("shared-script-")
@@ -164,8 +220,7 @@ fn shared_shell_scripts_use_the_repository_fixture_cache_root() {
     DirectorySnapshot::write_shared_shell_script(&script, "#!/bin/sh\nprintf cache-root\n");
     let installed = fs::metadata(&script).expect("installed script should exist");
     let contents = fs::read(&script).expect("installed script should read");
-    let cache =
-        std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("cargo-berth-templates/executables");
+    let cache = cache.join("executables");
     let cached = fs::read_dir(&cache)
         .expect("shared scripts should live beside the repository fixture caches")
         .map(|entry| entry.expect("cached executable entry should read").path())

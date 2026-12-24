@@ -19,6 +19,7 @@ use cargo_berth_test_support::GitDriver;
 use cargo_berth_test_support::IntegrationRepository;
 use cargo_berth_test_support::MAIN_COORDINATION_RUN_ID;
 use cargo_berth_test_support::OptionalLocks;
+use cargo_berth_test_support::assert_reservation_open;
 use cargo_berth_test_support::assert_success;
 use cargo_berth_test_support::berth_command;
 use cargo_berth_test_support::json;
@@ -180,6 +181,44 @@ fn linked_worktree_uses_main_configuration_for_repository_trunk() {
 }
 
 #[test]
+fn init_reports_each_worktree_beyond_the_reservation_limit() {
+    let repository = SHARED_ENROLLMENT.instantiate();
+    let root = repository.path();
+    let configuration = root.join(CONFIGURATION_PATH);
+    fs::create_dir_all(configuration.parent().expect("configuration directory"))
+        .expect("create configuration directory");
+    fs::write(
+        configuration,
+        "trunk = \"main\"\nmaximum_reservations = 1\n",
+    )
+    .expect("write reservation limit");
+
+    let initialized = run_berth(root, ["init", "--json"]);
+    let envelope = json_output(&initialized);
+    let report = &envelope["payload"]["data"]["enrollment"];
+    assert_eq!(enrollment_claims(root).len(), 1, "{envelope}");
+    assert_eq!(initialized.status.code(), Some(1));
+    assert_eq!(envelope["status"], "reservation_limit_reached");
+    assert_eq!(
+        report["enrolled"].as_array().expect("enrolled rows").len(),
+        1
+    );
+    assert_eq!(
+        report["failures"].as_array().expect("failure rows").len(),
+        2
+    );
+    for checkout in [
+        root.to_path_buf(),
+        root.join(".git/fixture-worktrees/first"),
+        root.join(".git/fixture-worktrees/second"),
+    ] {
+        if report["enrolled"][0]["worktree_root"] != checkout.to_str().expect("UTF-8 root") {
+            assert_enrollment_failure(report, &checkout, "reservation_limit_reached");
+        }
+    }
+}
+
+#[test]
 fn linked_init_enrolls_three_worktrees_and_sequences_reported_overlaps() {
     let repository = SHARED_ENROLLMENT.instantiate();
     let root = repository.path();
@@ -266,7 +305,7 @@ fn init_never_reenrolls_a_released_worktree() {
     let first = enrollment_report(repository.path());
     let reservation_id = enrolled_reservation(&first, &checkout);
     let released = run_berth(&checkout, ["release", &reservation_id, "--json"]);
-    assert!(released.status.success(), "{}", json_output(&released));
+    assert_reservation_open(&released);
     assert!(
         journal_events(repository.path())
             .iter()
@@ -1524,7 +1563,7 @@ fn release_rewritten_reservation(repository_root: &Path) -> String {
         &["release", &reservation_id, "--json"],
         "rewritten-holder",
     );
-    assert!(checkpoint.status.success());
+    assert_reservation_open(&checkpoint);
     assert_journalled_actor(
         &last_journal_operation(repository_root, "checkpoint"),
         MAIN_WORKTREE_ID,
@@ -1599,7 +1638,8 @@ fn invalidate_release_disposition(repository_root: &Path, reservation_id: &str) 
         &["release", reservation_id, "--json"],
         "rewritten-holder",
     );
-    assert!(revalidated.status.success());
+    assert_eq!(revalidated.status.code(), Some(2));
+    assert_eq!(json_output(&revalidated)["exit_code"], 2);
     assert_eq!(json_output(&revalidated)["status"], "trunk_rewritten");
 }
 
@@ -2227,7 +2267,13 @@ fn retention_maintenance_does_not_hide_a_non_lock_git_failure() {
         json(&output)["message"]
             .as_str()
             .expect("message")
-            .contains("git update-ref failed")
+            .contains(&format!(
+                "git update-ref at {} failed",
+                repo.root()
+                    .canonicalize()
+                    .expect("repository root")
+                    .display()
+            ))
     );
     assert_eq!(
         repo.journal()

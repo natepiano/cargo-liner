@@ -2,7 +2,11 @@
 
 #[path = "support/ledger_revision.rs"]
 mod ledger_revision;
+#[path = "support/rename_proofs.rs"]
+mod rename_proofs;
 mod support;
+#[path = "support/ticket_proofs.rs"]
+mod ticket_proofs;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -14,14 +18,9 @@ use ledger_revision::observed_revision;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
-use support::ParityCheckout;
-use support::ParityPython;
 use support::TestResult;
 use support::git;
-use support::output_with_input;
-use support::parity_checkout;
-
-const ORACLE_SOURCE: &[u8] = include_bytes!("oracle/rename_applied.py");
+use support::parity::output_with_input;
 
 #[derive(Deserialize)]
 struct AppliedCase {
@@ -102,9 +101,6 @@ struct ProofTargetCase {
 
 #[test]
 fn rename_applied_matches_python_in_request_order() -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
-        return Ok(());
-    };
     let directory = fixture_tempdir("cargo-style-rename-applied-");
     let root = directory.path();
     let repository = root.join("repo");
@@ -118,7 +114,7 @@ fn rename_applied_matches_python_in_request_order() -> TestResult<()> {
             "--initial-branch=main",
         ],
     )?;
-    let oracle = read_oracle(&checkout, root)?;
+    let oracle = read_oracle(root)?;
     for request in &oracle.requests {
         assert_answers(root, request, &oracle.synced_tip)?;
     }
@@ -241,23 +237,10 @@ fn assert_companion_admissions(
     Ok(())
 }
 
-fn read_oracle(checkout: &ParityPython, root: &Path) -> TestResult<OracleAnswers> {
+fn read_oracle(root: &Path) -> TestResult<OracleAnswers> {
     let home = root.join("home");
     std::fs::create_dir(&home)?;
-    let output = output_with_input(
-        checkout
-            .command()
-            .env("HOME", home)
-            .env("XDG_CACHE_HOME", root.join("python-cache"))
-            .env("CONF_DIR", root.join("config"))
-            .env("STYLE_TEST_READER_SOURCE", "python")
-            .env("PYTHONDONTWRITEBYTECODE", "1")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .arg("-")
-            .arg(root),
-        ORACLE_SOURCE,
-    )?;
+    let output = support::restore(root, "oracle/rename_applied")?;
     assert!(
         output.status.success(),
         "Python rename applied oracle: {}",
@@ -291,6 +274,13 @@ fn finding(
             .arg(root.join("rename_policy.toml"));
     }
     let output = output_with_input(command.args(flags).args(ids), &[])?;
+    let commit = flags
+        .windows(2)
+        .find(|pair| pair[0] == "--rename-target")
+        .map(|pair| pair[1]);
+    let path = matches!(policy, RenamePolicy::Supplied).then(|| root.join("rename_policy.toml"));
+    let request = json!({"operation":"rename_proofs","policy":path,"commit":commit,"ids":ids});
+    rename_proofs::compare(root, &ledger, &request, &output)?;
     assert_eq!(std::fs::read(ledger)?, before, "the ledger bytes changed");
     Ok(output)
 }
@@ -417,6 +407,48 @@ fn assert_proof_target(root: &Path, case: &ProofTargetCase, tip: &str) -> TestRe
             case.tip_fingerprint
         );
         assert_eq!(historical["footprint"], current["footprint"]);
+    }
+    Ok(())
+}
+
+#[test]
+fn gate_uses_the_ledger_rename_proofs_at_the_selected_snapshot() -> TestResult<()> {
+    let directory = fixture_tempdir("cargo-style-gate-renames-");
+    let root = directory.path();
+    let repo = root.join("repo");
+    std::fs::create_dir(&repo)?;
+    git(
+        &repo,
+        &[
+            "init",
+            "-q",
+            "--object-format=sha1",
+            "--initial-branch=main",
+        ],
+    )?;
+    let oracle = read_oracle(root)?;
+    let ids: Vec<_> = oracle.companion_admissions.keys().collect();
+    assert_eq!(ids.len(), 2);
+    let request = json!({"operation":"gate_plan","origin":"renames","repo":repo,
+        "ledger":root.join("ledger.sqlite"),"policy":root.join("rename_policy.toml"),
+        "snapshot":oracle.synced_tip,"ids":ids,"moves":{}});
+    let output = output_with_input(
+        FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style")).arg("ticket-work"),
+        &serde_json::to_vec(&request)?,
+    )?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let reply: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(reply["next"], "rename_proofs");
+    for (id, admission) in oracle.companion_admissions {
+        assert_eq!(reply["findings"][&id]["admission"], admission);
+        assert_eq!(
+            reply["findings"][&id]["applied"]["status"],
+            "applied_in_code"
+        );
     }
     Ok(())
 }

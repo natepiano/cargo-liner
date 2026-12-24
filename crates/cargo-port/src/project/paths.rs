@@ -151,22 +151,23 @@ impl AsRef<str> for RootDirectoryName {
 }
 
 /// The Cargo package name when present, otherwise the directory leaf.
-/// Used for workspace member rows, vendored rows, detail title bars, and
-/// finder parent labels. Only available on `RustProject<Kind>`.
+/// A missing or non-UTF-8 leaf gives an empty label.
+/// `Package`, `Workspace`, and `VendoredPackage` supply this label for rows,
+/// detail titles, and finder parent labels.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct PackageName(pub(super) String);
+pub(crate) struct PackageLabel(pub(super) String);
 
-impl PackageName {
+impl PackageLabel {
     pub(crate) fn as_str(&self) -> &str { &self.0 }
 
     pub(crate) fn into_string(self) -> String { self.0 }
 }
 
-impl Display for PackageName {
+impl Display for PackageLabel {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result { self.0.fmt(f) }
 }
 
-impl AsRef<str> for PackageName {
+impl AsRef<str> for PackageLabel {
     fn as_ref(&self) -> &str { self.as_str() }
 }
 
@@ -214,15 +215,8 @@ pub(crate) fn normalize_test_path(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-/// Returns a `~/`-prefixed path if under the home directory, otherwise the absolute path.
-pub(crate) fn home_relative_path(path: &Path) -> String {
-    if let Some(home) = dirs::home_dir()
-        && let Ok(rel) = path.strip_prefix(&home)
-    {
-        return format!("~/{}", rel.display());
-    }
-    path.display().to_string()
-}
+/// Replace the home directory prefix with `~/`. Display other paths unchanged.
+pub(crate) fn home_relative_path(path: &Path) -> String { tui_pane::home_relative_path(path) }
 
 /// Extract the last path component as a `String`, returning an empty string
 /// if the path has no file name or is not valid UTF-8.

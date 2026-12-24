@@ -18,7 +18,8 @@ use sha2::Sha256;
 use super::reply::FollowResult;
 use crate::constants::IGNORE_FILES;
 use crate::declaration_reading::ApprovalSnapshot;
-use crate::fact_store::StoredMemo;
+use crate::fact_store::FollowMemo;
+use crate::fact_store::MemoUpdate;
 use crate::facts;
 use crate::finding_source::FindingSource;
 use crate::finding_source::SearchFiles;
@@ -27,6 +28,7 @@ use crate::ledger_read::BuiltRow;
 use crate::ledger_read::HeldSite;
 use crate::module_sites;
 use crate::rule_snapshot::RuleSnapshot;
+use crate::stage_times::Miss;
 use crate::tip_reads::ScopedReads;
 use crate::tip_reads::TipRead;
 use crate::tip_reads::TipReads;
@@ -35,7 +37,7 @@ use crate::tip_view;
 /// The inputs that every finding of this run shares.
 enum RunInputs {
     Digest(String),
-    /// The rule pins cannot be encoded, so no memo is read or kept.
+    /// The proof skips memos or cannot encode the rule pins.
     Unreadable,
 }
 
@@ -72,6 +74,13 @@ pub(super) struct FollowMemos {
 }
 
 impl FollowMemos {
+    pub(super) fn disabled() -> Self {
+        Self {
+            inputs:  RunInputs::Unreadable,
+            changes: HashMap::new(),
+        }
+    }
+
     pub(super) fn load(
         pins: &RuleSnapshot,
         approvals: &ApprovalSnapshot,
@@ -101,21 +110,19 @@ impl FollowMemos {
         finding_id: &str,
         key: &MemoKey,
         tip: &str,
-    ) -> MemoRecall {
+    ) -> Result<Box<FollowResult>, Miss> {
         let MemoKey::Digest(key) = key else {
-            return MemoRecall::Miss;
+            return Err(Miss::Unkeyed);
         };
-        let Some(stored) = source.follow_memo(finding_id) else {
-            return MemoRecall::Miss;
-        };
+        let stored = source.follow_memo(finding_id)?;
         if stored.key != *key {
-            return MemoRecall::Miss;
+            return Err(Miss::InputsChanged);
         }
         let (Ok(reads), Ok(result)) = (
             serde_json::from_str::<ScopedReads>(&stored.reads),
             serde_json::from_slice::<FollowResult>(&stored.result),
         ) else {
-            return MemoRecall::Miss;
+            return Err(Miss::InvalidData);
         };
         if (stored.tip != tip
             && !self
@@ -129,13 +136,15 @@ impl FollowMemos {
             })
             || !source.confirm_follow_commits(reads.fixed)
         {
-            return MemoRecall::Miss;
+            return Err(Miss::GitChanged);
         }
-        source.keep_follow_memo(StoredMemo {
-            tip: tip.to_owned(),
-            ..stored
-        });
-        MemoRecall::Hit(Box::new(result))
+        if stored.tip != tip {
+            source.keep_follow_memo(MemoUpdate::Store(FollowMemo {
+                tip: tip.to_owned(),
+                ..stored
+            }));
+        }
+        Ok(Box::new(result))
     }
 
     /// Keep the result of one follow with the tip reads that made it.
@@ -153,13 +162,13 @@ impl FollowMemos {
         let Ok(reads) = serde_json::to_string(&reads) else {
             return;
         };
-        source.keep_follow_memo(StoredMemo {
+        source.keep_follow_memo(MemoUpdate::Store(FollowMemo {
             finding_id: finding_id.to_owned(),
             key,
             tip: tip.to_owned(),
             reads,
             result,
-        });
+        }));
     }
 
     fn change(&mut self, source: &mut FindingSource<'_>, from: &str, to: &str) -> &mut TipChange {
@@ -168,11 +177,6 @@ impl FollowMemos {
             Entry::Vacant(entry) => entry.insert(TipChange::read(source, from, to)),
         }
     }
-}
-
-pub(super) enum MemoRecall {
-    Hit(Box<FollowResult>),
-    Miss,
 }
 
 impl TipChange {

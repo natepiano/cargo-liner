@@ -30,7 +30,7 @@ enum InputMember {
 }
 
 /// The fingerprint of a cell's inputs at one commit.
-enum InputFingerprint {
+pub(super) enum InputFingerprint {
     Read(String),
     /// A file that the inputs need is not in the tree at that commit.
     MissingInput,
@@ -105,6 +105,35 @@ impl InputComparison {
             return Ok(false);
         };
         self.only_comments_changed(source, &before, &after)
+    }
+
+    pub(super) fn checkpoint(
+        &mut self,
+        commit: &str,
+        tip: &RepositoryTip,
+        path: &str,
+        scope: InputScope,
+        reads: &ReadScope,
+    ) -> Result<InputFingerprint, CoverageError> {
+        if matches!(scope, InputScope::File) && matches!(reads, ReadScope::Inferred) {
+            return Ok(tip
+                .blob(path)
+                .map_or(InputFingerprint::MissingInput, |blob| {
+                    InputFingerprint::Read(blob.to_owned())
+                }));
+        }
+        let (member, source) = input_key(tip, scope, path, reads);
+        self.fingerprint(
+            commit,
+            member,
+            source,
+            ScopedInputs {
+                tip,
+                path,
+                scope,
+                reads,
+            },
+        )
     }
 
     fn fingerprint(

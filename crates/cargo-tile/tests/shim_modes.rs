@@ -1525,14 +1525,26 @@ exit 43
         }
     }
 
+    /// Give the fallback fixture separate terminals for stdout and stderr.
     fn pty_stream_relay(prepared: &Command) -> Command {
-        // Supply a terminal without sending an EOF character through script's outer input.
         let mut terminal = Command::new("python3");
         terminal
             .arg("-c")
             .arg(
                 r#"
-import errno, os, pty, selectors, subprocess, sys, termios
+import os, pty, subprocess, sys, termios
+
+def relay(master, slave, output):
+    # The fixture writes text. Use NUL to mark the end without closing the slave.
+    os.write(slave, b"\0")
+    while data := os.read(master, 65536):
+        if data.endswith(b"\0"):
+            output.write(data[:-1])
+            break
+        output.write(data)
+    os.close(slave)
+    os.close(master)
+
 out_master, out_slave = pty.openpty()
 err_master, err_slave = pty.openpty()
 for slave in (out_slave, err_slave):
@@ -1540,24 +1552,12 @@ for slave in (out_slave, err_slave):
     settings[1] &= ~termios.OPOST
     settings[3] &= ~termios.ECHO
     termios.tcsetattr(slave, termios.TCSANOW, settings)
-child = subprocess.Popen(sys.argv[1:], stdin=out_slave, stdout=out_slave, stderr=err_slave)
-os.close(out_slave)
-os.close(err_slave)
-with selectors.DefaultSelector() as streams:
-    streams.register(out_master, selectors.EVENT_READ, sys.stdout.buffer)
-    streams.register(err_master, selectors.EVENT_READ, sys.stderr.buffer)
-    while streams.get_map():
-        for key, _ in streams.select():
-            try:
-                data = os.read(key.fd, 65536)
-            except OSError as error:
-                if error.errno != errno.EIO: raise
-                data = b""
-            if data: key.data.write(data)
-            else:
-                streams.unregister(key.fd)
-                os.close(key.fd)
-sys.exit(child.wait())
+# The two short lines fit in the PTYs. Let the child exit before reading them.
+# Keep both slaves open because macOS discards unread output on the last close.
+child = subprocess.run(sys.argv[1:], stdin=out_slave, stdout=out_slave, stderr=err_slave)
+relay(out_master, out_slave, sys.stdout.buffer)
+relay(err_master, err_slave, sys.stderr.buffer)
+sys.exit(child.returncode)
 "#,
             )
             .arg("/bin/sh")

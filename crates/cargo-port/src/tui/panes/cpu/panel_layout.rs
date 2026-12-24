@@ -2,10 +2,13 @@ use ratatui::layout::Rect;
 use tui_pane::GpuUsage;
 use tui_pane::Region;
 use tui_pane::Size;
+use tui_pane::ViewportOverflow;
 
 use crate::tui::panes::constants::CPU_BREAKDOWN_ROWS;
 use crate::tui::panes::constants::CPU_GPU_ROWS;
 use crate::tui::panes::constants::CPU_PINNED_HEAD_ROWS;
+
+const CORE_BAND_INDEX: usize = 1;
 
 /// The GPU section expands only when the platform has metrics to show.
 #[derive(Clone, Copy)]
@@ -57,6 +60,7 @@ pub(super) struct CpuPanelLayout {
     pub(super) gpu:            Rect,
     pub(super) gpu_rows:       GpuRows,
     pub(super) band_offset:    usize,
+    pager_anchor:              usize,
 }
 
 impl CpuPanelLayout {
@@ -69,8 +73,13 @@ impl CpuPanelLayout {
     ) -> Self {
         // `cpu_region(...).place` applies `prior_offset` only to region 1, the core band;
         // the pinned regions never scroll.
-        let placed =
-            cpu_region(core_count, gpu_rows).place(inner, cursor_pos, &[0, prior_offset, 0, 0]);
+        let region = cpu_region(core_count, gpu_rows);
+        let placed = region.place(inner, cursor_pos, &[0, prior_offset, 0, 0]);
+        let band_offset = placed[CORE_BAND_INDEX].scroll_offset;
+        let pager_anchor = match region.locate(cursor_pos) {
+            Some((CORE_BAND_INDEX, row)) => row,
+            _ => band_offset,
+        };
         let head = placed[0].content;
         let head_row = |offset: u16| Rect {
             y: head.y.saturating_add(offset),
@@ -87,7 +96,7 @@ impl CpuPanelLayout {
             core_count,
             core_count_row: head_row(0),
             total: head_row(1),
-            cores: placed[1].content,
+            cores: placed[CORE_BAND_INDEX].content,
             cores_divider: placed[2].chrome,
             system: breakdown_row(0),
             user: breakdown_row(1),
@@ -95,7 +104,8 @@ impl CpuPanelLayout {
             gpu_divider: placed[3].chrome,
             gpu: placed[3].content,
             gpu_rows,
-            band_offset: placed[1].scroll_offset,
+            band_offset,
+            pager_anchor,
         }
     }
 
@@ -114,6 +124,17 @@ fn cpu_region(core_count: usize, gpu_rows: GpuRows) -> Region {
         Region::rows(CPU_BREAKDOWN_ROWS, Size::Fixed).rule(),
         Region::rows(gpu_rows.count(), Size::Fixed).rule(),
     ])
+}
+
+/// Use the core row that `Region::locate` finds as the pager anchor.
+/// Use `CpuPanelLayout::band_offset` when the cursor is outside the core band.
+pub(super) fn cores_overflow(layout: &CpuPanelLayout) -> ViewportOverflow {
+    ViewportOverflow::new(
+        layout.core_count,
+        layout.band_offset,
+        layout.band_visible().max(1),
+        layout.pager_anchor,
+    )
 }
 
 #[cfg(test)]

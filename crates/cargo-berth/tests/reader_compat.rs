@@ -22,6 +22,7 @@ use cargo_berth_test_support::berth_command;
 use cargo_berth_test_support::git_command;
 use cargo_berth_test_support::spawn_hook_verb;
 use reader_compat_hooks::HookResponseEvent;
+use reader_compat_hooks::begin_bash_with;
 use reader_compat_hooks::expected_hook_feedback;
 use reader_compat_hooks::hook_feedback;
 use serde_json::Value;
@@ -241,8 +242,6 @@ fn fixture_repository() -> TestResult<TempDir> {
         .env_remove("GIT_DIR")
         .env_remove("GIT_COMMON_DIR")
         .env_remove("GIT_WORK_TREE")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .output()?;
     require_readable(&output, "restore fixture repository")?;
     fs::create_dir(repository.path().join(".git/cargo-berth"))?;
@@ -345,17 +344,13 @@ fn assert_session_start(repository: &Path) -> TestResult {
     .into())
 }
 
-/// Write an unclaimed file first, so the hook has a widening to report.
+/// Write an unclaimed file during the Bash call.
 fn assert_post_tool_use(repository: &Path) -> TestResult {
+    let executable = reader_executable()?;
+    let payload = begin_bash_with(&executable, repository, SESSION)?;
     fs::write(repository.join("additional.txt"), "new work after Bash\n")?;
-    let payload = serde_json::json!({
-        "tool_name": "Bash",
-        "cwd": repository,
-        "tool_input": {"command": "true"},
-        "session_id": SESSION,
-    });
     let output = spawn_hook_verb(
-        &reader_executable()?,
+        &executable,
         repository,
         "post-tool-use",
         &serde_json::to_vec(&payload)?,

@@ -506,7 +506,6 @@ dependencies = [
 name = "cargo-handler"
 version = "0.1.0-dev"
 dependencies = [
- "census-test-support",
  "chrono",
  "clap",
  "crossterm",
@@ -525,6 +524,22 @@ dependencies = [
  "tui_pane",
  "unicode-segmentation",
  "unicode-width",
+]
+
+[[package]]
+name = "cargo-inspect"
+version = "0.1.0-dev"
+dependencies = [
+ "cargo_metadata",
+ "chrono",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "tempfile",
+ "thiserror 2.0.18",
+ "toml 1.1.6+spec-1.1.0",
+ "uuid",
 ]
 
 [[package]]
@@ -626,7 +641,6 @@ dependencies = [
 name = "cargo-tile"
 version = "0.2.78-dev"
 dependencies = [
- "census-test-support",
  "chrono",
  "clap",
  "crossterm",
@@ -696,10 +710,6 @@ dependencies = [
  "libc",
  "shlex",
 ]
-
-[[package]]
-name = "census-test-support"
-version = "0.1.0-dev"
 
 [[package]]
 name = "cexpr"

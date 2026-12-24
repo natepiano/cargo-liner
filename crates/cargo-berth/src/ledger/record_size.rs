@@ -1,6 +1,7 @@
 //! Separate caller declarations from the repository evidence accompanying them.
 
 use std::collections::BTreeSet;
+use std::path::Path;
 
 use serde::Serialize;
 
@@ -157,12 +158,13 @@ impl<'input> From<&'input JournalOperation> for CallerJournalInput<'input> {
 
 impl CallerJournalInput<'_> {
     /// The 16 KiB check accepts only this projection, never a serialized journal record.
-    pub(super) fn validate(&self) -> Result<(), JournalAppendError> {
+    pub(super) fn validate(&self, path: &Path) -> Result<(), JournalAppendError> {
         let bytes = serde_json::to_vec(self)
-            .map_err(JournalAppendError::Serialization)?
+            .map_err(|error| JournalAppendError::Serialization(path.to_owned(), error))?
             .len();
         if bytes > MAXIMUM_JOURNAL_RECORD_BYTES {
             return Err(JournalAppendError::RecordTooLarge {
+                path: path.to_owned(),
                 bytes,
                 ceiling: RecordCeiling::Declared,
             });
@@ -214,11 +216,13 @@ fn overlap_reasons(authorization: &ConflictAuthorization) -> BTreeSet<String> {
 pub(super) struct DerivedJournalRecord(Vec<u8>);
 
 impl DerivedJournalRecord {
-    pub(super) fn encode(event: &JournalEvent) -> Result<Self, JournalAppendError> {
-        let mut bytes = serde_json::to_vec(event).map_err(JournalAppendError::Serialization)?;
+    pub(super) fn encode(event: &JournalEvent, path: &Path) -> Result<Self, JournalAppendError> {
+        let mut bytes = serde_json::to_vec(event)
+            .map_err(|error| JournalAppendError::Serialization(path.to_owned(), error))?;
         bytes.push(b'\n');
         if bytes.len() > MAXIMUM_DERIVED_JOURNAL_RECORD_BYTES {
             return Err(JournalAppendError::RecordTooLarge {
+                path:    path.to_owned(),
                 bytes:   bytes.len(),
                 ceiling: RecordCeiling::Derived,
             });

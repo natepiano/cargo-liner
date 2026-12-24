@@ -7,6 +7,7 @@ use serde::Serialize;
 use crate::drift::WorkingTreeFingerprint;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationId;
+use crate::ledger::CanonicalWorktreeRoot;
 use crate::ledger::ReservationScope;
 use crate::ledger::ReservationScopeSet;
 
@@ -143,6 +144,11 @@ pub(crate) enum ReservationProtection<'scopes> {
 }
 
 impl MergeExtent {
+    /// Use the same failure text when release reads the recorded observation.
+    pub(crate) fn holder_unavailable(root: &CanonicalWorktreeRoot) -> String {
+        format!("cannot derive merge extent: holder worktree {root} is unavailable")
+    }
+
     /// Return `MergeExtentKey.reservation_group` from the last successful `MergeExtent`
     /// observation.
     pub(crate) const fn holder_coverage(&self) -> &HolderMergeExtentCoverage {

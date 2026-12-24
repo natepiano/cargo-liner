@@ -12,8 +12,8 @@ Items for a later berth-release plan. Each item came from Phase 4 and was approv
 
 ## Inherited replay refuses a clean merge after a landed rename
 
-- **Problem:** the inherited replay removes phase edits from the merge parents but keeps them in the merge base. An inherited-only conflict at an unowned rename destination then returns `UnavailableEvidence`.
-- **Where:** `crates/cargo-berth/src/git/paths.rs:391`.
+- **Problem:** The inherited replay removes phase edits from the merge parents but keeps them in the merge base. If only that replay conflicts at an unowned rename destination, release refuses with a `merge_conflict` path entry.
+- **Where:** `record_merge_paths` in `crates/cargo-berth/src/git/paths.rs`.
 - **Scope:** low. The error is a refusal, never a wrong checkpoint. It needs a side branch that reverts a phase edit.
 - **Check:** a lifecycle test with a landed rename and a successive clean merge. Release checkpoints.
 

@@ -1,9 +1,11 @@
 //! Read a finding's declaration at the synced tip.
 
 use std::cell::OnceCell;
+use std::path::Path;
 
 use serde::Deserialize;
 use serde::Serialize;
+use serde_json::Value;
 
 use super::approvals::ApprovalSnapshot;
 use super::approvals::ReadAnswer;
@@ -17,17 +19,24 @@ use super::outcome::DeclarationOutcome;
 use super::outcome::FilingEligibility;
 use super::outcome::FilingEvidence;
 use super::outcome::OutsideEvidence;
+use super::outcome::RemovedDeclaration;
+use super::refill;
 use crate::finding_anchor::FindingAnchor;
 use crate::finding_source::FindingSource;
 use crate::finding_source::FindingSourceFailure;
 use crate::ledger_read::BuiltRow;
+use crate::ledger_read::FindingFollow;
+use crate::ledger_read::FindingKind;
 use crate::ledger_read::HeldSite;
 use crate::original_site::OriginalSite;
 use crate::original_site::SourceCoordinate;
 use crate::outside_rename::OutsideReader;
 use crate::outside_rename::OutsideRename;
 use crate::outside_rename::OutsideSourceFailure;
+use crate::relocation_ledger::JudgingState;
+use crate::relocation_ledger::RelocationFindingState;
 use crate::rename_applied::AppliedError;
+use crate::rename_classifiers::FileRenamePlan;
 use crate::same_declaration::InPlaceBasis;
 use crate::same_declaration::NotReadCause;
 use crate::same_declaration::RelocationReader;
@@ -49,6 +58,7 @@ pub(crate) struct DeclarationInput<'a> {
     pub(crate) anchor:        &'a FindingAnchor,
     pub(crate) original_site: &'a OriginalSite,
     pub(crate) same:          &'a SameDeclaration,
+    pub(crate) removed_file:  Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -105,6 +115,62 @@ impl DeclarationReader {
         }
     }
 
+    pub(crate) fn prepare_endpoints(
+        &self,
+        source: &mut FindingSource<'_>,
+        relocation: &mut RelocationReader,
+        tip: &str,
+    ) -> Result<Value, DeclarationFailure> {
+        let (declarations, _) = relocation.source_readers();
+        let mut endpoints = serde_json::Map::new();
+        let mut renames = Vec::new();
+        for row in &self.rows {
+            let (result, reads) = refill::capture(tip, || {
+                built::read_renames(std::slice::from_ref(row), source, declarations)
+            });
+            let items = result.map_err(|failure| DeclarationFailure::Built {
+                id:     failure.id,
+                path:   failure.path,
+                tip:    tip.to_owned(),
+                source: Box::new(failure.source),
+            })?;
+            endpoints.insert(row.id.clone(), refill::endpoints(&reads, &items));
+            renames.extend(items);
+        }
+        self.renames
+            .get_or_init(|| (renames, CapturedReads::Unknown));
+        Ok(Value::Object(endpoints))
+    }
+
+    pub(crate) fn missing_rename_source(
+        source: &mut FindingSource<'_>,
+        tip: &str,
+        held: &HeldSite,
+    ) -> Result<Option<String>, FindingSourceFailure> {
+        let finding = &held.finding;
+        let relocation = &held.relocation;
+        if !matches!(finding.edit.kind, FindingKind::Rename)
+            || matches!(relocation.finding, RelocationFindingState::Closed)
+            || matches!(relocation.finding, RelocationFindingState::Unfiled)
+                && matches!(relocation.judging, JudgingState::AssignedOrCheckpointed)
+            || Path::new(&finding.anchor.path)
+                .extension()
+                .is_none_or(|extension| extension != "rs")
+        {
+            return Ok(None);
+        }
+        let judged_path = match &finding.follow {
+            FindingFollow::Followed { from_path, .. } if !from_path.is_empty() => from_path,
+            FindingFollow::Followed { .. } | FindingFollow::NotFollowed {} => &finding.anchor.path,
+        };
+        let tip = source.tip(tip)?;
+        Ok(FileRenamePlan::missing_source(
+            judged_path,
+            &finding.edit,
+            |path| tip.blob(path).is_some(),
+        ))
+    }
+
     pub(crate) fn read(
         &mut self,
         source: &mut FindingSource<'_>,
@@ -114,12 +180,22 @@ impl DeclarationReader {
         input: &DeclarationInput<'_>,
     ) -> Result<(OutsideRename, DeclarationAnswer), DeclarationFailure> {
         let mut answers = ReadAnswers::default();
-        let (outside, outcome) =
-            self.outcome(source, relocation, outside, tip, input, &mut answers)?;
+        let (outside, outcome) = if let Some(path) = &input.removed_file {
+            (
+                OutsideRename::NotApplicable,
+                Ok(DeclarationOutcome::Removed {
+                    declaration: RemovedDeclaration::File(path.clone()),
+                    evidence:    OutsideEvidence::None,
+                }),
+            )
+        } else {
+            self.outcome(source, relocation, outside, tip, input, &mut answers)?
+        };
         let declaration = match outcome {
             Ok(outcome) => outcome,
             Err(Stop::Unobserved(path)) => DeclarationOutcome::ApprovalUnobserved { path },
             Err(Stop::Source(failure)) => return Err(DeclarationFailure::Source(failure)),
+            Err(Stop::Outside(failure)) => return Err(DeclarationFailure::Outside(failure)),
             Err(Stop::Applied(failure)) => return Err(DeclarationFailure::Applied(failure)),
             Err(Stop::Built(BuiltFailure { id, path, source })) => {
                 return Err(DeclarationFailure::Built {
@@ -209,8 +285,7 @@ impl DeclarationReader {
                 declaration,
                 original,
             } => {
-                let proof =
-                    outside.prove_relocated(source, relocation, tip, &finding.anchor, original)?;
+                let mut evidence = OutsideRename::NotApplicable;
                 let read = original.read();
                 let outcome = (|| {
                     let Self {
@@ -233,9 +308,9 @@ impl DeclarationReader {
                         read,
                         tip_commit: tip,
                     };
-                    branches.outcome(original.item(), declaration, &proof)
+                    branches.outcome(original, declaration, outside, &mut evidence)
                 })();
-                return Ok((OutsideRename::Read(Box::new(proof)), outcome));
+                return Ok((evidence, outcome));
             },
         };
         let proof = outside.prove(
@@ -261,7 +336,8 @@ fn read_renames<'r>(
         return Ok(read);
     }
     let (declarations, _) = relocation.source_readers();
-    let (read, reads) = tip_reads::capture(|| built::read_renames(rows, source, declarations));
+    let (read, reads) =
+        tip_reads::capture(|| refill::separate(|| built::read_renames(rows, source, declarations)));
     let read = read.map_err(Stop::Built)?;
     Ok(&renames.get_or_init(|| (read, reads)).0)
 }

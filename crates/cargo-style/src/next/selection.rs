@@ -1,13 +1,10 @@
 //! Apply the refill order to one ledger snapshot.
 
 use std::collections::HashSet;
-use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::process::ExitCode;
 
 use rusqlite::Connection;
-use sha2::Digest as _;
-use sha2::Sha256;
 
 use super::checkpoint;
 use super::checkpoint::OpenTicketFootprints;
@@ -24,18 +21,16 @@ use super::sync;
 use super::sync::MainChanges;
 use super::take::TicketSelection;
 use super::take::Turn;
-use crate::facts;
+use crate::fact_store::MemoUpdate;
 use crate::finding::FilingSites;
-use crate::finding_source::AnswerRecall;
 use crate::finding_source::CommitResolution;
 use crate::finding_source::FindingSource;
 use crate::ledger_read::LedgerRevision;
 use crate::ledger_read::StoredSync;
+use crate::ledger_read::decisions::DecisionFindingState;
 use crate::ledger_read::decisions::DecisionRows;
 use crate::ledger_read::tickets::TicketState;
 use crate::ledger_read::tickets::UnitTickets;
-use crate::outside_reads;
-use crate::outside_reads::RecordedReads;
 use crate::queue;
 use crate::queue::busy::BusyFiles;
 use crate::queue::constants::SCHEMA;
@@ -50,6 +45,7 @@ use crate::queue::state::Board;
 use crate::sites::Catalog;
 use crate::sites::Tier;
 use crate::stage_times;
+use crate::stage_times::Reuse;
 use crate::stage_times::Stage;
 
 struct Refill<'a> {
@@ -205,6 +201,7 @@ impl<'a> Refill<'a> {
         for (index, board) in [&state.queue.board, state.refreshed_board()]
             .into_iter()
             .enumerate()
+            .skip(usize::from(state.wait_registered))
         {
             let reservations = match board {
                 Board::Available { reservations } => reservations,
@@ -306,7 +303,7 @@ impl<'a> Refill<'a> {
                 });
             }
         }
-        if self.decisions.is_none() {
+        if Reuse::Decisions.lookup(self.decisions.as_ref()).is_none() {
             self.decisions = Some(self.read_decisions(source)?);
         }
         if let CommitResolution::Resolved(unit) = &self.unit
@@ -342,7 +339,7 @@ impl<'a> Refill<'a> {
             Some(decisions) => decisions,
             None => self.read_decisions(source)?,
         };
-        let inputs = match self.inputs.take() {
+        let inputs = match Reuse::SelectionInputs.lookup(self.inputs.take()) {
             Some(inputs) => inputs,
             None => selection.read_inputs(self.connection, source, &request.repo)?,
         };
@@ -401,6 +398,11 @@ impl<'a> Refill<'a> {
         } else {
             DecisionRows::default()
         };
+        for row in &rows.findings {
+            if let Some(update) = memo_removal(&row.id, &row.state) {
+                source.keep_follow_memo(update);
+            }
+        }
         Ok(DecisionProjection::new(files, rows))
     }
 
@@ -458,75 +460,23 @@ impl<'a> Refill<'a> {
     }
 }
 
-/// Answer one `next` request. A stored answer for the same request at the same ledger revision
-/// is the reply when its commit resolutions, ancestry and outside reads still give the
-/// same result; otherwise the refill runs and stores its reply.
+/// Compute one reply from a consistent ledger snapshot.
 pub(super) fn answer(request: &UnitRequest) -> Result<ExitCode, QueueError> {
     let mut source = FindingSource::open(&request.repo)?;
-    let revision = source.read_ledger(&request.ledger, |_, connection| {
-        Ok::<_, QueueError>(LedgerRevision::read(connection)?)
-    })?;
-    if let AnswerKey::Keyed(key) = AnswerKey::new(request, &revision)
-        && let AnswerRecall::Hit(reply) =
-            stage_times::during!(Stage::Cache, || source.cached_answer(&request.unit, &key))
-    {
-        stage_times::during!(Stage::Reply, || queue::reply::write_line(&reply))?;
-        return Ok(ExitCode::SUCCESS);
-    }
-    outside_reads::start();
-    source.start_follow_memos(&request.unit);
     let state = stage_times::during!(Stage::Request, || {
         NextState::read(&request.state, &request.unit)
     })?;
+    source.start_follow_memos(&request.unit);
     let catalog = stage_times::during!(Stage::Request, || Catalog::read(&request.repo))?;
-    let (reply, code, revision) = source.read_ledger(&request.ledger, |source, connection| {
+    let (reply, code) = source.read_ledger(&request.ledger, |source, connection| {
         stage_times::during!(Stage::Selection, || {
             let mut refill = Refill::read(connection, &state, &catalog, source)?;
             let outcome = refill.refill(source, request)?;
-            let revision =
-                stage_times::during!(Stage::Ledger, || LedgerRevision::read(connection))?;
-            let (reply, code) = stage_times::during!(Stage::Reply, || refill.reply(outcome))?;
-            Ok::<_, QueueError>((reply, code, revision))
+            stage_times::during!(Stage::Reply, || refill.reply(outcome))
         })
     })?;
-    if code == ExitCode::SUCCESS
-        && let RecordedReads::Checkable(reads) = outside_reads::finish()
-        && let AnswerKey::Keyed(key) = AnswerKey::new(request, &revision)
-    {
-        stage_times::during!(Stage::Cache, || {
-            source.store_answer(&request.unit, &key, reads, &reply);
-        });
-    }
     stage_times::during!(Stage::Reply, || queue::reply::write_line(&reply))?;
     Ok(code)
-}
-
-/// The key of a stored answer: the request paths, the unit and the ledger revision. A ledger
-/// without a revision gives no key, because no stored answer can prove that it did not change.
-enum AnswerKey {
-    Keyed(String),
-    Unkeyed,
-}
-
-impl AnswerKey {
-    fn new(request: &UnitRequest, revision: &LedgerRevision) -> Self {
-        let LedgerRevision::Revision(revision) = revision else {
-            return Self::Unkeyed;
-        };
-        let mut digest = Sha256::new();
-        digest.update(b"next reply with decision read sources\0");
-        for part in [
-            request.repo.as_os_str(),
-            request.ledger.as_os_str(),
-            request.state.as_os_str(),
-            OsStr::new(&request.unit),
-        ] {
-            digest.update(part.as_encoded_bytes());
-            digest.update([0]);
-        }
-        digest.update(revision.to_le_bytes());
-        Self::Keyed(facts::hexadecimal(&digest.finalize()))
-    }
 }
 
 pub(crate) fn run(arguments: impl Iterator<Item = OsString>) -> ExitCode {
@@ -540,5 +490,75 @@ pub(crate) fn run(arguments: impl Iterator<Item = OsString>) -> ExitCode {
             );
             ExitCode::FAILURE
         }),
+    }
+}
+
+fn memo_removal(id: &str, state: &DecisionFindingState) -> Option<MemoUpdate> {
+    match state {
+        DecisionFindingState::Filed | DecisionFindingState::Unfiled => None,
+        DecisionFindingState::Built
+        | DecisionFindingState::Withdrawn(_)
+        | DecisionFindingState::Waived => Some(MemoUpdate::Remove(id.to_owned())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+
+    use super::memo_removal;
+    use crate::fact_store::FactCache;
+    use crate::fact_store::FollowMemo;
+    use crate::fact_store::MemoUpdate;
+    use crate::fact_store::PendingMemos;
+    use crate::ledger_read::decisions::DecisionFindingState;
+    use crate::ledger_read::decisions::Withdrawal;
+
+    #[test]
+    fn closed_findings_lose_memos_but_skipped_open_findings_keep_them() -> Result<(), Box<dyn Error>>
+    {
+        let mut cache = FactCache::memo_fixture()?;
+        let findings = [
+            ("built", DecisionFindingState::Built),
+            ("filed", DecisionFindingState::Filed),
+            ("unfiled", DecisionFindingState::Unfiled),
+            ("waived", DecisionFindingState::Waived),
+            (
+                "withdrawn",
+                DecisionFindingState::Withdrawn(Withdrawal::JudgedAgain(1)),
+            ),
+        ];
+        let mut initial = PendingMemos::default();
+        for &(id, _) in &findings {
+            initial.keep(MemoUpdate::Store(FollowMemo {
+                finding_id: id.to_owned(),
+                key:        id.to_owned(),
+                tip:        "tip".to_owned(),
+                reads:      "[]".to_owned(),
+                result:     id.as_bytes().to_vec(),
+            }))?;
+        }
+        cache.store_memos("names", &initial);
+        let mut pending = PendingMemos::default();
+        for (id, state) in findings {
+            assert!(cache.lookup_memo("names", id).is_some());
+            if let Some(update) = memo_removal(id, &state) {
+                pending.keep(update)?;
+            }
+        }
+        cache.store_memos("names", &pending);
+        for id in ["built", "withdrawn", "waived"] {
+            assert!(
+                cache.lookup_memo("names", id).is_none(),
+                "{id} memo remains"
+            );
+        }
+        for id in ["filed", "unfiled"] {
+            assert!(
+                cache.lookup_memo("names", id).is_some(),
+                "{id} memo missing"
+            );
+        }
+        Ok(())
     }
 }

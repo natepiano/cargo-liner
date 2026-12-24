@@ -56,7 +56,6 @@ use crate::tui::keymap;
 use crate::tui::overlays::Overlays;
 use crate::tui::panes::Panes;
 use crate::tui::project_list_state::ProjectList;
-use crate::tui::sccache::SccacheStatusLine;
 use crate::tui::settings::StartupSettings;
 use crate::tui::startup_services::StartupEnvironment;
 use crate::tui::startup_services::WatcherHandle;
@@ -304,7 +303,6 @@ impl AppBuilder<Started> {
             visited_panes: std::iter::once(AppPaneId::ProjectList).collect(),
             overlays,
             confirmation_modal_state: ConfirmationModalState::Closed,
-            sccache_status_line: SccacheStatusLine::new(),
             animation_started: Instant::now(),
             storage_refresh_at: Instant::now(),
             crates_io_refresh_at: Instant::now(),
@@ -312,7 +310,7 @@ impl AppBuilder<Started> {
             mouse_pos: None,
             framework,
             framework_keymap: Rc::new(framework_keymap),
-            pending_nav_chord: Vec::new(),
+            pending_nav_chord: tui_pane::NavigationChord::default(),
             row_presentation: RowPresentationState::Unknown,
             #[cfg(test)]
             fixture_dirs: None,

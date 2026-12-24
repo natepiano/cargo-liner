@@ -1,8 +1,11 @@
 use std::borrow::Cow;
 
 use ratatui::style::Style;
+use ratatui::text::Span;
 
 use crate::layout::Align;
+use crate::text_alignment;
+use crate::wrap;
 
 /// Text that uses one style within a styled cell.
 #[derive(Clone, PartialEq, Eq)]
@@ -11,6 +14,93 @@ pub struct StyledSegment {
     pub text:  String,
     /// The style for the text.
     pub style: Style,
+}
+
+impl StyledSegment {
+    /// Return styled segments from the byte offset in the combined text.
+    /// Skip empty suffixes and segments where the offset splits a UTF-8 character.
+    pub fn suffix_segments(segments: &[Self], offset: usize) -> impl Iterator<Item = Self> + '_ {
+        let mut byte_offset = 0;
+        segments.iter().filter_map(move |segment| {
+            let start = offset.saturating_sub(byte_offset).min(segment.text.len());
+            byte_offset += segment.text.len();
+            segment
+                .text
+                .get(start..)
+                .filter(|text| !text.is_empty())
+                .map(|text| Self {
+                    text:  text.to_string(),
+                    style: segment.style,
+                })
+        })
+    }
+
+    /// Return one span per segment within the byte and display width limits.
+    /// Include empty spans and preserve the style of each segment.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the byte limit is inside a UTF-8 character.
+    pub fn prefix_spans(
+        segments: &[Self],
+        byte_limit: usize,
+        width: usize,
+    ) -> impl Iterator<Item = Span<'static>> + '_ {
+        let mut byte_offset = 0;
+        let mut remaining_width = width;
+        segments.iter().map(move |segment| {
+            let end = byte_limit
+                .saturating_sub(byte_offset)
+                .min(segment.text.len());
+            let text = &segment.text[..end];
+            let text = if text_alignment::display_width(text) <= remaining_width {
+                text
+            } else {
+                wrap::split_at_cells(text, remaining_width).0
+            };
+            remaining_width = remaining_width.saturating_sub(text_alignment::display_width(text));
+            byte_offset += segment.text.len();
+            Span::styled(text.to_string(), segment.style)
+        })
+    }
+
+    /// Return the style at the byte offset in the combined text.
+    /// Use the fallback style when the offset is outside the text.
+    #[must_use]
+    pub fn style_at(segments: &[Self], offset: usize, fallback: Style) -> Style {
+        segments
+            .iter()
+            .scan(0, |end, segment| {
+                *end += segment.text.len();
+                Some((*end, segment.style))
+            })
+            .find_map(|(end, style)| (end > offset).then_some(style))
+            .unwrap_or(fallback)
+    }
+
+    /// Return styled spans from the byte offset in the combined text.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the offset is inside a UTF-8 character.
+    pub fn spans_from(
+        segments: &[Self],
+        offset: usize,
+    ) -> impl Iterator<Item = Span<'static>> + '_ {
+        let mut byte_offset = 0;
+        segments.iter().filter_map(move |segment| {
+            let start = offset.saturating_sub(byte_offset).min(segment.text.len());
+            byte_offset += segment.text.len();
+            if start < segment.text.len() {
+                Some(Span::styled(
+                    segment.text[start..].to_string(),
+                    segment.style,
+                ))
+            } else {
+                None
+            }
+        })
+    }
 }
 
 /// The text that a cell displays.
@@ -103,4 +193,76 @@ pub struct CellContent {
     pub alignment: CellAlignment,
     /// The suffix after the body text.
     pub suffix:    CellSuffix,
+}
+
+impl CellContent {
+    /// Return separate spans for the right-aligned text and the styled suffix.
+    #[must_use]
+    pub fn spans_with_suffix(
+        &self,
+        width: usize,
+        gap: usize,
+        truncate: impl FnOnce(&str, usize) -> String,
+    ) -> Option<(Span<'static>, Span<'static>)> {
+        let (suffix, suffix_style) = self.suffix.styled_text(self.style)?;
+        let text_width = width.saturating_sub(text_alignment::display_width(suffix));
+        let text = truncate(&self.text.as_text(), text_width);
+        let padded = text_alignment::pad_left(&text, text_width);
+        let gap = " ".repeat(gap);
+        Some((
+            Span::styled(format!("{gap}{padded}"), self.style),
+            Span::styled(suffix.to_string(), suffix_style),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::style::Color;
+    use ratatui::style::Style;
+    use ratatui::text::Span;
+
+    use super::StyledSegment;
+
+    #[test]
+    fn suffix_skips_an_offset_inside_a_character_and_empty_segments() {
+        let style = Style::new().fg(Color::Blue);
+        let tail = StyledSegment {
+            text: "tail".to_string(),
+            style,
+        };
+        let segments = [
+            StyledSegment {
+                text:  "éx".to_string(),
+                style: Style::new(),
+            },
+            StyledSegment {
+                text:  String::new(),
+                style: Style::new(),
+            },
+            tail.clone(),
+        ];
+
+        assert!(StyledSegment::suffix_segments(&segments, 1).eq([tail]));
+    }
+
+    #[test]
+    fn prefix_preserves_graphemes_and_empty_spans() {
+        let style = Style::new().fg(Color::Blue);
+        let segments = [
+            StyledSegment {
+                text:  "e\u{301}x".to_string(),
+                style: Style::new(),
+            },
+            StyledSegment {
+                text: "tail".to_string(),
+                style,
+            },
+        ];
+
+        assert_eq!(
+            StyledSegment::prefix_spans(&segments, 4, 1).collect::<Vec<_>>(),
+            [Span::raw("e\u{301}"), Span::styled("", style)],
+        );
+    }
 }

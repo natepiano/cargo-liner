@@ -6,6 +6,8 @@ mod cache_constants;
 mod cell_summary;
 #[path = "support/ledger_revision.rs"]
 mod ledger_revision;
+#[path = "support/search.rs"]
+mod search;
 #[path = "support/parity.rs"]
 mod support;
 
@@ -29,15 +31,10 @@ use ledger_revision::observed_revision;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
-use support::ParityCheckout;
-use support::ParityPython;
 use support::STATE_DIRECTORY;
 use support::TestResult;
-use support::output_with_input;
-use support::parity_checkout;
 use support::process;
 
-const ORACLE: &[u8] = include_bytes!("queue/oracle.py");
 const UNIT: &str = "101";
 
 #[derive(Deserialize)]
@@ -90,96 +87,253 @@ fn queue_refuses_a_missing_pushed_branch_point() -> TestResult<()> {
     compare_group("missing-pushed-branch")
 }
 
+#[test]
+fn queue_prioritizes_first_files_over_stale_cells() -> TestResult<()> {
+    compare_group("first-files-before-stale")
+}
+
+#[test]
+fn queue_keeps_order_when_first_files_have_no_pending_cells() -> TestResult<()> {
+    compare_group("first-files-without-pending")
+}
+
+#[test]
+fn queue_keeps_same_stem_rules_separate_by_scope() -> TestResult<()> {
+    compare_group("same-stem-rules")
+}
+
+#[test]
+fn queue_lists_word_and_regex_matches_in_shell_files() -> TestResult<()> {
+    compare_group("shell-sites")
+}
+
+#[test]
+fn queue_keeps_oversized_listed_files_whole_after_judgment() -> TestResult<()> {
+    compare_group("whole-listed-files")
+}
+
+#[test]
+fn queue_separates_ordinary_name_bindings_by_pending_file() -> TestResult<()> {
+    compare_group("ordinary-name-bindings")
+}
+
+#[test]
+fn queue_groups_ordinary_rules_by_pending_file() -> TestResult<()> {
+    compare_group("grouped-read-rules")
+}
+
+#[test]
+fn queue_ranks_stale_reads_and_omits_current_rule_path_pairs() -> TestResult<()> {
+    compare_group("stale-read-order")
+}
+
+#[test]
+fn queue_releases_held_cells_for_each_non_open_proposal_status() -> TestResult<()> {
+    compare_group("non-open-proposals")
+}
+
+#[test]
+fn queue_selects_a_never_held_cell_after_a_sibling_changes() -> TestResult<()> {
+    compare_group("never-held-stale-cell")
+}
+
+#[test]
+fn queue_ignores_current_cells_of_another_family_in_structure_ranking() -> TestResult<()> {
+    compare_group("current-other-family")
+}
+
+#[test]
+fn queue_blocks_a_read_for_a_filed_higher_rank_finding() -> TestResult<()> {
+    compare_group("rank-after-judgment")
+}
+
+#[test]
+fn queue_blocks_names_with_structure_judged_at_the_unit_tip() -> TestResult<()> {
+    compare_group("stale-structure-at-base")
+}
+
+#[test]
+fn queue_keeps_only_pending_structure_pairs_after_manifest_judgment() -> TestResult<()> {
+    compare_group("pending-structure-pairs")
+}
+
+#[test]
+fn queue_reissues_a_held_cell_after_its_rule_is_restored() -> TestResult<()> {
+    compare_group("restored-rule-body")
+}
+
+#[test]
+fn queue_leaves_names_eligible_beside_unchanged_held_structure() -> TestResult<()> {
+    compare_group("held-structure")
+}
+
+#[test]
+fn queue_releases_a_held_cell_when_its_file_changes() -> TestResult<()> {
+    compare_group("edited-held-file")
+}
+
+#[test]
+fn queue_holds_a_cell_only_if_every_finding_has_an_open_proposal() -> TestResult<()> {
+    compare_group("all-findings-filed")
+}
+
+#[test]
+fn queue_retains_partial_structure_sites_then_allows_family_reads() -> TestResult<()> {
+    compare_group("partial-structure")
+}
+
+#[test]
+fn queue_keeps_pending_structure_pairs_after_a_names_assignment() -> TestResult<()> {
+    compare_group("names-assigned")
+}
+
+#[test]
+fn queue_counts_only_names_cells_in_the_names_pilot_scope() -> TestResult<()> {
+    compare_group("structure-pilot")
+}
+
+#[test]
+fn queue_ignores_structure_pressure_from_a_family_without_a_unit() -> TestResult<()> {
+    compare_group("missing-family")
+}
+
+#[test]
+fn queue_keeps_stale_read_order_after_excluding_structure() -> TestResult<()> {
+    compare_group("ordinary-order-after-structure")
+}
+
+#[test]
+fn queue_skips_a_cell_after_its_ticket_checkpoint_restamps_the_verdict() -> TestResult<()> {
+    compare_group("checkpoint-owned-edits")
+}
+
+#[test]
+fn queue_reissues_a_cell_after_an_outside_change_before_checkpoint() -> TestResult<()> {
+    compare_group("checkpoint-outside-edit")
+}
+
+#[test]
+fn queue_releases_an_old_held_verdict_for_a_new_rule_body() -> TestResult<()> {
+    compare_group("held-judgment-rule-change")
+}
+
+#[test]
+fn queue_reissues_waived_cells_when_their_file_or_rule_changes() -> TestResult<()> {
+    compare_group("waived-inputs")
+}
+
+#[test]
+fn queue_reissues_a_judgment_when_its_named_read_changes() -> TestResult<()> {
+    compare_group("named-reads")
+}
+
+#[test]
+fn queue_uses_the_latest_clean_judgment_after_an_older_hold() -> TestResult<()> {
+    compare_group("latest-clean")
+}
+
+#[test]
+fn queue_ignores_waived_findings_beside_open_proposals() -> TestResult<()> {
+    compare_group("waived-and-filed")
+}
+
+#[test]
+fn queue_reissues_a_held_cell_with_only_final_findings() -> TestResult<()> {
+    compare_group("only-final-findings")
+}
+
+#[test]
+fn queue_excludes_widened_paths_and_rename_references_held_by_peers() -> TestResult<()> {
+    compare_group("widened-and-reference-paths")
+}
+
 /// The cell projection is stored, served on a hit and replaced when it is damaged or an input
 /// changes.
 #[test]
 fn queue_stores_and_replaces_the_cell_projection() -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
-        return Ok(());
-    };
     let fixture = fixture_tempdir("cargo-style-queue-summary-");
     let root = fixture.path();
     let state = root.join("state");
     let database = state.join("repo").join(FACT_DATABASE_NAME);
-    let mut planted_served = 0;
-    for mut case in oracle_cases(&checkout, root, "ordering")? {
-        let ledger = root.join(&case.name).join("ledger.sqlite");
-        clear_summaries(&database)?;
-        drop_ledger_revision(&ledger)?;
-        observe_revision(&mut case.reply, &json!("absent"));
-        compare_case(root, &state, &case)?;
-        assert!(
-            stored_summaries(&database)?.is_empty(),
-            "{}: a ledger without ledger_revision stored cells",
+    // Each program start adds disk work. One case with all ticket kinds proves the projection.
+    let mut case = oracle_cases(root, "ordering")?
+        .into_iter()
+        .find(|case| case.name == "ordering")
+        .ok_or("the ordering group has no ordering case")?;
+    let ledger = root.join(&case.name).join("ledger.sqlite");
+    clear_summaries(&database)?;
+    drop_ledger_revision(&ledger)?;
+    observe_revision(&mut case.reply, &json!("absent"));
+    compare_case(root, &state, &case)?;
+    assert!(
+        stored_summaries(&database)?.is_empty(),
+        "{}: a ledger without ledger_revision stored cells",
+        case.name
+    );
+
+    set_ledger_revision(&ledger, 1)?;
+    observe_revision(&mut case.reply, &json!({ "revision": 1 }));
+    compare_case(root, &state, &case)?;
+    let filled = stored_summaries(&database)?;
+    assert!(
+        !filled.is_empty(),
+        "{}: the cold run stored no cells",
+        case.name
+    );
+    compare_case(root, &state, &case)?;
+    assert_eq!(
+        stored_summaries(&database)?,
+        filled,
+        "{}: a hit changed the stored cells",
+        case.name
+    );
+
+    // Planted empty cells are served as stored, so a hit projects nothing.
+    set_summaries(&database, b"[]")?;
+    let output = run_case(root, &state, &case.name)?;
+    let served: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(output.status.code(), Some(case.exit_code));
+    assert_ne!(
+        sorted(served),
+        sorted(case.reply.clone()),
+        "the planted cells were not served"
+    );
+
+    // A revision that resolves now and did not at the store makes the cells stale.
+    set_commits(&database, r#"{"HEAD":"Unresolved"}"#)?;
+    compare_case(root, &state, &case)?;
+    assert_eq!(
+        stored_summaries(&database)?,
+        filled,
+        "{}: stale cells were not replaced",
+        case.name
+    );
+
+    // Damaged cells are projected fresh and replaced.
+    set_summaries(&database, b"not cells")?;
+    compare_case(root, &state, &case)?;
+    assert_eq!(
+        stored_summaries(&database)?,
+        filled,
+        "{}: damaged cells were not replaced",
+        case.name
+    );
+
+    // A ledger write changes the revision, so the stored key no longer matches.
+    set_ledger_revision(&ledger, 2)?;
+    observe_revision(&mut case.reply, &json!({ "revision": 2 }));
+    compare_case(root, &state, &case)?;
+    let rekeyed = stored_summaries(&database)?;
+    assert_eq!(rekeyed.len(), filled.len(), "{}", case.name);
+    for (after, before) in rekeyed.iter().zip(&filled) {
+        assert_eq!(after.request, before.request, "{}", case.name);
+        assert_ne!(
+            after.key, before.key,
+            "{}: the revision is not in the key",
             case.name
         );
-
-        set_ledger_revision(&ledger, 1)?;
-        observe_revision(&mut case.reply, &json!({ "revision": 1 }));
-        compare_case(root, &state, &case)?;
-        let filled = stored_summaries(&database)?;
-        assert!(
-            !filled.is_empty(),
-            "{}: the cold run stored no cells",
-            case.name
-        );
-        compare_case(root, &state, &case)?;
-        assert_eq!(
-            stored_summaries(&database)?,
-            filled,
-            "{}: a hit changed the stored cells",
-            case.name
-        );
-
-        // Planted empty cells are served as stored, so a hit projects nothing.
-        set_summaries(&database, b"[]")?;
-        let output = run_case(root, &state, &case.name)?;
-        if output.status.code() != Some(case.exit_code)
-            || serde_json::from_slice::<Value>(&output.stdout)
-                .ok()
-                .map(sorted)
-                != Some(sorted(case.reply.clone()))
-        {
-            planted_served += 1;
-        }
-
-        // A revision that resolves now and did not at the store makes the cells stale.
-        set_commits(&database, r#"{"HEAD":"Unresolved"}"#)?;
-        compare_case(root, &state, &case)?;
-        assert_eq!(
-            stored_summaries(&database)?,
-            filled,
-            "{}: stale cells were not replaced",
-            case.name
-        );
-
-        // Damaged cells are projected fresh and replaced.
-        set_summaries(&database, b"not cells")?;
-        compare_case(root, &state, &case)?;
-        assert_eq!(
-            stored_summaries(&database)?,
-            filled,
-            "{}: damaged cells were not replaced",
-            case.name
-        );
-
-        // A ledger write changes the revision, so the stored key no longer matches.
-        set_ledger_revision(&ledger, 2)?;
-        observe_revision(&mut case.reply, &json!({ "revision": 2 }));
-        compare_case(root, &state, &case)?;
-        let rekeyed = stored_summaries(&database)?;
-        assert_eq!(rekeyed.len(), filled.len(), "{}", case.name);
-        for (after, before) in rekeyed.iter().zip(&filled) {
-            assert_eq!(after.request, before.request, "{}", case.name);
-            assert_ne!(
-                after.key, before.key,
-                "{}: the revision is not in the key",
-                case.name
-            );
-            assert_eq!(after.summary, before.summary, "{}", case.name);
-        }
+        assert_eq!(after.summary, before.summary, "{}", case.name);
     }
-    assert!(planted_served > 0, "no case was served its planted cells");
     Ok(())
 }
 
@@ -196,37 +350,18 @@ fn sorted(mut reply: Value) -> Value {
 }
 
 fn compare_group(group: &str) -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
-        return Ok(());
-    };
     let fixture = fixture_tempdir("cargo-style-queue-");
     let root = fixture.path();
-    for case in oracle_cases(&checkout, root, group)? {
+    for case in oracle_cases(root, group)? {
         let state = fixture_tempdir("cargo-style-queue-state-");
         compare_case(root, state.path(), &case)?;
     }
     Ok(())
 }
 
-fn oracle_cases(checkout: &ParityPython, root: &Path, group: &str) -> TestResult<Vec<QueueCase>> {
+fn oracle_cases(root: &Path, group: &str) -> TestResult<Vec<QueueCase>> {
     fs::create_dir(root.join("home"))?;
-    let output = output_with_input(
-        checkout
-            .command()
-            .env("HOME", root.join("home"))
-            .env("XDG_CACHE_HOME", root.join("python-cache"))
-            .env("XDG_CONFIG_HOME", root.join("xdg-config"))
-            .env("CONF_DIR", root.join("config"))
-            .env("STYLE_HISTORY_NATE_STYLE_DIR", root.join("global-rules"))
-            .env("STYLE_TEST_READER_SOURCE", "python")
-            .env("PYTHONDONTWRITEBYTECODE", "1")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .arg("-")
-            .arg(root)
-            .arg(group),
-        ORACLE,
-    )?;
+    let output = support::restore(root, &format!("queue/{group}"))?;
     assert!(
         output.status.success(),
         "Python queue oracle ({group}): {}",
@@ -283,6 +418,7 @@ fn run_case(root: &Path, state: &Path, name: &str) -> TestResult<Output> {
     let output = process::start(
         FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"))
             .current_dir(&directory)
+            .env("PATH", search::path()?)
             .env("HOME", root.join("home"))
             .env(STATE_DIRECTORY, state)
             .env_remove(PARSE_COUNT_ENV)

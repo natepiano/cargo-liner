@@ -27,6 +27,7 @@ pub(super) struct ProseMention;
 impl<'a> CommentPlan<'a> {
     pub(super) fn read(
         scan: &BindingScan,
+        after: &BindingScan,
         scope: &BindingScope,
         rename: &BindingRename<'a>,
     ) -> Result<Self, ProseMention> {
@@ -64,6 +65,12 @@ impl<'a> CommentPlan<'a> {
                         .iter()
                         .any(|code| code.start <= span.start && span.end <= code.end)
                 {
+                    if after.comments.get(index).is_some_and(|current| {
+                        after.chars[current.start..current.end]
+                            == scan.chars[comment.start..comment.end]
+                    }) {
+                        continue;
+                    }
                     return Err(ProseMention);
                 }
                 edits.push(CommentEdit {
@@ -82,7 +89,7 @@ impl<'a> CommentPlan<'a> {
 pub(super) fn mismatches<'a>(
     before: &BindingScan,
     after: &BindingScan,
-    locations: &[usize],
+    locations: &[Option<usize>],
     plans: impl Iterator<Item = &'a CommentPlan<'a>>,
 ) -> BTreeSet<usize> {
     if before.comments.len() != after.comments.len() {
@@ -110,7 +117,7 @@ pub(super) fn mismatches<'a>(
             let gap = if old.token_position == before.words.len() {
                 Some(after.words.len())
             } else {
-                locations.get(old.token_position).copied()
+                locations.get(old.token_position).copied().flatten()
             };
             let mut expected = before.chars[old.start..old.end].iter().collect::<String>();
             if let Some(edits) = edits.get(&index) {

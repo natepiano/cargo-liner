@@ -57,12 +57,13 @@ pub(crate) const ITEMS: &[&str] = &[
 // import resolution
 pub(crate) const IMPORT_EXPANSION_LIMIT: usize = 32;
 
+/// Macro names that can hide a name from the rename proof.
+pub(crate) const NAME_MACROS: &[&str] = &["concat_idents", "include", "paste"];
+
 // ledger
 pub(crate) const LEDGER_SCHEMA_VERSIONS: [i64; 5] = [47, 51, 52, 53, 54];
 
 // lines
-/// The line end that Python reads as one boundary, though both characters are boundaries.
-pub(crate) const CARRIAGE_RETURN_LINE_FEED: [char; 2] = ['\r', '\n'];
 /// The minimum sequence length for Python `SequenceMatcher` to omit popular lines.
 pub(crate) const AUTOJUNK_MIN_LINES: usize = 200;
 /// The divisor that Python `SequenceMatcher` uses to find popular lines.
@@ -99,7 +100,9 @@ pub(crate) const PUNCTUATION_SINGLES: &str = "{}()[];:,.<>!&|+*/%=-?#@'$^~";
 pub(crate) const UNTERMINATED_COMMENT: &str = "unterminated comment";
 
 // retained proof reads
-/// Source text bytes that each cache can keep. Parsed data derives from those bytes.
+/// Source text bytes for declaration files that share body data across proof searches.
+pub(crate) const DECLARATION_SOURCE_BYTES: usize = 16 * 1024 * 1024;
+/// Source text bytes for the decoded source cache.
 pub(crate) const PROOF_SOURCE_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) const RAW_BLOB_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) const SITE_PROOF_BYTES: usize = 32 * 1024 * 1024;
@@ -124,8 +127,7 @@ pub(crate) const CREATE_MEMBERSHIP: &str = "CREATE TABLE IF NOT EXISTS membershi
     PRIMARY KEY (summary_key, program_version)
 ) WITHOUT ROWID";
 pub(crate) const MEMBERSHIP_TABLE: &str = "membership_summaries";
-pub(crate) const SELECT_TABLE: &str =
-    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1";
+pub(crate) const SELECT_TABLES: &str = "SELECT name FROM sqlite_master WHERE type = 'table'";
 pub(crate) const SELECT_MEMBERSHIP: &str = "SELECT membership FROM membership_summaries \
      WHERE summary_key = ?1 AND program_version = ?2";
 // A stored membership is a function of its key, so a new row may replace a damaged one.
@@ -141,25 +143,15 @@ pub(crate) const CREATE_CELLS: &str = "CREATE TABLE IF NOT EXISTS cell_summaries
     summary BLOB NOT NULL
 )";
 pub(crate) const CELL_TABLE: &str = "cell_summaries";
-pub(crate) const SELECT_CELLS: &str = "SELECT commits, summary FROM cell_summaries \
-     WHERE request = ?1 AND program_version = ?2 AND summary_key = ?3";
+pub(crate) const SELECT_CELLS: &str = "SELECT program_version = ?2 AND summary_key = ?3 AS current, \
+     CASE WHEN program_version = ?2 AND summary_key = ?3 THEN commits END, \
+     CASE WHEN program_version = ?2 AND summary_key = ?3 THEN summary END \
+     FROM cell_summaries WHERE request = ?1";
 pub(crate) const INSERT_CELLS: &str = "INSERT OR REPLACE INTO cell_summaries \
      (request, program_version, summary_key, commits, summary) VALUES (?1, ?2, ?3, ?4, ?5)";
 
-// One row for each unit, so that a new answer replaces the old one and the table stays small.
-pub(crate) const CREATE_ANSWERS: &str = "CREATE TABLE IF NOT EXISTS next_answers (
-    unit TEXT PRIMARY KEY,
-    program_version TEXT NOT NULL,
-    answer_key TEXT NOT NULL,
-    commits TEXT NOT NULL,
-    reads TEXT NOT NULL,
-    reply BLOB NOT NULL
-)";
-pub(crate) const ANSWER_TABLE: &str = "next_answers";
-pub(crate) const SELECT_ANSWER: &str = "SELECT commits, reads, reply FROM next_answers \
-     WHERE unit = ?1 AND program_version = ?2 AND answer_key = ?3";
-pub(crate) const INSERT_ANSWER: &str = "INSERT OR REPLACE INTO next_answers \
-     (unit, program_version, answer_key, commits, reads, reply) VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
+/// Remove whole replies from stores that predate per-request selection.
+pub(crate) const DROP_OLD_ANSWERS: &str = "DROP TABLE IF EXISTS next_answers";
 
 // One row for each followed finding of a unit. A result is large, so the table keeps its rowid.
 pub(crate) const CREATE_MEMOS: &str = "CREATE TABLE IF NOT EXISTS follow_memos (
@@ -189,7 +181,6 @@ pub(crate) const INSERT_HISTORY: &str = "INSERT OR REPLACE INTO document_histori
      (document, program_version, refs, folders) VALUES (?1, ?2, ?3, ?4)";
 pub(crate) const SELECT_MEMO: &str = "SELECT memo_key, tip, reads, result FROM follow_memos \
      WHERE unit = ?1 AND program_version = ?2 AND finding_id = ?3";
-pub(crate) const SELECT_MEMO_IDS: &str = "SELECT finding_id FROM follow_memos WHERE unit = ?1";
 pub(crate) const DELETE_MEMO: &str = "DELETE FROM follow_memos WHERE unit = ?1 AND finding_id = ?2";
 pub(crate) const INSERT_MEMO: &str = "INSERT INTO follow_memos \
      (unit, finding_id, program_version, memo_key, tip, reads, result) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \

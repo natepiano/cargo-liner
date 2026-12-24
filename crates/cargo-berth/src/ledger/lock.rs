@@ -1,5 +1,6 @@
 //! Descriptor-held serialization for every ledger mutation.
 
+use std::error::Error;
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
@@ -9,6 +10,7 @@ use std::fs::TryLockError;
 use std::io::Write;
 use std::net::UdpSocket;
 use std::path::Path;
+use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::mpsc;
 use std::sync::mpsc::Receiver;
@@ -16,13 +18,35 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::thread;
 use std::time::Duration;
 
+use super::FileOperationError;
 use super::constants;
+use super::constants::ACQUIRE_LEDGER_MUTATION_LOCK;
 use super::constants::MUTATION_LOCK_CONTENTION_TOLERANCE_ENVIRONMENT;
 use super::constants::MUTATION_LOCK_READY_PATH_ENVIRONMENT;
+use super::constants::OPEN_LEDGER_MUTATION_LOCK;
+use super::constants::OPEN_LOCK_ACQUISITION_LOG;
+use super::constants::OPEN_LOCK_WAIT_LOG;
+use super::constants::START_WAITER_LEDGER_MUTATION_LOCK;
+use super::constants::WRITE_LOCK_ACQUISITION_LOG;
+use super::constants::WRITE_LOCK_WAIT_LOG;
+use crate::gate_timing::GateStep;
 #[cfg(test)]
 use crate::test_work;
 #[cfg(test)]
 use crate::test_work::Work;
+
+const WAIT_SOCKET: &str = "127.0.0.1:0";
+
+fn send_wait_notification(destination: &str) -> Result<(), MutationLockError> {
+    let socket = UdpSocket::bind(WAIT_SOCKET).map_err(MutationLockError::BindNotificationSocket)?;
+    socket
+        .send_to(b"queued", destination)
+        .map_err(|source| MutationLockError::Notification {
+            destination: destination.to_owned(),
+            source,
+        })?;
+    Ok(())
+}
 
 /// A held advisory lock whose descriptor releases automatically on process death.
 #[derive(Debug)]
@@ -47,12 +71,21 @@ enum MutationLockRequest {
     Queued(Receiver<std::io::Result<MutationLock>>),
 }
 
+/// The result of a wait for the lock of one file.
+pub(super) enum FileLock {
+    /// This process holds the lock until it closes the file.
+    Locked(File),
+    /// Another holder kept the lock for the whole wait.
+    Busy,
+}
+
 impl MutationLock {
     /// Open and acquire the ledger's mutation lock.
     pub(super) fn acquire(
         lock_path: &Path,
         acquisition_timeout: Duration,
     ) -> Result<Self, MutationLockError> {
+        let _step = GateStep::LockWait.enter();
         let acquisition_timeout = constants::shortened_by_environment(
             MUTATION_LOCK_CONTENTION_TOLERANCE_ENVIRONMENT,
             acquisition_timeout,
@@ -60,12 +93,38 @@ impl MutationLock {
         match Self::request(lock_path, acquisition_timeout)? {
             MutationLockRequest::Granted(lock) => Ok(lock),
             MutationLockRequest::Queued(receiver) => {
+                if let Some(ready_path) = std::env::var_os(MUTATION_LOCK_READY_PATH_ENVIRONMENT) {
+                    let ready_path = Path::new(&ready_path);
+                    let mut waits = OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(ready_path)
+                        .map_err(FileOperationError::at(OPEN_LOCK_WAIT_LOG, ready_path))?;
+                    writeln!(waits, "{acquisition_timeout:?}")
+                        .map_err(FileOperationError::at(WRITE_LOCK_WAIT_LOG, ready_path))?;
+                }
+                if let Some(socket_address) =
+                    std::env::var_os("CARGO_BERTH_TEST_MUTATION_LOCK_READY_SOCKET")
+                {
+                    send_wait_notification(&socket_address.to_string_lossy())?;
+                }
                 match receiver.recv_timeout(acquisition_timeout) {
-                    Ok(acquired) => acquired.map_err(MutationLockError::Io),
-                    Err(RecvTimeoutError::Timeout) => Err(MutationLockError::AcquisitionTimedOut),
+                    Ok(acquired) => acquired
+                        .map_err(FileOperationError::at(
+                            ACQUIRE_LEDGER_MUTATION_LOCK,
+                            lock_path,
+                        ))
+                        .map_err(MutationLockError::Io),
+                    Err(RecvTimeoutError::Timeout) => {
+                        Err(MutationLockError::AcquisitionTimedOut(lock_path.to_owned()))
+                    },
                     Err(RecvTimeoutError::Disconnected) => {
-                        Err(MutationLockError::Io(std::io::Error::other(
-                            "ledger lock waiter stopped before acquiring the lock",
+                        Err(MutationLockError::Io(FileOperationError::new(
+                            ACQUIRE_LEDGER_MUTATION_LOCK,
+                            lock_path,
+                            std::io::Error::other(
+                                "ledger lock waiter stopped before acquiring the lock",
+                            ),
                         )))
                     },
                 }
@@ -82,47 +141,41 @@ impl MutationLock {
             .write(true)
             .create(true)
             .truncate(false)
-            .open(lock_path)?;
+            .open(lock_path)
+            .map_err(FileOperationError::at(OPEN_LEDGER_MUTATION_LOCK, lock_path))?;
         if let Some(ready_path) = std::env::var_os(MUTATION_LOCK_READY_PATH_ENVIRONMENT) {
+            let path = Path::new(&ready_path).with_extension("acquisitions");
             let mut acquisitions = OpenOptions::new()
                 .create(true)
                 .append(true)
-                .open(Path::new(&ready_path).with_extension("acquisitions"))?;
-            writeln!(acquisitions, "acquire")?;
+                .open(&path)
+                .map_err(FileOperationError::at(OPEN_LOCK_ACQUISITION_LOG, &path))?;
+            writeln!(acquisitions, "acquire")
+                .map_err(FileOperationError::at(WRITE_LOCK_ACQUISITION_LOG, &path))?;
         }
         #[cfg(test)]
         test_work::record(Work::MutationLockAttempt);
         match descriptor.try_lock() {
             Ok(()) => return Ok(MutationLockRequest::Granted(Self { descriptor })),
-            Err(TryLockError::Error(error)) => return Err(error.into()),
+            Err(TryLockError::Error(error)) => {
+                return Err(MutationLockError::Io(FileOperationError::new(
+                    ACQUIRE_LEDGER_MUTATION_LOCK,
+                    lock_path,
+                    error,
+                )));
+            },
             Err(TryLockError::WouldBlock) => {},
         }
         if acquisition_timeout.is_zero() {
-            return Err(MutationLockError::AcquisitionTimedOut);
+            return Err(MutationLockError::AcquisitionTimedOut(lock_path.to_owned()));
         }
-        let (sender, receiver) = mpsc::sync_channel(1);
         #[cfg(test)]
         test_work::record(Work::MutationLockWait);
-        // Queue in the kernel instead of competing with later arrivals after a backoff.
-        // On timeout the receiver closes; the worker then drops the acquired descriptor,
-        // so an abandoned request can never leave a lock held in the background.
-        thread::Builder::new()
-            .name("ledger-lock-wait".to_owned())
-            .spawn(move || {
-                let acquired = descriptor.lock().map(|()| Self { descriptor });
-                std::mem::drop(sender.send(acquired));
-            })?;
+        let receiver = queue_lock(descriptor, |descriptor| Self { descriptor }).map_err(
+            FileOperationError::at(START_WAITER_LEDGER_MUTATION_LOCK, lock_path),
+        )?;
         if let Some(notice) = MUTATION_LOCK_WAIT_NOTICE.get() {
             notice();
-        }
-        if let Some(ready_path) = std::env::var_os(MUTATION_LOCK_READY_PATH_ENVIRONMENT) {
-            std::fs::write(ready_path, b"ready")?;
-        }
-        if let Some(socket_address) =
-            std::env::var_os("CARGO_BERTH_TEST_MUTATION_LOCK_READY_SOCKET")
-        {
-            UdpSocket::bind("127.0.0.1:0")?
-                .send_to(b"queued", socket_address.to_string_lossy().as_ref())?;
         }
         Ok(MutationLockRequest::Queued(receiver))
     }
@@ -135,30 +188,87 @@ impl Drop for MutationLock {
     }
 }
 
+/// Queue in the kernel instead of competing with later arrivals after a backoff.
+///
+/// On timeout the receiver closes. The worker then drops the acquired lock, so an abandoned
+/// request can never leave a lock held in the background.
+fn queue_lock<Held: Send + 'static>(
+    file: File,
+    hold: impl FnOnce(File) -> Held + Send + 'static,
+) -> std::io::Result<Receiver<std::io::Result<Held>>> {
+    let (sender, receiver) = mpsc::sync_channel(1);
+    thread::Builder::new()
+        .name("ledger-lock-wait".to_owned())
+        .spawn(move || {
+            let acquired = file.lock().map(|()| hold(file));
+            std::mem::drop(sender.send(acquired));
+        })?;
+    Ok(receiver)
+}
+
+/// Lock `file` unless another holder keeps the lock for the whole limit.
+pub(super) fn lock_file_within(file: File, limit: Duration) -> std::io::Result<FileLock> {
+    match file.try_lock() {
+        Ok(()) => return Ok(FileLock::Locked(file)),
+        Err(TryLockError::Error(error)) => return Err(error),
+        Err(TryLockError::WouldBlock) if limit.is_zero() => return Ok(FileLock::Busy),
+        Err(TryLockError::WouldBlock) => {},
+    }
+    match queue_lock(file, std::convert::identity)?.recv_timeout(limit) {
+        Ok(locked) => locked.map(FileLock::Locked),
+        Err(RecvTimeoutError::Timeout) => Ok(FileLock::Busy),
+        Err(RecvTimeoutError::Disconnected) => Err(std::io::Error::other(
+            "journal lock waiter stopped before acquiring the lock",
+        )),
+    }
+}
+
 /// A failure while acquiring or releasing a descriptor-held mutation lock.
 #[derive(Debug)]
 pub(crate) enum MutationLockError {
     /// Opening or locking the descriptor failed.
-    Io(std::io::Error),
+    Io(FileOperationError),
+    BindNotificationSocket(std::io::Error),
+    Notification {
+        destination: String,
+        source:      std::io::Error,
+    },
     /// Another live holder retained the descriptor for the full retry window.
-    AcquisitionTimedOut,
+    AcquisitionTimedOut(PathBuf),
 }
 
 impl Display for MutationLockError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io(error) => write!(formatter, "could not acquire ledger mutation lock: {error}"),
-            Self::AcquisitionTimedOut => formatter.write_str(
-                "another cargo-berth operation is still running; wait for it to finish, then retry",
+            Self::Io(error) => error.fmt(formatter),
+            Self::BindNotificationSocket(source) => write!(
+                formatter,
+                "Cannot bind the ledger mutation lock wait socket at {WAIT_SOCKET}: {source}"
             ),
+            Self::Notification {
+                destination,
+                source,
+            } => write!(
+                formatter,
+                "Cannot send the ledger mutation lock wait notification to UDP destination {destination}: {source}"
+            ),
+            Self::AcquisitionTimedOut(path) => format_timeout(formatter, path),
         }
     }
 }
 
-impl std::error::Error for MutationLockError {}
+pub(super) fn format_timeout(formatter: &mut Formatter<'_>, path: &Path) -> fmt::Result {
+    write!(
+        formatter,
+        "Timed out waiting for the ledger lock at {}. Another cargo-berth operation is still running. Please wait for it to finish, then retry.",
+        path.display(),
+    )
+}
 
-impl From<std::io::Error> for MutationLockError {
-    fn from(error: std::io::Error) -> Self { Self::Io(error) }
+impl Error for MutationLockError {}
+
+impl From<FileOperationError> for MutationLockError {
+    fn from(error: FileOperationError) -> Self { Self::Io(error) }
 }
 
 #[cfg(test)]
@@ -188,6 +298,42 @@ mod tests {
     const LOCK_ACQUISITION_TIMEOUT: Duration = Duration::from_millis(100);
     const READY_WAIT_ATTEMPTS: usize = 100;
     const READY_WAIT_INTERVAL: Duration = Duration::from_millis(10);
+
+    #[test]
+    fn failed_wait_notification_names_the_destination() -> Result<(), Box<dyn std::error::Error>> {
+        let destination = "127.0.0.1:invalid";
+        let error = super::send_wait_notification(destination)
+            .err()
+            .ok_or("expected a send failure")?;
+        let MutationLockError::Notification { source, .. } = &error else {
+            return Err(error.into());
+        };
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Cannot send the ledger mutation lock wait notification to UDP destination 127.0.0.1:invalid: {source}"
+            )
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn lock_open_error_names_the_path() -> Result<(), Box<dyn std::error::Error>> {
+        let root = tempdir()?;
+        let path = root.path().join("missing/mutation.lock");
+        let cause = fs::read(&path).err().ok_or("expected missing directory")?;
+        let error = MutationLock::acquire(&path, Duration::ZERO)
+            .err()
+            .ok_or("expected lock failure")?;
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Cannot open the ledger mutation lock at {}: {cause}",
+                path.display()
+            )
+        );
+        Ok(())
+    }
 
     #[test]
     fn terminated_process_releases_the_lock() {
@@ -224,7 +370,7 @@ mod tests {
     }
 
     #[test]
-    fn a_second_holder_times_out_with_an_actionable_fact_free_error() {
+    fn a_second_holder_times_out_with_the_lock_path() {
         let temporary_directory = tempdir().expect("temporary directory should exist");
         let lock_path = temporary_directory.path().join("mutation.lock");
         let first_holder = MutationLock::acquire(&lock_path, LOCK_ACQUISITION_TIMEOUT)
@@ -234,11 +380,17 @@ mod tests {
             .expect_err("second holder should time out");
         let message = error.to_string();
 
-        assert!(matches!(error, MutationLockError::AcquisitionTimedOut));
+        assert!(matches!(error, MutationLockError::AcquisitionTimedOut(_)));
         assert!(message.contains("wait for it to finish"));
         assert!(message.contains("retry"));
         assert!(!message.contains("delete"));
-        assert!(!message.contains(lock_path.to_string_lossy().as_ref()));
+        assert_eq!(
+            message,
+            format!(
+                "Timed out waiting for the ledger lock at {}. Another cargo-berth operation is still running. Please wait for it to finish, then retry.",
+                lock_path.display()
+            )
+        );
         std::mem::drop(first_holder);
     }
 
@@ -273,7 +425,7 @@ mod tests {
             MutationLock::acquire(&path, LOCK_ACQUISITION_TIMEOUT).expect("initial holder");
         assert!(matches!(
             MutationLock::acquire(&path, Duration::from_millis(5)),
-            Err(MutationLockError::AcquisitionTimedOut)
+            Err(MutationLockError::AcquisitionTimedOut(_))
         ));
         std::mem::drop(holder);
         let next = MutationLock::acquire(&path, LOCK_ACQUISITION_TIMEOUT)

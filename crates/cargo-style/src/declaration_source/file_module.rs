@@ -11,6 +11,7 @@ use super::DeclarationSource;
 use crate::finding_source::FindingSource;
 use crate::finding_source::FindingSourceFailure;
 use crate::finding_source::SourceText;
+use crate::footprint;
 use crate::tip_reads;
 use crate::tip_view;
 use crate::tip_view::RepositoryTip;
@@ -130,7 +131,7 @@ impl DeclarationSource {
                     tip_view::join_repo(directory, &format!("{name}/mod.rs")),
                 ];
                 let mut existing = children.into_iter().filter(|child| {
-                    links_by_path.contains_key(child.as_str()) && !tip_view::under(child, &bin)
+                    links_by_path.contains_key(child.as_str()) && !footprint::under(child, &bin)
                 });
                 if let Some(child) = existing.next()
                     && existing.next().is_none()

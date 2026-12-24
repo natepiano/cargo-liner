@@ -2,9 +2,14 @@
 
 #[path = "support/ledger_revision.rs"]
 mod ledger_revision;
+#[path = "support/rename_proofs.rs"]
+mod rename_proofs;
 mod support;
+#[path = "support/ticket_proofs.rs"]
+mod ticket_proofs;
 
 use std::path::Path;
+use std::path::PathBuf;
 use std::process::Output;
 
 use cargo_berth_test_support::FixtureCommand;
@@ -13,14 +18,10 @@ use ledger_revision::observed_revision;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
-use support::ParityCheckout;
-use support::ParityPython;
 use support::TestResult;
 use support::git;
-use support::output_with_input;
-use support::parity_checkout;
+use support::parity::output_with_input;
 
-const ORACLE_SOURCE: &[u8] = include_bytes!("oracle/rename_admission.py");
 const POLICY_FLAG: &str = "--rename-policy";
 
 #[derive(Deserialize)]
@@ -43,9 +44,9 @@ enum RenamePolicyFixture {
 }
 
 impl RenamePolicyFixture {
-    fn apply(&self, command: &mut FixtureCommand, root: &Path) {
+    fn path(&self, root: &Path) -> Option<PathBuf> {
         let directory = match self {
-            Self::Omitted => return,
+            Self::Omitted => return None,
             Self::Valid => "valid",
             Self::Malformed => "malformed",
             Self::Absent => "absent",
@@ -54,9 +55,7 @@ impl RenamePolicyFixture {
             Self::DuplicateTable => "duplicate_table",
             Self::AbsentZeroWidthSpace => "absent-\u{200b}",
         };
-        command
-            .arg(POLICY_FLAG)
-            .arg(root.join(directory).join("rename_policy.toml"));
+        Some(root.join(directory).join("rename_policy.toml"))
     }
 }
 
@@ -75,9 +74,6 @@ struct OracleAnswers {
 
 #[test]
 fn rename_admission_matches_python_in_request_order() -> TestResult<()> {
-    let ParityCheckout::Enabled(checkout) = parity_checkout()? else {
-        return Ok(());
-    };
     let directory = fixture_tempdir("cargo-style-rename-admission-");
     let root = directory.path();
     let repository = root.join("repo");
@@ -91,30 +87,17 @@ fn rename_admission_matches_python_in_request_order() -> TestResult<()> {
             "--initial-branch=main",
         ],
     )?;
-    let oracle = read_oracle(&checkout, root)?;
+    let oracle = read_oracle(root)?;
     for request in &oracle.requests {
         assert_reply(root, request, &oracle.synced_tip)?;
     }
     assert_policy_required(root, &oracle.policy_required)
 }
 
-fn read_oracle(checkout: &ParityPython, root: &Path) -> TestResult<OracleAnswers> {
+fn read_oracle(root: &Path) -> TestResult<OracleAnswers> {
     let home = root.join("home");
     std::fs::create_dir(&home)?;
-    let output = output_with_input(
-        checkout
-            .command()
-            .env("HOME", home)
-            .env("XDG_CACHE_HOME", root.join("python-cache"))
-            .env("CONF_DIR", root.join("config"))
-            .env("STYLE_TEST_READER_SOURCE", "python")
-            .env("PYTHONDONTWRITEBYTECODE", "1")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .arg("-")
-            .arg(root),
-        ORACLE_SOURCE,
-    )?;
+    let output = support::restore(root, "oracle/rename_admission")?;
     assert!(
         output.status.success(),
         "Python rename admission oracle: {}",
@@ -136,8 +119,13 @@ fn finding(root: &Path, policy: &RenamePolicyFixture, ids: &[&str]) -> TestResul
         .arg(root.join("repo"))
         .arg("--ledger")
         .arg(&ledger);
-    policy.apply(&mut command, root);
+    let path = policy.path(root);
+    if let Some(file) = &path {
+        command.arg(POLICY_FLAG).arg(file);
+    }
     let output = output_with_input(command.args(ids), &[])?;
+    let request = json!({"operation":"rename_proofs","policy":path,"ids":ids});
+    rename_proofs::compare(root, &ledger, &request, &output)?;
     assert_eq!(std::fs::read(ledger)?, before, "the ledger bytes changed");
     Ok(output)
 }

@@ -39,20 +39,30 @@ pub enum BackdropNotice {
 }
 
 impl BackdropNotice {
-    /// The line the screen shows for this notice, or `None` for no line.
+    /// Returns the notice line or [`BackdropNoticeText::Suppressed`].
     ///
-    /// [`Self::CaptureUnavailable`] is written in `P`'s words: the probe
-    /// owns the log that could record why, so the probe names how to
-    /// switch it on.
-    pub(crate) const fn text<P: FrameProbe>(self) -> Option<&'static str> {
+    /// The probe `P` owns the log that can explain a capture failure.
+    /// Its [`Self::CaptureUnavailable`] notice can explain how to enable optional logging.
+    pub(crate) const fn text<P: FrameProbe>(self) -> BackdropNoticeText {
         match self {
-            Self::None => None,
-            Self::ScreenRecordingAccessInstruction => Some(ATTRACT_NO_BACKDROP_NOTICE),
-            Self::CaptureStalled => Some(ATTRACT_BACKDROP_STALLED_NOTICE),
-            Self::CaptureRecoveryStopped => Some(ATTRACT_BACKDROP_RECOVERY_STOPPED_NOTICE),
-            Self::CaptureUnavailable => Some(P::BACKDROP_UNAVAILABLE_NOTICE),
+            Self::None => BackdropNoticeText::Suppressed,
+            Self::ScreenRecordingAccessInstruction => {
+                BackdropNoticeText::Line(ATTRACT_NO_BACKDROP_NOTICE)
+            },
+            Self::CaptureStalled => BackdropNoticeText::Line(ATTRACT_BACKDROP_STALLED_NOTICE),
+            Self::CaptureRecoveryStopped => {
+                BackdropNoticeText::Line(ATTRACT_BACKDROP_RECOVERY_STOPPED_NOTICE)
+            },
+            Self::CaptureUnavailable => BackdropNoticeText::Line(P::BACKDROP_UNAVAILABLE_NOTICE),
         }
     }
+}
+
+/// The text that the attract screen draws for a backdrop notice.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum BackdropNoticeText {
+    Suppressed,
+    Line(&'static str),
 }
 
 /// Whether the attract screen can present a backdrop notice.
@@ -235,6 +245,37 @@ mod tests {
         CaptureFailure::PixelExtractionFailed,
         CaptureFailure::ImageReductionFailed,
     ];
+
+    #[test]
+    fn notice_text_preserves_each_line_and_suppresses_absent_notices() {
+        assert_eq!(
+            BackdropNotice::None.text::<crate::NoProbe>(),
+            BackdropNoticeText::Suppressed
+        );
+        for (notice, line) in [
+            (
+                BackdropNotice::ScreenRecordingAccessInstruction,
+                ATTRACT_NO_BACKDROP_NOTICE,
+            ),
+            (
+                BackdropNotice::CaptureStalled,
+                ATTRACT_BACKDROP_STALLED_NOTICE,
+            ),
+            (
+                BackdropNotice::CaptureRecoveryStopped,
+                ATTRACT_BACKDROP_RECOVERY_STOPPED_NOTICE,
+            ),
+            (
+                BackdropNotice::CaptureUnavailable,
+                crate::NoProbe::BACKDROP_UNAVAILABLE_NOTICE,
+            ),
+        ] {
+            assert_eq!(
+                notice.text::<crate::NoProbe>(),
+                BackdropNoticeText::Line(line)
+            );
+        }
+    }
 
     /// Collect records from the production per-attempt writer.
     fn capture_attempt_records<T>(capture_attempts: impl IntoIterator<Item = T>) -> Vec<String>

@@ -55,6 +55,7 @@ continue:
 | `no_merge_base` | Ensure `HEAD` and the selected target branch resolve to commits with a shared ancestor, then retry. |
 | `git_failure` | Repair the Git command failure shown in the diagnostic, then retry. |
 | `unavailable` | Restore access to the registered worktree, or remove its stale registration through Git. |
+| `reservation_limit_reached` | Retry `init` when a reservation ends. Exit code 1 indicates that the limit blocked enrollment. |
 | `record_too_large` | Reduce the work footprint before retrying; enrollment does not split a claim across journal records. |
 
 Enrollment publishes a coordination-run marker in each enrolled worktree and
@@ -85,6 +86,8 @@ Reconciliation judges each reservation at its recorded target. If an unreleased 
 
 A target branch with an upstream proves integration only through the upstream's commit. A local merge that is not pushed therefore stays `not_integrated`, and the reservation does not settle until the push. A configured upstream that cannot be read is unavailable evidence; it never falls back to the local branch. A target with no upstream keeps the local branch as its proof. No command fetches.
 
+For a released reservation, the repository trunk can independently prove integration when the recorded target does not resolve. Reconciliation checks whether the trunk contains the protected tip. A positive ancestry check prevents the lost evidence alert. A missing upstream never makes the local target branch a source of proof.
+
 `resolve <id> --integrated-as <commit>` requires the named commit to be reachable
 from the reservation's target proof commit. See [Recovery](#recovery) for the
 additional checks on an active reservation without a checkpoint.
@@ -94,7 +97,7 @@ reservation's target. If the session has no mapped reservation, drift uses
 each reporting reservation's target. Drift reports commits on that target as
 upstream history.
 
-A present non-trunk target needs a cover in the worktree where it is checked out. Any live reservation there aimed at the target's parent serves as the cover; otherwise reconciliation claims the target branch's full diff and dirty paths. A lane reaches a final integrated release at that target only after the cover has a fresh extent at the target's current tip. Direct `release` at an uncovered target leaves the lane outstanding and names the target; explicit `resolve --integrated-as` remains available. If the target has no registered checkout, `target_uncovered` lists its waiting reservations. A deleted target instead raises `target_missing` and is judged at the repository trunk.
+A present non-trunk target needs coverage in its checkout. Any live reservation there aimed at the target's parent serves as the cover. Otherwise reconciliation observes the target's committed changes and dirty paths. If the observation finds work, reconciliation claims those paths. If it finds no work, the empty observation supplies coverage without a reservation. Both forms of coverage require a fresh observation at the target's current tip. Direct `release` at an uncovered target leaves the lane outstanding and names the target. Explicit `resolve --integrated-as` remains available. If the target has no registered checkout, `target_uncovered` lists its waiting reservations. For a deleted target, reconciliation raises `target_missing` and judges the lane at the repository trunk.
 
 ### Migrate a uniform integration trunk to per-branch targets
 
@@ -133,11 +136,16 @@ harness session in one of three ways:
   it does not fall back to `CLAUDE_CODE_SESSION_ID`.
 
 A later claim in the same harness session replaces the earlier reservation
-mapping. The mapping is best-effort auxiliary state, not a journal-rebuildable
-projection: the harness session id comes only from the process applying a new
-event and is absent from journal records. If the mapping is deleted or corrupt,
-use `CARGO_BERTH_RUN` and an explicit reservation id until a later claim under
-that harness session writes a new mapping.
+mapping. Journal records keep the harness session id, so the mapping can be
+rebuilt. A command that ends after it writes the journal, for example at a time
+limit, leaves the mapping behind. The next command or hook reads the journal
+records that the mapping does not hold yet, so the session finds its
+reservation. This does not work for a mapping that is deleted or damaged, or
+after a compaction replaced the journal. The next command that changes a
+selection rebuilds that mapping. Until then, use `CARGO_BERTH_RUN` and an
+explicit reservation id. It also does not work for a direct command that widens
+a reservation of another session. The journal has no record of that selection.
+If that command ends before it writes the mapping, name the reservation id.
 
 Edit authorization resolves in this exact order:
 
@@ -151,7 +159,7 @@ mapping. A successful command can still report that its mapping was not
 published:
 
 ```text
-Claimed 1 reservation scope(s) as 01a036fe-9e14-74b2-9985-be69adb82532, but the harness session mapping could not be published: session identity mapping I/O failed: Is a directory (os error 21). Later session-keyed drift checks may require an explicit coordination run and reservation.
+Claimed 1 reservation scope(s) as 01a036fe-9e14-74b2-9985-be69adb82532, but the harness session mapping could not be published: Cannot replace the file at /repo/.git/cargo-berth/session-identities.json: Is a directory (os error 21). Later session-keyed drift checks may require an explicit coordination run and reservation.
 ```
 
 The claim is durable. Supply its run and reservation explicitly afterwards. A
@@ -213,18 +221,33 @@ wrapper allows the edit, leaves a pending marker whose `action` is `editing`,
 and the next journal write imports it. The engine honors the variable the same
 way when it is invoked directly.
 
+Without a bypass, `hook pre-tool-use` allows writes to Git metadata such as
+`.git/info/exclude` without a reservation or a journal entry. Inside the
+worktree, the hook refuses direct edits to `.git/cargo-berth` with exit 2.
+Use cargo-berth commands to change those files.
+
+## Engine upgrades
+
+Install the new binary once. The installer needs no repository list.
+Each enrolled repository prepares itself on the first engine call after a version change.
+All worktrees share the result through the common Git directory.
+
+The engine prepares the replay checkpoint and refreshes both managed hooks before the gate timer starts.
+The first call can take longer than the gate deadline if it must replay the full journal.
+Other calls wait for that preparation.
+The engine preserves unmanaged hooks.
+If preparation or verification fails, the command continues under its usual rules.
+The next call retries the repair.
+
 ## Recovery
 
-`init` has four branches:
+Plain `init` and the recovery commands have these effects.
 
-- Plain `cargo berth init` creates a missing ledger and main-worktree config,
-  ensures the configuration is excluded through the common Git `info/exclude`,
-  installs or refreshes each managed hook without replacing an unmanaged hook,
-  and enrolls existing worktree work as described under
-  [Worktree enrollment](#worktree-enrollment). A hook change alone needs no
-  `init`: the first ref transaction a managed `reference-transaction` hook from
-  an earlier build sends to `cargo-berth` replaces that hook with the current
-  one.
+- Plain `cargo berth init` creates the ledger and main worktree configuration if necessary.
+  It adds the configuration to the common Git `info/exclude` file.
+  It prepares the checkpoint and installs both managed hooks.
+  It preserves unmanaged hooks and enrolls existing work as described under
+  [Worktree enrollment](#worktree-enrollment).
 - `cargo berth init --repair-projection` rebuilds `reservations.json` from
   journal truth and deletes `replay-checkpoint.json`, so the journal replays
   from byte 0, and `journal-compaction-refused.json`, so the next transaction
@@ -252,23 +275,27 @@ discarded and how many pending bypass markers remain reportable, for example:
 Reinitialized cargo-berth after confirmed order review; discarded 45 journal bytes across 1 complete record(s). 0 environment bypass marker(s) remain reportable.
 ```
 
-A malformed record looks like this and is the case for confirmed
-reinitialization:
+A ledger I/O error gives the operation, path and cause. For example, an identity read can report the following message.
 
 ```text
-The reservation ledger could not be read: journal replay failed: journal record 1 is corrupt: missing field `event_id` at line 1 column 44
+cargo-berth check failed. Cannot read the repository identity at /repo/.git/cargo-berth/repo-instance-id: Permission denied (os error 13). Check the repository and ledger with `cargo-berth board --json`.
+```
+
+A malformed record can produce this message.
+
+```text
+cargo-berth init failed. journal replay failed: journal record 1 is corrupt at /ledger/journal.ndjson: missing field `event_id` at line 1 column 44. Preserve journal.ndjson. Verify the journal with a compatible cargo-berth version. Run `cargo-berth board --json`.
 [exit 4]
 ```
 
-A record with a schema version this executable does not write is different:
+An unsupported schema version can produce this message.
 
 ```text
-The reservation ledger could not be read: journal replay failed: journal schema version 2 is unsupported
+cargo-berth init failed. journal replay failed: journal schema version 2 is unsupported at /ledger/journal.ndjson. Preserve journal.ndjson. Verify the journal with a compatible cargo-berth version. Run `cargo-berth board --json`.
 [exit 4]
 ```
 
-Upgrade `cargo-berth` for an unsupported schema version rather than
-reinitializing that journal.
+Upgrade `cargo-berth` for an unsupported schema version. Keep the journal.
 
 An outstanding reservation needs no command once its work reaches its
 recorded target (the target's upstream, when one is configured): ordinary reconciliation (`board`, `check`, the post-Bash hook,
@@ -358,10 +385,12 @@ every reservation it names, compaction removes it. Compaction also removes
 finished history older than 24 hours that no retained fact still needs. Every
 other record stays, byte for byte and in order.
 
-Compaction runs on its own after any mutating command whose replay finds 16 MiB
-or more of superseded observations, or finds expired finished history; the
-expiry check runs at most once per minute. It waits for no lock: when another command
-holds the ledger it skips, and the next command tries again. A failed automatic
+Compaction runs on its own after an ordinary mutating command when a rewrite can
+free 16 MiB or more. The count includes superseded observations and expired
+finished history; the expiry check runs at most once per minute. The hooks
+and `drift` do not compact. The next ordinary command does it. A rewrite waits
+at most 250 ms for the ledger lock. If it cannot publish, it tries again after
+10 minutes. A failed automatic
 compaction never fails the command that triggered it, and the journal stays
 unchanged.
 
@@ -387,7 +416,7 @@ old and no process holds its lock. Anything
 other than agreement is a refusal that leaves the journal unchanged:
 
 ```text
-The reservation ledger could not be read: journal compaction refused: the compacted journal replays differently from the original journal; the journal is unchanged
+cargo-berth init failed. journal compaction refused for /ledger/journal.ndjson: the compacted journal replays differently from the original journal. The journal is unchanged. Check the original journal with `cargo-berth board --json` before you retry compaction.
 [exit 4]
 ```
 
@@ -398,7 +427,7 @@ repaired by the next mutating command, which truncates an incomplete final
 record.
 
 After upgrading, a ledger with a large journal pays once. The first mutating
-command replays the whole journal and compacts it: a 134 MB journal became
+command that is not a hook or `drift` compacts the journal: a 134 MB journal became
 9.1 MB, with 14,054 records removed, in several seconds spent by that one
 command.
 Running `init --compact-journal` right after the upgrade pays the same cost at

@@ -49,6 +49,25 @@ pub(super) fn phase_commit_origin(
     }
 }
 
+/// The paths that the author of one commit wrote.
+///
+/// In a merge of two commits, a file equal to Git's own merge of the parents is not a write.
+/// If the parents or that merge cannot be read, every path counts.
+pub(super) fn written_paths(
+    repository: &git::RepositorySnapshot,
+    ancestry: &PhaseStartTargetFirstParentHistories,
+    commit: &IncursionPathCommit,
+) -> Vec<ReservationScopePath> {
+    let mut paths = commit.paths.clone();
+    if !paths.is_empty()
+        && let [ours, theirs] = ancestry.known_parents(&commit.commit)
+        && let Ok(by_hand) = repository.hand_merged_paths(&commit.commit, [ours, theirs])
+    {
+        paths.retain(|path| by_hand.contains(path));
+    }
+    paths
+}
+
 impl CommittedWriteSelection {
     pub(super) fn observe(
         repository: &git::RepositorySnapshot,
@@ -87,16 +106,26 @@ impl CommittedWriteSelection {
             // own post-commit boundary; only earlier merges are received history.
             return Ok(Self::Unclassified);
         }
-        let invocation = git::incursion_path_log(repository.repository_root(), target, paths);
-        let output = git_output::completed_git_output(
-            invocation.output_availability,
-            &["log", "unit-authored paths"],
-        )?;
+        let starts = anchor_states
+            .iter()
+            .filter(|(_, state)| **state != IncursionAttributionAnchorState::ObjectUnknown)
+            .map(|(anchor, _)| anchor.clone())
+            .collect::<Vec<_>>();
+        let invocation = git::incursion_path_log(
+            repository.repository_root(),
+            target,
+            &ancestry.path_log_boundary(&starts),
+            paths,
+        );
+        let output = git_output::completed_git_output(invocation)?;
         // Dense combined merge diffs name only paths changed relative to every parent:
         // the resolution is the unit's write, while a path copied from a parent is not.
-        let commits = git_output::parse_incursion_path_log(&output.stdout)?;
+        // `written_paths` also drops a file that Git merged by itself.
+        let commits = git_output::parse_incursion_path_log(&output.output.stdout)
+            .map_err(|error| error.output_at(&output.source))?;
         if no_new_target_history {
             return Ok(Self::writes_from_first_parent_intervals(
+                repository,
                 ancestry,
                 anchor_states,
                 &commits,
@@ -119,7 +148,11 @@ impl CommittedWriteSelection {
         anchors.extend(anchor_states.iter().filter_map(|(anchor, state)| {
             (*state != IncursionAttributionAnchorState::ObjectUnknown).then_some(anchor.clone())
         }));
-        let ranges = git::incursion_range_commits(repository.repository_root(), &anchors, target)?;
+        let ranges = git::incursion_range_commits(repository.repository_root(), &anchors, target)
+            .map_err(DriftFingerprintError::query_at(
+            "read commit history",
+            repository.repository_root(),
+        ))?;
         // Intersecting HEAD-minus-each-target excludes the union of integrated history.
         let mut authored = ranges[0].clone();
         for range in &ranges[1..tips.len()] {
@@ -151,7 +184,7 @@ impl CommittedWriteSelection {
                                 PhaseCommitOrigin::ReceivedFromMergeBranch => false,
                             }
                     })
-                    .flat_map(|commit| commit.paths.iter().cloned())
+                    .flat_map(|commit| written_paths(repository, ancestry, commit))
                     .collect::<Vec<_>>();
                 ordering::normalize_paths(&mut selected);
                 (anchor, selected)
@@ -163,7 +196,7 @@ impl CommittedWriteSelection {
                 (&commit.commit == target || ancestry.entered_with_target_merge(&commit.commit))
                     && authored.contains(&commit.commit)
             })
-            .flat_map(|commit| commit.paths.iter().cloned())
+            .flat_map(|commit| written_paths(repository, ancestry, commit))
             .collect();
         Ok(Self::UnitWrites {
             by_phase_start,
@@ -172,6 +205,7 @@ impl CommittedWriteSelection {
     }
 
     fn writes_from_first_parent_intervals(
+        repository: &git::RepositorySnapshot,
         ancestry: &PhaseStartTargetFirstParentHistories,
         anchor_states: &HashMap<GitObjectId, IncursionAttributionAnchorState>,
         commits: &[IncursionPathCommit],
@@ -197,7 +231,7 @@ impl CommittedWriteSelection {
                                 | PhaseCommitOrigin::Unclassified => false,
                             }
                         })
-                        .flat_map(|commit| commit.paths.iter().cloned())
+                        .flat_map(|commit| written_paths(repository, ancestry, commit))
                         .collect(),
                     ScopedPatchTargetHistory::NeedsGitQueries
                     | ScopedPatchTargetHistory::MappedDestinations { .. } => paths.to_vec(),
@@ -210,7 +244,7 @@ impl CommittedWriteSelection {
             .filter(|commit| {
                 &commit.commit == target || ancestry.entered_with_target_merge(&commit.commit)
             })
-            .flat_map(|commit| commit.paths.iter().cloned())
+            .flat_map(|commit| written_paths(repository, ancestry, commit))
             .collect();
         Self::UnitWrites {
             by_phase_start,
