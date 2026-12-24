@@ -15,7 +15,7 @@ use super::digest_encoding;
 use super::facts;
 use super::refill_rows;
 use super::refill_rows::Publication;
-use super::store::WriteError;
+use super::write_error::WriteError;
 
 pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     match action {

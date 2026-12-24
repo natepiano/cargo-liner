@@ -13,8 +13,8 @@ use serde_json::json;
 
 use super::build_marks::Marks;
 use super::fold::Member;
-use super::store::WriteError;
-use super::store::WriteError::Refused;
+use super::write_error::WriteError;
+use super::write_error::WriteError::Refused;
 
 pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value, WriteError> {
     match action {

@@ -8,7 +8,7 @@ pub(super) use self::inventory::owner;
 pub(super) use self::ledger::cell_scope;
 pub(super) use self::ledger::pin_matches;
 use super::store::Reply;
-use super::store::WriteError;
+use super::write_error::WriteError;
 
 #[path = "../../tree_inventory/ledger.rs"]
 mod inventory;

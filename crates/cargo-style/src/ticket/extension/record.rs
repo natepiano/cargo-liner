@@ -13,8 +13,8 @@ use super::create::TicketDraft;
 use super::paths;
 use super::schema::RuleCatalog;
 use super::schema::cell_scope;
-use super::store::WriteError;
-use super::store::WriteError::Refused;
+use super::write_error::WriteError;
+use super::write_error::WriteError::Refused;
 
 pub(super) fn decide(db: &Connection, action: &str, input: &str) -> Result<Value, WriteError> {
     match action {

@@ -11,7 +11,7 @@ use super::held;
 use super::maintenance;
 use super::merge;
 use super::publication;
-pub(super) use super::write_error::WriteError;
+use super::write_error::WriteError;
 
 pub(super) const PROTOCOL: i64 = 5;
 const LEDGER_SCHEMA: i64 = 54;

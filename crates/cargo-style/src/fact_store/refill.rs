@@ -8,7 +8,7 @@ use serde_json::json;
 
 use super::cells;
 use super::footprints;
-use super::store::WriteError;
+use super::write_error::WriteError;
 
 pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
     match action {

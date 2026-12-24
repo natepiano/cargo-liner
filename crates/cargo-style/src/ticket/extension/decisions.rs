@@ -16,7 +16,7 @@ use super::pipeline;
 use super::publication;
 use super::reservation;
 use super::staff;
-use super::store::WriteError;
+use super::write_error::WriteError;
 
 #[path = "follow.rs"]
 mod follow;

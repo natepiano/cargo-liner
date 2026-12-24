@@ -18,8 +18,8 @@ use super::ledger_plan::Refusal;
 use super::ledger_plan::ReservationRole;
 use super::ledger_plan::TicketReservation;
 use super::paths::OpenTicketReservations;
-use super::store::WriteError;
-use super::store::WriteError::Refused;
+use super::write_error::WriteError;
+use super::write_error::WriteError::Refused;
 
 #[derive(Deserialize, PartialEq)]
 struct SavedPlan {

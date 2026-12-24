@@ -10,7 +10,7 @@ use serde_json::json;
 
 use super::listing::Observation;
 use super::store::Reply;
-use super::store::WriteError;
+use super::write_error::WriteError;
 
 pub(super) fn listed(tier: &str, candidates: bool) -> bool {
     tier == "B" || (tier == "D" && candidates)

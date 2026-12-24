@@ -90,7 +90,7 @@ use rusqlite::Error;
 use rusqlite::ffi;
 use rusqlite::functions::Context;
 use rusqlite::functions::FunctionFlags;
-use store::WriteError;
+use write_error::WriteError;
 
 /// SQLite calls this entry point when the adapter loads the extension.
 ///
