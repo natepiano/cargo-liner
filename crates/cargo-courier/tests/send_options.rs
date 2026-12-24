@@ -1,0 +1,199 @@
+//! What `send` does with each option.
+
+mod support;
+
+use std::io;
+
+use support::courier;
+
+const HANDLED: [(&str, Option<&str>); 10] = [
+    ("--to", Some("builder")),
+    ("--from", Some("tester")),
+    ("--text", Some("body")),
+    ("--file", Some("input")),
+    ("--urgent", None),
+    ("--summary", Some("short")),
+    ("--human", None),
+    ("--machine", Some("laptop")),
+    ("--here", None),
+    ("--timeout", Some("2.5")),
+];
+const REFUSED: [(&str, Option<&str>); 40] = [
+    // A push to the user.
+    ("--to user", None),
+    ("--text-id", Some("a")),
+    ("--value", Some("a=b")),
+    ("--need", Some("note")),
+    ("--question", Some("a")),
+    ("--due", Some("a")),
+    ("--action", Some("a")),
+    ("--no-action", None),
+    ("--clears-when", Some("a")),
+    ("--self-clearing", None),
+    ("--through-silence", None),
+    ("--user-asked", None),
+    ("--answerable", None),
+    ("--priority", Some("1")),
+    ("--push-reference", Some("a")),
+    // A send with a key.
+    ("--key", Some("a")),
+    ("--recipient-key", Some("a")),
+    ("--repeat-minutes", Some("1")),
+    ("--once-per-key", None),
+    // A special caller.
+    ("--announcement", None),
+    ("--arrival-warning", None),
+    ("--review-delivery", None),
+    ("--review-ask", Some("a")),
+    ("--retry-words", None),
+    ("--report-recipient", None),
+    ("--skip-closed", None),
+    ("--recipient-kind", Some("a")),
+    ("--result-context", Some("a")),
+    ("--peer-receipt", Some("a")),
+    ("--prior-copies", Some("1")),
+    ("--broadcast-notice", Some("a")),
+    ("--broadcast-retry", None),
+    ("--no-accounting", None),
+    // The old form of a forwarded message.
+    ("--owner-generation", Some("1")),
+    ("--delivery-id", Some("a")),
+    ("--forwarded-kept", None),
+    ("--forwarded-shown-sender", Some("a")),
+    ("--forwarded-sender-stamp", Some("a")),
+    ("--forwarded-relay-staff", Some("a")),
+    ("--forwarded-conversation", None),
+];
+const LIMIT: usize = 16_384;
+const NOT_DELIVERED: &str = "REFUSED: cargo-courier send cannot deliver yet\n";
+
+/// Runs `send` and gives its exit code, its output and its last error line.
+fn send(words: &[&str], input: &[u8]) -> io::Result<(Option<i32>, String, String)> {
+    let output = courier(&[&["send"], words].concat(), input)?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    Ok((
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr.lines().last().unwrap_or_default().to_owned(),
+    ))
+}
+
+fn assert_refused(words: &[&str], input: &[u8], line: &str) -> io::Result<()> {
+    let (code, stdout, _) = send(words, input)?;
+    assert_eq!((code, stdout.as_str()), (Some(2), line));
+    Ok(())
+}
+
+fn assert_usage_error(words: &[&str], input: &[u8], message: &str) -> io::Result<()> {
+    let (code, stdout, last) = send(words, input)?;
+    assert_eq!((code, stdout.as_str()), (Some(2), ""), "{words:?}");
+    assert_eq!(last, format!("cargo-courier send: {message}"));
+    Ok(())
+}
+
+#[test]
+fn each_handled_option_passes_the_option_check() -> io::Result<()> {
+    for (name, value) in HANDLED {
+        let mut words = match name {
+            "--to" => vec![],
+            _ => vec!["--to", "builder"],
+        };
+        words.push(name);
+        words.extend(value);
+        assert_refused(&words, b"body", NOT_DELIVERED)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn each_other_option_of_the_old_sender_is_refused_first() -> io::Result<()> {
+    for (name, value) in REFUSED {
+        let mut words: Vec<_> = name.split(' ').collect();
+        words.extend(value);
+        // The missing recipient and the missing file must not hide the refusal.
+        words.extend(["--file", "absent"]);
+        let line = format!("REFUSED: cargo-courier does not handle {name}; use send.py\n");
+        assert_refused(&words, b"", &line)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_shortened_option_is_a_usage_error() -> io::Result<()> {
+    let options = HANDLED.into_iter().chain(REFUSED);
+    for (name, _) in options.filter(|(name, _)| !name.contains(' ')) {
+        let short = &name[..name.len() - 1];
+        assert_usage_error(&[short], b"body", &format!("unknown option `{short}`"))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn options_that_do_not_fit_are_usage_errors() -> io::Result<()> {
+    for (words, message) in [
+        ("--text body", "`--to` is required"),
+        ("--to= --text body", "`--to` is empty"),
+        ("--to builder --from=", "`--from` is empty"),
+        (
+            "--to builder --to tester",
+            "`--to` is present more than one time",
+        ),
+        (
+            "--to builder --text body --file input",
+            "`--text` and `--file` exclude each other",
+        ),
+        (
+            "--to builder --machine laptop --here",
+            "`--machine` and `--here` exclude each other",
+        ),
+        (
+            "--to builder --machine -oProxyCommand",
+            "`--machine`: `-oProxyCommand` is not a machine name",
+        ),
+        (
+            "--to builder --timeout 0",
+            "`0` is not a number of seconds above 0",
+        ),
+        (
+            "--to builder --timeout inf",
+            "`inf` is not a number of seconds above 0",
+        ),
+        ("--to builder body", "unexpected word `body`"),
+    ] {
+        assert_usage_error(&words.split(' ').collect::<Vec<_>>(), b"body", message)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_body_that_is_no_message_is_a_usage_error() -> io::Result<()> {
+    let empty = "the message is empty";
+    assert_usage_error(&["--to", "builder", "--text", ""], b"body", empty)?;
+    assert_usage_error(&["--to", "builder"], b"", empty)?;
+    assert_usage_error(&["--to", "builder", "--file", "input"], b" \n\n", empty)?;
+    let not_text = "the message is not UTF-8 text";
+    assert_usage_error(&["--to", "builder", "--file", "-"], b"\xff", not_text)?;
+
+    let (code, stdout, last) = send(&["--to", "builder", "--file", "absent"], b"body")?;
+    assert_eq!((code, stdout.as_str()), (Some(2), ""));
+    assert!(
+        last.starts_with("cargo-courier send: cannot read `absent`: "),
+        "{last}"
+    );
+    Ok(())
+}
+
+#[test]
+fn the_size_limit_holds_for_each_source_of_the_body() -> io::Result<()> {
+    let largest = "a".repeat(LIMIT);
+    let above = "a".repeat(LIMIT + 1);
+    let refusal = "REFUSED: the message has 16385 bytes; the limit is 16384\n";
+    for (body, line) in [(&largest, NOT_DELIVERED), (&above, refusal)] {
+        let to = ["--to", "builder"];
+        assert_refused(&to, body.as_bytes(), line)?;
+        for source in [["--file", "input"], ["--file", "-"], ["--text", body]] {
+            assert_refused(&[to, source].concat(), body.as_bytes(), line)?;
+        }
+    }
+    Ok(())
+}

@@ -12,6 +12,7 @@ use chrono::TimeDelta;
 use chrono::Utc;
 
 use super::constants::LATEST_MICROSECONDS;
+use super::constants::MINUTE_FORMAT;
 use crate::identity::serde_through_text;
 
 serde_through_text!(Timestamp);
@@ -41,6 +42,9 @@ impl Timestamp {
     pub(crate) fn since(self, earlier: Self) -> Duration {
         (self.0 - earlier.0).to_std().unwrap_or(Duration::ZERO)
     }
+
+    /// The text `YYYY-MM-DD HH:MM` in UTC.
+    pub(super) fn to_minute(self) -> String { self.0.format(MINUTE_FORMAT).to_string() }
 }
 
 impl From<DateTime<Utc>> for Timestamp {
