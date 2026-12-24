@@ -3927,6 +3927,48 @@ impl WorklessMismatch {
     fn stated_mismatch(&self) -> TestResult<String> {
         stated_mismatch(&run_post_tool_use(&self.issuing, &self.payload)?)
     }
+
+    /// The hook call after a Bash command, for a test that changes its environment. The shell opens
+    /// the payload, because `Command::output` gives its program no input.
+    fn hook(&self) -> TestResult<Command> {
+        let payload = self.repository.path().join(".git/post-tool-use.json");
+        fs::write(&payload, serde_json::to_vec(&self.payload)?)?;
+        let mut hook = berth_command("/bin/sh");
+        hook.args([
+            "-c",
+            "exec \"$1\" hook post-tool-use < \"$2\"",
+            "sh",
+            BERTH_EXECUTABLE,
+        ])
+        .arg(payload)
+        .current_dir(&self.issuing)
+        .env_remove("CARGO_BERTH_RUN")
+        .env_remove("CARGO_BERTH_SESSION_ID");
+        Ok(hook)
+    }
+
+    /// Another session commits `done.rs` in this worktree, and its checkpoint holds that commit.
+    fn checkpoint_done_file(&self, contents: &str) -> TestResult {
+        let claimed = run_berth_with_session(
+            &self.issuing,
+            &["claim", "file:done.rs", "--json"],
+            HOLDER_SESSION,
+        )?;
+        require_success(&claimed, "claim of the finished work")?;
+        fs::write(self.issuing.join("done.rs"), contents)?;
+        GIT.run_without_hooks(&self.issuing, ["add", "done.rs"]);
+        GIT.run_without_hooks(&self.issuing, ["commit", "--quiet", "-m", "done"]);
+        let released = run_berth_with_session(
+            &self.issuing,
+            &["release", &claimed_reservation_id(&claimed)?, "--json"],
+            HOLDER_SESSION,
+        )?;
+        assert_eq!(
+            json_output(&released)?["payload"]["data"]["status"],
+            "checkpointed"
+        );
+        Ok(())
+    }
 }
 
 fn stated_mismatch(output: &Output) -> TestResult<String> {
@@ -3974,6 +4016,146 @@ fn the_first_commit_states_the_mismatch() -> TestResult {
     workless.stated_mismatch().map(drop)
 }
 
+/// Merge `main` without a fast-forward, and return whether Git merged each file by itself.
+fn merge_main(worktree: &Path, commit_argument: &str) -> TestResult<bool> {
+    let merged = git_command(BERTH_EXECUTABLE)
+        .args(["-c", "core.hooksPath=/dev/null", "merge", "--no-ff"])
+        .args([commit_argument, "main"])
+        .current_dir(worktree)
+        .output()?;
+    Ok(merged.status.success())
+}
+
+#[test]
+fn a_clean_merge_of_the_trunk_stays_quiet_until_the_next_commit() -> TestResult {
+    let workless = WorklessMismatch::new()?;
+    commit_fixture_file(workless.repository.path(), "next.rs")?;
+    assert!(merge_main(&workless.issuing, "--no-edit")?);
+    workless.answer_quietly()?;
+    commit_nothing(&workless.issuing);
+
+    workless.stated_mismatch().map(drop)
+}
+
+#[test]
+fn a_merge_with_an_added_change_states_the_mismatch() -> TestResult {
+    let workless = WorklessMismatch::new()?;
+    commit_fixture_file(workless.repository.path(), "next.rs")?;
+    assert!(merge_main(&workless.issuing, "--no-commit")?);
+    commit_fixture_file(&workless.issuing, "added.rs")?;
+
+    workless.stated_mismatch().map(drop)
+}
+
+#[test]
+fn a_merge_with_a_resolved_conflict_states_the_mismatch() -> TestResult {
+    let workless = WorklessMismatch::new()?;
+    workless.checkpoint_done_file("// done\n")?;
+    commit_fixture_file(workless.repository.path(), "done.rs")?;
+    assert!(!merge_main(&workless.issuing, "--no-edit")?);
+    fs::write(workless.issuing.join("done.rs"), "// both\n")?;
+    GIT.run_without_hooks(&workless.issuing, ["add", "done.rs"]);
+    GIT.run_without_hooks(&workless.issuing, ["commit", "--quiet", "-m", "merge main"]);
+
+    workless.stated_mismatch().map(drop)
+}
+
+#[test]
+fn a_merge_that_git_cannot_repeat_states_the_mismatch() -> TestResult {
+    let workless = WorklessMismatch::new()?;
+    commit_fixture_file(workless.repository.path(), "next.rs")?;
+    assert!(merge_main(&workless.issuing, "--no-edit")?);
+    let directory = TempDir::new()?;
+    DirectorySnapshot::write_shared_shell_script(
+        &directory.path().join(GIT_BINARY),
+        &format!(
+            "#!/bin/sh\ncase \" $* \" in *\" merge-tree \"*) exit 128 ;; esac\nexec '{}' \"$@\"\n",
+            git_binary()?
+        ),
+    );
+    let mut hook = workless.hook()?;
+    hook.env("PATH", path_with_first(directory.path())?);
+
+    stated_mismatch(&hook.output()?).map(drop)
+}
+
+/// The hook and `drift` ask the same question about a merge commit, so one merge answers both.
+#[test]
+fn the_hook_and_drift_share_the_merge_of_a_merge_commit() -> TestResult {
+    const MERGING_SESSION: &str = "session-merging";
+    let workless = WorklessMismatch::new()?;
+    let root = workless.repository.path();
+    let commit_on_main = |contents: &str| -> TestResult {
+        fs::write(root.join("done.rs"), contents)?;
+        GIT.run_without_hooks(root, ["add", "done.rs"]);
+        GIT.run_without_hooks(root, ["commit", "--quiet", "-m", "main"]);
+        Ok(())
+    };
+    // Both sides change `done.rs`, and Git merges it by itself: drift asks only about such a file.
+    commit_on_main("first\n2\n3\n4\n5\n6\n7\n8\nlast\n")?;
+    GIT.run_without_hooks(&workless.issuing, ["merge", "--quiet", "--ff-only", "main"]);
+    workless.checkpoint_done_file("branch\n2\n3\n4\n5\n6\n7\n8\nlast\n")?;
+    let claimed = run_berth_with_session(
+        &workless.issuing,
+        &["claim", "file:own.rs", "--json"],
+        MERGING_SESSION,
+    )?;
+    require_success(&claimed, "claim before the merge")?;
+    commit_on_main("first\n2\n3\n4\n5\n6\n7\n8\nmain\n")?;
+    assert!(merge_main(&workless.issuing, "--no-edit")?);
+    let merge = git_revision(&workless.issuing, "HEAD")?;
+    let saved_merges = root.join(".git/cargo-berth/merge-answers.json");
+    let is_answer = |answer: &Value| answer["comparison"]["compared"] == merge.as_str();
+    let saved =
+        || -> TestResult<Vec<Value>> { Ok(serde_json::from_slice(&fs::read(&saved_merges)?)?) };
+    let traces = TempDir::new()?;
+    let merges = |command: &mut Command, name: &str| -> TestResult<(Output, usize)> {
+        let trace = traces.path().join(name);
+        let output = capture_git_trace(command, &trace)?;
+        let merges = fs::read_to_string(&trace)?
+            .lines()
+            .filter(|command| command.starts_with("merge-tree "))
+            .count();
+        Ok((output, merges))
+    };
+    let drift = || {
+        let mut drift = berth_command(BERTH_EXECUTABLE);
+        drift
+            .args(["drift", "--full", "--json"])
+            .current_dir(&workless.issuing)
+            .env("CARGO_BERTH_SESSION_ID", MERGING_SESSION);
+        drift
+    };
+
+    // The board saves the merges of the recorded extents, which are other questions.
+    run_berth(&workless.issuing, &["board", "--json"])?;
+    let (first, first_merges) = merges(&mut workless.hook()?, "first")?;
+    assert_quiet_post_tool_use(&first)?;
+    assert_eq!(first_merges, 1);
+    assert!(saved()?.iter().any(is_answer));
+    // Without its note, the hook does the complete check again.
+    for note in quiet_notes(root)? {
+        fs::remove_file(note)?;
+    }
+    let (second, second_merges) = merges(&mut workless.hook()?, "second")?;
+    assert_quiet_post_tool_use(&second)?;
+    assert_eq!(second_merges, 0);
+
+    let (drifted, drift_merges) = merges(&mut drift(), "drift")?;
+    require_success(&drifted, "drift after the merge")?;
+    assert_eq!(drift_merges, 0);
+    // Drift merges again without the answer of the hook, so it asks the same question.
+    let others = saved()?
+        .into_iter()
+        .filter(|answer| !is_answer(answer))
+        .collect::<Vec<_>>();
+    fs::write(&saved_merges, serde_json::to_vec(&others)?)?;
+    let (_, repeated_merges) = merges(&mut drift(), "drift-again")?;
+    assert_eq!(repeated_merges, 1);
+    assert!(saved()?.iter().any(is_answer));
+    Ok(())
+}
+
 /// Only the answer after a Bash call is quiet.
 #[test]
 fn the_edit_hook_refuses_a_mismatch_without_work() -> TestResult {
@@ -3994,24 +4176,7 @@ fn the_edit_hook_refuses_a_mismatch_without_work() -> TestResult {
 #[test]
 fn a_commit_after_a_checkpoint_states_the_mismatch() -> TestResult {
     let workless = WorklessMismatch::new()?;
-    let claimed = run_berth_with_session(
-        &workless.issuing,
-        &["claim", "file:done.rs", "--json"],
-        HOLDER_SESSION,
-    )?;
-    require_success(&claimed, "claim of the finished work")?;
-    fs::write(workless.issuing.join("done.rs"), "// done\n")?;
-    GIT.run_without_hooks(&workless.issuing, ["add", "done.rs"]);
-    GIT.run_without_hooks(&workless.issuing, ["commit", "--quiet", "-m", "done"]);
-    let released = run_berth_with_session(
-        &workless.issuing,
-        &["release", &claimed_reservation_id(&claimed)?, "--json"],
-        HOLDER_SESSION,
-    )?;
-    assert_eq!(
-        json_output(&released)?["payload"]["data"]["status"],
-        "checkpointed"
-    );
+    workless.checkpoint_done_file("// done\n")?;
     workless.answer_quietly()?;
     commit_nothing(&workless.issuing);
 
@@ -10626,23 +10791,26 @@ impl UnrecordedLoss {
     /// Answer the reader's Bash call, and return the number of evidence records that it adds.
     fn records_of_reader_call(&self) -> TestResult<usize> {
         let root = self.repository.path();
-        let evidence_records = || -> TestResult<usize> {
-            Ok(journal_events(root)?
-                .iter()
-                .filter(|event| {
-                    event["op"] == "evidence_revalidated" && event["reservation_id"] == self.subject
-                })
-                .count())
-        };
-        let before = evidence_records()?;
+        let before = evidence_statuses(root, &self.subject)?.len();
         answer_from_both_states(
             root,
             &self.reader,
             &self.payload,
             FirstAnswer::SmallStateAlone,
         )?;
-        Ok(evidence_records()? - before)
+        Ok(evidence_statuses(root, &self.subject)?.len() - before)
     }
+}
+
+/// The integration statuses that the journal records for one reservation, oldest first.
+fn evidence_statuses(root: &Path, reservation_id: &str) -> TestResult<Vec<Value>> {
+    Ok(journal_events(root)?
+        .into_iter()
+        .filter(|event| {
+            event["op"] == "evidence_revalidated" && event["reservation_id"] == reservation_id
+        })
+        .map(|event| event["status"]["status"].clone())
+        .collect())
 }
 
 /// A Bash call leaves released work of another worktree to its holder, in both states.
@@ -10666,6 +10834,57 @@ fn the_small_state_records_lost_evidence_that_live_work_depends_on() -> TestResu
         answer_from_both_states(root, &loss.holder, &payload, FirstAnswer::SmallStateAlone)?;
     let feedback = hook_feedback(&output, HookResponseEvent::PostToolUse, "lost evidence")?;
     assert_eq!(feedback.system_message, LOST_EVIDENCE_POST_TOOL_USE_SUMMARY);
+    Ok(())
+}
+
+/// The direct call judges the released work of both worktrees, and the Bash call of `holder` judges
+/// its own only. The work of `reader` starts at the trunk commit of the `holder` checkpoint.
+#[test]
+fn calls_of_two_scopes_record_one_status_for_lost_released_work() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let worktrees = TempDir::new()?;
+    let [holder, reader] = ["holder", "reader"].map(|name| worktrees.path().join(name));
+    add_named_worktree(&repository, "holder", &holder)?;
+    let subject = claim_path(&holder, "incoming.rs", HOLDER_SESSION)?;
+    commit_fixture_file(&holder, "incoming.rs")?;
+    commit_fixture_file(root, "trunk.rs")?;
+    let checkpoint_trunk = git_revision(root, TRUNK_BRANCH)?;
+    assert_reservation_open(&run_berth(&holder, &["release", &subject, "--json"])?);
+    add_named_worktree(&repository, "reader", &reader)?;
+    let other = claim_path(&reader, "other.rs", "reader")?;
+    commit_fixture_file(&reader, "other.rs")?;
+    assert_reservation_open(&run_berth(&reader, &["release", &other, "--json"])?);
+    for branch in ["holder", "reader"] {
+        GIT.run_without_hooks(root, ["merge", "--quiet", "--no-ff", "--no-edit", branch]);
+    }
+    let board = || require_success(&run_berth(root, &["board", "--json"])?, "board");
+    board()?;
+    for reservation_id in [&subject, &other] {
+        let settled = run_berth(root, &["release", reservation_id, "--json"])?;
+        assert_eq!(
+            json_output(&settled)?["payload"]["data"]["status"],
+            "already_settled"
+        );
+    }
+    GIT.run_without_hooks(root, ["reset", "--hard", "--quiet", &checkpoint_trunk]);
+    commit_fixture_file(root, "rewritten.rs")?;
+    // The first call records the loss, and the second one judges the work without a proof.
+    board()?;
+    board()?;
+    let recorded = evidence_statuses(root, &subject)?;
+    assert_eq!(
+        recorded.last().and_then(Value::as_str),
+        Some("not_integrated")
+    );
+
+    for _ in 0..2 {
+        let payload = bash_payload(&holder, HOLDER_SESSION);
+        require_success(&run_post_tool_use(&holder, &payload)?, "holder call")?;
+        board()?;
+    }
+
+    assert_eq!(evidence_statuses(root, &subject)?, recorded);
     Ok(())
 }
 

@@ -132,6 +132,8 @@ After an installation of a new program, close each board that the old program st
 
 When the checkpoint needs a refresh, one hook takes the journal lock and loads the complete state. The other hooks continue with the small state.
 
+Records after the checkpoint can name finished history that a Bash hook does not load, for example after a move of the trunk. Each Bash hook then loads the state two times until a refresh moves the checkpoint past these records. The next ordinary command does this refresh, also above the write budget. The commands that can compact the journal are these ordinary commands, except `init`. A tool hook, a Git hook and `drift` never refresh the checkpoint above the budget (`OverBudgetRefresh`).
+
 Engine preparation takes the lock on the ledger directory. It does not load the state if the checkpoint already describes the journal for this program. The two tool hooks do this preparation themselves, inside their wait limits. If the directory lock is busy and the checkpoint describes the journal for this program, a tool hook skips the preparation and gives its usual answer.
 
 A Bash hook does not wait for the journal lock or the directory lock before it appends its first journal record. If it needs one of them and it is busy, it exits with success, prints nothing and records nothing as checked. If the last store of the replay checkpoint failed, it states that failure. After its first record, it waits for these locks as an edit hook does (`PreparationWait::note_record`), because the next call does not find each recorded fact again. If the lock then stops it, it states what drift recorded, and that the check did not finish. If this occurs after the first check, it also discards its Bash baseline. The next Bash call then checks the same files again.
@@ -161,6 +163,7 @@ A replay measures growth from the loaded checkpoint or byte 0.
 It can refresh the checkpoint after `REPLAY_CHECKPOINT_INTERVAL_BYTES` (256 KiB) or `REPLAY_CHECKPOINT_INTERVAL_RECORDS` (256 records).
 Both mutation preparation and lock-free reads can refresh it. Advancing an append alone does not refresh it.
 The first write after a full replay has no size budget. Later refreshes must fit the budget of eight bytes per appended byte.
+One refresh has no size budget: the refresh of an ordinary command, after the same interval, when the appended records name finished history that a drift call does not load. The command finds this with a drift replay of the checkpoint. It does so only when the interval is reached and the budget is exceeded. Each group of records causes at most one such write.
 A checkpoint refresh is skipped if another process holds the journal lock. A rebuild waits for the lock, inside the limit of the caller. Plain `init` waits for the lock.
 The writer checks the journal identity and published header again.
 It refuses a replay that omits the settled history of some worktrees (`ReplayHistory::Drift`), so a partial state cannot replace the complete checkpoint.
@@ -350,6 +353,8 @@ A stop with a new line states each of its lines again, so the reader finds in th
 A `session_worktree_mismatch` message puts the changed files on their own line. The reader gets that line again only when the files change.
 The hook states no `session_worktree_mismatch` while the worktree has no work to protect (List 6158, `head_commit_record`): no file is dirty, and each commit of `HEAD` is on the trunk, on the target of an open reservation, on an upstream of these, or in the checkpoint of an open reservation.
 When the worktree has such a branch checked out, only the upstream of that branch counts, because the branch moves with each new commit. When Git cannot answer, the hook states the mismatch.
+A merge commit on none of these is no work when its files are equal to Git's own merge of its two parents, for example a clean merge of the target. A resolved conflict, a merge with another strategy and an added change are work.
+More than eight merge commits (`MAXIMUM_JUDGED_MERGES`) also give the statement.
 The first dirty file or commit brings the statement back to a reader that did not receive it. The edit hook, the gate and the `drift` command refuse as before.
 When no new lines remain, the hook omits `systemMessage` and `additionalContext`.
 This includes a repeated stop instruction. The quiet response has this form when no other unit protects a dirty file.
