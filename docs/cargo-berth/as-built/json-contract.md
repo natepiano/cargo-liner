@@ -546,7 +546,9 @@ a commit on the judged branch that carries the protected work, which is the
 as `trunk_oid`, the judged branch's resolved tip, which no longer proves the
 work; the operator must name a commit on that branch that carries it. A
 lost-evidence alert fires only when the judged branch no longer proves the tip,
-so with a resolved tip it always uses `name_carrying_trunk_commit`.
+so with a resolved tip it always uses `name_carrying_trunk_commit`. An integrated
+release older than 24 hours is not judged again, unless an unfinished reservation
+needs it or the ledger already recorded the loss.
 `recovery.kind = resolve_trunk_first` omits `trunk_oid` and requires the judged
 branch to resolve before the action is usable. Every alternative
 carries `action.action = resolve_integrated_as` and its `reservation_id`.

@@ -414,6 +414,7 @@ struct ReconciliationEvidenceContext<'context> {
     stale_scope_releases:                     StaleScopeReleases,
     holder_status_read:                       HolderStatusRead<'context>,
     berth_config:                             &'context BerthConfig,
+    evidence_read:                            ReservationEvidenceRead,
     scoped_patch_evaluation_budget: &'context mut ReconciliationScopedPatchEvaluationBudget,
     successor_scoped_patch_evaluation_budget:
         &'context mut ReconciliationSuccessorScopedPatchEvaluationBudget,
@@ -598,14 +599,22 @@ impl<'candidates> TrunkEdgeCandidates<'candidates> {
     }
 }
 
+/// The reservations whose evidence one pass judges again.
+///
+/// One value serves the complete pass, so each step excludes the same reservations.
+struct ReservationEvidenceRead {
+    scope:       ReservationEvidenceScope,
+    observed_at: RecordedAt,
+}
+
 /// Released audit history is revalidated on demand; live ordering proofs remain current.
 #[derive(Clone, Copy)]
-enum ReservationEvidenceRead {
+enum ReservationEvidenceScope {
     AllRetained,
     LiveConstraints { invoking_worktree: WorktreeId },
 }
 
-impl ReservationEvidenceRead {
+impl ReservationEvidenceScope {
     fn for_repository(repository: &git::RepositorySnapshot) -> Self {
         match EngineAnswerOccasion::current() {
             EngineAnswerOccasion::CompletedBashCall => {
@@ -620,23 +629,57 @@ impl ReservationEvidenceRead {
         }
     }
 
+    fn includes(self, reservation: &Reservation) -> bool {
+        match self {
+            Self::AllRetained => true,
+            Self::LiveConstraints { invoking_worktree } => {
+                reservation.actor().worktree == invoking_worktree
+                    || !matches!(
+                        reservation.lifecycle(),
+                        ReservationLifecycle::Released { .. }
+                    )
+            },
+        }
+    }
+}
+
+impl ReservationEvidenceRead {
+    fn for_repository(repository: &git::RepositorySnapshot) -> Self {
+        Self {
+            scope:       ReservationEvidenceScope::for_repository(repository),
+            observed_at: RecordedAt::now(),
+        }
+    }
+
+    /// Whether this pass judges the evidence of `reservation` again.
+    ///
+    /// A proof that settled before the audit window stays as recorded, because compaction can
+    /// remove that work at any time. An unfinished dependent keeps each proof under judgment.
     fn includes(
-        self,
+        &self,
         reservation: &Reservation,
         reservations: &RetainedReservationSet,
         ordering: &OrderingGraph,
     ) -> Result<bool, ReservationReplayError> {
-        if matches!(self, Self::AllRetained)
-            || matches!(self, Self::LiveConstraints { invoking_worktree }
-                if reservation.actor().worktree == invoking_worktree)
-            || !matches!(
-                reservation.lifecycle(),
-                ReservationLifecycle::Released { .. }
-            )
-        {
+        if self.scope.includes(reservation) && !reservation.has_settled_proof(&self.observed_at) {
             return Ok(true);
         }
         ordering.has_nonterminal_dependent(reservation.id(), reservations)
+    }
+
+    /// Judge the evidence of `reservation` again, or keep what the ledger records.
+    fn evidence(
+        &self,
+        reservation: &Reservation,
+        reservations: &RetainedReservationSet,
+        ordering: &OrderingGraph,
+        context: &mut TargetIntegrationEvidenceContext<'_>,
+    ) -> Result<RepositoryEvidenceObservation, ReservationReplayError> {
+        if self.includes(reservation, reservations, ordering)? {
+            repository_evidence(reservation, context)
+        } else {
+            retained_released_evidence(reservation, context)
+        }
     }
 }
 
@@ -648,13 +691,14 @@ impl TargetIntegrationReachability {
         trunk_branch: &str,
         selected_reservations: &HashSet<ReservationId>,
         edge_candidates: TrunkEdgeCandidates<'_>,
+        evidence_read: &ReservationEvidenceRead,
     ) -> Result<(TargetObservation, Self), ReservationReplayError> {
         let candidate_ancestors = Self::candidate_ancestors(
             reservations,
             ordering_graph,
             selected_reservations,
             edge_candidates,
-            ReservationEvidenceRead::for_repository(repository),
+            evidence_read,
         )?;
         let observation =
             git::branch_commit_reachability(repository, trunk_branch, &candidate_ancestors);
@@ -727,6 +771,7 @@ impl TargetIntegrationReachability {
         repository_trunk: &JudgedTargetTip,
         selected_reservations: &HashSet<ReservationId>,
         edge_candidates: TrunkEdgeCandidates<'_>,
+        evidence_read: &ReservationEvidenceRead,
     ) -> Result<Self, ReservationReplayError> {
         let JudgedTargetTip::Resolved(target) = repository_trunk else {
             return Ok(Self {
@@ -740,7 +785,7 @@ impl TargetIntegrationReachability {
             ordering_graph,
             selected_reservations,
             edge_candidates,
-            ReservationEvidenceRead::for_repository(repository),
+            evidence_read,
         )?;
         let reachability = git::reachability_to_target(repository, &candidate_ancestors, target)
             .unwrap_or_else(|_| vec![Reachability::ObjectUnknown; candidate_ancestors.len()]);
@@ -756,7 +801,7 @@ impl TargetIntegrationReachability {
         ordering_graph: &OrderingGraph,
         selected_reservations: &HashSet<ReservationId>,
         edge_candidates: TrunkEdgeCandidates<'_>,
-        evidence_read: ReservationEvidenceRead,
+        evidence_read: &ReservationEvidenceRead,
     ) -> Result<Vec<GitObjectId>, ReservationReplayError> {
         let mut candidate_ancestors = HashSet::new();
         for reservation in reservations
@@ -2957,6 +3002,7 @@ fn prepare_reconciliation_transaction(
         stale_scope_releases: request.stale_scope_releases,
         holder_status_read: request.holder_status_read,
         berth_config,
+        evidence_read: ReservationEvidenceRead::for_repository(repository),
         scoped_patch_evaluation_budget: &mut scoped_patch_evaluation_budget,
         successor_scoped_patch_evaluation_budget: &mut successor_scoped_patch_evaluation_budget,
     };
@@ -4306,6 +4352,20 @@ fn trunk_candidates(
         .collect()
 }
 
+/// Add the reservations of each missing target to the group that the repository trunk judges.
+fn judge_missing_targets_at_trunk(
+    groups: &mut BTreeMap<IntegrationTarget, HashSet<ReservationId>>,
+    observations: &BTreeMap<IntegrationTarget, TargetObservation>,
+    trunk: &IntegrationTarget,
+) {
+    let displaced = groups
+        .iter()
+        .filter(|(target, _)| matches!(observations.get(*target), Some(TargetObservation::Missing)))
+        .flat_map(|(_, selected)| selected.iter().copied())
+        .collect::<Vec<_>>();
+    groups.entry(trunk.clone()).or_default().extend(displaced);
+}
+
 /// Read branch reachability and reservation evidence for one repository observation.
 fn observe_repository_facts(
     reservations: &RetainedReservationSet,
@@ -4316,6 +4376,7 @@ fn observe_repository_facts(
 ) -> Result<ObservedRepositoryFacts, ReconciliationBuildError> {
     let repository_root = worktree_context.repository_root();
     let repository = reconciliation_evidence_context.repository;
+    let evidence_read = &reconciliation_evidence_context.evidence_read;
     thread::scope(|scope| {
         let worktree_registry = scope.spawn(|| WorktreeRegistry::read(repository));
         let repository_trunk =
@@ -4333,7 +4394,6 @@ fn observe_repository_facts(
             let selected = selected.clone();
             target_jobs.push((
                 target.clone(),
-                selected.clone(),
                 scope.spawn(move || {
                     TargetIntegrationReachability::observe_configured_trunk(
                         repository,
@@ -4342,6 +4402,7 @@ fn observe_repository_facts(
                         &branch,
                         &selected,
                         TrunkEdgeCandidates::Excluded,
+                        evidence_read,
                     )
                 }),
             ));
@@ -4349,20 +4410,15 @@ fn observe_repository_facts(
         let mut observations = BTreeMap::new();
         let mut reachabilities = BTreeMap::new();
         let mut resolved_candidates = ResolvedBatchCommitCandidates::default();
-        for (target, selected, job) in target_jobs {
+        for (target, job) in target_jobs {
             let (observation, reachability) = job.join().map_err(|_| {
                 WorktreeRegistryError::ObservationWorkerPanicked(repository_root.to_path_buf())
             })??;
-            if matches!(observation, TargetObservation::Missing) {
-                groups
-                    .entry(repository_trunk.clone())
-                    .or_default()
-                    .extend(selected);
-            }
             resolved_candidates.extend(reachability.resolved_candidates.clone());
             observations.insert(target.clone(), observation);
             reachabilities.insert(target, reachability);
         }
+        judge_missing_targets_at_trunk(&mut groups, &observations, &repository_trunk);
         let trunk_reservations = trunk_candidates(&groups, &observations, &repository_trunk);
         let target_tips = observed_predecessor_target_tips(
             ordering_graph,
@@ -4379,6 +4435,7 @@ fn observe_repository_facts(
                 repository_trunk.short_name(),
                 &trunk_reservations,
                 TrunkEdgeCandidates::including(repository_observation_scope, &target_tips),
+                evidence_read,
             )?;
         resolved_candidates.extend(trunk_reachability.resolved_candidates.clone());
         observations.insert(repository_trunk.clone(), trunk_observation);
@@ -4389,9 +4446,9 @@ fn observe_repository_facts(
             &groups,
             JudgedTargetObservations {
                 repository_trunk: &repository_trunk,
-                targets:          &observations,
-                reachabilities:   &reachabilities,
-                evidence_read:    ReservationEvidenceRead::for_repository(repository),
+                targets: &observations,
+                reachabilities: &reachabilities,
+                evidence_read,
             },
             repository_root,
             reconciliation_evidence_context.scoped_patch_evaluation_budget,
@@ -4438,7 +4495,7 @@ struct JudgedTargetObservations<'observation> {
     repository_trunk: &'observation IntegrationTarget,
     targets:          &'observation BTreeMap<IntegrationTarget, TargetObservation>,
     reachabilities:   &'observation BTreeMap<IntegrationTarget, TargetIntegrationReachability>,
-    evidence_read:    ReservationEvidenceRead,
+    evidence_read:    &'observation ReservationEvidenceRead,
 }
 
 impl JudgedTargetObservations<'_> {
@@ -4656,6 +4713,7 @@ pub(crate) fn prepare_gate_reconciliation(
         stale_scope_releases: StaleScopeReleases::Defer,
         holder_status_read: HolderStatusRead::Complete,
         berth_config,
+        evidence_read: ReservationEvidenceRead::for_repository(repository),
         scoped_patch_evaluation_budget: &mut scoped_patch_evaluation_budget,
         successor_scoped_patch_evaluation_budget: &mut successor_scoped_patch_evaluation_budget,
     };
@@ -4761,7 +4819,7 @@ fn observe_proposed_target(
         ordering_graph,
         repository_observation_scope,
         actual_snapshot,
-        reconciliation_evidence_context.repository,
+        reconciliation_evidence_context,
         proposed_move,
         &selected,
     )?;
@@ -4772,23 +4830,22 @@ fn observe_proposed_target(
         scoped_patch_evaluation_budget: reconciliation_evidence_context
             .scoped_patch_evaluation_budget,
     };
-    let mut indexed_evidence = scoped_patch_evaluation_order(reservations, &selected, &target_tip)
-        .into_iter()
-        .map(|(index, reservation)| {
-            repository_evidence(reservation, &mut target_evidence_context)
-                .map(|observation| (index, reservation, observation))
-                .map_err(GateReconciliationError::Reservation)
-        })
-        .collect::<Result<Vec<_>, GateReconciliationError>>()?;
-    indexed_evidence.sort_by_key(|(index, _, _)| *index);
+    let evidence = proposed_target_evidence(
+        reservations,
+        ordering_graph,
+        &selected,
+        &reconciliation_evidence_context.evidence_read,
+        &mut target_evidence_context,
+    )
+    .map_err(GateReconciliationError::Reservation)?;
     let mut operations = Vec::new();
     let root = worktree_context.repository_root();
     let missing =
         |fact| GateReconciliationError::MissingReadinessFact(ReadinessError::at(root, fact));
     let observed = |id| actual_snapshot.reservation(id).map_err(missing);
-    let mut reservation_snapshots = indexed_evidence
+    let mut reservation_snapshots = evidence
         .into_iter()
-        .map(|(_, reservation, repository_evidence_observation)| {
+        .map(|(reservation, repository_evidence_observation)| {
             let actual_reservation = observed(reservation.id())?;
             append_scoped_patch_journal_update(
                 reservation,
@@ -4849,12 +4906,37 @@ fn observe_proposed_target(
     })
 }
 
+/// Observe the evidence of each selected reservation at the proposed tip, in retained order.
+fn proposed_target_evidence<'reservation>(
+    reservations: &'reservation RetainedReservationSet,
+    ordering_graph: &OrderingGraph,
+    selected: &HashSet<ReservationId>,
+    evidence_read: &ReservationEvidenceRead,
+    context: &mut TargetIntegrationEvidenceContext<'_>,
+) -> Result<Vec<(&'reservation Reservation, RepositoryEvidenceObservation)>, ReservationReplayError>
+{
+    let mut indexed_evidence =
+        scoped_patch_evaluation_order(reservations, selected, context.repository_trunk)
+            .into_iter()
+            .map(|(index, reservation)| {
+                evidence_read
+                    .evidence(reservation, reservations, ordering_graph, context)
+                    .map(|observation| (index, reservation, observation))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+    indexed_evidence.sort_by_key(|(index, _, _)| *index);
+    Ok(indexed_evidence
+        .into_iter()
+        .map(|(_, reservation, observation)| (reservation, observation))
+        .collect())
+}
+
 fn proposed_target_reachability(
     reservations: &RetainedReservationSet,
     ordering_graph: &OrderingGraph,
     scope: RepositoryObservationScope,
     actual_snapshot: &RepositorySnapshot,
-    repository: &git::RepositorySnapshot,
+    context: &ReconciliationEvidenceContext<'_>,
     proposed_move: &ProposedTargetMove,
     selected: &HashSet<ReservationId>,
 ) -> Result<TargetIntegrationReachability, GateReconciliationError> {
@@ -4876,12 +4958,13 @@ fn proposed_target_reachability(
         TrunkEdgeCandidates::Excluded
     };
     TargetIntegrationReachability::observe(
-        repository,
+        context.repository,
         reservations,
         ordering_graph,
         &JudgedTargetTip::Resolved(proposed_move.proposed.clone()),
         selected,
         edge_candidates,
+        &context.evidence_read,
     )
     .map_err(GateReconciliationError::Reservation)
 }
@@ -7666,25 +7749,29 @@ mod tests {
         let reservations = RetainedReservationSet::replay(&[claim, checkpoint, evidence, release])?;
         let ordering = crate::edge::OrderingGraph::replay(&[], reservations.checkpoint())?;
         let selected = reservations.iter().map(Reservation::id).collect();
+        let released = reservations.iter().next().ok_or("released reservation")?;
+        let evidence_read = |scope| super::ReservationEvidenceRead {
+            scope,
+            observed_at: released.claimed_at().clone(),
+        };
         let candidates = super::TargetIntegrationReachability::candidate_ancestors(
             &reservations,
             &ordering,
             &selected,
             super::TrunkEdgeCandidates::Excluded,
-            super::ReservationEvidenceRead::LiveConstraints {
+            &evidence_read(super::ReservationEvidenceScope::LiveConstraints {
                 invoking_worktree: crate::ids::WorktreeId::new(),
-            },
+            }),
         )?;
         assert_eq!(
             candidates,
             Vec::new(),
             "unrelated released audit history must not seed a hook history walk"
         );
-        let released = reservations.iter().next().ok_or("released reservation")?;
         assert!(
-            super::ReservationEvidenceRead::LiveConstraints {
+            evidence_read(super::ReservationEvidenceScope::LiveConstraints {
                 invoking_worktree: released.actor().worktree,
-            }
+            })
             .includes(released, &reservations, &ordering)?,
             "the caller's released proof must stay current for lost-evidence alerts"
         );
@@ -7694,7 +7781,7 @@ mod tests {
                 &ordering,
                 &selected,
                 super::TrunkEdgeCandidates::Excluded,
-                super::ReservationEvidenceRead::AllRetained,
+                &evidence_read(super::ReservationEvidenceScope::AllRetained),
             )?
             .is_empty(),
             "direct reads still revalidate released history"
@@ -8991,6 +9078,7 @@ mod tests {
                 scope,
                 target_tips: &[],
             },
+            &super::ReservationEvidenceRead::for_repository(repository),
         )?;
         Ok(super::cross_target_predecessor_evidence(
             &ordering_graph,

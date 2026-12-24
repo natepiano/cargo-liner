@@ -78,7 +78,16 @@ Board instructions and gate recovery name the shared target for a same-target
 edge and the repository trunk for an edge across targets.
 
 
-Reconciliation judges each reservation at its recorded target. If an unreleased lane's non-trunk target ref disappears, the `target_missing` alert supplies `cargo-berth retarget <id> --target <branch>` and the board shows that target's commit as `"unresolved"`. Until the reservation is retargeted, the alert persists and reconciliation judges that reservation at the repository trunk. A released lane keeps its proof if its target branch is later deleted; lost evidence is reported only if the proving commits leave history and fail revalidation on two passes. A deleted target remains in `gate-targets` while unreleased reservations record it, so a prepared update recreating it is judged at its proposed commit.
+Reconciliation judges each reservation at its recorded target. If an unreleased lane's non-trunk target ref disappears, the `target_missing` alert supplies `cargo-berth retarget <id> --target <branch>` and the board shows that target's commit as `"unresolved"`. Until the reservation is retargeted, the alert persists and reconciliation judges that reservation at the repository trunk. A released lane keeps its proof if its target branch is later deleted; lost evidence is reported only if the proving commits leave history and fail revalidation on two passes. This report ends 24 hours after the release, with the exceptions below. A deleted target remains in `gate-targets` while unreleased reservations record it, so a prepared update recreating it is judged at its proposed commit.
+
+The lost-evidence alert covers the same 24 hours as the finished history. When a reservation was released as integrated more than 24 hours ago, the board, the hooks and the gate do not judge its proof again. The last recorded proof stays, a later trunk rewrite gives no alert, and compaction can remove the reservation. The judgment and the alert continue in these cases:
+
+- An unfinished reservation is ordered after the released one, so it needs the proof.
+- The ledger recorded the loss before the 24 hours ended. The alert stays until a user resolves it or the proof returns.
+- A user named the commit with `resolve <id> --integrated-as <commit>`. This answer can be newer than the release.
+- A user runs `cargo-berth release <id>` again. That command judges the proof at any age, and a loss that it finds is a recorded loss.
+
+Active and checkpointed work keeps its evidence under judgment at any age.
 
 `cargo-berth claim <paths> --target <local-branch>` records the integration branch for the new reservation. Without the flag, the claimant branch's `branch.<name>.cargoBerthTarget` setting in the common Git config takes precedence over the repository trunk. Detached HEAD uses the repository trunk. Explicit own-branch and unresolved targets return `invalid_input`; first touch and enrollment fall back to the trunk and report the reason in JSON.
 
