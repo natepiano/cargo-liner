@@ -31,6 +31,7 @@ use compaction_fixture::run;
 const SESSION: &str = "compaction";
 const JOURNAL_BYTE_OFFSET: &str = "journal_byte_offset";
 const JOURNAL_PATH: &str = ".git/cargo-berth/journal.ndjson";
+const OPERATIONS_PATH: &str = ".git/cargo-berth/journal-operations.json";
 const LAST_ACTIVITY_AT: &str = "last_activity_at";
 const SESSION_MAPPING_PATH: &str = ".git/cargo-berth/session-identities.json";
 
@@ -62,6 +63,24 @@ fn compaction_changes_no_reader_output_and_a_second_run_finds_nothing() -> TestR
         .as_u64()
         .ok_or("remaining bytes")?;
     assert_eq!(removed_bytes + remaining_bytes, journal_before);
+    let operations = data["operations"].as_array().ok_or("operations")?;
+    for part in ["removed", "remaining"] {
+        for unit in ["records", "bytes"] {
+            let total = operations
+                .iter()
+                .map(|operation| operation[part][unit].as_u64())
+                .sum::<Option<u64>>();
+            assert_eq!(
+                total,
+                data[part][unit].as_u64(),
+                "{part} {unit}: {compacted}"
+            );
+        }
+    }
+    // A person reads the same counts of an automatic compaction in this file.
+    let report: Value = serde_json::from_slice(&fs::read(root.join(OPERATIONS_PATH))?)?;
+    assert_eq!(report["rewrite"], "started");
+    assert_eq!(report["operations"], data["operations"]);
     assert_eq!(
         std::fs::metadata(root.join(JOURNAL_PATH))?.len(),
         remaining_bytes

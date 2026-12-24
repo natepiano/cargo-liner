@@ -587,6 +587,24 @@ or, when nothing can be removed:
 The journal holds no superseded observation or expired, unreferenced history; it is unchanged.
 ```
 
+The payload of `--json` also has `operations`: the removed and the remaining
+records and bytes of each journal operation, with the operation that has the most
+bytes first.
+
+Each compaction plan, automatic or on demand, writes the same counts to
+`journal-operations.json` beside the journal. To see which records make the
+journal large, read that file:
+
+```sh
+cat "$(git rev-parse --git-common-dir)/cargo-berth/journal-operations.json"
+```
+
+`planned_at` is the time of the plan. `rewrite` is `started` when the plan
+started a rewrite. A held lock can still stop its publication, and the next plan
+then writes the file again. `rewrite` is `too_few_bytes` when the journal stayed
+as it was. `removed` then shows what a rewrite could remove. Records that a
+command appended after the plan are not in the counts. No command reads the file.
+
 Compaction writes the kept records to its own `journal.ndjson.compact.tmp.<uuid>`
 file, holds a lock on it, replays it, and replaces the journal only when both
 replays agree. A compaction that does not publish deletes its file. A file left
