@@ -1180,7 +1180,7 @@ fn absent_holder_checkpoint(
     git::require_checkpoint_ancestry(root, head, &trunk_oid).map_err(reject)?;
     if !matches!(
         reservation
-            .claim_branch_at_target(root, &trunk_oid)
+            .absent_holder_branch_at_target(root, &trunk_oid)
             .map_err(ReleaseRejection::Git)?,
         Reachability::Ancestor
     ) {

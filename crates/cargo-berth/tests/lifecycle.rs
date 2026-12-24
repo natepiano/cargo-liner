@@ -5089,11 +5089,18 @@ mod merge_extent {
         board(fixture.trunk());
         GIT.run(&fixture.outsider, ["switch", "--quiet", "--create", "work"]);
         commit(&fixture.outsider, "pulled.rs", "pulled work\n");
+        let work = GIT.stdout(&fixture.outsider, ["rev-parse", "HEAD"]);
         GIT.run(&fixture.outsider, ["switch", "--quiet", "outsider"]);
         GIT.run(&fixture.holder, ["merge", "--quiet", "--ff-only", "work"]);
         GIT.run(
             &fixture.holder,
             ["switch", "--quiet", "--create", "next", "origin/main"],
+        );
+        let journal =
+            fs::read_to_string(fixture.trunk().join(JOURNAL)).expect("journal should read");
+        assert!(
+            !journal.contains(&work),
+            "no Git hook recorded the claimed work before the edit"
         );
 
         let edit = hook(
@@ -5163,6 +5170,137 @@ mod merge_extent {
             "{waiting}"
         );
         assert_refused(&fixture.outsider, "file:merged.rs", SECOND_RUN, &id);
+    }
+
+    /// Leave the claim branch with one commit there and one commit of `next_path` on a new branch.
+    /// Return the reservation and the two commits.
+    fn work_on_two_branches(
+        fixture: &Repository,
+        scope: &str,
+        left_path: &str,
+        next_path: &str,
+    ) -> (String, String, String) {
+        let id = claim(&fixture.holder, scope, FIRST_RUN);
+        commit(&fixture.holder, left_path, "work on the claim branch\n");
+        let left = GIT.stdout(&fixture.holder, ["rev-parse", "HEAD"]);
+        GIT.run(
+            &fixture.holder,
+            ["switch", "--quiet", "--create", "next", "origin/main"],
+        );
+        commit(&fixture.holder, next_path, "work on the new branch\n");
+        let next = GIT.stdout(&fixture.holder, ["rev-parse", "HEAD"]);
+        (id, left, next)
+    }
+
+    fn remove_holder(fixture: &Repository) {
+        let holder = fixture.holder.to_str().expect("holder path");
+        GIT.run(fixture.trunk(), ["worktree", "remove", "--force", holder]);
+    }
+
+    fn merge_and_push(trunk: &Path, work: &str) -> String {
+        GIT.run(
+            trunk,
+            [
+                "merge", "--quiet", "--no-ff", "-X", "ours", "-m", "merge", work,
+            ],
+        );
+        GIT.run(trunk, ["push", "--quiet", "origin", "main"]);
+        GIT.stdout(trunk, ["rev-parse", "HEAD"])
+    }
+
+    fn integrate_as(trunk: &Path, id: &str, merge: &str) -> Output {
+        berth(
+            trunk,
+            &["resolve", id, "--integrated-as", merge, "--json"],
+            THIRD_RUN,
+        )
+    }
+
+    #[track_caller]
+    fn assert_absent_work_stays_open(trunk: &Path, id: &str, merge: &str) {
+        let release = berth(trunk, &["release", id, "--json"], THIRD_RUN);
+        assert_eq!(release.status.code(), Some(5), "{}", json(&release));
+        let resolve = integrate_as(trunk, id, merge);
+        assert!(!resolve.status.success(), "{}", json(&resolve));
+        let observed = board(trunk);
+        assert_eq!(
+            snapshot(&observed, id)["lifecycle"]["stage"],
+            "active",
+            "{observed}"
+        );
+    }
+
+    /// One path stands for two commits here, so the paths cannot show which commit is on the
+    /// target. The record names the commit of the holder, which each program version expects.
+    #[test]
+    fn an_absent_holder_with_one_file_on_two_branches_needs_both_commits() {
+        let fixture = Repository::with_trunk_requester();
+        let trunk = fixture.trunk();
+        let _origin = push_to_new_origin(trunk);
+        let (id, _, next) =
+            work_on_two_branches(&fixture, "file:shared.rs", "shared.rs", "shared.rs");
+        board(trunk);
+        remove_holder(&fixture);
+
+        let merge = merge_and_push(trunk, "holder");
+        assert_absent_work_stays_open(trunk, &id, &merge);
+
+        let merge = merge_and_push(trunk, "next");
+        let resolved = integrate_as(trunk, &id, &merge);
+        assert!(resolved.status.success(), "{}", json(&resolved));
+        let record = events(trunk)
+            .into_iter()
+            .find(|event| event["op"] == "integrate_absent_holder")
+            .expect("the integration record");
+        assert_eq!(record["evidence"]["work_head"], next);
+    }
+
+    /// The recorded tip takes the place of the claim branch after a delete.
+    #[test]
+    fn an_absent_holder_needs_the_work_of_its_deleted_claim_branch() {
+        let fixture = Repository::with_trunk_requester();
+        let trunk = fixture.trunk();
+        let _origin = push_to_new_origin(trunk);
+        let (id, left, _) =
+            work_on_two_branches(&fixture, "tree:src", "src/left.rs", "src/next.rs");
+        board(trunk);
+        remove_holder(&fixture);
+        GIT.run(trunk, ["branch", "-D", "holder"]);
+
+        let merge = merge_and_push(trunk, "next");
+        assert_absent_work_stays_open(trunk, &id, &merge);
+
+        merge_and_push(trunk, &left);
+        let released = berth(trunk, &["release", &id, "--json"], THIRD_RUN);
+        assert!(released.status.success(), "{}", json(&released));
+        assert_eq!(json(&released)["status"], "integrated");
+    }
+
+    /// The checkpoint names only one of the two commits.
+    #[test]
+    fn a_checkpoint_of_one_file_on_two_branches_waits_for_both_commits() {
+        for merged_first in ["holder", "next"] {
+            let fixture = Repository::with_trunk_requester();
+            let trunk = fixture.trunk();
+            let _origin = push_to_new_origin(trunk);
+            let (id, ..) =
+                work_on_two_branches(&fixture, "file:shared.rs", "shared.rs", "shared.rs");
+            assert_reservation_open(&berth(
+                &fixture.holder,
+                &["release", &id, "--json"],
+                FIRST_RUN,
+            ));
+            remove_holder(&fixture);
+
+            merge_and_push(trunk, merged_first);
+            berth(trunk, &["release", &id, "--json"], THIRD_RUN);
+            let observed = board(trunk);
+            assert_eq!(
+                snapshot(&observed, &id)["lifecycle"]["stage"],
+                "outstanding",
+                "{merged_first}: {observed}"
+            );
+        }
     }
 
     /// The operations page names these limits. No cheap read finds the work of such a holder.

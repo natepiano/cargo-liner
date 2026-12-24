@@ -445,8 +445,11 @@ its merge extent. `check`, `claim` and the edit hook refuse them to other
 worktrees, and the reservation stays open until the target has them. The
 `merge_extent` of the board row names that tip and its paths in `left_branch`.
 `release` makes the checkpoint at the tip of the claim branch. If the holder
-also has unmerged commits on its new branch, the checkpoint is at the current
-commit, and the work of both branches stays protected until the target has it.
+also has unmerged commits on its new branch, the work of both branches stays
+protected until the target has it. The checkpoint is then at the current commit,
+or at the tip of the claim branch if that branch has all the unmerged paths, for
+example when both branches change one file. Git maintenance keeps only the commit
+that Berth names in its own references, so keep both branches until the merge.
 Unmerged paths outside the reservation do not count, because another holder can
 use the branch. Work that the current commit of the holder also has does not
 count, for example after a cherry-pick.
@@ -513,7 +516,9 @@ cannot prove:
   that moved. A rename across a scope boundary counts as a change. A changed HEAD
   during the check, a locked worktree, or an unverifiable registration requires
   a checkpoint. For a verified absent holder, the commit must contain the last
-  recorded clean work head.
+  recorded clean work head. If the holder left its claim branch with unmerged
+  work, the commit must also contain the recorded tip of that branch, also after
+  a delete of the branch. A `release` for an absent holder has the same rule.
 - `--abandon --why <text>` records deliberate abandonment, the same
   disposition as `release --abandon`.
 - `--retire-orphan --why <text>` is the only confirmed orphan-retirement route,

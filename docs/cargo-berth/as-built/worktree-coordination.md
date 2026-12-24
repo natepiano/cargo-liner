@@ -750,7 +750,11 @@ status at the current worktree path and reads HEAD from Git again after status.
 It uses `HolderScopeChanges::for_scopes` to compare Git path bytes. A non-UTF-8
 path outside every scope does not prevent recovery. A rename across a scope
 boundary counts as a change. For a verified absent holder, it uses the last
-recorded clean work head.
+recorded clean work head, which is `head` in the key of the merge extent.
+`Reservation::absent_holder_branch_at_target` is the second proof for an absent
+holder. It needs `left_branch.tip` of the same key on the target, and the claim
+branch if it exists. `release` and `resolve --integrated-as` both use it, so one
+path on two branches does not hide one of the commits.
 
 `validate_absent_holder_integration` in `recovery.rs` repeats the observation on
 each attempt, including the attempt under the ledger lock. A changed HEAD, a
@@ -774,7 +778,7 @@ the absent holder's work head against its recorded observation.
 
 For a released reservation, the repository trunk can independently prove integration when the recorded target does not resolve. Reconciliation checks whether the trunk contains the protected tip. A positive ancestry check prevents the lost evidence alert. A missing upstream never makes the local target branch a source of proof.
 
-Each open reservation keeps its recorded HEAD at `refs/cargo-berth/heads/<reservation-id>/<commit-id>`. A claim protects the checkout HEAD. The last successful merge extent observation supplies each later HEAD. An unavailable checkout keeps its last observation. The release check uses the same `recorded_claim_tip` function.
+Each open reservation keeps its recorded HEAD at `refs/cargo-berth/heads/<reservation-id>/<commit-id>`. A claim protects the checkout HEAD. The last successful merge extent observation supplies each later HEAD. An unavailable checkout keeps its last observation. The release check uses the same `recorded_claim_tip` function. If the holder has work on its claim branch and on a new branch, the ref keeps one of the two commits (`MergeExtent::work_tip`), and only its branch keeps the other.
 
 The ledger holds the mutation lock while it protects the new HEAD and appends the record. If Git refuses the update, the ledger stops before the append. The error names the reference and lock file and explains when to retry. After a successful append, the ledger updates replay and publishes the session mapping. It then deletes obsolete references. An interruption can leave both references. Reconciliation uses the journal to select the current reference. A lock refusal during deletion leaves the new record intact. Reconciliation reports each deferred deletion transaction once in the response or on stderr. Direct release and other deletion failures report on stderr. The next reconciliation retries the deletion.
 

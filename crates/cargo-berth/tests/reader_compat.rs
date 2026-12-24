@@ -244,10 +244,9 @@ fn reader_replays_narrow_records_and_continues_the_reservation() -> TestResult {
     run_reader(reader, root, &["release", &reservation_id, "--json"])?;
     assert_eq!(lifecycle()?["lifecycle"]["status"], "outstanding");
 
-    // The clone gives `main` an upstream, and the release reads the target there.
-    for target in ["refs/heads/main", "refs/remotes/origin/main"] {
-        git(root, &["update-ref", target, "HEAD"])?;
-    }
+    // The clone reads `main` from a bundle, which cannot get the merge.
+    git(root, &["remote", "remove", "origin"])?;
+    git(root, &["update-ref", "refs/heads/main", "HEAD"])?;
     let released = run_reader(reader, root, &["release", &reservation_id, "--json"])?;
     require_readable(&released, "release the integrated reservation")?;
     assert_eq!(
