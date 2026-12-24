@@ -22,13 +22,15 @@ use sha2::Digest;
 use sha2::Sha256;
 
 use super::constants::BLOCK_BYTES;
-use super::constants::GROUPS;
+use super::constants::FEWEST_BLOCKS;
 use super::constants::HEADER_BYTES;
 use super::constants::INDEX_FILE;
 use super::constants::LAYOUT;
+use super::constants::MOST_BLOCKS;
 use super::constants::ROW_BYTES;
 use super::constants::ROW_LIMITS;
 use super::constants::ROWS_PER_KEY;
+use super::constants::SPLIT_BYTES;
 use super::error::RoutingError;
 use super::staff_row::StaffRow;
 use crate::address::Address;
@@ -86,9 +88,10 @@ impl IndexKey {
 
     fn finds(&self, row: &StaffRow) -> bool { Self::of_row(row).any(|key| key == *self) }
 
-    fn group(&self) -> usize {
+    /// The place of the block of this key in an index of `blocks` blocks.
+    fn block(&self, blocks: usize) -> usize {
         let (Self::Name(text) | Self::Id(text) | Self::Session(text) | Self::Duty(text)) = self;
-        usize::from(Sha256::digest(text)[0]) % GROUPS
+        usize::from(Sha256::digest(text)[0]) % blocks
     }
 }
 
@@ -121,19 +124,26 @@ impl Source {
 struct Header {
     layout: u64,
     source: Source,
-    blocks: [ByteRange; GROUPS],
+    blocks: Vec<ByteRange>,
 }
 
 impl Header {
-    /// Reads the first `HEADER_BYTES` of the index. A header of another record is stale.
+    /// Reads the first `HEADER_BYTES` of the index. A header of another record is stale, and so is
+    /// a header with a number of blocks that no build selects.
     fn read(text: &[u8], source: Source) -> Result<Self, RoutingError> {
         serde_json::from_slice(text)
             .ok()
-            .filter(|header: &Self| header.layout == LAYOUT && header.source == source)
+            .filter(|header: &Self| {
+                let blocks = header.blocks.len();
+                header.layout == LAYOUT
+                    && header.source == source
+                    && blocks.is_power_of_two()
+                    && (FEWEST_BLOCKS..=MOST_BLOCKS).contains(&blocks)
+            })
             .ok_or(RoutingError::StaleIndex)
     }
 
-    fn block(&self, key: &IndexKey) -> ByteRange { self.blocks[key.group()] }
+    fn block(&self, key: &IndexKey) -> ByteRange { self.blocks[key.block(self.blocks.len())] }
 }
 
 /// One line of a block.
@@ -144,12 +154,11 @@ struct Entry {
     rows: Vec<ByteRange>,
 }
 
-/// The first rows of `key`, at most `ROWS_PER_KEY`.
+/// The rows of `key`.
 fn rows_in(block: &[u8], key: &IndexKey) -> Result<Vec<ByteRange>, RoutingError> {
     for entry in Deserializer::from_slice(block).into_iter::<Entry>() {
-        let mut entry = entry.map_err(|_| RoutingError::StaleIndex)?;
+        let entry = entry.map_err(|_| RoutingError::StaleIndex)?;
         if entry.key == *key {
-            entry.rows.truncate(ROWS_PER_KEY);
             return Ok(entry.rows);
         }
     }
@@ -234,21 +243,17 @@ pub(super) fn build(text: &str, modified_ns: u64) -> Result<Vec<u8>, BuildError>
         // `raw` borrows from `text`, so the distance of the addresses is the offset.
         let offset = raw.get().as_ptr().addr() - text.as_ptr().addr();
         for key in IndexKey::of_row(&row) {
-            keys.entry(key)
-                .or_default()
-                .push(ByteRange(offset as u64, raw.get().len() as u64));
+            let rows = keys.entry(key).or_default();
+            if rows.len() < ROWS_PER_KEY {
+                rows.push(ByteRange(offset as u64, raw.get().len() as u64));
+            }
         }
     }
-
-    let mut groups = [const { Vec::new() }; GROUPS];
-    for (key, rows) in keys {
-        let block = &mut groups[key.group()];
-        serde_json::to_writer(&mut *block, &Entry { key, rows })?;
-        block.push(b'\n');
-        if block.len() > BLOCK_BYTES {
-            return Err(BuildError::BlockTooLarge);
-        }
-    }
+    let entries: Vec<_> = keys
+        .into_iter()
+        .map(|(key, rows)| Entry { key, rows })
+        .collect();
+    let blocks = split(&entries)?;
 
     let mut next = HEADER_BYTES as u64;
     let header = Header {
@@ -257,16 +262,41 @@ pub(super) fn build(text: &str, modified_ns: u64) -> Result<Vec<u8>, BuildError>
             bytes: text.len() as u64,
             modified_ns,
         },
-        blocks: groups.each_ref().map(|block| {
-            let range = ByteRange(next, block.len() as u64);
-            next += range.1;
-            range
-        }),
+        blocks: blocks
+            .iter()
+            .map(|block| {
+                let range = ByteRange(next, block.len() as u64);
+                next += range.1;
+                range
+            })
+            .collect(),
     };
     let mut index = serde_json::to_vec(&header)?;
     index.resize(HEADER_BYTES, b' ');
-    index.extend(groups.into_iter().flatten());
+    index.extend(blocks.into_iter().flatten());
     Ok(index)
+}
+
+/// Writes the entries to blocks. The number of blocks doubles while a block is above
+/// `SPLIT_BYTES`, up to `MOST_BLOCKS`.
+fn split(entries: &[Entry]) -> Result<Vec<Vec<u8>>, BuildError> {
+    let mut count = FEWEST_BLOCKS;
+    loop {
+        let mut blocks = vec![Vec::new(); count];
+        for entry in entries {
+            let block = &mut blocks[entry.key.block(count)];
+            serde_json::to_writer(&mut *block, entry)?;
+            block.push(b'\n');
+        }
+        let largest = blocks.iter().map(Vec::len).max().unwrap_or_default();
+        if largest > SPLIT_BYTES && count < MOST_BLOCKS {
+            count *= 2;
+        } else if largest > BLOCK_BYTES {
+            return Err(BuildError::BlockTooLarge);
+        } else {
+            return Ok(blocks);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -275,15 +305,21 @@ pub(super) fn build(text: &str, modified_ns: u64) -> Result<Vec<u8>, BuildError>
     reason = "tests should panic on unexpected values"
 )]
 mod tests {
+    use serde_json::Value;
+    use serde_json::json;
+
     use super::BuildError;
     use super::ByteRange;
+    use super::FEWEST_BLOCKS;
     use super::HEADER_BYTES;
     use super::Header;
     use super::IndexKey;
     use super::JsonError;
+    use super::MOST_BLOCKS;
     use super::ROW_BYTES;
     use super::ROWS_PER_KEY;
     use super::RoutingError;
+    use super::SPLIT_BYTES;
     use super::Source;
     use super::StaffRow;
     use super::build;
@@ -343,6 +379,66 @@ mod tests {
         let rows = found(&record, &IndexKey::Name("impl".to_owned()));
         assert_eq!(rows.len(), ROWS_PER_KEY);
         assert_eq!(rows[1].id.to_string(), "s00000000001");
+    }
+
+    #[test]
+    fn a_large_record_gets_more_blocks() {
+        let rows: Vec<_> = (0..6_000)
+            .map(|number| {
+                json!({
+                    "id": format!("s{number:011}"),
+                    "kind": "session",
+                    "name": format!("member-{number}"),
+                    "current_session": format!("00000000-0000-4000-8000-{number:012}"),
+                })
+            })
+            .collect();
+        let record = json!({ "rows": rows }).to_string();
+        let index = build(&record, 7).unwrap();
+        let source = Source {
+            bytes:       record.len() as u64,
+            modified_ns: 7,
+        };
+        let header = Header::read(&index[..HEADER_BYTES], source).unwrap();
+        assert!(header.blocks.len() > FEWEST_BLOCKS);
+        for block in &header.blocks {
+            assert!(block.1 <= SPLIT_BYTES as u64, "{block:?}");
+        }
+        for number in (0..rows.len()).step_by(500) {
+            let id = format!("s{number:011}");
+            for key in [
+                IndexKey::Id(id.clone()),
+                IndexKey::Name(format!("member-{number}")),
+                IndexKey::Session(format!("00000000-0000-4000-8000-{number:012}")),
+            ] {
+                let ranges = rows_in(part(&index, header.block(&key)), &key).unwrap();
+                assert_eq!(ranges.len(), 1, "{key:?}");
+                let row: StaffRow =
+                    serde_json::from_slice(part(record.as_bytes(), ranges[0])).unwrap();
+                assert_eq!(row.id.to_string(), id);
+            }
+        }
+    }
+
+    #[test]
+    fn a_header_with_another_number_of_blocks_is_stale() {
+        let index = build(RECORD, 7).unwrap();
+        let source = Source {
+            bytes:       RECORD.len() as u64,
+            modified_ns: 7,
+        };
+        let mut header: Value = serde_json::from_slice(&index[..HEADER_BYTES]).unwrap();
+        for (count, fits) in [
+            (0, false),
+            (FEWEST_BLOCKS / 2, false),
+            (FEWEST_BLOCKS + 1, false),
+            (FEWEST_BLOCKS * 2, true),
+            (MOST_BLOCKS * 2, false),
+        ] {
+            header["blocks"] = json!(vec![(HEADER_BYTES, 0); count]);
+            let read = Header::read(header.to_string().as_bytes(), source);
+            assert_eq!(read.is_ok(), fits, "{count}");
+        }
     }
 
     #[test]

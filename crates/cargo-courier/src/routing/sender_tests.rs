@@ -11,6 +11,7 @@ use serde_json::json;
 use tempfile::TempDir;
 
 use super::constants::INDEX_FILE;
+use super::error::RoutingError;
 use super::sender::Caller;
 use super::sender::ResolvedSender;
 use super::sender::SenderError;
@@ -30,10 +31,11 @@ use crate::message::ReplyRoute;
 use crate::message::Sender;
 use crate::message::SenderIdentity;
 use crate::message::UnavailableReason;
+use crate::outcome::Outcome;
 use crate::process as system_process;
 use crate::process::Pid;
 
-/// A folder with a staff record of two members, its index and no session record.
+/// A folder with a staff record, its index and no session record.
 struct Fixture {
     folder:   TempDir,
     settings: Settings,
@@ -49,6 +51,11 @@ impl Fixture {
               "home": "/home/a/.claude2" },
             { "id": "s00000000002", "kind": "unit", "name": "tester", "current_session": "t-1",
               "family": "codex" },
+            { "id": "s00000000003", "kind": "unit", "name": "first", "current_session": "d-1",
+              "family": "codex" },
+            { "id": "s00000000004", "kind": "unit", "name": "second", "current_session": "d-1",
+              "family": "codex" },
+            { "id": "s00000000005", "kind": "unit", "name": "lost", "current_session": "l-1" },
         ]})
         .to_string();
         let staff = folder.path().join("staff.json");
@@ -246,19 +253,55 @@ fn a_session_record_that_cannot_be_read_is_not_an_absent_one() {
 }
 
 #[test]
-fn a_known_conversation_does_not_need_the_staff_record() {
+fn an_error_of_the_staff_record_never_hides_the_sender() {
     let fixture = Fixture::new();
-    fixture.write_session(&json!({}));
-    write_new(&fixture.path().join("staff.json"), "{");
-    assert_eq!(
-        fixture.resolve(None, given()),
-        known("script", "session:c-1", None)
-    );
-    fs::remove_file(fixture.path().join("staff.json")).unwrap();
-    assert_eq!(
-        fixture.resolve(None, SenderName::FromRecord),
-        known("session:c-1", "session:c-1", None)
-    );
+    let error = |thread| {
+        let [named, unnamed] = [given(), SenderName::FromRecord].map(|name| {
+            fixture
+                .resolve_with(Some(thread), name, &mut tests::ample())
+                .unwrap_err()
+        });
+        assert_eq!(named.to_string(), unnamed.to_string());
+        assert_eq!(named.outcome(), unnamed.outcome());
+        (named.outcome(), named)
+    };
+    assert!(matches!(
+        error("l-1"),
+        (
+            Outcome::Refused,
+            SenderError::Routing(RoutingError::NoFamily(_))
+        )
+    ));
+    assert!(matches!(
+        error("d-1"),
+        (
+            Outcome::Refused,
+            SenderError::Routing(RoutingError::Ambiguous { .. })
+        )
+    ));
+
+    let staff = fixture.path().join("staff.json");
+    write_new(&staff, "{");
+    assert!(matches!(
+        error("t-1"),
+        (
+            Outcome::Failed,
+            SenderError::Routing(RoutingError::StaleIndex)
+        )
+    ));
+    fs::remove_file(fixture.path().join(INDEX_FILE)).unwrap();
+    assert!(matches!(
+        error("t-1"),
+        (Outcome::Failed, SenderError::Routing(RoutingError::NoIndex))
+    ));
+    fs::remove_file(staff).unwrap();
+    assert!(matches!(
+        error("t-1"),
+        (
+            Outcome::Failed,
+            SenderError::Routing(RoutingError::Record(_))
+        )
+    ));
 }
 
 #[test]
