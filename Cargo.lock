@@ -507,7 +507,6 @@ name = "cargo-courier"
 version = "0.1.0-dev"
 dependencies = [
  "anyhow",
- "chrono",
  "jiff",
  "libproc",
  "nix",

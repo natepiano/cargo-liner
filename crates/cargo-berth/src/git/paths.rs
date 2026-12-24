@@ -105,9 +105,19 @@ pub(crate) enum CheckpointRefusal {
     },
     UnavailableEvidence(CheckpointEvidence),
     Ownership {
-        unowned_paths: Vec<UnownedCheckpointPath>,
-        foreign_work:  Vec<ForeignCheckpointWork>,
+        unowned_paths:   Vec<UnownedCheckpointPath>,
+        foreign_work:    Vec<ForeignCheckpointWork>,
+        /// The claims that prevent the acceptance of a path that no claim of the unit holds.
+        blocking_claims: Vec<BlockingCheckpointClaim>,
     },
+}
+
+/// A claim of another unit in the same worktree that can own a commit of the checkpoint range.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum BlockingCheckpointClaim {
+    Open(ReservationId),
+    /// The claim ended, and its work is not on the target of the checkpoint.
+    Ended(ReservationId),
 }
 
 impl CheckpointRefusal {
@@ -121,6 +131,7 @@ impl CheckpointRefusal {
         Err(Self::Ownership {
             unowned_paths,
             foreign_work,
+            blocking_claims: Vec::new(),
         })
     }
 }

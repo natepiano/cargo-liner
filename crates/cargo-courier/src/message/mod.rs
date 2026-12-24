@@ -32,12 +32,14 @@ use crate::identity::StaffId;
 pub(crate) struct StoredMessage {
     pub(crate) id:       MessageId,
     from:                Sender,
-    sender_family:       Family,
+    /// Absent when no conversation of the sender is known.
+    sender_family:       Option<Family>,
     /// The recipient address as the sender wrote it.
     to:                  String,
     address_type:        AddressType,
     recipient:           BoundRecipient,
-    reply_route:         ReplyRoute,
+    /// Absent when a reply cannot reach the sender.
+    reply_route:         Option<ReplyRoute>,
     pub(crate) sent_at:  Timestamp,
     pub(crate) priority: Priority,
     pub(crate) body:     String,
@@ -60,14 +62,14 @@ impl StoredMessage {
 /// The original sender. A program that delivers the message is never the sender.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Sender {
-    name:     String,
-    identity: SenderIdentity,
+pub(crate) struct Sender {
+    pub(crate) name:     String,
+    pub(crate) identity: SenderIdentity,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-enum SenderIdentity {
+pub(crate) enum SenderIdentity {
     Staff {
         staff_id:  StaffId,
         native_id: NativeId,
@@ -82,7 +84,7 @@ enum SenderIdentity {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum UnavailableReason {
+pub(crate) enum UnavailableReason {
     /// No agent conversation started the sender.
     NoSession,
     /// The record that names the sender cannot be read.
@@ -102,7 +104,7 @@ enum AddressType {
 /// The recipient that the address named when the message was accepted.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-enum BoundRecipient {
+pub(crate) enum BoundRecipient {
     Staff { staff_id: StaffId },
     Conversation { native_id: NativeId },
     Role { role: String, holder: StaffId },
@@ -111,43 +113,32 @@ enum BoundRecipient {
 /// Where a reply goes. The address is `staff:<id>` when the sender has a staff record.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ReplyRoute {
-    address: String,
-    machine: MachineName,
+pub(crate) struct ReplyRoute {
+    pub(crate) address: String,
+    pub(crate) machine: MachineName,
 }
 
 /// The role that selects the prefix of urgent mail.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "first user: the `send` command")
-)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RecipientRole {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum RecipientRole {
     Director,
     Other,
 }
 
 /// How long routine mail waits after the last user prompt of the recipient.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "first user: the `wake` command")
-)]
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "minutes", rename_all = "snake_case")]
-enum QuietPeriod {
+pub(crate) enum QuietPeriod {
     /// Each message goes at once, alone.
     None,
     Minutes(f64),
 }
 
 /// The hold of the staff row at the time of the read.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "first user: the `wake` command")
-)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum Hold {
+pub(crate) enum Hold {
     Active,
     Paused,
     Exited,
@@ -197,17 +188,17 @@ mod tests {
                 name: "builder".to_owned(),
                 identity,
             },
-            sender_family: Family::Codex,
+            sender_family: Some(Family::Codex),
             to:            "director".to_owned(),
             address_type:  AddressType::Name,
             recipient:     BoundRecipient::Role {
                 role:   "director".to_owned(),
                 holder: StaffId::try_from("s0a1b2c3d4e5").unwrap(),
             },
-            reply_route:   ReplyRoute {
+            reply_route:   Some(ReplyRoute {
                 address: "staff:sffffffffff0".to_owned(),
                 machine: MachineName::try_from("laptop").unwrap(),
-            },
+            }),
             sent_at:       Timestamp::try_from("2026-02-28T23:59:59.000001Z").unwrap(),
             priority:      Priority::Routine,
             body:          "First line.\nSecond \"line\".".to_owned(),

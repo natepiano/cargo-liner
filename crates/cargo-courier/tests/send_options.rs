@@ -18,9 +18,8 @@ const HANDLED: [(&str, Option<&str>); 10] = [
     ("--here", None),
     ("--timeout", Some("2.5")),
 ];
-const REFUSED: [(&str, Option<&str>); 40] = [
+const REFUSED: [(&str, Option<&str>); 39] = [
     // A push to the user.
-    ("--to user", None),
     ("--text-id", Some("a")),
     ("--value", Some("a=b")),
     ("--need", Some("note")),
@@ -108,7 +107,7 @@ fn each_handled_option_passes_the_option_check() -> io::Result<()> {
 #[test]
 fn each_other_option_of_the_old_sender_is_refused_first() -> io::Result<()> {
     for (name, value) in REFUSED {
-        let mut words: Vec<_> = name.split(' ').collect();
+        let mut words = vec![name];
         words.extend(value);
         // The missing recipient and the missing file must not hide the refusal.
         words.extend(["--file", "absent"]);
@@ -119,9 +118,22 @@ fn each_other_option_of_the_old_sender_is_refused_first() -> io::Result<()> {
 }
 
 #[test]
+fn an_address_of_another_route_is_refused() -> io::Result<()> {
+    for (address, form) in [
+        ("User", "user"),
+        ("worker:unit/one", "worker:"),
+        ("uds:/run/a.sock", "uds:"),
+    ] {
+        let line = format!("REFUSED: cargo-courier does not deliver to `{form}`; use send.py\n");
+        assert_refused(&["--to", address], b"body", &line)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn a_shortened_option_is_a_usage_error() -> io::Result<()> {
     let options = HANDLED.into_iter().chain(REFUSED);
-    for (name, _) in options.filter(|(name, _)| !name.contains(' ')) {
+    for (name, _) in options {
         let short = &name[..name.len() - 1];
         assert_usage_error(&[short], b"body", &format!("unknown option `{short}`"))?;
     }
@@ -133,6 +145,7 @@ fn options_that_do_not_fit_are_usage_errors() -> io::Result<()> {
     for (words, message) in [
         ("--text body", "`--to` is required"),
         ("--to= --text body", "`--to` is empty"),
+        ("--to staff:a --text body", "`a` is not a staff ID"),
         ("--to builder --from=", "`--from` is empty"),
         (
             "--to builder --to tester",

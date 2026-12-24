@@ -148,7 +148,9 @@ fn check_release_refusal(
         format!(" For {path:?}, review ownership before you run `cargo-berth check --reservation {HOLDER} --path {path}`.")
     });
     let path_message = expected_path.map_or_else(String::new, |path| {
-        format!(" Cannot prove ownership of path {path:?} in commit {unowned_commit}.")
+        format!(
+            " Cannot prove ownership of path {path:?} in commit {unowned_commit}. Reservation {OTHER_UNIT} of another unit is open in this worktree and can own this work."
+        )
     });
     assert_eq!(
         response["message"],

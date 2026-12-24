@@ -82,7 +82,6 @@ pub(crate) fn process_start(pid: Pid, budget: &mut Budget) -> Result<ProcessStar
     platform::record(pid, budget).map(|record| record.start)
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "first user: the routing index"))]
 pub(crate) fn parent(pid: Pid, budget: &mut Budget) -> Result<Pid, ProcessError> {
     platform::record(pid, budget).map(|record| record.parent)
 }
