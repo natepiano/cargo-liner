@@ -43,7 +43,7 @@ fn a_command_that_is_not_built_is_refused() -> io::Result<()> {
         .filter(|command| !built.contains(command))
     {
         let words = match command {
-            "prompt" => vec!["prompt record", "prompt hold", "prompt settle"],
+            "prompt" => vec!["prompt hold", "prompt settle"],
             _ => vec![command],
         };
         for command in words {
@@ -119,13 +119,18 @@ fn a_usage_error_names_the_command() -> io::Result<()> {
             "cargo-courier hook-check: `--otherwise` needs a value. The other way to send the text \
              is `cargo-courier send`.",
         ),
+        (&["listen"], "cargo-courier listen: `--session` is required"),
         (
-            &["listen", "--session", "c-1"],
-            "cargo-courier listen: `--generation` is required",
+            &["listen", "--check"],
+            "cargo-courier listen: `--session` is required",
         ),
         (
-            &["listen", "--session", "c-1", "--generation", "0"],
-            "cargo-courier listen: `0` is not a delivery generation",
+            &["listen", "--session", "c-1", "--check=yes"],
+            "cargo-courier listen: `--check` takes no value",
+        ),
+        (
+            &["listen", "--session", "a/b"],
+            "cargo-courier listen: `a/b` is not a conversation ID",
         ),
         (
             &["prompt", "hold", "--id=1"],

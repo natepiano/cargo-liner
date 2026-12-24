@@ -152,7 +152,8 @@ fn row(text: &str) -> Result<Row, FrameError> {
     serde_json::from_str(text).map_err(|_| FrameError::Row)
 }
 
-fn envelope_body(content: &str) -> Option<&str> {
+/// The text between the tags, when `content` is one envelope and nothing more.
+pub(super) fn envelope_body(content: &str) -> Option<&str> {
     let mut rest = content.strip_prefix(ENVELOPE_OPEN)?;
     for attribute in ATTRIBUTES {
         let value = rest

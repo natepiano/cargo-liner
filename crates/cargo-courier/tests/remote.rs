@@ -35,6 +35,7 @@ use uuid::Uuid;
 const BUILDER: &str = "staff-s00000000001";
 const MAILBOX_INDEX: &str = "index.json";
 const SSH_CALL: &str = "-o BatchMode=yes -o ConnectTimeout=5 server -- cargo-courier receive\n";
+const STAFF_INDEX: &str = "staff.index.json";
 
 impl Request {
     /// The sender that `status --from tester` has where no conversation started the command.
@@ -228,6 +229,50 @@ fn a_receiver_builds_an_index_that_does_not_fit_the_record() -> io::Result<()> {
     Request::new("text").assert_reply(&stale.there, "failed")?;
     assert_eq!(stale.there.pending(BUILDER)?.len(), 1);
     Ok(())
+}
+
+#[test]
+fn a_record_above_the_read_limit_of_the_request_gives_the_error_of_the_index() -> io::Result<()> {
+    const READ_BYTES: usize = 50_000;
+    let absent = TwoMachines::without_index(Connection::Works)?;
+    let stale = TwoMachines::new(Connection::Works)?;
+    let stored = Request::new("text").with("/remaining/read_bytes", json!(READ_BYTES));
+    stored.assert_reply(&stale.there, "kept")?;
+    let index = |machine: &Machine| machine.staff_file().with_file_name(STAFF_INDEX);
+    let old_index = fs::read(index(&stale.there))?;
+
+    for (machine, detail, messages) in [
+        (
+            &absent.there,
+            "the staff record has no index; run `cargo-courier staff-index build`",
+            0,
+        ),
+        (
+            &stale.there,
+            "the staff index does not fit the staff record; build it again",
+            1,
+        ),
+    ] {
+        let staff = machine.staff_file();
+        let record = fs::read_to_string(&staff)?;
+        fs::remove_file(&staff)?;
+        fs::write(&staff, record + &" ".repeat(READ_BYTES))?;
+        let reply = Request::new("other text")
+            .with("/remaining/read_bytes", json!(READ_BYTES))
+            .send(machine)?;
+        assert_eq!(reply["result"], "failed", "{reply}");
+        assert_eq!(reply["detail"], detail, "{reply}");
+        assert_eq!(machine.pending(BUILDER)?.len(), messages);
+    }
+    assert!(!index(&absent.there).exists());
+    assert_eq!(fs::read(index(&stale.there))?, old_index);
+
+    // The build that did not start leaves the read limit for the stored result.
+    let retry = stored.with("/kind", json!("retry"));
+    retry.assert_reply(&stale.there, "saved")?;
+
+    // A larger read limit permits the build.
+    Request::new("other text").assert_reply(&stale.there, "kept")
 }
 
 #[test]

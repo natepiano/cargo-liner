@@ -6,9 +6,11 @@ use super::command;
 use super::constants::WORKER;
 use super::error::RoutingError;
 use super::staff_index;
+use super::staff_index::IndexError;
 use super::staff_index::IndexKey;
 use super::staff_row::StaffRow;
 use crate::address::Address;
+use crate::bounded::ReadError;
 use crate::budget::Budget;
 use crate::config::MachineSettings;
 use crate::config::Settings;
@@ -17,6 +19,7 @@ use crate::identity::Family;
 use crate::identity::MachineName;
 use crate::identity::MailboxId;
 use crate::identity::NativeId;
+use crate::identity::StaffId;
 use crate::message::BoundRecipient;
 use crate::message::Hold;
 use crate::message::QuietPeriod;
@@ -89,19 +92,44 @@ pub(crate) fn resolve_recipient(
     recipient(address, scope, rows, settings)
 }
 
+/// The staff member that has a conversation now.
+#[derive(Debug)]
+pub(crate) enum CurrentMember {
+    Known(StaffId),
+    /// No staff row names the conversation.
+    None,
+}
+
+/// Finds the staff member whose current conversation is `native_id`.
+pub(crate) fn current_member(
+    native_id: &NativeId,
+    budget: &mut Budget,
+) -> Result<CurrentMember, RoutingError> {
+    let staff = constants::staff_record()?;
+    let rows = staff_index::lookup(&staff, &IndexKey::from(native_id), budget)?;
+    let member = StaffRow::member(native_id, rows)?;
+    Ok(member.map_or(CurrentMember::None, |row| CurrentMember::Known(row.id)))
+}
+
 /// Finds a recipient on this machine for a request of another machine. An index that does not fit
-/// the staff record is built again one time, because the sender cannot do that.
+/// the staff record is built again one time, because the sender cannot do that. A record that does
+/// not fit in the allowance that is left keeps the error of the index.
 pub(crate) fn resolve_here(
     address: &Address,
     settings: &Settings,
     budget: &mut Budget,
 ) -> Result<Recipient, RoutingError> {
-    match resolve_recipient(address, &Scope::Here, settings, budget) {
-        Err(RoutingError::NoIndex | RoutingError::StaleIndex) => {
-            command::build_index(budget)?;
-            resolve_recipient(address, &Scope::Here, settings, budget)
-        },
-        result => result,
+    let index_error = match resolve_recipient(address, &Scope::Here, settings, budget) {
+        Err(error @ (RoutingError::NoIndex | RoutingError::StaleIndex)) => error,
+        result => return result,
+    };
+    match command::build_index(budget) {
+        Ok(()) => resolve_recipient(address, &Scope::Here, settings, budget),
+        Err(IndexError::Read {
+            error: ReadError::Allowance(_),
+            ..
+        }) => Err(index_error),
+        Err(error) => Err(error.into()),
     }
 }
 

@@ -74,7 +74,7 @@ impl Position {
 /// A position in one file. Of the bytes before it, `read_records` reads only the last one again.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Cursor {
+pub(crate) struct Cursor {
     path:     PathBuf,
     identity: FileIdentity,
     position: Position,
@@ -82,28 +82,24 @@ pub(super) struct Cursor {
 
 /// The limits of the records that `read_records` holds in memory.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct RecordLimits {
+pub(crate) struct RecordLimits {
     /// The `ReadAllowance` of each call must have at least `record_bytes + 2` bytes: the byte
     /// before the `Cursor`, the record and its `RECORD_END`. With fewer bytes, a complete record
     /// inside this limit can stop each call at the same `Cursor`. Calculate this limit from the
     /// allowance.
-    pub(super) record_bytes: usize,
+    pub(crate) record_bytes: usize,
 }
 
 /// The answer of the caller after each record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Visit {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "first user: the receipt checks")
-    )]
+pub(crate) enum Visit {
     Continue,
     Stop,
 }
 
 /// Why `cursor_at_end` gave no `Cursor`.
 #[derive(Debug, thiserror::Error)]
-pub(super) enum TailError {
+pub(crate) enum TailError {
     #[error("the file became shorter during the read")]
     Truncated,
     #[error("the file is compressed")]
@@ -117,7 +113,7 @@ pub(super) enum TailError {
 /// The next call continues at the `Cursor` in a variant. The `Cursor` is after the last record that
 /// the caller got or that the call skipped, or inside a record that the next call skips.
 #[derive(Debug, thiserror::Error)]
-pub(super) enum TailStop {
+pub(crate) enum TailStop {
     #[error("another file is at the path")]
     Replaced,
     #[error("the file is shorter than the saved position")]
@@ -155,11 +151,7 @@ enum Progress {
 
 /// The position after the last byte of the file. It reads the first bytes, which show whether the
 /// file is compressed, and the last byte.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "first user: the receipt checks")
-)]
-pub(super) fn cursor_at_end(path: &Path, budget: &mut Budget) -> Result<Cursor, TailError> {
+pub(crate) fn cursor_at_end(path: &Path, budget: &mut Budget) -> Result<Cursor, TailError> {
     let mut file = File::open(path).map_err(CountedReadError::from)?;
     let metadata = file.metadata().map_err(CountedReadError::from)?;
     let position = match NonZeroU64::new(metadata.len()) {
@@ -197,11 +189,7 @@ pub(super) fn cursor_at_end(path: &Path, budget: &mut Budget) -> Result<Cursor, 
 ///
 /// Only a read from the start of the file finds a compressed file. `cursor_at_end` gives no
 /// `Cursor` for one.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "first user: the receipt checks")
-)]
-pub(super) fn read_records(
+pub(crate) fn read_records(
     cursor: &Cursor,
     limits: RecordLimits,
     budget: &mut Budget,

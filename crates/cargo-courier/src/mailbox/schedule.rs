@@ -282,7 +282,6 @@ impl Schedule {
     }
 
     /// Keeps the later of the stored prompt time and `at`.
-    #[cfg_attr(not(test), expect(dead_code, reason = "first user: the prompt hold"))]
     pub(super) fn record_prompt(&mut self, at: Timestamp) {
         self.last_user_prompt = self.last_user_prompt.max(Some(at));
     }
