@@ -32,7 +32,6 @@ pub(crate) struct ReadAllowance {
     remaining: u64,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "first user: the bounded reads"))]
 impl ReadAllowance {
     pub(crate) const fn new(bytes: u64) -> Self {
         Self {
@@ -42,7 +41,7 @@ impl ReadAllowance {
     }
 
     /// Debits `bytes` before a read.
-    fn reserve(&mut self, bytes: u64) -> Result<Reservation, AllowanceError> {
+    pub(crate) fn reserve(&mut self, bytes: u64) -> Result<Reservation, AllowanceError> {
         self.remaining = self
             .remaining
             .checked_sub(bytes)
@@ -54,20 +53,24 @@ impl ReadAllowance {
     }
 
     /// Returns the part of the reservation that the read did not use.
-    fn settle(&mut self, reservation: Reservation, used: u64) {
+    pub(crate) fn settle(&mut self, reservation: Reservation, used: u64) {
         let unused = u64::from(reservation).saturating_sub(used);
         self.remaining = self.remaining.saturating_add(unused).min(self.limit);
     }
 
-    const fn remaining(&self) -> u64 { self.remaining }
+    pub(crate) const fn remaining(&self) -> u64 { self.remaining }
 
-    const fn used(&self) -> u64 { self.limit - self.remaining }
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "first user: the attempt records")
+    )]
+    pub(crate) const fn used(&self) -> u64 { self.limit - self.remaining }
 }
 
 /// Bytes that `ReadAllowance::reserve` debited. `ReadAllowance::settle` consumes them.
 #[derive(Debug)]
 #[must_use = "settle the reservation after the read"]
-struct Reservation(u64);
+pub(crate) struct Reservation(u64);
 
 impl From<Reservation> for u64 {
     fn from(reservation: Reservation) -> Self { reservation.0 }
@@ -85,7 +88,6 @@ pub(crate) struct Deadline {
     end: Instant,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "first user: the bounded reads"))]
 impl Deadline {
     pub(crate) fn after(limit: Duration) -> Self {
         Self {
@@ -94,7 +96,7 @@ impl Deadline {
     }
 
     /// The time left without `SHUTDOWN_HEADROOM`.
-    fn remaining(&self) -> Result<Duration, DeadlineError> {
+    pub(crate) fn remaining(&self) -> Result<Duration, DeadlineError> {
         self.end
             .saturating_duration_since(Instant::now())
             .checked_sub(SHUTDOWN_HEADROOM)
@@ -103,6 +105,10 @@ impl Deadline {
     }
 
     /// A deadline after `limit` that is never later than this one.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "first user: the attempt limits")
+    )]
     fn within(&self, limit: Duration) -> Self {
         Self {
             end: self.end.min(Self::after(limit).end),
