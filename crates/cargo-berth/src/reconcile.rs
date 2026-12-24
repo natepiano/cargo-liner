@@ -1586,61 +1586,40 @@ struct ReconciliationRequest<'read> {
 pub(crate) enum ForeignHolderRead {
     /// The answer can depend on each changed file of the other worktree.
     Complete,
-    /// The answer depends only on these files.
-    Judged(JudgedFiles),
+    /// The answer depends only on these files. A drift call names the changed and dirty files of
+    /// the acting worktree, and [`holder_read_in_worktree`] adds the files of the reservations.
+    Judged(Vec<ReservationScopePath>),
 }
 
-/// The files whose state in another worktree can change this answer or a later edit check.
+/// How much of the status of the worktree of `holder` can change this answer or a later edit check.
+/// It is complete when an active reservation of another worktree holds a folder.
 ///
 /// The check permits an edit of a file that the acting reservation holds from the recorded
 /// protection. So each file that an active reservation holds must have its current protection
 /// in each worktree other than its own, also when a third worktree makes this reconciliation.
-pub(crate) struct JudgedFiles {
-    /// The changed and dirty files of the acting worktree.
-    acting:   Vec<ReservationScopePath>,
-    /// The scopes of every active reservation, with the worktree that holds them.
-    reserved: Vec<(WorktreeId, ReservationScope)>,
-}
-
-impl JudgedFiles {
-    pub(crate) fn new<'reservation>(
-        acting: Vec<ReservationScopePath>,
-        reservations: impl Iterator<Item = &'reservation Reservation>,
-    ) -> Self {
-        Self {
-            acting,
-            reserved: reservations
-                .filter(|reservation| {
-                    matches!(reservation.lifecycle(), ReservationLifecycle::Active)
-                })
-                .flat_map(|reservation| {
-                    let worktree = reservation.actor().worktree;
-                    reservation
-                        .scopes()
-                        .as_slice()
-                        .iter()
-                        .map(move |scope| (worktree, scope.clone()))
-                })
-                .collect(),
-        }
-    }
-
-    /// The files to read in the worktree of `holder`, or `None` when another worktree reserves a
-    /// folder.
-    fn in_worktree(&self, holder: WorktreeId) -> Option<Vec<ReservationScopePath>> {
-        let mut files = self.acting.clone();
-        for (_, scope) in self
-            .reserved
-            .iter()
-            .filter(|(worktree, _)| *worktree != holder)
-        {
+///
+/// `reservations` must be the set of the current preparation. Another process can add a claim
+/// during the call, and that claim adds its files to the next preparation.
+fn holder_read_in_worktree(
+    acting: &[ReservationScopePath],
+    reservations: &RetainedReservationSet,
+    holder: WorktreeId,
+) -> ForeignHolderRead {
+    let mut judged = acting.iter().collect::<HashSet<_>>();
+    for reservation in reservations.iter().filter(|reservation| {
+        reservation.actor().worktree != holder
+            && matches!(reservation.lifecycle(), ReservationLifecycle::Active)
+    }) {
+        for scope in reservation.scopes().as_slice() {
             match scope.kind {
-                ScopeKind::File => files.push(scope.path.clone()),
-                ScopeKind::Tree => return None,
+                ScopeKind::File => {
+                    judged.insert(&scope.path);
+                },
+                ScopeKind::Tree => return ForeignHolderRead::Complete,
             }
         }
-        Some(files)
     }
+    ForeignHolderRead::Judged(judged.into_iter().cloned().collect())
 }
 
 /// How one reconciliation reads the status of each holder worktree.
@@ -3402,10 +3381,15 @@ impl HolderMergeInputs<'_> {
         }) {
             return None;
         }
-        let ForeignHolderRead::Judged(judged) = judged_files.wait() else {
+        let ForeignHolderRead::Judged(acting) = judged_files.wait() else {
             return None;
         };
-        let files = judged.in_worktree(self.reservations.first()?.actor().worktree)?;
+        let holder = self.reservations.first()?.actor().worktree;
+        let ForeignHolderRead::Judged(files) =
+            holder_read_in_worktree(acting, reservations, holder)
+        else {
+            return None;
+        };
         drift::observe_merge_files(self.root, self.trunk, &files)
             .is_ok_and(|current| current.agrees_on(&recorded.working_tree, &files))
             .then_some(extent)
@@ -7162,13 +7146,13 @@ mod tests {
     use super::ForeignHolderRead;
     use super::HistoricalIntegrationCandidateDiscovery;
     use super::HistoricalIntegrationCandidateDiscovery as Discovery;
-    use super::JudgedFiles;
     use super::ReconcileError;
     use super::ReconciliationScopedPatchEvaluationBudget;
     use super::RewriteTargetJudgment;
     use super::ScopedPatchComparisonDestination;
     use super::ScopedPatchEvaluationKey;
     use super::SettlementSelection;
+    use super::holder_read_in_worktree;
     use super::later_claim_allows_settlement;
     use super::rewrite_target_judgment;
     use super::rewrite_target_tip;
@@ -7195,7 +7179,6 @@ mod tests {
     use crate::ledger::JournalOperation;
     use crate::ledger::ObservedReservation;
     use crate::ledger::ReservationJudgingBranch;
-    use crate::ledger::ReservationScope;
     use crate::ledger::ScopeKind;
     use crate::output::CommandVerb;
     use crate::reservation::HolderMergeExtentCoverage;
@@ -7912,6 +7895,55 @@ mod tests {
         ))
     }
 
+    /// The claim event of another worktree.
+    fn foreign_claim(
+        generation: u64,
+        path: &str,
+        kind: ScopeKind,
+    ) -> Result<JournalEvent, serde_json::Error> {
+        let [claim, _] = checkpoint_events()?;
+        let mut event = serde_json::to_value(&claim)?;
+        event["reservation_id"] = json!(ReservationId::new());
+        event["actor"]["worktree"] = json!(WorktreeId::new());
+        event["projection_generation"] = json!(generation);
+        event["scopes"] = json!([{"path": path, "kind": kind}]);
+        serde_json::from_value(event)
+    }
+
+    /// The limits of a status read count files, so a file that has two claims counts one time.
+    #[test]
+    fn a_file_with_many_claims_is_judged_once() -> Result<(), Box<dyn std::error::Error>> {
+        let mut events = vec![
+            foreign_claim(1, "shared.rs", ScopeKind::File)?,
+            foreign_claim(2, "shared.rs", ScopeKind::File)?,
+            foreign_claim(3, "other.rs", ScopeKind::File)?,
+        ];
+        let holder = events.first().ok_or("no claim")?.actor.worktree;
+        let acting = ["acting.rs".parse()?, "shared.rs".parse()?];
+        let judged = |events: &[JournalEvent], holder| -> Result<_, Box<dyn std::error::Error>> {
+            let reservations = RetainedReservationSet::replay(events)?;
+            Ok(
+                match holder_read_in_worktree(&acting, &reservations, holder) {
+                    ForeignHolderRead::Complete => None,
+                    ForeignHolderRead::Judged(files) => {
+                        let mut files = files.iter().map(ToString::to_string).collect::<Vec<_>>();
+                        files.sort();
+                        Some(files)
+                    },
+                },
+            )
+        };
+        let every_file = ["acting.rs", "other.rs", "shared.rs"].map(str::to_owned);
+        assert_eq!(judged(&events, holder)?, Some(every_file.to_vec()));
+
+        let tree = foreign_claim(4, "src", ScopeKind::Tree)?;
+        let tree_holder = tree.actor.worktree;
+        events.push(tree);
+        assert_eq!(judged(&events, tree_holder)?, Some(every_file.to_vec()));
+        assert_eq!(judged(&events, holder)?, None);
+        Ok(())
+    }
+
     /// The number of complete status reads that each set of judged files needs in one holder.
     #[test]
     fn a_recorded_extent_answers_for_an_unlanded_holder_with_only_known_files()
@@ -7933,8 +7965,10 @@ mod tests {
                 snapshot,
             } = merge_extent_comparison_fixture(integration_status.as_ref())?;
             let (serial, _) = serial_merge_extent_reference(&reservations, &snapshot)?;
+            // The claim of the third worktree holds a folder.
+            events.truncate(2);
             events.push(journal_event(
-                4,
+                3,
                 &serde_json::to_value(serial.operations.first().ok_or("no operation")?)?,
             )?);
             let reservations = RetainedReservationSet::replay(&events)?;
@@ -7949,47 +7983,39 @@ mod tests {
             assert!(added.status.success(), "{added:?}");
             let acting = crate::git::RepositorySnapshot::discover(&acting)?;
             std::fs::write(worktree.path().join("unrecorded.rs"), "later work\n")?;
-            let complete_reads = |judged: JudgedFiles| {
-                let read = OnceLock::from(ForeignHolderRead::Judged(judged));
+            // One answer of the drift call serves every preparation of the reconciliation.
+            let complete_reads = |acting_files: &[&str], reservations: &RetainedReservationSet| {
+                let files = acting_files
+                    .iter()
+                    .map(|path| path.parse())
+                    .collect::<Result<Vec<_>, _>>()?;
+                let read = OnceLock::from(ForeignHolderRead::Judged(files));
                 let mut cost = super::MergeExtentGitCost::default();
                 super::observe_merge_extent(
                     &acting,
                     reservation,
-                    &reservations,
+                    reservations,
                     &snapshot,
                     &[],
                     super::HolderStatusRead::JudgedFiles(&read),
                     &mut cost,
-                )
-                .map(|_| cost.worktree_status_queries)
+                )?;
+                Ok::<_, Box<dyn std::error::Error>>(cost.worktree_status_queries)
             };
-            let holder = reservation.actor().worktree;
-            let other = WorktreeId::new();
-            let scope = |path: &str, kind| -> Result<_, Box<dyn std::error::Error>> {
-                Ok(ReservationScope {
-                    path: path.parse()?,
-                    kind,
-                })
-            };
-            for (reserving, path, kind, expected) in [
-                (other, "dirty.rs", ScopeKind::File, landed),
-                (other, "missing.rs", ScopeKind::File, landed),
-                (other, "unrecorded.rs", ScopeKind::File, 1),
-                (holder, "unrecorded.rs", ScopeKind::File, landed),
-                (other, "src", ScopeKind::Tree, 1),
-                (holder, "src", ScopeKind::Tree, landed),
+            assert_eq!(complete_reads(&[], &reservations)?, landed, "no file");
+            assert_eq!(complete_reads(&["dirty.rs"], &reservations)?, landed);
+            assert_eq!(complete_reads(&["unrecorded.rs"], &reservations)?, 1);
+            for (path, kind, expected) in [
+                ("dirty.rs", ScopeKind::File, landed),
+                ("missing.rs", ScopeKind::File, landed),
+                ("unrecorded.rs", ScopeKind::File, 1),
+                ("src", ScopeKind::Tree, 1),
             ] {
-                let judged = JudgedFiles {
-                    acting:   Vec::new(),
-                    reserved: vec![(reserving, scope(path, kind)?)],
-                };
-                assert_eq!(complete_reads(judged)?, expected, "{path} of {reserving}");
+                let mut events = events.clone();
+                events.push(foreign_claim(4, path, kind)?);
+                let reservations = RetainedReservationSet::replay(&events)?;
+                assert_eq!(complete_reads(&[], &reservations)?, expected, "{path}");
             }
-            let changed = JudgedFiles {
-                acting:   vec!["unrecorded.rs".parse()?],
-                reserved: Vec::new(),
-            };
-            assert_eq!(complete_reads(changed)?, 1, "a changed file");
         }
         Ok(())
     }

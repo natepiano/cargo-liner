@@ -6322,7 +6322,7 @@ fn integration_hold_message(
                             evidence: UnintegratedPredecessorEvidence::ObjectUnknown,
                         },
                 } => format!(
-                    "Git cannot verify reservation {predecessor} against {}. Restore the missing Git objects. Run `cargo-berth integrate {subject}`",
+                    "Berth cannot verify reservation {predecessor} against {}. Run `cargo-berth release {predecessor}` to read the cause and its repair. After the repair, run `cargo-berth integrate {subject}`",
                     ordering_target.branch_name()
                 ),
                 EdgeReadiness::Holding {
@@ -7015,7 +7015,7 @@ mod tests {
     }
 
     #[test]
-    fn refusal_recovery_object_unknown_ordering_refusal_names_object_repair()
+    fn refusal_recovery_object_unknown_ordering_refusal_asks_release_for_the_cause()
     -> Result<(), Box<dyn std::error::Error>> {
         let predecessor = ReservationId::new();
         let successor = ReservationId::new();
@@ -7046,10 +7046,11 @@ mod tests {
         assert_eq!(
             rendered,
             format!(
-                "Ordering edge {edge_id} waits on reservation {predecessor}; covered paths: file:src/shared.rs; recorded reason: predecessor first; recovery: Git cannot verify reservation {predecessor} against integration. Restore the missing Git objects. Run `cargo-berth integrate {successor}`."
+                "Ordering edge {edge_id} waits on reservation {predecessor}; covered paths: file:src/shared.rs; recorded reason: predecessor first; recovery: Berth cannot verify reservation {predecessor} against integration. Run `cargo-berth release {predecessor}` to read the cause and its repair. After the repair, run `cargo-berth integrate {successor}`."
             )
         );
         assert!(!rendered.contains(&format!("integrate {predecessor}")));
+        assert!(!rendered.contains("missing Git objects"));
         Ok(())
     }
 

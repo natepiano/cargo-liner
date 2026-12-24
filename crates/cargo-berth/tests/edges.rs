@@ -1573,6 +1573,47 @@ fn cross_target_edge_is_fulfilled_when_successor_merges_outstanding_predecessor(
     );
 }
 
+/// The merge extent of the predecessor comes from its current branch, so a later commit keeps the
+/// reservation open when only the protected tip is in the target.
+#[test]
+fn a_release_from_another_worktree_keeps_a_predecessor_with_unlanded_work() {
+    let repo = IntegrationRepository::from_recorded_template(INITIAL_INTEGRATION_PAIR);
+    let predecessor = repo.lane("early-a", "integration");
+    let successor = repo.lane("early-x", "integration");
+    let claimed = repo.claim(&predecessor, "file:shared.txt", FIRST_RUN, None);
+    assert_success(&claimed);
+    let predecessor_id = claim_id(&claimed);
+    repo.commit_file(&predecessor, "shared.txt", "A\n", "A work");
+    assert_reservation_open(&repo.run(&predecessor, &["release", &predecessor_id, "--json"]));
+    let protected_tip = repo.git_stdout(&predecessor, &["rev-parse", "HEAD"]);
+    let assert_kept = || {
+        let release = repo.run(&successor, &["release", &predecessor_id, "--json"]);
+        assert_reservation_open(&release);
+        assert_eq!(
+            json_output(&release)["payload"]["data"]["pending_paths"],
+            serde_json::json!(["shared.txt"])
+        );
+        let board = repo.board();
+        assert_eq!(
+            reservation_row(&board, &predecessor_id)["lifecycle"],
+            serde_json::json!({"stage": "outstanding", "protected_tip": &protected_tip})
+        );
+    };
+    assert_kept();
+
+    repo.commit_file(&predecessor, "shared.txt", "later\n", "later A work");
+    assert_kept();
+
+    repo.git_without_hooks(
+        &repo.integration,
+        &["merge", "--no-ff", "--no-edit", &protected_tip],
+    );
+    assert_kept();
+
+    repo.merge_by_commit("early-a");
+    assert_success(&repo.run(&successor, &["release", &predecessor_id, "--json"]));
+}
+
 #[test]
 fn checkpoint_readiness_covers_incorporation_and_missing_objects() {
     for readiness in [
