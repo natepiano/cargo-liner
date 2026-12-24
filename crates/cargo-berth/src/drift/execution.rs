@@ -303,7 +303,7 @@ fn committed_work(
         Ok(HeadCommitRecord::Incomplete) => IssuingWorktreeWork::Present {
             unclaimed_files: Vec::new(),
         },
-        Err(_) => IssuingWorktreeWork::Unknown,
+        Ok(HeadCommitRecord::Unknown) | Err(_) => IssuingWorktreeWork::Unknown,
     }
 }
 

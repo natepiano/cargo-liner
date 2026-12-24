@@ -3,7 +3,9 @@
 ## Release with incomplete evidence (List 3093)
 
 Git can prove ancestry while Berth cannot verify the remaining edits.
-When the holder worktree is unavailable, `release` reports the recorded path.
+When Git still lists the holder worktree but its folder is unavailable, `release` reports the recorded path.
+It gives the same answer when Git does not list the worktree but something is at the recorded path. If the folder is there, `git worktree repair <path>` can restore its registration.
+When both are gone, see [Release after the worktree is removed](#release-after-the-worktree-is-removed-list-6218).
 
 ```text
 Reservation <id> remains outstanding. Berth cannot derive the merge extent because the holder worktree <path> is unavailable. Berth cannot verify its remaining edits. Restore access to the holder worktree. Run `cargo-berth release <id>` again.
@@ -23,6 +25,31 @@ Their recovery text thus names no missing object. It gives the command that read
 
 ```text
 Berth cannot verify reservation <predecessor> against <target>. Run `cargo-berth release <predecessor>` to read the cause and its repair. After the repair, run `cargo-berth integrate <id>`.
+```
+
+## Release after the worktree is removed (List 6218)
+
+This applies to a reservation with a checkpoint. Git must not list the holder worktree, also not as prunable, and nothing must be at its recorded path.
+No known folder can hold edits then, so the saved commit decides. Each session can end the reservation in this way, from each worktree.
+If the target has the commit, also through a squash or a rebase, the reservation ends with exit 0.
+If the target does not have it, the reservation stays open with exit 8, and the message names the commit.
+
+The claim branch can have later commits on reserved files that the target does not have. The reservation then stays open with exit 8:
+
+```text
+Reservation <id> remains outstanding; refs/heads/<target> has the saved commit <oid>, but not the later work of refs/heads/<branch>. Pending paths: <paths>. Integrate refs/heads/<branch>. Run `cargo-berth release <id>`.
+```
+
+`release` also reads the last commit that the journal records for the holder. This finds later work on a second branch, on a detached HEAD, or on a claim branch that was deleted or made again. The message then names `commit <oid>` and not a branch.
+If an amend or a rebase replaced that commit and the target has different content, the reservation also stays open. `cargo-berth resolve <id> --integrated-as <oid>` records the commit that has the work.
+`cargo-berth` keeps the recorded commit at `refs/cargo-berth/heads/<id>/<commit>`, so a garbage collection does not delete it. If that ref is lost and Git has no object for the commit, `release` gives exit 9. The same `resolve` command ends this case too, because it compares only the saved commit with `<oid>`.
+A later commit that no `cargo-berth` command recorded and that the claim branch does not have is not found.
+A squash or a rebase in the history of the target is accepted, also when the target changed the same files later.
+
+If the last read of the worktree found uncommitted files, the message has one more line. These files do not keep the reservation open. This is intended, because their folder is gone:
+
+```text
+At the last read, the removed worktree <path> had uncommitted changes in: <paths>.
 ```
 
 ## Active reservation without a checkpoint (List 3093)

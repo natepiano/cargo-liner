@@ -157,8 +157,7 @@ impl SavedMerges {
         let Some(settings) = self.settings(checkout, MergeSettings::present) else {
             return merge();
         };
-        let known = self.state().known_paths(&self.file, settings, comparison);
-        if let Some(paths) = known {
+        if let Some(paths) = self.known_paths(settings, comparison) {
             return Ok(UnmergedBranchPaths {
                 paths,
                 git_queries: 0,
@@ -174,6 +173,20 @@ impl SavedMerges {
             },
         ));
         Ok(answer)
+    }
+
+    /// Whether the paths of this comparison are known without a merge.
+    pub(super) fn contains(&self, checkout: &Path, comparison: &MergeComparison) -> bool {
+        self.settings(checkout, MergeSettings::present)
+            .is_some_and(|settings| self.known_paths(settings, comparison).is_some())
+    }
+
+    fn known_paths(
+        &self,
+        settings: MergeSettings,
+        comparison: &MergeComparison,
+    ) -> Option<Vec<ReservationScopePath>> {
+        self.state().known_paths(&self.file, settings, comparison)
     }
 
     fn state(&self) -> MutexGuard<'_, OperationMerges> {

@@ -66,6 +66,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `cargo-berth release` returns exit code 0 only when the reservation ended. It returns exit code 8 when the reservation is still open, and exit code 9 when Berth cannot judge the open reservation. Each `release` response states `payload.reservation_state`, and exit code 9 has `payload.cause`. A plain `release` of a reservation that ended before returns exit code 0, or 2 when its target lost the integrated commit. The output contract version is 7.
 
+- `cargo-berth release <id>` ends a reservation with a checkpoint after its worktree is removed, when the target has the saved commit, also through a squash or a rebase. Before, it returned exit code 9. It returns exit code 8 when the target does not have the saved commit or later work of the holder on a reserved file, and it names that work. It returns exit code 9 when Git still lists the worktree or its recorded folder exists. Files without a commit at the last read are named and do not keep the reservation open (List 6218).
+
 - The `PostToolUse` hook ends early when nothing changed since its last quiet answer to the same reader. It then loads no saved reservation state. A change of the journal, a branch, the policy, the program or a dirty file starts the complete check again. The check also runs at least one time in five minutes and in each case of doubt. Only a completed check that tells the reader nothing new, or a repeated `session_worktree_mismatch`, starts this state. An open incursion that the reader was told does not prevent it. The early answer gives the `foreign_held_files` list of the last check. The hook can report a write in another worktree up to five minutes late (List 6127).
 
 - One check reads at most eight holder worktrees at the same time. Before, it started one thread for each holder, and each thread held the Git index of its worktree. In a test repository with 20 holders, the private memory of a Bash hook decreased from 120 MB to 57 MB, and its time increased from 0.26 s to 0.38 s (List 6127).
@@ -198,6 +200,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `release` no longer refuses with "Cannot prove a separate checkpoint" for the files that a merge of the target brought, when two reservations of one worktree have the same start. Before, each file of the target needed a reservation. Now only a file that differs from Git's own merge needs one. A merge of a branch that is not on the target still needs an owner for each file (List 6158).
 
+- A command no longer waits without a limit for a process that Git started outside its process group and that holds an output pipe open. The read of the output ends at the time limit of the command, and the error names the command and the held pipe (List 5687).
+
 - Calls from different worktrees now record the same evidence status for released work that has no proof on the target. Before, a call that did not ask Git for the target commit of the checkpoint recorded `object_unknown`, and the next call recorded `not_integrated` again. Each of these records ended the quiet answer of the other sessions (List 6127).
 
 - A command no longer stops with "projection is ahead of the journal" when other commands compact the journal three times during its read. It reads the new journal again (List 6127).
@@ -223,6 +227,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The `PostToolUse` hook no longer reports `session_worktree_mismatch` when the worktree has no dirty file and no new commit, because the refused check has nothing to protect there. A commit is new when no integration branch and no checkpoint of an open reservation contains it. The first dirty file or new commit brings the report back. The edit hook, the gate and the `drift` command refuse as before (List 6158).
 
 - The `PostToolUse` hook also reports no `session_worktree_mismatch` when the only new commits are clean merges, for example of the target branch. A merge with a resolved conflict, another strategy or an added change still brings the report. The first call after such a merge starts one `git merge-tree`, and later calls use its saved answer (List 6158).
+
+- When `git merge-tree` fails or ends at its time limit in this check, the `PostToolUse` hook states `session_worktree_mismatch` and does not start the same merge again for one hour. Before, most later calls in a busy repository waited for it again (List 6158).
 
 - When `session_worktree_mismatch` refuses the check after a Bash call, the `PostToolUse` hook now reads the Git status of the current folder. One new line names at most 20 changed files that no active claim in that folder covers, then gives the number of the others, and `foreign_held_files` lists the files that other units protect. Before, the message named no file and the hook omitted the list. No command refuses more than before (List 5975).
 

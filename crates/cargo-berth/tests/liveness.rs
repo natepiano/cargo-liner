@@ -2316,7 +2316,7 @@ fn active_checkpoint_release_reconciles_outstanding_retention_refs() {
 }
 
 #[test]
-fn release_retains_an_orphan_without_a_fresh_merge_extent() {
+fn release_ends_an_orphan_without_a_fresh_merge_extent() {
     let repository = initialized_repository();
     let worktree_parent = tempdir().expect("worktree parent should exist");
     let phase_worktree = worktree_parent.path().join("release-alert");
@@ -2367,21 +2367,17 @@ fn release_retains_an_orphan_without_a_fresh_merge_extent() {
                 && alert["kind"] == "orphaned_outstanding")
     );
     let repeated = run_berth(repository.path(), &["release", &reservation_id, "--json"]);
-    assert_eq!(repeated.status.code(), Some(9));
+    assert_eq!(repeated.status.code(), Some(0));
     assert_eq!(
         json_output(&repeated)["payload"]["data"]["status"],
-        "evidence_revalidated"
-    );
-    assert_eq!(
-        json_output(&repeated)["payload"]["cause"]["kind"],
-        "holder_unavailable"
+        "released"
     );
     assert!(
         json_output(&repeated)["payload"]["alerts"]
             .as_array()
-            .expect("release alerts should exist")
-            .iter()
-            .any(|alert| alert["kind"] == "orphaned_outstanding")
+            .is_none_or(|alerts| alerts
+                .iter()
+                .all(|alert| alert["kind"] != "orphaned_outstanding"))
     );
 }
 
