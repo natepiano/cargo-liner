@@ -18,14 +18,18 @@ pub(super) const STAFF_OPTION: &str = "--staff";
 // index
 /// The largest block that a build writes and a lookup reads.
 pub(super) const BLOCK_BYTES: usize = 49_152;
-/// The number of blocks. The checksum of a key selects one.
-pub(super) const GROUPS: usize = 16;
+/// The readings of the staff record that one build does before it stops.
+pub(super) const BUILD_TRIES: usize = 3;
+/// The smallest number of blocks. The checksum of a key selects one block.
+pub(super) const FEWEST_BLOCKS: usize = 16;
 /// The header has this length, with spaces after its JSON text.
 pub(super) const HEADER_BYTES: usize = 4_096;
 /// The name of the index in the folder of the staff record.
 pub(super) const INDEX_FILE: &str = "staff.index.json";
 pub(super) const INDEX_MODE: u32 = 0o600;
 pub(super) const LAYOUT: u64 = 1;
+/// The largest number of blocks. The ranges of more blocks do not fit the header.
+pub(super) const MOST_BLOCKS: usize = 128;
 /// The largest staff row that a build accepts and a lookup reads.
 pub(super) const ROW_BYTES: usize = 16_384;
 pub(super) const ROW_LIMITS: ShapeLimits = ShapeLimits {
@@ -33,8 +37,10 @@ pub(super) const ROW_LIMITS: ShapeLimits = ShapeLimits {
     depth:  16,
     values: 1_024,
 };
-/// The rows that a lookup reads for one key. A second row makes the key ambiguous.
+/// The rows that a build keeps for one key. A second row makes the key ambiguous.
 pub(super) const ROWS_PER_KEY: usize = 8;
+/// A build doubles the number of blocks while a block is larger.
+pub(super) const SPLIT_BYTES: usize = BLOCK_BYTES / 2;
 
 // sender
 /// The variable with the ID of the Codex conversation that started the command.

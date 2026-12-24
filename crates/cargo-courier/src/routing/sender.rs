@@ -6,6 +6,8 @@ use std::process;
 
 use super::constants::CODEX_THREAD;
 use super::constants::PARENT_STEPS;
+use super::error::RoutingError;
+use super::lookup;
 use super::staff_index;
 use super::staff_index::IndexKey;
 use super::staff_row::StaffRow;
@@ -20,6 +22,7 @@ use crate::message::ReplyRoute;
 use crate::message::Sender;
 use crate::message::SenderIdentity;
 use crate::message::UnavailableReason;
+use crate::outcome::Outcome;
 use crate::process as system_process;
 use crate::process::Pid;
 use crate::process::ProcessError;
@@ -52,6 +55,23 @@ pub(super) enum SenderError {
     NoName,
     #[error(transparent)]
     Home(#[from] HomeError),
+    /// The staff record can know a better name and a staff ID for the sender.
+    #[error(transparent)]
+    Routing(#[from] RoutingError),
+}
+
+impl SenderError {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "first user: the `send` command")
+    )]
+    pub(super) const fn outcome(&self) -> Outcome {
+        match self {
+            Self::NoName => Outcome::Refused,
+            Self::Home(_) => Outcome::Failed,
+            Self::Routing(error) => error.outcome(),
+        }
+    }
 }
 
 /// Finds the conversation that started this command and its staff member.
@@ -101,7 +121,7 @@ impl Caller {
             },
             (Err(_), SenderName::FromRecord) => return Err(SenderError::NoName),
         };
-        let row = self.staff_row(&native_id, budget);
+        let row = self.staff_row(&native_id, budget)?;
         let (address, record_name, identity) = match row {
             Some(row) => (
                 format!("{STAFF_PREFIX}{}", row.id),
@@ -133,6 +153,11 @@ impl Caller {
         })
     }
 
+    /// The conversation that started this command.
+    ///
+    /// `CODEX_THREAD_ID` comes first. A Codex command that a Claude session starts has both, and
+    /// its sender is the Codex conversation. A Claude session below a Codex process is not a case
+    /// that exists here.
     fn conversation(&self, budget: &mut Budget) -> Result<NativeId, UnavailableReason> {
         if let Some(id) = &self.codex_thread {
             return NativeId::new(Family::Codex, id).map_err(|_| UnavailableReason::NoSession);
@@ -167,12 +192,21 @@ impl Caller {
             .map_err(|_| UnavailableReason::RecordUnreadable)
     }
 
-    /// The one staff member with this current conversation. An error of the staff record gives no
-    /// row, because the conversation alone already identifies the sender.
-    fn staff_row(&self, native_id: &NativeId, budget: &mut Budget) -> Option<StaffRow> {
-        let mut rows = staff_index::lookup(&self.staff, &IndexKey::from(native_id), budget).ok()?;
-        let row = rows.pop().filter(|_| rows.is_empty())?;
-        (row.native_id().ok()?.as_ref() == Some(native_id)).then_some(row)
+    /// The one staff member with this current conversation. An error of the staff record is not an
+    /// absent row, because it can hide a member that the record knows.
+    fn staff_row(
+        &self,
+        native_id: &NativeId,
+        budget: &mut Budget,
+    ) -> Result<Option<StaffRow>, RoutingError> {
+        let mut members = Vec::new();
+        for row in staff_index::lookup(&self.staff, &IndexKey::from(native_id), budget)? {
+            // The index key has no family, so a row can have the same ID in the other family.
+            if row.native_id()?.as_ref() == Some(native_id) {
+                members.push(row);
+            }
+        }
+        lookup::only(&native_id.to_string(), members)
     }
 }
 

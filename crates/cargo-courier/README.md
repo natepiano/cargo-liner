@@ -49,10 +49,11 @@ Each other option of `send.py` is refused, and the refusal names the option.
 
 ## Routing index
 
-`staff-index build` reads the staff record one time and replaces its index in one step.
+`staff-index build` reads the staff record and replaces its index in one step.
 `--staff <path>` names the record. The default is `$STAFF_FILE`, or `~/.local/state/staff/staff.json`.
 `--out <path>` names the index. The default is `staff.index.json` in the folder of the record.
 A row that cannot be read stops the build, and the old index stays.
+A record that changes during the build starts it again. After three tries the build stops, and the old index stays.
 
 `staff-index lookup <address>` prints the recipient of an address and the bytes that it read, as one JSON line.
 It reads the index in the folder of the record and writes nothing.
