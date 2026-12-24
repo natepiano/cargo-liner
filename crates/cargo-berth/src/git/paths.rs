@@ -24,10 +24,12 @@ use super::constants::GIT_DIFF_TREE_COMMAND;
 use super::constants::GIT_EXCLUDE_REVISION_PREFIX;
 use super::constants::GIT_FIRST_PARENT_ARG;
 use super::constants::GIT_FIRST_PARENT_MERGE_DIFF_ARG;
+use super::constants::GIT_FULL_HISTORY_ARG;
 use super::constants::GIT_LITERAL_TOP_PATHSPEC_PREFIX;
 use super::constants::GIT_LOG_COMMAND;
 use super::constants::GIT_MAX_COUNT_ARG_PREFIX;
 use super::constants::GIT_MERGE_BASE_COMMAND;
+use super::constants::GIT_MERGE_DIFF_PER_PARENT_ARG;
 use super::constants::GIT_NAME_ONLY_ARG;
 use super::constants::GIT_NAME_STATUS_ARG;
 use super::constants::GIT_NO_COMMIT_FORMAT_ARG;
@@ -57,6 +59,7 @@ use super::reachability::MergeTreeStatus;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationId;
 use crate::ids::ReservationScopePath;
+use crate::ledger::FullRefName;
 
 /// Check every changed path in the candidate range, including changes a later commit reverts.
 pub(crate) fn commit_range_touches_only(
@@ -1198,15 +1201,20 @@ pub(crate) fn phase_committed_path_diffs(
 /// Read every selected path's commits for later per-anchor membership filtering.
 ///
 /// Each record carries the commit, its committer time in whole seconds, and its subject,
-/// then the selected paths it touched.
+/// then the selected paths it touched. `boundary` limits the walk, see
+/// [`super::PhaseStartTargetFirstParentHistories::path_log_boundary`].
+///
+/// Git also leaves out a side of a merge that has no effect on the selected paths. A log with more
+/// paths can thus name more commits for one path, and it cannot replace a log with fewer paths.
 pub(crate) fn incursion_path_log(
     repository_root: &Path,
     target: &GitObjectId,
+    boundary: &[GitObjectId],
     reservation_scope_paths: &[ReservationScopePath],
 ) -> Result<GitReply, GitError> {
     let record_format =
         format!("--format=%x00{INCURSION_ATTRIBUTION_RECORD_MARKER}%x00%H%x00%ct%x00%s");
-    let mut arguments = Vec::with_capacity(reservation_scope_paths.len() + 8);
+    let mut arguments = Vec::with_capacity(boundary.len() + reservation_scope_paths.len() + 8);
     arguments.extend([
         GIT_LOG_COMMAND.to_owned(),
         GIT_NUL_TERMINATED_ARG.to_owned(),
@@ -1215,14 +1223,65 @@ pub(crate) fn incursion_path_log(
         GIT_DENSE_COMBINED_ARG.to_owned(),
         record_format,
         target.to_string(),
-        GIT_PATHSPEC_SEPARATOR.to_owned(),
     ]);
+    arguments.extend(
+        boundary
+            .iter()
+            .map(|commit| format!("{GIT_EXCLUDE_REVISION_PREFIX}{commit}")),
+    );
+    arguments.push(GIT_PATHSPEC_SEPARATOR.to_owned());
     arguments.extend(
         reservation_scope_paths
             .iter()
             .map(|path| format!("{GIT_LITERAL_TOP_PATHSPEC_PREFIX}{path}")),
     );
     command::query(repository_root, arguments)
+}
+
+/// Return the `files` that no commit between `start` and `branch` touches, with one Git call.
+///
+/// The range also holds the commits of `start` that `branch` does not contain. A file stays out of
+/// the result when a commit changed it and a later commit gave it back its first content.
+pub(crate) fn files_without_commits_since(
+    repository_root: &Path,
+    start: &GitObjectId,
+    branch: &FullRefName,
+    mut files: Vec<ReservationScopePath>,
+) -> Result<Vec<ReservationScopePath>, GitError> {
+    let mut arguments = [
+        GIT_LOG_COMMAND,
+        GIT_NO_COMMIT_FORMAT_ARG,
+        GIT_FULL_HISTORY_ARG,
+        GIT_MERGE_DIFF_PER_PARENT_ARG,
+        GIT_NAME_ONLY_ARG,
+        GIT_NUL_TERMINATED_ARG,
+        GIT_NO_RENAMES_ARG,
+        GIT_ROOT_ARG,
+        "--no-follow",
+        "--no-show-signature",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    arguments.push(format!("{start}...{branch}"));
+    arguments.push(GIT_PATHSPEC_SEPARATOR.to_owned());
+    arguments.extend(
+        files
+            .iter()
+            .map(|file| format!("{GIT_LITERAL_TOP_PATHSPEC_PREFIX}{file}")),
+    );
+    let reply = command::query(repository_root, arguments)?.success()?;
+    let touched = reply
+        .output
+        .stdout
+        .split(|byte| *byte == 0)
+        .map(|name| {
+            // Git puts a line end between a commit and its files.
+            let start = name.iter().take_while(|byte| **byte == b'\n').count();
+            &name[start..]
+        })
+        .collect::<HashSet<_>>();
+    files.retain(|file| !touched.contains(file.as_str().as_bytes()));
+    Ok(files)
 }
 
 /// The record boundary emitted by the batched incursion-attribution log.

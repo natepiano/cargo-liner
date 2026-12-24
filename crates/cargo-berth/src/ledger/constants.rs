@@ -32,6 +32,8 @@ pub(super) const OPEN_LEDGER_MUTATION_LOCK: &str = "open the ledger mutation loc
 pub(super) const OPEN_LOCK_ACQUISITION_LOG: &str = "open the lock acquisition log";
 pub(super) const OPEN_LOCK_WAIT_LOG: &str = "open the lock wait log";
 pub(super) const READ_JOURNAL: &str = "read the journal";
+/// The step in which a compaction reads the original journal to copy it or to inspect its end.
+pub(super) const READ_JOURNAL_FOR_COMPACTION: &str = "read the journal for compaction";
 pub(super) const READ_PROJECTION: &str = "read the projection";
 pub(super) const REPLACE_PROJECTION: &str = "replace the projection";
 pub(super) const SEEK_JOURNAL: &str = "seek in the journal";
@@ -39,6 +41,8 @@ pub(super) const START_WAITER_LEDGER_MUTATION_LOCK: &str =
     "start the waiter for the ledger mutation lock";
 pub(super) const SYNC_JOURNAL: &str = "sync the journal";
 pub(super) const TRUNCATE_JOURNAL: &str = "truncate the journal";
+/// The step in which a compaction writes the kept records to its temporary journal.
+pub(super) const WRITE_COMPACTED_JOURNAL: &str = "write the compacted journal";
 pub(super) const WRITE_LOCK_ACQUISITION_LOG: &str = "write the lock acquisition log";
 pub(super) const WRITE_LOCK_WAIT_LOG: &str = "write the lock wait log";
 pub(super) const WRITE_TEMPORARY_PROJECTION: &str = "write the temporary projection";
@@ -89,6 +93,14 @@ pub(super) const MAXIMUM_RECORDED_IDENTITY_INPUT_VALUE_BYTES: usize = 256;
 
 // ledger layout
 pub(super) const LEDGER_DIRECTORY_NAME: &str = "cargo-berth";
+
+// lock-free reads
+/// Reads before a projection that is ahead of the journal is an error.
+pub(super) const PROJECTION_READ_ATTEMPTS: u32 = 3;
+/// Reads before a replaced journal is an error. Each new read needs one more complete compaction
+/// during the read before it, so only a file system that reports unstable file identities gets to
+/// this limit.
+pub(super) const REPLACED_JOURNAL_READ_ATTEMPTS: u32 = 32;
 
 // mutation preparation
 /// Optimistic attempts before preparation holds the mutation lock to prevent invalidation.
@@ -159,7 +171,7 @@ pub(super) const CURRENT_SCHEMA_VERSION: u32 = 2;
 /// checkpoint written by another build is ignored instead of decoded.
 ///
 /// [`JournalReplay`]: super::journal::JournalReplay
-pub(super) const FOLD_FORMAT_VERSION: u32 = 11;
+pub(super) const FOLD_FORMAT_VERSION: u32 = 12;
 
 /// Shorten a supplied duration using unsigned milliseconds from a debug-only test hook.
 pub(crate) fn shortened_by_environment(variable: &str, supplied: Duration) -> Duration {

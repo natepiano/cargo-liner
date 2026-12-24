@@ -13,6 +13,7 @@ mod gate_fixtures;
 
 use cargo_berth_test_support::DirectorySnapshot;
 use cargo_berth_test_support::LedgerTemplate;
+use cargo_berth_test_support::assert_reservation_open;
 use cargo_berth_test_support::fixture_tempdir;
 use edges_templates::INITIAL_INTEGRATION_PAIR;
 use gate_fixtures::AssertReferenceTransactionRejectsSessionWorktreeMismatchHistory;
@@ -134,6 +135,7 @@ use gate_fixtures::build_scratch_repository;
 use gate_fixtures::claim;
 use gate_fixtures::claim_id;
 use gate_fixtures::commit_work;
+use gate_fixtures::commit_work_without_hooks;
 use gate_fixtures::deferred_pair;
 use gate_fixtures::dirty_source;
 use gate_fixtures::fs;
@@ -167,6 +169,9 @@ mod gate_templates;
 
 #[path = "support/recorded_history.rs"]
 mod recorded_history;
+
+#[path = "support/stale_session_index.rs"]
+mod stale_session_index;
 
 #[path = "support/history_restore.rs"]
 mod history_restore;
@@ -2425,7 +2430,7 @@ fn gate_targets_tracks_live_recorded_targets_and_default_is_empty() {
     assert_success(&repository.run(repository.root(), &["board", "--json"]));
     assert_eq!(gate_targets(repository.root()), ["refs/heads/integration"]);
     repository.commit_file(&lane, "listed.txt", "listed\n", "listed work");
-    assert_success(&repository.run(&lane, &["release", &id, "--json"]));
+    assert_reservation_open(&repository.run(&lane, &["release", &id, "--json"]));
     repository.merge_fast_forward("target-list-lane");
     assert_success(&repository.run(repository.root(), &["board", "--json"]));
     assert_eq!(gate_targets(repository.root()), [] as [String; 0]);
@@ -3410,6 +3415,147 @@ fn assert_second_enrolled_edit() {
     gate_templates::assert_shared_enrollment_authority(repository.path());
 }
 
+/// A reservation of two files, whose branch went back to the commit of the first file.
+///
+/// That commit also has a file that nobody declared. Its hooks were off, so no drift check saw it.
+struct ResetToOwnCommit {
+    repository: TempDir,
+    _worktrees: TempDir,
+    holder:     PathBuf,
+    other:      PathBuf,
+    id:         String,
+}
+
+impl ResetToOwnCommit {
+    /// The reset drops the commit of the second file.
+    fn after_a_commit() -> Self {
+        Self::new(|_, holder| {
+            commit_work_without_hooks(holder, "second.txt", "second\n", "second");
+        })
+    }
+
+    /// The reset drops a merge of the target.
+    fn after_a_merge() -> Self {
+        Self::new(|repository, holder| {
+            commit_work_without_hooks(repository, "target.txt", "target\n", "target");
+            GIT.run_without_hooks(holder, ["merge", "--quiet", "--no-edit", "main"]);
+        })
+    }
+
+    /// `advance` adds the commit that the reset drops.
+    fn new(advance: impl FnOnce(&Path, &Path)) -> Self {
+        let repository = initialized_repository();
+        let worktrees = tempdir().expect("worktree parent should exist");
+        let holder = add_worktree(repository.path(), worktrees.path(), "holder");
+        let other = add_worktree(repository.path(), worktrees.path(), "other");
+        let claimed = run_berth(
+            &holder,
+            &[
+                "claim",
+                "file:first.txt",
+                "file:second.txt",
+                "--run",
+                FIRST_RUN,
+                "--why",
+                "protect two files",
+                "--json",
+            ],
+        );
+        assert_success(&claimed);
+        fs::write(holder.join("undeclared.txt"), "undeclared\n")
+            .expect("the undeclared file should be written");
+        git(&holder, &["add", "undeclared.txt"]);
+        commit_work_without_hooks(&holder, "first.txt", "first\n", "first");
+        advance(repository.path(), &holder);
+        git(&holder, &["reset", "--quiet", "--hard", "HEAD~1"]);
+        Self {
+            id: reservation_id(&claimed),
+            repository,
+            _worktrees: worktrees,
+            holder,
+            other,
+        }
+    }
+
+    /// The answer to another worktree that asks for the file of the commit that the reset kept.
+    fn check_first_file(&self) -> String {
+        let checked =
+            run_berth_with_session(&self.other, &["check", "file:first.txt", "--json"], "other");
+        json_output(&checked)["status"].to_string()
+    }
+
+    /// Each start that a rewrite of the branch recorded for the reservation.
+    fn recorded_starts(&self) -> Vec<serde_json::Value> {
+        journal_text(self.repository.path())
+            .lines()
+            .map(|line| {
+                serde_json::from_str::<serde_json::Value>(line).expect("journal should decode")
+            })
+            .filter(|event| event["op"] == "resnapshot" && event["reservation_id"] == self.id)
+            .map(|event| event["snapshot"]["claim_snapshot"].clone())
+            .collect()
+    }
+}
+
+/// No command frees the file of the older commit before the commit is on the target.
+#[test]
+fn a_reset_to_an_own_commit_frees_no_file_of_the_older_commit() {
+    let work = ResetToOwnCommit::after_a_commit();
+    let mut answers = vec![("reset", work.check_first_file())];
+    let drift = run_berth(
+        &work.holder,
+        &["drift", "--full", "--reservation", &work.id, "--json"],
+    );
+    answers.push(("full drift", work.check_first_file()));
+    let tip = commit_work(&work.holder, "second.txt", "second again\n", "second again");
+    answers.push(("new commit", work.check_first_file()));
+    let released = run_berth(&work.holder, &["release", &work.id, "--json"]);
+    answers.push(("release", work.check_first_file()));
+    // Only the last commit lands. The older one is not on the target.
+    GIT.run_without_hooks(work.repository.path(), ["cherry-pick", tip.as_str()]);
+    answers.push(("landing of the last commit", work.check_first_file()));
+    let settled = run_berth(&work.holder, &["release", &work.id, "--json"]);
+    answers.push(("second release", work.check_first_file()));
+
+    assert!(
+        answers
+            .iter()
+            .all(|(_, answer)| answer == "\"blocked_by_overlap\""),
+        "{answers:?}\ndrift: {}\nrelease: {}\nsecond release: {}",
+        json_output(&drift)["payload"]["data"],
+        json_output(&released)["payload"]["data"],
+        json_output(&settled)["payload"]["data"],
+    );
+}
+
+/// A full comparison after the reset still finds an undeclared file of the kept commit.
+#[test]
+fn a_reset_to_an_own_commit_keeps_an_undeclared_file_in_the_comparison() {
+    let work = ResetToOwnCommit::after_a_commit();
+    let drift = run_berth(
+        &work.holder,
+        &["drift", "--full", "--reservation", &work.id, "--json"],
+    );
+
+    assert!(
+        json_output(&drift)["payload"]["data"]["results"]
+            .to_string()
+            .contains("undeclared.txt"),
+        "{}",
+        json_output(&drift)["payload"]["data"]
+    );
+}
+
+#[test]
+fn a_reset_to_an_own_commit_keeps_the_start_of_the_work() {
+    for work in [
+        ResetToOwnCommit::after_a_commit(),
+        ResetToOwnCommit::after_a_merge(),
+    ] {
+        assert_eq!(work.recorded_starts(), Vec::<serde_json::Value>::new());
+    }
+}
+
 #[test]
 fn uninterrupted_apply_rebase_reanchors_active_reservation_above_unrelated_trunk_work() {
     let repository =
@@ -3446,11 +3592,7 @@ fn uninterrupted_apply_rebase_reanchors_active_reservation_above_unrelated_trunk
     }));
 
     let checkpointed = run_berth(&holder, &["release", &id, "--json"]);
-    assert!(
-        checkpointed.status.success(),
-        "{}",
-        json_output(&checkpointed)
-    );
+    assert_reservation_open(&checkpointed);
     assert_eq!(json_output(&checkpointed)["status"], "outstanding");
     let checkpoint = journal_text(root)
         .lines()
@@ -3501,7 +3643,7 @@ fn active_lower_reservation_keeps_both_split_commits_after_update_refs() {
 
     git(&holder, &["switch", "--quiet", "lower"]);
     let checkpoint = run_berth(&holder, &["release", &id, "--json"]);
-    assert!(checkpoint.status.success(), "{}", json_output(&checkpoint));
+    assert_reservation_open(&checkpoint);
     assert_eq!(json_output(&checkpoint)["status"], "outstanding");
     assert_split_checkpoint_interval(root, &id, &trunk, &first_split, &second_split);
 }
@@ -3700,7 +3842,7 @@ fn session_mapping_authorizes_only_its_live_claim_and_retires_at_checkpoint() {
         &["release", &reservation_id, "--json"],
         session_id,
     );
-    assert!(checkpointed.status.success());
+    assert_reservation_open(&checkpointed);
     assert_eq!(
         json_output(&checkpointed)["payload"]["data"]["session_mapping_publication"]["status"],
         "published"
@@ -3730,7 +3872,8 @@ fn session_mapping_authorizes_only_its_live_claim_and_retires_at_checkpoint() {
 
     fs::write(
         repository.path().join(SESSION_MAPPING_PATH),
-        mapping_before_checkpoint,
+        stale_session_index::without_journal_position(&mapping_before_checkpoint)
+            .expect("index with a journal position"),
     )
     .expect("stale mapping should write");
     let stale = run_berth_with_session(
@@ -3877,7 +4020,7 @@ fn mapping_publication_failures_are_reported_by_claim_and_checkpoint() {
         &["release", &reservation_id, "--json"],
         "checkpoint-publication-failure",
     );
-    assert!(checkpointed.status.success());
+    assert_reservation_open(&checkpointed);
     assert_eq!(
         json_output(&checkpointed)["payload"]["data"]["session_mapping_publication"]["status"],
         "unavailable"
@@ -3947,11 +4090,12 @@ fn integrate_rejects_every_invalid_coordination_identity() {
         )
     );
 
-    assert!(
-        run_berth(repository.path(), &["release", &mapped_id, "--json"])
-            .status
-            .success()
-    );
+    assert_reservation_open(&run_berth(
+        repository.path(),
+        &["release", &mapped_id, "--json"],
+    ));
+    let stale_mapping = stale_session_index::without_journal_position(&stale_mapping)
+        .expect("index with a journal position");
     fs::write(&mapping_path, stale_mapping).expect("stale session mapping should write");
     let rejected = run_berth_with_session(
         &integration_root,
@@ -4303,7 +4447,7 @@ fn retention_ref_writes_and_deletions_suppress_the_repository_root_hook() {
     let retention_ref = format!("refs/cargo-berth/reservations/{reservation_id}");
 
     let checkpointed = run_berth(repository.path(), &["release", &reservation_id, "--json"]);
-    assert!(checkpointed.status.success());
+    assert_reservation_open(&checkpointed);
     assert_eq!(
         json_output(&checkpointed)["payload"]["data"]["status"],
         "checkpointed"
@@ -5993,11 +6137,10 @@ fn committed_hook_persists_one_scoped_patch_evaluation_record() {
         ],
     );
     let protected_tip = git_stdout(repository.path(), &["rev-parse", "HEAD"]);
-    assert!(
-        run_berth(repository.path(), &["release", &reservation_id, "--json"])
-            .status
-            .success()
-    );
+    assert_success(&run_berth(
+        repository.path(),
+        &["release", &reservation_id, "--json"],
+    ));
     git(
         repository.path(),
         &[
@@ -6740,11 +6883,10 @@ fn deleting_the_retention_and_recorded_head_refs_leaves_no_hook_owned_reference(
         "prunable",
     );
     let predecessor_id = reservation_id(&predecessor);
-    assert!(
-        run_berth(&predecessor_root, &["release", &predecessor_id, "--json"])
-            .status
-            .success()
-    );
+    assert_reservation_open(&run_berth(
+        &predecessor_root,
+        &["release", &predecessor_id, "--json"],
+    ));
     git(
         repository.path(),
         &[

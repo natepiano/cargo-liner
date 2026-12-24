@@ -11,6 +11,7 @@ use cargo_berth_test_support::LedgerTemplate;
 use cargo_berth_test_support::OptionalLocks;
 use cargo_berth_test_support::RepositoryTemplate;
 use cargo_berth_test_support::TemplateBuildTiming;
+use cargo_berth_test_support::assert_reservation_open;
 use cargo_berth_test_support::assert_success;
 use cargo_berth_test_support::berth_command;
 use cargo_berth_test_support::claim_id;
@@ -104,7 +105,7 @@ fn build_compaction_history(root: &Path) -> TestResult {
         .env("CARGO_BERTH_RUN", HOLDER_RUN)
         .env_remove("CARGO_BERTH_SESSION_ID")
         .output()?;
-    assert_success(&released);
+    assert_reservation_open(&released);
     // An unclaimed file gives the PostToolUse hook a widening to report.
     write_file(root, "unclaimed.txt", "unclaimed\n");
     Ok(())

@@ -29,7 +29,7 @@ The problem was measured on natedev in `hana_catalyst-inspectors` (17 worktrees,
   `render_pre_tool_use_answer` maps the exit code to a hook result:
   - `Clear` allows the edit.
   - `LedgerUnreadable` (4) fails open: the edit is allowed with a notice.
-  - `BlockedByOverlap`, `BlockedByOrdering`, `UsageError`, `BlockedByContention` (6) and `TerminalViewFailed` refuse. The hook writes the engine's rendered blocks to stderr and exits 2.
+  - `BlockedByOverlap`, `BlockedByOrdering`, `UsageError`, `BlockedByContention` (6), `TerminalViewFailed`, `ReservationOpen` (8) and `ReservationUnjudged` (9) refuse. `check` does not return 8 or 9. The hook writes the engine's rendered blocks to stderr and exits 2.
 - **Phase edit caller.** The Python hook calls `cargo-berth check <scopes> --json`
   in the worktree with the stored work name in `CARGO_BERTH_SESSION_ID`.
   The CLI parses a bare check to `SessionMappingOrNew` and
@@ -48,7 +48,7 @@ pub(crate) fn execute(
 
 `execute` runs `execute_with_capacity_recovery` with a `ClaimCapacityRecovery` and adds the releases it committed to the answer. The capacity scan at `maximum_reservations` is described in [worktree-coordination.md](worktree-coordination.md).
 
-`execute_with_capacity_recovery` calls `RepositorySnapshot::discover` once. Every decision pass, the reconcile and the locked acquisition take that snapshot. Each `decide` pass reads `check_repository_observation`, which is `RepositorySnapshot::fresh_observation`: it reads status, HEAD and the worktree list again, and keeps the object reader, the merge-pair cache, the trunk-ancestry cache and the `git merge-tree --stdin` sessions. So one check runs each merge pair and each trunk history read once.
+`execute_with_capacity_recovery` calls `RepositorySnapshot::discover` once. Every decision pass, the reconcile and the locked acquisition take that snapshot. Each `decide` pass reads `check_repository_observation`, which is `RepositorySnapshot::fresh_observation`: it reads status, HEAD and the worktree list again, and keeps the object reader, the merge-pair cache, the trunk-ancestry cache and the `git merge-tree --stdin` sessions. So one check runs each merge pair and each trunk history read once. A pair with a saved answer runs no merge ("Saved merges" in [hook-cost.md](hook-cost.md)).
 
 1. **`decide`, lock-free.**
    - `Ledger::read_for_edit_check(invocation_directory)` returns an `EditCheckLedgerSnapshot`: the replayed `RetainedReservationSet` (or its replay error), the `WorktreeContext` and the full `BerthConfig`. It is read without git, locking, repair or publication; replay goes through the checkpoint.
@@ -178,7 +178,7 @@ The hook's contention presentation leads with "cargo-berth rejected this edit be
 - Concurrency does not change reconcile output: the same journal operations in the same order with the same JSON, and git cost counts equal to the serial sum. Holder dedup stays keyed on `(worktree, recorded target)` in first-seen order.
 - Every observer starts before any is joined. A lazy spawn/join iterator runs them one at a time.
 - A reconcile failure in `check` answers with its own envelope, never as an overlap with no holder.
-- One check owns one `RepositorySnapshot`. Each merge pair, each trunk history read and each checkout's `git merge-tree --stdin` session start at most once in it. Later passes refresh only mutable facts: status, HEAD and the worktree list.
+- One check owns one `RepositorySnapshot`. Each merge pair without a saved answer, each trunk history read and each checkout's `git merge-tree --stdin` session start at most once in it. Later passes refresh only mutable facts: status, HEAD and the worktree list.
 - No test may take a second.
 
 ## Calibration and gotchas
@@ -199,7 +199,7 @@ The hook's contention presentation leads with "cargo-berth rejected this edit be
   - At a load average near 30 each holder's `git status` costs about 10 ms, so the concurrency gain shows only under heavier load.
   - Concurrency launches up to one `git status` per live holder key at once, about 20 processes in hana.
 - **Remaining costs.** The fast path decodes the checkpoint parts that the edit needs. A synthetic repository with a 77 MB journal and a 50 MB `replay-checkpoint.json` gave these peak values: an edit of a held path 36 MB, a Bash hook with no change 36 MB, a Bash hook with a changed held file 58–81 MB, a first-touch claim about 163 MB. A new incursion loads the small state two times, with a peak of 86–88 MB. A rebuild without a usable checkpoint used 505 MB and 5 s with a 301 MB journal, in one process. A request that compares commits keeps one ancestor set for each tip. Each set holds one bit for each commit of the history that the request loaded. The fast path also pays for `PathCase::read` and head-containment reads, which touch git only when a foreign holder keeps keyed committed protection.
-- **Stale holder state.** The fast path trusts retained foreign protection. If a foreign worktree dirtied a held path since the last reconcile, this edit does not see it; the next reconcile finds it, and resolving it falls to the foreign holder as an incursion.
+- **Stale holder state.** The fast path trusts retained foreign protection. If a foreign worktree dirtied a held path since the last reconcile, this edit does not see it; the next reconcile finds it, and resolving it falls to the foreign holder as an incursion. A Bash call with a valid quiet note does not reconcile, so the note can delay that reconcile by up to five minutes. "The quiet note" in [worktree-coordination.md](worktree-coordination.md) gives an example with two units that hold one file.
 - The fast path reports `published` only after the file sync and the directory sync. A sync failure reports `unavailable` with a diagnostic. The session index uses its own publication lock to preserve concurrent updates.
 - **Sibling coverage answers with the caller's reservation.** A path held by a same-run sibling answers `already_held` naming the caller's mapped reservation, not the sibling, as the locked path does.
 - Sibling coverage for an unmapped session reports `left_unmapped`. A mapped session reports `already_held` under its selected reservation. A plan shrink hold leaves the reservation unmapped and reports `left_unmapped` when a harness session exists.

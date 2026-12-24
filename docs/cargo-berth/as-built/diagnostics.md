@@ -18,6 +18,13 @@ Git object <oid> is missing. Restore the missing Git objects.
 For other Git failures, Berth gives the error or names the check that failed.
 The message adds “No Git object is known to be missing.”
 
+An `integrate` refusal and the trunk gate record only that Berth cannot verify the predecessor, not why.
+Their recovery text thus names no missing object. It gives the command that reads the cause.
+
+```text
+Berth cannot verify reservation <predecessor> against <target>. Run `cargo-berth release <predecessor>` to read the cause and its repair. After the repair, run `cargo-berth integrate <id>`.
+```
+
 ## Active reservation without a checkpoint (List 3093)
 
 An absent holder needs a clean recorded HEAD for a checkpoint.
@@ -110,7 +117,7 @@ The template setup reports a home cleanup error. It preserves a failing builder'
 | `ledger/identity.rs` | The journal path, recorded repository ID and expected repository ID. |
 | `worktree/identity.rs` | The path that failed canonical root validation. |
 | `gate/permit.rs` | The journal and pending marker errors when both bypass audit writes fail. |
-| `reconcile.rs`, `merge_extent.failure` | The unavailable integration target or holder worktree. The same failure text appears in the journal and board JSON. |
+| `reconcile.rs`, `merge_extent.failure` | The unavailable integration target or holder worktree, or the holder worktree whose HEAD changed during the read. The same failure text appears in the journal and board JSON. |
 | `worktree/liveness.rs` | The repository whose registry observer stopped or whose worktree list lacks a root. |
 
 Cargo-berth redacts URL credentials in Git stderr before it writes diagnostic text.

@@ -41,6 +41,7 @@ use super::constants::GIT_IGNORE_MISSING_ARG;
 use super::constants::GIT_IS_ANCESTOR_ARG;
 use super::constants::GIT_MERGE_BASE_COMMAND;
 use super::constants::GIT_MERGE_TREE_COMMAND;
+use super::constants::GIT_MESSAGES_ARG;
 use super::constants::GIT_NAME_ONLY_ARG;
 use super::constants::GIT_NO_MESSAGES_ARG;
 use super::constants::GIT_NO_RENAMES_ARG;
@@ -207,6 +208,39 @@ impl PhaseStartTargetFirstParentHistories {
         }
     }
 
+    /// The commits that a path log of the target leaves out with `^`. Without one, it reads the
+    /// complete history.
+    ///
+    /// The log reads each commit that one of `starts` or the first parent of the target does not
+    /// contain. The result names every parent that such a commit has outside this range, so it
+    /// excludes no commit of the range, and Git leaves the range only at a named commit. Git
+    /// ignores an excluded parent when it simplifies a merge, but not one that `^` names. The log
+    /// thus selects the same commits of the range as the complete walk. To exclude only `starts`
+    /// is not sufficient: a merge can have an older parent. Above [`MAXIMUM_BOUNDARY_COMMITS`]
+    /// names, the log also reads the complete history.
+    pub(crate) fn path_log_boundary(&self, starts: &[GitObjectId]) -> Vec<GitObjectId> {
+        match &self.candidate_history {
+            HistoricalCandidateHistory::Available(history) => history
+                .graph
+                .boundary_after(&history.target, starts)
+                .unwrap_or_default(),
+            HistoricalCandidateHistory::NeedsGitQuery => Vec::new(),
+        }
+    }
+
+    /// The parents of a commit in Git's order. The slice is empty when no retained history
+    /// names them.
+    pub(crate) fn known_parents(&self, commit: &GitObjectId) -> &[GitObjectId] {
+        let HistoricalCandidateHistory::Available(history) = &self.candidate_history else {
+            return &[];
+        };
+        history
+            .graph
+            .parents_by_commit
+            .get(commit)
+            .map_or(&[][..], Vec::as_slice)
+    }
+
     /// A completed merge introduces its other-parent work at this observation,
     /// even though later commits must not be charged for that received history again.
     pub(crate) fn entered_with_target_merge(&self, commit: &GitObjectId) -> bool {
@@ -222,6 +256,26 @@ impl PhaseStartTargetFirstParentHistories {
             TargetMergeContributions::NotAMerge => false,
             TargetMergeContributions::Entering(commits) => commits.contains(commit),
         }
+    }
+
+    /// The commits of `phase_start..checkpoint` that the merge at the target received.
+    ///
+    /// There are none when that merge did not receive the checkpoint itself: the finished work is
+    /// then not complete. A commit that was already on the first parent is not received.
+    pub(crate) fn finished_work_in_target_merge(
+        &self,
+        phase_start: &GitObjectId,
+        checkpoint: &GitObjectId,
+    ) -> HashSet<GitObjectId> {
+        let HistoricalCandidateHistory::Available(history) = &self.candidate_history else {
+            return HashSet::new();
+        };
+        if !self.entered_with_target_merge(checkpoint) {
+            return HashSet::new();
+        }
+        let mut finished = history.graph.commits_between(phase_start, checkpoint);
+        finished.retain(|commit| self.entered_with_target_merge(commit));
+        finished
     }
 
     /// Prove that integration history contributes nothing new to any phase range.
@@ -286,6 +340,10 @@ struct CommitAncestryGraph {
     parents_by_commit: HashMap<GitObjectId, Vec<GitObjectId>>,
 }
 
+/// The most commits that one path log names with `^`. The system limits the length of a command
+/// line, so a longer list could stop the log with an error.
+const MAXIMUM_BOUNDARY_COMMITS: usize = 500;
+
 /// The number of commits that one word of an [`AncestorSet`] holds.
 const COMMITS_PER_WORD: usize = 64;
 
@@ -335,6 +393,7 @@ impl CommitNumbers {
 ///
 /// A graph keeps one set for each tip that a caller compares. A repository can have hundreds of
 /// worktrees and thousands of commits, so a set must not hold the commit ids.
+#[derive(Clone)]
 struct AncestorSet {
     commit_numbers: Arc<CommitNumbers>,
     words:          Vec<u64>,
@@ -367,6 +426,14 @@ impl AncestorSet {
                 (self.words[number / COMMITS_PER_WORD] >> (number % COMMITS_PER_WORD)) & 1 == 1
             },
         )
+    }
+
+    /// Keep only the commits that `other`, a set of the same graph, also has.
+    fn retain_common(&mut self, other: &Self) {
+        for (word, other_word) in self.words.iter_mut().zip(&other.words) {
+            *word &= other_word;
+        }
+        self.unnumbered_tip = self.unnumbered_tip.take().filter(|tip| other.contains(tip));
     }
 
     /// The commits of this set that `other`, a set of the same graph, does not have.
@@ -568,6 +635,51 @@ impl CommitAncestryGraph {
         boundaries[candidate]
     }
 
+    /// The `start..tip` commits. A start that the graph does not name gives none.
+    fn commits_between(&self, start: &GitObjectId, tip: &GitObjectId) -> HashSet<GitObjectId> {
+        if !self.contains(start) {
+            return HashSet::new();
+        }
+        self.ancestors_including(tip)
+            .difference(&self.ancestors_including(start))
+            .cloned()
+            .collect()
+    }
+
+    /// Every parent outside the commits that `starts` and the first parent of `target` do not all
+    /// contain. A commit without a parent entry gives no boundary, and more than
+    /// [`MAXIMUM_BOUNDARY_COMMITS`] commits give none. The edge commit of a shallow history has an
+    /// entry with no parents, as a root has, so the boundary stays.
+    fn boundary_after(
+        &self,
+        target: &GitObjectId,
+        starts: &[GitObjectId],
+    ) -> Option<Vec<GitObjectId>> {
+        let first_parent = self.parents_by_commit.get(target)?.first()?;
+        if !starts.iter().all(|start| self.contains(start)) {
+            return None;
+        }
+        let mut before = self.ancestors_including(first_parent).as_ref().clone();
+        for start in starts {
+            before.retain_common(&self.ancestors_including(start));
+        }
+        let mut boundary = HashSet::new();
+        for commit in self.ancestors_including(target).difference(&before) {
+            for parent in self.parents_by_commit.get(commit)? {
+                if before.contains(parent) {
+                    if !self.contains(parent) {
+                        return None;
+                    }
+                    boundary.insert(parent.clone());
+                }
+            }
+        }
+        if boundary.len() > MAXIMUM_BOUNDARY_COMMITS {
+            return None;
+        }
+        Some(boundary.into_iter().collect())
+    }
+
     fn ancestors_including(&self, tip: &GitObjectId) -> Arc<AncestorSet> {
         let mut cached = self
             .ancestors_by_tip
@@ -706,6 +818,34 @@ pub(super) struct UnmergedBranchPaths {
     pub(super) git_queries: u64,
 }
 
+/// The merge of two commits, and the commit that the result is compared with.
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+pub(super) struct MergeComparison {
+    pub(super) compared: GitObjectId,
+    ours:                GitObjectId,
+    theirs:              GitObjectId,
+}
+
+impl MergeComparison {
+    /// The paths that a merge of this branch would change in the trunk.
+    pub(super) fn into_trunk(trunk: &GitObjectId, head: &GitObjectId) -> Self {
+        Self {
+            compared: trunk.clone(),
+            ours:     trunk.clone(),
+            theirs:   head.clone(),
+        }
+    }
+
+    /// The paths of a merge commit that differ from Git's own merge of its parents.
+    pub(super) fn of_merge_commit(commit: &GitObjectId, [ours, theirs]: [&GitObjectId; 2]) -> Self {
+        Self {
+            compared: commit.clone(),
+            ours:     ours.clone(),
+            theirs:   theirs.clone(),
+        }
+    }
+}
+
 /// One checkout supplies all comparisons in a batch. Git checks ancestry during each merge.
 pub(crate) struct EnrollmentMerges<'root> {
     root:    &'root Path,
@@ -728,7 +868,10 @@ impl<'root> EnrollmentMerges<'root> {
         if trunk == head {
             return Ok(Vec::new());
         }
-        Ok(self.session.paths(self.root, trunk, head)?.paths)
+        Ok(self
+            .session
+            .paths(self.root, &MergeComparison::into_trunk(trunk, head))?
+            .paths)
     }
 }
 
@@ -752,7 +895,7 @@ fn observe_unmerged_branch_paths(
             git_queries: 0,
         });
     }
-    BranchMergeSession::default().paths(root, trunk, head)
+    BranchMergeSession::default().paths(root, &MergeComparison::into_trunk(trunk, head))
 }
 
 /// Supported ancestry for one resolved trunk; unsupported history keeps Git's merge semantics.
@@ -774,31 +917,32 @@ impl ResolvedTrunkAncestry {
 
 fn merge_result_paths(
     repository_root: &Path,
-    trunk: &GitObjectId,
+    compared: &GitObjectId,
     result_tree: &GitObjectId,
     mut paths: Vec<ReservationScopePath>,
     mut git_queries: u64,
 ) -> Result<UnmergedBranchPaths, GitError> {
-    let changed = read::merge_result_paths(repository_root, trunk, result_tree)?.or_git(|| {
-        git_queries += 1;
-        let diff_arguments = [
-            GIT_DIFF_COMMAND.to_owned(),
-            GIT_NAME_ONLY_ARG.to_owned(),
-            GIT_NUL_TERMINATED_ARG.to_owned(),
-            GIT_NO_RENAMES_ARG.to_owned(),
-            trunk.to_string(),
-            result_tree.to_string(),
-            GIT_PATHSPEC_SEPARATOR.to_owned(),
-        ];
-        let reply = command::query(repository_root, diff_arguments)?.success()?;
-        let diff_output = reply.output;
-        let source = GitOutputSource::Child(&reply.source);
-        source
-            .text(diff_output.stdout)?
-            .split_terminator('\0')
-            .map(|path| source.path(path))
-            .collect::<Result<Vec<_>, _>>()
-    })?;
+    let changed =
+        read::merge_result_paths(repository_root, compared, result_tree)?.or_git(|| {
+            git_queries += 1;
+            let diff_arguments = [
+                GIT_DIFF_COMMAND.to_owned(),
+                GIT_NAME_ONLY_ARG.to_owned(),
+                GIT_NUL_TERMINATED_ARG.to_owned(),
+                GIT_NO_RENAMES_ARG.to_owned(),
+                compared.to_string(),
+                result_tree.to_string(),
+                GIT_PATHSPEC_SEPARATOR.to_owned(),
+            ];
+            let reply = command::query(repository_root, diff_arguments)?.success()?;
+            let diff_output = reply.output;
+            let source = GitOutputSource::Child(&reply.source);
+            source
+                .text(diff_output.stdout)?
+                .split_terminator('\0')
+                .map(|path| source.path(path))
+                .collect::<Result<Vec<_>, _>>()
+        })?;
     paths.extend(changed);
     paths.sort_by_cached_key(ToString::to_string);
     paths.dedup();
@@ -831,14 +975,22 @@ pub(super) enum BranchMergeSession {
 }
 
 impl BranchMergeSession {
+    /// The messages that a merge for paths asks for.
+    pub(super) const MESSAGES: MergeTreeMessages = MergeTreeMessages::Omit;
+
+    /// Return the paths that differ between the merge result and the compared commit, plus every
+    /// conflicted path.
     pub(super) fn paths(
         &mut self,
         root: &Path,
-        trunk: &GitObjectId,
-        head: &GitObjectId,
+        MergeComparison {
+            compared,
+            ours,
+            theirs,
+        }: &MergeComparison,
     ) -> Result<UnmergedBranchPaths, GitError> {
         let merge = |process: &mut MergeTreeProcess| {
-            let reply = process.merge(trunk, head)?;
+            let reply = process.merge(ours, theirs)?;
             let source = GitOutputSource::Child(process.child.command());
             let paths = reply
                 .conflict_paths
@@ -849,7 +1001,7 @@ impl BranchMergeSession {
         };
         let (result, starts) = match self {
             Self::NotStarted => {
-                let mut process = Box::new(MergeTreeProcess::open(root, MergeTreeMessages::Omit)?);
+                let mut process = Box::new(MergeTreeProcess::open(root, Self::MESSAGES)?);
                 let result = merge(&mut process);
                 *self = Self::Running(process);
                 (result, 1)
@@ -861,7 +1013,7 @@ impl BranchMergeSession {
             *self = Self::NotStarted;
         }
         let (tree, paths) = result?;
-        merge_result_paths(root, trunk, &tree, paths, starts)
+        merge_result_paths(root, compared, &tree, paths, starts)
     }
 }
 
@@ -870,6 +1022,24 @@ impl BranchMergeSession {
 pub(super) enum MergeTreeMessages {
     Omit,
     Include,
+}
+
+impl MergeTreeMessages {
+    /// The arguments of the merge call. A saved answer names them, so a changed argument starts
+    /// a new merge.
+    pub(super) const fn arguments(self) -> [&'static str; 6] {
+        [
+            GIT_MERGE_TREE_COMMAND,
+            GIT_WRITE_TREE_ARG,
+            GIT_NAME_ONLY_ARG,
+            match self {
+                Self::Omit => GIT_NO_MESSAGES_ARG,
+                Self::Include => GIT_MESSAGES_ARG,
+            },
+            GIT_NUL_TERMINATED_ARG,
+            GIT_STDIN_ARG,
+        ]
+    }
 }
 
 /// The result status that `merge-tree --stdin` reports for one pair.
@@ -912,21 +1082,10 @@ impl MergeTreeProcess {
     pub(super) fn source(&self) -> &str { self.child.command() }
 
     pub(super) fn open(root: &Path, messages: MergeTreeMessages) -> Result<Self, GitError> {
-        let message_flag = match messages {
-            MergeTreeMessages::Omit => GIT_NO_MESSAGES_ARG,
-            MergeTreeMessages::Include => "--messages",
-        };
         let child = command::spawn_with_piped_output(
             command::git_command(root)
                 .map_err(GitError::Io)?
-                .args([
-                    GIT_MERGE_TREE_COMMAND,
-                    GIT_WRITE_TREE_ARG,
-                    GIT_NAME_ONLY_ARG,
-                    message_flag,
-                    GIT_NUL_TERMINATED_ARG,
-                    GIT_STDIN_ARG,
-                ])
+                .args(messages.arguments())
                 .stdin(Stdio::piped()),
         )
         .map_err(GitError::Io)?;
@@ -1592,19 +1751,28 @@ pub(crate) fn incursion_range_commits(
 ) -> Result<Vec<HashSet<GitObjectId>>, GitError> {
     let tips = std::iter::once(target).chain(anchors).collect::<Vec<_>>();
     let commit_ancestry_graph = tip_ancestry_graph(repository_root, &tips)?;
-    let target_history = commit_ancestry_graph.ancestors_including(target);
     Ok(anchors
         .iter()
-        .map(|anchor| {
-            if !commit_ancestry_graph.contains(anchor) {
-                return HashSet::new();
-            }
-            let anchor_history = commit_ancestry_graph.ancestors_including(anchor);
-            target_history
-                .difference(&anchor_history)
-                .cloned()
-                .collect()
-        })
+        .map(|anchor| commit_ancestry_graph.commits_between(anchor, target))
+        .collect())
+}
+
+/// Read the commits that one or more `start..tip` intervals contain through one graph.
+pub(crate) fn commits_in_intervals(
+    repository_root: &Path,
+    intervals: &[(&GitObjectId, &GitObjectId)],
+) -> Result<HashSet<GitObjectId>, GitError> {
+    if intervals.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let tips = intervals
+        .iter()
+        .flat_map(|&interval| <[_; 2]>::from(interval))
+        .collect::<Vec<_>>();
+    let commit_ancestry_graph = tip_ancestry_graph(repository_root, &tips)?;
+    Ok(intervals
+        .iter()
+        .flat_map(|&(start, tip)| commit_ancestry_graph.commits_between(start, tip))
         .collect())
 }
 
@@ -2159,6 +2327,38 @@ mod tests {
                     expected.is_disjoint(&other_expected)
                 );
             }
+        }
+        Ok(())
+    }
+
+    /// Each new commit merges one more old commit, so the boundary names every old commit.
+    #[test]
+    fn a_long_boundary_gives_no_limit() -> FixtureResult {
+        let maximum = super::MAXIMUM_BOUNDARY_COMMITS;
+        for (count, named) in [(maximum, maximum), (maximum + 1, 0)] {
+            let ids = commit_ids(2 * count)?;
+            let (old, new) = ids.split_at(count);
+            let start = &old[count - 1];
+            let mut parents_by_commit = HashMap::from([
+                (old[0].clone(), Vec::new()),
+                (new[0].clone(), vec![start.clone(), old[0].clone()]),
+            ]);
+            for index in 1..count {
+                parents_by_commit.insert(old[index].clone(), vec![old[index - 1].clone()]);
+                parents_by_commit.insert(
+                    new[index].clone(),
+                    vec![new[index - 1].clone(), old[index].clone()],
+                );
+            }
+            let graph = super::CommitAncestryGraph {
+                parents_by_commit,
+                ..super::CommitAncestryGraph::default()
+            };
+            let boundary = graph
+                .boundary_after(&new[count - 1], std::slice::from_ref(start))
+                .unwrap_or_default();
+            assert_eq!(boundary.len(), named);
+            assert!(boundary.iter().all(|commit| old.contains(commit)));
         }
         Ok(())
     }

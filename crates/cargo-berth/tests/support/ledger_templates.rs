@@ -11,6 +11,7 @@ use cargo_berth_test_support::MAIN_COORDINATION_RUN_ID;
 use cargo_berth_test_support::OptionalLocks;
 use cargo_berth_test_support::RepositoryTemplate;
 use cargo_berth_test_support::TemplateBuildTiming;
+use cargo_berth_test_support::assert_reservation_open;
 use cargo_berth_test_support::assert_success;
 use cargo_berth_test_support::berth_command;
 use cargo_berth_test_support::json;
@@ -81,7 +82,7 @@ fn build_packed_checkpoint(root: &Path) {
         repo.root(),
         &["commit", "--quiet", "-m", "outstanding work"],
     );
-    assert_success(&repo.run(repo.root(), &["release", &id, "--json"]));
+    assert_reservation_open(&repo.run(repo.root(), &["release", &id, "--json"]));
     assert_success(&repo.run(repo.root(), &["board", "--json"]));
     repo.git_without_hooks(repo.root(), &["pack-refs", "--all"]);
     recorded_history::save(root, repo.root(), &id);

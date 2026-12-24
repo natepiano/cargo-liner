@@ -28,6 +28,7 @@ mod coordination_identity;
 mod drift;
 mod edge;
 mod exit;
+mod feedback_effect;
 mod gate;
 mod gate_timing;
 mod git;

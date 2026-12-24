@@ -21,8 +21,10 @@ use super::identity::DriftActingIdentity;
 use super::identity::DriftActingRun;
 use super::identity::DriftRunValidation;
 use super::identity::DriftScopeAcquisition;
+use super::narrowing::UnchangedDriftFiles;
 use super::observation;
 use super::observation::FingerprintObservation;
+use super::observation::ObservedDriftChanges;
 use super::observation::PostWriteAuthorship;
 use super::observation::PostWriteClaimSubject;
 use super::ordering;
@@ -73,6 +75,7 @@ use crate::output::CommandVerb;
 use crate::output::EngineAnswerOccasion;
 use crate::output::OutputEnvelope;
 use crate::reconcile;
+use crate::reconcile::ForeignHolderRead;
 use crate::reconcile::ObservedReservationsStatus;
 use crate::reconcile::ReconcileError;
 use crate::reconcile::ReconciledDriftPreflight;
@@ -100,6 +103,13 @@ use crate::verb::claim::ReservationAcquisition;
 struct PostWritePathAttribution {
     outcome: DriftPathAttributionOutcome,
     results: Vec<ReservationDriftResult>,
+}
+
+impl PostWritePathAttribution {
+    fn add_to(self, report: &mut DriftReport) {
+        report.path_attribution = self.outcome;
+        report.results.extend(self.results);
+    }
 }
 
 enum PreparedDriftExecution {
@@ -294,6 +304,7 @@ struct DriftMutationContext<'observation> {
     observation:                          &'observation FingerprintObservation,
     pre_lock_foreign_path_classification: &'observation PreLockForeignPathClassification,
     pre_lock_reservations:                &'observation PreLockReservations,
+    unchanged_drift_files:                &'observation UnchangedDriftFiles,
 }
 
 /// The reservations and the acting-head containment that drift reads before the lock.
@@ -329,6 +340,14 @@ impl PreLockReservations {
     }
 }
 
+fn git_operation_in_progress(invocation_directory: &Path) -> bool {
+    matches!(
+        WorktreeContext::discover(invocation_directory)
+            .map(|context| WorktreeSettlement::observe(context.administrative_directory())),
+        Ok(WorktreeSettlement::GitOperationInProgress)
+    )
+}
+
 /// Execute one cheap or full drift observation and reconcile any changed paths.
 pub(crate) fn execute(
     request: DriftRequest,
@@ -342,11 +361,7 @@ pub(crate) fn execute(
         },
     };
     // Check before reconciliation writes journal events or caches.
-    if matches!(
-        WorktreeContext::discover(&invocation_directory)
-            .map(|context| WorktreeSettlement::observe(context.administrative_directory())),
-        Ok(WorktreeSettlement::GitOperationInProgress)
-    ) {
+    if git_operation_in_progress(&invocation_directory) {
         return OutputEnvelope::drift(DriftOutcome::NotChecked {
             not_checked: DriftNotCheckedReason::GitOperationInProgress,
         });
@@ -355,13 +370,15 @@ pub(crate) fn execute(
     let reconciled_drift_preflight = match reconcile::reconcile_for_drift(
         &invocation_directory,
         |repository, _, reservations| {
-            prepare_drift_execution(
+            let prepared = prepare_drift_execution(
                 request,
                 repository,
                 reservations,
                 recovery_command_line,
                 &mut bash_call,
-            )
+            );
+            let holder_read = foreign_holder_read(repository, &prepared);
+            (prepared, holder_read)
         },
     ) {
         Ok(Enrollment::Enrolled(reconciled_drift_preflight)) => reconciled_drift_preflight,
@@ -527,7 +544,18 @@ fn check_bash_files(
             path_case,
         ),
         ProtectionScope::AllChanges => {
-            ActingHeadContainment::observe_for_actor(reservations, repository, *authorization)
+            // Drift reuses this result, so it must also cover the paths that only drift reads.
+            let mut changed = paths.clone();
+            if let Ok(PreparedDriftExecution::Observed(drift)) = prepared {
+                changed.extend(drift.observation.changes.changed_paths());
+            }
+            ActingHeadContainment::observe_for_drift(
+                reservations,
+                repository,
+                *authorization,
+                &changed,
+                path_case,
+            )
         },
     };
     let result = reservations
@@ -766,6 +794,39 @@ fn record_bash_observation(
     filtered
 }
 
+/// Name the files whose state in another worktree can change the answer of this drift call.
+///
+/// A cheap comparison judges its changed files and, for the files that a Bash hook must claim, each
+/// dirty file. The reconciliation adds the files that active reservations hold. A full comparison
+/// also judges committed files, so it needs the complete status.
+fn foreign_holder_read(
+    repository: &crate::git::RepositorySnapshot,
+    prepared: &Result<PreparedDriftExecution, DriftExecutionError>,
+) -> ForeignHolderRead {
+    let Ok(PreparedDriftExecution::Observed(prepared)) = prepared else {
+        return ForeignHolderRead::Complete;
+    };
+    let observation = &prepared.observation;
+    if !matches!(observation.changes, ObservedDriftChanges::Cheap(_))
+        || !matches!(
+            PathCase::read(repository.context().common_git_directory()),
+            Ok(PathCase::Sensitive)
+        )
+    {
+        return ForeignHolderRead::Complete;
+    }
+    let mut files = observation.changes.changed_paths();
+    files.extend(
+        observation
+            .cache_value
+            .modified_paths()
+            .into_iter()
+            .cloned(),
+    );
+    ordering::normalize_paths(&mut files);
+    ForeignHolderRead::Judged(files)
+}
+
 fn execute_inner(
     request: DriftRequest,
     repository: &crate::git::RepositorySnapshot,
@@ -796,16 +857,19 @@ fn execute_inner(
         &reconciliation_report.repository_snapshot,
         &initial_reservations,
     )?;
-    if !observation
-        .changes
-        .has_changes_for(initial_subjects.reporting.as_slice())
-    {
-        return Ok(Enrollment::Enrolled(unchanged_report(
-            repository,
-            &cache_path,
-            &observation,
-            initial_subjects.reporting.as_slice(),
-        )));
+    let reporting = initial_subjects.reporting.as_slice();
+    let unchanged_drift_files = find_unchanged_drift_files(
+        request,
+        repository,
+        &initial_reservations,
+        reporting,
+        acting_identity,
+        &identity_validation,
+        &observation,
+    );
+    if unchanged_drift_files.is_empty() && !observation.changes.has_changes_for(reporting) {
+        let report = unchanged_report(repository, &cache_path, &observation, reporting);
+        return Ok(Enrollment::Enrolled(report));
     }
     // This branch returns before `transact_classification` decides refusal, stating
     // `DriftScopeAcquisition::Permitted` without asking. Two facts make that right; both are
@@ -824,12 +888,11 @@ fn execute_inner(
     // means no `Active` reservation exists here at all. Occupancy requires an `Active` holder,
     // so there is no incumbent for the question to find. Widening the reporting filter to ask
     // about the run would break that implication and this branch with it.
-    if initial_subjects.reporting.is_empty()
-        && matches!(
-            initial_subjects.post_write_first_touch,
-            PostWriteFirstTouchRequirement::Required
-        )
-    {
+    let first_touch_required = matches!(
+        initial_subjects.post_write_first_touch,
+        PostWriteFirstTouchRequirement::Required
+    );
+    if reporting.is_empty() && first_touch_required {
         ledger.discard_retained_replay();
         let report =
             claim_unassigned_changes(&observation, recovery_command_line, capacity_recovery)?;
@@ -843,11 +906,13 @@ fn execute_inner(
         &reconciliation_report.journal_snapshot,
         repository,
         resolved_edit_authorization,
+        &observation.changes,
+        path_case,
     );
     let pre_lock_foreign_path_classification = classify_foreign_paths_before_lock(
         repository,
         &pre_lock_reservations.reservations,
-        initial_subjects.reporting.as_slice(),
+        reporting,
         &observation,
         acting_identity,
         &reconciliation_report.repository_snapshot,
@@ -864,15 +929,10 @@ fn execute_inner(
         observation: &observation,
         pre_lock_foreign_path_classification: &pre_lock_foreign_path_classification,
         pre_lock_reservations: &pre_lock_reservations,
+        unchanged_drift_files: &unchanged_drift_files,
     };
-    let (mut report, maintenance) = transact_classification(&drift_mutation_context)?;
+    let (mut report, maintenance) = classify_with_commit_names(&drift_mutation_context)?;
     maintenance.report_new_deletion(&reconciliation_report.retention_maintenance);
-    provenance::name_incursion_commits(
-        &pre_lock_reservations.reservations,
-        &observation.changes,
-        pre_lock_foreign_path_classification.committed_history(),
-        &mut report,
-    );
     // A refusal in `report.scope_acquisition` withholds every remaining acquisition: the
     // post-write first touch below, and the fingerprint publication that would move the
     // worktree's shared comparison baseline under the run that does occupy it. The previous
@@ -884,22 +944,51 @@ fn execute_inner(
     // The unchanged early return sits outside that account entirely. An observation that finds
     // no change for any reporting subject publishes the fingerprint and returns above, before
     // the lock that decides refusal, so such a run is never refused and never told it was.
-    let acquisition_permitted =
-        matches!(report.scope_acquisition, DriftScopeAcquisition::Permitted);
-    if acquisition_permitted
-        && matches!(
-            initial_subjects.post_write_first_touch,
-            PostWriteFirstTouchRequirement::Required
-        )
+    if matches!(report.scope_acquisition, DriftScopeAcquisition::Permitted) && first_touch_required
     {
         ledger.discard_retained_replay();
-        let attribution =
-            claim_post_write_paths(&observation, recovery_command_line, capacity_recovery)?;
-        report.path_attribution = attribution.outcome;
-        report.results.extend(attribution.results);
+        claim_post_write_paths(&observation, recovery_command_line, capacity_recovery)?
+            .add_to(&mut report);
     }
     finish_drift_fingerprint(repository, &report, &cache_path, &observation);
     Ok(Enrollment::Enrolled(report))
+}
+
+/// Find the files without work that this run can remove from the reporting reservations.
+///
+/// A run that may not widen a reservation may not remove a file from it. The ledger transaction
+/// asks the same question again.
+fn find_unchanged_drift_files(
+    request: DriftRequest,
+    repository: &crate::git::RepositorySnapshot,
+    reservations: &RetainedReservationSet,
+    reporting: &[ReservationId],
+    acting_identity: DriftActingIdentity,
+    identity_validation: &CoordinationIdentityValidationContext,
+    observation: &FingerprintObservation,
+) -> UnchangedDriftFiles {
+    let permitted = acting_identity
+        .run_for_mutation(request.reservation)
+        .is_ok()
+        && matches!(
+            DriftRunValidation::resolve(identity_validation.resolved_edit_authorization())
+                .authorize_scope_acquisition(
+                    reservations,
+                    repository.context(),
+                    identity_validation
+                ),
+            Ok(DriftScopeAcquisition::Permitted)
+        );
+    if !permitted {
+        return UnchangedDriftFiles::default();
+    }
+    UnchangedDriftFiles::find(
+        repository,
+        reservations,
+        reporting,
+        acting_identity.worktree(),
+        observation,
+    )
 }
 
 /// Claim the changed paths for a worktree that has no active reservation.
@@ -969,14 +1058,18 @@ fn prepare_pre_lock_reservations(
     journal_snapshot: &ReconciledJournalSnapshot,
     repository: &crate::git::RepositorySnapshot,
     resolved_edit_authorization: ResolvedEditAuthorization,
+    changes: &ObservedDriftChanges,
+    path_case: PathCase,
 ) -> PreLockReservations {
     let status = journal_snapshot.observed_reservations(&reservations);
     let containment = match prepared {
         DriftContainment::FromBash(observed) => observed,
-        DriftContainment::Required => ActingHeadContainment::observe_for_actor(
+        DriftContainment::Required => ActingHeadContainment::observe_for_drift(
             &reservations,
             repository,
             resolved_edit_authorization,
+            &changes.changed_paths(),
+            path_case,
         ),
     };
     PreLockReservations {
@@ -1255,6 +1348,22 @@ fn paths_from_scopes(
     })
 }
 
+/// Classify under the ledger lock, then name the commits of each incursion in the report.
+fn classify_with_commit_names(
+    context: &DriftMutationContext<'_>,
+) -> Result<(DriftReport, RetentionMaintenance), DriftExecutionError> {
+    let (mut report, maintenance) = transact_classification(context)?;
+    provenance::name_incursion_commits(
+        &context.pre_lock_reservations.reservations,
+        &context.observation.changes,
+        context
+            .pre_lock_foreign_path_classification
+            .committed_history(),
+        &mut report,
+    );
+    Ok((report, maintenance))
+}
+
 /// Prepare classification before acquisition, then commit only against its journal generation.
 fn transact_classification(
     context: &DriftMutationContext<'_>,
@@ -1314,7 +1423,12 @@ fn transact_classification(
                 context.observation.comparison,
                 acquisition.widening_authorization(),
             ) {
-                Ok(decision) => {
+                Ok(mut decision) => {
+                    if matches!(acquisition, DriftScopeAcquisition::Permitted) {
+                        context
+                            .unchanged_drift_files
+                            .remove_from(&reservations, &mut decision);
+                    }
                     let mut report = decision.report;
                     // `DriftScopeAcquisition::RefusedToSecondRun` means the run holds nothing here,
                     // so no subject can carry its entry into the incumbent's own scopes:
@@ -1542,8 +1656,10 @@ mod tests {
     use crate::ledger::WorktreeContext;
     use crate::output::OutputEnvelope;
     use crate::reconcile;
+    use crate::reconcile::ForeignHolderRead;
     use crate::reconcile::ObservedReservationsStatus;
     use crate::reconcile::ReconciledDriftPreflight;
+    use crate::reservation::MergeExtent;
     use crate::scope::DeclaredReservationScopeSetError;
     use crate::verb::claim::ClaimCapacityRecovery;
 
@@ -1731,7 +1847,7 @@ mod tests {
                 .expect("run marker should publish");
             fs::write(root.join(CHANGED_FILE), "changed content\n").expect("file should change");
             assert!(matches!(
-                reconcile::reconcile_for_drift(root, |_, _, _| ()),
+                reconcile::reconcile_for_drift(root, |_, _, _| ((), ForeignHolderRead::Complete)),
                 Ok(Enrollment::Enrolled(_))
             ));
             Ledger::open(root)
@@ -1760,13 +1876,14 @@ mod tests {
             let recovery_command_line = RecoveryCommandLine::current_process();
             let Enrollment::Enrolled(preflight) =
                 reconcile::reconcile_for_drift(self.root(), |repository, _, reservations| {
-                    prepare_drift_execution(
+                    let prepared = prepare_drift_execution(
                         self.request(),
                         repository,
                         reservations,
                         &recovery_command_line,
                         &mut bash_call,
-                    )
+                    );
+                    (prepared, ForeignHolderRead::Complete)
                 })
                 .expect("drift preflight should reconcile")
             else {
@@ -1984,6 +2101,54 @@ mod tests {
         ledger
             .read_validated_journal()
             .expect("the journal and its projection should agree");
+    }
+
+    /// Another process claims a file after this call reads the reservations. The reconciliation
+    /// then prepares again, and that preparation must judge the file in each other worktree.
+    #[test]
+    fn a_claim_during_a_drift_call_adds_its_file_to_the_judged_files() {
+        let fixture = ChangedFileFixture::new();
+        fs::write(fixture.root().join(NEW_FILE), "new\n").expect("new file should write");
+        let directory = tempdir().expect("folder should be created");
+        let acting = directory.path().join("acting");
+        fixture_git(
+            fixture.root(),
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "--detach",
+                acting.to_str().expect("path should be UTF-8"),
+            ],
+        )
+        .expect("worktree should be added");
+
+        let preflight = reconcile::reconcile_for_drift(&acting, |_, _, _| {
+            append_file_claim(
+                fixture.root(),
+                WorktreeId::new(),
+                CoordinationRunId::new(),
+                NEW_FILE,
+            );
+            ((), ForeignHolderRead::Judged(Vec::new()))
+        });
+
+        assert!(matches!(preflight, Ok(Enrollment::Enrolled(_))));
+        let events = Ledger::open(fixture.root())
+            .expect("ledger should open")
+            .journal_events_for_test()
+            .expect("journal should decode");
+        let new_file = NEW_FILE.parse().expect("path should parse");
+        assert!(
+            events.iter().any(|event| matches!(
+                &event.operation,
+                JournalOperation::HolderMergeExtentObserved {
+                    extent: MergeExtent::Protected { scopes, .. },
+                    ..
+                } if scopes.as_slice().iter().any(|scope| scope.path == new_file)
+            )),
+            "the changed file of the other worktree should be recorded: {events:?}"
+        );
     }
 
     fn post_commit_request() -> DriftRequest {

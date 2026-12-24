@@ -382,6 +382,7 @@ impl OrderingGraph {
                 | JournalOperation::UnrecordedTargetsPinned { .. }
                 | JournalOperation::Renew { .. }
                 | JournalOperation::Release { .. }
+                | JournalOperation::Narrow { .. }
                 | JournalOperation::IntegrateAbsentHolder { .. }
                 | JournalOperation::ReplaceReleaseDisposition { .. }
                 | JournalOperation::EvidenceRevalidated { .. }

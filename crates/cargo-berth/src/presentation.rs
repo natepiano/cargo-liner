@@ -10,6 +10,7 @@ use serde::Deserializer;
 use serde::Serialize;
 use serde::Serializer;
 
+use crate::alert::IncursionStatement;
 use crate::verb::claim::PhaseReservationCandidate;
 
 /// Whether an envelope supplies render-ready output blocks.
@@ -263,6 +264,7 @@ pub(crate) fn outstanding_board_incursion_block(
     foreign_reservation_ids: &[String],
     incident_id: &str,
     resolution: &IncursionResolutionGuidance<'_>,
+    statement: IncursionStatement,
 ) -> String {
     let incident = format!(
         "INCURSION: reservation {reservation_id} entered {}, held by {}; incident {incident_id}.",
@@ -273,10 +275,18 @@ pub(crate) fn outstanding_board_incursion_block(
         1 => "1 outstanding incursion".to_owned(),
         outstanding_count => format!("{outstanding_count} outstanding incursions"),
     };
-    format!(
-        "{incident} STOP. Reservation {reservation_id} has {outstanding_incursions}. Resolve this incident with `cargo-berth {}` or every outstanding incursion with `cargo-berth {}` before making more changes.",
+    let commands = format!(
+        "Resolve this incident with `cargo-berth {}` or every outstanding incursion with `cargo-berth {}`",
         resolution.incident_action, resolution.every_action
-    )
+    );
+    match statement {
+        IncursionStatement::Stop => format!(
+            "{incident} STOP. Reservation {reservation_id} has {outstanding_incursions}. {commands} before making more changes."
+        ),
+        IncursionStatement::OwnerlessNotice => format!(
+            "{incident} No readable worktree holds reservation {reservation_id}, which has {outstanding_incursions}. {commands} after reviewing the work."
+        ),
+    }
 }
 
 /// Render one bypass marker recovered and filed during the current board read.

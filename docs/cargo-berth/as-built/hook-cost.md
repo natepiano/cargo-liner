@@ -27,11 +27,130 @@ Identical entries or an unchanged acting entry need no Git merge process.
 Missing entries, changes on both sides with different results, or uncertain history require the full comparison.
 For a different target, only paths that remain after the acting HEAD comparison need a target comparison.
 
-When drift has changes to classify, the list uses full containment for the reconciled reservations.
+When drift has changes to classify, the list uses the containment of the complete files, not only of the dirty files.
+Drift and this list compare only the holders whose protection touches a file of the comparison: a dirty file, a committed file of a reservation of this worktree, or a file that the last call changed (`ActingHeadContainment::observe_for_drift`).
+A holder that is not compared keeps its complete protection. That protection touches none of these files, so it can add no alert and no refusal.
+One answer improves: when Git cannot compare a holder that touches none of these files, the hook still gives `foreign_held_files`. Before, the failure made the list incomplete, and the hook left it out.
+One record differs: `bind_widened_scopes` reads all scopes of the own reservation. A holder that is not compared can overlap a scope that the reservation already has, so the `widen` record can have `existing_answers_cover_every_overlap` where it had `no_conflict`. Only the added scopes decide a refusal, so no permission changes.
+When a checkout has one such holder, all holders of that checkout are compared, because they share one extent.
 Drift computes containment separately from the initial reservations.
 Both checks share the Git cache in `RepositorySnapshot`.
-A full comparison skips a merge for identical heads, a cached pair or a holder that the base already contains.
+A full comparison skips a merge for identical heads, a cached pair, a saved pair or a holder that the base already contains.
 Otherwise, it starts `git merge-tree` or uses an existing merge process for that checkout.
+
+### Files that leave a reservation
+
+`UnchangedDriftFiles::find` in `drift/narrowing.rs` adds no Git call when no drift-added file lost its changes.
+For each reservation with such files, it reads the branch of `HEAD` and the index one time and starts one `git log` for all the files.
+A file that a commit changed and a later commit changed back stays in the reservation, so each full comparison starts this `git log` again.
+A file that a merge brought into the branch has the same cost: it stays in the reservation and costs one `git log` in each full comparison.
+When a rewrite of the branch moved the start of the work, a second `git log` compares with the commit of the claim.
+`a_full_check_removes_every_restored_file_with_one_record_and_one_log` in `tests/drift.rs` counts the calls.
+
+### Saved merges
+
+`git merge-tree` takes 0.8 to 2.7 s in a large repository. Its answer for two commits stays the same until a commit or a setting changes.
+`SavedMerges` (`git/saved_merge.rs`) therefore keeps the paths of each successful merge in `merge-answers.json` in the ledger directory.
+`RepositorySnapshot::unmerged_branch_paths` reads it, so the recorded surface of a holder and the comparison of two worktrees both use it.
+`RepositorySnapshot::hand_merged_paths` also reads it. `drift` asks this for each merge commit that it judges, also in the call of the post-commit hook.
+The file has only the committed part. Each caller adds the changed files of the worktree after it, as before.
+
+The key of an answer is `MergeComparison` (the two merged commits, in order, and the commit that the result is compared with) and `MergeSettings`, a digest of these inputs:
+
+- the arguments of the merge call (`MergeTreeMessages::arguments`, which the call also uses) and `ANSWER_VERSION`, so a later version of cargo-berth that asks or reads differently does not use an old answer;
+- the resolved path, size, inode and modification time of the Git program, in place of the Git version, because a version query starts a process;
+- each configuration section except `branch`, `remote`, `gc` and `maintenance`, so an unknown setting also counts;
+- the attribute files of the installation, the user, `info/attributes` and each folder of the index, and the index entries of `.gitattributes`.
+
+A folder attribute file has its name relative to the checkout, so two checkouts with equal settings share an answer, also in one call.
+Raise `ANSWER_VERSION` when cargo-berth can make other paths from the same merge output.
+A command reads the settings one time for each checkout. Each checkout has its own cell, so a slow read does not stop the threads that read other checkouts.
+
+The merge has no merge base argument, so the key has none. The two commits decide the merge base.
+
+The normal merge runs, and its answer is not saved, when an input has no cheap and certain value:
+
+- the repository needs Git for its reads (`read::open` gives `GitRequired`), is shallow or has grafts;
+- the configuration has a merge driver, `core.attributesFile`, `attr.tree` or `merge.renormalize = true`, which starts filter programs;
+- the environment has `GIT_ATTR_SOURCE`, `GIT_ATTR_NOSYSTEM` or `GIT_GRAFT_FILE`;
+- the index has a submodule or a sparse folder;
+- the Git program is a script (`#!`), which can start any Git;
+- the program is `/usr/bin/git` on macOS, which starts the Git of the selected developer tools;
+- an attribute file is not readable, or a setting changed during the merge.
+
+One input is not in the key: an untracked `.gitattributes` in a folder that the index does not have.
+A search for it must read each folder of the worktree in each command, so this case stays a known limit.
+
+A `git merge-tree --stdin` process reads its settings one time, when it starts.
+All merges in a checkout come through `SavedMerges::paths`, so the settings of the key are read before the process starts.
+The last step reads them again and saves no answer after a change.
+
+A missing, unreadable or damaged file gives no answers, and the next merge replaces it. A failed merge saves nothing.
+A command writes the file one time, when it ends its observations (`Drop` of `SavedMerges`).
+It reads the file again, adds its answers, writes a new file and renames it (`ledger::publication::publish_record`).
+No writer waits for a lock or for a disk sync, and no reader sees a mixed file. A failed write has no effect on the check.
+When two commands write at one moment, the answers of one of them can be absent. The next check that needs them merges again.
+
+The file keeps at most 512 answers and 1 MiB. One answer above 1 MiB is not saved and removes no other answer. Its order is the use order of the compared commits: the commit that receives the merge, or the merge commit.
+A writer moves the answers of each compared commit that it used to the end, and the answers at the start leave first.
+A complete check uses the present target, so the answers for that target stay, and the answers for an old target leave.
+512 is about 110 reservations against the present target, the same number against the target before it, and room for the comparisons between worktrees.
+1 MiB is about 40 paths for each answer.
+`SessionStart` removes the file, and a temporary file of a stopped writer, 24 hours after its last write.
+
+### Status of the other worktrees
+
+A reconciliation reads the Git status of each holder worktree, because an uncommitted change protects its file.
+A complete status decodes each tree of `HEAD`, reads the metadata of each tracked file and lists each folder.
+A cheap comparison needs this status only for the files that it judges: its changed files, the dirty files of its own worktree and the files that active reservations hold.
+The last group is necessary because the edit check permits a held file from the recorded protection and reads no status of another worktree.
+The Bash call of a third worktree can be the only reconciliation before that check, so the group contains the reservations of all worktrees.
+In each holder worktree, `holder_read_in_worktree` leaves out the files that only this holder reserves. It names a file one time, also when many reservations hold it.
+A file of an outstanding reservation is not in the group, because the edit check of such a file reads the complete status.
+`foreign_holder_read` in `drift/execution.rs` names the changed and dirty files one time in each call.
+The files of the reservations come from the reservation set of the current preparation. Another process can add a claim during the call. The reconciliation then prepares again and judges the file of that claim.
+`HolderMergeInputs::recorded_extent` in `reconcile.rs` uses the recorded merge extent of a holder again when all of these are true:
+
+- each unreleased reservation of the holder records a `Protected` extent with the same key;
+- the key names the current `HEAD`, the current target commit and the current reservation group;
+- each reservation keeps its recorded share when the holder's surface is divided again under the current claims;
+- no reservation of the holder is integrated;
+- `RepositorySnapshot::file_status_at` gives each judged file its recorded state.
+
+If one of these is false, the comparison reads the complete status and records it.
+A comparison also needs the complete status in these cases:
+
+- an active reservation of a worktree other than the holder contains a folder;
+- it starts at the phase start;
+- the file system ignores letter case;
+- the observation asks for released history. Drift then observes its files a second time, and that observation can find more files.
+
+`status_for_files` in `git/read.rs` proves an unchanged file from its metadata, as Git does, and compares only the other files with their content and the ignore rules.
+Metadata proves nothing for a file that changed in the second of the index file.
+Git reports a changed file as unchanged while its index entry has the `skip-worktree` or the `assume-unchanged` flag. The complete status and this read give the same answer, so Berth does not see such a change.
+The index names the tree that it holds until a change is staged. If this is the tree of `HEAD`, no file needs a lookup in `HEAD`.
+The number of judged files has no limit, but the read uses the complete status when that is cheaper:
+
+- the holder has a staged change, and the comparison judges more than 500 files (`MAXIMUM_HEAD_LOOKUPS`);
+- more than 75 judged files have no proof from metadata (`MAXIMUM_STATUS_PATHSPECS`).
+
+A changed file of another worktree that the comparison does not judge is not recorded by this call.
+The next board, claim, release, gate, full drift or drift after a commit of the holder records it.
+Such a call adds no journal record. The quiet note of a Bash hook depends on the journal length (`StateDigest::journal` in `hook/quiet_answer.rs`), so the note then stays valid longer.
+The reconciliation holds the mutation lock while it waits for the judged files. The observation must not take that lock.
+
+Time of one read in a checkout of 4,000 files in 200 folders (test build, natedev, best of five reads). The complete status needs 26 ms.
+
+| Judged files | Unchanged | Unchanged, beside a staged change | Untracked |
+| --- | --- | --- | --- |
+| 1 | 16 ms | 16 ms | 19 ms |
+| 50 | 17 ms | 18 ms | 23 ms |
+| 100 | 17 ms | 20 ms | 31 ms |
+| 500 | 18 ms | 26 ms | — |
+| 2,000 | 21 ms | 40 ms | — |
+| 4,000 | 25 ms | 57 ms | — |
+
+The first 16 ms open the repository and decode the index.
 
 ## Check under load
 
@@ -127,6 +246,14 @@ The pre-edit `cargo-berth check` is described in [check-under-load.md](check-und
 
 ### Hook passes skip released and foreign work
 
+- `reconcile.rs`, `observe_holder_merge_extents`: at most `CONCURRENT_HOLDER_OBSERVATIONS` (8) threads read the worktrees of the holders at one time. Each read holds the decoded Git index of one worktree. The memory of a pass thus depends on this limit and on the size of the index, and not on the number of holders. A test build in a test repository with 20 holders and 12,000 index entries gave these medians for a Bash call after a write in the hook's own claim:
+
+  | Threads | Private memory | Time of the hook |
+  | --- | --- | --- |
+  | One for each holder | 120 MB | 0.26 s |
+  | 8 | 57 MB | 0.38 s |
+
+  With one holder the memory is 16 MB and 17 MB. Lower limits were measured with one holder only, where the limit has no effect.
 - `reconcile.rs`: holder observation and `holder_group` leave out reservations whose lifecycle is `Released`. A released reservation costs no merge extent and no sibling share.
 - `reconcile.rs`, `ReservationEvidenceRead`: on `CompletedBashCall` the pass reads `LiveConstraints { invoking_worktree }`. It reads git evidence for a released reservation only when the reservation is in the invoking worktree or has a nonterminal dependent. A direct invocation and a session start read `AllRetained`.
 - `reconcile.rs`, `reservation_merge_extent`: `scope::ScopeContainmentIndex` indexes the reservation's scopes and its siblings' scopes by first path component and exact file path. Each observed path then tests only the trees under its own first component.
@@ -176,7 +303,7 @@ The pre-edit `cargo-berth check` is described in [check-under-load.md](check-und
 - Incident membership equals a linear scan in order, including the unknown-id case. `incursion_identity_lookup_matches_the_reservation_scan` checks it.
 - One probe per subject per pass. The pre-lock and locked passes each build their own.
 - One ancestor set per distinct tip per request graph, and one repository open per worker. Reachability and first-parent exclusion read the same set.
-- No state lives across requests. A request's graph owns its ancestor sets, and each worker's reader owns its repository. Both drop when the request ends.
+- No state lives in memory across requests. The saved merges are a disposable file. A request's graph owns its ancestor sets, and each worker's reader owns its repository. Both drop when the request ends.
 - `ReadWorkCounts` only observes. No Git decision reads it.
 - No test takes a second.
 - Some paths keep the scan:
@@ -221,7 +348,7 @@ Current hook cost: the complete post-Bash hook, release build, on the real cargo
 - Callers outside drift use the same keyed overlap search, but they index the holders on each call. They ask once per command, so a shared probe would save nothing there.
 - First-parent intervals share one chain walk and one memoized boundary map. Candidates in one classification share most of their ancestry, so a per-candidate walk that builds a full ancestor set repeats that work.
 - The ancestor sets live in the request's graph because one request asks for the same tips again: reachability, first-parent exclusion and merge contributions all start from them. The repository reader belongs to the worker for the same reason: each candidate needs the same repository. On the real ledger, a new ancestor set for each use and a new open for each candidate cost about 120 ms more CPU per hook call (260 ms against 140 ms) and 168 ms more wall time.
-- Nothing lives across requests. A resident process that keeps the ledger and its indexes between requests would save about 5 ms CPU per request on the real ledger, which does not pay for a resident process.
+- No process lives across requests. A resident process that keeps the ledger and its indexes between requests would save about 5 ms CPU per request on the real ledger, which does not pay for a resident process.
 - Incursion membership uses an id set. Finding each incident's reservation by a linear search over all reservations costs reservations × incidents.
 - Test fixtures come from templates and snapshots. Most of each slow test's time was repeated git and `cargo-berth init` setup that writes no ledger records. Hooked steps still run per test, so every hook a test pins still runs.
 - The test gate deadline is short because the tests that wait on it only need it to expire. The production deadline is unchanged.

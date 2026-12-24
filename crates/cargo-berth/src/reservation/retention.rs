@@ -20,6 +20,8 @@ use serde::Deserialize;
 use serde::Deserializer;
 use serde::Serialize;
 use serde::Serializer;
+use serde_json::Error;
+use serde_json::Value;
 
 use super::absent_holder::HolderIntegration;
 use super::absent_holder::HolderIntegrationRecord;
@@ -88,6 +90,7 @@ use crate::ledger::JournalRelease;
 use crate::ledger::ProtectedPhaseStartHead;
 use crate::ledger::ReservationScope;
 use crate::ledger::ReservationScopeAdditionSet;
+use crate::ledger::ReservationScopeRemovalSet;
 use crate::ledger::ReservationScopeSet;
 use crate::ledger::ReservationSnapshot;
 use crate::ledger::ResolvedEditAuthorization;
@@ -95,6 +98,7 @@ use crate::ledger::ScopeKind;
 use crate::ledger::TargetSelectionOutcome;
 use crate::ledger::TargetSource;
 use crate::ledger::TrunkObservationAtClaim;
+use crate::ledger::WidenCause;
 use crate::ledger::WorktreeAdministrativeLocator;
 use crate::scope::PathCase;
 use crate::session;
@@ -677,6 +681,17 @@ impl RetainedReservationSet {
             }
         }
         Ok(projected)
+    }
+
+    /// Keep only the reservations, answers and incidents whose wire value `keeps` accepts. At most
+    /// one wire value is in memory at a time.
+    pub(crate) fn retain_wire_entries(
+        &mut self,
+        keeps: impl Fn(&Value) -> bool,
+    ) -> Result<(), Error> {
+        retain_wire_entries(&mut self.facts.reservations, Arc::as_ref, &keeps)?;
+        retain_wire_entries(&mut self.facts.answer_records, |record| record, &keeps)?;
+        retain_wire_entries(&mut self.incursion_incidents, |incident| incident, &keeps)
     }
 
     /// Split settled reservations by their positions in the complete fold.
@@ -1739,6 +1754,7 @@ impl ReservationFacts {
                 .try_for_each(|observed| self.apply_merge_extent(observed.reservation_id, extent)),
             JournalOperation::Claim { .. }
             | JournalOperation::Widen { .. }
+            | JournalOperation::Narrow { .. }
             | JournalOperation::Renew { .. }
             | JournalOperation::Release { .. }
             | JournalOperation::IntegrateAbsentHolder { .. }
@@ -1776,11 +1792,20 @@ impl ReservationFacts {
                 });
                 Ok(())
             },
+            JournalOperation::Sequence {
+                predecessor,
+                successor,
+                scopes,
+                ..
+            } => {
+                self.keep_drift_files(*predecessor, scopes.as_slice());
+                self.keep_drift_files(*successor, scopes.as_slice());
+                Ok(())
+            },
             JournalOperation::Incursion { .. }
             | JournalOperation::ResolveIncursion { .. }
             | JournalOperation::OverlapRefused { .. }
             | JournalOperation::ResolveDefer { .. }
-            | JournalOperation::Sequence { .. }
             | JournalOperation::RetireCyclicOrderingEdge { .. }
             | JournalOperation::ForcedIntegrationPermit { .. }
             | JournalOperation::ConsumeForcedIntegrationPermit { .. }
@@ -1845,14 +1870,20 @@ impl ReservationFacts {
             JournalOperation::Widen {
                 reservation_id,
                 added_scopes,
+                cause,
                 authorization,
                 ..
             } => self.apply_widen(
                 *reservation_id,
                 added_scopes,
+                cause,
                 authorization,
                 event.recorded_at(),
             ),
+            JournalOperation::Narrow {
+                reservation_id,
+                removed_scopes,
+            } => self.apply_narrow(*reservation_id, removed_scopes),
             JournalOperation::Renew { reservation_id } => {
                 let reservation = self.find_mut(*reservation_id)?;
                 reservation.last_activity_at = event.recorded_at().clone();
@@ -2063,6 +2094,7 @@ impl ReservationFacts {
             successor_scoped_patch_target_evaluation_schedule:
                 SuccessorScopedPatchTargetEvaluationSchedule::default(),
             race_scopes: replayed_claim.scopes.clone(),
+            drift_added: Vec::new(),
             merge_extent: MergeExtent::NotDerived {
                 protection: replayed_claim.scopes.clone(),
             },
@@ -2100,6 +2132,7 @@ impl ReservationFacts {
         &mut self,
         reservation_id: ReservationId,
         added_scopes: &ReservationScopeAdditionSet,
+        cause: &WidenCause,
         authorization: &ConflictAuthorization,
         recorded_at: &RecordedAt,
     ) -> Result<(), ReservationReplayError> {
@@ -2109,8 +2142,16 @@ impl ReservationFacts {
                 reservation_id,
             ));
         }
+        // An explicit widening also names a drift-added file that the reservation already holds.
+        // An old drift record can name a file that the claim declared. That file stays declared.
         let mut scopes = reservation.race_scopes.as_slice().to_vec();
-        scopes.extend(added_scopes.as_slice().iter().cloned());
+        let new_scopes = added_scopes
+            .as_slice()
+            .iter()
+            .filter(|scope| !scopes.contains(scope))
+            .cloned()
+            .collect::<Vec<_>>();
+        scopes.extend_from_slice(&new_scopes);
         reservation.race_scopes = ReservationScopeSet::try_from(scopes)
             .map_err(|_| ReservationReplayError::EmptyScopeSet(reservation_id))?;
         if matches!(
@@ -2122,8 +2163,51 @@ impl ReservationFacts {
         reservation.advance_integration_proof_subject_revision()?;
         reservation.last_activity_at = recorded_at.clone();
         reservation.advance_revision()?;
+        match cause {
+            WidenCause::Drift => reservation.drift_added.extend(
+                new_scopes
+                    .into_iter()
+                    .filter(|scope| scope.kind == ScopeKind::File),
+            ),
+            WidenCause::Explicit { .. } => reservation.keep_drift_files(added_scopes.as_slice()),
+        }
         reservation.record_widen_authorization(authorization);
         Ok(())
+    }
+
+    /// Replay the removal of files that hold no work. Branch protection stays as it is.
+    fn apply_narrow(
+        &mut self,
+        reservation_id: ReservationId,
+        removed_scopes: &ReservationScopeRemovalSet,
+    ) -> Result<(), ReservationReplayError> {
+        let reservation = self.find_mut(reservation_id)?;
+        let removed = removed_scopes.as_slice();
+        let scopes = reservation
+            .race_scopes
+            .as_slice()
+            .iter()
+            .filter(|scope| !removed.contains(scope))
+            .cloned()
+            .collect::<Vec<_>>();
+        reservation.race_scopes = ReservationScopeSet::try_from(scopes)
+            .map_err(|_| ReservationReplayError::EmptyScopeSet(reservation_id))?;
+        reservation
+            .drift_added
+            .retain(|scope| !removed.contains(scope));
+        reservation.advance_integration_proof_subject_revision()?;
+        reservation.advance_revision()
+    }
+
+    /// Keep the drift-added files of one reservation that `scopes` name.
+    ///
+    /// A reservation that is not loaded is finished, so no drift check removes its files.
+    fn keep_drift_files(&mut self, reservation_id: ReservationId, scopes: &[ReservationScope]) {
+        if let Some(reservation) = self.reservations.iter_mut().find(|reservation| {
+            reservation.id == reservation_id && !reservation.drift_added.is_empty()
+        }) {
+            Arc::make_mut(reservation).keep_drift_files(scopes);
+        }
     }
 
     fn apply_checkpoint(
@@ -2557,6 +2641,50 @@ impl ReservationFacts {
             })
     }
 
+    /// Remove each of `files` that an answer or its overlap names on the side of `worktree`.
+    ///
+    /// An answer names one reservation of a worktree, and a drift check can add the file to another
+    /// one or at a later time. Thus an answer keeps the file in each reservation of both worktrees.
+    /// A released reservation has no answers. Letter case is ignored, because a file that stays is
+    /// safe.
+    pub(crate) fn without_answered_files(
+        &self,
+        worktree: WorktreeId,
+        mut files: Vec<ReservationScope>,
+    ) -> Vec<ReservationScope> {
+        let holders = self
+            .iter()
+            .filter(|reservation| reservation.actor.worktree == worktree)
+            .map(|reservation| reservation.id)
+            .collect::<HashSet<_>>();
+        let acquired = self.iter().flat_map(|reservation| {
+            reservation
+                .authorizations
+                .iter()
+                .flat_map(ConflictAuthorization::overlaps)
+                .map(|overlap| (reservation.actor.worktree, overlap))
+        });
+        let answered = self.answer_records.iter().flat_map(|answer_record| {
+            answer_record
+                .overlap_coverage
+                .iter()
+                .flat_map(OverlapCoverage::overlaps)
+                .map(|overlap| (answer_record.worktree, overlap))
+        });
+        for (_, overlap) in acquired.chain(answered).filter(|(answering, overlap)| {
+            *answering == worktree || holders.contains(&overlap.reservation_id)
+        }) {
+            files.retain(|file| {
+                !overlap
+                    .scopes
+                    .as_slice()
+                    .iter()
+                    .any(|scope| scope.overlaps(file, PathCase::Insensitive))
+            });
+        }
+        files
+    }
+
     /// Select race protection locally and the complete merge protection of a foreign checkout.
     ///
     /// Unavailable derivations can retain different evidence for each holder. Replay keeps
@@ -2682,6 +2810,24 @@ impl ReservationFacts {
             .count();
         count_reaches_limit(count.saturating_add(pending_claims), maximum)
     }
+}
+
+/// Keep the `entries` whose wire value `keeps` accepts. `wire` gives the part of an entry that is
+/// serialized.
+fn retain_wire_entries<Entry, Wire: Serialize>(
+    entries: &mut Vec<Entry>,
+    wire: impl Fn(&Entry) -> &Wire,
+    keeps: impl Fn(&Value) -> bool,
+) -> Result<(), Error> {
+    let mut encoding = Ok(());
+    entries.retain(|entry| match serde_json::to_value(wire(entry)) {
+        Ok(value) => keeps(&value),
+        Err(error) => {
+            encoding = Err(error);
+            true
+        },
+    });
+    encoding
 }
 
 /// Write shared reservations as a plain list.
@@ -2831,6 +2977,7 @@ mod tests {
     use super::ProtectedConflictHolder;
     use super::Reservation;
     use super::ReservationConflict;
+    use super::ReservationReplayError;
     use super::RetainedReservationSet;
     use super::WidenScopeBinding;
     use super::WorktreeOccupancy;
@@ -5855,6 +6002,141 @@ mod tests {
             })
             .collect::<Result<Vec<_>, _>>()?;
         Ok(claims.into_iter().chain(widens).collect())
+    }
+
+    /// An old drift check recorded each changed file, also a file that the claim declared.
+    #[test]
+    fn a_drift_widen_of_a_declared_file_keeps_it_declared() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let claim = file_claim_event(
+            RESERVATION_ID,
+            WORKTREE_ID,
+            &["declared.rs"],
+            &ConflictAuthorization::NoConflict,
+        )?;
+        let widen = journal_event(
+            8,
+            &json!({
+                "op": "widen",
+                "reservation_id": RESERVATION_ID,
+                "added_scopes": [
+                    {"path": "declared.rs", "kind": "file"},
+                    {"path": "added.rs", "kind": "file"},
+                ],
+                "cause": {"kind": "drift"},
+                "authorization": ConflictAuthorization::NoConflict,
+                "edit_blocking_status": "blocking"
+            }),
+        )?;
+
+        let widened = RetainedReservationSet::replay(&[claim, widen])?;
+        let widened = widened.reservation(RESERVATION_ID.parse()?)?;
+
+        let added = test_scope_set(&[("added.rs", ScopeKind::File)])?;
+        assert_eq!(widened.drift_added, added.as_slice());
+        let held = test_scope_set(&[
+            ("declared.rs", ScopeKind::File),
+            ("added.rs", ScopeKind::File),
+        ])?;
+        assert_eq!(widened.scopes(), &held);
+        Ok(())
+    }
+
+    /// An answer names one reservation of a worktree. Its file stays in each reservation of both
+    /// worktrees, and it can leave again when the answering reservation is released.
+    #[test]
+    fn an_answer_keeps_its_file_in_every_reservation_of_both_worktrees()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let worktree = WORKTREE_ID.parse::<WorktreeId>()?;
+        let second_worktree = SECOND_WORKTREE_ID.parse::<WorktreeId>()?;
+        let holder_id = RESERVATION_ID.parse::<ReservationId>()?;
+        let files = test_scope_set(&[
+            ("shared.rs", ScopeKind::File),
+            ("other.rs", ScopeKind::File),
+        ])?;
+        let files = files.as_slice();
+        let shared = test_scope_set(&[("shared.rs", ScopeKind::File)])?;
+        let answer = ConflictAuthorization::Override {
+            overlaps: authorized_overlap(holder_id, &OverlapScopeRevision::from(&shared), &shared)
+                .into(),
+            blocker:  holder_id,
+            reason:   "both changes can stay".parse()?,
+        };
+        let holder = claim_event("presented")?;
+        let answered = file_claim_event(
+            FOREIGN_RESERVATION_ID,
+            SECOND_WORKTREE_ID,
+            &["shared.rs"],
+            &answer,
+        )?;
+        let release = journal_event(
+            3,
+            &json!({
+                "op": "release",
+                "reservation_id": FOREIGN_RESERVATION_ID,
+                "disposition": {"kind": "abandoned", "evidence": "the work is not needed"},
+            }),
+        )?;
+
+        let mut retained = RetainedReservationSet::replay(&[holder, answered])?;
+        for side in [worktree, second_worktree] {
+            assert_eq!(
+                retained.without_answered_files(side, files.to_vec()),
+                files[1..]
+            );
+        }
+        assert_eq!(
+            retained.without_answered_files(WorktreeId::new(), files.to_vec()),
+            files
+        );
+
+        retained.apply(&release)?;
+        assert_eq!(
+            retained.without_answered_files(worktree, files.to_vec()),
+            files
+        );
+        Ok(())
+    }
+
+    /// Only drift-added files can leave, and one scope always stays.
+    #[test]
+    fn a_narrow_removes_drift_files_but_never_the_last_scope()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let id = RESERVATION_ID.parse::<ReservationId>()?;
+        let no_conflict = ConflictAuthorization::NoConflict;
+        let claim = claim_event("presented")?;
+        let widen = widen_event(RESERVATION_ID, "added.rs", &no_conflict)?;
+        let narrow = |scopes: &[ReservationScope]| {
+            journal_event(
+                9,
+                &json!({
+                    "op": "narrow",
+                    "reservation_id": RESERVATION_ID,
+                    "removed_scopes": scopes,
+                    "at": "2026-08-23T18:34:54.123Z",
+                }),
+            )
+        };
+        let widened = RetainedReservationSet::replay(&[claim.clone(), widen.clone()])?;
+        let widened = widened.reservation(id)?;
+        let removable = widened.removable_drift_files().to_vec();
+        assert_eq!(removable.len(), 1);
+        assert_eq!(removable[0].path.as_str(), "added.rs");
+
+        let narrowed =
+            RetainedReservationSet::replay(&[claim.clone(), widen.clone(), narrow(&removable)?])?;
+        let narrowed = narrowed.reservation(id)?;
+        let declared = RetainedReservationSet::replay(std::slice::from_ref(&claim))?;
+        assert_eq!(narrowed.scopes(), declared.reservation(id)?.scopes());
+        assert_eq!(narrowed.removable_drift_files(), []);
+        assert_eq!(narrowed.last_activity_at, widened.last_activity_at);
+
+        let emptied = narrow(widened.scopes().as_slice())?;
+        assert!(matches!(
+            RetainedReservationSet::replay(&[claim, widen, emptied]),
+            Err(ReservationReplayError::EmptyScopeSet(emptied_id)) if emptied_id == id
+        ));
+        Ok(())
     }
 
     /// Check `answer_records_cover` against the expected matches for each answer kind.

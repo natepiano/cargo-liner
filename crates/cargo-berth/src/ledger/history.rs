@@ -12,6 +12,7 @@ use serde::Serialize;
 use serde_json::Error;
 use serde_json::Value;
 
+use super::journal::IncursionIncidentId;
 use super::journal::JournalEvent;
 use super::journal::JournalOperation;
 use super::journal::JournalReplay;
@@ -83,6 +84,7 @@ impl FinishedHistory {
                 .collect(),
             JournalOperation::Claim { .. }
             | JournalOperation::Widen { .. }
+            | JournalOperation::Narrow { .. }
             | JournalOperation::Retarget { .. }
             | JournalOperation::UnrecordedTargetsPinned { .. }
             | JournalOperation::Renew { .. }
@@ -167,6 +169,7 @@ const fn owning_reservation(operation: &JournalOperation) -> Option<ReservationI
     match operation {
         JournalOperation::Claim { reservation_id, .. }
         | JournalOperation::Widen { reservation_id, .. }
+        | JournalOperation::Narrow { reservation_id, .. }
         | JournalOperation::Checkpoint { reservation_id, .. }
         | JournalOperation::Resnapshot { reservation_id, .. }
         | JournalOperation::Retarget { reservation_id, .. }
@@ -307,6 +310,77 @@ fn kept_work_can_expire(
         })
 }
 
+/// What a compaction plan needs from one complete journal record.
+pub(super) struct RecordFacts {
+    /// The byte length of the record, newline included.
+    bytes:      u64,
+    kind:       RecordKind,
+    /// Each identity in the operation that can be a reservation. An edge or an event has the same
+    /// form, so [`Self::references`] keeps only the known reservations.
+    identities: BTreeSet<ReservationId>,
+}
+
+/// The records that a compaction plan treats differently.
+enum RecordKind {
+    /// A later observation can supersede this record.
+    MergeExtentObservation,
+    /// A session receipt. It needs its source acquisition and target lifecycle on every retry.
+    SessionReceipt,
+    /// The disposition of this incident. The record references what the incident references.
+    IncidentResolution(IncursionIncidentId),
+    Other,
+}
+
+/// Whether a compacted journal holds a record of the original journal.
+pub(super) enum RecordRetention {
+    Keep,
+    Remove,
+}
+
+impl RecordFacts {
+    /// The identities are read from the complete wire operation, including nested authorizations,
+    /// replaced edges, permits and incident holder coverage.
+    pub(super) fn of(event: &JournalEvent, bytes: u64) -> Result<Self, Error> {
+        let kind = match &event.operation {
+            JournalOperation::RebindSessionReservation { .. }
+            | JournalOperation::DelegatePhaseReservation { .. } => RecordKind::SessionReceipt,
+            JournalOperation::ResolveIncursion { incident_id } => {
+                RecordKind::IncidentResolution(*incident_id)
+            },
+            operation if operation.is_merge_extent_observation() => {
+                RecordKind::MergeExtentObservation
+            },
+            _ => RecordKind::Other,
+        };
+        Ok(Self {
+            bytes,
+            kind,
+            identities: reservation_identities(&serde_json::to_value(&event.operation)?),
+        })
+    }
+
+    pub(super) const fn bytes(&self) -> u64 { self.bytes }
+
+    pub(super) const fn is_merge_extent_observation(&self) -> bool {
+        matches!(self.kind, RecordKind::MergeExtentObservation)
+    }
+
+    /// The reservations in `known` that the record names.
+    fn references(
+        &self,
+        known: &BTreeSet<ReservationId>,
+        incident_references: &HashMap<IncursionIncidentId, BTreeSet<ReservationId>>,
+    ) -> BTreeSet<ReservationId> {
+        if let RecordKind::IncidentResolution(incident_id) = &self.kind {
+            return incident_references
+                .get(incident_id)
+                .cloned()
+                .unwrap_or_default();
+        }
+        self.identities.intersection(known).copied().collect()
+    }
+}
+
 /// Expired reservation identities proven unnecessary to the remaining journal.
 pub(super) struct ExpiredHistory {
     ids:        BTreeSet<ReservationId>,
@@ -316,12 +390,12 @@ pub(super) struct ExpiredHistory {
 
 impl ExpiredHistory {
     /// Keep all live/recent reservations, open evidence alerts, and their transitive references.
-    /// References are read from the complete wire operation, including nested authorizations,
-    /// replaced edges, permits and incident holder coverage. Unknown/global facts are kept.
+    /// Unknown/global facts are kept. `records` and `kept_extents` describe each complete record,
+    /// in journal order.
     pub(super) fn of(
         replay: &JournalReplay,
-        events: &[JournalEvent],
-        kept_extents: &[bool],
+        records: &[RecordFacts],
+        kept_extents: &[RecordRetention],
         now: &RecordedAt,
         repository_root: &Path,
         session_roots: &BTreeSet<ReservationId>,
@@ -361,28 +435,12 @@ impl ExpiredHistory {
             }
             incident_references.insert(incident.id(), refs);
         }
-        let references = events
+        let references = records
             .iter()
-            .map(|event| {
-                if let JournalOperation::ResolveIncursion { incident_id } = &event.operation {
-                    return Ok(incident_references
-                        .get(incident_id)
-                        .cloned()
-                        .unwrap_or_default());
-                }
-                Ok(reservation_references(
-                    &serde_json::to_value(&event.operation)?,
-                    &known,
-                ))
-            })
-            .collect::<Result<Vec<_>, Error>>()?;
-        for (event, references) in events.iter().zip(&references) {
-            if matches!(
-                event.operation,
-                JournalOperation::RebindSessionReservation { .. }
-                    | JournalOperation::DelegatePhaseReservation { .. }
-            ) {
-                // A receipt needs its source acquisition and target lifecycle on every retry.
+            .map(|record| record.references(&known, &incident_references))
+            .collect::<Vec<_>>();
+        for (record, references) in records.iter().zip(&references) {
+            if matches!(record.kind, RecordKind::SessionReceipt) {
                 retained.extend(references);
             }
         }
@@ -392,8 +450,8 @@ impl ExpiredHistory {
         }
         loop {
             let before = retained.len();
-            for (refs, keep) in references.iter().zip(kept_extents) {
-                if *keep && !refs.is_disjoint(&retained) {
+            for (refs, extent) in references.iter().zip(kept_extents) {
+                if matches!(extent, RecordRetention::Keep) && !refs.is_disjoint(&retained) {
                     retained.extend(refs);
                 }
             }
@@ -417,22 +475,12 @@ impl ExpiredHistory {
 
     /// The expected retained fold. Unresolved incidents already seeded the dependency closure.
     pub(super) fn prune(&self, replay: &mut JournalReplay) -> Result<(), Error> {
+        let keeps = |value: &Value| reservation_references(value, &self.ids).is_empty();
         if let Ok(reservations) = &mut replay.reservations {
-            let mut value = serde_json::to_value(&*reservations)?;
-            for field in ["reservations", "incursion_incidents", "answer_records"] {
-                if let Some(entries) = value.get_mut(field).and_then(Value::as_array_mut) {
-                    entries.retain(|entry| {
-                        let refs = reservation_references(entry, &self.ids);
-                        refs.is_empty()
-                    });
-                }
-            }
-            *reservations = serde_json::from_value(value)?;
+            reservations.retain_wire_entries(keeps)?;
         }
-        let known = self.ids.clone();
         replay.coordination_events.retain(|event| {
-            serde_json::to_value(&event.operation)
-                .is_ok_and(|value| reservation_references(&value, &known).is_empty())
+            serde_json::to_value(&event.operation).is_ok_and(|value| keeps(&value))
         });
         replay.finished_history.remove(&self.ids);
         Ok(())
@@ -454,26 +502,17 @@ fn reservation_references(
     value: &Value,
     known: &BTreeSet<ReservationId>,
 ) -> BTreeSet<ReservationId> {
-    let mut references = BTreeSet::new();
-    match value {
-        Value::String(text) => {
-            if let Ok(id) = text.parse::<ReservationId>()
-                && known.contains(&id)
-            {
-                references.insert(id);
-            }
-        },
-        Value::Array(values) => {
-            for value in values {
-                references.extend(reservation_references(value, known));
-            }
-        },
-        Value::Object(fields) => {
-            for value in fields.values() {
-                references.extend(reservation_references(value, known));
-            }
-        },
-        Value::Null | Value::Bool(_) | Value::Number(_) => {},
-    }
+    let mut references = reservation_identities(value);
+    references.retain(|id| known.contains(id));
     references
+}
+
+/// Each identity anywhere in a wire value that can be a reservation.
+fn reservation_identities(value: &Value) -> BTreeSet<ReservationId> {
+    match value {
+        Value::String(text) => text.parse::<ReservationId>().into_iter().collect(),
+        Value::Array(values) => values.iter().flat_map(reservation_identities).collect(),
+        Value::Object(fields) => fields.values().flat_map(reservation_identities).collect(),
+        Value::Null | Value::Bool(_) | Value::Number(_) => BTreeSet::new(),
+    }
 }

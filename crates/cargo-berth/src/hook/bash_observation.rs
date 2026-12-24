@@ -9,6 +9,7 @@ use std::io::Seek;
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
+use std::path::PathBuf;
 use std::time::SystemTime;
 
 use serde::Deserialize;
@@ -130,21 +131,32 @@ impl Content {
     }
 }
 
+/// The worktree's own Git file that holds the baseline.
+fn baseline_path(administrative_directory: &Path) -> PathBuf {
+    administrative_directory.join("cargo-berth-bash.json")
+}
+
+/// Whether the worktree has a baseline, so that the next call compares only its own files.
+///
+/// A call that discarded its baseline compared nothing, and the next call must check each file.
+pub(super) fn has_baseline(administrative_directory: &Path) -> bool {
+    fs::metadata(baseline_path(administrative_directory))
+        .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
+}
+
 /// Serialize marks and comparisons on the worktree's own Git file.
 struct Storage(File);
 
 impl Storage {
     fn open(repository: &RepositorySnapshot, create: bool) -> Option<Self> {
-        let path = repository
-            .context()
-            .administrative_directory()
-            .join("cargo-berth-bash.json");
         let file = fs::File::options()
             .read(true)
             .write(true)
             .create(create)
             .truncate(false)
-            .open(path)
+            .open(baseline_path(
+                repository.context().administrative_directory(),
+            ))
             .ok()?;
         file.try_lock().ok()?;
         Some(Self(file))
@@ -161,11 +173,18 @@ impl Storage {
 }
 
 /// Let the next call retry a failed observation or claim.
+///
+/// The removal needs no lock, so it also succeeds while another hook holds the baseline. That hook
+/// then saves its marks or files in the removed file, and the next call finds no baseline.
+///
+/// If the removal fails, the function empties the file, and an empty file is no baseline. If that
+/// also fails, the old baseline stays, and the next call can miss the files of this call.
 pub(crate) fn discard_baseline(directory: &Path) {
-    if let Ok(repository) = RepositorySnapshot::discover(directory)
-        && let Some(storage) = Storage::open(&repository, false)
-    {
-        let _ = storage.0.set_len(0);
+    if let Ok(repository) = RepositorySnapshot::discover(directory) {
+        let path = baseline_path(repository.context().administrative_directory());
+        if fs::remove_file(&path).is_err() {
+            std::mem::drop(File::options().write(true).truncate(true).open(path));
+        }
     }
 }
 
@@ -263,13 +282,44 @@ fn snapshot(
 )]
 mod tests {
     use std::collections::HashMap;
+    use std::fs;
+
+    use cargo_berth_test_support::CommandDeadlineExt as _;
 
     use super::BaselineRead;
     use super::Content;
     use super::Files;
     use super::Observation;
     use super::PriorBaseline;
+    use super::Storage;
+    use crate::git::RepositorySnapshot;
     use crate::ids::CoordinationRunId;
+
+    #[test]
+    fn a_discard_succeeds_while_another_hook_holds_the_baseline() {
+        let directory = tempfile::tempdir().expect("a scratch repository");
+        let git_init = cargo_berth_test_support::fixture_git_command()
+            .args(["init", "--quiet"])
+            .current_dir(directory.path())
+            .bounded_status()
+            .expect("git should initialize a scratch repository");
+        assert!(git_init.success());
+        let repository =
+            RepositorySnapshot::discover(directory.path()).expect("discover the repository");
+        let baseline = super::baseline_path(repository.context().administrative_directory());
+        fs::write(&baseline, "{}").expect("write the baseline");
+        let mut other_hook = Storage::open(&repository, false).expect("hold the baseline");
+
+        super::discard_baseline(directory.path());
+        other_hook
+            .save(&Observation {
+                hooked: HashMap::new(),
+                files:  Files::new(),
+            })
+            .expect("save the files of the other hook");
+
+        assert!(!baseline.exists());
+    }
 
     /// An edit hook marks `edited.rs` between two observations of one Bash call. The second read
     /// also holds the files that the first observation saved.

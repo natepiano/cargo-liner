@@ -18,15 +18,19 @@ use super::constants::GIT_PORCELAIN_ARG;
 use super::constants::GIT_SYMBOLIC_REF_COMMAND;
 use super::constants::GIT_WORKTREE_COMMAND;
 use super::constants::GIT_WORKTREE_LIST_ARG;
+use super::constants::MAXIMUM_STATUS_PATHSPECS;
 use super::error::GitError;
 use super::error::GitOutputSource;
 use super::object::CommitAvailability;
 use super::object::CommitObjectResolution;
 use super::object::OperationObjectReader;
 use super::reachability::BranchMergeSession;
+use super::reachability::MergeComparison;
 use super::reachability::ResolvedTrunkAncestry;
+use super::reachability::UnmergedBranchPaths;
 use super::read;
 use super::refs::HeadAttachment;
+use super::saved_merge::SavedMerges;
 use super::worktree;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationScopePath;
@@ -63,6 +67,7 @@ struct TrunkAncestryKey {
 type TrunkAncestryFacts = HashMap<TrunkAncestryKey, Arc<RepositoryFact<ResolvedTrunkAncestry>>>;
 
 type BranchPathFacts = HashMap<BranchPathKey, Arc<RepositoryFact<Vec<ReservationScopePath>>>>;
+type HandMergedPathFacts = HashMap<GitObjectId, Arc<RepositoryFact<Vec<ReservationScopePath>>>>;
 type CheckoutStatusFacts = HashMap<PathBuf, Arc<RepositoryFact<CheckoutStatus>>>;
 
 /// A fact can be initialized once, including an unsuccessful read. Workers see
@@ -89,8 +94,10 @@ pub(crate) struct RepositorySnapshot {
     status:                Arc<RepositoryFact<CheckoutStatus>>,
     other_checkout_status: Arc<Mutex<CheckoutStatusFacts>>,
     branch_paths:          Arc<Mutex<BranchPathFacts>>,
+    hand_merged_paths:     Arc<Mutex<HandMergedPathFacts>>,
     trunk_ancestry:        Arc<Mutex<TrunkAncestryFacts>>,
     merge_sessions:        Arc<Mutex<HashMap<PathBuf, Arc<Mutex<BranchMergeSession>>>>>,
+    saved_merges:          Arc<SavedMerges>,
     head:                  Arc<RepositoryFact<GitObjectId>>,
     attachment:            Arc<RepositoryFact<HeadAttachment>>,
     objects:               OperationObjectReader,
@@ -111,11 +118,13 @@ impl RepositorySnapshot {
     pub(crate) fn new(context: WorktreeContext) -> Self {
         Self {
             objects: OperationObjectReader::new(context.repository_root()),
+            saved_merges: Arc::new(SavedMerges::new(&context.ledger_directory())),
             context,
             worktrees: Arc::new(RepositoryFact::unread()),
             status: Arc::new(RepositoryFact::unread()),
             other_checkout_status: Arc::new(Mutex::new(HashMap::new())),
             branch_paths: Arc::new(Mutex::new(HashMap::new())),
+            hand_merged_paths: Arc::new(Mutex::new(HashMap::new())),
             trunk_ancestry: Arc::new(Mutex::new(HashMap::new())),
             merge_sessions: Arc::new(Mutex::new(HashMap::new())),
             head: Arc::new(RepositoryFact::unread()),
@@ -132,8 +141,10 @@ impl RepositorySnapshot {
             status:                Arc::new(RepositoryFact::unread()),
             other_checkout_status: Arc::new(Mutex::new(HashMap::new())),
             branch_paths:          Arc::clone(&self.branch_paths),
+            hand_merged_paths:     Arc::clone(&self.hand_merged_paths),
             trunk_ancestry:        Arc::clone(&self.trunk_ancestry),
             merge_sessions:        Arc::clone(&self.merge_sessions),
+            saved_merges:          Arc::clone(&self.saved_merges),
             head:                  Arc::new(RepositoryFact::unread()),
             attachment:            Arc::new(RepositoryFact::unread()),
             objects:               self.objects.clone(),
@@ -217,29 +228,54 @@ impl RepositorySnapshot {
         checkout: &Path,
         pathspecs: &[String],
     ) -> Result<CheckoutStatus, GitError> {
-        read::status_for_pathspecs(checkout, pathspecs)?.or_git(|| {
-            let args = [
-                "status",
-                "--porcelain",
-                "-z",
-                "--no-renames",
-                "--untracked-files=all",
-                "--",
-            ];
-            let reply = command::query(
-                checkout,
-                args.into_iter().chain(pathspecs.iter().map(String::as_str)),
-            )?
-            .success()?;
-            Ok(CheckoutStatus {
-                source:    reply.source,
-                porcelain: reply.output.stdout,
-            })
+        read::status_for_pathspecs(checkout, pathspecs)?
+            .or_git(|| Self::query_checkout_status(checkout, pathspecs))
+    }
+
+    /// Observe some literal paths of a checkout. The result can also name other changed paths.
+    pub(crate) fn file_status_at(
+        checkout: &Path,
+        files: &[ReservationScopePath],
+    ) -> Result<CheckoutStatus, GitError> {
+        read::status_for_files(checkout, files)?.or_git(|| {
+            let pathspecs = if files.len() > MAXIMUM_STATUS_PATHSPECS {
+                Vec::new()
+            } else {
+                files
+                    .iter()
+                    .map(|file| format!("{GIT_LITERAL_TOP_PATHSPEC_PREFIX}{file}"))
+                    .collect()
+            };
+            Self::query_checkout_status(checkout, &pathspecs)
+        })
+    }
+
+    fn query_checkout_status(
+        checkout: &Path,
+        pathspecs: &[String],
+    ) -> Result<CheckoutStatus, GitError> {
+        let args = [
+            "status",
+            "--porcelain",
+            "-z",
+            "--no-renames",
+            "--untracked-files=all",
+            "--",
+        ];
+        let reply = command::query(
+            checkout,
+            args.into_iter().chain(pathspecs.iter().map(String::as_str)),
+        )?
+        .success()?;
+        Ok(CheckoutStatus {
+            source:    reply.source,
+            porcelain: reply.output.stdout,
         })
     }
 
     /// Keep immutable branch-path evidence across generation retries and holders sharing an
-    /// object pair. Return the actual Git queries this caller started, excluding cache hits.
+    /// object pair, and across calls through the saved merges. Return the actual Git queries
+    /// this caller started, excluding cache hits.
     pub(crate) fn unmerged_branch_paths(
         &self,
         checkout: &Path,
@@ -279,18 +315,60 @@ impl RepositorySnapshot {
             if matches!(ancestry, ResolvedTrunkAncestry::Reachable(ancestors) if ancestors.contains(head)) {
                 return Ok(Vec::new());
             }
-            let session = self.merge_sessions.lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .entry(canonical_checkout(checkout)?)
-                .or_default()
-                .clone();
-            let observation = session.lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .paths(checkout, trunk, head)?;
+            let observation =
+                self.merge_paths(checkout, &MergeComparison::into_trunk(trunk, head))?;
             queries = observation.git_queries;
             Ok(observation.paths)
         })?;
         Ok((paths.clone(), queries))
+    }
+
+    /// Read the paths of a merge commit that differ from Git's own merge of its two parents.
+    /// Write selection and incursion provenance share one merge for each commit.
+    pub(crate) fn hand_merged_paths(
+        &self,
+        commit: &GitObjectId,
+        parents: [&GitObjectId; 2],
+    ) -> Result<Vec<ReservationScopePath>, GitError> {
+        let fact = self
+            .hand_merged_paths
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(commit.clone())
+            .or_insert_with(|| Arc::new(RepositoryFact::unread()))
+            .clone();
+        fact.read(|| {
+            self.merge_paths(
+                self.repository_root(),
+                &MergeComparison::of_merge_commit(commit, parents),
+            )
+            .map(|observation| observation.paths)
+        })
+        .cloned()
+    }
+
+    /// Take the saved answer of an earlier call, or merge in this checkout.
+    fn merge_paths(
+        &self,
+        checkout: &Path,
+        comparison: &MergeComparison,
+    ) -> Result<UnmergedBranchPaths, GitError> {
+        let checkout = canonical_checkout(checkout)?;
+        self.saved_merges.paths(&checkout, comparison, || {
+            self.merge_session(checkout.clone())
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .paths(&checkout, comparison)
+        })
+    }
+
+    fn merge_session(&self, checkout: PathBuf) -> Arc<Mutex<BranchMergeSession>> {
+        self.merge_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(checkout)
+            .or_default()
+            .clone()
     }
 
     /// Return the requested dirty paths that remain after the merge and the Git query count.

@@ -22,11 +22,12 @@ use std::time::SystemTime;
 
 use serde::Deserialize;
 use serde::Serialize;
-use uuid::Uuid;
 
 use super::process_binding::HarnessSessionIdentityAvailability;
+use crate::git::SAVED_MERGES_FILE;
 use crate::ledger::FINISHED_HISTORY_RETENTION;
 use crate::ledger::WorktreeContext;
+use crate::ledger::publication;
 use crate::session;
 use crate::session::HarnessSessionId;
 
@@ -127,22 +128,8 @@ impl HookReader {
         }
         remove_stale_records(ledger_directory, SystemTime::now());
         let record_path = self.told_record_path(ledger_directory);
-        let mut told_record_file = self.read_record(&record_path);
         let now = SystemTime::now();
-        let legacy_time = fs::metadata(&record_path)
-            .and_then(|metadata| metadata.modified())
-            .unwrap_or(now);
-        told_record_file.lines.retain(|line| {
-            let at = told_record_file
-                .stated_at
-                .entry(line.clone())
-                .or_insert(legacy_time);
-            now.duration_since(*at)
-                .map_or(true, |elapsed| elapsed <= TOLD_RECORD_RETENTION)
-        });
-        told_record_file
-            .stated_at
-            .retain(|line, _| told_record_file.lines.contains(line));
+        let mut told_record_file = self.read_unexpired_record(&record_path, now);
         let untold_lines = stated_lines
             .into_iter()
             .filter(|line| !told_record_file.lines.contains(*line))
@@ -154,8 +141,16 @@ impl HookReader {
             told_record_file.lines.insert((*line).to_owned());
             told_record_file.stated_at.insert((*line).to_owned(), now);
         }
-        publish_record(&record_path, &told_record_file);
+        publication::publish_record(&record_path, &told_record_file);
         UntoldDetail::Untold(untold_lines.join("\n"))
+    }
+
+    /// The lines that this reader was told within [`TOLD_RECORD_RETENTION`].
+    pub(super) fn told_lines(&self) -> BTreeSet<String> {
+        current_ledger_directory().map_or_else(BTreeSet::new, |ledger_directory| {
+            self.read_unexpired_record(&self.told_record_path(&ledger_directory), SystemTime::now())
+                .lines
+        })
     }
 
     /// The file that lists the lines this reader was told.
@@ -186,6 +181,26 @@ impl HookReader {
                 (fingerprint ^ u64::from(*byte)).wrapping_mul(FNV_PRIME)
             });
         ledger_directory.join(format!("{prefix}{fingerprint:016x}{READER_FILE_SUFFIX}"))
+    }
+
+    /// Read this reader's record without the lines that are older than [`TOLD_RECORD_RETENTION`].
+    fn read_unexpired_record(&self, record_path: &Path, now: SystemTime) -> ToldRecordFile {
+        let mut told_record_file = self.read_record(record_path);
+        let legacy_time = fs::metadata(record_path)
+            .and_then(|metadata| metadata.modified())
+            .unwrap_or(now);
+        told_record_file.lines.retain(|line| {
+            let at = told_record_file
+                .stated_at
+                .entry(line.clone())
+                .or_insert(legacy_time);
+            now.duration_since(*at)
+                .map_or(true, |elapsed| elapsed <= TOLD_RECORD_RETENTION)
+        });
+        told_record_file
+            .stated_at
+            .retain(|line, _| told_record_file.lines.contains(line));
+        told_record_file
     }
 
     /// Read this reader's record, taking a missing, unreadable or foreign one as empty.
@@ -245,32 +260,17 @@ fn current_ledger_directory() -> Option<PathBuf> {
         .map(|worktree_context| worktree_context.ledger_directory())
 }
 
-/// Replace one record through a temporary file, so a reader never sees half of one.
-pub(super) fn publish_record(record_path: &Path, record: &impl Serialize) {
-    let (Ok(bytes), Some(file_name)) = (
-        serde_json::to_vec(record),
-        record_path.file_name().and_then(|name| name.to_str()),
-    ) else {
-        return;
-    };
-    let temporary_path = record_path.with_file_name(format!("{file_name}.{}.tmp", Uuid::now_v7()));
-    if fs::write(&temporary_path, bytes)
-        .and_then(|()| fs::rename(&temporary_path, record_path))
-        .is_err()
-    {
-        std::mem::drop(fs::remove_file(&temporary_path));
-    }
-}
-
-/// Remove every file of a hook reader, temporary ones included, last written before the
-/// retention.
+/// Remove every file of a hook reader and the saved merges, temporary ones included, last written
+/// before the retention.
 fn remove_stale_records(ledger_directory: &Path, now: SystemTime) {
     let Ok(entries) = fs::read_dir(ledger_directory) else {
         return;
     };
     for entry in entries.flatten() {
-        let reader_file = entry.file_name().to_str().is_some_and(|name| {
-            name.starts_with(TOLD_RECORD_FILE_PREFIX) || name.starts_with(QUIET_NOTE_FILE_PREFIX)
+        let expiring_file = entry.file_name().to_str().is_some_and(|name| {
+            name.starts_with(TOLD_RECORD_FILE_PREFIX)
+                || name.starts_with(QUIET_NOTE_FILE_PREFIX)
+                || name.starts_with(SAVED_MERGES_FILE)
         });
         let stale = entry
             .metadata()
@@ -278,7 +278,7 @@ fn remove_stale_records(ledger_directory: &Path, now: SystemTime) {
             .ok()
             .and_then(|modified| now.duration_since(modified).ok())
             .is_some_and(|age| age > TOLD_RECORD_RETENTION);
-        if reader_file && stale {
+        if expiring_file && stale {
             std::mem::drop(fs::remove_file(entry.path()));
         }
     }
@@ -302,6 +302,7 @@ mod tests {
     use super::TOLD_RECORD_RETENTION;
     use super::UntoldDetail;
     use super::remove_stale_records;
+    use crate::ledger::publication;
     use crate::session::HarnessSessionId;
 
     fn reader(agent_id: Option<&str>) -> HookReader {
@@ -419,7 +420,13 @@ mod tests {
             "old".to_owned(),
             SystemTime::now() - Duration::from_hours(25),
         );
-        super::publish_record(&path, &told_record_file);
+        publication::publish_record(&path, &told_record_file);
+        assert_eq!(
+            main_hook_reader
+                .read_unexpired_record(&path, SystemTime::now())
+                .lines,
+            ["recent".to_owned()].into()
+        );
         assert_eq!(
             untold(&main_hook_reader, &directory, "old\nrecent"),
             Some("old".to_owned()),
@@ -439,6 +446,8 @@ mod tests {
             ("hook-told-fresh.json", now, true),
             ("hook-quiet-stale.json", expired, false),
             ("hook-quiet-fresh.json", now, true),
+            ("merge-answers.json", now, true),
+            ("merge-answers.json.leftover.tmp", expired, false),
             ("journal.ndjson", expired, true),
         ];
         for (name, modified, _) in paths {

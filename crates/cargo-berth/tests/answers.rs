@@ -11,6 +11,8 @@ mod answers_fixtures;
 mod pause_pipe;
 #[path = "support/recorded_history.rs"]
 mod recorded_history;
+#[path = "support/stale_session_index.rs"]
+mod stale_session_index;
 
 use answers_fixtures::BERTH_EXECUTABLE;
 use answers_fixtures::CONFIGURATION_PATH;
@@ -26,6 +28,8 @@ use answers_fixtures::json_output;
 use answers_fixtures::reservation_id;
 use answers_fixtures::run_berth;
 use cargo_berth_test_support::SECOND_RUN;
+use cargo_berth_test_support::assert_reservation_open;
+use cargo_berth_test_support::assert_success;
 
 #[path = "support/git_configuration.rs"]
 mod git_configuration;
@@ -72,6 +76,7 @@ const RERULED_ORDER_REASON: &str = "the holder must land first after all";
 
 const SESSION_ENVIRONMENT: &str = "CARGO_BERTH_SESSION_ID";
 const SESSION_MAPPING_PATH: &str = ".git/cargo-berth/session-identities.json";
+const RUN_MARKER_PATH: &str = ".git/cargo-berth-run-id";
 const SHELL_BINARY: &str = "sh";
 const SHELL_COMMAND_ARG: &str = "-c";
 const THIRD_RUN: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1d";
@@ -320,14 +325,10 @@ fn checkpointed_first_touch_reservation_is_neither_reused_nor_widened() {
             .success()
     );
     let checkpointed_reservation_id = reservation_id_from_last_journal_event(repository.path());
-    assert!(
-        run_berth(
-            repository.path(),
-            ["release", &checkpointed_reservation_id, "--json"],
-        )
-        .status
-        .success()
-    );
+    assert_reservation_open(&run_berth(
+        repository.path(),
+        ["release", &checkpointed_reservation_id, "--json"],
+    ));
 
     assert!(
         check(repository.path(), &["file:src/lib.rs"], SECOND_RUN)
@@ -342,14 +343,10 @@ fn checkpointed_first_touch_reservation_is_neither_reused_nor_widened() {
         .as_str()
         .expect("replacement reservation identifier should be a string")
         .to_owned();
-    assert!(
-        run_berth(
-            repository.path(),
-            ["release", &replacement_reservation_id, "--json"],
-        )
-        .status
-        .success()
-    );
+    assert_reservation_open(&run_berth(
+        repository.path(),
+        ["release", &replacement_reservation_id, "--json"],
+    ));
 
     assert!(
         check(repository.path(), &["file:src/other.rs"], SECOND_RUN)
@@ -514,7 +511,7 @@ fn an_answer_survives_holder_lifecycle_race_and_unrelated_merge_changes() {
     );
 
     let checkpoint = run_berth(repository.path(), ["release", &holder_id, "--json"]);
-    assert!(checkpoint.status.success());
+    assert_reservation_open(&checkpoint);
     assert_eq!(
         json_output(&checkpoint)["payload"]["data"]["status"],
         "checkpointed"
@@ -526,7 +523,7 @@ fn an_answer_survives_holder_lifecycle_race_and_unrelated_merge_changes() {
     );
 
     let revalidated = run_berth(repository.path(), ["release", &holder_id, "--json"]);
-    assert!(revalidated.status.success());
+    assert_reservation_open(&revalidated);
     assert_eq!(
         json_output(&revalidated)["payload"]["data"]["status"],
         "outstanding"
@@ -3124,16 +3121,14 @@ fn an_answer_is_invalid_input_once_its_sole_holder_is_released() {
     );
     let holder_id = reservation_id(&holder);
     fs::remove_file(repository.path().join("src/lib.rs")).expect("holder restores its work");
-    assert!(
-        run_berth(repository.path(), ["release", &holder_id, "--json"])
-            .status
-            .success()
-    );
-    assert!(
-        run_berth(repository.path(), ["release", &holder_id, "--json"])
-            .status
-            .success()
-    );
+    assert_reservation_open(&run_berth(
+        repository.path(),
+        ["release", &holder_id, "--json"],
+    ));
+    assert_success(&run_berth(
+        repository.path(),
+        ["release", &holder_id, "--json"],
+    ));
     reconcile_fixture(repository.path());
     let journal_before_apply = journal_bytes(repository.path());
 
@@ -3196,11 +3191,10 @@ fn an_answer_claim_reports_reconciliation_alerts_on_its_own_envelope() {
         "protect orphan work",
     );
     let orphan_id = reservation_id(&orphan_claim);
-    assert!(
-        run_berth(&orphan_worktree, ["release", &orphan_id, "--json"])
-            .status
-            .success()
-    );
+    assert_reservation_open(&run_berth(
+        &orphan_worktree,
+        ["release", &orphan_id, "--json"],
+    ));
     fs::remove_dir_all(&orphan_worktree).expect("orphan worktree should be removed");
     git(repository.path(), ["worktree", "prune", "--expire", "now"]);
 
@@ -3270,11 +3264,10 @@ fn assert_answer_marker_revalidation(repository: &TempDir, second_root: &Path) {
     ];
     let mut applying_claim = PausedBerthProcess::spawn(second_root, &arguments);
     applying_claim.wait_until_paused();
-    assert!(
-        run_berth(second_root, ["release", &marker_seed_id, "--json"])
-            .status
-            .success()
-    );
+    assert_reservation_open(&run_berth(
+        second_root,
+        ["release", &marker_seed_id, "--json"],
+    ));
 
     let rejected = applying_claim.continue_and_wait();
     let rejected_envelope = json_output(&rejected);
@@ -3313,13 +3306,14 @@ fn assert_stale_claim_session_rejection(repository: &TempDir, second_root: &Path
     let mapped_reservation_id = reservation_id(&mapped_claim);
     let mapping_path = repository.path().join(SESSION_MAPPING_PATH);
     let stale_mapping = fs::read(&mapping_path).expect("session mapping should read");
-    assert!(
-        run_berth(second_root, ["release", &mapped_reservation_id, "--json"],)
-            .status
-            .success()
-    );
+    assert_reservation_open(&run_berth(
+        second_root,
+        ["release", &mapped_reservation_id, "--json"],
+    ));
     // Complete automatic settlement before restoring a deliberately stale mapping.
     assert!(run_berth(second_root, ["board", "--json"]).status.success());
+    let stale_mapping = stale_session_index::without_journal_position(&stale_mapping)
+        .expect("index with a journal position");
     fs::write(&mapping_path, stale_mapping).expect("stale session mapping should write");
 
     let arguments = [
@@ -3567,6 +3561,107 @@ fn session_index_recovery_preserves_unrelated_selections_and_ownership() {
         recovered["owned_reservations"],
         original["owned_reservations"]
     );
+}
+
+#[test]
+fn a_session_finds_its_claim_when_the_command_ended_before_the_index_was_written() {
+    let repository = initialized_repository();
+    let root = repository.path();
+    let earlier = "earlier-session";
+    let interrupted = "interrupted-session";
+    let first = run_berth_with_session(
+        root,
+        &["claim", "file:first.txt", "--run", FIRST_RUN, "--json"],
+        earlier,
+    );
+    assert!(first.status.success(), "{first:?}");
+    let index = root.join(SESSION_MAPPING_PATH);
+    let behind = fs::read(&index).expect("index before the interrupted claim");
+    let claim = run_berth_with_session(
+        root,
+        &["claim", "file:second.txt", "--run", FIRST_RUN, "--json"],
+        interrupted,
+    );
+    assert!(claim.status.success(), "{claim:?}");
+    let reservation = json_output(&claim)["reservations"][0].clone();
+    fs::write(&index, &behind).expect("restore the index that misses the claim");
+    fs::remove_file(root.join(RUN_MARKER_PATH)).expect("remove the run marker");
+
+    let drift = run_berth_with_session(root, &["drift", "--json"], interrupted);
+    assert!(drift.status.success(), "{drift:?}");
+    assert_eq!(
+        json_output(&drift)["reservations"],
+        serde_json::json!([reservation])
+    );
+    let check = run_berth_with_session(root, &["check", "second.txt", "--json"], interrupted);
+    assert!(check.status.success(), "{check:?}");
+    assert_eq!(
+        json_output(&check)["reservations"],
+        serde_json::json!([reservation])
+    );
+    let repaired: serde_json::Value =
+        serde_json::from_slice(&fs::read(&index).expect("repaired index")).expect("index JSON");
+    assert_eq!(
+        repaired["identities"][interrupted]["reservation_id"],
+        reservation
+    );
+    assert!(repaired["identities"].get(earlier).is_some());
+    let journal = fs::metadata(root.join(JOURNAL_PATH)).expect("journal metadata");
+    assert_eq!(repaired["journal_position"]["end"], journal.len());
+}
+
+/// Hooks can append many records that no command publishes. A reader then saves the index, so the
+/// next readers do not read those records again.
+#[test]
+fn a_reader_saves_the_index_only_after_a_long_unsaved_journal_tail() {
+    let repository = initialized_repository();
+    let root = repository.path();
+    let reader = "reader-session";
+    let writer = "writer-session";
+    let claim = |session, first: u32, count: u32| {
+        let scopes = (first..first + count)
+            .map(|file| format!("file:a-directory-with-a-long-name/source-file-{file}.txt"))
+            .collect::<Vec<_>>();
+        let mut arguments = vec!["claim", "--json"];
+        arguments.extend(scopes.iter().map(String::as_str));
+        let output = run_berth_with_session(root, &arguments, session);
+        assert!(output.status.success(), "{output:?}");
+    };
+    let journal_length = || {
+        fs::metadata(root.join(JOURNAL_PATH))
+            .expect("journal metadata")
+            .len()
+    };
+    let index = root.join(SESSION_MAPPING_PATH);
+    let drift = || {
+        let output = run_berth_with_session(root, &["drift", "--json"], reader);
+        assert!(output.status.success(), "{output:?}");
+    };
+    claim(reader, 0, 1);
+    let behind = fs::read(&index).expect("index before the later records");
+    let saved_length = journal_length();
+
+    claim(writer, 1, 1);
+    fs::write(&index, &behind).expect("restore the index with a short tail");
+    drift();
+    assert_eq!(fs::read(&index).expect("index after a short tail"), behind);
+
+    for batch in 1..=6 {
+        claim(writer, batch * 200, 200);
+    }
+    let long_length = journal_length();
+    assert!(long_length - saved_length > 64 * 1_024, "{long_length}");
+    fs::write(&index, &behind).expect("restore the index with a long tail");
+    drift();
+    let saved: serde_json::Value =
+        serde_json::from_slice(&fs::read(&index).expect("saved index")).expect("index JSON");
+    assert!(
+        saved["journal_position"]["end"]
+            .as_u64()
+            .is_some_and(|end| end >= long_length),
+        "{saved}"
+    );
+    assert!(saved["identities"].get(writer).is_some());
 }
 
 #[test]
@@ -4487,11 +4582,7 @@ fn integrated_holder_of_the_library(repository: &Path) -> String {
         "protect the holder file",
     ));
     let checkpointed = run_berth(repository, ["release", &holder_id, "--json"]);
-    assert!(
-        checkpointed.status.success(),
-        "{}",
-        String::from_utf8_lossy(&checkpointed.stdout)
-    );
+    assert_reservation_open(&checkpointed);
     let released = run_berth(repository, ["release", &holder_id, "--json"]);
     let envelope = json_output(&released);
     assert!(released.status.success(), "{envelope:#}");

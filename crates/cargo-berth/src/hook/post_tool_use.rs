@@ -35,6 +35,8 @@ use crate::drift::DriftRequest;
 use crate::drift::DriftReservationSelection;
 use crate::drift::ForeignHeldFiles;
 use crate::drift::PostCommitWideningSelection;
+use crate::feedback_effect::FeedbackEffect;
+use crate::feedback_effect::StopCause;
 use crate::ledger;
 use crate::ledger::Ledger;
 use crate::ledger::LedgerError;
@@ -43,7 +45,6 @@ use crate::ledger::engine;
 use crate::ledger::engine::HookPreparation;
 use crate::output::DriftCheckEnd;
 use crate::output::EngineAnswerOccasion;
-use crate::output::FeedbackEffect;
 use crate::output::OutputEnvelope;
 use crate::output::PostToolUseRendering;
 use crate::presentation;
@@ -224,11 +225,10 @@ impl ObservedBashCall {
                 widening: PostCommitWideningSelection::SoleRunCandidate,
             },
         };
-        let (output, rendering) = answer_for(drift::execute(
-            request,
-            &drift_recovery(),
-            foreign_held_files,
-        ));
+        let (output, rendering) = answer_for(
+            drift::execute(request, &drift_recovery(), foreign_held_files),
+            &reader,
+        );
         // A load of drift or of the incursion check stopped. A stopped load looks like an
         // unreadable ledger, so do not state it. If drift completed, state what it recorded now,
         // because the next call does not find it again. That call sees these files again and
@@ -245,9 +245,11 @@ impl ObservedBashCall {
             PostToolUseRendering::FeedbackDecidedByLiveIncursionState
         ) {
             discard_current_baseline();
-            return Ok(PostToolUseAnswer::recorded_by(&output)
+            let recorded = PostToolUseAnswer::recorded_by(&output);
+            let effect = recorded.effect();
+            return Ok(recorded
                 .told_once_to(&reader)
-                .with_unverified_incursions());
+                .with_unverified_incursions(effect));
         }
         let stated = PostToolUseAnswer::from_rendering(rendering);
         let drift_check_end = output.drift_check_end();
@@ -265,6 +267,8 @@ impl ObservedBashCall {
             && matches!(answer, PostToolUseAnswer::Silent)
             && let Some(files) = foreign_held_files.checked_files()
             && let Some(observed_state) = observed_state
+            && (matches!(drift_check_end, DriftCheckEnd::WorktreeMismatch)
+                || observed_state.has_baseline())
         {
             observed_state.remember_quiet_answer(files);
         }
@@ -278,8 +282,12 @@ impl PostToolUseObservationError {
     /// The Bash call already ran, so a payload this verb cannot read is still reported
     /// rather than swallowed: the user is owed the fact that no drift check covered it.
     fn answer(&self) -> PostToolUseAnswer {
-        let (summary, detail) = match self {
-            Self::InvalidPayload => (INVALID_PAYLOAD_SUMMARY, INVALID_PAYLOAD_DETAIL.to_owned()),
+        let (summary, detail, cause) = match self {
+            Self::InvalidPayload => (
+                INVALID_PAYLOAD_SUMMARY,
+                INVALID_PAYLOAD_DETAIL.to_owned(),
+                StopCause::PayloadUnreadable,
+            ),
             Self::WorkingDirectoryUnavailable(unavailable) => (
                 UNAVAILABLE_WORKING_DIRECTORY_SUMMARY,
                 format!(
@@ -287,12 +295,13 @@ impl PostToolUseObservationError {
                     unavailable.working_directory.display(),
                     unavailable.error,
                 ),
+                StopCause::FolderUnavailable,
             ),
         };
         PostToolUseAnswer::Stated {
             summary: summary.to_owned(),
             detail,
-            effect: FeedbackEffect::Stop,
+            effect: FeedbackEffect::stop(cause),
         }
     }
 }
@@ -316,7 +325,7 @@ impl PostToolUseAnswer {
                 effect,
             },
             PostToolUseRendering::FeedbackDecidedByLiveIncursionState => {
-                Self::Silent.with_unverified_incursions()
+                Self::Silent.with_unverified_incursions(FeedbackEffect::Notice)
             },
         }
     }
@@ -354,6 +363,13 @@ impl PostToolUseAnswer {
         }
     }
 
+    fn effect(&self) -> FeedbackEffect {
+        match self {
+            Self::Stated { effect, .. } => effect.clone(),
+            Self::Silent | Self::Unchecked => FeedbackEffect::Notice,
+        }
+    }
+
     fn unfinished_check() -> Self {
         Self::notice(UNFINISHED_CHECK_SUMMARY, UNFINISHED_CHECK_DETAIL)
     }
@@ -369,8 +385,9 @@ impl PostToolUseAnswer {
     /// Add the stop for incursions whose current state the hook could not read.
     ///
     /// Add it after [`Self::told_once_to`], so that each call that cannot read the state stops the
-    /// run again.
-    fn with_unverified_incursions(self) -> Self {
+    /// run again. `recorded` is the effect before that call, so the stop also names a cause whose
+    /// line the reader was already told.
+    fn with_unverified_incursions(self, recorded: FeedbackEffect) -> Self {
         let block = presentation::unverifiable_incursion_block();
         let detail = match self {
             Self::Stated { detail, .. } => format!("{detail}\n{}", block.detail),
@@ -379,7 +396,7 @@ impl PostToolUseAnswer {
         Self::Stated {
             summary: block.summary,
             detail,
-            effect: FeedbackEffect::Stop,
+            effect: recorded.with_cause(StopCause::IncursionUnverified),
         }
     }
 
@@ -407,6 +424,8 @@ impl PostToolUseAnswer {
 
     /// Keep only the lines `reader` has not been told, and nothing when every line was told.
     ///
+    /// A stop with a new line keeps each of its lines, so the reader finds in that answer what
+    /// stops the run.
     /// The summary stays as the engine stated it, so the user still reads the whole state.
     fn told_once_to(self, hook_reader: &HookReader) -> Self {
         match self {
@@ -418,9 +437,12 @@ impl PostToolUseAnswer {
                 effect,
             } => match hook_reader.tell_once(&detail) {
                 UntoldDetail::NothingNew => Self::Silent,
-                UntoldDetail::Untold(detail) => Self::Stated {
+                UntoldDetail::Untold(untold_lines) => Self::Stated {
                     summary,
-                    detail,
+                    detail: match effect {
+                        FeedbackEffect::Stop(_) => detail,
+                        FeedbackEffect::Notice => untold_lines,
+                    },
                     effect,
                 },
             },
@@ -438,7 +460,7 @@ impl PostToolUseAnswer {
             } => {
                 context_notice::write_context_notice(
                     HOOK_EVENT_NAME,
-                    &HarnessContinuationStatement::Stated(*effect, foreign_held_files),
+                    &HarnessContinuationStatement::Stated(effect, foreign_held_files),
                     summary,
                     detail,
                 );
@@ -502,7 +524,10 @@ fn discard_current_baseline() {
 /// The incursions stay undecided when nothing confirms their current state. The returned output
 /// also holds the notices of the second reconciliation, because no later call finds its releases
 /// again.
-fn answer_for(output: OutputEnvelope) -> (OutputEnvelope, PostToolUseRendering) {
+fn answer_for(
+    output: OutputEnvelope,
+    reader: &HookReader,
+) -> (OutputEnvelope, PostToolUseRendering) {
     let rendering = output.post_tool_use_rendering();
     if !matches!(
         rendering,
@@ -516,8 +541,11 @@ fn answer_for(output: OutputEnvelope) -> (OutputEnvelope, PostToolUseRendering) 
     let output = output
         .with_retention_maintenance(&live_report.retention_maintenance)
         .with_automatic_releases(&live_report.settlements);
-    let rendering = output
-        .post_tool_use_rendering_with_live_incursions(live_report.journal_snapshot.reservations());
+    let told_lines = reader.told_lines();
+    let rendering = output.post_tool_use_rendering_with_live_incursions(
+        live_report.journal_snapshot.reservations(),
+        &told_lines,
+    );
     (output, rendering)
 }
 
@@ -547,15 +575,23 @@ fn drift_recovery() -> RecoveryCommandLine {
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::expect_used,
+    reason = "tests should panic on unexpected values"
+)]
 mod tests {
     use std::path::PathBuf;
 
     use super::BashLaunch;
     use super::ObservedBashCall;
+    use super::PostToolUseAnswer;
     use super::PostToolUseObservationError;
     use crate::drift::DriftNotCheckedReason;
     use crate::drift::DriftOutcome;
+    use crate::feedback_effect::FeedbackEffect;
+    use crate::feedback_effect::StopCause;
     use crate::hook::process_binding::HookWorkingDirectorySelection;
+    use crate::hook::told_record::HookReader;
     use crate::ledger::LedgerTransactionError;
     use crate::output::CommandVerb;
     use crate::output::DriftCheckEnd;
@@ -569,10 +605,30 @@ mod tests {
             not_checked: DriftNotCheckedReason::GitOperationInProgress,
         });
 
-        let (output, rendering) = super::answer_for(output);
+        let reader = HookReader::for_payload(
+            "stopped-check-session"
+                .parse::<HarnessSessionId>()
+                .expect("the session id should be valid"),
+            None,
+        );
+
+        let (output, rendering) = super::answer_for(output, &reader);
 
         assert!(matches!(rendering, PostToolUseRendering::NoFeedback));
         assert_eq!(output.drift_check_end(), DriftCheckEnd::NotCompleted);
+    }
+
+    /// The reader can already have each other line, and the stop still names its cause.
+    #[test]
+    fn an_unverified_incursion_keeps_the_causes_of_told_lines() {
+        let answer = PostToolUseAnswer::Silent
+            .with_unverified_incursions(FeedbackEffect::stop(StopCause::ScopeOverlap));
+
+        assert_eq!(
+            serde_json::to_value(answer.effect().stop_causes())
+                .expect("the causes should serialize"),
+            serde_json::json!(["scope_overlap", "incursion_unverified"])
+        );
     }
 
     /// After a Bash call, the hook shows no text for this failure.

@@ -136,11 +136,16 @@ harness session in one of three ways:
   it does not fall back to `CLAUDE_CODE_SESSION_ID`.
 
 A later claim in the same harness session replaces the earlier reservation
-mapping. The mapping is best-effort auxiliary state, not a journal-rebuildable
-projection: the harness session id comes only from the process applying a new
-event and is absent from journal records. If the mapping is deleted or corrupt,
-use `CARGO_BERTH_RUN` and an explicit reservation id until a later claim under
-that harness session writes a new mapping.
+mapping. Journal records keep the harness session id, so the mapping can be
+rebuilt. A command that ends after it writes the journal, for example at a time
+limit, leaves the mapping behind. The next command or hook reads the journal
+records that the mapping does not hold yet, so the session finds its
+reservation. This does not work for a mapping that is deleted or damaged, or
+after a compaction replaced the journal. The next command that changes a
+selection rebuilds that mapping. Until then, use `CARGO_BERTH_RUN` and an
+explicit reservation id. It also does not work for a direct command that widens
+a reservation of another session. The journal has no record of that selection.
+If that command ends before it writes the mapping, name the reservation id.
 
 Edit authorization resolves in this exact order:
 
@@ -304,7 +309,15 @@ worktree. At a present non-trunk target settlement also waits for the target's
 cover, as above. After the merge, one `release` answers `released`; while work
 remains, `release` answers `outstanding` and names the pending paths.
 
-An orphan with no checkout cannot be observed, so it never settles on its own.
+An active orphan ends by itself only if its last observation found no work and
+its claim branch is gone or has no unmerged path. If the branch has unmerged
+paths, the reservation keeps protecting them. Its alert names the three ways to
+end it: `release <id>` after the merge, `resolve <id> --retire-orphan` for work
+that is not needed, and `resolve <id> --recovered` in a new worktree. Work on a
+branch other than the claim branch is not found.
+
+An outstanding orphan with no checkout cannot be observed, so it never settles
+on its own.
 Its notice names the dispositions that fit it and the observed tip of the
 branch it is judged at.
 
@@ -369,6 +382,14 @@ Exit 6 is the opposite: another mutation held the lock until the command's
 ten-second wait was exhausted, so nothing was decided. Run the command again by
 hand. Do not wrap it in another retry loop that multiplies the already-spent
 wait.
+
+### Known limit: a write during a drift check
+
+A drift check reads Git first and then waits for the ledger lock. It can remove
+a drift-added file that another process of the worktree changes in that time.
+The next drift check sees the change and adds the file again. When another
+worktree claimed the file in between, that check reports the conflict. No file
+content changes and no work is lost.
 
 ## Journal compaction
 
