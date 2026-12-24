@@ -1037,7 +1037,8 @@ After a completed Bash call, this refusal reads the Git status of the current fo
 Its message then ends with one line: `No active claim in <folder> covers these changed files: "a.rs", "b.rs".`
 The line names each changed file one time in sorted order. It names at most 20 files and then gives the number of the others, as in `, and 312 more.` `foreign_held_files` has no such limit. The message has no such line when active claims in that folder cover all changed files.
 A file that a claim of a different session in the same folder covers is not in the line. `foreign_held_files` lists it when that claim has a different coordination run.
-A `drift` command that a person runs does not read the status and has no such line.
+When the worktree has no dirty file and no new commit, the hook states no refusal and `foreign_held_files` is empty (List 6158). See `worktree-coordination.md` for what counts as a new commit.
+A `drift` command that a person runs does not read the status and has no such line. It returns the refusal also for a worktree without work.
 This substitution applies only to active session selections.
 It does not override `--reservation` or a run that `CARGO_BERTH_RUN` selects.
 A drift widening preserves an existing session selection, even for `drift --reservation`.

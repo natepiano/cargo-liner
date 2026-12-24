@@ -584,25 +584,46 @@ pub(crate) struct SessionWorktreeMismatchRejection {
     #[serde(skip)]
     #[schemars(skip)]
     retry:               MismatchRetry,
-    /// Changed files of the issuing checkout that no active claim there covers.
+    /// The work in the issuing checkout that the refusal leaves unchecked.
     #[serde(skip)]
     #[schemars(skip)]
-    unclaimed_files:     Vec<ReservationScopePath>,
+    issuing_work:        IssuingWorktreeWork,
+}
+
+/// The work of the issuing checkout, read for a refused check after a Bash call.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) enum IssuingWorktreeWork {
+    /// The command did not read the work, or Git could not answer.
+    #[default]
+    Unknown,
+    /// No file is dirty, and each commit of `HEAD` is on an integration branch or in a checkpoint.
+    Nothing,
+    /// A file is dirty, or `HEAD` has a commit that is in no such place.
+    Present {
+        /// The dirty files that no active claim of this checkout covers.
+        unclaimed_files: Vec<ReservationScopePath>,
+    },
 }
 
 impl SessionWorktreeMismatchRejection {
-    /// Name the changed files, because the refusal stops the comparison that reports them.
-    pub(crate) fn with_unclaimed_files(
-        mut self,
-        unclaimed_files: Vec<ReservationScopePath>,
-    ) -> Self {
-        self.unclaimed_files = unclaimed_files;
+    /// Add the work of the issuing checkout, because the refusal stops the comparison that
+    /// reports it.
+    pub(crate) fn with_issuing_work(mut self, issuing_work: IssuingWorktreeWork) -> Self {
+        self.issuing_work = issuing_work;
         self
+    }
+
+    /// Whether the refused check had something to protect. Unknown work counts as work.
+    pub(crate) const fn leaves_work_unchecked(&self) -> bool {
+        !matches!(self.issuing_work, IssuingWorktreeWork::Nothing)
     }
 
     /// Write one line, so that the hook states it again only when the files change.
     fn fmt_unclaimed_files(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        let noun = match self.unclaimed_files.as_slice() {
+        let IssuingWorktreeWork::Present { unclaimed_files } = &self.issuing_work else {
+            return Ok(());
+        };
+        let noun = match unclaimed_files.as_slice() {
             [] => return Ok(()),
             [_] => "this changed file",
             _ => "these changed files",
@@ -612,16 +633,12 @@ impl SessionWorktreeMismatchRejection {
             "\nNo active claim in {} covers {noun}",
             self.issuing_root
         )?;
-        let named_files = self
-            .unclaimed_files
-            .iter()
-            .take(MAXIMUM_NAMED_UNCLAIMED_FILES);
+        let named_files = unclaimed_files.iter().take(MAXIMUM_NAMED_UNCLAIMED_FILES);
         for (index, path) in named_files.enumerate() {
             let separator = if index == 0 { ": " } else { ", " };
             write!(formatter, "{separator}{:?}", path.as_str())?;
         }
-        let other_files = self
-            .unclaimed_files
+        let other_files = unclaimed_files
             .len()
             .saturating_sub(MAXIMUM_NAMED_UNCLAIMED_FILES);
         if other_files > 0 {
@@ -1116,7 +1133,7 @@ fn validate_session_mapping(
                     retained_reservation_set,
                     coordination_identity_recovery_commands,
                 ),
-                unclaimed_files: Vec::new(),
+                issuing_work: IssuingWorktreeWork::Unknown,
             },
         )),
     ))
@@ -1247,6 +1264,7 @@ mod tests {
     use super::CoordinationIdentityRecoveryAction;
     use super::CoordinationIdentityRecoveryActions;
     use super::CoordinationIdentityRejection;
+    use super::IssuingWorktreeWork;
     use super::MismatchRetry;
     use super::PresentedCoordinationRun;
     use super::RecoveryCommandLine;
@@ -1596,7 +1614,7 @@ mod tests {
                     issuing_session: None,
                     other_session: None,
                     retry: MismatchRetry::HoldingFolder,
-                    unclaimed_files: Vec::new(),
+                    issuing_work: IssuingWorktreeWork::Unknown,
                 },
             ));
         let diagnostic = coordination_identity_rejection.to_string();

@@ -6,6 +6,7 @@
 //! types in this module carry both the classification and the object availability
 //! the same batch proved.
 
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fmt::Write;
@@ -39,6 +40,8 @@ use super::constants::GIT_EXCLUDE_REVISION_PREFIX;
 use super::constants::GIT_HEAD_REVISION;
 use super::constants::GIT_IGNORE_MISSING_ARG;
 use super::constants::GIT_IS_ANCESTOR_ARG;
+use super::constants::GIT_LOCAL_BRANCH_REF_PREFIX;
+use super::constants::GIT_MAX_COUNT_ONE_ARG;
 use super::constants::GIT_MERGE_BASE_COMMAND;
 use super::constants::GIT_MERGE_TREE_COMMAND;
 use super::constants::GIT_MESSAGES_ARG;
@@ -61,6 +64,7 @@ use super::patch::HistoricalIntegrationCandidateDiscovery;
 use super::patch::ScopedPatchTargetHistory;
 use super::read;
 use super::read::RepositoryRead;
+use super::refs::HeadAttachment;
 use super::refs::IntegrationProofRef;
 use super::refs::LocalTargetUpstream;
 use super::snapshot::RepositorySnapshot;
@@ -793,6 +797,60 @@ pub(crate) fn head_commit_reachability(
     candidate_ancestors: &[GitObjectId],
 ) -> Result<CommitTargetReachabilityObservation, GitError> {
     commit_target_reachability(repository_snapshot, GIT_HEAD_REVISION, candidate_ancestors)
+}
+
+/// Whether other branches and checkpoints hold each commit of `HEAD`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum HeadCommitRecord {
+    /// A given branch, its upstream or a given checkpoint contains each commit.
+    Complete,
+    /// At least one commit is only in this checkout.
+    Incomplete,
+}
+
+/// Look for one commit of `HEAD` that no branch in `branches` and no checkpoint contains.
+///
+/// The branch that this checkout has checked out moves with each new commit, so only its upstream
+/// can hold a commit of `HEAD`. A branch or a checkpoint that Git does not find holds nothing.
+pub(crate) fn head_commit_record<'commits>(
+    repository_snapshot: &RepositorySnapshot,
+    branches: &BTreeSet<&str>,
+    checkpoints: impl IntoIterator<Item = &'commits GitObjectId>,
+) -> Result<HeadCommitRecord, GitError> {
+    let objects = repository_snapshot.object_reader();
+    let attachment = repository_snapshot.head_attachment()?;
+    let mut arguments = vec![
+        GIT_REV_LIST_COMMAND.to_owned(),
+        GIT_IGNORE_MISSING_ARG.to_owned(),
+        GIT_MAX_COUNT_ONE_ARG.to_owned(),
+        repository_snapshot.head_object_id()?.to_string(),
+    ];
+    for branch in branches {
+        if let IntegrationProofRef::Upstream(upstream) =
+            IntegrationProofRef::resolve(&objects, branch)?
+        {
+            arguments.push(format!(
+                "{GIT_EXCLUDE_REVISION_PREFIX}{}",
+                upstream.as_str()
+            ));
+        }
+        let local = format!("{GIT_LOCAL_BRANCH_REF_PREFIX}{branch}");
+        if !matches!(attachment, HeadAttachment::Branch { full_ref } if full_ref.as_str() == local)
+        {
+            arguments.push(format!("{GIT_EXCLUDE_REVISION_PREFIX}{local}"));
+        }
+    }
+    arguments.extend(
+        checkpoints
+            .into_iter()
+            .map(|checkpoint| format!("{GIT_EXCLUDE_REVISION_PREFIX}{checkpoint}")),
+    );
+    let reply = command::query(repository_snapshot.repository_root(), arguments)?.success()?;
+    Ok(if reply.output.stdout.is_empty() {
+        HeadCommitRecord::Complete
+    } else {
+        HeadCommitRecord::Incomplete
+    })
 }
 
 /// Classify candidate ancestors against the branch's upstream, or its local-only proof ref.
