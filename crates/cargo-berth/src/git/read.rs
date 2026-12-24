@@ -786,6 +786,34 @@ fn porcelain_status(paths: BTreeMap<Vec<u8>, [u8; 2]>) -> Vec<u8> {
     bytes
 }
 
+/// Return the `files` whose change a status certainly shows.
+///
+/// A status is silent about an ignored file, and about a tracked file that the index marks as
+/// unchanged without a look at it. No file is in the result when only Git can read the status.
+pub(crate) fn files_that_status_can_show(
+    root: &Path,
+    mut files: Vec<ReservationScopePath>,
+) -> Result<Vec<ReservationScopePath>, GitError> {
+    let RepositoryRead::InProcess((_, index)) = status_index(root)? else {
+        return Ok(Vec::new());
+    };
+    files.retain(|file| {
+        index.entry_by_path(file.as_str().into()).map_or_else(
+            || {
+                Metadata::from_path_no_follow(&root.join(file.as_str())).is_err_and(|error| {
+                    matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+                })
+            },
+            |entry| {
+                !entry
+                    .flags
+                    .intersects(Flags::ASSUME_VALID | Flags::SKIP_WORKTREE)
+            },
+        )
+    });
+    Ok(files)
+}
+
 /// Verify both sides of a ref update without using cached parent links.
 pub(crate) fn has_complete_history(root: &Path, tips: &[&GitObjectId]) -> bool {
     let Ok(RepositoryRead::InProcess(repository)) = open(root) else {

@@ -5,8 +5,9 @@
 //! although most calls change nothing. After a completed check that tells the reader nothing new,
 //! this module writes a note with a digest of the state of this worktree and the list of the
 //! foreign-held files. When the next call of the same reader finds the same digest, the hook gives
-//! the quiet answer with that list again and loads nothing. A repeated `session_worktree_mismatch`
-//! is the one failed check that writes a note, because the complete check fails in the same way.
+//! the quiet answer with that list again and loads nothing. A `session_worktree_mismatch` that is
+//! repeated, or that has no work to protect, is the one failed check that writes a note, because
+//! the complete check fails in the same way.
 //!
 //! An answer that only repeats what the reader was told also writes a note, also when an incursion
 //! is still open. A new claim, a resolved incursion and a new incident each add a journal record,
@@ -36,7 +37,6 @@ use sha2::Sha256;
 
 use super::bash_observation;
 use super::constants::WORKTREE_FOLDER_FILE;
-use super::told_record;
 use super::told_record::HookReader;
 use crate::config::BerthConfig;
 use crate::config::Enrollment;
@@ -47,6 +47,7 @@ use crate::git::WorktreeSettlement;
 use crate::ids::ReservationScopePath;
 use crate::ledger;
 use crate::ledger::WorktreeContext;
+use crate::ledger::publication;
 use crate::scope::PathCase;
 use crate::session;
 
@@ -119,7 +120,7 @@ impl<'reader> ObservedState<'reader> {
     /// module text names what the digest leaves out. A check that discarded its baseline compared
     /// no files, so it writes no note, unless it failed with a repeated mismatch.
     pub(super) fn remember_quiet_answer(&self, foreign_held_files: &[ReservationScopePath]) {
-        told_record::publish_record(
+        publication::publish_record(
             &self.note_path(),
             &QuietNote {
                 state:              self.digest,

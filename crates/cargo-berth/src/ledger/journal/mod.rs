@@ -557,6 +557,13 @@ pub(crate) enum JournalOperation {
         /// The edit decision resulting from the enlarged footprint.
         edit_blocking_status: EditBlockingStatus,
     },
+    /// Remove files that a drift check added and that hold no work of the reservation.
+    Narrow {
+        /// The active reservation that no longer holds the files.
+        reservation_id: ReservationId,
+        /// Every file that one drift check removed.
+        removed_scopes: ReservationScopeRemovalSet,
+    },
     /// Record the phase result used to protect an outstanding reservation.
     Checkpoint {
         /// The reservation entering its outstanding state.
@@ -1117,6 +1124,7 @@ impl JournalOperation {
                 | ConflictAuthorization::ExistingAnswersCoverEveryOverlap { .. } => false,
             },
             Self::OverlapRefused { .. }
+            | Self::Narrow { .. }
             | Self::MergeExtentObserved { .. }
             | Self::HolderMergeExtentObserved { .. }
             | Self::Checkpoint { .. }
@@ -1540,6 +1548,9 @@ nonempty_claim_text!(
 impl ExplicitWidenReason {
     /// The caller deliberately continued an explicitly selected claim.
     pub(crate) fn named_claim() -> Self { Self("claim --reservation".to_owned()) }
+
+    /// The caller named the paths of a check.
+    pub(crate) fn named_check() -> Self { Self("check --path".to_owned()) }
 }
 
 nonempty_claim_text!(
@@ -1855,6 +1866,13 @@ nonempty_journal_set!(
     EmptyReservationScopeAdditionSet,
     "A non-empty set of complete scopes added by one widening.",
     "a reservation scope addition set cannot be empty"
+);
+nonempty_journal_set!(
+    ReservationScopeRemovalSet,
+    ReservationScope,
+    EmptyReservationScopeRemovalSet,
+    "A non-empty set of files that one drift check removed from a reservation.",
+    "a reservation scope removal set cannot be empty"
 );
 impl From<&ReservationScopeAdditionSet> for ReservationScopeSet {
     fn from(additions: &ReservationScopeAdditionSet) -> Self { Self(additions.0.clone()) }

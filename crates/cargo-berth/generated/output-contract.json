@@ -3551,6 +3551,24 @@
               "type": "object"
             },
             {
+              "description": "Files that a drift check added left the reservation, because they hold no work.",
+              "properties": {
+                "kind": {
+                  "const": "narrowed",
+                  "type": "string"
+                },
+                "removed_scopes": {
+                  "$ref": "#/$defs/ReservationScopeRemovalSet",
+                  "description": "The exact complete scopes removed in the journal."
+                }
+              },
+              "required": [
+                "kind",
+                "removed_scopes"
+              ],
+              "type": "object"
+            },
+            {
               "description": "Writes entered paths held by foreign edit-blocking reservations.",
               "properties": {
                 "commits": {
@@ -6102,6 +6120,14 @@
           "description": "A non-empty path whose components remain within the repository root.",
           "minLength": 1,
           "type": "string"
+        },
+        "ReservationScopeRemovalSet": {
+          "description": "A non-empty set of files that one drift check removed from a reservation.",
+          "items": {
+            "$ref": "#/$defs/ReservationScope"
+          },
+          "minItems": 1,
+          "type": "array"
         },
         "ReservationScopeSet": {
           "description": "The non-empty atomic footprint protected by one reservation.",
@@ -12425,6 +12451,24 @@
               "type": "object"
             },
             {
+              "description": "Files that a drift check added left the reservation, because they hold no work.",
+              "properties": {
+                "kind": {
+                  "const": "narrowed",
+                  "type": "string"
+                },
+                "removed_scopes": {
+                  "$ref": "#/$defs/ReservationScopeRemovalSet",
+                  "description": "The exact complete scopes removed in the journal."
+                }
+              },
+              "required": [
+                "kind",
+                "removed_scopes"
+              ],
+              "type": "object"
+            },
+            {
               "description": "Writes entered paths held by foreign edit-blocking reservations.",
               "properties": {
                 "commits": {
@@ -14898,6 +14942,14 @@
           "description": "A non-empty path whose components remain within the repository root.",
           "minLength": 1,
           "type": "string"
+        },
+        "ReservationScopeRemovalSet": {
+          "description": "A non-empty set of files that one drift check removed from a reservation.",
+          "items": {
+            "$ref": "#/$defs/ReservationScope"
+          },
+          "minItems": 1,
+          "type": "array"
         },
         "ReservationScopeSet": {
           "description": "The non-empty atomic footprint protected by one reservation.",

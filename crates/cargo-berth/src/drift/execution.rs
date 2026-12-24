@@ -2,6 +2,7 @@
 //! publish.
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::convert::Infallible;
 use std::error::Error;
 use std::fmt;
@@ -21,6 +22,7 @@ use super::identity::DriftActingIdentity;
 use super::identity::DriftActingRun;
 use super::identity::DriftRunValidation;
 use super::identity::DriftScopeAcquisition;
+use super::narrowing::UnchangedDriftFiles;
 use super::observation;
 use super::observation::FingerprintObservation;
 use super::observation::ObservedDriftChanges;
@@ -42,14 +44,18 @@ use super::selection::DriftSelectionError;
 use super::selection::PostCommitWideningSelection;
 use super::selection::PostWriteFirstTouchRequirement;
 use super::selection::ResolvedDriftSubjects;
+use crate::config::BerthConfig;
 use crate::config::Enrollment;
 use crate::coordination_identity;
 use crate::coordination_identity::CoordinationIdentityRejection;
 use crate::coordination_identity::CoordinationIdentityValidationContext;
 use crate::coordination_identity::CoordinationIdentityValidationError;
 use crate::coordination_identity::IssuingWorktreeRun;
+use crate::coordination_identity::IssuingWorktreeWork;
 use crate::coordination_identity::RecoveryCommandLine;
 use crate::edge::RepositorySnapshot;
+use crate::git;
+use crate::git::HeadCommitRecord;
 use crate::git::RetentionMaintenance;
 use crate::git::WorktreeOperation;
 use crate::git::WorktreeSettlement;
@@ -60,6 +66,7 @@ use crate::ids::ReservationScopePath;
 use crate::ids::WorktreeId;
 use crate::ledger;
 use crate::ledger::EditAuthorization;
+use crate::ledger::IntegrationTarget;
 use crate::ledger::Ledger;
 use crate::ledger::LedgerCommittedActionError;
 use crate::ledger::LedgerError;
@@ -82,6 +89,7 @@ use crate::reconcile::ReconciledJournalSnapshot;
 use crate::reconcile::ReconciliationReport;
 use crate::reservation::ActingHeadContainment;
 use crate::reservation::ReservationReplayError;
+use crate::reservation::RetainedProtectedTip;
 use crate::reservation::RetainedReservationSet;
 use crate::scope::DeclaredReservationScopeSet;
 use crate::scope::DeclaredReservationScopeSetError;
@@ -102,6 +110,13 @@ use crate::verb::claim::ReservationAcquisition;
 struct PostWritePathAttribution {
     outcome: DriftPathAttributionOutcome,
     results: Vec<ReservationDriftResult>,
+}
+
+impl PostWritePathAttribution {
+    fn add_to(self, report: &mut DriftReport) {
+        report.path_attribution = self.outcome;
+        report.results.extend(self.results);
+    }
 }
 
 enum PreparedDriftExecution {
@@ -226,20 +241,68 @@ impl BashObservation {
             return error;
         };
         *self = Self::from_status(repository, authorization);
-        let unclaimed_files = match (
-            &*self,
-            PathCase::read(repository.context().common_git_directory()),
-        ) {
-            (Self::Observed { paths, .. }, Ok(path_case)) => {
-                unclaimed_files(paths, authorization.worktree_id, reservations, path_case)
+        let issuing_work = match &*self {
+            Self::Unavailable => IssuingWorktreeWork::Unknown,
+            Self::Observed { paths, .. } if paths.is_empty() => {
+                committed_work(repository, reservations)
             },
-            _ => Vec::new(),
+            Self::Observed { paths, .. } => {
+                PathCase::read(repository.context().common_git_directory()).map_or(
+                    IssuingWorktreeWork::Unknown,
+                    |path_case| IssuingWorktreeWork::Present {
+                        unclaimed_files: unclaimed_files(
+                            paths,
+                            authorization.worktree_id,
+                            reservations,
+                            path_case,
+                        ),
+                    },
+                )
+            },
         };
         DriftExecutionError::CoordinationIdentity(
             CoordinationIdentityRejection::SessionWorktreeMismatch(Box::new(
-                rejection.with_unclaimed_files(unclaimed_files),
+                rejection.with_issuing_work(issuing_work),
             )),
         )
+    }
+}
+
+/// The work of a worktree without a dirty file: the commits of `HEAD` that are neither on an
+/// integration branch nor in the checkpoint of an open reservation.
+fn committed_work(
+    repository: &crate::git::RepositorySnapshot,
+    reservations: &RetainedReservationSet,
+) -> IssuingWorktreeWork {
+    let Ok(Enrollment::Enrolled(berth_config)) =
+        BerthConfig::read(&repository.context().configuration_lookup())
+    else {
+        return IssuingWorktreeWork::Unknown;
+    };
+    let Ok(trunk) = berth_config.repository_trunk() else {
+        return IssuingWorktreeWork::Unknown;
+    };
+    let open_reservations = || {
+        reservations
+            .iter()
+            .filter(|reservation| !reservation.is_terminal())
+    };
+    let branches = open_reservations()
+        .map(|reservation| reservation.target().or_trunk(&trunk))
+        .chain(std::iter::once(&trunk))
+        .map(IntegrationTarget::short_name)
+        .collect::<BTreeSet<_>>();
+    let checkpoints =
+        open_reservations().filter_map(|reservation| match reservation.protected_checkpoint() {
+            RetainedProtectedTip::Retained(tip) => Some(tip.as_ref()),
+            RetainedProtectedTip::NotCheckpointed => None,
+        });
+    match git::head_commit_record(repository, &branches, checkpoints) {
+        Ok(HeadCommitRecord::Complete) => IssuingWorktreeWork::Nothing,
+        Ok(HeadCommitRecord::Incomplete) => IssuingWorktreeWork::Present {
+            unclaimed_files: Vec::new(),
+        },
+        Err(_) => IssuingWorktreeWork::Unknown,
     }
 }
 
@@ -296,6 +359,7 @@ struct DriftMutationContext<'observation> {
     observation:                          &'observation FingerprintObservation,
     pre_lock_foreign_path_classification: &'observation PreLockForeignPathClassification,
     pre_lock_reservations:                &'observation PreLockReservations,
+    unchanged_drift_files:                &'observation UnchangedDriftFiles,
 }
 
 /// The reservations and the acting-head containment that drift reads before the lock.
@@ -848,16 +912,19 @@ fn execute_inner(
         &reconciliation_report.repository_snapshot,
         &initial_reservations,
     )?;
-    if !observation
-        .changes
-        .has_changes_for(initial_subjects.reporting.as_slice())
-    {
-        return Ok(Enrollment::Enrolled(unchanged_report(
-            repository,
-            &cache_path,
-            &observation,
-            initial_subjects.reporting.as_slice(),
-        )));
+    let reporting = initial_subjects.reporting.as_slice();
+    let unchanged_drift_files = find_unchanged_drift_files(
+        request,
+        repository,
+        &initial_reservations,
+        reporting,
+        acting_identity,
+        &identity_validation,
+        &observation,
+    );
+    if unchanged_drift_files.is_empty() && !observation.changes.has_changes_for(reporting) {
+        let report = unchanged_report(repository, &cache_path, &observation, reporting);
+        return Ok(Enrollment::Enrolled(report));
     }
     // This branch returns before `transact_classification` decides refusal, stating
     // `DriftScopeAcquisition::Permitted` without asking. Two facts make that right; both are
@@ -876,12 +943,11 @@ fn execute_inner(
     // means no `Active` reservation exists here at all. Occupancy requires an `Active` holder,
     // so there is no incumbent for the question to find. Widening the reporting filter to ask
     // about the run would break that implication and this branch with it.
-    if initial_subjects.reporting.is_empty()
-        && matches!(
-            initial_subjects.post_write_first_touch,
-            PostWriteFirstTouchRequirement::Required
-        )
-    {
+    let first_touch_required = matches!(
+        initial_subjects.post_write_first_touch,
+        PostWriteFirstTouchRequirement::Required
+    );
+    if reporting.is_empty() && first_touch_required {
         ledger.discard_retained_replay();
         let report =
             claim_unassigned_changes(&observation, recovery_command_line, capacity_recovery)?;
@@ -901,7 +967,7 @@ fn execute_inner(
     let pre_lock_foreign_path_classification = classify_foreign_paths_before_lock(
         repository,
         &pre_lock_reservations.reservations,
-        initial_subjects.reporting.as_slice(),
+        reporting,
         &observation,
         acting_identity,
         &reconciliation_report.repository_snapshot,
@@ -918,15 +984,10 @@ fn execute_inner(
         observation: &observation,
         pre_lock_foreign_path_classification: &pre_lock_foreign_path_classification,
         pre_lock_reservations: &pre_lock_reservations,
+        unchanged_drift_files: &unchanged_drift_files,
     };
-    let (mut report, maintenance) = transact_classification(&drift_mutation_context)?;
+    let (mut report, maintenance) = classify_with_commit_names(&drift_mutation_context)?;
     maintenance.report_new_deletion(&reconciliation_report.retention_maintenance);
-    provenance::name_incursion_commits(
-        &pre_lock_reservations.reservations,
-        &observation.changes,
-        pre_lock_foreign_path_classification.committed_history(),
-        &mut report,
-    );
     // A refusal in `report.scope_acquisition` withholds every remaining acquisition: the
     // post-write first touch below, and the fingerprint publication that would move the
     // worktree's shared comparison baseline under the run that does occupy it. The previous
@@ -938,22 +999,51 @@ fn execute_inner(
     // The unchanged early return sits outside that account entirely. An observation that finds
     // no change for any reporting subject publishes the fingerprint and returns above, before
     // the lock that decides refusal, so such a run is never refused and never told it was.
-    let acquisition_permitted =
-        matches!(report.scope_acquisition, DriftScopeAcquisition::Permitted);
-    if acquisition_permitted
-        && matches!(
-            initial_subjects.post_write_first_touch,
-            PostWriteFirstTouchRequirement::Required
-        )
+    if matches!(report.scope_acquisition, DriftScopeAcquisition::Permitted) && first_touch_required
     {
         ledger.discard_retained_replay();
-        let attribution =
-            claim_post_write_paths(&observation, recovery_command_line, capacity_recovery)?;
-        report.path_attribution = attribution.outcome;
-        report.results.extend(attribution.results);
+        claim_post_write_paths(&observation, recovery_command_line, capacity_recovery)?
+            .add_to(&mut report);
     }
     finish_drift_fingerprint(repository, &report, &cache_path, &observation);
     Ok(Enrollment::Enrolled(report))
+}
+
+/// Find the files without work that this run can remove from the reporting reservations.
+///
+/// A run that may not widen a reservation may not remove a file from it. The ledger transaction
+/// asks the same question again.
+fn find_unchanged_drift_files(
+    request: DriftRequest,
+    repository: &crate::git::RepositorySnapshot,
+    reservations: &RetainedReservationSet,
+    reporting: &[ReservationId],
+    acting_identity: DriftActingIdentity,
+    identity_validation: &CoordinationIdentityValidationContext,
+    observation: &FingerprintObservation,
+) -> UnchangedDriftFiles {
+    let permitted = acting_identity
+        .run_for_mutation(request.reservation)
+        .is_ok()
+        && matches!(
+            DriftRunValidation::resolve(identity_validation.resolved_edit_authorization())
+                .authorize_scope_acquisition(
+                    reservations,
+                    repository.context(),
+                    identity_validation
+                ),
+            Ok(DriftScopeAcquisition::Permitted)
+        );
+    if !permitted {
+        return UnchangedDriftFiles::default();
+    }
+    UnchangedDriftFiles::find(
+        repository,
+        reservations,
+        reporting,
+        acting_identity.worktree(),
+        observation,
+    )
 }
 
 /// Claim the changed paths for a worktree that has no active reservation.
@@ -1313,6 +1403,22 @@ fn paths_from_scopes(
     })
 }
 
+/// Classify under the ledger lock, then name the commits of each incursion in the report.
+fn classify_with_commit_names(
+    context: &DriftMutationContext<'_>,
+) -> Result<(DriftReport, RetentionMaintenance), DriftExecutionError> {
+    let (mut report, maintenance) = transact_classification(context)?;
+    provenance::name_incursion_commits(
+        &context.pre_lock_reservations.reservations,
+        &context.observation.changes,
+        context
+            .pre_lock_foreign_path_classification
+            .committed_history(),
+        &mut report,
+    );
+    Ok((report, maintenance))
+}
+
 /// Prepare classification before acquisition, then commit only against its journal generation.
 fn transact_classification(
     context: &DriftMutationContext<'_>,
@@ -1372,7 +1478,12 @@ fn transact_classification(
                 context.observation.comparison,
                 acquisition.widening_authorization(),
             ) {
-                Ok(decision) => {
+                Ok(mut decision) => {
+                    if matches!(acquisition, DriftScopeAcquisition::Permitted) {
+                        context
+                            .unchanged_drift_files
+                            .remove_from(&reservations, &mut decision);
+                    }
                     let mut report = decision.report;
                     // `DriftScopeAcquisition::RefusedToSecondRun` means the run holds nothing here,
                     // so no subject can carry its entry into the incumbent's own scopes:

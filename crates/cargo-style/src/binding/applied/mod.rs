@@ -212,7 +212,7 @@ mod tests {
         let path = directory.path().join("policy.toml");
         std::fs::write(&path, "inert_attributes = []\nstd_macros = []\n")?;
         let policy = PolicyInput::from(path);
-        for header in ["type old = usize;", "fn g() { let fresh = 2; }"] {
+        for header in ["type old = usize;", "const fresh: usize = 2;"] {
             let source = format!("{header}\nfn f() {{\n let old = 1;\n let _ = old + 1;\n}}\n");
             let rename = BindingRename {
                 line: 3,

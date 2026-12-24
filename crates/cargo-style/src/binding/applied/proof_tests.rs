@@ -124,6 +124,51 @@ fn items_and_types_prevent_a_local_proof() -> TestResult<()> {
     Ok(())
 }
 #[test]
+fn locals_in_other_functions_can_have_the_new_name() -> TestResult<()> {
+    const TARGET: &str = "\nfn f() {\n let old = 1;\n consume(old);\n}\n";
+    for (other, expected) in [
+        ("fn g() { let fresh = 2; }", "applied"),
+        ("fn g(fresh: usize) { consume(fresh); }", "applied"),
+        (
+            "fn g() { let fresh = 2; consume(fresh); } fn h() { let fresh = 3; }",
+            "applied",
+        ),
+        ("fn fresh() {}", "refused"),
+        ("static fresh: usize = 2;", "refused"),
+        ("type fresh = usize;", "refused"),
+        ("mod fresh {}", "refused"),
+        ("use x::fresh;", "refused"),
+        ("macro_rules! fresh { () => {} }", "refused"),
+        ("macro_rules! m { () => { let fresh = 2; } }", "refused"),
+        ("fn g() { let r#fresh = 2; }", "refused"),
+        ("fn g() { consume(fresh); let fresh = 2; }", "refused"),
+        ("fn g() { let fresh = 2; capture!(fresh); }", "refused"),
+        ("fn g() { let fresh = 2; data.fresh(); }", "refused"),
+        ("fn g() { let fresh = 2; let x: fresh = value; }", "refused"),
+        (
+            "fn g() { let fresh = 2; fn h() { use_it(fresh); } }",
+            "refused",
+        ),
+        (
+            "fn g() { let fresh = 2; } static fresh: usize = 1;",
+            "refused",
+        ),
+        ("fn g() { let fresh = 2;", "refused"),
+    ] {
+        let source = format!("{other}{TARGET}");
+        compare(&source, &source.replace("old", "fresh"), 3, expected)?;
+    }
+    let enclosing = "fn g() { let fresh = 2; fn f() {\n let old = 1;\n consume(old); } }\n";
+    compare(enclosing, &enclosing.replace("old", "fresh"), 2, "refused")?;
+    let source = format!("fn g() {{ let fresh = 2; let old = 3; }}{TARGET}");
+    compare(
+        &source,
+        &source.replace("let old = 1", "let fresh = 1"),
+        3,
+        "refused",
+    )
+}
+#[test]
 fn iterator_blocks_hide_the_loop_body() -> TestResult<()> {
     for iterator in [
         "if true { [1] } else { [2] }",

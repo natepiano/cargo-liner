@@ -435,6 +435,38 @@ pub(super) struct FingerprintObservation {
 }
 
 impl FingerprintObservation {
+    /// Return the `files` that have no change in the folder and, in a full comparison, no
+    /// committed change since the start of the reservation.
+    ///
+    /// A cheap comparison answers only for a file that changed since the last comparison. The
+    /// filters of `changes` can leave out a file that is still changed, so the complete list of
+    /// changed files answers for the folder and the index.
+    pub(super) fn files_without_work<'files>(
+        &self,
+        reservation_id: ReservationId,
+        files: impl Iterator<Item = &'files ReservationScopePath>,
+    ) -> Vec<ReservationScopePath> {
+        let mut unchanged = files
+            .filter(|file| match &self.changes {
+                ObservedDriftChanges::Cheap(changes) => {
+                    changes.tracked.as_slice().contains(file)
+                        || changes.untracked.as_slice().contains(file)
+                },
+                ObservedDriftChanges::Full(changes) => matches!(
+                    changes.committed.get(&reservation_id),
+                    Some(FullReservationPhaseHistory::Compared(committed))
+                        if !committed.as_slice().contains(file)
+                ),
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        if !unchanged.is_empty() {
+            let modified = self.cache_value.modified_paths();
+            unchanged.retain(|file| !modified.contains(file));
+        }
+        unchanged
+    }
+
     /// Filter the dirty paths without changing the drift cache or the commit comparison.
     pub(super) fn filter_bash_writes(
         &mut self,

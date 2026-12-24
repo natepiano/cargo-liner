@@ -58,6 +58,7 @@ use cargo_berth_test_support::OptionalLocks;
 use cargo_berth_test_support::ReleasedWorkEvidence;
 use cargo_berth_test_support::TestProcessGroup;
 use cargo_berth_test_support::berth_command;
+use cargo_berth_test_support::capture_git_trace;
 use cargo_berth_test_support::git_command;
 use cargo_berth_test_support::spawn_hook_verb;
 use cargo_berth_test_support::spawn_hook_verb_with_ceiling;
@@ -107,6 +108,7 @@ const GIT: GitDriver = GitDriver {
 
 use std::collections::BTreeMap;
 use std::error::Error;
+use std::ffi::OsString;
 use std::fs;
 use std::fs::File;
 use std::fs::OpenOptions;
@@ -1925,12 +1927,6 @@ impl PausedHookCall {
         fs::set_permissions(&wrapper_path, permissions)?;
         let ready_path = wrapper_directory.path().join("ready");
         let pause_pipe = PausePipe::create(wrapper_directory.path().join("continue"))?;
-        let original_path =
-            std::env::var_os("PATH").ok_or_else(|| failure("test process should supply PATH"))?;
-        let wrapped_path = std::env::join_paths(
-            std::iter::once(wrapper_directory.path().to_path_buf())
-                .chain(std::env::split_paths(&original_path)),
-        )?;
         let mut command = berth_command(BERTH_EXECUTABLE);
         command.env(
             MUTATION_LOCK_READY_ENVIRONMENT,
@@ -1946,7 +1942,7 @@ impl PausedHookCall {
         command
             .args(["hook", event])
             .current_dir(repository_root)
-            .env("PATH", wrapped_path)
+            .env("PATH", path_with_first(wrapper_directory.path())?)
             .env("CARGO_BERTH_TEST_GIT_READY", &ready_path)
             .env("CARGO_BERTH_TEST_GIT_OBSERVATION", observation)
             .env("CARGO_BERTH_TEST_GIT_CONTINUE", pause_pipe.path())
@@ -2067,9 +2063,19 @@ exec "$CARGO_BERTH_TEST_REAL_GIT" "$@"
 "#
 }
 
+fn test_path() -> TestResult<OsString> {
+    std::env::var_os("PATH").ok_or_else(|| failure("test PATH should exist"))
+}
+
+/// The `PATH` of the test with one directory before all others.
+fn path_with_first(directory: &Path) -> TestResult<OsString> {
+    Ok(std::env::join_paths(
+        std::iter::once(directory.to_path_buf()).chain(std::env::split_paths(&test_path()?)),
+    )?)
+}
+
 fn git_binary() -> TestResult<String> {
-    let path = std::env::var_os("PATH").ok_or_else(|| failure("test PATH should exist"))?;
-    let git = std::env::split_paths(&path)
+    let git = std::env::split_paths(&test_path()?)
         .map(|directory| directory.join("git"))
         .find(|candidate| {
             candidate.metadata().is_ok_and(|metadata| {
@@ -3885,6 +3891,163 @@ fn a_check_of_a_held_path_keeps_the_note_of_a_mismatch() -> TestResult {
     mismatched.worktree.answer_quietly()
 }
 
+/// A linked worktree without work of its own, whose session claimed only in the main worktree.
+struct WorklessMismatch {
+    repository:         TempDir,
+    issuing:            PathBuf,
+    payload:            Value,
+    _issuing_directory: TempDir,
+}
+
+impl WorklessMismatch {
+    fn new() -> TestResult<Self> {
+        let repository = CONFIGURED_REPOSITORY.instantiate();
+        let claimed = run_berth_with_session(
+            repository.path(),
+            &["claim", "file:seed.rs", "--json"],
+            QUIET_DRIFT_SESSION,
+        )?;
+        require_success(&claimed, "claim in the main worktree")?;
+        let (issuing_directory, issuing) = add_worktree(&repository, "workless-issuing")?;
+        let payload = bash_payload(&issuing, QUIET_DRIFT_SESSION);
+        Ok(Self {
+            repository,
+            issuing,
+            payload,
+            _issuing_directory: issuing_directory,
+        })
+    }
+
+    fn answer_quietly(&self) -> TestResult {
+        let output = run_post_tool_use(&self.issuing, &self.payload)?;
+        assert_quiet_post_tool_use(&output)?;
+        assert_foreign_files(&output, &[])
+    }
+
+    fn stated_mismatch(&self) -> TestResult<String> {
+        stated_mismatch(&run_post_tool_use(&self.issuing, &self.payload)?)
+    }
+}
+
+fn stated_mismatch(output: &Output) -> TestResult<String> {
+    let context =
+        hook_feedback(output, HookResponseEvent::PostToolUse, "mismatch")?.additional_context;
+    assert!(context.contains("session_worktree_mismatch"), "{context}");
+    Ok(context)
+}
+
+fn commit_nothing(worktree: &Path) {
+    GIT.run_without_hooks(
+        worktree,
+        ["commit", "--quiet", "--allow-empty", "-m", "new work"],
+    );
+}
+
+#[test]
+fn a_mismatch_without_work_stays_quiet_without_a_journal_read() -> TestResult {
+    let workless = WorklessMismatch::new()?;
+    // The first check writes files of the new worktree, so the second one leaves the note.
+    workless.answer_quietly()?;
+    workless.answer_quietly()?;
+    damage_journal(workless.repository.path())?;
+
+    workless.answer_quietly()
+}
+
+#[test]
+fn the_first_dirty_file_states_the_mismatch() -> TestResult {
+    let workless = WorklessMismatch::new()?;
+    workless.answer_quietly()?;
+    fs::write(workless.issuing.join("loose.rs"), "// loose\n")?;
+
+    let context = workless.stated_mismatch()?;
+    assert!(context.contains("\"loose.rs\""), "{context}");
+    Ok(())
+}
+
+#[test]
+fn the_first_commit_states_the_mismatch() -> TestResult {
+    let workless = WorklessMismatch::new()?;
+    workless.answer_quietly()?;
+    commit_nothing(&workless.issuing);
+
+    workless.stated_mismatch().map(drop)
+}
+
+/// Only the answer after a Bash call is quiet.
+#[test]
+fn the_edit_hook_refuses_a_mismatch_without_work() -> TestResult {
+    let workless = WorklessMismatch::new()?;
+    workless.answer_quietly()?;
+
+    let refused = run_pre_tool_use(
+        &workless.issuing,
+        &edit_payload(&workless.issuing, "loose.rs", Some(QUIET_DRIFT_SESSION)),
+    )?;
+    assert_eq!(refused.status.code(), Some(2), "{refused:?}");
+    let refusal = String::from_utf8(refused.stderr)?;
+    assert!(refusal.contains("session_worktree_mismatch"), "{refusal}");
+    Ok(())
+}
+
+/// The checkpoint of another session holds its commit, and no reservation holds the next one.
+#[test]
+fn a_commit_after_a_checkpoint_states_the_mismatch() -> TestResult {
+    let workless = WorklessMismatch::new()?;
+    let claimed = run_berth_with_session(
+        &workless.issuing,
+        &["claim", "file:done.rs", "--json"],
+        HOLDER_SESSION,
+    )?;
+    require_success(&claimed, "claim of the finished work")?;
+    fs::write(workless.issuing.join("done.rs"), "// done\n")?;
+    GIT.run_without_hooks(&workless.issuing, ["add", "done.rs"]);
+    GIT.run_without_hooks(&workless.issuing, ["commit", "--quiet", "-m", "done"]);
+    let released = run_berth_with_session(
+        &workless.issuing,
+        &["release", &claimed_reservation_id(&claimed)?, "--json"],
+        HOLDER_SESSION,
+    )?;
+    assert_eq!(
+        json_output(&released)?["payload"]["data"]["status"],
+        "checkpointed"
+    );
+    workless.answer_quietly()?;
+    commit_nothing(&workless.issuing);
+
+    workless.stated_mismatch().map(drop)
+}
+
+/// The trunk moves with each commit in its own checkout, so only its upstream shows a new commit.
+#[test]
+fn a_commit_on_the_checked_out_trunk_states_the_mismatch() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    for arguments in [
+        ["config", "branch.main.remote", "origin"],
+        ["config", "branch.main.merge", "refs/heads/main"],
+        [
+            "config",
+            "remote.origin.fetch",
+            "+refs/heads/*:refs/remotes/origin/*",
+        ],
+        ["update-ref", "refs/remotes/origin/main", "HEAD"],
+    ] {
+        run_git(repository.path(), &arguments)?;
+    }
+    let (_holder_directory, holder) = add_worktree(&repository, "trunk-mismatch-holder")?;
+    let claimed = run_berth_with_session(
+        &holder,
+        &["claim", "file:seed.rs", "--json"],
+        QUIET_DRIFT_SESSION,
+    )?;
+    require_success(&claimed, "claim in the holder worktree")?;
+    let payload = bash_payload(repository.path(), QUIET_DRIFT_SESSION);
+    assert_quiet_post_tool_use(&run_post_tool_use(repository.path(), &payload)?)?;
+    commit_nothing(repository.path());
+
+    stated_mismatch(&run_post_tool_use(repository.path(), &payload)?).map(drop)
+}
+
 #[test]
 fn a_change_of_the_git_path_case_ends_the_quiet_note() -> TestResult {
     let worktree = QuietWorktree::new()?;
@@ -5456,20 +5619,23 @@ fn a_refused_bash_call_names_the_changed_files_without_a_local_claim() -> TestRe
         Ok(feedback.additional_context)
     };
 
-    let clean = notice(&run_post_tool_use(&issuing_root, &payload)?)?;
-    assert!(clean.ends_with("No state changed."), "{clean}");
+    let clean = run_post_tool_use(&issuing_root, &payload)?;
+    assert_quiet_post_tool_use(&clean)?;
+    assert_foreign_files(&clean, &[])?;
 
     fs::write(foreign_root.join("foreign.rs"), "")?;
     for path in ["local.rs", "new.rs", "foreign.rs", "held.rs"] {
         fs::write(issuing_root.join(path), "")?;
     }
     let changed = run_post_tool_use(&issuing_root, &payload)?;
-    assert_eq!(
-        notice(&changed)?,
-        format!(
+    let refusal = notice(&changed)?;
+    assert!(refusal.contains("session_worktree_mismatch"), "{refusal}");
+    assert!(
+        refusal.ends_with(&format!(
             "No active claim in {} covers these changed files: \"foreign.rs\", \"held.rs\", \"new.rs\".",
             folder.display()
-        )
+        )),
+        "{refusal}"
     );
     assert_foreign_files(&changed, &["foreign.rs", "local.rs"])?;
 
@@ -5487,6 +5653,63 @@ fn a_refused_bash_call_names_the_changed_files_without_a_local_claim() -> TestRe
             folder.display()
         )
     );
+    Ok(())
+}
+
+#[test]
+fn a_refused_bash_call_names_twenty_changed_files_and_counts_the_others() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let session = "mismatch-many-files-session";
+    let holder = run_berth_with_session(
+        repository.path(),
+        &["claim", "file:held.rs", "--run", FIRST_RUN, "--json"],
+        session,
+    )?;
+    require_success(&holder, "claim in the other folder")?;
+    let (_foreign_directory, foreign_root) = add_worktree(&repository, "foreign-holder")?;
+    let foreign = run_berth_with_session(
+        &foreign_root,
+        &["claim", "tree:many", "--run", SECOND_RUN, "--json"],
+        "foreign-holder-session",
+    )?;
+    require_success(&foreign, "claim of a different unit")?;
+    let (_issuing_directory, issuing_root) = add_worktree(&repository, "issuing")?;
+    let payload = bash_payload(&issuing_root, session);
+    let folder = fs::canonicalize(&issuing_root)?;
+    let paths = (0..22)
+        .map(|index| format!("many/{index:02}.rs"))
+        .collect::<Vec<_>>();
+    let named = paths[..20]
+        .iter()
+        .map(|path| format!("{path:?}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    for root in [&foreign_root, &issuing_root] {
+        fs::create_dir(root.join("many"))?;
+    }
+
+    for (count, ending) in [(20, "."), (22, ", and 2 more.")] {
+        for path in &paths[..count] {
+            fs::write(foreign_root.join(path), "")?;
+            fs::write(issuing_root.join(path), "")?;
+        }
+        let output = run_post_tool_use(&issuing_root, &payload)?;
+        let feedback = hook_feedback(&output, HookResponseEvent::PostToolUse, "changed files")?;
+        let line = format!(
+            "No active claim in {} covers these changed files: {named}{ending}",
+            folder.display()
+        );
+        assert!(
+            feedback.additional_context.ends_with(&line),
+            "{}",
+            feedback.additional_context
+        );
+        let foreign_held_files = paths[..count]
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        assert_foreign_files(&output, &foreign_held_files)?;
+    }
     Ok(())
 }
 
@@ -5562,6 +5785,7 @@ fn assert_post_tool_use_foreign_session_recovery(repository: &TempDir) -> TestRe
     )?;
     require_success(&holder, "post-tool-use identity holder")?;
     let (_issuing_directory, issuing_root) = add_worktree(repository, "post-tool-use-issuing")?;
+    fs::write(issuing_root.join("loose.rs"), "")?;
     let mismatch = run_post_tool_use(&issuing_root, &bash_payload(&issuing_root, session))?;
     let feedback = hook_feedback(
         &mismatch,
@@ -7656,6 +7880,82 @@ fn a_bash_call_records_a_change_to_a_file_that_a_third_worktree_reserves() -> Te
             path,
             "an edit of a file that another worktree changed",
         )?;
+    }
+    Ok(())
+}
+
+/// The next check has the saved merge of two unchanged commits. It still reads the changed files of
+/// the holder, and a new commit of the holder needs a new merge.
+#[test]
+fn a_check_after_a_saved_merge_reads_the_new_changes_of_the_holder() -> TestResult {
+    let repository = INITIALIZED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let (_directory, holder) = add_worktree(&repository, "peer")?;
+    let foreign = run_berth_with_session(&holder, &["claim", "held.rs", "--json"], HOLDER_SESSION)?;
+    require_success(&foreign, "peer claim")?;
+    commit_fixture_file(&holder, "held.rs")?;
+    let foreign = claimed_reservation_id(&foreign)?;
+    let traces = TempDir::new()?;
+    let merges_of_refusal = |path: &str| -> TestResult<usize> {
+        let trace = traces.path().join(path);
+        let mut check = berth_command(BERTH_EXECUTABLE);
+        check
+            .args(["check", path, "--json"])
+            .current_dir(root)
+            .env("CARGO_BERTH_SESSION_ID", "reader");
+        let output = capture_git_trace(&mut check, &trace)?;
+        let refusal = json_output(&output)?;
+        assert_eq!(refusal["status"], "blocked_by_overlap", "{refusal}");
+        assert!(refusal.to_string().contains(&foreign), "{refusal}");
+        Ok(fs::read_to_string(&trace)?
+            .lines()
+            .filter(|command| command.starts_with("merge-tree "))
+            .count())
+    };
+
+    assert_eq!(merges_of_refusal("held.rs")?, 1);
+    dirty_source(&holder, "changed.rs")?;
+    assert_eq!(merges_of_refusal("changed.rs")?, 0);
+    commit_fixture_file(&holder, "next.rs")?;
+    assert_eq!(merges_of_refusal("next.rs")?, 1);
+    Ok(())
+}
+
+/// A script can start any Git, and a graft file changes the merge base.
+#[test]
+fn a_git_script_and_a_graft_file_save_no_merge() -> TestResult {
+    let repository = INITIALIZED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let (_directory, holder) = add_worktree(&repository, "peer")?;
+    let foreign = run_berth_with_session(&holder, &["claim", "held.rs", "--json"], HOLDER_SESSION)?;
+    require_success(&foreign, "peer claim")?;
+    commit_fixture_file(&holder, "held.rs")?;
+    let directory = TempDir::new()?;
+    DirectorySnapshot::write_shared_shell_script(
+        &directory.path().join(GIT_BINARY),
+        &format!("#!/bin/sh\nexec '{}' \"$@\"\n", git_binary()?),
+    );
+    let saved_merges = root.join(".git/cargo-berth/merge-answers.json");
+    for (name, value, saves) in [
+        ("PATH", path_with_first(directory.path())?, false),
+        (
+            "GIT_GRAFT_FILE",
+            directory.path().join("grafts").into(),
+            false,
+        ),
+        ("PATH", test_path()?, true),
+    ] {
+        if saved_merges.exists() {
+            fs::remove_file(&saved_merges)?;
+        }
+        let check = berth_command(BERTH_EXECUTABLE)
+            .args(["check", "held.rs", "--json"])
+            .current_dir(root)
+            .env("CARGO_BERTH_SESSION_ID", "reader")
+            .env(name, value)
+            .output()?;
+        assert_eq!(json_output(&check)?["status"], "blocked_by_overlap");
+        assert_eq!(saved_merges.exists(), saves, "{name}");
     }
     Ok(())
 }

@@ -48,6 +48,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Work that was released as integrated more than 24 hours ago gives no lost-evidence alert after a trunk rewrite. A board, a reconciliation and the gate do not judge its proof again, so they do less Git work, and compaction can remove it. The alert stays for active and younger work, for work that an unfinished reservation needs, for a loss that the ledger already recorded, and for a commit that `resolve --integrated-as` named (List 6087).
+
+- A `git reset` to an earlier commit of the same work keeps the recorded start of that work, also when the reset undoes a merge. Before, the start moved to the kept commit, and a full drift check did not find an undeclared file in the commits before it (List 6206).
+
+- A drift check removes a file from an active reservation when an earlier drift check added it and the file holds no work: no change in the folder, nothing staged, and no commit since the claim or since the start of the work touches it. The removal needs `HEAD` on the branch that the claim recorded. A file that a claim or `cargo-berth check --path` names, a file with an order, delay or override answer, and the last file always stay. The journal gets one `narrow` record with the list of files for each reservation, and the drift answer has the effect `narrowed`. The Bash hook stays quiet about it. A program from before the record `narrow` cannot read a journal that contains it. So each program that uses the repository must know the record (List 6100).
+
+- A check, a claim, the board and a hook use the saved answer of an earlier `git merge-tree` for the same commits. This includes the check of a merge commit after `git commit`. The answers are in `merge-answers.json` in the ledger directory. A changed Git program, configuration or attribute file starts a new merge. A version that asks Git or reads its answer in a different way also starts a new merge.
+
 - An ordering refusal that cannot verify the predecessor no longer tells the reader to restore missing Git objects when no object is known to be missing. It gives the `release` command that reads the cause and its repair (List 3093).
 
 - The `SessionStart` hook gives the stop of an open incursion only to the worktree that entered the held paths. Before, each session that started or compacted in the repository got it. When no readable worktree holds the entering reservation, each opening session gets a notice without a stop (List 6192).
@@ -180,11 +188,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A command no longer stops with "projection is ahead of the journal" when other commands compact the journal three times during its read. It reads the new journal again (List 6127).
+
 - `release` no longer answers `integrated` for a commit that is not on the target when two reservations of one worktree have the same start and hold the same file. Before, a commit that fit the later reservation belonged only to that reservation. Now a commit that changes a file of both reservations belongs to both. The first reservation keeps that commit as its protected tip and stays open, with exit code 8, until the target reaches it. The other reservation does not change. The same rule applies to three or more reservations with one start. Before, `release` refused each of them with exit code 5, also when all their work was on the target (List 6189).
 
 - After a merge with a conflict, `drift` and the post-commit hook no longer count a file that Git merged by itself as an edit of the unit. A file that is equal to Git's own merge of the two parents adds no scope and enters no other reservation. A hand change in the merge still counts, also in a file without a conflict (List 5954).
 
-- A merge that brings in the finished work of another unit no longer enters the files that a third unit holds. The work is finished when its reservation has a checkpoint and the merge contains that checkpoint. Unfinished work, work after the checkpoint and only a part of the finished work still count. The order of the finished work still applies when the merged branch lands (List 5954).
+- A merge that brings in the finished work of another unit no longer enters the files that a third unit holds. The work is finished when its reservation has a checkpoint and the merge contains that checkpoint. Unfinished work that a unit merges directly, work after the checkpoint and only a part of the finished work still count. The order of the finished work still applies when the merged branch lands (List 5954).
 
 - `release` lets a unit release its work when an older session of the same unit reserved one of the files and both sessions have only plain session IDs. Two plain session IDs count as one unit only when the worktree and the run are both equal. Unit names compare by name, as before, and a plain session ID never matches a unit name (List 5920).
 
@@ -198,7 +208,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A worktree that Git moved and then locked before the next cargo-berth command keeps its reservation. The board shows the new folder with liveness `unavailable` and no orphan alert. `check` and `claim` refuse a path that this worktree changed. For another reservation's first checkpoint, `release` checks for commits that the locked worktree shares and the target lacks. It refuses the checkpoint if such a commit changed a path the locked worktree claims. This rule excludes a linear checkpoint history that the locked worktree received only through merges. Both rules already applied to locked worktrees that stayed in their original folders (List 6072).
 
-- When `session_worktree_mismatch` refuses the check after a Bash call, the `PostToolUse` hook now reads the Git status of the current folder. One new line names each changed file that no active claim in that folder covers, and `foreign_held_files` lists the files that other units protect. Before, the message named no file and the hook omitted the list. No command refuses more than before (List 5975).
+- The `PostToolUse` hook no longer reports `session_worktree_mismatch` when the worktree has no dirty file and no new commit, because the refused check has nothing to protect there. A commit is new when no integration branch and no checkpoint of an open reservation contains it. The first dirty file or new commit brings the report back. The edit hook, the gate and the `drift` command refuse as before (List 6158).
+
+- When `session_worktree_mismatch` refuses the check after a Bash call, the `PostToolUse` hook now reads the Git status of the current folder. One new line names at most 20 changed files that no active claim in that folder covers, then gives the number of the others, and `foreign_held_files` lists the files that other units protect. Before, the message named no file and the hook omitted the list. No command refuses more than before (List 5975).
 
 - When a session selects a reservation in another worktree, `drift` uses the session's own claim in the current worktree if there is exactly one. A drift never replaces the reservation that the session selects, also with `drift --reservation`. If the session has exactly one active reservation in the current worktree, the `session_worktree_mismatch` refusal names the command that selects it. The Bash hook lists a changed file that another unit also holds, and never lists the session's own claims as foreign. It omits `berth.foreign_held_files` when it cannot check protection (List 5975).
 

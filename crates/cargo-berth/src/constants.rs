@@ -26,6 +26,10 @@ pub(crate) const DERIVED_ORPHAN_RETIREMENT_REASON: &str = "berth retired this or
 pub(crate) const RETENTION_MAINTENANCE_DEFERRED_SUMMARY: &str =
     "Retention-ref maintenance deferred.";
 
+// session and worktree mismatch
+/// The most files that one mismatch line names. The line gives the number of the other files.
+pub(crate) const MAXIMUM_NAMED_UNCLAIMED_FILES: usize = 20;
+
 // refusal recovery
 pub(crate) const LIST_RESERVATIONS: &str = "Run `cargo-berth board --json` to list reservations.";
 pub(crate) const REVIEW_JOURNAL: &str = "Review the journal. If the retained order is invalid and you can discard it, run `cargo-berth init --reinitialize-after-review --json`.";

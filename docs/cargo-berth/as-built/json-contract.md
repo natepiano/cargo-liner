@@ -573,7 +573,9 @@ a commit on the judged branch that carries the protected work, which is the
 as `trunk_oid`, the judged branch's resolved tip, which no longer proves the
 work; the operator must name a commit on that branch that carries it. A
 lost-evidence alert fires only when the judged branch no longer proves the tip,
-so with a resolved tip it always uses `name_carrying_trunk_commit`.
+so with a resolved tip it always uses `name_carrying_trunk_commit`. An integrated
+release older than 24 hours is not judged again, unless an unfinished reservation
+needs it or the ledger already recorded the loss.
 `recovery.kind = resolve_trunk_first` omits `trunk_oid` and requires the judged
 branch to resolve before the action is usable. Every alternative
 carries `action.action = resolve_integrated_as` and its `reservation_id`.
@@ -1060,9 +1062,10 @@ Without one, it checks for an active local claim by another key with the same un
 Exactly one such claim lets drift use that reservation without changing the session selection. Otherwise, the command returns `session_worktree_mismatch` with exit code 5.
 After a completed Bash call, this refusal reads the Git status of the current folder and fills `foreign_held_files`.
 Its message then ends with one line: `No active claim in <folder> covers these changed files: "a.rs", "b.rs".`
-The line names each changed file one time in sorted order. The message has no such line when active claims in that folder cover all changed files.
+The line names each changed file one time in sorted order. It names at most 20 files and then gives the number of the others, as in `, and 312 more.` `foreign_held_files` has no such limit. The message has no such line when active claims in that folder cover all changed files.
 A file that a claim of a different session in the same folder covers is not in the line. `foreign_held_files` lists it when that claim has a different coordination run.
-A `drift` command that a person runs does not read the status and has no such line.
+When the worktree has no dirty file and no new commit, the hook states no refusal and `foreign_held_files` is empty (List 6158). See `worktree-coordination.md` for what counts as a new commit.
+A `drift` command that a person runs does not read the status and has no such line. It returns the refusal also for a worktree without work.
 This substitution applies only to active session selections.
 It does not override `--reservation` or a run that `CARGO_BERTH_RUN` selects.
 A drift widening preserves an existing session selection, even for `drift --reservation`.
@@ -1085,6 +1088,15 @@ no higher-priority drift status is present, the envelope has
 `status = "object_unknown"` and `exit_code = 1`. It is never represented as an
 empty committed-path set, does not append a drift consequence to the journal,
 and does not publish a fingerprint cache entry.
+
+A `changed` entry lists its `effects[]`. The effect `{ "kind": "narrowed",
+"removed_scopes": [...] }` names files that drift added before and that hold no
+work now, so they left the reservation. It is no blocking result. With only this
+effect, the envelope has `status = "clear"` and `exit_code = 0`, and
+`message` names the files. `narrowed` is a new `kind` in the union of the
+effects, not a new field. The output contract version did not change, so a
+reader must accept a `kind` that it does not know. In this repository, only
+`cargo-berth` reads the effects.
 
 `payload.data.scope_acquisition` reports whether the invocation may still take
 or widen reservation scopes in the worktree it ran in. It is
@@ -1333,7 +1345,7 @@ Reservation, event, incident, edge, permit, repository, worktree, and
 coordination-run ids are UUID-v7 strings. Pending-marker ids and bypassed-merge
 identities are opaque strings. Git object ids are full lowercase SHA-1 or
 SHA-256 hex strings. A `scope` is `{ "path": <repository-relative string>,
-"kind": "file" | "tree" }`; fields named `scopes`, `added_scopes`, and overlap
+"kind": "file" | "tree" }`; fields named `scopes`, `added_scopes`, `removed_scopes`, and overlap
 `scopes` are arrays of that object. A scope revision (`scope_revision`, and a
 conflict's `overlap_scope_revision`) is 64 lowercase hexadecimal digits, the
 SHA-256 digest of a reservation's scopes in path-then-kind order: two revisions
@@ -1391,6 +1403,7 @@ The operation union is:
 | `holder_merge_extent_observed` | `extent`, `reservations` |
 | `merge_extent_observed` | `reservation_id`, `extent`, optional `run_status` |
 | `widen` | `reservation_id`, `added_scopes`, `cause`, `authorization`, `edit_blocking_status` |
+| `narrow` | `reservation_id`, `removed_scopes` |
 | `checkpoint` | `reservation_id`, `protected_tip`, `trunk_snapshot` |
 | `resnapshot` | `reservation_id`, `snapshot` |
 | `retarget` | `reservation_id`, `target`, `source`, `target_commit` |

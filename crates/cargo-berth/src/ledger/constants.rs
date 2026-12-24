@@ -94,6 +94,14 @@ pub(super) const MAXIMUM_RECORDED_IDENTITY_INPUT_VALUE_BYTES: usize = 256;
 // ledger layout
 pub(super) const LEDGER_DIRECTORY_NAME: &str = "cargo-berth";
 
+// lock-free reads
+/// Reads before a projection that is ahead of the journal is an error.
+pub(super) const PROJECTION_READ_ATTEMPTS: u32 = 3;
+/// Reads before a replaced journal is an error. Each new read needs one more complete compaction
+/// during the read before it, so only a file system that reports unstable file identities gets to
+/// this limit.
+pub(super) const REPLACED_JOURNAL_READ_ATTEMPTS: u32 = 32;
+
 // mutation preparation
 /// Optimistic attempts before preparation holds the mutation lock to prevent invalidation.
 pub(super) const MUTATION_PREPARATION_ATTEMPTS: u32 = 8;

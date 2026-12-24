@@ -60,6 +60,7 @@ use crate::ledger::ClaimSource;
 use crate::ledger::ClaimTarget;
 use crate::ledger::CommittedActionValidation;
 use crate::ledger::EditAuthorization;
+use crate::ledger::ExplicitWidenReason;
 use crate::ledger::IntegrationTarget;
 use crate::ledger::JournalEvent;
 use crate::ledger::JournalOperation;
@@ -452,6 +453,26 @@ pub(crate) enum CheckReservationSelection {
     Explicit(ReservationId),
 }
 
+/// Whether the caller named the paths of a first touch, as a claim does.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum PathNaming {
+    /// `check` got the paths as its arguments. They stay in the reservation without a change.
+    Caller,
+    /// The edit hook or a drift check saw the paths. A later drift check can remove them.
+    Observation,
+}
+
+impl PathNaming {
+    fn widen_cause(self) -> WidenCause {
+        match self {
+            Self::Caller => WidenCause::Explicit {
+                reason: ExplicitWidenReason::named_check(),
+            },
+            Self::Observation => WidenCause::Drift,
+        }
+    }
+}
+
 /// Whether a lock-free check can reuse the reservation its caller selected.
 pub(in crate::verb) enum CheckAcquisitionDecision {
     /// The selected active reservation's run already protects the complete edit.
@@ -541,17 +562,37 @@ pub(in crate::verb) fn selected_reservation_check_acquisition(
     else {
         return CheckAcquisitionDecision::NeedsLockedDecision;
     };
+    let naming = selection.path_naming();
     let held = match selection {
-        CheckReservationSelection::Explicit(_) | CheckReservationSelection::EditHook => {
-            declares_scopes(reservation, &scopes, path_case)
-        },
+        CheckReservationSelection::Explicit(_) | CheckReservationSelection::EditHook => scopes
+            .as_slice()
+            .iter()
+            .all(|scope| undeclared_scope(reservation, scope, naming, path_case).is_none()),
         CheckReservationSelection::SessionMappingOrNew
         | CheckReservationSelection::SessionMappingOrSingleActive => matches!(
-            partition_first_touch_protected_scopes(reservations, &scopes, reservation, path_case),
+            partition_first_touch_protected_scopes(
+                reservations,
+                &scopes,
+                reservation,
+                naming,
+                path_case,
+            ),
             FirstTouchProtectedScopeOwnership::AlreadyHeld(_)
         ),
     };
-    if !held {
+    // The record of such a file needs the lock.
+    let names_sibling_drift_file =
+        matches!(selection, CheckReservationSelection::SessionMappingOrNew) && {
+            let siblings = active_run_reservations(
+                reservations,
+                identity.coordination_run_id,
+                identity.worktree_id,
+            );
+            scopes.as_slice().iter().any(|scope| {
+                sibling_drift_file(&siblings, Some(reservation_id), scope, path_case).is_some()
+            })
+        };
+    if !held || names_sibling_drift_file {
         return CheckAcquisitionDecision::NeedsLockedDecision;
     }
     let committed = already_held_acquisition(
@@ -781,6 +822,7 @@ struct FirstTouchReservationReuseContext<'ledger> {
     ledger_directory:                        &'ledger Path,
     first_touch_session_reservation_mapping: FirstTouchSessionReservationMapping,
     check_reservation_selection:             CheckReservationSelection,
+    path_naming:                             PathNaming,
     coordination_run_id:                     CoordinationRunId,
     worktree_id:                             WorktreeId,
     path_case:                               PathCase,
@@ -1527,6 +1569,17 @@ fn first_touch_execution_from_outcome(
             output,
             session_mapping_publication,
         } => {
+            let session_mapping_publication = if output.kind
+                == ReservationAcquisitionKind::AlreadyHeld
+                && matches!(
+                    session::resolve_first_touch_mapping(&worktree_context.ledger_directory()),
+                    FirstTouchSessionReservationMapping::AvailableSessionWithoutMapping
+                ) {
+                // A sibling recorded the named file, and the session has no reservation.
+                session_mapping_publication.merge(SessionIdentityMappingPublication::LeftUnmapped)
+            } else {
+                session_mapping_publication
+            };
             let publication = if let CheckReservationSelection::Explicit(id) = reservation_selection
             {
                 session_mapping_publication.merge(publish_explicit_check(
@@ -1622,6 +1675,14 @@ impl FirstTouchClaimExecution {
 }
 
 impl CheckReservationSelection {
+    /// The command line of `check` gives one of the last two selections, and it names the paths.
+    const fn path_naming(self) -> PathNaming {
+        match self {
+            Self::EditHook | Self::SessionMappingOrSingleActive => PathNaming::Observation,
+            Self::SessionMappingOrNew | Self::Explicit(_) => PathNaming::Caller,
+        }
+    }
+
     fn reported_session_mapping_publication(
         self,
         publication: SessionIdentityMappingPublication,
@@ -2089,6 +2150,7 @@ fn validate_first_touch_reservations(
             ledger_directory: &worktree_context.ledger_directory(),
             first_touch_session_reservation_mapping: first_touch_session_mapping,
             check_reservation_selection: reservation_selection,
+            path_naming: context.reservation_selection.path_naming(),
             coordination_run_id,
             worktree_id,
             path_case,
@@ -2147,9 +2209,18 @@ fn append_or_reuse_first_touch(
         });
     }
 
+    let declarations = match sibling_file_declarations(&reservations, &protected_scopes, context) {
+        Ok(declarations) => declarations,
+        Err(conflicts) => {
+            return CommittedActionValidation::Reject(FirstTouchClaimRejection::Blocked {
+                scopes: protected_scopes,
+                conflicts,
+            });
+        },
+    };
     let releases = plan_hold_transfers(&reservations, &protected_scopes, context);
     let Some((last_release, other_releases)) = releases.split_last() else {
-        return acquire_first_touch_phase(
+        let validation = acquire_first_touch_phase(
             &reservations,
             repository_trunk,
             prepared_claim,
@@ -2158,6 +2229,7 @@ fn append_or_reuse_first_touch(
             context,
             maximum_reservations,
         );
+        return declare_sibling_files(validation, declarations, context);
     };
     let FirstTouchReplay::Complete(complete) = replay else {
         return CommittedActionValidation::Reject(
@@ -2179,12 +2251,170 @@ fn append_or_reuse_first_touch(
         context,
         maximum_reservations,
     );
-    release_transferred_holds(
+    let validation = release_transferred_holds(
         validation,
         last_release.clone(),
         other_releases,
         context.first_touch_session_reservation_mapping,
-    )
+    );
+    declare_sibling_files(validation, declarations, context)
+}
+
+/// The records of the files that the caller names and that a sibling holds only by a drift check.
+///
+/// The selected reservation records its own files, so no record here names one of them.
+fn sibling_file_declarations(
+    reservations: &ReservationFacts,
+    protected_scopes: &ReservationScopeSet,
+    context: FirstTouchReservationReuseContext<'_>,
+) -> Result<Vec<JournalOperation>, Vec<ReservationConflict>> {
+    let selected = match (
+        context.check_reservation_selection,
+        context.first_touch_session_reservation_mapping,
+    ) {
+        (
+            CheckReservationSelection::SessionMappingOrNew,
+            FirstTouchSessionReservationMapping::Mapped(identity),
+        ) => Some(identity.reservation_id()),
+        (
+            CheckReservationSelection::SessionMappingOrNew,
+            FirstTouchSessionReservationMapping::AvailableSessionWithoutMapping,
+        ) => None,
+        _ => return Ok(Vec::new()),
+    };
+    let siblings = active_run_reservations(
+        reservations,
+        context.coordination_run_id,
+        context.worktree_id,
+    );
+    let mut declarations = Vec::new();
+    for sibling in &siblings {
+        let files = protected_scopes
+            .as_slice()
+            .iter()
+            .filter_map(|scope| {
+                let (holder, file) =
+                    sibling_drift_file(&siblings, selected, scope, context.path_case)?;
+                (holder.id() == sibling.id()).then(|| file.clone())
+            })
+            .collect::<Vec<_>>();
+        let Ok(added_scopes) = ReservationScopeAdditionSet::try_from(files) else {
+            continue;
+        };
+        match reservations.bind_widened_scopes(sibling, &added_scopes, context.path_case) {
+            WidenScopeBinding::Authorized(authorization) => {
+                declarations.push(JournalOperation::Widen {
+                    reservation_id: sibling.id(),
+                    added_scopes,
+                    cause: context.path_naming.widen_cause(),
+                    authorization,
+                    edit_blocking_status: sibling.edit_blocking_status(),
+                });
+            },
+            WidenScopeBinding::Blocked(conflicts) => return Err(conflicts),
+        }
+    }
+    Ok(declarations)
+}
+
+/// The active reservations of one run in one worktree.
+fn active_run_reservations(
+    reservations: &ReservationFacts,
+    coordination_run_id: CoordinationRunId,
+    worktree_id: WorktreeId,
+) -> Vec<&Reservation> {
+    reservations
+        .iter()
+        .filter(|reservation| {
+            reservation
+                .is_active_for_coordination_run_and_worktree(coordination_run_id, worktree_id)
+        })
+        .collect()
+}
+
+/// The reservation and its file for `scope`, when only drift checks added the file to `siblings`.
+///
+/// One reservation that declared the file, or the `selected` one, is sufficient to keep it.
+fn sibling_drift_file<'reservation>(
+    siblings: &[&'reservation Reservation],
+    selected: Option<ReservationId>,
+    scope: &ReservationScope,
+    path_case: PathCase,
+) -> Option<(&'reservation Reservation, &'reservation ReservationScope)> {
+    let mut first = None;
+    for holder in siblings
+        .iter()
+        .copied()
+        .filter(|sibling| declares_scope(sibling, scope, path_case))
+    {
+        let file = drift_held_file(holder, scope, path_case)?;
+        if Some(holder.id()) == selected {
+            return None;
+        }
+        first.get_or_insert((holder, file));
+    }
+    first
+}
+
+/// Write `declarations` before the operations of an accepted first touch.
+///
+/// A widen of a direct command selects its reservation for the session. So one more record gives
+/// the session the selection that it had before.
+fn declare_sibling_files(
+    validation: CommittedActionValidation<
+        FirstTouchClaimRejection,
+        CommittedReservationAcquisition,
+    >,
+    declarations: Vec<JournalOperation>,
+    context: FirstTouchReservationReuseContext<'_>,
+) -> CommittedActionValidation<FirstTouchClaimRejection, CommittedReservationAcquisition> {
+    if declarations.is_empty() {
+        return validation;
+    }
+    let (accepted, action) = match validation {
+        CommittedActionValidation::Append { operation, action } => (vec![*operation], action),
+        CommittedActionValidation::AppendWithPrerequisites {
+            mut prerequisites,
+            operation,
+            action,
+        } => {
+            prerequisites.push(*operation);
+            (prerequisites, action)
+        },
+        CommittedActionValidation::Reject(FirstTouchClaimRejection::AlreadyHeld {
+            acquisition,
+            ..
+        }) => (Vec::new(), *acquisition),
+        refused => return refused,
+    };
+    let mut operations = declarations;
+    if let HarnessSessionIdentity::Available {
+        harness_session_id: session_id,
+        ..
+    } = session::current_process_harness_session()
+    {
+        operations.push(
+            if let FirstTouchSessionReservationMapping::Mapped(identity) =
+                context.first_touch_session_reservation_mapping
+            {
+                JournalOperation::SelectSessionReservation {
+                    session_id,
+                    reservation_id: identity.reservation_id(),
+                }
+            } else {
+                JournalOperation::ClearSessionSelection { session_id }
+            },
+        );
+    }
+    operations.extend(accepted);
+    let Some(operation) = operations.pop() else {
+        return CommittedActionValidation::AlreadySatisfied(action);
+    };
+    CommittedActionValidation::AppendWithPrerequisites {
+        prerequisites: operations,
+        operation: Box::new(operation),
+        action,
+    }
 }
 
 fn acquire_first_touch_phase(
@@ -2579,7 +2809,7 @@ fn select_first_touch_reservation_reuse(
         check_reservation_selection,
         coordination_run_id,
         worktree_id,
-        path_case,
+        ..
     } = context;
     if let CheckReservationSelection::Explicit(reservation_id) = check_reservation_selection {
         return reuse_first_touch_reservation(
@@ -2594,7 +2824,7 @@ fn select_first_touch_reservation_reuse(
                 coordination_run_id,
                 worktree_id,
             ),
-            path_case,
+            context,
         );
     }
     match first_touch_session_reservation_mapping {
@@ -2612,7 +2842,7 @@ fn select_first_touch_reservation_reuse(
                     coordination_run_id,
                     worktree_id,
                 ),
-                path_case,
+                context,
             )
         },
         FirstTouchSessionReservationMapping::AvailableSessionWithoutMapping
@@ -2643,7 +2873,7 @@ fn select_first_touch_reservation_reuse(
                     coordination_run_id,
                     worktree_id,
                 ),
-                path_case,
+                context,
             )
         },
     }
@@ -2697,6 +2927,7 @@ fn append_unheld_first_touch_scopes(
             reservations,
             &protected_scopes,
             sibling,
+            PathNaming::Observation,
             context.path_case,
         ) {
             FirstTouchProtectedScopeOwnership::AlreadyHeld(holder) => {
@@ -2762,7 +2993,7 @@ fn reuse_first_touch_reservation(
     protected_scopes: ReservationScopeSet,
     conflicts: FirstTouchConflictOutcome,
     first_touch_reservation_selection: FirstTouchReservationSelection<'_>,
-    path_case: PathCase,
+    context: FirstTouchReservationReuseContext<'_>,
 ) -> FirstTouchReservationReuse {
     let reservation = match first_touch_reservation_selection {
         FirstTouchReservationSelection::ExplicitReservation(reservation) => {
@@ -2773,7 +3004,7 @@ fn reuse_first_touch_reservation(
                 protected_scopes,
                 conflicts,
                 reservation,
-                path_case,
+                context,
             );
         },
         FirstTouchReservationSelection::SessionMappedReservation(reservation)
@@ -2800,7 +3031,8 @@ fn reuse_first_touch_reservation(
         reservations,
         &protected_scopes,
         reservation,
-        path_case,
+        context.path_naming,
+        context.path_case,
     ) {
         FirstTouchProtectedScopeOwnership::AlreadyHeld(reservation) => {
             return already_held_first_touch(
@@ -2820,7 +3052,7 @@ fn reuse_first_touch_reservation(
         protected_scopes,
         conflicts,
         reservation,
-        path_case,
+        context,
     )
 }
 
@@ -2831,13 +3063,17 @@ fn widen_first_touch_reservation(
     protected_scopes: ReservationScopeSet,
     conflicts: FirstTouchConflictOutcome,
     reservation: &Reservation,
-    path_case: PathCase,
+    context: FirstTouchReservationReuseContext<'_>,
 ) -> FirstTouchReservationReuse {
+    let FirstTouchReservationReuseContext {
+        path_naming,
+        path_case,
+        ..
+    } = context;
     let added = protected_scopes
         .as_slice()
         .iter()
-        .filter(|candidate| !declares_scope(reservation, candidate, path_case))
-        .cloned()
+        .filter_map(|candidate| undeclared_scope(reservation, candidate, path_naming, path_case))
         .collect::<Vec<_>>();
     let Ok(added_scopes) = ReservationScopeAdditionSet::try_from(added) else {
         return already_held_first_touch(
@@ -2853,7 +3089,7 @@ fn widen_first_touch_reservation(
             operation: Box::new(JournalOperation::Widen {
                 reservation_id: reservation.id(),
                 added_scopes,
-                cause: WidenCause::Drift,
+                cause: path_naming.widen_cause(),
                 authorization,
                 edit_blocking_status: reservation.edit_blocking_status(),
             }),
@@ -2906,6 +3142,36 @@ fn declares_scope(
         .any(|held| held.contains(scope, path_case))
 }
 
+/// The file that `reservation` holds for `scope` only because a drift check added it.
+fn drift_held_file<'reservation>(
+    reservation: &'reservation Reservation,
+    scope: &ReservationScope,
+    path_case: PathCase,
+) -> Option<&'reservation ReservationScope> {
+    reservation
+        .removable_drift_files()
+        .iter()
+        .find(|file| file.contains(scope, path_case))
+}
+
+/// The scope that a widen of `reservation` must record for `scope`, if it does not declare it.
+///
+/// A drift-added file that the caller names now gets a record with the name that the reservation
+/// holds. The file then stays without a change.
+fn undeclared_scope(
+    reservation: &Reservation,
+    scope: &ReservationScope,
+    naming: PathNaming,
+    path_case: PathCase,
+) -> Option<ReservationScope> {
+    if naming == PathNaming::Caller
+        && let Some(file) = drift_held_file(reservation, scope, path_case)
+    {
+        return Some(file.clone());
+    }
+    (!declares_scope(reservation, scope, path_case)).then(|| scope.clone())
+}
+
 /// Split the protected scopes into those the acting run already declares and the rest.
 ///
 /// Every active reservation of the selected reservation's run in its worktree counts, not
@@ -2916,6 +3182,7 @@ fn partition_first_touch_protected_scopes<'reservation>(
     reservations: &ReservationFacts,
     protected_scopes: &ReservationScopeSet,
     reservation: &'reservation Reservation,
+    naming: PathNaming,
     path_case: PathCase,
 ) -> FirstTouchProtectedScopeOwnership<'reservation> {
     let (worktree_id, coordination_run_id) =
@@ -2924,21 +3191,24 @@ fn partition_first_touch_protected_scopes<'reservation>(
         .as_slice()
         .iter()
         .filter(|candidate| {
-            !reservations
-                .iter()
-                .filter(|sibling| {
-                    sibling.is_active_for_coordination_run_and_worktree(
-                        coordination_run_id,
-                        worktree_id,
-                    )
-                })
-                .any(|sibling| {
-                    sibling
-                        .scopes()
-                        .as_slice()
-                        .iter()
-                        .any(|held| held.contains(candidate, path_case))
-                })
+            let named_now = naming == PathNaming::Caller
+                && drift_held_file(reservation, candidate, path_case).is_some();
+            named_now
+                || !reservations
+                    .iter()
+                    .filter(|sibling| {
+                        sibling.is_active_for_coordination_run_and_worktree(
+                            coordination_run_id,
+                            worktree_id,
+                        )
+                    })
+                    .any(|sibling| {
+                        sibling
+                            .scopes()
+                            .as_slice()
+                            .iter()
+                            .any(|held| held.contains(candidate, path_case))
+                    })
         })
         .cloned()
         .collect::<Vec<_>>();
@@ -3562,12 +3832,13 @@ fn coverage(
         .as_slice()
         .iter()
         .filter(|candidate| {
-            !declares_scope(selected, candidate, context.path_case)
-                && !already_held
-                    .iter()
-                    .any(|held| held.scopes.as_slice().contains(candidate))
+            !already_held
+                .iter()
+                .any(|held| held.scopes.as_slice().contains(candidate))
         })
-        .cloned()
+        .filter_map(|candidate| {
+            undeclared_scope(selected, candidate, PathNaming::Caller, context.path_case)
+        })
         .collect::<Vec<_>>();
     NamedClaimCoverage {
         additions,
@@ -3729,7 +4000,7 @@ fn named_widen(
             reservation_id: selected.id(),
             added_scopes,
             cause: WidenCause::Explicit {
-                reason: crate::ledger::ExplicitWidenReason::named_claim(),
+                reason: ExplicitWidenReason::named_claim(),
             },
             authorization,
             edit_blocking_status: selected.edit_blocking_status(),
