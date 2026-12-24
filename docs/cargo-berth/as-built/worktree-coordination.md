@@ -353,6 +353,8 @@ A stop with a new line states each of its lines again, so the reader finds in th
 A `session_worktree_mismatch` message puts the changed files on their own line. The reader gets that line again only when the files change.
 The hook states no `session_worktree_mismatch` while the worktree has no work to protect (List 6158, `head_commit_record`): no file is dirty, and each commit of `HEAD` is on the trunk, on the target of an open reservation, on an upstream of these, or in the checkpoint of an open reservation.
 When the worktree has such a branch checked out, only the upstream of that branch counts, because the branch moves with each new commit. When Git cannot answer, the hook states the mismatch.
+A merge commit on none of these is no work when its files are equal to Git's own merge of its two parents, for example a clean merge of the target. A resolved conflict, a merge with another strategy and an added change are work.
+More than eight merge commits (`MAXIMUM_JUDGED_MERGES`) also give the statement.
 The first dirty file or commit brings the statement back to a reader that did not receive it. The edit hook, the gate and the `drift` command refuse as before.
 When no new lines remain, the hook omits `systemMessage` and `additionalContext`.
 This includes a repeated stop instruction. The quiet response has this form when no other unit protects a dirty file.
