@@ -42,6 +42,7 @@ Reservation <id> remains outstanding; refs/heads/<target> has the saved commit <
 
 `release` also reads the last commit that the journal records for the holder. This finds later work on a second branch, on a detached HEAD, or on a claim branch that was deleted or made again. The message then names `commit <oid>` and not a branch.
 If an amend or a rebase replaced that commit and the target has different content, the reservation also stays open. `cargo-berth resolve <id> --integrated-as <oid>` records the commit that has the work.
+`cargo-berth` keeps the recorded commit at `refs/cargo-berth/heads/<id>/<commit>`, so a garbage collection does not delete it. If that ref is lost and Git has no object for the commit, `release` gives exit 9. The same `resolve` command ends this case too, because it compares only the saved commit with `<oid>`.
 A later commit that no `cargo-berth` command recorded and that the claim branch does not have is not found.
 A squash or a rebase in the history of the target is accepted, also when the target changed the same files later.
 
