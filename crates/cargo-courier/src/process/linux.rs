@@ -20,15 +20,17 @@ use super::constants::PARENT_FIELD;
 use super::constants::RECORD_BYTES;
 use super::constants::START_FIELD;
 use super::constants::STATE_FIELD;
-use crate::limited_read::LimitedRead;
+use crate::bounded;
+use crate::bounded::ReadError;
+use crate::budget::Budget;
 
-pub(super) fn record(pid: Pid) -> Result<ProcessRecord, ProcessError> {
-    let LimitedRead::Complete(bytes) = File::open(format!("/proc/{pid}/stat"))
-        .and_then(|file| LimitedRead::read(file, RECORD_BYTES))
-        .map_err(|error| unreadable(pid, error))?
-    else {
-        return Err(ProcessError::Malformed(pid));
-    };
+pub(super) fn record(pid: Pid, budget: &mut Budget) -> Result<ProcessRecord, ProcessError> {
+    let file = File::open(format!("/proc/{pid}/stat")).map_err(|error| unreadable(pid, error))?;
+    let bytes = bounded::read_capped(file, RECORD_BYTES, budget).map_err(|error| match error {
+        ReadError::Io(error) => unreadable(pid, error),
+        ReadError::TooLarge => ProcessError::Malformed(pid),
+        source => ProcessError::Budget { pid, source },
+    })?;
     // The kernel can cut the name inside a UTF-8 character, so only the fields are text.
     let fields: Vec<&str> = bytes
         .iter()

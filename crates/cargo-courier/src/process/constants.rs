@@ -10,7 +10,7 @@ pub(super) const EXITED_STATES: [&str; 3] = ["Z", "X", "x"];
 pub(super) const PARENT_FIELD: usize = 1;
 /// More than the largest `/proc/<pid>/stat`.
 #[cfg(target_os = "linux")]
-pub(super) const RECORD_BYTES: u64 = 4_096;
+pub(super) const RECORD_BYTES: usize = 4_096;
 #[cfg(target_os = "linux")]
 pub(super) const START_FIELD: usize = 19;
 #[cfg(target_os = "linux")]

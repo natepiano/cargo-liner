@@ -28,7 +28,7 @@ use crate::budget::DeadlineError;
 
 /// Why a bounded read stopped.
 #[derive(Debug, thiserror::Error)]
-enum ReadError {
+pub(crate) enum ReadError {
     #[error("the input is larger than its limit")]
     TooLarge,
     #[error(transparent)]
@@ -49,6 +49,9 @@ impl<'budget, R: Read> CountedReader<'budget, R> {
     const fn new(reader: R, budget: &'budget mut Budget) -> Self { Self { reader, budget } }
 
     /// Reads at most the bytes that `ReadAllowance` still has. `0` is the end of the input.
+    ///
+    /// An input that ends exactly at the allowance gives an `AllowanceError`, because only one more
+    /// read shows its end.
     fn read(&mut self, buffer: &mut [u8]) -> Result<usize, ReadError> {
         loop {
             self.budget.deadline.remaining()?;
@@ -74,8 +77,15 @@ impl<'budget, R: Read> CountedReader<'budget, R> {
 
 /// Reads the whole input. It holds at most `cap` bytes and reads at most one byte more, which
 /// shows that the input is too large.
-#[cfg_attr(not(test), expect(dead_code, reason = "first user: the mailbox files"))]
-fn read_capped(reader: impl Read, cap: usize, budget: &mut Budget) -> Result<Vec<u8>, ReadError> {
+#[cfg_attr(
+    not(any(test, target_os = "linux")),
+    expect(dead_code, reason = "first user on macOS: the mailbox files")
+)]
+pub(crate) fn read_capped(
+    reader: impl Read,
+    cap: usize,
+    budget: &mut Budget,
+) -> Result<Vec<u8>, ReadError> {
     let mut reader = CountedReader::new(reader, budget);
     let mut chunk = [0; CHUNK_BYTES];
     let mut bytes = Vec::new();
@@ -137,6 +147,18 @@ mod tests {
         let error = read_capped(input(usize::MAX), cap, &mut budget).unwrap_err();
         assert!(matches!(error, ReadError::TooLarge));
         assert_eq!(budget.reads.used(), cap as u64 + 1);
+    }
+
+    #[test]
+    fn an_input_that_ends_at_the_allowance_is_an_error() {
+        let mut exact = budget(10, Duration::from_secs(60));
+        let error = read_capped(input(10), 100, &mut exact).unwrap_err();
+        assert!(matches!(error, ReadError::Allowance(_)));
+        assert_eq!(exact.reads.used(), 10);
+
+        let mut larger = budget(11, Duration::from_secs(60));
+        assert_eq!(read_capped(input(10), 100, &mut larger).unwrap().len(), 10);
+        assert_eq!(larger.reads.used(), 10);
     }
 
     #[test]
