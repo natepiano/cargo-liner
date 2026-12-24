@@ -85,6 +85,7 @@ use crate::ledger::ClaimSource;
 use crate::ledger::ClaimTarget;
 use crate::ledger::CollisionPathSet;
 use crate::ledger::ForeignReservationIdSet;
+use crate::ledger::FullRefName;
 use crate::ledger::IncursionIncidentId;
 use crate::ledger::IntegrationTarget;
 use crate::ledger::JournalCompaction;
@@ -1849,6 +1850,23 @@ impl ReleaseDiagnostic {
     }
 }
 
+/// Where a removed holder has work after its saved commit.
+pub(crate) enum LaterWorkSource {
+    /// The claim branch.
+    Branch(FullRefName),
+    /// A commit that the journal records and that is not the tip of the claim branch.
+    Commit(GitObjectId),
+}
+
+impl Display for LaterWorkSource {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Branch(branch) => write!(formatter, "{branch}"),
+            Self::Commit(commit) => write!(formatter, "commit {commit}"),
+        }
+    }
+}
+
 /// Why release has no current list of pending paths.
 #[derive(Debug)]
 pub(crate) enum PendingPathsUnavailableCause {
@@ -2086,6 +2104,14 @@ fn already_released_message(id: ReservationId, disposition: &ReleaseDisposition)
         "Reservation {id} was already released. {}. This release changed nothing. Run `cargo-berth board --reservation {id} --json` to inspect the disposition.",
         release_outcome(disposition)
     )
+}
+
+fn joined_paths(paths: &[ReservationScopePath]) -> String {
+    paths
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn release_message(id: ReservationId, disposition: &ReleaseDisposition) -> String {
@@ -3779,6 +3805,47 @@ impl OutputEnvelope {
         }
     }
 
+    /// Report later commits of a removed holder that the target does not have.
+    pub(crate) fn release_with_later_work(
+        reservation_id: ReservationId,
+        pending_paths: Vec<ReservationScopePath>,
+        marker: CoordinationRunMarkerRetirement,
+        source: &LaterWorkSource,
+        protected_tip: &ProtectedReservationTip,
+        target: &IntegrationTarget,
+    ) -> Self {
+        let message = format!(
+            "Reservation {reservation_id} remains outstanding; {} has the saved commit {protected_tip}, but not the later work of {source}. Pending paths: {}. Integrate {source}. Run `cargo-berth release {reservation_id}`.",
+            target.reference(),
+            joined_paths(&pending_paths)
+        );
+        Self::release_in_state(
+            ReleasePayload::Outstanding {
+                reservation_id,
+                pending_paths,
+                marker,
+            },
+            FinishedRelease::Open,
+            message,
+        )
+    }
+
+    /// Name the files that the last read of a removed worktree found without a commit.
+    pub(crate) fn with_uncommitted_paths_of_removed_worktree(
+        self,
+        worktree_root: &CanonicalWorktreeRoot,
+        uncommitted_paths: &[ReservationScopePath],
+    ) -> Self {
+        let notice = format!(
+            "At the last read, the removed worktree {worktree_root} had uncommitted changes in: {}.",
+            joined_paths(uncommitted_paths)
+        );
+        self.with_notices(
+            "cargo-berth found uncommitted changes in a worktree before its removal.",
+            vec![notice],
+        )
+    }
+
     pub(crate) fn release_outstanding(
         reservation_id: ReservationId,
         pending_paths: Vec<ReservationScopePath>,
@@ -3786,11 +3853,7 @@ impl OutputEnvelope {
     ) -> Self {
         let message = format!(
             "Reservation {reservation_id} remains outstanding; pending paths: {}. Integrate the pending changes. Run `cargo-berth release {reservation_id}`.",
-            pending_paths
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
+            joined_paths(&pending_paths)
         );
         Self::release_in_state(
             ReleasePayload::Outstanding {
@@ -4436,17 +4499,22 @@ impl OutputEnvelope {
         self.with_target_notices(notices)
     }
 
-    fn with_target_notices(mut self, notices: Vec<String>) -> Self {
+    fn with_target_notices(self, notices: Vec<String>) -> Self {
+        self.with_notices(
+            "cargo-berth checked the target branch of a merged reservation.",
+            notices,
+        )
+    }
+
+    /// Add lines to the message, each with its own presentation block.
+    fn with_notices(mut self, summary: &str, notices: Vec<String>) -> Self {
         if notices.is_empty() {
             return self;
         }
         let mut blocks = self.rendered_blocks();
         for notice in notices {
             let _ = write!(self.message, "\n{notice}");
-            blocks.push(presentation::engine_message_block(
-                "cargo-berth checked the target branch of a merged reservation.",
-                &notice,
-            ));
+            blocks.push(presentation::engine_message_block(summary, &notice));
         }
         self.presentation = rendered_blocks_presentation(blocks);
         self

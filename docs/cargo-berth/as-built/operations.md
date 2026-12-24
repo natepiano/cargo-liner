@@ -476,7 +476,10 @@ A rebase or an amend moves a branch in the same way, so the last recorded head
 cannot prove that work is lost.
 
 An outstanding orphan with no checkout cannot be observed, so it never settles
-on its own.
+on its own. When the target has its saved commit and its last recorded commit,
+`cargo-berth release <id>` ends it. Each session can run this command from each
+worktree. Git must not list the worktree, and nothing must be at its recorded
+path.
 Its notice names the dispositions that fit it and the observed tip of the
 branch it is judged at.
 
@@ -518,7 +521,10 @@ cannot prove:
   a checkpoint. For a verified absent holder, the commit must contain the last
   recorded clean work head. If the holder left its claim branch with unmerged
   work, the commit must also contain the recorded tip of that branch, also after
-  a delete of the branch. A `release` for an absent holder has the same rule.
+  a delete of the branch. A `release` for an absent holder without a checkpoint
+  has the same rule. With a checkpoint, a `release` needs the saved commit on
+  the target, and also each later commit of the claim branch and of the last
+  record that changes a reserved file.
 - `--abandon --why <text>` records deliberate abandonment, the same
   disposition as `release --abandon`.
 - `--retire-orphan --why <text>` is the only confirmed orphan-retirement route,
