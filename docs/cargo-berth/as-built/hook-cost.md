@@ -45,9 +45,10 @@ A complete status decodes each tree of `HEAD`, reads the metadata of each tracke
 A cheap comparison needs this status only for the files that it judges: its changed files, the dirty files of its own worktree and the files that active reservations hold.
 The last group is necessary because the edit check permits a held file from the recorded protection and reads no status of another worktree.
 The Bash call of a third worktree can be the only reconciliation before that check, so the group contains the reservations of all worktrees.
-In each holder worktree, `JudgedFiles::in_worktree` leaves out the files that only this holder reserves.
+In each holder worktree, `holder_read_in_worktree` leaves out the files that only this holder reserves. It names a file one time, also when many reservations hold it.
 A file of an outstanding reservation is not in the group, because the edit check of such a file reads the complete status.
-`foreign_holder_read` in `drift/execution.rs` names these files.
+`foreign_holder_read` in `drift/execution.rs` names the changed and dirty files one time in each call.
+The files of the reservations come from the reservation set of the current preparation. Another process can add a claim during the call. The reconciliation then prepares again and judges the file of that claim.
 `HolderMergeInputs::recorded_extent` in `reconcile.rs` uses the recorded merge extent of a holder again when all of these are true:
 
 - each unreleased reservation of the holder records a `Protected` extent with the same key;
@@ -65,6 +66,8 @@ A comparison also needs the complete status in these cases:
 - the observation asks for released history. Drift then observes its files a second time, and that observation can find more files.
 
 `status_for_files` in `git/read.rs` proves an unchanged file from its metadata, as Git does, and compares only the other files with their content and the ignore rules.
+Metadata proves nothing for a file that changed in the second of the index file.
+Git reports a changed file as unchanged while its index entry has the `skip-worktree` or the `assume-unchanged` flag. The complete status and this read give the same answer, so Berth does not see such a change.
 The index names the tree that it holds until a change is staged. If this is the tree of `HEAD`, no file needs a lookup in `HEAD`.
 The number of judged files has no limit, but the read uses the complete status when that is cheaper:
 

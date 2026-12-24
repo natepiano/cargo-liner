@@ -1601,6 +1601,67 @@ mod tests {
         Ok(())
     }
 
+    /// The status of `file` alone must agree with the complete status. Return its record.
+    fn agreed_record(fixture: &PatchEquivalenceFixture, file: &str) -> FixtureResult<String> {
+        let alone = in_process(super::status_for_files(fixture.root(), &[file.parse()?])?)?;
+        let complete = git_status(fixture)?;
+        assert_eq!(alone.porcelain, complete, "{file}");
+        Ok(String::from_utf8(complete)?)
+    }
+
+    /// Git reports a changed file as unchanged while its entry has one of these flags. The status
+    /// shows the change again when the flag is removed.
+    #[test]
+    fn a_flagged_entry_hides_its_change_as_in_the_complete_status() -> FixtureResult {
+        for (set, clear) in [
+            ("--skip-worktree", "--no-skip-worktree"),
+            ("--assume-unchanged", "--no-assume-unchanged"),
+        ] {
+            let fixture = PatchEquivalenceFixture::new()?;
+            fixture.git(&["update-index", set, PRIMARY_PATH])?;
+            fixture.write(PRIMARY_PATH, "changed\n")?;
+            assert_eq!(agreed_record(&fixture, PRIMARY_PATH)?, "", "{set}");
+            fixture.remove(PRIMARY_PATH)?;
+            assert_eq!(agreed_record(&fixture, PRIMARY_PATH)?, "", "{set}");
+            fixture.write(PRIMARY_PATH, "changed\n")?;
+            fixture.git(&["update-index", clear, PRIMARY_PATH])?;
+            assert_eq!(
+                agreed_record(&fixture, PRIMARY_PATH)?,
+                format!(" M {PRIMARY_PATH}\0"),
+                "{clear}"
+            );
+        }
+        Ok(())
+    }
+
+    /// A write in the second of the index file can keep each metadata value of the entry. Later,
+    /// Git records the size zero for this entry when it writes the index again.
+    #[test]
+    fn a_racy_entry_with_equal_metadata_shows_its_change() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        // The change time of a file cannot be set, so the comparison must not read it.
+        fixture.git(&["config", "core.trustctime", "false"])?;
+        let second = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        let set_modified = |path: &str| {
+            std::fs::File::options()
+                .write(true)
+                .open(fixture.root().join(path))?
+                .set_modified(second)
+        };
+        fixture.write("racy", "before\n")?;
+        set_modified("racy")?;
+        fixture.commit("the file before the racy write")?;
+        fixture.write("racy", "after!\n")?;
+        set_modified("racy")?;
+        set_modified(".git/index")?;
+        let status = in_process(super::status_for_files(fixture.root(), &["racy".parse()?])?)?;
+        assert_eq!(status.porcelain, b" M racy\0");
+
+        fixture.git(&["update-index", "--force-write-index"])?;
+        assert_eq!(agreed_record(&fixture, "racy")?, " M racy\0");
+        Ok(())
+    }
+
     /// Only the complete status names the file that no caller asked for.
     #[test]
     fn a_status_of_more_files_than_the_lookup_limit_is_complete_beside_a_staged_change()

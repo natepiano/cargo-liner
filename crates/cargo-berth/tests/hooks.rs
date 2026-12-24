@@ -7667,6 +7667,8 @@ fn a_bash_call_records_a_change_to_a_file_that_a_third_worktree_reserves() -> Te
 fn a_bash_call_reads_its_files_beside_an_unreadable_foreign_path() -> TestResult {
     let repository = INITIALIZED_REPOSITORY.instantiate();
     let root = repository.path();
+    // With `ignoreCase = true`, the default on macOS, each call reads the complete status.
+    git_configuration::append_git_configuration(root, "[core]\n\tignoreCase = false\n")?;
     let (_directory, holder) = add_worktree(&repository, "peer")?;
     let foreign = run_berth_with_session(&holder, &["claim", "held.rs", "--json"], HOLDER_SESSION)?;
     require_success(&foreign, "peer claim")?;

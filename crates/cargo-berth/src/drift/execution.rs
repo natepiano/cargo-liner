@@ -75,7 +75,6 @@ use crate::output::EngineAnswerOccasion;
 use crate::output::OutputEnvelope;
 use crate::reconcile;
 use crate::reconcile::ForeignHolderRead;
-use crate::reconcile::JudgedFiles;
 use crate::reconcile::ObservedReservationsStatus;
 use crate::reconcile::ReconcileError;
 use crate::reconcile::ReconciledDriftPreflight;
@@ -789,8 +788,8 @@ fn record_bash_observation(
 /// Name the files whose state in another worktree can change the answer of this drift call.
 ///
 /// A cheap comparison judges its changed files and, for the files that a Bash hook must claim, each
-/// dirty file. [`JudgedFiles`] adds the files that active reservations hold. A full comparison also
-/// judges committed files, so it needs the complete status.
+/// dirty file. The reconciliation adds the files that active reservations hold. A full comparison
+/// also judges committed files, so it needs the complete status.
 fn foreign_holder_read(
     repository: &crate::git::RepositorySnapshot,
     prepared: &Result<PreparedDriftExecution, DriftExecutionError>,
@@ -816,10 +815,7 @@ fn foreign_holder_read(
             .cloned(),
     );
     ordering::normalize_paths(&mut files);
-    ForeignHolderRead::Judged(JudgedFiles::new(
-        files,
-        prepared.initial_reservations.iter(),
-    ))
+    ForeignHolderRead::Judged(files)
 }
 
 fn execute_inner(
@@ -1607,6 +1603,7 @@ mod tests {
     use crate::reconcile::ForeignHolderRead;
     use crate::reconcile::ObservedReservationsStatus;
     use crate::reconcile::ReconciledDriftPreflight;
+    use crate::reservation::MergeExtent;
     use crate::scope::DeclaredReservationScopeSetError;
     use crate::verb::claim::ClaimCapacityRecovery;
 
@@ -2048,6 +2045,54 @@ mod tests {
         ledger
             .read_validated_journal()
             .expect("the journal and its projection should agree");
+    }
+
+    /// Another process claims a file after this call reads the reservations. The reconciliation
+    /// then prepares again, and that preparation must judge the file in each other worktree.
+    #[test]
+    fn a_claim_during_a_drift_call_adds_its_file_to_the_judged_files() {
+        let fixture = ChangedFileFixture::new();
+        fs::write(fixture.root().join(NEW_FILE), "new\n").expect("new file should write");
+        let directory = tempdir().expect("folder should be created");
+        let acting = directory.path().join("acting");
+        fixture_git(
+            fixture.root(),
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "--detach",
+                acting.to_str().expect("path should be UTF-8"),
+            ],
+        )
+        .expect("worktree should be added");
+
+        let preflight = reconcile::reconcile_for_drift(&acting, |_, _, _| {
+            append_file_claim(
+                fixture.root(),
+                WorktreeId::new(),
+                CoordinationRunId::new(),
+                NEW_FILE,
+            );
+            ((), ForeignHolderRead::Judged(Vec::new()))
+        });
+
+        assert!(matches!(preflight, Ok(Enrollment::Enrolled(_))));
+        let events = Ledger::open(fixture.root())
+            .expect("ledger should open")
+            .journal_events_for_test()
+            .expect("journal should decode");
+        let new_file = NEW_FILE.parse().expect("path should parse");
+        assert!(
+            events.iter().any(|event| matches!(
+                &event.operation,
+                JournalOperation::HolderMergeExtentObserved {
+                    extent: MergeExtent::Protected { scopes, .. },
+                    ..
+                } if scopes.as_slice().iter().any(|scope| scope.path == new_file)
+            )),
+            "the changed file of the other worktree should be recorded: {events:?}"
+        );
     }
 
     fn post_commit_request() -> DriftRequest {
