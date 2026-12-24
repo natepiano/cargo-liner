@@ -131,8 +131,8 @@ fn extension_target() -> PathBuf { Path::new(env!("CARGO_TARGET_TMPDIR")).join("
 
 #[test]
 fn installed_extension_respects_host_transactions() -> TestResult<()> {
-    if let Some(root) = std::env::var_os("TICKET_CRASH_ROOT") {
-        return host::crash(Path::new(&root));
+    if let Some(root) = std::env::var_os(host::CLAIM_ROOT_ENV) {
+        return host::hold_claim(Path::new(&root));
     }
     let root = fixture_tempdir("ticket-host-");
     let database = root.path().join("ledger.sqlite");

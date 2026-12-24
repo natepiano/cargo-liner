@@ -16,7 +16,6 @@ use sha2::Digest;
 use sha2::Sha256;
 
 pub(crate) use self::lines::line_count;
-pub(crate) use self::python_json::hexadecimal;
 pub(crate) use self::python_json::python_ascii_json;
 pub(crate) use self::python_json::spaced_python_json;
 use crate::constants::MODULE_SITES_FACT;
@@ -34,6 +33,7 @@ use crate::name_sites::BodyTokens;
 use crate::name_sites::NameSiteReading;
 use crate::request::FactKind;
 use crate::request::NameWordClass;
+use crate::support::digest_encoding;
 use crate::tokenizer;
 use crate::tokenizer::CommentSpan;
 use crate::tokenizer::Token;
@@ -324,7 +324,9 @@ pub(crate) fn python_json_digest(value: &impl Serialize) -> Result<String, Error
     )?)?))
 }
 
-pub(crate) fn source_digest(text: &str) -> String { hexadecimal(&Sha256::digest(text.as_bytes())) }
+pub(crate) fn source_digest(text: &str) -> String {
+    digest_encoding::hexadecimal(&Sha256::digest(text.as_bytes()))
+}
 
 #[allow(
     unsafe_code,

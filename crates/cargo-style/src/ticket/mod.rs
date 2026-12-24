@@ -20,6 +20,7 @@ mod recheck;
 mod store;
 mod test_files;
 mod unfold;
+mod write_error;
 mod yield_couplings;
 mod yield_path;
 mod yields;

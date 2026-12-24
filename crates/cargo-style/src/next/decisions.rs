@@ -32,7 +32,6 @@ use super::state::NextState;
 use super::state::ProposalsFolder;
 use crate::declaration_reading::Answer;
 use crate::fact_store::CachedFact;
-use crate::facts;
 use crate::finding_source;
 use crate::finding_source::FindingSource;
 use crate::git_objects;
@@ -53,6 +52,7 @@ use crate::stage_times;
 use crate::stage_times::Miss;
 use crate::stage_times::Reuse;
 use crate::stage_times::Stage;
+use crate::support::digest_encoding;
 use crate::tip_reads;
 
 pub(super) struct DecisionFiles {
@@ -386,7 +386,7 @@ impl FileDocuments {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
                 let bytes = outside_reads::read(path).ok()?;
-                let sha256 = facts::hexadecimal(&Sha256::digest(&bytes));
+                let sha256 = digest_encoding::hexadecimal(&Sha256::digest(&bytes));
                 let document = String::from_utf8(bytes)
                     .ok()
                     .map(|text| DecisionDocument(Proposal::File(text)));
@@ -760,7 +760,7 @@ fn pinned_history(parent: &Path) -> Option<PinnedHistory> {
     history_patch_inputs(parent, &mut digest)?;
     Some(PinnedHistory {
         commits: ids,
-        key:     facts::hexadecimal(&digest.finalize()),
+        key:     digest_encoding::hexadecimal(&digest.finalize()),
     })
 }
 

@@ -9,10 +9,10 @@ use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
 
-use super::cells;
-use super::cells::Publication;
-use super::paths::FootprintPaths;
-use super::store::WriteError;
+use super::footprint_paths::FootprintPaths;
+use super::refill_rows;
+use super::refill_rows::Publication;
+use super::write_error::WriteError;
 
 #[derive(Deserialize)]
 struct FindingSources {
@@ -227,7 +227,7 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
 
 pub(super) fn save(db: &Connection, request: &str) -> Result<(), WriteError> {
     let (mut publication, encoded): (Publication, String) = serde_json::from_str(request)?;
-    if cells::versions(db)? != publication.versions {
+    if refill_rows::versions(db)? != publication.versions {
         return Ok(());
     }
     let field = |name: &str| {
@@ -258,7 +258,7 @@ pub(super) fn save(db: &Connection, request: &str) -> Result<(), WriteError> {
         "INSERT OR IGNORE INTO refill_finding_results VALUES (?,?)",
         [&digest, &encoded],
     )?;
-    cells::replace(db, "refill_findings", &publication)?;
+    refill_rows::replace(db, "refill_findings", &publication)?;
     if let Some(old) = previous.filter(|old| *old != digest) {
         db.execute(
             "DELETE FROM refill_finding_results WHERE digest=?1

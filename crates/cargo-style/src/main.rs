@@ -57,6 +57,7 @@ mod sqlite_read;
 mod stage_times;
 mod stage_times_constants;
 mod state_directory;
+mod support;
 #[cfg(test)]
 mod test_process;
 #[cfg(test)]

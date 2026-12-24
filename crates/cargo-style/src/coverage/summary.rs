@@ -12,7 +12,6 @@ use super::ReplyDetail;
 use super::RuleFilter;
 use super::constants::CELL_SUMMARY_VERSION;
 use super::lint;
-use crate::facts;
 use crate::finding_source::FindingSource;
 use crate::ledger_read::LedgerRevision;
 use crate::outside_reads;
@@ -20,6 +19,7 @@ use crate::sites;
 use crate::sites::SummaryKey;
 use crate::stage_times::Miss;
 use crate::stage_times::Reuse;
+use crate::support::digest_encoding;
 
 /// The request shape that one stored summary answers. Each shape keeps one row, so two
 /// ledgers of one repository replace each other's rows; the ledger revision keeps each row
@@ -107,7 +107,7 @@ impl CellSummary {
         }
         Ok(Self::Keyed {
             request,
-            key: facts::hexadecimal(&digest.finalize()),
+            key: digest_encoding::hexadecimal(&digest.finalize()),
         })
     }
 

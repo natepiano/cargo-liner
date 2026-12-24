@@ -2,21 +2,33 @@
 
 use std::env;
 use std::env::consts::DLL_SUFFIX;
+use std::io;
+use std::io::BufRead as _;
+use std::io::BufReader;
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::Path;
-use std::process::abort;
+use std::process::ChildStderr;
+use std::sync::mpsc;
+use std::thread;
 use std::time::Duration;
 
 use cargo_berth_test_support::FixtureCommand;
-use libc::SIGABRT;
+use cargo_berth_test_support::TestProcessGroup;
+use libc::SIGKILL;
 use rusqlite::Connection;
 use rusqlite::ErrorCode;
 use rusqlite::LoadExtensionGuard;
 use serde_json::Value;
 use serde_json::json;
 
+use super::process;
 use super::process::TestResult;
 use super::ticket_fixture;
+
+const CLAIM_DEADLINE: Duration = Duration::from_secs(30);
+const CLAIM_REPORT: &str = "Claim and lock verified";
+/// The fixture folder of a child that takes a claim and keeps it.
+pub(super) const CLAIM_ROOT_ENV: &str = "TICKET_CLAIM_ROOT";
 
 #[allow(
     unsafe_code,
@@ -29,8 +41,19 @@ fn load(root: &Path, db: &Connection) -> TestResult<()> {
         let _guard = LoadExtensionGuard::new(db)?;
         db.load_extension(library, Some("sqlite3_styleticket_init"))?;
     }
-    assert_eq!(number(db, "SELECT style_ticket_protocol()")?, 5);
+    assert_eq!(
+        number(db, "SELECT style_ticket_protocol()")?,
+        program_protocol()?
+    );
     Ok(())
+}
+
+fn program_protocol() -> TestResult<i64> {
+    let output = FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"))
+        .args(["ticket", "--protocol"])
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    Ok(String::from_utf8(output.stdout)?.trim().parse()?)
 }
 
 fn number(db: &Connection, sql: &str) -> rusqlite::Result<i64> {
@@ -105,14 +128,15 @@ fn check_errors(db: &Connection) -> TestResult<()> {
             "ledger changed during verification",
         );
     }
-    db.execute_batch("UPDATE schema_version SET version=53")?;
+    let schema = number(db, "SELECT version FROM schema_version")?;
+    db.execute("UPDATE schema_version SET version=?", [schema - 1])?;
     refused(
         db,
         "build-change",
         &empty,
-        "ticket writes require ledger schema 54",
+        &format!("ticket writes require ledger schema {schema}"),
     );
-    db.execute_batch("UPDATE schema_version SET version=54")?;
+    db.execute("UPDATE schema_version SET version=?", [schema])?;
     Ok(())
 }
 
@@ -184,6 +208,11 @@ fn claim(db: &Connection, root: &Path) -> TestResult<()> {
     );
     assert_eq!(number(db, "SELECT value FROM ticket_counter")?, 1);
     assert_eq!(number(db, "SELECT build_ticket='1' FROM held_findings")?, 1);
+    check_locked(root)
+}
+
+/// Check that another connection cannot start a write.
+fn check_locked(root: &Path) -> TestResult<()> {
     let peer = Connection::open(root.join("ledger.sqlite"))?;
     peer.busy_timeout(Duration::ZERO)?;
     let result = peer.execute_batch("BEGIN IMMEDIATE");
@@ -193,13 +222,54 @@ fn claim(db: &Connection, root: &Path) -> TestResult<()> {
     Ok(())
 }
 
-pub(super) fn crash(root: &Path) -> TestResult<()> {
+/// Take a claim, report it, and keep it until the parent kills this process.
+pub(super) fn hold_claim(root: &Path) -> TestResult<()> {
     let db = Connection::open(root.join("ledger.sqlite"))?;
     load(root, &db)?;
     db.execute_batch("BEGIN IMMEDIATE")?;
     claim(&db, root)?;
-    eprintln!("Claim and lock verified");
-    abort()
+    eprintln!("{CLAIM_REPORT}");
+    // The input ends when the parent ends, so this process cannot stay without its parent.
+    io::copy(&mut io::stdin(), &mut io::sink())?;
+    Err("the parent did not kill the process that holds the claim".into())
+}
+
+/// Read the error stream until the child reports its claim. The text without the report shows why
+/// the child ended.
+fn read_claim_report(stderr: ChildStderr) -> io::Result<String> {
+    let mut reader = BufReader::new(stderr);
+    let mut text = String::new();
+    while !text.trim_end().ends_with(CLAIM_REPORT) {
+        if reader.read_line(&mut text)? == 0 {
+            break;
+        }
+    }
+    Ok(text)
+}
+
+/// Start a process that holds a claim. The process group ends when its owner drops it.
+fn start_claim(root: &Path) -> TestResult<TestProcessGroup> {
+    let mut holder = process::start(
+        FixtureCommand::new(env::current_exe()?)
+            .args([
+                "--nocapture",
+                "--exact",
+                "installed_extension_respects_host_transactions",
+            ])
+            .env(CLAIM_ROOT_ENV, root),
+    )?;
+    let stderr = holder
+        .child_mut()
+        .stderr
+        .take()
+        .ok_or("the child must have an error pipe")?;
+    let (sender, receiver) = mpsc::channel();
+    drop(thread::spawn(move || {
+        sender.send(read_claim_report(stderr))
+    }));
+    let report = receiver.recv_timeout(CLAIM_DEADLINE)??;
+    assert!(report.trim_end().ends_with(CLAIM_REPORT), "{report}");
+    Ok(holder)
 }
 
 fn check_empty(db: &Connection, counter: i64) -> TestResult<()> {
@@ -232,21 +302,16 @@ pub(super) fn check(root: &Path) -> TestResult<()> {
         call(&fresh, "schema", &json!({}))?,
         json!({"status":"applied"})
     );
-    let output = FixtureCommand::new("sh")
-        .args(["-c", r#"ulimit -c 0 && exec "$@" "#, "crash"])
-        .arg(env::current_exe()?)
-        .args([
-            "--nocapture",
-            "--exact",
-            "installed_extension_respects_host_transactions",
-        ])
-        .env("TICKET_CRASH_ROOT", root)
-        .output()?;
-    assert_eq!(output.status.signal(), Some(SIGABRT), "{output:?}");
-    assert!(String::from_utf8_lossy(&output.stderr).contains("Claim and lock verified"));
+    let mut holder = start_claim(root)?;
+    check_locked(root)?;
+    holder.child_mut().kill()?;
+    let output = holder.wait_with_output()?;
+    assert_eq!(output.status.signal(), Some(SIGKILL), "{output:?}");
     let path = root.join("ledger.sqlite");
     let db = Connection::open(&path)?;
     load(root, &db)?;
+    let schema = "SELECT version FROM schema_version";
+    assert_eq!(number(&db, schema)?, number(&fresh, schema)?);
     assert_eq!(
         db.query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))?,
         "ok"

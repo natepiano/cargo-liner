@@ -1,36 +1,17 @@
 //! Compare the SQLite rows with FindingResults.store at 21e700fb72.
 
-#[path = "../src/coverage/refill.rs"]
-#[allow(
-    dead_code,
-    reason = "Only the finding writer uses this subset of the extension"
-)]
-mod cells;
-#[path = "../src/facts/python_json.rs"]
-#[allow(dead_code, reason = "The cell writer uses only the ASCII encoder")]
-mod facts;
+#[path = "../src/footprint/footprint_paths.rs"]
+mod footprint_paths;
 #[path = "../src/footprint/refill.rs"]
 mod footprints;
-#[path = "../src/footprint/paths.rs"]
-#[allow(dead_code, reason = "The writer does not check reservations")]
-mod paths;
-
-// The executable links bundled SQLite. The extension uses the host SQLite API.
-mod store {
-    #[derive(Debug, thiserror::Error)]
-    pub(super) enum WriteError {
-        #[error("{0}")]
-        Refused(String),
-        #[error(transparent)]
-        Database(#[from] rusqlite::Error),
-        #[error(transparent)]
-        Json(#[from] serde_json::Error),
-    }
-}
+#[path = "../src/coverage/refill_rows.rs"]
+mod refill_rows;
+#[path = "../src/ticket/write_error.rs"]
+mod write_error;
 
 use rusqlite::Connection;
 use serde_json::json;
-use store::WriteError;
+use write_error::WriteError;
 
 const VIEWS: [&str; 6] = [
     "built",
@@ -63,7 +44,7 @@ fn save_proof(db: &Connection, view: &str, digest: &str, proof: &str) -> Result<
         },
     };
     let request = json!([{
-        "versions": cells::versions(db)?, "edges": edges,
+        "versions": refill_rows::versions(db)?, "edges": edges,
         "values": {
             "consumer_key":view, "catalog":"catalog", "finding_id":"f", "view":view,
             "input_identity":"identity", "dirty_version":0, "result":digest,

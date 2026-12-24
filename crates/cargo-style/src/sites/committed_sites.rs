@@ -41,10 +41,10 @@ use super::site_scope::SiteScope;
 use super::source_tree::SourceTree;
 use super::trait_sites;
 use super::type_sites;
-use crate::facts;
 use crate::finding_source::FindingSource;
 use crate::stage_times;
 use crate::stage_times::Stage;
+use crate::support::digest_encoding;
 use crate::tip_view::RepositoryTip;
 
 pub(super) struct CommittedSites<'a, 'repo> {
@@ -585,6 +585,6 @@ fn site(
         file: coordinate.path,
         line: coordinate.line,
         text: coordinate.text,
-        id:   facts::hexadecimal(&Sha256::digest(identity)),
+        id:   digest_encoding::hexadecimal(&Sha256::digest(identity)),
     })
 }
