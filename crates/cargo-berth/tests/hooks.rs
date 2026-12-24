@@ -10626,23 +10626,26 @@ impl UnrecordedLoss {
     /// Answer the reader's Bash call, and return the number of evidence records that it adds.
     fn records_of_reader_call(&self) -> TestResult<usize> {
         let root = self.repository.path();
-        let evidence_records = || -> TestResult<usize> {
-            Ok(journal_events(root)?
-                .iter()
-                .filter(|event| {
-                    event["op"] == "evidence_revalidated" && event["reservation_id"] == self.subject
-                })
-                .count())
-        };
-        let before = evidence_records()?;
+        let before = evidence_statuses(root, &self.subject)?.len();
         answer_from_both_states(
             root,
             &self.reader,
             &self.payload,
             FirstAnswer::SmallStateAlone,
         )?;
-        Ok(evidence_records()? - before)
+        Ok(evidence_statuses(root, &self.subject)?.len() - before)
     }
+}
+
+/// The integration statuses that the journal records for one reservation, oldest first.
+fn evidence_statuses(root: &Path, reservation_id: &str) -> TestResult<Vec<Value>> {
+    Ok(journal_events(root)?
+        .into_iter()
+        .filter(|event| {
+            event["op"] == "evidence_revalidated" && event["reservation_id"] == reservation_id
+        })
+        .map(|event| event["status"]["status"].clone())
+        .collect())
 }
 
 /// A Bash call leaves released work of another worktree to its holder, in both states.
@@ -10666,6 +10669,57 @@ fn the_small_state_records_lost_evidence_that_live_work_depends_on() -> TestResu
         answer_from_both_states(root, &loss.holder, &payload, FirstAnswer::SmallStateAlone)?;
     let feedback = hook_feedback(&output, HookResponseEvent::PostToolUse, "lost evidence")?;
     assert_eq!(feedback.system_message, LOST_EVIDENCE_POST_TOOL_USE_SUMMARY);
+    Ok(())
+}
+
+/// The direct call judges the released work of both worktrees, and the Bash call of `holder` judges
+/// its own only. The work of `reader` starts at the trunk commit of the `holder` checkpoint.
+#[test]
+fn calls_of_two_scopes_record_one_status_for_lost_released_work() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let worktrees = TempDir::new()?;
+    let [holder, reader] = ["holder", "reader"].map(|name| worktrees.path().join(name));
+    add_named_worktree(&repository, "holder", &holder)?;
+    let subject = claim_path(&holder, "incoming.rs", HOLDER_SESSION)?;
+    commit_fixture_file(&holder, "incoming.rs")?;
+    commit_fixture_file(root, "trunk.rs")?;
+    let checkpoint_trunk = git_revision(root, TRUNK_BRANCH)?;
+    assert_reservation_open(&run_berth(&holder, &["release", &subject, "--json"])?);
+    add_named_worktree(&repository, "reader", &reader)?;
+    let other = claim_path(&reader, "other.rs", "reader")?;
+    commit_fixture_file(&reader, "other.rs")?;
+    assert_reservation_open(&run_berth(&reader, &["release", &other, "--json"])?);
+    for branch in ["holder", "reader"] {
+        GIT.run_without_hooks(root, ["merge", "--quiet", "--no-ff", "--no-edit", branch]);
+    }
+    let board = || require_success(&run_berth(root, &["board", "--json"])?, "board");
+    board()?;
+    for reservation_id in [&subject, &other] {
+        let settled = run_berth(root, &["release", reservation_id, "--json"])?;
+        assert_eq!(
+            json_output(&settled)?["payload"]["data"]["status"],
+            "already_settled"
+        );
+    }
+    GIT.run_without_hooks(root, ["reset", "--hard", "--quiet", &checkpoint_trunk]);
+    commit_fixture_file(root, "rewritten.rs")?;
+    // The first call records the loss, and the second one judges the work without a proof.
+    board()?;
+    board()?;
+    let recorded = evidence_statuses(root, &subject)?;
+    assert_eq!(
+        recorded.last().and_then(Value::as_str),
+        Some("not_integrated")
+    );
+
+    for _ in 0..2 {
+        let payload = bash_payload(&holder, HOLDER_SESSION);
+        require_success(&run_post_tool_use(&holder, &payload)?, "holder call")?;
+        board()?;
+    }
+
+    assert_eq!(evidence_statuses(root, &subject)?, recorded);
     Ok(())
 }
 
