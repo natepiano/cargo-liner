@@ -495,6 +495,9 @@ pub(crate) fn execute(
         Err(DriftExecutionError::CoordinationIdentity(rejection)) => {
             OutputEnvelope::coordination_identity_rejected(CommandVerb::Drift, rejection)
         },
+        Err(DriftExecutionError::EarlierClaimsNotRead) => {
+            OutputEnvelope::earlier_claims_not_read(CommandVerb::Drift)
+        },
         Err(DriftExecutionError::Claim(error)) => error.into_output(CommandVerb::Drift),
         Err(DriftExecutionError::Transaction(error)) => {
             OutputEnvelope::transaction_error(CommandVerb::Drift, &error)
@@ -656,14 +659,14 @@ fn drift_authorization(
     authorization: ResolvedEditAuthorization,
     worktree: &WorktreeContext,
     reservations: &RetainedReservationSet,
-) -> ResolvedEditAuthorization {
+) -> Result<ResolvedEditAuthorization, DriftExecutionError> {
     let EditAuthorization::Session {
         coordination_run_id,
         reservation_id,
         worktree_id,
     } = authorization.edit_authorization()
     else {
-        return authorization;
+        return Ok(authorization);
     };
     if matches!(
         selection,
@@ -672,37 +675,38 @@ fn drift_authorization(
                 widening: PostCommitWideningSelection::Explicit(_),
             }
     ) {
-        return authorization;
+        return Ok(authorization);
     }
     // A released reservation is not active for a run, so its record cannot change the answer.
     if reservations.is_unloaded_settled(reservation_id) {
-        return authorization;
+        return Ok(authorization);
     }
     let Ok(selected) = reservations.reservation(reservation_id) else {
-        return authorization;
+        return Ok(authorization);
     };
     if selected.actor().worktree == worktree_id
         || !selected.is_active_for_coordination_run(coordination_run_id)
     {
-        return authorization;
+        return Ok(authorization);
     }
     let Ok(claims) = SessionClaims::read(&worktree.ledger_directory()) else {
-        return authorization;
+        return Ok(authorization);
     };
     match claims.local_session_claim(
         session::SessionReservationIdentity::new(coordination_run_id, reservation_id),
         worktree_id,
         reservations,
     ) {
-        LocalSessionClaim::Unique(local) => ResolvedEditAuthorization::for_edit_authorization(
+        LocalSessionClaim::Unique(local) => Ok(ResolvedEditAuthorization::for_edit_authorization(
             worktree_id,
             EditAuthorization::Session {
                 coordination_run_id: local.coordination_run_id(),
                 reservation_id: local.reservation_id(),
                 worktree_id,
             },
-        ),
-        LocalSessionClaim::Unproved => authorization,
+        )),
+        LocalSessionClaim::Unproved => Ok(authorization),
+        LocalSessionClaim::NotRead => Err(DriftExecutionError::EarlierClaimsNotRead),
     }
 }
 
@@ -749,7 +753,7 @@ fn prepare_drift_execution(
         resolved_edit_authorization,
         worktree_context,
         &initial_reservations,
-    );
+    )?;
     let identity_validation = CoordinationIdentityValidationContext::for_user_command(
         resolved_edit_authorization,
         worktree_context,
@@ -1553,6 +1557,8 @@ enum DriftExecutionError {
     Transaction(LedgerTransactionError),
     Claim(ClaimError),
     CoordinationIdentity(CoordinationIdentityRejection),
+    /// The session index does not hold the claims from before an update yet.
+    EarlierClaimsNotRead,
     PostWriteClaimRejected(PostWriteClaimRejection),
 }
 
@@ -1575,6 +1581,9 @@ impl Display for DriftExecutionError {
             Self::Transaction(error) => error.fmt(formatter),
             Self::Claim(error) => error.fmt(formatter),
             Self::CoordinationIdentity(rejection) => rejection.fmt(formatter),
+            Self::EarlierClaimsNotRead => {
+                formatter.write_str("the session index does not hold the older claims yet")
+            },
             Self::PostWriteClaimRejected(rejection) => rejection.fmt(formatter),
         }
     }

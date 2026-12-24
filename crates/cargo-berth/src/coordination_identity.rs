@@ -675,6 +675,8 @@ enum MismatchRetry {
         reservation_id: ReservationId,
         path_arguments: String,
     },
+    /// The session index does not hold every claim yet, so a local claim can exist.
+    OlderClaimsNotRead,
 }
 
 impl MismatchRetry {
@@ -692,14 +694,13 @@ impl MismatchRetry {
         let Ok(claims) = session::SessionClaims::read(&worktree.ledger_directory()) else {
             return self;
         };
-        let LocalSessionClaim::Unique(local) =
-            claims.local_session_claim(selected, issuing, reservations)
-        else {
-            return self;
-        };
-        Self::SelectLocal {
-            reservation_id: local.reservation_id(),
-            path_arguments: selection_path_arguments(commands),
+        match claims.local_session_claim(selected, issuing, reservations) {
+            LocalSessionClaim::Unique(local) => Self::SelectLocal {
+                reservation_id: local.reservation_id(),
+                path_arguments: selection_path_arguments(commands),
+            },
+            LocalSessionClaim::Unproved => self,
+            LocalSessionClaim::NotRead => Self::OlderClaimsNotRead,
         }
     }
 }
@@ -895,6 +896,9 @@ impl Display for SessionWorktreeMismatchRejection {
             } => write!(
                 formatter,
                 "This session or another key of its unit owns reservation {reservation_id} in the issuing folder. To select it, run `cargo-berth check --reservation {reservation_id} {path_arguments}`. If the check reports an overlap, resolve the overlap first. ",
+            ),
+            MismatchRetry::OlderClaimsNotRead => formatter.write_str(
+                "cargo-berth does not have the older claims of this repository yet, so it does not know if this session has a claim in the issuing folder. For work in the issuing folder, run the same command again before you start a claim. ",
             ),
             MismatchRetry::Git => write!(
                 formatter,

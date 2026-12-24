@@ -1,21 +1,14 @@
 //! The original sender of a message.
 
 use std::env;
-use std::fs::File;
-use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::process;
 
-use serde::Deserialize;
-
 use super::constants::CODEX_THREAD;
 use super::constants::PARENT_STEPS;
-use super::constants::SESSION_LIMITS;
 use super::staff_index;
 use super::staff_index::IndexKey;
 use super::staff_row::StaffRow;
-use crate::bounded;
-use crate::bounded::json_shape;
 use crate::budget::Budget;
 use crate::config::Settings;
 use crate::constants;
@@ -30,7 +23,8 @@ use crate::message::UnavailableReason;
 use crate::process as system_process;
 use crate::process::Pid;
 use crate::process::ProcessError;
-use crate::process::ProcessStart;
+use crate::transport::claude::session_record;
+use crate::transport::claude::session_record::RecordError;
 
 /// The sender name that the recipient sees.
 #[derive(Debug, PartialEq, Eq)]
@@ -153,22 +147,18 @@ impl Caller {
         Err(UnavailableReason::NoSession)
     }
 
-    /// The conversation of the process `pid`. The record of an earlier process with the same
-    /// `Pid` can stay, so the start must also be the same.
+    /// The conversation of the process `pid`.
     fn session_of(
         &self,
         pid: Pid,
         budget: &mut Budget,
     ) -> Result<Option<NativeId>, UnavailableReason> {
-        let file = match File::open(self.sessions.join(format!("{pid}.json"))) {
-            Ok(file) => file,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        let path = self.sessions.join(format!("{pid}.json"));
+        let record = match session_record::read(&path, budget) {
+            Ok(record) => record,
+            Err(RecordError::Absent) => return Ok(None),
             Err(_) => return Err(UnavailableReason::RecordUnreadable),
         };
-        let record: SessionRecord = bounded::read_capped(file, SESSION_LIMITS.bytes, budget)
-            .ok()
-            .and_then(|text| json_shape::parse(&text, SESSION_LIMITS).ok())
-            .ok_or(UnavailableReason::RecordUnreadable)?;
         if record.pid != pid || record.proc_start != system_process::process_start(pid, budget)? {
             return Ok(None);
         }
@@ -184,15 +174,6 @@ impl Caller {
         let row = rows.pop().filter(|_| rows.is_empty())?;
         (row.native_id().ok()?.as_ref() == Some(native_id)).then_some(row)
     }
-}
-
-/// The part of a Claude session record that identifies the conversation of a process.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SessionRecord {
-    pid:        Pid,
-    session_id: String,
-    proc_start: ProcessStart,
 }
 
 impl From<ProcessError> for UnavailableReason {

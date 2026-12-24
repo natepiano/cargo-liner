@@ -1,7 +1,25 @@
 //! The route to a Claude conversation.
 
+#[cfg_attr(not(test), expect(dead_code, reason = "first user: the Claude route"))]
+mod connection;
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod connection_tests;
+mod constants;
+#[cfg_attr(not(test), expect(dead_code, reason = "first user: the Claude route"))]
+mod frame;
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod frame_tests;
 pub(crate) mod hook_check;
 pub(crate) mod listen;
+pub(crate) mod session_record;
 
 use serde::Deserialize;
 use serde::Serialize;

@@ -41,11 +41,6 @@ pub(super) const ROWS_PER_KEY: usize = 8;
 pub(super) const CODEX_THREAD: &str = "CODEX_THREAD_ID";
 /// The parent processes that can have the session record of the sender.
 pub(super) const PARENT_STEPS: usize = 32;
-pub(super) const SESSION_LIMITS: ShapeLimits = ShapeLimits {
-    bytes:  4_096,
-    depth:  8,
-    values: 256,
-};
 
 // staff record
 pub(super) const CLAUDE_DELIVERY: &str = "claude-delivery";

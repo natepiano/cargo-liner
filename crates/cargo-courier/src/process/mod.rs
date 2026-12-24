@@ -47,7 +47,7 @@ pub(crate) struct ProcessStart(String);
 
 /// Whether the process that had a `Pid` and a `ProcessStart` still runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Liveness {
+pub(crate) enum Liveness {
     /// It runs, or the system refused the read and nothing proves its end.
     Alive,
     /// It exited. Its parent can still have to collect its status.
@@ -90,14 +90,16 @@ pub(crate) fn parent(pid: Pid, budget: &mut Budget) -> Result<Pid, ProcessError>
 pub(crate) fn executable(pid: Pid) -> Result<PathBuf, ProcessError> { platform::executable(pid) }
 
 /// The process that connected the other end of `socket`.
-#[cfg_attr(not(test), expect(dead_code, reason = "first user: the Claude route"))]
 pub(crate) fn peer(socket: &UnixStream) -> Result<Pid, ProcessError> {
     platform::peer(socket).map_err(ProcessError::Peer)
 }
 
 /// Gives `ProcessError::Budget` when the budget does not permit the read.
-#[cfg_attr(not(test), expect(dead_code, reason = "first user: the claims"))]
-fn liveness(pid: Pid, start: &ProcessStart, budget: &mut Budget) -> Result<Liveness, ProcessError> {
+pub(crate) fn liveness(
+    pid: Pid,
+    start: &ProcessStart,
+    budget: &mut Budget,
+) -> Result<Liveness, ProcessError> {
     match process_start(pid, budget) {
         Ok(found) if found == *start => Ok(Liveness::Alive),
         Ok(_) => Ok(Liveness::Replaced),
