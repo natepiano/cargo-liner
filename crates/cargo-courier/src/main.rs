@@ -7,6 +7,7 @@ mod cli;
 mod config;
 mod constants;
 mod identity;
+mod limited_read;
 mod mailbox;
 mod measure;
 mod message;
@@ -19,6 +20,7 @@ mod send;
 mod status;
 mod transport;
 mod wake;
+mod zone;
 
 use std::process::ExitCode;
 

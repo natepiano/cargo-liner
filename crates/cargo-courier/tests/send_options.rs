@@ -187,7 +187,7 @@ fn a_body_that_is_no_message_is_a_usage_error() -> io::Result<()> {
 fn the_size_limit_holds_for_each_source_of_the_body() -> io::Result<()> {
     let largest = "a".repeat(LIMIT);
     let above = "a".repeat(LIMIT + 1);
-    let refusal = "REFUSED: the message has 16385 bytes; the limit is 16384\n";
+    let refusal = "REFUSED: the message has more than 16384 bytes\n";
     for (body, line) in [(&largest, NOT_DELIVERED), (&above, refusal)] {
         let to = ["--to", "builder"];
         assert_refused(&to, body.as_bytes(), line)?;
@@ -195,5 +195,6 @@ fn the_size_limit_holds_for_each_source_of_the_body() -> io::Result<()> {
             assert_refused(&[to, source].concat(), body.as_bytes(), line)?;
         }
     }
-    Ok(())
+    // This input never ends.
+    assert_refused(&["--to", "builder", "--file", "/dev/zero"], b"", refusal)
 }

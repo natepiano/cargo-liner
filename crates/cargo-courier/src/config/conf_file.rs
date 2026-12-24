@@ -3,11 +3,11 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Error;
-use std::io::Read;
 use std::path::Path;
 use std::string::FromUtf8Error;
 
 use super::constants::FILE_BYTES;
+use crate::limited_read::LimitedRead;
 
 /// Why no setting of a file is known.
 #[derive(Debug, thiserror::Error)]
@@ -28,14 +28,10 @@ pub(super) struct ConfFile {
 
 impl ConfFile {
     pub(super) fn read(path: &Path) -> Result<Self, ConfFileError> {
-        let mut bytes = Vec::new();
-        File::open(path)?
-            .take(FILE_BYTES + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > FILE_BYTES {
-            return Err(ConfFileError::TooLarge);
+        match LimitedRead::read(File::open(path)?, FILE_BYTES)? {
+            LimitedRead::Complete(bytes) => Ok(Self::from(String::from_utf8(bytes)?.as_str())),
+            LimitedRead::TooLarge => Err(ConfFileError::TooLarge),
         }
-        Ok(Self::from(String::from_utf8(bytes)?.as_str()))
     }
 
     /// The value of `key` on `host`: the line `<key>.<host>` replaces the line `<key>`.

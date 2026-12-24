@@ -17,26 +17,27 @@ use super::constants::SENT_LABEL;
 use super::urgency;
 use crate::identity::DeliveryId;
 use crate::outcome;
+use crate::zone::Zone;
 
 /// The text of one message. The first line of the body is the first line of the text.
 #[cfg_attr(
     not(test),
     expect(dead_code, reason = "first user: the `wake` command")
 )]
-pub(super) fn single(message: &StoredMessage, delivery: DeliveryId) -> String {
+pub(super) fn single(message: &StoredMessage, delivery: DeliveryId, zone: &Zone) -> String {
     let mut lines = body_lines(message);
     lines.splice(
         1..1,
         [
             sender_lines(&message.from, &message.reply_route),
-            sent_line(message),
+            sent_line(message, zone),
         ],
     );
     format!("{}\n\n{DELIVERY_LABEL} {delivery}", lines.join("\n"))
 }
 
 /// The text of several messages, by time and then by ID.
-pub(super) fn grouped(messages: &[StoredMessage], delivery: DeliveryId) -> String {
+pub(super) fn grouped(messages: &[StoredMessage], delivery: DeliveryId, zone: &Zone) -> String {
     let mut messages: Vec<_> = messages.iter().collect();
     messages.sort_by_key(|message| (message.sent_at, message.id));
     let mut names = Vec::new();
@@ -48,7 +49,7 @@ pub(super) fn grouped(messages: &[StoredMessage], delivery: DeliveryId) -> Strin
     }
     let entries: Vec<_> = (1..)
         .zip(&messages)
-        .map(|(number, message)| entry(number, message))
+        .map(|(number, message)| entry(number, message, zone))
         .collect();
     format!(
         "Grouped messages: {} from {}\n\n{}\n\n{DELIVERY_LABEL} {delivery}",
@@ -63,8 +64,8 @@ pub(super) fn grouped(messages: &[StoredMessage], delivery: DeliveryId) -> Strin
     not(test),
     expect(dead_code, reason = "first user: the `wake` command")
 )]
-pub(super) fn grouped_bytes(messages: &[StoredMessage]) -> u64 {
-    grouped(messages, DeliveryId::new()).len() as u64
+pub(super) fn grouped_bytes(messages: &[StoredMessage], zone: &Zone) -> u64 {
+    grouped(messages, DeliveryId::new(), zone).len() as u64
 }
 
 /// The lines that name the original sender and the address of a reply.
@@ -77,10 +78,10 @@ fn sender_lines(sender: &Sender, reply: &ReplyRoute) -> String {
     .join("\n")
 }
 
-fn entry(number: usize, message: &StoredMessage) -> String {
+fn entry(number: usize, message: &StoredMessage, zone: &Zone) -> String {
     let mut lines = vec![
         format!("{number}. {}", one_line(&message.from.name)),
-        sent_line(message),
+        sent_line(message, zone),
         native_id_line(&message.from),
         reply_line(&message.from, &message.reply_route),
     ];
@@ -117,8 +118,8 @@ fn reply_line(sender: &Sender, reply: &ReplyRoute) -> String {
     }
 }
 
-fn sent_line(message: &StoredMessage) -> String {
-    format!("{SENT_LABEL} {} UTC", message.sent_at.to_minute())
+fn sent_line(message: &StoredMessage, zone: &Zone) -> String {
+    format!("{SENT_LABEL} {}", message.sent_at.to_minute(zone))
 }
 
 /// The labelled body, which has at least one line. A line that looks like a line of the notice gets

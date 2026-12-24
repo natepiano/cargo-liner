@@ -43,6 +43,14 @@ const RUNTIME_DIRECTORY: &str = "XDG_RUNTIME_DIR";
 const SETTINGS_DIRECTORY: &str = "CONF_DIR";
 const STAFF_FILE: &str = "STAFF_FILE";
 const STATE_HOME: &str = "XDG_STATE_HOME";
+const ZONE_FOLDER: &str = "TZDIR";
+
+// zone
+/// The largest zone file. The files of the zone database are much smaller.
+pub(crate) const ZONE_FILE_BYTES: u64 = 65_536;
+/// The folders of the zone database. `TZDIR` comes before them.
+const ZONE_FOLDERS: [&str; 2] = ["/etc/zoneinfo", "/usr/share/zoneinfo"];
+pub(crate) const ZONE_TIME_FORMAT: &str = "%Y-%m-%d %H:%M";
 
 /// No variable names the home folder.
 #[derive(Debug, thiserror::Error)]
@@ -73,6 +81,14 @@ fn run_root() -> Result<PathBuf, HomeError> {
 #[expect(dead_code, reason = "first user: the `staff-index` command")]
 fn staff_record() -> Result<PathBuf, HomeError> {
     path_variable(STAFF_FILE).map_or_else(|| in_home(HOME_STAFF_RECORD), Ok)
+}
+
+/// The folders of the zone files, in the order of the search. `TZDIR` can be absent in a service.
+pub(crate) fn zone_folders() -> Vec<PathBuf> {
+    path_variable(ZONE_FOLDER)
+        .into_iter()
+        .chain(ZONE_FOLDERS.map(PathBuf::from))
+        .collect()
 }
 
 fn in_home(path: &str) -> Result<PathBuf, HomeError> {
