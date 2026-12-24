@@ -4063,9 +4063,9 @@ fn a_claim_of_another_session_in_an_older_index_keeps_the_mismatch() -> TestResu
     Ok(())
 }
 
-/// Another process reads the older claims, so an absent claim proves nothing yet.
+/// Another process reads the earlier claims, so an absent claim proves nothing yet.
 #[test]
-fn a_check_states_no_mismatch_while_another_process_reads_the_older_claims() -> TestResult {
+fn a_check_states_no_mismatch_while_another_process_reads_the_earlier_claims() -> TestResult {
     let named = NamedClaims::new(&[("file:first.rs", PHASE_WORK_NAME, HOLDER_SESSION)])?;
     let root = named.repository.path();
     named.make_index_older()?;
@@ -4100,18 +4100,53 @@ fn a_check_states_no_mismatch_while_another_process_reads_the_older_claims() -> 
     assert_eq!(json_output(&named_claim)?["status"], "contention");
     let check = ["check", "--path", "later.rs", "--json"];
     let check = json_output(&run_berth_with_session(root, &check, QUIET_DRIFT_SESSION)?)?;
+    assert_eq!(check["status"], "contention");
+    let message = check["message"].as_str().ok_or("the message is a string")?;
     assert!(
-        check
-            .to_string()
-            .contains("does not know if this session has a claim"),
-        "{check}"
+        message.ends_with("Repeat the edit or the cargo-berth command."),
+        "{message}"
     );
+    assert!(!check.to_string().contains("session_worktree_mismatch"));
+    let edit = edit_payload(root, "later.rs", Some(QUIET_DRIFT_SESSION));
+    assert_refusal_states(
+        &run_pre_tool_use(root, &edit)?,
+        "does not have the earlier claims",
+        "edit during the read",
+    )?;
 
     drop(reader);
     let answer = run_post_tool_use(root, &bash_payload(root, QUIET_DRIFT_SESSION))?;
     let answer = String::from_utf8(answer.stdout)?;
     assert!(answer.contains("later.rs"), "{answer}");
     assert_eq!(named.index()?["earlier_claims"], "read");
+    Ok(())
+}
+
+#[test]
+fn no_command_states_a_mismatch_while_another_process_reads_the_earlier_claims() -> TestResult {
+    let named = NamedClaims::new(&[("file:first.rs", PHASE_WORK_NAME, HOLDER_SESSION)])?;
+    let root = named.repository.path();
+    let index = named.index()?;
+    let selected = index["identities"][QUIET_DRIFT_SESSION]["reservation_id"]
+        .as_str()
+        .ok_or("the session selects a reservation")?;
+    named.make_index_older()?;
+    let reader = File::create(root.join(EARLIER_CLAIMS_LOCK_PATH))?;
+    reader.lock()?;
+
+    let claim: &[&str] = &["claim", "file:later.rs", "--json"];
+    let first = &named.reservation_ids[0];
+    let sequence = &["sequence", first, selected, "--why", "order", "--json"];
+    let integrate = &["integrate", selected, "--json"];
+    for arguments in [claim, sequence, integrate] {
+        let answer = json_output(&run_berth_with_session(
+            root,
+            arguments,
+            QUIET_DRIFT_SESSION,
+        )?)?;
+        assert_eq!(answer["status"], "contention", "{answer}");
+        assert!(!answer.to_string().contains("session_worktree_mismatch"));
+    }
     Ok(())
 }
 

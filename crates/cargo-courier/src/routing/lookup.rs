@@ -236,7 +236,8 @@ fn holder(
     })
 }
 
-fn only(key: &str, mut rows: Vec<StaffRow>) -> Result<Option<StaffRow>, RoutingError> {
+/// The one row of `rows`. More than one row makes `key` ambiguous.
+pub(super) fn only(key: &str, mut rows: Vec<StaffRow>) -> Result<Option<StaffRow>, RoutingError> {
     if rows.len() > 1 {
         return Err(RoutingError::Ambiguous {
             key:        key.to_owned(),

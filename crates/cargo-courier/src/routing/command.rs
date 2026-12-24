@@ -19,6 +19,7 @@ use serde::Serialize;
 use super::constants::BUILD;
 use super::constants::BUILD_COMMAND;
 use super::constants::BUILD_OPTIONS;
+use super::constants::BUILD_TRIES;
 use super::constants::INDEX_FILE;
 use super::constants::INDEX_MODE;
 use super::constants::LOOKUP;
@@ -135,19 +136,44 @@ impl Paths {
         })
     }
 
-    /// Replaces the index in one step. An error leaves the old index.
     fn build(self) -> Result<(), IndexError> {
         let staff = self.staff.map_or_else(constants::staff_record, Ok)?;
         let index = self
             .index
             .unwrap_or_else(|| staff.with_file_name(INDEX_FILE));
-        let (text, source) = read_record(&staff).map_err(|error| IndexError::Read {
-            path: staff.clone(),
-            error,
-        })?;
-        let bytes = staff_index::build(&text, source.modified_ns)?;
-        replace(&index, &bytes).map_err(|error| IndexError::Write { path: index, error })
+        replace_index(&staff, &index, read_record)
     }
+}
+
+/// Replaces the index in one step. An error leaves the old index.
+///
+/// A record that changes during a build starts the build again, because another build can already
+/// have installed the index of the newer record.
+fn replace_index(
+    staff: &Path,
+    index: &Path,
+    mut read: impl FnMut(&Path) -> io::Result<(String, Source)>,
+) -> Result<(), IndexError> {
+    let unreadable = |error| IndexError::Read {
+        path: staff.to_owned(),
+        error,
+    };
+    let unwritable = |error| IndexError::Write {
+        path: index.to_owned(),
+        error,
+    };
+    for _ in 0..BUILD_TRIES {
+        let (text, source) = read(staff).map_err(unreadable)?;
+        let bytes = staff_index::build(&text, source.modified_ns)?;
+        let new_index = NewIndex::write(index, &bytes).map_err(unwritable)?;
+        let current = File::open(staff)
+            .and_then(|record| Source::of(&record))
+            .map_err(unreadable)?;
+        if current == source {
+            return new_index.install().map_err(unwritable);
+        }
+    }
+    Err(IndexError::Changed(staff.to_owned()))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -160,8 +186,11 @@ enum IndexError {
     Build(#[from] BuildError),
     #[error("write `{}`: {error}", .path.display())]
     Write { path: PathBuf, error: Error },
+    #[error("`{}` changed during each of {BUILD_TRIES} tries", .0.display())]
+    Changed(PathBuf),
 }
 
+/// Reads the whole staff record. This is the one read of the crate with no limit and no budget.
 fn read_record(path: &Path) -> io::Result<(String, Source)> {
     let mut record = File::open(path)?;
     let source = Source::of(&record)?;
@@ -170,20 +199,112 @@ fn read_record(path: &Path) -> io::Result<(String, Source)> {
     Ok((text, source))
 }
 
-fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut temporary = path.as_os_str().to_owned();
-    temporary.push(format!(".{}", process::id()));
-    let written = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(INDEX_MODE)
-        .open(&temporary)
-        .and_then(|mut file| file.write_all(bytes))
-        .and_then(|()| fs::rename(&temporary, path));
-    if written.is_err() {
-        // The first error is the useful one, and the file can be absent.
-        let _ = fs::remove_file(&temporary);
+/// A complete index that is not at its place yet. It is removed when nothing installs it.
+struct NewIndex<'path> {
+    index:     &'path Path,
+    temporary: PathBuf,
+}
+
+impl<'path> NewIndex<'path> {
+    fn write(index: &'path Path, bytes: &[u8]) -> io::Result<Self> {
+        let mut temporary = index.as_os_str().to_owned();
+        temporary.push(format!(".{}", process::id()));
+        let new_index = Self {
+            index,
+            temporary: temporary.into(),
+        };
+        OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(INDEX_MODE)
+            .open(&new_index.temporary)?
+            .write_all(bytes)?;
+        Ok(new_index)
     }
-    written
+
+    fn install(self) -> io::Result<()> { fs::rename(&self.temporary, self.index) }
+}
+
+impl Drop for NewIndex<'_> {
+    fn drop(&mut self) {
+        // The file is absent after `install`. Another error leaves a file that no lookup reads.
+        let _ = fs::remove_file(&self.temporary);
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod tests {
+    use std::fs;
+    use std::path::Path;
+
+    use tempfile::TempDir;
+
+    use super::BUILD_TRIES;
+    use super::INDEX_FILE;
+    use super::IndexError;
+    use super::read_record;
+    use super::replace_index;
+
+    /// A staff record of `members` rows, so each number gives another length.
+    fn record(members: usize) -> String {
+        let rows: Vec<_> = (0..members)
+            .map(|number| format!(r#"{{"id":"s{number:011}","kind":"unit","name":"n{number}"}}"#))
+            .collect();
+        format!(r#"{{"rows":[{}]}}"#, rows.join(","))
+    }
+
+    /// Puts another staff record in the place of `staff`, as its writer does.
+    fn change(staff: &Path, members: usize) {
+        fs::remove_file(staff).unwrap();
+        fs::write(staff, record(members)).unwrap();
+    }
+
+    #[test]
+    fn a_record_that_changes_during_a_build_gets_its_own_index() {
+        let folder = TempDir::new().unwrap();
+        let staff = folder.path().join("staff.json");
+        let index = folder.path().join(INDEX_FILE);
+        fs::write(&staff, record(1)).unwrap();
+        let mut reads = 0;
+        replace_index(&staff, &index, |path| {
+            let old = read_record(path);
+            reads += 1;
+            if reads == 1 {
+                change(path, 2);
+            }
+            old
+        })
+        .unwrap();
+        assert_eq!(reads, 2);
+
+        let expected = folder.path().join("expected");
+        replace_index(&staff, &expected, read_record).unwrap();
+        assert_eq!(fs::read(index).unwrap(), fs::read(expected).unwrap());
+        assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn a_record_that_changes_during_each_try_keeps_the_old_index() {
+        let folder = TempDir::new().unwrap();
+        let staff = folder.path().join("staff.json");
+        let index = folder.path().join(INDEX_FILE);
+        fs::write(&staff, record(1)).unwrap();
+        fs::write(&index, "old").unwrap();
+        let mut reads = 0;
+        let result = replace_index(&staff, &index, |path| {
+            let old = read_record(path);
+            reads += 1;
+            change(path, reads + 1);
+            old
+        });
+        assert!(matches!(result, Err(IndexError::Changed(_))));
+        assert_eq!(reads, BUILD_TRIES);
+        assert_eq!(fs::read_to_string(index).unwrap(), "old");
+        assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 2);
+    }
 }

@@ -1073,7 +1073,7 @@ pub(crate) fn read_claim_records(
             return Ok(ClaimRecordsRead::All);
         };
         end += u64::try_from(bytes).map_err(JournalError::too_large)?;
-        // The ledger read of the same command reports a damaged record.
+        // Only a complete ledger replay reports a damaged record. Its claim stays missing here.
         if std::str::from_utf8(complete).is_ok_and(|text| text.contains(CLAIM_OPERATION))
             && let Ok(event) = decode_record(complete, 1)
         {

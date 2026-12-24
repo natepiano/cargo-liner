@@ -1,5 +1,7 @@
 //! Requests in the form that Claude writes, and texts that its encoder escaped.
 
+use std::error::Error;
+
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
@@ -87,6 +89,32 @@ fn a_request_keeps_its_exact_bytes() {
 }
 
 #[test]
+fn no_text_of_a_request_or_its_error_shows_the_token() {
+    const TOKEN: &str = "secret";
+    let user = user_row("text");
+    let frame = parse(&format!(
+        "{}\n{user}",
+        json!({"type": "auth", "token": TOKEN})
+    ))
+    .unwrap();
+    assert_eq!(
+        format!("{frame:?}"),
+        format!("Frame({} bytes)", frame.bytes().len())
+    );
+    for auth in [
+        json!({"type": TOKEN}),
+        json!({"type": "auth", "token": [TOKEN]}),
+        json!({"type": "auth", TOKEN: 1}),
+        json!({"type": "user", "priority": TOKEN}),
+        json!(TOKEN),
+    ] {
+        let error = parse(&format!("{auth}\n{user}")).unwrap_err();
+        assert!(!format!("{error} {error:?}").contains(TOKEN), "{auth}");
+        assert!(error.source().is_none(), "{auth}");
+    }
+}
+
+#[test]
 fn different_text_is_refused() {
     let encoded = frame::encode_body(TEXT);
     let changed = encoded.replacen("Line 1", "Line 2", 1);
@@ -137,7 +165,7 @@ fn a_user_row_in_another_form_is_refused() {
         assert!(
             matches!(
                 parse(&row.to_string()),
-                Err(FrameError::Row(_) | FrameError::Rows)
+                Err(FrameError::Row | FrameError::Rows)
             ),
             "{row}"
         );
