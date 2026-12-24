@@ -48,6 +48,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- An ordering refusal that cannot verify the predecessor no longer tells the reader to restore missing Git objects when no object is known to be missing. It gives the `release` command that reads the cause and its repair (List 3093).
+
 - The `SessionStart` hook gives the stop of an open incursion only to the worktree that entered the held paths. Before, each session that started or compacted in the repository got it. When no readable worktree holds the entering reservation, each opening session gets a notice without a stop (List 6192).
 
 - `cargo-berth release` returns exit code 0 only when the reservation ended. It returns exit code 8 when the reservation is still open, and exit code 9 when Berth cannot judge the open reservation. Each `release` response states `payload.reservation_state`, and exit code 9 has `payload.cause`. A plain `release` of a reservation that ended before returns exit code 0, or 2 when its target lost the integrated commit. The output contract version is 7.
@@ -68,6 +70,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The Bash hook and the cheap `drift` read the status of another worktree only for the files that they judge: the changed and dirty files of their own worktree and the files that active reservations hold. Before, they read the complete status of each holder worktree. This applies while the recorded merge extent of the holder is current: the same HEAD, the same target commit, the same reservations and the same share for each reservation. In all other cases they read the complete status as before. A changed file of another worktree that they do not judge is recorded later, by the next command with a complete read: the board, `claim`, `release`, the merge gate or `drift --full`. The complete read stays when another worktree reserves a folder, when it is cheaper than the read of the judged files and for a file system that ignores letter case (List 6127).
 
+- A Bash hook or a cheap `drift` judges the file of a claim that another process adds during the call. Before, it used the claims from the start of the call. When a worktree had changed the claimed file, the next edit of that file in the claiming worktree was then not refused. A file that many reservations hold now counts one time for the limits of the status read (List 6127).
+
 - Drift reads the path history of a branch only from the start of the oldest reservation that it judges. Before, it read the complete history of the repository, up to two times in one call. The answers stay the same. Drift still reads the complete history when the limit needs more than 500 commit names. After an amend or a rebase, the read that finds the files of a phase has no limit until the reservations with an old start are released. A commit subject that is not UTF-8 now stops drift only when the commit is in the part that drift reads. `drift` and the Bash hook are faster after a merge and when committed work enters a foreign reservation (List 6127).
 
 - Drift reads the checkpoints of all released siblings with one history walk. Before, each released sibling started its own walk (List 6127).
@@ -87,6 +91,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - After an update, one process rebuilds the saved state. Until a usable saved state exists, Bash hooks end without a check, and the next Bash call checks again. A Bash hook that already changed the ledger waits at most 20 seconds. If it cannot finish, it states that. If cargo-berth cannot store its saved state, a Bash hook that ends without a check states that also. An edit waits at most 20 seconds for that process. Then cargo-berth refuses the edit and asks you to try again (List 6127).
 
 - `drift` uses less memory, because copies of the coordination state share their reservations. The hooks and `drift` leave journal compaction to the next ordinary command (List 6127).
+
+- A commit in another worktree during a check does not end its reservation. Before, the check could combine the HEAD from before the commit with the clean files from after it, and then release a reservation with unmerged work. Now the check reads each HEAD again after the files. If a HEAD changed, the reservation, its orders and its last extent stay, and the next command reads the worktree again (List 6191).
+
+- A reservation with a removed worktree does not end while its claim branch has unmerged paths. Before, it ended when the last observation found no work, also if a later commit was on the branch. Now the branch keeps its paths protected, and the alert names the commands that end the reservation. A removed branch still lets the reservation end (List 6191).
 
 - `sequence` records no order if it did not observe both reservations. `release` refuses a reservation that the repository observation does not contain. Before, it skipped the check of the target branch (List 6127).
 
@@ -170,7 +178,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- `release` no longer answers `integrated` for a commit that is not on the target when two reservations of one worktree have the same start and hold the same file. Before, a commit that fit the later reservation belonged only to that reservation. Now a commit that changes a file of both reservations belongs to both. The first reservation keeps that commit as its protected tip and stays open, with exit code 8, until the target reaches it. The other reservation does not change (List 6189).
+- `release` no longer answers `integrated` for a commit that is not on the target when two reservations of one worktree have the same start and hold the same file. Before, a commit that fit the later reservation belonged only to that reservation. Now a commit that changes a file of both reservations belongs to both. The first reservation keeps that commit as its protected tip and stays open, with exit code 8, until the target reaches it. The other reservation does not change. The same rule applies to three or more reservations with one start. Before, `release` refused each of them with exit code 5, also when all their work was on the target (List 6189).
 
 - After a merge with a conflict, `drift` and the post-commit hook no longer count a file that Git merged by itself as an edit of the unit. A file that is equal to Git's own merge of the two parents adds no scope and enters no other reservation. A hand change in the merge still counts, also in a file without a conflict (List 5954).
 

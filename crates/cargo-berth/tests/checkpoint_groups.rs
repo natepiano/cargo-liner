@@ -29,6 +29,18 @@ const OVERLAPPING_CLAIMS: [(&str, &[&str]); 2] = [
     (CLAIM_SESSION, &["file:a.rs"]),
     ("builder.2026-12-14.12:13:08", &["file:a.rs", "file:b.rs"]),
 ];
+/// The commit of `a.rs` and `b.rs` fits the second claim and changes a file of each one.
+const THREE_CLAIMS: [(&str, &[&str]); 3] = [
+    OVERLAPPING_CLAIMS[0],
+    OVERLAPPING_CLAIMS[1],
+    ("painter.2026-12-14.12:13:09", &["file:b.rs"]),
+];
+/// Three claims that share no file.
+const SEPARATE_CLAIMS: [(&str, &[&str]); 3] = [
+    OVERLAPPING_CLAIMS[0],
+    ("builder.2026-12-14.12:13:08", &["file:b.rs"]),
+    ("painter.2026-12-14.12:13:09", &["file:c.rs"]),
+];
 const GIT: GitDriver = GitDriver {
     executable:          BERTH,
     optional_locks:      OptionalLocks::Taken,
@@ -188,6 +200,88 @@ fn a_release_stops_before_a_later_commit_of_only_the_sibling() {
     );
 }
 
+/// Each of three claims with one start holds a file of the commit.
+#[test]
+fn a_commit_stays_reserved_for_each_of_three_claims_until_it_lands() {
+    let repository = phase_repository();
+    let root = repository.path();
+    let ids = claim_and_commit(root, THREE_CLAIMS);
+    let commit = GIT.stdout(root, ["rev-parse", "HEAD"]);
+
+    for id in &ids {
+        let release = berth(root, &["release", id, "--json"], CLAIM_SESSION);
+        assert_reservation_open(&release);
+        let data = &json(&release)["payload"]["data"];
+        assert_eq!(data["status"], "checkpointed");
+        assert_eq!(data["protected_tip"], commit);
+    }
+}
+
+#[test]
+fn three_claims_end_when_all_their_work_is_on_the_target() {
+    let repository = phase_repository();
+    let root = repository.path();
+    let ids = claim_and_commit(root, THREE_CLAIMS);
+    GIT.run_without_hooks(root, ["branch", "--force", "main", "HEAD"]);
+
+    for id in &ids {
+        let release = berth(root, &["release", id, "--json"], CLAIM_SESSION);
+        assert_success(&release);
+        assert_eq!(json(&release)["status"], "integrated");
+    }
+}
+
+/// The commits follow the order of the claims, so each claim protects its own last commit.
+#[test]
+fn three_claims_with_separate_files_each_protect_their_own_commit() {
+    let repository = phase_repository();
+    let root = repository.path();
+    let ids = SEPARATE_CLAIMS.map(|selected| claim(root, selected));
+    let commits = ["a.rs", "b.rs", "c.rs"].map(|file| commit_file(root, file));
+
+    for (id, commit) in ids.iter().zip(&commits) {
+        let release = berth(root, &["release", id, "--json"], CLAIM_SESSION);
+        assert_reservation_open(&release);
+        assert_eq!(&json(&release)["payload"]["data"]["protected_tip"], commit);
+    }
+}
+
+/// Only the last commit is not on the target, so only its claim stays reserved.
+#[test]
+fn three_claims_keep_only_the_claim_of_the_commit_that_has_not_landed() {
+    let repository = phase_repository();
+    let root = repository.path();
+    let [first, second, third] = SEPARATE_CLAIMS.map(|selected| claim(root, selected));
+    let [_, landed, pending] = ["a.rs", "b.rs", "c.rs"].map(|file| commit_file(root, file));
+    GIT.run_without_hooks(root, ["branch", "--force", "main", &landed]);
+
+    for id in [first, second] {
+        let release = berth(root, &["release", &id, "--json"], CLAIM_SESSION);
+        assert_success(&release);
+        assert_eq!(json(&release)["status"], "integrated");
+    }
+    let release = berth(root, &["release", &third, "--json"], CLAIM_SESSION);
+    assert_reservation_open(&release);
+    assert_eq!(json(&release)["payload"]["data"]["protected_tip"], pending);
+}
+
+/// Later work of the first claim after a commit of only the last one has no single range.
+#[test]
+fn three_claims_refuse_work_in_the_opposite_order() {
+    let repository = phase_repository();
+    let root = repository.path();
+    let [first, _, _] = SEPARATE_CLAIMS.map(|selected| claim(root, selected));
+    let last_claim_commit = commit_file(root, "c.rs");
+    commit_file(root, "a.rs");
+
+    let release = berth(root, &["release", &first, "--json"], CLAIM_SESSION);
+
+    let response = json(&release);
+    assert_eq!(release.status.code(), Some(5), "{response:#}");
+    let message = response["message"].as_str().expect("read the refusal");
+    assert!(message.contains(&last_claim_commit), "{message}");
+}
+
 /// The end of the first claim does not end the claim of the sibling.
 #[test]
 fn a_landed_commit_ends_the_first_claim_and_keeps_its_sibling_active() {
@@ -339,6 +433,14 @@ fn claim(root: &Path, (session, scopes): (&str, &[&str])) -> String {
         .as_str()
         .expect("read the reservation ID")
         .to_owned()
+}
+
+/// Commit one new file and return the commit ID.
+fn commit_file(root: &Path, file: &str) -> String {
+    fs::write(root.join(file), "// Work of one claim.\n").expect("write the file");
+    GIT.run(root, ["add", file]);
+    GIT.run_without_hooks(root, ["commit", "--quiet", "-m", file]);
+    GIT.stdout(root, ["rev-parse", "HEAD"])
 }
 
 fn commit_both_files(root: &Path) {
