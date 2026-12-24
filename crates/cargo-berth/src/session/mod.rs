@@ -801,8 +801,8 @@ impl SessionClaims {
     ///
     /// A claim of the exact session key comes first. Without one, a claim of another key of the
     /// same unit counts, and so does a claim that this session made under any other name. Two
-    /// claims at the same level prove nothing. While another process reads the older claims, only a
-    /// claim of the exact session key gives an answer.
+    /// claims at the same level prove nothing. While another process reads the earlier claims, only
+    /// a claim of the exact session key gives an answer.
     pub(crate) fn local_session_claim(
         &self,
         selected: SessionReservationIdentity,
@@ -1672,7 +1672,7 @@ struct EarlierClaimReader {
 
 impl EarlierClaimReader {
     const PART_BYTES: u64 = 32 * 1024 * 1024;
-    /// The read starts no part after this time, so it ends before the hook limit does.
+    /// The read starts no part when this time has passed since the read began.
     const TIME_LIMIT: Duration = Duration::from_secs(3);
 
     const fn new(index: &SessionIdentityStore) -> Self {
@@ -1685,7 +1685,7 @@ impl EarlierClaimReader {
     fn read(mut self, index: &mut SessionIdentityStore, ledger_directory: &Path) {
         let start = Instant::now();
         while !index.holds_earlier_claims() && start.elapsed() < Self::TIME_LIMIT {
-            // The ledger read of the same command reports a journal error.
+            // The ledger read of the same command reports a journal that it cannot open.
             if self
                 .read_part(index, ledger_directory, Self::PART_BYTES)
                 .is_err()
@@ -1732,7 +1732,7 @@ impl EarlierClaimReader {
             return;
         };
         current.catch_up(ledger_directory);
-        // An index without a journal position gets its claims from the next publication.
+        // An index without a journal position cannot save the progress of this read.
         if current.earlier_claims != self.saved || current.journal_position.is_none() {
             self.saved = current.earlier_claims;
             self.unsaved.clear();
@@ -1993,6 +1993,7 @@ mod earlier_claim_tests {
 
     use super::EarlierClaimReader;
     use super::SessionIdentityStore;
+    use super::SessionIndexPublication;
     use super::identity_mapping_path;
     use crate::ids::ReservationId;
     use crate::ledger;
@@ -2054,6 +2055,28 @@ mod earlier_claim_tests {
         assert_eq!(complete["earlier_claims"], "read");
         for id in &ids {
             assert_eq!(complete["renamed_claims"][CLAIMANT][id], RUN);
+        }
+        Ok(())
+    }
+
+    /// Another writer holds the index lock, so the first part stays unsaved until the next save.
+    #[test]
+    fn a_reader_saves_a_part_after_another_writer_ends() -> Result<(), Box<dyn Error>> {
+        let directory = tempfile::tempdir()?;
+        let directory = directory.path();
+        let (ids, older) = write_older_index(directory)?;
+        let mut index = SessionIdentityStore::read_current(directory)?;
+        let mut reader = EarlierClaimReader::new(&index);
+        let writer = SessionIndexPublication::lock(directory)?;
+        reader.read_part(&mut index, directory, 1)?;
+        assert_eq!(saved_index(directory)?, older);
+        drop(writer);
+
+        reader.read_part(&mut index, directory, 1)?;
+
+        let saved = saved_index(directory)?;
+        for id in &ids {
+            assert_eq!(saved["renamed_claims"][CLAIMANT][id], RUN);
         }
         Ok(())
     }

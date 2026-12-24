@@ -3131,9 +3131,7 @@ fn release_ignores_a_detached_build_among_153_registrations() {
     let repository = CLEAN_MERGED_HOLDER.instantiate();
     let root = repository.path();
     let history = remove_clean_holder(root);
-    let parent = tempfile::tempdir_in("/build")
-        .or_else(|_| tempdir())
-        .expect("create the build directory");
+    let parent = tempdir().expect("create the build directory");
     let build = parent.path().join("build");
     // Write the linked checkout metadata directly to avoid 152 Git processes.
     for index in 1..=152 {
