@@ -185,7 +185,7 @@ pub(super) enum NoticeState {
 
 /// Why the schedule was not read or not changed.
 #[derive(Debug, thiserror::Error)]
-pub(super) enum ScheduleError {
+pub(crate) enum ScheduleError {
     #[error("the schedule has layout {0}, which is newer than this program")]
     NewerLayout(u64),
     #[error("the schedule changed from version {read} to version {stored}")]

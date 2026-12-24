@@ -18,8 +18,6 @@ use super::constants::ENDPOINT_FILE;
 use super::constants::ENDPOINT_LIMITS;
 use super::constants::PROTOCOL_VERSION;
 use super::peer::PeerError;
-use super::stream;
-use super::stream::TimedStream;
 use crate::bounded;
 use crate::bounded::ReadError;
 use crate::bounded::json_shape;
@@ -31,6 +29,8 @@ use crate::process::Liveness;
 use crate::process::Pid;
 use crate::process::ProcessStart;
 use crate::routing::DutyHolder;
+use crate::stream;
+use crate::stream::TimedStream;
 
 /// The Courier process and its wake socket. `listen` writes this file.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

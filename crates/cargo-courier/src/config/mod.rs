@@ -98,7 +98,7 @@ pub(crate) struct Settings {
     pub(crate) routes:           RouteSettings,
     slots:                       SlotSettings,
     pub(crate) temporary_expiry: Duration,
-    version:                     u64,
+    pub(crate) version:          u64,
     wake:                        WakeSettings,
     /// The time zone of the user.
     zone:                        Zone,
@@ -121,12 +121,12 @@ struct CodexDaemonSettings {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct DeliverySettings {
     /// The bytes that one attempt can read.
-    read_bytes:         u64,
-    remote_timeout:     Duration,
+    read_bytes:                u64,
+    pub(crate) remote_timeout: Duration,
     /// The wait before each retry. The count is the retry limit.
-    retry_delays:       Vec<Duration>,
-    pub(crate) timeout: Duration,
-    urgent_total:       Duration,
+    retry_delays:              Vec<Duration>,
+    pub(crate) timeout:        Duration,
+    urgent_total:              Duration,
 }
 
 /// The resident memory of a helper that stays active.
@@ -145,12 +145,12 @@ struct LogSettings {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct MachineSettings {
-    connect_timeout: Duration,
-    known:           Vec<Machine>,
+    pub(crate) connect_timeout: Duration,
+    known:                      Vec<Machine>,
     /// The alias of this machine.
-    pub(crate) this: Option<MachineName>,
+    pub(crate) this:            Option<MachineName>,
     /// The alias of the machine that holds each timer.
-    timer:           String,
+    timer:                      String,
 }
 
 /// The machine whose service manager has the timers.

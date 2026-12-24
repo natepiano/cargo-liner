@@ -30,13 +30,13 @@ use crate::constants::PRIVATE_FOLDER_MODE;
 ///
 /// The socket stays nonblocking, because macOS refuses a new timeout option after the other end
 /// closed the connection, also when bytes are still there to read.
-pub(super) struct TimedStream<'stream> {
+pub(crate) struct TimedStream<'stream> {
     stream:   &'stream UnixStream,
     deadline: Deadline,
 }
 
 impl<'stream> TimedStream<'stream> {
-    pub(super) const fn new(stream: &'stream UnixStream, deadline: Deadline) -> Self {
+    pub(crate) const fn new(stream: &'stream UnixStream, deadline: Deadline) -> Self {
         Self { stream, deadline }
     }
 
@@ -74,7 +74,7 @@ impl Write for TimedStream<'_> {
 }
 
 /// Waits until one of `sockets` is ready. A signal can end the wait early.
-pub(super) fn wait(sockets: &mut [PollFd<'_>], deadline: &Deadline) -> IoResult<()> {
+pub(crate) fn wait(sockets: &mut [PollFd<'_>], deadline: &Deadline) -> IoResult<()> {
     match event::poll(sockets, Some(&time_left(deadline)?)) {
         Ok(_) | Err(Errno::INTR) => Ok(()),
         Err(error) => Err(error.into()),
@@ -83,7 +83,7 @@ pub(super) fn wait(sockets: &mut [PollFd<'_>], deadline: &Deadline) -> IoResult<
 
 /// Connects without a wait. `UnixStream::connect` has no time limit, and it waits while the queue
 /// of the listener is full.
-pub(super) fn connect(path: &Path) -> IoResult<UnixStream> {
+pub(crate) fn connect(path: &Path) -> IoResult<UnixStream> {
     let address = SocketAddrUnix::new(path)?;
     let socket = net::socket(AddressFamily::UNIX, SocketType::STREAM, None)?;
     io::fcntl_setfd(&socket, FdFlags::CLOEXEC)?;
@@ -94,21 +94,21 @@ pub(super) fn connect(path: &Path) -> IoResult<UnixStream> {
 }
 
 /// Creates `folder` and each missing parent for this user only.
-pub(super) fn create_folder(folder: &Path) -> IoResult<()> {
+pub(crate) fn create_folder(folder: &Path) -> IoResult<()> {
     DirBuilder::new()
         .recursive(true)
         .mode(PRIVATE_FOLDER_MODE)
         .create(folder)
 }
 
-pub(super) fn listen(path: &Path) -> IoResult<UnixListener> {
+pub(crate) fn listen(path: &Path) -> IoResult<UnixListener> {
     let listener = UnixListener::bind(path)?;
     listener.set_nonblocking(true)?;
     Ok(listener)
 }
 
 /// Gives the next connection, or `None` when no other end waits now.
-pub(super) fn accept(listener: &UnixListener) -> IoResult<Option<UnixStream>> {
+pub(crate) fn accept(listener: &UnixListener) -> IoResult<Option<UnixStream>> {
     match listener.accept() {
         Ok((stream, _)) => {
             stream.set_nonblocking(true)?;

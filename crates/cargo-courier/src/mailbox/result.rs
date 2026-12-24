@@ -1,5 +1,8 @@
 //! What the mailbox knows about one message ID.
 
+use serde::Deserialize;
+use serde::Serialize;
+
 use super::Mailbox;
 use super::index::EntryState;
 use super::index::IndexEntry;
@@ -11,6 +14,7 @@ use super::receipts::ReceiptResult;
 use super::record::RecordError;
 use crate::budget::Budget;
 use crate::config::Settings;
+use crate::constants::HomeError;
 use crate::identity::Checksum;
 use crate::identity::DeliveryId;
 use crate::identity::MailboxId;
@@ -21,15 +25,25 @@ use crate::message::StoredMessage;
 use crate::message::Timestamp;
 
 /// A question about one message. Only its sender gets an answer.
-#[derive(Clone, Debug)]
-pub(super) struct ResultQuery {
-    pub(super) id:        MessageId,
-    pub(super) sender:    SenderKey,
-    pub(super) recipient: MailboxId,
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct ResultQuery {
+    pub(crate) id:        MessageId,
+    pub(crate) sender:    SenderKey,
+    pub(crate) recipient: MailboxId,
+}
+
+impl From<&StoredMessage> for ResultQuery {
+    fn from(message: &StoredMessage) -> Self {
+        Self {
+            id:        message.id,
+            sender:    SenderKey::from(message),
+            recipient: message.mailbox(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum StoredResult {
+pub(crate) enum StoredResult {
     Saved,
     Claimed {
         delivery: DeliveryId,
@@ -64,7 +78,9 @@ impl From<&ReceiptEntry> for StoredResult {
 
 /// Why the stored result was not read.
 #[derive(Debug, thiserror::Error)]
-pub(super) enum ResultError {
+pub(crate) enum ResultError {
+    #[error(transparent)]
+    Home(#[from] HomeError),
     #[error(transparent)]
     Receipt(#[from] ReceiptError),
     #[error("the index cannot be read")]
@@ -72,10 +88,6 @@ pub(super) enum ResultError {
 }
 
 /// Reads the stored result of one message. It takes no lock, and reads no body and no claim.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "first user: the `status` command")
-)]
 pub(super) fn lookup(
     mailbox: &Mailbox,
     query: &ResultQuery,

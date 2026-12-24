@@ -222,7 +222,7 @@ struct Record<'text> {
 
 /// Why no index was made. The old index stays.
 #[derive(Debug, thiserror::Error)]
-pub(super) enum BuildError {
+pub(crate) enum BuildError {
     #[error("the staff record: {0}")]
     Record(Error),
     #[error("row {number} of the staff record: {error}")]

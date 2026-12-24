@@ -31,7 +31,6 @@ use super::http::HttpError;
 use super::http::HttpMessage;
 use super::peer::PeerError;
 use super::peer::Program;
-use super::stream;
 use crate::bounded::json_shape;
 use crate::budget::Budget;
 use crate::identity::Checksum;
@@ -39,6 +38,7 @@ use crate::identity::DeliveryId;
 use crate::identity::NativeId;
 use crate::process;
 use crate::process::ProcessError;
+use crate::stream;
 use crate::transport::Submission;
 
 /// The folder with the two sockets of one request.
@@ -332,7 +332,6 @@ mod tests {
     use super::SendFolder;
     use super::UDS_PREFIX;
     use super::http;
-    use super::stream;
     use crate::budget::Deadline;
     use crate::budget::tests;
     use crate::constants::PRIVATE_FOLDER_MODE;
@@ -340,6 +339,7 @@ mod tests {
     use crate::identity::NativeId;
     use crate::process;
     use crate::process::Pid;
+    use crate::stream;
     use crate::transport::Submission;
     use crate::transport::claude::constants::CONTENT_LENGTH;
     use crate::transport::claude::constants::MESSAGE_BYTES;

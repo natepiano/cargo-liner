@@ -15,6 +15,7 @@ use crate::address::AddressError;
 use crate::budget::Budget;
 use crate::cli;
 use crate::cli::arguments::Arguments;
+use crate::cli::recipient_options::RecipientError;
 use crate::config::Settings;
 use crate::constants::LONGEST_DEADLINE;
 use crate::constants::PROGRAM;
@@ -26,7 +27,7 @@ pub(crate) fn run(arguments: Arguments, settings: &Settings) -> ExitCode {
         Ok(options) => options,
         Err(
             error @ (OptionError::NotHandled(_)
-            | OptionError::Address(AddressError::NotDelivered(_))),
+            | OptionError::Recipient(RecipientError::Address(AddressError::NotDelivered(_)))),
         ) => return refuse(error),
         Err(error) => return arguments.usage_error(error),
     };

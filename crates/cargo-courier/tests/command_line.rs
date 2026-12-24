@@ -24,7 +24,14 @@ const COMMANDS: [&str; 13] = [
 
 #[test]
 fn a_command_that_is_not_built_is_refused() -> io::Result<()> {
-    let built = ["send", "staff-index", "hook-check", "listen"];
+    let built = [
+        "send",
+        "status",
+        "receive",
+        "staff-index",
+        "hook-check",
+        "listen",
+    ];
     for command in COMMANDS
         .into_iter()
         .filter(|command| !built.contains(command))

@@ -1,10 +1,13 @@
 //! The option names of `send`.
 
 use crate::cli::arguments::OptionForm;
+use crate::constants::FROM;
+use crate::constants::HERE;
+use crate::constants::MACHINE;
+use crate::constants::TO;
 
 // handled options
 pub(super) const FILE: &str = "--file";
-pub(super) const FROM: &str = "--from";
 /// Each option that `send` acts on.
 pub(super) const HANDLED_OPTIONS: &[(&str, OptionForm)] = &[
     (FILE, OptionForm::Value),
@@ -18,15 +21,12 @@ pub(super) const HANDLED_OPTIONS: &[(&str, OptionForm)] = &[
     (TO, OptionForm::Value),
     (URGENT, OptionForm::Flag),
 ];
-pub(super) const HERE: &str = "--here";
 pub(super) const HUMAN: &str = "--human";
-pub(super) const MACHINE: &str = "--machine";
 /// The `--file` value that names the standard input.
 pub(super) const STANDARD_INPUT: &str = "-";
 pub(super) const SUMMARY: &str = "--summary";
 pub(super) const TEXT: &str = "--text";
 pub(super) const TIMEOUT: &str = "--timeout";
-pub(super) const TO: &str = "--to";
 pub(super) const URGENT: &str = "--urgent";
 
 // refused options

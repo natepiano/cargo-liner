@@ -4,7 +4,8 @@ Send, store and confirm messages between agent sessions.
 One executable holds each command.
 
 No command delivers mail yet. `send` checks its options and its message, and then refuses.
-`staff-index`, `listen` and `hook-check` work. Each other command prints a `REFUSED` line and returns 2.
+`status`, `receive`, `staff-index`, `listen` and `hook-check` work.
+Each other command prints a `REFUSED` line and returns 2.
 
 ## Commands
 
@@ -46,6 +47,30 @@ An option name has no short form: `--tex` is not `--text`.
 With no `--text` and no `--file`, the message comes from the standard input.
 A message above `courier.message.body_bytes` is refused.
 Each other option of `send.py` is refused, and the refusal names the option.
+
+## `status`
+
+`status --id <ID> --to <address>` shows the result of a message that was sent before. It changes no file.
+`--from`, `--machine` and `--here` have the same meaning as for `send`. Give the same sender and recipient as for the message.
+
+| Result of the message | Header | `SEND_STATE` |
+| --- | --- | --- |
+| The recipient recorded it | `SENT` | `confirmed` |
+| The mailbox has it | `KEPT` | `saved` |
+| The delivery failed | `FAILED` | `failed` |
+| No proof exists | `PENDING` | `unknown` |
+
+`PENDING` includes a message that the mailbox does not know, a mailbox that is damaged and a machine that did not answer.
+
+## `receive`
+
+`receive` accepts one request from another machine through SSH.
+The request comes from the standard input: one line of JSON and then the text of the message. No command line holds the text.
+The command first prints the line `cargo-courier receive 1`. The sender sends nothing before it reads this line.
+Then the command stores the message or reads its result, and prints one line of JSON.
+The same request two times stores one message.
+Both machines need the same `courier.settings.version`, and their clocks can differ by `courier.clock.skew_seconds` at most.
+A login shell that prints text for a command without a terminal stops each request.
 
 ## Routing index
 
