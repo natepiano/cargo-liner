@@ -10,18 +10,6 @@ use super::run::LintRunFinishTime;
 use super::status;
 use super::status::LintStatus;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CachedLintAvailability<'a> {
-    SupersededByLiveOrPending,
-    Available(&'a CachedLintStatus),
-}
-
-/// The effect of a live status update on the historical cache.
-enum CachedLintUpdate {
-    PreserveHistorical,
-    ReplaceHistory(CachedLintStatus),
-}
-
 /// Per-project lint state: run history and current status.
 ///
 /// Private fields with methods maintain internal consistency.
@@ -106,6 +94,18 @@ impl LintRuns {
         self.status = LintStatus::NoLog;
         self.cached_status = CachedLintStatus::NoLog;
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CachedLintAvailability<'a> {
+    SupersededByLiveOrPending,
+    Available(&'a CachedLintStatus),
+}
+
+/// The effect of a live status update on the historical cache.
+enum CachedLintUpdate {
+    PreserveHistorical,
+    ReplaceHistory(CachedLintStatus),
 }
 
 const fn cached_lint_update(status: &LintStatus) -> CachedLintUpdate {
