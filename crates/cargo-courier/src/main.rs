@@ -7,7 +7,6 @@ mod cli;
 mod config;
 mod constants;
 mod identity;
-mod limited_read;
 mod mailbox;
 mod measure;
 mod message;

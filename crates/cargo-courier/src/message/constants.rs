@@ -1,4 +1,4 @@
-//! The words of a notice, the urgent prefixes and the limits of a message time.
+//! The words of a notice and the urgent prefixes.
 
 // notice
 pub(super) const DELIVERY_LABEL: &str = "Delivery ID:";
@@ -22,10 +22,6 @@ pub(super) const NATIVE_ID_LABEL: &str = "Sender native id:";
 pub(super) const REPLY_LABEL: &str = "Reply to:";
 pub(super) const SENDER_LABEL: &str = "Sender:";
 pub(super) const SENT_LABEL: &str = "Sent:";
-
-// timestamp
-/// The end of the year 9999, in microseconds after the start of 1970.
-pub(super) const LATEST_MICROSECONDS: i64 = 253_402_300_799_999_999;
 
 // urgency
 /// The prefixes that make a message to a director urgent, in upper or lower case.

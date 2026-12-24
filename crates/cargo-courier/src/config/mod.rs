@@ -63,9 +63,11 @@ use constants::ZONE_FILE;
 use rule::RelatedRule;
 use rule::Rule;
 use rule::SettingError;
+use setting_reader::LoadState;
 pub(crate) use setting_reader::SettingFault;
 use setting_reader::SettingReader;
 
+use crate::budget::RemainingBudget;
 use crate::constants::zone_folders;
 use crate::identity::MachineName;
 use crate::transport::RouteState;
@@ -78,15 +80,17 @@ pub(crate) struct Settings {
     alert_duty:            String,
     batch:                 Capacity,
     pub(crate) body_bytes: u64,
+    /// The bytes of the settings files and the zone file.
+    pub(crate) bytes_read: u64,
     clock_skew:            Duration,
     codex_daemon:          CodexDaemonSettings,
-    delivery:              DeliverySettings,
+    pub(crate) delivery:   DeliverySettings,
     helper:                HelperSettings,
     log:                   LogSettings,
-    machines:              MachineSettings,
+    pub(crate) machines:   MachineSettings,
     pub(crate) mailbox:    MailboxSettings,
     program:               String,
-    quiet:                 QuietSettings,
+    pub(crate) quiet:      QuietSettings,
     receipts:              ReceiptSettings,
     repair_interval:       Duration,
     repeats:               RepeatSettings,
@@ -114,17 +118,17 @@ struct CodexDaemonSettings {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct DeliverySettings {
+pub(crate) struct DeliverySettings {
     /// The bytes that one attempt can read.
-    read_bytes:     u64,
-    remote_timeout: Duration,
+    read_bytes:         u64,
+    remote_timeout:     Duration,
     /// The wait before each retry. The count is the retry limit.
-    retry_delays:   Vec<Duration>,
-    timeout:        Duration,
-    urgent_total:   Duration,
+    retry_delays:       Vec<Duration>,
+    pub(crate) timeout: Duration,
+    urgent_total:       Duration,
 }
 
-/// The size of the executable.
+/// The resident memory of a helper that stays active.
 #[derive(Debug, PartialEq, Eq)]
 struct HelperSettings {
     maximum_bytes: u64,
@@ -139,9 +143,11 @@ struct LogSettings {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct MachineSettings {
+pub(crate) struct MachineSettings {
     connect_timeout: Duration,
     known:           Vec<Machine>,
+    /// The alias of this machine.
+    pub(crate) this: Option<MachineName>,
     /// The alias of the machine that holds each timer.
     timer:           String,
 }
@@ -169,9 +175,9 @@ pub(crate) struct MailboxSettings {
 
 /// The minutes that routine mail waits after the last prompt.
 #[derive(Debug, PartialEq)]
-struct QuietSettings {
-    producer_minutes: f64,
-    session_minutes:  f64,
+pub(crate) struct QuietSettings {
+    pub(crate) producer_minutes: f64,
+    pub(crate) session_minutes:  f64,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -215,6 +221,17 @@ struct WakeSettings {
     retry_delays:    Vec<Duration>,
 }
 
+impl MachineSettings {
+    /// The alias of the machine with this alias or host name.
+    pub(crate) fn named(&self, name: &MachineName) -> Option<&MachineName> {
+        let host = setting_reader::host_key(&name.to_string());
+        self.known
+            .iter()
+            .find(|machine| machine.name == *name || machine.hosts.contains(&host))
+            .map(|machine| &machine.name)
+    }
+}
+
 impl Settings {
     /// Reads the settings files in `directory`. Each value that cannot be used takes its default
     /// and adds one fault.
@@ -227,30 +244,39 @@ impl Settings {
         )
     }
 
+    /// The limits of a new attempt that ends after `time`.
+    pub(crate) fn new_attempt(&self, time: Duration) -> RemainingBudget {
+        RemainingBudget::new(self.delivery.read_bytes, time)
+    }
+
     pub(crate) fn faults(&self) -> &[SettingFault] { &self.faults }
 
     fn load_on(directory: &Path, host: &str, zone_folders: &[PathBuf]) -> Self {
-        let mut faults = Vec::new();
+        let mut load = LoadState::new();
         let codex_daemon = CodexDaemonSettings::from(&mut SettingReader::open(
             directory,
             CODEX_DAEMON_FILE,
             host,
-            &mut faults,
+            &mut load,
         ));
         let repeats = RepeatSettings::from(&mut SettingReader::open(
             directory,
             REPEAT_FILE,
             host,
-            &mut faults,
+            &mut load,
         ));
         let (connect_timeout, known) = {
-            let mut reader = SettingReader::open(directory, MACHINES_FILE, host, &mut faults);
+            let mut reader = SettingReader::open(directory, MACHINES_FILE, host, &mut load);
             (reader.read(&PEER_CONNECT_TIMEOUT), reader.machines())
         };
-        let zone = SettingReader::open(directory, ZONE_FILE, host, &mut faults).zone(zone_folders);
-        let mut reader = SettingReader::open(directory, SEND_FILE, host, &mut faults);
+        let zone = SettingReader::open(directory, ZONE_FILE, host, &mut load).zone(zone_folders);
+        let mut reader = SettingReader::open(directory, SEND_FILE, host, &mut load);
         let machines = MachineSettings {
             connect_timeout,
+            this: known
+                .iter()
+                .find(|machine| machine.hosts.iter().any(|key| key == host))
+                .map(|machine| machine.name.clone()),
             timer: reader.timer_machine(&known),
             known,
         };
@@ -261,6 +287,7 @@ impl Settings {
                 bytes:    reader.read(&BATCH_BYTES),
             },
             body_bytes: reader.read(&BODY_BYTES),
+            bytes_read: 0,
             clock_skew: Duration::from_secs(reader.read(&CLOCK_SKEW_SECONDS)),
             codex_daemon,
             delivery: DeliverySettings::from(&mut reader),
@@ -304,13 +331,17 @@ impl Settings {
         // A reset can break a second rule. The defaults meet each rule, so the loop ends.
         while let Some(related_rule) = settings.broken_rule() {
             let key = settings.reset(related_rule);
-            faults.push(SettingFault::Setting {
+            load.faults.push(SettingFault::Setting {
                 file:   SEND_FILE,
                 key:    key.to_owned(),
                 reason: SettingError::Related(related_rule),
             });
         }
-        Self { faults, ..settings }
+        Self {
+            bytes_read: load.budget.reads.used(),
+            faults: load.faults,
+            ..settings
+        }
     }
 
     fn broken_rule(&self) -> Option<RelatedRule> {
@@ -442,7 +473,7 @@ mod tests {
     use std::fs;
     use std::time::Duration;
 
-    use chrono::DateTime;
+    use jiff::Timestamp;
     use tempfile::TempDir;
 
     use super::CODEX_DAEMON_FILE;
@@ -541,11 +572,13 @@ max_keys=256
         settings.faults().iter().map(ToString::to_string).collect()
     }
 
-    /// The settings without the faults, and without the known machines and the zone of a fixture.
+    /// The settings without the faults, the known machines, the zone and the size of a
+    /// fixture.
     fn values(mut settings: Settings) -> String {
         settings.faults.clear();
         settings.machines.known.clear();
         settings.zone = Zone::UTC;
+        settings.bytes_read = 0;
         format!("{settings:#?}")
     }
 
@@ -568,9 +601,14 @@ max_keys=256
             ]
         );
         assert_eq!(empty.machines.known, [] as [Machine; 0]);
+        assert_eq!(empty.bytes_read, 0);
 
         let full = load("");
         assert_eq!(fault_lines(&full), [""; 0]);
+        let zone_file = tests::zone_file(25_200, "+07", "<+07>-7");
+        let texts = ["\n", SEND, MACHINES, CODEX_DAEMON, REPEATS, "zone=Fixed"];
+        let bytes = texts.into_iter().map(str::len).sum::<usize>() + zone_file.len();
+        assert_eq!(full.bytes_read, bytes as u64);
         assert_eq!(values(empty), values(full));
     }
 
@@ -648,7 +686,7 @@ max_keys=256
 
     #[test]
     fn a_zone_that_cannot_be_used_gives_utc_and_one_fault() {
-        let minute = |settings: &Settings| settings.zone.minute(DateTime::UNIX_EPOCH);
+        let minute = |settings: &Settings| settings.zone.minute(Timestamp::UNIX_EPOCH);
         assert_eq!(minute(&load("")), "1970-01-01 07:00 +07");
         for (line, reason) in [
             ("zone=", "`` is not the name of a time zone"),
@@ -680,7 +718,7 @@ max_keys=256
         ] {
             fs::write(folder.path().join(file), text).unwrap();
         }
-        let settings = Settings::load(folder.path());
+        let settings = Settings::load_on(folder.path(), "builder", &[]);
         assert_eq!(
             fault_lines(&settings),
             [

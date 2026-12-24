@@ -24,7 +24,11 @@ const COMMANDS: [&str; 13] = [
 
 #[test]
 fn a_command_that_is_not_built_is_refused() -> io::Result<()> {
-    for command in COMMANDS.into_iter().filter(|command| *command != "send") {
+    let built = ["send", "staff-index"];
+    for command in COMMANDS
+        .into_iter()
+        .filter(|command| !built.contains(command))
+    {
         let words = match command {
             "prompt" => vec!["prompt record", "prompt hold", "prompt settle"],
             _ => vec![command],
@@ -71,6 +75,26 @@ fn a_usage_error_names_the_command() -> io::Result<()> {
         (
             &["prompt"],
             "cargo-courier prompt: the next word must be `record`, `hold` or `settle`",
+        ),
+        (
+            &["staff-index", "--out"],
+            "cargo-courier staff-index: the next word must be `build` or `lookup`",
+        ),
+        (
+            &["staff-index", "build", "a"],
+            "cargo-courier staff-index build: unexpected word `a`",
+        ),
+        (
+            &["staff-index", "lookup"],
+            "cargo-courier staff-index lookup: the address is missing",
+        ),
+        (
+            &["staff-index", "lookup", "a", "b"],
+            "cargo-courier staff-index lookup: unexpected word `b`",
+        ),
+        (
+            &["staff-index", "lookup", "staff:one"],
+            "cargo-courier staff-index lookup: `one` is not a staff ID",
         ),
         (
             &["prompt", "hold", "--id=1"],

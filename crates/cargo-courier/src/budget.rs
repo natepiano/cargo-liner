@@ -6,6 +6,7 @@ use std::time::Instant;
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::config::Settings;
 use crate::constants::LONGEST_DEADLINE;
 use crate::constants::SHUTDOWN_HEADROOM;
 
@@ -16,11 +17,17 @@ pub(crate) struct Budget {
     pub(crate) deadline: Deadline,
 }
 
-impl From<RemainingBudget> for Budget {
-    fn from(remaining: RemainingBudget) -> Self {
+impl Budget {
+    /// The budget of one attempt. Each process reads the settings files before its attempt, so
+    /// `Settings::bytes_read` counts in the allowance of `limits`.
+    pub(crate) fn for_attempt(settings: &Settings, limits: RemainingBudget) -> Self {
+        let limit = limits.read_bytes;
         Self {
-            reads:    ReadAllowance::new(remaining.read_bytes),
-            deadline: Deadline::after(Duration::from_millis(remaining.milliseconds)),
+            reads:    ReadAllowance {
+                limit,
+                remaining: limit.saturating_sub(settings.bytes_read),
+            },
+            deadline: Deadline::after(Duration::from_millis(limits.milliseconds)),
         }
     }
 }
@@ -60,10 +67,6 @@ impl ReadAllowance {
 
     pub(crate) const fn remaining(&self) -> u64 { self.remaining }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "first user: the attempt records")
-    )]
     pub(crate) const fn used(&self) -> u64 { self.limit - self.remaining }
 }
 
@@ -130,13 +133,21 @@ pub(crate) struct RemainingBudget {
     milliseconds: u64,
 }
 
-impl From<&Budget> for RemainingBudget {
-    fn from(budget: &Budget) -> Self {
-        let time = budget.deadline.remaining().unwrap_or(Duration::ZERO);
+impl RemainingBudget {
+    pub(crate) fn new(read_bytes: u64, time: Duration) -> Self {
         Self {
-            read_bytes:   budget.reads.remaining(),
+            read_bytes,
             milliseconds: u64::try_from(time.as_millis()).unwrap_or(u64::MAX),
         }
+    }
+}
+
+impl From<&Budget> for RemainingBudget {
+    fn from(budget: &Budget) -> Self {
+        Self::new(
+            budget.reads.remaining(),
+            budget.deadline.remaining().unwrap_or(Duration::ZERO),
+        )
     }
 }
 
@@ -145,8 +156,10 @@ impl From<&Budget> for RemainingBudget {
     clippy::unwrap_used,
     reason = "tests should panic on unexpected values"
 )]
-mod tests {
+pub(crate) mod tests {
     use std::time::Duration;
+
+    use tempfile::TempDir;
 
     use super::AllowanceError;
     use super::Budget;
@@ -154,6 +167,15 @@ mod tests {
     use super::DeadlineError;
     use super::ReadAllowance;
     use super::RemainingBudget;
+    use crate::config::Settings;
+
+    /// A budget that no test uses up.
+    pub(crate) fn ample() -> Budget {
+        Budget {
+            reads:    ReadAllowance::new(u64::MAX),
+            deadline: Deadline::after(Duration::from_secs(60)),
+        }
+    }
 
     #[test]
     fn a_reservation_returns_its_unused_bytes() {
@@ -188,13 +210,21 @@ mod tests {
     }
 
     #[test]
-    fn a_carried_budget_is_never_larger() {
-        let budget = Budget::from(RemainingBudget {
-            read_bytes:   7,
-            milliseconds: 5_000,
-        });
-        let carried = RemainingBudget::from(&budget);
+    fn an_attempt_debits_the_settings_bytes_and_never_grows() {
+        let folder = TempDir::new().unwrap();
+        let mut settings = Settings::load(folder.path());
+        settings.bytes_read = 3;
+        let first =
+            Budget::for_attempt(&settings, RemainingBudget::new(10, Duration::from_secs(5)));
+        assert_eq!((first.reads.remaining(), first.reads.used()), (7, 3));
+
+        let carried = RemainingBudget::from(&first);
         assert_eq!(carried.read_bytes, 7);
         assert!((1..=4_950).contains(&carried.milliseconds));
+        let next = Budget::for_attempt(&settings, carried);
+        assert_eq!(next.reads.remaining(), 4);
+
+        settings.bytes_read = 11;
+        assert_eq!(Budget::for_attempt(&settings, carried).reads.remaining(), 0);
     }
 }
