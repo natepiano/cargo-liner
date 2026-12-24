@@ -156,6 +156,8 @@ const CHECK_REJECTED_REQUEST_SUMMARY: &str =
 const CHECK_CONTENTION_SUMMARY: &str = "cargo-berth rejected this edit because another cargo-berth operation still holds the ledger lock.";
 /// The clause a hook-facing response states when the ledger could not be read at all.
 const LEDGER_UNREADABLE_CONDITION: &str = "cargo-berth could not read the reservation ledger";
+/// The summary while the session index does not hold the claims from before an update.
+const EARLIER_CLAIMS_NOT_READ_SUMMARY: &str = "cargo-berth made no decision, because it does not have the older claims of this repository yet.";
 /// The clause a hook-facing response states when the bounded lock wait ran out.
 const LEDGER_LOCK_DEADLINE_CONDITION: &str = "cargo-berth exhausted its ledger-lock deadline";
 /// The summary a drift response states when it could not settle which reservation to compare.
@@ -3748,7 +3750,7 @@ impl OutputEnvelope {
                 "cargo-berth could not check this commit's drift because the ledger was unreadable. {message} Run `cargo-berth drift --full` by hand; this commit remains in place."
             )),
             OutputStatus::Contention => PostCommitRendering::Warning(format!(
-                "cargo-berth could not check this commit's drift because the ledger lock deadline was exhausted. {message} Run `cargo-berth drift --full` by hand; this commit remains in place."
+                "cargo-berth could not check this commit's drift. {message} Run `cargo-berth drift --full` by hand; this commit remains in place."
             )),
             OutputStatus::Unimplemented
             | OutputStatus::BoardReady
@@ -3803,6 +3805,26 @@ impl OutputEnvelope {
                 &HookFacingCondition::Contention { diagnostic },
             ),
             payload:                   OutputPayload::from_facts(OutputFacts::NoFacts),
+        }
+    }
+
+    /// Report that the session index does not hold the claims from before an update yet.
+    ///
+    /// The hook of a Bash call states nothing, because the next call checks the files again.
+    pub(crate) fn earlier_claims_not_read(command_verb: CommandVerb) -> Self {
+        let output = Self::contention(command_verb, EARLIER_CLAIMS_NOT_READ_SUMMARY);
+        if matches!(
+            EngineAnswerOccasion::current(),
+            EngineAnswerOccasion::CompletedBashCall
+        ) {
+            return output;
+        }
+        Self {
+            presentation: engine_result_presentation(
+                EARLIER_CLAIMS_NOT_READ_SUMMARY,
+                "Run the same command again.",
+            ),
+            ..output
         }
     }
 
