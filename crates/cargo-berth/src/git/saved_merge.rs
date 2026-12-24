@@ -1,8 +1,9 @@
 //! The paths of finished branch merges, saved beside the ledger for the next call.
 //!
-//! Two commits and the settings of the merge decide the answer, so it stays correct after the
-//! call that made it. [`MergeSettings`] holds each setting that can change the answer. If one of
-//! them has no cheap and certain value, the answer comes from Git and is not saved.
+//! Two commits, the settings of the merge and the [`AnswerForm`] of this program decide the
+//! answer, so it stays correct after the call that made it. [`MergeSettings`] holds each input
+//! that can change the answer. If one of them has no cheap and certain value, the answer comes
+//! from Git and is not saved.
 
 use std::collections::BTreeSet;
 use std::collections::HashMap;
@@ -15,8 +16,10 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
+use std::sync::OnceLock;
 use std::sync::PoisonError;
 
 use gix::bstr::BString;
@@ -30,6 +33,7 @@ use sha2::Sha256;
 
 use super::constants::GIT_BINARY;
 use super::error::GitError;
+use super::reachability::BranchMergeSession;
 use super::reachability::UnmergedBranchPaths;
 use super::read;
 use super::read::RepositoryRead;
@@ -44,6 +48,9 @@ pub(crate) const SAVED_MERGES_FILE: &str = "merge-answers.json";
 const MAXIMUM_SAVED_MERGES: usize = 512;
 /// An average of 2 KiB for each answer, which is about 40 paths. A check reads the file one time.
 const MAXIMUM_SAVED_BYTES: usize = 1024 * 1024;
+/// The version of the way in which cargo-berth makes the paths from the output of the merge. Raise
+/// it when `BranchMergeSession::paths` can give other paths for the same output.
+const ANSWER_VERSION: u32 = 1;
 /// Attribute settings that no file or configuration shows.
 const ATTRIBUTE_ENVIRONMENT: [&str; 2] = ["GIT_ATTR_SOURCE", "GIT_ATTR_NOSYSTEM"];
 const ATTRIBUTES_FILE: &str = ".gitattributes";
@@ -68,9 +75,27 @@ impl SavedMerge {
     }
 }
 
-/// A digest of the Git program, the configuration and the attributes that one checkout merges with.
+/// A digest of the [`AnswerForm`], the Git program, the configuration and the attributes that one
+/// checkout merges with.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 struct MergeSettings([u8; 32]);
+
+/// How one version of cargo-berth asks for a merge and reads the answer.
+#[derive(Clone, Copy)]
+struct AnswerForm {
+    arguments: [&'static str; 6],
+    version:   u32,
+}
+
+impl AnswerForm {
+    const PRESENT: Self = Self {
+        arguments: BranchMergeSession::MESSAGES.arguments(),
+        version:   ANSWER_VERSION,
+    };
+}
+
+/// The settings of one checkout, read one time.
+type SettingsCell = Arc<OnceLock<Option<MergeSettings>>>;
 
 /// The saved merges that one operation reads, and the merges that it adds.
 ///
@@ -78,7 +103,8 @@ struct MergeSettings([u8; 32]);
 pub(super) struct SavedMerges {
     file:     PathBuf,
     state:    Mutex<OperationMerges>,
-    settings: Mutex<HashMap<PathBuf, Option<MergeSettings>>>,
+    /// Each checkout has its own cell, so a slow read of one does not stop another.
+    settings: Mutex<HashMap<PathBuf, SettingsCell>>,
 }
 
 /// What one operation knows about the saved merges.
@@ -127,7 +153,7 @@ impl SavedMerges {
         head: &GitObjectId,
         merge: impl FnOnce() -> Result<UnmergedBranchPaths, GitError>,
     ) -> Result<UnmergedBranchPaths, GitError> {
-        let Some(settings) = self.settings(checkout) else {
+        let Some(settings) = self.settings(checkout, MergeSettings::present) else {
             return merge();
         };
         let known = self.state().known_paths(&self.file, settings, trunk, head);
@@ -154,13 +180,20 @@ impl SavedMerges {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn settings(&self, checkout: &Path) -> Option<MergeSettings> {
-        *self
+    /// The lock of the map ends before the read starts.
+    fn settings(
+        &self,
+        checkout: &Path,
+        read: impl FnOnce(&Path) -> Option<MergeSettings>,
+    ) -> Option<MergeSettings> {
+        let cell = self
             .settings
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .entry(checkout.to_owned())
-            .or_insert_with(|| MergeSettings::read(checkout))
+            .or_default()
+            .clone();
+        *cell.get_or_init(|| read(checkout))
     }
 }
 
@@ -177,7 +210,7 @@ impl Drop for SavedMerges {
             .filter(|(checkout, merge)| {
                 *settings
                     .entry(checkout.clone())
-                    .or_insert_with(|| MergeSettings::read(checkout))
+                    .or_insert_with(|| MergeSettings::present(checkout))
                     == Some(merge.settings)
             })
             .map(|(_, merge)| merge)
@@ -229,8 +262,10 @@ fn save(file: &Path, added: Vec<SavedMerge>, used_trunks: &HashSet<GitObjectId>)
 }
 
 impl MergeSettings {
+    fn present(checkout: &Path) -> Option<Self> { Self::read(checkout, AnswerForm::PRESENT) }
+
     /// `None` means that a setting has no cheap and certain value.
-    fn read(checkout: &Path) -> Option<Self> {
+    fn read(checkout: &Path, form: AnswerForm) -> Option<Self> {
         if ATTRIBUTE_ENVIRONMENT
             .iter()
             .any(|name| env::var_os(name).is_some())
@@ -245,6 +280,7 @@ impl MergeSettings {
             return None;
         }
         let mut inputs = SettingInputs::default();
+        inputs.answer_form(form);
         let program = inputs.git_program()?;
         inputs.configuration(repository.config_snapshot().plumbing())?;
         for directory in installation_directories(&program) {
@@ -290,6 +326,11 @@ struct SettingInputs(Vec<(PathBuf, BString)>);
 impl SettingInputs {
     fn add(&mut self, name: impl Into<PathBuf>, content: impl Into<Vec<u8>>) {
         self.0.push((name.into(), content.into().into()));
+    }
+
+    fn answer_form(&mut self, form: AnswerForm) {
+        self.add("answer version", form.version.to_string());
+        self.add("arguments", form.arguments.join(" "));
     }
 
     /// Find the Git program that a command starts, and use its file identity as the version.
@@ -381,18 +422,23 @@ mod tests {
     use std::fs;
     use std::path::Path;
     use std::path::PathBuf;
+    use std::sync::mpsc;
+    use std::time::Duration;
 
+    use super::AnswerForm;
     use super::MAXIMUM_SAVED_BYTES;
     use super::MAXIMUM_SAVED_MERGES;
     use super::MergeSettings;
     use super::SAVED_MERGES_FILE;
     use super::SavedMerge;
+    use super::SavedMerges;
     use super::read_saved;
     use super::save;
     use crate::git::RepositorySnapshot;
     use crate::git::fixture::FixtureResult;
     use crate::git::fixture::PatchEquivalenceFixture;
     use crate::git::fixture::UNAVAILABLE_OBJECT_ID;
+    use crate::git::reachability::MergeTreeMessages;
     use crate::ids::GitObjectId;
     use crate::ids::ReservationScopePath;
 
@@ -513,6 +559,56 @@ mod tests {
             branches.branch_starts()?,
             0,
             "a branch record is no setting"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_changed_call_or_reading_changes_the_settings() -> FixtureResult {
+        let branches = Branches::new()?;
+        let root = branches.repository.root();
+        let present = MergeSettings::present(root);
+        assert!(present.is_some());
+        for changed in [
+            AnswerForm {
+                arguments: MergeTreeMessages::Include.arguments(),
+                ..AnswerForm::PRESENT
+            },
+            AnswerForm {
+                version: AnswerForm::PRESENT.version + 1,
+                ..AnswerForm::PRESENT
+            },
+        ] {
+            let settings = MergeSettings::read(root, changed);
+            assert!(settings.is_some());
+            assert_ne!(settings, present);
+        }
+        assert_eq!(MergeSettings::read(root, AnswerForm::PRESENT), present);
+        Ok(())
+    }
+
+    #[test]
+    fn a_slow_read_of_one_checkout_does_not_stop_another() -> FixtureResult {
+        let slow = MergeSettings([1; 32]);
+        let other = MergeSettings([2; 32]);
+        let directory = tempfile::tempdir()?;
+        let saved = &SavedMerges::new(directory.path());
+        let (completed, completions) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let read = saved.settings(Path::new("/slow"), |_| {
+                scope.spawn(move || {
+                    completed.send(saved.settings(Path::new("/other"), |_| Some(other)))
+                });
+                let answer = completions.recv_timeout(Duration::from_secs(5));
+                assert_eq!(answer, Ok(Some(other)), "the other read waited");
+                Some(slow)
+            });
+            assert_eq!(read, Some(slow));
+        });
+        assert_eq!(
+            saved.settings(Path::new("/slow"), |_| None),
+            Some(slow),
+            "one read for each checkout"
         );
         Ok(())
     }

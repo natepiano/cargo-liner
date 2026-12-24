@@ -943,6 +943,9 @@ pub(super) enum BranchMergeSession {
 }
 
 impl BranchMergeSession {
+    /// The messages that a merge for paths asks for.
+    pub(super) const MESSAGES: MergeTreeMessages = MergeTreeMessages::Omit;
+
     pub(super) fn paths(
         &mut self,
         root: &Path,
@@ -982,7 +985,7 @@ impl BranchMergeSession {
         };
         let (result, starts) = match self {
             Self::NotStarted => {
-                let mut process = Box::new(MergeTreeProcess::open(root, MergeTreeMessages::Omit)?);
+                let mut process = Box::new(MergeTreeProcess::open(root, Self::MESSAGES)?);
                 let result = merge(&mut process);
                 *self = Self::Running(process);
                 (result, 1)
@@ -1003,6 +1006,24 @@ impl BranchMergeSession {
 pub(super) enum MergeTreeMessages {
     Omit,
     Include,
+}
+
+impl MergeTreeMessages {
+    /// The arguments of the merge call. A saved answer names them, so a changed argument starts
+    /// a new merge.
+    pub(super) const fn arguments(self) -> [&'static str; 6] {
+        [
+            GIT_MERGE_TREE_COMMAND,
+            GIT_WRITE_TREE_ARG,
+            GIT_NAME_ONLY_ARG,
+            match self {
+                Self::Omit => GIT_NO_MESSAGES_ARG,
+                Self::Include => "--messages",
+            },
+            GIT_NUL_TERMINATED_ARG,
+            GIT_STDIN_ARG,
+        ]
+    }
 }
 
 /// The result status that `merge-tree --stdin` reports for one pair.
@@ -1045,21 +1066,10 @@ impl MergeTreeProcess {
     pub(super) fn source(&self) -> &str { self.child.command() }
 
     pub(super) fn open(root: &Path, messages: MergeTreeMessages) -> Result<Self, GitError> {
-        let message_flag = match messages {
-            MergeTreeMessages::Omit => GIT_NO_MESSAGES_ARG,
-            MergeTreeMessages::Include => "--messages",
-        };
         let child = command::spawn_with_piped_output(
             command::git_command(root)
                 .map_err(GitError::Io)?
-                .args([
-                    GIT_MERGE_TREE_COMMAND,
-                    GIT_WRITE_TREE_ARG,
-                    GIT_NAME_ONLY_ARG,
-                    message_flag,
-                    GIT_NUL_TERMINATED_ARG,
-                    GIT_STDIN_ARG,
-                ])
+                .args(messages.arguments())
                 .stdin(Stdio::piped()),
         )
         .map_err(GitError::Io)?;

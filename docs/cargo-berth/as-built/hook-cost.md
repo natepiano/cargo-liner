@@ -45,13 +45,16 @@ Otherwise, it starts `git merge-tree` or uses an existing merge process for that
 `RepositorySnapshot::unmerged_branch_paths` reads it, so the recorded surface of a holder and the comparison of two worktrees both use it.
 The file has only the committed part. Each caller adds the changed files of the worktree after it, as before.
 
-The key of an answer is the two commits, in order, and `MergeSettings`, a digest of these inputs of the checkout:
+The key of an answer is the two commits, in order, and `MergeSettings`, a digest of these inputs:
 
+- the arguments of the merge call (`MergeTreeMessages::arguments`, which the call also uses) and `ANSWER_VERSION`, so a later version of cargo-berth that asks or reads differently does not use an old answer;
 - the resolved path, size, inode and modification time of the Git program, in place of the Git version, because a version query starts a process;
 - each configuration section except `branch`, `remote`, `gc` and `maintenance`, so an unknown setting also counts;
 - the attribute files of the installation, the user, `info/attributes` and each folder of the index, and the index entries of `.gitattributes`.
 
 A folder attribute file has its name relative to the checkout, so two checkouts with equal settings share an answer, also in one call.
+Raise `ANSWER_VERSION` when cargo-berth can make other paths from the same merge output.
+A command reads the settings one time for each checkout. Each checkout has its own cell, so a slow read does not stop the threads that read other checkouts.
 
 The merge has no merge base argument, so the key has none. The two commits decide the merge base.
 
