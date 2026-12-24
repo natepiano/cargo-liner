@@ -8,6 +8,7 @@ use crate::bounded::json_shape::ShapeLimits;
 pub(super) const INDEX_FILE: &str = "index.json";
 pub(super) const LOCK_FILE: &str = ".lock";
 pub(super) const RECORD_SUFFIX: &str = ".json";
+pub(super) const REPEAT_FILE: &str = "repeat.json";
 pub(super) const SCHEDULE_FILE: &str = "schedule.json";
 pub(super) const TEMPORARY_SUFFIX: &str = ".tmp";
 
@@ -43,7 +44,13 @@ pub(super) const MESSAGE_LIMITS: ShapeLimits = ShapeLimits {
     depth:  4,
     values: 32,
 };
-/// The schedule, and the index without its entries.
+/// The largest share of one entry in a receipt page.
+pub(super) const RECEIPT_ENTRY_BYTES: usize = 512;
+pub(super) const RECEIPT_ENTRY_VALUES: usize = 11;
+/// The largest share of one entry in the repeat record.
+pub(super) const REPEAT_ENTRY_BYTES: usize = 256;
+pub(super) const REPEAT_ENTRY_VALUES: usize = 5;
+/// The schedule, and a file with a list of entries without those entries.
 pub(super) const SCHEDULE_LIMITS: ShapeLimits = ShapeLimits {
     bytes:  262_144,
     depth:  8,

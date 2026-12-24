@@ -8,9 +8,11 @@ mod notice;
     reason = "tests should panic on unexpected values"
 )]
 mod notice_tests;
+mod sender_key;
 mod timestamp;
 mod urgency;
 
+pub(crate) use sender_key::SenderKey;
 use serde::Deserialize;
 use serde::Serialize;
 pub(crate) use timestamp::Timestamp;
@@ -18,6 +20,7 @@ pub(crate) use urgency::UrgentFlag;
 
 use crate::identity::Family;
 use crate::identity::MachineName;
+use crate::identity::MailboxId;
 use crate::identity::MessageId;
 use crate::identity::NativeId;
 use crate::identity::Priority;
@@ -27,17 +30,31 @@ use crate::identity::StaffId;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct StoredMessage {
-    pub(crate) id:   MessageId,
-    from:            Sender,
-    sender_family:   Family,
+    pub(crate) id:       MessageId,
+    from:                Sender,
+    sender_family:       Family,
     /// The recipient address as the sender wrote it.
-    to:              String,
-    address_type:    AddressType,
-    recipient:       BoundRecipient,
-    reply_route:     ReplyRoute,
-    sent_at:         Timestamp,
-    priority:        Priority,
-    pub(crate) body: String,
+    to:                  String,
+    address_type:        AddressType,
+    recipient:           BoundRecipient,
+    reply_route:         ReplyRoute,
+    pub(crate) sent_at:  Timestamp,
+    pub(crate) priority: Priority,
+    pub(crate) body:     String,
+}
+
+impl StoredMessage {
+    /// The mailbox of the recipient.
+    pub(crate) fn mailbox(&self) -> MailboxId {
+        match &self.recipient {
+            BoundRecipient::Staff { staff_id: id } | BoundRecipient::Role { holder: id, .. } => {
+                MailboxId::Staff(id.clone())
+            },
+            BoundRecipient::Conversation { native_id } => {
+                MailboxId::Conversation(native_id.clone())
+            },
+        }
+    }
 }
 
 /// The original sender. A program that delivers the message is never the sender.
@@ -162,6 +179,7 @@ mod tests {
     use super::ReplyRoute;
     use super::Sender;
     use super::SenderIdentity;
+    use super::SenderKey;
     use super::StoredMessage;
     use super::Timestamp;
     use super::UnavailableReason;
@@ -214,6 +232,42 @@ mod tests {
             "priority": "routine",
             "body": "First line.\nSecond \"line\".",
         })
+    }
+
+    #[test]
+    fn a_message_names_the_mailbox_and_the_key_of_its_sender() {
+        let staff = SenderIdentity::Staff {
+            staff_id:  StaffId::try_from("sffffffffff0").unwrap(),
+            native_id: NativeId::try_from("codex:a-1").unwrap(),
+        };
+        let session = SenderIdentity::Session {
+            native_id: NativeId::try_from("session:b").unwrap(),
+        };
+        let unavailable = SenderIdentity::Unavailable {
+            reason: UnavailableReason::NoSession,
+        };
+        for (identity, key) in [
+            (staff.clone(), "staff:sffffffffff0"),
+            (session, "session:b"),
+            (
+                unavailable,
+                "name:sha256:df6b07176a9b17cc4c9afc257bd404732e7d09b76436c7890f7b7be14e579794",
+            ),
+        ] {
+            let message = stored(MessageId::new(), identity);
+            assert_eq!(SenderKey::from(&message).to_string(), key);
+        }
+
+        let mut message = stored(MessageId::new(), staff);
+        assert_eq!(message.mailbox().to_string(), "staff-s0a1b2c3d4e5");
+        message.recipient = BoundRecipient::Staff {
+            staff_id: StaffId::try_from("sffffffffff0").unwrap(),
+        };
+        assert_eq!(message.mailbox().to_string(), "staff-sffffffffff0");
+        message.recipient = BoundRecipient::Conversation {
+            native_id: NativeId::try_from("codex:a-1").unwrap(),
+        };
+        assert_eq!(message.mailbox().to_string(), "codex-a-1");
     }
 
     #[test]

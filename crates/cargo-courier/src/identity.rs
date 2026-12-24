@@ -4,6 +4,8 @@ use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
 
+use sha2::Digest;
+use sha2::Sha256;
 use uuid::Uuid;
 use uuid::Version;
 
@@ -301,9 +303,10 @@ impl Display for MachineName {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Checksum(String);
 
-impl From<[u8; 32]> for Checksum {
-    fn from(digest: [u8; 32]) -> Self {
-        let digits = digest
+impl Checksum {
+    /// The checksum of `text`.
+    pub(crate) fn of(text: impl AsRef<[u8]>) -> Self {
+        let digits = Sha256::digest(text)
             .into_iter()
             .flat_map(|byte| [byte >> 4, byte & 0xf])
             .filter_map(|digit| char::from_digit(u32::from(digit), 16));

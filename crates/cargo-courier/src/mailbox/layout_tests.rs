@@ -17,7 +17,6 @@ use serde_json::Value;
 use serde_json::json;
 use tempfile::TempDir;
 
-use super::Mailbox;
 use super::MailboxError;
 use super::capacity;
 use super::capacity::Admission;
@@ -28,6 +27,11 @@ use super::constants::SCHEDULE_FILE;
 use super::constants::TEMPORARY_FOLDER;
 use super::durable;
 use super::durable::DurableError;
+use super::fixture;
+use super::fixture::Fixture;
+use super::fixture::WAIT;
+use super::fixture::message;
+use super::fixture::stored;
 use super::index::EntryState;
 use super::index::Index;
 use super::index::IndexEntry;
@@ -35,96 +39,19 @@ use super::lock::LockError;
 use super::lock::MailboxLock;
 use super::pending;
 use super::pending::PendingError;
+use super::receipts;
 use super::schedule::Reservation;
 use super::schedule::Schedule;
 use super::schedule::ScheduleError;
 use super::schedule::Writer;
-use crate::budget::Budget;
-use crate::budget::Deadline;
-use crate::budget::ReadAllowance;
-use crate::config::Settings;
 use crate::identity::DeliveryId;
-use crate::identity::MailboxId;
 use crate::identity::MessageId;
 use crate::identity::Priority;
-use crate::message::StoredMessage;
-use crate::message::Timestamp;
 use crate::process;
 use crate::process::Pid;
 
 const HELD_FILE: &str = "held";
 const LOCK_FOLDER: &str = "COURIER_TEST_LOCK_FOLDER";
-const WAIT: Duration = Duration::from_secs(10);
-
-/// A mailbox in its own state folder.
-struct Fixture {
-    root:     TempDir,
-    settings: Settings,
-    budget:   Budget,
-}
-
-impl Fixture {
-    fn new() -> Self {
-        let root = TempDir::new().unwrap();
-        // A folder with no settings file gives the approved defaults.
-        let settings = Settings::load(root.path());
-        Self {
-            root,
-            settings,
-            budget: budget(),
-        }
-    }
-
-    fn open(&mut self) -> Result<Mailbox, MailboxError> {
-        let id = MailboxId::try_from("staff-s0a1b2c3d4e5").unwrap();
-        Mailbox::open_in(self.root.path(), &id, &self.settings, &mut self.budget)
-    }
-}
-
-fn budget() -> Budget {
-    Budget {
-        reads:    ReadAllowance::new(64 * 1_024 * 1_024),
-        deadline: Deadline::after(WAIT),
-    }
-}
-
-fn time(text: &str) -> Timestamp { Timestamp::try_from(text).unwrap() }
-
-fn message(body: &str) -> StoredMessage {
-    serde_json::from_value(json!({
-        "id": MessageId::new(),
-        "from": { "name": "builder", "identity": { "kind": "session", "native_id": "session:a" } },
-        "sender_family": "claude",
-        "to": "director",
-        "address_type": "name",
-        "recipient": { "kind": "staff", "staff_id": "s0a1b2c3d4e5" },
-        "reply_route": { "address": "session:a", "machine": "laptop" },
-        "sent_at": "2026-02-28T10:00:00Z",
-        "priority": "routine",
-        "body": body,
-    }))
-    .unwrap()
-}
-
-/// Publishes `message` and gives its index entry.
-fn publish(lock: &MailboxLock, message: &StoredMessage, priority: Priority) -> IndexEntry {
-    let temporary = pending::write_temporary(lock.folder(), message).unwrap();
-    let bytes = temporary.bytes;
-    temporary.publish(lock).unwrap();
-    IndexEntry {
-        id: message.id,
-        priority,
-        bytes,
-        checksum: pending::checksum(message),
-        sent_at: time("2026-02-28T10:00:00Z"),
-        sender: "builder".to_owned(),
-        state: EntryState::Pending,
-    }
-}
-
-fn stored(folder: &Path, file: &str) -> Value {
-    serde_json::from_slice(&fs::read(folder.join(file)).unwrap()).unwrap()
-}
 
 #[test]
 fn two_threads_never_hold_the_lock_together() {
@@ -234,14 +161,14 @@ fn a_new_mailbox_has_the_first_layout() {
 #[test]
 fn a_stale_commit_keeps_the_stored_deadline() {
     let mut fixture = Fixture::new();
-    let budget = &mut budget();
+    let budget = &mut fixture::budget();
     let mailbox = fixture.open().unwrap();
     let lock = mailbox.lock(budget).unwrap();
     let (first, _) = mailbox.read(&lock, budget).unwrap();
     let read_version = first.version;
     let mut second = first.clone();
 
-    let start = time("2026-02-28T10:00:00Z");
+    let start = fixture::time("2026-02-28T10:00:00Z");
     let early = start.plus(Duration::from_secs(7));
     let mut first = first;
     first.deadlines.delivery = Some(early);
@@ -267,14 +194,14 @@ fn a_stale_commit_keeps_the_stored_deadline() {
 #[test]
 fn the_index_and_the_schedule_change_together() {
     let mut fixture = Fixture::new();
-    let budget = &mut budget();
+    let budget = &mut fixture::budget();
     let mailbox = fixture.open().unwrap();
     let lock = mailbox.lock(budget).unwrap();
     let (mut schedule, mut index) = mailbox.read(&lock, budget).unwrap();
     for body in ["first", "second"] {
         index
             .entries
-            .push(publish(&lock, &message(body), Priority::Routine));
+            .push(fixture::publish(&lock, &message(body), Priority::Routine));
         let version = schedule.version;
         (schedule, index) = schedule
             .commit_with_index(index, &lock, version, budget)
@@ -336,7 +263,7 @@ fn an_index_with_mail_and_no_schedule_is_kept() {
     let lock = mailbox.lock(&fixture.budget).unwrap();
     let index = Index {
         version: 4,
-        entries: vec![publish(&lock, &message("body"), Priority::Routine)],
+        entries: vec![fixture::publish(&lock, &message("body"), Priority::Routine)],
     };
     let bytes = serde_json::to_vec(&index).unwrap();
     durable::replace(&lock, &mailbox.folder.join(INDEX_FILE), &bytes).unwrap();
@@ -357,7 +284,7 @@ fn an_entry_has_a_fixed_form() {
         fs::create_dir(folder.path().join(name)).unwrap();
     }
     let lock = MailboxLock::acquire(folder.path(), WAIT).unwrap();
-    let pending = publish(&lock, &message, Priority::Routine);
+    let pending = fixture::publish(&lock, &message, Priority::Routine);
     let claimed = IndexEntry {
         state: EntryState::Claimed(delivery),
         ..pending.clone()
@@ -372,7 +299,7 @@ fn an_entry_has_a_fixed_form() {
             "bytes": entry.bytes,
             "checksum": "sha256:230d8358dc8e8890b4c58deeb62912ee2f20357ae92a5cc861b98e68fe31acb5",
             "sent_at": "2026-02-28T10:00:00.000000Z",
-            "sender": "builder",
+            "sender": "session:a",
             "state": state,
             "delivery": delivery,
         });
@@ -398,7 +325,7 @@ fn a_published_message_is_never_replaced() {
     let mailbox = fixture.open().unwrap();
     let lock = mailbox.lock(&fixture.budget).unwrap();
     let message = message("First line.\nSecond \"line\".");
-    let entry = publish(&lock, &message, Priority::Routine);
+    let entry = fixture::publish(&lock, &message, Priority::Routine);
     let again = pending::write_temporary(&mailbox.folder, &message).unwrap();
     assert!(matches!(
         again.publish(&lock),
@@ -476,13 +403,13 @@ fn each_priority_has_its_own_room() {
 #[test]
 fn a_recount_in_groups_gives_the_stored_counts() {
     let mut fixture = Fixture::new();
-    let budget = &mut budget();
+    let budget = &mut fixture::budget();
     let mailbox = fixture.open().unwrap();
     let lock = mailbox.lock(budget).unwrap();
     let (mut schedule, mut index) = mailbox.read(&lock, budget).unwrap();
     // One published file gives the form. The copies need no flush of the disk.
     let first = message("body");
-    let entry = publish(&lock, &first, Priority::Routine);
+    let entry = fixture::publish(&lock, &first, Priority::Routine);
     let pending = mailbox.folder.join(PENDING_FOLDER);
     let source = pending.join(format!("{}.json", first.id));
     index.entries.push(entry.clone());
@@ -511,8 +438,8 @@ fn a_recount_in_groups_gives_the_stored_counts() {
         id:           MessageId::new(),
         priority:     Priority::Urgent,
         bytes:        500,
-        receipt_page: 0,
-        expires:      time("2026-02-28T10:15:00Z"),
+        receipt_page: receipts::page_of(MessageId::new(), &fixture.settings),
+        expires:      fixture::time("2026-02-28T10:15:00Z"),
         writer:       Writer {
             pid,
             start: process::process_start(pid, budget).unwrap(),
@@ -560,22 +487,22 @@ fn a_recount_in_groups_gives_the_stored_counts() {
 fn a_prompt_moves_the_delivery_only_later() {
     let mut schedule = Schedule::first(1);
     let quiet = Duration::from_mins(15);
-    let prompt = time("2026-02-28T10:12:00Z");
+    let prompt = fixture::time("2026-02-28T10:12:00Z");
     schedule.record_prompt(prompt);
     assert_eq!(schedule.delivery_due(quiet), None);
 
-    schedule.batch_start = Some(time("2026-02-28T10:00:00Z"));
+    schedule.batch_start = Some(fixture::time("2026-02-28T10:00:00Z"));
     assert_eq!(
         schedule.delivery_due(quiet),
-        Some(time("2026-02-28T10:27:00Z"))
+        Some(fixture::time("2026-02-28T10:27:00Z"))
     );
-    schedule.record_prompt(time("2026-02-28T10:05:00Z"));
+    schedule.record_prompt(fixture::time("2026-02-28T10:05:00Z"));
     assert_eq!(schedule.last_user_prompt, Some(prompt));
 
     // A prompt before the batch has no effect.
-    schedule.batch_start = Some(time("2026-02-28T10:20:00Z"));
+    schedule.batch_start = Some(fixture::time("2026-02-28T10:20:00Z"));
     assert_eq!(
         schedule.delivery_due(quiet),
-        Some(time("2026-02-28T10:35:00Z"))
+        Some(fixture::time("2026-02-28T10:35:00Z"))
     );
 }

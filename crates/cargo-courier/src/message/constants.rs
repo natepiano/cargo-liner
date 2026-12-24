@@ -27,6 +27,10 @@ pub(super) const SENT_LABEL: &str = "Sent:";
 /// The end of the year 9999, in microseconds after the start of 1970.
 pub(super) const LATEST_MICROSECONDS: i64 = 253_402_300_799_999_999;
 
+// sender
+pub(super) const NAME_KEY_PREFIX: &str = "name:";
+pub(super) const STAFF_KEY_PREFIX: &str = "staff:";
+
 // urgency
 /// The prefixes that make a message to a director urgent, in upper or lower case.
 pub(super) const DIRECTOR_URGENT_PREFIXES: [&str; 4] =
