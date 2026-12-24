@@ -15,6 +15,7 @@ use super::durable;
 use super::durable::DurableError;
 use super::index::Index;
 use super::lock::MailboxLock;
+use super::receipts::PageNumber;
 use super::record;
 use super::record::RecordError;
 use crate::bounded::json_shape;
@@ -97,7 +98,7 @@ pub(super) struct Reservation {
     pub(super) id:           MessageId,
     pub(super) priority:     Priority,
     pub(super) bytes:        u64,
-    pub(super) receipt_page: u64,
+    pub(super) receipt_page: PageNumber,
     pub(super) expires:      Timestamp,
     pub(super) writer:       Writer,
 }

@@ -5,8 +5,6 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use serde_json::Error;
-use sha2::Digest;
-use sha2::Sha256;
 
 use super::constants::MESSAGE_LIMITS;
 use super::constants::PENDING_FOLDER;
@@ -96,9 +94,7 @@ pub(super) fn read(
 }
 
 /// The checksum of the body.
-pub(super) fn checksum(message: &StoredMessage) -> Checksum {
-    Checksum::from(<[u8; 32]>::from(Sha256::digest(&message.body)))
-}
+pub(super) fn checksum(message: &StoredMessage) -> Checksum { Checksum::of(&message.body) }
 
 fn path(folder: &Path, id: MessageId) -> PathBuf {
     folder

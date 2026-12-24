@@ -8,15 +8,14 @@ use serde::Serialize;
 use super::constants::INDEX_ENTRY_BYTES;
 use super::constants::INDEX_ENTRY_VALUES;
 use super::constants::INDEX_FILE;
-use super::constants::SCHEDULE_LIMITS;
 use super::record;
 use super::record::RecordError;
-use crate::bounded::json_shape::ShapeLimits;
 use crate::budget::Budget;
 use crate::identity::Checksum;
 use crate::identity::DeliveryId;
 use crate::identity::MessageId;
 use crate::identity::Priority;
+use crate::message::SenderKey;
 use crate::message::Timestamp;
 
 /// The pending mail in arrival order.
@@ -37,8 +36,7 @@ pub(super) struct IndexEntry {
     /// The checksum of the body.
     pub(super) checksum: Checksum,
     pub(super) sent_at:  Timestamp,
-    /// The name of the original sender.
-    pub(super) sender:   String,
+    pub(super) sender:   SenderKey,
     pub(super) state:    EntryState,
 }
 
@@ -58,7 +56,7 @@ struct EntryRecord {
     bytes:    u64,
     checksum: Checksum,
     sent_at:  Timestamp,
-    sender:   String,
+    sender:   SenderKey,
     state:    StateRecord,
     delivery: Option<DeliveryId>,
 }
@@ -130,19 +128,10 @@ impl Index {
         entries: usize,
         budget: &mut Budget,
     ) -> Result<Self, RecordError> {
-        let limits = ShapeLimits {
-            bytes: entries
-                .saturating_mul(INDEX_ENTRY_BYTES)
-                .saturating_add(SCHEDULE_LIMITS.bytes),
-            values: entries
-                .saturating_mul(INDEX_ENTRY_VALUES)
-                .saturating_add(SCHEDULE_LIMITS.values),
-            ..SCHEDULE_LIMITS
-        };
+        let limits = record::list_limits(entries, INDEX_ENTRY_BYTES, INDEX_ENTRY_VALUES);
         record::read(&folder.join(INDEX_FILE), limits, budget)
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "first user: the receipts"))]
     pub(super) fn find(&self, id: MessageId) -> Option<&IndexEntry> {
         self.entries.iter().find(|entry| entry.id == id)
     }
