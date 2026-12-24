@@ -210,6 +210,9 @@ fn claimed_marker_failure_renders_its_diagnostic_and_restore_action() -> TestRes
     let seed_id = required_string(&seed_envelope, "/payload/data/reservation_id")?;
     let released = run_berth(&worktree_root, &["release", seed_id, "--json"])?;
     assert_reservation_open(&released);
+    // Settle the seed here, so that the claim below reports only its own marker.
+    let settled = run_berth(&worktree_root, &["board", "--json"])?;
+    require_success(&settled, "marker fixture seed settlement")?;
 
     let git_directory = linked_worktree_git_directory(&worktree_root)?;
     let original_permissions = fs::metadata(&git_directory)?.permissions();

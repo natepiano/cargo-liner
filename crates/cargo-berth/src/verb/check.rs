@@ -328,6 +328,7 @@ fn reconcile_and_retry(
             retried_decision.requester,
             ledger,
         )
+        .with_unconfirmed_merges(&reconciliation_report)
         .with_alerts(reconciliation_report.alerts)
         .with_retention_maintenance(&reconciliation_report.retention_maintenance)
         .with_automatic_releases(&reconciliation_report.settlements)
@@ -344,6 +345,7 @@ fn reconcile_and_retry(
             retried_decision.conflicts,
             retried_decision.approver,
         )
+        .with_unconfirmed_merges(&reconciliation_report)
         .with_alerts(reconciliation_report.alerts)
         .with_retention_maintenance(&reconciliation_report.retention_maintenance)
         .with_automatic_releases(&reconciliation_report.settlements)
@@ -1195,6 +1197,9 @@ mod cost_tests {
                 fixture.set_reservation_limit_to_one()?;
                 fixture.checkpoint_holder()?;
                 run_git(&fixture.foreign, &["switch", "--quiet", "--detach", "main"])?;
+                // The claim branch would keep its paths protected, and this test needs no
+                // protected path.
+                run_git(fixture.root(), &["branch", "--quiet", "-D", "holder"])?;
                 assert_eq!(
                     board_settlements(fixture.root())?,
                     Vec::<ReservationId>::new()

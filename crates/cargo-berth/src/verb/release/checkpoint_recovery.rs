@@ -218,6 +218,7 @@ pub(super) fn checkpoint_recovery(
     ) && let CheckpointRefusal::Ownership {
         unowned_paths,
         foreign_work,
+        ..
     } = refusal
         && foreign_work.is_empty()
         && let Some(older) = OlderClaimWork::read(context, reservation, unowned_paths)
@@ -236,6 +237,7 @@ fn shared_commit_recovery(
     let CheckpointRefusal::Ownership {
         unowned_paths,
         foreign_work,
+        ..
     } = refusal
     else {
         return CheckpointRecovery::Standard;

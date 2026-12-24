@@ -56,6 +56,7 @@ use super::reachability::MergeTreeMessages;
 use super::reachability::MergeTreeProcess;
 use super::reachability::MergeTreeReply;
 use super::reachability::MergeTreeStatus;
+use super::snapshot::RepositorySnapshot;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationId;
 use crate::ids::ReservationScopePath;
@@ -104,9 +105,19 @@ pub(crate) enum CheckpointRefusal {
     },
     UnavailableEvidence(CheckpointEvidence),
     Ownership {
-        unowned_paths: Vec<UnownedCheckpointPath>,
-        foreign_work:  Vec<ForeignCheckpointWork>,
+        unowned_paths:   Vec<UnownedCheckpointPath>,
+        foreign_work:    Vec<ForeignCheckpointWork>,
+        /// The claims that prevent the acceptance of a path that no claim of the unit holds.
+        blocking_claims: Vec<BlockingCheckpointClaim>,
     },
+}
+
+/// A claim of another unit in the same worktree that can own a commit of the checkpoint range.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum BlockingCheckpointClaim {
+    Open(ReservationId),
+    /// The claim ended, and its work is not on the target of the checkpoint.
+    Ended(ReservationId),
 }
 
 impl CheckpointRefusal {
@@ -120,6 +131,7 @@ impl CheckpointRefusal {
         Err(Self::Ownership {
             unowned_paths,
             foreign_work,
+            blocking_claims: Vec::new(),
         })
     }
 }
@@ -185,6 +197,8 @@ pub(crate) struct OpenCheckpointOwner {
 /// The scope proof for one repository path.
 pub(crate) enum CheckpointPathOwnership {
     Owned,
+    /// The unit changed the path in its own commit, and no other open claim can own it.
+    Unreserved(ReservationScopePath),
     OutsideGroup {
         path:             ReservationScopePath,
         protecting_claim: Option<ReservationId>,
@@ -196,9 +210,14 @@ pub(crate) enum CheckpointPathOwnership {
     },
 }
 
+/// Assess one path of one checked commit.
+type AssessCheckpointPath<'assessment> =
+    dyn Fn(&GitObjectId, &[u8]) -> Result<CheckpointPathOwnership, CheckpointRefusal> + 'assessment;
+
 struct CheckpointPathProof<'assessment> {
-    assess:        &'assessment dyn Fn(&[u8]) -> Result<CheckpointPathOwnership, CheckpointRefusal>,
-    unowned_paths: Vec<UnownedCheckpointPath>,
+    assess:           &'assessment AssessCheckpointPath<'assessment>,
+    unowned_paths:    Vec<UnownedCheckpointPath>,
+    unreserved_paths: Vec<ReservationScopePath>,
 }
 
 impl CheckpointPathProof<'_> {
@@ -209,8 +228,13 @@ impl CheckpointPathProof<'_> {
         paths: impl IntoIterator<Item = impl AsRef<[u8]>>,
     ) -> Result<(), CheckpointRefusal> {
         for path in paths {
-            match (self.assess)(path.as_ref())? {
+            match (self.assess)(commit, path.as_ref())? {
                 CheckpointPathOwnership::Owned => {},
+                CheckpointPathOwnership::Unreserved(path) => {
+                    if !self.unreserved_paths.contains(&path) {
+                        self.unreserved_paths.push(path);
+                    }
+                },
                 CheckpointPathOwnership::OutsideGroup {
                     path,
                     protecting_claim,
@@ -238,22 +262,26 @@ impl CheckpointPathProof<'_> {
         Ok(())
     }
 
-    fn finish(self) -> Result<(), CheckpointRefusal> {
-        CheckpointRefusal::check_ownership(self.unowned_paths, Vec::new())
+    fn finish(self) -> Result<Vec<ReservationScopePath>, CheckpointRefusal> {
+        CheckpointRefusal::check_ownership(self.unowned_paths, Vec::new())?;
+        Ok(self.unreserved_paths)
     }
 }
 
 /// Check every commit outside `start` and `landed`, including edits a later commit reverts.
+///
+/// Return the accepted paths that no claim of the unit holds.
 pub(crate) fn unlanded_commit_paths_fit(
     repository_root: &Path,
     start: &GitObjectId,
     end: &GitObjectId,
     landed: &[&GitObjectId],
-    assess: impl Fn(&[u8]) -> Result<CheckpointPathOwnership, CheckpointRefusal>,
-) -> Result<(), CheckpointRefusal> {
+    assess: impl Fn(&GitObjectId, &[u8]) -> Result<CheckpointPathOwnership, CheckpointRefusal>,
+) -> Result<Vec<ReservationScopePath>, CheckpointRefusal> {
     let mut proof = CheckpointPathProof {
-        assess:        &assess,
-        unowned_paths: Vec::new(),
+        assess:           &assess,
+        unowned_paths:    Vec::new(),
+        unreserved_paths: Vec::new(),
     };
     let mut revisions = vec![
         end.to_string(),
@@ -703,8 +731,35 @@ pub(crate) struct CommitPaths {
     pub(crate) check:        CheckpointOwnershipCheck,
     /// The parent that the range walk follows.
     pub(crate) first_parent: Option<GitObjectId>,
+    /// The other parent of a merge of two commits.
+    merged:                  Option<GitObjectId>,
     /// The repository paths the commit changed.
     pub(crate) paths:        Vec<Vec<u8>>,
+}
+
+impl CommitPaths {
+    /// The commit with only the paths that are phase work, or `None` when it has no such path.
+    ///
+    /// In a merge of a commit that `target` reaches, a file equal to Git's own merge of the parents
+    /// is not phase work. If Git cannot repeat that merge, every path counts.
+    pub(crate) fn phase_work(
+        mut self,
+        repository: &RepositorySnapshot,
+        target: &GitObjectId,
+    ) -> Result<Option<Self>, CheckpointRefusal> {
+        if let (Some(first_parent), Some(merged)) = (&self.first_parent, &self.merged)
+            && checkpoint_ancestry(repository.repository_root(), merged, target)?
+            && let Ok(by_hand) = repository.hand_merged_paths(&self.id, [first_parent, merged])
+        {
+            self.paths.retain(|path| {
+                by_hand
+                    .iter()
+                    .any(|written| written.as_str().as_bytes() == path)
+            });
+            return Ok((!self.paths.is_empty()).then_some(self));
+        }
+        Ok(Some(self))
+    }
 }
 
 /// Read each first-parent commit after `start` through `end`, oldest first, with its paths.
@@ -778,26 +833,32 @@ fn parse_commit_paths(
                     )
                 })?
                 .split_ascii_whitespace();
-            let first_parent = parents
-                .next()
-                .map(str::parse)
-                .transpose()
-                .map_err(|error| {
-                    step.refusal(
-                        &id,
-                        format_args!("{source} returned an invalid first parent: {error}"),
-                    )
-                })?;
-            let check = if parents.next().is_some() {
+            let mut parent = |position| {
+                parents
+                    .next()
+                    .map(str::parse::<GitObjectId>)
+                    .transpose()
+                    .map_err(|error| {
+                        step.refusal(
+                            &id,
+                            format_args!("{source} returned an invalid {position} parent: {error}"),
+                        )
+                    })
+            };
+            let first_parent = parent("first")?;
+            let second_parent = parent("second")?;
+            let check = if second_parent.is_some() {
                 CheckpointOwnershipCheck::MergeFirstParent
             } else {
                 CheckpointOwnershipCheck::OrdinaryCommit
             };
+            let merged = second_parent.filter(|_| parents.next().is_none());
             let paths = record.paths.into_iter().map(<[u8]>::to_vec).collect();
             Ok(CommitPaths {
                 id,
                 check,
                 first_parent,
+                merged,
                 paths,
             })
         })
@@ -1377,8 +1438,9 @@ mod tests {
             "Cannot read the inherited tree of HEAD: git rev-parse at /repo returned invalid lowercase full git object identifier: bad"
         );
         let mut proof = CheckpointPathProof {
-            assess:        &|_| Ok(CheckpointPathOwnership::Owned),
-            unowned_paths: Vec::new(),
+            assess:           &|_, _| Ok(CheckpointPathOwnership::Owned),
+            unreserved_paths: Vec::new(),
+            unowned_paths:    Vec::new(),
         };
         let history = GitText {
             source: "git rev-list at /repo".into(),
@@ -1534,7 +1596,7 @@ mod tests {
 
         let path: ReservationScopePath = PRIMARY_PATH.parse()?;
         let assessment =
-            unlanded_commit_paths_fit(fixture.root(), &start, &merge, &[&trunk], |_| {
+            unlanded_commit_paths_fit(fixture.root(), &start, &merge, &[&trunk], |_, _| {
                 Ok(CheckpointPathOwnership::OutsideGroup {
                     path:             path.clone(),
                     protecting_claim: None,

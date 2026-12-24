@@ -1,0 +1,263 @@
+//! The form of a native Claude request, the characters that Claude reads as a message tag, and
+//! the limits of a connection and of the session records.
+
+use std::ops::RangeInclusive;
+
+use crate::bounded::json_shape::ShapeLimits;
+
+// connection
+/// The largest reply that is read.
+pub(super) const REPLY_BYTES: usize = 65_536;
+/// The bytes of one write. A socket takes a write of this size in one step, so an error of the
+/// first write proves that no byte left.
+pub(super) const WRITE_BYTES: usize = 4_096;
+
+// envelope
+/// The attributes of the envelope, in their order. Each one is optional.
+pub(super) const ATTRIBUTES: [&str; 6] = [
+    "from",
+    "from-session",
+    "hop-chain",
+    "from-name",
+    "from-mode",
+    "from-plugin",
+];
+pub(super) const ENVELOPE_CLOSE: &str = "\n</cross-session-message>";
+pub(super) const ENVELOPE_OPEN: &str = "<cross-session-message";
+/// Claude accepts 1,048,576 UTF-16 units. Each unit uses at most three UTF-8 bytes.
+pub(super) const MAX_FRAME_BYTES: usize = 3 * 1_048_576;
+
+// session records
+/// The records that one search reads.
+pub(super) const MAX_RECORDS: usize = 256;
+pub(super) const RECORD_EXTENSION: &str = "json";
+pub(super) const RECORD_LIMITS: ShapeLimits = ShapeLimits {
+    bytes:  4_096,
+    depth:  8,
+    values: 256,
+};
+
+// tag characters
+/// The characters that Claude reads as the end of a tag.
+pub(super) const CLOSERS: &str = ">˃ᐳ›≯≻⊁⋗\u{232a}❭❯❱⟩⧽〉﹀﹥＞𖼿𝈷";
+/// The letters that Claude reads for other characters. A character without a letter of
+/// `TAG_NAMES` is not here, because it has no effect on the search for a tag.
+pub(super) const FOLDS: &[(&str, &str)] = &[
+    (
+        "-",
+        "˗֊\u{5be}᠆‐‑‒–—―⁃⁻₋−➖⸗⸚⸺⸻⹝〜〰ー︱︲﹘﹣－ｰ\u{10d6e}\u{10ead}ˍ\u{640}\
+        \u{7fa}‗‿⁀⁔︳︴﹍﹎﹏＿᐀⹀゠",
+    ),
+    (
+        "a",
+        "ªÀÁÂÃÄÅàáâãäåĀāĂăĄąǍǎǞǟǠǡǺǻȀȁȂȃȦȧɑΆΑάαАаӐӑӒӓᎪᴀᴬᵃᵅḀḁẠạẢảẤấẦầẨẩẪẫẬ\
+        ậẮắẰằẲẳẴẵẶặἀἁἂἃἄἅἆἇἈἉἊἋἌἍἎἏὰ\u{1f71}ᾀᾁᾂᾃᾄᾅᾆᾇᾈᾉᾊᾋᾌᾍᾎᾏᾰᾱᾲᾳᾴᾶᾷᾸᾹᾺ\u{1fbb}ᾼₐ\u{212b}ⒶⓐⱭⲀⲁ\
+        ꓮꭺＡａ\u{1ccd6}𝐀𝐚𝐴𝑎𝑨𝒂𝒜𝒶𝓐𝓪𝔄𝔞𝔸𝕒𝕬𝖆𝖠𝖺𝗔𝗮𝘈𝘢𝘼𝙖𝙰𝚊𝚨𝛂𝛢𝛼𝜜𝜶𝝖𝝰𝞐𝞪𞀰𞁑🄰",
+    ),
+    ("au", "㍳"),
+    ("bar", "㍴"),
+    (
+        "c",
+        "ÇçĆćĈĉĊċČčϲϹСсᏟᲃᴄᶜḈḉℂℭⅭⅽⒸⓒⲤⲥꓚꟲꮯＣｃ\u{1ccd8}𝐂𝐜𝐶𝑐𝑪𝒄𝒞𝒸𝓒𝓬\u{1d506}𝔠\
+        \u{1d53a}𝕔𝕮𝖈𝖢𝖼𝗖𝗰𝘊𝘤𝘾𝙘𝙲𝚌𞀿𞁞🄫🄲",
+    ),
+    ("cal", "㎈"),
+    ("cc", "㏄"),
+    ("cd", "㏅🄭"),
+    ("cm", "㎝"),
+    ("cm2", "㎠"),
+    ("cm3", "㎤"),
+    ("da", "㍲"),
+    ("dm", "㍷"),
+    ("dm2", "㍸"),
+    ("dm3", "㍹"),
+    (
+        "e",
+        "ÈÉÊËèéêëĒēĔĕĖėĘęĚěȄȅȆȇȨȩΈΕέεϵЀЁЕеѐёӖӗᎬᴇᴱᵉḔḕḖḗḘḙḚḛḜḝẸẹẺẻẼẽẾếỀềỂểỄ\
+        ễỆệἐἑἒἓἔἕἘἙἚἛἜἝὲ\u{1f73}Ὲ\u{1fc9}ₑℯℰⅇⒺⓔⲈⲉꓰꭼＥｅ\u{1ccda}𝐄𝐞𝐸𝑒𝑬𝒆\u{1d4a0}\u{1d4ba}\
+        𝓔𝓮𝔈𝔢𝔼𝕖𝕰𝖊𝖤𝖾𝗘𝗲𝘌𝘦𝙀𝙚𝙴𝚎𝚬𝛆𝛜𝛦𝜀𝜖𝜠𝜺𝝐𝝚𝝴𝞊𝞔𝞮𝟄𞀵𞁖🄴",
+    ),
+    ("erg", "㋍"),
+    ("ev", "㋎"),
+    ("fax", "℻"),
+    ("ffi", "ﬃ"),
+    ("fi", "ﬁ"),
+    ("fm", "㎙"),
+    (
+        "g",
+        "ĜĝĞğĠġĢģǦǧǴǵɡɢՑցᏀᴳᵍᶢḠḡℊⒼⓖꓖꞬꮐＧｇ𐞒\u{1ccdc}𝐆𝐠𝐺𝑔𝑮𝒈𝒢\u{1d4bc}𝓖𝓰𝔊𝔤𝔾𝕘𝕲𝖌\
+        𝖦𝗀𝗚𝗴𝘎𝘨𝙂𝙜𝙶𝚐🄶",
+    ),
+    ("gal", "㏿"),
+    ("gb", "㎇"),
+    ("ghz", "㎓"),
+    ("gpa", "㎬"),
+    ("gy", "㏉"),
+    ("ha", "㏊"),
+    ("hg", "㋌"),
+    ("hpa", "㍱"),
+    (
+        "i",
+        "ÌÍÎÏìíîïĨĩĪīĬĭĮįİıƖǏǐȈȉȊȋɩɪ\u{345}ΊΐΙΪίιϊІЇіїᴵᵢᶥᶦḬḭḮḯỈỉỊịἰἱἲἳἴἵἶ\
+        ἷἸἹἺἻἼἽἾἿὶ\u{1f77}\u{1fbe}ῐῑῒ\u{1fd3}ῖῗῘῙῚ\u{1fdb}ⁱℐℑℹⅈⅠⅰⒾⓘⲒⲓꓲꞮＩｉ\u{1ccde}𝐈𝐢𝐼𝑖𝑰𝒊\u{1d4a4}𝒾𝓘𝓲\
+        \u{1d50c}𝔦𝕀𝕚𝕴𝖎𝖨𝗂𝗜𝗶𝘐𝘪𝙄𝙞𝙸𝚒𝚤𝚰𝛊𝛪𝜄𝜤𝜾𝝞𝝸𝞘𝞲𞁌𞁨🄸",
+    ),
+    ("ii", "Ⅱⅱ"),
+    ("iii", "Ⅲⅲ"),
+    ("ij", "Ĳĳ"),
+    ("in", "㏌"),
+    ("iu", "㍺"),
+    ("iv", "Ⅳⅳ"),
+    ("ix", "Ⅸⅸ"),
+    ("ka", "㎄"),
+    ("kcal", "㎉"),
+    ("kg", "㎏"),
+    ("km", "㎞㏎"),
+    ("km2", "㎢"),
+    ("km3", "㎦"),
+    ("kpa", "㎪"),
+    ("kt", "㏏"),
+    ("lm", "㏐"),
+    ("ln", "㏑"),
+    ("log", "㏒"),
+    ("ltd", "㋏"),
+    (
+        "m",
+        "µΜμМмᎷᴍᴹᵐḾḿṀṁṂṃₘℳⅯⅿⓂⓜⲘⲙꓟꮇＭｍ\u{1cce2}𝐌𝐦𝑀𝑚𝑴𝒎\u{1d4a8}𝓂𝓜𝓶𝔐𝔪𝕄𝕞𝕸𝖒𝖬𝗆𝗠𝗺\
+        𝘔𝘮𝙈𝙢𝙼𝚖𝚳𝛭𝜧𝝡𝞛𞀻🄼",
+    ),
+    ("m2", "㎡"),
+    ("m3", "㎥"),
+    ("ma", "㎃"),
+    ("mb", "㎆㏔"),
+    ("mc", "🅪"),
+    ("md", "🅫"),
+    ("mg", "㎎"),
+    ("mhz", "㎒"),
+    ("mil", "㏕"),
+    ("ml", "㎖"),
+    ("mm", "㎜"),
+    ("mm2", "㎟"),
+    ("mm3", "㎣"),
+    ("mol", "㏖"),
+    ("mpa", "㎫"),
+    ("mr", "🅬"),
+    ("ms", "㎳"),
+    ("mv", "㎷㎹🅋"),
+    ("mw", "㎽㎿"),
+    (
+        "n",
+        "ÑñŃńŅņŇňǸǹɴՈոᴺᶰṄṅṆṇṈṉṊṋⁿₙℕⓃⓝⲚⲛꓠＮｎ\u{1cce3}𝐍𝐧𝑁𝑛𝑵𝒏𝒩𝓃𝓝𝓷𝔑𝔫\u{1d545}𝕟\
+        𝕹𝖓𝖭𝗇𝗡𝗻𝘕𝘯𝙉𝙣𝙽𝚗𝚴𝛮𝜨𝝢𝞜🄽Νν",
+    ),
+    ("na", "㎁"),
+    ("nf", "㎋"),
+    ("nj", "Ǌǋǌ"),
+    ("nm", "㎚"),
+    ("no", "№"),
+    ("ns", "㎱"),
+    ("nv", "㎵"),
+    ("nw", "㎻"),
+    (
+        "o",
+        "ºÒÓÔÕÖòóôõöŌōŎŏŐőƠơǑǒǪǫǬǭȌȍȎȏȪȫȬȭȮȯȰȱΌΟοόОоӦӧՕօᲂᴏᴼᵒṌṍṎṏṐṑṒṓỌọỎỏỐ\
+        ốỒồỔổỖỗỘộỚớỜờỞởỠỡỢợὀὁὂὃὄὅὈὉὊὋὌὍὸ\u{1f79}Ὸ\u{1ff9}ₒℴⓄⓞⲞⲟꓳＯｏ\u{1cce4}𝐎𝐨𝑂𝑜𝑶𝒐𝒪\
+        \u{1d4c4}𝓞𝓸𝔒𝔬𝕆𝕠𝕺𝖔𝖮𝗈𝗢𝗼𝘖𝘰𝙊𝙤𝙾𝚘𝚶𝛐𝛰𝜊𝜪𝝄𝝤𝝾𝞞𝞸𞀼𞁜🄾",
+    ),
+    ("ov", "㍵"),
+    ("pa", "㎀㎩"),
+    ("pc", "㍶"),
+    ("ppm", "㏙"),
+    ("pr", "㏚"),
+    ("ps", "㎰"),
+    ("pte", "㉐"),
+    (
+        "r",
+        "ŔŕŖŗŘřƦȐȑȒȓʀʳᎡᏒᴿᵣṘṙṚṛṜṝṞṟℛℜℝⓇⓡꓣꭱꮢＲｒ𐞪\u{1cce7}𝐑𝐫𝑅𝑟𝑹𝒓\u{1d4ad}𝓇𝓡𝓻\
+        \u{1d515}𝔯\u{1d549}𝕣𝕽𝖗𝖱𝗋𝗥𝗿𝘙𝘳𝙍𝙧𝚁𝚛🄬🅁",
+    ),
+    ("rad", "㎭"),
+    ("rs", "₨"),
+    (
+        "s",
+        "ŚśŜŝŞşŠšſȘșˢЅѕᏚṠṡṢṣṤṥṦṧṨṩẛₛⓈⓢꓢꜱ\u{a7f1}ꮪＳｓ\u{1cce8}𝐒𝐬𝑆𝑠𝑺𝒔𝒮𝓈𝓢𝓼𝔖𝔰𝕊\
+        𝕤𝕾𝖘𝖲𝗌𝗦𝘀𝘚𝘴𝙎𝙨𝚂𝚜𞁩🅂",
+    ),
+    ("sd", "🅌"),
+    ("sm", "℠"),
+    ("sr", "㏛"),
+    ("ss", "ßẞ🅍"),
+    ("st", "ﬅﬆ"),
+    ("sv", "㏜"),
+    (
+        "t",
+        "ŢţŤťȚțΤτТтᎢᲄᲅᴛᵀᵗṪṫṬṭṮṯṰṱẗₜⓉⓣⲦⲧꓔꭲＴｔ\u{1cce9}𝐓𝐭𝑇𝑡𝑻𝒕𝒯𝓉𝓣𝓽𝔗𝔱𝕋𝕥𝕿𝖙𝖳𝗍𝗧𝘁𝘛\
+        𝘵𝙏𝙩𝚃𝚝𝚻𝛕𝛵𝜏𝜯𝝉𝝩𝞃𝞣𝞽𞁀🅃",
+    ),
+    ("tel", "℡"),
+    ("thz", "㎔"),
+    ("tm", "™"),
+    ("vi", "Ⅵⅵ"),
+    ("vii", "Ⅶⅶ"),
+    ("viii", "Ⅷⅷ"),
+    ("wc", "🅏"),
+    ("xi", "Ⅺⅺ"),
+    ("xii", "Ⅻⅻ"),
+];
+/// Invisible and combining characters. Claude ignores them between the letters of a tag.
+pub(super) const GAPS: &[RangeInclusive<char>] = &[
+    '\u{0}'..='\u{8}',
+    '\u{b}'..='\u{c}',
+    '\u{e}'..='\u{1f}',
+    '\u{7f}'..='\u{9f}',
+    '\u{ad}'..='\u{ad}',
+    '\u{300}'..='\u{344}',
+    '\u{346}'..='\u{36f}',
+    '\u{34f}'..='\u{34f}',
+    '\u{483}'..='\u{489}',
+    '\u{591}'..='\u{5bd}',
+    '\u{5bf}'..='\u{5bf}',
+    '\u{5c1}'..='\u{5c2}',
+    '\u{5c4}'..='\u{5c5}',
+    '\u{5c7}'..='\u{5c7}',
+    '\u{600}'..='\u{605}',
+    '\u{610}'..='\u{61a}',
+    '\u{61c}'..='\u{61c}',
+    '\u{64b}'..='\u{65f}',
+    '\u{670}'..='\u{670}',
+    '\u{6d6}'..='\u{6dd}',
+    '\u{6df}'..='\u{6e4}',
+    '\u{6e7}'..='\u{6e8}',
+    '\u{6ea}'..='\u{6ed}',
+    '\u{70f}'..='\u{70f}',
+    '\u{890}'..='\u{891}',
+    '\u{8e2}'..='\u{8e2}',
+    '\u{115f}'..='\u{1160}',
+    '\u{17b4}'..='\u{17b5}',
+    '\u{180b}'..='\u{180f}',
+    '\u{1ab0}'..='\u{1aff}',
+    '\u{1dc0}'..='\u{1dff}',
+    '\u{200b}'..='\u{200f}',
+    '\u{2028}'..='\u{202e}',
+    '\u{2060}'..='\u{206f}',
+    '\u{20d0}'..='\u{20ff}',
+    '\u{3099}'..='\u{309a}',
+    '\u{3164}'..='\u{3164}',
+    '\u{fe00}'..='\u{fe0f}',
+    '\u{fe20}'..='\u{fe2f}',
+    '\u{feff}'..='\u{feff}',
+    '\u{ffa0}'..='\u{ffa0}',
+    '\u{fff0}'..='\u{fffb}',
+    '\u{110bd}'..='\u{110bd}',
+    '\u{110cd}'..='\u{110cd}',
+    '\u{13430}'..='\u{1343f}',
+    '\u{16fe4}'..='\u{16fe4}',
+    '\u{1bca0}'..='\u{1bca3}',
+    '\u{1d173}'..='\u{1d17a}',
+    '\u{e0000}'..='\u{e0fff}',
+];
+/// The characters that Claude reads as the start of a tag.
+pub(super) const OPENERS: &str = "<˂ᐸᚲ‹≮≺⊀⋖\u{2329}❬❮❰⟨⦑⦓⧼⩹⪦〈︿﹤＜𝈶≪⋘⪡⫷⟪︽";
+/// The tags that text of a message must not open or close.
+pub(super) const TAG_NAMES: [&str; 3] =
+    ["cross-session-message", "teammate-message", "agent-message"];

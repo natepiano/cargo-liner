@@ -237,6 +237,7 @@ const RUN_MARKER_PATH: &str = ".git/cargo-berth-run-id";
 const SAVED_STATE_HOOK_WAIT_ENVIRONMENT: &str = "CARGO_BERTH_TEST_SAVED_STATE_HOOK_WAIT_MS";
 /// The refusal `hook pre-tool-use` states while another process rebuilds the saved state.
 const SAVED_STATE_PREPARATION_REFUSAL: &[u8] = b"cargo-berth prepares its saved state after an update. This edit was not made. Try the edit again.\n";
+const EARLIER_CLAIMS_LOCK_PATH: &str = ".git/cargo-berth/earlier-claims.lock";
 const SESSION_MAPPING_PATH: &str = ".git/cargo-berth/session-identities.json";
 const STALE_SESSION_RECOVERY_ENTRY: &str =
     "test_hooks_render_coordination_identity_recovery_actions_without_message";
@@ -3891,6 +3892,608 @@ fn a_check_of_a_held_path_keeps_the_note_of_a_mismatch() -> TestResult {
     mismatched.worktree.answer_quietly()
 }
 
+/// The name that a unit gives to the work of one phase. It names no Claude Code session.
+const PHASE_WORK_NAME: &str = "startup.2026-12-24.08:52:45";
+
+/// The Bash hook of [`QUIET_DRIFT_SESSION`] in a worktree with a new file. The session selects a
+/// reservation in another worktree. Each named claim is of this worktree.
+struct NamedClaims {
+    repository:       TempDir,
+    reservation_ids:  Vec<String>,
+    answer:           Output,
+    _other_directory: TempDir,
+}
+
+impl NamedClaims {
+    /// Each claim has its path, its work name and the Claude Code session that runs it.
+    fn new(claims: &[(&str, &str, &str)]) -> TestResult<Self> {
+        let repository = CONFIGURED_REPOSITORY.instantiate();
+        let (other_directory, other) = add_worktree(&repository, "named-claims-other")?;
+        let selected = run_berth_with_session(
+            &other,
+            &["claim", "file:seed.rs", "--json"],
+            QUIET_DRIFT_SESSION,
+        )?;
+        require_success(&selected, "claim in the other worktree")?;
+        let reservation_ids = claims
+            .iter()
+            .map(|(path, work_name, claude_code_session)| {
+                let claimed = berth_command(BERTH_EXECUTABLE)
+                    .args(["claim", path, "--json"])
+                    .current_dir(repository.path())
+                    .env("CARGO_BERTH_SESSION_ID", work_name)
+                    .env(CLAUDE_CODE_SESSION_ENVIRONMENT, claude_code_session)
+                    .output()?;
+                require_success(&claimed, "claim under a work name")?;
+                claimed_reservation_id(&claimed)
+            })
+            .collect::<TestResult<Vec<_>>>()?;
+        fs::write(repository.path().join("added.rs"), "// new work\n")?;
+        let answer = run_post_tool_use(
+            repository.path(),
+            &bash_payload(repository.path(), QUIET_DRIFT_SESSION),
+        )?;
+        Ok(Self {
+            repository,
+            reservation_ids,
+            answer,
+            _other_directory: other_directory,
+        })
+    }
+}
+
+#[test]
+fn a_session_finds_its_own_claim_under_a_phase_name() -> TestResult {
+    let named = NamedClaims::new(&[("file:first.rs", PHASE_WORK_NAME, QUIET_DRIFT_SESSION)])?;
+
+    let answer = String::from_utf8(named.answer.stdout)?;
+    assert!(!answer.contains("session_worktree_mismatch"), "{answer}");
+    let events = journal_events(named.repository.path())?;
+    assert!(
+        events.iter().any(|event| event["op"] == "widen"
+            && event["reservation_id"] == named.reservation_ids[0]
+            && event.to_string().contains("added.rs")),
+        "drift should add the new file to the claim of this worktree: {events:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_claim_of_another_session_under_a_phase_name_keeps_the_mismatch() -> TestResult {
+    let named = NamedClaims::new(&[("file:first.rs", PHASE_WORK_NAME, HOLDER_SESSION)])?;
+
+    stated_mismatch(&named.answer).map(drop)
+}
+
+/// The hook cannot know which of the two phases changed the file.
+#[test]
+fn two_claims_of_the_session_under_phase_names_keep_the_mismatch() -> TestResult {
+    let named = NamedClaims::new(&[
+        ("file:first.rs", PHASE_WORK_NAME, QUIET_DRIFT_SESSION),
+        (
+            "file:second.rs",
+            "startup.2026-12-24.09:10:00",
+            QUIET_DRIFT_SESSION,
+        ),
+    ])?;
+
+    assert_ne!(named.reservation_ids[0], named.reservation_ids[1]);
+    stated_mismatch(&named.answer).map(drop)
+}
+
+/// The end of the claim removes it from the session index.
+#[test]
+fn a_released_claim_under_a_phase_name_brings_the_mismatch_back() -> TestResult {
+    let named = NamedClaims::new(&[("file:first.rs", PHASE_WORK_NAME, QUIET_DRIFT_SESSION)])?;
+    let root = named.repository.path();
+    let index = || -> TestResult<Value> {
+        Ok(serde_json::from_slice(&fs::read(
+            root.join(SESSION_MAPPING_PATH),
+        )?)?)
+    };
+    let id = &named.reservation_ids[0];
+    assert!(index()?["renamed_claims"][QUIET_DRIFT_SESSION][id].is_string());
+    fs::remove_file(root.join("added.rs"))?;
+    let released = run_berth_with_session(root, &["release", id, "--json"], PHASE_WORK_NAME)?;
+    require_success(&released, "release of the claim")?;
+    assert!(index()?.get("renamed_claims").is_none());
+
+    fs::write(root.join("added.rs"), "// later work\n")?;
+    let answer = run_post_tool_use(root, &bash_payload(root, QUIET_DRIFT_SESSION))?;
+    stated_mismatch(&answer).map(drop)
+}
+
+impl NamedClaims {
+    /// The saved session index.
+    fn index(&self) -> TestResult<Value> {
+        Ok(serde_json::from_slice(&fs::read(
+            self.repository.path().join(SESSION_MAPPING_PATH),
+        )?)?)
+    }
+
+    /// Make the index like the index of a program that did not know the renamed claims.
+    fn make_index_older(&self) -> TestResult {
+        let mut index = self.index()?;
+        let entries = index.as_object_mut().ok_or("the index is an object")?;
+        entries.remove("renamed_claims");
+        entries.remove("earlier_claims");
+        fs::write(
+            self.repository.path().join(SESSION_MAPPING_PATH),
+            serde_json::to_vec(&index)?,
+        )?;
+        Ok(())
+    }
+
+    /// Run the Bash hook of the session after it writes `path`.
+    fn answer_after_write(&self, path: &str) -> TestResult<Output> {
+        let root = self.repository.path();
+        fs::write(root.join(path), "// later work\n")?;
+        run_post_tool_use(root, &bash_payload(root, QUIET_DRIFT_SESSION))
+    }
+}
+
+/// A claim from before an update counts for the session that made it.
+#[test]
+fn a_session_finds_its_claim_in_an_older_index() -> TestResult {
+    let named = NamedClaims::new(&[("file:first.rs", PHASE_WORK_NAME, QUIET_DRIFT_SESSION)])?;
+    let id = &named.reservation_ids[0];
+    named.make_index_older()?;
+
+    let answer = String::from_utf8(named.answer_after_write("later.rs")?.stdout)?;
+
+    assert!(!answer.contains("session_worktree_mismatch"), "{answer}");
+    let index = named.index()?;
+    assert!(index["renamed_claims"][QUIET_DRIFT_SESSION][id].is_string());
+    assert_eq!(index["earlier_claims"], "read");
+    Ok(())
+}
+
+#[test]
+fn a_claim_of_another_session_in_an_older_index_keeps_the_mismatch() -> TestResult {
+    let named = NamedClaims::new(&[("file:first.rs", PHASE_WORK_NAME, HOLDER_SESSION)])?;
+    named.make_index_older()?;
+
+    // The first answer stated the mismatch, so this one names only the files without a claim.
+    let answer = String::from_utf8(named.answer_after_write("later.rs")?.stdout)?;
+    assert!(answer.contains("No active claim in"), "{answer}");
+    assert!(answer.contains("later.rs"), "{answer}");
+    let index = named.index()?;
+    assert!(index["renamed_claims"][QUIET_DRIFT_SESSION].is_null());
+    assert_eq!(index["earlier_claims"], "read");
+    Ok(())
+}
+
+/// Another process reads the older claims, so an absent claim proves nothing yet.
+#[test]
+fn a_check_states_no_mismatch_while_another_process_reads_the_older_claims() -> TestResult {
+    let named = NamedClaims::new(&[("file:first.rs", PHASE_WORK_NAME, HOLDER_SESSION)])?;
+    let root = named.repository.path();
+    named.make_index_older()?;
+    let older = named.index()?;
+    let reader = File::create(root.join(EARLIER_CLAIMS_LOCK_PATH))?;
+    reader.lock()?;
+
+    let output = named.answer_after_write("later.rs")?;
+
+    // This call appended a record, so the answer names the unfinished check.
+    let feedback = hook_feedback(&output, HookResponseEvent::PostToolUse, "unfinished check")?;
+    assert_eq!(feedback.system_message, UNFINISHED_CHECK_SUMMARY);
+    assert!(
+        !feedback.additional_context.contains("later.rs"),
+        "{feedback:?}"
+    );
+    assert_foreign_files_unavailable(&output)?;
+    let next = run_post_tool_use(root, &bash_payload(root, QUIET_DRIFT_SESSION))?;
+    assert_quiet_post_tool_use(&next)?;
+    assert_eq!(named.index()?["earlier_claims"], older["earlier_claims"]);
+    let direct = run_berth_with_session(root, &["drift", "--json"], QUIET_DRIFT_SESSION)?;
+    assert_eq!(json_output(&direct)?["status"], "contention");
+    let named_claim = [
+        "check",
+        "--reservation",
+        UNKNOWN_RESERVATION_ID,
+        "--path",
+        "later.rs",
+        "--json",
+    ];
+    let named_claim = run_berth_with_session(root, &named_claim, QUIET_DRIFT_SESSION)?;
+    assert_eq!(json_output(&named_claim)?["status"], "contention");
+    let check = ["check", "--path", "later.rs", "--json"];
+    let check = json_output(&run_berth_with_session(root, &check, QUIET_DRIFT_SESSION)?)?;
+    assert!(
+        check
+            .to_string()
+            .contains("does not know if this session has a claim"),
+        "{check}"
+    );
+
+    drop(reader);
+    let answer = run_post_tool_use(root, &bash_payload(root, QUIET_DRIFT_SESSION))?;
+    let answer = String::from_utf8(answer.stdout)?;
+    assert!(answer.contains("later.rs"), "{answer}");
+    assert_eq!(named.index()?["earlier_claims"], "read");
+    Ok(())
+}
+
+/// The saved position is after the claim record, so only a read from the start can find it.
+#[test]
+fn a_reader_continues_at_the_saved_position() -> TestResult {
+    let named = NamedClaims::new(&[("file:first.rs", PHASE_WORK_NAME, QUIET_DRIFT_SESSION)])?;
+    named.make_index_older()?;
+    let mut index = named.index()?;
+    index["earlier_claims"] = serde_json::json!({"read_to": index["journal_position"]});
+    fs::write(
+        named.repository.path().join(SESSION_MAPPING_PATH),
+        serde_json::to_vec(&index)?,
+    )?;
+
+    stated_mismatch(&named.answer_after_write("later.rs")?)?;
+
+    let index = named.index()?;
+    assert!(index.get("renamed_claims").is_none(), "{index}");
+    assert_eq!(index["earlier_claims"], "read");
+    Ok(())
+}
+
+/// The claim record stays in the journal after the claim ends.
+#[test]
+fn a_released_claim_in_an_older_index_does_not_count() -> TestResult {
+    let named = NamedClaims::new(&[("file:first.rs", PHASE_WORK_NAME, QUIET_DRIFT_SESSION)])?;
+    let root = named.repository.path();
+    let id = &named.reservation_ids[0];
+    fs::remove_file(root.join("added.rs"))?;
+    let released = run_berth_with_session(root, &["release", id, "--json"], PHASE_WORK_NAME)?;
+    require_success(&released, "release of the claim")?;
+    named.make_index_older()?;
+
+    stated_mismatch(&named.answer_after_write("later.rs")?)?;
+
+    let index = named.index()?;
+    assert!(index.get("renamed_claims").is_none(), "{index}");
+    assert_eq!(index["earlier_claims"], "read");
+    Ok(())
+}
+
+/// A linked worktree without work of its own, whose session claimed only in the main worktree.
+struct WorklessMismatch {
+    repository:         TempDir,
+    issuing:            PathBuf,
+    payload:            Value,
+    _issuing_directory: TempDir,
+}
+
+impl WorklessMismatch {
+    fn new() -> TestResult<Self> {
+        let repository = CONFIGURED_REPOSITORY.instantiate();
+        let claimed = run_berth_with_session(
+            repository.path(),
+            &["claim", "file:seed.rs", "--json"],
+            QUIET_DRIFT_SESSION,
+        )?;
+        require_success(&claimed, "claim in the main worktree")?;
+        let (issuing_directory, issuing) = add_worktree(&repository, "workless-issuing")?;
+        let payload = bash_payload(&issuing, QUIET_DRIFT_SESSION);
+        Ok(Self {
+            repository,
+            issuing,
+            payload,
+            _issuing_directory: issuing_directory,
+        })
+    }
+
+    fn answer_quietly(&self) -> TestResult {
+        let output = run_post_tool_use(&self.issuing, &self.payload)?;
+        assert_quiet_post_tool_use(&output)?;
+        assert_foreign_files(&output, &[])
+    }
+
+    fn stated_mismatch(&self) -> TestResult<String> {
+        stated_mismatch(&run_post_tool_use(&self.issuing, &self.payload)?)
+    }
+
+    /// The hook call after a Bash command, for a test that changes its environment. The shell opens
+    /// the payload, because `Command::output` gives its program no input.
+    fn hook(&self) -> TestResult<Command> {
+        let payload = self.repository.path().join(".git/post-tool-use.json");
+        fs::write(&payload, serde_json::to_vec(&self.payload)?)?;
+        let mut hook = berth_command("/bin/sh");
+        hook.args([
+            "-c",
+            "exec \"$1\" hook post-tool-use < \"$2\"",
+            "sh",
+            BERTH_EXECUTABLE,
+        ])
+        .arg(payload)
+        .current_dir(&self.issuing)
+        .env_remove("CARGO_BERTH_RUN")
+        .env_remove("CARGO_BERTH_SESSION_ID");
+        Ok(hook)
+    }
+
+    /// Another session commits `done.rs` in this worktree, and its checkpoint holds that commit.
+    fn checkpoint_done_file(&self, contents: &str) -> TestResult {
+        let claimed = run_berth_with_session(
+            &self.issuing,
+            &["claim", "file:done.rs", "--json"],
+            HOLDER_SESSION,
+        )?;
+        require_success(&claimed, "claim of the finished work")?;
+        fs::write(self.issuing.join("done.rs"), contents)?;
+        GIT.run_without_hooks(&self.issuing, ["add", "done.rs"]);
+        GIT.run_without_hooks(&self.issuing, ["commit", "--quiet", "-m", "done"]);
+        let released = run_berth_with_session(
+            &self.issuing,
+            &["release", &claimed_reservation_id(&claimed)?, "--json"],
+            HOLDER_SESSION,
+        )?;
+        assert_eq!(
+            json_output(&released)?["payload"]["data"]["status"],
+            "checkpointed"
+        );
+        Ok(())
+    }
+}
+
+fn stated_mismatch(output: &Output) -> TestResult<String> {
+    let context =
+        hook_feedback(output, HookResponseEvent::PostToolUse, "mismatch")?.additional_context;
+    assert!(context.contains("session_worktree_mismatch"), "{context}");
+    Ok(context)
+}
+
+fn commit_nothing(worktree: &Path) {
+    GIT.run_without_hooks(
+        worktree,
+        ["commit", "--quiet", "--allow-empty", "-m", "new work"],
+    );
+}
+
+#[test]
+fn a_mismatch_without_work_stays_quiet_without_a_journal_read() -> TestResult {
+    let workless = WorklessMismatch::new()?;
+    // The first check writes files of the new worktree, so the second one leaves the note.
+    workless.answer_quietly()?;
+    workless.answer_quietly()?;
+    damage_journal(workless.repository.path())?;
+
+    workless.answer_quietly()
+}
+
+#[test]
+fn the_first_dirty_file_states_the_mismatch() -> TestResult {
+    let workless = WorklessMismatch::new()?;
+    workless.answer_quietly()?;
+    fs::write(workless.issuing.join("loose.rs"), "// loose\n")?;
+
+    let context = workless.stated_mismatch()?;
+    assert!(context.contains("\"loose.rs\""), "{context}");
+    Ok(())
+}
+
+#[test]
+fn the_first_commit_states_the_mismatch() -> TestResult {
+    let workless = WorklessMismatch::new()?;
+    workless.answer_quietly()?;
+    commit_nothing(&workless.issuing);
+
+    workless.stated_mismatch().map(drop)
+}
+
+/// Merge `main` without a fast-forward, and return whether Git merged each file by itself.
+fn merge_main(worktree: &Path, commit_argument: &str) -> TestResult<bool> {
+    let merged = git_command(BERTH_EXECUTABLE)
+        .args(["-c", "core.hooksPath=/dev/null", "merge", "--no-ff"])
+        .args([commit_argument, "main"])
+        .current_dir(worktree)
+        .output()?;
+    Ok(merged.status.success())
+}
+
+#[test]
+fn a_clean_merge_of_the_trunk_stays_quiet_until_the_next_commit() -> TestResult {
+    let workless = WorklessMismatch::new()?;
+    commit_fixture_file(workless.repository.path(), "next.rs")?;
+    assert!(merge_main(&workless.issuing, "--no-edit")?);
+    workless.answer_quietly()?;
+    commit_nothing(&workless.issuing);
+
+    workless.stated_mismatch().map(drop)
+}
+
+#[test]
+fn a_merge_with_an_added_change_states_the_mismatch() -> TestResult {
+    let workless = WorklessMismatch::new()?;
+    commit_fixture_file(workless.repository.path(), "next.rs")?;
+    assert!(merge_main(&workless.issuing, "--no-commit")?);
+    commit_fixture_file(&workless.issuing, "added.rs")?;
+
+    workless.stated_mismatch().map(drop)
+}
+
+#[test]
+fn a_merge_with_a_resolved_conflict_states_the_mismatch() -> TestResult {
+    let workless = WorklessMismatch::new()?;
+    workless.checkpoint_done_file("// done\n")?;
+    commit_fixture_file(workless.repository.path(), "done.rs")?;
+    assert!(!merge_main(&workless.issuing, "--no-edit")?);
+    fs::write(workless.issuing.join("done.rs"), "// both\n")?;
+    GIT.run_without_hooks(&workless.issuing, ["add", "done.rs"]);
+    GIT.run_without_hooks(&workless.issuing, ["commit", "--quiet", "-m", "merge main"]);
+
+    workless.stated_mismatch().map(drop)
+}
+
+#[test]
+fn a_merge_that_git_cannot_repeat_states_the_mismatch() -> TestResult {
+    let workless = WorklessMismatch::new()?;
+    commit_fixture_file(workless.repository.path(), "next.rs")?;
+    assert!(merge_main(&workless.issuing, "--no-edit")?);
+    let root = workless.repository.path();
+    let directory = TempDir::new()?;
+    let starts = directory.path().join("starts");
+    DirectorySnapshot::write_shared_shell_script(
+        &directory.path().join(GIT_BINARY),
+        &format!(
+            "#!/bin/sh\ncase \" $* \" in *\" merge-tree \"*) echo start >> '{}'; exit 128 ;; esac\nexec '{}' \"$@\"\n",
+            starts.display(),
+            git_binary()?
+        ),
+    );
+    let failing_hook = || -> TestResult<Output> {
+        // Without its note, the hook does the complete check again.
+        for note in quiet_notes(root)? {
+            fs::remove_file(note)?;
+        }
+        let mut hook = workless.hook()?;
+        hook.env("PATH", path_with_first(directory.path())?);
+        Ok(hook.output()?)
+    };
+
+    stated_mismatch(&failing_hook()?)?;
+    // The reader has the statement, and the failed merge does not start again.
+    assert_quiet_post_tool_use(&failing_hook()?)?;
+    assert_eq!(fs::read_to_string(&starts)?.lines().count(), 1);
+
+    fs::remove_file(root.join(".git/cargo-berth/merge-failures.json"))?;
+    assert_quiet_post_tool_use(&failing_hook()?)?;
+    assert_eq!(fs::read_to_string(&starts)?.lines().count(), 2);
+    Ok(())
+}
+
+/// The hook and `drift` ask the same question about a merge commit, so one merge answers both.
+#[test]
+fn the_hook_and_drift_share_the_merge_of_a_merge_commit() -> TestResult {
+    const MERGING_SESSION: &str = "session-merging";
+    let workless = WorklessMismatch::new()?;
+    let root = workless.repository.path();
+    let commit_on_main = |contents: &str| -> TestResult {
+        fs::write(root.join("done.rs"), contents)?;
+        GIT.run_without_hooks(root, ["add", "done.rs"]);
+        GIT.run_without_hooks(root, ["commit", "--quiet", "-m", "main"]);
+        Ok(())
+    };
+    // Both sides change `done.rs`, and Git merges it by itself: drift asks only about such a file.
+    commit_on_main("first\n2\n3\n4\n5\n6\n7\n8\nlast\n")?;
+    GIT.run_without_hooks(&workless.issuing, ["merge", "--quiet", "--ff-only", "main"]);
+    workless.checkpoint_done_file("branch\n2\n3\n4\n5\n6\n7\n8\nlast\n")?;
+    let claimed = run_berth_with_session(
+        &workless.issuing,
+        &["claim", "file:own.rs", "--json"],
+        MERGING_SESSION,
+    )?;
+    require_success(&claimed, "claim before the merge")?;
+    commit_on_main("first\n2\n3\n4\n5\n6\n7\n8\nmain\n")?;
+    assert!(merge_main(&workless.issuing, "--no-edit")?);
+    let merge = git_revision(&workless.issuing, "HEAD")?;
+    let saved_merges = root.join(".git/cargo-berth/merge-answers.json");
+    let is_answer = |answer: &Value| answer["comparison"]["compared"] == merge.as_str();
+    let saved =
+        || -> TestResult<Vec<Value>> { Ok(serde_json::from_slice(&fs::read(&saved_merges)?)?) };
+    let traces = TempDir::new()?;
+    let merges = |command: &mut Command, name: &str| -> TestResult<(Output, usize)> {
+        let trace = traces.path().join(name);
+        let output = capture_git_trace(command, &trace)?;
+        let merges = fs::read_to_string(&trace)?
+            .lines()
+            .filter(|command| command.starts_with("merge-tree "))
+            .count();
+        Ok((output, merges))
+    };
+    let drift = || {
+        let mut drift = berth_command(BERTH_EXECUTABLE);
+        drift
+            .args(["drift", "--full", "--json"])
+            .current_dir(&workless.issuing)
+            .env("CARGO_BERTH_SESSION_ID", MERGING_SESSION);
+        drift
+    };
+
+    // The board saves the merges of the recorded extents, which are other questions.
+    run_berth(&workless.issuing, &["board", "--json"])?;
+    let (first, first_merges) = merges(&mut workless.hook()?, "first")?;
+    assert_quiet_post_tool_use(&first)?;
+    assert_eq!(first_merges, 1);
+    assert!(saved()?.iter().any(is_answer));
+    // Without its note, the hook does the complete check again.
+    for note in quiet_notes(root)? {
+        fs::remove_file(note)?;
+    }
+    let (second, second_merges) = merges(&mut workless.hook()?, "second")?;
+    assert_quiet_post_tool_use(&second)?;
+    assert_eq!(second_merges, 0);
+
+    let (drifted, drift_merges) = merges(&mut drift(), "drift")?;
+    require_success(&drifted, "drift after the merge")?;
+    assert_eq!(drift_merges, 0);
+    // Drift merges again without the answer of the hook, so it asks the same question.
+    let others = saved()?
+        .into_iter()
+        .filter(|answer| !is_answer(answer))
+        .collect::<Vec<_>>();
+    fs::write(&saved_merges, serde_json::to_vec(&others)?)?;
+    let (_, repeated_merges) = merges(&mut drift(), "drift-again")?;
+    assert_eq!(repeated_merges, 1);
+    assert!(saved()?.iter().any(is_answer));
+    Ok(())
+}
+
+/// Only the answer after a Bash call is quiet.
+#[test]
+fn the_edit_hook_refuses_a_mismatch_without_work() -> TestResult {
+    let workless = WorklessMismatch::new()?;
+    workless.answer_quietly()?;
+
+    let refused = run_pre_tool_use(
+        &workless.issuing,
+        &edit_payload(&workless.issuing, "loose.rs", Some(QUIET_DRIFT_SESSION)),
+    )?;
+    assert_eq!(refused.status.code(), Some(2), "{refused:?}");
+    let refusal = String::from_utf8(refused.stderr)?;
+    assert!(refusal.contains("session_worktree_mismatch"), "{refusal}");
+    Ok(())
+}
+
+/// The checkpoint of another session holds its commit, and no reservation holds the next one.
+#[test]
+fn a_commit_after_a_checkpoint_states_the_mismatch() -> TestResult {
+    let workless = WorklessMismatch::new()?;
+    workless.checkpoint_done_file("// done\n")?;
+    workless.answer_quietly()?;
+    commit_nothing(&workless.issuing);
+
+    workless.stated_mismatch().map(drop)
+}
+
+/// The trunk moves with each commit in its own checkout, so only its upstream shows a new commit.
+#[test]
+fn a_commit_on_the_checked_out_trunk_states_the_mismatch() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    for arguments in [
+        ["config", "branch.main.remote", "origin"],
+        ["config", "branch.main.merge", "refs/heads/main"],
+        [
+            "config",
+            "remote.origin.fetch",
+            "+refs/heads/*:refs/remotes/origin/*",
+        ],
+        ["update-ref", "refs/remotes/origin/main", "HEAD"],
+    ] {
+        run_git(repository.path(), &arguments)?;
+    }
+    let (_holder_directory, holder) = add_worktree(&repository, "trunk-mismatch-holder")?;
+    let claimed = run_berth_with_session(
+        &holder,
+        &["claim", "file:seed.rs", "--json"],
+        QUIET_DRIFT_SESSION,
+    )?;
+    require_success(&claimed, "claim in the holder worktree")?;
+    let payload = bash_payload(repository.path(), QUIET_DRIFT_SESSION);
+    assert_quiet_post_tool_use(&run_post_tool_use(repository.path(), &payload)?)?;
+    commit_nothing(repository.path());
+
+    stated_mismatch(&run_post_tool_use(repository.path(), &payload)?).map(drop)
+}
+
 #[test]
 fn a_change_of_the_git_path_case_ends_the_quiet_note() -> TestResult {
     let worktree = QuietWorktree::new()?;
@@ -5462,20 +6065,23 @@ fn a_refused_bash_call_names_the_changed_files_without_a_local_claim() -> TestRe
         Ok(feedback.additional_context)
     };
 
-    let clean = notice(&run_post_tool_use(&issuing_root, &payload)?)?;
-    assert!(clean.ends_with("No state changed."), "{clean}");
+    let clean = run_post_tool_use(&issuing_root, &payload)?;
+    assert_quiet_post_tool_use(&clean)?;
+    assert_foreign_files(&clean, &[])?;
 
     fs::write(foreign_root.join("foreign.rs"), "")?;
     for path in ["local.rs", "new.rs", "foreign.rs", "held.rs"] {
         fs::write(issuing_root.join(path), "")?;
     }
     let changed = run_post_tool_use(&issuing_root, &payload)?;
-    assert_eq!(
-        notice(&changed)?,
-        format!(
+    let refusal = notice(&changed)?;
+    assert!(refusal.contains("session_worktree_mismatch"), "{refusal}");
+    assert!(
+        refusal.ends_with(&format!(
             "No active claim in {} covers these changed files: \"foreign.rs\", \"held.rs\", \"new.rs\".",
             folder.display()
-        )
+        )),
+        "{refusal}"
     );
     assert_foreign_files(&changed, &["foreign.rs", "local.rs"])?;
 
@@ -5625,6 +6231,7 @@ fn assert_post_tool_use_foreign_session_recovery(repository: &TempDir) -> TestRe
     )?;
     require_success(&holder, "post-tool-use identity holder")?;
     let (_issuing_directory, issuing_root) = add_worktree(repository, "post-tool-use-issuing")?;
+    fs::write(issuing_root.join("loose.rs"), "")?;
     let mismatch = run_post_tool_use(&issuing_root, &bash_payload(&issuing_root, session))?;
     let feedback = hook_feedback(
         &mismatch,
@@ -10465,23 +11072,26 @@ impl UnrecordedLoss {
     /// Answer the reader's Bash call, and return the number of evidence records that it adds.
     fn records_of_reader_call(&self) -> TestResult<usize> {
         let root = self.repository.path();
-        let evidence_records = || -> TestResult<usize> {
-            Ok(journal_events(root)?
-                .iter()
-                .filter(|event| {
-                    event["op"] == "evidence_revalidated" && event["reservation_id"] == self.subject
-                })
-                .count())
-        };
-        let before = evidence_records()?;
+        let before = evidence_statuses(root, &self.subject)?.len();
         answer_from_both_states(
             root,
             &self.reader,
             &self.payload,
             FirstAnswer::SmallStateAlone,
         )?;
-        Ok(evidence_records()? - before)
+        Ok(evidence_statuses(root, &self.subject)?.len() - before)
     }
+}
+
+/// The integration statuses that the journal records for one reservation, oldest first.
+fn evidence_statuses(root: &Path, reservation_id: &str) -> TestResult<Vec<Value>> {
+    Ok(journal_events(root)?
+        .into_iter()
+        .filter(|event| {
+            event["op"] == "evidence_revalidated" && event["reservation_id"] == reservation_id
+        })
+        .map(|event| event["status"]["status"].clone())
+        .collect())
 }
 
 /// A Bash call leaves released work of another worktree to its holder, in both states.
@@ -10505,6 +11115,57 @@ fn the_small_state_records_lost_evidence_that_live_work_depends_on() -> TestResu
         answer_from_both_states(root, &loss.holder, &payload, FirstAnswer::SmallStateAlone)?;
     let feedback = hook_feedback(&output, HookResponseEvent::PostToolUse, "lost evidence")?;
     assert_eq!(feedback.system_message, LOST_EVIDENCE_POST_TOOL_USE_SUMMARY);
+    Ok(())
+}
+
+/// The direct call judges the released work of both worktrees, and the Bash call of `holder` judges
+/// its own only. The work of `reader` starts at the trunk commit of the `holder` checkpoint.
+#[test]
+fn calls_of_two_scopes_record_one_status_for_lost_released_work() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let worktrees = TempDir::new()?;
+    let [holder, reader] = ["holder", "reader"].map(|name| worktrees.path().join(name));
+    add_named_worktree(&repository, "holder", &holder)?;
+    let subject = claim_path(&holder, "incoming.rs", HOLDER_SESSION)?;
+    commit_fixture_file(&holder, "incoming.rs")?;
+    commit_fixture_file(root, "trunk.rs")?;
+    let checkpoint_trunk = git_revision(root, TRUNK_BRANCH)?;
+    assert_reservation_open(&run_berth(&holder, &["release", &subject, "--json"])?);
+    add_named_worktree(&repository, "reader", &reader)?;
+    let other = claim_path(&reader, "other.rs", "reader")?;
+    commit_fixture_file(&reader, "other.rs")?;
+    assert_reservation_open(&run_berth(&reader, &["release", &other, "--json"])?);
+    for branch in ["holder", "reader"] {
+        GIT.run_without_hooks(root, ["merge", "--quiet", "--no-ff", "--no-edit", branch]);
+    }
+    let board = || require_success(&run_berth(root, &["board", "--json"])?, "board");
+    board()?;
+    for reservation_id in [&subject, &other] {
+        let settled = run_berth(root, &["release", reservation_id, "--json"])?;
+        assert_eq!(
+            json_output(&settled)?["payload"]["data"]["status"],
+            "already_settled"
+        );
+    }
+    GIT.run_without_hooks(root, ["reset", "--hard", "--quiet", &checkpoint_trunk]);
+    commit_fixture_file(root, "rewritten.rs")?;
+    // The first call records the loss, and the second one judges the work without a proof.
+    board()?;
+    board()?;
+    let recorded = evidence_statuses(root, &subject)?;
+    assert_eq!(
+        recorded.last().and_then(Value::as_str),
+        Some("not_integrated")
+    );
+
+    for _ in 0..2 {
+        let payload = bash_payload(&holder, HOLDER_SESSION);
+        require_success(&run_post_tool_use(&holder, &payload)?, "holder call")?;
+        board()?;
+    }
+
+    assert_eq!(evidence_statuses(root, &subject)?, recorded);
     Ok(())
 }
 

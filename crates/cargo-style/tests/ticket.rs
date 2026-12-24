@@ -153,7 +153,6 @@ fn installed_extension_respects_host_transactions() -> TestResult<()> {
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .args([
             "build",
-            "--offline",
             "--locked",
             "--manifest-path",
             "src/ticket/extension/Cargo.toml",
@@ -196,7 +195,6 @@ fn ticket_extension_clippy() -> TestResult<()> {
     lint.current_dir(env!("CARGO_MANIFEST_DIR"))
         .args([
             "clippy",
-            "--offline",
             "--locked",
             "--message-format=short",
             "--manifest-path",
@@ -208,7 +206,7 @@ fn ticket_extension_clippy() -> TestResult<()> {
     let checked = fixture_output_with_deadline(&mut lint, Duration::from_secs(180))?;
     assert!(
         checked.status.success(),
-        "Clippy runs offline. Cache all packages in src/ticket/extension/Cargo.lock before this test.\n{}",
+        "{}",
         String::from_utf8_lossy(&checked.stderr)
     );
     Ok(())

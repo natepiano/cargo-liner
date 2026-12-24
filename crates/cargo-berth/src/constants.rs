@@ -9,6 +9,10 @@ pub(crate) const OVERLAP_WHY_ARGUMENT: &str = "overlap-why";
 pub(crate) const OVERLAP_WHY_ARGUMENT_ID: &str = "overlap_why";
 pub(crate) const OVERLAP_WHY_VALUE_NAME: &str = "REASON";
 
+// remote reads
+/// With the value `1`, a command judges merges only by the local copy of the remote branch.
+pub(crate) const NO_REMOTE_READ_ENVIRONMENT: &str = "CARGO_BERTH_NO_REMOTE_READ";
+
 // orphan retirement
 /// The explanation `OrphanRetirementReason::derived` records when reconciliation, rather than the
 /// user, ends an orphaned reservation. It names the two facts that authorized it, because the

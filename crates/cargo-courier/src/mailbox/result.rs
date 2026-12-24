@@ -1,0 +1,164 @@
+//! What the mailbox knows about one message ID.
+
+use super::Mailbox;
+use super::index::EntryState;
+use super::index::IndexEntry;
+use super::pending;
+use super::receipts;
+use super::receipts::ReceiptEntry;
+use super::receipts::ReceiptError;
+use super::receipts::ReceiptResult;
+use super::record::RecordError;
+use crate::budget::Budget;
+use crate::config::Settings;
+use crate::identity::Checksum;
+use crate::identity::DeliveryId;
+use crate::identity::MailboxId;
+use crate::identity::MessageId;
+use crate::identity::Priority;
+use crate::message::SenderKey;
+use crate::message::StoredMessage;
+use crate::message::Timestamp;
+
+/// A question about one message. Only its sender gets an answer.
+#[derive(Clone, Debug)]
+pub(super) struct ResultQuery {
+    pub(super) id:        MessageId,
+    pub(super) sender:    SenderKey,
+    pub(super) recipient: MailboxId,
+    pub(super) priority:  Priority,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StoredResult {
+    Saved,
+    Claimed {
+        delivery: DeliveryId,
+    },
+    Confirmed {
+        at: Timestamp,
+    },
+    Failed {
+        at: Timestamp,
+    },
+    /// The mailbox has no record for this sender. It never means a failure.
+    Unknown,
+}
+
+/// Why the stored result was not read.
+#[derive(Debug, thiserror::Error)]
+pub(super) enum ResultError {
+    #[error(transparent)]
+    Receipt(#[from] ReceiptError),
+    #[error("the index cannot be read")]
+    Index(#[from] RecordError),
+}
+
+/// Reads the stored result of one message. It takes no lock, and reads no body and no claim.
+pub(super) fn lookup(
+    mailbox: &Mailbox,
+    query: &ResultQuery,
+    settings: &Settings,
+    budget: &mut Budget,
+) -> Result<StoredResult, ResultError> {
+    if let Some(result) = receipt(mailbox, query, settings, budget)? {
+        return Ok(result);
+    }
+    if let Some(entry) = mailbox.index(budget)?.find(query.id) {
+        if (&entry.sender, &mailbox.id) != (&query.sender, &query.recipient) {
+            return Ok(StoredResult::Unknown);
+        }
+        return Ok(match entry.state {
+            EntryState::Pending => StoredResult::Saved,
+            EntryState::Claimed(delivery) => StoredResult::Claimed { delivery },
+        });
+    }
+    // A delivery that ends between the two reads stores the receipt before it removes the entry.
+    Ok(receipt(mailbox, query, settings, budget)?.unwrap_or(StoredResult::Unknown))
+}
+
+fn receipt(
+    mailbox: &Mailbox,
+    query: &ResultQuery,
+    settings: &Settings,
+    budget: &mut Budget,
+) -> Result<Option<StoredResult>, ReceiptError> {
+    let entry = receipts::find(&mailbox.folder, query.id, query.priority, settings, budget)?;
+    Ok(entry.map(|entry| {
+        if entry.sender != query.sender || entry.recipient != query.recipient {
+            return StoredResult::Unknown;
+        }
+        match entry.result {
+            ReceiptResult::Confirmed => StoredResult::Confirmed { at: entry.at },
+            ReceiptResult::Failed | ReceiptResult::Rejected => {
+                StoredResult::Failed { at: entry.at }
+            },
+        }
+    }))
+}
+
+/// What two uses of one message ID must have in common.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct MessageFacts {
+    id:        MessageId,
+    sender:    SenderKey,
+    recipient: MailboxId,
+    priority:  Priority,
+    sent_at:   Timestamp,
+    checksum:  Checksum,
+}
+
+impl MessageFacts {
+    /// The facts of a message in the index of `recipient`.
+    pub(super) fn from_index(entry: IndexEntry, recipient: MailboxId) -> Self {
+        Self {
+            id: entry.id,
+            sender: entry.sender,
+            recipient,
+            priority: entry.priority,
+            sent_at: entry.sent_at,
+            checksum: entry.checksum,
+        }
+    }
+}
+
+impl From<ReceiptEntry> for MessageFacts {
+    fn from(entry: ReceiptEntry) -> Self {
+        Self {
+            id:        entry.id,
+            sender:    entry.sender,
+            recipient: entry.recipient,
+            priority:  entry.priority,
+            sent_at:   entry.sent_at,
+            checksum:  entry.checksum,
+        }
+    }
+}
+
+impl From<&StoredMessage> for MessageFacts {
+    fn from(message: &StoredMessage) -> Self {
+        Self {
+            id:        message.id,
+            sender:    SenderKey::from(message),
+            recipient: message.mailbox(),
+            priority:  message.priority,
+            sent_at:   message.sent_at,
+            checksum:  pending::checksum(message),
+        }
+    }
+}
+
+/// Whether a message is the stored one or another message with its ID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Sameness {
+    Same,
+    Different,
+}
+
+pub(super) fn same_message(stored: &MessageFacts, message: &StoredMessage) -> Sameness {
+    if *stored == MessageFacts::from(message) {
+        Sameness::Same
+    } else {
+        Sameness::Different
+    }
+}

@@ -1,0 +1,209 @@
+//! The files of a mailbox.
+
+#[cfg_attr(not(test), expect(dead_code, reason = "first user: the admission"))]
+mod capacity;
+mod constants;
+mod durable;
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod fixture;
+mod index;
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod layout_tests;
+mod lock;
+#[cfg_attr(not(test), expect(dead_code, reason = "first user: the admission"))]
+mod pending;
+#[cfg_attr(not(test), expect(dead_code, reason = "first user: the admission"))]
+mod receipts;
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod receipts_tests;
+mod record;
+#[cfg_attr(not(test), expect(dead_code, reason = "first user: the admission"))]
+mod repeat;
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod repeat_tests;
+#[cfg_attr(not(test), expect(dead_code, reason = "first user: the admission"))]
+mod result;
+pub(crate) mod review;
+#[cfg_attr(not(test), expect(dead_code, reason = "first user: the admission"))]
+mod schedule;
+
+use std::path::Path;
+use std::path::PathBuf;
+
+use serde_json::Error;
+
+use self::constants::INDEX_FILE;
+use self::constants::MAILBOXES_FOLDER;
+use self::constants::PENDING_FOLDER;
+use self::constants::ROUTINE_RECEIPTS_FOLDER;
+use self::constants::TEMPORARY_FOLDER;
+use self::constants::URGENT_RECEIPTS_FOLDER;
+use self::durable::DurableError;
+use self::index::Index;
+use self::lock::LockError;
+use self::lock::MailboxLock;
+use self::record::RecordError;
+use self::schedule::Schedule;
+use self::schedule::ScheduleError;
+use crate::budget::Budget;
+use crate::budget::DeadlineError;
+use crate::config::Settings;
+use crate::constants::HomeError;
+use crate::constants::state_root;
+use crate::identity::MailboxId;
+
+/// The folder of one mailbox, with its schedule and its index.
+#[derive(Debug)]
+struct Mailbox {
+    id:      MailboxId,
+    folder:  PathBuf,
+    /// The largest number of messages that the settings permit.
+    entries: usize,
+}
+
+/// Why the mailbox cannot be used.
+#[derive(Debug, thiserror::Error)]
+enum MailboxError {
+    #[error(transparent)]
+    Home(#[from] HomeError),
+    #[error(transparent)]
+    Deadline(#[from] DeadlineError),
+    #[error(transparent)]
+    Lock(#[from] LockError),
+    #[error("the mailbox has layout {0}, which is newer than this program")]
+    NewerLayout(u64),
+    #[error("the index holds mail and the schedule does not exist")]
+    ScheduleMissing,
+    #[error("the schedule belongs to index version {schedule}, and the index has version {index}")]
+    Inconsistent { schedule: u64, index: u64 },
+    #[error("the index cannot be read")]
+    Index(#[source] RecordError),
+    #[error(transparent)]
+    Schedule(ScheduleError),
+    #[error("the index has no JSON form")]
+    Form(#[from] Error),
+    #[error(transparent)]
+    Durable(#[from] DurableError),
+}
+
+impl From<ScheduleError> for MailboxError {
+    fn from(error: ScheduleError) -> Self {
+        match error {
+            ScheduleError::NewerLayout(layout) => Self::NewerLayout(layout),
+            error => Self::Schedule(error),
+        }
+    }
+}
+
+impl Mailbox {
+    /// Opens the mailbox `id` and creates its files when they are absent.
+    #[expect(dead_code, reason = "first user: the admission")]
+    fn open(
+        id: &MailboxId,
+        settings: &Settings,
+        budget: &mut Budget,
+    ) -> Result<Self, MailboxError> {
+        let root = state_root()?.join(MAILBOXES_FOLDER);
+        Self::open_in(&root, id, settings, budget)
+    }
+
+    fn open_in(
+        root: &Path,
+        id: &MailboxId,
+        settings: &Settings,
+        budget: &mut Budget,
+    ) -> Result<Self, MailboxError> {
+        let entries = settings
+            .mailbox
+            .routine
+            .messages
+            .saturating_add(settings.mailbox.urgent.messages);
+        let mailbox = Self {
+            id:      id.clone(),
+            folder:  root.join(id.to_string()),
+            entries: usize::try_from(entries).unwrap_or(usize::MAX),
+        };
+        durable::create_folder(&mailbox.folder)?;
+        let lock = mailbox.lock(budget)?;
+        match Schedule::read(&mailbox.folder, budget) {
+            Err(ScheduleError::Record(RecordError::Missing)) => mailbox.create(&lock, budget)?,
+            schedule => {
+                schedule?;
+            },
+        }
+        Ok(mailbox)
+    }
+
+    /// Takes the lock inside the time of `budget`.
+    fn lock(&self, budget: &Budget) -> Result<MailboxLock, MailboxError> {
+        let wait = budget.deadline.remaining()?;
+        Ok(MailboxLock::acquire(&self.folder, wait)?)
+    }
+
+    /// Reads the schedule and the index that belongs to it.
+    #[cfg_attr(not(test), expect(dead_code, reason = "first user: the admission"))]
+    fn read(
+        &self,
+        _: &MailboxLock,
+        budget: &mut Budget,
+    ) -> Result<(Schedule, Index), MailboxError> {
+        let schedule = Schedule::read(&self.folder, budget)?;
+        let index = self.index(budget).map_err(MailboxError::Index)?;
+        if schedule.index_version != index.version {
+            return Err(MailboxError::Inconsistent {
+                schedule: schedule.index_version,
+                index:    index.version,
+            });
+        }
+        Ok((schedule, index))
+    }
+
+    fn index(&self, budget: &mut Budget) -> Result<Index, RecordError> {
+        Index::read(&self.folder, self.entries, budget)
+    }
+
+    /// Creates the folders and the first two files. The schedule is the last one, so an interrupted
+    /// call starts again.
+    fn create(&self, lock: &MailboxLock, budget: &mut Budget) -> Result<(), MailboxError> {
+        for folder in [
+            PENDING_FOLDER,
+            ROUTINE_RECEIPTS_FOLDER,
+            TEMPORARY_FOLDER,
+            URGENT_RECEIPTS_FOLDER,
+        ] {
+            durable::create_folder(&self.folder.join(folder))?;
+        }
+        let index = match self.index(budget) {
+            Ok(index) if index.entries.is_empty() => index,
+            Ok(_) => return Err(MailboxError::ScheduleMissing),
+            Err(RecordError::Missing) => {
+                let index = Index::first();
+                durable::replace(
+                    lock,
+                    &self.folder.join(INDEX_FILE),
+                    &serde_json::to_vec(&index)?,
+                )?;
+                index
+            },
+            Err(error) => return Err(MailboxError::Index(error)),
+        };
+        Schedule::first(index.version).store(lock, index.version)?;
+        Ok(())
+    }
+}

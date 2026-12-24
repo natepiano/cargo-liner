@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::btree_map::Entry;
+use std::mem::Discriminant;
 use std::path::Path;
 use std::time::Duration;
 
@@ -314,6 +315,7 @@ fn kept_work_can_expire(
 pub(super) struct RecordFacts {
     /// The byte length of the record, newline included.
     bytes:      u64,
+    operation:  Discriminant<JournalOperation>,
     kind:       RecordKind,
     /// Each identity in the operation that can be a reservation. An edge or an event has the same
     /// form, so [`Self::references`] keeps only the known reservations.
@@ -354,12 +356,16 @@ impl RecordFacts {
         };
         Ok(Self {
             bytes,
+            operation: std::mem::discriminant(&event.operation),
             kind,
             identities: reservation_identities(&serde_json::to_value(&event.operation)?),
         })
     }
 
     pub(super) const fn bytes(&self) -> u64 { self.bytes }
+
+    /// Which operation the record holds.
+    pub(super) const fn operation(&self) -> Discriminant<JournalOperation> { self.operation }
 
     pub(super) const fn is_merge_extent_observation(&self) -> bool {
         matches!(self.kind, RecordKind::MergeExtentObservation)

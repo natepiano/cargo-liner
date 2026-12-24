@@ -3,7 +3,9 @@
 The wire contract for tools that consume `cargo-berth` output: the envelope
 `cargo berth board --json` emits, and the journal records the ledger appends.
 The journal is stable: a ledger written by an older binary must replay, so
-records gain new variants and never rename or drop a field. The envelope changes
+records gain new variants and never rename a field. A new record can omit a field
+only when an older binary has a default for it and no reader decides with it, as
+`identity_inputs` in a derived observation. The envelope changes
 with the binary; `output_contract_version` names its generation and rises
 whenever a field or section is renamed or removed.
 
@@ -319,7 +321,7 @@ offset. Reservation rows occur at
   `scoped_patch_equivalent`, or `rewritten_witness_ancestor`. `trunk_oid` is the
   evaluated proof commit of the reservation's judged branch: its recorded
   target, or the repository trunk when that target ref is missing. The proof
-  commit is the commit of the branch's configured upstream, or the local tip
+  commit is the commit of the local copy of the branch's configured upstream, or the local tip
   when the branch has no upstream, so a merge that is not pushed reads
   `not_integrated`
   ([worktree-coordination.md](worktree-coordination.md#integration-proof)).
@@ -339,7 +341,8 @@ offset. Reservation rows occur at
 - `ahead_behind_main.status`: `counts` with `ahead` and `behind`; `unrelated`;
   or `unavailable`.
 - `merge_extent.status`: an active or outstanding row carries its live merge
-  extent: `not_derived` with `protection`; `empty` with `key`; `protected` with
+  extent: `not_derived` with `protection` (no observation yet);
+  `empty` with `key`; `protected` with
   `key` and `scopes`; or `unavailable` with `retained_evidence` (the
   `not_derived`, `empty`, or `protected` form) and `failure`. A released row
   carries `released` with `at_release`, which holds the extent last observed
@@ -352,7 +355,10 @@ offset. Reservation rows occur at
   unreleased reservations, `reservation_group`:
   `{ "kind": "reservation_shares", "reservation_ids": [<uuid-v7>, ...] }`,
   ids sorted. A lone reservation's key omits `reservation_group`
-  (`full_holder`) and its extent covers the whole checkout.
+  (`full_holder`) and its extent covers the whole checkout. If the holder left
+  the claim branch of the reservation with unmerged work, the `key` also carries
+  `left_branch` with `tip` and `scopes`: the tip of that branch and the paths of
+  the reservation on it. `head` is still the commit of the holder.
 
 The remaining row enums are scalar strings:
 `edit_blocking_status = blocking | clear`, `visibility = active_constraint |
@@ -496,8 +502,9 @@ The sections mean:
   decodes. An outstanding reservation that settles during reconciliation raises
   no orphan alert; settlement needs its work proven at the actual tip of its
   judged branch, its own merge extent `empty`, and, at a present non-trunk
-  target, a cover of that branch. An orphan with no checkout has an
-  `unavailable` extent, so it never settles and keeps its orphan alert. The stale action names the reservation for `renew`; the bypass alert names
+  target, a cover of that branch. If the target has a remote upstream, the same
+  command must also fetch it. An orphan with no checkout has an
+  `unavailable` extent, so it never settles on its own and keeps its orphan alert until `release` or `resolve` ends it. The stale action names the reservation for `renew`; the bypass alert names
   the recovery step.
 - `git_cost`: exact Git-call counts used to build this board.
 
@@ -515,6 +522,28 @@ the envelope's `message` ends with one line for each release:
 one block for each, with the summary
 `cargo-berth released a reservation automatically.` No payload member carries
 these notices.
+
+A hand-run `board`, `claim` and `release` can add one line to `message` for each target
+branch of a merged reservation:
+
+- `Branch <name> has no upstream. cargo-berth compared with the local branch only.`
+  The command ended a reservation on a branch that has no upstream.
+- `Cannot read the branch <name> from <remote>. Merged reservations on it stay open for now. Cause: <Git error>`
+  The fetch of the upstream failed. The `status` and `exit_code` do not change.
+- `No branch <name> exists on <remote>. Merged reservations on it stay open for now.`
+  The remote deleted the branch. The line also gives the `retarget` and
+  `resolve --integrated-as` commands for each waiting reservation.
+- `The merge into the branch <name> is not confirmed, because CARGO_BERTH_NO_REMOTE_READ=1 permits no remote read.`
+  The line also gives the command that confirms the merge.
+
+A `check` or `claim` that an overlap blocks adds one line for each blocking
+reservation whose merge is only in the local target branch, and for each one
+whose upstream has no local copy.
+
+These lines come before the automatic release lines. The `presentation` adds one
+block for each, with the summary
+`cargo-berth checked the target branch of a merged reservation.` No payload
+member carries these notices.
 
 Board `lost_integration_evidence` entries use this tagged form:
 
@@ -546,7 +575,9 @@ a commit on the judged branch that carries the protected work, which is the
 as `trunk_oid`, the judged branch's resolved tip, which no longer proves the
 work; the operator must name a commit on that branch that carries it. A
 lost-evidence alert fires only when the judged branch no longer proves the tip,
-so with a resolved tip it always uses `name_carrying_trunk_commit`.
+so with a resolved tip it always uses `name_carrying_trunk_commit`. An integrated
+release older than 24 hours is not judged again, unless an unfinished reservation
+needs it or the ledger already recorded the loss.
 `recovery.kind = resolve_trunk_first` omits `trunk_oid` and requires the judged
 branch to resolve before the action is usable. Every alternative
 carries `action.action = resolve_integrated_as` and its `reservation_id`.
@@ -725,9 +756,17 @@ tagged by `status`:
   superseded, no expired history can be removed, and `journal.ndjson` is
   byte-identical.
 - `{ "status": "compacted", "removed": { "records", "bytes" }, "remaining":
-  { "records", "bytes" } }`: `removed` counts the superseded merge extent
-  observations and expired history records taken out, and `remaining` the
-  records the compacted journal holds. Byte counts include each record's newline.
+  { "records", "bytes" }, "operations": [...] }`: `removed` counts the superseded
+  merge extent observations and expired history records taken out, and `remaining`
+  the records the compacted journal holds. Byte counts include each record's newline.
+  `operations` gives the same records for each journal operation, as
+  `{ "operation", "removed": { "records", "bytes" }, "remaining": { "records",
+  "bytes" } }`. `operation` is the `op` value of the records. The operation with the
+  most bytes is first, and the sums of the entries are `removed` and `remaining`.
+
+An automatic compaction has no response. Its counts are in
+`journal-operations.json` in the ledger directory
+([operations.md](operations.md)).
 
 A refused compaction returns status `ledger_unreadable` and exit code `4`, with
 a `message` that names the cause and ends with `The journal is unchanged.`. Lock
@@ -1030,12 +1069,14 @@ If the folder no longer exists, the hook uses the last known protection because 
 
 When a session selects a reservation in another worktree, drift checks for an active local claim by the same session key.
 Without one, it checks for an active local claim by another key with the same unit part, for example the key of one phase.
+A claim that the same Claude Code session made under any other name counts too, for example `<unit>.<date>.<time>` (List 6158).
 Exactly one such claim lets drift use that reservation without changing the session selection. Otherwise, the command returns `session_worktree_mismatch` with exit code 5.
 After a completed Bash call, this refusal reads the Git status of the current folder and fills `foreign_held_files`.
 Its message then ends with one line: `No active claim in <folder> covers these changed files: "a.rs", "b.rs".`
 The line names each changed file one time in sorted order. It names at most 20 files and then gives the number of the others, as in `, and 312 more.` `foreign_held_files` has no such limit. The message has no such line when active claims in that folder cover all changed files.
 A file that a claim of a different session in the same folder covers is not in the line. `foreign_held_files` lists it when that claim has a different coordination run.
-A `drift` command that a person runs does not read the status and has no such line.
+When the worktree has no dirty file and no new commit, the hook states no refusal and `foreign_held_files` is empty (List 6158). See `worktree-coordination.md` for what counts as a new commit.
+A `drift` command that a person runs does not read the status and has no such line. It returns the refusal also for a worktree without work.
 This substitution applies only to active session selections.
 It does not override `--reservation` or a run that `CARGO_BERTH_RUN` selects.
 A drift widening preserves an existing session selection, even for `drift --reservation`.
@@ -1142,8 +1183,8 @@ That action returns exit code 8 when it works and the reservation stays open.
 `payload.cause` is present only with exit code 9. Its `kind` has one of these
 values:
 
-- `holder_unavailable`: Berth cannot read the holder worktree. It carries
-  `holder_path`.
+- `holder_unavailable`: Berth cannot read the holder worktree, and Git lists it
+  or something is at its recorded path. It carries `holder_path`.
 - `target_uncovered`: the integration target has no fresh cover. It carries
   `target`.
 - `object_missing`: Git confirmed that a required object is absent. It carries
@@ -1163,8 +1204,9 @@ A completed `release` response carries `payload.kind = "release"`.
   extent (`[]` when that extent is empty).
 - `checkpointed_pending_paths_unavailable`: the same checkpoint when the
   extent has no current observation. The message gives the holder worktree path and the cause. The payload omits `pending_paths`.
-- `outstanding`: the reservation's own merge extent still holds work. It
-  carries `pending_paths` and `marker`.
+- `outstanding`: the reservation's own merge extent still holds work, or its
+  worktree is removed and its holder has work after the saved commit that the
+  target does not have. It carries `pending_paths` and `marker`.
 - `resnapshotted`: the holder's HEAD moved past the protected tip, so the
   checkpoint moved to it. It carries `protected_tip`, `trunk_oid`, `marker`,
   and `pending_paths` (`[]` when the observed extent is empty).
@@ -1172,6 +1214,9 @@ A completed `release` response carries `payload.kind = "release"`.
   extent has no current observation. The message gives the holder worktree path and the cause. The payload omits `pending_paths`.
 - `target_uncovered`: integration is proved but the present non-trunk target
   has no fresh cover. It carries `target`.
+- `target_unread`: the target must confirm the merge, but no read of its
+  upstream answered. It carries `target` and `reason`. The `kind` of `reason` is
+  `remote_failed` with `detail`, `branch_missing`, or `reads_disabled`.
 - `evidence_revalidated`: the evidence changed without settling and no
   pending paths are known. It carries `evidence` and `marker`.
 - `already_settled`: the reservation already carried its disposition. It
@@ -1183,7 +1228,7 @@ A completed `release` response carries `payload.kind = "release"`.
   the reservation. It carries `disposition`, `marker`, and
   `session_mapping_publication`.
 
-The first six have envelope `status = "outstanding"`. `evidence_revalidated`
+The first seven have envelope `status = "outstanding"`. `evidence_revalidated`
 and `already_settled` take the envelope status from `evidence` (`integrated`,
 `outstanding` for `not_integrated`, `trunk_rewritten`, or `object_unknown`).
 For `already_settled` and `evidence_revalidated`, a prior
@@ -1213,6 +1258,17 @@ An integrated release appends
 `evidence_revalidated` and then `release` in one locked transaction, so one
 call after the merge answers `released`. Messages and the judgment behind
 each outcome are in [parallel-phases.md](parallel-phases.md).
+
+If `release <id>` cannot fetch the upstream that must confirm the merge of that
+reservation, it returns `outstanding` with exit code `8` and the status
+`target_unread`. The reservation stays open, and `payload.reservation_state` is
+`open`. For `remote_failed`, the `message` is:
+
+```text
+Cannot read the branch <name> from <remote>. Reservation <id> stays open. Run `cargo-berth release <id>` again when the network works. Cause: <Git error>
+```
+
+With `--keep-work` or `--abandon`, the release does not read the upstream.
 
 If the first checkpoint proof fails, release returns `invalid_input` with exit
 code `5` and `payload.kind = "no_facts"`. The reservation stays active. The
@@ -1290,8 +1346,8 @@ Every record has this envelope:
 - `actor`: `{ "repository": <uuid-v7>, "worktree": <uuid-v7>, "run":
   <uuid-v7> }`.
 - `identity_inputs`: the process inputs captured for actor diagnosis, absent
-  when no inputs were captured. Every mutation writes the `recorded` form
-  described below.
+  when no inputs were captured. A derived observation has none. Every other
+  mutation writes the `recorded` form described below.
 - `at`: an RFC 3339 UTC string with millisecond precision.
 - `projection_generation`: the integer generation published by this append.
 - `op`: the operation discriminator. Operation fields are flattened into the
@@ -1308,7 +1364,14 @@ SHA-256 digest of a reservation's scopes in path-then-kind order: two revisions
 are equal exactly when the scope sets are. Records written before the digest
 carry the scope array instead and decode unchanged.
 
-`identity_inputs` has this form on every new journal mutation:
+A derived observation holds only facts that the program read from Git and from the
+journal. Its operations are `merge_extent_observed`, `holder_merge_extent_observed`,
+`evidence_revalidated`, `scoped_patch_equivalence_checked`,
+`scoped_patch_comparison_attempted`, `successor_scoped_patch_equivalence_checked` and
+`successor_scoped_patch_comparison_attempted`. An older program wrote `identity_inputs`
+in these records too. No reader uses it.
+
+`identity_inputs` has this form on every other new journal mutation:
 
 ```json
 {
@@ -1334,7 +1397,8 @@ Either session variable can name the harness session: `CARGO_BERTH_SESSION_ID`
 when set, otherwise `CLAUDE_CODE_SESSION_ID` for any command other than
 `cargo-berth hook` and the managed git hooks. A `recorded` set may omit
 `claude_code_session_id`, meaning that input was not captured for the record;
-every other member is required, and every new mutation writes all six inputs.
+every other member is required. Every new record writes all six inputs, except a
+derived observation, which has no `identity_inputs`.
 
 Each environment field is `unset`, `utf8` with its exact raw `value`,
 `too_long` with `observed_bytes`, or `non_utf8`. `invocation_directory` is

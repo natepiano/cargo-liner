@@ -3226,6 +3226,41 @@ mod tests {
         Ok(())
     }
 
+    /// A program from before `left_branch` records the commit of the holder and never reads the
+    /// field. Both versions must replay the record of the other.
+    #[test]
+    fn an_integration_record_replays_when_all_the_work_is_on_the_left_branch()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let scopes = json!([{"kind": "file", "path": "src/lib.rs"}]);
+        let events = [
+            claim_event("presented")?,
+            journal_event(
+                2,
+                &json!({
+                    "op": "merge_extent_observed", "reservation_id": RESERVATION_ID,
+                    "extent": {"status": "protected", "scopes": scopes, "key": {
+                        "trunk": TRUNK_OID, "head": SECOND_TRUNK_OID,
+                        "working_tree": {"tracked_paths": [], "untracked_paths": []},
+                        "left_branch": {"tip": PROTECTED_TIP, "scopes": scopes},
+                    }},
+                    "run_status": "editing",
+                }),
+            )?,
+            journal_event(
+                3,
+                &json!({
+                    "op": "integrate_absent_holder", "reservation_id": RESERVATION_ID,
+                    "evidence": {
+                        "work_head": SECOND_TRUNK_OID, "target": TRUNK_OID,
+                        "reason": "holder_absent_and_head_integrated",
+                    },
+                }),
+            )?,
+        ];
+        RetainedReservationSet::replay(&events)?;
+        Ok(())
+    }
+
     fn assert_release_activity(kind: &str) -> Result<(), Box<dyn std::error::Error>> {
         let claim = claim_event("presented")?;
         let release = journal_event(

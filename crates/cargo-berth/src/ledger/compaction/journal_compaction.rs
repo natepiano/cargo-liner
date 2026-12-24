@@ -22,9 +22,14 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::path::PathBuf;
 
+use serde::Serialize;
 use uuid::Uuid;
 
 use super::maintenance;
+use super::operation_records;
+use super::operation_records::OperationNames;
+use super::operation_records::OperationRecords;
+use super::operation_records::PlannedRewrite;
 use crate::ids::RecordedAt;
 use crate::ids::RepoInstanceId;
 use crate::ids::ReservationId;
@@ -54,26 +59,49 @@ use crate::reservation::ReservationReplayError;
 use crate::session::SessionCompactionFold;
 
 /// What one journal compaction did.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum JournalCompaction {
     /// No superseded observation or expired, unreferenced history can be removed.
     NothingToCompact,
     /// The journal was rewritten without superseded observations and expired, unreferenced history.
     Compacted {
         /// The records dropped.
-        removed:   JournalRecords,
+        removed:    JournalRecords,
         /// The records the compacted journal holds.
-        remaining: JournalRecords,
+        remaining:  JournalRecords,
+        /// The same records for each operation, the operation with the most bytes first.
+        operations: Vec<OperationRecords>,
     },
 }
 
 /// A number of journal records and their byte length, newlines included.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 pub(crate) struct JournalRecords {
     /// The number of records.
     pub(crate) records: u64,
     /// The byte length of the records.
     pub(crate) bytes:   u64,
+}
+
+impl JournalRecords {
+    pub(super) const NONE: Self = Self {
+        records: 0,
+        bytes:   0,
+    };
+
+    /// The records that `replay` covers.
+    fn replayed(replay: &JournalReplay) -> Self {
+        Self {
+            records: replay.record_count,
+            bytes:   u64::from(replay.end_offset),
+        }
+    }
+
+    /// Count one more record of `bytes`.
+    pub(super) const fn add(&mut self, bytes: u64) {
+        self.records += 1;
+        self.bytes += bytes;
+    }
 }
 
 /// Why a journal compaction did not complete.
@@ -115,19 +143,22 @@ pub(super) enum PublicationBoundary {
 /// A journal's replay and the records its compaction keeps.
 struct CompactionPlan {
     /// The replay of the whole journal.
-    replay:   JournalReplay,
+    replay:     JournalReplay,
     /// Whether the rewrite keeps each complete record of the journal, in append order.
-    records:  Vec<RecordRetention>,
+    records:    Vec<RecordRetention>,
     /// The original byte and record counts, before pruning its expected fold.
-    original: JournalRecords,
+    original:   JournalRecords,
     /// The expired reservations that the plan removes.
-    removed:  BTreeSet<ReservationId>,
+    removed:    BTreeSet<ReservationId>,
+    /// What the plan does with the records of each operation.
+    operations: Vec<OperationRecords>,
 }
 
 /// A plan to replace the journal, or none because a replacement frees too few bytes.
 enum CompactionPlanning {
     Rewrite(Box<CompactionPlan>),
-    Unchanged,
+    /// The records of each operation, with the ones that a replacement can remove.
+    Unchanged(Vec<OperationRecords>),
 }
 
 /// A verified rewrite bound to the exact journal file it replaces.
@@ -247,10 +278,15 @@ impl PreparedJournalCompaction {
         if history::records_name_any(&appended, &self.removed) {
             return Ok(false);
         }
-        let (replay, complete_end) = std::mem::replace(&mut self.replay, JournalReplay::empty())
-            .extended_over(&appended)
+        let mut kept = Vec::new();
+        let (replay, ending) = std::mem::replace(&mut self.replay, JournalReplay::empty())
+            .extended_over_reader(&mut appended.as_slice(), path, |event, bytes| {
+                kept.push(
+                    operation_records::operation_name(&event.operation).map(|name| (name, bytes)),
+                );
+            })
             .map_err(JournalError::at(path))?;
-        if complete_end != appended.len() {
+        if ending == JournalEnding::IncompleteRecord {
             return Err(JournalCompactionError::Refused(
                 path.to_owned(),
                 CompactionRefusal::IncompleteFinalRecord,
@@ -262,6 +298,10 @@ impl PreparedJournalCompaction {
                 CompactionRefusal::ReservationReplay(error.clone()),
             ));
         }
+        let kept = kept
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| LedgerError::JournalEncoding(path.to_owned(), error))?;
         let mut replacement = OpenOptions::new()
             .append(true)
             .open(&self.journal_path)
@@ -279,9 +319,14 @@ impl PreparedJournalCompaction {
             "sync the compacted journal",
             &self.journal_path,
         ))?;
-        if let JournalCompaction::Compacted { remaining, .. } = &mut self.result {
-            remaining.records = replay.record_count;
-            remaining.bytes = u64::from(replay.end_offset);
+        if let JournalCompaction::Compacted {
+            remaining,
+            operations,
+            ..
+        } = &mut self.result
+        {
+            *remaining = JournalRecords::replayed(&replay);
+            operation_records::add_kept_records(operations, kept);
         }
         self.replay = replay;
         // The checkpoint still certifies its unchanged prefix. Its reader advances this tail.
@@ -383,7 +428,7 @@ impl Ledger {
             );
             // Release the lock before the prepared replay is freed.
             std::mem::drop(lock);
-            return published.map(|()| prepared.result);
+            return published.map(|()| prepared.result.clone());
         }
     }
 
@@ -481,7 +526,9 @@ impl Ledger {
     }
 
     /// Read, prune, write and verify a rewrite without owning the mutation lock. A rewrite that
-    /// frees no bytes, or fewer than `minimum_freed_bytes`, writes no file.
+    /// frees no bytes, or fewer than `minimum_freed_bytes`, writes no journal.
+    ///
+    /// Each complete plan stores its counts ([`Self::record_operations`]).
     ///
     /// The journal is read two times, first to plan and then to copy the kept records. Each read
     /// holds one record in memory at a time.
@@ -501,15 +548,17 @@ impl Ledger {
             .get_ref()
             .metadata()
             .map_err(LedgerError::io_at("inspect the journal", path))?;
-        let CompactionPlanning::Rewrite(plan) = CompactionPlan::of(
+        let planning = CompactionPlan::of(
             &mut journal,
             repo_instance_id,
             now,
             &self.paths.repository_root,
             path,
             minimum_freed_bytes,
-        )?
-        else {
+        )?;
+        let (rewrite, operations) = planning.operations();
+        self.record_operations(now, rewrite, operations);
+        let CompactionPlanning::Rewrite(plan) = planning else {
             return Ok(CompactionPreparation::Unchanged(source));
         };
         let CompactionPlan {
@@ -517,20 +566,10 @@ impl Ledger {
             records,
             original,
             removed,
+            operations,
         } = *plan;
-        let journal_path = self.paths.directory.join(format!(
-            "{JOURNAL_COMPACTION_TEMPORARY_FILE_NAME}.{}",
-            Uuid::now_v7()
-        ));
+        let (journal_path, temporary_file) = self.create_compacted_journal()?;
         let checkpoint_path = journal_path.with_added_extension("checkpoint");
-        let temporary_file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&journal_path)
-            .map_err(LedgerError::io_at(
-                "create the compacted journal",
-                &journal_path,
-            ))?;
         let source_file = journal
             .get_ref()
             .try_clone()
@@ -581,18 +620,31 @@ impl Ledger {
         // The checkpoint encodes the compacted replay. Free the original replay first.
         drop(original_replay);
         prepared.store_checkpoint(repo_instance_id, &compacted, &last_record)?;
+        let remaining = JournalRecords::replayed(&compacted);
         prepared.result = JournalCompaction::Compacted {
-            removed:   JournalRecords {
-                records: original.records - compacted.record_count,
-                bytes:   original.bytes - u64::from(compacted.end_offset),
+            removed: JournalRecords {
+                records: original.records - remaining.records,
+                bytes:   original.bytes - remaining.bytes,
             },
-            remaining: JournalRecords {
-                records: compacted.record_count,
-                bytes:   u64::from(compacted.end_offset),
-            },
+            remaining,
+            operations,
         };
         prepared.replay = compacted;
         Ok(CompactionPreparation::Ready(Box::new(prepared)))
+    }
+
+    /// Create a new uniquely named file for a compacted journal.
+    fn create_compacted_journal(&self) -> Result<(PathBuf, File), LedgerError> {
+        let path = self.paths.directory.join(format!(
+            "{JOURNAL_COMPACTION_TEMPORARY_FILE_NAME}.{}",
+            Uuid::now_v7()
+        ));
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(LedgerError::io_at("create the compacted journal", &path))?;
+        Ok((path, file))
     }
 
     /// Publish an already verified rewrite while its source file is still current.
@@ -641,6 +693,16 @@ impl Ledger {
     }
 }
 
+impl CompactionPlanning {
+    /// What the plan does with the journal, and with the records of each operation.
+    fn operations(&self) -> (PlannedRewrite, &[OperationRecords]) {
+        match self {
+            Self::Rewrite(plan) => (PlannedRewrite::Started, &plan.operations),
+            Self::Unchanged(operations) => (PlannedRewrite::TooFewBytes, operations),
+        }
+    }
+}
+
 impl CompactionPlan {
     /// Plan a replacement when it frees at least one byte and at least `minimum_freed_bytes`.
     ///
@@ -655,10 +717,15 @@ impl CompactionPlan {
     ) -> Result<CompactionPlanning, JournalCompactionError> {
         let mut session_fold = SessionCompactionFold::default();
         let mut records = Vec::new();
+        let mut names = OperationNames::default();
         let (mut replay, ending) = JournalReplay::empty()
             .extended_over_reader(journal, path, |event, bytes| {
                 session_fold.observe(event);
-                records.push(RecordFacts::of(event, bytes));
+                records.push(
+                    names
+                        .observe(&event.operation)
+                        .and_then(|()| RecordFacts::of(event, bytes)),
+                );
             })
             .map_err(JournalError::at(path))?;
         if let Err(error) = &replay.reservations {
@@ -710,10 +777,7 @@ impl CompactionPlan {
             &roots.reservations,
         )
         .map_err(|error| LedgerError::JournalEncoding(path.to_owned(), error))?;
-        let original = JournalRecords {
-            records: replay.record_count,
-            bytes:   u64::from(replay.end_offset),
-        };
+        let original = JournalRecords::replayed(&replay);
         let retentions = kept_extents
             .into_iter()
             .enumerate()
@@ -725,14 +789,13 @@ impl CompactionPlan {
                 }
             })
             .collect::<Vec<_>>();
-        let freed_bytes = records
+        let operations = names.count(&records, &retentions);
+        let freed_bytes = operations
             .iter()
-            .zip(&retentions)
-            .filter(|(_, retention)| matches!(retention, RecordRetention::Remove))
-            .map(|(record, _)| record.bytes())
+            .map(|operation| operation.removed.bytes)
             .sum::<u64>();
         if freed_bytes == 0 || freed_bytes < minimum_freed_bytes {
-            return Ok(CompactionPlanning::Unchanged);
+            return Ok(CompactionPlanning::Unchanged(operations));
         }
         expired
             .prune(&mut replay)
@@ -742,6 +805,7 @@ impl CompactionPlan {
             records: retentions,
             original,
             removed: expired.into_ids(),
+            operations,
         })))
     }
 }
@@ -1347,8 +1411,9 @@ mod tests {
     fn a_second_compaction_drops_nothing() -> Result<(), Box<dyn Error>> {
         let fixture = CompactionFixture::round_trip()?;
         let original = fixture.journal()?;
-        let JournalCompaction::Compacted { removed, remaining } =
-            fixture.ledger.compact_journal()?
+        let JournalCompaction::Compacted {
+            removed, remaining, ..
+        } = fixture.ledger.compact_journal()?
         else {
             return Err("the round-trip sequence supersedes two observations".into());
         };
@@ -1489,7 +1554,7 @@ mod tests {
         let removed_bytes = |journal: &[u8]| -> Result<u64, Box<dyn Error>> {
             let kept = match plan_of(journal, repository, &RecordedAt::now())? {
                 CompactionPlanning::Rewrite(plan) => kept_bytes(&plan, journal)?.len(),
-                CompactionPlanning::Unchanged => journal.len(),
+                CompactionPlanning::Unchanged(_) => journal.len(),
             };
             Ok(u64::try_from(journal.len() - kept)?)
         };

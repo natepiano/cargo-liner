@@ -2,6 +2,7 @@
 //! publish.
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::convert::Infallible;
 use std::error::Error;
 use std::fmt;
@@ -43,14 +44,18 @@ use super::selection::DriftSelectionError;
 use super::selection::PostCommitWideningSelection;
 use super::selection::PostWriteFirstTouchRequirement;
 use super::selection::ResolvedDriftSubjects;
+use crate::config::BerthConfig;
 use crate::config::Enrollment;
 use crate::coordination_identity;
 use crate::coordination_identity::CoordinationIdentityRejection;
 use crate::coordination_identity::CoordinationIdentityValidationContext;
 use crate::coordination_identity::CoordinationIdentityValidationError;
 use crate::coordination_identity::IssuingWorktreeRun;
+use crate::coordination_identity::IssuingWorktreeWork;
 use crate::coordination_identity::RecoveryCommandLine;
 use crate::edge::RepositorySnapshot;
+use crate::git;
+use crate::git::HeadCommitRecord;
 use crate::git::RetentionMaintenance;
 use crate::git::WorktreeOperation;
 use crate::git::WorktreeSettlement;
@@ -61,6 +66,7 @@ use crate::ids::ReservationScopePath;
 use crate::ids::WorktreeId;
 use crate::ledger;
 use crate::ledger::EditAuthorization;
+use crate::ledger::IntegrationTarget;
 use crate::ledger::Ledger;
 use crate::ledger::LedgerCommittedActionError;
 use crate::ledger::LedgerError;
@@ -83,6 +89,7 @@ use crate::reconcile::ReconciledJournalSnapshot;
 use crate::reconcile::ReconciliationReport;
 use crate::reservation::ActingHeadContainment;
 use crate::reservation::ReservationReplayError;
+use crate::reservation::RetainedProtectedTip;
 use crate::reservation::RetainedReservationSet;
 use crate::scope::DeclaredReservationScopeSet;
 use crate::scope::DeclaredReservationScopeSetError;
@@ -234,20 +241,69 @@ impl BashObservation {
             return error;
         };
         *self = Self::from_status(repository, authorization);
-        let unclaimed_files = match (
-            &*self,
-            PathCase::read(repository.context().common_git_directory()),
-        ) {
-            (Self::Observed { paths, .. }, Ok(path_case)) => {
-                unclaimed_files(paths, authorization.worktree_id, reservations, path_case)
+        let issuing_work = match &*self {
+            Self::Unavailable => IssuingWorktreeWork::Unknown,
+            Self::Observed { paths, .. } if paths.is_empty() => {
+                committed_work(repository, reservations)
             },
-            _ => Vec::new(),
+            Self::Observed { paths, .. } => {
+                PathCase::read(repository.context().common_git_directory()).map_or(
+                    IssuingWorktreeWork::Unknown,
+                    |path_case| IssuingWorktreeWork::Present {
+                        unclaimed_files: unclaimed_files(
+                            paths,
+                            authorization.worktree_id,
+                            reservations,
+                            path_case,
+                        ),
+                    },
+                )
+            },
         };
         DriftExecutionError::CoordinationIdentity(
             CoordinationIdentityRejection::SessionWorktreeMismatch(Box::new(
-                rejection.with_unclaimed_files(unclaimed_files),
+                rejection.with_issuing_work(issuing_work),
             )),
         )
+    }
+}
+
+/// The work of a worktree without a dirty file: the commits of `HEAD` that are neither on an
+/// integration branch nor in the checkpoint of an open reservation. A merge that Git makes by
+/// itself is not work.
+fn committed_work(
+    repository: &crate::git::RepositorySnapshot,
+    reservations: &RetainedReservationSet,
+) -> IssuingWorktreeWork {
+    let Ok(Enrollment::Enrolled(berth_config)) =
+        BerthConfig::read(&repository.context().configuration_lookup())
+    else {
+        return IssuingWorktreeWork::Unknown;
+    };
+    let Ok(trunk) = berth_config.repository_trunk() else {
+        return IssuingWorktreeWork::Unknown;
+    };
+    let open_reservations = || {
+        reservations
+            .iter()
+            .filter(|reservation| !reservation.is_terminal())
+    };
+    let branches = open_reservations()
+        .map(|reservation| reservation.target().or_trunk(&trunk))
+        .chain(std::iter::once(&trunk))
+        .map(IntegrationTarget::short_name)
+        .collect::<BTreeSet<_>>();
+    let checkpoints =
+        open_reservations().filter_map(|reservation| match reservation.protected_checkpoint() {
+            RetainedProtectedTip::Retained(tip) => Some(tip.as_ref()),
+            RetainedProtectedTip::NotCheckpointed => None,
+        });
+    match git::head_commit_record(repository, &branches, checkpoints) {
+        Ok(HeadCommitRecord::Complete) => IssuingWorktreeWork::Nothing,
+        Ok(HeadCommitRecord::Incomplete) => IssuingWorktreeWork::Present {
+            unclaimed_files: Vec::new(),
+        },
+        Ok(HeadCommitRecord::Unknown) | Err(_) => IssuingWorktreeWork::Unknown,
     }
 }
 
@@ -439,6 +495,9 @@ pub(crate) fn execute(
         Err(DriftExecutionError::CoordinationIdentity(rejection)) => {
             OutputEnvelope::coordination_identity_rejected(CommandVerb::Drift, rejection)
         },
+        Err(DriftExecutionError::EarlierClaimsNotRead) => {
+            OutputEnvelope::earlier_claims_not_read(CommandVerb::Drift)
+        },
         Err(DriftExecutionError::Claim(error)) => error.into_output(CommandVerb::Drift),
         Err(DriftExecutionError::Transaction(error)) => {
             OutputEnvelope::transaction_error(CommandVerb::Drift, &error)
@@ -600,14 +659,14 @@ fn drift_authorization(
     authorization: ResolvedEditAuthorization,
     worktree: &WorktreeContext,
     reservations: &RetainedReservationSet,
-) -> ResolvedEditAuthorization {
+) -> Result<ResolvedEditAuthorization, DriftExecutionError> {
     let EditAuthorization::Session {
         coordination_run_id,
         reservation_id,
         worktree_id,
     } = authorization.edit_authorization()
     else {
-        return authorization;
+        return Ok(authorization);
     };
     if matches!(
         selection,
@@ -616,37 +675,38 @@ fn drift_authorization(
                 widening: PostCommitWideningSelection::Explicit(_),
             }
     ) {
-        return authorization;
+        return Ok(authorization);
     }
     // A released reservation is not active for a run, so its record cannot change the answer.
     if reservations.is_unloaded_settled(reservation_id) {
-        return authorization;
+        return Ok(authorization);
     }
     let Ok(selected) = reservations.reservation(reservation_id) else {
-        return authorization;
+        return Ok(authorization);
     };
     if selected.actor().worktree == worktree_id
         || !selected.is_active_for_coordination_run(coordination_run_id)
     {
-        return authorization;
+        return Ok(authorization);
     }
     let Ok(claims) = SessionClaims::read(&worktree.ledger_directory()) else {
-        return authorization;
+        return Ok(authorization);
     };
     match claims.local_session_claim(
         session::SessionReservationIdentity::new(coordination_run_id, reservation_id),
         worktree_id,
         reservations,
     ) {
-        LocalSessionClaim::Unique(local) => ResolvedEditAuthorization::for_edit_authorization(
+        LocalSessionClaim::Unique(local) => Ok(ResolvedEditAuthorization::for_edit_authorization(
             worktree_id,
             EditAuthorization::Session {
                 coordination_run_id: local.coordination_run_id(),
                 reservation_id: local.reservation_id(),
                 worktree_id,
             },
-        ),
-        LocalSessionClaim::Unproved => authorization,
+        )),
+        LocalSessionClaim::Unproved => Ok(authorization),
+        LocalSessionClaim::NotRead => Err(DriftExecutionError::EarlierClaimsNotRead),
     }
 }
 
@@ -693,7 +753,7 @@ fn prepare_drift_execution(
         resolved_edit_authorization,
         worktree_context,
         &initial_reservations,
-    );
+    )?;
     let identity_validation = CoordinationIdentityValidationContext::for_user_command(
         resolved_edit_authorization,
         worktree_context,
@@ -1004,6 +1064,7 @@ fn claim_unassigned_changes(
         path_attribution:  attribution.outcome,
         results:           attribution.results,
         scope_acquisition: DriftScopeAcquisition::Permitted,
+        unreserved_files:  Vec::new(),
     })
 }
 
@@ -1496,6 +1557,8 @@ enum DriftExecutionError {
     Transaction(LedgerTransactionError),
     Claim(ClaimError),
     CoordinationIdentity(CoordinationIdentityRejection),
+    /// The session index does not hold the claims from before an update yet.
+    EarlierClaimsNotRead,
     PostWriteClaimRejected(PostWriteClaimRejection),
 }
 
@@ -1518,6 +1581,9 @@ impl Display for DriftExecutionError {
             Self::Transaction(error) => error.fmt(formatter),
             Self::Claim(error) => error.fmt(formatter),
             Self::CoordinationIdentity(rejection) => rejection.fmt(formatter),
+            Self::EarlierClaimsNotRead => {
+                formatter.write_str("the session index does not hold the older claims yet")
+            },
             Self::PostWriteClaimRejected(rejection) => rejection.fmt(formatter),
         }
     }
@@ -2172,6 +2238,7 @@ mod tests {
                 path_attribution:  DriftPathAttributionOutcome::NotNeeded,
                 results:           Vec::new(),
                 scope_acquisition: DriftScopeAcquisition::Permitted,
+                unreserved_files:  Vec::new(),
             }
         );
         assert!(!report.has_reportable_effect());

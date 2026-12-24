@@ -4723,6 +4723,24 @@
           ],
           "type": "object"
         },
+        "LeftClaimBranch": {
+          "description": "The unmerged paths of one reservation on its claim branch while the holder is at another commit.",
+          "properties": {
+            "scopes": {
+              "$ref": "#/$defs/ReservationScopeSet",
+              "description": "The paths of the reservation that the branch changes and the holder's commit does not have."
+            },
+            "tip": {
+              "description": "The tip of the claim branch.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "tip",
+            "scopes"
+          ],
+          "type": "object"
+        },
         "MergeExtent": {
           "description": "The branch's independently observed merge protection, including inability to answer.",
           "oneOf": [
@@ -4816,6 +4834,17 @@
             "head": {
               "description": "The branch tip whose net change will reach the reservation's target.",
               "type": "string"
+            },
+            "left_branch": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/LeftClaimBranch"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The work of this reservation on a claim branch that the holder left. A holder that returns\nto the branch has a key without this work, so no pass can use the older answer again."
             },
             "reservation_group": {
               "$ref": "#/$defs/HolderMergeExtentCoverage",
@@ -5678,7 +5707,7 @@
           "description": "The drift result for one selected reservation.",
           "oneOf": [
             {
-              "description": "No path requires a consequence because every changed path is already\ncovered by a reservation with this reservation's run and worktree identity.",
+              "description": "The check found no new consequence for this reservation. A path that an earlier commit\nchanged can still have no reservation. The message names such a path.",
               "properties": {
                 "reservation_id": {
                   "$ref": "#/$defs/uuid_v7_identifier",
@@ -8644,6 +8673,13 @@
             {
               "description": "`journal.ndjson` was rewritten without its superseded merge extent observations; every\nother record is unchanged and in order.",
               "properties": {
+                "operations": {
+                  "description": "The same records for each journal operation, the operation with the most bytes first.",
+                  "items": {
+                    "$ref": "#/$defs/journal_operation_records"
+                  },
+                  "type": "array"
+                },
                 "remaining": {
                   "$ref": "#/$defs/journal_records",
                   "description": "The records the compacted journal holds."
@@ -8660,11 +8696,35 @@
               "required": [
                 "status",
                 "removed",
-                "remaining"
+                "remaining",
+                "operations"
               ],
               "type": "object"
             }
           ]
+        },
+        "journal_operation_records": {
+          "description": "The journal records of one operation that a compaction removed and kept.",
+          "properties": {
+            "operation": {
+              "description": "The `op` value of the records.",
+              "type": "string"
+            },
+            "remaining": {
+              "$ref": "#/$defs/journal_records",
+              "description": "The records the compacted journal holds."
+            },
+            "removed": {
+              "$ref": "#/$defs/journal_records",
+              "description": "The records removed."
+            }
+          },
+          "required": [
+            "operation",
+            "removed",
+            "remaining"
+          ],
+          "type": "object"
         },
         "journal_records": {
           "description": "A number of journal records and their byte length, newlines included.",
@@ -9832,6 +9892,31 @@
               "type": "object"
             },
             {
+              "description": "The local data shows a merge, but this command did not confirm it at the remote.",
+              "properties": {
+                "reason": {
+                  "$ref": "#/$defs/unread_target_reason"
+                },
+                "reservation_id": {
+                  "$ref": "#/$defs/uuid_v7_identifier"
+                },
+                "status": {
+                  "const": "target_unread",
+                  "type": "string"
+                },
+                "target": {
+                  "$ref": "#/$defs/IntegrationTarget"
+                }
+              },
+              "required": [
+                "status",
+                "reservation_id",
+                "target",
+                "reason"
+              ],
+              "type": "object"
+            },
+            {
               "description": "An active reservation recorded its first protected checkpoint.",
               "properties": {
                 "marker": {
@@ -10860,6 +10945,55 @@
               "required": [
                 "kind",
                 "detail"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "unread_target_reason": {
+          "description": "Why this command did not read a target branch from its remote.",
+          "oneOf": [
+            {
+              "description": "The remote gave no answer in time, or Git refused the read.",
+              "properties": {
+                "detail": {
+                  "description": "What Git reported.",
+                  "type": "string"
+                },
+                "kind": {
+                  "const": "remote_failed",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "detail"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The remote no longer has the branch.",
+              "properties": {
+                "kind": {
+                  "const": "branch_missing",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The caller permits no remote read.",
+              "properties": {
+                "kind": {
+                  "const": "reads_disabled",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind"
               ],
               "type": "object"
             }
@@ -13520,6 +13654,24 @@
           ],
           "type": "object"
         },
+        "LeftClaimBranch": {
+          "description": "The unmerged paths of one reservation on its claim branch while the holder is at another commit.",
+          "properties": {
+            "scopes": {
+              "$ref": "#/$defs/ReservationScopeSet",
+              "description": "The paths of the reservation that the branch changes and the holder's commit does not have."
+            },
+            "tip": {
+              "description": "The tip of the claim branch.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "tip",
+            "scopes"
+          ],
+          "type": "object"
+        },
         "MergeExtent": {
           "description": "The branch's independently observed merge protection, including inability to answer.",
           "oneOf": [
@@ -13613,6 +13765,17 @@
             "head": {
               "description": "The branch tip whose net change will reach the reservation's target.",
               "type": "string"
+            },
+            "left_branch": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/LeftClaimBranch"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The work of this reservation on a claim branch that the holder left. A holder that returns\nto the branch has a key without this work, so no pass can use the older answer again."
             },
             "reservation_group": {
               "$ref": "#/$defs/HolderMergeExtentCoverage",
@@ -14397,7 +14560,7 @@
           "description": "The drift result for one selected reservation.",
           "oneOf": [
             {
-              "description": "No path requires a consequence because every changed path is already\ncovered by a reservation with this reservation's run and worktree identity.",
+              "description": "The check found no new consequence for this reservation. A path that an earlier commit\nchanged can still have no reservation. The message names such a path.",
               "properties": {
                 "reservation_id": {
                   "$ref": "#/$defs/uuid_v7_identifier",
@@ -16910,6 +17073,13 @@
             {
               "description": "`journal.ndjson` was rewritten without its superseded merge extent observations; every\nother record is unchanged and in order.",
               "properties": {
+                "operations": {
+                  "description": "The same records for each journal operation, the operation with the most bytes first.",
+                  "items": {
+                    "$ref": "#/$defs/journal_operation_records"
+                  },
+                  "type": "array"
+                },
                 "remaining": {
                   "$ref": "#/$defs/journal_records",
                   "description": "The records the compacted journal holds."
@@ -16926,11 +17096,35 @@
               "required": [
                 "status",
                 "removed",
-                "remaining"
+                "remaining",
+                "operations"
               ],
               "type": "object"
             }
           ]
+        },
+        "journal_operation_records": {
+          "description": "The journal records of one operation that a compaction removed and kept.",
+          "properties": {
+            "operation": {
+              "description": "The `op` value of the records.",
+              "type": "string"
+            },
+            "remaining": {
+              "$ref": "#/$defs/journal_records",
+              "description": "The records the compacted journal holds."
+            },
+            "removed": {
+              "$ref": "#/$defs/journal_records",
+              "description": "The records removed."
+            }
+          },
+          "required": [
+            "operation",
+            "removed",
+            "remaining"
+          ],
+          "type": "object"
         },
         "journal_records": {
           "description": "A number of journal records and their byte length, newlines included.",
@@ -17419,6 +17613,31 @@
                 "status",
                 "reservation_id",
                 "target"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The local data shows a merge, but this command did not confirm it at the remote.",
+              "properties": {
+                "reason": {
+                  "$ref": "#/$defs/unread_target_reason"
+                },
+                "reservation_id": {
+                  "$ref": "#/$defs/uuid_v7_identifier"
+                },
+                "status": {
+                  "const": "target_unread",
+                  "type": "string"
+                },
+                "target": {
+                  "$ref": "#/$defs/IntegrationTarget"
+                }
+              },
+              "required": [
+                "status",
+                "reservation_id",
+                "target",
+                "reason"
               ],
               "type": "object"
             },
@@ -18360,6 +18579,55 @@
             "recovery_actions"
           ],
           "type": "object"
+        },
+        "unread_target_reason": {
+          "description": "Why this command did not read a target branch from its remote.",
+          "oneOf": [
+            {
+              "description": "The remote gave no answer in time, or Git refused the read.",
+              "properties": {
+                "detail": {
+                  "description": "What Git reported.",
+                  "type": "string"
+                },
+                "kind": {
+                  "const": "remote_failed",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "detail"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The remote no longer has the branch.",
+              "properties": {
+                "kind": {
+                  "const": "branch_missing",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The caller permits no remote read.",
+              "properties": {
+                "kind": {
+                  "const": "reads_disabled",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind"
+              ],
+              "type": "object"
+            }
+          ]
         },
         "uuid_v7_identifier": {
           "description": "An opaque UUID-v7 ReservationId.",
@@ -19389,6 +19657,24 @@
             }
           ]
         },
+        "LeftClaimBranch": {
+          "description": "The unmerged paths of one reservation on its claim branch while the holder is at another commit.",
+          "properties": {
+            "scopes": {
+              "$ref": "#/$defs/ReservationScopeSet",
+              "description": "The paths of the reservation that the branch changes and the holder's commit does not have."
+            },
+            "tip": {
+              "description": "The tip of the claim branch.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "tip",
+            "scopes"
+          ],
+          "type": "object"
+        },
         "MergeExtent": {
           "description": "The branch's independently observed merge protection, including inability to answer.",
           "oneOf": [
@@ -19482,6 +19768,17 @@
             "head": {
               "description": "The branch tip whose net change will reach the reservation's target.",
               "type": "string"
+            },
+            "left_branch": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/LeftClaimBranch"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The work of this reservation on a claim branch that the holder left. A holder that returns\nto the branch has a key without this work, so no pass can use the older answer again."
             },
             "reservation_group": {
               "$ref": "#/$defs/HolderMergeExtentCoverage",

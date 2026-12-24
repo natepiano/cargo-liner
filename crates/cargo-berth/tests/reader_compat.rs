@@ -35,6 +35,16 @@ const BUILT_EXECUTABLE: &str = env!("CARGO_BIN_EXE_cargo-berth");
 const JOURNAL: &str = include_str!("fixtures/reader_compat/journal.ndjson");
 /// Every journal access is relative to the newly restored temporary repository.
 const JOURNAL_PATH: &str = ".git/cargo-berth/journal.ndjson";
+/// The records that hold only facts which the program read from Git and from the journal.
+const DERIVED_OPERATIONS: [&str; 7] = [
+    "merge_extent_observed",
+    "holder_merge_extent_observed",
+    "evidence_revalidated",
+    "scoped_patch_equivalence_checked",
+    "scoped_patch_comparison_attempted",
+    "successor_scoped_patch_equivalence_checked",
+    "successor_scoped_patch_comparison_attempted",
+];
 /// The session payload deliberately overrides any ambient harness identity.
 const SESSION: &str = "reader-compat";
 
@@ -244,10 +254,9 @@ fn reader_replays_narrow_records_and_continues_the_reservation() -> TestResult {
     run_reader(reader, root, &["release", &reservation_id, "--json"])?;
     assert_eq!(lifecycle()?["lifecycle"]["status"], "outstanding");
 
-    // The clone gives `main` an upstream, and the release reads the target there.
-    for target in ["refs/heads/main", "refs/remotes/origin/main"] {
-        git(root, &["update-ref", target, "HEAD"])?;
-    }
+    // The clone reads `main` from a bundle, which cannot get the merge.
+    git(root, &["remote", "remove", "origin"])?;
+    git(root, &["update-ref", "refs/heads/main", "HEAD"])?;
     let released = run_reader(reader, root, &["release", &reservation_id, "--json"])?;
     require_readable(&released, "release the integrated reservation")?;
     assert_eq!(
@@ -328,6 +337,62 @@ fn a_removal_does_not_resume_an_earlier_reservation_of_the_session() -> TestResu
     Ok(())
 }
 
+/// This program writes a derived record without the caller data that an older program wrote in it.
+/// The selected reader gives the same answers for both forms of one journal.
+#[test]
+fn reader_answers_are_the_same_without_caller_data_in_derived_records() -> TestResult {
+    let repository = fixture_repository()?;
+    let root = repository.path();
+    let (claim, reservation_id) = fixture_claim()?;
+    record_derived_observations(root, &reservation_id)?;
+
+    let written = fs::read_to_string(root.join(JOURNAL_PATH))?;
+    let mut with_caller_data = String::new();
+    let mut without_caller_data = Vec::new();
+    for (index, line) in written.lines().enumerate() {
+        let mut record: Value = serde_json::from_str(line)?;
+        // The two frozen records come from an older program.
+        if index >= JOURNAL.lines().count() {
+            let operation = record["op"]
+                .as_str()
+                .ok_or("a record names its operation")?;
+            let derived = DERIVED_OPERATIONS.contains(&operation);
+            assert_eq!(
+                record.get("identity_inputs").is_none(),
+                derived,
+                "{operation}"
+            );
+            if derived {
+                without_caller_data.push(operation.to_owned());
+                record["identity_inputs"] = claim["identity_inputs"].clone();
+            }
+        }
+        writeln!(with_caller_data, "{record}")?;
+    }
+    for operation in ["holder_merge_extent_observed", "evidence_revalidated"] {
+        assert!(
+            without_caller_data
+                .iter()
+                .any(|written| written == operation),
+            "{operation}: {without_caller_data:?}"
+        );
+    }
+
+    for arguments in [
+        &["board", "--json"][..],
+        &["check", "file:claimed.txt", "--json"][..],
+        &["check", "file:next.txt", "--json"][..],
+        &["drift", "--full", "--json"][..],
+    ] {
+        assert_eq!(
+            answer_for_journal(root, &written, arguments)?,
+            answer_for_journal(root, &with_caller_data, arguments)?,
+            "{arguments:?}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn compact_journal_leaves_the_frozen_fixture_unchanged() -> TestResult {
     let repository = fixture_repository()?;
@@ -365,6 +430,46 @@ fn compact_journal_leaves_the_frozen_fixture_unchanged() -> TestResult {
     }
     assert_session_start(root)?;
     assert_post_tool_use(root)
+}
+
+/// Release integrated work of the fixture's reservation, then observe the work of a second one.
+fn record_derived_observations(root: &Path, reservation_id: &str) -> TestResult {
+    let built = Path::new(BUILT_EXECUTABLE);
+    git(root, &["checkout", "--quiet", "-b", "work"])?;
+    git(root, &["add", "claimed.txt"])?;
+    git(
+        root,
+        &["commit", "--quiet", "-m", "work of the reservation"],
+    )?;
+    run_reader(built, root, &["release", reservation_id, "--json"])?;
+    // The clone reads `main` from a bundle, which cannot get the merge.
+    git(root, &["remote", "remove", "origin"])?;
+    git(root, &["update-ref", "refs/heads/main", "HEAD"])?;
+    let released = run_reader(built, root, &["release", reservation_id, "--json"])?;
+    require_readable(&released, "release the integrated reservation")?;
+    let claimed = run_reader(built, root, &["claim", "--path", "file:next.txt", "--json"])?;
+    require_readable(&claimed, "claim a second file")?;
+    fs::write(root.join("next.txt"), "work of the second reservation\n")?;
+    let board = run_reader(built, root, &["board", "--json"])?;
+    require_readable(&board, "observe the second reservation")
+}
+
+/// The selected reader's answer when the ledger holds `journal` and no cache of it.
+fn answer_for_journal(root: &Path, journal: &str, arguments: &[&str]) -> TestResult<Value> {
+    let executable = reader_executable()?;
+    fs::write(root.join(JOURNAL_PATH), journal)?;
+    for cache in ["reservations.json", "replay-checkpoint.json"] {
+        let cache = root.join(".git/cargo-berth").join(cache);
+        if cache.exists() {
+            fs::remove_file(cache)?;
+        }
+    }
+    let output = run_reader(&executable, root, arguments)?;
+    let context = format!("{} {}", executable.display(), arguments.join(" "));
+    require_readable(&output, &context)?;
+    let mut answer: Value = serde_json::from_slice(&output.stdout)?;
+    normalize(&mut answer, root)?;
+    Ok(answer)
 }
 
 /// Read the frozen claim record and its reservation ID.

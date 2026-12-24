@@ -7,6 +7,7 @@ use super::phase_group::PhaseCheckpointRange;
 use super::phase_group::PhaseGroup;
 use crate::edge::JudgedTargetTip;
 use crate::git;
+use crate::git::BlockingCheckpointClaim;
 use crate::git::CheckpointEvidenceStep;
 use crate::git::CheckpointOwnershipCheck;
 use crate::git::CheckpointPathOwnership;
@@ -19,6 +20,8 @@ use crate::git::Reachability;
 use crate::git::RepositorySnapshot;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationId;
+use crate::ids::ReservationScopePath;
+use crate::ledger::CanonicalWorktreeRoot;
 use crate::ledger::ClaimHeadSnapshot;
 use crate::ledger::IntegrationTarget;
 use crate::ledger::JournalEvent;
@@ -48,8 +51,28 @@ enum CheckpointRange<'events> {
     Resnapshot,
 }
 
+/// The first checkpoint of a reservation.
+pub(crate) struct FirstCheckpoint {
+    pub(crate) tip:              GitObjectId,
+    /// The files of the unit's own commits that no reservation of the unit holds.
+    pub(crate) unreserved_files: Vec<UnreservedCheckpointFile>,
+}
+
+/// A file that a checkpoint accepts without a reservation.
+pub(crate) struct UnreservedCheckpointFile {
+    pub(crate) path:    ReservationScopePath,
+    /// The open reservations outside the unit that hold the file. They keep it.
+    pub(crate) holders: Vec<UnreservedFileHolder>,
+}
+
+/// An open reservation outside the unit that holds an accepted file.
+pub(crate) struct UnreservedFileHolder {
+    pub(crate) reservation_id: ReservationId,
+    pub(crate) worktree_root:  CanonicalWorktreeRoot,
+}
+
 /// Select the first checkpoint that excludes other live reservations' work.
-pub(crate) fn first_checkpoint_tip(
+pub(crate) fn first_checkpoint(
     repository: &RepositorySnapshot,
     reservations: &RetainedReservationSet,
     reservation: &Reservation,
@@ -57,17 +80,76 @@ pub(crate) fn first_checkpoint_tip(
     target: &GitObjectId,
     repository_trunk: &IntegrationTarget,
     coordination_events: &[JournalEvent],
-) -> Result<GitObjectId, CheckpointRefusal> {
+) -> Result<FirstCheckpoint, CheckpointRefusal> {
     let group = PhaseGroup::from_claims(reservations, reservation, coordination_events);
     let history = CheckpointLandedHistory::read(repository, target, repository_trunk);
-    prove_checkpoint_tip(
+    let boundaries =
+        checkout_checkpoint_boundaries(repository, reservations, head, &history, &group)?;
+    let (tip, unreserved_paths) = prove_checkpoint_tip(
         repository,
         reservations,
         head,
         &history,
         &group,
+        &boundaries,
         coordination_events,
     )
+    .map_err(|refusal| {
+        boundaries
+            .outside_work
+            .name_in(refusal, repository.repository_root(), target)
+    })?;
+    let unreserved_files =
+        with_other_holders(repository, reservations, reservation, unreserved_paths)?;
+    Ok(FirstCheckpoint {
+        tip,
+        unreserved_files,
+    })
+}
+
+/// Name the open reservations that hold each accepted path.
+///
+/// A holder is of another worktree, or it is a dormant reservation of this worktree. The filter
+/// also reads the other reservations of the `PhaseGroup`. They are never holders, because the
+/// proof accepts a path only when no reservation of the group holds it.
+fn with_other_holders(
+    repository: &RepositorySnapshot,
+    reservations: &RetainedReservationSet,
+    reservation: &Reservation,
+    paths: Vec<ReservationScopePath>,
+) -> Result<Vec<UnreservedCheckpointFile>, CheckpointRefusal> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let path_case = read_checkpoint_path_case(repository)?;
+    let others: Vec<_> = reservations
+        .iter()
+        .filter(|other| {
+            other.id() != reservation.id()
+                && !matches!(other.lifecycle(), ReservationLifecycle::Released { .. })
+        })
+        .collect();
+    Ok(paths
+        .into_iter()
+        .map(|path| {
+            let scope = ReservationScope {
+                path,
+                kind: ScopeKind::File,
+            };
+            let holders = others
+                .iter()
+                .filter(|other| overlaps_scope(other, &scope, path_case))
+                .map(|other| UnreservedFileHolder {
+                    reservation_id: other.id(),
+                    worktree_root:  other.worktree_root().clone(),
+                })
+                .collect();
+            UnreservedCheckpointFile {
+                path: scope.path,
+                holders,
+            }
+        })
+        .collect())
 }
 
 impl Reservation {
@@ -185,12 +267,106 @@ impl<'target> CheckpointLandedHistory<'target> {
     }
 }
 
+/// The claims of the worktree outside the group that can own a commit of the range.
+enum OutsideClaimWork<'claim> {
+    /// Only these claims, which ended after the claim of the reservation.
+    Ended(Vec<&'claim Reservation>),
+    /// These open claims, so no read of the ended claims is necessary.
+    Open(Vec<&'claim Reservation>),
+}
+
+impl<'claim> OutsideClaimWork<'claim> {
+    fn add_ended(&mut self, claim: &'claim Reservation) {
+        if let Self::Ended(claims) = self {
+            claims.push(claim);
+        }
+    }
+
+    fn add_open(&mut self, claim: &'claim Reservation) {
+        match self {
+            Self::Open(claims) => claims.push(claim),
+            Self::Ended(_) => *self = Self::Open(vec![claim]),
+        }
+    }
+
+    /// Add the claims that prevent the acceptance of a path of `refusal`.
+    fn name_in(
+        &self,
+        mut refusal: CheckpointRefusal,
+        repository_root: &Path,
+        target: &GitObjectId,
+    ) -> CheckpointRefusal {
+        if let CheckpointRefusal::Ownership {
+            unowned_paths,
+            blocking_claims,
+            ..
+        } = &mut refusal
+            && unowned_paths
+                .iter()
+                .any(|path| path.protecting_claim.is_none())
+        {
+            *blocking_claims = match self {
+                Self::Open(claims) => claims
+                    .iter()
+                    .map(|claim| BlockingCheckpointClaim::Open(claim.id()))
+                    .collect(),
+                Self::Ended(claims) => claims
+                    .iter()
+                    .filter(|claim| !ended_work_is_on(repository_root, claim, target))
+                    .map(|claim| BlockingCheckpointClaim::Ended(claim.id()))
+                    .collect(),
+            };
+        }
+        refusal
+    }
+}
+
+/// Whether the work of an ended `claim` is on `target`, the target of another reservation.
+///
+/// The claim can have a different target, so its disposition alone does not prove this. The commit
+/// that recorded the landing is the proof when there is one. If not, the last recorded tip is the
+/// proof. A claim without a recorded tip has no proof.
+pub(super) fn ended_work_is_on(
+    repository_root: &Path,
+    claim: &Reservation,
+    target: &GitObjectId,
+) -> bool {
+    let ReservationLifecycle::Released { disposition } = claim.lifecycle() else {
+        return false;
+    };
+    let work = match disposition {
+        ReleaseDisposition::RewrittenIntegration(commit) => Some(commit.as_ref()),
+        ReleaseDisposition::UnchangedScopes(evidence) => Some(evidence.target_commit()),
+        ReleaseDisposition::KeptOnBranch(KeptWorkRelease {
+            work: KeptWork::Known(tip),
+            ..
+        }) => Some(tip),
+        ReleaseDisposition::Integrated
+        | ReleaseDisposition::KeptOnBranch(_)
+        | ReleaseDisposition::Abandoned(_)
+        | ReleaseDisposition::RetiredOrphan(_) => match claim.protected_checkpoint() {
+            RetainedProtectedTip::Retained(tip) => Some(tip.as_ref()),
+            RetainedProtectedTip::NotCheckpointed => claim
+                .merge_extent()
+                .last_observed_key()
+                .map(|key| &key.head),
+        },
+    };
+    work.is_some_and(|commit| {
+        matches!(
+            git::reachability(repository_root, commit, target),
+            Ok(Reachability::Ancestor)
+        )
+    })
+}
+
 struct CheckoutCheckpointBoundaries<'claim> {
     earlier:       Vec<EarlierCheckoutWork<'claim>>,
     later:         Vec<&'claim Reservation>,
     /// The open claims outside the group with the same start.
     shared_start:  Vec<&'claim Reservation>,
     recorded_work: Vec<(&'claim Reservation, RecordedWorkAtTarget<'claim>)>,
+    outside_work:  OutsideClaimWork<'claim>,
 }
 
 fn checkout_checkpoint_boundaries<'claim>(
@@ -206,6 +382,7 @@ fn checkout_checkpoint_boundaries<'claim>(
     let mut later = Vec::new();
     let mut shared_start = Vec::new();
     let mut recorded_work = Vec::new();
+    let mut outside_work = OutsideClaimWork::Ended(Vec::new());
     for claim in
         other_checkout_claims(reservations, reservation).filter(|claim| !group.contains(claim))
     {
@@ -215,8 +392,16 @@ fn checkout_checkpoint_boundaries<'claim>(
             && claim.claimed_at() <= reservation.claimed_at();
         recorded_work.push((claim, work));
         if landed_earlier {
+            debug_assert!(
+                matches!(claim.lifecycle(), ReservationLifecycle::Outstanding { .. }),
+                "only an outstanding claim gives `PendingWork::Checkpoint`"
+            );
+            outside_work.add_open(claim);
             earlier.push(EarlierCheckoutWork::LandedCheckpoint);
         } else if matches!(claim.lifecycle(), ReservationLifecycle::Released { .. }) {
+            if claim.last_activity_at > *reservation.claimed_at() {
+                outside_work.add_ended(claim);
+            }
             if claim.claimed_at() <= reservation.claimed_at()
                 && matches!(
                     claim.protected_checkpoint(),
@@ -227,10 +412,13 @@ fn checkout_checkpoint_boundaries<'claim>(
                 earlier.push(EarlierCheckoutWork::UnsettledClaim(claim));
             }
         } else {
+            if sibling_activity(repository, claim, reservation) == SiblingActivity::Dormant {
+                continue;
+            }
+            // A claim at the head can hold work that its unit committed before the claim.
+            outside_work.add_open(claim);
             let boundary = observed_claim_head(claim);
-            if boundary == head
-                || sibling_activity(repository, claim, reservation) == SiblingActivity::Dormant
-            {
+            if boundary == head {
                 continue;
             }
             // Use the scopes to split the range when claims start at the same commit.
@@ -261,6 +449,7 @@ fn checkout_checkpoint_boundaries<'claim>(
         later,
         shared_start,
         recorded_work,
+        outside_work,
     })
 }
 
@@ -270,40 +459,58 @@ fn prove_checkpoint_tip(
     head: &GitObjectId,
     history: &CheckpointLandedHistory<'_>,
     group: &PhaseGroup<'_>,
+    boundaries: &CheckoutCheckpointBoundaries<'_>,
     coordination_events: &[JournalEvent],
-) -> Result<GitObjectId, CheckpointRefusal> {
+) -> Result<(GitObjectId, Vec<ReservationScopePath>), CheckpointRefusal> {
     let CheckoutCheckpointBoundaries {
         earlier,
         later,
         shared_start,
         recorded_work,
-    } = checkout_checkpoint_boundaries(repository, reservations, head, history, group)?;
+        outside_work,
+    } = boundaries;
     let reservation = group.reservation;
     let repository_root = repository.repository_root();
     let checkpoint_range = CheckpointRange::First(coordination_events);
     let (range_start, tip) = select_checkout_range(
         repository,
         group,
-        &shared_start,
+        shared_start,
         later.first().copied(),
         head,
         history.target,
     )?;
     let range = PhaseCheckpointRange {
-        start:        &range_start,
-        tip:          &tip,
-        shared_start: &shared_start,
+        start: &range_start,
+        tip: &tip,
+        shared_start,
     };
     let scope_proof = if !group.is_empty() || !earlier.is_empty() || !later.is_empty() {
-        prove_checkout_scopes(repository, head, history, group, &earlier, &later, range)
+        prove_checkout_scopes(
+            repository,
+            head,
+            history,
+            group,
+            CheckoutClaims {
+                earlier,
+                later,
+                outside_work,
+            },
+            range,
+        )
     } else {
-        Ok(())
+        Ok(Vec::new())
     };
+    let mut unreserved_paths = Vec::new();
     let (unowned_paths, mut shared_work, unavailable_evidence) = match scope_proof {
-        Ok(()) => (Vec::new(), Vec::new(), None),
+        Ok(paths) => {
+            unreserved_paths = paths;
+            (Vec::new(), Vec::new(), None)
+        },
         Err(CheckpointRefusal::Ownership {
             unowned_paths,
             foreign_work,
+            ..
         }) => (unowned_paths, foreign_work, None),
         Err(error @ CheckpointRefusal::UnavailableEvidence(_)) => {
             (Vec::new(), Vec::new(), Some(error))
@@ -353,7 +560,7 @@ fn prove_checkpoint_tip(
         return Err(error);
     }
     CheckpointRefusal::check_ownership(unowned_paths, shared_work)?;
-    Ok(tip)
+    Ok((tip, unreserved_paths))
 }
 
 fn select_checkout_range(
@@ -382,26 +589,33 @@ fn select_checkout_range(
             ),
         ));
     }
-    split_shared_start(
-        repository.repository_root(),
-        group,
-        shared_start,
-        claim_start,
-        head,
-        target,
-        read_checkpoint_path_case(repository)?,
-    )
+    split_shared_start(repository, group, shared_start, claim_start, head, target)
 }
 
+/// The claims of the worktree outside the group that bound a checkpoint range.
+#[derive(Clone, Copy)]
+struct CheckoutClaims<'claims> {
+    earlier:      &'claims [EarlierCheckoutWork<'claims>],
+    later:        &'claims [&'claims Reservation],
+    outside_work: &'claims OutsideClaimWork<'claims>,
+}
+
+/// Prove the scopes of `range` and of each later claim.
+///
+/// Return the accepted paths that no claim of the group holds.
 fn prove_checkout_scopes(
     repository: &RepositorySnapshot,
     head: &GitObjectId,
     history: &CheckpointLandedHistory<'_>,
     group: &PhaseGroup<'_>,
-    earlier: &[EarlierCheckoutWork<'_>],
-    later: &[&Reservation],
+    claims: CheckoutClaims<'_>,
     range: PhaseCheckpointRange<'_>,
-) -> Result<(), CheckpointRefusal> {
+) -> Result<Vec<ReservationScopePath>, CheckpointRefusal> {
+    let CheckoutClaims {
+        earlier,
+        later,
+        outside_work,
+    } = claims;
     let repository_root = repository.repository_root();
     let path_case = read_checkpoint_path_case(repository)?;
     let landed = history.tips();
@@ -410,14 +624,18 @@ fn prove_checkout_scopes(
         || earlier
             .iter()
             .any(|work| matches!(work, EarlierCheckoutWork::LandedCheckpoint));
-    let proof = if require_owned_scope {
-        CheckpointScopeProof::RequireOwnership
-    } else {
-        CheckpointScopeProof::ExcludeEarlierWork
+    let proof = match (require_owned_scope, outside_work) {
+        (true, OutsideClaimWork::Ended(ended)) => CheckpointScopeProof::AcceptOwnLine {
+            target: history.target,
+            ended,
+        },
+        (true, OutsideClaimWork::Open(_)) => CheckpointScopeProof::RequireOwnership,
+        (false, _) => CheckpointScopeProof::ExcludeEarlierWork,
     };
-    group.prove_range(repository_root, range, proof, &landed, path_case, |scope| {
-        earlier_protecting_claim(group, scope, earlier, path_case)
-    })?;
+    let unreserved_paths =
+        group.prove_range(repository_root, range, proof, &landed, path_case, |scope| {
+            earlier_protecting_claim(group, scope, earlier, path_case)
+        })?;
     // Each later claim must own its interval up to the next claim or HEAD.
     let mut start = range.tip;
     for (index, next) in later.iter().enumerate() {
@@ -425,7 +643,7 @@ fn prove_checkout_scopes(
             .get(index + 1)
             .map_or(head, |claim| observed_claim_head(claim));
         prove_later_claim_bounds_suffix(repository_root, next, start, end)?;
-        git::unlanded_commit_paths_fit(repository_root, start, end, &landed, |path| {
+        git::unlanded_commit_paths_fit(repository_root, start, end, &landed, |_, path| {
             let scope = file_scope(path)?;
             Ok(
                 if owns_scope(next, &scope, path_case)
@@ -442,7 +660,7 @@ fn prove_checkout_scopes(
         })?;
         start = end;
     }
-    Ok(())
+    Ok(unreserved_paths)
 }
 
 fn read_checkpoint_path_case(
@@ -500,24 +718,29 @@ impl CommitOwners {
 
 /// Split the range of claims with one start by the scopes each commit touches.
 ///
-/// Commits that the target reaches are not phase work. Each other commit must fit the scope of one
-/// claim, and it is work of each claim that holds a file it changes. Between `reservation` and each
-/// sibling, the commits of only the earlier claim must come before those of only the later claim.
+/// Commits that the target reaches are not phase work, and `CommitPaths::phase_work` leaves out
+/// what a merge of the target brought. Each other commit must fit the scope of one claim, and it is
+/// work of each claim that holds a file it changes. Between `reservation` and each sibling, the
+/// commits of only the earlier claim must come before those of only the later claim.
 /// With an earlier sibling, the range of `reservation` starts before its first commit. With a later
 /// sibling, the range ends at its last commit. Return the start and the tip of that range.
 fn split_shared_start(
-    repository_root: &Path,
+    repository: &RepositorySnapshot,
     group: &PhaseGroup<'_>,
     siblings: &[&Reservation],
     start: &GitObjectId,
     head: &GitObjectId,
     target: &GitObjectId,
-    path_case: PathCase,
 ) -> Result<(GitObjectId, GitObjectId), CheckpointRefusal> {
     let reservation = group.reservation;
     let claimed_at = reservation.claimed_at();
     require_distinct_claim_times(reservation, siblings, start)?;
-    let commits = git::first_parent_commit_paths(repository_root, start, head, target)?;
+    let path_case = read_checkpoint_path_case(repository)?;
+    let commits =
+        git::first_parent_commit_paths(repository.repository_root(), start, head, target)?
+            .into_iter()
+            .filter_map(|commit| commit.phase_work(repository, target).transpose())
+            .collect::<Result<Vec<_>, _>>()?;
     let mut owners = Vec::new();
     let mut unowned_paths = Vec::new();
     let mut unassigned = None;
@@ -995,7 +1218,7 @@ impl ForeignCheckpointComparison<'_> {
             self.range.start,
             self.range.tip,
             &self.history.tips(),
-            |path| {
+            |_, path| {
                 let scope = file_scope(path)?;
                 Ok(if overlaps_scope(claim, &scope, path_case) {
                     CheckpointPathOwnership::ProtectedByOtherWork {
@@ -1006,7 +1229,8 @@ impl ForeignCheckpointComparison<'_> {
                     CheckpointPathOwnership::Owned
                 })
             },
-        )
+        )?;
+        Ok(())
     }
 }
 
@@ -1258,8 +1482,8 @@ pub(super) fn other_checkout_claims<'reservations>(
 pub(crate) fn recorded_claim_tip(reservation: &Reservation) -> &GitObjectId {
     reservation
         .merge_extent()
-        .last_observed_key()
-        .map_or_else(|| observed_claim_head(reservation), |key| &key.head)
+        .work_tip()
+        .unwrap_or_else(|| observed_claim_head(reservation))
 }
 
 /// Return the commit the checkout had when the claim was recorded.

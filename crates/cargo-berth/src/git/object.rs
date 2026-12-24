@@ -5,6 +5,7 @@
 //! resolution types live here rather than inside any one of them.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::io;
 use std::io::ErrorKind;
 use std::path::Path;
@@ -22,12 +23,20 @@ use super::command;
 use super::command::GitReply;
 use super::constants::GIT_AMBIGUOUS_OBJECT_SUFFIX;
 use super::constants::GIT_BATCH_CHECK_OBJECT_FORMAT_ARG;
+use super::constants::GIT_BRANCH_CONFIGURATION_SECTION;
+use super::constants::GIT_BRANCH_MERGE_KEY;
+use super::constants::GIT_BRANCH_REMOTE_KEY;
 use super::constants::GIT_CAT_FILE_COMMAND;
 use super::constants::GIT_COMMIT_OBJECT_TYPE;
 use super::constants::GIT_COMMIT_PEEL_SUFFIX;
+use super::constants::GIT_CONFIG_COMMAND;
 use super::constants::GIT_FOR_EACH_REF_COMMAND;
+use super::constants::GIT_LOCAL_BRANCH_REF_PREFIX;
 use super::constants::GIT_MISSING_OBJECT_SUFFIX;
+use super::constants::GIT_REMOTE_ADDRESS_KEY;
+use super::constants::GIT_REMOTE_CONFIGURATION_SECTION;
 use super::constants::GIT_REV_PARSE_COMMAND;
+use super::constants::GIT_TRACKING_REF_PREFIX;
 use super::error::GitError;
 use super::error::GitOutputSource;
 use super::protocol::LineExchange;
@@ -164,6 +173,7 @@ impl CommitObjectProcess {
     }
 
     fn ended_reader(&mut self) -> Result<CommitObjectResolution, GitError> {
+        let deadline = self.child.output_deadline(child::GIT_COMMAND_DEADLINE);
         let status = self
             .child
             .wait(child::GIT_COMMAND_DEADLINE)
@@ -173,7 +183,7 @@ impl CommitObjectProcess {
             .finish_output()
             .map_err(|error| self.child.git_error(error))?;
         let stderr = completion
-            .receive(self.child.command(), &self.diagnostics)
+            .receive(&deadline, &self.diagnostics)
             .map_err(|error| self.child.git_error(error))?;
         completion
             .check(self.child.command())
@@ -223,10 +233,29 @@ pub(super) fn commit_object_resolution(
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum BranchUpstream {
     Configured(FullRefName),
+    /// The branch follows a remote branch that no fetch refspec copies.
+    /// An explicit fetch keeps the copy under the usual name.
+    Unmapped(FullRefName),
     Unconfigured,
 }
 
 impl BranchUpstream {
+    /// A merge branch that Git gives no tracking reference. `remote` must name a remote:
+    /// a branch that follows an address has no name for a copy.
+    pub(super) fn unmapped(
+        source: GitOutputSource<'_>,
+        remote: &str,
+        merge: &str,
+    ) -> Result<Self, GitError> {
+        merge
+            .strip_prefix(GIT_LOCAL_BRANCH_REF_PREFIX)
+            .map_or(Ok(Self::Unconfigured), |branch| {
+                source
+                    .reference(&format!("{GIT_TRACKING_REF_PREFIX}{remote}/{branch}"))
+                    .map(Self::Unmapped)
+            })
+    }
+
     pub(super) fn from_reference(
         source: GitOutputSource<'_>,
         reference: &str,
@@ -236,6 +265,71 @@ impl BranchUpstream {
         } else {
             source.reference(reference).map(Self::Configured)
         }
+    }
+}
+
+/// The remote branch that a local branch follows, as its configuration names it.
+pub(super) struct RemoteBranch {
+    pub(super) remote:    String,
+    pub(super) reference: String,
+}
+
+impl RemoteBranch {
+    /// Read each local branch that follows a branch of a named remote.
+    /// The first merge branch and the last remote decide, as they do in Git.
+    pub(super) fn read_all(root: &Path) -> Result<BTreeMap<String, Self>, GitError> {
+        let reply = command::query(
+            root,
+            [
+                GIT_CONFIG_COMMAND,
+                "--null",
+                "--get-regexp",
+                r"^(branch\..*\.(remote|merge)|remote\..*\.url)$",
+            ],
+        )?;
+        // Git exits with 1 when no key matches.
+        if reply.output.status.code() == Some(1) {
+            return Ok(BTreeMap::new());
+        }
+        let reply = reply.success()?;
+        let text = GitOutputSource::Child(&reply.source).text(reply.output.stdout)?;
+        let mut remotes = BTreeSet::new();
+        let mut followed = BTreeMap::new();
+        let mut merges = BTreeMap::new();
+        for (key, value) in text.split('\0').filter_map(|entry| entry.split_once('\n')) {
+            let Some((section, name, variable)) = key
+                .split_once('.')
+                .and_then(|(section, rest)| Some((section, rest.rsplit_once('.')?)))
+                .map(|(section, (name, variable))| (section, name, variable))
+            else {
+                continue;
+            };
+            match (section, variable) {
+                (GIT_REMOTE_CONFIGURATION_SECTION, GIT_REMOTE_ADDRESS_KEY) => {
+                    remotes.insert(name);
+                },
+                (GIT_BRANCH_CONFIGURATION_SECTION, GIT_BRANCH_REMOTE_KEY) => {
+                    followed.insert(name, value);
+                },
+                (GIT_BRANCH_CONFIGURATION_SECTION, GIT_BRANCH_MERGE_KEY) => {
+                    merges.entry(name).or_insert(value);
+                },
+                _ => {},
+            }
+        }
+        Ok(followed
+            .into_iter()
+            .filter(|(_, remote)| remotes.contains(remote))
+            .filter_map(|(branch, remote)| {
+                Some((
+                    format!("{GIT_LOCAL_BRANCH_REF_PREFIX}{branch}"),
+                    Self {
+                        remote:    remote.to_owned(),
+                        reference: (*merges.get(branch)?).to_owned(),
+                    },
+                ))
+            })
+            .collect())
     }
 }
 
@@ -259,7 +353,7 @@ impl OperationObjectReader {
         }
     }
 
-    pub(super) fn root(&self) -> &Path { &self.repository_root }
+    pub(crate) fn root(&self) -> &Path { &self.repository_root }
 
     /// Resolve includes, remote fetch mappings and packed references once per operation.
     /// Optional upstream selectors must never enter the persistent batch protocol:
@@ -284,7 +378,24 @@ impl OperationObjectReader {
                 ],
             )?
             .success()?;
-            Self::decode_upstreams(reply)
+            let mut upstreams = Self::decode_upstreams(reply)?;
+            if upstreams
+                .values()
+                .any(|upstream| *upstream == BranchUpstream::Unconfigured)
+            {
+                for (branch, merged) in RemoteBranch::read_all(&self.repository_root)? {
+                    if let Some(upstream) = upstreams.get_mut(&branch)
+                        && *upstream == BranchUpstream::Unconfigured
+                    {
+                        *upstream = BranchUpstream::unmapped(
+                            GitOutputSource::InProcess(GIT_CONFIG_COMMAND, &self.repository_root),
+                            &merged.remote,
+                            &merged.reference,
+                        )?;
+                    }
+                }
+            }
+            Ok(upstreams)
         })
     }
 

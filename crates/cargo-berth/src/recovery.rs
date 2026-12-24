@@ -726,8 +726,8 @@ fn validate_absent_holder_integration(
                 }
             },
         )?;
-    let claim_branch_at_target = reservation
-        .claim_branch_at_target(repository.repository_root(), target.as_ref())
+    let claim_branch_at_target = work_head
+        .claim_branch_at_target(reservation, repository.repository_root(), target.as_ref())
         .map_err(RecoveryRejection::Git)?;
     let trunk_head = reservation::current_trunk(&repository.object_reader(), trunk.short_name())
         .map_err(RecoveryRejection::Git)?;

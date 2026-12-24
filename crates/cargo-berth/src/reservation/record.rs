@@ -47,6 +47,7 @@ use crate::ledger::CanonicalWorktreeRoot;
 use crate::ledger::ClaimHeadSnapshot;
 use crate::ledger::ClaimSource;
 use crate::ledger::ClaimTarget;
+use crate::ledger::FINISHED_HISTORY_RETENTION;
 use crate::ledger::IntegrationTarget;
 use crate::ledger::JournalActor;
 use crate::ledger::ProtectedPhaseStartHead;
@@ -606,6 +607,22 @@ impl Reservation {
                 last_activity_at: self.last_activity_at.clone(),
             }
         }
+    }
+
+    /// Whether this work finished with a proof before the audit window and still has that proof.
+    ///
+    /// The release record sets the last activity of an integrated release. A disposition that names
+    /// a rewritten commit can be newer than that activity, so it never qualifies.
+    pub(crate) fn has_settled_proof(&self, observed_at: &RecordedAt) -> bool {
+        matches!(
+            self.lifecycle,
+            ReservationLifecycle::Released {
+                disposition: ReleaseDisposition::Integrated,
+            }
+        ) && matches!(
+            self.integration_status,
+            IntegrationEvidenceStatus::Integrated { .. }
+        ) && self.last_activity_at.elapsed_until(observed_at) > FINISHED_HISTORY_RETENTION
     }
 
     /// Return state-specific evidence without an optional protected tip.

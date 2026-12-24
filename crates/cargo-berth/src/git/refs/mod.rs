@@ -35,6 +35,7 @@ use super::constants::GIT_REFLOG_SHOW_ARG;
 use super::constants::GIT_REFLOG_SUBJECT_FORMAT_ARG;
 use super::constants::GIT_REV_PARSE_COMMAND;
 use super::constants::GIT_STDIN_ARG;
+use super::constants::GIT_TRACKING_REF_PREFIX;
 use super::constants::GIT_UPDATE_REF_COMMAND;
 use super::constants::KEPT_WORK_REF_PREFIX;
 use super::constants::RESERVATION_RETENTION_REF_PREFIX;
@@ -73,7 +74,9 @@ impl IntegrationProofRef {
     pub(crate) fn resolve(objects: &OperationObjectReader, branch: &str) -> Result<Self, GitError> {
         let reference = format!("{GIT_LOCAL_BRANCH_REF_PREFIX}{branch}");
         match objects.upstream_references()?.get(&reference) {
-            Some(BranchUpstream::Configured(upstream)) => Ok(Self::Upstream(upstream.clone())),
+            Some(BranchUpstream::Configured(upstream) | BranchUpstream::Unmapped(upstream)) => {
+                Ok(Self::Upstream(upstream.clone()))
+            },
             Some(BranchUpstream::Unconfigured) | None => reference
                 .parse()
                 .map(Self::LocalOnly)
@@ -92,10 +95,64 @@ impl IntegrationProofRef {
         objects.commit(self.reference().as_str())
     }
 
+    /// Whether a remote owns the proof, so the local copy of its ref can be old.
+    pub(crate) fn is_remote(&self) -> bool {
+        match self {
+            Self::Upstream(reference) => {
+                !reference.as_str().starts_with(GIT_LOCAL_BRANCH_REF_PREFIX)
+            },
+            Self::LocalOnly(_) => false,
+        }
+    }
+
     pub(crate) const fn reference(&self) -> &FullRefName {
         match self {
             Self::Upstream(reference) | Self::LocalOnly(reference) => reference,
         }
+    }
+}
+
+/// The local copy of a remote branch, in the words of a user.
+pub(crate) struct RemoteBranchCopy {
+    /// The short name of the copy, such as `origin/main`.
+    pub(crate) name:          String,
+    pub(crate) remote:        String,
+    /// The command that updates the copy.
+    pub(crate) fetch_command: String,
+}
+
+impl RemoteBranchCopy {
+    /// The copy that judges a merge into this branch. A branch with no remote has none.
+    pub(crate) fn of(
+        objects: &OperationObjectReader,
+        branch: &str,
+    ) -> Result<Option<Self>, GitError> {
+        let branch = format!("{GIT_LOCAL_BRANCH_REF_PREFIX}{branch}");
+        let upstream = objects.upstream_references()?.get(&branch);
+        let Some(BranchUpstream::Configured(reference) | BranchUpstream::Unmapped(reference)) =
+            upstream
+        else {
+            return Ok(None);
+        };
+        let Some(name) = reference.as_str().strip_prefix(GIT_TRACKING_REF_PREFIX) else {
+            return Ok(None);
+        };
+        let (remote, remote_branch) = name.split_once('/').unwrap_or((name, name));
+        let fetch_command = match upstream {
+            // Without a refspec, a plain fetch does not update the copy.
+            Some(BranchUpstream::Unmapped(_)) => {
+                format!(
+                    "git fetch {remote} +{remote_branch}:{reference}",
+                    reference = reference.as_str()
+                )
+            },
+            _ => format!("git fetch {remote}"),
+        };
+        Ok(Some(Self {
+            name: name.to_owned(),
+            remote: remote.to_owned(),
+            fetch_command,
+        }))
     }
 }
 
@@ -111,7 +168,9 @@ pub(crate) fn local_target_upstream(
 ) -> Result<LocalTargetUpstream, GitError> {
     let branch = format!("{GIT_LOCAL_BRANCH_REF_PREFIX}{branch}");
     let upstreams = objects.upstream_references()?;
-    let Some(BranchUpstream::Configured(reference)) = upstreams.get(&branch) else {
+    let Some(BranchUpstream::Configured(reference) | BranchUpstream::Unmapped(reference)) =
+        upstreams.get(&branch)
+    else {
         return Ok(LocalTargetUpstream::Unavailable);
     };
     match objects.commit(reference.as_str()) {

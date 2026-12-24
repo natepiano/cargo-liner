@@ -1,0 +1,313 @@
+//! The schedule of a mailbox: its version, deadlines, reservations and counts.
+
+use std::path::Path;
+use std::time::Duration;
+
+use serde::Deserialize;
+use serde::Serialize;
+use serde_json::Error;
+
+use super::constants::INDEX_FILE;
+use super::constants::LAYOUT;
+use super::constants::SCHEDULE_FILE;
+use super::constants::SCHEDULE_LIMITS;
+use super::durable;
+use super::durable::DurableError;
+use super::index::Index;
+use super::lock::MailboxLock;
+use super::receipts::PageNumber;
+use super::record;
+use super::record::RecordError;
+use crate::bounded::json_shape;
+use crate::budget::Budget;
+use crate::identity::Checksum;
+use crate::identity::DeliveryId;
+use crate::identity::MessageId;
+use crate::identity::Priority;
+use crate::message::Timestamp;
+use crate::process::Pid;
+use crate::process::ProcessStart;
+
+/// The one record that decides when a mailbox has work.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Schedule {
+    layout:                       u64,
+    /// It grows by one on each commit.
+    pub(super) version:           u64,
+    /// The version of the index that belongs to this schedule. Another version in `index.json`
+    /// shows that a writer stopped between the two files.
+    pub(super) index_version:     u64,
+    /// The transfer of a recipient changes it. It has no link to the staff record.
+    pub(super) writer_generation: u64,
+    /// The start of the interval that collects routine mail. It is absent with no routine mail.
+    pub(super) batch_start:       Option<Timestamp>,
+    pub(super) last_user_prompt:  Option<Timestamp>,
+    pub(super) prompt_holds:      Vec<PromptHold>,
+    pub(super) deadlines:         Deadlines,
+    pub(super) wake:              Option<Wake>,
+    pub(super) reservations:      Vec<Reservation>,
+    pub(super) counts:            Counts,
+    /// The last file that the cleanup inspected. It is absent after a complete cleanup.
+    pub(super) cleanup_position:  Option<String>,
+    pub(super) alerts:            Alerts,
+}
+
+/// The part of the schedule that a program with an older layout can read.
+#[derive(Deserialize)]
+struct LayoutRecord {
+    layout: u64,
+}
+
+/// A prompt of a Codex conversation that can be input of this program.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PromptHold {
+    thread: String,
+    turn:   String,
+    at:     Timestamp,
+    digest: Checksum,
+}
+
+/// The time of each kind of work. An absent time means no such work.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Deadlines {
+    pub(super) delivery:      Option<Timestamp>,
+    pub(super) receipt_check: Option<Timestamp>,
+    pub(super) retry:         Option<Timestamp>,
+    pub(super) notice:        Option<Timestamp>,
+    pub(super) cleanup:       Option<Timestamp>,
+}
+
+/// The timer that starts the next pass.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Wake {
+    pub(super) armed_for: Timestamp,
+    /// The name of the timer in the service manager.
+    pub(super) unit:      String,
+    /// The version of the schedule that set the timer.
+    pub(super) version:   u64,
+}
+
+/// The room that a writer holds for a message before its publication.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Reservation {
+    pub(super) id:           MessageId,
+    pub(super) priority:     Priority,
+    pub(super) bytes:        u64,
+    pub(super) receipt_page: PageNumber,
+    pub(super) expires:      Timestamp,
+    pub(super) writer:       Writer,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Writer {
+    pub(super) pid:   Pid,
+    pub(super) start: ProcessStart,
+}
+
+/// What the mailbox holds. Each count of mail includes the reservations and the claimed mail.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Counts {
+    pub(super) routine:         Usage,
+    pub(super) urgent:          Usage,
+    pub(super) receipts:        ReceiptUsage,
+    /// The disk blocks of each file of the mailbox.
+    pub(super) allocated_bytes: u64,
+}
+
+/// The number of messages and the bytes of their files.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Usage {
+    pub(super) messages: u64,
+    pub(super) bytes:    u64,
+}
+
+impl Usage {
+    pub(super) const fn add(&mut self, bytes: u64) {
+        self.messages += 1;
+        self.bytes += bytes;
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ReceiptUsage {
+    pub(super) entries: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Alerts {
+    pub(super) full:      FullAlert,
+    /// Each delivery whose uncertain result has an alert.
+    pub(super) uncertain: Vec<DeliveryId>,
+}
+
+/// Whether the routine mailbox has an open alert because it is full.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum FullAlert {
+    #[default]
+    Clear,
+    Open,
+}
+
+/// Why the schedule was not read or not changed.
+#[derive(Debug, thiserror::Error)]
+pub(super) enum ScheduleError {
+    #[error("the schedule has layout {0}, which is newer than this program")]
+    NewerLayout(u64),
+    #[error("the schedule changed from version {read} to version {stored}")]
+    Stale { read: u64, stored: u64 },
+    #[error("the writer has generation {held}, and the mailbox has generation {stored}")]
+    Superseded { held: u64, stored: u64 },
+    #[error("the schedule cannot be read")]
+    Record(#[from] RecordError),
+    #[error("the schedule has no JSON form")]
+    Form(#[from] Error),
+    #[error(transparent)]
+    Durable(#[from] DurableError),
+}
+
+impl Schedule {
+    /// The schedule of a mailbox with no mail and an index of version `index_version`.
+    pub(super) fn first(index_version: u64) -> Self {
+        Self {
+            layout: LAYOUT,
+            version: index_version,
+            index_version,
+            writer_generation: 1,
+            batch_start: None,
+            last_user_prompt: None,
+            prompt_holds: Vec::new(),
+            deadlines: Deadlines::default(),
+            wake: None,
+            reservations: Vec::new(),
+            counts: Counts::default(),
+            cleanup_position: None,
+            alerts: Alerts::default(),
+        }
+    }
+
+    pub(super) fn read(folder: &Path, budget: &mut Budget) -> Result<Self, ScheduleError> {
+        let bytes = record::read_bytes(&folder.join(SCHEDULE_FILE), SCHEDULE_LIMITS, budget)?;
+        // A newer layout can have other fields, so its number comes first.
+        let LayoutRecord { layout } =
+            json_shape::parse(&bytes, SCHEDULE_LIMITS).map_err(RecordError::from)?;
+        if layout > LAYOUT {
+            return Err(ScheduleError::NewerLayout(layout));
+        }
+        Ok(json_shape::parse(&bytes, SCHEDULE_LIMITS).map_err(RecordError::from)?)
+    }
+
+    /// Refuses a writer that read the generation `held` at its first lock and lost the mailbox to a
+    /// transfer after that.
+    pub(super) const fn require_generation(&self, held: u64) -> Result<(), ScheduleError> {
+        if self.writer_generation > held {
+            return Err(ScheduleError::Superseded {
+                held,
+                stored: self.writer_generation,
+            });
+        }
+        Ok(())
+    }
+
+    /// The time of the first work of any kind.
+    pub(super) fn earliest_deadline(&self) -> Option<Timestamp> {
+        let Deadlines {
+            delivery,
+            receipt_check,
+            retry,
+            notice,
+            cleanup,
+        } = self.deadlines;
+        [delivery, receipt_check, retry, notice, cleanup]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    /// Keeps the later of the stored prompt time and `at`.
+    pub(super) fn record_prompt(&mut self, at: Timestamp) {
+        self.last_user_prompt = self.last_user_prompt.max(Some(at));
+    }
+
+    /// The end of the quiet period of the waiting routine mail.
+    pub(super) fn delivery_due(&self, quiet: Duration) -> Option<Timestamp> {
+        self.batch_start
+            .map(|start| {
+                self.last_user_prompt
+                    .map_or(start, |prompt| prompt.max(start))
+            })
+            .map(|start| start.plus(quiet))
+    }
+
+    /// Stores a change that began from `read_version`.
+    pub(super) fn commit(
+        self,
+        lock: &MailboxLock,
+        read_version: u64,
+        budget: &mut Budget,
+    ) -> Result<Self, ScheduleError> {
+        Self::check(lock, read_version, budget)?;
+        self.store(lock, read_version + 1)
+    }
+
+    /// Stores a change of the index and of the schedule that began from `read_version`.
+    pub(super) fn commit_with_index(
+        self,
+        mut index: Index,
+        lock: &MailboxLock,
+        read_version: u64,
+        budget: &mut Budget,
+    ) -> Result<(Self, Index), ScheduleError> {
+        Self::check(lock, read_version, budget)?;
+        let version = read_version + 1;
+        index.version = version;
+        durable::replace(
+            lock,
+            &lock.folder().join(INDEX_FILE),
+            &serde_json::to_vec(&index)?,
+        )?;
+        let schedule = Self {
+            index_version: version,
+            ..self
+        }
+        .store(lock, version)?;
+        Ok((schedule, index))
+    }
+
+    /// Refuses a change that began from an old version.
+    fn check(
+        lock: &MailboxLock,
+        read_version: u64,
+        budget: &mut Budget,
+    ) -> Result<(), ScheduleError> {
+        let stored = Self::read(lock.folder(), budget)?;
+        if stored.version != read_version {
+            return Err(ScheduleError::Stale {
+                read:   read_version,
+                stored: stored.version,
+            });
+        }
+        Ok(())
+    }
+
+    /// Writes the schedule with `version`.
+    pub(super) fn store(self, lock: &MailboxLock, version: u64) -> Result<Self, ScheduleError> {
+        let schedule = Self { version, ..self };
+        durable::replace(
+            lock,
+            &lock.folder().join(SCHEDULE_FILE),
+            &serde_json::to_vec(&schedule)?,
+        )?;
+        Ok(schedule)
+    }
+}

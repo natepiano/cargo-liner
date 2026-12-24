@@ -6,6 +6,7 @@
 //! types in this module carry both the classification and the object availability
 //! the same batch proved.
 
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fmt::Write;
@@ -39,6 +40,8 @@ use super::constants::GIT_EXCLUDE_REVISION_PREFIX;
 use super::constants::GIT_HEAD_REVISION;
 use super::constants::GIT_IGNORE_MISSING_ARG;
 use super::constants::GIT_IS_ANCESTOR_ARG;
+use super::constants::GIT_LOCAL_BRANCH_REF_PREFIX;
+use super::constants::GIT_MAX_COUNT_ARG_PREFIX;
 use super::constants::GIT_MERGE_BASE_COMMAND;
 use super::constants::GIT_MERGE_TREE_COMMAND;
 use super::constants::GIT_MESSAGES_ARG;
@@ -52,6 +55,7 @@ use super::constants::GIT_PATHSPEC_SEPARATOR;
 use super::constants::GIT_REV_LIST_COMMAND;
 use super::constants::GIT_STDIN_ARG;
 use super::constants::GIT_WRITE_TREE_ARG;
+use super::constants::MAXIMUM_JUDGED_MERGES;
 use super::error::GitError;
 use super::error::GitOutputSource;
 use super::history;
@@ -61,8 +65,10 @@ use super::patch::HistoricalIntegrationCandidateDiscovery;
 use super::patch::ScopedPatchTargetHistory;
 use super::read;
 use super::read::RepositoryRead;
+use super::refs::HeadAttachment;
 use super::refs::IntegrationProofRef;
 use super::refs::LocalTargetUpstream;
+use super::snapshot::MergeCommitOrigin;
 use super::snapshot::RepositorySnapshot;
 use super::work;
 use crate::ids::GitObjectId;
@@ -793,6 +799,90 @@ pub(crate) fn head_commit_reachability(
     candidate_ancestors: &[GitObjectId],
 ) -> Result<CommitTargetReachabilityObservation, GitError> {
     commit_target_reachability(repository_snapshot, GIT_HEAD_REVISION, candidate_ancestors)
+}
+
+/// Whether other branches and checkpoints hold the work in each commit of `HEAD`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum HeadCommitRecord {
+    /// A given branch, its upstream or a given checkpoint contains each commit, except merge
+    /// commits that are equal to Git's own merge of their parents.
+    Complete,
+    /// At least one commit with work is only in this checkout.
+    Incomplete,
+    /// Git did not repeat a merge that is only in this checkout, so its work is not known.
+    Unknown,
+}
+
+/// Look for a commit of `HEAD` with work that no branch in `branches` and no checkpoint contains.
+///
+/// A merge commit holds no work of its own when Git makes the same files from its two parents.
+/// Drift asks the same question about a merge commit, and both use the same saved answer.
+///
+/// The branch that this checkout has checked out moves with each new commit, so only its upstream
+/// can hold a commit of `HEAD`. A branch or a checkpoint that Git does not find holds nothing.
+pub(crate) fn head_commit_record<'commits>(
+    repository_snapshot: &RepositorySnapshot,
+    branches: &BTreeSet<&str>,
+    checkpoints: impl IntoIterator<Item = &'commits GitObjectId>,
+) -> Result<HeadCommitRecord, GitError> {
+    let objects = repository_snapshot.object_reader();
+    let attachment = repository_snapshot.head_attachment()?;
+    let mut arguments = vec![
+        GIT_REV_LIST_COMMAND.to_owned(),
+        GIT_IGNORE_MISSING_ARG.to_owned(),
+        GIT_PARENTS_ARG.to_owned(),
+        format!("{GIT_MAX_COUNT_ARG_PREFIX}{}", MAXIMUM_JUDGED_MERGES + 1),
+        repository_snapshot.head_object_id()?.to_string(),
+    ];
+    for branch in branches {
+        if let IntegrationProofRef::Upstream(upstream) =
+            IntegrationProofRef::resolve(&objects, branch)?
+        {
+            arguments.push(format!(
+                "{GIT_EXCLUDE_REVISION_PREFIX}{}",
+                upstream.as_str()
+            ));
+        }
+        let local = format!("{GIT_LOCAL_BRANCH_REF_PREFIX}{branch}");
+        if !matches!(attachment, HeadAttachment::Branch { full_ref } if full_ref.as_str() == local)
+        {
+            arguments.push(format!("{GIT_EXCLUDE_REVISION_PREFIX}{local}"));
+        }
+    }
+    arguments.extend(
+        checkpoints
+            .into_iter()
+            .map(|checkpoint| format!("{GIT_EXCLUDE_REVISION_PREFIX}{checkpoint}")),
+    );
+    let reply = command::query(repository_snapshot.repository_root(), arguments)?.success()?;
+    let source = GitOutputSource::Child(&reply.source);
+    let commits = source
+        .text(reply.output.stdout)?
+        .lines()
+        .map(|line| {
+            line.split_whitespace()
+                .map(|commit| source.object_id(commit))
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    // An ordinary commit is work, so Git merges nothing when there is one.
+    if commits.len() > MAXIMUM_JUDGED_MERGES
+        || commits
+            .iter()
+            .any(|commit_and_parents| commit_and_parents.len() != 3)
+    {
+        return Ok(HeadCommitRecord::Incomplete);
+    }
+    for commit_and_parents in &commits {
+        if let [commit, ours, theirs] = commit_and_parents.as_slice() {
+            match repository_snapshot.merge_commit_origin(commit, [ours, theirs])? {
+                MergeCommitOrigin::Git => {},
+                MergeCommitOrigin::Hand => return Ok(HeadCommitRecord::Incomplete),
+                MergeCommitOrigin::Unknown => return Ok(HeadCommitRecord::Unknown),
+            }
+        }
+    }
+    Ok(HeadCommitRecord::Complete)
 }
 
 /// Classify candidate ancestors against the branch's upstream, or its local-only proof ref.
@@ -1866,41 +1956,6 @@ pub(crate) fn descendant_commits(
         })
         .collect())
 }
-
-/// A common ancestor is a merge base if no other common ancestor has it as a parent.
-pub(super) fn unique_merge_base(
-    root: &Path,
-    acting: &GitObjectId,
-    holder: &GitObjectId,
-) -> Result<GitObjectId, MergeRequired> {
-    let RepositoryRead::InProcess(parents_by_commit) =
-        history::read_tips(root, &[acting, holder]).map_err(|_| MergeRequired)?
-    else {
-        return Err(MergeRequired);
-    };
-    let graph = CommitAncestryGraph {
-        parents_by_commit,
-        ..CommitAncestryGraph::default()
-    };
-    let acting_history = graph.compute_ancestors(acting);
-    let holder_history = graph.compute_ancestors(holder);
-    let mut bases = acting_history
-        .intersection(&holder_history)
-        .collect::<HashSet<_>>();
-    for common in acting_history.intersection(&holder_history) {
-        for parent in graph.parents_by_commit.get(common).ok_or(MergeRequired)? {
-            bases.remove(parent);
-        }
-    }
-    let mut candidates = bases.into_iter();
-    match (candidates.next(), candidates.next()) {
-        (Some(base), None) => Ok(base.clone()),
-        _ => Err(MergeRequired),
-    }
-}
-
-/// Git must compare the complete trees when a partial answer lacks evidence.
-pub(super) struct MergeRequired;
 
 /// Read the parent links reachable from exact tips in one walk. Git walks only the
 /// histories that the in-process reader leaves to Git.

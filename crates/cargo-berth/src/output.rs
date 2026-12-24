@@ -85,11 +85,13 @@ use crate::ledger::ClaimSource;
 use crate::ledger::ClaimTarget;
 use crate::ledger::CollisionPathSet;
 use crate::ledger::ForeignReservationIdSet;
+use crate::ledger::FullRefName;
 use crate::ledger::IncursionIncidentId;
 use crate::ledger::IntegrationTarget;
 use crate::ledger::JournalCompaction;
 use crate::ledger::JournalCompactionError;
 use crate::ledger::JournalOperation;
+use crate::ledger::JournalRecords;
 use crate::ledger::LedgerError;
 use crate::ledger::LedgerInitialization;
 use crate::ledger::LedgerTransactionError;
@@ -110,6 +112,7 @@ use crate::presentation::EnvelopePresentation;
 use crate::presentation::NonEmptyRenderedBlocks;
 use crate::presentation::RenderedOutputBlock;
 use crate::reconcile::ReconciledSettlement;
+use crate::reconcile::ReconciliationReport;
 use crate::reservation::EffectiveMergeExtent;
 use crate::reservation::IncursionIncident;
 use crate::reservation::IncursionIncidentStatus;
@@ -125,8 +128,12 @@ use crate::reservation::ReservationConflict;
 use crate::reservation::ReservationLifecycleSnapshot;
 use crate::reservation::ReservationReplayError;
 use crate::reservation::RetainedReservationSet;
+use crate::reservation::phase_boundary::UnreservedCheckpointFile;
 use crate::session::CurrentSessionMappingRemoval;
 use crate::session::SessionIdentityMappingPublication;
+use crate::target_upstreams::TargetUpstreams;
+use crate::target_upstreams::UnreadTargetReason;
+use crate::target_upstreams::UnreadTargetUpstream;
 use crate::verb::claim::ClaimAnswerPolicy;
 use crate::verb::claim::PhaseReservationCandidate;
 use crate::verb::claim::ReservationAcquisition;
@@ -149,6 +156,8 @@ const CHECK_REJECTED_REQUEST_SUMMARY: &str =
 const CHECK_CONTENTION_SUMMARY: &str = "cargo-berth rejected this edit because another cargo-berth operation still holds the ledger lock.";
 /// The clause a hook-facing response states when the ledger could not be read at all.
 const LEDGER_UNREADABLE_CONDITION: &str = "cargo-berth could not read the reservation ledger";
+/// The summary while the session index does not hold the claims from before an update.
+const EARLIER_CLAIMS_NOT_READ_SUMMARY: &str = "cargo-berth made no decision, because it does not have the older claims of this repository yet.";
 /// The clause a hook-facing response states when the bounded lock wait ran out.
 const LEDGER_LOCK_DEADLINE_CONDITION: &str = "cargo-berth exhausted its ledger-lock deadline";
 /// The summary a drift response states when it could not settle which reservation to compare.
@@ -1220,7 +1229,7 @@ struct ProjectionRepairPayload {
 }
 
 /// What explicit journal compaction removed.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[schemars(rename = "journal_compaction_payload")]
 #[serde(tag = "status", rename_all = "snake_case")]
 enum JournalCompactionPayload {
@@ -1230,10 +1239,24 @@ enum JournalCompactionPayload {
     /// other record is unchanged and in order.
     Compacted {
         /// The superseded merge extent observations removed.
-        removed:   JournalRecordsPayload,
+        removed:    JournalRecordsPayload,
         /// The records the compacted journal holds.
-        remaining: JournalRecordsPayload,
+        remaining:  JournalRecordsPayload,
+        /// The same records for each journal operation, the operation with the most bytes first.
+        operations: Vec<JournalOperationRecordsPayload>,
     },
+}
+
+/// The journal records of one operation that a compaction removed and kept.
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[schemars(rename = "journal_operation_records")]
+struct JournalOperationRecordsPayload {
+    /// The `op` value of the records.
+    operation: String,
+    /// The records removed.
+    removed:   JournalRecordsPayload,
+    /// The records the compacted journal holds.
+    remaining: JournalRecordsPayload,
 }
 
 /// A number of journal records and their byte length, newlines included.
@@ -1244,6 +1267,15 @@ struct JournalRecordsPayload {
     records: u64,
     /// The byte length of the records.
     bytes:   u64,
+}
+
+impl From<JournalRecords> for JournalRecordsPayload {
+    fn from(records: JournalRecords) -> Self {
+        Self {
+            records: records.records,
+            bytes:   records.bytes,
+        }
+    }
 }
 
 /// The exact destructive effect of confirmed ledger reinitialization.
@@ -1821,6 +1853,23 @@ impl ReleaseDiagnostic {
     }
 }
 
+/// Where a removed holder has work after its saved commit.
+pub(crate) enum LaterWorkSource {
+    /// The claim branch.
+    Branch(FullRefName),
+    /// A commit that the journal records and that is not the tip of the claim branch.
+    Commit(GitObjectId),
+}
+
+impl Display for LaterWorkSource {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Branch(branch) => write!(formatter, "{branch}"),
+            Self::Commit(commit) => write!(formatter, "commit {commit}"),
+        }
+    }
+}
+
 /// Why release has no current list of pending paths.
 #[derive(Debug)]
 pub(crate) enum PendingPathsUnavailableCause {
@@ -1861,6 +1910,12 @@ enum ReleasePayload {
     TargetUncovered {
         reservation_id: ReservationId,
         target:         IntegrationTarget,
+    },
+    /// The local data shows a merge, but this command did not confirm it at the remote.
+    TargetUnread {
+        reservation_id: ReservationId,
+        target:         IntegrationTarget,
+        reason:         UnreadTargetReason,
     },
     /// An active reservation recorded its first protected checkpoint.
     Checkpointed {
@@ -1956,6 +2011,7 @@ impl ReleasePayload {
         match self {
             Self::Outstanding { reservation_id, .. }
             | Self::TargetUncovered { reservation_id, .. }
+            | Self::TargetUnread { reservation_id, .. }
             | Self::Checkpointed { reservation_id, .. }
             | Self::CheckpointedPendingPathsUnavailable { reservation_id, .. }
             | Self::Resnapshotted { reservation_id, .. }
@@ -1970,6 +2026,7 @@ impl ReleasePayload {
         match self {
             Self::Outstanding { .. }
             | Self::TargetUncovered { .. }
+            | Self::TargetUnread { .. }
             | Self::Checkpointed { .. }
             | Self::CheckpointedPendingPathsUnavailable { .. }
             | Self::Resnapshotted { .. }
@@ -2050,6 +2107,14 @@ fn already_released_message(id: ReservationId, disposition: &ReleaseDisposition)
         "Reservation {id} was already released. {}. This release changed nothing. Run `cargo-berth board --reservation {id} --json` to inspect the disposition.",
         release_outcome(disposition)
     )
+}
+
+fn joined_paths(paths: &[ReservationScopePath]) -> String {
+    paths
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn release_message(id: ReservationId, disposition: &ReleaseDisposition) -> String {
@@ -2400,20 +2465,26 @@ impl OutputEnvelope {
                 JOURNAL_NOTHING_TO_COMPACT_MESSAGE.to_owned(),
                 JournalCompactionPayload::NothingToCompact,
             ),
-            JournalCompaction::Compacted { removed, remaining } => (
+            JournalCompaction::Compacted {
+                removed,
+                remaining,
+                operations,
+            } => (
                 format!(
                     "Compacted the journal: removed {} superseded or expired record(s) ({} bytes); {} record(s) ({} bytes) remain.",
                     removed.records, removed.bytes, remaining.records, remaining.bytes
                 ),
                 JournalCompactionPayload::Compacted {
-                    removed:   JournalRecordsPayload {
-                        records: removed.records,
-                        bytes:   removed.bytes,
-                    },
-                    remaining: JournalRecordsPayload {
-                        records: remaining.records,
-                        bytes:   remaining.bytes,
-                    },
+                    removed:    removed.into(),
+                    remaining:  remaining.into(),
+                    operations: operations
+                        .into_iter()
+                        .map(|operation| JournalOperationRecordsPayload {
+                            operation: operation.operation,
+                            removed:   operation.removed.into(),
+                            remaining: operation.remaining.into(),
+                        })
+                        .collect(),
                 },
             ),
         };
@@ -3679,7 +3750,7 @@ impl OutputEnvelope {
                 "cargo-berth could not check this commit's drift because the ledger was unreadable. {message} Run `cargo-berth drift --full` by hand; this commit remains in place."
             )),
             OutputStatus::Contention => PostCommitRendering::Warning(format!(
-                "cargo-berth could not check this commit's drift because the ledger lock deadline was exhausted. {message} Run `cargo-berth drift --full` by hand; this commit remains in place."
+                "cargo-berth could not check this commit's drift. {message} Run `cargo-berth drift --full` by hand; this commit remains in place."
             )),
             OutputStatus::Unimplemented
             | OutputStatus::BoardReady
@@ -3737,6 +3808,102 @@ impl OutputEnvelope {
         }
     }
 
+    /// Report that the session index does not hold the claims from before an update yet.
+    ///
+    /// The hook of a Bash call states nothing, because the next call checks the files again.
+    pub(crate) fn earlier_claims_not_read(command_verb: CommandVerb) -> Self {
+        let output = Self::contention(command_verb, EARLIER_CLAIMS_NOT_READ_SUMMARY);
+        if matches!(
+            EngineAnswerOccasion::current(),
+            EngineAnswerOccasion::CompletedBashCall
+        ) {
+            return output;
+        }
+        Self {
+            presentation: engine_result_presentation(
+                EARLIER_CLAIMS_NOT_READ_SUMMARY,
+                "Run the same command again.",
+            ),
+            ..output
+        }
+    }
+
+    /// Report later commits of a removed holder that the target does not have.
+    pub(crate) fn release_with_later_work(
+        reservation_id: ReservationId,
+        pending_paths: Vec<ReservationScopePath>,
+        marker: CoordinationRunMarkerRetirement,
+        source: &LaterWorkSource,
+        protected_tip: &ProtectedReservationTip,
+        target: &IntegrationTarget,
+    ) -> Self {
+        let message = format!(
+            "Reservation {reservation_id} remains outstanding; {} has the saved commit {protected_tip}, but not the later work of {source}. Pending paths: {}. Integrate {source}. Run `cargo-berth release {reservation_id}`.",
+            target.reference(),
+            joined_paths(&pending_paths)
+        );
+        Self::release_in_state(
+            ReleasePayload::Outstanding {
+                reservation_id,
+                pending_paths,
+                marker,
+            },
+            FinishedRelease::Open,
+            message,
+        )
+    }
+
+    /// Name the files that the last read of a removed worktree found without a commit.
+    pub(crate) fn with_uncommitted_paths_of_removed_worktree(
+        self,
+        worktree_root: &CanonicalWorktreeRoot,
+        uncommitted_paths: &[ReservationScopePath],
+    ) -> Self {
+        let notice = format!(
+            "At the last read, the removed worktree {worktree_root} had uncommitted changes in: {}.",
+            joined_paths(uncommitted_paths)
+        );
+        self.with_notices(
+            "cargo-berth found uncommitted changes in a worktree before its removal.",
+            vec![notice],
+        )
+    }
+
+    /// Name the files that a checkpoint accepted without a reservation of the unit, and the open
+    /// reservations that hold them.
+    pub(crate) fn with_unreserved_checkpoint_files(
+        self,
+        files: &[UnreservedCheckpointFile],
+    ) -> Self {
+        let files = files
+            .iter()
+            .map(|file| {
+                let holders = file
+                    .holders
+                    .iter()
+                    .map(|holder| {
+                        format!(
+                            "reservation {} in worktree {}",
+                            holder.reservation_id, holder.worktree_root
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                if holders.is_empty() {
+                    file.path.to_string()
+                } else {
+                    format!("{} (held by {})", file.path, holders.join(" and "))
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.with_notices(
+            "The checkpoint contains files that this unit did not reserve.",
+            vec![format!(
+                "The checkpoint contains files that no reservation of this unit holds: {files}."
+            )],
+        )
+    }
+
     pub(crate) fn release_outstanding(
         reservation_id: ReservationId,
         pending_paths: Vec<ReservationScopePath>,
@@ -3744,11 +3911,7 @@ impl OutputEnvelope {
     ) -> Self {
         let message = format!(
             "Reservation {reservation_id} remains outstanding; pending paths: {}. Integrate the pending changes. Run `cargo-berth release {reservation_id}`.",
-            pending_paths
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
+            joined_paths(&pending_paths)
         );
         Self::release_in_state(
             ReleasePayload::Outstanding {
@@ -3778,6 +3941,26 @@ impl OutputEnvelope {
                 target,
             },
             state,
+            message,
+        )
+    }
+
+    /// Keep a reservation open when no remote read confirmed its merge.
+    pub(crate) fn release_target_unread(
+        reservation_id: ReservationId,
+        unread: UnreadTargetUpstream,
+    ) -> Self {
+        let message = format!(
+            "{unread} Reservation {reservation_id} stays open. {}",
+            unread.release_step(reservation_id)
+        );
+        Self::release_in_state(
+            ReleasePayload::TargetUnread {
+                reservation_id,
+                target: unread.target,
+                reason: unread.reason,
+            },
+            FinishedRelease::Open,
             message,
         )
     }
@@ -4360,6 +4543,48 @@ impl OutputEnvelope {
         self
     }
 
+    /// State each target branch that the command could not read or compared only locally.
+    pub(crate) fn with_target_upstreams(self, target_upstreams: &TargetUpstreams) -> Self {
+        self.with_target_notices(target_upstreams.notices())
+    }
+
+    /// State each merge that blocks this request only because the remote did not confirm it.
+    pub(crate) fn with_unconfirmed_merges(self, report: &ReconciliationReport) -> Self {
+        if !matches!(self.status, OutputStatus::BlockedByOverlap) {
+            return self;
+        }
+        let notices = report.unconfirmed_merges(&self.blocked_by);
+        self.with_target_notices(notices)
+    }
+
+    fn with_target_notices(self, notices: Vec<String>) -> Self {
+        self.with_notices(
+            "cargo-berth checked the target branch of a merged reservation.",
+            notices,
+        )
+    }
+
+    /// Add lines to the message, each with its own presentation block.
+    fn with_notices(mut self, summary: &str, notices: Vec<String>) -> Self {
+        if notices.is_empty() {
+            return self;
+        }
+        let mut blocks = self.rendered_blocks();
+        for notice in notices {
+            let _ = write!(self.message, "\n{notice}");
+            blocks.push(presentation::engine_message_block(summary, &notice));
+        }
+        self.presentation = rendered_blocks_presentation(blocks);
+        self
+    }
+
+    fn rendered_blocks(&self) -> Vec<RenderedOutputBlock> {
+        match &self.presentation {
+            EnvelopePresentation::RenderedBlocks { blocks } => blocks.as_slice().to_vec(),
+            EnvelopePresentation::NotProvided | EnvelopePresentation::NothingToShow => Vec::new(),
+        }
+    }
+
     fn published_message(&self) -> String {
         let message = match &self.maintenance_notice {
             MaintenanceNotice::None => self.message.clone(),
@@ -4379,10 +4604,7 @@ impl OutputEnvelope {
         {
             return self.presentation.clone();
         }
-        let mut blocks = match &self.presentation {
-            EnvelopePresentation::RenderedBlocks { blocks } => blocks.as_slice().to_vec(),
-            EnvelopePresentation::NotProvided | EnvelopePresentation::NothingToShow => Vec::new(),
-        };
+        let mut blocks = self.rendered_blocks();
         if let MaintenanceNotice::Deferred(lock) = &self.maintenance_notice {
             blocks.push(presentation::engine_message_block(
                 RETENTION_MAINTENANCE_DEFERRED_SUMMARY,
@@ -4537,6 +4759,9 @@ impl OutputEnvelope {
                     effect:  FeedbackEffect::stop(StopCause::HistoryUnreadable),
                 }
             },
+            OutputFacts::CoordinationIdentity(
+                CoordinationIdentityRejection::SessionWorktreeMismatch(rejection),
+            ) if !rejection.leaves_work_unchecked() => PostToolUseRendering::NoFeedback,
             OutputFacts::CoordinationIdentity(rejection) => {
                 let block = presentation::coordination_identity_block(
                     self.coordination_identity_summary(),
@@ -5747,12 +5972,27 @@ fn render_incursion_commits(commits: &[IncursionCommit]) -> String {
 /// refusal is why nothing was taken for the run that caused it; stating the refusal first
 /// would read as a rejection with nothing behind it.
 fn drift_message(report: &DriftReport) -> String {
-    let mut message = drift_effect_message(report);
-    if let DriftScopeAcquisition::RefusedToSecondRun { rejection } = &report.scope_acquisition {
-        message.push(' ');
-        message.push_str(&rejection.to_string());
+    let mut statements = Vec::new();
+    if report.has_reportable_effect() {
+        statements.push(drift_effect_message(report));
     }
-    message
+    if !report.unreserved_files.is_empty() {
+        statements.push(format!(
+            "Earlier commits changed files that no reservation holds: {}.",
+            joined_paths(&report.unreserved_files)
+        ));
+    }
+    if let DriftScopeAcquisition::RefusedToSecondRun { rejection } = &report.scope_acquisition {
+        statements.push(rejection.to_string());
+    }
+    if statements.is_empty() {
+        return if report.results.is_empty() {
+            "No active reservation in this worktree required a drift check.".to_owned()
+        } else {
+            "The drift check found no new problem and changed no reservation.".to_owned()
+        };
+    }
+    statements.join(" ")
 }
 
 fn file_scopes(scopes: &[ReservationScope]) -> String {
@@ -5764,13 +6004,6 @@ fn file_scopes(scopes: &[ReservationScope]) -> String {
 }
 
 fn drift_effect_message(report: &DriftReport) -> String {
-    if !report.has_reportable_effect() {
-        return if report.results.is_empty() {
-            "No active reservation in this worktree required a drift check.".to_owned()
-        } else {
-            "No changed path fell outside the selected reservation coverage.".to_owned()
-        };
-    }
     let mut message = drift_path_attribution_message(&report.path_attribution);
     for result in &report.results {
         let (reservation_id, effects) = match result {

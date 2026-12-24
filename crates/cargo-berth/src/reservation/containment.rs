@@ -120,33 +120,37 @@ impl<'a> HolderSelection<'a> {
             else {
                 continue;
             };
-            let index = heads.entry(&key.head).or_insert_with(|| {
-                comparisons.push(HolderComparison {
-                    head:    &key.head,
-                    targets: Vec::new(),
-                    paths:   match self.scope {
-                        ComparisonScope::All => ContainmentPaths::All,
-                        ComparisonScope::Dirty(..) => ContainmentPaths::Dirty(Vec::new()),
-                    },
+            let tips = std::iter::once(&key.head)
+                .chain(key.left_branch.as_ref().map(|left_branch| &left_branch.tip));
+            for head in tips {
+                let index = heads.entry(head).or_insert_with(|| {
+                    comparisons.push(HolderComparison {
+                        head,
+                        targets: Vec::new(),
+                        paths: match self.scope {
+                            ComparisonScope::All => ContainmentPaths::All,
+                            ComparisonScope::Dirty(..) => ContainmentPaths::Dirty(Vec::new()),
+                        },
+                    });
+                    comparisons.len() - 1
                 });
-                comparisons.len() - 1
-            });
-            let comparison = &mut comparisons[*index];
-            comparison.targets.push(holder.target());
-            if let ComparisonScope::Dirty(requested, path_case) = self.scope
-                && let ContainmentPaths::Dirty(paths) = &mut comparison.paths
-                && let ReservationProtection::Protected(scopes) =
-                    holder.protection_in_worktree(worktree)
-            {
-                for scope in scopes.as_slice() {
-                    if !key.working_tree.tracked_paths.contains(&scope.path)
-                        && !key.working_tree.untracked_paths.contains(&scope.path)
-                        && requested
-                            .as_slice()
-                            .iter()
-                            .any(|path| scope.overlaps(path, path_case))
-                    {
-                        paths.push(&scope.path);
+                let comparison = &mut comparisons[*index];
+                comparison.targets.push(holder.target());
+                if let ComparisonScope::Dirty(requested, path_case) = self.scope
+                    && let ContainmentPaths::Dirty(paths) = &mut comparison.paths
+                    && let ReservationProtection::Protected(scopes) =
+                        holder.protection_in_worktree(worktree)
+                {
+                    for scope in scopes.as_slice() {
+                        if !key.working_tree.tracked_paths.contains(&scope.path)
+                            && !key.working_tree.untracked_paths.contains(&scope.path)
+                            && requested
+                                .as_slice()
+                                .iter()
+                                .any(|path| scope.overlaps(path, path_case))
+                        {
+                            paths.push(&scope.path);
+                        }
                     }
                 }
             }
@@ -520,13 +524,18 @@ impl ActingHeadContainment {
             | MergeExtent::Empty { .. }
             | MergeExtent::Unavailable { .. } => return scopes.as_slice().to_vec(),
         };
-        let Some(observed) = self
-            .holder_heads
-            .iter()
-            .find(|observed| observed.head == key.head)
-        else {
+        let observed_at = |tip: &GitObjectId| {
+            self.holder_heads
+                .iter()
+                .find(|observed| observed.head == *tip)
+        };
+        let Some(observed) = observed_at(&key.head) else {
             return scopes.as_slice().to_vec();
         };
+        let left_branch = key
+            .left_branch
+            .as_ref()
+            .map(|left_branch| (&left_branch.scopes, observed_at(&left_branch.tip)));
         let ContainmentTarget::Known {
             acting,
             repository_trunk,
@@ -534,20 +543,27 @@ impl ActingHeadContainment {
         else {
             return scopes.as_slice().to_vec();
         };
-        let holder_target = holder.target().or_trunk(repository_trunk);
+        let holder_target_relation = if holder.target().or_trunk(repository_trunk) == acting {
+            HolderTargetRelation::SameTarget
+        } else {
+            HolderTargetRelation::OtherTarget
+        };
         scopes
             .as_slice()
             .iter()
             .filter(|scope| {
-                committed_path_remains(
-                    observed,
-                    &scope.path,
-                    if holder_target == acting {
-                        HolderTargetRelation::SameTarget
-                    } else {
-                        HolderTargetRelation::OtherTarget
-                    },
-                ) || key.working_tree.tracked_paths.contains(&scope.path)
+                committed_path_remains(observed, &scope.path, holder_target_relation)
+                    || left_branch.is_some_and(|(left_scopes, observed)| {
+                        left_scopes.as_slice().contains(scope)
+                            && observed.is_none_or(|observed| {
+                                committed_path_remains(
+                                    observed,
+                                    &scope.path,
+                                    holder_target_relation,
+                                )
+                            })
+                    })
+                    || key.working_tree.tracked_paths.contains(&scope.path)
                     || key.working_tree.untracked_paths.contains(&scope.path)
             })
             .cloned()
