@@ -21,6 +21,7 @@ use super::constants::GIT_WORKTREE_LIST_ARG;
 use super::constants::MAXIMUM_STATUS_PATHSPECS;
 use super::error::GitError;
 use super::error::GitOutputSource;
+use super::merge_base::SharedHistory;
 use super::object::CommitAvailability;
 use super::object::CommitObjectResolution;
 use super::object::OperationObjectReader;
@@ -98,6 +99,7 @@ pub(crate) struct RepositorySnapshot {
     trunk_ancestry:        Arc<Mutex<TrunkAncestryFacts>>,
     merge_sessions:        Arc<Mutex<HashMap<PathBuf, Arc<Mutex<BranchMergeSession>>>>>,
     saved_merges:          Arc<SavedMerges>,
+    merge_base_history:    Arc<Mutex<SharedHistory>>,
     head:                  Arc<RepositoryFact<GitObjectId>>,
     attachment:            Arc<RepositoryFact<HeadAttachment>>,
     objects:               OperationObjectReader,
@@ -127,6 +129,7 @@ impl RepositorySnapshot {
             hand_merged_paths: Arc::new(Mutex::new(HashMap::new())),
             trunk_ancestry: Arc::new(Mutex::new(HashMap::new())),
             merge_sessions: Arc::new(Mutex::new(HashMap::new())),
+            merge_base_history: Arc::new(Mutex::new(SharedHistory::default())),
             head: Arc::new(RepositoryFact::unread()),
             attachment: Arc::new(RepositoryFact::unread()),
         }
@@ -145,6 +148,7 @@ impl RepositorySnapshot {
             trunk_ancestry:        Arc::clone(&self.trunk_ancestry),
             merge_sessions:        Arc::clone(&self.merge_sessions),
             saved_merges:          Arc::clone(&self.saved_merges),
+            merge_base_history:    Arc::clone(&self.merge_base_history),
             head:                  Arc::new(RepositoryFact::unread()),
             attachment:            Arc::new(RepositoryFact::unread()),
             objects:               self.objects.clone(),
@@ -381,9 +385,13 @@ impl RepositorySnapshot {
         if requested.is_empty() || acting == holder {
             return Ok((Vec::new(), 0));
         }
-        if let Ok(paths) =
-            read::dirty_file_changes(self.repository_root(), acting, holder, requested)
-        {
+        if let Ok(paths) = read::dirty_file_changes(
+            self.repository_root(),
+            acting,
+            holder,
+            requested,
+            &self.merge_base_history,
+        ) {
             return Ok((paths, 0));
         }
         let (mut paths, queries) =

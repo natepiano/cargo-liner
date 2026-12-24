@@ -18,6 +18,7 @@ use std::ops::ControlFlow;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Mutex;
 
 use gix::ObjectId;
 use gix::Repository;
@@ -86,10 +87,10 @@ use super::error::GitError;
 use super::error::GitOutputSource;
 use super::error::GitText;
 use super::installation;
+use super::merge_base::MergeRequired;
+use super::merge_base::SharedHistory;
 use super::object::BranchUpstream;
 use super::object::CommitObjectResolution;
-use super::reachability;
-use super::reachability::MergeRequired;
 use super::refs::GIT_SHOW_REF_COMMAND;
 use super::refs::HeadAttachment;
 use super::refs::ReferenceLookup;
@@ -1035,6 +1036,7 @@ pub(super) fn dirty_file_changes(
     acting: &GitObjectId,
     holder: &GitObjectId,
     requested: &[&ReservationScopePath],
+    history: &Mutex<SharedHistory>,
 ) -> Result<Vec<ReservationScopePath>, MergeRequired> {
     let RepositoryRead::InProcess(repository) = open(root).map_err(|_| MergeRequired)? else {
         return Err(MergeRequired);
@@ -1049,8 +1051,12 @@ pub(super) fn dirty_file_changes(
     };
     let local = oid(acting)?;
     let foreign = oid(holder)?;
-    let base = linear_merge_base(&repository, local, foreign)
-        .or_else(|_| oid(&reachability::unique_merge_base(root, acting, holder)?))?;
+    let base = linear_merge_base(&repository, local, foreign).or_else(|_| {
+        history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unique_merge_base(&repository, local, foreign)
+    })?;
     let tree = |id: ObjectId| {
         repository
             .find_commit(id)
