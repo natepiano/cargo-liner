@@ -47,6 +47,19 @@ pub(super) const GIT_INHERITED_READ_ENVIRONMENT: [&str; 20] = [
 pub(super) const GIT_LOCALE_ENVIRONMENT: &str = "LC_ALL";
 /// Selector for interactive credential prompts.
 pub(super) const GIT_TERMINAL_PROMPT_ENVIRONMENT: &str = "GIT_TERMINAL_PROMPT";
+/// Selector for the program that asks for a password. An empty value selects none.
+pub(super) const GIT_ASKPASS_ENVIRONMENT: &str = "GIT_ASKPASS";
+/// Selector for the use of a password program by `ssh`.
+pub(super) const SSH_ASKPASS_REQUIRE_ENVIRONMENT: &str = "SSH_ASKPASS_REQUIRE";
+/// Selectors for the `ssh` command line and the `ssh` program of Git.
+pub(super) const GIT_SSH_COMMAND_ENVIRONMENT: &str = "GIT_SSH_COMMAND";
+pub(super) const GIT_SSH_ENVIRONMENT: &str = "GIT_SSH";
+pub(super) const GIT_SSH_COMMAND_CONFIG_KEY: &str = "core.sshCommand";
+pub(super) const DEFAULT_SSH_COMMAND: &str = "ssh";
+/// `ssh` refuses each prompt with this option.
+pub(super) const SSH_BATCH_MODE_ARG: &str = "-oBatchMode=yes";
+/// Text of a fetch from a remote that no longer has the branch.
+pub(super) const GIT_MISSING_REMOTE_REF: &str = "couldn't find remote ref";
 /// Text of a refused ref lock in Git's untranslated diagnostic.
 pub(super) const GIT_REF_LOCK_REFUSAL: &str = "cannot lock ref";
 

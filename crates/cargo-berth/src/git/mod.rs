@@ -125,6 +125,8 @@ pub(crate) use refs::reservation_retention_ref_name;
 pub(crate) use refs::update_local_branch;
 pub(crate) use refs::write_kept_work_ref;
 pub(crate) use refs::write_reservation_retention_ref;
+pub(crate) use remote::RemoteReadDeadline;
+pub(crate) use remote::UpstreamFetchError;
 pub(crate) use remote::fetch_upstream;
 pub(crate) use snapshot::CheckoutStatus;
 pub(crate) use snapshot::EditedPathStatus;

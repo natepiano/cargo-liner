@@ -9806,6 +9806,31 @@
               "type": "object"
             },
             {
+              "description": "The local data shows a merge, but this command did not confirm it at the remote.",
+              "properties": {
+                "reason": {
+                  "$ref": "#/$defs/unread_target_reason"
+                },
+                "reservation_id": {
+                  "$ref": "#/$defs/uuid_v7_identifier"
+                },
+                "status": {
+                  "const": "target_unread",
+                  "type": "string"
+                },
+                "target": {
+                  "$ref": "#/$defs/IntegrationTarget"
+                }
+              },
+              "required": [
+                "status",
+                "reservation_id",
+                "target",
+                "reason"
+              ],
+              "type": "object"
+            },
+            {
               "description": "An active reservation recorded its first protected checkpoint.",
               "properties": {
                 "marker": {
@@ -10834,6 +10859,55 @@
               "required": [
                 "kind",
                 "detail"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "unread_target_reason": {
+          "description": "Why this command did not read a target branch from its remote.",
+          "oneOf": [
+            {
+              "description": "The remote gave no answer in time, or Git refused the read.",
+              "properties": {
+                "detail": {
+                  "description": "What Git reported.",
+                  "type": "string"
+                },
+                "kind": {
+                  "const": "remote_failed",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "detail"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The remote no longer has the branch.",
+              "properties": {
+                "kind": {
+                  "const": "branch_missing",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The caller permits no remote read.",
+              "properties": {
+                "kind": {
+                  "const": "reads_disabled",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind"
               ],
               "type": "object"
             }
@@ -17371,6 +17445,31 @@
               "type": "object"
             },
             {
+              "description": "The local data shows a merge, but this command did not confirm it at the remote.",
+              "properties": {
+                "reason": {
+                  "$ref": "#/$defs/unread_target_reason"
+                },
+                "reservation_id": {
+                  "$ref": "#/$defs/uuid_v7_identifier"
+                },
+                "status": {
+                  "const": "target_unread",
+                  "type": "string"
+                },
+                "target": {
+                  "$ref": "#/$defs/IntegrationTarget"
+                }
+              },
+              "required": [
+                "status",
+                "reservation_id",
+                "target",
+                "reason"
+              ],
+              "type": "object"
+            },
+            {
               "description": "An active reservation recorded its first protected checkpoint.",
               "properties": {
                 "marker": {
@@ -18308,6 +18407,55 @@
             "recovery_actions"
           ],
           "type": "object"
+        },
+        "unread_target_reason": {
+          "description": "Why this command did not read a target branch from its remote.",
+          "oneOf": [
+            {
+              "description": "The remote gave no answer in time, or Git refused the read.",
+              "properties": {
+                "detail": {
+                  "description": "What Git reported.",
+                  "type": "string"
+                },
+                "kind": {
+                  "const": "remote_failed",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "detail"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The remote no longer has the branch.",
+              "properties": {
+                "kind": {
+                  "const": "branch_missing",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The caller permits no remote read.",
+              "properties": {
+                "kind": {
+                  "const": "reads_disabled",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind"
+              ],
+              "type": "object"
+            }
+          ]
         },
         "uuid_v7_identifier": {
           "description": "An opaque UUID-v7 ReservationId.",

@@ -328,6 +328,7 @@ fn reconcile_and_retry(
             retried_decision.requester,
             ledger,
         )
+        .with_unconfirmed_merges(&reconciliation_report)
         .with_alerts(reconciliation_report.alerts)
         .with_retention_maintenance(&reconciliation_report.retention_maintenance)
         .with_automatic_releases(&reconciliation_report.settlements)
@@ -344,6 +345,7 @@ fn reconcile_and_retry(
             retried_decision.conflicts,
             retried_decision.approver,
         )
+        .with_unconfirmed_merges(&reconciliation_report)
         .with_alerts(reconciliation_report.alerts)
         .with_retention_maintenance(&reconciliation_report.retention_maintenance)
         .with_automatic_releases(&reconciliation_report.settlements)

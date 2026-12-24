@@ -96,7 +96,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A session finds its reservation when its claim command was ended after the journal record and before the session index was written, for example at a time limit. cargo-berth reads the journal records that the session index does not hold yet. When these records reach 64 KiB, the reader saves the index, so the next commands and hooks do not read them again (List 6180).
 
-- Before `board`, `claim` or `release` ends a reservation as merged, it fetches the upstream of the target branch; a failed fetch keeps the reservation open and stops its `release` with exit 4, and a branch with no upstream keeps the local answer with a line that says so (List 5687).
+- Before `board`, `claim` or `release` ends a reservation as merged, it fetches the upstream of the target branch. All reads of one command share a limit of 5 seconds and never wait for a password. A failed fetch keeps the reservation open, and its `release` gives exit 8 with the reason in `target_unread`. A branch with no upstream keeps the local answer with a line that says so. A refused `check` or `claim` says when a merge is only in the local target branch. `CARGO_BERTH_NO_REMOTE_READ=1` stops all remote reads (List 5687).
 
 - Reconciliation skips a journal record when only the trunk advances and the same ancestry proof still covers a released reservation.
 

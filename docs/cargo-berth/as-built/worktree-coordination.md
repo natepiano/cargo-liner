@@ -1025,6 +1025,7 @@ Drift's stand-aside is narrow by construction. `comparable_worktree` stands asid
 | `CLAUDE_CODE_SESSION_ID` | Set by Claude Code to the id its hook payloads carry as `session_id`. Supplies the harness session id of any command other than `cargo-berth hook` and the managed git hooks only when `CARGO_BERTH_SESSION_ID` is unset, so a claim a Claude Code session runs directly maps under the key its edit hooks read. The managed git hooks never read it, because git hands its hooks the environment of whichever process ran git. |
 | `CARGO_BERTH_REFERENCE_TRANSACTION_ISSUING_DIRECTORY` | Exported by the managed `reference-transaction` hook before it changes directory; the gate reads the issuing checkout from it and has no fallback. |
 | `CARGO_BERTH_REFERENCE_TRANSACTION_TEMPLATE` | Exported by the managed `reference-transaction` hook: the fingerprint of the template it was rendered from. Any value but the binary's own makes the gate replace an outdated managed hook. |
+| `CARGO_BERTH_NO_REMOTE_READ=1` | No command reads a remote. The local copy of the upstream decides, and a merge that needs a read is reported as not confirmed. The edit hook and the Codex shell hook set it for the commands that they start. |
 | `GIT_CEILING_DIRECTORIES` | Bounds worktree discovery as it bounds git's: the walk up from the invocation directory never moves into a listed directory, relative and empty entries are ignored, absolute entries before the first empty entry are canonicalized (kept as given when canonicalization fails), and absolute entries after it are used as given, without resolving symlinks. `docs/cargo-berth/as-built/test-git-and-discovery.md` covers discovery. |
 | `CARGO_BERTH_TEST_MUTATION_LOCK_READY_PATH` | Test-only path for the timeout of each queued wait. The sibling file with the `.acquisitions` extension records each lock attempt. |
 
@@ -1142,7 +1143,7 @@ During deletion, gix reads `packed-refs` before it acquires the lock and can ove
 | `maximum_ordering_edges` | 512 |
 | Cheap drift comparison | 2 git calls |
 | Full drift comparison | 3 git calls, batched: one `diff-tree` over every phase start and the target, one ancestry walk, one working-tree status |
-| Target upstream read | one `git fetch` for each target branch with a remote upstream and a locally merged reservation, in a `claim`, a `release` or a hand-run `board`; outside the journal lock; one retry if the tracking ref is locked |
+| Target upstream read | one `git fetch` for each target branch with a remote upstream and a locally merged reservation, in a `claim`, a `release` or a hand-run `board`; outside the journal lock; one retry if the tracking ref is locked; 5 seconds for all reads of one command; none with `CARGO_BERTH_NO_REMOTE_READ=1`, `--keep-work` or `--abandon` |
 | Incursion attribution | 3 further git calls for one target, batched and run before the lock, only when a committed path has a present foreign holder: one path log carrying `%ct`, one origin walk per target plus a local upstream lookup; the range graph is read in process |
 | `DELETE_CONTROL_BYTE` | `0x7f`, rejected in ref names |
 | `SCOPED_PATCH_TARGET_RETENTION_LIMIT` | 2 trunk targets |

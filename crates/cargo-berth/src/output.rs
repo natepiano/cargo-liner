@@ -110,6 +110,7 @@ use crate::presentation::EnvelopePresentation;
 use crate::presentation::NonEmptyRenderedBlocks;
 use crate::presentation::RenderedOutputBlock;
 use crate::reconcile::ReconciledSettlement;
+use crate::reconcile::ReconciliationReport;
 use crate::reservation::EffectiveMergeExtent;
 use crate::reservation::IncursionIncident;
 use crate::reservation::IncursionIncidentStatus;
@@ -127,8 +128,9 @@ use crate::reservation::ReservationReplayError;
 use crate::reservation::RetainedReservationSet;
 use crate::session::CurrentSessionMappingRemoval;
 use crate::session::SessionIdentityMappingPublication;
-use crate::target_upstreams::TargetUpstreamReadError;
 use crate::target_upstreams::TargetUpstreams;
+use crate::target_upstreams::UnreadTargetReason;
+use crate::target_upstreams::UnreadTargetUpstream;
 use crate::verb::claim::ClaimAnswerPolicy;
 use crate::verb::claim::PhaseReservationCandidate;
 use crate::verb::claim::ReservationAcquisition;
@@ -1864,6 +1866,12 @@ enum ReleasePayload {
         reservation_id: ReservationId,
         target:         IntegrationTarget,
     },
+    /// The local data shows a merge, but this command did not confirm it at the remote.
+    TargetUnread {
+        reservation_id: ReservationId,
+        target:         IntegrationTarget,
+        reason:         UnreadTargetReason,
+    },
     /// An active reservation recorded its first protected checkpoint.
     Checkpointed {
         /// Paths observed to contain uncommitted or unintegrated work.
@@ -1958,6 +1966,7 @@ impl ReleasePayload {
         match self {
             Self::Outstanding { reservation_id, .. }
             | Self::TargetUncovered { reservation_id, .. }
+            | Self::TargetUnread { reservation_id, .. }
             | Self::Checkpointed { reservation_id, .. }
             | Self::CheckpointedPendingPathsUnavailable { reservation_id, .. }
             | Self::Resnapshotted { reservation_id, .. }
@@ -1972,6 +1981,7 @@ impl ReleasePayload {
         match self {
             Self::Outstanding { .. }
             | Self::TargetUncovered { .. }
+            | Self::TargetUnread { .. }
             | Self::Checkpointed { .. }
             | Self::CheckpointedPendingPathsUnavailable { .. }
             | Self::Resnapshotted { .. }
@@ -2606,7 +2616,6 @@ impl OutputEnvelope {
             .or_else(|| error.downcast_ref::<GateError>().map(GateError::recovery))
             .unwrap_or_else(|| match command_verb {
                 CommandVerb::Init if error.is::<GitError>() => "Restore access to Git. Run `git worktree list`.",
-                _ if error.is::<TargetUpstreamReadError>() => "The reservation stays open. Run release again when the network works.",
                 _ if error.is::<GitError>() => "Run `git status` to inspect the checkout. Verify the objects with `git fsck --full`.",
                 CommandVerb::Init if error.is::<JournalCompactionError>() => "Check the original journal with `cargo-berth board --json` before you retry compaction.",
                 CommandVerb::Init => "Restore access to the ledger. Run `cargo-berth init`.",
@@ -2617,11 +2626,6 @@ impl OutputEnvelope {
                 message.push('.');
             }
             let _ = write!(message, " {recovery}");
-        }
-        if error.is::<TargetUpstreamReadError>()
-            && let Some(cause) = error.source()
-        {
-            let _ = write!(message, " Cause: {cause}");
         }
         let presentation = match audience {
             LedgerReadFailureAudience::All => hook_facing_presentation(
@@ -3790,6 +3794,26 @@ impl OutputEnvelope {
         )
     }
 
+    /// Keep a reservation open when no remote read confirmed its merge.
+    pub(crate) fn release_target_unread(
+        reservation_id: ReservationId,
+        unread: UnreadTargetUpstream,
+    ) -> Self {
+        let message = format!(
+            "{unread} Reservation {reservation_id} stays open. {}",
+            unread.release_step(reservation_id)
+        );
+        Self::release_in_state(
+            ReleasePayload::TargetUnread {
+                reservation_id,
+                target: unread.target,
+                reason: unread.reason,
+            },
+            FinishedRelease::Open,
+            message,
+        )
+    }
+
     pub(crate) fn release_checkpointed(
         pending_paths: Vec<ReservationScopePath>,
         reservation_id: ReservationId,
@@ -4369,8 +4393,20 @@ impl OutputEnvelope {
     }
 
     /// State each target branch that the command could not read or compared only locally.
-    pub(crate) fn with_target_upstreams(mut self, target_upstreams: &TargetUpstreams) -> Self {
-        let notices = target_upstreams.notices();
+    pub(crate) fn with_target_upstreams(self, target_upstreams: &TargetUpstreams) -> Self {
+        self.with_target_notices(target_upstreams.notices())
+    }
+
+    /// State each merge that blocks this request only because the remote did not confirm it.
+    pub(crate) fn with_unconfirmed_merges(self, report: &ReconciliationReport) -> Self {
+        if !matches!(self.status, OutputStatus::BlockedByOverlap) {
+            return self;
+        }
+        let notices = report.unconfirmed_merges(&self.blocked_by);
+        self.with_target_notices(notices)
+    }
+
+    fn with_target_notices(mut self, notices: Vec<String>) -> Self {
         if notices.is_empty() {
             return self;
         }

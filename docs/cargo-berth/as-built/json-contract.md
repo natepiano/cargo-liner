@@ -524,6 +524,15 @@ branch of a merged reservation:
   The command ended a reservation on a branch that has no upstream.
 - `Cannot read the branch <name> from GitHub. Merged reservations on it stay open for now.`
   The fetch of the upstream failed. The `status` and `exit_code` do not change.
+- `GitHub has no branch <name>. Merged reservations on it stay open for now.`
+  The remote deleted the branch. The line also gives the `retarget` and
+  `resolve --integrated-as` commands for each waiting reservation.
+- `The merge into the branch <name> is not confirmed, because CARGO_BERTH_NO_REMOTE_READ=1 permits no remote read.`
+  The line also gives the command that confirms the merge.
+
+A `check` or `claim` that an overlap blocks adds one line for each blocking
+reservation whose merge is only in the local target branch, and for each one
+whose upstream has no local copy.
 
 These lines come before the automatic release lines. The `presentation` adds one
 block for each, with the summary
@@ -1123,7 +1132,7 @@ exit code 5 and no JSON.
 |---|---|---|
 | `ended_now` | This release ended the reservation. | 0 |
 | `already_ended` | The reservation ended before this release. | 0, 2 when the integration evidence is lost, or 5 for a second disposition |
-| `open` without `cause` | The reservation is still open. | 8, 5 when the release was refused, or 4 when the upstream fetch failed |
+| `open` without `cause` | The reservation is still open. | 8, or 5 when the release was refused |
 | `open` with `cause` | Berth cannot judge the open reservation. | 9 |
 | `not_found` | No reservation has this ID. | 5 |
 | `unknown` | The command failed and does not know the state. | 4, 5 or 6 |
@@ -1173,6 +1182,9 @@ A completed `release` response carries `payload.kind = "release"`.
   extent has no current observation. The message gives the holder worktree path and the cause. The payload omits `pending_paths`.
 - `target_uncovered`: integration is proved but the present non-trunk target
   has no fresh cover. It carries `target`.
+- `target_unread`: the target must confirm the merge, but no read of its
+  upstream answered. It carries `target` and `reason`. The `kind` of `reason` is
+  `remote_failed` with `detail`, `branch_missing`, or `reads_disabled`.
 - `evidence_revalidated`: the evidence changed without settling and no
   pending paths are known. It carries `evidence` and `marker`.
 - `already_settled`: the reservation already carried its disposition. It
@@ -1184,7 +1196,7 @@ A completed `release` response carries `payload.kind = "release"`.
   the reservation. It carries `disposition`, `marker`, and
   `session_mapping_publication`.
 
-The first six have envelope `status = "outstanding"`. `evidence_revalidated`
+The first seven have envelope `status = "outstanding"`. `evidence_revalidated`
 and `already_settled` take the envelope status from `evidence` (`integrated`,
 `outstanding` for `not_integrated`, `trunk_rewritten`, or `object_unknown`).
 For `already_settled` and `evidence_revalidated`, a prior
@@ -1216,16 +1228,15 @@ call after the merge answers `released`. Messages and the judgment behind
 each outcome are in [parallel-phases.md](parallel-phases.md).
 
 If `release <id>` cannot fetch the upstream that must confirm the merge of that
-reservation, it returns `ledger_unreadable` with exit code `4` and
-`payload.kind = "no_facts"`. The reservation stays open, and
-`payload.reservation_state` is `open`. The `message` is:
+reservation, it returns `outstanding` with exit code `8` and the status
+`target_unread`. The reservation stays open, and `payload.reservation_state` is
+`open`. For `remote_failed`, the `message` is:
 
 ```text
-cargo-berth release failed. Cannot read the branch <name> from GitHub. The reservation stays open. Run release again when the network works. Cause: <Git error>
+Cannot read the branch <name> from GitHub. Reservation <id> stays open. Run `cargo-berth release <id>` again when the network works. Cause: <Git error>
 ```
 
-With `--keep-work` or `--abandon`, the release continues and its `message` adds
-the failed read line.
+With `--keep-work` or `--abandon`, the release does not read the upstream.
 
 If the first checkpoint proof fails, release returns `invalid_input` with exit
 code `5` and `payload.kind = "no_facts"`. The reservation stays active. The

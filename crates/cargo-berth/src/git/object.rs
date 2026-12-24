@@ -259,7 +259,7 @@ impl OperationObjectReader {
         }
     }
 
-    pub(super) fn root(&self) -> &Path { &self.repository_root }
+    pub(crate) fn root(&self) -> &Path { &self.repository_root }
 
     /// Resolve includes, remote fetch mappings and packed references once per operation.
     /// Optional upstream selectors must never enter the persistent batch protocol:

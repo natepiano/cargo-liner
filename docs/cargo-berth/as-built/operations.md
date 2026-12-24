@@ -99,12 +99,15 @@ only when the fetched upstream contains the work.
   same time. It tries once more if another
   command holds the lock of the same tracking ref.
 - The fetch does not hold the journal lock. Other agents do not wait for it.
-- The limit of 30 seconds for each Git command applies.
+- All remote reads of one command share one limit of 5 seconds. The second try
+  is in this limit.
+- A read never waits for a password or a passphrase. It fails.
 - The fetch changes only the remote-tracking ref of the target branch.
 
 These callers do not fetch: `check`, `drift`, `sequence`, `retarget`, `renew`,
 `resolve` (also with `--integrated-as`), all hooks, the gate, the refresh of an open
-terminal board, and the recovery of a full reservation ledger. Their
+terminal board, and the recovery of a full reservation ledger. A `release` with
+`--keep-work` or `--abandon` does not fetch, because it claims no merge. Their
 reconciliation does not end a reservation as merged when its target has a remote
 upstream. The next hand-run `board`, `claim` or `release` can end it. The explicit
 `resolve --integrated-as` can also end it, from the local copy of the upstream.
@@ -129,21 +132,56 @@ their usual answer and exit code, and add this line:
 Cannot read the branch <name> from GitHub. Merged reservations on it stay open for now.
 ```
 
-A `release <id>` of that reservation stops. It also stops when the holder is
-absent, or when only the release itself can prove the merge:
+A `release <id>` of that reservation keeps it open. This is also the answer when
+the holder is absent, or when only the release itself can prove the merge:
 
 ```text
-cargo-berth release failed. Cannot read the branch <name> from GitHub. The reservation stays open. Run release again when the network works. Cause: <Git error>
-[exit 4]
+Cannot read the branch <name> from GitHub. Reservation <id> stays open. Run `cargo-berth release <id>` again when the network works. Cause: <Git error>
+[exit 8]
 ```
 
-A `release` of a different reservation, or a `release` with `--keep-work` or
-`--abandon`, gives its usual answer and adds the same line as `board`. A terminal
-board prints these lines after it closes.
+If GitHub deleted the target branch, a second try cannot help. The answer names
+the commands that end the wait:
 
-A stale reservation with no changed path is also in this group if the holder
-committed in its scopes. The target then contains that work, so `board` or
-`claim` reads the branch before it ends the reservation.
+```text
+GitHub has no branch <name>. Reservation <id> stays open. If the work goes to a different branch, run `cargo-berth retarget <id> --target <branch>`. If the work landed, run `cargo-berth resolve <id> --integrated-as <commit>`.
+[exit 8]
+```
+
+A `release` of a different reservation gives its usual answer and adds the same
+line as `board`. A terminal board prints these lines after it closes.
+
+A stale reservation with no changed path, or an orphan with no unmerged path, is
+also in this group if its holder committed work. This includes work from before
+the claim that the target did not contain at the claim. The target then contains
+that work, so `board` or `claim` reads the branch before it ends the reservation.
+
+With `CARGO_BERTH_NO_REMOTE_READ=1`, no command fetches. A command uses only the
+local copy of the upstream, and a reservation that needs a read stays open:
+
+```text
+The merge into the branch <name> is not confirmed, because CARGO_BERTH_NO_REMOTE_READ=1 permits no remote read. Merged reservations on it stay open for now. To confirm the merge, run `cargo-berth board` without that variable.
+```
+
+The local copy of the upstream also decides which paths a reservation protects.
+A merge that is only in the local target branch therefore keeps its files
+reserved. A refused `check`, `claim` or edit adds the reason:
+
+```text
+Reservation <id>: the local branch <name> contains this work, but <remote>/<name> is not confirmed to contain it. Push <name>. If GitHub already has the merge, run `git fetch <remote>`. Then try again.
+```
+
+If this repository has no copy of the remote branch, the answer is:
+
+```text
+Reservation <id>: a merge into <name> is not confirmed, because this repository has no copy of <remote>/<name>. Run `git fetch <remote>`, then try again.
+```
+
+After the push or the fetch, the files are free without an additional command.
+
+Known limit: a remote can lose a commit after this repository read it, for
+example through a force push. The local copy still contains the commit until the
+next fetch. Until then, the files of that work are free.
 
 For a released reservation, the repository trunk can independently prove integration when the recorded target does not resolve. Reconciliation checks whether the trunk contains the protected tip. A positive ancestry check prevents the lost evidence alert. A missing upstream never makes the local target branch a source of proof.
 

@@ -124,6 +124,7 @@ use crate::reservation::IntegrationEvidenceObservation;
 use crate::reservation::IntegrationEvidenceStatus;
 use crate::reservation::IntegrationProof;
 use crate::reservation::IntegrationProofSubjectRevision;
+use crate::reservation::IntegrationTrunkSnapshot;
 use crate::reservation::IntegrationWitness;
 use crate::reservation::MergeExtent;
 use crate::reservation::MergeExtentKey;
@@ -151,6 +152,7 @@ use crate::reservation::SuccessorScopedPatchEquivalenceVerdict;
 use crate::reservation::SuccessorScopedPatchTargetVerdictAvailability;
 use crate::scope::PathCase;
 use crate::session::SessionIdentityMappingPublication;
+use crate::target_upstreams;
 use crate::target_upstreams::MergeConfirmation;
 use crate::target_upstreams::TargetUpstreamReads;
 use crate::target_upstreams::TargetUpstreams;
@@ -208,6 +210,25 @@ pub(crate) struct ReconciliationReport {
 }
 
 impl ReconciliationReport {
+    /// State each named merge that only the remote can confirm.
+    pub(crate) fn unconfirmed_merges(&self, reservations: &[ReservationId]) -> Vec<String> {
+        reservations
+            .iter()
+            .filter_map(|reservation_id| {
+                let reservation = self
+                    .journal_snapshot
+                    .reservations()
+                    .reservation(*reservation_id)
+                    .ok()?;
+                target_upstreams::unconfirmed_merge(
+                    &self.object_reader,
+                    &self.repository_snapshot,
+                    reservation,
+                )
+            })
+            .collect()
+    }
+
     /// Add the settlements, evidence and bypass markers of an earlier pass to the later report.
     fn followed_by(self, mut later: Self) -> Self {
         later.settlements.splice(0..0, self.settlements);
@@ -6276,10 +6297,13 @@ fn append_orphan_retirements(
             &mut reconciliation.action.merge_extent_git_cost,
         );
         match work {
-            OrphanBranchWork::Landed if !run_did_work(reservation, key) => {
+            OrphanBranchWork::NoCommit
+                if !run_did_work(reservation, key)
+                    && target_holds_claimed_work(repository, reservation) =>
+            {
                 retired.push(reservation.id());
             },
-            OrphanBranchWork::Landed => {
+            OrphanBranchWork::NoCommit | OrphanBranchWork::Landed => {
                 if matches!(
                     reconciliation.action.target_upstreams.confirm_merge(
                         &reconciliation.action.object_reader,
@@ -6324,7 +6348,9 @@ fn append_orphan_retirements(
 
 /// The work that the claim branch of an orphan holds after its last observation.
 enum OrphanBranchWork {
-    /// The branch is gone, or the target has all its work.
+    /// The branch is gone, or it is still at the phase start.
+    NoCommit,
+    /// The target has all the work of the branch.
     Landed,
     /// The branch has these paths and the target does not.
     Unmerged(MergeExtent),
@@ -6345,7 +6371,7 @@ fn orphan_branch_work(
     let root = repository.repository_root();
     let tip = match reservation.claim_branch_tip(root) {
         Ok(Some(tip)) => tip,
-        Ok(None) => return OrphanBranchWork::Landed,
+        Ok(None) => return OrphanBranchWork::NoCommit,
         Err(_) => return OrphanBranchWork::Unknown,
     };
     let JudgedTargetTip::Resolved(trunk) = target else {
@@ -6362,6 +6388,7 @@ fn orphan_branch_work(
             kind: ScopeKind::File,
         })
         .collect();
+    let at_phase_start = tip == *reservation.phase_start_head().as_ref();
     let key = MergeExtentKey {
         trunk: trunk.clone(),
         head: tip,
@@ -6369,6 +6396,7 @@ fn orphan_branch_work(
     };
     match MergeExtent::derived(key, scopes) {
         branch @ MergeExtent::Protected { .. } => OrphanBranchWork::Unmerged(branch),
+        _ if at_phase_start => OrphanBranchWork::NoCommit,
         _ => OrphanBranchWork::Landed,
     }
 }
@@ -6441,7 +6469,8 @@ fn append_stale_unchanged_releases(
         };
         // Work that the holder committed in these scopes is unchanged only because the target
         // contains it, so the target must be confirmed as it is for a merge.
-        if committed_in_scopes(repository, reservation, root.as_ref(), head, path_case)
+        if (committed_in_scopes(repository, reservation, root.as_ref(), head, path_case)
+            || !target_holds_claimed_work(repository, reservation))
             && matches!(
                 plan.action.target_upstreams.confirm_merge(
                     &plan.action.object_reader,
@@ -6470,6 +6499,27 @@ fn append_stale_unchanged_releases(
         .map(|settlement| (settlement.reservation_id, settlement.disposition.clone()))
         .collect();
     rebuild_settlement_retention(reservations, ordering_graph, &settled, plan)
+}
+
+/// Whether the target already held the commits of the holder when it made the claim.
+///
+/// Work from before the claim is not after the phase start, so only this check finds it. A
+/// checkpoint replaces the target commit of the claim, so it counts as work.
+fn target_holds_claimed_work(
+    repository: &git::RepositorySnapshot,
+    reservation: &Reservation,
+) -> bool {
+    let IntegrationTrunkSnapshot::AtClaim(TrunkObservationAtClaim::Resolved(target)) =
+        reservation.comparison_snapshot()
+    else {
+        return false;
+    };
+    let phase_start = reservation.phase_start_head().as_ref();
+    phase_start == target
+        || matches!(
+            git::reachability(repository.repository_root(), phase_start, target),
+            Ok(Reachability::Ancestor)
+        )
 }
 
 /// Whether the holder's commits since the phase start change the reserved paths.

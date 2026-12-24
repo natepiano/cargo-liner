@@ -65,6 +65,7 @@ use crate::output::ReleaseDiagnostic;
 use crate::output::ReleaseReservationState;
 use crate::reconcile;
 use crate::reconcile::ReconciliationReport;
+use crate::reconcile::RecoveredBypassReporting;
 use crate::reservation;
 use crate::reservation::AbandonmentReason;
 use crate::reservation::EditBlockingStatus;
@@ -155,7 +156,8 @@ fn release(release_request: &ReleaseRequest) -> OutputEnvelope {
     ) {
         reconcile::reconcile_for_release(&invocation_directory, release_request.reservation_id)
     } else {
-        reconcile::reconcile_with_upstream_reads(&invocation_directory)
+        // An explicit disposition does not claim a merge, so it needs no remote read.
+        reconcile::reconcile(&invocation_directory, RecoveredBypassReporting::Defer)
     };
     let reconciliation_report = match reconciliation {
         Ok(Enrollment::Enrolled(reconciliation_report)) => reconciliation_report,
@@ -177,8 +179,7 @@ fn release(release_request: &ReleaseRequest) -> OutputEnvelope {
     ) {
         // Only GitHub can confirm this merge, so the reservation must stay open.
         (ReleaseSelection::IntegrationCheckpoint, Some(unread)) => {
-            OutputEnvelope::ledger_unreadable(CommandVerb::Release, unread)
-                .with_release_state(ReleaseReservationState::OPEN)
+            OutputEnvelope::release_target_unread(release_request.reservation_id, unread.clone())
                 .with_alerts(reconciliation_report.alerts)
         },
         _ => release_reconciled_request(
@@ -264,9 +265,11 @@ fn release_reconciled_request(
             match target_upstreams.read_target(invocation_directory, &target) {
                 Ok(()) => execute_checkpoint_release(release_request, target_upstreams),
                 Err(unread) => {
-                    return OutputEnvelope::ledger_unreadable(CommandVerb::Release, &unread)
-                        .with_release_state(ReleaseReservationState::OPEN)
-                        .with_alerts(reconciliation_report.alerts);
+                    return OutputEnvelope::release_target_unread(
+                        release_request.reservation_id,
+                        unread,
+                    )
+                    .with_alerts(reconciliation_report.alerts);
                 },
             }
         },

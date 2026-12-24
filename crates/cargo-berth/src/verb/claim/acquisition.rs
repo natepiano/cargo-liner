@@ -198,13 +198,15 @@ pub(crate) fn execute(
     let reservation_selection = *reservation_selection;
     let mut capacity_recovery = ClaimCapacityRecovery::default();
     let target_upstreams = reconciliation_report.target_upstreams.clone();
-    let output = reconciliation_report.into_output(claim_acquisition_output(
+    let answer = claim_acquisition_output(
         acquire(claim_request, recovery_command_line, &mut capacity_recovery),
         reservation_selection,
         &answer_recovery,
         recovery_command_line,
         &invocation_directory,
-    ));
+    )
+    .with_unconfirmed_merges(&reconciliation_report);
+    let output = reconciliation_report.into_output(answer);
     capacity_recovery
         .into_output(output)
         .with_target_upstreams(&target_upstreams)

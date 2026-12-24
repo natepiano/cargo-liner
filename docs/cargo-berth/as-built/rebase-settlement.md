@@ -58,7 +58,7 @@ The local copy of an upstream can be old. `TargetUpstreams` (`src/target_upstrea
 
 `Allowed` applies to `claim`, a bare `release` and a `board` under `EngineAnswerOccasion::DirectInvocation`. All other callers use `Deferred`: `check`, `drift`, `sequence`, `retarget`, `renew`, `resolve`, a hook-run `board`, the terminal board refresh and `reconcile_for_claim_capacity`. The gate uses an empty `TargetUpstreams` and never fetches. These callers leave the reservation open when its target has a remote upstream.
 
-`fetch_upstream` updates only the tracking ref of the branch. `RemoteReadDeadline` gives all remote reads of one command one limit, `REMOTE_READ_DEADLINE` (5 seconds, `src/git/child.rs`). It starts at the first read. If the tracking ref is locked, `fetch_upstream` tries once more inside the same limit. `refuse_prompts` makes Git and `ssh` fail instead of a wait for a password: it adds `-oBatchMode=yes` to the `ssh` command that Git would use.
+`fetch_upstream` updates only the tracking ref of the branch. `RemoteReadDeadline` gives all remote reads of one command one limit, `REMOTE_READ_DEADLINE` (5 seconds, `src/git/remote.rs`). It starts at the first read. If the tracking ref is locked, `fetch_upstream` tries once more inside the same limit. `refuse_prompts` makes Git and `ssh` fail instead of a wait for a password: it adds `-oBatchMode=yes` to the `ssh` command that Git would use.
 
 With `CARGO_BERTH_NO_REMOTE_READ=1`, `read_upstream` makes no fetch and returns `UnreadTargetReason::ReadsDisabled`. If the remote no longer has the branch, it returns `BranchMissing`; each other failure is `RemoteFailed`.
 

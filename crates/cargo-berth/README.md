@@ -510,11 +510,11 @@ The meanings in this table are the executable's public contract:
 | 0 | The command may proceed. |
 | 1 | A reservation overlap blocks the command. |
 | 2 | An unsatisfied ordering edge blocks the command, or `hook pre-tool-use` refuses the edit. For `release`: the reservation ended before, and its target lost the integrated commit. |
-| 4 | The ledger cannot be read. Edit paths fail open; `integrate` fails closed. For `release`: also when the fetch of the target branch fails, and the reservation stays open. |
+| 4 | The ledger cannot be read. Edit paths fail open; `integrate` fails closed. |
 | 5 | The command line is invalid. |
 | 6 | Another mutation holds the ledger lock; retry the command. |
 | 7 | The board was handed a terminal and the terminal failed. |
-| 8 | `release` finished, and the reservation stays open until its work is integrated. |
+| 8 | `release` finished, and the reservation stays open until its work is integrated, or until a read of the remote confirms the merge. |
 | 9 | `release` cannot judge the open reservation. The `cause` in the JSON payload gives the reason. |
 
 `hook post-tool-use` and `hook session-start` always exit 0. They report on work

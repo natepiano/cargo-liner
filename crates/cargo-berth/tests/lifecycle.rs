@@ -4612,21 +4612,49 @@ mod merge_extent {
         );
         succeed(&claimed);
         assert_message_line(&json(&claimed), &open);
+        assert_allowed(trunk, "file:checked.rs", THIRD_RUN);
+        let abandoned = berth(
+            trunk,
+            &[
+                "release",
+                json(&claimed)["reservations"][0]
+                    .as_str()
+                    .expect("claimed reservation"),
+                "--abandon",
+                "--why",
+                "no work",
+                "--json",
+            ],
+            THIRD_RUN,
+        );
+        succeed(&abandoned);
+        assert!(
+            !json(&abandoned)["message"]
+                .to_string()
+                .contains(UNREAD_MAIN),
+            "an explicit disposition needs no remote read"
+        );
 
         let refused = berth(
             &merged.fixture.holder,
             &["release", &merged.id, "--json"],
             FIRST_RUN,
         );
-        assert_eq!(refused.status.code(), Some(4));
-        assert_eq!(json(&refused)["payload"]["reservation_state"], "open");
-        let message = json(&refused)["message"]
+        let open = assert_release_answer(&refused, 8, "open");
+        assert_eq!(open["status"], "outstanding");
+        let unread = &open["payload"]["data"];
+        assert_eq!(unread["status"], "target_unread");
+        assert_eq!(unread["target"], "refs/heads/main");
+        assert_eq!(unread["reason"]["kind"], "remote_failed");
+        assert!(unread["reason"]["detail"].to_string().contains("git fetch"));
+        let message = open["message"]
             .as_str()
             .expect("a refusal message")
             .to_owned();
         assert!(
             message.starts_with(&format!(
-                "cargo-berth release failed. {UNREAD_MAIN} The reservation stays open. Run release again when the network works. Cause: "
+                "{UNREAD_MAIN} Reservation {id} stays open. Run `cargo-berth release {id}` again when the network works. Cause: ",
+                id = merged.id
             )),
             "{message}"
         );
@@ -4688,9 +4716,8 @@ mod merge_extent {
         let missing = format!("{origin_path}/missing");
         GIT.run(trunk, ["remote", "set-url", "origin", &missing]);
         let unread = release();
-        assert_eq!(unread.status.code(), Some(4), "{}", json(&unread));
-        assert_eq!(json(&unread)["payload"]["reservation_state"], "open");
-        assert!(json(&unread)["message"].to_string().contains(UNREAD_MAIN));
+        let unread = assert_release_answer(&unread, 8, "open");
+        assert!(unread["message"].to_string().contains(UNREAD_MAIN));
 
         GIT.run(trunk, ["remote", "set-url", "origin", origin_path]);
         GIT.run(origin.path(), ["update-ref", "refs/heads/main", &before]);
@@ -4726,6 +4753,324 @@ mod merge_extent {
                 "{observed}"
             );
         }
+    }
+
+    /// A claim after the commit has a phase start at the work, so the head shows no new commit.
+    #[test]
+    fn work_from_before_the_claim_waits_for_the_remote() {
+        // An orphan retires only when its head was the target commit, so its merge is a
+        // fast-forward.
+        for (ending, merge_kind) in [("stale", "--no-ff"), ("orphan", "--ff-only")] {
+            let fixture = Repository::with_trunk_requester();
+            let trunk = fixture.trunk();
+            let origin = push_to_new_origin(trunk);
+            let before = GIT.stdout(trunk, ["rev-parse", "HEAD"]);
+            commit(&fixture.holder, "early.rs", "work before the claim\n");
+            let id = claim(&fixture.holder, "file:early.rs", FIRST_RUN);
+            GIT.run(
+                trunk,
+                ["merge", "--quiet", merge_kind, "-m", "merge", "holder"],
+            );
+            GIT.run(trunk, ["push", "--quiet", "origin", "main"]);
+            let merge = GIT.stdout(trunk, ["rev-parse", "HEAD"]);
+            succeed(&berth(&fixture.holder, &["drift", "--json"], FIRST_RUN));
+            GIT.run(origin.path(), ["update-ref", "refs/heads/main", &before]);
+            if ending == "stale" {
+                age_claims(trunk);
+            } else {
+                orphan_holder(&fixture);
+            }
+
+            let lost = board(trunk);
+            assert_eq!(
+                snapshot(&lost, &id)["lifecycle"]["stage"],
+                "active",
+                "{ending}: {lost}"
+            );
+
+            GIT.run(
+                trunk,
+                ["push", "--quiet", "origin", &format!("{merge}:main")],
+            );
+            if ending == "orphan" {
+                // The lost remote made the file protected again, so the end needs a command.
+                succeed(&berth(trunk, &["release", &id, "--json"], THIRD_RUN));
+            }
+            let landed = board(trunk);
+            assert_eq!(
+                snapshot(&landed, &id)["lifecycle"]["stage"],
+                "released",
+                "{ending}: {landed}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_orphan_with_work_from_before_the_claim_retires_after_a_read() {
+        let fixture = Repository::with_trunk_requester();
+        let trunk = fixture.trunk();
+        let _origin = push_to_new_origin(trunk);
+        commit(&fixture.holder, "early.rs", "work before the claim\n");
+        let id = claim(&fixture.holder, "file:early.rs", FIRST_RUN);
+        GIT.run(trunk, ["merge", "--quiet", "--ff-only", "holder"]);
+        GIT.run(trunk, ["push", "--quiet", "origin", "main"]);
+        succeed(&berth(&fixture.holder, &["drift", "--json"], FIRST_RUN));
+        orphan_holder(&fixture);
+
+        let observed = board(trunk);
+        assert_eq!(
+            snapshot(&observed, &id)["lifecycle"]["stage"],
+            "released",
+            "{observed}"
+        );
+    }
+
+    /// Ask for a file through each command and hook that can grant an edit.
+    #[track_caller]
+    fn assert_every_edit_refused(root: &Path, path: &str, holder: &str, reason: &str) {
+        let scope = format!("file:{path}");
+        for arguments in [
+            vec!["check", scope.as_str(), "--json"],
+            vec!["claim", scope.as_str(), "--run", SECOND_RUN, "--json"],
+        ] {
+            let refused = berth(root, &arguments, SECOND_RUN);
+            assert_eq!(refused.status.code(), Some(1), "{}", json(&refused));
+            let refused = json(&refused);
+            assert_eq!(refused["blocked_by"], serde_json::json!([holder]));
+            assert_message_line(&refused, reason);
+        }
+        let edit = hook(
+            root,
+            "pre-tool-use",
+            &serde_json::json!({
+                "cwd": root,
+                "session_id": "second-session",
+                "tool_name": "Edit",
+                "tool_input": { "file_path": root.join(path) },
+            }),
+        );
+        assert_eq!(edit.status.code(), Some(2), "{edit:?}");
+        assert!(
+            String::from_utf8_lossy(&edit.stderr).contains(reason),
+            "{edit:?}"
+        );
+    }
+
+    fn hook(root: &Path, event: &str, payload: &Value) -> Output {
+        let mut child = berth_command(BERTH)
+            .args(["hook", event])
+            .current_dir(root)
+            .env_remove("CARGO_BERTH_RUN")
+            .env_remove("CARGO_BERTH_SESSION_ID")
+            .env_remove("CARGO_BERTH_BYPASS")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("hook should start");
+        serde_json::to_writer(child.stdin.take().expect("hook stdin"), payload)
+            .expect("hook payload should write");
+        child.wait_with_output().expect("hook should finish")
+    }
+
+    /// Work that the local `main` contains and `origin/main` does not.
+    fn unpushed_merge() -> (Repository, TempDir, String) {
+        let fixture = Repository::new();
+        let origin = push_to_new_origin(fixture.trunk());
+        let id = claim(&fixture.holder, "file:merged.rs", FIRST_RUN);
+        commit(&fixture.holder, "merged.rs", "merged work\n");
+        GIT.run(
+            fixture.trunk(),
+            ["merge", "--quiet", "--no-ff", "-m", "merge", "holder"],
+        );
+        (fixture, origin, id)
+    }
+
+    #[test]
+    fn an_unpushed_merge_keeps_its_file_until_the_push() {
+        let (fixture, _origin, id) = unpushed_merge();
+
+        assert_every_edit_refused(
+            &fixture.outsider,
+            "merged.rs",
+            &id,
+            &format!(
+                "Reservation {id}: the local branch main contains this work, but origin/main is not confirmed to contain it. Push main. If GitHub already has the merge, run `git fetch origin`. Then try again."
+            ),
+        );
+
+        GIT.run(fixture.trunk(), ["push", "--quiet", "origin", "main"]);
+        assert_allowed(&fixture.outsider, "file:merged.rs", SECOND_RUN);
+    }
+
+    #[test]
+    fn a_missing_copy_of_the_remote_branch_keeps_the_file() {
+        let (fixture, _origin, id) = unpushed_merge();
+        GIT.run(
+            fixture.trunk(),
+            ["update-ref", "-d", "refs/remotes/origin/main"],
+        );
+
+        assert_every_edit_refused(
+            &fixture.outsider,
+            "merged.rs",
+            &id,
+            &format!(
+                "Reservation {id}: a merge into main is not confirmed, because this repository has no copy of origin/main. Run `git fetch origin`, then try again."
+            ),
+        );
+    }
+
+    #[test]
+    fn a_merge_on_the_remote_frees_the_file_after_a_fetch() {
+        let fixture = Repository::new();
+        let origin = push_to_new_origin(fixture.trunk());
+        let id = claim(&fixture.holder, "file:merged.rs", FIRST_RUN);
+        commit(&fixture.holder, "merged.rs", "merged work\n");
+        GIT.run(
+            &fixture.holder,
+            ["push", "--quiet", "origin", "holder:main"],
+        );
+        GIT.run(
+            fixture.trunk(),
+            ["update-ref", "refs/remotes/origin/main", "main"],
+        );
+        assert_refused(&fixture.outsider, "file:merged.rs", SECOND_RUN, &id);
+
+        GIT.run(fixture.trunk(), ["fetch", "--quiet", "origin"]);
+        assert_allowed(&fixture.outsider, "file:merged.rs", SECOND_RUN);
+        drop(origin);
+    }
+
+    #[test]
+    fn a_deleted_remote_branch_names_the_commands_that_end_the_wait() {
+        let merged = PushedMerge::new();
+        GIT.run(
+            merged.origin.path(),
+            ["update-ref", "-d", "refs/heads/main"],
+        );
+        let id = &merged.id;
+        let step = format!(
+            "If the work goes to a different branch, run `cargo-berth retarget {id} --target <branch>`. If the work landed, run `cargo-berth resolve {id} --integrated-as <commit>`."
+        );
+
+        assert_message_line(
+            &board(merged.fixture.trunk()),
+            &format!(
+                "GitHub has no branch main. Merged reservations on it stay open for now. {step}"
+            ),
+        );
+        let open = assert_release_answer(
+            &berth(
+                &merged.fixture.holder,
+                &["release", id, "--json"],
+                FIRST_RUN,
+            ),
+            8,
+            "open",
+        );
+        assert_eq!(
+            open["payload"]["data"]["reason"],
+            serde_json::json!({"kind": "branch_missing"})
+        );
+        assert_message_line(
+            &open,
+            &format!("GitHub has no branch main. Reservation {id} stays open. {step}"),
+        );
+    }
+
+    #[test]
+    fn a_command_without_remote_reads_uses_the_local_copy() {
+        let merged = PushedMerge::new();
+        let trunk = merged.fixture.trunk();
+        let merge = merged.tracked_commit();
+        merged.move_remote(&merged.before);
+        let command = |root: &Path, arguments: &[&str], run: &str| {
+            berth_command(BERTH)
+                .args(arguments)
+                .current_dir(root)
+                .env("CARGO_BERTH_RUN", run)
+                .env("CARGO_BERTH_NO_REMOTE_READ", "1")
+                .env_remove("CARGO_BERTH_SESSION_ID")
+                .output()
+                .expect("cargo-berth should run")
+        };
+        let unconfirmed = "The merge into the branch main is not confirmed, because CARGO_BERTH_NO_REMOTE_READ=1 permits no remote read.";
+        let notice = format!(
+            "{unconfirmed} Merged reservations on it stay open for now. To confirm the merge, run `cargo-berth board` without that variable."
+        );
+
+        let observed = command(trunk, &["board", "--json"], THIRD_RUN);
+        succeed(&observed);
+        assert_message_line(&json(&observed), &notice);
+        let claimed = command(
+            trunk,
+            &["claim", "file:other.rs", "--run", THIRD_RUN, "--json"],
+            THIRD_RUN,
+        );
+        succeed(&claimed);
+        assert_message_line(&json(&claimed), &notice);
+        let open = assert_release_answer(
+            &command(
+                &merged.fixture.holder,
+                &["release", &merged.id, "--json"],
+                FIRST_RUN,
+            ),
+            8,
+            "open",
+        );
+        assert_eq!(
+            open["payload"]["data"]["reason"],
+            serde_json::json!({"kind": "reads_disabled"})
+        );
+        assert_message_line(
+            &open,
+            &format!(
+                "{unconfirmed} Reservation {id} stays open. To confirm the merge, run `cargo-berth release {id}` without that variable.",
+                id = merged.id
+            ),
+        );
+
+        assert_eq!(merged.tracked_commit(), merge, "a command read the remote");
+        assert!(!merged.is_released());
+    }
+
+    #[test]
+    fn no_hook_reads_the_remote() {
+        let merged = PushedMerge::new();
+        let trunk = merged.fixture.trunk();
+        let merge = merged.tracked_commit();
+        merged.move_remote(&merged.before);
+
+        for (event, payload) in [
+            (
+                "session-start",
+                serde_json::json!({"cwd": trunk, "source": "startup", "session_id": "reader"}),
+            ),
+            (
+                "pre-tool-use",
+                serde_json::json!({
+                    "cwd": trunk,
+                    "session_id": "reader",
+                    "tool_name": "Edit",
+                    "tool_input": { "file_path": trunk.join("edited.rs") },
+                }),
+            ),
+            (
+                "post-tool-use",
+                serde_json::json!({
+                    "cwd": trunk,
+                    "session_id": "reader",
+                    "tool_name": "Bash",
+                    "tool_input": { "command": "true" },
+                }),
+            ),
+        ] {
+            let answer = hook(trunk, event, &payload);
+            assert!(answer.status.success(), "{event}: {answer:?}");
+            assert_eq!(merged.tracked_commit(), merge, "{event} read the remote");
+        }
+        assert!(!merged.is_released());
     }
 
     #[test]
