@@ -6402,13 +6402,8 @@ mod merge_extent {
     #[test]
     fn first_release_refuses_a_path_outside_all_group_scopes() {
         let rows: [fn(); 6] = [
-            || {
-                assert_first_release_refuses_unclaimed_work(
-                    DIRECTOR_PLAN_AND_PHASE_CHECKPOINT,
-                    false,
-                );
-            },
-            || assert_first_release_refuses_unclaimed_work(PHASES_OF_ONE_BASE_MIXED_WORK, true),
+            assert_first_release_refuses_a_merge_of_an_unlanded_branch,
+            assert_first_release_refuses_a_merge_that_keeps_an_old_trunk_file,
             assert_first_release_refuses_a_trunk_sync_that_keeps_an_old_file,
             assert_first_release_refuses_an_indirect_trunk_import,
             assert_first_release_refuses_a_merge_that_discards_inherited_work,
@@ -6428,6 +6423,9 @@ mod merge_extent {
             let trunk_only = scope.spawn(|| {
                 assert_first_release_checkpoints_fixture(GROUP_WITH_CRISS_CROSS_TRUNK_RENAME);
             });
+            let own_phase_edit = scope.spawn(|| {
+                assert_first_release_checkpoints_fixture(GROUP_WITH_CRISS_CROSS_PHASE_EDIT_RENAME);
+            });
             let phase_edit = scope.spawn(|| {
                 assert_first_release_refuses_merge_path(
                     GROUP_WITH_CRISS_CROSS_PHASE_EDIT_RENAME,
@@ -6437,45 +6435,153 @@ mod merge_extent {
             trunk_only
                 .join()
                 .expect("the trunk-only rename should pass");
+            own_phase_edit
+                .join()
+                .expect("the phase edit rename should pass without another open claim");
             phase_edit
                 .join()
                 .expect("the phase edit rename should refuse");
         });
     }
 
-    fn assert_first_release_refuses_unclaimed_work(
-        template: LedgerTemplate,
-        keeps_old_trunk_file: bool,
-    ) {
-        let (repo, id, _) = checkpoint_fixture(template);
+    #[test]
+    fn first_release_accepts_an_own_commit_of_a_file_that_the_unit_did_not_reserve() {
+        let (repo, id, _) = checkpoint_fixture(DIRECTOR_PLAN_AND_PHASE_CHECKPOINT);
         let holder = repo.recorded_lane(CHECKPOINT_LANE);
-        if keeps_old_trunk_file {
-            commit(repo.root(), "trunk.rs", "updated trunk work\n");
-            repo.git(
-                &holder,
-                &[
-                    "merge",
-                    "--quiet",
-                    "--no-ff",
-                    "--no-edit",
-                    "-s",
-                    "ours",
-                    "main",
-                ],
-            );
-        } else {
-            commit(&holder, "other.rs", "unclaimed work\n");
-        }
-        let path = if keeps_old_trunk_file {
-            "trunk.rs"
-        } else {
-            "other.rs"
-        };
+        let other = repo.main_lane("other-holder");
+        let claimed = berth(&other, &["claim", "file:held.rs", "--json"], SECOND_RUN);
+        succeed(&claimed);
+        let other_id = claim_id(&claimed);
+
+        // The reservation of the other worktree ended, so it holds the file no more.
+        let ended = berth(&other, &["claim", "file:other.rs", "--json"], SECOND_RUN);
+        succeed(&ended);
+        let ended_id = claim_id(&ended);
+        let abandon = [
+            "release",
+            &ended_id,
+            "--abandon",
+            "--why",
+            "ended",
+            "--json",
+        ];
+        succeed(&berth(&other, &abandon, SECOND_RUN));
+        commit(&holder, "other.rs", "work without a reservation\n");
+        commit(&holder, "held.rs", "work on a file of another worktree\n");
+        let tip = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
+
+        let release = berth(&holder, &["release", &id, "--json"], FIRST_RUN);
+        assert_release_tip(&release, repo.root(), &id, "checkpointed", &tip);
+        let response = json(&release);
+        let message = response["message"].as_str().expect("release message");
+        let holder_text = format!(
+            "no reservation of this unit holds: other.rs, held.rs (held by reservation {other_id} in worktree "
+        );
+        assert!(message.contains(&holder_text), "{message}");
+        let board = repo.board();
+        let holding = snapshot(&board, &other_id);
+        assert_eq!(holding["lifecycle"]["stage"], "active");
+        assert_eq!(holding["scopes"][0]["path"], "held.rs");
+    }
+
+    #[test]
+    fn first_release_refuses_an_unreserved_file_beside_an_open_claim_of_another_unit() {
+        std::thread::scope(|scope| {
+            for claim_is_first in [true, false] {
+                scope.spawn(move || {
+                    let (repo, id, _) = checkpoint_fixture(DIRECTOR_PLAN_AND_PHASE_CHECKPOINT);
+                    let holder = repo.recorded_lane(CHECKPOINT_LANE);
+                    let claim = || claim_for_second_unit(&holder);
+                    if claim_is_first {
+                        claim();
+                    }
+                    commit(&holder, "other.rs", "work of the second unit\n");
+                    if !claim_is_first {
+                        claim();
+                    }
+                    let commit = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
+                    let expected = ambiguous_release_message(&id, &[("other.rs", &commit, None)]);
+                    assert_ambiguous_first_release(&repo, &id, &expected);
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn first_release_refuses_a_file_of_a_reservation_of_another_unit_that_just_ended() {
+        std::thread::scope(|scope| {
+            for ending in ["--abandon", "--keep-work"] {
+                scope.spawn(move || {
+                    let (repo, id, _) = checkpoint_fixture(DIRECTOR_PLAN_AND_PHASE_CHECKPOINT);
+                    let holder = repo.recorded_lane(CHECKPOINT_LANE);
+                    let ended = session_claim(&holder, "file:other.rs", "second-unit");
+                    commit(&holder, "other.rs", "work of the second unit\n");
+                    let commit = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
+                    let end = ["release", &ended, ending, "--why", "ended", "--json"];
+                    succeed(&berth(&holder, &end, FIRST_RUN));
+
+                    let release = berth(&holder, &["release", &id, "--json"], FIRST_RUN);
+                    let response = json(&release);
+                    assert_eq!(release.status.code(), Some(5), "{response}");
+                    let findings = response["payload"]["checkpoint_ownership"]
+                        .as_array()
+                        .expect("ownership evidence");
+                    assert!(
+                        findings
+                            .iter()
+                            .any(|entry| entry["path"] == "other.rs" && entry["commit"] == commit),
+                        "{response}"
+                    );
+                    assert_eq!(snapshot(&repo.board(), &id)["lifecycle"]["stage"], "active");
+                });
+            }
+        });
+    }
+
+    fn assert_first_release_refuses_a_merge_of_an_unlanded_branch() {
+        let (repo, id, _) = checkpoint_fixture(DIRECTOR_PLAN_AND_PHASE_CHECKPOINT);
+        let holder = repo.recorded_lane(CHECKPOINT_LANE);
+        let unlanded = repo.main_lane("unlanded-branch");
+        commit(&unlanded, "other.rs", "work of another branch\n");
+        let foreign = repo.git_stdout(&unlanded, &["rev-parse", "HEAD"]);
+        repo.git(
+            &holder,
+            &[
+                "merge",
+                "--quiet",
+                "--no-ff",
+                "--no-edit",
+                "unlanded-branch",
+            ],
+        );
+        assert_ambiguous_first_release(
+            &repo,
+            &id,
+            &ambiguous_release_message(&id, &[("other.rs", &foreign, None)]),
+        );
+    }
+
+    fn assert_first_release_refuses_a_merge_that_keeps_an_old_trunk_file() {
+        let (repo, id, _) = checkpoint_fixture(PHASES_OF_ONE_BASE_MIXED_WORK);
+        let holder = repo.recorded_lane(CHECKPOINT_LANE);
+        commit(repo.root(), "trunk.rs", "updated trunk work\n");
+        repo.git(
+            &holder,
+            &[
+                "merge",
+                "--quiet",
+                "--no-ff",
+                "--no-edit",
+                "-s",
+                "ours",
+                "main",
+            ],
+        );
         let head = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
         assert_ambiguous_first_release(
             &repo,
             &id,
-            &ambiguous_release_message(&id, &[(path, &head, None)]),
+            &ambiguous_release_message(&id, &[("trunk.rs", &head, None)]),
         );
     }
 
@@ -6592,6 +6698,7 @@ mod merge_extent {
         write(&holder, path, "extra work\n");
         repo.git(&holder, &["add", "--", path]);
         repo.git(&holder, &["commit", "--quiet", "-m", "record extra work"]);
+        claim_for_second_unit(&holder);
         let commit = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
         let expected = ambiguous_release_message(&id, &[(path, &commit, None)]);
         let response = first_release_ownership_response(&repo, &id, &expected);
@@ -6624,6 +6731,7 @@ mod merge_extent {
         let (repo, id, checkpoint) =
             checkpoint_fixture(GROUP_WITH_MULTIPLE_UNOWNED_CHECKPOINT_PATHS);
         let holder = repo.recorded_lane(CHECKPOINT_LANE);
+        claim_for_second_unit(&holder);
         let ordinary_commit = repo.git_stdout(&holder, &["rev-parse", "HEAD^1"]);
         let expected = ambiguous_release_message(
             &id,
@@ -6658,6 +6766,7 @@ mod merge_extent {
         let (repo, id, checkpoint) =
             checkpoint_fixture(GROUP_WITH_UNOWNED_AND_FOREIGN_CHECKPOINT_WORK);
         let holder = repo.recorded_lane(CHECKPOINT_LANE);
+        claim_for_second_unit(&holder);
         let conflict_commit = repo.git_stdout(
             &holder,
             &["rev-parse", "refs/heads/checkpoint-unowned-conflict"],
@@ -6769,6 +6878,7 @@ mod merge_extent {
     #[track_caller]
     fn assert_first_release_refuses_merge_path(template: LedgerTemplate, path: &str) {
         let (repo, id, checkpoint) = checkpoint_fixture(template);
+        claim_for_second_unit(&repo.recorded_lane(CHECKPOINT_LANE));
         let expected = ambiguous_release_message(&id, &[(path, &checkpoint, None)]);
         let _ = first_release_ownership_response(&repo, &id, &expected);
     }
@@ -7473,6 +7583,12 @@ mod merge_extent {
 
     fn session_claim(root: &Path, scope: &str, session: &str) -> String {
         session_claim_with(root, &[scope], session)
+    }
+
+    /// Open a claim of another unit in the worktree. That unit can own each unreserved file, so a
+    /// first release refuses the file.
+    fn claim_for_second_unit(root: &Path) {
+        session_claim(root, "file:second-unit.rs", "second-unit");
     }
 
     fn session_claim_with(root: &Path, arguments: &[&str], session: &str) -> String {

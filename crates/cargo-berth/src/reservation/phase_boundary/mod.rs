@@ -3,8 +3,10 @@
 mod checkpoint;
 mod phase_group;
 
+pub(crate) use checkpoint::FirstCheckpoint;
+pub(crate) use checkpoint::UnreservedCheckpointFile;
 pub(crate) use checkpoint::file_scope;
-pub(crate) use checkpoint::first_checkpoint_tip;
+pub(crate) use checkpoint::first_checkpoint;
 pub(crate) use checkpoint::foreign_ranges_are_disjoint;
 pub(crate) use checkpoint::later_claim_owns_suffix;
 pub(crate) use checkpoint::later_claim_protects_paths;

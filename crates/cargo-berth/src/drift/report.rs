@@ -72,6 +72,11 @@ pub(crate) struct DriftReport {
     /// beside them rather than in place of them: a refused run's report still states every
     /// consequence the commit had, and states the refusal too.
     pub(crate) scope_acquisition: DriftScopeAcquisition,
+    /// The files that commits before `HEAD` changed and no reservation holds.
+    ///
+    /// Only the message names them. They are no effect, and they stop no run.
+    #[serde(skip)]
+    pub(crate) unreserved_files:  Vec<ReservationScopePath>,
 }
 
 impl DriftReport {
@@ -83,6 +88,7 @@ impl DriftReport {
             comparison:        drift_comparison_mode,
             path_attribution:  DriftPathAttributionOutcome::NotNeeded,
             scope_acquisition: DriftScopeAcquisition::Permitted,
+            unreserved_files:  Vec::new(),
             results:           reservation_ids
                 .iter()
                 .map(|reservation_id| ReservationDriftResult::Unchanged {
@@ -114,6 +120,7 @@ impl DriftReport {
             path_attribution,
             results,
             scope_acquisition,
+            unreserved_files: _,
         } = self;
         let mut stop_causes = BTreeSet::new();
         match path_attribution {

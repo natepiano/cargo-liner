@@ -198,6 +198,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `release` no longer refuses the first checkpoint of a unit because of a file that the unit committed without a reservation. The commit must be on the unit's own line after the claim, and no other unit can own the file. The text of the release names each such file. It also names each open reservation of another worktree that holds the file; that reservation does not change. The release still refuses the file when another open reservation, or one that ended after the claim and did not land, is of another unit in the same worktree. It also still refuses work of a merged branch that is not on the target. `drift` now names the files that earlier commits changed and that no reservation holds; its exit code does not change. The text of `drift` for a check without a new result no longer says that no changed path is outside the reservation, because that was not always true (List 6233).
+
 - `release` no longer refuses with "Cannot prove a separate checkpoint" for the files that a merge of the target brought, when two reservations of one worktree have the same start. Before, each file of the target needed a reservation. Now only a file that differs from Git's own merge needs one. A merge of a branch that is not on the target still needs an owner for each file (List 6158).
 
 - A command no longer waits without a limit for a process that Git started outside its process group and that holds an output pipe open. The read of the output ends at the time limit of the command, and the error names the command and the held pipe (List 5687).

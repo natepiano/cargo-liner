@@ -186,6 +186,8 @@ pub(crate) struct OpenCheckpointOwner {
 /// The scope proof for one repository path.
 pub(crate) enum CheckpointPathOwnership {
     Owned,
+    /// The unit changed the path in its own commit, and no other open claim can own it.
+    Unreserved(ReservationScopePath),
     OutsideGroup {
         path:             ReservationScopePath,
         protecting_claim: Option<ReservationId>,
@@ -197,9 +199,14 @@ pub(crate) enum CheckpointPathOwnership {
     },
 }
 
+/// Assess one path of one checked commit.
+type AssessCheckpointPath<'assessment> =
+    dyn Fn(&GitObjectId, &[u8]) -> Result<CheckpointPathOwnership, CheckpointRefusal> + 'assessment;
+
 struct CheckpointPathProof<'assessment> {
-    assess:        &'assessment dyn Fn(&[u8]) -> Result<CheckpointPathOwnership, CheckpointRefusal>,
-    unowned_paths: Vec<UnownedCheckpointPath>,
+    assess:           &'assessment AssessCheckpointPath<'assessment>,
+    unowned_paths:    Vec<UnownedCheckpointPath>,
+    unreserved_paths: Vec<ReservationScopePath>,
 }
 
 impl CheckpointPathProof<'_> {
@@ -210,8 +217,13 @@ impl CheckpointPathProof<'_> {
         paths: impl IntoIterator<Item = impl AsRef<[u8]>>,
     ) -> Result<(), CheckpointRefusal> {
         for path in paths {
-            match (self.assess)(path.as_ref())? {
+            match (self.assess)(commit, path.as_ref())? {
                 CheckpointPathOwnership::Owned => {},
+                CheckpointPathOwnership::Unreserved(path) => {
+                    if !self.unreserved_paths.contains(&path) {
+                        self.unreserved_paths.push(path);
+                    }
+                },
                 CheckpointPathOwnership::OutsideGroup {
                     path,
                     protecting_claim,
@@ -239,22 +251,26 @@ impl CheckpointPathProof<'_> {
         Ok(())
     }
 
-    fn finish(self) -> Result<(), CheckpointRefusal> {
-        CheckpointRefusal::check_ownership(self.unowned_paths, Vec::new())
+    fn finish(self) -> Result<Vec<ReservationScopePath>, CheckpointRefusal> {
+        CheckpointRefusal::check_ownership(self.unowned_paths, Vec::new())?;
+        Ok(self.unreserved_paths)
     }
 }
 
 /// Check every commit outside `start` and `landed`, including edits a later commit reverts.
+///
+/// Return the accepted paths that no claim of the unit holds.
 pub(crate) fn unlanded_commit_paths_fit(
     repository_root: &Path,
     start: &GitObjectId,
     end: &GitObjectId,
     landed: &[&GitObjectId],
-    assess: impl Fn(&[u8]) -> Result<CheckpointPathOwnership, CheckpointRefusal>,
-) -> Result<(), CheckpointRefusal> {
+    assess: impl Fn(&GitObjectId, &[u8]) -> Result<CheckpointPathOwnership, CheckpointRefusal>,
+) -> Result<Vec<ReservationScopePath>, CheckpointRefusal> {
     let mut proof = CheckpointPathProof {
-        assess:        &assess,
-        unowned_paths: Vec::new(),
+        assess:           &assess,
+        unowned_paths:    Vec::new(),
+        unreserved_paths: Vec::new(),
     };
     let mut revisions = vec![
         end.to_string(),
@@ -1411,8 +1427,9 @@ mod tests {
             "Cannot read the inherited tree of HEAD: git rev-parse at /repo returned invalid lowercase full git object identifier: bad"
         );
         let mut proof = CheckpointPathProof {
-            assess:        &|_| Ok(CheckpointPathOwnership::Owned),
-            unowned_paths: Vec::new(),
+            assess:           &|_, _| Ok(CheckpointPathOwnership::Owned),
+            unreserved_paths: Vec::new(),
+            unowned_paths:    Vec::new(),
         };
         let history = GitText {
             source: "git rev-list at /repo".into(),
@@ -1568,7 +1585,7 @@ mod tests {
 
         let path: ReservationScopePath = PRIMARY_PATH.parse()?;
         let assessment =
-            unlanded_commit_paths_fit(fixture.root(), &start, &merge, &[&trunk], |_| {
+            unlanded_commit_paths_fit(fixture.root(), &start, &merge, &[&trunk], |_, _| {
                 Ok(CheckpointPathOwnership::OutsideGroup {
                     path:             path.clone(),
                     protecting_claim: None,

@@ -1,5 +1,6 @@
 //! Scope ownership for claims of one unit.
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -9,6 +10,7 @@ use crate::git::CheckpointPathOwnership;
 use crate::git::CheckpointRefusal;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationId;
+use crate::ids::ReservationScopePath;
 use crate::ledger::JournalEvent;
 use crate::ledger::JournalOperation;
 use crate::ledger::ReservationScope;
@@ -40,9 +42,71 @@ pub(super) struct PhaseCheckpointRange<'commit> {
 
 /// Which paths the checkpoint must prove.
 #[derive(Clone, Copy)]
-pub(super) enum CheckpointScopeProof {
+pub(super) enum CheckpointScopeProof<'target> {
     ExcludeEarlierWork,
     RequireOwnership,
+    /// Require ownership, but accept an unreserved path that a commit on the unit's own line
+    /// changed. No other open claim of the worktree can own such a path.
+    AcceptOwnLine {
+        target: &'target GitObjectId,
+    },
+}
+
+/// The first-parent commits of a checkpoint range, read when a path is outside the group.
+struct OwnLine<'range> {
+    repository_root: &'range Path,
+    range:           PhaseCheckpointRange<'range>,
+    target:          &'range GitObjectId,
+    paths:           OnceCell<HashMap<GitObjectId, Vec<Vec<u8>>>>,
+}
+
+impl<'range> OwnLine<'range> {
+    const fn new(
+        repository_root: &'range Path,
+        range: PhaseCheckpointRange<'range>,
+        target: &'range GitObjectId,
+    ) -> Self {
+        Self {
+            repository_root,
+            range,
+            target,
+            paths: OnceCell::new(),
+        }
+    }
+
+    /// Whether `commit` is on the line and changed `path` against its first parent.
+    fn changed(&self, commit: &GitObjectId, path: &[u8]) -> Result<bool, CheckpointRefusal> {
+        let paths = if let Some(paths) = self.paths.get() {
+            paths
+        } else {
+            let paths = self.read()?;
+            self.paths.get_or_init(|| paths)
+        };
+        Ok(paths
+            .get(commit)
+            .is_some_and(|changed| changed.iter().any(|candidate| candidate == path)))
+    }
+
+    /// Read the line, or no commit when the line does not continue from the claim start.
+    fn read(&self) -> Result<HashMap<GitObjectId, Vec<Vec<u8>>>, CheckpointRefusal> {
+        let PhaseCheckpointRange { start, tip, .. } = self.range;
+        let commits =
+            git::first_parent_commit_paths(self.repository_root, start, tip, self.target)?;
+        let Some(base) = commits
+            .first()
+            .and_then(|commit| commit.first_parent.as_ref())
+        else {
+            return Ok(HashMap::new());
+        };
+        // A merge can bring the claim start into a line that another branch made.
+        if !git::checkpoint_ancestry(self.repository_root, start, base)? {
+            return Ok(HashMap::new());
+        }
+        Ok(commits
+            .into_iter()
+            .map(|commit| (commit.id, commit.paths))
+            .collect())
+    }
 }
 
 impl<'claim> PhaseGroup<'claim> {
@@ -131,31 +195,48 @@ impl<'claim> PhaseGroup<'claim> {
             .any(|claim| checkpoint::overlaps_scope(claim, scope, path_case))
     }
 
+    /// Prove the commits of `range`, and return the accepted paths that no claim of the group
+    /// holds.
     pub(super) fn prove_range(
         &self,
         repository_root: &Path,
         range: PhaseCheckpointRange<'_>,
-        proof: CheckpointScopeProof,
+        proof: CheckpointScopeProof<'_>,
         landed: &[&GitObjectId],
         path_case: PathCase,
         protecting_claim: impl Fn(&ReservationScope) -> Option<ReservationId>,
-    ) -> Result<(), CheckpointRefusal> {
+    ) -> Result<Vec<ReservationScopePath>, CheckpointRefusal> {
         if range.start == range.tip {
-            return Ok(());
+            return Ok(Vec::new());
         }
         git::require_checkpoint_ancestry(repository_root, range.start, range.tip)?;
-        let assess = |path: &[u8]| {
+        let own_line = match proof {
+            CheckpointScopeProof::ExcludeEarlierWork | CheckpointScopeProof::RequireOwnership => {
+                None
+            },
+            CheckpointScopeProof::AcceptOwnLine { target } => {
+                Some(OwnLine::new(repository_root, range, target))
+            },
+        };
+        let assess = |commit: &GitObjectId, path: &[u8]| {
             let scope = checkpoint::file_scope(path)?;
-            if matches!(proof, CheckpointScopeProof::RequireOwnership)
+            if !matches!(proof, CheckpointScopeProof::ExcludeEarlierWork)
                 && !self.owns_scope(&scope, path_case)
                 && !range
                     .shared_start
                     .iter()
                     .any(|shared| checkpoint::owns_scope(shared, &scope, path_case))
             {
+                let protecting_claim = protecting_claim(&scope);
+                if protecting_claim.is_none()
+                    && let Some(own_line) = &own_line
+                    && own_line.changed(commit, path)?
+                {
+                    return Ok(CheckpointPathOwnership::Unreserved(scope.path));
+                }
                 return Ok(CheckpointPathOwnership::OutsideGroup {
-                    protecting_claim: protecting_claim(&scope),
-                    path:             scope.path,
+                    protecting_claim,
+                    path: scope.path,
                 });
             }
             let reservation_id = protecting_claim(&scope).or_else(|| {

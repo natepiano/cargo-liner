@@ -70,7 +70,7 @@ impl<'a> WideningAdmission<'a> {
                 ComparisonEnd::OwnRange
                     if !self.changes.head_commit_introduced(reservation_scope_path) =>
                 {
-                    return WideningPathAdmission::Excluded;
+                    return WideningPathAdmission::CommittedEarlier;
                 },
                 ComparisonEnd::OwnRange => {},
             }
@@ -89,6 +89,8 @@ enum ComparisonEnd {
 
 pub(super) enum WideningPathAdmission {
     Excluded,
+    /// A commit before `HEAD` changed the path, and no reservation holds it.
+    CommittedEarlier,
     Admitted(UnheldWideningPath),
 }
 
