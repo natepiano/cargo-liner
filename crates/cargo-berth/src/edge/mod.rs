@@ -613,7 +613,7 @@ pub(crate) enum UnintegratedPredecessorEvidence {
     /// A rewrite of the ordering target invalidated the recorded evidence; re-record it with
     /// `resolve --integrated-as <target-oid>`.
     TrunkRewritten,
-    /// A commit involved in the check does not resolve; repair the repository.
+    /// Berth cannot judge the predecessor; `cargo-berth release` on it names the cause.
     ObjectUnknown,
 }
 
