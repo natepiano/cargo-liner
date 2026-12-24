@@ -1,5 +1,7 @@
 //! Named git command, flag, reference, and status spellings.
 
+use std::time::Duration;
+
 // Environment names, values, and inherited read policy.
 /// Keep internally spawned hooks on this berth executable unless the caller selected another.
 pub(super) const BERTH_EXECUTABLE_ENVIRONMENT: &str = "CARGO_BERTH_EXECUTABLE";
@@ -356,6 +358,14 @@ pub(super) const ATTRIBUTES_FILE: &str = ".gitattributes";
 /// The macOS program at this path starts the Git of the selected developer tools, so its own
 /// identity does not show the Git version.
 pub(super) const DEVELOPER_TOOLS_GIT: &str = "/usr/bin/git";
+/// The merges that failed in this repository. A temporary file has the same prefix.
+pub(crate) const FAILED_MERGES_FILE: &str = "merge-failures.json";
+/// The time in which a failed merge is not started again. A busy machine can be the cause of the
+/// failure, so the merge gets another try after it.
+pub(super) const FAILED_MERGE_LIFETIME: Duration = Duration::from_hours(1);
+/// The most merge commits that one call compares with Git's own merge. Each new one can take
+/// seconds in a large repository.
+pub(super) const MAXIMUM_JUDGED_MERGES: usize = 8;
 /// An average of 2 KiB for each answer, which is about 40 paths. A check reads the file one time.
 pub(super) const MAXIMUM_SAVED_BYTES: usize = 1024 * 1024;
 /// About 110 reservations of a large repository against the present target, the same number against
