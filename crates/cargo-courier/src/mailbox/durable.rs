@@ -28,7 +28,7 @@ use crate::constants::PRIVATE_FOLDER_MODE;
 
 /// Why a change of the disk is not proved.
 #[derive(Debug, thiserror::Error)]
-pub(super) enum DurableError {
+pub(crate) enum DurableError {
     #[error("`{0}` exists and is never replaced")]
     Exists(PathBuf),
     #[error("`{path}` cannot be stored")]

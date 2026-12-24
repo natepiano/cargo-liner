@@ -9,6 +9,7 @@ use std::path::Path;
 use serde::Deserialize;
 use serde::Serialize;
 
+use super::command;
 use super::constants::CLAUDE_DELIVERY;
 use super::constants::CODEX_DELIVERY;
 use super::constants::WORKER;
@@ -42,20 +43,20 @@ pub(crate) enum Scope {
 
 /// The one mailbox that an address names, with the facts that decide the delivery.
 #[derive(Debug, PartialEq, Serialize)]
-pub(super) struct Recipient {
-    mailbox:      MailboxId,
-    bound:        BoundRecipient,
-    family:       Family,
-    machine:      MachineName,
-    role:         RecipientRole,
-    hold:         Hold,
-    quiet_period: QuietPeriod,
+pub(crate) struct Recipient {
+    pub(crate) mailbox: MailboxId,
+    pub(crate) bound:   BoundRecipient,
+    family:             Family,
+    pub(crate) machine: MachineName,
+    role:               RecipientRole,
+    hold:               Hold,
+    quiet_period:       QuietPeriod,
     /// The current conversation. A staff member can have none.
-    current:      Option<NativeId>,
+    current:            Option<NativeId>,
 }
 
 /// Finds the recipient through the index of the staff record.
-pub(super) fn resolve_recipient(
+pub(crate) fn resolve_recipient(
     address: &Address,
     scope: &Scope,
     settings: &Settings,
@@ -64,6 +65,22 @@ pub(super) fn resolve_recipient(
     let staff = constants::staff_record()?;
     let rows = staff_index::lookup(&staff, &IndexKey::from(address), budget)?;
     recipient(address, scope, rows, settings)
+}
+
+/// Finds a recipient on this machine for a request of another machine. An index that does not fit
+/// the staff record is built again one time, because the sender cannot do that.
+pub(crate) fn resolve_here(
+    address: &Address,
+    settings: &Settings,
+    budget: &mut Budget,
+) -> Result<Recipient, RoutingError> {
+    match resolve_recipient(address, &Scope::Here, settings, budget) {
+        Err(RoutingError::NoIndex | RoutingError::StaleIndex) => {
+            command::build_index()?;
+            resolve_recipient(address, &Scope::Here, settings, budget)
+        },
+        result => result,
+    }
 }
 
 /// Selects the recipient from `rows`, the staff rows that the key of `address` finds.

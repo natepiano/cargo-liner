@@ -6,13 +6,12 @@ use std::fmt::Formatter;
 use std::io;
 use std::process::ExitCode;
 
+use serde::Deserialize;
+use serde::Serialize;
+
 use crate::identity::MessageId;
 
 /// The result of a send or a status request. Each header and exit code is a fixed contract.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "first user: the `send` command")
-)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
     /// The intended conversation recorded the complete input.
@@ -26,6 +25,10 @@ pub(crate) enum Outcome {
     /// Rejected before any write. Nothing is kept.
     Refused,
     /// The repeat rule held this copy.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "first user: the `send` command")
+    )]
     Held,
 }
 
@@ -53,7 +56,8 @@ impl Outcome {
 }
 
 /// What a kept message waits for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum HandoffWait {
     /// The recipient is paused or stopped.
     Resume,
@@ -71,16 +75,20 @@ impl Display for HandoffWait {
 }
 
 /// How far the delivery of one message is.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "first user: the `status` command")
-)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DeliveryState {
+pub(crate) enum DeliveryState {
     Saved,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "first user: the `send` command")
+    )]
     Submitted,
     Confirmed,
     Failed,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "first user: the `send` command")
+    )]
     Uncertain,
     Unknown,
 }
@@ -109,10 +117,6 @@ pub(crate) struct Report {
     action:  Option<String>,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "first user: the `send` command")
-)]
 impl Report {
     pub(crate) const fn new(outcome: Outcome, detail: String) -> Self {
         Self {
@@ -125,6 +129,10 @@ impl Report {
         }
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "first user: the `send` command")
+    )]
     fn with_handoff(self, handoff_wait: HandoffWait) -> Self {
         Self {
             handoff: Some(handoff_wait),
@@ -132,20 +140,24 @@ impl Report {
         }
     }
 
-    fn with_id(self, message_id: MessageId) -> Self {
+    pub(crate) fn with_id(self, message_id: MessageId) -> Self {
         Self {
             id: Some(message_id),
             ..self
         }
     }
 
-    fn with_state(self, delivery_state: DeliveryState) -> Self {
+    pub(crate) fn with_state(self, delivery_state: DeliveryState) -> Self {
         Self {
             state: Some(delivery_state),
             ..self
         }
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "first user: the `send` command")
+    )]
     fn with_action(self, action: String) -> Self {
         Self {
             action: Some(action),

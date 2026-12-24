@@ -1,6 +1,7 @@
 //! The command table and its dispatch.
 
 pub(crate) mod arguments;
+pub(crate) mod recipient_options;
 
 use std::ffi::OsString;
 use std::fmt::Write;

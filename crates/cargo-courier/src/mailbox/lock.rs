@@ -26,7 +26,7 @@ pub(super) struct MailboxLock {
 
 /// Why the lock was not taken.
 #[derive(Debug, thiserror::Error)]
-pub(super) enum LockError {
+pub(crate) enum LockError {
     #[error("another writer holds the mailbox")]
     Busy,
     #[error("the lock of the mailbox cannot be used")]

@@ -1,0 +1,109 @@
+//! What a machine knows about one message after a request.
+
+use anyhow::Error;
+use serde::Deserialize;
+use serde::Serialize;
+
+use super::constants::DETAIL_LENGTH;
+use crate::mailbox::AdmitRefusal;
+use crate::mailbox::Admitted;
+use crate::mailbox::StoredResult;
+use crate::outcome;
+use crate::outcome::HandoffWait;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub(crate) enum Answer {
+    /// The mailbox stored the message now.
+    Kept {
+        wait: Option<HandoffWait>,
+    },
+    /// The repeat rule held this copy.
+    Held {
+        detail: String,
+    },
+    /// Nothing is stored, because the request does not fit.
+    Refused {
+        detail: String,
+    },
+    /// Proof exists that the message is not delivered.
+    Failed {
+        detail: String,
+    },
+    /// Another process stores the message now.
+    InProgress,
+    Saved,
+    Claimed,
+    Confirmed,
+    /// The mailbox has no record of the message from its sender. It never means a failure.
+    NoRecord,
+    /// No result is known because of `detail`. It never means a failure.
+    Unknown {
+        detail: String,
+    },
+}
+
+impl Answer {
+    /// The answer to a question that got no result because of `error`.
+    pub(crate) fn unknown(error: impl Into<Error>) -> Self {
+        Self::Unknown {
+            detail: detail(error),
+        }
+    }
+}
+
+impl From<StoredResult> for Answer {
+    fn from(result: StoredResult) -> Self {
+        match result {
+            StoredResult::Saved => Self::Saved,
+            StoredResult::Claimed { .. } => Self::Claimed,
+            StoredResult::Confirmed { .. } => Self::Confirmed,
+            StoredResult::Failed { at } => Self::Failed {
+                detail: format!("the delivery failed at {at}"),
+            },
+            StoredResult::Unknown => Self::NoRecord,
+        }
+    }
+}
+
+impl From<Admitted> for Answer {
+    fn from(admitted: Admitted) -> Self {
+        match admitted {
+            Admitted::Stored { wait, .. } => Self::Kept { wait },
+            Admitted::AlreadyStored(result) => result.into(),
+        }
+    }
+}
+
+impl From<AdmitRefusal> for Answer {
+    fn from(refusal: AdmitRefusal) -> Self {
+        match refusal {
+            AdmitRefusal::RoutineFull
+            | AdmitRefusal::UrgentReserveFull
+            | AdmitRefusal::ReceiptPageFull
+            | AdmitRefusal::IdReused
+            | AdmitRefusal::Expired
+            | AdmitRefusal::ClockSkew
+            | AdmitRefusal::StaleGeneration => Self::Refused {
+                detail: detail(refusal),
+            },
+            AdmitRefusal::RepeatHeld { .. } => Self::Held {
+                detail: detail(refusal),
+            },
+            AdmitRefusal::Inconsistent
+            | AdmitRefusal::WakeFailed(..)
+            | AdmitRefusal::Storage(..) => Self::Failed {
+                detail: detail(refusal),
+            },
+            AdmitRefusal::InProgress => Self::InProgress,
+        }
+    }
+}
+
+/// One line that names `error` and its causes.
+pub(super) fn detail(error: impl Into<Error>) -> String {
+    outcome::one_line(&format!("{:#}", error.into()))
+        .chars()
+        .take(DETAIL_LENGTH)
+        .collect()
+}

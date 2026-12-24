@@ -17,7 +17,7 @@ use crate::budget::Budget;
 
 /// Why a mailbox file gave no value.
 #[derive(Debug, thiserror::Error)]
-pub(super) enum RecordError {
+pub(crate) enum RecordError {
     #[error("the file does not exist")]
     Missing,
     #[error("the file cannot be opened")]

@@ -9,11 +9,11 @@ use super::constants::CONTENT_LENGTH;
 use super::constants::HEAD_END;
 use super::constants::MESSAGE_BYTES;
 use super::constants::MESSAGE_CHUNK_BYTES;
-use super::stream::TimedStream;
 use crate::bounded;
 use crate::bounded::ReadError;
 use crate::budget::Budget;
 use crate::budget::Deadline;
+use crate::stream::TimedStream;
 
 /// One request or one reply.
 #[derive(Debug, PartialEq, Eq)]

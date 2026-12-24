@@ -29,7 +29,6 @@ mod request;
 )]
 mod route_tests;
 pub(crate) mod session_record;
-mod stream;
 
 use std::io::Error;
 use std::path::PathBuf;

@@ -17,6 +17,7 @@ mod remote;
 mod routing;
 mod send;
 mod status;
+mod stream;
 mod transport;
 mod wake;
 mod zone;

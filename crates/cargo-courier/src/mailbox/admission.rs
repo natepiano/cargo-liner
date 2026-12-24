@@ -6,6 +6,9 @@
 use std::process;
 use std::time::Duration;
 
+use serde::Deserialize;
+use serde::Serialize;
+
 use super::Mailbox;
 use super::MailboxError;
 use super::capacity;
@@ -47,16 +50,16 @@ use crate::wake::timer::Timers;
 use crate::wake::timer::WakeRequest;
 
 /// A message with the facts about its recipient that decide when it is due.
-#[derive(Clone, Debug)]
-pub(super) struct AdmitRequest {
-    pub(super) message:    StoredMessage,
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct AdmitRequest {
+    pub(crate) message:    StoredMessage,
     pub(super) quiet:      QuietPeriod,
     pub(super) hold:       Hold,
     pub(super) protection: Protection,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum Admitted {
+pub(crate) enum Admitted {
     Stored {
         due:  Timestamp,
         /// What the message waits for. It is absent for a message that goes at once.
@@ -68,7 +71,7 @@ pub(super) enum Admitted {
 
 /// Why the message did not enter.
 #[derive(Debug, thiserror::Error)]
-pub(super) enum AdmitRefusal {
+pub(crate) enum AdmitRefusal {
     #[error("the mailbox has no room for routine mail")]
     RoutineFull,
     #[error("the mailbox has no room for urgent mail")]
@@ -123,10 +126,6 @@ pub(super) struct Place {
 }
 
 /// Stores one message, or refuses it and leaves the mailbox without it.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "first user: the `send` command")
-)]
 pub(super) fn admit(
     mailbox: &Mailbox,
     request: &AdmitRequest,

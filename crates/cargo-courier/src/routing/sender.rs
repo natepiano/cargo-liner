@@ -38,19 +38,15 @@ pub(crate) enum SenderName {
 }
 
 /// The original sender with the facts that a stored message keeps about it.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "first user: the `send` command")
-)]
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct ResolvedSender {
-    pub(super) sender:      Sender,
+pub(crate) struct ResolvedSender {
+    pub(crate) sender:      Sender,
     /// Absent when a reply cannot reach the sender.
     pub(super) reply_route: Option<ReplyRoute>,
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(super) enum SenderError {
+pub(crate) enum SenderError {
     #[error("no record names the sender; use `--from`")]
     NoName,
     #[error(transparent)]
@@ -75,8 +71,7 @@ impl SenderError {
 }
 
 /// Finds the conversation that started this command and its staff member.
-#[expect(dead_code, reason = "first user: the `send` command")]
-fn resolve_sender(
+pub(crate) fn resolve_sender(
     name: SenderName,
     settings: &Settings,
     budget: &mut Budget,
