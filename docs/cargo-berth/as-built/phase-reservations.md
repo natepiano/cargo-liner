@@ -104,7 +104,10 @@ For each claim, it uses the session recorded at the claim and the session from i
 A director's selection can add a shared unit part.
 Two claims that have only plain session IDs, at the claim and at the selection, are one group when they also share a run.
 Thus a new session of a unit can release its work when an older session of that unit reserved one of the files.
-A plain session ID and a unit name never match.
+A claim that has only plain session IDs also joins a claim of a named unit when they share a run and the same Claude Code session made both.
+The proof is the `CLAUDE_CODE_SESSION_ID` input in the record of the named claim: it must equal a plain session ID of the other claim.
+Thus a phase that claimed under its work name can release a commit that also holds later claims under the plain session ID of the same agent.
+Two named units stay separate groups, also when the same Claude Code session claimed for both.
 
 `first_checkpoint` (`src/reservation/phase_boundary/checkpoint.rs`) selects the tip that a first release protects. It also returns the files that the proof accepted without a reservation. Only a proof that requires ownership names files. A unit that is alone in its worktree and an `ExcludeEarlierWork` proof name none. `prove_checkpoint_tip` uses claim heads to select the range. It skips group members when it selects a boundary or checks for pending work. Each group member records its own checkpoint and can record the same protected tip as another member.
 

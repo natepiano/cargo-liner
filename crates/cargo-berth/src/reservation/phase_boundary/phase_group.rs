@@ -23,12 +23,62 @@ use crate::session::HarnessSessionId;
 
 /// Claims of one unit in one worktree.
 ///
-/// Claims are of one unit when they share a unit part. A plain session ID names no unit,
-/// so two claims that have only plain session IDs are of one unit when they share a run.
+/// Claims are of one unit when they share a unit part. A plain session ID names no unit. Two claims
+/// that have only plain session IDs are of one unit when they share a run. A claim that has only
+/// plain session IDs is also of one unit with a named claim of its run that the same Claude Code
+/// session made.
 pub(super) struct PhaseGroup<'claim> {
     pub(super) reservation: &'claim Reservation,
     members:                Vec<&'claim Reservation>,
     resumed:                Vec<&'claim Reservation>,
+}
+
+/// The sessions that select and made one claim.
+struct ClaimNames<'event> {
+    selected_unit: &'event str,
+    claim_event:   Option<&'event JournalEvent>,
+}
+
+impl<'event> ClaimNames<'event> {
+    fn new(selected: &'event HarnessSessionId, claim_event: Option<&'event JournalEvent>) -> Self {
+        Self {
+            selected_unit: session::unit_part(selected.as_str()),
+            claim_event,
+        }
+    }
+
+    fn units(&self) -> impl Iterator<Item = &'event str> {
+        let claimed_unit = self
+            .claim_event
+            .and_then(JournalEvent::harness_session)
+            .map(|session| session::unit_part(session.as_str()));
+        std::iter::once(self.selected_unit).chain(claimed_unit)
+    }
+
+    fn share_unit(&self, other: &Self) -> bool {
+        self.units()
+            .any(|unit| other.units().any(|other_unit| other_unit == unit))
+    }
+
+    /// Whether plain session IDs join two claims of one run.
+    fn share_plain_session(&self, other: &Self) -> bool {
+        match (self.are_plain(), other.are_plain()) {
+            (true, true) => true,
+            (true, false) => self.made(other),
+            (false, true) => other.made(self),
+            (false, false) => false,
+        }
+    }
+
+    fn are_plain(&self) -> bool { self.units().all(session::is_plain_session_id) }
+
+    /// Whether the Claude Code session with one of these plain IDs made the `named` claim.
+    fn made(&self, named: &Self) -> bool {
+        named
+            .claim_event
+            .and_then(JournalEvent::claude_code_session)
+            .is_some_and(|session| self.units().any(|unit| unit == session.as_str()))
+    }
 }
 
 /// The start and protected tip of the checkpoint range.
@@ -148,32 +198,30 @@ impl<'claim> PhaseGroup<'claim> {
             .iter()
             .rev()
             .filter(|event| event.actor.worktree == reservation.actor().worktree);
-        let claimed_units: HashMap<_, _> = worktree_events
+        let claim_events: HashMap<_, _> = worktree_events
             .clone()
-            .filter(|event| matches!(event.operation, JournalOperation::Claim { .. }))
-            .filter_map(reservation_session)
-            .map(|(id, session)| (id, session::unit_part(session.as_str())))
+            .filter_map(|event| match &event.operation {
+                JournalOperation::Claim { reservation_id, .. } => Some((*reservation_id, event)),
+                _ => None,
+            })
             .collect();
-        let selections = worktree_events.filter_map(reservation_session);
+        let mut selections = worktree_events.filter_map(reservation_session);
         let Some(session) = selections
             .clone()
             .find_map(|(id, session)| (id == reservation.id()).then_some(session))
         else {
             return group;
         };
-        let selected_unit = session::unit_part(session.as_str());
-        let claimed_unit = claimed_units.get(&reservation.id()).copied();
-        let units = [Some(selected_unit), claimed_unit];
-        let run_names_unit = only_plain_ids(selected_unit, claimed_unit);
-        for (reservation_id, claim_session) in selections {
-            let selected_unit = session::unit_part(claim_session.as_str());
-            let claimed_unit = claimed_units.get(&reservation_id).copied();
+        let names = ClaimNames::new(session, claim_events.get(&reservation.id()).copied());
+        while !checkout_claims.is_empty()
+            && let Some((reservation_id, claim_session)) = selections.next()
+        {
+            let claim_names =
+                ClaimNames::new(claim_session, claim_events.get(&reservation_id).copied());
             if let Some(claim) = checkout_claims.remove(&reservation_id)
-                && (units.contains(&Some(selected_unit))
-                    || claimed_unit.is_some_and(|unit| units.contains(&Some(unit)))
-                    || run_names_unit
-                        && claim.actor().run == reservation.actor().run
-                        && only_plain_ids(selected_unit, claimed_unit))
+                && (names.share_unit(&claim_names)
+                    || claim.actor().run == reservation.actor().run
+                        && names.share_plain_session(&claim_names))
             {
                 group.members.push(claim);
                 // Activity can resume an earlier active claim in the same session.
@@ -184,9 +232,6 @@ impl<'claim> PhaseGroup<'claim> {
                 {
                     group.resumed.push(claim);
                 }
-            }
-            if checkout_claims.is_empty() {
-                break;
             }
         }
         group
@@ -275,12 +320,6 @@ impl<'claim> PhaseGroup<'claim> {
     }
 }
 
-/// Whether neither the selecting nor the claiming session names a unit.
-fn only_plain_ids(selected_unit: &str, claimed_unit: Option<&str>) -> bool {
-    session::is_plain_session_id(selected_unit)
-        && claimed_unit.is_none_or(session::is_plain_session_id)
-}
-
 fn reservation_session(event: &JournalEvent) -> Option<(ReservationId, &HarnessSessionId)> {
     match &event.operation {
         JournalOperation::Claim { reservation_id, .. } => {
@@ -299,6 +338,7 @@ mod tests {
     use std::error::Error;
 
     use serde_json::Error as JsonError;
+    use serde_json::Value;
     use serde_json::json;
 
     use super::PhaseGroup;
@@ -337,6 +377,26 @@ mod tests {
             (("harness-id.phase-one", RUN, WORKTREE), 0),
         ] {
             assert_pair_groups(PLAIN, second, members)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn groups_a_plain_session_id_with_a_named_claim_of_the_same_session()
+    -> Result<(), Box<dyn Error>> {
+        let named = ("editor.2026-12-14.12:13:07", RUN, WORKTREE);
+        for (claimant, second, members) in [
+            (PLAIN, (PLAIN, RUN, WORKTREE), 1),
+            (OTHER_PLAIN, (PLAIN, RUN, WORKTREE), 0),
+            (PLAIN, (PLAIN, OTHER_RUN, WORKTREE), 0),
+            (PLAIN, (PLAIN, RUN, OTHER_WORKTREE), 0),
+            (PLAIN, ("builder.2026-12-14.12:13:08", RUN, WORKTREE), 0),
+        ] {
+            let events = [
+                claim_event_of_session(claimant, FIRST_ID, named, 1)?,
+                claim_event_of_session(claimant, SECOND_ID, second, 2)?,
+            ];
+            assert_group_sizes(&events, members)?;
         }
         Ok(())
     }
@@ -400,11 +460,36 @@ mod tests {
 
     fn claim_event(
         id: &str,
-        (name, run, worktree): (&str, &str, &str),
+        names: (&str, &str, &str),
         generation: u64,
     ) -> Result<JournalEvent, JsonError> {
+        serde_json::from_value(claim_record(id, names, generation))
+    }
+
+    /// A claim that the Claude Code session `claimant` made.
+    fn claim_event_of_session(
+        claimant: &str,
+        id: &str,
+        names: (&str, &str, &str),
+        generation: u64,
+    ) -> Result<JournalEvent, JsonError> {
+        let mut record = claim_record(id, names, generation);
+        let unset = json!({"status": "unset"});
+        record["identity_inputs"] = json!({
+            "status": "recorded",
+            "invocation_directory": {"status": "utf8", "path": "/repo"},
+            "cargo_berth_session_id": {"status": "utf8", "value": names.0},
+            "claude_code_session_id": {"status": "utf8", "value": claimant},
+            "cargo_berth_run": unset,
+            "git_dir": unset,
+            "git_common_dir": unset
+        });
+        serde_json::from_value(record)
+    }
+
+    fn claim_record(id: &str, (name, run, worktree): (&str, &str, &str), generation: u64) -> Value {
         let head = "1111111111111111111111111111111111111111";
-        serde_json::from_value(json!({
+        json!({
             "schema_version": 2,
             "event_id": id,
             "actor": {
@@ -427,6 +512,6 @@ mod tests {
             "worktree_administrative_locator": ".",
             "authorization": {"kind": "no_conflict"},
             "coordination_identity_provenance": "presented"
-        }))
+        })
     }
 }
