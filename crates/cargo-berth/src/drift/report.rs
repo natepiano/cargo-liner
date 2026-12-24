@@ -298,8 +298,8 @@ pub(crate) enum PostWriteFreePathProtection {
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub(crate) enum ReservationDriftResult {
-    /// No path requires a consequence because every changed path is already
-    /// covered by a reservation with this reservation's run and worktree identity.
+    /// The check found no new consequence for this reservation. A path that an earlier commit
+    /// changed can still have no reservation. The message names such a path.
     Unchanged {
         /// The reservation compared with the observed paths.
         reservation_id: ReservationId,

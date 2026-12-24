@@ -3848,7 +3848,7 @@ impl OutputEnvelope {
     }
 
     /// Name the files that a checkpoint accepted without a reservation of the unit, and the open
-    /// reservations of other worktrees that hold them.
+    /// reservations that hold them.
     pub(crate) fn with_unreserved_checkpoint_files(
         self,
         files: &[UnreservedCheckpointFile],

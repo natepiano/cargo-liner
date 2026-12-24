@@ -60,11 +60,11 @@ pub(crate) struct FirstCheckpoint {
 /// A file that a checkpoint accepts without a reservation.
 pub(crate) struct UnreservedCheckpointFile {
     pub(crate) path:    ReservationScopePath,
-    /// The open reservations of other worktrees that hold the file. They keep it.
+    /// The open reservations outside the unit that hold the file. They keep it.
     pub(crate) holders: Vec<UnreservedFileHolder>,
 }
 
-/// An open reservation of another worktree that holds an accepted file.
+/// An open reservation outside the unit that holds an accepted file.
 pub(crate) struct UnreservedFileHolder {
     pub(crate) reservation_id: ReservationId,
     pub(crate) worktree_root:  CanonicalWorktreeRoot,
@@ -98,7 +98,9 @@ pub(crate) fn first_checkpoint(
     })
 }
 
-/// Name the open reservations of other worktrees that hold each accepted path.
+/// Name the open reservations that hold each accepted path.
+///
+/// A holder is of another worktree, or it is a dormant reservation of this worktree.
 fn with_other_holders(
     repository: &RepositorySnapshot,
     reservations: &RetainedReservationSet,
@@ -112,7 +114,7 @@ fn with_other_holders(
     let others: Vec<_> = reservations
         .iter()
         .filter(|other| {
-            other.actor().worktree != reservation.actor().worktree
+            other.id() != reservation.id()
                 && !matches!(other.lifecycle(), ReservationLifecycle::Released { .. })
         })
         .collect();
@@ -254,25 +256,59 @@ impl<'target> CheckpointLandedHistory<'target> {
     }
 }
 
-/// Whether a claim of the worktree outside the group can own a commit of the range.
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum OutsideClaimWork {
-    Excluded,
-    Possible,
+/// The claims of the worktree outside the group that can own a commit of the range.
+enum OutsideClaimWork<'claim> {
+    /// Only these claims, which ended after the claim of the reservation.
+    Ended(Vec<&'claim Reservation>),
+    /// An open claim, so no read of the ended claims is necessary.
+    Open,
 }
 
-/// Whether `claim` ended after the claim of `reservation` and left work that did not land.
-///
-/// Its unit can have made commits in the range of `reservation`.
-fn ended_with_unlanded_work(claim: &Reservation, reservation: &Reservation) -> bool {
-    matches!(
-        claim.lifecycle(),
-        ReservationLifecycle::Released {
-            disposition: ReleaseDisposition::KeptOnBranch(_)
-                | ReleaseDisposition::Abandoned(_)
-                | ReleaseDisposition::RetiredOrphan(_),
+impl<'claim> OutsideClaimWork<'claim> {
+    fn add_ended(&mut self, claim: &'claim Reservation) {
+        if let Self::Ended(claims) = self {
+            claims.push(claim);
         }
-    ) && claim.last_activity_at > *reservation.claimed_at()
+    }
+}
+
+/// Whether the work of an ended `claim` is on `target`, the target of another reservation.
+///
+/// The claim can have a different target, so its disposition alone does not prove this. The commit
+/// that recorded the landing is the proof when there is one. If not, the last recorded tip is the
+/// proof. A claim without a recorded tip has no proof.
+pub(super) fn ended_work_is_on(
+    repository_root: &Path,
+    claim: &Reservation,
+    target: &GitObjectId,
+) -> bool {
+    let ReservationLifecycle::Released { disposition } = claim.lifecycle() else {
+        return false;
+    };
+    let work = match disposition {
+        ReleaseDisposition::RewrittenIntegration(commit) => Some(commit.as_ref()),
+        ReleaseDisposition::UnchangedScopes(evidence) => Some(evidence.target_commit()),
+        ReleaseDisposition::KeptOnBranch(KeptWorkRelease {
+            work: KeptWork::Known(tip),
+            ..
+        }) => Some(tip),
+        ReleaseDisposition::Integrated
+        | ReleaseDisposition::KeptOnBranch(_)
+        | ReleaseDisposition::Abandoned(_)
+        | ReleaseDisposition::RetiredOrphan(_) => match claim.protected_checkpoint() {
+            RetainedProtectedTip::Retained(tip) => Some(tip.as_ref()),
+            RetainedProtectedTip::NotCheckpointed => claim
+                .merge_extent()
+                .last_observed_key()
+                .map(|key| &key.head),
+        },
+    };
+    work.is_some_and(|commit| {
+        matches!(
+            git::reachability(repository_root, commit, target),
+            Ok(Reachability::Ancestor)
+        )
+    })
 }
 
 struct CheckoutCheckpointBoundaries<'claim> {
@@ -281,7 +317,7 @@ struct CheckoutCheckpointBoundaries<'claim> {
     /// The open claims outside the group with the same start.
     shared_start:  Vec<&'claim Reservation>,
     recorded_work: Vec<(&'claim Reservation, RecordedWorkAtTarget<'claim>)>,
-    outside_work:  OutsideClaimWork,
+    outside_work:  OutsideClaimWork<'claim>,
 }
 
 fn checkout_checkpoint_boundaries<'claim>(
@@ -297,7 +333,7 @@ fn checkout_checkpoint_boundaries<'claim>(
     let mut later = Vec::new();
     let mut shared_start = Vec::new();
     let mut recorded_work = Vec::new();
-    let mut outside_work = OutsideClaimWork::Excluded;
+    let mut outside_work = OutsideClaimWork::Ended(Vec::new());
     for claim in
         other_checkout_claims(reservations, reservation).filter(|claim| !group.contains(claim))
     {
@@ -307,13 +343,12 @@ fn checkout_checkpoint_boundaries<'claim>(
             && claim.claimed_at() <= reservation.claimed_at();
         recorded_work.push((claim, work));
         if landed_earlier {
-            if !matches!(claim.lifecycle(), ReservationLifecycle::Released { .. }) {
-                outside_work = OutsideClaimWork::Possible;
-            }
+            // Only an outstanding claim has a landed checkpoint here.
+            outside_work = OutsideClaimWork::Open;
             earlier.push(EarlierCheckoutWork::LandedCheckpoint);
         } else if matches!(claim.lifecycle(), ReservationLifecycle::Released { .. }) {
-            if ended_with_unlanded_work(claim, reservation) {
-                outside_work = OutsideClaimWork::Possible;
+            if claim.last_activity_at > *reservation.claimed_at() {
+                outside_work.add_ended(claim);
             }
             if claim.claimed_at() <= reservation.claimed_at()
                 && matches!(
@@ -329,7 +364,7 @@ fn checkout_checkpoint_boundaries<'claim>(
                 continue;
             }
             // A claim at the head can hold work that its unit committed before the claim.
-            outside_work = OutsideClaimWork::Possible;
+            outside_work = OutsideClaimWork::Open;
             let boundary = observed_claim_head(claim);
             if boundary == head {
                 continue;
@@ -404,9 +439,9 @@ fn prove_checkpoint_tip(
             history,
             group,
             CheckoutClaims {
-                earlier: &earlier,
-                later: &later,
-                outside_work,
+                earlier:      &earlier,
+                later:        &later,
+                outside_work: &outside_work,
             },
             range,
         )
@@ -508,7 +543,7 @@ fn select_checkout_range(
 struct CheckoutClaims<'claims> {
     earlier:      &'claims [EarlierCheckoutWork<'claims>],
     later:        &'claims [&'claims Reservation],
-    outside_work: OutsideClaimWork,
+    outside_work: &'claims OutsideClaimWork<'claims>,
 }
 
 /// Prove the scopes of `range` and of each later claim.
@@ -536,10 +571,11 @@ fn prove_checkout_scopes(
             .iter()
             .any(|work| matches!(work, EarlierCheckoutWork::LandedCheckpoint));
     let proof = match (require_owned_scope, outside_work) {
-        (true, OutsideClaimWork::Excluded) => CheckpointScopeProof::AcceptOwnLine {
+        (true, OutsideClaimWork::Ended(ended)) => CheckpointScopeProof::AcceptOwnLine {
             target: history.target,
+            ended,
         },
-        (true, OutsideClaimWork::Possible) => CheckpointScopeProof::RequireOwnership,
+        (true, OutsideClaimWork::Open) => CheckpointScopeProof::RequireOwnership,
         (false, _) => CheckpointScopeProof::ExcludeEarlierWork,
     };
     let unreserved_paths =

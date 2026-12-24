@@ -6510,14 +6510,18 @@ mod merge_extent {
     #[test]
     fn first_release_refuses_a_file_of_a_reservation_of_another_unit_that_just_ended() {
         std::thread::scope(|scope| {
-            for ending in ["--abandon", "--keep-work"] {
+            for (command, ending) in [
+                ("release", "--abandon"),
+                ("release", "--keep-work"),
+                ("resolve", "--retire-orphan"),
+            ] {
                 scope.spawn(move || {
                     let (repo, id, _) = checkpoint_fixture(DIRECTOR_PLAN_AND_PHASE_CHECKPOINT);
                     let holder = repo.recorded_lane(CHECKPOINT_LANE);
                     let ended = session_claim(&holder, "file:other.rs", "second-unit");
                     commit(&holder, "other.rs", "work of the second unit\n");
                     let commit = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
-                    let end = ["release", &ended, ending, "--why", "ended", "--json"];
+                    let end = [command, &ended, ending, "--why", "ended", "--json"];
                     succeed(&berth(&holder, &end, FIRST_RUN));
 
                     let release = berth(&holder, &["release", &id, "--json"], FIRST_RUN);
@@ -6536,6 +6540,122 @@ mod merge_extent {
                 });
             }
         });
+    }
+
+    /// The graph does not show who made a commit. Thus a fast-forward or a reset to another branch
+    /// makes the commits of that branch commits of the unit.
+    #[test]
+    fn first_release_names_a_file_of_a_branch_that_the_unit_moved_to() {
+        std::thread::scope(|scope| {
+            for update in [
+                ["merge", "--ff-only", "other-branch"],
+                ["reset", "--hard", "other-branch"],
+            ] {
+                scope.spawn(move || {
+                    let (repo, id, _) = checkpoint_fixture(DIRECTOR_PLAN_AND_PHASE_CHECKPOINT);
+                    let holder = repo.recorded_lane(CHECKPOINT_LANE);
+                    repo.git(&holder, &["switch", "--quiet", "--create", "other-branch"]);
+                    commit(&holder, "other.rs", "work of another branch\n");
+                    repo.git(&holder, &["switch", "--quiet", CHECKPOINT_LANE]);
+                    repo.git(&holder, &update);
+                    assert_first_release_names_unreserved_files(&holder, &id, "other.rs");
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn first_release_names_a_dormant_reservation_that_holds_a_file() {
+        let repo = IntegrationRepository::from_recorded_template(crate::INITIAL_INTEGRATION_PAIR);
+        repo.git(repo.root(), &["config", "core.hooksPath", "/dev/null"]);
+        let holder = repo.main_lane(CHECKPOINT_LANE);
+        let dormant = session_claim(&holder, "file:dormant.rs", "second-unit");
+        let id = session_claim(&holder, "file:phase.rs", "unit.phase-1");
+        session_claim(&holder, "file:plan.rs", "unit.phase-2");
+        // The session of the dormant reservation now selects the phase.
+        let widen = ["file:added.rs", "--reservation", &id];
+        succeed(&session_claim_output(&holder, &widen, "second-unit"));
+        commit(&holder, "phase.rs", "phase work\n");
+        commit(
+            &holder,
+            "dormant.rs",
+            "work on the file of the dormant reservation\n",
+        );
+
+        assert_first_release_names_unreserved_files(
+            &holder,
+            &id,
+            &format!("dormant.rs (held by reservation {dormant} in worktree "),
+        );
+        assert_eq!(
+            snapshot(&repo.board(), &dormant)["lifecycle"]["stage"],
+            "active"
+        );
+    }
+
+    #[test]
+    fn first_release_accepts_a_file_after_the_work_of_an_ended_reservation_landed() {
+        std::thread::scope(|scope| {
+            for (command, ending) in [
+                ("release", "--abandon"),
+                ("release", "--keep-work"),
+                ("resolve", "--retire-orphan"),
+            ] {
+                scope.spawn(move || {
+                    let (repo, id, _) = checkpoint_fixture(DIRECTOR_PLAN_AND_PHASE_CHECKPOINT);
+                    let holder = repo.recorded_lane(CHECKPOINT_LANE);
+                    let ended = session_claim(&holder, "file:other.rs", "second-unit");
+                    commit(&holder, "other.rs", "work of the second unit\n");
+                    repo.git(
+                        repo.root(),
+                        &["merge", "--quiet", "--ff-only", CHECKPOINT_LANE],
+                    );
+                    let _ = repo.board();
+                    let end = [command, &ended, ending, "--why", "ended", "--json"];
+                    succeed(&berth(&holder, &end, FIRST_RUN));
+                    commit(&holder, "late.rs", "work without a reservation\n");
+                    assert_first_release_names_unreserved_files(&holder, &id, "late.rs");
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn first_release_refuses_a_file_of_work_that_landed_on_another_target() {
+        let (repo, id, _) = checkpoint_fixture(DIRECTOR_PLAN_AND_PHASE_CHECKPOINT);
+        let holder = repo.recorded_lane(CHECKPOINT_LANE);
+        let ended = session_claim(&holder, "file:other.rs", "second-unit");
+        let landing = repo.main_lane("landing");
+        let retarget = ["retarget", &ended, "--target", "landing", "--json"];
+        succeed(&berth(&holder, &retarget, FIRST_RUN));
+        commit(&holder, "other.rs", "work of the second unit\n");
+        assert_reservation_open(&berth(&holder, &["release", &ended, "--json"], FIRST_RUN));
+        let work = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
+        repo.git(&landing, &["merge", "--quiet", "--ff-only", &work]);
+        let landed = berth(&holder, &["release", &ended, "--json"], FIRST_RUN);
+        succeed(&landed);
+        assert_eq!(
+            json(&landed)["status"],
+            "integrated",
+            "{}",
+            json(&landed)["message"]
+        );
+
+        let expected = ambiguous_release_message(&id, &[("other.rs", &work, None)]);
+        assert_ambiguous_first_release(&repo, &id, &expected);
+        repo.git(repo.root(), &["merge", "--quiet", "--ff-only", &work]);
+        commit(&holder, "late.rs", "work without a reservation\n");
+        assert_first_release_names_unreserved_files(&holder, &id, "late.rs");
+    }
+
+    #[track_caller]
+    fn assert_first_release_names_unreserved_files(holder: &Path, id: &str, files: &str) {
+        let release = berth(holder, &["release", id, "--json"], FIRST_RUN);
+        let response = json(&release);
+        assert_eq!(release.status.code(), Some(8), "{response}");
+        let message = response["message"].as_str().expect("release message");
+        let named = format!("no reservation of this unit holds: {files}");
+        assert!(message.contains(&named), "{message}");
     }
 
     fn assert_first_release_refuses_a_merge_of_an_unlanded_branch() {
@@ -7592,7 +7712,13 @@ mod merge_extent {
     }
 
     fn session_claim_with(root: &Path, arguments: &[&str], session: &str) -> String {
-        let claimed = berth_command(BERTH)
+        let claimed = session_claim_output(root, arguments, session);
+        succeed(&claimed);
+        claim_id(&claimed)
+    }
+
+    fn session_claim_output(root: &Path, arguments: &[&str], session: &str) -> Output {
+        berth_command(BERTH)
             .arg("claim")
             .args(arguments)
             .args(["--run", FIRST_RUN, "--json"])
@@ -7601,9 +7727,7 @@ mod merge_extent {
             .env_remove("CARGO_BERTH_RUN")
             .env_remove("CARGO_BERTH_BYPASS")
             .output()
-            .expect("session claim should run");
-        succeed(&claimed);
-        claim_id(&claimed)
+            .expect("session claim should run")
     }
 
     fn recorded_checkpoint_tip(root: &Path, id: &str) -> Value {

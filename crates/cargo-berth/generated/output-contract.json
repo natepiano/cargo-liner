@@ -5707,7 +5707,7 @@
           "description": "The drift result for one selected reservation.",
           "oneOf": [
             {
-              "description": "No path requires a consequence because every changed path is already\ncovered by a reservation with this reservation's run and worktree identity.",
+              "description": "The check found no new consequence for this reservation. A path that an earlier commit\nchanged can still have no reservation. The message names such a path.",
               "properties": {
                 "reservation_id": {
                   "$ref": "#/$defs/uuid_v7_identifier",
@@ -14560,7 +14560,7 @@
           "description": "The drift result for one selected reservation.",
           "oneOf": [
             {
-              "description": "No path requires a consequence because every changed path is already\ncovered by a reservation with this reservation's run and worktree identity.",
+              "description": "The check found no new consequence for this reservation. A path that an earlier commit\nchanged can still have no reservation. The message names such a path.",
               "properties": {
                 "reservation_id": {
                   "$ref": "#/$defs/uuid_v7_identifier",
