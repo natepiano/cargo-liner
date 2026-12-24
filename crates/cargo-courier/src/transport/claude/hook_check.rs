@@ -39,7 +39,6 @@ use super::peer::Program;
 use super::request::Decision;
 use super::request::SendFolder;
 use super::request::ToolCallFacts;
-use super::stream;
 use crate::bounded::json_shape;
 use crate::bounded::json_shape::JsonError;
 use crate::bounded::json_shape::ShapeLimits;
@@ -59,6 +58,7 @@ use crate::process::ProcessError;
 use crate::routing;
 use crate::routing::Duty;
 use crate::routing::RoutingError;
+use crate::stream;
 
 pub(crate) fn run(mut arguments: Arguments, settings: &Settings) -> ExitCode {
     let other_check = match OtherCheck::read(&mut arguments) {

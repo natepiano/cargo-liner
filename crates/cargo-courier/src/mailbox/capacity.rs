@@ -73,7 +73,7 @@ pub(super) enum RebuildNext {
 
 /// Why the files were not counted.
 #[derive(Debug, thiserror::Error)]
-pub(super) enum CapacityError {
+pub(crate) enum CapacityError {
     #[error("the files of the mailbox cannot be listed")]
     List(#[from] Error),
     #[error(transparent)]

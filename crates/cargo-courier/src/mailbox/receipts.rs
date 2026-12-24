@@ -72,7 +72,7 @@ pub(super) enum Room {
 
 /// Why a page was not read or not changed.
 #[derive(Debug, thiserror::Error)]
-pub(super) enum ReceiptError {
+pub(crate) enum ReceiptError {
     #[error("the receipt page `{0}` cannot be read")]
     Read(PathBuf, #[source] RecordError),
     #[error("the receipt page `{0}` has no room for its new entries")]

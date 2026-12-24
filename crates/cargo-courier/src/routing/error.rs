@@ -1,5 +1,6 @@
 //! Why the routing index gives no recipient or duty holder.
 
+use super::command::IndexError;
 use super::lookup::Duty;
 use crate::bounded::ReadError;
 use crate::constants::HomeError;
@@ -18,6 +19,8 @@ pub(crate) enum RoutingError {
     Record(ReadError),
     #[error("the staff index: {0}")]
     Index(ReadError),
+    #[error("the staff index cannot be built")]
+    Build(#[from] IndexError),
     #[error("the staff record has no index; run `cargo-courier staff-index build`")]
     NoIndex,
     #[error("no staff member has the address `{0}`")]
@@ -65,11 +68,14 @@ pub(crate) enum RoutingError {
 
 impl RoutingError {
     /// A record that cannot be read says nothing about the address, so it is no refusal.
-    pub(super) const fn outcome(&self) -> Outcome {
+    pub(crate) const fn outcome(&self) -> Outcome {
         match self {
-            Self::Home(_) | Self::Record(_) | Self::Index(_) | Self::NoIndex | Self::StaleIndex => {
-                Outcome::Failed
-            },
+            Self::Home(_)
+            | Self::Record(_)
+            | Self::Index(_)
+            | Self::Build(_)
+            | Self::NoIndex
+            | Self::StaleIndex => Outcome::Failed,
             _ => Outcome::Refused,
         }
     }

@@ -11,3 +11,5 @@
 - Count the bytes of the settings files in the read limit of a delivery.
 - Add `listen`, which gives each request of a sender to the Claude Courier.
 - Add `hook-check`, which approves the one tool call that carries a request.
+- Add `receive`, which stores a message from another machine or reads its result.
+- Add `status`, which prints the result of a message by its ID.

@@ -65,6 +65,11 @@ impl ReadAllowance {
         self.remaining = self.remaining.saturating_add(unused).min(self.limit);
     }
 
+    /// Debits `bytes` that another process read for this attempt.
+    pub(crate) const fn debit(&mut self, bytes: u64) {
+        self.remaining = self.remaining.saturating_sub(bytes);
+    }
+
     pub(crate) const fn remaining(&self) -> u64 { self.remaining }
 
     pub(crate) const fn used(&self) -> u64 { self.limit - self.remaining }
@@ -189,6 +194,11 @@ pub(crate) mod tests {
 
         reads.settle(reservation, 30);
         assert_eq!((reads.remaining(), reads.used()), (70, 30));
+
+        reads.debit(20);
+        assert_eq!(reads.used(), 50);
+        reads.debit(u64::MAX);
+        assert_eq!((reads.remaining(), reads.used()), (0, 100));
     }
 
     #[test]

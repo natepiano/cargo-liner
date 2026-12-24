@@ -33,7 +33,7 @@ pub(super) enum RepeatDecision {
 
 /// Why a message was not counted.
 #[derive(Debug, thiserror::Error)]
-pub(super) enum RepeatError {
+pub(crate) enum RepeatError {
     #[error("the repeat record cannot be read")]
     Record(#[from] RecordError),
     #[error("the repeat record has no JSON form")]

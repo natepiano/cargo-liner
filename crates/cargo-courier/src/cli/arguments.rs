@@ -32,6 +32,12 @@ pub(crate) enum Flag {
 pub(crate) enum ArgumentError {
     #[error("unknown option `{0}`")]
     UnknownOption(String),
+    #[error("`{0}` is required")]
+    Required(&'static str),
+    #[error("`{0}` is empty")]
+    Empty(&'static str),
+    #[error("`{0}` and `{1}` exclude each other")]
+    Exclusive(&'static str, &'static str),
     #[error("`{0}` needs a value")]
     MissingValue(&'static str),
     #[error("`{0}` takes no value")]
@@ -147,6 +153,19 @@ impl ReadArguments {
             .map_or(Ok(first), |_| Err(ArgumentError::Repeated(name)))
     }
 
+    /// The value of an option that needs some text.
+    pub(crate) fn filled(&self, name: &'static str) -> Result<Option<&str>, ArgumentError> {
+        match self.value(name)? {
+            Some(value) if value.trim().is_empty() => Err(ArgumentError::Empty(name)),
+            value => Ok(value),
+        }
+    }
+
+    /// The text of an option that must be present.
+    pub(crate) fn required(&self, name: &'static str) -> Result<&str, ArgumentError> {
+        self.filled(name)?.ok_or(ArgumentError::Required(name))
+    }
+
     /// Each value of an option, in the order of the words.
     pub(crate) fn values(&self, name: &'static str) -> impl Iterator<Item = &str> {
         self.values
@@ -164,6 +183,13 @@ impl ReadArguments {
     }
 
     pub(crate) fn words(&self) -> &[String] { &self.words }
+
+    /// Refuses the first word of a command that takes options only.
+    pub(crate) fn no_words(&self) -> Result<(), ArgumentError> {
+        self.words.first().map_or(Ok(()), |word| {
+            Err(ArgumentError::UnexpectedWord(word.clone()))
+        })
+    }
 }
 
 #[cfg(test)]

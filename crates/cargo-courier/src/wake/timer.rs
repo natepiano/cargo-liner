@@ -91,8 +91,7 @@ pub(crate) enum TimerError {
 
 impl Timers {
     /// Finds the programs one time, at the start of a command.
-    #[expect(dead_code, reason = "first user: the `send` command")]
-    fn from_path() -> Result<Self, TimerError> {
+    pub(crate) fn from_path() -> Result<Self, TimerError> {
         Self::in_folders(&env::var_os(PATH_VARIABLE).unwrap_or_default())
     }
 

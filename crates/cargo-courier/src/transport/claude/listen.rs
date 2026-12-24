@@ -37,8 +37,6 @@ use super::endpoint::Wake;
 use super::peer::PeerError;
 use super::peer::Program;
 use super::request::SendFolder;
-use super::stream;
-use super::stream::TimedStream;
 use crate::bounded;
 use crate::bounded::ReadError;
 use crate::bounded::json_shape;
@@ -58,6 +56,8 @@ use crate::identity::NativeId;
 use crate::process as system_process;
 use crate::process::Pid;
 use crate::process::ProcessError;
+use crate::stream;
+use crate::stream::TimedStream;
 
 /// Runs until the process at the other end of the standard input ends.
 pub(crate) fn run(arguments: Arguments, _: &Settings) -> ExitCode {
@@ -81,8 +81,6 @@ struct ListenOptions {
 enum OptionError {
     #[error(transparent)]
     Argument(#[from] ArgumentError),
-    #[error("`{0}` is required")]
-    Missing(&'static str),
     #[error(transparent)]
     Session(#[from] IdentityError),
     #[error("`{0}` is not a delivery generation")]
@@ -92,13 +90,10 @@ enum OptionError {
 impl ListenOptions {
     fn read(arguments: &Arguments) -> Result<Self, OptionError> {
         let read = arguments.read(&LISTEN_OPTIONS)?;
-        if let Some(word) = read.words().first() {
-            return Err(ArgumentError::UnexpectedWord(word.clone()).into());
-        }
-        let required = |name| read.value(name)?.ok_or(OptionError::Missing(name));
-        let generation = required(GENERATION_OPTION)?;
+        read.no_words()?;
+        let generation = read.required(GENERATION_OPTION)?;
         Ok(Self {
-            session:    NativeId::new(Family::Claude, required(SESSION_OPTION)?)?,
+            session:    NativeId::new(Family::Claude, read.required(SESSION_OPTION)?)?,
             generation: generation
                 .parse()
                 .map_err(|_| OptionError::Generation(generation.to_owned()))?,

@@ -104,7 +104,7 @@ pub(super) enum StoredClaim {
 
 /// Why a claim was not read or not changed.
 #[derive(Debug, thiserror::Error)]
-pub(super) enum ClaimError {
+pub(crate) enum ClaimError {
     #[error("claim {0} cannot be read")]
     Record(DeliveryId, #[source] RecordError),
     #[error("the file has claim {found}, not claim {expected}")]

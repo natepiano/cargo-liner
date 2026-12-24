@@ -31,7 +31,7 @@ pub(super) struct TemporaryMessage {
 
 /// Why a message file was not written or not read.
 #[derive(Debug, thiserror::Error)]
-pub(super) enum PendingError {
+pub(crate) enum PendingError {
     #[error("message {0} has no JSON form")]
     Form(MessageId, #[source] Error),
     #[error("the file of message {0} is larger than its limit")]

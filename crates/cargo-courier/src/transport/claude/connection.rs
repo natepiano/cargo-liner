@@ -10,13 +10,13 @@ use super::constants::REPLY_BYTES;
 use super::constants::WRITE_BYTES;
 use super::frame::Frame;
 use super::session_record::LiveSession;
-use super::stream;
-use super::stream::TimedStream;
 use crate::bounded;
 use crate::bounded::ReadError;
 use crate::budget::Budget;
 use crate::process;
 use crate::process::ProcessError;
+use crate::stream;
+use crate::stream::TimedStream;
 
 /// A connection whose other end is the process of a `LiveSession`.
 #[derive(Debug)]
