@@ -1,13 +1,14 @@
 //! Files that a drift check added to a reservation and that hold no work any more.
 
-use std::path::Path;
-
 use super::classification::DriftTransactionDecision;
 use super::observation::FingerprintObservation;
 use crate::git;
 use crate::git::GitError;
+use crate::git::HeadAttachment;
+use crate::git::RepositorySnapshot;
 use crate::ids::ReservationId;
 use crate::ids::WorktreeId;
+use crate::ledger::ClaimHeadSnapshot;
 use crate::ledger::JournalOperation;
 use crate::ledger::ProtectedPhaseStartHead;
 use crate::ledger::ReservationScope;
@@ -31,7 +32,7 @@ impl UnchangedDriftFiles {
     ///
     /// Only the worktree of the holder can prove that. A file stays when Git gives no answer.
     pub(super) fn find(
-        repository_root: &Path,
+        repository: &RepositorySnapshot,
         reservations: &RetainedReservationSet,
         reporting: &[ReservationId],
         worktree: WorktreeId,
@@ -44,7 +45,7 @@ impl UnchangedDriftFiles {
                 .filter(|reservation| reservation.actor().worktree == worktree)
                 .filter_map(|reservation| {
                     let files =
-                        files_without_work(repository_root, reservations, reservation, observation)
+                        files_without_work(repository, reservations, reservation, observation)
                             .unwrap_or_default();
                     (!files.is_empty()).then(|| UnchangedReservationFiles {
                         reservation_id: reservation.id(),
@@ -97,8 +98,12 @@ impl UnchangedDriftFiles {
     }
 }
 
+/// Find the drift-added files of `reservation` without a change and without a commit.
+///
+/// The files of another branch do not show the work of the reservation. So no file is in the
+/// result when `HEAD` is detached, or when it is on another branch than the one of the claim.
 fn files_without_work(
-    repository_root: &Path,
+    repository: &RepositorySnapshot,
     reservations: &RetainedReservationSet,
     reservation: &Reservation,
     observation: &FingerprintObservation,
@@ -112,6 +117,17 @@ fn files_without_work(
     if unchanged.is_empty() {
         return Ok(Vec::new());
     }
+    let ClaimHeadSnapshot::Branch {
+        full_ref: branch, ..
+    } = reservation.head_snapshot()
+    else {
+        return Ok(Vec::new());
+    };
+    if !matches!(repository.head_attachment()?, HeadAttachment::Branch { full_ref } if full_ref == branch)
+    {
+        return Ok(Vec::new());
+    }
+    let repository_root = repository.repository_root();
     let candidates = reservations.without_answered_files(
         reservation.actor().worktree,
         removable
@@ -131,6 +147,7 @@ fn files_without_work(
         unchanged = git::files_without_commits_since(
             repository_root,
             reservation.phase_start_head().as_ref(),
+            branch,
             unchanged,
         )?;
     }

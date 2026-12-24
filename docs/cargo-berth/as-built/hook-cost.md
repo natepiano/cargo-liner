@@ -41,7 +41,7 @@ Otherwise, it starts `git merge-tree` or uses an existing merge process for that
 ### Files that leave a reservation
 
 `UnchangedDriftFiles::find` in `drift/narrowing.rs` adds no Git call when no drift-added file lost its changes.
-For each reservation with such files, it reads the index one time and starts one `git log` for all the files.
+For each reservation with such files, it reads the branch of `HEAD` and the index one time and starts one `git log` for all the files.
 A file that a commit changed and a later commit changed back stays in the reservation, so each full comparison starts this `git log` again.
 `a_full_check_removes_every_restored_file_with_one_record_and_one_log` in `tests/drift.rs` counts the calls.
 

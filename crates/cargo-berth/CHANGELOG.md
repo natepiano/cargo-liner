@@ -48,7 +48,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- A drift check removes a file from an active reservation when an earlier drift check added it and the file holds no work: no change in the folder, nothing staged, and no commit since the start of the work touches it. A declared file, a file with an order, delay or override answer, and the last file always stay. The journal gets one `narrow` record with the list of files for each reservation, and the drift answer has the effect `narrowed`. The Bash hook stays quiet about it. An older program cannot read a journal with such a record, so every machine that shares the repository must run this version (List 6100).
+- A drift check removes a file from an active reservation when an earlier drift check added it and the file holds no work: no change in the folder, nothing staged, and no commit since the start of the work touches it. The removal needs `HEAD` on the branch that the claim recorded. A file that a claim or `cargo-berth check --path` names, a file with an order, delay or override answer, and the last file always stay. The journal gets one `narrow` record with the list of files for each reservation, and the drift answer has the effect `narrowed`. The Bash hook stays quiet about it. A program from before the record `narrow` cannot read a journal that contains it. So each program that uses the repository must know the record (List 6100).
 
 - An ordering refusal that cannot verify the predecessor no longer tells the reader to restore missing Git objects when no object is known to be missing. It gives the `release` command that reads the cause and its repair (List 3093).
 

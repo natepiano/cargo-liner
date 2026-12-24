@@ -860,7 +860,7 @@ fn execute_inner(
     let reporting = initial_subjects.reporting.as_slice();
     let unchanged_drift_files = find_unchanged_drift_files(
         request,
-        worktree_context,
+        repository,
         &initial_reservations,
         reporting,
         acting_identity,
@@ -960,7 +960,7 @@ fn execute_inner(
 /// asks the same question again.
 fn find_unchanged_drift_files(
     request: DriftRequest,
-    worktree_context: &WorktreeContext,
+    repository: &crate::git::RepositorySnapshot,
     reservations: &RetainedReservationSet,
     reporting: &[ReservationId],
     acting_identity: DriftActingIdentity,
@@ -972,14 +972,18 @@ fn find_unchanged_drift_files(
         .is_ok()
         && matches!(
             DriftRunValidation::resolve(identity_validation.resolved_edit_authorization())
-                .authorize_scope_acquisition(reservations, worktree_context, identity_validation),
+                .authorize_scope_acquisition(
+                    reservations,
+                    repository.context(),
+                    identity_validation
+                ),
             Ok(DriftScopeAcquisition::Permitted)
         );
     if !permitted {
         return UnchangedDriftFiles::default();
     }
     UnchangedDriftFiles::find(
-        worktree_context.repository_root(),
+        repository,
         reservations,
         reporting,
         acting_identity.worktree(),

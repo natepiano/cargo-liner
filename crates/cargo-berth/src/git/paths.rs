@@ -25,7 +25,6 @@ use super::constants::GIT_EXCLUDE_REVISION_PREFIX;
 use super::constants::GIT_FIRST_PARENT_ARG;
 use super::constants::GIT_FIRST_PARENT_MERGE_DIFF_ARG;
 use super::constants::GIT_FULL_HISTORY_ARG;
-use super::constants::GIT_HEAD_REVISION;
 use super::constants::GIT_LITERAL_TOP_PATHSPEC_PREFIX;
 use super::constants::GIT_LOG_COMMAND;
 use super::constants::GIT_MAX_COUNT_ARG_PREFIX;
@@ -60,6 +59,7 @@ use super::reachability::MergeTreeStatus;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationId;
 use crate::ids::ReservationScopePath;
+use crate::ledger::FullRefName;
 
 /// Check every changed path in the candidate range, including changes a later commit reverts.
 pub(crate) fn commit_range_touches_only(
@@ -1238,13 +1238,14 @@ pub(crate) fn incursion_path_log(
     command::query(repository_root, arguments)
 }
 
-/// Return the `files` that no commit between `start` and `HEAD` touches, with one Git call.
+/// Return the `files` that no commit between `start` and `branch` touches, with one Git call.
 ///
-/// The range also holds the commits of `start` that `HEAD` does not contain. A file stays out of
+/// The range also holds the commits of `start` that `branch` does not contain. A file stays out of
 /// the result when a commit changed it and a later commit gave it back its first content.
 pub(crate) fn files_without_commits_since(
     repository_root: &Path,
     start: &GitObjectId,
+    branch: &FullRefName,
     mut files: Vec<ReservationScopePath>,
 ) -> Result<Vec<ReservationScopePath>, GitError> {
     let mut arguments = [
@@ -1260,7 +1261,7 @@ pub(crate) fn files_without_commits_since(
     ]
     .map(str::to_owned)
     .to_vec();
-    arguments.push(format!("{start}...{GIT_HEAD_REVISION}"));
+    arguments.push(format!("{start}...{branch}"));
     arguments.push(GIT_PATHSPEC_SEPARATOR.to_owned());
     arguments.extend(
         files

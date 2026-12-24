@@ -911,15 +911,18 @@ Drift selects only `Active` reservations. An `Outstanding` reservation is past t
 
 **A drift-added file without work leaves the reservation.** Each drift check removes a file from an active reservation when all of these are true:
 
-- A drift check added the file. `Reservation::drift_added` holds these files. A file of a `Claim` is never in it, also when a first touch made the claim.
+- A drift check or the edit hook added the file. `Reservation::drift_added` holds these files. So a file that the edit hook added and that nobody changed leaves at the next full comparison. A file of a `Claim` is never in it, also when a first touch made the claim.
 - The check runs in the worktree of the holder, and its run can widen the reservation.
-- The file is the same as at the start of the work: no change in the folder, nothing staged, and no commit between the phase start and `HEAD` touches it. A file that one commit changed and a later commit changed back stays.
+- `HEAD` is on the branch that the claim recorded. The files of another branch do not show the work of the reservation. So the file stays with a detached `HEAD` and with a claim that recorded no branch.
+- The file is the same as at the start of the work: no change in the folder, nothing staged, and no commit between the phase start and that branch touches it. A file that one commit changed and a later commit changed back stays.
 - No order, delay or override answer names the file, on either side. `ReservationFacts::without_answered_files` reads the answers of each unreleased reservation and the `answer` records. The file stays in every reservation of both worktrees, also when a drift check added it after the answer. When the answering reservation is released, its answer no longer applies.
-- The unit did not declare the file. A `claim --reservation` that names a drift-added file writes a `Widen` record, and replay removes the file from `drift_added`. A `sequence` record does the same for its files.
+- The unit did not declare the file. A `claim --reservation` or a `check --path` that names a drift-added file writes an explicit `Widen` record, and replay removes the file from `drift_added`. The claim answers `widened`, although the reservation held the file before. A `sequence` record does the same for its files.
 
 One scope always stays, because the scopes of a claim are never in `drift_added`.
 
-A cheap comparison examines only the files that changed since the last comparison. A full comparison examines each drift-added file. `drift/narrowing.rs` finds the files before the ledger lock and checks the reservation again under the lock. One `Narrow` record names all the files of one reservation. The effect is `DriftEffect::Narrowed`. The `PostToolUse` hook does not state it, because the session has nothing to do.
+A cheap comparison examines only the files that changed since the last comparison. A full comparison examines each drift-added file. `drift/narrowing.rs` finds the files before the ledger lock and checks the reservation again under the lock. One check covers each active reservation of the worktree. One `Narrow` record names all the files of one reservation. The effect is `DriftEffect::Narrowed`. The `PostToolUse` hook does not state it, because the session has nothing to do.
+
+The next edit adds a removed file again. The `PostToolUse` hook adds it when the file changes between clean and dirty. With two or more active reservations of the run in the worktree, that hook gets `Ambiguous` and adds nothing. A claim that names the reservation then adds the file.
 
 The file stays when a read gives no answer: Git fails, the history is not readable, or a status cannot show a change of the file. A status shows no change of an ignored file or of a file with `assume-unchanged` or `skip-worktree`. A repository in which only Git can read the status, for example one with a submodule, keeps all its files.
 
