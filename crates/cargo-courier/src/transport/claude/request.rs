@@ -302,6 +302,7 @@ fn remove(folder: &SendFolder) { let _ = fs::remove_dir_all(&folder.0); }
     reason = "tests should panic on unexpected values"
 )]
 mod tests {
+    use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::process as unix_process;
     use std::path::Path;
@@ -340,6 +341,7 @@ mod tests {
     use crate::process;
     use crate::process::Pid;
     use crate::transport::Submission;
+    use crate::transport::claude::constants::CONTENT_LENGTH;
     use crate::transport::claude::constants::MESSAGE_BYTES;
     use crate::transport::claude::route_tests;
 
@@ -505,8 +507,17 @@ mod tests {
     fn a_large_call_gets_no_answer() {
         let fixture = Fixture::called_by_hook_check();
         let mut request = fixture.open();
-        let large = vec![b' '; MESSAGE_BYTES];
-        assert!(answers(&mut request, &[(POST_VERIFY, &large)])[0].is_err());
+        let head = format!(
+            "{POST_VERIFY}\r\n{CONTENT_LENGTH}: {}\r\n\r\n",
+            MESSAGE_BYTES + 1
+        );
+        let mut caller = stream::connect(&request.socket()).unwrap();
+        caller.write_all(head.as_bytes()).unwrap();
+        let call = stream::accept(&request.calls).unwrap().unwrap();
+        let mut budget = tests::ample();
+        assert!(request.answer(&call, &mut budget).is_err());
+        drop(call);
+        assert!(HttpMessage::read(&caller, &mut budget).is_err());
         assert!(!request.is_approved());
     }
 
