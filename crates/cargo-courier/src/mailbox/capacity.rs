@@ -73,7 +73,7 @@ pub(super) enum RebuildNext {
 
 /// Why the files were not counted.
 #[derive(Debug, thiserror::Error)]
-pub(super) enum CapacityError {
+pub(crate) enum CapacityError {
     #[error("the files of the mailbox cannot be listed")]
     List(#[from] Error),
     #[error(transparent)]
@@ -87,7 +87,6 @@ pub(super) enum CapacityError {
 /// The first group also has the reservations. A pending file that the index does not have adds only
 /// its disk blocks, because its reservation has its place. The caller holds the lock for all
 /// groups, so no other writer changes the files between two of them.
-#[cfg_attr(not(test), expect(dead_code, reason = "first user: the recovery"))]
 pub(super) fn rebuild(
     lock: &MailboxLock,
     schedule: &Schedule,

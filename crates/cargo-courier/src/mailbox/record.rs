@@ -29,7 +29,7 @@ pub(crate) enum RecordError {
 }
 
 /// The limits of a file that holds a list of at most `entries` entries.
-pub(super) const fn list_limits(
+pub(crate) const fn list_limits(
     entries: usize,
     entry_bytes: usize,
     entry_values: usize,
@@ -45,7 +45,7 @@ pub(super) const fn list_limits(
     }
 }
 
-pub(super) fn read<T: DeserializeOwned>(
+pub(crate) fn read<T: DeserializeOwned>(
     path: &Path,
     limits: ShapeLimits,
     budget: &mut Budget,

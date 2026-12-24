@@ -1,7 +1,7 @@
 //! The record of one stored message and the facts that decide its delivery.
 
 mod constants;
-mod notice;
+pub(crate) mod notice;
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,

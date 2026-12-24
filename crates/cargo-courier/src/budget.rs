@@ -130,8 +130,8 @@ pub(crate) enum DeadlineError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RemainingBudget {
-    read_bytes:   u64,
-    milliseconds: u64,
+    pub(crate) read_bytes: u64,
+    milliseconds:          u64,
 }
 
 impl RemainingBudget {

@@ -1,0 +1,245 @@
+//! The repair of what a stopped process left in a mailbox.
+
+use super::Mailbox;
+use super::MailboxError;
+use super::capacity;
+use super::capacity::RebuildNext;
+use super::claim;
+use super::claim::StoredClaim;
+use super::constants::RECOUNT_FILES;
+use super::index::EntryState;
+use super::lock::MailboxLock;
+use super::pending;
+use super::schedule;
+use super::schedule::NoticeCondition;
+use super::schedule::Schedule;
+use super::schedule::Usage;
+use super::settlement::Books;
+use super::settlement::Terms;
+use crate::budget::Budget;
+use crate::identity::DeliveryId;
+use crate::identity::Priority;
+use crate::process::Liveness;
+
+/// Whether a repair can still be open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RecoveryStep {
+    Clean,
+    /// The call reached its limit. The next call continues.
+    More,
+}
+
+/// Whether the process of a claim stopped inside a change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClaimChange {
+    Finished,
+    Stopped,
+}
+
+/// The repairs of one call.
+struct Repairs {
+    done:  usize,
+    limit: usize,
+}
+
+impl Repairs {
+    /// Counts one more repair, or gives `RecoveryStep::More` at the limit.
+    const fn next(&mut self) -> RecoveryStep {
+        if self.done == self.limit {
+            return RecoveryStep::More;
+        }
+        self.done += 1;
+        RecoveryStep::Clean
+    }
+}
+
+/// Finishes or takes back at most `limit` changes of stopped processes. A mailbox with no such
+/// change stays as it is.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "first user: the `wake` command")
+)]
+pub(super) fn recover(
+    mailbox: &Mailbox,
+    terms: Terms<'_>,
+    limit: usize,
+    budget: &mut Budget,
+) -> Result<RecoveryStep, MailboxError> {
+    let lock = mailbox.lock(budget)?;
+    let schedule = Schedule::read(&mailbox.folder, budget)?;
+    let index = mailbox.index(budget).map_err(MailboxError::Index)?;
+    if index.version < schedule.index_version {
+        // The index is always the first file of a change, so no stopped writer leaves this state.
+        return Err(MailboxError::Inconsistent {
+            schedule: schedule.index_version,
+            index:    index.version,
+        });
+    }
+    let index_is_newer = index.version > schedule.index_version;
+    let before = schedule.deadlines.clone();
+    let mut books = Books::new(mailbox, &lock, terms, (schedule, index));
+    if index_is_newer {
+        books.adopt_index(budget)?;
+    }
+    let mut repairs = Repairs { done: 0, limit };
+    let mut step = books.repair_reservations(&mut repairs, budget)?;
+    if step == RecoveryStep::Clean {
+        step = books.repair_claims(&mut repairs, budget)?;
+    }
+    if repairs.done > 0 || index_is_newer {
+        books.recount(&lock, budget)?;
+        books.commit(budget)?;
+    } else {
+        books.set_claim_deadlines(budget)?;
+        if books.schedule.deadlines != before {
+            books.commit_schedule(budget)?;
+        }
+    }
+    Ok(step)
+}
+
+impl Books<'_> {
+    /// Takes the index of a change that stopped before its schedule. The index is complete, because
+    /// a reader never sees a part of a file.
+    fn adopt_index(&mut self, budget: &mut Budget) -> Result<(), MailboxError> {
+        for entry in &self.index.entries {
+            self.schedule.take_reservation(entry.id);
+        }
+        for entry in &self.index.entries {
+            if entry.state == EntryState::Pending {
+                match entry.priority {
+                    Priority::Routine => {
+                        self.schedule.batch_start.get_or_insert(entry.sent_at);
+                    },
+                    Priority::Urgent => {
+                        schedule::keep_earliest(
+                            &mut self.schedule.deadlines.delivery,
+                            self.terms.now,
+                        );
+                    },
+                }
+            }
+        }
+        self.schedule
+            .restore_delivery(&self.index, self.terms.quiet);
+        // A delivery that removed its entries had its receipts, and only their count is absent.
+        for delivery in claim::list(&self.mailbox.folder)? {
+            if let StoredClaim::Confirmed(claim) =
+                StoredClaim::read(self.mailbox, delivery, budget)?
+            {
+                let messages = &claim.facts.messages;
+                let gone = messages.iter().filter(|id| self.index.find(**id).is_none());
+                self.count_receipts(gone.count());
+            }
+        }
+        Ok(())
+    }
+
+    fn repair_reservations(
+        &mut self,
+        repairs: &mut Repairs,
+        budget: &mut Budget,
+    ) -> Result<RecoveryStep, MailboxError> {
+        for reservation in self.schedule.reservations.clone() {
+            let published = pending::is_published(&self.mailbox.folder, reservation.id)?;
+            if !published && reservation.writer.liveness(budget)? == Liveness::Alive {
+                continue;
+            }
+            if repairs.next() == RecoveryStep::More {
+                return Ok(RecoveryStep::More);
+            }
+            if published {
+                self.complete_publication(reservation.id, budget)?;
+            } else {
+                self.schedule.release_reservation(reservation.id);
+                self.schedule
+                    .restore_delivery(&self.index, self.terms.quiet);
+                // The writer can have left a temporary file.
+                schedule::keep_earliest(&mut self.schedule.deadlines.cleanup, reservation.expires);
+            }
+        }
+        Ok(RecoveryStep::Clean)
+    }
+
+    fn repair_claims(
+        &mut self,
+        repairs: &mut Repairs,
+        budget: &mut Budget,
+    ) -> Result<RecoveryStep, MailboxError> {
+        for delivery in claim::list(&self.mailbox.folder)? {
+            let claim = StoredClaim::read(self.mailbox, delivery, budget)?;
+            if self.claim_change(delivery, &claim, budget)? == ClaimChange::Finished {
+                continue;
+            }
+            if repairs.next() == RecoveryStep::More {
+                return Ok(RecoveryStep::More);
+            }
+            match claim {
+                StoredClaim::Prepared(claim) => self.undo(claim, self.terms.now)?,
+                StoredClaim::Rejected(claim) => self.fail(&claim.facts, budget)?,
+                StoredClaim::Uncertain(claim) => self.doubt(claim)?,
+                StoredClaim::Confirmed(claim) => self.complete(claim.facts, budget)?,
+                StoredClaim::Submitting(_) => {},
+            }
+        }
+        Ok(RecoveryStep::Clean)
+    }
+
+    /// Finds a claim whose process stopped inside a change. A claim that can have reached the
+    /// recipient stays, and its receipt checks continue.
+    fn claim_change(
+        &self,
+        delivery: DeliveryId,
+        claim: &StoredClaim,
+        budget: &mut Budget,
+    ) -> Result<ClaimChange, MailboxError> {
+        let stopped = match claim {
+            StoredClaim::Prepared(claim) => claim.facts.owner.liveness(budget)? != Liveness::Alive,
+            StoredClaim::Rejected(claim) => {
+                claim.retry_at.is_none()
+                    && !self
+                        .schedule
+                        .has_notice(NoticeCondition::Failed { delivery })
+            },
+            StoredClaim::Uncertain(_) => !self
+                .schedule
+                .has_notice(NoticeCondition::Uncertain { delivery }),
+            StoredClaim::Confirmed(_) => true,
+            StoredClaim::Submitting(_) => false,
+        };
+        Ok(if stopped {
+            ClaimChange::Stopped
+        } else {
+            ClaimChange::Finished
+        })
+    }
+
+    /// Counts the files again, because the counts of a stopped change can differ from them.
+    fn recount(&mut self, lock: &MailboxLock, budget: &Budget) -> Result<(), MailboxError> {
+        let (mut routine, mut urgent) = (Usage::default(), Usage::default());
+        let mut allocated_bytes = 0_u64;
+        let mut after = None;
+        loop {
+            let step = capacity::rebuild(
+                lock,
+                &self.schedule,
+                &self.index,
+                RECOUNT_FILES,
+                after.as_deref(),
+                &budget.deadline,
+            )?;
+            routine = routine.plus(step.routine);
+            urgent = urgent.plus(step.urgent);
+            allocated_bytes = allocated_bytes.saturating_add(step.allocated_bytes);
+            match step.next {
+                RebuildNext::After(file) => after = Some(file),
+                RebuildNext::Done => break,
+            }
+        }
+        let counts = &mut self.schedule.counts;
+        counts.routine = routine;
+        counts.urgent = urgent;
+        counts.allocated_bytes = allocated_bytes;
+        Ok(())
+    }
+}

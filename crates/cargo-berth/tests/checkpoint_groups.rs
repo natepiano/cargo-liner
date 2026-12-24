@@ -26,6 +26,8 @@ use tempfile::tempdir;
 
 const BERTH: &str = env!("CARGO_BIN_EXE_cargo-berth");
 const CLAIM_SESSION: &str = "widget.2026-12-14.12:13:07";
+const PLAIN_SESSION: &str = "9ee6e5e4-3643-40d6-a006-ad72b92068ab";
+const OTHER_PLAIN_SESSION: &str = "f08da3d7-5a71-4344-823a-2a748df480be";
 /// The later claim holds the file of the earlier claim and one more file.
 const OVERLAPPING_CLAIMS: [(&str, &[&str]); 2] = [
     (CLAIM_SESSION, &["file:a.rs"]),
@@ -139,13 +141,11 @@ fn checkpoint_groups_keep_unrelated_units_separate() {
 
 #[test]
 fn an_older_plain_session_of_one_run_does_not_stop_the_release() {
-    let older = "9ee6e5e4-3643-40d6-a006-ad72b92068ab";
-    let newer = "f08da3d7-5a71-4344-823a-2a748df480be";
-    let (repository, [first, second]) = shared_start([older, newer]);
+    let (repository, [first, second]) = shared_start([PLAIN_SESSION, OTHER_PLAIN_SESSION]);
     let root = repository.path();
 
     for id in [&second, &first] {
-        let release = berth(root, &["release", id, "--json"], newer);
+        let release = berth(root, &["release", id, "--json"], OTHER_PLAIN_SESSION);
         assert_reservation_open(&release);
         assert_eq!(json(&release)["payload"]["data"]["status"], "checkpointed");
     }
@@ -156,22 +156,15 @@ fn an_older_plain_session_of_one_run_does_not_stop_the_release() {
 /// first.
 #[test]
 fn later_plain_session_claims_do_not_stop_the_release_of_a_named_phase() {
-    let plain = "9ee6e5e4-3643-40d6-a006-ad72b92068ab";
     let repository = phase_repository();
     let root = repository.path();
-    let claim = |(session, scopes): (&str, &[&str])| {
-        let claim = selected_command(root, &claim_arguments(scopes), session)
-            .env(CLAUDE_CODE_SESSION_ENVIRONMENT, plain)
-            .bounded_output()
-            .expect("run cargo-berth");
-        claimed_reservation(&claim)
-    };
+    let claim = |selected| claim_from_claude_code(root, PLAIN_SESSION, selected);
     let first = claim((CLAIM_SESSION, &["file:a.rs"]));
     commit_file(root, "a.rs");
     let later = [
         ("widget.2026-12-14.12:13:09", &["file:b.rs"][..]),
-        (plain, &["file:c.rs"]),
-        (plain, &["file:a.rs"]),
+        (PLAIN_SESSION, &["file:c.rs"]),
+        (PLAIN_SESSION, &["file:a.rs"]),
     ]
     .map(claim);
     fs::write(root.join("c.rs"), "// Later edit.\n").expect("write c.rs");
@@ -192,6 +185,40 @@ fn later_plain_session_claims_do_not_stop_the_release_of_a_named_phase() {
         let release = berth(root, &["release", id, "--json"], CLAIM_SESSION);
         assert_success(&release);
         assert_eq!(json(&release)["status"], "integrated");
+    }
+}
+
+/// Another Claude Code session claims in the same run and worktree as a named phase. One commit
+/// changes a file of each claim.
+#[test]
+fn a_plain_claim_of_another_session_stops_the_release_of_a_named_phase() {
+    let repository = phase_repository();
+    let root = repository.path();
+    let phase = claim_from_claude_code(root, PLAIN_SESSION, (CLAIM_SESSION, &["file:a.rs"]));
+    let other = claim_from_claude_code(
+        root,
+        OTHER_PLAIN_SESSION,
+        (OTHER_PLAIN_SESSION, &["file:b.rs"]),
+    );
+    commit_both_files(root);
+
+    for (id, session, holder, path) in [
+        (&phase, CLAIM_SESSION, &other, "b.rs"),
+        (&other, OTHER_PLAIN_SESSION, &phase, "a.rs"),
+    ] {
+        let release = berth(root, &["release", id, "--json"], session);
+        let response = json(&release);
+        assert_eq!(release.status.code(), Some(5), "{response:#}");
+        let message = response["message"].as_str().expect("read the refusal");
+        assert!(
+            message.contains(&format!("Cannot prove ownership of path {path:?}")),
+            "{message}"
+        );
+        assert!(
+            message.contains(&format!("Reservation {holder} protects this path.")),
+            "{message}"
+        );
+        assert!(!has_ended(root, id));
     }
 }
 
@@ -573,6 +600,19 @@ fn has_ended(root: &Path, reservation: &str) -> bool {
 /// Claim the scopes under one session and return the reservation ID.
 fn claim(root: &Path, (session, scopes): (&str, &[&str])) -> String {
     claimed_reservation(&berth(root, &claim_arguments(scopes), session))
+}
+
+/// Claim the scopes from one Claude Code session and return the reservation ID.
+fn claim_from_claude_code(
+    root: &Path,
+    claude_code_session: &str,
+    (session, scopes): (&str, &[&str]),
+) -> String {
+    let claim = selected_command(root, &claim_arguments(scopes), session)
+        .env(CLAUDE_CODE_SESSION_ENVIRONMENT, claude_code_session)
+        .bounded_output()
+        .expect("run cargo-berth");
+    claimed_reservation(&claim)
 }
 
 fn claim_arguments<'scope>(scopes: &[&'scope str]) -> Vec<&'scope str> {

@@ -96,12 +96,12 @@ pub(crate) struct Settings {
     repair_interval:             Duration,
     pub(crate) repeats:          RepeatSettings,
     pub(crate) routes:           RouteSettings,
-    slots:                       SlotSettings,
+    pub(crate) slots:            SlotSettings,
     pub(crate) temporary_expiry: Duration,
     pub(crate) version:          u64,
     wake:                        WakeSettings,
     /// The time zone of the user.
-    zone:                        Zone,
+    pub(crate) zone:             Zone,
     faults:                      Vec<SettingFault>,
 }
 
@@ -121,10 +121,10 @@ struct CodexDaemonSettings {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct DeliverySettings {
     /// The bytes that one attempt can read.
-    read_bytes:                u64,
+    pub(crate) read_bytes:     u64,
     pub(crate) remote_timeout: Duration,
     /// The wait before each retry. The count is the retry limit.
-    retry_delays:              Vec<Duration>,
+    pub(crate) retry_delays:   Vec<Duration>,
     pub(crate) timeout:        Duration,
     urgent_total:              Duration,
 }
@@ -190,14 +190,14 @@ pub(crate) struct QuietSettings {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ReceiptSettings {
-    check_bytes:             u64,
+    pub(crate) check_bytes:   u64,
     /// The time of each check after the submission.
-    check_offsets:           Vec<Duration>,
-    check_timeout:           Duration,
-    pub(crate) keep:         Duration,
-    pub(crate) page_bytes:   u64,
-    pub(crate) page_entries: u64,
-    pub(crate) pages:        u64,
+    pub(crate) check_offsets: Vec<Duration>,
+    pub(crate) check_timeout: Duration,
+    pub(crate) keep:          Duration,
+    pub(crate) page_bytes:    u64,
+    pub(crate) page_entries:  u64,
+    pub(crate) pages:         u64,
 }
 
 /// The limits of the rule that holds repeated messages.
@@ -217,9 +217,9 @@ pub(crate) struct RouteSettings {
 
 /// The number of deliveries that can run at the same time.
 #[derive(Debug, PartialEq, Eq)]
-struct SlotSettings {
-    routine: u64,
-    urgent:  u64,
+pub(crate) struct SlotSettings {
+    pub(crate) routine: u64,
+    pub(crate) urgent:  u64,
 }
 
 #[derive(Debug, PartialEq, Eq)]

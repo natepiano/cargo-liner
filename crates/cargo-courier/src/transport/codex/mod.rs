@@ -41,6 +41,6 @@ impl Transport for CodexTransport {
 /// The facts that `CodexTransport::prove` found.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct CodexRoute {
+pub(crate) struct CodexRoute {
     pub(super) native_id: NativeId,
 }
