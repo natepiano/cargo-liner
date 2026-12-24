@@ -801,8 +801,12 @@ impl Type {
 
     #[test]
     fn members_keep_their_owner_paths_and_import_scope() -> Result<(), Box<dyn Error>> {
-        let source = "fn host() { impl<T> path::Trait<T> for path::Value<T> where T: Copy { fn work() {} } }";
+        let source = "fn other() { use other::Trait; }
+fn host() { impl<T> path::Trait<T> for path::Value<T> where T: Copy { fn work() {} } }";
         let file = read(&source.chars().collect::<Vec<_>>());
+        // The position is the token index of the impl keyword. The line of `other` has tokens 0 to
+        // 10, and `fn host() {` has tokens 11 to 15.
+        let position = ImportPosition::BlockScoped(16);
         let item = file
             .items
             .iter()
@@ -812,15 +816,12 @@ impl Type {
             item.owner,
             DeclarationOwner::ImplOrTrait("Value".to_owned())
         );
-        assert!(matches!(
-            item.import_position,
-            ImportPosition::BlockScoped(_)
-        ));
+        assert_eq!(item.import_position, position);
         match &item.implemented_trait {
             ImplMembership::Path(path) => {
                 assert_eq!(path.path, ["path", "Trait"]);
                 assert_eq!(path.arguments, ["<", "T", ">"]);
-                assert!(matches!(path.position, ImportPosition::BlockScoped(_)));
+                assert_eq!(path.position, position);
             },
             ImplMembership::State(_) => return Err("the trait path is unreadable".into()),
         }
