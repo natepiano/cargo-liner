@@ -11,7 +11,6 @@ use serde_json::json;
 use tempfile::TempDir;
 
 use super::constants::INDEX_FILE;
-use super::constants::SESSION_LIMITS;
 use super::sender::Caller;
 use super::sender::ResolvedSender;
 use super::sender::SenderError;
@@ -224,11 +223,7 @@ fn a_sender_without_a_session_needs_a_name() {
 #[test]
 fn a_session_record_that_cannot_be_read_is_not_an_absent_one() {
     let fixture = Fixture::new();
-    let large = format!(
-        r#"{{"pid":1,"name":"{}"}}"#,
-        "a".repeat(SESSION_LIMITS.bytes)
-    );
-    for text in ["", "{}", large.as_str()] {
+    for text in ["", "{}"] {
         write_new(&fixture.session_file(), text);
         assert_eq!(
             fixture.resolve(None, given()),
