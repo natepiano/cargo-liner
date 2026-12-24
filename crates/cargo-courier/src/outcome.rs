@@ -53,6 +53,15 @@ impl Outcome {
             Self::Pending => 5,
         }
     }
+
+    /// What the caller knows when the result line does not arrive. Only a proven refusal or a
+    /// proven failure stays, because a second send is safe after it.
+    const fn without_result_line(self) -> Self {
+        match self {
+            Self::Refused | Self::Failed => self,
+            Self::Sent | Self::Kept | Self::Held | Self::Pending => Self::Pending,
+        }
+    }
 }
 
 /// What a kept message waits for.
@@ -185,6 +194,11 @@ impl Report {
     }
 
     pub(crate) fn exit_code(&self) -> ExitCode { ExitCode::from(self.outcome.exit_code()) }
+
+    /// The exit code after a write of the report that failed.
+    pub(crate) fn unwritten_exit_code(&self) -> ExitCode {
+        ExitCode::from(self.outcome.without_result_line().exit_code())
+    }
 }
 
 pub(crate) fn one_line(text: &str) -> String { text.replace(char::is_control, " ") }

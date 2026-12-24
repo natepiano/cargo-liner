@@ -75,7 +75,7 @@ def main() -> None:
         "source": {
             "file": SENDER,
             "commit": output("git", "-C", checkout, "log", "-1", "--format=%H", "--", SENDER),
-            "claude_code": output("claude", "--version"),
+            "encoder": (encode.__doc__ or "").strip(),
         },
         "cases": [{"name": name, "text": text, "encoded": encode(text)} for name, text in texts.items()],
     }

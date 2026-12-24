@@ -1,0 +1,205 @@
+//! The route to a conversation, and the one place that selects it.
+
+use serde::Deserialize;
+use serde::Serialize;
+
+use super::claude::ClaudeRoute;
+use super::claude::ClaudeTransport;
+use super::codex::CodexRoute;
+use super::codex::CodexTransport;
+use super::error::RouteError;
+use super::submission::PreWrite;
+use super::submission::ReceiptCheck;
+use super::submission::Submission;
+use super::submission::SubmitResult;
+use crate::budget::Budget;
+use crate::config::Settings;
+use crate::identity::Family;
+use crate::identity::NativeId;
+use crate::identity::StaffId;
+
+/// The route to the conversations of one agent family.
+pub(crate) trait Transport {
+    /// Proves the route to the recipient and saves the receipt cursor. Writes nothing to the
+    /// recipient.
+    fn prove(
+        &self,
+        recipient: &Destination,
+        budget: &mut Budget,
+    ) -> Result<ProvenRoute, RouteError>;
+
+    /// Submits the exact text one time on the proven route. Calls `before_write` one time,
+    /// immediately before the first byte to the recipient.
+    fn submit(
+        &self,
+        route: &ProvenRoute,
+        submission: &Submission,
+        before_write: &dyn Fn() -> PreWrite,
+        budget: &mut Budget,
+    ) -> SubmitResult;
+
+    /// Checks the original submission only. Reads from the saved cursor.
+    fn check(
+        &self,
+        route: &ProvenRoute,
+        submission: &Submission,
+        budget: &mut Budget,
+    ) -> ReceiptCheck;
+}
+
+/// The conversation that a delivery is for.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Destination {
+    pub(super) native_id: NativeId,
+    pub(super) owner:     ConversationOwner,
+}
+
+/// Who holds the conversation of a `Destination`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum ConversationOwner {
+    Staff {
+        staff_id: StaffId,
+    },
+    /// No staff record names the conversation.
+    Unlisted,
+}
+
+/// A route that `Transport::prove` accepted. A claim stores it for each later check.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum ProvenRoute {
+    Claude(ClaudeRoute),
+    Codex(CodexRoute),
+}
+
+/// Whether the settings permit a submission to a family.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RouteState {
+    Off,
+    On,
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "first user: the `wake` command")
+)]
+fn for_family(family: Family, settings: &Settings) -> Result<Box<dyn Transport + '_>, RouteError> {
+    let state = match family {
+        Family::Claude => settings.routes.claude,
+        Family::Codex => settings.routes.codex,
+    };
+    if state == RouteState::Off {
+        return Err(RouteError::Off(family));
+    }
+    Ok(match family {
+        Family::Claude => Box::new(ClaudeTransport::new(settings)?),
+        Family::Codex => Box::new(CodexTransport),
+    })
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod tests {
+    use std::time::Duration;
+
+    use tempfile::TempDir;
+
+    use super::CodexRoute;
+    use super::CodexTransport;
+    use super::ConversationOwner;
+    use super::Destination;
+    use super::PreWrite;
+    use super::ProvenRoute;
+    use super::ReceiptCheck;
+    use super::RouteError;
+    use super::RouteState;
+    use super::Submission;
+    use super::SubmitResult;
+    use super::Transport;
+    use super::for_family;
+    use crate::budget::Budget;
+    use crate::budget::Deadline;
+    use crate::budget::ReadAllowance;
+    use crate::config::Settings;
+    use crate::identity::Checksum;
+    use crate::identity::DeliveryId;
+    use crate::identity::Family;
+    use crate::identity::NativeId;
+    use crate::identity::StaffId;
+    use crate::transport::submission::RejectionReason;
+    use crate::transport::submission::StopReason;
+
+    #[test]
+    fn a_route_is_off_by_default() {
+        let folder = TempDir::new().unwrap();
+        let mut settings = Settings::load(folder.path());
+        for family in [Family::Claude, Family::Codex] {
+            assert!(matches!(
+                for_family(family, &settings),
+                Err(RouteError::Off(off)) if off == family
+            ));
+        }
+        settings.routes.claude = RouteState::On;
+        settings.routes.codex = RouteState::On;
+        for family in [Family::Claude, Family::Codex] {
+            assert!(for_family(family, &settings).is_ok());
+        }
+    }
+
+    #[test]
+    fn the_codex_route_is_not_built() {
+        let native_id = NativeId::try_from("codex:a").unwrap();
+        let mut budget = Budget {
+            reads:    ReadAllowance::new(1),
+            deadline: Deadline::after(Duration::from_secs(1)),
+        };
+        let submission = Submission {
+            delivery: DeliveryId::new(),
+            text:     "text".to_owned(),
+            checksum: Checksum::try_from(format!("sha256:{}", "0".repeat(64)).as_str()).unwrap(),
+        };
+        let destination = Destination {
+            native_id: native_id.clone(),
+            owner:     ConversationOwner::Unlisted,
+        };
+        assert!(matches!(
+            CodexTransport.prove(&destination, &mut budget),
+            Err(RouteError::NotBuilt)
+        ));
+        let route = ProvenRoute::Codex(CodexRoute { native_id });
+        assert!(matches!(
+            CodexTransport.submit(&route, &submission, &|| PreWrite::Proceed, &mut budget),
+            SubmitResult::Rejected(RejectionReason::NotBuilt)
+        ));
+        assert_eq!(
+            CodexTransport.check(&route, &submission, &mut budget),
+            ReceiptCheck::Stopped(StopReason::NotBuilt)
+        );
+    }
+
+    #[test]
+    fn a_claim_can_store_a_destination_and_a_route() {
+        let native_id = NativeId::try_from("codex:a").unwrap();
+        let destination = Destination {
+            native_id: native_id.clone(),
+            owner:     ConversationOwner::Staff {
+                staff_id: StaffId::try_from("s0a1b2c3d4e5").unwrap(),
+            },
+        };
+        let json = serde_json::to_string(&destination).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Destination>(&json).unwrap(),
+            destination
+        );
+
+        let route = ProvenRoute::Codex(CodexRoute { native_id });
+        let json = serde_json::to_string(&route).unwrap();
+        assert_eq!(json, r#"{"kind":"codex","native_id":"codex:a"}"#);
+        assert_eq!(serde_json::from_str::<ProvenRoute>(&json).unwrap(), route);
+    }
+}

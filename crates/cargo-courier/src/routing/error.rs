@@ -1,7 +1,7 @@
 //! Why the routing index gives no recipient or duty holder.
 
-use super::command::IndexError;
-use super::lookup::Duty;
+use super::duty::Duty;
+use super::staff_index::IndexError;
 use crate::bounded::ReadError;
 use crate::constants::HomeError;
 use crate::identity::Family;
@@ -76,7 +76,20 @@ impl RoutingError {
             | Self::Build(_)
             | Self::NoIndex
             | Self::StaleIndex => Outcome::Failed,
-            _ => Outcome::Refused,
+            Self::Unknown(_)
+            | Self::NoHolder(_)
+            | Self::Ambiguous { .. }
+            | Self::Worker(_)
+            | Self::NoFamily(_)
+            | Self::NoGeneration(_)
+            | Self::NoSession(_)
+            | Self::ExitedHolder { .. }
+            | Self::WrongFamily { .. }
+            | Self::NoMachine(_)
+            | Self::ThisMachine
+            | Self::UnknownMachine(_)
+            | Self::OtherMachine { .. }
+            | Self::Identity(_) => Outcome::Refused,
         }
     }
 }

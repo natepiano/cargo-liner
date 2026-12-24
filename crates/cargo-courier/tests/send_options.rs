@@ -2,9 +2,12 @@
 
 mod support;
 
+use std::fs;
 use std::io;
 
 use support::courier;
+use support::courier_with;
+use tempfile::TempDir;
 
 const HANDLED: [(&str, Option<&str>); 10] = [
     ("--to", Some("builder")),
@@ -172,10 +175,24 @@ fn options_that_do_not_fit_are_usage_errors() -> io::Result<()> {
             "`inf` is not a number of seconds above 0",
         ),
         ("--to builder body", "unexpected word `body`"),
+        (
+            "--to builder --summary --urgent --text stop",
+            "`--summary` needs a value",
+        ),
+        ("--to builder --from --human", "`--from` needs a value"),
     ] {
         assert_usage_error(&words.split(' ').collect::<Vec<_>>(), b"body", message)?;
     }
     Ok(())
+}
+
+#[test]
+fn a_text_can_be_the_name_of_an_option() -> io::Result<()> {
+    assert_refused(
+        &["--to", "builder", "--text", "--urgent"],
+        b"",
+        NOT_DELIVERED,
+    )
 }
 
 #[test]
@@ -200,8 +217,8 @@ fn a_body_that_is_no_message_is_a_usage_error() -> io::Result<()> {
 fn the_size_limit_holds_for_each_source_of_the_body() -> io::Result<()> {
     let largest = "a".repeat(LIMIT);
     let above = "a".repeat(LIMIT + 1);
-    let refusal = "REFUSED: the message has more than 16384 bytes\n";
-    for (body, line) in [(&largest, NOT_DELIVERED), (&above, refusal)] {
+    let refusal = format!("REFUSED: the message has more than {LIMIT} bytes\n");
+    for (body, line) in [(&largest, NOT_DELIVERED), (&above, refusal.as_str())] {
         let to = ["--to", "builder"];
         assert_refused(&to, body.as_bytes(), line)?;
         for source in [["--file", "input"], ["--file", "-"], ["--text", body]] {
@@ -209,5 +226,25 @@ fn the_size_limit_holds_for_each_source_of_the_body() -> io::Result<()> {
         }
     }
     // This input never ends.
-    assert_refused(&["--to", "builder", "--file", "/dev/zero"], b"", refusal)
+    assert_refused(&["--to", "builder", "--file", "/dev/zero"], b"", &refusal)
+}
+
+#[test]
+fn a_read_limit_below_the_message_is_no_usage_error() -> io::Result<()> {
+    let settings = TempDir::new()?;
+    fs::write(
+        settings.path().join("send.conf"),
+        "courier.attempt.read_bytes=1000\ncourier.receipt.check_bytes=1\n",
+    )?;
+    let output = courier_with(
+        &["send", "--to", "builder"],
+        "a".repeat(2_000).as_bytes(),
+        &[("CONF_DIR", settings.path())],
+    )?;
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "REFUSED: `courier.attempt.read_bytes` is too small for the message\n"
+    );
+    Ok(())
 }

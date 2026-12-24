@@ -2,6 +2,7 @@
 
 use std::process::ExitCode;
 
+use crate::address::AddressError;
 use crate::budget::Budget;
 use crate::cli;
 use crate::cli::arguments::ArgumentError;
@@ -51,17 +52,6 @@ enum StatusError {
     Ssh(#[from] SshError),
 }
 
-/// Prints what the mailbox of the recipient knows about one message. It writes no file.
-pub(crate) fn run(arguments: Arguments, settings: &Settings) -> ExitCode {
-    let options = match StatusOptions::read(&arguments) {
-        Ok(options) => options,
-        Err(error) => return arguments.usage_error(error),
-    };
-    let id = options.id;
-    let answer = options.ask(settings).unwrap_or_else(Answer::unknown);
-    cli::print(&Report::from(answer).with_id(id))
-}
-
 struct StatusOptions {
     id:        MessageId,
     recipient: RecipientOptions,
@@ -93,15 +83,14 @@ impl StatusOptions {
         let query = ResultQuery {
             id:        self.id,
             sender:    SenderKey::from(&sender),
-            recipient: recipient.mailbox,
+            recipient: recipient.mailbox.clone(),
         };
-        if settings.machines.this.as_ref() == Some(&recipient.machine) {
+        if settings.machines.this.as_ref() == Some(recipient.machine()) {
             return Ok(mailbox::stored_result(&query, settings, &mut budget)?.into());
         }
         Ok(Ssh::default().call(
-            &recipient.machine,
+            recipient.machine(),
             Action::Status(query),
-            &[],
             &mut budget,
             settings,
         )?)
@@ -143,5 +132,78 @@ impl From<Answer> for Report {
             ),
         };
         Self::new(outcome, detail).with_state(state)
+    }
+}
+
+/// Prints what the mailbox of the recipient knows about one message. It writes no file.
+pub(crate) fn run(arguments: Arguments, settings: &Settings) -> ExitCode {
+    let options = match StatusOptions::read(&arguments) {
+        Ok(options) => options,
+        Err(error) => return reject(arguments, error),
+    };
+    let id = options.id;
+    let answer = options.ask(settings).unwrap_or_else(Answer::unknown);
+    cli::print(&Report::from(answer).with_id(id))
+}
+
+/// Reads the options and gives no result, because `detail` leaves the settings unknown.
+pub(crate) fn run_without_settings(arguments: Arguments, detail: String) -> ExitCode {
+    match StatusOptions::read(&arguments) {
+        Ok(options) => cli::print(&Report::from(Answer::Unknown { detail }).with_id(options.id)),
+        Err(error) => reject(arguments, error),
+    }
+}
+
+fn reject(arguments: Arguments, error: OptionError) -> ExitCode {
+    match error {
+        OptionError::Recipient(RecipientError::Address(AddressError::NotDelivered(_))) => {
+            cli::print(&Report::new(Outcome::Refused, error.to_string()))
+        },
+        error => arguments.usage_error(error),
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod tests {
+    use super::Answer;
+    use super::Report;
+    use crate::outcome::HandoffWait;
+
+    #[test]
+    fn each_answer_has_its_header_and_its_state() {
+        let detail = || "a reason".to_owned();
+        for (answer, header, state) in [
+            (Answer::Confirmed, "SENT", "confirmed"),
+            (Answer::Saved, "KEPT", "saved"),
+            (Answer::Kept { wait: None }, "KEPT", "saved"),
+            (
+                Answer::Kept {
+                    wait: Some(HandoffWait::Batch),
+                },
+                "KEPT",
+                "saved",
+            ),
+            (Answer::Claimed, "KEPT", "saved"),
+            (Answer::Failed { detail: detail() }, "FAILED", "failed"),
+            (Answer::InProgress, "PENDING", "unknown"),
+            (Answer::Held { detail: detail() }, "PENDING", "unknown"),
+            (Answer::Refused { detail: detail() }, "PENDING", "unknown"),
+            (Answer::Unknown { detail: detail() }, "PENDING", "unknown"),
+            (Answer::NoRecord, "PENDING", "unknown"),
+        ] {
+            let name = format!("{answer:?}");
+            let mut out = Vec::new();
+            Report::from(answer).write(&mut out).unwrap();
+            let text = String::from_utf8(out).unwrap();
+            assert!(text.starts_with(&format!("{header}: ")), "{name}: {text}");
+            assert!(
+                text.ends_with(&format!("\nSEND_STATE: {state}\n")),
+                "{name}: {text}"
+            );
+        }
     }
 }

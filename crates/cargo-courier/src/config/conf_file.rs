@@ -1,14 +1,16 @@
 //! The reader of one `.conf` file.
 
 use std::collections::BTreeMap;
-use std::fs::File;
 use std::path::Path;
 use std::string::FromUtf8Error;
 
+use super::constants::BLANKS;
 use super::constants::FILE_BYTES;
 use crate::bounded;
 use crate::bounded::ReadError;
 use crate::budget::Budget;
+use crate::constants::LINE_BREAKS;
+use crate::support::regular_file;
 
 /// Why no setting of a file is known.
 #[derive(Debug, thiserror::Error)]
@@ -30,7 +32,7 @@ impl From<ReadError> for ConfFileError {
     }
 }
 
-/// The settings of one file by full name. The first line of a name wins.
+/// The settings of one file by name. The first line of a name wins.
 #[derive(Debug)]
 pub(super) struct ConfFile {
     values: BTreeMap<String, String>,
@@ -38,51 +40,53 @@ pub(super) struct ConfFile {
 
 impl ConfFile {
     pub(super) fn read(path: &Path, budget: &mut Budget) -> Result<Self, ConfFileError> {
-        let file = File::open(path).map_err(ReadError::from)?;
+        let file = regular_file::open(path).map_err(ReadError::from)?;
         let bytes = bounded::read_capped(file, FILE_BYTES, budget)?;
         Ok(Self::from(String::from_utf8(bytes)?.as_str()))
     }
 
-    /// The value of `key` on `host`: the line `<key>.<host>` replaces the line `<key>`.
-    pub(super) fn value(&self, key: &str, host: &str) -> Option<&str> {
+    /// The line of `key` on `host`: the line `<key>.<host>` replaces the line `<key>`.
+    pub(super) fn line(&self, key: &str, host: &str) -> Option<SettingLine<'_>> {
         self.values
-            .get(&format!("{key}.{host}"))
-            .or_else(|| self.values.get(key))
-            .map(String::as_str)
+            .get_key_value(&format!("{key}.{host}"))
+            .or_else(|| self.values.get_key_value(key))
+            .map(|(name, value)| SettingLine { name, value })
     }
 }
 
 impl From<&str> for ConfFile {
     fn from(text: &str) -> Self {
         let mut values = BTreeMap::new();
-        let mut section = "";
-        for line in text.lines() {
-            let line = without_comment(line).trim();
-            if let Some(rest) = line.strip_prefix('[') {
-                section = rest.split(']').next().unwrap_or(rest).trim();
-            } else if let Some((key, value)) = line.split_once('=') {
-                let key = key.trim();
-                let name = if section.is_empty() {
-                    key.to_owned()
-                } else {
-                    format!("{section}.{key}")
-                };
+        for line in text.split(LINE_BREAKS) {
+            let line = without_comment(line).trim_matches(BLANKS);
+            // A section line helps a person to read the file. No name contains its section.
+            if line.starts_with('[') {
+                continue;
+            }
+            if let Some((name, value)) = line.split_once('=') {
                 values
-                    .entry(name)
-                    .or_insert_with(|| value.trim().to_owned());
+                    .entry(name.trim_matches(BLANKS).to_owned())
+                    .or_insert_with(|| value.trim_matches(BLANKS).to_owned());
             }
         }
         Self { values }
     }
 }
 
-/// A `#` starts a comment at the start of a line or after white space.
+/// The line that sets a setting. The name includes the host where the line has one.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct SettingLine<'a> {
+    pub(super) name:  &'a str,
+    pub(super) value: &'a str,
+}
+
+/// A `#` starts a comment at the start of a line or after a blank.
 fn without_comment(line: &str) -> &str {
     let comment = line.match_indices('#').find(|(index, _)| {
         line[..*index]
             .chars()
             .next_back()
-            .is_none_or(|before| before.is_ascii_whitespace())
+            .is_none_or(|before| BLANKS.contains(&before))
     });
     comment.map_or(line, |(index, _)| &line[..index])
 }
@@ -100,34 +104,46 @@ mod tests {
     use super::ConfFile;
     use super::ConfFileError;
     use super::FILE_BYTES;
+    use super::SettingLine;
     use crate::budget::tests;
+
+    fn value<'a>(file: &'a ConfFile, key: &str, host: &str) -> Option<&'a str> {
+        file.line(key, host).map(|line| line.value)
+    }
 
     #[test]
     fn the_first_line_of_a_name_wins() {
         let file = ConfFile::from(
             "# note\n a = 1 # note\na=2\nb=x#y\nno value\n[ part ] # note\na=3\n\
-             c.d=4\nempty=\n[]\nlast=a=b",
+             c.d=4\nempty=\n[]\nlast=a=b\u{b}after=5\r\n\tblank\t=\t6\t# note\nwide=\u{a0}7",
         );
-        for (key, value) in [
+        for (key, expected) in [
             ("a", Some("1")),
             ("b", Some("x#y")),
             ("no value", None),
-            ("part.a", Some("3")),
-            ("part.c.d", Some("4")),
-            ("part.empty", Some("")),
+            ("part.a", None),
+            ("c.d", Some("4")),
+            ("empty", Some("")),
             ("last", Some("a=b")),
+            ("after", Some("5")),
+            ("blank", Some("6")),
+            ("wide", Some("\u{a0}7")),
         ] {
-            assert_eq!(file.value(key, "host"), value, "{key}");
+            assert_eq!(value(&file, key, "host"), expected, "{key}");
         }
     }
 
     #[test]
     fn the_line_of_a_host_replaces_the_common_line() {
         let file = ConfFile::from("a=1\na.builder=2\nb.builder=3");
-        assert_eq!(file.value("a", "builder"), Some("2"));
-        assert_eq!(file.value("a", "laptop"), Some("1"));
-        assert_eq!(file.value("b", "builder"), Some("3"));
-        assert_eq!(file.value("b", "laptop"), None);
+        for (key, host, name, value) in [
+            ("a", "builder", "a.builder", "2"),
+            ("a", "laptop", "a", "1"),
+            ("b", "builder", "b.builder", "3"),
+        ] {
+            assert_eq!(file.line(key, host), Some(SettingLine { name, value }));
+        }
+        assert_eq!(file.line("b", "laptop"), None);
     }
 
     #[test]
@@ -142,7 +158,7 @@ mod tests {
         let mut bytes = b"a=1\n#".to_vec();
         bytes.resize(FILE_BYTES, b'x');
         assert_eq!(
-            read("largest", &bytes).unwrap().value("a", "host"),
+            value(&read("largest", &bytes).unwrap(), "a", "host"),
             Some("1")
         );
         bytes.push(b'x');

@@ -22,6 +22,5 @@ pub(super) const BATCH_MODE: &str = "BatchMode=yes";
 pub(super) const CONNECT_TIMEOUT: &str = "ConnectTimeout=";
 /// The word before the command of the other machine.
 pub(super) const OPTION_END: &str = "--";
-pub(super) const RECEIVE: &str = "receive";
 pub(super) const SSH: &str = "ssh";
 pub(super) const SSH_OPTION: &str = "-o";

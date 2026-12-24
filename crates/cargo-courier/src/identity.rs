@@ -11,7 +11,10 @@ use uuid::Version;
 
 use crate::constants::CHECKSUM_LENGTH;
 use crate::constants::CHECKSUM_PREFIX;
+use crate::constants::CLAUDE_CONVERSATION;
+use crate::constants::CODEX_CONVERSATION;
 use crate::constants::CONVERSATION_LENGTH;
+use crate::constants::CONVERSATION_MARK;
 use crate::constants::STAFF_ID_LENGTH;
 use crate::constants::STAFF_ID_LETTER;
 use crate::constants::STAFF_MAILBOX_PREFIX;
@@ -98,6 +101,18 @@ pub(crate) struct DeliveryId(Uuid);
 
 impl DeliveryId {
     pub(crate) fn new() -> Self { Self(Uuid::now_v7()) }
+
+    /// Reads the text of `compact`.
+    pub(crate) fn from_compact(text: &str) -> Option<Self> {
+        Uuid::try_parse(text)
+            .ok()
+            .filter(|uuid| uuid.get_version() == Some(Version::SortRand))
+            .map(Self)
+            .filter(|delivery| delivery.compact() == text)
+    }
+
+    /// The text of the ID without its hyphens, for a path that must be short.
+    pub(crate) fn compact(self) -> String { self.0.simple().to_string() }
 }
 
 impl TryFrom<&str> for DeliveryId {
@@ -198,16 +213,16 @@ impl NativeId {
         let (kind, id) = text.split_once(separator)?;
         let id = conversation(id)?;
         match kind {
-            "session" => Some(Self::Claude(id)),
-            "codex" => Some(Self::Codex(id)),
+            CLAUDE_CONVERSATION => Some(Self::Claude(id)),
+            CODEX_CONVERSATION => Some(Self::Codex(id)),
             _ => None,
         }
     }
 
     fn write(&self, separator: char, formatter: &mut Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Claude(id) => write!(formatter, "session{separator}{id}"),
-            Self::Codex(id) => write!(formatter, "codex{separator}{id}"),
+            Self::Claude(id) => write!(formatter, "{CLAUDE_CONVERSATION}{separator}{id}"),
+            Self::Codex(id) => write!(formatter, "{CODEX_CONVERSATION}{separator}{id}"),
         }
     }
 }
@@ -216,12 +231,15 @@ impl TryFrom<&str> for NativeId {
     type Error = IdentityError;
 
     fn try_from(text: &str) -> Result<Self, Self::Error> {
-        Self::read(text, ':').ok_or_else(|| IdentityError::new("a conversation ID", text))
+        Self::read(text, CONVERSATION_MARK)
+            .ok_or_else(|| IdentityError::new("a conversation ID", text))
     }
 }
 
 impl Display for NativeId {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result { self.write(':', formatter) }
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        self.write(CONVERSATION_MARK, formatter)
+    }
 }
 
 /// One mailbox. The text is the name of its folder.
@@ -395,6 +413,22 @@ mod tests {
         }
         for text in refused {
             assert!(T::try_from(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_delivery_id_has_one_compact_text() {
+        let simple = VERSION_7.replace('-', "");
+        let delivery = DeliveryId::try_from(VERSION_7).unwrap();
+        assert_eq!(delivery.compact(), simple);
+        assert_eq!(DeliveryId::from_compact(&simple), Some(delivery));
+        for text in [
+            "",
+            VERSION_7,
+            &VERSION_4.replace('-', ""),
+            &simple.to_uppercase(),
+        ] {
+            assert_eq!(DeliveryId::from_compact(text), None, "{text}");
         }
     }
 

@@ -15,8 +15,11 @@ use crate::outcome::Report;
 /// What follows the name of an option.
 #[derive(Clone, Copy)]
 pub(crate) enum OptionForm {
-    /// `--name value` or `--name=value`.
+    /// `--name value` or `--name=value`. The word after the name cannot be an option of the
+    /// command, because the value is then missing.
     Value,
+    /// The same for a text that can be any word.
+    Text,
     /// `--name` alone.
     Flag,
 }
@@ -98,11 +101,15 @@ impl Arguments {
                 .find(|(option, _)| *option == name)
                 .ok_or_else(|| ArgumentError::UnknownOption(name.to_owned()))?;
             match (form, inline) {
-                (OptionForm::Value, Some(value)) => read.values.push((name, value.to_owned())),
-                (OptionForm::Value, None) => {
+                (OptionForm::Value | OptionForm::Text, Some(value)) => {
+                    read.values.push((name, value.to_owned()));
+                },
+                (OptionForm::Value | OptionForm::Text, None) => {
+                    let is_option = |word: &str| options.iter().any(|(option, _)| *option == word);
                     let value = words
                         .next()
                         .transpose()?
+                        .filter(|word| matches!(form, OptionForm::Text) || !is_option(word))
                         .ok_or(ArgumentError::MissingValue(name))?;
                     read.values.push((name, value.to_owned()));
                 },
@@ -115,13 +122,13 @@ impl Arguments {
 
     /// Prints a usage error of this command to stderr.
     pub(crate) fn usage_error(self, message: impl Display) -> ExitCode {
-        eprintln!("{PROGRAM} {}: {message}", self.command);
+        cli::print_error(format_args!("{PROGRAM} {}: {message}", self.command));
         ExitCode::from(USAGE_STATUS)
     }
 
     /// Prints the failure of this command to stderr.
     pub(crate) fn failure(self, message: impl Display) -> ExitCode {
-        eprintln!("{PROGRAM} {}: {message}", self.command);
+        cli::print_error(format_args!("{PROGRAM} {}: {message}", self.command));
         ExitCode::from(FAILURE_STATUS)
     }
 
@@ -204,8 +211,9 @@ mod tests {
     use super::OptionForm;
     use super::ReadArguments;
 
-    const OPTIONS: [(&str, OptionForm); 2] = [
-        ("--text", OptionForm::Value),
+    const OPTIONS: [(&str, OptionForm); 3] = [
+        ("--summary", OptionForm::Value),
+        ("--text", OptionForm::Text),
         ("--urgent", OptionForm::Flag),
     ];
 
@@ -227,6 +235,19 @@ mod tests {
     }
 
     #[test]
+    fn a_value_can_look_like_an_option() {
+        for (words, value) in [
+            (&["--summary=--urgent"][..], "--urgent"),
+            (&["--summary", "--other"], "--other"),
+            (&["--summary", "-"], "-"),
+        ] {
+            let read = read(words).unwrap();
+            assert_eq!(read.value("--summary"), Ok(Some(value)));
+            assert_eq!(read.flag("--urgent"), Flag::Absent);
+        }
+    }
+
+    #[test]
     fn an_option_that_does_not_fit_the_list_is_an_error() {
         for (words, error) in [
             (
@@ -235,6 +256,14 @@ mod tests {
             ),
             (&["-u"], ArgumentError::UnknownOption("-u".to_owned())),
             (&["--text"], ArgumentError::MissingValue("--text")),
+            (
+                &["--summary", "--urgent", "--text", "stop"],
+                ArgumentError::MissingValue("--summary"),
+            ),
+            (
+                &["--summary", "--summary"],
+                ArgumentError::MissingValue("--summary"),
+            ),
             (
                 &["--urgent=yes"],
                 ArgumentError::UnexpectedValue("--urgent"),

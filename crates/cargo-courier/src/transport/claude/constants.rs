@@ -23,12 +23,19 @@ pub(super) const REPLY_BYTES: usize = 65_536;
 /// first write proves that no byte left.
 pub(super) const WRITE_BYTES: usize = 4_096;
 
+// courier end
+/// The longest part of a wait between two checks of the Courier process.
+#[cfg(target_os = "macos")]
+pub(super) const COURIER_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+
 // endpoint
 /// The folder of the Courier endpoints in the run root. Each generation has its own folder.
-pub(super) const COURIER_FOLDER: &str = "courier/claude";
+pub(super) const COURIER_FOLDER: &str = "claude";
 /// The processes between a tool call check and the Courier process, and the check itself.
 pub(super) const DESCENT_STEPS: usize = 4;
 pub(super) const ENDPOINT_FILE: &str = "endpoint.json";
+/// The files of one `listen` process.
+pub(super) const ENDPOINT_FILES: [&str; 3] = [ENDPOINT_FILE, NEW_ENDPOINT_FILE, WAKE_SOCKET];
 pub(super) const ENDPOINT_LIMITS: ShapeLimits = ShapeLimits {
     bytes:  1_024,
     depth:  1,
@@ -36,6 +43,8 @@ pub(super) const ENDPOINT_LIMITS: ShapeLimits = ShapeLimits {
 };
 /// The name of the endpoint file before its publication.
 pub(super) const NEW_ENDPOINT_FILE: &str = "endpoint.json.new";
+/// The bytes of one read of the standard input, which has no use of its own.
+pub(super) const UNUSED_INPUT_BYTES: usize = 4_096;
 pub(super) const WAKE_LIMITS: ShapeLimits = ShapeLimits {
     bytes:  256,
     depth:  1,
@@ -62,19 +71,43 @@ pub(super) const ENVELOPE_OPEN: &str = "<cross-session-message";
 /// Claude accepts 1,048,576 UTF-16 units. Each unit uses at most three UTF-8 bytes.
 pub(super) const MAX_FRAME_BYTES: usize = 3 * 1_048_576;
 
+// held folder
+/// The time before a process tries to take its folder again.
+pub(super) const HOLD_RETRY: Duration = Duration::from_millis(1);
+/// The time that a process tries to take its folder. Another process holds the folder only for a
+/// check or for the removal of its files.
+pub(super) const REMOVAL_LIMIT: Duration = Duration::from_millis(100);
+
 // hook check
+pub(super) const ADDRESS_FIELD: &str = "to";
+pub(super) const ALLOW: &str = "allow";
+pub(super) const DENY: &str = "deny";
 /// JSON uses at most this number of bytes for one byte of the text.
-pub(super) const ESCAPED_BYTES: usize = 6;
+const ESCAPED_BYTES: usize = 6;
 /// `serde_json` stops at this depth.
-pub(super) const HOOK_DEPTH: usize = 128;
+const HOOK_DEPTH: usize = 128;
 pub(super) const HOOK_EVENT: &str = "PreToolUse";
 /// The bytes of the hook input besides the message.
-pub(super) const HOOK_FIELD_BYTES: usize = 32_768;
-/// The hook input has room for three copies of the message.
-pub(super) const HOOK_MESSAGE_COPIES: usize = 3;
+const HOOK_FIELD_BYTES: usize = 32_768;
+/// The largest hook input that is read.
+pub(super) const HOOK_INPUT_BYTES: usize =
+    HOOK_MESSAGE_COPIES * ESCAPED_BYTES * HOOK_MESSAGE_BYTES + HOOK_FIELD_BYTES;
+pub(super) const HOOK_LIMITS: ShapeLimits = ShapeLimits {
+    bytes:  HOOK_INPUT_BYTES,
+    depth:  HOOK_DEPTH,
+    values: usize::MAX,
+};
+/// More than the text that a model can write in one reply.
+const HOOK_MESSAGE_BYTES: usize = 1_048_576;
+/// Claude adds a second copy of the message and its first line, so there is room for three copies.
+const HOOK_MESSAGE_COPIES: usize = 3;
+/// The time for one decision. Claude lets a tool call run after the time limit of the hook, so
+/// this time is shorter than the limit that the README gives for the hook.
+pub(super) const HOOK_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const MESSAGE_FIELD: &str = "message";
 pub(super) const SEND_TOOL: &str = "SendMessage";
 
-// HTTP
+// http
 pub(super) const CONFLICT: &str = "HTTP/1.1 409 Conflict";
 pub(super) const CONTENT_LENGTH: &str = "Content-Length";
 pub(super) const GET_REQUEST: &str = "GET /request HTTP/1.1";
@@ -87,12 +120,12 @@ pub(super) const OK: &str = "HTTP/1.1 200 OK";
 pub(super) const POST_VERIFY: &str = "POST /verify HTTP/1.1";
 
 // request
-pub(super) const DELIVER_SOCKET: &str = "deliver.sock";
+pub(super) const DELIVER_SOCKET: &str = "out";
 /// The version of the wake and of the request.
 pub(super) const PROTOCOL_VERSION: u64 = 1;
-pub(super) const REQUEST_SOCKET: &str = "request.sock";
-/// The folder in the run root that holds one folder for each open request.
-pub(super) const SEND_FOLDER: &str = "send";
+/// The files of one request.
+pub(super) const REQUEST_FILES: [&str; 2] = [DELIVER_SOCKET, REQUEST_SOCKET];
+pub(super) const REQUEST_SOCKET: &str = "req";
 pub(super) const SUMMARY_CHARACTERS: usize = 120;
 /// The start of the address of a local socket in a tool call.
 pub(super) const UDS_PREFIX: &str = "uds:";
@@ -103,7 +136,8 @@ pub(super) const VERIFY_LIMITS: ShapeLimits = ShapeLimits {
 };
 
 // session records
-/// The records that one search reads.
+/// The records that one search reads. Records of processes that ended can stay, and all accounts
+/// use one folder, so this is much more than the number of live conversations.
 pub(super) const MAX_RECORDS: usize = 256;
 pub(super) const RECORD_EXTENSION: &str = "json";
 pub(super) const RECORD_LIMITS: ShapeLimits = ShapeLimits {
@@ -288,7 +322,6 @@ pub(super) const GAPS: &[RangeInclusive<char>] = &[
     '\u{ad}'..='\u{ad}',
     '\u{300}'..='\u{344}',
     '\u{346}'..='\u{36f}',
-    '\u{34f}'..='\u{34f}',
     '\u{483}'..='\u{489}',
     '\u{591}'..='\u{5bd}',
     '\u{5bf}'..='\u{5bf}',

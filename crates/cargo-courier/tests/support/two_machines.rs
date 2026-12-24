@@ -45,7 +45,8 @@ pub(crate) enum Connection {
     LosesReply,
 }
 
-/// The content and the time of the last change of each file below a folder.
+/// The content and the time of the last change of each file and folder below a folder. The content
+/// of a folder is empty.
 pub(crate) type Tree = BTreeMap<PathBuf, (Vec<u8>, SystemTime)>;
 
 /// A running program. The drop ends it.
@@ -179,10 +180,10 @@ impl Machine {
         }
     }
 
-    /// Each file of the state, the settings and the staff record.
+    /// Each file and folder of the state, the settings and the staff record.
     pub(crate) fn tree(&self) -> io::Result<Tree> {
         let mut tree = Tree::new();
-        add_files(self.folder.path(), &mut tree)?;
+        add_entries(self.folder.path(), &mut tree)?;
         tree.remove(&self.ssh_log());
         Ok(tree)
     }
@@ -226,13 +227,7 @@ impl TwoMachines {
 
 /// A temporary folder in memory, where the system has one. A change of a folder on the disk waits
 /// while another program flushes that disk.
-fn folder() -> io::Result<TempDir> {
-    if cfg!(target_os = "linux") {
-        TempDir::new_in("/dev/shm")
-    } else {
-        TempDir::new()
-    }
-}
+fn folder() -> io::Result<TempDir> { TempDir::new_in("/dev/shm").or_else(|_| TempDir::new()) }
 
 /// The script writes its words to a file and starts the command after `--` on the other machine.
 fn ssh(machines: &TwoMachines, connection: Connection) -> String {
@@ -260,15 +255,19 @@ fn ssh(machines: &TwoMachines, connection: Connection) -> String {
     )
 }
 
-fn add_files(folder: &Path, tree: &mut Tree) -> io::Result<()> {
+fn add_entries(folder: &Path, tree: &mut Tree) -> io::Result<()> {
     for entry in fs::read_dir(folder)? {
         let path = entry?.path();
         let metadata = path.symlink_metadata()?;
-        if metadata.is_dir() {
-            add_files(&path, tree)?;
+        let content = if metadata.is_dir() {
+            add_entries(&path, tree)?;
+            Vec::new()
         } else if metadata.is_file() {
-            tree.insert(path.clone(), (fs::read(&path)?, metadata.modified()?));
-        }
+            fs::read(&path)?
+        } else {
+            continue;
+        };
+        tree.insert(path, (content, metadata.modified()?));
     }
     Ok(())
 }

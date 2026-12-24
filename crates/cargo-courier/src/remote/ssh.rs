@@ -20,7 +20,6 @@ use super::constants::LINE_BYTES;
 use super::constants::LINE_LIMITS;
 use super::constants::OPTION_END;
 use super::constants::PROTOCOL_VERSION;
-use super::constants::RECEIVE;
 use super::constants::SSH;
 use super::constants::SSH_OPTION;
 use super::line;
@@ -33,6 +32,7 @@ use crate::budget::Budget;
 use crate::budget::Deadline;
 use crate::budget::RemainingBudget;
 use crate::config::Settings;
+use crate::constants::RECEIVE;
 use crate::identity::MachineName;
 use crate::identity::MessageId;
 use crate::message::Timestamp;
@@ -81,13 +81,11 @@ pub(crate) struct Ssh {
 }
 
 impl Ssh {
-    /// Sends one request with `body` after its header and waits for the answer. `body` is empty for
-    /// `Action::Status`.
+    /// Sends one request, with the text of its message after the header, and waits for the answer.
     pub(crate) fn call(
         &self,
         machine: &MachineName,
-        action: Action,
-        body: &[u8],
+        mut action: Action,
         budget: &mut Budget,
         settings: &Settings,
     ) -> Result<Answer, SshError> {
@@ -96,9 +94,10 @@ impl Ssh {
         let mut input = BufReader::new(TimedStream::new(&connection.stream, deadline));
         expect_ready(&mut input, budget).map_err(SshError::NotSent)?;
         let id = action.id();
+        let text = action.take_text();
         let header = header(action, &deadline, budget, settings).map_err(SshError::NotSent)?;
 
-        let sent = connection.send(&[&header, body], deadline);
+        let sent = connection.send(&[&header, text.as_bytes()], deadline);
         // The receiver can answer before it reads the whole request, so a reply counts also after
         // an error of the write.
         match read_reply(&mut input, id, budget) {
@@ -214,43 +213,50 @@ mod tests {
 
     use super::Action;
     use super::Answer;
+    use super::BATCH_MODE;
+    use super::CONNECT_TIMEOUT;
+    use super::OPTION_END;
     use super::PROTOCOL_VERSION;
+    use super::RECEIVE;
+    use super::SSH;
+    use super::SSH_OPTION;
     use super::Ssh;
     use super::SshError;
     use super::protocol;
     use crate::budget::Budget;
     use crate::budget::Deadline;
+    use crate::budget::DeadlineError;
     use crate::budget::ReadAllowance;
     use crate::config::Settings;
+    use crate::constants::PROGRAM;
     use crate::identity::MachineName;
-    use crate::identity::MailboxId;
-    use crate::identity::MessageId;
-    use crate::identity::StaffId;
-    use crate::mailbox::ResultQuery;
-    use crate::message::SenderKey;
+    use crate::remote::fixture;
+    use crate::remote::fixture::ID;
 
-    const BODY: &[u8] = b"secret text";
-    const ID: &str = "01900000-0000-7000-8000-000000000001";
+    const BODY: &str = "secret text";
+    /// The first time for a script that sends the ready line and no reply.
+    const FIRST_TIME: Duration = Duration::from_millis(100);
     /// Sufficient time for a script that ends by itself.
     const LONG: Duration = Duration::from_secs(10);
     const OTHER_ID: &str = "01900000-0000-7000-8000-000000000002";
-    /// The time for a script that never ends.
+    /// The time for a wait that only the deadline ends.
     const SHORT: Duration = Duration::from_millis(400);
 
-    /// Calls the script with a request and the body `BODY`.
-    fn call(folder: &Path, script: &str, time: Duration) -> Result<Answer, SshError> {
-        let program = folder.join("ssh");
+    /// Writes the script that stands for `ssh`.
+    fn ssh(folder: &Path, script: &str) -> Ssh {
+        let program = folder.join(SSH);
         fs::write(&program, format!("#!/bin/sh\n{script}\n")).unwrap();
         fs::set_permissions(&program, PermissionsExt::from_mode(0o700)).unwrap();
-        call_program(&Ssh { program }, time)
+        Ssh { program }
     }
 
+    fn call(folder: &Path, script: &str, time: Duration) -> Result<Answer, SshError> {
+        call_program(&ssh(folder, script), time)
+    }
+
+    /// Calls the program with a message that has the text `BODY`.
     fn call_program(ssh: &Ssh, time: Duration) -> Result<Answer, SshError> {
-        let action = Action::Status(ResultQuery {
-            id:        MessageId::try_from(ID).unwrap(),
-            sender:    SenderKey::try_from("session:a").unwrap(),
-            recipient: MailboxId::Staff(StaffId::try_from("s0a1b2c3d4e5").unwrap()),
-        });
+        let action = Action::New(Box::new(fixture::mail(ID, BODY)));
         let mut budget = Budget {
             reads:    ReadAllowance::new(1_024 * 1_024),
             deadline: Deadline::after(time),
@@ -258,7 +264,7 @@ mod tests {
         // The folder of the program has no settings file.
         let settings = Settings::load(ssh.program.parent().unwrap());
         let machine = MachineName::try_from("server").unwrap();
-        ssh.call(&machine, action, BODY, &mut budget, &settings)
+        ssh.call(&machine, action, &mut budget, &settings)
     }
 
     /// A reply about the message `id`, which the mailbox does not have.
@@ -291,7 +297,7 @@ mod tests {
                 "{script}: {result:?}"
             );
             assert!(!input.exists(), "{script}");
-            fs::remove_file(folder.path().join("ssh")).unwrap();
+            fs::remove_file(folder.path().join(SSH)).unwrap();
         }
 
         let program = folder.path().join("absent");
@@ -303,28 +309,48 @@ mod tests {
     fn a_ready_connection_with_no_complete_reply_lost_it() {
         let folder = TempDir::new().unwrap();
         let ready = format!("echo '{}'", protocol::ready_line());
-        for (script, time) in [
-            (format!("{ready}\nexit 255"), LONG),
-            (format!("{ready}\nwhile read -r line; do :; done"), LONG),
-            (format!("{ready}\nread -r line\nprintf '{{\"v\":1,'"), LONG),
-            (format!("{ready}\nread -r line\necho other"), LONG),
+        for script in [
+            format!("{ready}\nexit 255"),
+            format!("{ready}\nwhile read -r line; do :; done"),
+            format!("{ready}\nread -r line\nprintf '{{\"v\":1,'"),
+            format!("{ready}\nread -r line\necho other"),
             // A reply about another message.
-            (
-                format!("{ready}\nread -r line\necho '{}'", reply(OTHER_ID)),
-                LONG,
-            ),
-            (
-                format!("{ready}\nwhile :; do read -r line || :; done"),
-                SHORT,
-            ),
+            format!("{ready}\nread -r line\necho '{}'", reply(OTHER_ID)),
         ] {
-            let result = call(folder.path(), &script, time);
+            let result = call(folder.path(), &script, LONG);
             assert!(
                 matches!(result, Err(SshError::ReplyLost(_))),
                 "{script}: {result:?}"
             );
-            fs::remove_file(folder.path().join("ssh")).unwrap();
+            fs::remove_file(folder.path().join(SSH)).unwrap();
         }
+    }
+
+    #[test]
+    fn a_reply_that_never_comes_ends_at_the_deadline() {
+        let folder = TempDir::new().unwrap();
+        // The script reads the whole request and keeps its output open.
+        let script = format!(
+            "echo '{}'\nwhile read -r line; do :; done\nexec sleep 60",
+            protocol::ready_line()
+        );
+        let ssh = ssh(folder.path(), &script);
+        // A shell that starts too late for the ready line gets two times the time.
+        let mut time = FIRST_TIME;
+        let result = loop {
+            match call_program(&ssh, time) {
+                Err(SshError::NotSent(_)) if time < LONG => time *= 2,
+                result => break result,
+            }
+        };
+        assert!(
+            matches!(
+                &result,
+                Err(SshError::ReplyLost(error))
+                    if error.to_string() == DeadlineError::Passed.to_string()
+            ),
+            "{result:?}"
+        );
     }
 
     #[test]
@@ -347,8 +373,11 @@ mod tests {
         );
         assert_eq!(
             fs::read_to_string(words).unwrap(),
-            "-o BatchMode=yes -o ConnectTimeout=5 server -- cargo-courier receive\n"
+            format!(
+                "{SSH_OPTION} {BATCH_MODE} {SSH_OPTION} {CONNECT_TIMEOUT}5 server {OPTION_END} \
+                 {PROGRAM} {RECEIVE}\n"
+            )
         );
-        assert_eq!(fs::read(body).unwrap(), BODY);
+        assert_eq!(fs::read_to_string(body).unwrap(), BODY);
     }
 }

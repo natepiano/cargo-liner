@@ -4,7 +4,9 @@ use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
 
-use crate::constants::CONVERSATION_PREFIXES;
+use crate::constants::CLAUDE_CONVERSATION;
+use crate::constants::CODEX_CONVERSATION;
+use crate::constants::CONVERSATION_MARK;
 use crate::constants::OTHER_PREFIXES;
 use crate::constants::PROGRAM;
 use crate::constants::STAFF_PREFIX;
@@ -20,14 +22,6 @@ pub(crate) enum Address {
     Name(String),
     Staff(StaffId),
     Conversation(NativeId),
-}
-
-#[derive(Debug, PartialEq, Eq, thiserror::Error)]
-pub(crate) enum AddressError {
-    #[error(transparent)]
-    Identity(#[from] IdentityError),
-    #[error("{PROGRAM} does not deliver to `{0}`; use send.py")]
-    NotDelivered(&'static str),
 }
 
 impl TryFrom<&str> for Address {
@@ -46,13 +40,16 @@ impl TryFrom<&str> for Address {
         if let Some(id) = without_prefix(text, STAFF_PREFIX) {
             return Ok(Self::Staff(StaffId::try_from(id)?));
         }
-        for prefix in CONVERSATION_PREFIXES {
-            if let Some(id) = without_prefix(text, prefix) {
-                let native_id = NativeId::try_from(format!("{prefix}{id}").as_str())?;
-                return Ok(Self::Conversation(native_id));
-            }
+        let conversation = text.split_once(CONVERSATION_MARK).and_then(|(word, id)| {
+            [CLAUDE_CONVERSATION, CODEX_CONVERSATION]
+                .into_iter()
+                .find(|family| family.eq_ignore_ascii_case(word))
+                .map(|family| format!("{family}{CONVERSATION_MARK}{id}"))
+        });
+        match conversation {
+            Some(text) => Ok(Self::Conversation(NativeId::try_from(text.as_str())?)),
+            None => Ok(Self::Name(text.to_owned())),
         }
-        Ok(Self::Name(text.to_owned()))
     }
 }
 
@@ -64,6 +61,14 @@ impl Display for Address {
             Self::Conversation(native_id) => native_id.fmt(formatter),
         }
     }
+}
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum AddressError {
+    #[error(transparent)]
+    Identity(#[from] IdentityError),
+    #[error("{PROGRAM} does not deliver to `{0}`; use send.py")]
+    NotDelivered(&'static str),
 }
 
 fn without_prefix<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {

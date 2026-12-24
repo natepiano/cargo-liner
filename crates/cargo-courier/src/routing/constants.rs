@@ -1,5 +1,7 @@
 //! Names and limits of the routing index.
 
+use std::time::Duration;
+
 use crate::bounded::json_shape::ShapeLimits;
 use crate::cli::arguments::OptionForm;
 
@@ -24,12 +26,18 @@ pub(super) const BUILD_TRIES: usize = 3;
 pub(super) const FEWEST_BLOCKS: usize = 16;
 /// The header has this length, with spaces after its JSON text.
 pub(super) const HEADER_BYTES: usize = 4_096;
+/// The first bytes of the index, because the layout is the first field of its header.
+pub(super) const HEADER_START: &[u8] = br#"{"layout":"#;
 /// The name of the index in the folder of the staff record.
 pub(super) const INDEX_FILE: &str = "staff.index.json";
 pub(super) const INDEX_MODE: u32 = 0o600;
 pub(super) const LAYOUT: u64 = 1;
+/// The wait before the next try to lock the folder of the index.
+pub(super) const LOCK_RETRY: Duration = Duration::from_millis(2);
 /// The largest number of blocks. The ranges of more blocks do not fit the header.
 pub(super) const MOST_BLOCKS: usize = 128;
+/// The largest staff record that a build reads. The read limit of an attempt does not apply to it.
+pub(super) const RECORD_BYTES: usize = 16_777_216;
 /// The largest staff row that a build accepts and a lookup reads.
 pub(super) const ROW_BYTES: usize = 16_384;
 pub(super) const ROW_LIMITS: ShapeLimits = ShapeLimits {
@@ -37,7 +45,8 @@ pub(super) const ROW_LIMITS: ShapeLimits = ShapeLimits {
     depth:  16,
     values: 1_024,
 };
-/// The rows that a build keeps for one key. A second row makes the key ambiguous.
+/// The rows that a build keeps for one key. A second row makes the key ambiguous. A conversation
+/// has this number for each agent family, because the family is not in its key.
 pub(super) const ROWS_PER_KEY: usize = 8;
 /// A build doubles the number of blocks while a block is larger.
 pub(super) const SPLIT_BYTES: usize = BLOCK_BYTES / 2;
@@ -47,6 +56,8 @@ pub(super) const SPLIT_BYTES: usize = BLOCK_BYTES / 2;
 pub(super) const CODEX_THREAD: &str = "CODEX_THREAD_ID";
 /// The parent processes that can have the session record of the sender.
 pub(super) const PARENT_STEPS: usize = 32;
+/// The processes that have no parent. The system gives `0` as the parent of the first process.
+pub(super) const TOP_PROCESSES: [u32; 2] = [0, 1];
 
 // staff record
 pub(super) const CLAUDE_DELIVERY: &str = "claude-delivery";
@@ -58,6 +69,8 @@ pub(super) const CODEX_FOLDER: &str = ".codex";
 /// The kinds that direct other members.
 pub(super) const DIRECTOR_KINDS: [&str; 3] = [PRODUCER, "showrunner", "unit"];
 pub(super) const PRODUCER: &str = "producer";
+/// The one known form of the staff record.
+pub(super) const STAFF_SCHEMA: u64 = 2;
 pub(super) const TEST_KIND_PREFIX: &str = "test_";
 /// The director of a worker delivers its messages.
 pub(super) const WORKER: &str = "worker";
