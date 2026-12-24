@@ -16,5 +16,8 @@ mod staff_row;
 
 pub(crate) use command::run;
 pub(crate) use error::RoutingError;
+pub(crate) use lookup::Duty;
+pub(crate) use lookup::DutyHolder;
 pub(crate) use lookup::Scope;
+pub(crate) use lookup::duty_holder;
 pub(crate) use sender::SenderName;

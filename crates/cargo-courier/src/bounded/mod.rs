@@ -22,6 +22,7 @@ use std::io::ErrorKind;
 use std::io::Read;
 
 use self::constants::CHUNK_BYTES;
+pub(crate) use self::frame::check_length;
 use crate::budget::AllowanceError;
 use crate::budget::Budget;
 use crate::budget::DeadlineError;

@@ -12,10 +12,12 @@ use codex::CodexTransport;
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::bounded::ReadError;
 use crate::budget::AllowanceError;
 use crate::budget::Budget;
 use crate::budget::DeadlineError;
 use crate::config::Settings;
+use crate::constants::HomeError;
 use crate::identity::Checksum;
 use crate::identity::DeliveryId;
 use crate::identity::Family;
@@ -93,7 +95,6 @@ pub(crate) enum PreWrite {
     Stop,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "first user: the Claude route"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SubmitResult {
     /// Proof exists that the recipient got no byte.
@@ -104,7 +105,7 @@ pub(crate) enum SubmitResult {
     Uncertain(UncertainReason),
 }
 
-#[expect(dead_code, reason = "first user: the Claude route")]
+#[cfg_attr(not(test), expect(dead_code, reason = "first user: the Codex route"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RejectionReason {
     NotBuilt,
@@ -118,7 +119,7 @@ pub(crate) enum RejectionReason {
     Stopped,
 }
 
-#[expect(dead_code, reason = "first user: the Claude route")]
+#[expect(dead_code, reason = "first user: the Codex route")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum UncertainReason {
     /// The deadline passed after the first byte could leave.
@@ -129,7 +130,7 @@ pub(crate) enum UncertainReason {
     UnknownReply,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "first user: the Claude route"))]
+#[cfg_attr(not(test), expect(dead_code, reason = "first user: the receipt check"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReceiptCheck {
     /// The conversation recorded the complete input.
@@ -140,7 +141,7 @@ pub(crate) enum ReceiptCheck {
 }
 
 /// Why a receipt check cannot give an answer.
-#[expect(dead_code, reason = "first user: the Claude route")]
+#[expect(dead_code, reason = "first user: the receipt check")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StopReason {
     NotBuilt,
@@ -159,7 +160,7 @@ pub(crate) enum StopReason {
 }
 
 /// Why no route is proved. Nothing went to the recipient.
-#[expect(dead_code, reason = "first user: the Claude route")]
+#[expect(dead_code, reason = "first user: the Codex route")]
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum RouteError {
     #[error("the {0} route is off")]
@@ -188,8 +189,21 @@ pub(crate) enum RouteError {
     Allowance(#[from] AllowanceError),
     #[error(transparent)]
     Deadline(#[from] DeadlineError),
+    #[error(transparent)]
+    Home(#[from] HomeError),
     #[error("read the facts of the route")]
     Read(#[from] Error),
+}
+
+impl From<ReadError> for RouteError {
+    fn from(error: ReadError) -> Self {
+        match error {
+            ReadError::Allowance(error) => error.into(),
+            ReadError::Deadline(error) => error.into(),
+            ReadError::Io(error) => error.into(),
+            error @ ReadError::TooLarge => Self::Read(Error::other(error)),
+        }
+    }
 }
 
 /// Whether the settings permit a submission to a family.
@@ -203,15 +217,18 @@ pub(crate) enum RouteState {
     not(test),
     expect(dead_code, reason = "first user: the `wake` command")
 )]
-fn for_family(family: Family, settings: &Settings) -> Result<&'static dyn Transport, RouteError> {
-    let (state, transport): (_, &'static dyn Transport) = match family {
-        Family::Claude => (settings.routes.claude, &ClaudeTransport),
-        Family::Codex => (settings.routes.codex, &CodexTransport),
+fn for_family(family: Family, settings: &Settings) -> Result<Box<dyn Transport + '_>, RouteError> {
+    let state = match family {
+        Family::Claude => settings.routes.claude,
+        Family::Codex => settings.routes.codex,
     };
-    match state {
-        RouteState::Off => Err(RouteError::Off(family)),
-        RouteState::On => Ok(transport),
+    if state == RouteState::Off {
+        return Err(RouteError::Off(family));
     }
+    Ok(match family {
+        Family::Claude => Box::new(ClaudeTransport::new(settings)?),
+        Family::Codex => Box::new(CodexTransport),
+    })
 }
 
 #[cfg(test)]
@@ -224,8 +241,8 @@ mod tests {
 
     use tempfile::TempDir;
 
-    use super::ClaudeRoute;
     use super::CodexRoute;
+    use super::CodexTransport;
     use super::ConversationOwner;
     use super::Destination;
     use super::PreWrite;
@@ -237,6 +254,7 @@ mod tests {
     use super::StopReason;
     use super::Submission;
     use super::SubmitResult;
+    use super::Transport;
     use super::for_family;
     use crate::budget::Budget;
     use crate::budget::Deadline;
@@ -248,17 +266,26 @@ mod tests {
     use crate::identity::NativeId;
     use crate::identity::StaffId;
 
-    fn route(native_id: NativeId) -> ProvenRoute {
-        match native_id.family() {
-            Family::Claude => ProvenRoute::Claude(ClaudeRoute { native_id }),
-            Family::Codex => ProvenRoute::Codex(CodexRoute { native_id }),
+    #[test]
+    fn a_route_is_off_by_default() {
+        let folder = TempDir::new().unwrap();
+        let mut settings = Settings::load(folder.path());
+        for family in [Family::Claude, Family::Codex] {
+            assert!(matches!(
+                for_family(family, &settings),
+                Err(RouteError::Off(off)) if off == family
+            ));
+        }
+        settings.routes.claude = RouteState::On;
+        settings.routes.codex = RouteState::On;
+        for family in [Family::Claude, Family::Codex] {
+            assert!(for_family(family, &settings).is_ok());
         }
     }
 
     #[test]
-    fn a_route_is_off_by_default_and_not_built_when_on() {
-        let folder = TempDir::new().unwrap();
-        let mut settings = Settings::load(folder.path());
+    fn the_codex_route_is_not_built() {
+        let native_id = NativeId::try_from("codex:a").unwrap();
         let mut budget = Budget {
             reads:    ReadAllowance::new(1),
             deadline: Deadline::after(Duration::from_secs(1)),
@@ -268,37 +295,23 @@ mod tests {
             text:     "text".to_owned(),
             checksum: Checksum::try_from(format!("sha256:{}", "0".repeat(64)).as_str()).unwrap(),
         };
-        for text in ["session:a", "codex:a"] {
-            let native_id = NativeId::try_from(text).unwrap();
-            let family = native_id.family();
-            assert!(matches!(
-                for_family(family, &settings),
-                Err(RouteError::Off(off)) if off == family
-            ));
-
-            settings.routes.claude = RouteState::On;
-            settings.routes.codex = RouteState::On;
-            let transport = for_family(family, &settings).unwrap();
-            let destination = Destination {
-                native_id: native_id.clone(),
-                owner:     ConversationOwner::Unlisted,
-            };
-            assert!(matches!(
-                transport.prove(&destination, &mut budget),
-                Err(RouteError::NotBuilt)
-            ));
-            let route = route(native_id);
-            assert_eq!(
-                transport.submit(&route, &submission, &|| PreWrite::Proceed, &mut budget),
-                SubmitResult::Rejected(RejectionReason::NotBuilt)
-            );
-            assert_eq!(
-                transport.check(&route, &submission, &mut budget),
-                ReceiptCheck::Stopped(StopReason::NotBuilt)
-            );
-            settings.routes.claude = RouteState::Off;
-            settings.routes.codex = RouteState::Off;
-        }
+        let destination = Destination {
+            native_id: native_id.clone(),
+            owner:     ConversationOwner::Unlisted,
+        };
+        assert!(matches!(
+            CodexTransport.prove(&destination, &mut budget),
+            Err(RouteError::NotBuilt)
+        ));
+        let route = ProvenRoute::Codex(CodexRoute { native_id });
+        assert_eq!(
+            CodexTransport.submit(&route, &submission, &|| PreWrite::Proceed, &mut budget),
+            SubmitResult::Rejected(RejectionReason::NotBuilt)
+        );
+        assert_eq!(
+            CodexTransport.check(&route, &submission, &mut budget),
+            ReceiptCheck::Stopped(StopReason::NotBuilt)
+        );
     }
 
     #[test]
@@ -316,7 +329,7 @@ mod tests {
             destination
         );
 
-        let route = route(native_id);
+        let route = ProvenRoute::Codex(CodexRoute { native_id });
         let json = serde_json::to_string(&route).unwrap();
         assert_eq!(json, r#"{"kind":"codex","native_id":"codex:a"}"#);
         assert_eq!(serde_json::from_str::<ProvenRoute>(&json).unwrap(), route);
