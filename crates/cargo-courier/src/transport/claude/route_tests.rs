@@ -13,6 +13,8 @@ use std::io::Read;
 use std::io::Write;
 use std::iter;
 use std::net::Shutdown;
+use std::num::NonZeroU64;
+use std::os::unix::net::SocketAddr;
 use std::os::unix::net::UnixListener;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -44,15 +46,19 @@ use super::constants::REQUEST_SOCKET;
 use super::constants::SEND_FOLDER;
 use super::constants::SEND_TOOL;
 use super::constants::UDS_PREFIX;
+use super::constants::WAKE_SOCKET;
+use super::endpoint;
 use super::frame;
 use super::http;
 use super::http::HttpMessage;
+use super::request::SendFolder;
 use super::stream;
 use crate::budget::Deadline;
 use crate::budget::tests;
 use crate::cli;
 use crate::cli::arguments::Arguments;
 use crate::config::Settings;
+use crate::constants;
 use crate::constants::PROGRAM;
 use crate::identity::Checksum;
 use crate::identity::DeliveryId;
@@ -90,6 +96,26 @@ fn command_process() -> ExitCode {
                 .map(OsString::from),
         )
     })
+}
+
+#[test]
+fn the_longest_socket_paths_of_this_user_fit_the_system() {
+    let run_root = constants::run_root().unwrap();
+    let send_folder = SendFolder::new(&run_root, DeliveryId::new());
+    let deliver_address = send_folder.address();
+    for path in [
+        send_folder.request_socket(),
+        deliver_address.strip_prefix(UDS_PREFIX).unwrap().into(),
+        endpoint::folder(&run_root, NonZeroU64::MAX).join(WAKE_SOCKET),
+    ] {
+        let result = SocketAddr::from_pathname(&path);
+        assert!(
+            result.is_ok(),
+            "{} has {} bytes: {result:?}",
+            path.display(),
+            path.as_os_str().len()
+        );
+    }
 }
 
 /// A folder whose path leaves room for the path of a socket.

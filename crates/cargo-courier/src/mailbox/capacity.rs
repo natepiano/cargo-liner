@@ -3,7 +3,6 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fs;
-use std::io;
 use std::io::Error;
 use std::io::ErrorKind;
 use std::path::Path;
@@ -17,6 +16,8 @@ use super::index::Index;
 use super::lock::MailboxLock;
 use super::schedule::Schedule;
 use super::schedule::Usage;
+use crate::budget::Deadline;
+use crate::budget::DeadlineError;
 use crate::config::Settings;
 use crate::identity::MessageId;
 use crate::identity::Priority;
@@ -77,18 +78,23 @@ pub(super) enum CapacityError {
     List(#[from] Error),
     #[error(transparent)]
     Durable(#[from] DurableError),
+    #[error(transparent)]
+    Deadline(#[from] DeadlineError),
 }
 
 /// Counts at most `limit` files after the position `after` from their metadata.
 ///
 /// The first group also has the reservations. A pending file that the index does not have adds only
-/// its disk blocks, because its reservation has its place.
+/// its disk blocks, because its reservation has its place. The caller holds the lock for all
+/// groups, so no other writer changes the files between two of them.
+#[cfg_attr(not(test), expect(dead_code, reason = "first user: the recovery"))]
 pub(super) fn rebuild(
     lock: &MailboxLock,
     schedule: &Schedule,
     index: &Index,
     limit: usize,
     after: Option<&str>,
+    deadline: &Deadline,
 ) -> Result<RebuildStep, CapacityError> {
     let mut step = RebuildStep {
         routine:         Usage::default(),
@@ -106,15 +112,17 @@ pub(super) fn rebuild(
         .iter()
         .map(|entry| (entry.id, entry.priority))
         .collect();
-    let group = files_after(lock.folder(), limit, after)?;
+    let group = files_after(lock.folder(), limit, after, deadline)?;
     for file in &group {
+        deadline.remaining()?;
         let path = lock.folder().join(file);
-        step.allocated_bytes += match durable::allocated_bytes(&path) {
+        let allocated = match durable::allocated_bytes(&path) {
             Ok(bytes) => bytes,
             // A writer creates its temporary file, and can remove it, with no lock.
             Err(DurableError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => 0,
             Err(error) => return Err(error.into()),
         };
+        step.allocated_bytes = step.allocated_bytes.saturating_add(allocated);
         if let Some(priority) = message_id(file).and_then(|id| priorities.get(&id)) {
             step.usage(*priority)
                 .add(fs::symlink_metadata(&path)?.len());
@@ -138,7 +146,12 @@ impl RebuildStep {
 }
 
 /// The first `limit` files after `after`, as paths in the mailbox. It holds no more names.
-fn files_after(folder: &Path, limit: usize, after: Option<&str>) -> io::Result<Vec<String>> {
+fn files_after(
+    folder: &Path,
+    limit: usize,
+    after: Option<&str>,
+    deadline: &Deadline,
+) -> Result<Vec<String>, CapacityError> {
     let position = after.map(|path| path.rsplit_once('/').unwrap_or(("", path)));
     let start = position
         .and_then(|(area, _)| FILE_FOLDERS.iter().position(|folder| *folder == area))
@@ -150,7 +163,7 @@ fn files_after(folder: &Path, limit: usize, after: Option<&str>) -> io::Result<V
             .map(|(_, name)| name);
         let free = limit - files.len();
         files.extend(
-            first_names(&folder.join(area), free, last)?
+            first_names(&folder.join(area), free, last, deadline)?
                 .into_iter()
                 .map(|name| {
                     if area.is_empty() {
@@ -168,13 +181,19 @@ fn files_after(folder: &Path, limit: usize, after: Option<&str>) -> io::Result<V
 }
 
 /// The first `limit` names of files after `last` in the order of the names.
-fn first_names(folder: &Path, limit: usize, last: Option<&str>) -> io::Result<BTreeSet<String>> {
+fn first_names(
+    folder: &Path,
+    limit: usize,
+    last: Option<&str>,
+    deadline: &Deadline,
+) -> Result<BTreeSet<String>, CapacityError> {
     let entries = match fs::read_dir(folder) {
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(BTreeSet::new()),
         entries => entries?,
     };
     let mut names = BTreeSet::new();
     for entry in entries {
+        deadline.remaining()?;
         let entry = entry?;
         let Ok(name) = entry.file_name().into_string() else {
             continue;

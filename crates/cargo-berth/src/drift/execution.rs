@@ -1582,7 +1582,7 @@ impl Display for DriftExecutionError {
             Self::Claim(error) => error.fmt(formatter),
             Self::CoordinationIdentity(rejection) => rejection.fmt(formatter),
             Self::EarlierClaimsNotRead => {
-                formatter.write_str("the session index does not hold the older claims yet")
+                formatter.write_str("the session index does not hold the earlier claims yet")
             },
             Self::PostWriteClaimRejected(rejection) => rejection.fmt(formatter),
         }

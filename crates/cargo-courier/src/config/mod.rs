@@ -77,31 +77,32 @@ use crate::zone::Zone;
 #[expect(dead_code, reason = "first user: each command reads its own settings")]
 #[derive(Debug)]
 pub(crate) struct Settings {
-    alert_duty:            String,
-    pub(crate) batch:      Capacity,
-    pub(crate) body_bytes: u64,
+    alert_duty:                  String,
+    pub(crate) batch:            Capacity,
+    pub(crate) body_bytes:       u64,
     /// The bytes of the settings files and the zone file.
-    pub(crate) bytes_read: u64,
-    clock_skew:            Duration,
-    codex_daemon:          CodexDaemonSettings,
-    pub(crate) delivery:   DeliverySettings,
-    helper:                HelperSettings,
-    log:                   LogSettings,
-    pub(crate) machines:   MachineSettings,
-    pub(crate) mailbox:    MailboxSettings,
-    program:               String,
-    pub(crate) quiet:      QuietSettings,
-    pub(crate) receipts:   ReceiptSettings,
-    repair_interval:       Duration,
-    pub(crate) repeats:    RepeatSettings,
-    pub(crate) routes:     RouteSettings,
-    slots:                 SlotSettings,
-    temporary_expiry:      Duration,
-    version:               u64,
-    wake:                  WakeSettings,
+    pub(crate) bytes_read:       u64,
+    pub(crate) clock_skew:       Duration,
+    codex_daemon:                CodexDaemonSettings,
+    pub(crate) delivery:         DeliverySettings,
+    helper:                      HelperSettings,
+    log:                         LogSettings,
+    pub(crate) machines:         MachineSettings,
+    pub(crate) mailbox:          MailboxSettings,
+    /// The program that a timer starts.
+    pub(crate) program:          String,
+    pub(crate) quiet:            QuietSettings,
+    pub(crate) receipts:         ReceiptSettings,
+    repair_interval:             Duration,
+    pub(crate) repeats:          RepeatSettings,
+    pub(crate) routes:           RouteSettings,
+    slots:                       SlotSettings,
+    pub(crate) temporary_expiry: Duration,
+    version:                     u64,
+    wake:                        WakeSettings,
     /// The time zone of the user.
-    zone:                  Zone,
-    faults:                Vec<SettingFault>,
+    zone:                        Zone,
+    faults:                      Vec<SettingFault>,
 }
 
 /// The largest number of messages and of bytes.
@@ -150,6 +151,13 @@ pub(crate) struct MachineSettings {
     pub(crate) this: Option<MachineName>,
     /// The alias of the machine that holds each timer.
     timer:           String,
+}
+
+/// The machine whose service manager has the timers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TimerPlace {
+    ThisMachine,
+    OtherMachine,
 }
 
 /// One machine that a request can go to.
@@ -229,6 +237,13 @@ impl MachineSettings {
             .iter()
             .find(|machine| machine.name == *name || machine.hosts.contains(&host))
             .map(|machine| &machine.name)
+    }
+
+    pub(crate) fn timer_place(&self) -> TimerPlace {
+        match &self.this {
+            Some(this) if this.to_string() == self.timer => TimerPlace::ThisMachine,
+            _ => TimerPlace::OtherMachine,
+        }
     }
 }
 
@@ -506,7 +521,7 @@ courier.receipt.check_seconds=2
 courier.receipt.keep_hours=24
 courier.receipt.pages=128
 courier.receipt.page_entries=64
-courier.receipt.page_bytes=16384
+courier.receipt.page_bytes=32768
 courier.retry.delays_seconds=30 60 120
 courier.message.body_bytes=16384
 courier.batch.messages=32

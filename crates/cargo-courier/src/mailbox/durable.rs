@@ -7,6 +7,7 @@ use std::fs;
 use std::fs::DirBuilder;
 use std::fs::File;
 use std::fs::OpenOptions;
+use std::io;
 use std::io::Error;
 use std::io::Write;
 use std::os::unix::fs::DirBuilderExt;
@@ -20,6 +21,8 @@ use super::constants::BLOCK_BYTES;
 use super::constants::PRIVATE_FILE_MODE;
 use super::constants::TEMPORARY_FOLDER;
 use super::constants::TEMPORARY_SUFFIX;
+#[cfg(test)]
+use super::fixture;
 use super::lock::MailboxLock;
 use crate::constants::PRIVATE_FOLDER_MODE;
 
@@ -33,7 +36,7 @@ pub(super) enum DurableError {
 }
 
 impl DurableError {
-    fn at(path: &Path) -> impl FnOnce(Error) -> Self {
+    pub(super) fn at(path: &Path) -> impl FnOnce(Error) -> Self {
         move |source| Self::Io {
             path: path.to_owned(),
             source,
@@ -69,7 +72,7 @@ pub(super) fn remove(_: &MailboxLock, target: &Path) -> Result<(), DurableError>
 /// The size of the disk blocks of a file, which is not its length.
 pub(super) fn allocated_bytes(path: &Path) -> Result<u64, DurableError> {
     let metadata = fs::symlink_metadata(path).map_err(DurableError::at(path))?;
-    Ok(metadata.blocks() * BLOCK_BYTES)
+    Ok(metadata.blocks().saturating_mul(BLOCK_BYTES))
 }
 
 /// Creates `folder` and each missing parent for this user only.
@@ -106,7 +109,7 @@ pub(super) fn write_flushed(path: &Path, bytes: &[u8]) -> Result<(), DurableErro
         .open(path)
         .and_then(|mut file| {
             file.write_all(bytes)?;
-            file.sync_all()
+            flush(&file)
         })
         .map_err(DurableError::at(path))
 }
@@ -116,10 +119,16 @@ fn rename(from: &Path, to: &Path) -> Result<(), DurableError> {
     flush_parent(to)
 }
 
+#[cfg(not(test))]
+fn flush(file: &File) -> io::Result<()> { file.sync_all() }
+
+#[cfg(test)]
+fn flush(file: &File) -> io::Result<()> { fixture::flush(file) }
+
 /// Flushes the folder that holds the name of `path`.
 fn flush_parent(path: &Path) -> Result<(), DurableError> {
     let parent = path.parent().unwrap_or(path);
     File::open(parent)
-        .and_then(|folder| folder.sync_all())
+        .and_then(|folder| flush(&folder))
         .map_err(DurableError::at(parent))
 }

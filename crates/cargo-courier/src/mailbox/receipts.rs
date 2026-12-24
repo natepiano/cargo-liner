@@ -91,6 +91,7 @@ struct Page {
 
 impl ReceiptEntry {
     /// The receipt of the message that `message` names in the index of `recipient`.
+    #[cfg_attr(not(test), expect(dead_code, reason = "first user: the deliveries"))]
     pub(super) fn new(
         message: &IndexEntry,
         recipient: &MailboxId,
@@ -165,8 +166,10 @@ pub(super) fn has_room(
     }
 }
 
-/// Stores each entry in place of the entry with the same ID, and gives the number of new IDs. It
-/// writes each page one time, and no page when one of them has no room.
+/// Stores each entry in place of the entry with the same ID, and gives the number of new IDs. The
+/// last one of several entries with one ID stays. It writes each page one time, and no page when
+/// one of them has no room.
+#[cfg_attr(not(test), expect(dead_code, reason = "first user: the deliveries"))]
 pub(super) fn record(
     lock: &MailboxLock,
     entries: &[ReceiptEntry],
@@ -176,10 +179,11 @@ pub(super) fn record(
     let mut batches: BTreeMap<PathBuf, Vec<&ReceiptEntry>> = BTreeMap::new();
     for entry in entries {
         let page = page_of(entry.id, settings);
-        batches
+        let batch = batches
             .entry(path(lock.folder(), page, entry.priority))
-            .or_default()
-            .push(entry);
+            .or_default();
+        batch.retain(|earlier| earlier.id != entry.id);
+        batch.push(entry);
     }
     let mut added = 0;
     let mut files = Vec::with_capacity(batches.len());
@@ -204,20 +208,25 @@ pub(super) fn record(
     Ok(added)
 }
 
-/// The receipt of `id`. It reads one page and needs no lock.
+/// The receipt of `id`. It reads the page of each priority and needs no lock.
 pub(super) fn find(
     folder: &Path,
     id: MessageId,
-    priority: Priority,
     settings: &Settings,
     budget: &mut Budget,
 ) -> Result<Option<ReceiptEntry>, ReceiptError> {
-    let path = path(folder, page_of(id, settings), priority);
-    let page = Page::read(&path, settings, budget)?;
-    Ok(page.entries.into_iter().find(|entry| entry.id == id))
+    for priority in [Priority::Routine, Priority::Urgent] {
+        let path = path(folder, page_of(id, settings), priority);
+        let page = Page::read(&path, settings, budget)?;
+        if let Some(entry) = page.entries.into_iter().find(|entry| entry.id == id) {
+            return Ok(Some(entry));
+        }
+    }
+    Ok(None)
 }
 
 /// Removes each entry of a page that expired and is not in `referenced`, and gives their number.
+#[cfg_attr(not(test), expect(dead_code, reason = "first user: the cleanup"))]
 pub(super) fn expire(
     lock: &MailboxLock,
     page: PageNumber,

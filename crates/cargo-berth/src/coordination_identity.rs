@@ -676,7 +676,7 @@ enum MismatchRetry {
         path_arguments: String,
     },
     /// The session index does not hold every claim yet, so a local claim can exist.
-    OlderClaimsNotRead,
+    EarlierClaimsNotRead,
 }
 
 impl MismatchRetry {
@@ -700,7 +700,7 @@ impl MismatchRetry {
                 path_arguments: selection_path_arguments(commands),
             },
             LocalSessionClaim::Unproved => self,
-            LocalSessionClaim::NotRead => Self::OlderClaimsNotRead,
+            LocalSessionClaim::NotRead => Self::EarlierClaimsNotRead,
         }
     }
 }
@@ -737,6 +737,11 @@ impl CoordinationIdentityRejection {
             Self::WorktreeHeldByAnotherRun { .. } => "worktree_held_by_another_run",
             Self::SessionWorktreeMismatch(_) => "session_worktree_mismatch",
         }
+    }
+
+    /// Whether a claim that the session index does not hold yet can end this rejection.
+    pub(crate) fn awaits_earlier_claims(&self) -> bool {
+        matches!(self, Self::SessionWorktreeMismatch(rejection) if rejection.retry == MismatchRetry::EarlierClaimsNotRead)
     }
 
     /// Return reservation ids directly named by this rejection.
@@ -897,8 +902,8 @@ impl Display for SessionWorktreeMismatchRejection {
                 formatter,
                 "This session or another key of its unit owns reservation {reservation_id} in the issuing folder. To select it, run `cargo-berth check --reservation {reservation_id} {path_arguments}`. If the check reports an overlap, resolve the overlap first. ",
             ),
-            MismatchRetry::OlderClaimsNotRead => formatter.write_str(
-                "cargo-berth does not have the older claims of this repository yet, so it does not know if this session has a claim in the issuing folder. For work in the issuing folder, run the same command again before you start a claim. ",
+            MismatchRetry::EarlierClaimsNotRead => formatter.write_str(
+                "cargo-berth does not have the earlier claims of this repository yet, so it does not know if this session has a claim in the issuing folder. For work in the issuing folder, run the same command again before you start a claim. ",
             ),
             MismatchRetry::Git => write!(
                 formatter,

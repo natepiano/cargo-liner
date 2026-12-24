@@ -27,6 +27,7 @@ use crate::identity::Priority;
 use crate::message::Timestamp;
 use crate::process::Pid;
 use crate::process::ProcessStart;
+use crate::wake::timer::ArmedWake;
 
 /// The one record that decides when a mailbox has work.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,12 +46,13 @@ pub(super) struct Schedule {
     pub(super) last_user_prompt:  Option<Timestamp>,
     pub(super) prompt_holds:      Vec<PromptHold>,
     pub(super) deadlines:         Deadlines,
-    pub(super) wake:              Option<Wake>,
+    pub(super) wake:              Option<ArmedWake>,
     pub(super) reservations:      Vec<Reservation>,
     pub(super) counts:            Counts,
     /// The last file that the cleanup inspected. It is absent after a complete cleanup.
     pub(super) cleanup_position:  Option<String>,
     pub(super) alerts:            Alerts,
+    pub(super) notices:           Vec<Notice>,
 }
 
 /// The part of the schedule that a program with an older layout can read.
@@ -78,17 +80,6 @@ pub(super) struct Deadlines {
     pub(super) retry:         Option<Timestamp>,
     pub(super) notice:        Option<Timestamp>,
     pub(super) cleanup:       Option<Timestamp>,
-}
-
-/// The timer that starts the next pass.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Wake {
-    pub(super) armed_for: Timestamp,
-    /// The name of the timer in the service manager.
-    pub(super) unit:      String,
-    /// The version of the schedule that set the timer.
-    pub(super) version:   u64,
 }
 
 /// The room that a writer holds for a message before its publication.
@@ -131,8 +122,13 @@ pub(super) struct Usage {
 
 impl Usage {
     pub(super) const fn add(&mut self, bytes: u64) {
-        self.messages += 1;
-        self.bytes += bytes;
+        self.messages = self.messages.saturating_add(1);
+        self.bytes = self.bytes.saturating_add(bytes);
+    }
+
+    const fn remove(&mut self, bytes: u64) {
+        self.messages = self.messages.saturating_sub(1);
+        self.bytes = self.bytes.saturating_sub(bytes);
     }
 }
 
@@ -157,6 +153,34 @@ pub(super) enum FullAlert {
     #[default]
     Clear,
     Open,
+}
+
+/// A notice to a person about one condition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Notice {
+    pub(super) condition: NoticeCondition,
+    pub(super) state:     NoticeState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum NoticeCondition {
+    /// A delivery ended with no confirmed receipt.
+    Failed { delivery: DeliveryId },
+    /// Nothing proves the result of a delivery.
+    Uncertain { delivery: DeliveryId },
+    /// The routine mailbox has no room.
+    Full,
+    /// The repair of the mailbox did not succeed.
+    Repair,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum NoticeState {
+    Open,
+    Sent,
 }
 
 /// Why the schedule was not read or not changed.
@@ -193,6 +217,7 @@ impl Schedule {
             counts: Counts::default(),
             cleanup_position: None,
             alerts: Alerts::default(),
+            notices: Vec::new(),
         }
     }
 
@@ -235,6 +260,7 @@ impl Schedule {
     }
 
     /// Keeps the later of the stored prompt time and `at`.
+    #[cfg_attr(not(test), expect(dead_code, reason = "first user: the prompt hold"))]
     pub(super) fn record_prompt(&mut self, at: Timestamp) {
         self.last_user_prompt = self.last_user_prompt.max(Some(at));
     }
@@ -247,6 +273,112 @@ impl Schedule {
                     .map_or(start, |prompt| prompt.max(start))
             })
             .map(|start| start.plus(quiet))
+    }
+
+    /// Adds the reservation with its room, and gives the time when its message is due.
+    pub(super) fn reserve(
+        &mut self,
+        reservation: Reservation,
+        quiet: Duration,
+        now: Timestamp,
+    ) -> Timestamp {
+        let due = match reservation.priority {
+            Priority::Urgent => now,
+            Priority::Routine => {
+                self.batch_start.get_or_insert(now);
+                self.delivery_due(quiet).map_or(now, |due| due.max(now))
+            },
+        };
+        let delivery = &mut self.deadlines.delivery;
+        *delivery = Some(delivery.map_or(due, |stored| stored.min(due)));
+        self.usage(reservation.priority).add(reservation.bytes);
+        self.reservations.push(reservation);
+        due
+    }
+
+    /// Removes the reservation of a message that the index has now. The message keeps the room.
+    pub(super) fn take_reservation(&mut self, id: MessageId) -> Option<Reservation> {
+        let position = self.reservations.iter().position(|held| held.id == id)?;
+        Some(self.reservations.remove(position))
+    }
+
+    /// Removes the reservation of a message that never entered, and gives its room back.
+    pub(super) fn release_reservation(&mut self, id: MessageId) {
+        if let Some(Reservation {
+            priority, bytes, ..
+        }) = self.take_reservation(id)
+        {
+            self.usage(priority).remove(bytes);
+        }
+    }
+
+    /// Sets the delivery deadline again after a reservation went away.
+    pub(super) fn restore_delivery(&mut self, index: &Index, quiet: Duration) {
+        let waits = |priority| {
+            index.oldest_unclaimed(priority).is_some()
+                || self
+                    .reservations
+                    .iter()
+                    .any(|held| held.priority == priority)
+        };
+        let (routine, urgent) = (waits(Priority::Routine), waits(Priority::Urgent));
+        if !routine {
+            self.batch_start = None;
+        }
+        if !urgent {
+            self.deadlines.delivery = self.delivery_due(quiet);
+        }
+    }
+
+    const fn usage(&mut self, priority: Priority) -> &mut Usage {
+        match priority {
+            Priority::Routine => &mut self.counts.routine,
+            Priority::Urgent => &mut self.counts.urgent,
+        }
+    }
+
+    /// Whether a pass comes for work that is due at `due` and that version `version` added. The
+    /// writer of a later wake read that work.
+    pub(super) fn has_wake_for(&self, version: u64, due: Timestamp) -> bool {
+        self.wake
+            .as_ref()
+            .is_some_and(|wake| wake.version >= version || wake.armed_for <= due)
+    }
+
+    /// Stores `armed` when no later writer stored a wake, and gives the wake that has no use now.
+    pub(super) const fn keep_later_wake(&mut self, armed: ArmedWake) -> Option<ArmedWake> {
+        match &self.wake {
+            Some(stored) if stored.version > armed.version => Some(armed),
+            _ => self.wake.replace(armed),
+        }
+    }
+
+    /// Asks the next pass for a notice about `condition`, one time while the condition continues.
+    pub(super) fn request_notice(&mut self, condition: NoticeCondition, now: Timestamp) {
+        if self
+            .notices
+            .iter()
+            .all(|notice| notice.condition != condition)
+        {
+            self.notices.push(Notice {
+                condition,
+                state: NoticeState::Open,
+            });
+            self.deadlines.notice = Some(now);
+        }
+    }
+
+    /// Forgets the notice about a condition that ended.
+    #[cfg_attr(not(test), expect(dead_code, reason = "first user: the pass"))]
+    pub(super) fn clear_notice(&mut self, condition: NoticeCondition) {
+        self.notices.retain(|notice| notice.condition != condition);
+        if self
+            .notices
+            .iter()
+            .all(|notice| notice.state == NoticeState::Sent)
+        {
+            self.deadlines.notice = None;
+        }
     }
 
     /// Stores a change that began from `read_version`.

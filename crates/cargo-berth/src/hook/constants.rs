@@ -3,7 +3,8 @@
 pub(super) const SAVED_STATE_PREPARATION_MESSAGE: &str = "cargo-berth prepares its saved state after an update. This edit was not made. Try the edit again.";
 
 // unfinished check of a Bash call
-/// The Bash hook appended a record, and then did not get a lock or the older claims that it needs.
+/// The Bash hook appended a record, and then did not get a lock or the earlier claims that it
+/// needs.
 pub(super) const UNFINISHED_CHECK_SUMMARY: &str =
     "cargo-berth changed the ledger, but it did not finish the check of this Bash call.";
 pub(super) const UNFINISHED_CHECK_DETAIL: &str = "The check could not get some of its data. The next Bash call checks the changed files again. Run `cargo-berth board --json` to read the current reservations.";

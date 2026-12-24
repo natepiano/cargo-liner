@@ -26,7 +26,6 @@ pub(super) struct ResultQuery {
     pub(super) id:        MessageId,
     pub(super) sender:    SenderKey,
     pub(super) recipient: MailboxId,
-    pub(super) priority:  Priority,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,6 +44,24 @@ pub(super) enum StoredResult {
     Unknown,
 }
 
+impl From<EntryState> for StoredResult {
+    fn from(state: EntryState) -> Self {
+        match state {
+            EntryState::Pending => Self::Saved,
+            EntryState::Claimed(delivery) => Self::Claimed { delivery },
+        }
+    }
+}
+
+impl From<&ReceiptEntry> for StoredResult {
+    fn from(entry: &ReceiptEntry) -> Self {
+        match entry.result {
+            ReceiptResult::Confirmed => Self::Confirmed { at: entry.at },
+            ReceiptResult::Failed | ReceiptResult::Rejected => Self::Failed { at: entry.at },
+        }
+    }
+}
+
 /// Why the stored result was not read.
 #[derive(Debug, thiserror::Error)]
 pub(super) enum ResultError {
@@ -55,6 +72,10 @@ pub(super) enum ResultError {
 }
 
 /// Reads the stored result of one message. It takes no lock, and reads no body and no claim.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "first user: the `status` command")
+)]
 pub(super) fn lookup(
     mailbox: &Mailbox,
     query: &ResultQuery,
@@ -68,10 +89,7 @@ pub(super) fn lookup(
         if (&entry.sender, &mailbox.id) != (&query.sender, &query.recipient) {
             return Ok(StoredResult::Unknown);
         }
-        return Ok(match entry.state {
-            EntryState::Pending => StoredResult::Saved,
-            EntryState::Claimed(delivery) => StoredResult::Claimed { delivery },
-        });
+        return Ok(entry.state.into());
     }
     // A delivery that ends between the two reads stores the receipt before it removes the entry.
     Ok(receipt(mailbox, query, settings, budget)?.unwrap_or(StoredResult::Unknown))
@@ -83,17 +101,12 @@ fn receipt(
     settings: &Settings,
     budget: &mut Budget,
 ) -> Result<Option<StoredResult>, ReceiptError> {
-    let entry = receipts::find(&mailbox.folder, query.id, query.priority, settings, budget)?;
+    let entry = receipts::find(&mailbox.folder, query.id, settings, budget)?;
     Ok(entry.map(|entry| {
         if entry.sender != query.sender || entry.recipient != query.recipient {
             return StoredResult::Unknown;
         }
-        match entry.result {
-            ReceiptResult::Confirmed => StoredResult::Confirmed { at: entry.at },
-            ReceiptResult::Failed | ReceiptResult::Rejected => {
-                StoredResult::Failed { at: entry.at }
-            },
-        }
+        StoredResult::from(&entry)
     }))
 }
 

@@ -8,6 +8,7 @@ use serde::Serialize;
 use super::constants::INDEX_ENTRY_BYTES;
 use super::constants::INDEX_ENTRY_VALUES;
 use super::constants::INDEX_FILE;
+use super::pending;
 use super::record;
 use super::record::RecordError;
 use crate::budget::Budget;
@@ -16,6 +17,7 @@ use crate::identity::DeliveryId;
 use crate::identity::MessageId;
 use crate::identity::Priority;
 use crate::message::SenderKey;
+use crate::message::StoredMessage;
 use crate::message::Timestamp;
 
 /// The pending mail in arrival order.
@@ -113,6 +115,21 @@ impl TryFrom<EntryRecord> for IndexEntry {
     }
 }
 
+impl IndexEntry {
+    /// The entry of a message that no delivery has. Its file has `bytes` bytes.
+    pub(super) fn pending(message: &StoredMessage, bytes: u64) -> Self {
+        Self {
+            id: message.id,
+            priority: message.priority,
+            bytes,
+            checksum: pending::checksum(message),
+            sent_at: message.sent_at,
+            sender: SenderKey::from(message),
+            state: EntryState::Pending,
+        }
+    }
+}
+
 impl Index {
     /// The index of a mailbox with no mail.
     pub(super) const fn first() -> Self {
@@ -137,7 +154,6 @@ impl Index {
     }
 
     /// The first message of `priority` that no delivery has.
-    #[cfg_attr(not(test), expect(dead_code, reason = "first user: the claims"))]
     pub(super) fn oldest_unclaimed(&self, priority: Priority) -> Option<&IndexEntry> {
         self.entries
             .iter()
