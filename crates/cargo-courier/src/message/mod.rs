@@ -1,11 +1,20 @@
 //! The record of one stored message and the facts that decide its delivery.
 
 mod constants;
+mod notice;
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod notice_tests;
 mod timestamp;
+mod urgency;
 
 use serde::Deserialize;
 use serde::Serialize;
 pub(crate) use timestamp::Timestamp;
+pub(crate) use urgency::UrgentFlag;
 
 use crate::identity::Family;
 use crate::identity::MachineName;
@@ -15,10 +24,6 @@ use crate::identity::Priority;
 use crate::identity::StaffId;
 
 /// One message for one recipient, as the mailbox keeps it.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "first user: the `send` command")
-)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoredMessage {
@@ -95,7 +100,10 @@ struct ReplyRoute {
 }
 
 /// The role that selects the prefix of urgent mail.
-#[expect(dead_code, reason = "first user: the `send` command")]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "first user: the `send` command")
+)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RecipientRole {
     Director,
@@ -129,13 +137,9 @@ enum Hold {
 }
 
 /// Whether the repeat rule can hold the message.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "first user: the `send` command")
-)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum Protection {
+pub(crate) enum Protection {
     Normal,
     /// A person wrote the message. The repeat rule never holds it.
     Protected,

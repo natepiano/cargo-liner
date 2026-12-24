@@ -30,7 +30,7 @@ pub(crate) enum Outcome {
 }
 
 impl Outcome {
-    pub(crate) const fn header(self) -> &'static str {
+    const fn header(self) -> &'static str {
         match self {
             Self::Sent => "SENT",
             Self::Kept => "KEPT",
@@ -41,7 +41,7 @@ impl Outcome {
         }
     }
 
-    pub(crate) const fn exit_code(self) -> u8 {
+    const fn exit_code(self) -> u8 {
         match self {
             Self::Sent | Self::Kept => 0,
             Self::Refused => 2,
@@ -179,7 +179,7 @@ impl Report {
     pub(crate) fn exit_code(&self) -> ExitCode { ExitCode::from(self.outcome.exit_code()) }
 }
 
-fn one_line(text: &str) -> String { text.replace(char::is_control, " ") }
+pub(crate) fn one_line(text: &str) -> String { text.replace(char::is_control, " ") }
 
 #[cfg(test)]
 #[allow(
@@ -187,11 +187,29 @@ fn one_line(text: &str) -> String { text.replace(char::is_control, " ") }
     reason = "tests should panic on unexpected values"
 )]
 mod tests {
+    use std::process::ExitCode;
+
     use super::DeliveryState;
     use super::HandoffWait;
     use super::Outcome;
     use super::Report;
     use crate::identity::MessageId;
+
+    /// Each header of the old sender with its exit code.
+    const OLD_SENDER: [(&str, u8); 12] = [
+        ("SENT", 0),
+        ("SKIPPED", 0),
+        ("QUEUED", 1),
+        ("FAILED", 3),
+        ("REFUSED", 2),
+        ("HELD", 4),
+        ("REPLACED", 0),
+        ("KEPT", 0),
+        ("PENDING", 5),
+        ("RETRY", 6),
+        ("CLOSED", 7),
+        ("ABSENT", 8),
+    ];
 
     fn text(report: &Report) -> String {
         let mut out = Vec::new();
@@ -234,17 +252,22 @@ mod tests {
     }
 
     #[test]
-    fn success_has_the_exit_code_zero() {
-        for outcome in [Outcome::Sent, Outcome::Kept] {
-            assert_eq!(outcome.exit_code(), 0);
-        }
-        for outcome in [
-            Outcome::Pending,
-            Outcome::Failed,
-            Outcome::Refused,
-            Outcome::Held,
+    fn each_outcome_keeps_the_header_and_the_exit_code_of_the_old_sender() {
+        for (outcome, header) in [
+            (Outcome::Sent, "SENT"),
+            (Outcome::Kept, "KEPT"),
+            (Outcome::Pending, "PENDING"),
+            (Outcome::Failed, "FAILED"),
+            (Outcome::Refused, "REFUSED"),
+            (Outcome::Held, "HELD"),
         ] {
-            assert_ne!(outcome.exit_code(), 0);
+            let pair = (outcome.header(), outcome.exit_code());
+            assert_eq!(pair.0, header);
+            assert!(OLD_SENDER.contains(&pair), "{pair:?}");
+
+            let report = Report::new(outcome, "detail".to_owned());
+            assert_eq!(text(&report), format!("{header}: detail\n"));
+            assert_eq!(report.exit_code(), ExitCode::from(pair.1));
         }
     }
 }

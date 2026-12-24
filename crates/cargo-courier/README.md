@@ -3,7 +3,8 @@
 Send, store and confirm messages between agent sessions.
 One executable holds each command.
 
-No command is built yet. Each command prints a `REFUSED` line and returns 2.
+No command delivers mail yet. `send` checks its options and its message, and then refuses.
+Each other command prints a `REFUSED` line and returns 2.
 
 ## Commands
 
@@ -25,6 +26,26 @@ No command is built yet. Each command prints a `REFUSED` line and returns 2.
 
 `cargo-courier --help` prints this list. `cargo-courier --version` prints the version.
 An option name has no short form: `--tex` is not `--text`.
+
+## Options of `send`
+
+| Option | Meaning |
+| --- | --- |
+| `--to <address>` | The recipient. This option is required. |
+| `--from <name>` | The sender name that the recipient sees |
+| `--text <text>` | The message |
+| `--file <path>` | The file that holds the message. `-` is the standard input. |
+| `--urgent` | Deliver the message without the wait for a group |
+| `--summary <text>` | A short label for the message |
+| `--human` | A person wrote the message |
+| `--machine <alias>` | Find the recipient on this machine |
+| `--here` | Find the recipient only on the machine that runs the command |
+| `--timeout <seconds>` | The time limit of a routine delivery |
+
+`--text` and `--file` exclude each other. `--machine` and `--here` exclude each other.
+With no `--text` and no `--file`, the message comes from the standard input.
+A message above `courier.message.body_bytes` is refused.
+Each other option of `send.py` is refused, and the refusal names the option.
 
 ## Results
 
