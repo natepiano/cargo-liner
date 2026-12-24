@@ -3,6 +3,7 @@
 use std::fs;
 use std::time::Duration;
 
+use super::constants::REPEAT_ENTRY_BYTES;
 use super::constants::REPEAT_FILE;
 use super::fixture;
 use super::fixture::Fixture;
@@ -102,6 +103,11 @@ fn a_damaged_copy_number_holds_the_text() {
     fs::write(mailbox.folder.join(REPEAT_FILE), record.to_string()).unwrap();
     let decision = count(&lock, &fixture::message("text"), start(), settings);
     assert_eq!(decision, RepeatDecision::Hold { copy: u64::MAX });
+
+    // This entry has the largest count, and it fits its share with the comma after it.
+    let record = fixture::stored(&mailbox.folder, REPEAT_FILE);
+    let largest = record["entries"][0].to_string();
+    assert!(largest.len() < REPEAT_ENTRY_BYTES);
 }
 
 #[test]
