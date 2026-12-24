@@ -46,7 +46,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A `PostToolUse` answer that stops the run and has a new line states all its lines, also those that the reader already received. The agent then finds in that answer which incident stops it. An answer without a new line stays quiet (List 6143).
 
+- `init --compact-journal --json` reports the removed and the remaining records and bytes of each journal operation in the new field `operations`. Each compaction plan, automatic or on demand, writes the same counts to `journal-operations.json` in the ledger directory (List 3020).
+
 ### Changed
+
+- A journal record that holds only facts read from Git and from the journal has no `identity_inputs` now, so the journal grows more slowly. These are the merge extent observations, the evidence checks and the scoped patch checks. Older records stay as they are, and an older program reads the new records (List 3020).
 
 - Work that was released as integrated more than 24 hours ago gives no lost-evidence alert after a trunk rewrite. A board, a reconciliation and the gate do not judge its proof again, so they do less Git work, and compaction can remove it. The alert stays for active and younger work, for work that an unfinished reservation needs, for a loss that the ledger already recorded, and for a commit that `resolve --integrated-as` named (List 6087).
 

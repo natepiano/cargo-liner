@@ -754,9 +754,17 @@ tagged by `status`:
   superseded, no expired history can be removed, and `journal.ndjson` is
   byte-identical.
 - `{ "status": "compacted", "removed": { "records", "bytes" }, "remaining":
-  { "records", "bytes" } }`: `removed` counts the superseded merge extent
-  observations and expired history records taken out, and `remaining` the
-  records the compacted journal holds. Byte counts include each record's newline.
+  { "records", "bytes" }, "operations": [...] }`: `removed` counts the superseded
+  merge extent observations and expired history records taken out, and `remaining`
+  the records the compacted journal holds. Byte counts include each record's newline.
+  `operations` gives the same records for each journal operation, as
+  `{ "operation", "removed": { "records", "bytes" }, "remaining": { "records",
+  "bytes" } }`. `operation` is the `op` value of the records. The operation with the
+  most bytes is first, and the sums of the entries are `removed` and `remaining`.
+
+An automatic compaction has no response. Its counts are in
+`journal-operations.json` in the ledger directory
+([operations.md](operations.md)).
 
 A refused compaction returns status `ledger_unreadable` and exit code `4`, with
 a `message` that names the cause and ends with `The journal is unchanged.`. Lock
@@ -1335,8 +1343,8 @@ Every record has this envelope:
 - `actor`: `{ "repository": <uuid-v7>, "worktree": <uuid-v7>, "run":
   <uuid-v7> }`.
 - `identity_inputs`: the process inputs captured for actor diagnosis, absent
-  when no inputs were captured. Every mutation writes the `recorded` form
-  described below.
+  when no inputs were captured. A derived observation has none. Every other
+  mutation writes the `recorded` form described below.
 - `at`: an RFC 3339 UTC string with millisecond precision.
 - `projection_generation`: the integer generation published by this append.
 - `op`: the operation discriminator. Operation fields are flattened into the
@@ -1353,7 +1361,14 @@ SHA-256 digest of a reservation's scopes in path-then-kind order: two revisions
 are equal exactly when the scope sets are. Records written before the digest
 carry the scope array instead and decode unchanged.
 
-`identity_inputs` has this form on every new journal mutation:
+A derived observation holds only facts that the program read from Git and from the
+journal. Its operations are `merge_extent_observed`, `holder_merge_extent_observed`,
+`evidence_revalidated`, `scoped_patch_equivalence_checked`,
+`scoped_patch_comparison_attempted`, `successor_scoped_patch_equivalence_checked` and
+`successor_scoped_patch_comparison_attempted`. An older program wrote `identity_inputs`
+in these records too. No reader uses it.
+
+`identity_inputs` has this form on every other new journal mutation:
 
 ```json
 {
