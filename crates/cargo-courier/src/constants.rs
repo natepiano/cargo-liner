@@ -1,0 +1,88 @@
+//! Names, limits and paths that several modules use.
+
+use std::env;
+use std::path::PathBuf;
+use std::time::Duration;
+
+// budget
+/// The longest deadline. A larger limit from the settings gives this one.
+pub(crate) const LONGEST_DEADLINE: Duration = Duration::from_hours(24);
+/// The part of a deadline that stays free for the shutdown of the process.
+pub(crate) const SHUTDOWN_HEADROOM: Duration = Duration::from_millis(50);
+
+// command line
+/// The width of the command names in the usage text.
+pub(crate) const COMMAND_WIDTH: usize = 12;
+pub(crate) const FAILURE_STATUS: u8 = 3;
+pub(crate) const HELP_OPTION: &str = "--help";
+pub(crate) const OPTION_PREFIX: char = '-';
+pub(crate) const PROGRAM: &str = "cargo-courier";
+pub(crate) const USAGE_STATUS: u8 = 2;
+pub(crate) const VERSION_OPTION: &str = "--version";
+
+// identity
+pub(crate) const CHECKSUM_LENGTH: usize = 64;
+pub(crate) const CHECKSUM_PREFIX: &str = "sha256:";
+pub(crate) const STAFF_ID_LENGTH: usize = 12;
+pub(crate) const STAFF_ID_LETTER: char = 's';
+#[cfg_attr(not(test), expect(dead_code, reason = "first user: the mailbox"))]
+pub(crate) const STAFF_MAILBOX_PREFIX: &str = "staff-";
+
+// paths
+const HOME_SETTINGS: &str = ".claude/config";
+const HOME_STAFF_RECORD: &str = ".local/state/staff/staff.json";
+const HOME_STATE: &str = ".local/state";
+/// The mode of each folder that the crate creates.
+#[expect(dead_code, reason = "first user: the mailbox")]
+const PRIVATE_FOLDER_MODE: u32 = 0o700;
+const RUN_FOLDER: &str = "run";
+
+// variables
+const HOME: &str = "HOME";
+const RUNTIME_DIRECTORY: &str = "XDG_RUNTIME_DIR";
+const SETTINGS_DIRECTORY: &str = "CONF_DIR";
+const STAFF_FILE: &str = "STAFF_FILE";
+const STATE_HOME: &str = "XDG_STATE_HOME";
+
+/// No variable names the home folder.
+#[derive(Debug, thiserror::Error)]
+#[error("`HOME` is not set")]
+pub(crate) struct HomeError;
+
+/// The folder of the settings files: `$CONF_DIR` or `~/.claude/config`.
+pub(crate) fn settings_directory() -> Result<PathBuf, HomeError> {
+    path_variable(SETTINGS_DIRECTORY).map_or_else(|| in_home(HOME_SETTINGS), Ok)
+}
+
+/// The folder that holds the mailboxes and other lasting state.
+fn state_root() -> Result<PathBuf, HomeError> {
+    let state_home = path_variable(STATE_HOME).map_or_else(|| in_home(HOME_STATE), Ok)?;
+    Ok(state_home.join(PROGRAM))
+}
+
+/// The folder of the sockets. It is inside the state root where no runtime folder exists.
+#[expect(dead_code, reason = "first user: the `listen` command")]
+fn run_root() -> Result<PathBuf, HomeError> {
+    path_variable(RUNTIME_DIRECTORY).map_or_else(
+        || Ok(state_root()?.join(RUN_FOLDER)),
+        |runtime| Ok(runtime.join(PROGRAM)),
+    )
+}
+
+/// The staff record: `$STAFF_FILE` or `~/.local/state/staff/staff.json`.
+#[expect(dead_code, reason = "first user: the `staff-index` command")]
+fn staff_record() -> Result<PathBuf, HomeError> {
+    path_variable(STAFF_FILE).map_or_else(|| in_home(HOME_STAFF_RECORD), Ok)
+}
+
+fn in_home(path: &str) -> Result<PathBuf, HomeError> {
+    path_variable(HOME)
+        .map(|home| home.join(path))
+        .ok_or(HomeError)
+}
+
+fn path_variable(name: &str) -> Option<PathBuf> {
+    env::var_os(name)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
