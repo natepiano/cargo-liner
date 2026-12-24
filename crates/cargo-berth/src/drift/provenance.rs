@@ -59,10 +59,11 @@ struct IncursionAttributionSubjects {
 }
 
 struct IncursionAnchorAttribution {
-    state:                IncursionAttributionAnchorState,
-    range_commits:        HashSet<GitObjectId>,
-    /// Range commits that a released sibling in the subject's worktree checkpointed.
-    released_checkpoints: HashSet<GitObjectId>,
+    state:         IncursionAttributionAnchorState,
+    range_commits: HashSet<GitObjectId>,
+    /// Range commits of a checkpointed reservation: a sibling in the subject's worktree, or
+    /// another worktree whose complete work the merge at `HEAD` received.
+    finished_work: HashSet<GitObjectId>,
 }
 
 /// The commits behind every path a phase committed into a foreign holder's scope.
@@ -143,10 +144,36 @@ fn record_released_sibling_checkpoints(
     )?;
     for anchor in anchors.values_mut() {
         anchor
-            .released_checkpoints
+            .finished_work
             .extend(checkpointed.intersection(&anchor.range_commits).cloned());
     }
     Ok(())
+}
+
+/// Record, on each anchor, the finished work of other worktrees that the merge at `HEAD` received.
+///
+/// A checkpoint fixes the work of its reservation, so the unit that merges that work did not write
+/// it. The trunk gate finds the protected tip in the merge and still applies each order of that
+/// reservation. The parent graph that the observation already read gives the commits.
+fn record_received_finished_work(
+    reservations: &RetainedReservationSet,
+    ancestry: &PhaseStartTargetFirstParentHistories,
+    anchors: &mut HashMap<GitObjectId, IncursionAnchorAttribution>,
+) {
+    for reservation in reservations.iter() {
+        let ReservationLifecycle::Outstanding { protected_tip } = reservation.lifecycle() else {
+            continue;
+        };
+        let finished = ancestry.finished_work_in_target_merge(
+            reservation.phase_start_head().as_ref(),
+            protected_tip.as_ref(),
+        );
+        for anchor in anchors.values_mut() {
+            anchor
+                .finished_work
+                .extend(finished.intersection(&anchor.range_commits).cloned());
+        }
+    }
 }
 
 /// Whether the pre-lock pass could read committed foreign-path history.
@@ -439,6 +466,7 @@ pub(super) fn read_committed_foreign_paths(
         committed_foreign_paths,
         &mut batch.anchors,
     )?;
+    record_received_finished_work(reservations, ancestry, &mut batch.anchors);
     batch.origin_targets = origin_targets;
     Ok(CommittedForeignPathHistory::Read(batch))
 }
@@ -508,7 +536,7 @@ pub(super) fn path_commit_authorship(
     }
     let entering = commits
         .iter()
-        .filter(|commit| !anchor.released_checkpoints.contains(&commit.commit))
+        .filter(|commit| !anchor.finished_work.contains(&commit.commit))
         .filter(|commit| {
             origin_for_commit(batch, reservation_id, &commit.commit)
                 != IncursionCommitOrigin::AlreadyOnTrunk
@@ -561,7 +589,7 @@ pub(super) fn latest_commit(
         .iter()
         .filter(|commit| anchor.range_commits.contains(&commit.commit))
         .filter(|commit| commit.paths.contains(path))
-        .filter(|commit| !anchor.released_checkpoints.contains(&commit.commit))
+        .filter(|commit| !anchor.finished_work.contains(&commit.commit))
         .filter(|commit| {
             origin_for_commit(batch, reservation_id, &commit.commit)
                 != IncursionCommitOrigin::AlreadyOnTrunk
@@ -684,9 +712,9 @@ fn attribution_batch(
             (
                 anchor.object_id.clone(),
                 IncursionAnchorAttribution {
-                    state:                anchor.state,
-                    range_commits:        HashSet::new(),
-                    released_checkpoints: HashSet::new(),
+                    state:         anchor.state,
+                    range_commits: HashSet::new(),
+                    finished_work: HashSet::new(),
                 },
             )
         })
@@ -796,7 +824,7 @@ fn commits_for_paths(
         .commits
         .iter()
         .filter(|commit| anchor.range_commits.contains(&commit.commit))
-        .filter(|commit| !anchor.released_checkpoints.contains(&commit.commit))
+        .filter(|commit| !anchor.finished_work.contains(&commit.commit))
         .filter(|commit| {
             origin_for_commit(batch, reservation_id, &commit.commit)
                 != IncursionCommitOrigin::AlreadyOnTrunk
@@ -1011,9 +1039,9 @@ mod tests {
         let mut anchors = HashMap::from([(
             commits[1].clone(),
             IncursionAnchorAttribution {
-                state:                IncursionAttributionAnchorState::UsableAncestor,
-                range_commits:        commits[2..].iter().cloned().collect(),
-                released_checkpoints: HashSet::new(),
+                state:         IncursionAttributionAnchorState::UsableAncestor,
+                range_commits: commits[2..].iter().cloned().collect(),
+                finished_work: HashSet::new(),
             },
         )]);
 
@@ -1027,8 +1055,64 @@ mod tests {
 
         assert_eq!(work.finish().history_reads, 1);
         assert_eq!(
-            anchors[&commits[1]].released_checkpoints,
+            anchors[&commits[1]].finished_work,
             [3, 5, 7].map(|index| commits[index].clone()).into()
+        );
+        Ok(())
+    }
+
+    /// The peer starts at commit 1 and contains commit 2, which the unit wrote. The merge 7
+    /// receives the finished commit 4, a later commit 5 and the unit's own line.
+    #[test]
+    fn a_merge_receives_the_finished_work_of_an_outstanding_reservation()
+    -> Result<(), Box<dyn Error>> {
+        let history: [HistoryCommit<'_>; 7] = [
+            (&[], &[("f", "0")]),
+            (&[1], &[("f", "1")]),
+            (&[2], &[("f", "2")]),
+            (&[3], &[("f", "3")]),
+            (&[4], &[("f", "4")]),
+            (&[2], &[("g", "1")]),
+            (&[6, 5], &[("f", "4"), ("g", "1")]),
+        ];
+        let checkout = tempfile::tempdir()?;
+        let commits = import_commits(checkout.path(), &history)?;
+        let ancestry = git::head_commit_reachability(
+            &git::RepositorySnapshot::discover(checkout.path())?,
+            &commits[..1],
+        )?
+        .target_histories;
+        let mut journal = WorktreeJournal {
+            worktree: WorktreeId::new(),
+            events:   Vec::new(),
+        };
+        let peer = journal.claim("f", &commits[0])?;
+        let received = |events: &[JournalEvent]| -> Result<_, Box<dyn Error>> {
+            let mut anchors = HashMap::from([(
+                commits[0].clone(),
+                IncursionAnchorAttribution {
+                    state:         IncursionAttributionAnchorState::UsableAncestor,
+                    range_commits: commits[1..].iter().cloned().collect(),
+                    finished_work: HashSet::new(),
+                },
+            )]);
+            let work = WorkCounter::start();
+            super::record_received_finished_work(
+                &RetainedReservationSet::replay(events)?,
+                &ancestry,
+                &mut anchors,
+            );
+            assert_eq!(work.finish().history_reads, 0);
+            Ok(anchors
+                .remove(&commits[0])
+                .map(|anchor| anchor.finished_work))
+        };
+
+        assert_eq!(received(&journal.events)?, Some(HashSet::new()));
+        journal.checkpoint(peer, &commits[3])?;
+        assert_eq!(
+            received(&journal.events)?,
+            Some([2, 3].map(|index| commits[index].clone()).into())
         );
         Ok(())
     }
