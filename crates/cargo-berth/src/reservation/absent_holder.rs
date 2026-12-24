@@ -214,13 +214,24 @@ impl Reservation {
         repository_root: &Path,
         target: &GitObjectId,
     ) -> Result<Reachability, GitError> {
-        if let ClaimHeadSnapshot::Branch { full_ref, .. } = self.head_snapshot()
-            && let ReferenceLookup::Present(branch_tip) =
-                git::reference_lookup(repository_root, &full_ref.to_string())?
-        {
-            return git::reachability(repository_root, &branch_tip, target);
+        self.claim_branch_tip(repository_root)?
+            .map_or(Ok(Reachability::Ancestor), |branch_tip| {
+                git::reachability(repository_root, &branch_tip, target)
+            })
+    }
+
+    /// The current tip of the claim branch. A detached claim or a removed branch has none.
+    pub(crate) fn claim_branch_tip(
+        &self,
+        repository_root: &Path,
+    ) -> Result<Option<GitObjectId>, GitError> {
+        let ClaimHeadSnapshot::Branch { full_ref, .. } = self.head_snapshot() else {
+            return Ok(None);
+        };
+        match git::reference_lookup(repository_root, &full_ref.to_string())? {
+            ReferenceLookup::Present(branch_tip) => Ok(Some(branch_tip)),
+            ReferenceLookup::Missing => Ok(None),
         }
-        Ok(Reachability::Ancestor)
     }
 
     /// Give recovery steps when the absent holder lacks a clean recorded HEAD.
