@@ -60,6 +60,7 @@ pub(crate) use patch::discover_historical_integration_candidate;
 pub(crate) use patch::rewritten_phase_anchor;
 pub(crate) use patch::scoped_patch_equivalence;
 pub(crate) use patch::scoped_patch_equivalence_with_target_history;
+pub(crate) use paths::BlockingCheckpointClaim;
 pub(crate) use paths::CheckpointOwnershipCheck;
 pub(crate) use paths::CheckpointPathOwnership;
 pub(crate) use paths::CheckpointRangeIntersection;

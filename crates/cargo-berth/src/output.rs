@@ -5950,24 +5950,27 @@ fn render_incursion_commits(commits: &[IncursionCommit]) -> String {
 /// refusal is why nothing was taken for the run that caused it; stating the refusal first
 /// would read as a rejection with nothing behind it.
 fn drift_message(report: &DriftReport) -> String {
-    let mut message = if report.unreserved_files.is_empty() {
-        drift_effect_message(report)
-    } else {
-        let unreserved = format!(
+    let mut statements = Vec::new();
+    if report.has_reportable_effect() {
+        statements.push(drift_effect_message(report));
+    }
+    if !report.unreserved_files.is_empty() {
+        statements.push(format!(
             "Earlier commits changed files that no reservation holds: {}.",
             joined_paths(&report.unreserved_files)
-        );
-        if report.has_reportable_effect() {
-            format!("{} {unreserved}", drift_effect_message(report))
-        } else {
-            unreserved
-        }
-    };
-    if let DriftScopeAcquisition::RefusedToSecondRun { rejection } = &report.scope_acquisition {
-        message.push(' ');
-        message.push_str(&rejection.to_string());
+        ));
     }
-    message
+    if let DriftScopeAcquisition::RefusedToSecondRun { rejection } = &report.scope_acquisition {
+        statements.push(rejection.to_string());
+    }
+    if statements.is_empty() {
+        return if report.results.is_empty() {
+            "No active reservation in this worktree required a drift check.".to_owned()
+        } else {
+            "The drift check found no new problem and changed no reservation.".to_owned()
+        };
+    }
+    statements.join(" ")
 }
 
 fn file_scopes(scopes: &[ReservationScope]) -> String {
@@ -5979,13 +5982,6 @@ fn file_scopes(scopes: &[ReservationScope]) -> String {
 }
 
 fn drift_effect_message(report: &DriftReport) -> String {
-    if !report.has_reportable_effect() {
-        return if report.results.is_empty() {
-            "No active reservation in this worktree required a drift check.".to_owned()
-        } else {
-            "The drift check found no new problem and changed no reservation.".to_owned()
-        };
-    }
     let mut message = drift_path_attribution_message(&report.path_attribution);
     for result in &report.results {
         let (reservation_id, effects) = match result {

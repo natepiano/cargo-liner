@@ -11,6 +11,7 @@ use uuid::Version;
 
 use crate::constants::CHECKSUM_LENGTH;
 use crate::constants::CHECKSUM_PREFIX;
+use crate::constants::CONVERSATION_LENGTH;
 use crate::constants::STAFF_ID_LENGTH;
 use crate::constants::STAFF_ID_LETTER;
 use crate::constants::STAFF_MAILBOX_PREFIX;
@@ -177,10 +178,15 @@ pub(crate) enum NativeId {
 }
 
 impl NativeId {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "first user: the `send` command")
-    )]
+    /// Reads the `id` that the agent program of `family` gave.
+    pub(crate) fn new(family: Family, id: &str) -> Result<Self, IdentityError> {
+        let id = conversation(id).ok_or_else(|| IdentityError::new("a conversation ID", id))?;
+        Ok(match family {
+            Family::Claude => Self::Claude(id),
+            Family::Codex => Self::Codex(id),
+        })
+    }
+
     pub(crate) const fn family(&self) -> Family {
         match self {
             Self::Claude(_) => Family::Claude,
@@ -347,7 +353,8 @@ fn time_ordered_uuid(text: &str) -> Option<Uuid> {
 
 fn conversation(id: &str) -> Option<String> {
     let allowed = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_');
-    (!id.is_empty() && id.bytes().all(allowed)).then(|| id.to_owned())
+    let fits = (1..=CONVERSATION_LENGTH).contains(&id.len());
+    (fits && id.bytes().all(allowed)).then(|| id.to_owned())
 }
 
 #[cfg(test)]
@@ -371,6 +378,7 @@ mod tests {
     use super::NativeId;
     use super::Priority;
     use super::StaffId;
+    use crate::constants::CONVERSATION_LENGTH;
 
     const VERSION_4: &str = "0b0e5c1a-8d5f-4c55-9a3e-2f1d6c7b8a90";
     const VERSION_7: &str = "01900000-0000-7000-8000-00000000000a";
@@ -407,9 +415,11 @@ mod tests {
                 "../staff",
             ],
         );
+        let longest = format!("session:{}", "a".repeat(CONVERSATION_LENGTH));
         reads_only::<NativeId>(
-            &["session:a-B_9", "codex:01a"],
+            &["session:a-B_9", "codex:01a", &longest],
             &[
+                &format!("{longest}a"),
                 "",
                 "session:",
                 "session:a/b",

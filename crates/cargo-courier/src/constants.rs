@@ -4,6 +4,15 @@ use std::env;
 use std::path::PathBuf;
 use std::time::Duration;
 
+// address
+/// The prefixes of a conversation address. `NativeId` reads each one.
+pub(crate) const CONVERSATION_PREFIXES: [&str; 2] = ["codex:", "session:"];
+/// The prefixes of the addresses that the crate does not deliver to.
+pub(crate) const OTHER_PREFIXES: [&str; 2] = ["uds:", "worker:"];
+pub(crate) const STAFF_PREFIX: &str = "staff:";
+/// The address that names the user and not an agent.
+pub(crate) const USER: &str = "user";
+
 // budget
 /// The longest deadline. A larger limit from the settings gives this one.
 pub(crate) const LONGEST_DEADLINE: Duration = Duration::from_hours(24);
@@ -23,11 +32,15 @@ pub(crate) const VERSION_OPTION: &str = "--version";
 // identity
 pub(crate) const CHECKSUM_LENGTH: usize = 64;
 pub(crate) const CHECKSUM_PREFIX: &str = "sha256:";
+/// The longest conversation ID. A native ID is a UUID of 36 characters. The largest receipt entry
+/// must fit `RECEIPT_ENTRY_BYTES` with an ID of this length.
+pub(crate) const CONVERSATION_LENGTH: usize = 48;
 pub(crate) const STAFF_ID_LENGTH: usize = 12;
 pub(crate) const STAFF_ID_LETTER: char = 's';
 pub(crate) const STAFF_MAILBOX_PREFIX: &str = "staff-";
 
 // paths
+const HOME_SESSIONS: &str = ".claude/sessions";
 const HOME_SETTINGS: &str = ".claude/config";
 const HOME_STAFF_RECORD: &str = ".local/state/staff/staff.json";
 const HOME_STATE: &str = ".local/state";
@@ -38,6 +51,7 @@ const RUN_FOLDER: &str = "run";
 // variables
 const HOME: &str = "HOME";
 const RUNTIME_DIRECTORY: &str = "XDG_RUNTIME_DIR";
+const SESSIONS_DIRECTORY: &str = "NOTIFIER_SESSIONS_DIR";
 const SETTINGS_DIRECTORY: &str = "CONF_DIR";
 const STAFF_FILE: &str = "STAFF_FILE";
 const STATE_HOME: &str = "XDG_STATE_HOME";
@@ -45,7 +59,7 @@ const ZONE_FOLDER: &str = "TZDIR";
 
 // zone
 /// The largest zone file. The files of the zone database are much smaller.
-pub(crate) const ZONE_FILE_BYTES: u64 = 65_536;
+pub(crate) const ZONE_FILE_BYTES: usize = 65_536;
 /// The folders of the zone database. `TZDIR` comes before them.
 const ZONE_FOLDERS: [&str; 2] = ["/etc/zoneinfo", "/usr/share/zoneinfo"];
 pub(crate) const ZONE_TIME_FORMAT: &str = "%Y-%m-%d %H:%M";
@@ -54,6 +68,12 @@ pub(crate) const ZONE_TIME_FORMAT: &str = "%Y-%m-%d %H:%M";
 #[derive(Debug, thiserror::Error)]
 #[error("`HOME` is not set")]
 pub(crate) struct HomeError;
+
+/// The folder of the Claude session records: `$NOTIFIER_SESSIONS_DIR` or `~/.claude/sessions`.
+/// Each account has a link to the one folder in the home folder.
+pub(crate) fn session_records() -> Result<PathBuf, HomeError> {
+    path_variable(SESSIONS_DIRECTORY).map_or_else(|| in_home(HOME_SESSIONS), Ok)
+}
 
 /// The folder of the settings files: `$CONF_DIR` or `~/.claude/config`.
 pub(crate) fn settings_directory() -> Result<PathBuf, HomeError> {
@@ -76,8 +96,7 @@ fn run_root() -> Result<PathBuf, HomeError> {
 }
 
 /// The staff record: `$STAFF_FILE` or `~/.local/state/staff/staff.json`.
-#[expect(dead_code, reason = "first user: the `staff-index` command")]
-fn staff_record() -> Result<PathBuf, HomeError> {
+pub(crate) fn staff_record() -> Result<PathBuf, HomeError> {
     path_variable(STAFF_FILE).map_or_else(|| in_home(HOME_STAFF_RECORD), Ok)
 }
 

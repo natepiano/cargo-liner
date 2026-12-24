@@ -10,11 +10,16 @@ use super::Machine;
 use super::Platform;
 use super::conf_file::ConfFile;
 use super::conf_file::ConfFileError;
+use super::constants::LOAD_BYTES;
 use super::constants::MACHINE_ALIASES;
 use super::constants::TIMER_MACHINE;
 use super::constants::ZONE_NAME;
 use super::rule::Rule;
 use super::rule::SettingError;
+use crate::budget::Budget;
+use crate::budget::Deadline;
+use crate::budget::ReadAllowance;
+use crate::constants::LONGEST_DEADLINE;
 use crate::identity::MachineName;
 use crate::zone::Zone;
 
@@ -41,6 +46,24 @@ impl Display for SettingFault {
     }
 }
 
+/// What the reads of all settings files share. An attempt has its own `Budget` later.
+pub(super) struct LoadState {
+    pub(super) budget: Budget,
+    pub(super) faults: Vec<SettingFault>,
+}
+
+impl LoadState {
+    pub(super) fn new() -> Self {
+        Self {
+            budget: Budget {
+                reads:    ReadAllowance::new(LOAD_BYTES),
+                deadline: Deadline::after(LONGEST_DEADLINE),
+            },
+            faults: Vec::new(),
+        }
+    }
+}
+
 /// The text of the file that a `SettingReader` opened.
 enum Source {
     Known(ConfFile),
@@ -53,7 +76,7 @@ pub(super) struct SettingReader<'a> {
     file:   &'static str,
     host:   &'a str,
     source: Source,
-    faults: &'a mut Vec<SettingFault>,
+    load:   &'a mut LoadState,
 }
 
 impl<'a> SettingReader<'a> {
@@ -61,12 +84,12 @@ impl<'a> SettingReader<'a> {
         directory: &Path,
         file: &'static str,
         host: &'a str,
-        faults: &'a mut Vec<SettingFault>,
+        load: &'a mut LoadState,
     ) -> Self {
-        let source = match ConfFile::read(&directory.join(file)) {
+        let source = match ConfFile::read(&directory.join(file), &mut load.budget) {
             Ok(conf_file) => Source::Known(conf_file),
             Err(reason) => {
-                faults.push(SettingFault::File { file, reason });
+                load.faults.push(SettingFault::File { file, reason });
                 Source::Unreadable
             },
         };
@@ -74,7 +97,7 @@ impl<'a> SettingReader<'a> {
             file,
             host,
             source,
-            faults,
+            load,
         }
     }
 
@@ -99,14 +122,18 @@ impl<'a> SettingReader<'a> {
         match value {
             Ok(value) => Some(value),
             Err(reason) => {
-                self.faults.push(SettingFault::Setting {
-                    file: self.file,
-                    key: key.to_owned(),
-                    reason,
-                });
+                self.add_fault(key, reason);
                 None
             },
         }
+    }
+
+    fn add_fault(&mut self, key: &str, reason: SettingError) {
+        self.load.faults.push(SettingFault::Setting {
+            file: self.file,
+            key: key.to_owned(),
+            reason,
+        });
     }
 
     /// Reads each alias. A machine with no valid platform is not known.
@@ -157,8 +184,13 @@ impl<'a> SettingReader<'a> {
 
     /// Reads the zone of the user. A zone that cannot be used gives UTC.
     pub(super) fn zone(&mut self, folders: &[PathBuf]) -> Zone {
-        self.parsed(ZONE_NAME, |name| Ok(Zone::read(name, folders)?))
-            .unwrap_or(Zone::UTC)
+        let Some(name) = self.parsed(ZONE_NAME, |name| Ok(name.to_owned())) else {
+            return Zone::UTC;
+        };
+        Zone::read(&name, folders, &mut self.load.budget).unwrap_or_else(|error| {
+            self.add_fault(ZONE_NAME, error.into());
+            Zone::UTC
+        })
     }
 }
 

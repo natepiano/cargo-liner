@@ -5478,6 +5478,13 @@ fn refused_run_reports_only_the_scope_entered_by_its_current_commit() {
         match scope {
             RefusedCommitScope::BeforeIncumbentCommit => {
                 assert_unclaimed_commit_refusal(&worktree);
+                let reported = worktree.reported_under_the_second_run();
+                let message = reported["message"].as_str().expect("drift message");
+                assert!(
+                    message.starts_with("Worktree ")
+                        && message.contains("already holds active reservation"),
+                    "a refusal is a problem, so no text says before it that the check found none: {message}"
+                );
             },
             RefusedCommitScope::Unclaimed => {
                 worktree.commit_own_scope();

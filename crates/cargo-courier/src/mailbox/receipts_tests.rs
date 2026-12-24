@@ -7,11 +7,14 @@ use std::slice;
 use std::thread;
 use std::time::Duration;
 
+use serde::Serialize;
 use serde_json::Value;
 use serde_json::json;
 
 use super::Mailbox;
+use super::constants::INDEX_ENTRY_BYTES;
 use super::constants::INDEX_FILE;
+use super::constants::RECEIPT_ENTRY_BYTES;
 use super::constants::ROUTINE_RECEIPTS_FOLDER;
 use super::durable;
 use super::fixture;
@@ -37,6 +40,8 @@ use super::schedule::Schedule;
 use super::schedule::Writer;
 use crate::budget::ReadAllowance;
 use crate::config::Settings;
+use crate::constants::CONVERSATION_LENGTH;
+use crate::identity::Checksum;
 use crate::identity::DeliveryId;
 use crate::identity::MailboxId;
 use crate::identity::MessageId;
@@ -87,6 +92,30 @@ fn receipts_of(ids: impl IntoIterator<Item = MessageId>, settings: &Settings) ->
             ..entry.clone()
         })
         .collect()
+}
+
+/// The size of an entry in its file, with the comma after it.
+fn entry_bytes(entry: &impl Serialize) -> usize { serde_json::to_vec(entry).unwrap().len() + 1 }
+
+#[test]
+fn the_largest_entries_fit_their_shares() {
+    let settings = &Fixture::new().settings;
+    let conversation = "a".repeat(CONVERSATION_LENGTH);
+    let name = Checksum::of("builder");
+    for sender in [format!("session:{conversation}"), format!("name:{name}")] {
+        let entry = IndexEntry {
+            bytes: u64::MAX,
+            sender: SenderKey::try_from(sender.as_str()).unwrap(),
+            state: EntryState::Claimed(DeliveryId::new()),
+            ..fixture::index_entry(&message("body"))
+        };
+        assert!(entry_bytes(&entry) <= INDEX_ENTRY_BYTES);
+        let receipt = ReceiptEntry {
+            recipient: MailboxId::try_from(format!("session-{conversation}").as_str()).unwrap(),
+            ..receipt(&entry, ReceiptResult::Confirmed, settings)
+        };
+        assert!(entry_bytes(&receipt) <= RECEIPT_ENTRY_BYTES);
+    }
 }
 
 fn index_of(entries: Vec<IndexEntry>) -> Index {

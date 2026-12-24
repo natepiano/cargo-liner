@@ -1,8 +1,19 @@
 //! The routing index and the `staff-index` command.
 
-use std::process::ExitCode;
+mod command;
+mod constants;
+mod error;
+mod lookup;
+mod sender;
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod sender_tests;
+mod staff_index;
+mod staff_row;
 
-use crate::cli::arguments::Arguments;
-use crate::config::Settings;
-
-pub(crate) fn run(arguments: Arguments, _: &Settings) -> ExitCode { arguments.not_built() }
+pub(crate) use command::run;
+pub(crate) use lookup::Scope;
+pub(crate) use sender::SenderName;

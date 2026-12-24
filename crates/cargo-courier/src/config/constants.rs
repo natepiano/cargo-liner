@@ -54,7 +54,9 @@ pub(super) const URGENT_TOTAL: Seconds = Seconds {
 // files
 pub(super) const CODEX_DAEMON_FILE: &str = "codex_daemon.conf";
 /// The largest settings file that the reader accepts.
-pub(super) const FILE_BYTES: u64 = 64 * 1024;
+pub(super) const FILE_BYTES: usize = 64 * 1024;
+/// More than the largest settings files and the largest zone file have together.
+pub(super) const LOAD_BYTES: u64 = 1_048_576;
 pub(super) const MACHINES_FILE: &str = "machines.conf";
 pub(super) const REPEAT_FILE: &str = "send_repeat_guard.conf";
 pub(super) const SEND_FILE: &str = "send.conf";

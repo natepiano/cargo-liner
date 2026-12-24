@@ -1,6 +1,5 @@
 //! The two texts that a recipient reads. Each one shows the original sender of each message.
 
-use super::ReplyRoute;
 use super::Sender;
 use super::SenderIdentity;
 use super::StoredMessage;
@@ -26,13 +25,7 @@ use crate::zone::Zone;
 )]
 pub(super) fn single(message: &StoredMessage, delivery: DeliveryId, zone: &Zone) -> String {
     let mut lines = body_lines(message);
-    lines.splice(
-        1..1,
-        [
-            sender_lines(&message.from, &message.reply_route),
-            sent_line(message, zone),
-        ],
-    );
+    lines.splice(1..1, [sender_lines(message), sent_line(message, zone)]);
     format!("{}\n\n{DELIVERY_LABEL} {delivery}", lines.join("\n"))
 }
 
@@ -69,11 +62,11 @@ pub(super) fn grouped_bytes(messages: &[StoredMessage], zone: &Zone) -> u64 {
 }
 
 /// The lines that name the original sender and the address of a reply.
-fn sender_lines(sender: &Sender, reply: &ReplyRoute) -> String {
+fn sender_lines(message: &StoredMessage) -> String {
     [
-        native_id_line(sender),
-        format!("{SENDER_LABEL} {}", one_line(&sender.name)),
-        reply_line(sender, reply),
+        native_id_line(&message.from),
+        format!("{SENDER_LABEL} {}", one_line(&message.from.name)),
+        reply_line(message),
     ]
     .join("\n")
 }
@@ -83,7 +76,7 @@ fn entry(number: usize, message: &StoredMessage, zone: &Zone) -> String {
         format!("{number}. {}", one_line(&message.from.name)),
         sent_line(message, zone),
         native_id_line(&message.from),
-        reply_line(&message.from, &message.reply_route),
+        reply_line(message),
     ];
     lines.extend(body_lines(message));
     lines.join(&format!("\n{ENTRY_INDENT}"))
@@ -108,9 +101,12 @@ const fn reason_text(reason: UnavailableReason) -> &'static str {
 }
 
 /// A staff address is valid on each machine. Another address is valid only on its own machine.
-fn reply_line(sender: &Sender, reply: &ReplyRoute) -> String {
+fn reply_line(message: &StoredMessage) -> String {
+    let Some(reply) = &message.reply_route else {
+        return format!("{REPLY_LABEL} unavailable");
+    };
     let address = one_line(&reply.address);
-    match sender.identity {
+    match message.from.identity {
         SenderIdentity::Staff { .. } => format!("{REPLY_LABEL} {address}"),
         SenderIdentity::Session { .. } | SenderIdentity::Unavailable { .. } => {
             format!("{REPLY_LABEL} {address} on {}", reply.machine)

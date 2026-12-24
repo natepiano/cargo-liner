@@ -2,22 +2,32 @@
 
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::Error;
 use std::path::Path;
 use std::string::FromUtf8Error;
 
 use super::constants::FILE_BYTES;
-use crate::limited_read::LimitedRead;
+use crate::bounded;
+use crate::bounded::ReadError;
+use crate::budget::Budget;
 
 /// Why no setting of a file is known.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ConfFileError {
-    #[error("{0}")]
-    Unreadable(#[from] Error),
+    #[error(transparent)]
+    Unreadable(ReadError),
     #[error("the file has more than {FILE_BYTES} bytes")]
     TooLarge,
     #[error("the file is not UTF-8 text")]
     NotText(#[from] FromUtf8Error),
+}
+
+impl From<ReadError> for ConfFileError {
+    fn from(error: ReadError) -> Self {
+        match error {
+            ReadError::TooLarge => Self::TooLarge,
+            error => Self::Unreadable(error),
+        }
+    }
 }
 
 /// The settings of one file by full name. The first line of a name wins.
@@ -27,11 +37,10 @@ pub(super) struct ConfFile {
 }
 
 impl ConfFile {
-    pub(super) fn read(path: &Path) -> Result<Self, ConfFileError> {
-        match LimitedRead::read(File::open(path)?, FILE_BYTES)? {
-            LimitedRead::Complete(bytes) => Ok(Self::from(String::from_utf8(bytes)?.as_str())),
-            LimitedRead::TooLarge => Err(ConfFileError::TooLarge),
-        }
+    pub(super) fn read(path: &Path, budget: &mut Budget) -> Result<Self, ConfFileError> {
+        let file = File::open(path).map_err(ReadError::from)?;
+        let bytes = bounded::read_capped(file, FILE_BYTES, budget)?;
+        Ok(Self::from(String::from_utf8(bytes)?.as_str()))
     }
 
     /// The value of `key` on `host`: the line `<key>.<host>` replaces the line `<key>`.
@@ -91,6 +100,7 @@ mod tests {
     use super::ConfFile;
     use super::ConfFileError;
     use super::FILE_BYTES;
+    use crate::budget::tests;
 
     #[test]
     fn the_first_line_of_a_name_wins() {
@@ -127,10 +137,10 @@ mod tests {
         let read = |name: &str, bytes: &[u8]| {
             let path = folder.path().join(name);
             fs::write(&path, bytes).unwrap();
-            ConfFile::read(&path)
+            ConfFile::read(&path, &mut tests::ample())
         };
         let mut bytes = b"a=1\n#".to_vec();
-        bytes.resize(usize::try_from(FILE_BYTES).unwrap(), b'x');
+        bytes.resize(FILE_BYTES, b'x');
         assert_eq!(
             read("largest", &bytes).unwrap().value("a", "host"),
             Some("1")

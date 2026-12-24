@@ -67,10 +67,8 @@ struct Destination {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum ConversationOwner {
-    /// `generation` grows each time the staff member changes its conversation.
     Staff {
-        staff_id:   StaffId,
-        generation: u64,
+        staff_id: StaffId,
     },
     /// No staff record names the conversation.
     Unlisted,
@@ -318,8 +316,7 @@ mod tests {
         let destination = Destination {
             native_id: native_id.clone(),
             owner:     ConversationOwner::Staff {
-                staff_id:   StaffId::try_from("s0a1b2c3d4e5").unwrap(),
-                generation: 3,
+                staff_id: StaffId::try_from("s0a1b2c3d4e5").unwrap(),
             },
         };
         let json = serde_json::to_string(&destination).unwrap();

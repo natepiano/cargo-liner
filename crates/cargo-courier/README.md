@@ -4,7 +4,7 @@ Send, store and confirm messages between agent sessions.
 One executable holds each command.
 
 No command delivers mail yet. `send` checks its options and its message, and then refuses.
-Each other command prints a `REFUSED` line and returns 2.
+`staff-index` builds and reads the routing index. Each other command prints a `REFUSED` line and returns 2.
 
 ## Commands
 
@@ -46,6 +46,18 @@ An option name has no short form: `--tex` is not `--text`.
 With no `--text` and no `--file`, the message comes from the standard input.
 A message above `courier.message.body_bytes` is refused.
 Each other option of `send.py` is refused, and the refusal names the option.
+
+## Routing index
+
+`staff-index build` reads the staff record one time and replaces its index in one step.
+`--staff <path>` names the record. The default is `$STAFF_FILE`, or `~/.local/state/staff/staff.json`.
+`--out <path>` names the index. The default is `staff.index.json` in the folder of the record.
+A row that cannot be read stops the build, and the old index stays.
+
+`staff-index lookup <address>` prints the recipient of an address and the bytes that it read, as one JSON line.
+It reads the index in the folder of the record and writes nothing.
+An address that names no recipient or more than one gives `REFUSED`.
+An index that is absent or does not fit the record gives `FAILED`.
 
 ## Results
 

@@ -4,14 +4,13 @@ use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
 use std::time::Duration;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
 
-use chrono::DateTime;
-use chrono::DurationRound;
-use chrono::SecondsFormat;
-use chrono::TimeDelta;
-use chrono::Utc;
+use jiff::RoundMode;
+use jiff::TimestampRound;
+use jiff::Unit;
 
-use super::constants::LATEST_MICROSECONDS;
 use crate::identity::serde_through_text;
 use crate::zone::Zone;
 
@@ -19,7 +18,7 @@ serde_through_text!(Timestamp);
 
 /// A time in UTC with whole microseconds. The text is RFC 3339 with `Z`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct Timestamp(DateTime<Utc>);
+pub(crate) struct Timestamp(jiff::Timestamp);
 
 #[cfg_attr(
     not(test),
@@ -27,37 +26,38 @@ pub(crate) struct Timestamp(DateTime<Utc>);
 )]
 impl Timestamp {
     /// Reads the clock. A command calls this one time at its start.
-    pub(crate) fn now() -> Self { Self::from(Utc::now()) }
+    pub(crate) fn now() -> Self {
+        let since_1970 = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or(Duration::ZERO);
+        Self(jiff::Timestamp::UNIX_EPOCH).plus(since_1970)
+    }
 
-    /// The time `duration` later, or the end of the year 9999, which is the last RFC 3339 time.
+    /// The time `duration` later, or the latest time that the crate can hold. That time is in the
+    /// last days of the year 9999.
     pub(crate) fn plus(self, duration: Duration) -> Self {
-        TimeDelta::from_std(duration)
-            .ok()
-            .and_then(|delta| self.0.checked_add_signed(delta))
-            .map_or_else(latest, |time| time.min(latest()))
+        self.0
+            .checked_add(duration)
+            .unwrap_or(jiff::Timestamp::MAX)
             .into()
     }
 
     /// The time from `earlier` to this time, or zero where `earlier` is later.
     pub(crate) fn since(self, earlier: Self) -> Duration {
-        (self.0 - earlier.0).to_std().unwrap_or(Duration::ZERO)
+        Duration::try_from(self.0.duration_since(earlier.0)).unwrap_or(Duration::ZERO)
     }
 
     /// The text `YYYY-MM-DD HH:MM <zone label>` in `zone`.
     pub(super) fn to_minute(self, zone: &Zone) -> String { zone.minute(self.0) }
 }
 
-impl From<DateTime<Utc>> for Timestamp {
-    fn from(time: DateTime<Utc>) -> Self {
-        Self(
-            time.duration_trunc(TimeDelta::microseconds(1))
-                .unwrap_or(time),
-        )
+impl From<jiff::Timestamp> for Timestamp {
+    fn from(time: jiff::Timestamp) -> Self {
+        let whole_microsecond = TimestampRound::new()
+            .smallest(Unit::Microsecond)
+            .mode(RoundMode::Floor);
+        Self(time.round(whole_microsecond).unwrap_or(time))
     }
-}
-
-fn latest() -> DateTime<Utc> {
-    DateTime::from_timestamp_micros(LATEST_MICROSECONDS).unwrap_or(DateTime::<Utc>::MAX_UTC)
 }
 
 /// The text is not an RFC 3339 time in UTC.
@@ -69,17 +69,24 @@ impl TryFrom<&str> for Timestamp {
     type Error = TimestampError;
 
     fn try_from(text: &str) -> Result<Self, Self::Error> {
-        text.ends_with('Z')
-            .then(|| DateTime::parse_from_rfc3339(text).ok())
-            .flatten()
-            .map(|time| Self::from(time.to_utc()))
+        text.parse::<jiff::Timestamp>()
+            .ok()
+            .filter(|time| {
+                // The parser of the library reads more forms than RFC 3339.
+                let seconds = format!("{time:.0}");
+                text.strip_suffix('Z')
+                    .zip(seconds.strip_suffix('Z'))
+                    .and_then(|(text, seconds)| text.strip_prefix(seconds))
+                    .is_some_and(|fraction| fraction.is_empty() || fraction.starts_with('.'))
+            })
+            .map(Self::from)
             .ok_or_else(|| TimestampError(text.to_owned()))
     }
 }
 
 impl Display for Timestamp {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0.to_rfc3339_opts(SecondsFormat::Micros, true))
+        write!(formatter, "{:.6}", self.0)
     }
 }
 
@@ -111,6 +118,11 @@ mod tests {
             "2026-02-28",
             "2026-02-30T00:00:00Z",
             "2026-02-28T00:00:00+07:00",
+            "2026-02-28T23:59:60Z",
+            "2026-02-28T23:59Z",
+            "2026-02-28 23:59:59Z",
+            "2026-02-28T23:59:59,5Z",
+            "+002026-02-28T23:59:59Z",
         ] {
             assert!(Timestamp::try_from(text).is_err(), "{text}");
         }
@@ -127,7 +139,7 @@ mod tests {
         assert_eq!(time.since(later), Duration::ZERO);
         for duration in [Duration::MAX, Duration::from_secs(1 << 40)] {
             let latest = time.plus(duration).to_string();
-            assert_eq!(latest, "9999-12-31T23:59:59.999999Z");
+            assert_eq!(latest, "9999-12-30T22:00:00.999999Z");
             assert!(Timestamp::try_from(latest.as_str()).is_ok());
         }
     }

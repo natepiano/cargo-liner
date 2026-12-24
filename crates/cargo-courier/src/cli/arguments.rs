@@ -5,6 +5,7 @@ use std::fmt::Display;
 use std::process::ExitCode;
 
 use crate::cli;
+use crate::constants::FAILURE_STATUS;
 use crate::constants::OPTION_PREFIX;
 use crate::constants::PROGRAM;
 use crate::constants::USAGE_STATUS;
@@ -37,6 +38,10 @@ pub(crate) enum ArgumentError {
     UnexpectedValue(&'static str),
     #[error("`{0}` is present more than one time")]
     Repeated(&'static str),
+    #[error("the {0} is missing")]
+    MissingWord(&'static str),
+    #[error("unexpected word `{0}`")]
+    UnexpectedWord(String),
     #[error("`{}` is not UTF-8 text", .0.display())]
     NotText(OsString),
 }
@@ -106,6 +111,12 @@ impl Arguments {
     pub(crate) fn usage_error(self, message: impl Display) -> ExitCode {
         eprintln!("{PROGRAM} {}: {message}", self.command);
         ExitCode::from(USAGE_STATUS)
+    }
+
+    /// Prints the failure of this command to stderr.
+    pub(crate) fn failure(self, message: impl Display) -> ExitCode {
+        eprintln!("{PROGRAM} {}: {message}", self.command);
+        ExitCode::from(FAILURE_STATUS)
     }
 
     /// Refuses a command that has no function yet. Such a command has no options.
