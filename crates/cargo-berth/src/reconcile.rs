@@ -6049,6 +6049,42 @@ fn plan_shrink_has_committed_work(
     paths.contains(&scope.path)
 }
 
+/// Find the paths that a holder left on its claim branch and that the target does not have.
+///
+/// The head of the holder proves nothing about that branch after a change to another commit. The
+/// answer is `None` when Git gives none. A detached claim or a removed branch has no paths to read.
+fn paths_left_on_claim_branch(
+    repository: &git::RepositorySnapshot,
+    reservation: &Reservation,
+    head: &GitObjectId,
+    target: &GitObjectId,
+    git_cost: &mut MergeExtentGitCost,
+) -> Option<Vec<ReservationScopePath>> {
+    let root = repository.repository_root();
+    let Some(tip) = reservation.claim_branch_tip(root).ok()? else {
+        return Some(Vec::new());
+    };
+    if tip == *head {
+        return Some(Vec::new());
+    }
+    let (paths, path_queries) = repository.unmerged_branch_paths(root, target, &tip).ok()?;
+    git_cost.path_queries += path_queries;
+    Some(paths)
+}
+
+fn any_in_scopes(
+    reservation: &Reservation,
+    paths: &[ReservationScopePath],
+    path_case: PathCase,
+) -> bool {
+    let scopes = reservation.scopes().as_slice();
+    paths.iter().any(|path| {
+        scopes
+            .iter()
+            .any(|scope| scope.contains_file_path(path.as_str().as_bytes(), path_case))
+    })
+}
+
 /// Find the commit and proof that permit the reservation to end.
 fn merged_run_integration(
     reservation: &Reservation,
@@ -6083,6 +6119,11 @@ fn merged_run_integration(
         ) {
             return None;
         }
+    }
+    if !paths_left_on_claim_branch(repository, reservation, &key.head, &key.trunk, git_cost)?
+        .is_empty()
+    {
+        return None;
     }
     Some((
         protected_tip,
@@ -6386,7 +6427,7 @@ fn append_orphan_retirements(
 
 /// The work that the claim branch of an orphan holds after its last observation.
 enum OrphanBranchWork {
-    /// The branch is gone, or it is still at the phase start.
+    /// The branch, or the recorded head of an orphan without one, is still at the phase start.
     NoCommit,
     /// The target has all the work of the branch.
     Landed,
@@ -6397,6 +6438,7 @@ enum OrphanBranchWork {
 }
 
 /// Compare the claim branch with the target, as for a holder that still has its worktree.
+/// Without a branch, the last recorded head is the only witness of the work.
 ///
 /// A holder that changed to another branch leaves that work on a branch that no record names.
 fn orphan_branch_work(
@@ -6409,7 +6451,7 @@ fn orphan_branch_work(
     let root = repository.repository_root();
     let tip = match reservation.claim_branch_tip(root) {
         Ok(Some(tip)) => tip,
-        Ok(None) => return OrphanBranchWork::NoCommit,
+        Ok(None) => proved_empty.head.clone(),
         Err(_) => return OrphanBranchWork::Unknown,
     };
     let JudgedTargetTip::Resolved(trunk) = target else {
@@ -6505,6 +6547,17 @@ fn append_stale_unchanged_releases(
         else {
             continue;
         };
+        // The scopes are also unchanged when the holder left its work on the claim branch.
+        let left = paths_left_on_claim_branch(
+            repository,
+            reservation,
+            head,
+            target,
+            &mut plan.action.merge_extent_git_cost,
+        );
+        if left.is_none_or(|paths| any_in_scopes(reservation, &paths, path_case)) {
+            continue;
+        }
         // Work that the holder committed in these scopes is unchanged only because the target
         // contains it, so the target must be confirmed as it is for a merge.
         if (committed_in_scopes(repository, reservation, root.as_ref(), head, path_case)

@@ -522,9 +522,9 @@ branch of a merged reservation:
 
 - `Branch <name> has no upstream. cargo-berth compared with the local branch only.`
   The command ended a reservation on a branch that has no upstream.
-- `Cannot read the branch <name> from GitHub. Merged reservations on it stay open for now.`
+- `Cannot read the branch <name> from <remote>. Merged reservations on it stay open for now. Cause: <Git error>`
   The fetch of the upstream failed. The `status` and `exit_code` do not change.
-- `GitHub has no branch <name>. Merged reservations on it stay open for now.`
+- `No branch <name> exists on <remote>. Merged reservations on it stay open for now.`
   The remote deleted the branch. The line also gives the `retarget` and
   `resolve --integrated-as` commands for each waiting reservation.
 - `The merge into the branch <name> is not confirmed, because CARGO_BERTH_NO_REMOTE_READ=1 permits no remote read.`
@@ -1237,7 +1237,7 @@ reservation, it returns `outstanding` with exit code `8` and the status
 `open`. For `remote_failed`, the `message` is:
 
 ```text
-Cannot read the branch <name> from GitHub. Reservation <id> stays open. Run `cargo-berth release <id>` again when the network works. Cause: <Git error>
+Cannot read the branch <name> from <remote>. Reservation <id> stays open. Run `cargo-berth release <id>` again when the network works. Cause: <Git error>
 ```
 
 With `--keep-work` or `--abandon`, the release does not read the upstream.

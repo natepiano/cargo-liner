@@ -18,9 +18,11 @@ use crate::constants::NO_REMOTE_READ_ENVIRONMENT;
 use crate::edge::EdgeJudgingTarget;
 use crate::edge::RepositorySnapshot;
 use crate::git;
+use crate::git::GitError;
 use crate::git::IntegrationProofRef;
 use crate::git::OperationObjectReader;
 use crate::git::Reachability;
+use crate::git::RemoteBranchCopy;
 use crate::git::RemoteReadDeadline;
 use crate::git::UpstreamFetchError;
 use crate::ids::ReservationId;
@@ -28,8 +30,6 @@ use crate::ledger::IntegrationTarget;
 use crate::reservation::Reservation;
 use crate::reservation::ReservationEvidenceState;
 use crate::worktree::WorktreeHead;
-
-const REMOTE_REF_PREFIX: &str = "refs/remotes/";
 
 /// Whether a caller may read target branches from their remotes.
 #[derive(Clone, Copy)]
@@ -69,6 +69,8 @@ enum TargetConfirmation {
 #[derive(Clone, Debug)]
 pub(crate) struct UnreadTargetUpstream {
     pub(crate) target: IntegrationTarget,
+    /// The remote that this command asked. It is absent when the command asked none.
+    remote:            Option<String>,
     pub(crate) reason: UnreadTargetReason,
 }
 
@@ -108,7 +110,7 @@ impl UnreadTargetUpstream {
     fn board_step(&self, awaiting: Option<&BTreeSet<ReservationId>>) -> String {
         let open = "Merged reservations on it stay open for now.";
         match &self.reason {
-            UnreadTargetReason::RemoteFailed { .. } => open.to_owned(),
+            UnreadTargetReason::RemoteFailed { detail } => format!("{open} Cause: {detail}"),
             UnreadTargetReason::BranchMissing => {
                 awaiting
                     .into_iter()
@@ -129,12 +131,13 @@ impl UnreadTargetUpstream {
 impl Display for UnreadTargetUpstream {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         let branch = self.target.short_name();
+        let remote = self.remote.as_deref().unwrap_or("its remote");
         match self.reason {
             UnreadTargetReason::RemoteFailed { .. } => {
-                write!(formatter, "Cannot read the branch {branch} from GitHub.")
+                write!(formatter, "Cannot read the branch {branch} from {remote}.")
             },
             UnreadTargetReason::BranchMissing => {
-                write!(formatter, "GitHub has no branch {branch}.")
+                write!(formatter, "No branch {branch} exists on {remote}.")
             },
             UnreadTargetReason::ReadsDisabled => write!(
                 formatter,
@@ -334,22 +337,29 @@ fn read_upstream(
     target: &IntegrationTarget,
     deadline: RemoteReadDeadline,
 ) -> Result<IntegrationTarget, UnreadTargetUpstream> {
-    let unread = |reason| UnreadTargetUpstream {
+    let unread = |remote, reason| UnreadTargetUpstream {
         target: target.clone(),
+        remote,
         reason,
     };
     if env::var_os(NO_REMOTE_READ_ENVIRONMENT).is_some_and(|value| value == "1") {
-        return Err(unread(UnreadTargetReason::ReadsDisabled));
+        return Err(unread(None, UnreadTargetReason::ReadsDisabled));
     }
     git::fetch_upstream(repository_root, target.short_name(), deadline)
         .map(|()| target.clone())
         .map_err(|error| {
-            unread(match error {
-                UpstreamFetchError::BranchMissing => UnreadTargetReason::BranchMissing,
-                UpstreamFetchError::Unanswered(error) => UnreadTargetReason::RemoteFailed {
-                    detail: error.to_string(),
+            let failed = |error: GitError| UnreadTargetReason::RemoteFailed {
+                detail: error.to_string(),
+            };
+            match error {
+                UpstreamFetchError::UnknownRemote(error) => unread(None, failed(error)),
+                UpstreamFetchError::BranchMissing { remote } => {
+                    unread(Some(remote), UnreadTargetReason::BranchMissing)
                 },
-            })
+                UpstreamFetchError::Unanswered { remote, error } => {
+                    unread(Some(remote), failed(error))
+                },
+            }
         })
 }
 
@@ -365,18 +375,15 @@ pub(crate) fn unconfirmed_merge(
     let id = reservation.id();
     let target = snapshot.recorded_target(id);
     let branch = target.short_name();
+    let RemoteBranchCopy {
+        name: copy,
+        remote,
+        fetch_command,
+    } = RemoteBranchCopy::of(objects, branch).ok()??;
     let proof = IntegrationProofRef::resolve(objects, branch).ok()?;
-    if !proof.is_remote() {
-        return None;
-    }
-    let copy = proof
-        .reference()
-        .as_str()
-        .trim_start_matches(REMOTE_REF_PREFIX);
-    let remote = copy.split('/').next().unwrap_or(copy);
     let Ok(copied) = proof.commit(objects) else {
         return Some(format!(
-            "Reservation {id}: a merge into {branch} is not confirmed, because this repository has no copy of {copy}. Run `git fetch {remote}`, then try again."
+            "Reservation {id}: a merge into {branch} is not confirmed, because this repository has no copy of {copy}. Run `{fetch_command}`, then try again."
         ));
     };
     let work = match reservation.evidence_state().ok()? {
@@ -397,7 +404,7 @@ pub(crate) fn unconfirmed_merge(
     };
     (contains_work(&local) && !contains_work(&copied)).then(|| {
         format!(
-            "Reservation {id}: the local branch {branch} contains this work, but {copy} is not confirmed to contain it. Push {branch}. If GitHub already has the merge, run `git fetch {remote}`. Then try again."
+            "Reservation {id}: the local branch {branch} contains this work, but {copy} is not confirmed to contain it. Push {branch}. If {remote} already has the merge, run `{fetch_command}`. Then try again."
         )
     })
 }

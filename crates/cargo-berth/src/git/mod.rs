@@ -106,6 +106,7 @@ pub(crate) use refs::LocalBranchRenameTargetResolution;
 pub(crate) use refs::LocalTargetUpstream;
 pub(crate) use refs::PreparedRetentionRefTransaction;
 pub(crate) use refs::ReferenceLookup;
+pub(crate) use refs::RemoteBranchCopy;
 pub(crate) use refs::ReservationRetentionRefRepair;
 pub(crate) use refs::RetentionMaintenance;
 pub(crate) use refs::RetireHeads;

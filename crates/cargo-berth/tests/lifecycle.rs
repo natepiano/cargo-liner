@@ -2575,7 +2575,7 @@ mod merge_extent {
     /// Distinct runs allow a shared checkout race to be tested without a second account.
     /// The independent branch making edit requests.
     const THIRD_RUN: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1d";
-    const UNREAD_MAIN: &str = "Cannot read the branch main from GitHub.";
+    const UNREAD_MAIN: &str = "Cannot read the branch main from origin.";
     /// Journal truth lives in the main checkout's common git directory.
     const JOURNAL: &str = ".git/cargo-berth/journal.ndjson";
     /// Removing only this cache forces ordinary journal replay on the next command.
@@ -4602,7 +4602,9 @@ mod merge_extent {
 
         let observed = board(trunk);
         merged.assert_stage(&observed, "outstanding");
-        let open = format!("{UNREAD_MAIN} Merged reservations on it stay open for now.");
+        let open = format!(
+            "{UNREAD_MAIN} Merged reservations on it stay open for now. Cause: git fetch at"
+        );
         assert_message_line(&observed, &open);
 
         let claimed = berth(
@@ -4895,12 +4897,113 @@ mod merge_extent {
             "merged.rs",
             &id,
             &format!(
-                "Reservation {id}: the local branch main contains this work, but origin/main is not confirmed to contain it. Push main. If GitHub already has the merge, run `git fetch origin`. Then try again."
+                "Reservation {id}: the local branch main contains this work, but origin/main is not confirmed to contain it. Push main. If origin already has the merge, run `git fetch origin`. Then try again."
             ),
         );
 
         GIT.run(fixture.trunk(), ["push", "--quiet", "origin", "main"]);
         assert_allowed(&fixture.outsider, "file:merged.rs", SECOND_RUN);
+    }
+
+    /// The holder can leave its claim branch before anyone pushes the merge of that branch.
+    #[test]
+    fn work_on_a_claim_branch_that_the_holder_left_waits_for_the_push() {
+        for ending in ["merged", "stale"] {
+            let (fixture, _origin, id) = unpushed_merge();
+            let trunk = fixture.trunk();
+            if ending == "merged" {
+                // The new branch of the holder starts at a commit after its claim.
+                commit(&fixture.outsider, "other.rs", "other work\n");
+                GIT.run(
+                    &fixture.outsider,
+                    ["push", "--quiet", "origin", "HEAD:main"],
+                );
+                GIT.run(trunk, ["merge", "--quiet", "--no-edit", "origin/main"]);
+            }
+            board(trunk);
+            GIT.run(
+                &fixture.holder,
+                ["switch", "--quiet", "--create", "next", "origin/main"],
+            );
+            if ending == "stale" {
+                age_claims(trunk);
+            }
+
+            let waiting = board(trunk);
+            assert_eq!(
+                snapshot(&waiting, &id)["lifecycle"]["stage"],
+                "active",
+                "{ending}: {waiting}"
+            );
+
+            GIT.run(trunk, ["push", "--quiet", "origin", "main"]);
+            let landed = board(trunk);
+            assert_eq!(
+                snapshot(&landed, &id)["lifecycle"]["stage"],
+                "released",
+                "{ending}: {landed}"
+            );
+        }
+    }
+
+    /// Without its claim branch, only the recorded head can show what an orphan did.
+    #[test]
+    fn an_orphan_without_its_branch_waits_for_a_remote_with_its_recorded_head() {
+        let fixture = Repository::new();
+        let trunk = fixture.trunk();
+        let origin = push_to_new_origin(trunk);
+        let before = GIT.stdout(trunk, ["rev-parse", "HEAD"]);
+        let id = claim(&fixture.holder, "file:recorded.rs", FIRST_RUN);
+        commit(&fixture.holder, "recorded.rs", "recorded work\n");
+        GIT.run(trunk, ["merge", "--quiet", "--ff-only", "holder"]);
+        GIT.run(trunk, ["push", "--quiet", "origin", "main"]);
+        succeed(&berth(&fixture.holder, &["drift", "--json"], FIRST_RUN));
+        orphan_holder(&fixture);
+        GIT.run(trunk, ["branch", "-D", "holder"]);
+        GIT.run(origin.path(), ["update-ref", "refs/heads/main", &before]);
+
+        let lost = board(trunk);
+        assert_eq!(
+            snapshot(&lost, &id)["lifecycle"]["stage"],
+            "active",
+            "{lost}"
+        );
+
+        GIT.run(trunk, ["push", "--quiet", "origin", "main"]);
+        // The lost remote made the file protected again, so the end needs a command.
+        succeed(&berth(trunk, &["release", &id, "--json"], THIRD_RUN));
+        let landed = board(trunk);
+        assert_eq!(
+            snapshot(&landed, &id)["lifecycle"]["stage"],
+            "released",
+            "{landed}"
+        );
+    }
+
+    #[test]
+    fn a_remote_without_a_fetch_refspec_waits_for_an_explicit_fetch() {
+        let (fixture, _origin, id) = unpushed_merge();
+        let trunk = fixture.trunk();
+        GIT.run(trunk, ["config", "--unset-all", "remote.origin.fetch"]);
+        let fetch = "git fetch origin +main:refs/remotes/origin/main";
+
+        assert_every_edit_refused(
+            &fixture.outsider,
+            "merged.rs",
+            &id,
+            &format!(
+                "Reservation {id}: the local branch main contains this work, but origin/main is not confirmed to contain it. Push main. If origin already has the merge, run `{fetch}`. Then try again."
+            ),
+        );
+
+        GIT.run(trunk, ["push", "--quiet", "origin", "main"]);
+        GIT.run(trunk, fetch.split(' ').skip(1));
+        let landed = board(trunk);
+        assert_eq!(
+            snapshot(&landed, &id)["lifecycle"]["stage"],
+            "released",
+            "{landed}"
+        );
     }
 
     #[test]
@@ -4957,7 +5060,7 @@ mod merge_extent {
         assert_message_line(
             &board(merged.fixture.trunk()),
             &format!(
-                "GitHub has no branch main. Merged reservations on it stay open for now. {step}"
+                "No branch main exists on origin. Merged reservations on it stay open for now. {step}"
             ),
         );
         let open = assert_release_answer(
@@ -4975,7 +5078,7 @@ mod merge_extent {
         );
         assert_message_line(
             &open,
-            &format!("GitHub has no branch main. Reservation {id} stays open. {step}"),
+            &format!("No branch main exists on origin. Reservation {id} stays open. {step}"),
         );
     }
 

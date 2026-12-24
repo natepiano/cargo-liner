@@ -11,6 +11,7 @@ use super::command;
 use super::command::GitReply;
 use super::constants::DEFAULT_SSH_COMMAND;
 use super::constants::GIT_ASKPASS_ENVIRONMENT;
+use super::constants::GIT_CONFIG_COMMAND;
 use super::constants::GIT_FETCH_COMMAND;
 use super::constants::GIT_FOR_EACH_REF_COMMAND;
 use super::constants::GIT_LOCAL_BRANCH_REF_PREFIX;
@@ -29,6 +30,8 @@ use super::constants::SSH_ASKPASS_REQUIRE_ENVIRONMENT;
 use super::constants::SSH_BATCH_MODE_ARG;
 use super::error::GitError;
 use super::error::GitOutputSource;
+use super::object::BranchUpstream;
+use super::object::RemoteBranch;
 
 /// All remote reads of one command share this limit.
 const REMOTE_READ_DEADLINE: Duration = Duration::from_secs(5);
@@ -49,14 +52,12 @@ impl RemoteReadDeadline {
 /// Why a remote gave no commit for a branch.
 #[derive(Debug)]
 pub(crate) enum UpstreamFetchError {
+    /// Git did not name the remote of the branch.
+    UnknownRemote(GitError),
     /// The remote answered, and it does not have the branch.
-    BranchMissing,
+    BranchMissing { remote: String },
     /// The remote did not answer, or Git refused the read.
-    Unanswered(GitError),
-}
-
-impl From<GitError> for UpstreamFetchError {
-    fn from(error: GitError) -> Self { Self::Unanswered(error) }
+    Unanswered { remote: String, error: GitError },
 }
 
 /// Update one branch's remote-tracking ref from its configured remote.
@@ -68,38 +69,88 @@ pub(crate) fn fetch_upstream(
     branch: &str,
     deadline: RemoteReadDeadline,
 ) -> Result<(), UpstreamFetchError> {
-    let reply = command::query(
-        repository_root,
-        [
-            GIT_FOR_EACH_REF_COMMAND,
-            "--format=%(upstream:remotename)%00%(upstream:remoteref)%00%(upstream)",
-            &format!("{GIT_LOCAL_BRANCH_REF_PREFIX}{branch}"),
-        ],
-    )?
-    .success()?;
-    let source = GitOutputSource::Child(&reply.source);
-    let text = source.text(reply.output.stdout)?;
-    let mut fields = text.trim_end().split('\0');
-    let (Some(remote), Some(remote_reference), Some(tracking_reference)) =
-        (fields.next(), fields.next(), fields.next())
-    else {
-        return Err(GitError::InvalidBatchObjectLine {
+    let upstream =
+        UpstreamBranch::read(repository_root, branch).map_err(UpstreamFetchError::UnknownRemote)?;
+    let remote = upstream.remote.clone();
+    match upstream.fetch(repository_root, deadline) {
+        Ok(RemoteAnswer::Copied) => Ok(()),
+        Ok(RemoteAnswer::BranchMissing) => Err(UpstreamFetchError::BranchMissing { remote }),
+        Err(error) => Err(UpstreamFetchError::Unanswered { remote, error }),
+    }
+}
+
+enum RemoteAnswer {
+    Copied,
+    BranchMissing,
+}
+
+/// A branch of a remote and the ref that keeps its copy.
+struct UpstreamBranch {
+    remote:             String,
+    remote_reference:   String,
+    tracking_reference: String,
+}
+
+impl UpstreamBranch {
+    fn read(repository_root: &Path, branch: &str) -> Result<Self, GitError> {
+        let branch = format!("{GIT_LOCAL_BRANCH_REF_PREFIX}{branch}");
+        let reply = command::query(
+            repository_root,
+            [
+                GIT_FOR_EACH_REF_COMMAND,
+                "--format=%(upstream:remotename)%00%(upstream:remoteref)%00%(upstream)",
+                &branch,
+            ],
+        )?
+        .success()?;
+        let source = GitOutputSource::Child(&reply.source);
+        let text = source.text(reply.output.stdout)?;
+        let mut fields = text.trim_end().split('\0');
+        if let (Some(remote), Some(remote_reference), Some(tracking_reference)) =
+            (fields.next(), fields.next(), fields.next())
+            && !tracking_reference.is_empty()
+        {
+            return Ok(Self {
+                remote:             remote.to_owned(),
+                remote_reference:   remote_reference.to_owned(),
+                tracking_reference: tracking_reference.to_owned(),
+            });
+        }
+        // Git names no upstream when no fetch refspec copies the branch.
+        if let Some(followed) = RemoteBranch::read_all(repository_root)?.remove(&branch)
+            && let BranchUpstream::Unmapped(tracking_reference) =
+                BranchUpstream::unmapped(source, &followed.remote, &followed.reference)?
+        {
+            return Ok(Self {
+                remote:             followed.remote,
+                remote_reference:   followed.reference,
+                tracking_reference: tracking_reference.as_str().to_owned(),
+            });
+        }
+        Err(GitError::InvalidBatchObjectLine {
             source: source.description(),
             line:   text,
+        })
+    }
+
+    fn fetch(
+        &self,
+        repository_root: &Path,
+        deadline: RemoteReadDeadline,
+    ) -> Result<RemoteAnswer, GitError> {
+        let remote = self.remote.as_str();
+        let refspec = format!("+{}:{}", self.remote_reference, self.tracking_reference);
+        let mut reply = fetch(repository_root, remote, &refspec, deadline)?;
+        // Another command can move the same tracking ref during this fetch.
+        if String::from_utf8_lossy(&reply.output.stderr).contains(GIT_REF_LOCK_REFUSAL) {
+            reply = fetch(repository_root, remote, &refspec, deadline)?;
         }
-        .into());
-    };
-    let refspec = format!("+{remote_reference}:{tracking_reference}");
-    let mut reply = fetch(repository_root, remote, &refspec, deadline)?;
-    // Another command can move the same tracking ref during this fetch.
-    if String::from_utf8_lossy(&reply.output.stderr).contains(GIT_REF_LOCK_REFUSAL) {
-        reply = fetch(repository_root, remote, &refspec, deadline)?;
+        if String::from_utf8_lossy(&reply.output.stderr).contains(GIT_MISSING_REMOTE_REF) {
+            return Ok(RemoteAnswer::BranchMissing);
+        }
+        reply.success()?;
+        Ok(RemoteAnswer::Copied)
     }
-    if String::from_utf8_lossy(&reply.output.stderr).contains(GIT_MISSING_REMOTE_REF) {
-        return Err(UpstreamFetchError::BranchMissing);
-    }
-    reply.success()?;
-    Ok(())
 }
 
 fn fetch(
@@ -148,7 +199,7 @@ fn ssh_command(repository_root: &Path) -> Result<Option<String>, GitError> {
     }
     let configured = command::query(
         repository_root,
-        ["config", "--get", GIT_SSH_COMMAND_CONFIG_KEY],
+        [GIT_CONFIG_COMMAND, "--get", GIT_SSH_COMMAND_CONFIG_KEY],
     )?;
     if configured.output.status.success() {
         let source = GitOutputSource::Child(&configured.source);
@@ -233,7 +284,7 @@ mod tests {
         for _ in 0..3 {
             assert!(matches!(
                 fetch_upstream(root.path(), "main", deadline),
-                Err(UpstreamFetchError::Unanswered(_))
+                Err(UpstreamFetchError::Unanswered { remote, .. }) if remote == "origin"
             ));
         }
 

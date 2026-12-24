@@ -177,7 +177,7 @@ fn release(release_request: &ReleaseRequest) -> OutputEnvelope {
         &release_request.selection,
         target_upstreams.unread_for(release_request.reservation_id),
     ) {
-        // Only GitHub can confirm this merge, so the reservation must stay open.
+        // Only the remote can confirm this merge, so the reservation must stay open.
         (ReleaseSelection::IntegrationCheckpoint, Some(unread)) => {
             OutputEnvelope::release_target_unread(release_request.reservation_id, unread.clone())
                 .with_alerts(reconciliation_report.alerts)

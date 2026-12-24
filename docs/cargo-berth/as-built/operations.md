@@ -103,6 +103,18 @@ only when the fetched upstream contains the work.
   is in this limit.
 - A read never waits for a password or a passphrase. It fails.
 - The fetch changes only the remote-tracking ref of the target branch.
+- At the limit, cargo-berth first asks Git to stop, so that Git removes its lock
+  files. If Git does not stop in 250 ms, cargo-berth kills it.
+- A cold gpg-agent can make the fetch wait for the full limit. Each typed command
+  with a waiting merge then takes 5 seconds longer, until the agent is warm.
+
+A merge that someone makes on the remote, for example with a pull request, is not
+in the local data. cargo-berth finds it only after you run `git fetch`.
+
+A target branch can follow a remote branch that no fetch refspec of the remote
+copies. cargo-berth then uses the copy `<remote>/<name>`. A plain `git fetch` does
+not update that copy, so each message gives the full fetch command. A target branch
+that follows an address and not a named remote counts as a branch with no upstream.
 
 These callers do not fetch: `check`, `drift`, `sequence`, `retarget`, `renew`,
 `resolve` (also with `--integrated-as`), all hooks, the gate, the refresh of an open
@@ -129,22 +141,22 @@ If the fetch fails, the merged reservation stays open. `board` and `claim` give
 their usual answer and exit code, and add this line:
 
 ```text
-Cannot read the branch <name> from GitHub. Merged reservations on it stay open for now.
+Cannot read the branch <name> from <remote>. Merged reservations on it stay open for now. Cause: <Git error>
 ```
 
 A `release <id>` of that reservation keeps it open. This is also the answer when
 the holder is absent, or when only the release itself can prove the merge:
 
 ```text
-Cannot read the branch <name> from GitHub. Reservation <id> stays open. Run `cargo-berth release <id>` again when the network works. Cause: <Git error>
+Cannot read the branch <name> from <remote>. Reservation <id> stays open. Run `cargo-berth release <id>` again when the network works. Cause: <Git error>
 [exit 8]
 ```
 
-If GitHub deleted the target branch, a second try cannot help. The answer names
+If the remote deleted the target branch, a second try cannot help. The answer names
 the commands that end the wait:
 
 ```text
-GitHub has no branch <name>. Reservation <id> stays open. If the work goes to a different branch, run `cargo-berth retarget <id> --target <branch>`. If the work landed, run `cargo-berth resolve <id> --integrated-as <commit>`.
+No branch <name> exists on <remote>. Reservation <id> stays open. If the work goes to a different branch, run `cargo-berth retarget <id> --target <branch>`. If the work landed, run `cargo-berth resolve <id> --integrated-as <commit>`.
 [exit 8]
 ```
 
@@ -168,7 +180,7 @@ A merge that is only in the local target branch therefore keeps its files
 reserved. A refused `check`, `claim` or edit adds the reason:
 
 ```text
-Reservation <id>: the local branch <name> contains this work, but <remote>/<name> is not confirmed to contain it. Push <name>. If GitHub already has the merge, run `git fetch <remote>`. Then try again.
+Reservation <id>: the local branch <name> contains this work, but <remote>/<name> is not confirmed to contain it. Push <name>. If <remote> already has the merge, run `git fetch <remote>`. Then try again.
 ```
 
 If this repository has no copy of the remote branch, the answer is:
@@ -410,11 +422,17 @@ cover, as above. After the merge, one `release` answers `released`; while work
 remains, `release` answers `outstanding` and names the pending paths.
 
 An active orphan ends by itself only if its last observation found no work and
-its claim branch is gone or has no unmerged path. If the branch has unmerged
-paths, the reservation keeps protecting them. Its alert names the three ways to
+its claim branch has no unmerged path. If the branch is gone, the last recorded
+head takes its place. If the branch or that head has unmerged paths, the
+reservation keeps protecting them. If no head is recorded, or Git no longer has
+that commit, the reservation stays open until one of the commands below ends it. Its alert names the three ways to
 end it: `release <id>` after the merge, `resolve <id> --retire-orphan` for work
 that is not needed, and `resolve <id> --recovered` in a new worktree. Work on a
 branch other than the claim branch is not found.
+
+A live holder can change to a different branch before its claim branch is on the
+target. Its reservation then stays open until the target has the work of the claim
+branch. If someone deletes the claim branch first, that work is not found.
 
 An outstanding orphan with no checkout cannot be observed, so it never settles
 on its own.
@@ -426,7 +444,8 @@ command. A reservation is stale after 24 hours with no owner activity. When no
 path in its scopes differs between its live holder worktree and its judged
 target, reconciliation releases it with disposition `unchanged_scopes`.
 Commits since the merge base, staged, unstaged, and untracked paths (both sides
-of a rename) count as differences. A failed Git read keeps the reservation. A
+of a rename) count as differences. A failed Git read keeps the reservation. An
+unmerged path in these scopes on the claim branch also keeps it. A
 reservation that waits for an upstream read also stays open.
 This scan runs on a hand-run `board`, and when a `claim`, `check`, or first-touch
 claim reaches `maximum_reservations`: the scan runs first, and the claim then

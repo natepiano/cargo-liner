@@ -75,6 +75,8 @@ pub(super) const GIT_REPOSITORY_ENVIRONMENT: [&str; 5] = [
 include!("constants/child.rs");
 
 // Configuration spellings: `GIT_BRANCH_CONFIGURATION_SECTION` through `GIT_SPLIT_INDEX_KEY`.
+/// Read the configuration.
+pub(super) const GIT_CONFIG_COMMAND: &str = "config";
 /// Configuration section for branch tracking rules.
 pub(super) const GIT_BRANCH_CONFIGURATION_SECTION: &str = "branch";
 /// Branch upstream merge reference key.
@@ -90,6 +92,12 @@ pub(super) const GIT_CONFIG_ZERO_VALUE: &str = "0";
 pub(super) const GIT_FILESYSTEM_MONITOR_KEY: &str = "core.fsmonitor";
 /// Automatic garbage collection configuration.
 pub(super) const GIT_GC_AUTO_KEY: &str = "gc.auto";
+/// Remote address key.
+pub(super) const GIT_REMOTE_ADDRESS_KEY: &str = "url";
+/// Configuration section for remotes.
+pub(super) const GIT_REMOTE_CONFIGURATION_SECTION: &str = "remote";
+/// Names of the local copies of remote branches.
+pub(super) const GIT_TRACKING_REF_PREFIX: &str = "refs/remotes/";
 /// Remote name for the same repository.
 pub(super) const GIT_LOCAL_REMOTE_VALUE: &str = ".";
 /// Automatic maintenance configuration.
