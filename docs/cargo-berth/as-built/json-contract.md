@@ -502,7 +502,7 @@ The sections mean:
   judged branch, its own merge extent `empty`, and, at a present non-trunk
   target, a cover of that branch. If the target has a remote upstream, the same
   command must also fetch it. An orphan with no checkout has an
-  `unavailable` extent, so it never settles and keeps its orphan alert. The stale action names the reservation for `renew`; the bypass alert names
+  `unavailable` extent, so it never settles on its own and keeps its orphan alert until `release` or `resolve` ends it. The stale action names the reservation for `renew`; the bypass alert names
   the recovery step.
 - `git_cost`: exact Git-call counts used to build this board.
 
@@ -1180,8 +1180,8 @@ That action returns exit code 8 when it works and the reservation stays open.
 `payload.cause` is present only with exit code 9. Its `kind` has one of these
 values:
 
-- `holder_unavailable`: Git lists the holder worktree, but Berth cannot read it.
-  It carries `holder_path`.
+- `holder_unavailable`: Berth cannot read the holder worktree, and Git lists it
+  or something is at its recorded path. It carries `holder_path`.
 - `target_uncovered`: the integration target has no fresh cover. It carries
   `target`.
 - `object_missing`: Git confirmed that a required object is absent. It carries

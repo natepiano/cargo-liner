@@ -5,6 +5,7 @@ use std::fmt::Display;
 use std::fmt::Formatter;
 use std::fmt::Write as _;
 use std::io::Write;
+use std::iter;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -98,7 +99,6 @@ use crate::worktree::WorktreeHead;
 use crate::worktree::WorktreeLiveness;
 use crate::worktree::WorktreeRegistry;
 use crate::worktree::liveness::ReservationHolderPresence;
-use crate::worktree::liveness::WorktreeLivenessObservation;
 
 mod checkpoint_recovery;
 
@@ -912,26 +912,18 @@ fn kept_work_tip(
     if context.invoking_worktree_id == reservation.actor().worktree {
         return context.repository.object_reader().commit("HEAD").ok();
     }
-    let holder = observe_holder(context.repository, reservation)?;
+    let registry = WorktreeRegistry::read(context.repository).ok()?;
+    let holder = registry.classify(
+        reservation.actor().repository,
+        context.repository.context().common_git_directory(),
+        reservation,
+    );
     match (holder.liveness, holder.head) {
         (WorktreeLiveness::Live | WorktreeLiveness::Unavailable, WorktreeHead::Resolved(tip)) => {
             Some(tip)
         },
         _ => None,
     }
-}
-
-/// Find the holder in the worktree list of Git. `None` means that Git gave no list.
-fn observe_holder(
-    repository: &RepositorySnapshot,
-    reservation: &Reservation,
-) -> Option<WorktreeLivenessObservation> {
-    let registry = WorktreeRegistry::read(repository).ok()?;
-    Some(registry.classify(
-        reservation.actor().repository,
-        repository.context().common_git_directory(),
-        reservation,
-    ))
 }
 
 fn explicit_release_output(
@@ -1480,18 +1472,34 @@ fn outstanding_evidence(
     )
 }
 
-/// Whether Git lists the holder worktree no more, so that no folder can hold edits.
+/// Whether the holder worktree is gone, so that no known folder can hold its edits.
+///
+/// The proof is the same as for an absent holder without a checkpoint. No registration can belong
+/// to the holder, also not a prunable one, and nothing is at the recorded path. A folder at that
+/// path can hold edits although Git does not list it, for example after `git worktree prune` ran
+/// while its disk was away. A replacement checkout is also at that path.
 ///
 /// A readable holder has a current extent, so it needs no read of the worktree list.
 fn holder_worktree_is_removed(
     release_repository_context: &ReleaseRepositoryContext<'_>,
     reservation: &Reservation,
 ) -> bool {
-    matches!(
+    if !matches!(
         release_repository_context.merge_extent,
         MergeExtent::Unavailable { .. }
-    ) && observe_holder(release_repository_context.repository, reservation)
-        .is_some_and(|holder| holder.liveness == WorktreeLiveness::Orphaned)
+    ) {
+        return false;
+    }
+    let repository = release_repository_context.repository;
+    let Ok(registry) = WorktreeRegistry::read(repository) else {
+        return false;
+    };
+    let recorded_root: &Path = reservation.worktree_root().as_ref();
+    matches!(
+        registry
+            .reservation_holder_presence(repository.context().common_git_directory(), reservation),
+        ReservationHolderPresence::Absent
+    ) && matches!(recorded_root.try_exists(), Ok(false))
 }
 
 /// Use the commit that reconciliation found in the history of the target.
@@ -1523,7 +1531,10 @@ fn removed_holder_evidence(
     }
 }
 
-/// Judge the saved commit of a holder whose worktree Git lists no more.
+/// Judge the saved commit of a holder whose worktree is gone.
+///
+/// Uncommitted files of the last read do not keep the reservation open, because no folder has them
+/// now. The answer names them.
 fn removed_holder_operation(
     release_repository_context: &ReleaseRepositoryContext<'_>,
     reservation: &Reservation,
@@ -1601,27 +1612,32 @@ struct LaterWork {
 
 /// Find work after the saved commit that the holder has and the target does not.
 ///
-/// The claim branch can have such work. If the holder left that branch, its last recorded commit
-/// is on a different branch and can also have such work.
+/// The claim branch can have such work. The journal can also name such work that the claim branch
+/// does not have: the holder used a second branch or a detached HEAD, or the claim branch was
+/// deleted or made again.
 fn later_work(
     release_repository_context: &ReleaseRepositoryContext<'_>,
     reservation: &Reservation,
     protected_tip: &ProtectedReservationTip,
     current_trunk: &GitObjectId,
 ) -> Result<Option<LaterWork>, ReleaseDiagnostic> {
-    let claim_branch = match reservation.head_snapshot() {
-        ClaimHeadSnapshot::Branch { full_ref, .. } => reservation
+    let mut candidates = Vec::new();
+    if let ClaimHeadSnapshot::Branch { full_ref, .. } = reservation.head_snapshot()
+        && let Some(tip) = reservation
             .claim_branch_tip(release_repository_context.repository.repository_root())
             .map_err(|error| ReleaseDiagnostic::GitFailure(error.to_string()))?
-            .map(|tip| (LaterWorkSource::Branch(full_ref.clone()), tip)),
-        ClaimHeadSnapshot::Detached { .. } => None,
-    };
-    let other_branch = release_repository_context
-        .merge_extent
-        .last_observed_key()
-        .filter(|key| key.left_branch.is_some())
-        .map(|key| (LaterWorkSource::Commit(key.head.clone()), key.head.clone()));
-    for (source, tip) in claim_branch.into_iter().chain(other_branch) {
+    {
+        candidates.push((LaterWorkSource::Branch(full_ref.clone()), tip));
+    }
+    if let Some(key) = release_repository_context.merge_extent.last_observed_key() {
+        let left_tip = key.left_branch.as_ref().map(|left_branch| &left_branch.tip);
+        for commit in iter::once(&key.head).chain(left_tip) {
+            if candidates.iter().all(|(_, tip)| tip != commit) {
+                candidates.push((LaterWorkSource::Commit(commit.clone()), commit.clone()));
+            }
+        }
+    }
+    for (source, tip) in candidates {
         let paths = paths_after_saved_commit(
             release_repository_context,
             reservation,

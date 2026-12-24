@@ -1854,7 +1854,7 @@ impl ReleaseDiagnostic {
 pub(crate) enum LaterWorkSource {
     /// The claim branch.
     Branch(FullRefName),
-    /// The last recorded commit of a holder that left the claim branch.
+    /// A commit that the journal records and that is not the tip of the claim branch.
     Commit(GitObjectId),
 }
 
