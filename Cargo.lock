@@ -509,6 +509,8 @@ dependencies = [
  "anyhow",
  "chrono",
  "jiff",
+ "libproc",
+ "nix",
  "rustix",
  "serde",
  "serde_json",

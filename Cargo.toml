@@ -30,6 +30,7 @@ itertools = "0.15.0"
 jiff = { version = "0.2.38", default-features = false, features = ["alloc"] }
 kqueue = "1.2.1"
 libc = "0.2.189"
+libproc = "0.14.11"
 nix = { version = "0.29.0", default-features = false, features = [
   "hostname",
   "user",
