@@ -25,7 +25,6 @@ pub(crate) const CHECKSUM_LENGTH: usize = 64;
 pub(crate) const CHECKSUM_PREFIX: &str = "sha256:";
 pub(crate) const STAFF_ID_LENGTH: usize = 12;
 pub(crate) const STAFF_ID_LETTER: char = 's';
-#[cfg_attr(not(test), expect(dead_code, reason = "first user: the mailbox"))]
 pub(crate) const STAFF_MAILBOX_PREFIX: &str = "staff-";
 
 // paths
@@ -33,8 +32,7 @@ const HOME_SETTINGS: &str = ".claude/config";
 const HOME_STAFF_RECORD: &str = ".local/state/staff/staff.json";
 const HOME_STATE: &str = ".local/state";
 /// The mode of each folder that the crate creates.
-#[expect(dead_code, reason = "first user: the mailbox")]
-const PRIVATE_FOLDER_MODE: u32 = 0o700;
+pub(crate) const PRIVATE_FOLDER_MODE: u32 = 0o700;
 const RUN_FOLDER: &str = "run";
 
 // variables
@@ -63,7 +61,7 @@ pub(crate) fn settings_directory() -> Result<PathBuf, HomeError> {
 }
 
 /// The folder that holds the mailboxes and other lasting state.
-fn state_root() -> Result<PathBuf, HomeError> {
+pub(crate) fn state_root() -> Result<PathBuf, HomeError> {
     let state_home = path_variable(STATE_HOME).map_or_else(|| in_home(HOME_STATE), Ok)?;
     Ok(state_home.join(PROGRAM))
 }

@@ -21,6 +21,7 @@ jiff       = { workspace = true }
 rustix     = { workspace = true, features = ["fs", "net", "process", "system"] }
 serde      = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
+sha2       = { workspace = true }
 thiserror  = { workspace = true }
 uuid       = { workspace = true }
 

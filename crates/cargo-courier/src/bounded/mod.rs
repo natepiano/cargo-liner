@@ -9,7 +9,7 @@ mod file_tail;
 )]
 mod file_tail_tests;
 mod frame;
-mod json_shape;
+pub(crate) mod json_shape;
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -77,10 +77,6 @@ impl<'budget, R: Read> CountedReader<'budget, R> {
 
 /// Reads the whole input. It holds at most `cap` bytes and reads at most one byte more, which
 /// shows that the input is too large.
-#[cfg_attr(
-    not(any(test, target_os = "linux")),
-    expect(dead_code, reason = "first user on macOS: the mailbox files")
-)]
 pub(crate) fn read_capped(
     reader: impl Read,
     cap: usize,

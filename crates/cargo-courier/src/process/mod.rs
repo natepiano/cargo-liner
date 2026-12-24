@@ -19,6 +19,9 @@ use std::io::Error;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 
+use serde::Deserialize;
+use serde::Serialize;
+
 #[cfg(target_os = "linux")]
 use self::linux as platform;
 #[cfg(target_os = "macos")]
@@ -26,7 +29,7 @@ use self::macos as platform;
 use crate::bounded::ReadError;
 use crate::budget::Budget;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Pid(u32);
 
 impl From<u32> for Pid {
@@ -39,8 +42,8 @@ impl Display for Pid {
 
 /// The start of a process in the form of `procStart` in a Claude session record: clock ticks on
 /// Linux and the `lstart` text of `ps` on macOS. A `Pid` and its start name one process.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct ProcessStart(String);
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ProcessStart(String);
 
 /// Whether the process that had a `Pid` and a `ProcessStart` still runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,7 +78,7 @@ struct ProcessRecord {
     parent: Pid,
 }
 
-fn process_start(pid: Pid, budget: &mut Budget) -> Result<ProcessStart, ProcessError> {
+pub(crate) fn process_start(pid: Pid, budget: &mut Budget) -> Result<ProcessStart, ProcessError> {
     platform::record(pid, budget).map(|record| record.start)
 }
 
