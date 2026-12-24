@@ -1,0 +1,694 @@
+//! The settings of the crate, each with a default.
+
+mod conf_file;
+mod constants;
+mod rule;
+mod setting_reader;
+
+use std::path::Path;
+use std::time::Duration;
+
+use constants::ATTEMPT_READ_BYTES;
+use constants::BATCH_BYTES;
+use constants::BATCH_MESSAGES;
+use constants::BODY_BYTES;
+use constants::CLAUDE_ROUTE;
+use constants::CLOCK_SKEW_SECONDS;
+use constants::CODEX_DAEMON_FILE;
+use constants::CODEX_QUEUE_TIMEOUT;
+use constants::CODEX_REQUEST_TIMEOUT;
+use constants::CODEX_ROUTE;
+use constants::DELIVERY_TIMEOUT;
+use constants::HELPER_MAXIMUM_BYTES;
+use constants::HELPER_TARGET_BYTES;
+use constants::LOG_FILE_BYTES;
+use constants::LOG_FILES;
+use constants::LOG_KEEP_DAYS;
+use constants::MACHINES_FILE;
+use constants::MAILBOX_ROUTINE_BYTES;
+use constants::MAILBOX_ROUTINE_MESSAGES;
+use constants::MAILBOX_URGENT_BYTES;
+use constants::MAILBOX_URGENT_MESSAGES;
+use constants::OWNER_ALERT_DUTY;
+use constants::PEER_CONNECT_TIMEOUT;
+use constants::PRODUCER_QUIET;
+use constants::PROGRAM_NAME;
+use constants::RECEIPT_CHECK_BYTES;
+use constants::RECEIPT_CHECK_OFFSETS;
+use constants::RECEIPT_CHECK_SECONDS;
+use constants::RECEIPT_KEEP_HOURS;
+use constants::RECEIPT_PAGE_BYTES;
+use constants::RECEIPT_PAGE_ENTRIES;
+use constants::RECEIPT_PAGES;
+use constants::RECEIVER_RATE_COUNT;
+use constants::REMOTE_TRANSPORT_TIMEOUT;
+use constants::REPAIR_INTERVAL_SECONDS;
+use constants::REPEAT_COUNT;
+use constants::REPEAT_FILE;
+use constants::REPEAT_KEYS;
+use constants::REPEAT_WINDOW_SECONDS;
+use constants::RETRY_DELAYS;
+use constants::ROUTINE_SLOTS;
+use constants::SEND_FILE;
+use constants::SESSION_QUIET;
+use constants::SETTINGS_VERSION;
+use constants::TEMPORARY_EXPIRE_MINUTES;
+use constants::URGENT_SLOTS;
+use constants::URGENT_TOTAL;
+use constants::WAKE_CLEANUP_ENTRIES;
+use constants::WAKE_CPU_SECONDS;
+use constants::WAKE_RETRY_DELAYS;
+use rule::RelatedRule;
+use rule::Rule;
+use rule::SettingError;
+pub(crate) use setting_reader::SettingFault;
+use setting_reader::SettingReader;
+
+use crate::identity::MachineName;
+use crate::transport::RouteState;
+
+/// Every setting that a command reads. `Settings::load` never fails.
+#[expect(dead_code, reason = "first user: each command reads its own settings")]
+#[derive(Debug)]
+pub(crate) struct Settings {
+    alert_duty:        String,
+    batch:             Capacity,
+    body_bytes:        u64,
+    clock_skew:        Duration,
+    codex_daemon:      CodexDaemonSettings,
+    delivery:          DeliverySettings,
+    helper:            HelperSettings,
+    log:               LogSettings,
+    machines:          MachineSettings,
+    mailbox:           MailboxSettings,
+    program:           String,
+    quiet:             QuietSettings,
+    receipts:          ReceiptSettings,
+    repair_interval:   Duration,
+    repeats:           RepeatSettings,
+    pub(crate) routes: RouteSettings,
+    slots:             SlotSettings,
+    temporary_expiry:  Duration,
+    version:           u64,
+    wake:              WakeSettings,
+    faults:            Vec<SettingFault>,
+}
+
+/// The largest number of messages and of bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Capacity {
+    messages: u64,
+    bytes:    u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct CodexDaemonSettings {
+    queue_timeout:   Duration,
+    request_timeout: Duration,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct DeliverySettings {
+    /// The bytes that one attempt can read.
+    read_bytes:     u64,
+    remote_timeout: Duration,
+    /// The wait before each retry. The count is the retry limit.
+    retry_delays:   Vec<Duration>,
+    timeout:        Duration,
+    urgent_total:   Duration,
+}
+
+/// The size of the executable.
+#[derive(Debug, PartialEq, Eq)]
+struct HelperSettings {
+    maximum_bytes: u64,
+    target_bytes:  u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct LogSettings {
+    file_bytes: u64,
+    files:      u64,
+    keep:       Duration,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct MachineSettings {
+    connect_timeout: Duration,
+    known:           Vec<Machine>,
+    /// The alias of the machine that holds each timer.
+    timer:           String,
+}
+
+/// One machine that a request can go to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Machine {
+    name:     MachineName,
+    platform: Platform,
+    hosts:    Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Platform {
+    Linux,
+    Darwin,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct MailboxSettings {
+    routine: Capacity,
+    /// The part that only urgent mail can use.
+    urgent:  Capacity,
+}
+
+/// The minutes that routine mail waits after the last prompt.
+#[derive(Debug, PartialEq)]
+struct QuietSettings {
+    producer_minutes: f64,
+    session_minutes:  f64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ReceiptSettings {
+    check_bytes:   u64,
+    /// The time of each check after the submission.
+    check_offsets: Vec<Duration>,
+    check_timeout: Duration,
+    keep:          Duration,
+    page_bytes:    u64,
+    page_entries:  u64,
+    pages:         u64,
+}
+
+/// The limits of the rule that holds repeated messages.
+#[derive(Debug, PartialEq, Eq)]
+struct RepeatSettings {
+    count:         u64,
+    keys:          u64,
+    receiver_rate: u64,
+    window:        Duration,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct RouteSettings {
+    pub(crate) claude: RouteState,
+    pub(crate) codex:  RouteState,
+}
+
+/// The number of deliveries that can run at the same time.
+#[derive(Debug, PartialEq, Eq)]
+struct SlotSettings {
+    routine: u64,
+    urgent:  u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct WakeSettings {
+    cleanup_entries: u64,
+    cpu_time:        Duration,
+    retry_delays:    Vec<Duration>,
+}
+
+impl Settings {
+    /// Reads the settings files in `directory`. Each value that cannot be used takes its default
+    /// and adds one fault.
+    pub(crate) fn load(directory: &Path) -> Self {
+        let system = rustix::system::uname();
+        Self::load_on(
+            directory,
+            &setting_reader::host_key(&system.nodename().to_string_lossy()),
+        )
+    }
+
+    pub(crate) fn faults(&self) -> &[SettingFault] { &self.faults }
+
+    fn load_on(directory: &Path, host: &str) -> Self {
+        let mut faults = Vec::new();
+        let codex_daemon = CodexDaemonSettings::from(&mut SettingReader::open(
+            directory,
+            CODEX_DAEMON_FILE,
+            host,
+            &mut faults,
+        ));
+        let repeats = RepeatSettings::from(&mut SettingReader::open(
+            directory,
+            REPEAT_FILE,
+            host,
+            &mut faults,
+        ));
+        let (connect_timeout, known) = {
+            let mut reader = SettingReader::open(directory, MACHINES_FILE, host, &mut faults);
+            (reader.read(&PEER_CONNECT_TIMEOUT), reader.machines())
+        };
+        let mut reader = SettingReader::open(directory, SEND_FILE, host, &mut faults);
+        let machines = MachineSettings {
+            connect_timeout,
+            timer: reader.timer_machine(&known),
+            known,
+        };
+        let mut settings = Self {
+            alert_duty: reader.read(&OWNER_ALERT_DUTY),
+            batch: Capacity {
+                messages: reader.read(&BATCH_MESSAGES),
+                bytes:    reader.read(&BATCH_BYTES),
+            },
+            body_bytes: reader.read(&BODY_BYTES),
+            clock_skew: Duration::from_secs(reader.read(&CLOCK_SKEW_SECONDS)),
+            codex_daemon,
+            delivery: DeliverySettings::from(&mut reader),
+            helper: HelperSettings {
+                maximum_bytes: reader.read(&HELPER_MAXIMUM_BYTES),
+                target_bytes:  reader.read(&HELPER_TARGET_BYTES),
+            },
+            log: LogSettings {
+                file_bytes: reader.read(&LOG_FILE_BYTES),
+                files:      reader.read(&LOG_FILES),
+                keep:       hours(reader.read(&LOG_KEEP_DAYS).saturating_mul(24)),
+            },
+            machines,
+            mailbox: MailboxSettings::from(&mut reader),
+            program: reader.read(&PROGRAM_NAME),
+            quiet: QuietSettings {
+                producer_minutes: reader.read(&PRODUCER_QUIET),
+                session_minutes:  reader.read(&SESSION_QUIET),
+            },
+            receipts: ReceiptSettings::from(&mut reader),
+            repair_interval: Duration::from_secs(reader.read(&REPAIR_INTERVAL_SECONDS)),
+            repeats,
+            routes: RouteSettings {
+                claude: reader.read(&CLAUDE_ROUTE),
+                codex:  reader.read(&CODEX_ROUTE),
+            },
+            slots: SlotSettings {
+                routine: reader.read(&ROUTINE_SLOTS),
+                urgent:  reader.read(&URGENT_SLOTS),
+            },
+            temporary_expiry: minutes(reader.read(&TEMPORARY_EXPIRE_MINUTES)),
+            version: reader.read(&SETTINGS_VERSION),
+            wake: WakeSettings {
+                cleanup_entries: reader.read(&WAKE_CLEANUP_ENTRIES),
+                cpu_time:        Duration::from_secs(reader.read(&WAKE_CPU_SECONDS)),
+                retry_delays:    reader.read(&WAKE_RETRY_DELAYS),
+            },
+            faults: Vec::new(),
+        };
+        // A reset can break a second rule. The defaults meet each rule, so the loop ends.
+        while let Some(related_rule) = settings.broken_rule() {
+            let key = settings.reset(related_rule);
+            faults.push(SettingFault::Setting {
+                file:   SEND_FILE,
+                key:    key.to_owned(),
+                reason: SettingError::Related(related_rule),
+            });
+        }
+        Self { faults, ..settings }
+    }
+
+    fn broken_rule(&self) -> Option<RelatedRule> {
+        let retry_end = self
+            .delivery
+            .retry_delays
+            .iter()
+            .chain(self.receipts.check_offsets.last())
+            .fold(Duration::ZERO, |sum, delay| sum.saturating_add(*delay));
+        if self.receipts.check_bytes.saturating_mul(3) > self.delivery.read_bytes {
+            Some(RelatedRule::ReceiptChecksFitAttempt)
+        } else if self.batch.bytes > self.mailbox.routine.bytes {
+            Some(RelatedRule::BatchFitsMailbox)
+        } else if self.body_bytes > self.batch.bytes {
+            Some(RelatedRule::BodyFitsBatch)
+        } else if self.helper.target_bytes > self.helper.maximum_bytes {
+            Some(RelatedRule::HelperTargetBelowMaximum)
+        } else if self.receipts.keep < retry_end {
+            Some(RelatedRule::ReceiptsOutlastRetries)
+        } else {
+            None
+        }
+    }
+
+    /// Puts each setting of the rule on its default. Gives the first key of the rule.
+    fn reset(&mut self, related_rule: RelatedRule) -> &'static str {
+        match related_rule {
+            RelatedRule::ReceiptChecksFitAttempt => {
+                self.receipts.check_bytes = RECEIPT_CHECK_BYTES.default;
+                self.delivery.read_bytes = ATTEMPT_READ_BYTES.default;
+                RECEIPT_CHECK_BYTES.key
+            },
+            RelatedRule::BatchFitsMailbox => {
+                self.batch.bytes = BATCH_BYTES.default;
+                self.mailbox.routine.bytes = MAILBOX_ROUTINE_BYTES.default;
+                BATCH_BYTES.key
+            },
+            RelatedRule::BodyFitsBatch => {
+                self.body_bytes = BODY_BYTES.default;
+                self.batch.bytes = BATCH_BYTES.default;
+                BODY_BYTES.key
+            },
+            RelatedRule::HelperTargetBelowMaximum => {
+                self.helper.target_bytes = HELPER_TARGET_BYTES.default;
+                self.helper.maximum_bytes = HELPER_MAXIMUM_BYTES.default;
+                HELPER_TARGET_BYTES.key
+            },
+            RelatedRule::ReceiptsOutlastRetries => {
+                self.receipts.keep = hours(RECEIPT_KEEP_HOURS.default);
+                self.receipts.check_offsets = RECEIPT_CHECK_OFFSETS.default();
+                self.delivery.retry_delays = RETRY_DELAYS.default();
+                RECEIPT_KEEP_HOURS.key
+            },
+        }
+    }
+}
+
+impl From<&mut SettingReader<'_>> for CodexDaemonSettings {
+    fn from(reader: &mut SettingReader<'_>) -> Self {
+        Self {
+            queue_timeout:   reader.read(&CODEX_QUEUE_TIMEOUT),
+            request_timeout: reader.read(&CODEX_REQUEST_TIMEOUT),
+        }
+    }
+}
+
+impl From<&mut SettingReader<'_>> for DeliverySettings {
+    fn from(reader: &mut SettingReader<'_>) -> Self {
+        Self {
+            read_bytes:     reader.read(&ATTEMPT_READ_BYTES),
+            remote_timeout: reader.read(&REMOTE_TRANSPORT_TIMEOUT),
+            retry_delays:   reader.read(&RETRY_DELAYS),
+            timeout:        reader.read(&DELIVERY_TIMEOUT),
+            urgent_total:   reader.read(&URGENT_TOTAL),
+        }
+    }
+}
+
+impl From<&mut SettingReader<'_>> for MailboxSettings {
+    fn from(reader: &mut SettingReader<'_>) -> Self {
+        Self {
+            routine: Capacity {
+                messages: reader.read(&MAILBOX_ROUTINE_MESSAGES),
+                bytes:    reader.read(&MAILBOX_ROUTINE_BYTES),
+            },
+            urgent:  Capacity {
+                messages: reader.read(&MAILBOX_URGENT_MESSAGES),
+                bytes:    reader.read(&MAILBOX_URGENT_BYTES),
+            },
+        }
+    }
+}
+
+impl From<&mut SettingReader<'_>> for ReceiptSettings {
+    fn from(reader: &mut SettingReader<'_>) -> Self {
+        Self {
+            check_bytes:   reader.read(&RECEIPT_CHECK_BYTES),
+            check_offsets: reader.read(&RECEIPT_CHECK_OFFSETS),
+            check_timeout: Duration::from_secs(reader.read(&RECEIPT_CHECK_SECONDS)),
+            keep:          hours(reader.read(&RECEIPT_KEEP_HOURS)),
+            page_bytes:    reader.read(&RECEIPT_PAGE_BYTES),
+            page_entries:  reader.read(&RECEIPT_PAGE_ENTRIES),
+            pages:         reader.read(&RECEIPT_PAGES),
+        }
+    }
+}
+
+impl From<&mut SettingReader<'_>> for RepeatSettings {
+    fn from(reader: &mut SettingReader<'_>) -> Self {
+        Self {
+            count:         reader.read(&REPEAT_COUNT),
+            keys:          reader.read(&REPEAT_KEYS),
+            receiver_rate: reader.read(&RECEIVER_RATE_COUNT),
+            window:        Duration::from_secs(reader.read(&REPEAT_WINDOW_SECONDS)),
+        }
+    }
+}
+
+const fn hours(count: u64) -> Duration { minutes(count.saturating_mul(60)) }
+
+const fn minutes(count: u64) -> Duration { Duration::from_secs(count.saturating_mul(60)) }
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod tests {
+    use std::fs;
+    use std::time::Duration;
+
+    use tempfile::TempDir;
+
+    use super::CODEX_DAEMON_FILE;
+    use super::MACHINES_FILE;
+    use super::Machine;
+    use super::Platform;
+    use super::REPEAT_FILE;
+    use super::SEND_FILE;
+    use super::Settings;
+    use crate::identity::MachineName;
+    use crate::transport::RouteState;
+
+    /// Each setting of `send.conf` with its default.
+    const SEND: &str = "\
+producer_batch_minutes=15
+session_batch_minutes=15
+delivery_timeout=40
+remote_transport_seconds=30
+courier.settings.version=1
+courier.route.claude=off
+courier.route.codex=off
+courier.urgent.total_seconds=30
+courier.attempt.read_bytes=1048576
+courier.receipt.check_offsets_seconds=0 30 90
+courier.receipt.check_bytes=262144
+courier.receipt.check_seconds=2
+courier.receipt.keep_hours=24
+courier.receipt.pages=128
+courier.receipt.page_entries=64
+courier.receipt.page_bytes=16384
+courier.retry.delays_seconds=30 60 120
+courier.message.body_bytes=16384
+courier.batch.messages=32
+courier.batch.bytes=32768
+courier.mailbox.routine_messages=256
+courier.mailbox.routine_bytes=2097152
+courier.mailbox.urgent_messages=8
+courier.mailbox.urgent_bytes=262144
+courier.temporary.expire_minutes=15
+courier.log.files=4
+courier.log.file_bytes=1048576
+courier.log.keep_days=7
+courier.slots.routine=2
+courier.slots.urgent=1
+courier.wake.cleanup_entries=64
+courier.wake.cpu_seconds=1
+courier.wake.retry_delays_seconds=30 60 120
+courier.helper.target_bytes=1000000
+courier.helper.maximum_bytes=2000000
+courier.repair.interval_seconds=300
+courier.clock.skew_seconds=5
+courier.program=cargo-courier
+courier.timer.machine=natedev
+courier.alert.duty=message-owner-notices
+";
+    const MACHINES: &str = "\
+aliases=natedev laptop
+natedev.platform=linux
+natedev.hosts=natedev
+laptop.platform=darwin
+laptop.hosts=Laptop-1.local laptop-2
+peer.connect_seconds=5
+";
+    const CODEX_DAEMON: &str = "queue_timeout_seconds=30\ntimeout_seconds=5.0\n";
+    const REPEATS: &str = "\
+window_seconds=1800
+repeat_count=3
+receiver_rate_count=100
+max_keys=256
+";
+
+    /// Loads the four files with `changes` in front of `SEND`, where the first line wins.
+    fn load(changes: &str) -> Settings {
+        let folder = TempDir::new().unwrap();
+        for (file, text) in [
+            (SEND_FILE, format!("{changes}\n{SEND}").as_str()),
+            (MACHINES_FILE, MACHINES),
+            (CODEX_DAEMON_FILE, CODEX_DAEMON),
+            (REPEAT_FILE, REPEATS),
+        ] {
+            fs::write(folder.path().join(file), text).unwrap();
+        }
+        Settings::load_on(folder.path(), "builder")
+    }
+
+    fn fault_lines(settings: &Settings) -> Vec<String> {
+        settings.faults().iter().map(ToString::to_string).collect()
+    }
+
+    /// The settings without the faults and the known machines, which have no default.
+    fn values(mut settings: Settings) -> String {
+        settings.faults.clear();
+        settings.machines.known.clear();
+        format!("{settings:#?}")
+    }
+
+    #[test]
+    fn an_empty_folder_gives_each_default_and_one_fault_for_each_file() {
+        let folder = TempDir::new().unwrap();
+        let empty = Settings::load(folder.path());
+        let files: Vec<_> = fault_lines(&empty)
+            .iter()
+            .map(|line| line.split(':').next().unwrap().to_owned())
+            .collect();
+        assert_eq!(
+            files,
+            [
+                "codex_daemon.conf",
+                "send_repeat_guard.conf",
+                "machines.conf",
+                "send.conf",
+            ]
+        );
+        assert_eq!(empty.machines.known, [] as [Machine; 0]);
+
+        let full = load("");
+        assert_eq!(fault_lines(&full), [""; 0]);
+        assert_eq!(values(empty), values(full));
+    }
+
+    #[test]
+    fn a_machine_has_a_platform_and_host_keys() {
+        assert_eq!(
+            load("").machines.known,
+            [
+                Machine {
+                    name:     MachineName::try_from("natedev").unwrap(),
+                    platform: Platform::Linux,
+                    hosts:    vec!["natedev".to_owned()],
+                },
+                Machine {
+                    name:     MachineName::try_from("laptop").unwrap(),
+                    platform: Platform::Darwin,
+                    hosts:    vec!["laptop-1".to_owned(), "laptop-2".to_owned()],
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn valid_values_replace_the_defaults() {
+        let settings = load(
+            "courier.route.claude=on\ncourier.urgent.total_seconds.builder=1.5\n\
+             courier.retry.delays_seconds=60 5\ncourier.timer.machine=laptop",
+        );
+        assert_eq!(fault_lines(&settings), [""; 0]);
+        assert_eq!(settings.routes.claude, RouteState::On);
+        assert_eq!(settings.routes.codex, RouteState::Off);
+        assert_eq!(settings.delivery.urgent_total, Duration::from_millis(1_500));
+        assert_eq!(
+            settings.delivery.retry_delays,
+            [Duration::from_secs(60), Duration::from_secs(5)]
+        );
+        assert_eq!(settings.machines.timer, "laptop");
+    }
+
+    #[test]
+    fn a_value_that_cannot_be_used_takes_the_default() {
+        let defaults = values(load(""));
+        for (line, reason) in [
+            (
+                "courier.urgent.total_seconds=121",
+                "not in the range 1..120",
+            ),
+            ("courier.urgent.total_seconds=nan", "not a number"),
+            ("delivery_timeout=0", "not in the range 0.001.."),
+            ("delivery_timeout=1e300", "not in the range 0.001.."),
+            (
+                "courier.message.body_bytes=16385",
+                "not in the range 1..16384",
+            ),
+            ("courier.slots.urgent=0", "not in the range 1..8"),
+            ("courier.batch.bytes=-1", "not a whole number"),
+            ("courier.receipt.check_offsets_seconds=0 30 30", "ascending"),
+            ("courier.retry.delays_seconds=", "empty"),
+            ("courier.program=", "empty"),
+            ("courier.route.codex=yes", "not `off` or `on`"),
+            ("courier.timer.machine=other", "no alias"),
+        ] {
+            let settings = load(line);
+            let lines = fault_lines(&settings);
+            assert_eq!(lines.len(), 1, "{line}: {lines:?}");
+            let key = line.split('=').next().unwrap();
+            assert!(
+                lines[0].starts_with(&format!("send.conf: {key}: ")),
+                "{lines:?}"
+            );
+            assert!(lines[0].contains(reason), "{lines:?}");
+            assert_eq!(values(settings), defaults, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_missing_key_is_one_fault() {
+        let folder = TempDir::new().unwrap();
+        for (file, text) in [
+            (SEND_FILE, SEND),
+            (MACHINES_FILE, MACHINES),
+            (CODEX_DAEMON_FILE, CODEX_DAEMON),
+            (REPEAT_FILE, "window_seconds=1800\nrepeat_count=2\n"),
+        ] {
+            fs::write(folder.path().join(file), text).unwrap();
+        }
+        let settings = Settings::load(folder.path());
+        assert_eq!(
+            fault_lines(&settings),
+            [
+                "send_repeat_guard.conf: repeat_count: the value is not in the range 3..",
+                "send_repeat_guard.conf: max_keys: the setting is missing",
+                "send_repeat_guard.conf: receiver_rate_count: the setting is missing",
+            ]
+        );
+        assert_eq!(values(settings), values(load("")));
+    }
+
+    #[test]
+    fn a_failed_related_check_resets_each_key_of_the_rule() {
+        let defaults = values(load(""));
+        for (lines, keys) in [
+            (
+                "courier.receipt.check_bytes=400000\ncourier.attempt.read_bytes=1000000",
+                &["courier.receipt.check_bytes"][..],
+            ),
+            (
+                "courier.batch.bytes=40000\ncourier.mailbox.routine_bytes=39999",
+                &["courier.batch.bytes"],
+            ),
+            (
+                "courier.message.body_bytes=16000\ncourier.batch.bytes=15000",
+                &["courier.message.body_bytes"],
+            ),
+            (
+                "courier.helper.target_bytes=20\ncourier.helper.maximum_bytes=10",
+                &["courier.helper.target_bytes"],
+            ),
+            (
+                "courier.receipt.keep_hours=1\ncourier.retry.delays_seconds=3000 500\n\
+                 courier.receipt.check_offsets_seconds=0 101",
+                &["courier.receipt.keep_hours"],
+            ),
+            // The reset of the batch size breaks the rule for the mailbox size.
+            (
+                "courier.batch.bytes=1000\ncourier.mailbox.routine_bytes=2000",
+                &["courier.message.body_bytes", "courier.batch.bytes"],
+            ),
+        ] {
+            let settings = load(lines);
+            let faults = fault_lines(&settings);
+            assert_eq!(faults.len(), keys.len(), "{faults:?}");
+            for (fault, key) in faults.iter().zip(keys) {
+                assert!(
+                    fault.starts_with(&format!("send.conf: {key}: this rule")),
+                    "{fault}"
+                );
+            }
+            assert_eq!(values(settings), defaults, "{lines}");
+        }
+    }
+}

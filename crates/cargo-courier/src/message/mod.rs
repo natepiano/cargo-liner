@@ -1,0 +1,291 @@
+//! The record of one stored message and the facts that decide its delivery.
+
+mod constants;
+mod timestamp;
+
+use serde::Deserialize;
+use serde::Serialize;
+pub(crate) use timestamp::Timestamp;
+
+use crate::identity::Family;
+use crate::identity::MachineName;
+use crate::identity::MessageId;
+use crate::identity::NativeId;
+use crate::identity::Priority;
+use crate::identity::StaffId;
+
+/// One message for one recipient, as the mailbox keeps it.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "first user: the `send` command")
+)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredMessage {
+    id:            MessageId,
+    from:          Sender,
+    sender_family: Family,
+    /// The recipient address as the sender wrote it.
+    to:            String,
+    address_type:  AddressType,
+    recipient:     BoundRecipient,
+    reply_route:   ReplyRoute,
+    sent_at:       Timestamp,
+    priority:      Priority,
+    body:          String,
+}
+
+/// The original sender. A program that delivers the message is never the sender.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Sender {
+    name:     String,
+    identity: SenderIdentity,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum SenderIdentity {
+    Staff {
+        staff_id:  StaffId,
+        native_id: NativeId,
+    },
+    Session {
+        native_id: NativeId,
+    },
+    Unavailable {
+        reason: UnavailableReason,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum UnavailableReason {
+    /// No agent conversation started the sender.
+    NoSession,
+    /// The record that names the sender cannot be read.
+    RecordUnreadable,
+}
+
+/// The form of the address that the sender wrote.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum AddressType {
+    Name,
+    Staff,
+    Session,
+    Codex,
+}
+
+/// The recipient that the address named when the message was accepted.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum BoundRecipient {
+    Staff { staff_id: StaffId },
+    Conversation { native_id: NativeId },
+    Role { role: String, holder: StaffId },
+}
+
+/// Where a reply goes. The address is `staff:<id>` when the sender has a staff record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReplyRoute {
+    address: String,
+    machine: MachineName,
+}
+
+/// The role that selects the prefix of urgent mail.
+#[expect(dead_code, reason = "first user: the `send` command")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecipientRole {
+    Director,
+    Other,
+}
+
+/// How long routine mail waits after the last user prompt of the recipient.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "first user: the `wake` command")
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "minutes", rename_all = "snake_case")]
+enum QuietPeriod {
+    /// Each message goes at once, alone.
+    None,
+    Minutes(f64),
+}
+
+/// The hold of the staff row at the time of the read.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "first user: the `wake` command")
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Hold {
+    Active,
+    Paused,
+    Exited,
+}
+
+/// Whether the repeat rule can hold the message.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "first user: the `send` command")
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Protection {
+    Normal,
+    /// A person wrote the message. The repeat rule never holds it.
+    Protected,
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod tests {
+    use serde_json::Value;
+    use serde_json::json;
+
+    use super::AddressType;
+    use super::BoundRecipient;
+    use super::Hold;
+    use super::Protection;
+    use super::QuietPeriod;
+    use super::ReplyRoute;
+    use super::Sender;
+    use super::SenderIdentity;
+    use super::StoredMessage;
+    use super::Timestamp;
+    use super::UnavailableReason;
+    use crate::identity::Family;
+    use crate::identity::MachineName;
+    use crate::identity::MessageId;
+    use crate::identity::NativeId;
+    use crate::identity::Priority;
+    use crate::identity::StaffId;
+
+    fn stored(message_id: MessageId, identity: SenderIdentity) -> StoredMessage {
+        StoredMessage {
+            id:            message_id,
+            from:          Sender {
+                name: "builder".to_owned(),
+                identity,
+            },
+            sender_family: Family::Codex,
+            to:            "director".to_owned(),
+            address_type:  AddressType::Name,
+            recipient:     BoundRecipient::Role {
+                role:   "director".to_owned(),
+                holder: StaffId::try_from("s0a1b2c3d4e5").unwrap(),
+            },
+            reply_route:   ReplyRoute {
+                address: "staff:sffffffffff0".to_owned(),
+                machine: MachineName::try_from("laptop").unwrap(),
+            },
+            sent_at:       Timestamp::try_from("2026-02-28T23:59:59.000001Z").unwrap(),
+            priority:      Priority::Routine,
+            body:          "First line.\nSecond \"line\".".to_owned(),
+        }
+    }
+
+    fn record(message_id: MessageId) -> Value {
+        json!({
+            "id": message_id,
+            "from": {
+                "name": "builder",
+                "identity": {
+                    "kind": "staff", "staff_id": "sffffffffff0", "native_id": "codex:a-1",
+                },
+            },
+            "sender_family": "codex",
+            "to": "director",
+            "address_type": "name",
+            "recipient": { "kind": "role", "role": "director", "holder": "s0a1b2c3d4e5" },
+            "reply_route": { "address": "staff:sffffffffff0", "machine": "laptop" },
+            "sent_at": "2026-02-28T23:59:59.000001Z",
+            "priority": "routine",
+            "body": "First line.\nSecond \"line\".",
+        })
+    }
+
+    #[test]
+    fn a_stored_message_has_a_fixed_form() {
+        let message_id = MessageId::new();
+        let message = stored(
+            message_id,
+            SenderIdentity::Staff {
+                staff_id:  StaffId::try_from("sffffffffff0").unwrap(),
+                native_id: NativeId::try_from("codex:a-1").unwrap(),
+            },
+        );
+        assert_eq!(serde_json::to_value(&message).unwrap(), record(message_id));
+        assert_eq!(
+            serde_json::from_value::<StoredMessage>(record(message_id)).unwrap(),
+            message
+        );
+    }
+
+    #[test]
+    fn an_unknown_field_at_any_level_is_an_error() {
+        for pointer in ["", "/from", "/from/identity", "/recipient", "/reply_route"] {
+            let mut record = record(MessageId::new());
+            let object = record
+                .pointer_mut(pointer)
+                .unwrap()
+                .as_object_mut()
+                .unwrap();
+            object.insert("extra".to_owned(), json!(1));
+            assert!(
+                serde_json::from_value::<StoredMessage>(record).is_err(),
+                "{pointer}"
+            );
+        }
+    }
+
+    #[test]
+    fn each_kind_survives_a_round_trip() {
+        for identity in [
+            SenderIdentity::Session {
+                native_id: NativeId::try_from("session:b").unwrap(),
+            },
+            SenderIdentity::Unavailable {
+                reason: UnavailableReason::NoSession,
+            },
+            SenderIdentity::Unavailable {
+                reason: UnavailableReason::RecordUnreadable,
+            },
+        ] {
+            let message = stored(MessageId::new(), identity);
+            let text = serde_json::to_string(&message).unwrap();
+            assert_eq!(
+                serde_json::from_str::<StoredMessage>(&text).unwrap(),
+                message
+            );
+        }
+        for (quiet_period, json) in [
+            (QuietPeriod::None, json!({ "kind": "none" })),
+            (
+                QuietPeriod::Minutes(0.5),
+                json!({ "kind": "minutes", "minutes": 0.5 }),
+            ),
+        ] {
+            assert_eq!(serde_json::to_value(quiet_period).unwrap(), json);
+            assert_eq!(
+                serde_json::from_value::<QuietPeriod>(json).unwrap(),
+                quiet_period
+            );
+        }
+        assert_eq!(
+            serde_json::to_value([Hold::Active, Hold::Paused, Hold::Exited]).unwrap(),
+            json!(["active", "paused", "exited"])
+        );
+        assert_eq!(
+            serde_json::to_value([Protection::Normal, Protection::Protected]).unwrap(),
+            json!(["normal", "protected"])
+        );
+    }
+}
