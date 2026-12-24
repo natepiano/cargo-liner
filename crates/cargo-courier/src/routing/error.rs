@@ -11,7 +11,7 @@ use crate::outcome::Outcome;
 
 /// Why no recipient, sender or duty holder is known.
 #[derive(Debug, thiserror::Error)]
-pub(super) enum RoutingError {
+pub(crate) enum RoutingError {
     #[error(transparent)]
     Home(#[from] HomeError),
     #[error("the staff record: {0}")]

@@ -9,3 +9,5 @@
 - Add `staff-index build`, which writes the index of the staff record.
 - Add `staff-index lookup`, which prints the recipient of an address.
 - Count the bytes of the settings files in the read limit of a delivery.
+- Add `listen`, which gives each request of a sender to the Claude Courier.
+- Add `hook-check`, which approves the one tool call that carries a request.

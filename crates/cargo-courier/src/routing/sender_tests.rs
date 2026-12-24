@@ -55,7 +55,10 @@ impl Fixture {
               "family": "codex" },
             { "id": "s00000000004", "kind": "unit", "name": "second", "current_session": "d-1",
               "family": "codex" },
-            { "id": "s00000000005", "kind": "unit", "name": "lost", "current_session": "l-1" },
+            { "id": "s00000000005", "kind": "unit", "name": "plain", "current_session": "l-1" },
+            { "id": "s00000000006", "kind": "unit", "name": "bare", "current_session": "m-1" },
+            { "id": "s00000000007", "kind": "unit", "name": "other", "current_session": "m-1",
+              "family": "claude" },
         ]})
         .to_string();
         let staff = folder.path().join("staff.json");
@@ -173,6 +176,17 @@ fn a_codex_thread_comes_before_a_session_record() {
             SenderName::FromRecord,
             known("codex:t-2", "codex:t-2", None),
         ),
+        // A row without a family is the member, also beside a row of the other family.
+        (
+            "l-1",
+            SenderName::FromRecord,
+            known("plain", "codex:l-1", Some("s00000000005")),
+        ),
+        (
+            "m-1",
+            SenderName::FromRecord,
+            known("bare", "codex:m-1", Some("s00000000006")),
+        ),
         // The same ID in the other family is another conversation.
         (
             "c-1",
@@ -265,13 +279,6 @@ fn an_error_of_the_staff_record_never_hides_the_sender() {
         assert_eq!(named.outcome(), unnamed.outcome());
         (named.outcome(), named)
     };
-    assert!(matches!(
-        error("l-1"),
-        (
-            Outcome::Refused,
-            SenderError::Routing(RoutingError::NoFamily(_))
-        )
-    ));
     assert!(matches!(
         error("d-1"),
         (
