@@ -9541,6 +9541,43 @@ mod merge_extent {
         }
     }
 
+    /// `cargo-berth` keeps the recorded commit in a ref. If that ref is lost, only a named commit
+    /// can end the wait.
+    #[test]
+    fn a_named_commit_ends_a_saved_orphan_whose_recorded_commit_is_lost() {
+        let fixture = Repository::with_trunk_requester();
+        let trunk = fixture.trunk();
+        let id = save_checkpoint(&fixture);
+        commit(&fixture.holder, "branch.rs", "later work\n");
+        let recorded = GIT.stdout(&fixture.holder, ["rev-parse", "HEAD"]);
+        board(trunk);
+        write(&fixture.holder, "branch.rs", "amended work\n");
+        GIT.run(
+            &fixture.holder,
+            ["commit", "--quiet", "--all", "--amend", "--no-edit"],
+        );
+        remove_holder(&fixture);
+        GIT.run(trunk, ["merge", "--quiet", "--ff-only", "holder"]);
+        let collect_garbage = || {
+            GIT.run(trunk, ["reflog", "expire", "--expire=now", "--all"]);
+            GIT.run(trunk, ["gc", "--quiet", "--prune=now"]);
+            GIT.output(trunk, ["cat-file", "-e", &recorded])
+                .status
+                .success()
+        };
+        assert!(collect_garbage(), "the ref must keep {recorded}");
+        release_orphan(&fixture, &id, 8, "open");
+
+        let kept = format!("refs/cargo-berth/heads/{id}/{recorded}");
+        GIT.run(trunk, ["update-ref", "-d", &kept]);
+        assert!(!collect_garbage(), "Git still has {recorded}");
+        release_orphan(&fixture, &id, 9, "open");
+
+        let merge = GIT.stdout(trunk, ["rev-parse", "HEAD"]);
+        succeed(&integrate_as(trunk, &id, &merge));
+        release_orphan(&fixture, &id, 0, "already_ended");
+    }
+
     /// The folder can hold edits although Git does not list it, or lists it at a new path.
     #[test]
     fn a_saved_holder_with_a_folder_that_can_exist_stays_unjudged() {
