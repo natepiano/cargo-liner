@@ -92,6 +92,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A Bash hook states the release and maintenance notices of its second reconciliation also when the first reconciliation had such a notice. Before, it lost them (List 6127).
 
+- When new records name finished work of another worktree, for example after a move of the main branch, each Bash hook loads the saved state two times. The next ordinary command, for example `board` or `claim`, now writes the saved state again if it has at least 256 new records or 256 KiB. Each later Bash hook then loads it one time. Before, this continued until the journal had grown by about a seventh of the saved state. No hook does this write (List 6127).
+
 - A drift call keeps one journal replay for its reconciliation and classification. A manual or post-commit `drift` decodes the complete checkpoint once. A Bash hook decodes only the parts that it needs, and the rest on request. Each then reads only new journal records. A replaced or shorter journal causes a complete read. Only a first-touch claim still loads the complete ledger again. The drift call frees its replay before that claim (List 6127).
 
 - After a new incursion, a Bash hook checks the current incursions from the live state and the history of its own worktree. It does not build the board. A fault that only the board can find does not hide the incursion. Each board command still reports that fault (List 6127).
