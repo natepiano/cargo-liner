@@ -257,6 +257,26 @@ impl PhaseStartTargetFirstParentHistories {
         }
     }
 
+    /// The commits of `phase_start..checkpoint` that the merge at the target received.
+    ///
+    /// There are none when that merge did not receive the checkpoint itself: the finished work is
+    /// then not complete. A commit that was already on the first parent is not received.
+    pub(crate) fn finished_work_in_target_merge(
+        &self,
+        phase_start: &GitObjectId,
+        checkpoint: &GitObjectId,
+    ) -> HashSet<GitObjectId> {
+        let HistoricalCandidateHistory::Available(history) = &self.candidate_history else {
+            return HashSet::new();
+        };
+        if !self.entered_with_target_merge(checkpoint) {
+            return HashSet::new();
+        }
+        let mut finished = history.graph.commits_between(phase_start, checkpoint);
+        finished.retain(|commit| self.entered_with_target_merge(commit));
+        finished
+    }
+
     /// Prove that integration history contributes nothing new to any phase range.
     pub(crate) fn integration_tips_precede_phases(
         &self,
