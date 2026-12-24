@@ -5491,6 +5491,63 @@ fn a_refused_bash_call_names_the_changed_files_without_a_local_claim() -> TestRe
 }
 
 #[test]
+fn a_refused_bash_call_names_twenty_changed_files_and_counts_the_others() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let session = "mismatch-many-files-session";
+    let holder = run_berth_with_session(
+        repository.path(),
+        &["claim", "file:held.rs", "--run", FIRST_RUN, "--json"],
+        session,
+    )?;
+    require_success(&holder, "claim in the other folder")?;
+    let (_foreign_directory, foreign_root) = add_worktree(&repository, "foreign-holder")?;
+    let foreign = run_berth_with_session(
+        &foreign_root,
+        &["claim", "tree:many", "--run", SECOND_RUN, "--json"],
+        "foreign-holder-session",
+    )?;
+    require_success(&foreign, "claim of a different unit")?;
+    let (_issuing_directory, issuing_root) = add_worktree(&repository, "issuing")?;
+    let payload = bash_payload(&issuing_root, session);
+    let folder = fs::canonicalize(&issuing_root)?;
+    let paths = (0..22)
+        .map(|index| format!("many/{index:02}.rs"))
+        .collect::<Vec<_>>();
+    let named = paths[..20]
+        .iter()
+        .map(|path| format!("{path:?}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    for root in [&foreign_root, &issuing_root] {
+        fs::create_dir(root.join("many"))?;
+    }
+
+    for (count, ending) in [(20, "."), (22, ", and 2 more.")] {
+        for path in &paths[..count] {
+            fs::write(foreign_root.join(path), "")?;
+            fs::write(issuing_root.join(path), "")?;
+        }
+        let output = run_post_tool_use(&issuing_root, &payload)?;
+        let feedback = hook_feedback(&output, HookResponseEvent::PostToolUse, "changed files")?;
+        let line = format!(
+            "No active claim in {} covers these changed files: {named}{ending}",
+            folder.display()
+        );
+        assert!(
+            feedback.additional_context.ends_with(&line),
+            "{}",
+            feedback.additional_context
+        );
+        let foreign_held_files = paths[..count]
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        assert_foreign_files(&output, &foreign_held_files)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn post_tool_use_states_its_stale_session_recovery() -> TestResult {
     let repository = CONFIGURED_REPOSITORY.instantiate();
     create_stale_session_mapping(&repository, STALE_DRIFT_SESSION)?;
