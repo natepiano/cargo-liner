@@ -21,6 +21,7 @@ use crate::edge::OrderingGraph;
 use crate::edge::RepositoryReservationEvidence;
 use crate::exit::BerthExit;
 use crate::git;
+use crate::git::BlockingCheckpointClaim;
 use crate::git::CheckpointEvidenceStep;
 use crate::git::CheckpointOwnershipCheck;
 use crate::git::CheckpointRefusal;
@@ -532,6 +533,7 @@ fn checkpoint_ownership_output(
     let CheckpointRefusal::Ownership {
         unowned_paths,
         foreign_work,
+        ..
     } = refusal
     else {
         return output;
@@ -2671,6 +2673,7 @@ fn fmt_checkpoint_refusal(
         CheckpointRefusal::Ownership {
             unowned_paths,
             foreign_work,
+            blocking_claims,
         } => {
             write!(
                 formatter,
@@ -2693,6 +2696,19 @@ fn fmt_checkpoint_refusal(
                         formatter,
                         " Reservation {reservation_id} protects this path."
                     )?;
+                }
+            }
+            for claim in blocking_claims {
+                match claim {
+                    BlockingCheckpointClaim::Open(id) => write!(
+                        formatter,
+                        " Reservation {id} of another unit is open in this worktree and can own this work."
+                    )?,
+                    BlockingCheckpointClaim::Ended(id) => write!(
+                        formatter,
+                        " Reservation {id} of another unit ended, but its work is not on `{}`. It can own this work.",
+                        target.short_name()
+                    )?,
                 }
             }
             let mut has_open_owner = false;
