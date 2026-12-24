@@ -16,6 +16,7 @@ mod discovery;
 mod error;
 mod history;
 mod installation;
+mod merge_settings;
 mod object;
 mod patch;
 mod paths;

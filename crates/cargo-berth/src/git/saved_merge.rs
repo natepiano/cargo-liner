@@ -1,20 +1,12 @@
 //! The paths of finished branch merges, saved beside the ledger for the next call.
 //!
-//! The commits of the [`MergeComparison`], the settings of the merge and the [`AnswerForm`] of this
-//! program decide the answer, so it stays correct after the call that made it. [`MergeSettings`]
-//! holds each input that can change the answer. If one of them has no cheap and certain value, the
-//! answer comes from Git and is not saved.
+//! The commits of the [`MergeComparison`] and the [`MergeSettings`] decide the answer, so it stays
+//! correct after the call that made it. If a setting has no cheap and certain value, the answer
+//! comes from Git and is not saved.
 
-use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::env;
-use std::ffi::OsStr;
 use std::fs;
-use std::io::ErrorKind;
-use std::io::Read as _;
-use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -23,34 +15,16 @@ use std::sync::MutexGuard;
 use std::sync::OnceLock;
 use std::sync::PoisonError;
 
-use gix::bstr::BString;
-use gix::bstr::ByteSlice as _;
-use gix::config::File;
-use gix::index::entry::Mode;
 use serde::Deserialize;
 use serde::Serialize;
-use sha2::Digest as _;
-use sha2::Sha256;
 
-use super::constants::ANSWER_VERSION;
-use super::constants::ATTRIBUTES_FILE;
-use super::constants::DEVELOPER_TOOLS_GIT;
-use super::constants::GIT_ATTRIBUTES_FILE_KEY;
-use super::constants::GIT_ATTRIBUTES_TREE_KEY;
-use super::constants::GIT_BINARY;
-use super::constants::GIT_MERGE_RENORMALIZE_KEY;
 use super::constants::MAXIMUM_SAVED_BYTES;
 use super::constants::MAXIMUM_SAVED_MERGES;
 use super::constants::SAVED_MERGES_FILE;
-use super::constants::SCRIPT_START;
-use super::constants::UNCERTAIN_ENVIRONMENT;
-use super::constants::UNRELATED_SECTIONS;
 use super::error::GitError;
-use super::reachability::BranchMergeSession;
+use super::merge_settings::MergeSettings;
 use super::reachability::MergeComparison;
 use super::reachability::UnmergedBranchPaths;
-use super::read;
-use super::read::RepositoryRead;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationScopePath;
 use crate::ledger::publication;
@@ -73,25 +47,6 @@ impl SavedMerge {
     fn saved_bytes(&self) -> usize {
         serde_json::to_vec(self).map_or(MAXIMUM_SAVED_BYTES, |bytes| bytes.len() + 1)
     }
-}
-
-/// A digest of the [`AnswerForm`], the Git program, the configuration and the attributes that one
-/// checkout merges with.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-struct MergeSettings([u8; 32]);
-
-/// How one version of cargo-berth asks for a merge and reads the answer.
-#[derive(Clone, Copy)]
-struct AnswerForm {
-    arguments: [&'static str; 6],
-    version:   u32,
-}
-
-impl AnswerForm {
-    const PRESENT: Self = Self {
-        arguments: BranchMergeSession::MESSAGES.arguments(),
-        version:   ANSWER_VERSION,
-    };
 }
 
 /// The settings of one checkout, read one time.
@@ -265,170 +220,6 @@ fn save(file: &Path, mut added: Vec<SavedMerge>, used_compared: &HashSet<GitObje
     publication::publish_record(file, &merges);
 }
 
-impl MergeSettings {
-    fn present(checkout: &Path) -> Option<Self> { Self::read(checkout, AnswerForm::PRESENT) }
-
-    /// `None` means that a setting has no cheap and certain value.
-    fn read(checkout: &Path, form: AnswerForm) -> Option<Self> {
-        if UNCERTAIN_ENVIRONMENT
-            .iter()
-            .any(|name| env::var_os(name).is_some())
-        {
-            return None;
-        }
-        let Ok(RepositoryRead::InProcess(repository)) = read::open(checkout) else {
-            return None;
-        };
-        // The shallow file and the graft file change the merge base and not the commits.
-        if repository.is_shallow().ok()? || repository.common_dir().join("info/grafts").exists() {
-            return None;
-        }
-        let mut inputs = SettingInputs::default();
-        inputs.answer_form(form);
-        let program = inputs.git_program()?;
-        inputs.configuration(repository.config_snapshot().plumbing())?;
-        for directory in installation_directories(&program) {
-            let file = directory.join("etc/gitattributes");
-            inputs.attributes(&file, &file)?;
-        }
-        let file = user_attributes()?;
-        inputs.attributes(&file, &file)?;
-        let file = repository.common_dir().join("info/attributes");
-        inputs.attributes(&file, &file)?;
-        let index = repository.index_or_empty().ok()?;
-        let mut folders = BTreeSet::new();
-        for entry in index.entries() {
-            // A submodule merge reads another repository, and a sparse folder hides its files.
-            if entry.mode == Mode::COMMIT || entry.mode == Mode::DIR {
-                return None;
-            }
-            let path = Path::new(OsStr::from_bytes(entry.path(&index)));
-            if path.file_name() == Some(OsStr::new(ATTRIBUTES_FILE)) {
-                inputs.add(Path::new("/index").join(path), entry.id.as_bytes());
-            }
-            for folder in path.ancestors().skip(1) {
-                if !folders.insert(folder) {
-                    break;
-                }
-            }
-        }
-        for folder in folders {
-            // The relative name lets two checkouts with the same settings share an answer.
-            let file = folder.join(ATTRIBUTES_FILE);
-            inputs.attributes(&file, &checkout.join(&file))?;
-        }
-        Some(Self(
-            Sha256::digest(format!("{:?}", inputs.0).as_bytes()).into(),
-        ))
-    }
-}
-
-/// The name and the content of each setting, in one stable order.
-#[derive(Default)]
-struct SettingInputs(Vec<(PathBuf, BString)>);
-
-impl SettingInputs {
-    fn add(&mut self, name: impl Into<PathBuf>, content: impl Into<Vec<u8>>) {
-        self.0.push((name.into(), content.into().into()));
-    }
-
-    fn answer_form(&mut self, form: AnswerForm) {
-        self.add("answer version", form.version.to_string());
-        self.add("arguments", form.arguments.join(" "));
-    }
-
-    /// Find the Git program that a command starts, and use its file identity as the version.
-    fn git_program(&mut self) -> Option<PathBuf> {
-        let program = env::split_paths(&env::var_os("PATH")?)
-            .map(|directory| directory.join(GIT_BINARY))
-            .find(|program| {
-                fs::metadata(program)
-                    .is_ok_and(|metadata| metadata.is_file() && metadata.mode() & 0o111 != 0)
-            })?;
-        if !program.is_absolute()
-            || (cfg!(target_os = "macos") && program == Path::new(DEVELOPER_TOOLS_GIT))
-        {
-            return None;
-        }
-        let resolved = fs::canonicalize(&program).ok()?;
-        let mut start = [0; SCRIPT_START.len()];
-        fs::File::open(&resolved)
-            .ok()?
-            .read_exact(&mut start)
-            .ok()?;
-        if start == SCRIPT_START {
-            return None;
-        }
-        let metadata = fs::metadata(&resolved).ok()?;
-        self.add(
-            resolved,
-            format!(
-                "{} {} {} {}",
-                metadata.ino(),
-                metadata.len(),
-                metadata.mtime(),
-                metadata.mtime_nsec()
-            ),
-        );
-        Some(program)
-    }
-
-    /// Add each section that can change a merge, also one that this module does not know.
-    fn configuration(&mut self, configuration: &File) -> Option<()> {
-        // `core.attributesFile` and `attr.tree` name content that can change alone, and
-        // `merge.renormalize` starts the filter programs of the user.
-        if configuration.string(GIT_ATTRIBUTES_FILE_KEY).is_some()
-            || configuration.string(GIT_ATTRIBUTES_TREE_KEY).is_some()
-            || configuration.boolean(GIT_MERGE_RENORMALIZE_KEY).ok()? == Some(true)
-        {
-            return None;
-        }
-        for section in configuration.sections() {
-            let header = section.header();
-            let name = header.name().to_str().ok()?.to_ascii_lowercase();
-            // A merge driver is a program of the user, and its answer can depend on anything.
-            if name == "merge" && header.subsection_name().is_some() {
-                return None;
-            }
-            if !UNRELATED_SECTIONS.contains(&name.as_str()) {
-                self.add(name, section.to_bstring());
-            }
-        }
-        Some(())
-    }
-
-    /// Add one attribute file. An absent file is one of the possible settings.
-    fn attributes(&mut self, name: &Path, file: &Path) -> Option<()> {
-        match fs::read(file) {
-            Ok(content) => self.add(name, content),
-            Err(error)
-                if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {},
-            Err(_) => return None,
-        }
-        Some(())
-    }
-}
-
-/// The directories whose `etc` can hold the attribute file of the Git installation.
-fn installation_directories(program: &Path) -> Vec<PathBuf> {
-    let resolved = fs::canonicalize(program).unwrap_or_else(|_| program.to_owned());
-    [program, &resolved]
-        .into_iter()
-        .filter_map(|program| program.parent()?.parent())
-        .chain([Path::new("/")])
-        .map(Path::to_owned)
-        .collect()
-}
-
-/// The attribute file that Git reads for a user who names no other file.
-fn user_attributes() -> Option<PathBuf> {
-    env::var_os("XDG_CONFIG_HOME")
-        .filter(|directory| !directory.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-        .map(|directory| directory.join("git/attributes"))
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -441,7 +232,6 @@ mod tests {
     use std::sync::mpsc;
     use std::time::Duration;
 
-    use super::AnswerForm;
     use super::MAXIMUM_SAVED_BYTES;
     use super::MAXIMUM_SAVED_MERGES;
     use super::MergeComparison;
@@ -455,7 +245,6 @@ mod tests {
     use crate::git::fixture::FixtureResult;
     use crate::git::fixture::PatchEquivalenceFixture;
     use crate::git::fixture::UNAVAILABLE_OBJECT_ID;
-    use crate::git::reachability::MergeTreeMessages;
     use crate::ids::GitObjectId;
     use crate::ids::ReservationScopePath;
 
@@ -606,30 +395,6 @@ mod tests {
             0,
             "a branch record is no setting"
         );
-        Ok(())
-    }
-
-    #[test]
-    fn a_changed_call_or_reading_changes_the_settings() -> FixtureResult {
-        let branches = Branches::new()?;
-        let root = branches.repository.root();
-        let present = MergeSettings::present(root);
-        assert!(present.is_some());
-        for changed in [
-            AnswerForm {
-                arguments: MergeTreeMessages::Include.arguments(),
-                ..AnswerForm::PRESENT
-            },
-            AnswerForm {
-                version: AnswerForm::PRESENT.version + 1,
-                ..AnswerForm::PRESENT
-            },
-        ] {
-            let settings = MergeSettings::read(root, changed);
-            assert!(settings.is_some());
-            assert_ne!(settings, present);
-        }
-        assert_eq!(MergeSettings::read(root, AnswerForm::PRESENT), present);
         Ok(())
     }
 
