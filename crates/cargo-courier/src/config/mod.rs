@@ -6,6 +6,7 @@ mod rule;
 mod setting_reader;
 
 use std::path::Path;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use constants::ATTEMPT_READ_BYTES;
@@ -58,40 +59,45 @@ use constants::URGENT_TOTAL;
 use constants::WAKE_CLEANUP_ENTRIES;
 use constants::WAKE_CPU_SECONDS;
 use constants::WAKE_RETRY_DELAYS;
+use constants::ZONE_FILE;
 use rule::RelatedRule;
 use rule::Rule;
 use rule::SettingError;
 pub(crate) use setting_reader::SettingFault;
 use setting_reader::SettingReader;
 
+use crate::constants::zone_folders;
 use crate::identity::MachineName;
 use crate::transport::RouteState;
+use crate::zone::Zone;
 
 /// Every setting that a command reads. `Settings::load` never fails.
 #[expect(dead_code, reason = "first user: each command reads its own settings")]
 #[derive(Debug)]
 pub(crate) struct Settings {
-    alert_duty:        String,
-    batch:             Capacity,
-    body_bytes:        u64,
-    clock_skew:        Duration,
-    codex_daemon:      CodexDaemonSettings,
-    delivery:          DeliverySettings,
-    helper:            HelperSettings,
-    log:               LogSettings,
-    machines:          MachineSettings,
-    mailbox:           MailboxSettings,
-    program:           String,
-    quiet:             QuietSettings,
-    receipts:          ReceiptSettings,
-    repair_interval:   Duration,
-    repeats:           RepeatSettings,
-    pub(crate) routes: RouteSettings,
-    slots:             SlotSettings,
-    temporary_expiry:  Duration,
-    version:           u64,
-    wake:              WakeSettings,
-    faults:            Vec<SettingFault>,
+    alert_duty:            String,
+    batch:                 Capacity,
+    pub(crate) body_bytes: u64,
+    clock_skew:            Duration,
+    codex_daemon:          CodexDaemonSettings,
+    delivery:              DeliverySettings,
+    helper:                HelperSettings,
+    log:                   LogSettings,
+    machines:              MachineSettings,
+    mailbox:               MailboxSettings,
+    program:               String,
+    quiet:                 QuietSettings,
+    receipts:              ReceiptSettings,
+    repair_interval:       Duration,
+    repeats:               RepeatSettings,
+    pub(crate) routes:     RouteSettings,
+    slots:                 SlotSettings,
+    temporary_expiry:      Duration,
+    version:               u64,
+    wake:                  WakeSettings,
+    /// The time zone of the user.
+    zone:                  Zone,
+    faults:                Vec<SettingFault>,
 }
 
 /// The largest number of messages and of bytes.
@@ -217,12 +223,13 @@ impl Settings {
         Self::load_on(
             directory,
             &setting_reader::host_key(&system.nodename().to_string_lossy()),
+            &zone_folders(),
         )
     }
 
     pub(crate) fn faults(&self) -> &[SettingFault] { &self.faults }
 
-    fn load_on(directory: &Path, host: &str) -> Self {
+    fn load_on(directory: &Path, host: &str, zone_folders: &[PathBuf]) -> Self {
         let mut faults = Vec::new();
         let codex_daemon = CodexDaemonSettings::from(&mut SettingReader::open(
             directory,
@@ -240,6 +247,7 @@ impl Settings {
             let mut reader = SettingReader::open(directory, MACHINES_FILE, host, &mut faults);
             (reader.read(&PEER_CONNECT_TIMEOUT), reader.machines())
         };
+        let zone = SettingReader::open(directory, ZONE_FILE, host, &mut faults).zone(zone_folders);
         let mut reader = SettingReader::open(directory, SEND_FILE, host, &mut faults);
         let machines = MachineSettings {
             connect_timeout,
@@ -290,6 +298,7 @@ impl Settings {
                 cpu_time:        Duration::from_secs(reader.read(&WAKE_CPU_SECONDS)),
                 retry_delays:    reader.read(&WAKE_RETRY_DELAYS),
             },
+            zone,
             faults: Vec::new(),
         };
         // A reset can break a second rule. The defaults meet each rule, so the loop ends.
@@ -433,6 +442,7 @@ mod tests {
     use std::fs;
     use std::time::Duration;
 
+    use chrono::DateTime;
     use tempfile::TempDir;
 
     use super::CODEX_DAEMON_FILE;
@@ -442,8 +452,11 @@ mod tests {
     use super::REPEAT_FILE;
     use super::SEND_FILE;
     use super::Settings;
+    use super::ZONE_FILE;
     use crate::identity::MachineName;
     use crate::transport::RouteState;
+    use crate::zone::Zone;
+    use crate::zone::tests;
 
     /// Each setting of `send.conf` with its default.
     const SEND: &str = "\
@@ -504,28 +517,35 @@ receiver_rate_count=100
 max_keys=256
 ";
 
-    /// Loads the four files with `changes` in front of `SEND`, where the first line wins.
-    fn load(changes: &str) -> Settings {
+    /// Loads the five files with `changes` in front of `SEND`, where the first line wins.
+    fn load(changes: &str) -> Settings { load_with_zone(changes, "zone=Fixed") }
+
+    fn load_with_zone(changes: &str, zone: &str) -> Settings {
         let folder = TempDir::new().unwrap();
         for (file, text) in [
             (SEND_FILE, format!("{changes}\n{SEND}").as_str()),
             (MACHINES_FILE, MACHINES),
             (CODEX_DAEMON_FILE, CODEX_DAEMON),
             (REPEAT_FILE, REPEATS),
+            (ZONE_FILE, zone),
+            ("broken", "not a zone"),
         ] {
             fs::write(folder.path().join(file), text).unwrap();
         }
-        Settings::load_on(folder.path(), "builder")
+        let fixed = tests::zone_file(25_200, "+07", "<+07>-7");
+        fs::write(folder.path().join("Fixed"), fixed).unwrap();
+        Settings::load_on(folder.path(), "builder", &[folder.path().to_owned()])
     }
 
     fn fault_lines(settings: &Settings) -> Vec<String> {
         settings.faults().iter().map(ToString::to_string).collect()
     }
 
-    /// The settings without the faults and the known machines, which have no default.
+    /// The settings without the faults, and without the known machines and the zone of a fixture.
     fn values(mut settings: Settings) -> String {
         settings.faults.clear();
         settings.machines.known.clear();
+        settings.zone = Zone::UTC;
         format!("{settings:#?}")
     }
 
@@ -543,6 +563,7 @@ max_keys=256
                 "codex_daemon.conf",
                 "send_repeat_guard.conf",
                 "machines.conf",
+                "user_zone.conf",
                 "send.conf",
             ]
         );
@@ -626,6 +647,28 @@ max_keys=256
     }
 
     #[test]
+    fn a_zone_that_cannot_be_used_gives_utc_and_one_fault() {
+        let minute = |settings: &Settings| settings.zone.minute(DateTime::UNIX_EPOCH);
+        assert_eq!(minute(&load("")), "1970-01-01 07:00 +07");
+        for (line, reason) in [
+            ("zone=", "`` is not the name of a time zone"),
+            ("zone=../Fixed", "`../Fixed` is not the name of a time zone"),
+            ("zone=Other", "no folder has the file of the zone `Other`"),
+            (
+                "zone=broken",
+                "the file of the zone `broken` cannot be used",
+            ),
+        ] {
+            let settings = load_with_zone("", line);
+            assert_eq!(
+                fault_lines(&settings),
+                [format!("user_zone.conf: zone: {reason}")]
+            );
+            assert_eq!(minute(&settings), "1970-01-01 00:00 UTC");
+        }
+    }
+
+    #[test]
     fn a_missing_key_is_one_fault() {
         let folder = TempDir::new().unwrap();
         for (file, text) in [
@@ -633,6 +676,7 @@ max_keys=256
             (MACHINES_FILE, MACHINES),
             (CODEX_DAEMON_FILE, CODEX_DAEMON),
             (REPEAT_FILE, "window_seconds=1800\nrepeat_count=2\n"),
+            (ZONE_FILE, "other=1\n"),
         ] {
             fs::write(folder.path().join(file), text).unwrap();
         }
@@ -643,6 +687,7 @@ max_keys=256
                 "send_repeat_guard.conf: repeat_count: the value is not in the range 3..",
                 "send_repeat_guard.conf: max_keys: the setting is missing",
                 "send_repeat_guard.conf: receiver_rate_count: the setting is missing",
+                "user_zone.conf: zone: the setting is missing",
             ]
         );
         assert_eq!(values(settings), values(load("")));

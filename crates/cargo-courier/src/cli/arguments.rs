@@ -12,12 +12,8 @@ use crate::outcome::Outcome;
 use crate::outcome::Report;
 
 /// What follows the name of an option.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "first user: the `send` command")
-)]
 #[derive(Clone, Copy)]
-enum OptionForm {
+pub(crate) enum OptionForm {
     /// `--name value` or `--name=value`.
     Value,
     /// `--name` alone.
@@ -26,13 +22,13 @@ enum OptionForm {
 
 /// The presence of an option that has no value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Flag {
+pub(crate) enum Flag {
     Present,
     Absent,
 }
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
-enum ArgumentError {
+pub(crate) enum ArgumentError {
     #[error("unknown option `{0}`")]
     UnknownOption(String),
     #[error("`{0}` needs a value")]
@@ -52,7 +48,7 @@ pub(crate) struct Arguments {
 }
 
 impl Arguments {
-    pub(super) fn new(command: &'static str, words: impl Iterator<Item = OsString>) -> Self {
+    pub(crate) fn new(command: &'static str, words: impl Iterator<Item = OsString>) -> Self {
         Self {
             command,
             words: words.collect(),
@@ -68,7 +64,10 @@ impl Arguments {
     pub(crate) fn renamed(self, command: &'static str) -> Self { Self { command, ..self } }
 
     /// Reads each word against `options`, the full list of option names with their dashes.
-    fn read(&self, options: &[(&'static str, OptionForm)]) -> Result<ReadArguments, ArgumentError> {
+    pub(crate) fn read(
+        &self,
+        options: &[(&'static str, OptionForm)],
+    ) -> Result<ReadArguments, ArgumentError> {
         let mut read = ReadArguments::default();
         let mut words = self.words.iter().map(|word| {
             word.to_str()
@@ -104,7 +103,7 @@ impl Arguments {
     }
 
     /// Prints a usage error of this command to stderr.
-    pub(crate) fn usage_error(&self, message: impl Display) -> ExitCode {
+    pub(crate) fn usage_error(self, message: impl Display) -> ExitCode {
         eprintln!("{PROGRAM} {}: {message}", self.command);
         ExitCode::from(USAGE_STATUS)
     }
@@ -121,19 +120,15 @@ impl Arguments {
 
 /// The options and words of a command after the check against its option list.
 #[derive(Debug, Default, PartialEq, Eq)]
-struct ReadArguments {
+pub(crate) struct ReadArguments {
     values: Vec<(&'static str, String)>,
     flags:  Vec<&'static str>,
     words:  Vec<String>,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "first user: the `send` command")
-)]
 impl ReadArguments {
     /// The value of an option that can be present one time only.
-    fn value(&self, name: &'static str) -> Result<Option<&str>, ArgumentError> {
+    pub(crate) fn value(&self, name: &'static str) -> Result<Option<&str>, ArgumentError> {
         let mut values = self.values(name);
         let first = values.next();
         values
@@ -142,14 +137,14 @@ impl ReadArguments {
     }
 
     /// Each value of an option, in the order of the words.
-    fn values(&self, name: &'static str) -> impl Iterator<Item = &str> {
+    pub(crate) fn values(&self, name: &'static str) -> impl Iterator<Item = &str> {
         self.values
             .iter()
             .filter(move |(option, _)| *option == name)
             .map(|(_, value)| value.as_str())
     }
 
-    fn flag(&self, name: &'static str) -> Flag {
+    pub(crate) fn flag(&self, name: &'static str) -> Flag {
         if self.flags.contains(&name) {
             Flag::Present
         } else {
@@ -157,7 +152,7 @@ impl ReadArguments {
         }
     }
 
-    fn words(&self) -> &[String] { &self.words }
+    pub(crate) fn words(&self) -> &[String] { &self.words }
 }
 
 #[cfg(test)]

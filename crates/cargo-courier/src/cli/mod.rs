@@ -147,7 +147,7 @@ pub(crate) fn run(arguments: impl Iterator<Item = OsString>) -> ExitCode {
 }
 
 /// Prints the report to stdout and gives the exit code of the process.
-fn print(report: &Report) -> ExitCode {
+pub(crate) fn print(report: &Report) -> ExitCode {
     match report.write(&mut io::stdout().lock()) {
         Ok(()) => report.exit_code(),
         Err(error) => {

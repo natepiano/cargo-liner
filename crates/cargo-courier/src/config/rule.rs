@@ -6,6 +6,7 @@ use std::fmt::Formatter;
 use std::time::Duration;
 
 use crate::transport::RouteState;
+use crate::zone::ZoneError;
 
 /// The name, the default and the text form of one setting.
 pub(super) trait Rule {
@@ -41,6 +42,8 @@ pub(crate) enum SettingError {
     NotMachineName,
     #[error("no alias has this name")]
     NotAlias,
+    #[error(transparent)]
+    Zone(#[from] ZoneError),
     #[error("this rule is not met: {0}")]
     Related(RelatedRule),
 }

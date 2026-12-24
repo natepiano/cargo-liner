@@ -93,10 +93,6 @@ impl Display for MessageId {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct DeliveryId(Uuid);
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "first user: the `wake` command")
-)]
 impl DeliveryId {
     pub(crate) fn new() -> Self { Self(Uuid::now_v7()) }
 }

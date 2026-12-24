@@ -13,6 +13,7 @@ use chrono::Utc;
 
 use super::constants::LATEST_MICROSECONDS;
 use crate::identity::serde_through_text;
+use crate::zone::Zone;
 
 serde_through_text!(Timestamp);
 
@@ -41,6 +42,9 @@ impl Timestamp {
     pub(crate) fn since(self, earlier: Self) -> Duration {
         (self.0 - earlier.0).to_std().unwrap_or(Duration::ZERO)
     }
+
+    /// The text `YYYY-MM-DD HH:MM <zone label>` in `zone`.
+    pub(super) fn to_minute(self, zone: &Zone) -> String { zone.minute(self.0) }
 }
 
 impl From<DateTime<Utc>> for Timestamp {

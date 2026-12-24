@@ -58,6 +58,7 @@ pub(super) const FILE_BYTES: u64 = 64 * 1024;
 pub(super) const MACHINES_FILE: &str = "machines.conf";
 pub(super) const REPEAT_FILE: &str = "send_repeat_guard.conf";
 pub(super) const SEND_FILE: &str = "send.conf";
+pub(super) const ZONE_FILE: &str = "user_zone.conf";
 
 // limits
 /// The limits of a time that has no upper limit.
@@ -270,3 +271,6 @@ pub(super) const WAKE_RETRY_DELAYS: SecondsList = SecondsList {
     order:   ListOrder::Any,
     default: &[30, 60, 120],
 };
+
+// zone
+pub(super) const ZONE_NAME: &str = "zone";
