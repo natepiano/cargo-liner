@@ -953,7 +953,7 @@
       "crates/alpha"
     ],
     "ledger": "schema-54.sqlite",
-    "name": "explicit uncovered projects only C cells with both base counts",
+    "name": "explicit uncovered projects and counts only C cells",
     "result": {
       "body": {
         "coverage": {
@@ -1058,9 +1058,9 @@
           "families": [
             {
               "awaiting_merge": 0,
-              "current": 1,
+              "current": 0,
               "family": "types",
-              "held": 1,
+              "held": 0,
               "open": 11,
               "stale": 1
             }
@@ -1068,8 +1068,8 @@
           "rules": [
             {
               "awaiting_merge": 0,
-              "current": 1,
-              "held": 1,
+              "current": 0,
+              "held": 0,
               "input_scope": "file",
               "open": 11,
               "rule_id": "local:docs/style/partial.md",

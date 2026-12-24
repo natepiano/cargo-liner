@@ -11,5 +11,9 @@ pub(super) const RULE_FLAG: &str = "--rule";
 pub(super) const MEND_GLOBAL_CONFIG: &str = "cargo-mend/config.toml";
 pub(super) const MEND_REPO_CONFIG: &str = ".cargo/mend.toml";
 
+// stored summaries
+/// Change this value when the same inputs give a different reply.
+pub(super) const CELL_SUMMARY_VERSION: &[u8] = b"2";
+
 // protocol
 pub(super) const COVERAGE_REPLY_SCHEMA: u32 = 1;

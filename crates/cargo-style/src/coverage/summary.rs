@@ -10,6 +10,7 @@ use super::CoverageFilter;
 use super::CrateFilter;
 use super::ReplyDetail;
 use super::RuleFilter;
+use super::constants::CELL_SUMMARY_VERSION;
 use super::lint;
 use crate::facts;
 use crate::finding_source::FindingSource;
@@ -84,6 +85,7 @@ impl CellSummary {
         };
         let request = serde_json::to_string(request)?;
         let mut digest = Sha256::new();
+        sites::update_part(&mut digest, CELL_SUMMARY_VERSION);
         sites::update_part(&mut digest, request.as_bytes());
         sites::update_part(&mut digest, membership.as_bytes());
         sites::update_part(&mut digest, inputs.rules.as_bytes());
