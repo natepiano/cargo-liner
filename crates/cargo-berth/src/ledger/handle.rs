@@ -1833,6 +1833,7 @@ impl Ledger {
             "remove the replay checkpoint",
             &ledger.paths.replay_checkpoint,
         ))?;
+        ledger.remove_operations();
         let empty_path = ledger.paths.directory.join("journal.reinitialize.tmp");
         let empty = fs::File::create(&empty_path).map_err(LedgerError::io_at(
             "create the replacement journal",
@@ -2892,6 +2893,7 @@ mod tests {
     use crate::ledger::ObservedReservation;
     use crate::ledger::ReservationScope;
     use crate::ledger::ScopeKind;
+    use crate::ledger::constants::JOURNAL_OPERATIONS_FILE_NAME;
     use crate::ledger::constants::MAXIMUM_DERIVED_JOURNAL_RECORD_BYTES;
     use crate::ledger::constants::REPLAY_CHECKPOINT_INTERVAL_RECORDS;
     use crate::ledger::constants::REPLAY_CHECKPOINT_MAXIMUM_WRITE_RATIO;
@@ -4917,6 +4919,21 @@ mod tests {
         fs::write(&ledger.paths.replay_checkpoint, b"stale").expect("checkpoint should write");
         Ledger::reinitialize_after_review(repository.path()).expect("ledger should reinitialize");
         assert!(!ledger.paths.replay_checkpoint.exists());
+    }
+
+    #[test]
+    fn reinitialization_removes_the_counts_of_the_discarded_journal() {
+        let repository = test_support::scratch_repository();
+        Ledger::initialize(repository.path()).expect("ledger should initialize");
+        let ledger = Ledger::open(repository.path()).expect("ledger should open");
+        ledger
+            .compact_journal()
+            .expect("an empty journal should compact");
+        let operations = ledger.paths.directory.join(JOURNAL_OPERATIONS_FILE_NAME);
+        assert!(operations.exists());
+
+        Ledger::reinitialize_after_review(repository.path()).expect("ledger should reinitialize");
+        assert!(!operations.exists());
     }
 
     fn append_renewal(ledger: Arc<Ledger>) -> JoinHandle<Result<(), LedgerTransactionError>> {

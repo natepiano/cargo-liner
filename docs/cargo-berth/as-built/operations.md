@@ -591,17 +591,19 @@ The payload of `--json` also has `operations`: the removed and the remaining
 records and bytes of each journal operation, with the operation that has the most
 bytes first.
 
-Each compaction plan, automatic or on demand, writes the same counts to
-`journal-operations.json` beside the journal. To see which records make the
-journal large, read that file:
+Each complete compaction plan, automatic or on demand, replaces
+`journal-operations.json` beside the journal with the same counts. A refused plan
+keeps the earlier file. `init --reinitialize-after-review` removes it. To see
+which records make the journal large, read that file:
 
 ```sh
-cat "$(git rev-parse --git-common-dir)/cargo-berth/journal-operations.json"
+jq . "$(git rev-parse --git-common-dir)/cargo-berth/journal-operations.json"
 ```
 
 `planned_at` is the time of the plan. `rewrite` is `started` when the plan
-started a rewrite. A held lock can still stop its publication, and the next plan
-then writes the file again. `rewrite` is `too_few_bytes` when the journal stayed
+started a rewrite. It does not prove that the rewrite replaced the journal: a held
+lock, two replays that do not agree, or a file error can still stop it. The next
+complete plan writes the file again. `rewrite` is `too_few_bytes` when the journal stayed
 as it was. `removed` then shows what a rewrite could remove. Records that a
 command appended after the plan are not in the counts. No command reads the file.
 

@@ -236,6 +236,19 @@ mod tests {
         let both = merged(&fixture, "both", &later, &right_merge)?;
         fixture.git(&["checkout", "--quiet", "--orphan", "unrelated"])?;
         let unrelated = fixture.commit("unrelated")?;
+        fixture.reset_to(&base)?;
+        fixture.write("octopus", "octopus")?;
+        fixture.commit("octopus")?;
+        fixture.git(&[
+            "merge",
+            "--no-edit",
+            "--quiet",
+            &left.to_string(),
+            &right.to_string(),
+        ])?;
+        let octopus = crate::git::refs::head_object_id(fixture.root())?;
+        let parents = git_lines(&fixture, &["rev-parse", "HEAD^@"].map(ToOwned::to_owned))?;
+        assert_eq!(parents.len(), 3, "the merge has three parents");
         let commits = [
             base,
             left,
@@ -244,6 +257,7 @@ mod tests {
             right_merge,
             later,
             both,
+            octopus,
             unrelated,
         ];
         let repository = gix::open(fixture.root())?;
@@ -280,7 +294,42 @@ mod tests {
                 );
             }
         }
-        assert!(undecided > 14, "the graph has a pair with two merge bases");
+        assert!(
+            undecided > 2 * (commits.len() - 1),
+            "the graph has a pair with two merge bases"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_missing_ancestor_stops_only_its_own_comparison() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        let base = fixture.phase_start_head.clone();
+        fixture.write("other", "other")?;
+        let other = fixture.commit("other")?;
+        fixture.reset_to(&base)?;
+        fixture.write("lost", "lost")?;
+        let lost = fixture.commit("lost")?.to_string();
+        fixture.write("tip", "tip")?;
+        let tip = fixture.commit("tip")?;
+        let (folder, name) = lost.split_at(2);
+        std::fs::remove_file(fixture.root().join(".git/objects").join(folder).join(name))?;
+
+        let repository = gix::open(fixture.root())?;
+        let id = |commit: &GitObjectId| ObjectId::from_hex(commit.to_string().as_bytes());
+        let mut history = SharedHistory::default();
+        assert!(
+            history
+                .unique_merge_base(&repository, id(&other)?, id(&tip)?)
+                .is_err()
+        );
+        assert!(history.commits.is_empty(), "a failed read adds nothing");
+        assert_eq!(
+            history
+                .unique_merge_base(&repository, id(&other)?, id(&base)?)
+                .ok(),
+            Some(id(&base)?)
+        );
         Ok(())
     }
 }

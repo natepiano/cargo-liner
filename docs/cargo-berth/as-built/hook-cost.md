@@ -27,11 +27,17 @@ Identical entries or an unchanged acting entry need no Git merge process.
 Missing entries, changes on both sides with different results, or uncertain history require the full comparison.
 For a different target, only paths that remain after the acting HEAD comparison need a target comparison.
 
-The merge base has a fast search that follows single parents and stops at the first merge commit.
+`linear_merge_base` (`git/read.rs`) is a fast search for the merge base. It follows the single parents of both commits.
+At a merge commit, the search stops on that side only. The other side continues, if necessary to its first commit.
 When that search finds no base, `SharedHistory` (`git/merge_base.rs`) reads the parent links of both commits.
-`RepositorySnapshot` keeps these links for the call, so the comparisons of one call read each commit one time.
+`RepositorySnapshot` keeps these links for the call, so `SharedHistory` reads each commit one time.
 A failed read adds nothing and stops only its own comparison, which then uses the full merge.
-`holders_with_merges_share_one_read_of_each_commit` counts the commits that the comparisons read.
+`holders_with_merges_share_one_read_of_each_commit` counts the commits that `SharedHistory` reads.
+
+The limit of one read is true only for `SharedHistory`. These reads are not shared, and that test does not count them:
+
+- The fast search starts again for each holder. If the holder branch has a merge commit near its tip, the search can read a long linear history of the acting branch each time. A merge commit in the acting branch has the same effect on the history of the holder.
+- When `SharedHistory` finds no single base, `unmerged_branch_paths` reads the ancestors of the acting commit one more time.
 
 When drift has changes to classify, the list uses the containment of the complete files, not only of the dirty files.
 Drift and this list compare only the holders whose protection touches a file of the comparison: a dirty file, a committed file of a reservation of this worktree, or a file that the last call changed (`ActingHeadContainment::observe_for_drift`).

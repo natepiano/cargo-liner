@@ -4350,14 +4350,20 @@ mod tests {
                 with_inputs.insert(operation.to_owned());
             }
         }
-        assert!(without_inputs.contains("merge_extent_observed"));
-        assert!(
-            without_inputs.iter().all(|operation| {
-                operation == "evidence_revalidated"
-                    || operation.ends_with("merge_extent_observed")
-                    || operation.contains("scoped_patch")
-            }),
-            "{without_inputs:?}"
+        assert_eq!(
+            without_inputs,
+            BTreeSet::from(
+                [
+                    "merge_extent_observed",
+                    "holder_merge_extent_observed",
+                    "evidence_revalidated",
+                    "scoped_patch_equivalence_checked",
+                    "scoped_patch_comparison_attempted",
+                    "successor_scoped_patch_equivalence_checked",
+                    "successor_scoped_patch_comparison_attempted",
+                ]
+                .map(str::to_owned)
+            )
         );
         assert!(with_inputs.contains("claim"), "{with_inputs:?}");
         assert!(with_inputs.is_disjoint(&without_inputs));

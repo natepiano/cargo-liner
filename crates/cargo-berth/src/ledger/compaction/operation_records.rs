@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::fs;
 use std::mem::Discriminant;
+use std::path::PathBuf;
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -17,6 +18,7 @@ use crate::ledger::handle::Ledger;
 use crate::ledger::history::RecordFacts;
 use crate::ledger::history::RecordRetention;
 use crate::ledger::journal::JournalOperation;
+use crate::ledger::publication;
 
 /// The journal records of one operation that a compaction removes and keeps.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -107,24 +109,30 @@ impl OperationRecords {
 }
 
 impl Ledger {
-    /// Store the counts of a compaction plan for a person to read. No command reads the file, and a
-    /// failed write changes no compaction.
+    /// Store the counts of a compaction plan for a person to read. No command reads the file. A
+    /// failed write keeps the earlier file and changes no compaction.
     pub(super) fn record_operations(
         &self,
         planned_at: &RecordedAt,
         rewrite: PlannedRewrite,
         operations: &[OperationRecords],
-    ) -> std::io::Result<()> {
-        let report = OperationReport {
-            planned_at,
-            rewrite,
-            operations,
-        };
-        fs::write(
-            self.paths.directory.join(JOURNAL_OPERATIONS_FILE_NAME),
-            serde_json::to_vec_pretty(&report)?,
-        )
+    ) {
+        publication::publish_record(
+            &self.operations_path(),
+            &OperationReport {
+                planned_at,
+                rewrite,
+                operations,
+            },
+        );
     }
+
+    /// Remove the counts of a journal that reinitialization discards.
+    pub(in crate::ledger) fn remove_operations(&self) {
+        std::mem::drop(fs::remove_file(self.operations_path()));
+    }
+
+    fn operations_path(&self) -> PathBuf { self.paths.directory.join(JOURNAL_OPERATIONS_FILE_NAME) }
 }
 
 /// Add records that the compacted journal keeps. Each one has its operation name and byte length.
@@ -280,6 +288,28 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn a_failed_write_of_the_counts_changes_no_compaction() -> Result<(), Box<dyn Error>> {
+        let fixture = CompactionFixture::round_trip()?;
+        let path = fixture.ledger.operations_path();
+        // A file cannot replace a directory.
+        fs::create_dir(&path)?;
+        let JournalCompaction::Compacted { removed, .. } = fixture.ledger.compact_journal()? else {
+            return Err("the round-trip sequence supersedes two observations".into());
+        };
+
+        assert_eq!(removed.records, 2);
+        assert!(path.is_dir());
+        let left_files = fs::read_dir(&fixture.ledger.paths.directory)?
+            .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .filter(|name| name.starts_with(JOURNAL_OPERATIONS_FILE_NAME))
+            .collect::<Vec<_>>();
+        assert_eq!(left_files, [JOURNAL_OPERATIONS_FILE_NAME]);
+        Ok(())
+    }
+
     fn total(
         operations: &[OperationRecords],
         part: impl Fn(&OperationRecords) -> JournalRecords,
@@ -304,11 +334,7 @@ mod tests {
     }
 
     fn report(fixture: &CompactionFixture) -> Result<Value, Box<dyn Error>> {
-        let path = fixture
-            .ledger
-            .paths
-            .directory
-            .join(JOURNAL_OPERATIONS_FILE_NAME);
+        let path = fixture.ledger.operations_path();
         Ok(serde_json::from_slice(&fs::read(path)?)?)
     }
 }

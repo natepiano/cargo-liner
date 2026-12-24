@@ -3,7 +3,9 @@
 The wire contract for tools that consume `cargo-berth` output: the envelope
 `cargo berth board --json` emits, and the journal records the ledger appends.
 The journal is stable: a ledger written by an older binary must replay, so
-records gain new variants and never rename or drop a field. The envelope changes
+records gain new variants and never rename a field. A new record can omit a field
+only when an older binary has a default for it and no reader decides with it, as
+`identity_inputs` in a derived observation. The envelope changes
 with the binary; `output_contract_version` names its generation and rises
 whenever a field or section is renamed or removed.
 
@@ -1393,7 +1395,8 @@ Either session variable can name the harness session: `CARGO_BERTH_SESSION_ID`
 when set, otherwise `CLAUDE_CODE_SESSION_ID` for any command other than
 `cargo-berth hook` and the managed git hooks. A `recorded` set may omit
 `claude_code_session_id`, meaning that input was not captured for the record;
-every other member is required, and every new mutation writes all six inputs.
+every other member is required. Every new record writes all six inputs, except a
+derived observation, which has no `identity_inputs`.
 
 Each environment field is `unset`, `utf8` with its exact raw `value`,
 `too_long` with `observed_bytes`, or `non_utf8`. `invocation_directory` is

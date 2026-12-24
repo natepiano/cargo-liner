@@ -526,7 +526,9 @@ impl Ledger {
     }
 
     /// Read, prune, write and verify a rewrite without owning the mutation lock. A rewrite that
-    /// frees no bytes, or fewer than `minimum_freed_bytes`, writes no file.
+    /// frees no bytes, or fewer than `minimum_freed_bytes`, writes no journal.
+    ///
+    /// Each complete plan stores its counts ([`Self::record_operations`]).
     ///
     /// The journal is read two times, first to plan and then to copy the kept records. Each read
     /// holds one record in memory at a time.
@@ -555,7 +557,7 @@ impl Ledger {
             minimum_freed_bytes,
         )?;
         let (rewrite, operations) = planning.operations();
-        std::mem::drop(self.record_operations(now, rewrite, operations));
+        self.record_operations(now, rewrite, operations);
         let CompactionPlanning::Rewrite(plan) = planning else {
             return Ok(CompactionPreparation::Unchanged(source));
         };

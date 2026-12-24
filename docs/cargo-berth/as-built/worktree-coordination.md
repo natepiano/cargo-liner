@@ -182,7 +182,7 @@ An empty journal needs no checkpoint.
 
 `init --repair-projection` replays from byte 0 without using the checkpoint.
 It validates the preparation under the mutation lock, removes the checkpoint and publishes the repaired projection.
-`init --reinitialize-after-review` removes the checkpoint before replacing the journal with an empty file.
+`init --reinitialize-after-review` removes the checkpoint and `journal-operations.json` before replacing the journal with an empty file.
 Compaction attempts to store a checkpoint for the compacted file. If available, it publishes that checkpoint before renaming the compacted journal into place.
 The next replay can resume from that checkpoint. A copied ledger has a different journal identity.
 Its first full replay starts at byte 0 and can write a checkpoint for the copy.
@@ -212,11 +212,11 @@ Compaction prepares the rewrite before it holds the mutation lock (`prepare_comp
 
 1. Remove each abandoned `journal.ndjson.compact.tmp.<uuid v7>` and its `.checkpoint` sibling: a file older than 24 hours whose file lock is free. A file another compaction holds stays.
 2. Replay the whole journal from byte 0, one record at a time. Keep only small facts of each record for the plan: its length, its kind and the reservations it names. Refuse when the reservation fold fails, a record names another repository, or bytes follow the final newline.
-3. Count the removed and the kept records of each operation, and write the counts to `journal-operations.json` (`record_operations`). A failed write changes nothing else. The removed bytes are the bytes that the rewrite frees. When it frees none, or an automatic compaction frees fewer than `JOURNAL_COMPACTION_THRESHOLD_BYTES`, write no journal and leave the original untouched.
+3. Count the removed and the kept records of each operation, and write the counts to `journal-operations.json` (`record_operations`). The write replaces the file through a temporary file, so two compactions at one time leave one complete answer. A failed write keeps the earlier file and changes nothing else. The removed bytes are the bytes that the rewrite frees. When it frees none, or an automatic compaction frees fewer than `JOURNAL_COMPACTION_THRESHOLD_BYTES`, write no journal and leave the original untouched.
 4. Create a new uniquely named temporary file (`create_new`), and lock it. Read the same open journal again from byte 0, copy each kept record byte for byte, and stop after the last record of step 2. Then `sync_all` the file.
 5. Replay the temporary file from disk, and refuse unless its record count equals the number of the kept records, and its reservations, coordination events, repositories, and generation equal the original replay after removing only the expired, unreferenced history.
 6. Release the original replay, then store the replay checkpoint for the temporary file in its `.checkpoint` sibling; the rename keeps the journal's device and inode.
-7. Take the mutation lock and add to the temporary file the records appended since step 2 (`include_committed_tail`). Then try the lock of the journal file without a wait.
+7. Take the mutation lock and add to the temporary file the records appended since step 2 (`include_committed_tail`). The count of these records encodes the operation of each one again under the lock; the tail is short. Then try the lock of the journal file without a wait.
 8. Rename the checkpoint into place, publish the projection of the compacted replay, and fsync the ledger directory.
 9. Rename the temporary file over `journal.ndjson` and fsync the ledger directory.
 10. Release the mutation lock. Then free the replay. An automatic compaction also counts the removable bytes and stores its result after the release.
@@ -229,7 +229,7 @@ Three cases stop step 7:
 
 An automatic compaction publishes nothing in these cases, and also when the mutation lock stays busy. The next try waits 10 minutes.
 
-Only steps 7 to 9 hold the mutation lock. Both directory syncs stay under it. The first keeps the projection from being ahead of the journal after a crash. The second makes the new journal permanent before another command appends to it. After `MUTATION_PREPARATION_ATTEMPTS` discarded preparations, an explicit compaction prepares under the lock.
+Only steps 7 to 9 hold the mutation lock. Both directory syncs stay under it. The first keeps the projection from being ahead of the journal after a crash. The second makes the new journal permanent before another command appends to it. After `MUTATION_PREPARATION_ATTEMPTS` discarded preparations, an explicit compaction prepares under the lock, and it then also counts the operations and writes `journal-operations.json` under the lock.
 
 The projection publishes before the rename because lock-free readers replay the journal and then read the projection. A reader that replayed the original journal meets the new projection as one behind its replay, at the same generation and a smaller end offset, which is a rebuild to do and not an error. With the rename first, a reader of the compacted journal could meet the original projection, which claims more journal bytes than its replay: `ProjectionError::CacheAhead`. A reader whose journal file was replaced during its replay reads again (`LedgerError::JournalReplaced`, `retry_concurrent_projection_publication`). It can do this `REPLACED_JOURNAL_READ_ATTEMPTS` times, because each new read needs one more complete compaction. A projection that stays ahead stops the read after `PROJECTION_READ_ATTEMPTS`. The rename loses no append, because every append opens `journal.ndjson` by path inside a transaction that holds the mutation lock, and `Journal` holds a path, never an open descriptor. An interrupted compaction leaves the original journal untouched until step 9: a projection published for the compacted journal is behind the original, so the next locked transaction republishes it; a checkpoint stored for the temporary file fails its inode check; and a later compaction removes the temporary file once it is 24 hours old and unlocked.
 
