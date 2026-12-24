@@ -1292,7 +1292,7 @@ Reservation, event, incident, edge, permit, repository, worktree, and
 coordination-run ids are UUID-v7 strings. Pending-marker ids and bypassed-merge
 identities are opaque strings. Git object ids are full lowercase SHA-1 or
 SHA-256 hex strings. A `scope` is `{ "path": <repository-relative string>,
-"kind": "file" | "tree" }`; fields named `scopes`, `added_scopes`, and overlap
+"kind": "file" | "tree" }`; fields named `scopes`, `added_scopes`, `removed_scopes`, and overlap
 `scopes` are arrays of that object. A scope revision (`scope_revision`, and a
 conflict's `overlap_scope_revision`) is 64 lowercase hexadecimal digits, the
 SHA-256 digest of a reservation's scopes in path-then-kind order: two revisions
@@ -1350,6 +1350,7 @@ The operation union is:
 | `holder_merge_extent_observed` | `extent`, `reservations` |
 | `merge_extent_observed` | `reservation_id`, `extent`, optional `run_status` |
 | `widen` | `reservation_id`, `added_scopes`, `cause`, `authorization`, `edit_blocking_status` |
+| `narrow` | `reservation_id`, `removed_scopes` (read, but not written) |
 | `checkpoint` | `reservation_id`, `protected_tip`, `trunk_snapshot` |
 | `resnapshot` | `reservation_id`, `snapshot` |
 | `retarget` | `reservation_id`, `target`, `source`, `target_commit` |

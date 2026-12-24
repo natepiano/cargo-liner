@@ -51,11 +51,13 @@ use crate::ledger::IntegrationTarget;
 use crate::ledger::JournalActor;
 use crate::ledger::ProtectedPhaseStartHead;
 use crate::ledger::ReservationPurpose;
+use crate::ledger::ReservationScope;
 use crate::ledger::ReservationScopeSet;
 use crate::ledger::TargetSelectionOutcome;
 use crate::ledger::TargetSource;
 use crate::ledger::TrunkObservationAtClaim;
 use crate::ledger::WorktreeAdministrativeLocator;
+use crate::scope::PathCase;
 use crate::session::HarnessSessionId;
 
 /// One reservation retained for overlap, evidence, and audit decisions.
@@ -71,6 +73,8 @@ pub(crate) struct Reservation {
         SuccessorScopedPatchTargetEvaluationSchedule,
     /// Historical editing declarations; only Active makes this a live race extent.
     pub(super) race_scopes:                                       ReservationScopeSet,
+    /// The files of `race_scopes` that a drift check added and that the unit did not declare.
+    pub(super) drift_added:                                       Vec<ReservationScope>,
     /// Independently derived branch protection; widening never mutates this field.
     pub(super) merge_extent:                                      MergeExtent,
     pub(super) authorizations:                                    Vec<ConflictAuthorization>,
@@ -425,6 +429,18 @@ impl Reservation {
 
     /// Borrow this run's declaration when acquiring additional editing paths.
     pub(crate) const fn declared_race_scopes(&self) -> &ReservationScopeSet { &self.race_scopes }
+
+    /// Keep each drift-added file that `scopes` cover, because the unit or an order names it.
+    ///
+    /// Replay does not know the path case of the repository. Letter case is ignored, because a
+    /// file that stays is safe.
+    pub(super) fn keep_drift_files(&mut self, scopes: &[ReservationScope]) {
+        self.drift_added.retain(|file| {
+            !scopes
+                .iter()
+                .any(|scope| scope.overlaps(file, PathCase::Insensitive))
+        });
+    }
 
     /// The branch surface observed independently of this run's editing scope.
     pub(crate) const fn merge_extent(&self) -> &MergeExtent { &self.merge_extent }
