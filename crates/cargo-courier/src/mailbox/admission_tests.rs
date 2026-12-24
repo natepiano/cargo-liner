@@ -22,6 +22,7 @@ use super::admission::AdmitRefusal;
 use super::admission::AdmitRequest;
 use super::admission::Admitted;
 use super::admission::Reserved;
+use super::admission::StoreProgress;
 use super::constants::INDEX_FILE;
 use super::constants::PENDING_FOLDER;
 use super::constants::SCHEDULE_FILE;
@@ -495,7 +496,7 @@ fn store_after(
     admission::store(
         mailbox,
         &place,
-        &mut None,
+        &mut StoreProgress::default(),
         start(),
         timers,
         settings,
@@ -544,7 +545,7 @@ fn a_wake_stays_while_a_reservation_needs_its_pass() {
     let published = pending.join(format!("{}.json", first.message.id));
     fs::write(&published, "{}").unwrap();
     let refusal = scene.admit(&first, start()).unwrap_err();
-    assert!(matches!(refusal, AdmitRefusal::Storage(_)), "{refusal}");
+    assert!(matches!(refusal, AdmitRefusal::Unsettled), "{refusal}");
     assert_eq!(scene.state().0.reservations.len(), 1);
     assert_eq!(scene.calls().len(), 1);
 
@@ -558,6 +559,55 @@ fn a_wake_stays_while_a_reservation_needs_its_pass() {
     let calls = scene.calls();
     assert_eq!(calls.len(), 3, "{calls:?}");
     assert!(calls[2].starts_with("systemctl --user stop "), "{calls:?}");
+}
+
+/// A mailbox whose files change after the reservation and before the publication. `change` is a
+/// command in the folder of the mailbox.
+fn scene_that_changes(change: &str) -> Scene {
+    let scene = Scene::new();
+    let folder = scene.mailbox.folder.display();
+    let script = format!("cd '{folder}' && {change}");
+    write_programs(scene.programs.path(), &script);
+    scene
+}
+
+#[test]
+fn a_stop_after_the_publication_began_is_no_failure() {
+    // The index is stored and the schedule is not, so nothing can take the message back.
+    let scene = scene_that_changes("mkdir tmp/schedule.json.$PPID.tmp");
+    let request = request(fixture::message("body"));
+    let refusal = scene.admit(&request, start()).unwrap_err();
+    assert!(matches!(refusal, AdmitRefusal::Unsettled), "{refusal}");
+    assert_eq!(scene.files(PENDING_FOLDER).len(), 1);
+    // The wake of the message stays, because its pass completes the message.
+    assert_eq!(scene.calls().len(), 1);
+}
+
+#[test]
+fn a_stop_before_the_publication_gives_the_first_refusal() {
+    let scene = scene_that_changes("rm index.json");
+    let refusal = scene
+        .admit(&request(fixture::message("body")), start())
+        .unwrap_err();
+    assert!(matches!(refusal, AdmitRefusal::Storage(_)), "{refusal}");
+    assert_eq!(scene.files(PENDING_FOLDER), [""; 0]);
+}
+
+#[test]
+fn a_file_that_cannot_be_completed_stays_unsettled() {
+    let scene = Scene::new();
+    let request = request(fixture::message("body"));
+    let id = request.message.id;
+    let mut reservation = fixture::reservation(id, 500, &scene.fixture.settings);
+    reservation.writer.start = serde_json::from_value(json!("another start")).unwrap();
+    scene.change(|schedule| {
+        schedule.reserve(reservation, Duration::ZERO, start());
+    });
+    let pending = scene.mailbox.folder.join(PENDING_FOLDER);
+    fs::write(pending.join(format!("{id}.json")), "{}").unwrap();
+    let refusal = scene.admit(&request, start()).unwrap_err();
+    assert!(matches!(refusal, AdmitRefusal::Unsettled), "{refusal}");
+    assert_eq!(scene.state().0.reservations.len(), 1);
 }
 
 /// One admission with each flush of the program. It prints the time of an admission on this
@@ -675,14 +725,12 @@ fn a_stop_at_each_flush_leaves_a_known_state() {
         let mailbox = fixture::open_at(&copy, settings, budget).unwrap();
         assert_eq!(left(&mailbox.folder), expected, "flush {flush}");
 
-        // The same message again finishes the first two states and refuses to guess in the others.
+        // The same message again finishes each state with one version of the records.
         let again = admission::admit(&mailbox, &request, start(), &timers, settings, budget);
         let known = match expected {
             Left::Nothing | Left::Reservation => matches!(again, Ok(Admitted::Stored { .. })),
-            Left::FinalFile | Left::IndexAhead => {
-                matches!(again, Err(AdmitRefusal::Inconsistent))
-            },
-            Left::Message => {
+            Left::IndexAhead => matches!(again, Err(AdmitRefusal::Inconsistent)),
+            Left::FinalFile | Left::Message => {
                 matches!(again, Ok(Admitted::AlreadyStored(StoredResult::Saved)))
             },
         };

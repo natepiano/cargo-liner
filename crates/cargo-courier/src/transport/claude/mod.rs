@@ -62,6 +62,6 @@ impl Transport for ClaudeTransport {
 /// The facts that `ClaudeTransport::prove` found.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct ClaudeRoute {
+pub(crate) struct ClaudeRoute {
     pub(super) native_id: NativeId,
 }

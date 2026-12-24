@@ -9,8 +9,17 @@ mod admission;
 )]
 mod admission_tests;
 mod capacity;
+mod claim;
 mod constants;
-mod durable;
+mod delivery;
+#[cfg(test)]
+#[allow(
+    clippy::panic,
+    clippy::unwrap_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod delivery_tests;
+pub(crate) mod durable;
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -24,7 +33,7 @@ mod index;
     reason = "tests should panic on unexpected values"
 )]
 mod layout_tests;
-mod lock;
+pub(crate) mod lock;
 mod pending;
 mod receipts;
 #[cfg(test)]
@@ -33,7 +42,15 @@ mod receipts;
     reason = "tests should panic on unexpected values"
 )]
 mod receipts_tests;
-mod record;
+pub(crate) mod record;
+mod recovery;
+#[cfg(test)]
+#[allow(
+    clippy::panic,
+    clippy::unwrap_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod recovery_tests;
 mod repeat;
 #[cfg(test)]
 #[allow(
@@ -44,12 +61,16 @@ mod repeat_tests;
 mod result;
 pub(crate) mod review;
 mod schedule;
+mod settlement;
 
 use std::path::Path;
 use std::path::PathBuf;
 
 use serde_json::Error;
 
+use self::capacity::CapacityError;
+use self::claim::ClaimError;
+use self::constants::DELIVERY_FOLDER;
 use self::constants::INDEX_FILE;
 use self::constants::MAILBOXES_FOLDER;
 use self::constants::PENDING_FOLDER;
@@ -109,7 +130,11 @@ enum MailboxError {
     Repeat(#[from] RepeatError),
     #[error(transparent)]
     Pending(#[from] PendingError),
-    #[error("the writer of a reservation is not known")]
+    #[error(transparent)]
+    Claim(#[from] ClaimError),
+    #[error(transparent)]
+    Capacity(#[from] CapacityError),
+    #[error("the writer of a record is not known")]
     Process(#[from] ProcessError),
     #[error("the reservation of message {0} does not exist")]
     ReservationLost(MessageId),
@@ -198,6 +223,7 @@ impl Mailbox {
     /// call starts again.
     fn create(&self, lock: &MailboxLock, budget: &mut Budget) -> Result<(), MailboxError> {
         for folder in [
+            DELIVERY_FOLDER,
             PENDING_FOLDER,
             ROUTINE_RECEIPTS_FOLDER,
             TEMPORARY_FOLDER,

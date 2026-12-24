@@ -108,11 +108,7 @@ impl Deadline {
     }
 
     /// A deadline after `limit` that is never later than this one.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "first user: the attempt limits")
-    )]
-    fn within(&self, limit: Duration) -> Self {
+    pub(crate) fn within(&self, limit: Duration) -> Self {
         Self {
             end: self.end.min(Self::after(limit).end),
         }
@@ -129,8 +125,8 @@ pub(crate) enum DeadlineError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RemainingBudget {
-    read_bytes:   u64,
-    milliseconds: u64,
+    pub(crate) read_bytes: u64,
+    milliseconds:          u64,
 }
 
 impl RemainingBudget {

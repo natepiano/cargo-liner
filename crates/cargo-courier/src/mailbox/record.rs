@@ -17,7 +17,7 @@ use crate::budget::Budget;
 
 /// Why a mailbox file gave no value.
 #[derive(Debug, thiserror::Error)]
-pub(super) enum RecordError {
+pub(crate) enum RecordError {
     #[error("the file does not exist")]
     Missing,
     #[error("the file cannot be opened")]
@@ -29,7 +29,7 @@ pub(super) enum RecordError {
 }
 
 /// The limits of a file that holds a list of at most `entries` entries.
-pub(super) const fn list_limits(
+pub(crate) const fn list_limits(
     entries: usize,
     entry_bytes: usize,
     entry_values: usize,
@@ -45,7 +45,7 @@ pub(super) const fn list_limits(
     }
 }
 
-pub(super) fn read<T: DeserializeOwned>(
+pub(crate) fn read<T: DeserializeOwned>(
     path: &Path,
     limits: ShapeLimits,
     budget: &mut Budget,

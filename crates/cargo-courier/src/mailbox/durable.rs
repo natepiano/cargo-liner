@@ -6,9 +6,11 @@ use std::ffi::OsStr;
 use std::fs;
 use std::fs::DirBuilder;
 use std::fs::File;
+use std::fs::Metadata;
 use std::fs::OpenOptions;
 use std::io;
 use std::io::Error;
+use std::io::ErrorKind;
 use std::io::Write;
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::fs::MetadataExt;
@@ -28,7 +30,7 @@ use crate::constants::PRIVATE_FOLDER_MODE;
 
 /// Why a change of the disk is not proved.
 #[derive(Debug, thiserror::Error)]
-pub(super) enum DurableError {
+pub(crate) enum DurableError {
     #[error("`{0}` exists and is never replaced")]
     Exists(PathBuf),
     #[error("`{path}` cannot be stored")]
@@ -45,7 +47,7 @@ impl DurableError {
 }
 
 /// Puts `bytes` in the place of `target`. A reader sees the old file or the new one.
-pub(super) fn replace(lock: &MailboxLock, target: &Path, bytes: &[u8]) -> Result<(), DurableError> {
+pub(crate) fn replace(lock: &MailboxLock, target: &Path, bytes: &[u8]) -> Result<(), DurableError> {
     let temporary = temporary_path(lock.folder(), target.file_name().unwrap_or_default());
     write_flushed(&temporary, bytes)?;
     rename(&temporary, target)
@@ -63,16 +65,37 @@ pub(super) fn publish(
     rename(temporary, target)
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "first user: the cleanup"))]
-pub(super) fn remove(_: &MailboxLock, target: &Path) -> Result<(), DurableError> {
-    fs::remove_file(target).map_err(DurableError::at(target))?;
-    flush_parent(target)
+/// Removes files of one folder with one flush, and gives the size of their disk blocks. A file that
+/// is already gone is no error.
+pub(super) fn remove(_: &MailboxLock, targets: &[PathBuf]) -> Result<u64, DurableError> {
+    let mut freed = 0_u64;
+    for target in targets {
+        match fs::symlink_metadata(target) {
+            Err(error) if error.kind() == ErrorKind::NotFound => {},
+            metadata => {
+                freed = freed.saturating_add(blocks(&metadata.map_err(DurableError::at(target))?));
+                fs::remove_file(target).map_err(DurableError::at(target))?;
+            },
+        }
+    }
+    targets
+        .first()
+        .map_or(Ok(()), |target| flush_parent(target))?;
+    Ok(freed)
 }
 
 /// The size of the disk blocks of a file, which is not its length.
 pub(super) fn allocated_bytes(path: &Path) -> Result<u64, DurableError> {
-    let metadata = fs::symlink_metadata(path).map_err(DurableError::at(path))?;
-    Ok(metadata.blocks().saturating_mul(BLOCK_BYTES))
+    fs::symlink_metadata(path)
+        .map(|metadata| blocks(&metadata))
+        .map_err(DurableError::at(path))
+}
+
+fn blocks(metadata: &Metadata) -> u64 { metadata.blocks().saturating_mul(BLOCK_BYTES) }
+
+/// Creates `folder` with the folder of its temporary files, so that `replace` can write in it.
+pub(crate) fn create_record_folder(folder: &Path) -> Result<(), DurableError> {
+    create_folder(&folder.join(TEMPORARY_FOLDER))
 }
 
 /// Creates `folder` and each missing parent for this user only.

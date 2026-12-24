@@ -3,6 +3,7 @@
 use std::fs::File;
 use std::fs::OpenOptions;
 use std::fs::TryLockError;
+use std::io;
 use std::io::Error;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
@@ -19,14 +20,14 @@ use super::constants::PRIVATE_FILE_MODE;
 ///
 /// The lock is on a file that is never replaced. A lock on a replaced file admits a second writer.
 #[derive(Debug)]
-pub(super) struct MailboxLock {
+pub(crate) struct MailboxLock {
     folder: PathBuf,
     file:   File,
 }
 
 /// Why the lock was not taken.
 #[derive(Debug, thiserror::Error)]
-pub(super) enum LockError {
+pub(crate) enum LockError {
     #[error("another writer holds the mailbox")]
     Busy,
     #[error("the lock of the mailbox cannot be used")]
@@ -35,13 +36,8 @@ pub(super) enum LockError {
 
 impl MailboxLock {
     /// Takes the lock of the mailbox in `folder`, or gives `LockError::Busy` after `wait`.
-    pub(super) fn acquire(folder: &Path, wait: Duration) -> Result<Self, LockError> {
-        let file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(PRIVATE_FILE_MODE)
-            .open(folder.join(LOCK_FILE))?;
+    pub(crate) fn acquire(folder: &Path, wait: Duration) -> Result<Self, LockError> {
+        let file = open_lock_file(&folder.join(LOCK_FILE))?;
         let start = Instant::now();
         loop {
             match file.try_lock() {
@@ -64,6 +60,16 @@ impl MailboxLock {
 
     /// The folder of the mailbox.
     pub(super) fn folder(&self) -> &Path { &self.folder }
+}
+
+/// Opens a private file that is only locked, and creates it when it is absent.
+pub(crate) fn open_lock_file(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(PRIVATE_FILE_MODE)
+        .open(path)
 }
 
 impl Drop for MailboxLock {

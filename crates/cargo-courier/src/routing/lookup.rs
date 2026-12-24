@@ -152,7 +152,7 @@ fn selected<'a>(
 /// The delivery of the messages for one agent family. One staff member holds each duty.
 #[cfg_attr(not(test), expect(dead_code, reason = "first user: the Claude route"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Duty {
+pub(crate) enum Duty {
     ClaudeDelivery,
     CodexDelivery,
 }

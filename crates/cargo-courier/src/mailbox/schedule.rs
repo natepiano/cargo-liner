@@ -1,6 +1,7 @@
 //! The schedule of a mailbox: its version, deadlines, reservations and counts.
 
 use std::path::Path;
+use std::process;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -25,8 +26,12 @@ use crate::identity::DeliveryId;
 use crate::identity::MessageId;
 use crate::identity::Priority;
 use crate::message::Timestamp;
+use crate::process::Liveness;
 use crate::process::Pid;
+use crate::process::ProcessError;
 use crate::process::ProcessStart;
+use crate::process::liveness;
+use crate::process::process_start;
 use crate::wake::timer::ArmedWake;
 
 /// The one record that decides when a mailbox has work.
@@ -51,7 +56,6 @@ pub(super) struct Schedule {
     pub(super) counts:            Counts,
     /// The last file that the cleanup inspected. It is absent after a complete cleanup.
     pub(super) cleanup_position:  Option<String>,
-    pub(super) alerts:            Alerts,
     pub(super) notices:           Vec<Notice>,
 }
 
@@ -101,6 +105,21 @@ pub(super) struct Writer {
     pub(super) start: ProcessStart,
 }
 
+impl Writer {
+    /// This process.
+    pub(super) fn current(budget: &mut Budget) -> Result<Self, ProcessError> {
+        let pid = Pid::from(process::id());
+        Ok(Self {
+            pid,
+            start: process_start(pid, budget)?,
+        })
+    }
+
+    pub(super) fn liveness(&self, budget: &mut Budget) -> Result<Liveness, ProcessError> {
+        liveness(self.pid, &self.start, budget)
+    }
+}
+
 /// What the mailbox holds. Each count of mail includes the reservations and the claimed mail.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -126,7 +145,15 @@ impl Usage {
         self.bytes = self.bytes.saturating_add(bytes);
     }
 
-    const fn remove(&mut self, bytes: u64) {
+    /// The sum of two groups.
+    pub(super) const fn plus(self, other: Self) -> Self {
+        Self {
+            messages: self.messages.saturating_add(other.messages),
+            bytes:    self.bytes.saturating_add(other.bytes),
+        }
+    }
+
+    pub(super) const fn remove(&mut self, bytes: u64) {
         self.messages = self.messages.saturating_sub(1);
         self.bytes = self.bytes.saturating_sub(bytes);
     }
@@ -138,21 +165,11 @@ pub(super) struct ReceiptUsage {
     pub(super) entries: u64,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Alerts {
-    pub(super) full:      FullAlert,
-    /// Each delivery whose uncertain result has an alert.
-    pub(super) uncertain: Vec<DeliveryId>,
-}
-
-/// Whether the routine mailbox has an open alert because it is full.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum FullAlert {
-    #[default]
-    Clear,
-    Open,
+/// Whether a condition had its notice request before.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum NoticeRequest {
+    New,
+    Repeated,
 }
 
 /// A notice to a person about one condition.
@@ -200,6 +217,11 @@ pub(super) enum ScheduleError {
     Durable(#[from] DurableError),
 }
 
+/// Keeps the earlier one of a deadline and `at`.
+pub(super) fn keep_earliest(deadline: &mut Option<Timestamp>, at: Timestamp) {
+    *deadline = Some(deadline.map_or(at, |stored| stored.min(at)));
+}
+
 impl Schedule {
     /// The schedule of a mailbox with no mail and an index of version `index_version`.
     pub(super) fn first(index_version: u64) -> Self {
@@ -216,7 +238,6 @@ impl Schedule {
             reservations: Vec::new(),
             counts: Counts::default(),
             cleanup_position: None,
-            alerts: Alerts::default(),
             notices: Vec::new(),
         }
     }
@@ -289,8 +310,7 @@ impl Schedule {
                 self.delivery_due(quiet).map_or(now, |due| due.max(now))
             },
         };
-        let delivery = &mut self.deadlines.delivery;
-        *delivery = Some(delivery.map_or(due, |stored| stored.min(due)));
+        keep_earliest(&mut self.deadlines.delivery, due);
         self.usage(reservation.priority).add(reservation.bytes);
         self.reservations.push(reservation);
         due
@@ -330,7 +350,7 @@ impl Schedule {
         }
     }
 
-    const fn usage(&mut self, priority: Priority) -> &mut Usage {
+    pub(super) const fn usage(&mut self, priority: Priority) -> &mut Usage {
         match priority {
             Priority::Routine => &mut self.counts.routine,
             Priority::Urgent => &mut self.counts.urgent,
@@ -354,22 +374,29 @@ impl Schedule {
     }
 
     /// Asks the next pass for a notice about `condition`, one time while the condition continues.
-    pub(super) fn request_notice(&mut self, condition: NoticeCondition, now: Timestamp) {
-        if self
-            .notices
-            .iter()
-            .all(|notice| notice.condition != condition)
-        {
-            self.notices.push(Notice {
-                condition,
-                state: NoticeState::Open,
-            });
-            self.deadlines.notice = Some(now);
+    pub(super) fn request_notice(
+        &mut self,
+        condition: NoticeCondition,
+        now: Timestamp,
+    ) -> NoticeRequest {
+        if self.has_notice(condition) {
+            return NoticeRequest::Repeated;
         }
+        self.notices.push(Notice {
+            condition,
+            state: NoticeState::Open,
+        });
+        self.deadlines.notice = Some(now);
+        NoticeRequest::New
+    }
+
+    pub(super) fn has_notice(&self, condition: NoticeCondition) -> bool {
+        self.notices
+            .iter()
+            .any(|notice| notice.condition == condition)
     }
 
     /// Forgets the notice about a condition that ended.
-    #[cfg_attr(not(test), expect(dead_code, reason = "first user: the pass"))]
     pub(super) fn clear_notice(&mut self, condition: NoticeCondition) {
         self.notices.retain(|notice| notice.condition != condition);
         if self

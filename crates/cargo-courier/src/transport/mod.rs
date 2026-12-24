@@ -23,11 +23,7 @@ use crate::identity::NativeId;
 use crate::identity::StaffId;
 
 /// The route to the conversations of one agent family.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "first user: the `wake` command")
-)]
-trait Transport {
+pub(crate) trait Transport {
     /// Proves the route to the recipient and saves the receipt cursor. Writes nothing to the
     /// recipient.
     fn prove(
@@ -58,7 +54,7 @@ trait Transport {
 /// The conversation that a delivery is for.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Destination {
+pub(crate) struct Destination {
     native_id: NativeId,
     owner:     ConversationOwner,
 }
@@ -77,34 +73,29 @@ enum ConversationOwner {
 /// A route that `Transport::prove` accepted. A claim stores it for each later check.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-enum ProvenRoute {
+pub(crate) enum ProvenRoute {
     Claude(ClaudeRoute),
     Codex(CodexRoute),
 }
 
 /// The complete text of one delivery.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "first user: the `wake` command")
-)]
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Submission {
-    delivery: DeliveryId,
-    text:     String,
-    checksum: Checksum,
+pub(crate) struct Submission {
+    pub(crate) delivery: DeliveryId,
+    pub(crate) text:     String,
+    pub(crate) checksum: Checksum,
 }
 
 /// The answer of the caller immediately before the first byte leaves.
-#[expect(dead_code, reason = "first user: the `wake` command")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PreWrite {
+pub(crate) enum PreWrite {
     Proceed,
     Stop,
 }
 
-#[expect(dead_code, reason = "first user: the Claude route")]
+#[cfg_attr(not(test), expect(dead_code, reason = "first user: the Claude route"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SubmitResult {
+pub(crate) enum SubmitResult {
     /// Proof exists that the recipient got no byte.
     Rejected(RejectionReason),
     /// The peer accepted the request. This is not a receipt.
@@ -115,7 +106,7 @@ enum SubmitResult {
 
 #[expect(dead_code, reason = "first user: the Claude route")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RejectionReason {
+pub(crate) enum RejectionReason {
     NotBuilt,
     /// The Courier made no request before the deadline.
     NoRequest,
@@ -129,7 +120,7 @@ enum RejectionReason {
 
 #[expect(dead_code, reason = "first user: the Claude route")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum UncertainReason {
+pub(crate) enum UncertainReason {
     /// The deadline passed after the first byte could leave.
     Deadline,
     /// The connection closed before a reply.
@@ -138,9 +129,9 @@ enum UncertainReason {
     UnknownReply,
 }
 
-#[expect(dead_code, reason = "first user: the Claude route")]
+#[cfg_attr(not(test), expect(dead_code, reason = "first user: the Claude route"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ReceiptCheck {
+pub(crate) enum ReceiptCheck {
     /// The conversation recorded the complete input.
     Confirmed,
     /// The records after the cursor do not hold the input. This never means failure.
@@ -151,7 +142,7 @@ enum ReceiptCheck {
 /// Why a receipt check cannot give an answer.
 #[expect(dead_code, reason = "first user: the Claude route")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StopReason {
+pub(crate) enum StopReason {
     NotBuilt,
     /// A different file is at the path of the record.
     Replaced,
@@ -170,7 +161,7 @@ enum StopReason {
 /// Why no route is proved. Nothing went to the recipient.
 #[expect(dead_code, reason = "first user: the Claude route")]
 #[derive(Debug, thiserror::Error)]
-enum RouteError {
+pub(crate) enum RouteError {
     #[error("the {0} route is off")]
     Off(Family),
     #[error("the route is not built")]
