@@ -101,7 +101,6 @@ pub(super) fn is_published(folder: &Path, id: MessageId) -> Result<bool, Pending
     Ok(path.try_exists().map_err(DurableError::at(&path))?)
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "first user: the claims"))]
 pub(super) fn read(
     folder: &Path,
     id: MessageId,
@@ -116,6 +115,18 @@ pub(super) fn read(
         });
     }
     Ok(message)
+}
+
+/// The size of the disk blocks of the file of message `id`.
+pub(super) fn allocated_bytes(folder: &Path, id: MessageId) -> Result<u64, PendingError> {
+    Ok(durable::allocated_bytes(&path(folder, id))?)
+}
+
+/// Removes the files of the messages `ids`, and gives the size of their disk blocks. The receipt of
+/// each message is durable before this call.
+pub(super) fn remove(lock: &MailboxLock, ids: &[MessageId]) -> Result<u64, PendingError> {
+    let paths: Vec<_> = ids.iter().map(|id| path(lock.folder(), *id)).collect();
+    Ok(durable::remove(lock, &paths)?)
 }
 
 /// The checksum of the body.

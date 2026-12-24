@@ -96,6 +96,8 @@ impl From<AdmitRefusal> for Answer {
                 detail: detail(refusal),
             },
             AdmitRefusal::InProgress => Self::InProgress,
+            // The mailbox completes the message, so a new send can give two copies.
+            AdmitRefusal::Unsettled => Self::unknown(refusal),
         }
     }
 }
@@ -106,4 +108,20 @@ pub(super) fn detail(error: impl Into<Error>) -> String {
         .chars()
         .take(DETAIL_LENGTH)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Answer;
+    use crate::mailbox::AdmitRefusal;
+
+    #[test]
+    fn an_unsettled_admission_is_unknown_and_not_a_failure() {
+        assert_eq!(
+            Answer::from(AdmitRefusal::Unsettled),
+            Answer::Unknown {
+                detail: "the message has its final file, and the mailbox completes it".to_owned(),
+            }
+        );
+    }
 }

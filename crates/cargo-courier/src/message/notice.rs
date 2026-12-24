@@ -19,18 +19,14 @@ use crate::outcome;
 use crate::zone::Zone;
 
 /// The text of one message. The first line of the body is the first line of the text.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "first user: the `wake` command")
-)]
-pub(super) fn single(message: &StoredMessage, delivery: DeliveryId, zone: &Zone) -> String {
+pub(crate) fn single(message: &StoredMessage, delivery: DeliveryId, zone: &Zone) -> String {
     let mut lines = body_lines(message);
     lines.splice(1..1, [sender_lines(message), sent_line(message, zone)]);
     format!("{}\n\n{DELIVERY_LABEL} {delivery}", lines.join("\n"))
 }
 
 /// The text of several messages, by time and then by ID.
-pub(super) fn grouped(messages: &[StoredMessage], delivery: DeliveryId, zone: &Zone) -> String {
+pub(crate) fn grouped(messages: &[StoredMessage], delivery: DeliveryId, zone: &Zone) -> String {
     let mut messages: Vec<_> = messages.iter().collect();
     messages.sort_by_key(|message| (message.sent_at, message.id));
     let mut names = Vec::new();
@@ -53,11 +49,7 @@ pub(super) fn grouped(messages: &[StoredMessage], delivery: DeliveryId, zone: &Z
 }
 
 /// The bytes of the `grouped` text. Each delivery ID has the same length.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "first user: the `wake` command")
-)]
-pub(super) fn grouped_bytes(messages: &[StoredMessage], zone: &Zone) -> u64 {
+pub(crate) fn grouped_bytes(messages: &[StoredMessage], zone: &Zone) -> u64 {
     grouped(messages, DeliveryId::new(), zone).len() as u64
 }
 

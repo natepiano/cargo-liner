@@ -78,7 +78,7 @@ pub(super) struct ClaudeTransport<'settings> {
 /// The facts that `ClaudeTransport::prove` found.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct ClaudeRoute {
+pub(crate) struct ClaudeRoute {
     native_id: NativeId,
     courier:   DutyHolder,
 }
