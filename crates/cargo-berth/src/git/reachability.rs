@@ -55,6 +55,7 @@ use super::constants::GIT_PATHSPEC_SEPARATOR;
 use super::constants::GIT_REV_LIST_COMMAND;
 use super::constants::GIT_STDIN_ARG;
 use super::constants::GIT_WRITE_TREE_ARG;
+use super::constants::MAXIMUM_JUDGED_MERGES;
 use super::error::GitError;
 use super::error::GitOutputSource;
 use super::history;
@@ -67,6 +68,7 @@ use super::read::RepositoryRead;
 use super::refs::HeadAttachment;
 use super::refs::IntegrationProofRef;
 use super::refs::LocalTargetUpstream;
+use super::snapshot::MergeCommitOrigin;
 use super::snapshot::RepositorySnapshot;
 use super::work;
 use crate::ids::GitObjectId;
@@ -807,11 +809,9 @@ pub(crate) enum HeadCommitRecord {
     Complete,
     /// At least one commit with work is only in this checkout.
     Incomplete,
+    /// Git did not repeat a merge that is only in this checkout, so its work is not known.
+    Unknown,
 }
-
-/// The most merge commits that one call compares with Git's own merge. Each new one can take
-/// seconds in a large repository.
-const MAXIMUM_JUDGED_MERGES: usize = 8;
 
 /// Look for a commit of `HEAD` with work that no branch in `branches` and no checkpoint contains.
 ///
@@ -874,12 +874,12 @@ pub(crate) fn head_commit_record<'commits>(
         return Ok(HeadCommitRecord::Incomplete);
     }
     for commit_and_parents in &commits {
-        if let [commit, ours, theirs] = commit_and_parents.as_slice()
-            && !repository_snapshot
-                .hand_merged_paths(commit, [ours, theirs])?
-                .is_empty()
-        {
-            return Ok(HeadCommitRecord::Incomplete);
+        if let [commit, ours, theirs] = commit_and_parents.as_slice() {
+            match repository_snapshot.merge_commit_origin(commit, [ours, theirs])? {
+                MergeCommitOrigin::Git => {},
+                MergeCommitOrigin::Hand => return Ok(HeadCommitRecord::Incomplete),
+                MergeCommitOrigin::Unknown => return Ok(HeadCommitRecord::Unknown),
+            }
         }
     }
     Ok(HeadCommitRecord::Complete)

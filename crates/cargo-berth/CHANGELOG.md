@@ -212,6 +212,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The `PostToolUse` hook also reports no `session_worktree_mismatch` when the only new commits are clean merges, for example of the target branch. A merge with a resolved conflict, another strategy or an added change still brings the report. The first call after such a merge starts one `git merge-tree`, and later calls use its saved answer (List 6158).
 
+- When `git merge-tree` fails or ends at its time limit in this check, the `PostToolUse` hook states `session_worktree_mismatch` and does not start the same merge again for one hour. Before, most later calls in a busy repository waited for it again (List 6158).
+
 - When `session_worktree_mismatch` refuses the check after a Bash call, the `PostToolUse` hook now reads the Git status of the current folder. One new line names at most 20 changed files that no active claim in that folder covers, then gives the number of the others, and `foreign_held_files` lists the files that other units protect. Before, the message named no file and the hook omitted the list. No command refuses more than before (List 5975).
 
 - When a session selects a reservation in another worktree, `drift` uses the session's own claim in the current worktree if there is exactly one. A drift never replaces the reservation that the session selects, also with `drift --reservation`. If the session has exactly one active reservation in the current worktree, the `session_worktree_mismatch` refusal names the command that selects it. The Bash hook lists a changed file that another unit also holds, and never lists the session's own claims as foreign. It omits `berth.foreign_held_files` when it cannot check protection (List 5975).

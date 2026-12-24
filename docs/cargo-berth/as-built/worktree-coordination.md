@@ -35,6 +35,7 @@ All coordination state lives in a `cargo-berth` directory under the repository's
 | `hook-told-<reader>.json` | The lines that one hook reader received. |
 | `hook-quiet-<reader>.json` | The state digest, the time and the foreign-held files of the last quiet answer to one hook reader. Disposable cache. |
 | `merge-answers.json` | The paths of earlier `git merge-tree` answers, for each pair of commits and merge settings. Disposable cache. |
+| `merge-failures.json` | The merge commits whose repeated merge failed in the last hour, so that a `PostToolUse` call does not wait for the same merge again. Disposable cache. |
 | `gate-targets` | Sorted recorded targets of non-released reservations other than the trunk, one full ref per line; the `reference-transaction` hook's shell filter, rewritten from replay. |
 
 The projection is never authoritative, and it carries only what is read back from it: schema version, repository instance id, generation, journal end offset, and journal fingerprint. It holds no copy of the events, so the cost of publishing one is set by live replay state rather than by how many records the journal has ever carried.

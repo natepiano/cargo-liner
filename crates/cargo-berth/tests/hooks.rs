@@ -4065,18 +4065,36 @@ fn a_merge_that_git_cannot_repeat_states_the_mismatch() -> TestResult {
     let workless = WorklessMismatch::new()?;
     commit_fixture_file(workless.repository.path(), "next.rs")?;
     assert!(merge_main(&workless.issuing, "--no-edit")?);
+    let root = workless.repository.path();
     let directory = TempDir::new()?;
+    let starts = directory.path().join("starts");
     DirectorySnapshot::write_shared_shell_script(
         &directory.path().join(GIT_BINARY),
         &format!(
-            "#!/bin/sh\ncase \" $* \" in *\" merge-tree \"*) exit 128 ;; esac\nexec '{}' \"$@\"\n",
+            "#!/bin/sh\ncase \" $* \" in *\" merge-tree \"*) echo start >> '{}'; exit 128 ;; esac\nexec '{}' \"$@\"\n",
+            starts.display(),
             git_binary()?
         ),
     );
-    let mut hook = workless.hook()?;
-    hook.env("PATH", path_with_first(directory.path())?);
+    let failing_hook = || -> TestResult<Output> {
+        // Without its note, the hook does the complete check again.
+        for note in quiet_notes(root)? {
+            fs::remove_file(note)?;
+        }
+        let mut hook = workless.hook()?;
+        hook.env("PATH", path_with_first(directory.path())?);
+        Ok(hook.output()?)
+    };
 
-    stated_mismatch(&hook.output()?).map(drop)
+    stated_mismatch(&failing_hook()?)?;
+    // The reader has the statement, and the failed merge does not start again.
+    assert_quiet_post_tool_use(&failing_hook()?)?;
+    assert_eq!(fs::read_to_string(&starts)?.lines().count(), 1);
+
+    fs::remove_file(root.join(".git/cargo-berth/merge-failures.json"))?;
+    assert_quiet_post_tool_use(&failing_hook()?)?;
+    assert_eq!(fs::read_to_string(&starts)?.lines().count(), 2);
+    Ok(())
 }
 
 /// The hook and `drift` ask the same question about a merge commit, so one merge answers both.

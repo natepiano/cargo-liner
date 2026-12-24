@@ -21,6 +21,7 @@ use super::constants::GIT_WORKTREE_LIST_ARG;
 use super::constants::MAXIMUM_STATUS_PATHSPECS;
 use super::error::GitError;
 use super::error::GitOutputSource;
+use super::failed_merge::FailedMerges;
 use super::object::CommitAvailability;
 use super::object::CommitObjectResolution;
 use super::object::OperationObjectReader;
@@ -49,6 +50,16 @@ pub(crate) struct CheckoutStatus {
 pub(crate) enum EditedPathStatus {
     Clean,
     Changed,
+}
+
+/// Who made the files of a merge commit.
+pub(super) enum MergeCommitOrigin {
+    /// The files are equal to Git's own merge of the two parents.
+    Git,
+    /// At least one file is different from Git's own merge.
+    Hand,
+    /// Git did not repeat the merge.
+    Unknown,
 }
 
 #[derive(Eq, Hash, PartialEq)]
@@ -345,6 +356,36 @@ impl RepositorySnapshot {
             .map(|observation| observation.paths)
         })
         .cloned()
+    }
+
+    /// Judge a merge commit for a caller that can do without the answer.
+    ///
+    /// A failed merge is not started again for some time, so a slow one costs one wait and not one
+    /// wait for each call. [`Self::hand_merged_paths`] always asks Git, because its callers count
+    /// every file as a write when they have no answer.
+    pub(super) fn merge_commit_origin(
+        &self,
+        commit: &GitObjectId,
+        parents: [&GitObjectId; 2],
+    ) -> Result<MergeCommitOrigin, GitError> {
+        let comparison = MergeComparison::of_merge_commit(commit, parents);
+        let failed_merges = FailedMerges::new(&self.context.ledger_directory());
+        // A later merge of another caller can have the answer.
+        if failed_merges.contains(&comparison)
+            && !self
+                .saved_merges
+                .contains(&canonical_checkout(self.repository_root())?, &comparison)
+        {
+            return Ok(MergeCommitOrigin::Unknown);
+        }
+        Ok(match self.hand_merged_paths(commit, parents) {
+            Ok(paths) if paths.is_empty() => MergeCommitOrigin::Git,
+            Ok(_) => MergeCommitOrigin::Hand,
+            Err(_) => {
+                failed_merges.add(comparison);
+                MergeCommitOrigin::Unknown
+            },
+        })
     }
 
     /// Take the saved answer of an earlier call, or merge in this checkout.
