@@ -227,8 +227,9 @@ impl Reservation {
     /// Remove the answers of a released reservation.
     ///
     /// `partition` reads the answers of a requester that blocks edits and of the contributors to
-    /// blocking protection. `ReservationFacts::apply_widen` rejects a released reservation. No
-    /// other code reads this field. The `claim` and `widen` events keep each whole answer.
+    /// blocking protection. `ReservationFacts::apply_widen` rejects a released reservation.
+    /// `ReservationFacts::without_answered_files` reads the answers that still apply. No other code
+    /// reads this field. The `claim` and `widen` events keep each whole answer.
     pub(super) fn discard_authorizations(&mut self) { self.authorizations = Vec::new(); }
 
     /// Retain the current integration proof and advance its comparison subject.
@@ -429,6 +430,21 @@ impl Reservation {
 
     /// Borrow this run's declaration when acquiring additional editing paths.
     pub(crate) const fn declared_race_scopes(&self) -> &ReservationScopeSet { &self.race_scopes }
+
+    /// The files that a drift check can remove when they hold no work.
+    ///
+    /// A drift check added each of them, and the unit declared none. Empty unless the reservation
+    /// is active. `ReservationFacts::without_answered_files` removes the files that an answer
+    /// names.
+    ///
+    /// The scopes of a claim are never in this list, so one scope always stays.
+    pub(crate) fn removable_drift_files(&self) -> &[ReservationScope] {
+        if self.is_active() {
+            &self.drift_added
+        } else {
+            &[]
+        }
+    }
 
     /// Keep each drift-added file that `scopes` cover, because the unit or an order names it.
     ///

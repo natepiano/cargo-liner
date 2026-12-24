@@ -21,6 +21,7 @@ use crate::ledger::ForeignReservationIdSet;
 use crate::ledger::IncursionIncidentId;
 use crate::ledger::IncursionPathSet;
 use crate::ledger::ReservationScopeAdditionSet;
+use crate::ledger::ReservationScopeRemovalSet;
 use crate::ledger::ReservationScopeSet;
 use crate::reservation::ReservationConflict;
 use crate::verb::claim::ReservationAcquisition;
@@ -134,7 +135,9 @@ impl DriftReport {
                             DriftEffect::Collision { .. } => {
                                 stop_causes.insert(StopCause::ScopeOverlap);
                             },
-                            DriftEffect::Incursion { .. } | DriftEffect::Widened { .. } => {},
+                            DriftEffect::Incursion { .. }
+                            | DriftEffect::Widened { .. }
+                            | DriftEffect::Narrowed { .. } => {},
                         }
                     }
                 },
@@ -164,6 +167,47 @@ impl DriftReport {
                 ReservationDriftResult::Unchanged { .. }
             )
         })
+    }
+
+    /// Return whether a hook states this report to its session.
+    ///
+    /// The removal of an unchanged file needs no action, so a hook does not state it.
+    pub(crate) fn has_hook_effect(&self) -> bool {
+        self.has_reportable_effect()
+            && !(matches!(
+                self.path_attribution,
+                DriftPathAttributionOutcome::NotNeeded
+                    | DriftPathAttributionOutcome::Attributed { .. }
+            ) && self
+                .results
+                .iter()
+                .all(ReservationDriftResult::only_narrows))
+    }
+
+    /// Add the files that one reservation no longer holds to its result.
+    pub(super) fn record_narrowing(
+        &mut self,
+        reservation_id: ReservationId,
+        removed_scopes: ReservationScopeRemovalSet,
+    ) {
+        let Some(result) = self
+            .results
+            .iter_mut()
+            .find(|result| result.reservation_id() == reservation_id)
+        else {
+            return;
+        };
+        let narrowed = DriftEffect::Narrowed { removed_scopes };
+        match result {
+            ReservationDriftResult::Changed { effects, .. } => effects.0.push(narrowed),
+            ReservationDriftResult::Unchanged { .. } => {
+                *result = ReservationDriftResult::Changed {
+                    reservation_id,
+                    effects: DriftEffectSet(vec![narrowed]),
+                };
+            },
+            ReservationDriftResult::PhaseStartObjectUnknown { .. } => {},
+        }
     }
 
     /// Return every reservation selected by this comparison.
@@ -286,6 +330,18 @@ impl ReservationDriftResult {
         }
     }
 
+    /// Return whether nothing more than a removal of unchanged files happened.
+    fn only_narrows(&self) -> bool {
+        match self {
+            Self::Unchanged { .. } => true,
+            Self::PhaseStartObjectUnknown { .. } => false,
+            Self::Changed { effects, .. } => effects
+                .as_slice()
+                .iter()
+                .all(|effect| matches!(effect, DriftEffect::Narrowed { .. })),
+        }
+    }
+
     fn blocks(&self) -> bool {
         match self {
             Self::Unchanged { .. } => false,
@@ -314,7 +370,7 @@ impl ReservationDriftResult {
                         foreign_reservation_ids,
                         ..
                     } => foreign_reservation_ids.as_slice().to_vec(),
-                    DriftEffect::Widened { .. } => Vec::new(),
+                    DriftEffect::Widened { .. } | DriftEffect::Narrowed { .. } => Vec::new(),
                 })
                 .collect(),
         }
@@ -329,6 +385,11 @@ pub(crate) enum DriftEffect {
     Widened {
         /// The exact complete scopes appended to the journal.
         added_scopes: ReservationScopeAdditionSet,
+    },
+    /// Files that a drift check added left the reservation, because they hold no work.
+    Narrowed {
+        /// The exact complete scopes removed in the journal.
+        removed_scopes: ReservationScopeRemovalSet,
     },
     /// Writes entered paths held by foreign edit-blocking reservations.
     Incursion {

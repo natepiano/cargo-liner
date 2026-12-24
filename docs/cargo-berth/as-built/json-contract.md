@@ -1059,6 +1059,15 @@ no higher-priority drift status is present, the envelope has
 empty committed-path set, does not append a drift consequence to the journal,
 and does not publish a fingerprint cache entry.
 
+A `changed` entry lists its `effects[]`. The effect `{ "kind": "narrowed",
+"removed_scopes": [...] }` names files that drift added before and that hold no
+work now, so they left the reservation. It is no blocking result. With only this
+effect, the envelope has `status = "clear"` and `exit_code = 0`, and
+`message` names the files. `narrowed` is a new `kind` in the union of the
+effects, not a new field. The output contract version did not change, so a
+reader must accept a `kind` that it does not know. In this repository, only
+`cargo-berth` reads the effects.
+
 `payload.data.scope_acquisition` reports whether the invocation may still take
 or widen reservation scopes in the worktree it ran in. It is
 `{ "status": "permitted" }`, or `{ "status": "refused_to_second_run",
@@ -1350,7 +1359,7 @@ The operation union is:
 | `holder_merge_extent_observed` | `extent`, `reservations` |
 | `merge_extent_observed` | `reservation_id`, `extent`, optional `run_status` |
 | `widen` | `reservation_id`, `added_scopes`, `cause`, `authorization`, `edit_blocking_status` |
-| `narrow` | `reservation_id`, `removed_scopes` (read, but not written) |
+| `narrow` | `reservation_id`, `removed_scopes` |
 | `checkpoint` | `reservation_id`, `protected_tip`, `trunk_snapshot` |
 | `resnapshot` | `reservation_id`, `snapshot` |
 | `retarget` | `reservation_id`, `target`, `source`, `target_commit` |
