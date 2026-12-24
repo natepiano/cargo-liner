@@ -1033,7 +1033,7 @@ Without one, it checks for an active local claim by another key with the same un
 Exactly one such claim lets drift use that reservation without changing the session selection. Otherwise, the command returns `session_worktree_mismatch` with exit code 5.
 After a completed Bash call, this refusal reads the Git status of the current folder and fills `foreign_held_files`.
 Its message then ends with one line: `No active claim in <folder> covers these changed files: "a.rs", "b.rs".`
-The line names each changed file one time in sorted order. The message has no such line when active claims in that folder cover all changed files.
+The line names each changed file one time in sorted order. It names at most 20 files and then gives the number of the others, as in `, and 312 more.` `foreign_held_files` has no such limit. The message has no such line when active claims in that folder cover all changed files.
 A file that a claim of a different session in the same folder covers is not in the line. `foreign_held_files` lists it when that claim has a different coordination run.
 A `drift` command that a person runs does not read the status and has no such line.
 This substitution applies only to active session selections.

@@ -315,6 +315,9 @@ impl ScopedSymmetricDifference {
 /// upstream commit carrying that same patch is itself an equivalent, so both a count and
 /// a bare equivalence test read a dropped commit exactly like a replayed one. Position
 /// separates them: only the replayed commits are contiguous at the tip.
+///
+/// A reset to a commit of the phase replays nothing. The proposed history still contains
+/// `phase_start` and the kept commits above it, so the phase keeps its start.
 pub(crate) fn rewritten_phase_anchor(
     repository_snapshot: &super::RepositorySnapshot,
     phase_start: &GitObjectId,
@@ -328,6 +331,14 @@ pub(crate) fn rewritten_phase_anchor(
     )?;
     if phase_commit_count == 0 {
         return Ok(proposed_tip.clone());
+    }
+    // One commit more than the phase has, so that the list can reach `phase_start`.
+    let own_line = first_parent_commits(repository_root, previous_tip, phase_commit_count + 1)?;
+    let position = |tip: &GitObjectId| own_line.iter().position(|commit| commit == tip);
+    if let (Some(kept), Some(start)) = (position(proposed_tip), position(phase_start))
+        && kept < start
+    {
+        return Ok(phase_start.clone());
     }
     let equivalents = phase_equivalent_commits(
         repository_root,

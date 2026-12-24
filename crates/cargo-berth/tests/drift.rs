@@ -3177,7 +3177,6 @@ fn a_file_with_a_commit_that_a_reset_keeps_stays() {
     git(root, &["add", "claimed.txt"]);
     git(root, &["commit", "--quiet", "-m", "second"]);
     git(root, &["reset", "--quiet", "--hard", "HEAD~1"]);
-    assert_start_moved(&work);
 
     work.full_drift();
 

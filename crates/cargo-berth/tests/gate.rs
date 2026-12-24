@@ -135,6 +135,7 @@ use gate_fixtures::build_scratch_repository;
 use gate_fixtures::claim;
 use gate_fixtures::claim_id;
 use gate_fixtures::commit_work;
+use gate_fixtures::commit_work_without_hooks;
 use gate_fixtures::deferred_pair;
 use gate_fixtures::dirty_source;
 use gate_fixtures::fs;
@@ -3412,6 +3413,147 @@ fn assert_second_enrolled_edit() {
         "enrolled-second-session",
     ));
     gate_templates::assert_shared_enrollment_authority(repository.path());
+}
+
+/// A reservation of two files, whose branch went back to the commit of the first file.
+///
+/// That commit also has a file that nobody declared. Its hooks were off, so no drift check saw it.
+struct ResetToOwnCommit {
+    repository: TempDir,
+    _worktrees: TempDir,
+    holder:     PathBuf,
+    other:      PathBuf,
+    id:         String,
+}
+
+impl ResetToOwnCommit {
+    /// The reset drops the commit of the second file.
+    fn after_a_commit() -> Self {
+        Self::new(|_, holder| {
+            commit_work_without_hooks(holder, "second.txt", "second\n", "second");
+        })
+    }
+
+    /// The reset drops a merge of the target.
+    fn after_a_merge() -> Self {
+        Self::new(|repository, holder| {
+            commit_work_without_hooks(repository, "target.txt", "target\n", "target");
+            GIT.run_without_hooks(holder, ["merge", "--quiet", "--no-edit", "main"]);
+        })
+    }
+
+    /// `advance` adds the commit that the reset drops.
+    fn new(advance: impl FnOnce(&Path, &Path)) -> Self {
+        let repository = initialized_repository();
+        let worktrees = tempdir().expect("worktree parent should exist");
+        let holder = add_worktree(repository.path(), worktrees.path(), "holder");
+        let other = add_worktree(repository.path(), worktrees.path(), "other");
+        let claimed = run_berth(
+            &holder,
+            &[
+                "claim",
+                "file:first.txt",
+                "file:second.txt",
+                "--run",
+                FIRST_RUN,
+                "--why",
+                "protect two files",
+                "--json",
+            ],
+        );
+        assert_success(&claimed);
+        fs::write(holder.join("undeclared.txt"), "undeclared\n")
+            .expect("the undeclared file should be written");
+        git(&holder, &["add", "undeclared.txt"]);
+        commit_work_without_hooks(&holder, "first.txt", "first\n", "first");
+        advance(repository.path(), &holder);
+        git(&holder, &["reset", "--quiet", "--hard", "HEAD~1"]);
+        Self {
+            id: reservation_id(&claimed),
+            repository,
+            _worktrees: worktrees,
+            holder,
+            other,
+        }
+    }
+
+    /// The answer to another worktree that asks for the file of the commit that the reset kept.
+    fn check_first_file(&self) -> String {
+        let checked =
+            run_berth_with_session(&self.other, &["check", "file:first.txt", "--json"], "other");
+        json_output(&checked)["status"].to_string()
+    }
+
+    /// Each start that a rewrite of the branch recorded for the reservation.
+    fn recorded_starts(&self) -> Vec<serde_json::Value> {
+        journal_text(self.repository.path())
+            .lines()
+            .map(|line| {
+                serde_json::from_str::<serde_json::Value>(line).expect("journal should decode")
+            })
+            .filter(|event| event["op"] == "resnapshot" && event["reservation_id"] == self.id)
+            .map(|event| event["snapshot"]["claim_snapshot"].clone())
+            .collect()
+    }
+}
+
+/// No command frees the file of the older commit before the commit is on the target.
+#[test]
+fn a_reset_to_an_own_commit_frees_no_file_of_the_older_commit() {
+    let work = ResetToOwnCommit::after_a_commit();
+    let mut answers = vec![("reset", work.check_first_file())];
+    let drift = run_berth(
+        &work.holder,
+        &["drift", "--full", "--reservation", &work.id, "--json"],
+    );
+    answers.push(("full drift", work.check_first_file()));
+    let tip = commit_work(&work.holder, "second.txt", "second again\n", "second again");
+    answers.push(("new commit", work.check_first_file()));
+    let released = run_berth(&work.holder, &["release", &work.id, "--json"]);
+    answers.push(("release", work.check_first_file()));
+    // Only the last commit lands. The older one is not on the target.
+    GIT.run_without_hooks(work.repository.path(), ["cherry-pick", tip.as_str()]);
+    answers.push(("landing of the last commit", work.check_first_file()));
+    let settled = run_berth(&work.holder, &["release", &work.id, "--json"]);
+    answers.push(("second release", work.check_first_file()));
+
+    assert!(
+        answers
+            .iter()
+            .all(|(_, answer)| answer == "\"blocked_by_overlap\""),
+        "{answers:?}\ndrift: {}\nrelease: {}\nsecond release: {}",
+        json_output(&drift)["payload"]["data"],
+        json_output(&released)["payload"]["data"],
+        json_output(&settled)["payload"]["data"],
+    );
+}
+
+/// A full comparison after the reset still finds an undeclared file of the kept commit.
+#[test]
+fn a_reset_to_an_own_commit_keeps_an_undeclared_file_in_the_comparison() {
+    let work = ResetToOwnCommit::after_a_commit();
+    let drift = run_berth(
+        &work.holder,
+        &["drift", "--full", "--reservation", &work.id, "--json"],
+    );
+
+    assert!(
+        json_output(&drift)["payload"]["data"]["results"]
+            .to_string()
+            .contains("undeclared.txt"),
+        "{}",
+        json_output(&drift)["payload"]["data"]
+    );
+}
+
+#[test]
+fn a_reset_to_an_own_commit_keeps_the_start_of_the_work() {
+    for work in [
+        ResetToOwnCommit::after_a_commit(),
+        ResetToOwnCommit::after_a_merge(),
+    ] {
+        assert_eq!(work.recorded_starts(), Vec::<serde_json::Value>::new());
+    }
 }
 
 #[test]
