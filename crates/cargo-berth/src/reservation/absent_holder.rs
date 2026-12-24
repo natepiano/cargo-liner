@@ -6,6 +6,7 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use super::HolderScopeChanges;
+use super::MergeExtent;
 use super::Reservation;
 use super::ReservationReplayError;
 use super::RewrittenIntegrationTrunkCommit;
@@ -232,6 +233,26 @@ impl Reservation {
             ReferenceLookup::Present(branch_tip) => Ok(Some(branch_tip)),
             ReferenceLookup::Missing => Ok(None),
         }
+    }
+
+    /// The tip of a claim branch that the holder left with unmerged work.
+    ///
+    /// The merge extent then names that tip and not the current commit of the holder.
+    pub(crate) fn left_branch_tip(
+        &self,
+        extent: &MergeExtent,
+        repository_root: &Path,
+        head: &GitObjectId,
+    ) -> Result<Option<GitObjectId>, GitError> {
+        let MergeExtent::Protected { key, .. } = extent else {
+            return Ok(None);
+        };
+        if key.head == *head {
+            return Ok(None);
+        }
+        Ok(self
+            .claim_branch_tip(repository_root)?
+            .filter(|tip| *tip == key.head))
     }
 
     /// Give recovery steps when the absent holder lacks a clean recorded HEAD.

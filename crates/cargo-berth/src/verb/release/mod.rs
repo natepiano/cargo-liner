@@ -1041,17 +1041,25 @@ fn checkpoint_operation(
         target: release_repository_context.judging_branch.target().clone(),
         refusal,
     };
+    let head = reservation
+        .left_branch_tip(
+            release_repository_context.merge_extent,
+            repository.repository_root(),
+            repository.head_object_id().map_err(ReleaseRejection::Git)?,
+        )
+        .map_err(ReleaseRejection::Git)?
+        .unwrap_or_else(|| checkpoint_commits.protected_tip.clone());
     let tip = reservation::phase_boundary::first_checkpoint_tip(
         repository,
         reservations,
         reservation,
-        &checkpoint_commits.protected_tip,
+        &head,
         &checkpoint_commits.trunk,
         release_repository_context.repository_trunk,
         release_repository_context.coordination_events,
     )
     .map_err(reject_checkpoint)?;
-    if tip != checkpoint_commits.protected_tip
+    if tip != head
         && matches!(
             release_repository_context.judging_branch,
             ReservationJudgingBranch::MissingTargetFallback(_)

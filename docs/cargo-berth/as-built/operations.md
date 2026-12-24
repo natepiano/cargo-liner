@@ -431,8 +431,28 @@ that is not needed, and `resolve <id> --recovered` in a new worktree. Work on a
 branch other than the claim branch is not found.
 
 A live holder can change to a different branch before its claim branch is on the
-target. Its reservation then stays open until the target has the work of the claim
-branch. If someone deletes the claim branch first, that work is not found.
+target. The unmerged paths of the reservation on the claim branch then stay in
+its merge extent. `check`, `claim` and the edit hook refuse them to other
+worktrees, and the reservation stays open until the target has them. `release`
+makes the checkpoint at the tip of the claim branch. The `merge_extent` of the
+board row names that tip and the paths. Unmerged paths outside the reservation
+do not count, because another holder can use the branch. Work that the current
+commit of the holder also has does not count, for example after a cherry-pick.
+
+If the target got that work as different commits, and later changed the same
+lines, Git finds a conflict and the paths stay. Delete the claim branch to end
+the wait.
+
+Work that no branch names is not found, and the reservation then ends as merged:
+
+- The claim branch was moved to a different commit, for example with
+  `git reset --hard`, `git switch -C`, or a delete and a new branch.
+- The claim branch was deleted while its holder was live.
+- The claim was made on a detached HEAD, and the holder then changed to a
+  different commit.
+
+A rebase or an amend moves a branch in the same way, so the last recorded head
+cannot prove that work is lost.
 
 An outstanding orphan with no checkout cannot be observed, so it never settles
 on its own.

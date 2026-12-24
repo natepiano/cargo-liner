@@ -4935,6 +4935,12 @@ mod merge_extent {
                 "active",
                 "{ending}: {waiting}"
             );
+            assert_every_edit_refused(
+                &fixture.outsider,
+                "merged.rs",
+                &id,
+                &format!("Reservation {id}: the local branch main contains this work"),
+            );
 
             GIT.run(trunk, ["push", "--quiet", "origin", "main"]);
             let landed = board(trunk);
@@ -4944,6 +4950,162 @@ mod merge_extent {
                 "{ending}: {landed}"
             );
         }
+    }
+
+    /// The commit of the holder is on the remote, but the released work is on its claim branch.
+    #[test]
+    fn a_release_after_the_holder_left_its_claim_branch_waits_for_the_push() {
+        let (fixture, _origin, id) = unpushed_merge();
+        let trunk = fixture.trunk();
+        GIT.run(
+            &fixture.holder,
+            ["switch", "--quiet", "--create", "next", "origin/main"],
+        );
+
+        for _ in 0..2 {
+            assert_reservation_open(&berth(
+                &fixture.holder,
+                &["release", &id, "--json"],
+                FIRST_RUN,
+            ));
+            let waiting = board(trunk);
+            assert_ne!(
+                snapshot(&waiting, &id)["lifecycle"]["stage"],
+                "released",
+                "{waiting}"
+            );
+            assert_every_edit_refused(
+                &fixture.outsider,
+                "merged.rs",
+                &id,
+                &format!("Reservation {id}: the local branch main contains this work"),
+            );
+        }
+
+        GIT.run(trunk, ["push", "--quiet", "origin", "main"]);
+        let landed = board(trunk);
+        assert_eq!(
+            snapshot(&landed, &id)["lifecycle"]["stage"],
+            "released",
+            "{landed}"
+        );
+    }
+
+    /// New work at the current commit must not hide the work on the claim branch, or the reverse.
+    #[test]
+    fn a_holder_with_work_on_two_branches_protects_both() {
+        let (fixture, _origin, id) = unpushed_merge();
+        GIT.run(
+            &fixture.holder,
+            ["switch", "--quiet", "--create", "next", "origin/main"],
+        );
+        commit(&fixture.holder, "next.rs", "next work\n");
+
+        for path in ["merged.rs", "next.rs"] {
+            let refused = berth(
+                &fixture.outsider,
+                &["check", &format!("file:{path}"), "--json"],
+                SECOND_RUN,
+            );
+            assert_eq!(refused.status.code(), Some(1), "{}", json(&refused));
+            assert_eq!(json(&refused)["blocked_by"], serde_json::json!([id]));
+        }
+    }
+
+    /// Git finds a conflict between the claim branch and a later change of the squashed lines.
+    #[test]
+    fn a_removed_claim_branch_ends_a_squashed_claim() {
+        let fixture = Repository::new();
+        let trunk = fixture.trunk();
+        let _origin = push_to_new_origin(trunk);
+        let id = claim(&fixture.holder, "file:merged.rs", FIRST_RUN);
+        commit(&fixture.holder, "merged.rs", "merged work\n");
+        GIT.run(trunk, ["merge", "--quiet", "--squash", "holder"]);
+        GIT.run(trunk, ["commit", "--quiet", "-m", "squash"]);
+        commit(trunk, "merged.rs", "later work\n");
+        GIT.run(trunk, ["push", "--quiet", "origin", "main"]);
+        GIT.run(
+            &fixture.holder,
+            ["switch", "--quiet", "--create", "next", "origin/main"],
+        );
+        let waiting = board(trunk);
+        assert_eq!(
+            snapshot(&waiting, &id)["lifecycle"]["stage"],
+            "active",
+            "{waiting}"
+        );
+
+        GIT.run(trunk, ["branch", "-D", "holder"]);
+        let landed = board(trunk);
+        assert_eq!(
+            snapshot(&landed, &id)["lifecycle"]["stage"],
+            "released",
+            "{landed}"
+        );
+    }
+
+    /// A plan hold ends when its holder has a committed change of the plan. The change of another
+    /// person must not count for the work that the holder left on its claim branch.
+    #[test]
+    fn a_plan_hold_waits_for_the_work_on_a_claim_branch_that_the_holder_left() {
+        let fixture = Repository::new();
+        let trunk = fixture.trunk();
+        commit(trunk, "plan.md", "# Plan\n");
+        GIT.run(&fixture.holder, ["merge", "--quiet", "--ff-only", "main"]);
+        let phase = claim(&fixture.holder, "file:finished.rs", FIRST_RUN);
+        commit(&fixture.holder, "finished.rs", "finished work\n");
+        assert_reservation_open(&berth(
+            &fixture.holder,
+            &["release", &phase, "--json"],
+            FIRST_RUN,
+        ));
+        let edit = hook(
+            &fixture.holder,
+            "pre-tool-use",
+            &serde_json::json!({
+                "cwd": fixture.holder,
+                "session_id": "first-session",
+                "tool_name": "Edit",
+                "tool_input": { "file_path": fixture.holder.join("plan.md") },
+            }),
+        );
+        succeed(&edit);
+        let id = events(trunk)
+            .iter()
+            .find(|event| event["source"]["kind"] == "plan_shrink")
+            .and_then(|event| event["reservation_id"].as_str())
+            .expect("the edit should create a plan hold")
+            .to_owned();
+        commit(&fixture.holder, "plan.md", "# Plan as built\n");
+        commit(trunk, "plan.md", "# Plan of another person\n");
+        GIT.run(
+            &fixture.holder,
+            ["switch", "--quiet", "--create", "next", "main"],
+        );
+
+        let waiting = board(trunk);
+        assert_eq!(
+            snapshot(&waiting, &id)["lifecycle"]["stage"],
+            "active",
+            "{waiting}"
+        );
+
+        GIT.run(
+            trunk,
+            [
+                "merge",
+                "--quiet",
+                "--no-edit",
+                "--strategy-option=theirs",
+                "holder",
+            ],
+        );
+        let landed = board(trunk);
+        assert_eq!(
+            snapshot(&landed, &id)["lifecycle"]["stage"],
+            "released",
+            "{landed}"
+        );
     }
 
     /// Without its claim branch, only the recorded head can show what an orphan did.

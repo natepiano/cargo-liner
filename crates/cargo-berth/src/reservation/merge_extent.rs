@@ -10,6 +10,7 @@ use crate::ids::ReservationId;
 use crate::ledger::CanonicalWorktreeRoot;
 use crate::ledger::ReservationScope;
 use crate::ledger::ReservationScopeSet;
+use crate::scope::ScopeContainmentIndex;
 
 /// Every repository fact whose movement can change the branch's merge surface.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
@@ -253,6 +254,18 @@ impl MergeExtent {
                 ..
             } => ReservationProtection::Protected(scopes),
         }
+    }
+
+    /// Whether this ground protects a path of the given scopes.
+    pub(crate) fn protects_any(&self, scopes: &ReservationScopeSet) -> bool {
+        let ReservationProtection::Protected(protected) = self.protection() else {
+            return false;
+        };
+        let scopes = ScopeContainmentIndex::new(scopes.as_slice().iter());
+        protected
+            .as_slice()
+            .iter()
+            .any(|path| scopes.contains(path))
     }
 
     /// The key of a completed observation that proved emptiness, including through a later failure.

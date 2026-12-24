@@ -3142,7 +3142,49 @@ fn prepare_reconciliation_transaction(
 /// One holder's complete observed merge protection.
 #[derive(Clone)]
 struct HolderMergeProtection {
-    extent: MergeExtent,
+    extent:    MergeExtent,
+    /// The work that each reservation still has on a claim branch that the holder left.
+    left_work: HashMap<ReservationId, LeftBranchWork>,
+}
+
+/// The unmerged paths of one reservation on its claim branch while the holder is at another commit.
+#[derive(Clone)]
+struct LeftBranchWork {
+    tip:    GitObjectId,
+    scopes: Vec<ReservationScope>,
+}
+
+impl LeftBranchWork {
+    /// Add this work to the share that the reservation has at the current commit of the holder.
+    fn add_to(&self, share: MergeExtent) -> MergeExtent {
+        let (key, current) = match share {
+            MergeExtent::Empty { key } => (key, Vec::new()),
+            MergeExtent::Protected { key, scopes } => (key, scopes.as_slice().to_vec()),
+            extent @ (MergeExtent::NotDerived { .. } | MergeExtent::Unavailable { .. }) => {
+                return extent;
+            },
+        };
+        let only_uncommitted = current.iter().all(|scope| {
+            key.working_tree.tracked_paths.contains(&scope.path)
+                || key.working_tree.untracked_paths.contains(&scope.path)
+        });
+        let mut scopes = current;
+        scopes.extend_from_slice(&self.scopes);
+        scopes.sort_by_key(|scope| scope.path.to_string());
+        scopes.dedup();
+        // A key names one commit, and readers subtract the work of that commit. With commits at two
+        // tips no key is correct, so the paths stay protected without one.
+        if !only_uncommitted && let Ok(protection) = ReservationScopeSet::try_from(scopes.clone()) {
+            return MergeExtent::NotDerived { protection };
+        }
+        MergeExtent::derived(
+            MergeExtentKey {
+                head: self.tip.clone(),
+                ..key
+            },
+            scopes,
+        )
+    }
 }
 
 /// One result per distinct holder and recorded target in a reconciliation pass.
@@ -3178,7 +3220,7 @@ fn derive_merge_extents(
         planned,
         git_cost,
         |reservation, reservations, snapshot, planned, cost| {
-            observe_merge_extent(
+            let extent = observe_merge_extent(
                 repository,
                 reservation,
                 reservations,
@@ -3186,7 +3228,14 @@ fn derive_merge_extents(
                 planned,
                 holder_status_read,
                 cost,
-            )
+            )?;
+            let left_work = observe_left_work(
+                repository,
+                &holder_group(reservation, reservations, snapshot),
+                &extent,
+                cost,
+            )?;
+            Ok(HolderMergeProtection { extent, left_work })
         },
         |observations| reject_moved_holders(repository, reservations, planned, observations),
     )
@@ -3292,7 +3341,16 @@ fn derive_merge_extents_with_observer(
         let extent = observed.as_ref().map_or_else(
             |failure| reservation.merge_extent().unavailable(failure.clone()),
             |observation| {
-                reservation_merge_extent(reservation, reservations, snapshot, &observation.extent)
+                let share = reservation_merge_extent(
+                    reservation,
+                    reservations,
+                    snapshot,
+                    &observation.extent,
+                );
+                match observation.left_work.get(&reservation.id()) {
+                    Some(left_work) => left_work.add_to(share),
+                    None => share,
+                }
             },
         );
         if extent == *reservation.merge_extent() {
@@ -3615,7 +3673,7 @@ fn observe_merge_extent(
     planned: &[JournalOperation],
     holder_status_read: HolderStatusRead<'_>,
     git_cost: &mut MergeExtentGitCost,
-) -> Result<HolderMergeProtection, String> {
+) -> Result<MergeExtent, String> {
     let JudgedTargetTip::Resolved(trunk) = snapshot.target_for(reservation.id()) else {
         return Err(format!(
             "cannot derive merge extent: integration target {} is unavailable",
@@ -3648,7 +3706,7 @@ fn observe_merge_extent(
     if let Some(extent) =
         inputs.recorded_extent(repository, reservations, snapshot, holder_status_read)
     {
-        return Ok(HolderMergeProtection { extent });
+        return Ok(extent);
     }
     git_cost.worktree_status_queries += 1;
     let key = MergeExtentKey {
@@ -3664,9 +3722,7 @@ fn observe_merge_extent(
     {
         // Each cached extent is only one reservation's share, so the caller partitions the
         // complete surface again under the current declarations.
-        return Ok(HolderMergeProtection {
-            extent: inputs.combined_extent(key),
-        });
+        return Ok(inputs.combined_extent(key));
     }
     let (committed_paths, path_queries) = repository
         .unmerged_branch_paths(root.as_ref(), trunk, head)
@@ -3684,9 +3740,60 @@ fn observe_merge_extent(
             kind: ScopeKind::File,
         })
         .collect();
-    Ok(HolderMergeProtection {
-        extent: reservation::MergeExtent::derived(key, scopes),
-    })
+    Ok(reservation::MergeExtent::derived(key, scopes))
+}
+
+/// Find the unmerged paths that each reservation of a holder has on a claim branch that the holder
+/// left. The current commit of the holder proves nothing about that branch.
+///
+/// Only the paths of the reservation count, because another holder can use the branch now. Work
+/// that the current commit also has does not count: the holder took it along, as the printed
+/// release steps do with a cherry-pick. A detached claim or a removed branch has nothing to read.
+fn observe_left_work(
+    repository: &git::RepositorySnapshot,
+    holders: &[&Reservation],
+    extent: &MergeExtent,
+    git_cost: &mut MergeExtentGitCost,
+) -> Result<HashMap<ReservationId, LeftBranchWork>, String> {
+    let Some(key) = extent.last_observed_key() else {
+        return Ok(HashMap::new());
+    };
+    let root = repository.repository_root();
+    let mut left_work = HashMap::new();
+    for holder in holders {
+        let Some(tip) = holder
+            .claim_branch_tip(root)
+            .map_err(|error| error.to_string())?
+            .filter(|tip| *tip != key.head)
+        else {
+            continue;
+        };
+        let (paths, path_queries) = repository
+            .unmerged_branch_paths(root, &key.trunk, &tip)
+            .map_err(|error| error.to_string())?;
+        git_cost.path_queries += path_queries;
+        let own = crate::scope::ScopeContainmentIndex::new(holder.scopes().as_slice().iter());
+        let mut scopes = paths
+            .into_iter()
+            .map(|path| ReservationScope {
+                path,
+                kind: ScopeKind::File,
+            })
+            .filter(|scope| own.contains(scope))
+            .collect::<Vec<_>>();
+        if scopes.is_empty() {
+            continue;
+        }
+        let (missing, path_queries) = repository
+            .unmerged_branch_paths(root, &key.head, &tip)
+            .map_err(|error| error.to_string())?;
+        git_cost.path_queries += path_queries;
+        scopes.retain(|scope| missing.contains(&scope.path));
+        if !scopes.is_empty() {
+            left_work.insert(holder.id(), LeftBranchWork { tip, scopes });
+        }
+    }
+    Ok(left_work)
 }
 
 fn build_plan(
@@ -6049,42 +6156,6 @@ fn plan_shrink_has_committed_work(
     paths.contains(&scope.path)
 }
 
-/// Find the paths that a holder left on its claim branch and that the target does not have.
-///
-/// The head of the holder proves nothing about that branch after a change to another commit. The
-/// answer is `None` when Git gives none. A detached claim or a removed branch has no paths to read.
-fn paths_left_on_claim_branch(
-    repository: &git::RepositorySnapshot,
-    reservation: &Reservation,
-    head: &GitObjectId,
-    target: &GitObjectId,
-    git_cost: &mut MergeExtentGitCost,
-) -> Option<Vec<ReservationScopePath>> {
-    let root = repository.repository_root();
-    let Some(tip) = reservation.claim_branch_tip(root).ok()? else {
-        return Some(Vec::new());
-    };
-    if tip == *head {
-        return Some(Vec::new());
-    }
-    let (paths, path_queries) = repository.unmerged_branch_paths(root, target, &tip).ok()?;
-    git_cost.path_queries += path_queries;
-    Some(paths)
-}
-
-fn any_in_scopes(
-    reservation: &Reservation,
-    paths: &[ReservationScopePath],
-    path_case: PathCase,
-) -> bool {
-    let scopes = reservation.scopes().as_slice();
-    paths.iter().any(|path| {
-        scopes
-            .iter()
-            .any(|scope| scope.contains_file_path(path.as_str().as_bytes(), path_case))
-    })
-}
-
 /// Find the commit and proof that permit the reservation to end.
 fn merged_run_integration(
     reservation: &Reservation,
@@ -6119,11 +6190,6 @@ fn merged_run_integration(
         ) {
             return None;
         }
-    }
-    if !paths_left_on_claim_branch(repository, reservation, &key.head, &key.trunk, git_cost)?
-        .is_empty()
-    {
-        return None;
     }
     Some((
         protected_tip,
@@ -6548,14 +6614,10 @@ fn append_stale_unchanged_releases(
             continue;
         };
         // The scopes are also unchanged when the holder left its work on the claim branch.
-        let left = paths_left_on_claim_branch(
-            repository,
-            reservation,
-            head,
-            target,
-            &mut plan.action.merge_extent_git_cost,
-        );
-        if left.is_none_or(|paths| any_in_scopes(reservation, &paths, path_case)) {
+        if planned_merge_extent(reservation.id(), &plan.operations)
+            .unwrap_or_else(|| reservation.merge_extent())
+            .protects_any(reservation.scopes())
+        {
             continue;
         }
         // Work that the holder committed in these scopes is unchanged only because the target
@@ -8081,7 +8143,8 @@ mod tests {
                     cost.worktree_status_queries += 1;
                     cost.path_queries += 2;
                     Ok(super::HolderMergeProtection {
-                        extent: extent.clone(),
+                        extent:    extent.clone(),
+                        left_work: HashMap::new(),
                     })
                 },
                 |_| {},
@@ -8160,7 +8223,8 @@ mod tests {
                 active.fetch_sub(1, Ordering::SeqCst);
                 cost.worktree_status_queries += 1;
                 Ok(super::HolderMergeProtection {
-                    extent: extent.clone(),
+                    extent:    extent.clone(),
+                    left_work: HashMap::new(),
                 })
             },
         );
@@ -8318,9 +8382,9 @@ mod tests {
                 &mut serial_cost,
             );
             let extent = match observed {
-                Ok(protection) => {
-                    serial_observed.insert(key, protection.extent.clone());
-                    protection.extent
+                Ok(extent) => {
+                    serial_observed.insert(key, extent.clone());
+                    extent
                 },
                 Err(failure) => reservation.merge_extent().unavailable(failure),
             };
@@ -8516,6 +8580,10 @@ mod tests {
                     super::HolderStatusRead::Complete,
                     cost,
                 )
+                .map(|extent| super::HolderMergeProtection {
+                    extent,
+                    left_work: HashMap::new(),
+                })
             },
             |observations| {
                 super::reject_moved_holders(&repository, &reservations, &[], observations);

@@ -339,7 +339,9 @@ offset. Reservation rows occur at
 - `ahead_behind_main.status`: `counts` with `ahead` and `behind`; `unrelated`;
   or `unavailable`.
 - `merge_extent.status`: an active or outstanding row carries its live merge
-  extent: `not_derived` with `protection`; `empty` with `key`; `protected` with
+  extent: `not_derived` with `protection` (no observation yet, or unmerged
+  commits at both the holder HEAD and the claim branch that the holder left);
+  `empty` with `key`; `protected` with
   `key` and `scopes`; or `unavailable` with `retained_evidence` (the
   `not_derived`, `empty`, or `protected` form) and `failure`. A released row
   carries `released` with `at_release`, which holds the extent last observed

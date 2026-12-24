@@ -1197,6 +1197,9 @@ mod cost_tests {
                 fixture.set_reservation_limit_to_one()?;
                 fixture.checkpoint_holder()?;
                 run_git(&fixture.foreign, &["switch", "--quiet", "--detach", "main"])?;
+                // The claim branch would keep its paths protected, and this test needs no
+                // protected path.
+                run_git(fixture.root(), &["branch", "--quiet", "-D", "holder"])?;
                 assert_eq!(
                     board_settlements(fixture.root())?,
                     Vec::<ReservationId>::new()
