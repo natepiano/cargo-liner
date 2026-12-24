@@ -290,6 +290,21 @@ mod tests {
     }
 
     #[test]
+    fn only_a_path_attribute_mounts_a_file() {
+        for source in [
+            r#"#[cfg(path = "../../beta/src/helper.rs")] mod helper;"#,
+            r#"#[custom(path = "../../beta/src/helper.rs")] mod helper;"#,
+            r#"#[path::metadata(path = "../../beta/src/helper.rs")] mod helper;"#,
+        ] {
+            let mounts = read(source.as_bytes());
+            assert_eq!(mounts.reasons, Vec::<String>::new(), "{source}");
+            assert!(mounts.mounted.is_empty(), "{source}: {:?}", mounts.mounted);
+        }
+        let raw = read(br#"#[r#path = "../../beta/src/helper.rs"] mod helper;"#);
+        assert_eq!(raw.mounted["alpha"], ["beta/src/helper.rs"]);
+    }
+
+    #[test]
     fn unread_and_external_attributes_explain_each_refusal() {
         for (content, reason) in [
             (b"#[path=\xff]".as_slice(), "is not UTF-8"),

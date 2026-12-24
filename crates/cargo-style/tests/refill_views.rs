@@ -42,6 +42,10 @@ const VIEWS: [&str; 6] = [
 ];
 
 fn save(db: &Connection, view: &str) -> Result<(), WriteError> {
+    save_proof(db, view, "digest", "proof")
+}
+
+fn save_proof(db: &Connection, view: &str, digest: &str, proof: &str) -> Result<(), WriteError> {
     let searches = [["group", "commit"]];
     let edges = match view {
         "footprint:synced" => json!([["search_domain", "group", "commit"]]),
@@ -62,11 +66,11 @@ fn save(db: &Connection, view: &str) -> Result<(), WriteError> {
         "versions": cells::versions(db)?, "edges": edges,
         "values": {
             "consumer_key":view, "catalog":"catalog", "finding_id":"f", "view":view,
-            "input_identity":"identity", "dirty_version":0, "result":"digest",
+            "input_identity":"identity", "dirty_version":0, "result":digest,
             "objects":"[]", "approvals":"[]", "crate":"", "old_name":"", "new_name":"",
             "owner":"", "footprint":"[]"
         }
-    }, "proof"]);
+    }, proof]);
     footprints::save(db, &request.to_string())
 }
 
@@ -121,6 +125,62 @@ fn refill_views_clear_only_the_saved_dirty_mark() -> Result<(), WriteError> {
         save(&db, view)?;
         let rows: String = db.query_row(
             "SELECT group_concat(dirty_version) FROM (SELECT dirty_version FROM refill_findings ORDER BY view)",
+            [], |row| row.get(0),
+        )?;
+        assert_eq!(rows, expected, "{view}");
+    }
+    Ok(())
+}
+
+fn row_ids(db: &Connection) -> Result<Vec<String>, WriteError> {
+    let mut query = db.prepare(
+        "SELECT 'finding/' || rowid || '/' || consumer_key AS stored FROM refill_findings
+         UNION ALL SELECT 'edge/' || rowid || '/' || consumer_key || '/' || source_kind || '/'
+             || source_key FROM refill_dependencies
+         UNION ALL SELECT 'proof/' || rowid || '/' || digest FROM refill_finding_results
+         ORDER BY stored",
+    )?;
+    let rows = query
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    Ok(rows)
+}
+
+#[test]
+fn refill_repeated_save_keeps_the_row_ids() -> Result<(), WriteError> {
+    let db = ledger()?;
+    let stored = row_ids(&db)?;
+    assert!(
+        stored.contains(&"finding/2/synced".to_owned()),
+        "{stored:?}"
+    );
+    assert!(stored.contains(&"proof/1/digest".to_owned()), "{stored:?}");
+    save(&db, "synced")?;
+    assert_eq!(row_ids(&db)?, stored);
+    db.execute(
+        "UPDATE refill_findings SET dirty_version=1 WHERE view='synced'",
+        [],
+    )?;
+    save(&db, "synced")?;
+    assert_eq!(row_ids(&db)?, stored);
+    Ok(())
+}
+
+#[test]
+fn refill_changed_proof_leaves_no_unused_row() -> Result<(), WriteError> {
+    let db = ledger()?;
+    // The old proof stays until the last view that uses it has the new proof.
+    for (view, expected) in VIEWS.into_iter().zip([
+        "changed=new proof,digest=proof",
+        "changed=new proof,digest=proof",
+        "changed=new proof,digest=proof",
+        "changed=new proof,digest=proof",
+        "changed=new proof,digest=proof",
+        "changed=new proof",
+    ]) {
+        save_proof(&db, view, "changed", "new proof")?;
+        let rows: String = db.query_row(
+            "SELECT group_concat(digest || '=' || result) FROM (SELECT digest,result FROM refill_finding_results ORDER BY digest)",
             [], |row| row.get(0),
         )?;
         assert_eq!(rows, expected, "{view}");

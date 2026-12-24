@@ -1677,6 +1677,19 @@ mod tests {
     }
 
     #[test]
+    fn line_count_refuses_a_blob_that_is_not_utf8() -> Result<(), Box<dyn Error>> {
+        let directory = fixture_tempdir("cargo-style-line-count-encoding-");
+        let repository = gix::init(directory.path())?;
+        let blob = repository.write_blob(b"valid\n\xff\n")?.to_string();
+        let mut source = FindingSource::open(directory.path())?;
+        assert!(matches!(
+            source.line_count(&blob),
+            Err(FindingSourceFailure::SourceEncoding(refused)) if refused == blob
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn a_missing_commit_has_an_unresolved_state() -> Result<(), Box<dyn Error>> {
         let directory = fixture_tempdir("cargo-style-unresolved-commit-");
         let _ = gix::init(directory.path())?;

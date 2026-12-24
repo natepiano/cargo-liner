@@ -374,6 +374,10 @@ mod tests {
             ("a\r\nb", 2),
             ("\r\r\n", 2),
             ("a\u{1c}b\u{2028}", 2),
+            ("a\u{1d}b", 2),
+            ("a\u{1e}b", 2),
+            ("a\u{85}b", 2),
+            ("a\u{2029}b", 2),
             ("a\tb", 1),
         ] {
             assert_eq!(line_count(&characters(text)), expected, "{text:?}");
