@@ -41,6 +41,7 @@ use super::constants::GIT_IGNORE_MISSING_ARG;
 use super::constants::GIT_IS_ANCESTOR_ARG;
 use super::constants::GIT_MERGE_BASE_COMMAND;
 use super::constants::GIT_MERGE_TREE_COMMAND;
+use super::constants::GIT_MESSAGES_ARG;
 use super::constants::GIT_NAME_ONLY_ARG;
 use super::constants::GIT_NO_MESSAGES_ARG;
 use super::constants::GIT_NO_RENAMES_ARG;
@@ -817,6 +818,34 @@ pub(super) struct UnmergedBranchPaths {
     pub(super) git_queries: u64,
 }
 
+/// The merge of two commits, and the commit that the result is compared with.
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+pub(super) struct MergeComparison {
+    pub(super) compared: GitObjectId,
+    ours:                GitObjectId,
+    theirs:              GitObjectId,
+}
+
+impl MergeComparison {
+    /// The paths that a merge of this branch would change in the trunk.
+    pub(super) fn into_trunk(trunk: &GitObjectId, head: &GitObjectId) -> Self {
+        Self {
+            compared: trunk.clone(),
+            ours:     trunk.clone(),
+            theirs:   head.clone(),
+        }
+    }
+
+    /// The paths of a merge commit that differ from Git's own merge of its parents.
+    pub(super) fn of_merge_commit(commit: &GitObjectId, [ours, theirs]: [&GitObjectId; 2]) -> Self {
+        Self {
+            compared: commit.clone(),
+            ours:     ours.clone(),
+            theirs:   theirs.clone(),
+        }
+    }
+}
+
 /// One checkout supplies all comparisons in a batch. Git checks ancestry during each merge.
 pub(crate) struct EnrollmentMerges<'root> {
     root:    &'root Path,
@@ -839,7 +868,10 @@ impl<'root> EnrollmentMerges<'root> {
         if trunk == head {
             return Ok(Vec::new());
         }
-        Ok(self.session.paths(self.root, trunk, head)?.paths)
+        Ok(self
+            .session
+            .paths(self.root, &MergeComparison::into_trunk(trunk, head))?
+            .paths)
     }
 }
 
@@ -863,7 +895,7 @@ fn observe_unmerged_branch_paths(
             git_queries: 0,
         });
     }
-    BranchMergeSession::default().paths(root, trunk, head)
+    BranchMergeSession::default().paths(root, &MergeComparison::into_trunk(trunk, head))
 }
 
 /// Supported ancestry for one resolved trunk; unsupported history keeps Git's merge semantics.
@@ -946,32 +978,16 @@ impl BranchMergeSession {
     /// The messages that a merge for paths asks for.
     pub(super) const MESSAGES: MergeTreeMessages = MergeTreeMessages::Omit;
 
+    /// Return the paths that differ between the merge result and the compared commit, plus every
+    /// conflicted path.
     pub(super) fn paths(
         &mut self,
         root: &Path,
-        trunk: &GitObjectId,
-        head: &GitObjectId,
-    ) -> Result<UnmergedBranchPaths, GitError> {
-        self.paths_against(root, trunk, [trunk, head])
-    }
-
-    /// Return the paths of a merge commit that differ from Git's own merge of its parents,
-    /// plus every conflicted path.
-    pub(super) fn hand_merged_paths(
-        &mut self,
-        root: &Path,
-        commit: &GitObjectId,
-        parents: [&GitObjectId; 2],
-    ) -> Result<Vec<ReservationScopePath>, GitError> {
-        Ok(self.paths_against(root, commit, parents)?.paths)
-    }
-
-    /// Merge two commits and compare the result tree with one commit.
-    fn paths_against(
-        &mut self,
-        root: &Path,
-        compared: &GitObjectId,
-        [ours, theirs]: [&GitObjectId; 2],
+        MergeComparison {
+            compared,
+            ours,
+            theirs,
+        }: &MergeComparison,
     ) -> Result<UnmergedBranchPaths, GitError> {
         let merge = |process: &mut MergeTreeProcess| {
             let reply = process.merge(ours, theirs)?;
@@ -1018,7 +1034,7 @@ impl MergeTreeMessages {
             GIT_NAME_ONLY_ARG,
             match self {
                 Self::Omit => GIT_NO_MESSAGES_ARG,
-                Self::Include => "--messages",
+                Self::Include => GIT_MESSAGES_ARG,
             },
             GIT_NUL_TERMINATED_ARG,
             GIT_STDIN_ARG,

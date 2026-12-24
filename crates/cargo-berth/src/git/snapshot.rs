@@ -25,7 +25,9 @@ use super::object::CommitAvailability;
 use super::object::CommitObjectResolution;
 use super::object::OperationObjectReader;
 use super::reachability::BranchMergeSession;
+use super::reachability::MergeComparison;
 use super::reachability::ResolvedTrunkAncestry;
+use super::reachability::UnmergedBranchPaths;
 use super::read;
 use super::refs::HeadAttachment;
 use super::saved_merge::SavedMerges;
@@ -313,13 +315,8 @@ impl RepositorySnapshot {
             if matches!(ancestry, ResolvedTrunkAncestry::Reachable(ancestors) if ancestors.contains(head)) {
                 return Ok(Vec::new());
             }
-            let checkout = canonical_checkout(checkout)?;
-            let observation = self.saved_merges.paths(&checkout, trunk, head, || {
-                self.merge_session(checkout.clone())
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .paths(&checkout, trunk, head)
-            })?;
+            let observation =
+                self.merge_paths(checkout, &MergeComparison::into_trunk(trunk, head))?;
             queries = observation.git_queries;
             Ok(observation.paths)
         })?;
@@ -341,12 +338,28 @@ impl RepositorySnapshot {
             .or_insert_with(|| Arc::new(RepositoryFact::unread()))
             .clone();
         fact.read(|| {
-            self.merge_session(canonical_checkout(self.repository_root())?)
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .hand_merged_paths(self.repository_root(), commit, parents)
+            self.merge_paths(
+                self.repository_root(),
+                &MergeComparison::of_merge_commit(commit, parents),
+            )
+            .map(|observation| observation.paths)
         })
         .cloned()
+    }
+
+    /// Take the saved answer of an earlier call, or merge in this checkout.
+    fn merge_paths(
+        &self,
+        checkout: &Path,
+        comparison: &MergeComparison,
+    ) -> Result<UnmergedBranchPaths, GitError> {
+        let checkout = canonical_checkout(checkout)?;
+        self.saved_merges.paths(&checkout, comparison, || {
+            self.merge_session(checkout.clone())
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .paths(&checkout, comparison)
+        })
     }
 
     fn merge_session(&self, checkout: PathBuf) -> Arc<Mutex<BranchMergeSession>> {

@@ -108,6 +108,7 @@ const GIT: GitDriver = GitDriver {
 
 use std::collections::BTreeMap;
 use std::error::Error;
+use std::ffi::OsString;
 use std::fs;
 use std::fs::File;
 use std::fs::OpenOptions;
@@ -1926,12 +1927,6 @@ impl PausedHookCall {
         fs::set_permissions(&wrapper_path, permissions)?;
         let ready_path = wrapper_directory.path().join("ready");
         let pause_pipe = PausePipe::create(wrapper_directory.path().join("continue"))?;
-        let original_path =
-            std::env::var_os("PATH").ok_or_else(|| failure("test process should supply PATH"))?;
-        let wrapped_path = std::env::join_paths(
-            std::iter::once(wrapper_directory.path().to_path_buf())
-                .chain(std::env::split_paths(&original_path)),
-        )?;
         let mut command = berth_command(BERTH_EXECUTABLE);
         command.env(
             MUTATION_LOCK_READY_ENVIRONMENT,
@@ -1947,7 +1942,7 @@ impl PausedHookCall {
         command
             .args(["hook", event])
             .current_dir(repository_root)
-            .env("PATH", wrapped_path)
+            .env("PATH", path_with_first(wrapper_directory.path())?)
             .env("CARGO_BERTH_TEST_GIT_READY", &ready_path)
             .env("CARGO_BERTH_TEST_GIT_OBSERVATION", observation)
             .env("CARGO_BERTH_TEST_GIT_CONTINUE", pause_pipe.path())
@@ -2068,9 +2063,19 @@ exec "$CARGO_BERTH_TEST_REAL_GIT" "$@"
 "#
 }
 
+fn test_path() -> TestResult<OsString> {
+    std::env::var_os("PATH").ok_or_else(|| failure("test PATH should exist"))
+}
+
+/// The `PATH` of the test with one directory before all others.
+fn path_with_first(directory: &Path) -> TestResult<OsString> {
+    Ok(std::env::join_paths(
+        std::iter::once(directory.to_path_buf()).chain(std::env::split_paths(&test_path()?)),
+    )?)
+}
+
 fn git_binary() -> TestResult<String> {
-    let path = std::env::var_os("PATH").ok_or_else(|| failure("test PATH should exist"))?;
-    let git = std::env::split_paths(&path)
+    let git = std::env::split_paths(&test_path()?)
         .map(|directory| directory.join("git"))
         .find(|candidate| {
             candidate.metadata().is_ok_and(|metadata| {
@@ -7752,6 +7757,45 @@ fn a_check_after_a_saved_merge_reads_the_new_changes_of_the_holder() -> TestResu
     assert_eq!(merges_of_refusal("changed.rs")?, 0);
     commit_fixture_file(&holder, "next.rs")?;
     assert_eq!(merges_of_refusal("next.rs")?, 1);
+    Ok(())
+}
+
+/// A script can start any Git, and a graft file changes the merge base.
+#[test]
+fn a_git_script_and_a_graft_file_save_no_merge() -> TestResult {
+    let repository = INITIALIZED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let (_directory, holder) = add_worktree(&repository, "peer")?;
+    let foreign = run_berth_with_session(&holder, &["claim", "held.rs", "--json"], HOLDER_SESSION)?;
+    require_success(&foreign, "peer claim")?;
+    commit_fixture_file(&holder, "held.rs")?;
+    let directory = TempDir::new()?;
+    DirectorySnapshot::write_shared_shell_script(
+        &directory.path().join(GIT_BINARY),
+        &format!("#!/bin/sh\nexec '{}' \"$@\"\n", git_binary()?),
+    );
+    let saved_merges = root.join(".git/cargo-berth/merge-answers.json");
+    for (name, value, saves) in [
+        ("PATH", path_with_first(directory.path())?, false),
+        (
+            "GIT_GRAFT_FILE",
+            directory.path().join("grafts").into(),
+            false,
+        ),
+        ("PATH", test_path()?, true),
+    ] {
+        if saved_merges.exists() {
+            fs::remove_file(&saved_merges)?;
+        }
+        let check = berth_command(BERTH_EXECUTABLE)
+            .args(["check", "held.rs", "--json"])
+            .current_dir(root)
+            .env("CARGO_BERTH_SESSION_ID", "reader")
+            .env(name, value)
+            .output()?;
+        assert_eq!(json_output(&check)?["status"], "blocked_by_overlap");
+        assert_eq!(saved_merges.exists(), saves, "{name}");
+    }
     Ok(())
 }
 

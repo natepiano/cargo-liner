@@ -48,7 +48,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- A check, a claim, the board and a hook use the saved answer of an earlier `git merge-tree` for the same two commits. The answers are in `merge-answers.json` in the ledger directory. A changed Git program, configuration or attribute file starts a new merge. A version that asks Git or reads its answer in a different way also starts a new merge.
+- A check, a claim, the board and a hook use the saved answer of an earlier `git merge-tree` for the same commits. This includes the check of a merge commit after `git commit`. The answers are in `merge-answers.json` in the ledger directory. A changed Git program, configuration or attribute file starts a new merge. A version that asks Git or reads its answer in a different way also starts a new merge.
 
 - This version reads the journal record `narrow`, but it does not write one. The record names files that left an active reservation. A later version writes it, so this version is a safe way back from that version (List 6100).
 
@@ -181,6 +181,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A released reservation's `merge_extent` in `board --json` and `board --reservation <id> --json` is `{"status": "released", "at_release": <extent>}`, so the extent last observed before release no longer reads as live protection. The single-reservation text labels it `Merge extent at release (not blocking)`. Active and outstanding rows are unchanged.
 
 ### Fixed
+
+- A command no longer stops with "projection is ahead of the journal" when other commands compact the journal three times during its read. It reads the new journal again (List 6127).
 
 - `release` no longer answers `integrated` for a commit that is not on the target when two reservations of one worktree have the same start and hold the same file. Before, a commit that fit the later reservation belonged only to that reservation. Now a commit that changes a file of both reservations belongs to both. The first reservation keeps that commit as its protected tip and stays open, with exit code 8, until the target reaches it. The other reservation does not change. The same rule applies to three or more reservations with one start. Before, `release` refused each of them with exit code 5, also when all their work was on the target (List 6189).
 

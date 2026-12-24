@@ -57,7 +57,11 @@ pub(super) const GIT_REPOSITORY_ENVIRONMENT: [&str; 5] = [
 
 include!("constants/child.rs");
 
-// Configuration spellings: `GIT_BRANCH_CONFIGURATION_SECTION` through `GIT_SPLIT_INDEX_KEY`.
+// Configuration spellings: `GIT_ATTRIBUTES_FILE_KEY` through `GIT_SPLIT_INDEX_KEY`.
+/// File with the attributes of the user.
+pub(super) const GIT_ATTRIBUTES_FILE_KEY: &str = "core.attributesFile";
+/// Commit or tree that Git reads attributes from.
+pub(super) const GIT_ATTRIBUTES_TREE_KEY: &str = "attr.tree";
 /// Configuration section for branch tracking rules.
 pub(super) const GIT_BRANCH_CONFIGURATION_SECTION: &str = "branch";
 /// Branch upstream merge reference key.
@@ -77,6 +81,8 @@ pub(super) const GIT_GC_AUTO_KEY: &str = "gc.auto";
 pub(super) const GIT_LOCAL_REMOTE_VALUE: &str = ".";
 /// Automatic maintenance configuration.
 pub(super) const GIT_MAINTENANCE_AUTO_KEY: &str = "maintenance.auto";
+/// Setting that makes a merge start the filter programs of the user.
+pub(super) const GIT_MERGE_RENORMALIZE_KEY: &str = "merge.renormalize";
 /// Repository object hash configuration.
 pub(super) const GIT_OBJECT_FORMAT_KEY: &str = "extensions.objectFormat";
 /// Reftable reference storage format.
@@ -159,6 +165,8 @@ pub(super) const GIT_NAME_STATUS_ARG: &str = "--name-status";
 pub(super) const GIT_FULL_REF_FORMAT_ARG: &str = "--format=%(refname)";
 /// Supply an explicit merge base to `merge-tree`.
 pub(super) const GIT_MERGE_BASE_ARG_PREFIX: &str = "--merge-base=";
+/// Ask `merge-tree` for its messages.
+pub(super) const GIT_MESSAGES_ARG: &str = "--messages";
 /// Omit commit headers from a path listing.
 pub(super) const GIT_NO_COMMIT_FORMAT_ARG: &str = "--format=";
 /// Omit merge commits, which carry no patch of their own to compare.
@@ -296,3 +304,26 @@ pub(super) const RETENTION_MAINTENANCE_CONFIG: &[(&str, &str)] = &[
 ];
 /// Configuration overlay for explicit private-ref writes.
 pub(super) const RETENTION_REF_CONFIG: &[(&str, &str)] = &[("core.hooksPath", "/dev/null")];
+
+// saved merges
+/// The version of the way in which cargo-berth makes the paths from the output of the merge. Raise
+/// it when `BranchMergeSession::paths` can give other paths for the same output.
+pub(super) const ANSWER_VERSION: u32 = 1;
+pub(super) const ATTRIBUTES_FILE: &str = ".gitattributes";
+/// The macOS program at this path starts the Git of the selected developer tools, so its own
+/// identity does not show the Git version.
+pub(super) const DEVELOPER_TOOLS_GIT: &str = "/usr/bin/git";
+/// An average of 2 KiB for each answer, which is about 40 paths. A check reads the file one time.
+pub(super) const MAXIMUM_SAVED_BYTES: usize = 1024 * 1024;
+/// About 110 reservations of a large repository against the present target, the same number against
+/// the target before it, and room for the comparisons between worktrees.
+pub(super) const MAXIMUM_SAVED_MERGES: usize = 512;
+/// The saved merges of this repository. A temporary file has the same prefix.
+pub(crate) const SAVED_MERGES_FILE: &str = "merge-answers.json";
+/// The first bytes of a script. A script can start any Git, so its own identity is not enough.
+pub(super) const SCRIPT_START: [u8; 2] = *b"#!";
+/// Settings of a merge that no file or configuration shows.
+pub(super) const UNCERTAIN_ENVIRONMENT: [&str; 3] =
+    ["GIT_ATTR_SOURCE", "GIT_ATTR_NOSYSTEM", "GIT_GRAFT_FILE"];
+/// Configuration sections that cannot change a merge. Each new branch writes a `branch` section.
+pub(super) const UNRELATED_SECTIONS: [&str; 4] = ["branch", "remote", "gc", "maintenance"];
