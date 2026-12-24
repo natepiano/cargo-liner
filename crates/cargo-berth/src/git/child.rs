@@ -27,6 +27,7 @@ use std::time::Instant;
 use rustix::event::PollFd;
 use rustix::event::PollFlags;
 use rustix::event::Timespec;
+use rustix::process::Signal;
 use rustix::process::WaitId;
 
 use super::constants::CHILD_NO_OPTIONAL_LOCKS_ARG as GIT_NO_OPTIONAL_LOCKS_ARG;
@@ -38,6 +39,8 @@ use super::constants::OUTPUT_READ_BUFFER_SIZE;
 pub(super) const GIT_COMMAND_DEADLINE: Duration = Duration::from_secs(30);
 /// Adopted fixture children may have pipe writers outside a group we own.
 pub(super) const PIPE_EOF_DEADLINE: Duration = Duration::from_millis(250);
+/// Git removes its lock files on SIGTERM, so a late command gets this time before SIGKILL.
+const TERMINATION_DEADLINE: Duration = Duration::from_millis(250);
 /// SIGKILL cleanup is bounded independently of the operation that failed.
 const REAP_DEADLINE: Duration = Duration::from_millis(250);
 /// SIGKILL cleanup checks exit without allocating descriptors or workers.
@@ -220,7 +223,7 @@ impl PipeCompletion {
 pub(super) struct OwnedProcessGroup;
 
 impl DescendantCleanup for OwnedProcessGroup {
-    fn stop_descendants(&self, child_id: u32) { signal_group(child_id); }
+    fn stop_descendants(&self, child_id: u32) { signal_group(child_id, Signal::KILL); }
 
     fn owns_process_group(&self) -> bool { true }
 }
@@ -282,9 +285,18 @@ impl<Cleanup: DescendantCleanup> ChildProcess<Cleanup> {
     pub(super) fn wait(&mut self, duration: Duration) -> io::Result<ExitStatus> {
         let result = wait_for_exit(&mut self.child, &self.command, duration);
         if result.is_err() {
+            self.terminate();
             self.stop();
         }
         result
+    }
+
+    /// Let a late child remove its lock files before `stop` kills it.
+    fn terminate(&mut self) {
+        if self.group.owns_process_group() {
+            signal_group(self.child.id(), Signal::TERM);
+            let _ = wait_for_exit(&mut self.child, &self.command, TERMINATION_DEADLINE);
+        }
     }
 
     /// Collect output while independently draining both pipes and supplying input.
@@ -379,11 +391,11 @@ impl<Cleanup: DescendantCleanup> Drop for ChildProcess<Cleanup> {
     fn drop(&mut self) { self.stop(); }
 }
 
-fn signal_group(group: u32) {
+fn signal_group(group: u32, signal: Signal) {
     if let Ok(group) = i32::try_from(group)
         && let Some(group) = rustix::process::Pid::from_raw(group)
     {
-        let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+        let _ = rustix::process::kill_process_group(group, signal);
     }
 }
 
@@ -706,6 +718,7 @@ impl ExitNotification {
 mod tests {
     use std::error::Error;
     use std::io::ErrorKind;
+    use std::io::Read as _;
     use std::process::Command;
     use std::process::Stdio;
     use std::sync::mpsc;
@@ -730,6 +743,40 @@ mod tests {
         ClosedDescendant,
         BufferedStreams,
         ContinuousStdout,
+    }
+
+    #[test]
+    fn a_late_child_can_remove_its_lock_file() -> Result<(), Box<dyn Error>> {
+        let directory = tempfile::tempdir()?;
+        let lock = directory.path().join("main.lock");
+        let mut command = Command::new("/bin/sh");
+        command
+            .args([
+                "-c",
+                "trap 'rm -f \"$1\"; exit 1' TERM; : > \"$1\"; echo locked; while :; do sleep 0.01; done",
+                "lock",
+            ])
+            .arg(&lock)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = with_spawn_lock(|| ChildProcess::spawn(&mut command))??;
+        let mut ready = [0; 7];
+        child
+            .child_mut()
+            .stdout
+            .as_mut()
+            .ok_or("the child must have an output pipe")?
+            .read_exact(&mut ready)?;
+        assert!(lock.exists());
+
+        let Err(error) = child.wait(Duration::ZERO) else {
+            return Err("a running child must keep its deadline".into());
+        };
+
+        assert_eq!(error.kind(), ErrorKind::TimedOut);
+        assert!(!lock.exists());
+        Ok(())
     }
 
     #[test]

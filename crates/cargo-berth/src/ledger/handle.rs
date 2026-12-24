@@ -4634,6 +4634,7 @@ mod tests {
     /// A key whose own path lists are empty, isolating the extent's scopes as what grows.
     fn empty_merge_extent_key() -> MergeExtentKey {
         MergeExtentKey {
+            left_branch:       None,
             reservation_group: HolderMergeExtentCoverage::FullHolder,
             trunk:             GitObjectId::from_str(&"a".repeat(40))
                 .expect("trunk oid should parse"),

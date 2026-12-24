@@ -63,11 +63,8 @@ impl BoardModelSource for ReconciledBoardSource {
     }
 
     fn rebuild(&mut self) -> Result<BoardModel, BoardRefreshFailure> {
-        let report = match reconcile::reconcile_for_board(
-            &self.invocation_directory,
-            RecoveredBypassReporting::Report,
-        )
-        .map_err(|error| BoardRefreshFailure::Reconcile(Box::new(error)))?
+        let report = match reconcile::reconcile_for_board_refresh(&self.invocation_directory)
+            .map_err(|error| BoardRefreshFailure::Reconcile(Box::new(error)))?
         {
             Enrollment::Enrolled(report) => report,
             Enrollment::Unconfigured {
@@ -147,30 +144,34 @@ pub(crate) fn execute(
             execute_reservation_lifecycle(&invocation_directory, &report, reservation_id)
         },
     };
-    match outcome {
-        BoardDisplayOutcome::HeadlessResponse(output) => BoardDisplayOutcome::HeadlessResponse(
-            output
-                .with_retention_maintenance(&report.retention_maintenance)
-                .with_automatic_releases(&report.settlements),
-        ),
-        BoardDisplayOutcome::TerminalDidNotOpen(output) => BoardDisplayOutcome::TerminalDidNotOpen(
-            output
-                .with_retention_maintenance(&report.retention_maintenance)
-                .with_automatic_releases(&report.settlements),
-        ),
-        BoardDisplayOutcome::TerminalFailedAfterOpening(output) => {
-            BoardDisplayOutcome::TerminalFailedAfterOpening(
+    let with_report = |output: OutputEnvelope| {
+        let output = output
+            .with_retention_maintenance(&report.retention_maintenance)
+            .with_automatic_releases(&report.settlements);
+        // A hook reads no remote and asks for no action, so it does not name the branches.
+        match EngineAnswerOccasion::current() {
+            EngineAnswerOccasion::DirectInvocation => {
+                output.with_target_upstreams(&report.target_upstreams)
+            },
+            EngineAnswerOccasion::CompletedBashCall | EngineAnswerOccasion::OpeningSession => {
                 output
-                    .with_retention_maintenance(&report.retention_maintenance)
-                    .with_automatic_releases(&report.settlements),
-            )
+            },
+        }
+    };
+    match outcome {
+        BoardDisplayOutcome::HeadlessResponse(output) => {
+            BoardDisplayOutcome::HeadlessResponse(with_report(output))
+        },
+        BoardDisplayOutcome::TerminalDidNotOpen(output) => {
+            BoardDisplayOutcome::TerminalDidNotOpen(with_report(output))
+        },
+        BoardDisplayOutcome::TerminalFailedAfterOpening(output) => {
+            BoardDisplayOutcome::TerminalFailedAfterOpening(with_report(output))
         },
         BoardDisplayOutcome::TerminalRestored => BoardDisplayOutcome::TerminalRestored,
-        BoardDisplayOutcome::FactsUnavailable(output) => BoardDisplayOutcome::FactsUnavailable(
-            output
-                .with_retention_maintenance(&report.retention_maintenance)
-                .with_automatic_releases(&report.settlements),
-        ),
+        BoardDisplayOutcome::FactsUnavailable(output) => {
+            BoardDisplayOutcome::FactsUnavailable(with_report(output))
+        },
     }
 }
 
@@ -227,6 +228,7 @@ fn execute_complete_board(
                             .chain(output::automatic_release_notices(
                                 &source.automatic_releases,
                             ))
+                            .chain(report.target_upstreams.notices())
                         {
                             eprintln!("{notice}");
                         }

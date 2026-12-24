@@ -156,6 +156,16 @@ The first 16 ms open the repository and decode the index.
 
 The pre-edit `cargo-berth check` is described in [check-under-load.md](check-under-load.md).
 
+## The short answer of the edit hook
+
+In a worktree with no live reservation, `observe_edit_path` in `reconcile.rs` can prove that no other holder has the edited path. The hook then makes no complete pass.
+
+- For each holder, it compares the commit of the holder with the target.
+- If the holder is not on the claim branch, and the reservation contains the edited path, it also reads the tip of the claim branch. If that tip is not the commit of the holder, it compares the tip with the target. This adds one reference read and at most one comparison for each such reservation.
+- The worktree registry read already names the branch of each worktree. A holder on its claim branch thus adds no read.
+- While a holder is away from its claim branch and has work there that the target does not have, the recorded key has `left_branch`. A pass then does not use the recorded extent of that holder again. Each pass reads its changed files and compares both branches. `has_left_work` in `observe_merge_extent` makes this decision.
+- One live reservation with a `not_derived` or `unavailable` extent stops the short answer. Each first edit hook of a worktree with no live reservation then pays a complete pass, until a pass records an extent.
+
 ## How it works
 
 ### Keyed scope reduction

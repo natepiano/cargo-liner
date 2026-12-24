@@ -2575,6 +2575,7 @@ mod merge_extent {
     /// Distinct runs allow a shared checkout race to be tested without a second account.
     /// The independent branch making edit requests.
     const THIRD_RUN: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1d";
+    const UNREAD_MAIN: &str = "Cannot read the branch main from origin.";
     /// Journal truth lives in the main checkout's common git directory.
     const JOURNAL: &str = ".git/cargo-berth/journal.ndjson";
     /// Removing only this cache forces ordinary journal replay on the next command.
@@ -4381,21 +4382,7 @@ mod merge_extent {
     #[test]
     fn a_local_merge_waits_for_the_pushed_integration_target() {
         let fixture = Repository::with_trunk_requester();
-        let origin = tempdir().expect("origin directory");
-        GIT.run(origin.path(), ["init", "--quiet", "--bare"]);
-        GIT.run(
-            fixture.trunk(),
-            [
-                "remote",
-                "add",
-                "origin",
-                origin.path().to_str().expect("origin path"),
-            ],
-        );
-        GIT.run(
-            fixture.trunk(),
-            ["push", "--quiet", "--set-upstream", "origin", "main"],
-        );
+        let _origin = push_to_new_origin(fixture.trunk());
         let id = claim(&fixture.holder, "file:pushed.rs", FIRST_RUN);
         commit(&fixture.holder, "pushed.rs", "work waiting for push\n");
         assert_reservation_open(&berth(
@@ -4430,21 +4417,7 @@ mod merge_extent {
     #[test]
     fn rolling_back_an_unpushed_merge_loses_no_integration_evidence() {
         let fixture = Repository::with_trunk_requester();
-        let origin = tempdir().expect("origin directory");
-        GIT.run(origin.path(), ["init", "--quiet", "--bare"]);
-        GIT.run(
-            fixture.trunk(),
-            [
-                "remote",
-                "add",
-                "origin",
-                origin.path().to_str().expect("origin path"),
-            ],
-        );
-        GIT.run(
-            fixture.trunk(),
-            ["push", "--quiet", "--set-upstream", "origin", "main"],
-        );
+        let _origin = push_to_new_origin(fixture.trunk());
         let before = GIT.stdout(fixture.trunk(), ["rev-parse", "HEAD"]);
         let id = claim(&fixture.holder, "file:rollback.rs", FIRST_RUN);
         commit(&fixture.holder, "rollback.rs", "work waiting for push\n");
@@ -4485,21 +4458,7 @@ mod merge_extent {
     #[test]
     fn checkpoint_after_an_unpushed_merge_uses_the_pushed_tip() {
         let fixture = Repository::with_trunk_requester();
-        let origin = tempdir().expect("origin directory");
-        GIT.run(origin.path(), ["init", "--quiet", "--bare"]);
-        GIT.run(
-            fixture.trunk(),
-            [
-                "remote",
-                "add",
-                "origin",
-                origin.path().to_str().expect("origin path"),
-            ],
-        );
-        GIT.run(
-            fixture.trunk(),
-            ["push", "--quiet", "--set-upstream", "origin", "main"],
-        );
+        let _origin = push_to_new_origin(fixture.trunk());
         let pushed_tip = GIT.stdout(fixture.trunk(), ["rev-parse", "origin/main"]);
         let id = claim(&fixture.holder, "file:checkpoint.rs", FIRST_RUN);
         commit(&fixture.holder, "checkpoint.rs", "not pushed\n");
@@ -4529,6 +4488,1241 @@ mod merge_extent {
             snapshot(&rolled_back, &id)["integration_evidence"]["status"]["status"],
             "not_integrated",
             "{rolled_back}"
+        );
+    }
+
+    /// Push `main` to a new bare `origin` and set it as the upstream.
+    fn push_to_new_origin(trunk: &Path) -> TempDir {
+        let origin = tempdir().expect("origin directory");
+        GIT.run(origin.path(), ["init", "--quiet", "--bare"]);
+        let path = origin.path().to_str().expect("origin path");
+        GIT.run(trunk, ["remote", "add", "origin", path]);
+        GIT.run(
+            trunk,
+            ["push", "--quiet", "--set-upstream", "origin", "main"],
+        );
+        origin
+    }
+
+    /// A checkpoint that `origin/main` contains on this machine.
+    struct PushedMerge {
+        fixture: Repository,
+        origin:  TempDir,
+        id:      String,
+        before:  String,
+    }
+
+    impl PushedMerge {
+        fn new() -> Self {
+            let fixture = Repository::with_trunk_requester();
+            let origin = push_to_new_origin(fixture.trunk());
+            let before = GIT.stdout(fixture.trunk(), ["rev-parse", "HEAD"]);
+            let id = claim(&fixture.holder, "file:pushed.rs", FIRST_RUN);
+            commit(&fixture.holder, "pushed.rs", "pushed work\n");
+            assert_reservation_open(&berth(
+                &fixture.holder,
+                &["release", &id, "--json"],
+                FIRST_RUN,
+            ));
+            GIT.run(
+                fixture.trunk(),
+                ["merge", "--quiet", "--no-ff", "-m", "merge", "holder"],
+            );
+            GIT.run(fixture.trunk(), ["push", "--quiet", "origin", "main"]);
+            Self {
+                fixture,
+                origin,
+                id,
+                before,
+            }
+        }
+
+        /// Move the remote branch without an update of the local tracking ref.
+        fn move_remote(&self, commit: &str) {
+            GIT.run(
+                self.origin.path(),
+                ["update-ref", "refs/heads/main", commit],
+            );
+        }
+
+        fn set_remote_url(&self, url: &str) {
+            GIT.run(self.fixture.trunk(), ["remote", "set-url", "origin", url]);
+        }
+
+        fn tracked_commit(&self) -> String {
+            GIT.stdout(self.fixture.trunk(), ["rev-parse", "origin/main"])
+        }
+
+        #[track_caller]
+        fn assert_stage(&self, observed: &Value, stage: &str) {
+            assert_eq!(
+                snapshot(observed, &self.id)["lifecycle"]["stage"],
+                stage,
+                "{observed}"
+            );
+        }
+
+        fn is_released(&self) -> bool {
+            events(self.fixture.trunk())
+                .iter()
+                .any(|event| event["op"] == "release" && event["reservation_id"] == self.id)
+        }
+    }
+
+    #[track_caller]
+    fn assert_message_line(envelope: &Value, line: &str) {
+        let message = envelope["message"].as_str().expect("a message");
+        assert!(message.contains(line), "{message}");
+        assert!(envelope["presentation"].to_string().contains(line));
+    }
+
+    #[test]
+    fn a_merge_that_the_remote_lost_keeps_its_reservation_open() {
+        let merged = PushedMerge::new();
+        let merge = merged.tracked_commit();
+        merged.move_remote(&merged.before);
+
+        merged.assert_stage(&board(merged.fixture.trunk()), "outstanding");
+        assert_eq!(merged.tracked_commit(), merged.before);
+
+        GIT.run(
+            merged.fixture.trunk(),
+            ["push", "--quiet", "origin", "main"],
+        );
+        assert_eq!(merged.tracked_commit(), merge);
+        merged.assert_stage(&board(merged.fixture.trunk()), "released");
+    }
+
+    #[test]
+    fn an_unread_remote_keeps_the_merged_reservation_open() {
+        let merged = PushedMerge::new();
+        let trunk = merged.fixture.trunk();
+        let origin = merged.origin.path().to_str().expect("origin path");
+        merged.set_remote_url(&format!("{origin}/missing"));
+
+        let observed = board(trunk);
+        merged.assert_stage(&observed, "outstanding");
+        let open = format!(
+            "{UNREAD_MAIN} Merged reservations on it stay open for now. Cause: git fetch at"
+        );
+        assert_message_line(&observed, &open);
+
+        let claimed = berth(
+            trunk,
+            &["claim", "file:other.rs", "--run", THIRD_RUN, "--json"],
+            THIRD_RUN,
+        );
+        succeed(&claimed);
+        assert_message_line(&json(&claimed), &open);
+        assert_allowed(trunk, "file:checked.rs", THIRD_RUN);
+        let abandoned = berth(
+            trunk,
+            &[
+                "release",
+                json(&claimed)["reservations"][0]
+                    .as_str()
+                    .expect("claimed reservation"),
+                "--abandon",
+                "--why",
+                "no work",
+                "--json",
+            ],
+            THIRD_RUN,
+        );
+        succeed(&abandoned);
+        assert!(
+            !json(&abandoned)["message"]
+                .to_string()
+                .contains(UNREAD_MAIN),
+            "an explicit disposition needs no remote read"
+        );
+
+        let refused = berth(
+            &merged.fixture.holder,
+            &["release", &merged.id, "--json"],
+            FIRST_RUN,
+        );
+        let open = assert_release_answer(&refused, 8, "open");
+        assert_eq!(open["status"], "outstanding");
+        let unread = &open["payload"]["data"];
+        assert_eq!(unread["status"], "target_unread");
+        assert_eq!(unread["target"], "refs/heads/main");
+        assert_eq!(unread["reason"]["kind"], "remote_failed");
+        assert!(unread["reason"]["detail"].to_string().contains("git fetch"));
+        let message = open["message"]
+            .as_str()
+            .expect("a refusal message")
+            .to_owned();
+        assert!(
+            message.starts_with(&format!(
+                "{UNREAD_MAIN} Reservation {id} stays open. Run `cargo-berth release {id}` again when the network works. Cause: ",
+                id = merged.id
+            )),
+            "{message}"
+        );
+        assert!(!merged.is_released());
+
+        merged.set_remote_url(origin);
+        let released = berth(
+            &merged.fixture.holder,
+            &["release", &merged.id, "--json"],
+            FIRST_RUN,
+        );
+        succeed(&released);
+        assert_eq!(json(&released)["status"], "integrated");
+        assert!(merged.is_released());
+    }
+
+    #[test]
+    fn a_release_reads_the_remote_and_keeps_a_lost_merge_open() {
+        let merged = PushedMerge::new();
+        merged.move_remote(&merged.before);
+
+        assert_reservation_open(&berth(
+            &merged.fixture.holder,
+            &["release", &merged.id, "--json"],
+            FIRST_RUN,
+        ));
+        assert_eq!(merged.tracked_commit(), merged.before);
+        assert!(!merged.is_released());
+    }
+
+    #[test]
+    fn a_release_of_an_absent_holder_reads_the_remote() {
+        let fixture = Repository::with_trunk_requester();
+        let trunk = fixture.trunk();
+        let origin = push_to_new_origin(trunk);
+        let origin_path = origin.path().to_str().expect("origin path");
+        let before = GIT.stdout(trunk, ["rev-parse", "HEAD"]);
+        let id = claim(&fixture.holder, "file:absent.rs", FIRST_RUN);
+        commit(&fixture.holder, "absent.rs", "work of an absent holder\n");
+        board(trunk);
+        // No berth command sees the merge before the holder disappears.
+        GIT.run(trunk, ["config", "core.hooksPath", "/dev/null"]);
+        GIT.run(
+            trunk,
+            ["merge", "--quiet", "--no-ff", "-m", "merge", "holder"],
+        );
+        GIT.run(trunk, ["push", "--quiet", "origin", "main"]);
+        GIT.run(
+            trunk,
+            [
+                "worktree",
+                "remove",
+                "--force",
+                fixture.holder.to_str().expect("holder path"),
+            ],
+        );
+        let release = || berth(trunk, &["release", &id, "--json"], THIRD_RUN);
+
+        let missing = format!("{origin_path}/missing");
+        GIT.run(trunk, ["remote", "set-url", "origin", &missing]);
+        let unread = release();
+        let unread = assert_release_answer(&unread, 8, "open");
+        assert!(unread["message"].to_string().contains(UNREAD_MAIN));
+
+        GIT.run(trunk, ["remote", "set-url", "origin", origin_path]);
+        GIT.run(origin.path(), ["update-ref", "refs/heads/main", &before]);
+        let lost = release();
+        assert_eq!(lost.status.code(), Some(5), "{}", json(&lost));
+        assert_eq!(snapshot(&board(trunk), &id)["lifecycle"]["stage"], "active");
+    }
+
+    #[test]
+    fn stale_work_that_the_remote_lost_stays_active() {
+        let fixture = Repository::with_trunk_requester();
+        let origin = push_to_new_origin(fixture.trunk());
+        let before = GIT.stdout(fixture.trunk(), ["rev-parse", "HEAD"]);
+        // Two claims in one worktree have no merged run ending of their own.
+        let ids = ["first.rs", "second.rs"].map(|path| {
+            let id = claim(&fixture.holder, &format!("file:{path}"), FIRST_RUN);
+            commit(&fixture.holder, path, "shared worktree\n");
+            id
+        });
+        GIT.run(
+            fixture.trunk(),
+            ["merge", "--quiet", "--no-ff", "-m", "merge", "holder"],
+        );
+        GIT.run(fixture.trunk(), ["push", "--quiet", "origin", "main"]);
+        GIT.run(origin.path(), ["update-ref", "refs/heads/main", &before]);
+        age_claims(fixture.trunk());
+
+        let observed = board(fixture.trunk());
+        for id in &ids {
+            assert_eq!(
+                snapshot(&observed, id)["lifecycle"]["stage"],
+                "active",
+                "{observed}"
+            );
+        }
+    }
+
+    /// A claim after the commit has a phase start at the work, so the head shows no new commit.
+    #[test]
+    fn work_from_before_the_claim_waits_for_the_remote() {
+        // An orphan retires only when its head was the target commit, so its merge is a
+        // fast-forward.
+        for (ending, merge_kind) in [("stale", "--no-ff"), ("orphan", "--ff-only")] {
+            let fixture = Repository::with_trunk_requester();
+            let trunk = fixture.trunk();
+            let origin = push_to_new_origin(trunk);
+            let before = GIT.stdout(trunk, ["rev-parse", "HEAD"]);
+            commit(&fixture.holder, "early.rs", "work before the claim\n");
+            let id = claim(&fixture.holder, "file:early.rs", FIRST_RUN);
+            GIT.run(
+                trunk,
+                ["merge", "--quiet", merge_kind, "-m", "merge", "holder"],
+            );
+            GIT.run(trunk, ["push", "--quiet", "origin", "main"]);
+            let merge = GIT.stdout(trunk, ["rev-parse", "HEAD"]);
+            succeed(&berth(&fixture.holder, &["drift", "--json"], FIRST_RUN));
+            GIT.run(origin.path(), ["update-ref", "refs/heads/main", &before]);
+            if ending == "stale" {
+                age_claims(trunk);
+            } else {
+                orphan_holder(&fixture);
+            }
+
+            let lost = board(trunk);
+            assert_eq!(
+                snapshot(&lost, &id)["lifecycle"]["stage"],
+                "active",
+                "{ending}: {lost}"
+            );
+
+            GIT.run(
+                trunk,
+                ["push", "--quiet", "origin", &format!("{merge}:main")],
+            );
+            if ending == "orphan" {
+                // The lost remote made the file protected again, so the end needs a command.
+                succeed(&berth(trunk, &["release", &id, "--json"], THIRD_RUN));
+            }
+            let landed = board(trunk);
+            assert_eq!(
+                snapshot(&landed, &id)["lifecycle"]["stage"],
+                "released",
+                "{ending}: {landed}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_orphan_with_work_from_before_the_claim_retires_after_a_read() {
+        let fixture = Repository::with_trunk_requester();
+        let trunk = fixture.trunk();
+        let _origin = push_to_new_origin(trunk);
+        commit(&fixture.holder, "early.rs", "work before the claim\n");
+        let id = claim(&fixture.holder, "file:early.rs", FIRST_RUN);
+        GIT.run(trunk, ["merge", "--quiet", "--ff-only", "holder"]);
+        GIT.run(trunk, ["push", "--quiet", "origin", "main"]);
+        succeed(&berth(&fixture.holder, &["drift", "--json"], FIRST_RUN));
+        orphan_holder(&fixture);
+
+        let observed = board(trunk);
+        assert_eq!(
+            snapshot(&observed, &id)["lifecycle"]["stage"],
+            "released",
+            "{observed}"
+        );
+    }
+
+    /// Ask for a file through each command and hook that can grant an edit.
+    #[track_caller]
+    fn assert_every_edit_refused(root: &Path, path: &str, holder: &str, reason: &str) {
+        let scope = format!("file:{path}");
+        for arguments in [
+            vec!["check", scope.as_str(), "--json"],
+            vec!["claim", scope.as_str(), "--run", SECOND_RUN, "--json"],
+        ] {
+            let refused = berth(root, &arguments, SECOND_RUN);
+            assert_eq!(refused.status.code(), Some(1), "{}", json(&refused));
+            let refused = json(&refused);
+            assert_eq!(refused["blocked_by"], serde_json::json!([holder]));
+            assert_message_line(&refused, reason);
+        }
+        let edit = hook(
+            root,
+            "pre-tool-use",
+            &serde_json::json!({
+                "cwd": root,
+                "session_id": "second-session",
+                "tool_name": "Edit",
+                "tool_input": { "file_path": root.join(path) },
+            }),
+        );
+        assert_eq!(edit.status.code(), Some(2), "{edit:?}");
+        assert!(
+            String::from_utf8_lossy(&edit.stderr).contains(reason),
+            "{edit:?}"
+        );
+    }
+
+    fn hook(root: &Path, event: &str, payload: &Value) -> Output {
+        let mut child = berth_command(BERTH)
+            .args(["hook", event])
+            .current_dir(root)
+            .env_remove("CARGO_BERTH_RUN")
+            .env_remove("CARGO_BERTH_SESSION_ID")
+            .env_remove("CARGO_BERTH_BYPASS")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("hook should start");
+        serde_json::to_writer(child.stdin.take().expect("hook stdin"), payload)
+            .expect("hook payload should write");
+        child.wait_with_output().expect("hook should finish")
+    }
+
+    /// Work that the local `main` contains and `origin/main` does not.
+    fn unpushed_merge() -> (Repository, TempDir, String) {
+        let fixture = Repository::new();
+        let origin = push_to_new_origin(fixture.trunk());
+        let id = claim(&fixture.holder, "file:merged.rs", FIRST_RUN);
+        commit(&fixture.holder, "merged.rs", "merged work\n");
+        GIT.run(
+            fixture.trunk(),
+            ["merge", "--quiet", "--no-ff", "-m", "merge", "holder"],
+        );
+        (fixture, origin, id)
+    }
+
+    #[test]
+    fn an_unpushed_merge_keeps_its_file_until_the_push() {
+        let (fixture, _origin, id) = unpushed_merge();
+
+        assert_every_edit_refused(
+            &fixture.outsider,
+            "merged.rs",
+            &id,
+            &format!(
+                "Reservation {id}: the local branch main contains this work, but origin/main is not confirmed to contain it. Push main. If origin already has the merge, run `git fetch origin`. Then try again."
+            ),
+        );
+
+        GIT.run(fixture.trunk(), ["push", "--quiet", "origin", "main"]);
+        assert_allowed(&fixture.outsider, "file:merged.rs", SECOND_RUN);
+    }
+
+    /// The holder can leave its claim branch before anyone pushes the merge of that branch.
+    #[test]
+    fn work_on_a_claim_branch_that_the_holder_left_waits_for_the_push() {
+        for ending in ["merged", "stale"] {
+            let (fixture, _origin, id) = unpushed_merge();
+            let trunk = fixture.trunk();
+            if ending == "merged" {
+                // The new branch of the holder starts at a commit after its claim.
+                commit(&fixture.outsider, "other.rs", "other work\n");
+                GIT.run(
+                    &fixture.outsider,
+                    ["push", "--quiet", "origin", "HEAD:main"],
+                );
+                GIT.run(trunk, ["merge", "--quiet", "--no-edit", "origin/main"]);
+            }
+            board(trunk);
+            GIT.run(
+                &fixture.holder,
+                ["switch", "--quiet", "--create", "next", "origin/main"],
+            );
+            if ending == "stale" {
+                age_claims(trunk);
+            }
+
+            let waiting = board(trunk);
+            assert_eq!(
+                snapshot(&waiting, &id)["lifecycle"]["stage"],
+                "active",
+                "{ending}: {waiting}"
+            );
+            assert_every_edit_refused(
+                &fixture.outsider,
+                "merged.rs",
+                &id,
+                &format!("Reservation {id}: the local branch main contains this work"),
+            );
+
+            GIT.run(trunk, ["push", "--quiet", "origin", "main"]);
+            let landed = board(trunk);
+            assert_eq!(
+                snapshot(&landed, &id)["lifecycle"]["stage"],
+                "released",
+                "{ending}: {landed}"
+            );
+        }
+    }
+
+    /// The commit of the holder is on the remote, but the released work is on its claim branch.
+    #[test]
+    fn a_release_after_the_holder_left_its_claim_branch_waits_for_the_push() {
+        let (fixture, _origin, id) = unpushed_merge();
+        let trunk = fixture.trunk();
+        GIT.run(
+            &fixture.holder,
+            ["switch", "--quiet", "--create", "next", "origin/main"],
+        );
+
+        for _ in 0..2 {
+            assert_reservation_open(&berth(
+                &fixture.holder,
+                &["release", &id, "--json"],
+                FIRST_RUN,
+            ));
+            let waiting = board(trunk);
+            assert_ne!(
+                snapshot(&waiting, &id)["lifecycle"]["stage"],
+                "released",
+                "{waiting}"
+            );
+            assert_every_edit_refused(
+                &fixture.outsider,
+                "merged.rs",
+                &id,
+                &format!("Reservation {id}: the local branch main contains this work"),
+            );
+        }
+
+        GIT.run(trunk, ["push", "--quiet", "origin", "main"]);
+        let landed = board(trunk);
+        assert_eq!(
+            snapshot(&landed, &id)["lifecycle"]["stage"],
+            "released",
+            "{landed}"
+        );
+    }
+
+    /// New work at the current commit must not hide the work on the claim branch, or the reverse.
+    #[test]
+    fn a_holder_with_work_on_two_branches_protects_both() {
+        let (fixture, _origin, id) = unpushed_merge();
+        GIT.run(
+            &fixture.holder,
+            ["switch", "--quiet", "--create", "next", "origin/main"],
+        );
+        commit(&fixture.holder, "next.rs", "next work\n");
+
+        for path in ["merged.rs", "next.rs"] {
+            let refused = berth(
+                &fixture.outsider,
+                &["check", &format!("file:{path}"), "--json"],
+                SECOND_RUN,
+            );
+            assert_eq!(refused.status.code(), Some(1), "{}", json(&refused));
+            assert_eq!(json(&refused)["blocked_by"], serde_json::json!([id]));
+        }
+    }
+
+    /// The checkpoint names the current commit of the holder. The work on the claim branch must not
+    /// lose its protection when only that commit is on the remote.
+    #[test]
+    fn a_release_with_work_on_two_branches_waits_for_both() {
+        let fixture = Repository::new();
+        let trunk = fixture.trunk();
+        let _origin = push_to_new_origin(trunk);
+        let id = claim(&fixture.holder, "tree:src", FIRST_RUN);
+        commit(&fixture.holder, "src/merged.rs", "merged work\n");
+        GIT.run(
+            &fixture.holder,
+            ["switch", "--quiet", "--create", "next", "origin/main"],
+        );
+        commit(&fixture.holder, "src/next.rs", "next work\n");
+        let release = berth(&fixture.holder, &["release", &id, "--json"], FIRST_RUN);
+        assert_reservation_open(&release);
+        assert_eq!(
+            json(&release)["payload"]["data"]["pending_paths"],
+            serde_json::json!(["src/merged.rs", "src/next.rs"])
+        );
+
+        GIT.run(&fixture.holder, ["push", "--quiet", "origin", "next:main"]);
+        GIT.run(trunk, ["pull", "--quiet", "--ff-only", "origin", "main"]);
+        for _ in 0..2 {
+            let waiting = board(trunk);
+            assert_ne!(
+                snapshot(&waiting, &id)["lifecycle"]["stage"],
+                "released",
+                "{waiting}"
+            );
+            assert_refused(&fixture.outsider, "file:src/merged.rs", SECOND_RUN, &id);
+        }
+
+        GIT.run(
+            trunk,
+            ["merge", "--quiet", "--no-ff", "-m", "merge", "holder"],
+        );
+        GIT.run(trunk, ["push", "--quiet", "origin", "main"]);
+        let landed = board(trunk);
+        assert_eq!(
+            snapshot(&landed, &id)["lifecycle"]["stage"],
+            "released",
+            "{landed}"
+        );
+    }
+
+    /// The extent of a claim branch that the holder left has only the paths of the claim. It must
+    /// not answer for the complete branch after the holder returns.
+    #[test]
+    fn a_holder_that_returns_to_its_claim_branch_protects_all_its_work() {
+        let fixture = Repository::new();
+        let _origin = push_to_new_origin(fixture.trunk());
+        commit(&fixture.holder, "before.rs", "work before the claim\n");
+        let id = claim(&fixture.holder, "file:claimed.rs", FIRST_RUN);
+        commit(&fixture.holder, "claimed.rs", "claimed work\n");
+        board(fixture.trunk());
+        GIT.run(
+            &fixture.holder,
+            ["switch", "--quiet", "--create", "next", "origin/main"],
+        );
+        board(fixture.trunk());
+        GIT.run(&fixture.holder, ["switch", "--quiet", "holder"]);
+
+        for path in ["file:before.rs", "file:claimed.rs"] {
+            assert_refused(&fixture.outsider, path, SECOND_RUN, &id);
+        }
+    }
+
+    /// No pass saw the claimed work. Only the claim branch shows it after the holder leaves.
+    #[test]
+    fn the_first_edit_hook_reads_a_claim_branch_that_the_holder_left() {
+        let fixture = Repository::new();
+        let _origin = push_to_new_origin(fixture.trunk());
+        let id = claim(&fixture.holder, "file:pulled.rs", FIRST_RUN);
+        board(fixture.trunk());
+        GIT.run(&fixture.outsider, ["switch", "--quiet", "--create", "work"]);
+        commit(&fixture.outsider, "pulled.rs", "pulled work\n");
+        let work = GIT.stdout(&fixture.outsider, ["rev-parse", "HEAD"]);
+        GIT.run(&fixture.outsider, ["switch", "--quiet", "outsider"]);
+        GIT.run(&fixture.holder, ["merge", "--quiet", "--ff-only", "work"]);
+        GIT.run(
+            &fixture.holder,
+            ["switch", "--quiet", "--create", "next", "origin/main"],
+        );
+        let journal =
+            fs::read_to_string(fixture.trunk().join(JOURNAL)).expect("journal should read");
+        assert!(
+            !journal.contains(&work),
+            "no Git hook recorded the claimed work before the edit"
+        );
+
+        let edit = hook(
+            &fixture.outsider,
+            "pre-tool-use",
+            &serde_json::json!({
+                "cwd": fixture.outsider,
+                "session_id": "second-session",
+                "tool_name": "Edit",
+                "tool_input": { "file_path": fixture.outsider.join("pulled.rs") },
+            }),
+        );
+        assert_eq!(edit.status.code(), Some(2), "{edit:?}");
+        assert!(
+            String::from_utf8_lossy(&edit.stderr).contains(&id),
+            "{edit:?}"
+        );
+    }
+
+    /// A stacked checkout already contains the claim branch, but not the new branch of the holder.
+    #[test]
+    fn a_checkout_stacked_on_a_left_claim_branch_waits_only_for_the_other_branch() {
+        let fixture = Repository::new();
+        let trunk = fixture.trunk();
+        let _origin = push_to_new_origin(trunk);
+        let id = claim(&fixture.holder, "tree:src", FIRST_RUN);
+        commit(&fixture.holder, "src/left.rs", "left work\n");
+        let stacked = fixture.worktrees.path().join("stacked");
+        GIT.run(
+            trunk,
+            [
+                "worktree",
+                "add",
+                "--quiet",
+                "-b",
+                "stacked",
+                stacked.to_str().expect("worktree path should be UTF-8"),
+                "holder",
+            ],
+        );
+        GIT.run(
+            &fixture.holder,
+            ["switch", "--quiet", "--create", "next", "origin/main"],
+        );
+        commit(&fixture.holder, "src/next.rs", "next work\n");
+        board(trunk);
+
+        assert_allowed(&stacked, "file:src/left.rs", SECOND_RUN);
+        assert_refused(&stacked, "file:src/next.rs", SECOND_RUN, &id);
+        for path in ["file:src/left.rs", "file:src/next.rs"] {
+            assert_refused(&fixture.outsider, path, THIRD_RUN, &id);
+        }
+    }
+
+    #[test]
+    fn a_detached_holder_keeps_the_work_on_its_claim_branch() {
+        let (fixture, _origin, id) = unpushed_merge();
+        GIT.run(
+            &fixture.holder,
+            ["checkout", "--quiet", "--detach", "origin/main"],
+        );
+
+        let waiting = board(fixture.trunk());
+        assert_eq!(
+            snapshot(&waiting, &id)["lifecycle"]["stage"],
+            "active",
+            "{waiting}"
+        );
+        assert_refused(&fixture.outsider, "file:merged.rs", SECOND_RUN, &id);
+    }
+
+    /// Leave the claim branch with one commit there and one commit of `next_path` on a new branch.
+    /// Return the reservation and the two commits.
+    fn work_on_two_branches(
+        fixture: &Repository,
+        scope: &str,
+        left_path: &str,
+        next_path: &str,
+    ) -> (String, String, String) {
+        let id = claim(&fixture.holder, scope, FIRST_RUN);
+        commit(&fixture.holder, left_path, "work on the claim branch\n");
+        let left = GIT.stdout(&fixture.holder, ["rev-parse", "HEAD"]);
+        GIT.run(
+            &fixture.holder,
+            ["switch", "--quiet", "--create", "next", "origin/main"],
+        );
+        commit(&fixture.holder, next_path, "work on the new branch\n");
+        let next = GIT.stdout(&fixture.holder, ["rev-parse", "HEAD"]);
+        (id, left, next)
+    }
+
+    fn remove_holder(fixture: &Repository) {
+        let holder = fixture.holder.to_str().expect("holder path");
+        GIT.run(fixture.trunk(), ["worktree", "remove", "--force", holder]);
+    }
+
+    fn merge_and_push(trunk: &Path, work: &str) -> String {
+        GIT.run(
+            trunk,
+            [
+                "merge", "--quiet", "--no-ff", "-X", "ours", "-m", "merge", work,
+            ],
+        );
+        GIT.run(trunk, ["push", "--quiet", "origin", "main"]);
+        GIT.stdout(trunk, ["rev-parse", "HEAD"])
+    }
+
+    fn integrate_as(trunk: &Path, id: &str, merge: &str) -> Output {
+        berth(
+            trunk,
+            &["resolve", id, "--integrated-as", merge, "--json"],
+            THIRD_RUN,
+        )
+    }
+
+    #[track_caller]
+    fn assert_absent_work_stays_open(trunk: &Path, id: &str, merge: &str) {
+        let release = berth(trunk, &["release", id, "--json"], THIRD_RUN);
+        assert_eq!(release.status.code(), Some(5), "{}", json(&release));
+        let resolve = integrate_as(trunk, id, merge);
+        assert!(!resolve.status.success(), "{}", json(&resolve));
+        let observed = board(trunk);
+        assert_eq!(
+            snapshot(&observed, id)["lifecycle"]["stage"],
+            "active",
+            "{observed}"
+        );
+    }
+
+    /// One path stands for two commits here, so the paths cannot show which commit is on the
+    /// target. The record names the commit of the holder, which each program version expects.
+    #[test]
+    fn an_absent_holder_with_one_file_on_two_branches_needs_both_commits() {
+        let fixture = Repository::with_trunk_requester();
+        let trunk = fixture.trunk();
+        let _origin = push_to_new_origin(trunk);
+        let (id, _, next) =
+            work_on_two_branches(&fixture, "file:shared.rs", "shared.rs", "shared.rs");
+        board(trunk);
+        remove_holder(&fixture);
+
+        let merge = merge_and_push(trunk, "holder");
+        assert_absent_work_stays_open(trunk, &id, &merge);
+
+        let merge = merge_and_push(trunk, "next");
+        let resolved = integrate_as(trunk, &id, &merge);
+        assert!(resolved.status.success(), "{}", json(&resolved));
+        let record = events(trunk)
+            .into_iter()
+            .find(|event| event["op"] == "integrate_absent_holder")
+            .expect("the integration record");
+        assert_eq!(record["evidence"]["work_head"], next);
+    }
+
+    /// The recorded tip takes the place of the claim branch after a delete.
+    #[test]
+    fn an_absent_holder_needs_the_work_of_its_deleted_claim_branch() {
+        let fixture = Repository::with_trunk_requester();
+        let trunk = fixture.trunk();
+        let _origin = push_to_new_origin(trunk);
+        let (id, left, _) =
+            work_on_two_branches(&fixture, "tree:src", "src/left.rs", "src/next.rs");
+        board(trunk);
+        remove_holder(&fixture);
+        GIT.run(trunk, ["branch", "-D", "holder"]);
+
+        let merge = merge_and_push(trunk, "next");
+        assert_absent_work_stays_open(trunk, &id, &merge);
+
+        merge_and_push(trunk, &left);
+        let released = berth(trunk, &["release", &id, "--json"], THIRD_RUN);
+        assert!(released.status.success(), "{}", json(&released));
+        assert_eq!(json(&released)["status"], "integrated");
+    }
+
+    /// The checkpoint names only one of the two commits.
+    #[test]
+    fn a_checkpoint_of_one_file_on_two_branches_waits_for_both_commits() {
+        for merged_first in ["holder", "next"] {
+            let fixture = Repository::with_trunk_requester();
+            let trunk = fixture.trunk();
+            let _origin = push_to_new_origin(trunk);
+            let (id, ..) =
+                work_on_two_branches(&fixture, "file:shared.rs", "shared.rs", "shared.rs");
+            assert_reservation_open(&berth(
+                &fixture.holder,
+                &["release", &id, "--json"],
+                FIRST_RUN,
+            ));
+            remove_holder(&fixture);
+
+            merge_and_push(trunk, merged_first);
+            berth(trunk, &["release", &id, "--json"], THIRD_RUN);
+            let observed = board(trunk);
+            assert_eq!(
+                snapshot(&observed, &id)["lifecycle"]["stage"],
+                "outstanding",
+                "{merged_first}: {observed}"
+            );
+        }
+    }
+
+    /// The operations page names these limits. No cheap read finds the work of such a holder.
+    #[test]
+    fn work_that_the_claim_branch_does_not_name_is_not_found() {
+        for limit in ["moved", "deleted", "renamed", "second branch", "detached"] {
+            let fixture = Repository::new();
+            let holder = &fixture.holder;
+            let _origin = push_to_new_origin(fixture.trunk());
+            if limit == "detached" {
+                GIT.run(holder, ["checkout", "--quiet", "--detach"]);
+            }
+            claim(holder, "file:lost.rs", FIRST_RUN);
+            if limit == "second branch" {
+                GIT.run(holder, ["switch", "--quiet", "--create", "second"]);
+            }
+            commit(holder, "lost.rs", "lost work\n");
+            GIT.run(
+                holder,
+                ["switch", "--quiet", "--create", "next", "origin/main"],
+            );
+            match limit {
+                "moved" => GIT.run(holder, ["branch", "--force", "holder", "origin/main"]),
+                "deleted" => GIT.run(holder, ["branch", "-D", "holder"]),
+                "renamed" => GIT.run(holder, ["branch", "-m", "holder", "other"]),
+                _ => {},
+            }
+
+            assert_allowed(&fixture.outsider, "file:lost.rs", SECOND_RUN);
+        }
+    }
+
+    /// Git finds a conflict between the claim branch and a later change of the squashed lines.
+    #[test]
+    fn a_removed_claim_branch_ends_a_squashed_claim() {
+        let fixture = Repository::new();
+        let trunk = fixture.trunk();
+        let _origin = push_to_new_origin(trunk);
+        let id = claim(&fixture.holder, "file:merged.rs", FIRST_RUN);
+        commit(&fixture.holder, "merged.rs", "merged work\n");
+        GIT.run(trunk, ["merge", "--quiet", "--squash", "holder"]);
+        GIT.run(trunk, ["commit", "--quiet", "-m", "squash"]);
+        commit(trunk, "merged.rs", "later work\n");
+        GIT.run(trunk, ["push", "--quiet", "origin", "main"]);
+        GIT.run(
+            &fixture.holder,
+            ["switch", "--quiet", "--create", "next", "origin/main"],
+        );
+        let waiting = board(trunk);
+        assert_eq!(
+            snapshot(&waiting, &id)["lifecycle"]["stage"],
+            "active",
+            "{waiting}"
+        );
+
+        GIT.run(trunk, ["branch", "-D", "holder"]);
+        let landed = board(trunk);
+        assert_eq!(
+            snapshot(&landed, &id)["lifecycle"]["stage"],
+            "released",
+            "{landed}"
+        );
+    }
+
+    /// A plan hold ends when its holder has a committed change of the plan. The change of another
+    /// person must not count for the work that the holder left on its claim branch.
+    #[test]
+    fn a_plan_hold_waits_for_the_work_on_a_claim_branch_that_the_holder_left() {
+        let fixture = Repository::new();
+        let trunk = fixture.trunk();
+        commit(trunk, "plan.md", "# Plan\n");
+        GIT.run(&fixture.holder, ["merge", "--quiet", "--ff-only", "main"]);
+        let phase = claim(&fixture.holder, "file:finished.rs", FIRST_RUN);
+        commit(&fixture.holder, "finished.rs", "finished work\n");
+        assert_reservation_open(&berth(
+            &fixture.holder,
+            &["release", &phase, "--json"],
+            FIRST_RUN,
+        ));
+        let edit = hook(
+            &fixture.holder,
+            "pre-tool-use",
+            &serde_json::json!({
+                "cwd": fixture.holder,
+                "session_id": "first-session",
+                "tool_name": "Edit",
+                "tool_input": { "file_path": fixture.holder.join("plan.md") },
+            }),
+        );
+        succeed(&edit);
+        let id = events(trunk)
+            .iter()
+            .find(|event| event["source"]["kind"] == "plan_shrink")
+            .and_then(|event| event["reservation_id"].as_str())
+            .expect("the edit should create a plan hold")
+            .to_owned();
+        commit(&fixture.holder, "plan.md", "# Plan as built\n");
+        commit(trunk, "plan.md", "# Plan of another person\n");
+        GIT.run(
+            &fixture.holder,
+            ["switch", "--quiet", "--create", "next", "main"],
+        );
+
+        let waiting = board(trunk);
+        assert_eq!(
+            snapshot(&waiting, &id)["lifecycle"]["stage"],
+            "active",
+            "{waiting}"
+        );
+
+        GIT.run(
+            trunk,
+            [
+                "merge",
+                "--quiet",
+                "--no-edit",
+                "--strategy-option=theirs",
+                "holder",
+            ],
+        );
+        let landed = board(trunk);
+        assert_eq!(
+            snapshot(&landed, &id)["lifecycle"]["stage"],
+            "released",
+            "{landed}"
+        );
+    }
+
+    /// Without its claim branch, only the recorded head can show what an orphan did.
+    #[test]
+    fn an_orphan_without_its_branch_waits_for_a_remote_with_its_recorded_head() {
+        let fixture = Repository::new();
+        let trunk = fixture.trunk();
+        let origin = push_to_new_origin(trunk);
+        let before = GIT.stdout(trunk, ["rev-parse", "HEAD"]);
+        let id = claim(&fixture.holder, "file:recorded.rs", FIRST_RUN);
+        commit(&fixture.holder, "recorded.rs", "recorded work\n");
+        GIT.run(trunk, ["merge", "--quiet", "--ff-only", "holder"]);
+        GIT.run(trunk, ["push", "--quiet", "origin", "main"]);
+        succeed(&berth(&fixture.holder, &["drift", "--json"], FIRST_RUN));
+        orphan_holder(&fixture);
+        GIT.run(trunk, ["branch", "-D", "holder"]);
+        GIT.run(origin.path(), ["update-ref", "refs/heads/main", &before]);
+
+        let lost = board(trunk);
+        assert_eq!(
+            snapshot(&lost, &id)["lifecycle"]["stage"],
+            "active",
+            "{lost}"
+        );
+
+        GIT.run(trunk, ["push", "--quiet", "origin", "main"]);
+        // The lost remote made the file protected again, so the end needs a command.
+        succeed(&berth(trunk, &["release", &id, "--json"], THIRD_RUN));
+        let landed = board(trunk);
+        assert_eq!(
+            snapshot(&landed, &id)["lifecycle"]["stage"],
+            "released",
+            "{landed}"
+        );
+    }
+
+    #[test]
+    fn a_remote_without_a_fetch_refspec_waits_for_an_explicit_fetch() {
+        let (fixture, _origin, id) = unpushed_merge();
+        let trunk = fixture.trunk();
+        GIT.run(trunk, ["config", "--unset-all", "remote.origin.fetch"]);
+        let fetch = "git fetch origin +main:refs/remotes/origin/main";
+
+        assert_every_edit_refused(
+            &fixture.outsider,
+            "merged.rs",
+            &id,
+            &format!(
+                "Reservation {id}: the local branch main contains this work, but origin/main is not confirmed to contain it. Push main. If origin already has the merge, run `{fetch}`. Then try again."
+            ),
+        );
+
+        GIT.run(trunk, ["push", "--quiet", "origin", "main"]);
+        GIT.run(trunk, fetch.split(' ').skip(1));
+        let landed = board(trunk);
+        assert_eq!(
+            snapshot(&landed, &id)["lifecycle"]["stage"],
+            "released",
+            "{landed}"
+        );
+    }
+
+    #[test]
+    fn a_missing_copy_of_the_remote_branch_keeps_the_file() {
+        let (fixture, _origin, id) = unpushed_merge();
+        GIT.run(
+            fixture.trunk(),
+            ["update-ref", "-d", "refs/remotes/origin/main"],
+        );
+
+        assert_every_edit_refused(
+            &fixture.outsider,
+            "merged.rs",
+            &id,
+            &format!(
+                "Reservation {id}: a merge into main is not confirmed, because this repository has no copy of origin/main. Run `git fetch origin`, then try again."
+            ),
+        );
+    }
+
+    #[test]
+    fn a_merge_on_the_remote_frees_the_file_after_a_fetch() {
+        let fixture = Repository::new();
+        let origin = push_to_new_origin(fixture.trunk());
+        let id = claim(&fixture.holder, "file:merged.rs", FIRST_RUN);
+        commit(&fixture.holder, "merged.rs", "merged work\n");
+        GIT.run(
+            &fixture.holder,
+            ["push", "--quiet", "origin", "holder:main"],
+        );
+        GIT.run(
+            fixture.trunk(),
+            ["update-ref", "refs/remotes/origin/main", "main"],
+        );
+        assert_refused(&fixture.outsider, "file:merged.rs", SECOND_RUN, &id);
+
+        GIT.run(fixture.trunk(), ["fetch", "--quiet", "origin"]);
+        assert_allowed(&fixture.outsider, "file:merged.rs", SECOND_RUN);
+        drop(origin);
+    }
+
+    #[test]
+    fn a_deleted_remote_branch_names_the_commands_that_end_the_wait() {
+        let merged = PushedMerge::new();
+        GIT.run(
+            merged.origin.path(),
+            ["update-ref", "-d", "refs/heads/main"],
+        );
+        let id = &merged.id;
+        let step = format!(
+            "If the work goes to a different branch, run `cargo-berth retarget {id} --target <branch>`. If the work landed, run `cargo-berth resolve {id} --integrated-as <commit>`."
+        );
+
+        assert_message_line(
+            &board(merged.fixture.trunk()),
+            &format!(
+                "No branch main exists on origin. Merged reservations on it stay open for now. {step}"
+            ),
+        );
+        let open = assert_release_answer(
+            &berth(
+                &merged.fixture.holder,
+                &["release", id, "--json"],
+                FIRST_RUN,
+            ),
+            8,
+            "open",
+        );
+        assert_eq!(
+            open["payload"]["data"]["reason"],
+            serde_json::json!({"kind": "branch_missing"})
+        );
+        assert_message_line(
+            &open,
+            &format!("No branch main exists on origin. Reservation {id} stays open. {step}"),
+        );
+    }
+
+    #[test]
+    fn a_command_without_remote_reads_uses_the_local_copy() {
+        let merged = PushedMerge::new();
+        let trunk = merged.fixture.trunk();
+        let merge = merged.tracked_commit();
+        merged.move_remote(&merged.before);
+        let command = |root: &Path, arguments: &[&str], run: &str| {
+            berth_command(BERTH)
+                .args(arguments)
+                .current_dir(root)
+                .env("CARGO_BERTH_RUN", run)
+                .env("CARGO_BERTH_NO_REMOTE_READ", "1")
+                .env_remove("CARGO_BERTH_SESSION_ID")
+                .output()
+                .expect("cargo-berth should run")
+        };
+        let unconfirmed = "The merge into the branch main is not confirmed, because CARGO_BERTH_NO_REMOTE_READ=1 permits no remote read.";
+        let notice = format!(
+            "{unconfirmed} Merged reservations on it stay open for now. To confirm the merge, run `cargo-berth board` without that variable."
+        );
+
+        let observed = command(trunk, &["board", "--json"], THIRD_RUN);
+        succeed(&observed);
+        assert_message_line(&json(&observed), &notice);
+        let claimed = command(
+            trunk,
+            &["claim", "file:other.rs", "--run", THIRD_RUN, "--json"],
+            THIRD_RUN,
+        );
+        succeed(&claimed);
+        assert_message_line(&json(&claimed), &notice);
+        let open = assert_release_answer(
+            &command(
+                &merged.fixture.holder,
+                &["release", &merged.id, "--json"],
+                FIRST_RUN,
+            ),
+            8,
+            "open",
+        );
+        assert_eq!(
+            open["payload"]["data"]["reason"],
+            serde_json::json!({"kind": "reads_disabled"})
+        );
+        assert_message_line(
+            &open,
+            &format!(
+                "{unconfirmed} Reservation {id} stays open. To confirm the merge, run `cargo-berth release {id}` without that variable.",
+                id = merged.id
+            ),
+        );
+
+        assert_eq!(merged.tracked_commit(), merge, "a command read the remote");
+        assert!(!merged.is_released());
+    }
+
+    #[test]
+    fn no_hook_reads_the_remote() {
+        let merged = PushedMerge::new();
+        let trunk = merged.fixture.trunk();
+        let merge = merged.tracked_commit();
+        merged.move_remote(&merged.before);
+
+        for (event, payload) in [
+            (
+                "session-start",
+                serde_json::json!({"cwd": trunk, "source": "startup", "session_id": "reader"}),
+            ),
+            (
+                "pre-tool-use",
+                serde_json::json!({
+                    "cwd": trunk,
+                    "session_id": "reader",
+                    "tool_name": "Edit",
+                    "tool_input": { "file_path": trunk.join("edited.rs") },
+                }),
+            ),
+            (
+                "post-tool-use",
+                serde_json::json!({
+                    "cwd": trunk,
+                    "session_id": "reader",
+                    "tool_name": "Bash",
+                    "tool_input": { "command": "true" },
+                }),
+            ),
+        ] {
+            let answer = hook(trunk, event, &payload);
+            assert!(answer.status.success(), "{event}: {answer:?}");
+            assert_eq!(merged.tracked_commit(), merge, "{event} read the remote");
+        }
+        assert!(!merged.is_released());
+    }
+
+    #[test]
+    fn a_target_without_upstream_names_the_local_comparison() {
+        let fixture = Repository::with_trunk_requester();
+        let id = claim(&fixture.holder, "file:local.rs", FIRST_RUN);
+        commit(&fixture.holder, "local.rs", "local work\n");
+        let checkpoint = berth(&fixture.holder, &["release", &id, "--json"], FIRST_RUN);
+        assert_reservation_open(&checkpoint);
+        assert!(
+            !json(&checkpoint)["message"]
+                .to_string()
+                .contains("no upstream")
+        );
+        GIT.run(
+            fixture.trunk(),
+            [
+                "-c",
+                "core.hooksPath=/dev/null",
+                "merge",
+                "--quiet",
+                "--no-ff",
+                "-m",
+                "local merge",
+                "holder",
+            ],
+        );
+
+        let observed = board(fixture.trunk());
+        assert_eq!(snapshot(&observed, &id)["lifecycle"]["stage"], "released");
+        assert_message_line(
+            &observed,
+            "Branch main has no upstream. cargo-berth compared with the local branch only.",
+        );
+    }
+
+    #[test]
+    fn only_a_typed_command_with_a_merged_reservation_reads_the_remote() {
+        let merged = PushedMerge::new();
+        let trunk = merged.fixture.trunk();
+        let merge = merged.tracked_commit();
+        merged.move_remote(&merged.before);
+
+        succeed(&berth(
+            trunk,
+            &["check", "file:other.rs", "--json"],
+            THIRD_RUN,
+        ));
+        let drift = berth(trunk, &["drift", "--json"], THIRD_RUN);
+        assert_ne!(drift.status.code(), Some(4), "{}", json(&drift));
+        commit(trunk, "gate.rs", "a commit through the hooks\n");
+        assert_eq!(
+            merged.tracked_commit(),
+            merge,
+            "a hook or a check read the remote"
+        );
+        assert!(!merged.is_released());
+
+        merged.move_remote(&merge);
+        merged.assert_stage(&board(trunk), "released");
+        merged.move_remote(&merged.before);
+        board(trunk);
+        assert_eq!(
+            merged.tracked_commit(),
+            merge,
+            "no merged reservation needed the read"
         );
     }
 

@@ -94,7 +94,6 @@ use crate::output::TargetView;
 use crate::reconcile;
 use crate::reconcile::DisjointEditProof;
 use crate::reconcile::ReconciliationReport;
-use crate::reconcile::RecoveredBypassReporting;
 use crate::reservation::ActingHeadContainment;
 use crate::reservation::KeptWork;
 use crate::reservation::KeptWorkReason;
@@ -173,7 +172,7 @@ pub(crate) fn execute(
         },
     };
     let reconciliation_report =
-        match reconcile::reconcile(&invocation_directory, RecoveredBypassReporting::Defer) {
+        match reconcile::reconcile_with_upstream_reads(&invocation_directory) {
             Ok(Enrollment::Enrolled(reconciliation_report)) => reconciliation_report,
             Ok(Enrollment::Unconfigured {
                 expected_configuration_path,
@@ -199,14 +198,19 @@ pub(crate) fn execute(
     let answer_recovery = answer_recovery.clone();
     let reservation_selection = *reservation_selection;
     let mut capacity_recovery = ClaimCapacityRecovery::default();
-    let output = reconciliation_report.into_output(claim_acquisition_output(
+    let target_upstreams = reconciliation_report.target_upstreams.clone();
+    let answer = claim_acquisition_output(
         acquire(claim_request, recovery_command_line, &mut capacity_recovery),
         reservation_selection,
         &answer_recovery,
         recovery_command_line,
         &invocation_directory,
-    ));
-    capacity_recovery.into_output(output)
+    )
+    .with_unconfirmed_merges(&reconciliation_report);
+    let output = reconciliation_report.into_output(answer);
+    capacity_recovery
+        .into_output(output)
+        .with_target_upstreams(&target_upstreams)
 }
 
 /// Render one acquisition result while preserving its blocked envelope contract.

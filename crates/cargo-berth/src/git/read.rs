@@ -22,6 +22,7 @@ use std::sync::Arc;
 use gix::ObjectId;
 use gix::Repository;
 use gix::Tree;
+use gix::bstr::BStr;
 use gix::bstr::BString;
 use gix::config::File;
 use gix::config::Source;
@@ -50,6 +51,7 @@ use super::constants::GIT_BRANCH_MERGE_KEY;
 use super::constants::GIT_BRANCH_REMOTE_KEY;
 use super::constants::GIT_CAT_FILE_COMMAND;
 use super::constants::GIT_COMMIT_PEEL_SUFFIX;
+use super::constants::GIT_CONFIG_COMMAND;
 use super::constants::GIT_CONFIG_COUNT_ENVIRONMENT;
 use super::constants::GIT_CONFIG_FALSE_VALUE;
 use super::constants::GIT_CONFIG_KEY_PREFIX;
@@ -70,6 +72,8 @@ use super::constants::GIT_MAINTENANCE_AUTO_KEY;
 use super::constants::GIT_OBJECT_FORMAT_KEY;
 use super::constants::GIT_REF_STORAGE_KEY;
 use super::constants::GIT_REFTABLE_STORAGE_VALUE;
+use super::constants::GIT_REMOTE_ADDRESS_KEY;
+use super::constants::GIT_REMOTE_CONFIGURATION_SECTION;
 use super::constants::GIT_REPOSITORY_ENVIRONMENT;
 use super::constants::GIT_REV_PARSE_COMMAND;
 use super::constants::GIT_SHA256_OBJECT_FORMAT_VALUE;
@@ -1188,12 +1192,40 @@ pub(super) fn upstreams(
                     &name.as_bstr().to_string(),
                 )?,
                 Some(Err(error)) => return Err(failure(root, "read tracking reference", error)),
-                None => BranchUpstream::Unconfigured,
+                None => unmapped_upstream(config.plumbing(), root, short)?,
             }
         };
         upstreams.insert(branch.name().as_bstr().to_string(), upstream);
     }
     Ok(RepositoryRead::InProcess(upstreams))
+}
+
+/// Read the upstream of a branch that no fetch refspec of its remote copies.
+fn unmapped_upstream(
+    config: &File,
+    root: &Path,
+    branch: &BStr,
+) -> Result<BranchUpstream, GitError> {
+    let value = |key| config.string_by(GIT_BRANCH_CONFIGURATION_SECTION, Some(branch), key);
+    let (Some(remote), Some(merge)) = (value(GIT_BRANCH_REMOTE_KEY), value(GIT_BRANCH_MERGE_KEY))
+    else {
+        return Ok(BranchUpstream::Unconfigured);
+    };
+    if config
+        .string_by(
+            GIT_REMOTE_CONFIGURATION_SECTION,
+            Some(remote.as_ref()),
+            GIT_REMOTE_ADDRESS_KEY,
+        )
+        .is_none()
+    {
+        return Ok(BranchUpstream::Unconfigured);
+    }
+    BranchUpstream::unmapped(
+        GitOutputSource::InProcess(GIT_CONFIG_COMMAND, root),
+        &remote.to_string(),
+        &merge.to_string(),
+    )
 }
 
 /// Match direct local branch tips; symbolic refs and tag objects keep Git's peeling rules.
@@ -2355,6 +2387,47 @@ mod tests {
             crate::git::local_target_upstream(&objects, "local")?,
             crate::git::LocalTargetUpstream::Available(commit) if commit == fixture.phase_start_head
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_remote_branch_without_a_fetch_refspec_is_an_upstream() -> FixtureResult {
+        for refspec in [None, Some("+refs/heads/other:refs/remotes/origin/other")] {
+            let fixture = PatchEquivalenceFixture::new()?;
+            fixture.git(&["branch", "address"])?;
+            fixture.git(&["config", "remote.origin.url", "."])?;
+            if let Some(refspec) = refspec {
+                fixture.git(&["config", "remote.origin.fetch", refspec])?;
+            }
+            fixture.git(&["config", "branch.main.remote", "origin"])?;
+            fixture.git(&["config", "branch.main.merge", "refs/heads/trunk"])?;
+            fixture.git(&[
+                "config",
+                "branch.address.remote",
+                "https://example.invalid/r",
+            ])?;
+            fixture.git(&["config", "branch.address.merge", "refs/heads/trunk"])?;
+            let upstreams = in_process(super::upstreams(fixture.root())?)?;
+            assert_eq!(
+                upstreams["refs/heads/main"],
+                BranchUpstream::Unmapped("refs/remotes/origin/trunk".parse()?)
+            );
+            // No remote name exists for the copy of a branch at an address.
+            assert_eq!(
+                upstreams["refs/heads/address"],
+                BranchUpstream::Unconfigured
+            );
+
+            fixture.git(&["config", "--add", "branch.main.merge", "refs/heads/trunk"])?;
+            assert!(matches!(
+                super::upstreams(fixture.root())?,
+                RepositoryRead::GitRequired(GitReadRequirement::MultipleUpstreamBranches)
+            ));
+            assert_eq!(
+                OperationObjectReader::new(fixture.root()).upstream_references()?,
+                &upstreams
+            );
+        }
         Ok(())
     }
 

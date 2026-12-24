@@ -91,6 +91,7 @@ use crate::reservation::RetainedReservationSet;
 use crate::reservation::RewrittenIntegrationTrunkCommit;
 use crate::scope::PathCase;
 use crate::session::SessionIdentityMappingPublication;
+use crate::target_upstreams::TargetUpstreams;
 use crate::worktree::WorktreeHead;
 use crate::worktree::WorktreeLiveness;
 use crate::worktree::WorktreeRegistry;
@@ -128,6 +129,7 @@ struct ReleaseTransactionContext<'context> {
     invoking_worktree_id: WorktreeId,
     lifecycle_admission:  ReleaseLifecycleAdmission,
     selection:            &'context ReleaseSelection,
+    target_upstreams:     &'context TargetUpstreams,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -154,6 +156,7 @@ fn release(release_request: &ReleaseRequest) -> OutputEnvelope {
     ) {
         reconcile::reconcile_for_release(&invocation_directory, release_request.reservation_id)
     } else {
+        // An explicit disposition does not claim a merge, so it needs no remote read.
         reconcile::reconcile(&invocation_directory, RecoveredBypassReporting::Defer)
     };
     let reconciliation_report = match reconciliation {
@@ -169,14 +172,33 @@ fn release(release_request: &ReleaseRequest) -> OutputEnvelope {
         Err(error) => return error.into_output(CommandVerb::Release),
     };
     let maintenance = reconciliation_report.retention_maintenance.clone();
-    release_reconciled_request(release_request, reconciliation_report)
-        .with_retention_maintenance(&maintenance)
+    let mut target_upstreams = reconciliation_report.target_upstreams.clone();
+    let output = match (
+        &release_request.selection,
+        target_upstreams.unread_for(release_request.reservation_id),
+    ) {
+        // Only the remote can confirm this merge, so the reservation must stay open.
+        (ReleaseSelection::IntegrationCheckpoint, Some(unread)) => {
+            OutputEnvelope::release_target_unread(release_request.reservation_id, unread.clone())
+                .with_alerts(reconciliation_report.alerts)
+        },
+        _ => release_reconciled_request(
+            &invocation_directory,
+            release_request,
+            reconciliation_report,
+            &mut target_upstreams,
+        )
+        .with_target_upstreams(&target_upstreams),
+    };
+    output.with_retention_maintenance(&maintenance)
 }
 
 /// Complete a release request using the settlements and evidence just revalidated.
 fn release_reconciled_request(
+    invocation_directory: &Path,
     release_request: &ReleaseRequest,
     mut reconciliation_report: ReconciliationReport,
+    target_upstreams: &mut TargetUpstreams,
 ) -> OutputEnvelope {
     for settlement in &reconciliation_report.settlements {
         if settlement.reservation_id == release_request.reservation_id {
@@ -196,7 +218,7 @@ fn release_reconciled_request(
         release_request.selection,
         ReleaseSelection::IntegrationCheckpoint
     ) {
-        let output = explicit_release_output(release_request);
+        let output = explicit_release_output(release_request, target_upstreams);
         if output.exit_code == BerthExit::Clear {
             reconciliation_report
                 .alerts
@@ -236,19 +258,31 @@ fn release_reconciled_request(
     ) {
         return output.with_alerts(reconciliation_report.alerts);
     }
-    let release_result = match execute_release(
-        release_request,
-        ReleaseLifecycleAdmission::ActiveCheckpointOnly,
-    ) {
-        Err(ReleaseError::RequiresReconcileFirst(_)) => execute_release(
-            release_request,
-            ReleaseLifecycleAdmission::AnyRetainedLifecycle,
-        ),
+    let release_result = match execute_checkpoint_release(release_request, target_upstreams) {
+        // Reconciliation did not prove this merge, so nothing read its target before now. No
+        // journal lock is held here.
+        Err(ReleaseError::UnreadTargetUpstream(target)) => {
+            match target_upstreams.read_target(invocation_directory, &target) {
+                Ok(()) => execute_checkpoint_release(release_request, target_upstreams),
+                Err(unread) => {
+                    return OutputEnvelope::release_target_unread(
+                        release_request.reservation_id,
+                        unread,
+                    )
+                    .with_alerts(reconciliation_report.alerts);
+                },
+            }
+        },
         result => result,
     };
     let output_envelope = match release_result {
         Ok(Enrollment::Enrolled(release_output)) => {
             if release_output.records_release() {
+                target_upstreams.record_release(
+                    &reconciliation_report.object_reader,
+                    &reconciliation_report.repository_snapshot,
+                    release_request.reservation_id,
+                );
                 reconciliation_report
                     .alerts
                     .retain(|alert| alert.reservation_id() != release_request.reservation_id);
@@ -278,6 +312,25 @@ fn observed_evidence<'snapshot>(
             Err(ReleaseError::NotObserved(reservation_id))
         },
         Err(_) => Ok(None),
+    }
+}
+
+/// Record a checkpoint, or judge a reservation that already has one.
+fn execute_checkpoint_release(
+    release_request: &ReleaseRequest,
+    target_upstreams: &TargetUpstreams,
+) -> Result<Enrollment<OutputEnvelope>, ReleaseError> {
+    match execute_release(
+        release_request,
+        ReleaseLifecycleAdmission::ActiveCheckpointOnly,
+        target_upstreams,
+    ) {
+        Err(ReleaseError::RequiresReconcileFirst(_)) => execute_release(
+            release_request,
+            ReleaseLifecycleAdmission::AnyRetainedLifecycle,
+            target_upstreams,
+        ),
+        result => result,
     }
 }
 
@@ -521,6 +574,7 @@ fn checkpoint_recovery_command(
 fn execute_release(
     release_request: &ReleaseRequest,
     lifecycle_admission: ReleaseLifecycleAdmission,
+    target_upstreams: &TargetUpstreams,
 ) -> Result<Enrollment<OutputEnvelope>, ReleaseError> {
     let invocation_directory = ledger::current_directory()?;
     let worktree_context = WorktreeContext::discover(&invocation_directory)?;
@@ -567,6 +621,7 @@ fn execute_release(
                         invoking_worktree_id: journal_mutation_actor.worktree_id,
                         lifecycle_admission,
                         selection: &release_request.selection,
+                        target_upstreams,
                     },
                 )
             },
@@ -589,37 +644,49 @@ fn execute_release(
         } => Ok(Enrollment::Enrolled(
             output.into_output(session_mapping_publication),
         )),
-        LedgerCommittedActionOutcome::Rejected(ReleaseRejection::UnknownReservation) => Err(
-            ReleaseError::UnknownReservation(release_request.reservation_id),
-        ),
-        LedgerCommittedActionOutcome::Rejected(ReleaseRejection::AlreadyReleased) => Err(
-            ReleaseError::AlreadyReleased(release_request.reservation_id),
-        ),
-        LedgerCommittedActionOutcome::Rejected(ReleaseRejection::ForeignActiveReservation(
-            message,
-        )) => Err(ReleaseError::ForeignActiveReservation(message)),
-        LedgerCommittedActionOutcome::Rejected(ReleaseRejection::Checkpoint {
+        LedgerCommittedActionOutcome::Rejected(rejection) => Err(release_rejection_error(
+            rejection,
+            release_request.reservation_id,
+            ledger.journal_path(),
+        )),
+    }
+}
+
+/// Name the reservation or the journal that a rejected release concerns.
+fn release_rejection_error(
+    rejection: ReleaseRejection,
+    reservation_id: ReservationId,
+    journal_path: &Path,
+) -> ReleaseError {
+    match rejection {
+        ReleaseRejection::UnknownReservation => ReleaseError::UnknownReservation(reservation_id),
+        ReleaseRejection::AlreadyReleased => ReleaseError::AlreadyReleased(reservation_id),
+        ReleaseRejection::ForeignActiveReservation(message) => {
+            ReleaseError::ForeignActiveReservation(message)
+        },
+        ReleaseRejection::Checkpoint {
             recovery,
             target,
             refusal,
-        }) => Err(ReleaseError::Checkpoint {
+        } => ReleaseError::Checkpoint {
             recovery,
-            reservation_id: release_request.reservation_id,
+            reservation_id,
             target: Box::new(target),
             refusal,
-        }),
-        LedgerCommittedActionOutcome::Rejected(ReleaseRejection::RequiresReconcileFirst) => Err(
-            ReleaseError::RequiresReconcileFirst(release_request.reservation_id),
-        ),
-        LedgerCommittedActionOutcome::Rejected(ReleaseRejection::Replay(error)) => Err(
-            ReleaseError::ReservationReplay(ledger.journal_path().to_owned(), error),
-        ),
-        LedgerCommittedActionOutcome::Rejected(ReleaseRejection::Git(error)) => {
-            Err(ReleaseError::Git(error))
         },
-        LedgerCommittedActionOutcome::Rejected(ReleaseRejection::EdgeReplay(error)) => Err(
-            ReleaseError::EdgeReplay(ledger.journal_path().to_owned(), error),
-        ),
+        ReleaseRejection::UnreadTargetUpstream(target) => {
+            ReleaseError::UnreadTargetUpstream(Box::new(target))
+        },
+        ReleaseRejection::RequiresReconcileFirst => {
+            ReleaseError::RequiresReconcileFirst(reservation_id)
+        },
+        ReleaseRejection::Replay(error) => {
+            ReleaseError::ReservationReplay(journal_path.to_owned(), error)
+        },
+        ReleaseRejection::Git(error) => ReleaseError::Git(error),
+        ReleaseRejection::EdgeReplay(error) => {
+            ReleaseError::EdgeReplay(journal_path.to_owned(), error)
+        },
     }
 }
 
@@ -756,13 +823,20 @@ fn release_operation_for_request(
             {
                 return Err(ReleaseRejection::RequiresReconcileFirst);
             }
-            return operation_for_state(
-                context,
-                judging_branch,
-                reservations,
-                reservation,
-                evidence,
-            );
+            let plan =
+                operation_for_state(context, judging_branch, reservations, reservation, evidence)?;
+            // A release here states that the target contains the work.
+            if matches!(&plan, ReleasePlan::Append(append)
+                if matches!(append.operation, JournalOperation::Release { .. }))
+                && context
+                    .target_upstreams
+                    .awaits_read(&context.repository.object_reader(), judging_branch.target())
+            {
+                return Err(ReleaseRejection::UnreadTargetUpstream(
+                    judging_branch.target().clone(),
+                ));
+            }
+            return Ok(plan);
         },
     };
     if matches!(
@@ -810,8 +884,15 @@ fn kept_work_tip(
     }
 }
 
-fn explicit_release_output(request: &ReleaseRequest) -> OutputEnvelope {
-    match execute_release(request, ReleaseLifecycleAdmission::AnyRetainedLifecycle) {
+fn explicit_release_output(
+    request: &ReleaseRequest,
+    target_upstreams: &TargetUpstreams,
+) -> OutputEnvelope {
+    match execute_release(
+        request,
+        ReleaseLifecycleAdmission::AnyRetainedLifecycle,
+        target_upstreams,
+    ) {
         Ok(Enrollment::Enrolled(output)) => output,
         Ok(Enrollment::Unconfigured {
             expected_configuration_path,
@@ -960,17 +1041,24 @@ fn checkpoint_operation(
         target: release_repository_context.judging_branch.target().clone(),
         refusal,
     };
+    let head = reservation
+        .left_branch_tip(
+            release_repository_context.merge_extent,
+            repository.repository_root(),
+        )
+        .map_err(ReleaseRejection::Git)?
+        .unwrap_or_else(|| checkpoint_commits.protected_tip.clone());
     let tip = reservation::phase_boundary::first_checkpoint_tip(
         repository,
         reservations,
         reservation,
-        &checkpoint_commits.protected_tip,
+        &head,
         &checkpoint_commits.trunk,
         release_repository_context.repository_trunk,
         release_repository_context.coordination_events,
     )
     .map_err(reject_checkpoint)?;
-    if tip != checkpoint_commits.protected_tip
+    if tip != head
         && matches!(
             release_repository_context.judging_branch,
             ReservationJudgingBranch::MissingTargetFallback(_)
@@ -1092,7 +1180,7 @@ fn absent_holder_checkpoint(
     git::require_checkpoint_ancestry(root, head, &trunk_oid).map_err(reject)?;
     if !matches!(
         reservation
-            .claim_branch_at_target(root, &trunk_oid)
+            .absent_holder_branch_at_target(root, &trunk_oid)
             .map_err(ReleaseRejection::Git)?,
         Reachability::Ancestor
     ) {
@@ -2081,6 +2169,8 @@ enum ReleaseRejection {
         target:   IntegrationTarget,
         refusal:  CheckpointRefusal,
     },
+    /// Only a read of the remote can confirm the merge that ends this reservation.
+    UnreadTargetUpstream(IntegrationTarget),
     RequiresReconcileFirst,
     Replay(ReservationReplayError),
     Git(GitError),
@@ -2104,6 +2194,7 @@ enum ReleaseError {
         target:         Box<IntegrationTarget>,
         refusal:        CheckpointRefusal,
     },
+    UnreadTargetUpstream(Box<IntegrationTarget>),
     RequiresReconcileFirst(ReservationId),
     EdgeReplay(PathBuf, EdgeReplayError),
 }
@@ -2142,6 +2233,11 @@ impl Display for ReleaseError {
                 target,
                 refusal,
             } => fmt_checkpoint_refusal(formatter, reservation_id, target, refusal, recovery),
+            Self::UnreadTargetUpstream(target) => write!(
+                formatter,
+                "only the remote can confirm a merge into {}",
+                target.short_name()
+            ),
             Self::RequiresReconcileFirst(id) => {
                 write!(formatter, "reservation {id} requires reconciliation")
             },

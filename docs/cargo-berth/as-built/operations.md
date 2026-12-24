@@ -93,7 +93,116 @@ Active and checkpointed work keeps its evidence under judgment at any age.
 
 `cargo-berth retarget <reservation> --target <local-branch>` changes an unreleased reservation's recorded target and resets its integration evidence. `init` pins old reservations that have no recorded target to the current repository trunk once; repeated `init` does not append another pin. Reconciliation and release judge each reservation at its recorded target; the reference-transaction gate judges every live target and the repository trunk. A malformed `--target` names why it is not a local branch, while a well-formed branch without a ref reports that it does not resolve.
 
-A target branch with an upstream proves integration only through the upstream's commit. A local merge that is not pushed therefore stays `not_integrated`, and the reservation does not settle until the push. A configured upstream that cannot be read is unavailable evidence; it never falls back to the local branch. A target with no upstream keeps the local branch as its proof. No command fetches.
+A target branch with an upstream proves integration only through the upstream's commit. A local merge that is not pushed therefore stays `not_integrated`, and the reservation does not settle until the push. A configured upstream that cannot be read is unavailable evidence; it never falls back to the local branch. A target with no upstream keeps the local branch as its proof.
+
+### Upstream reads
+
+The local copy of an upstream can be old. Before cargo-berth ends a reservation
+as merged, it fetches the upstream of the target branch. The reservation ends
+only when the fetched upstream contains the work.
+
+- A `claim`, a `release` and a hand-run `board` fetch.
+- They fetch only when the local data shows a merged reservation on a branch
+  with a remote upstream. Without one, they do not use the network.
+- Each command reads each such branch once. It reads different branches at the
+  same time. It tries once more if another
+  command holds the lock of the same tracking ref.
+- The fetch does not hold the journal lock. Other agents do not wait for it.
+- All remote reads of one command share one limit of 5 seconds. The second try
+  is in this limit.
+- A read never waits for a password or a passphrase. It fails.
+- The fetch changes only the remote-tracking ref of the target branch.
+- At the limit, cargo-berth first asks Git to stop, so that Git removes its lock
+  files. If Git does not stop in 250 ms, cargo-berth kills it.
+- A cold gpg-agent can make the fetch wait for the full limit. Each typed command
+  with a waiting merge then takes 5 seconds longer, until the agent is warm.
+
+A merge that someone makes on the remote, for example with a pull request, is not
+in the local data. cargo-berth finds it only after you run `git fetch`.
+
+A target branch can follow a remote branch that no fetch refspec of the remote
+copies. cargo-berth then uses the copy `<remote>/<name>`. A plain `git fetch` does
+not update that copy, so each message gives the full fetch command. A target branch
+that follows an address and not a named remote counts as a branch with no upstream.
+
+These callers do not fetch: `check`, `drift`, `sequence`, `retarget`, `renew`,
+`resolve` (also with `--integrated-as`), all hooks, the gate, the refresh of an open
+terminal board, and the recovery of a full reservation ledger. A `release` with
+`--keep-work` or `--abandon` does not fetch, because it claims no merge. Their
+reconciliation does not end a reservation as merged when its target has a remote
+upstream. The next hand-run `board`, `claim` or `release` can end it. The explicit
+`resolve --integrated-as` can also end it, from the local copy of the upstream.
+
+If the target branch has no upstream, the local branch supplies the answer.
+When a hand-run `board`, a `claim` or a `release` ends a reservation on such a
+branch, the answer adds this line:
+
+```text
+Branch <name> has no upstream. cargo-berth compared with the local branch only.
+```
+
+Two target branches have no upstream today: `cargo-liner-merges-integration`
+(cargo-liner) and `init/catalyst` (Hana). On these branches, a local merge that
+is not pushed ends a reservation. An upstream that is a local branch also needs
+no fetch, and the answer adds no line.
+
+If the fetch fails, the merged reservation stays open. `board` and `claim` give
+their usual answer and exit code, and add this line:
+
+```text
+Cannot read the branch <name> from <remote>. Merged reservations on it stay open for now. Cause: <Git error>
+```
+
+A `release <id>` of that reservation keeps it open. This is also the answer when
+the holder is absent, or when only the release itself can prove the merge:
+
+```text
+Cannot read the branch <name> from <remote>. Reservation <id> stays open. Run `cargo-berth release <id>` again when the network works. Cause: <Git error>
+[exit 8]
+```
+
+If the remote deleted the target branch, a second try cannot help. The answer names
+the commands that end the wait:
+
+```text
+No branch <name> exists on <remote>. Reservation <id> stays open. If the work goes to a different branch, run `cargo-berth retarget <id> --target <branch>`. If the work landed, run `cargo-berth resolve <id> --integrated-as <commit>`.
+[exit 8]
+```
+
+A `release` of a different reservation gives its usual answer and adds the same
+line as `board`. A terminal board prints these lines after it closes.
+
+A stale reservation with no changed path, or an orphan with no unmerged path, is
+also in this group if its holder committed work. This includes work from before
+the claim that the target did not contain at the claim. The target then contains
+that work, so `board` or `claim` reads the branch before it ends the reservation.
+
+With `CARGO_BERTH_NO_REMOTE_READ=1`, no command fetches. A command uses only the
+local copy of the upstream, and a reservation that needs a read stays open:
+
+```text
+The merge into the branch <name> is not confirmed, because CARGO_BERTH_NO_REMOTE_READ=1 permits no remote read. Merged reservations on it stay open for now. To confirm the merge, run `cargo-berth board` without that variable.
+```
+
+The local copy of the upstream also decides which paths a reservation protects.
+A merge that is only in the local target branch therefore keeps its files
+reserved. A refused `check`, `claim` or edit adds the reason:
+
+```text
+Reservation <id>: the local branch <name> contains this work, but <remote>/<name> is not confirmed to contain it. Push <name>. If <remote> already has the merge, run `git fetch <remote>`. Then try again.
+```
+
+If this repository has no copy of the remote branch, the answer is:
+
+```text
+Reservation <id>: a merge into <name> is not confirmed, because this repository has no copy of <remote>/<name>. Run `git fetch <remote>`, then try again.
+```
+
+After the push or the fetch, the files are free without an additional command.
+
+Known limit: a remote can lose a commit after this repository read it, for
+example through a force push. The local copy still contains the commit until the
+next fetch. Until then, the files of that work are free.
 
 For a released reservation, the repository trunk can independently prove integration when the recorded target does not resolve. Reconciliation checks whether the trunk contains the protected tip. A positive ancestry check prevents the lost evidence alert. A missing upstream never makes the local target branch a source of proof.
 
@@ -307,8 +416,11 @@ cargo-berth init failed. journal replay failed: journal schema version 2 is unsu
 Upgrade `cargo-berth` for an unsupported schema version. Keep the journal.
 
 An outstanding reservation needs no command once its work reaches its
-recorded target (the target's upstream, when one is configured): ordinary reconciliation (`board`, `check`, the post-Bash hook,
-the prepared gate, or `release`) settles it when git proves the whole scoped
+recorded target (the target's upstream, when one is configured). For a target
+with a remote upstream, a hand-run `board`, a `claim` or a `release` settles it
+after a fetch ([Upstream reads](#upstream-reads)). For other targets, each
+reconciliation can settle it, also from `check`, the post-Bash hook or the
+prepared gate. Settlement occurs when git proves the whole scoped
 phase is on that branch's current tip and the reservation's own merge extent is
 empty, including after a rebase, amend, or reset. That extent holds the dirty,
 untracked, or unmerged paths in its checkout that the reservation declares,
@@ -319,11 +431,49 @@ cover, as above. After the merge, one `release` answers `released`; while work
 remains, `release` answers `outstanding` and names the pending paths.
 
 An active orphan ends by itself only if its last observation found no work and
-its claim branch is gone or has no unmerged path. If the branch has unmerged
-paths, the reservation keeps protecting them. Its alert names the three ways to
+its claim branch has no unmerged path. If the branch is gone, the last recorded
+head takes its place. If the branch or that head has unmerged paths, the
+reservation keeps protecting them. If no head is recorded, or Git no longer has
+that commit, the reservation stays open until one of the commands below ends it. Its alert names the three ways to
 end it: `release <id>` after the merge, `resolve <id> --retire-orphan` for work
 that is not needed, and `resolve <id> --recovered` in a new worktree. Work on a
 branch other than the claim branch is not found.
+
+A live holder can change to a different branch before its claim branch is on the
+target. The unmerged paths of the reservation on the claim branch then stay in
+its merge extent. `check`, `claim` and the edit hook refuse them to other
+worktrees, and the reservation stays open until the target has them. The
+`merge_extent` of the board row names that tip and its paths in `left_branch`.
+`release` makes the checkpoint at the tip of the claim branch. If the holder
+also has unmerged commits on its new branch, the work of both branches stays
+protected until the target has it. The checkpoint is then at the current commit,
+or at the tip of the claim branch if that branch has all the unmerged paths, for
+example when both branches change one file. Git maintenance keeps only the commit
+that Berth names in its own references, so keep both branches until the merge.
+Unmerged paths outside the reservation do not count, because another holder can
+use the branch. Work that the current commit of the holder also has does not
+count, for example after a cherry-pick.
+
+If the target got that work as different commits, and later changed the same
+lines, Git finds a conflict and the paths stay. Delete the claim branch to end
+the wait. This is the decision of the holder: an active reservation then ends,
+and its record says `integrated`, although no command proved the merge.
+
+Only the claim branch is read. In these cases, the work that the holder left is
+not found, and the reservation then ends as merged:
+
+- The claim branch was moved to a different commit, for example with
+  `git reset --hard`, `git switch -C`, or a delete and a new branch.
+- The claim branch was deleted while its holder was live.
+- The claim branch was renamed, for example with `git branch -m`, and the holder
+  then changed to a different commit.
+- The commits were made on a second branch and not on the claim branch, and the
+  holder then changed to a third commit.
+- The claim was made on a detached HEAD, and the holder then changed to a
+  different commit.
+
+A rebase or an amend moves a branch in the same way, so the last recorded head
+cannot prove that work is lost.
 
 An outstanding orphan with no checkout cannot be observed, so it never settles
 on its own.
@@ -335,7 +485,9 @@ command. A reservation is stale after 24 hours with no owner activity. When no
 path in its scopes differs between its live holder worktree and its judged
 target, reconciliation releases it with disposition `unchanged_scopes`.
 Commits since the merge base, staged, unstaged, and untracked paths (both sides
-of a rename) count as differences. A failed Git read keeps the reservation.
+of a rename) count as differences. A failed Git read keeps the reservation. An
+unmerged path in these scopes on the claim branch also keeps it. A
+reservation that waits for an upstream read also stays open.
 This scan runs on a hand-run `board`, and when a `claim`, `check`, or first-touch
 claim reaches `maximum_reservations`: the scan runs first, and the claim then
 retries once. Hook-driven boards do not scan. The disposition cancels the
@@ -364,7 +516,9 @@ cannot prove:
   that moved. A rename across a scope boundary counts as a change. A changed HEAD
   during the check, a locked worktree, or an unverifiable registration requires
   a checkpoint. For a verified absent holder, the commit must contain the last
-  recorded clean work head.
+  recorded clean work head. If the holder left its claim branch with unmerged
+  work, the commit must also contain the recorded tip of that branch, also after
+  a delete of the branch. A `release` for an absent holder has the same rule.
 - `--abandon --why <text>` records deliberate abandonment, the same
   disposition as `release --abandon`.
 - `--retire-orphan --why <text>` is the only confirmed orphan-retirement route,
