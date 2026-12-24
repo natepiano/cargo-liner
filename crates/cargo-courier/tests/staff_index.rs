@@ -4,6 +4,7 @@ mod support;
 
 use std::fs;
 use std::io;
+use std::os::unix::fs as unix_fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::path::PathBuf;
@@ -15,9 +16,19 @@ use support::courier;
 use support::courier_with;
 use tempfile::TempDir;
 
+const HEADER_BYTES: usize = 4_096;
+const INDEX: &str = "staff.index.json";
+const MACHINES: &str = "machines.conf";
+/// The conversation, the ID and the mailbox of one member of `Staff`.
+const MEMBER_CONVERSATION: &str = "session:00000000-0000-4000-8000-000000001995";
+const MEMBER_ID: &str = "s00000001995";
+const MEMBER_MAILBOX: &str = "staff-s00000001995";
+/// The content of an index that no build wrote.
+const OLD: &str = "old";
 const RECORD: &str = r#"{ "schema": 2, "rows": [
     { "id": "s00000000001", "kind": "unit", "name": "builder", "current_session": "c-1" }
 ] }"#;
+const STAFF: &str = "staff.json";
 
 fn build(options: &[&Path]) -> io::Result<Output> {
     let mut words = vec!["staff-index", "build"];
@@ -36,11 +47,11 @@ fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
 #[test]
 fn a_build_writes_the_index_beside_the_record() -> io::Result<()> {
     let folder = TempDir::new()?;
-    let staff = folder.path().join("staff.json");
-    let index = folder.path().join("staff.index.json");
+    let staff = folder.path().join(STAFF);
+    let index = folder.path().join(INDEX);
     let other = folder.path().join("other");
     fs::write(&staff, RECORD)?;
-    fs::write(&index, "old")?;
+    fs::write(&index, OLD)?;
 
     for output in [build(&[&staff])?, build(&[&staff, &other])?] {
         assert!(output.status.success(), "{output:?}");
@@ -48,7 +59,7 @@ fn a_build_writes_the_index_beside_the_record() -> io::Result<()> {
     }
 
     let text = fs::read_to_string(&index)?;
-    let (header, blocks) = text.split_at(4_096);
+    let (header, blocks) = text.split_at(HEADER_BYTES);
     let bytes = RECORD.len();
     assert!(header.contains(&format!(r#""layout":1,"source":{{"bytes":{bytes},"#)));
     assert_eq!(blocks.lines().count(), 3, "{blocks}");
@@ -61,9 +72,9 @@ fn a_build_writes_the_index_beside_the_record() -> io::Result<()> {
 #[test]
 fn a_failed_build_keeps_the_old_index() -> io::Result<()> {
     let folder = TempDir::new()?;
-    let staff = folder.path().join("staff.json");
-    let index = folder.path().join("staff.index.json");
-    fs::write(&index, "old")?;
+    let staff = folder.path().join(STAFF);
+    let index = folder.path().join(INDEX);
+    fs::write(&index, OLD)?;
 
     let absent = build(&[&staff])?;
     fs::write(&staff, RECORD.replace("s00000000001", "one"))?;
@@ -79,7 +90,7 @@ fn a_failed_build_keeps_the_old_index() -> io::Result<()> {
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
         let last = stderr.lines().last().unwrap_or_default();
         assert!(last.starts_with(message), "{stderr}");
-        assert_eq!(fs::read_to_string(&index)?, "old");
+        assert_eq!(fs::read_to_string(&index)?, OLD);
     }
 
     write_new(&staff, RECORD.as_bytes())?;
@@ -88,6 +99,34 @@ fn a_failed_build_keeps_the_old_index() -> io::Result<()> {
     let output = build(&[&staff, &blocked])?;
     assert_eq!(output.status.code(), Some(3), "{output:?}");
     assert_eq!(fs::read_dir(folder.path())?.count(), 3);
+    Ok(())
+}
+
+#[test]
+fn a_build_never_replaces_the_staff_record() -> io::Result<()> {
+    let folder = TempDir::new()?;
+    let staff = folder.path().join(STAFF);
+    let [link, second_name] = ["link", "second"].map(|name| folder.path().join(name));
+    fs::write(&staff, RECORD)?;
+    unix_fs::symlink(&staff, &link)?;
+    fs::hard_link(&staff, &second_name)?;
+    fs::create_dir(folder.path().join("inner"))?;
+    let spelling = folder.path().join("inner/..").join(STAFF);
+
+    for out in [&staff, &link, &second_name, &spelling] {
+        for options in [[&staff, out], [out, &staff]] {
+            let output = build(&options.map(PathBuf::as_path))?;
+            assert_eq!(output.status.code(), Some(2), "{output:?}");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains(" is the staff record; the index needs another path"),
+                "{stderr}"
+            );
+        }
+    }
+    assert_eq!(fs::read_to_string(&staff)?, RECORD);
+    assert!(link.is_symlink());
+    assert_eq!(fs::read_dir(folder.path())?.count(), 4);
     Ok(())
 }
 
@@ -108,7 +147,7 @@ impl Staff {
             json!({ "schema": 2, "rows": rows }).to_string(),
         )?;
         fs::write(
-            staff.folder.path().join("machines.conf"),
+            staff.folder.path().join(MACHINES),
             "aliases=server\nserver.platform=linux\nserver.hosts=box\n",
         )?;
         let output = build(&[&staff.record()])?;
@@ -130,9 +169,9 @@ impl Staff {
         })
     }
 
-    fn record(&self) -> PathBuf { self.folder.path().join("staff.json") }
+    fn record(&self) -> PathBuf { self.folder.path().join(STAFF) }
 
-    fn index(&self) -> PathBuf { self.folder.path().join("staff.index.json") }
+    fn index(&self) -> PathBuf { self.folder.path().join(INDEX) }
 
     fn lookup(&self, address: &str) -> io::Result<Output> {
         courier_with(
@@ -169,25 +208,25 @@ fn a_lookup_prints_the_recipient_of_each_address_form() -> io::Result<()> {
     for (address, mailbox, bound) in [
         (
             "member-1995",
-            "staff-s00000001995",
-            json!({ "kind": "staff", "staff_id": "s00000001995" }),
+            MEMBER_MAILBOX,
+            json!({ "kind": "staff", "staff_id": MEMBER_ID }),
         ),
         (
             "BEFORE-1995",
-            "staff-s00000001995",
-            json!({ "kind": "staff", "staff_id": "s00000001995" }),
+            MEMBER_MAILBOX,
+            json!({ "kind": "staff", "staff_id": MEMBER_ID }),
         ),
         (
             "staff:s00000001995",
-            "staff-s00000001995",
-            json!({ "kind": "staff", "staff_id": "s00000001995" }),
+            MEMBER_MAILBOX,
+            json!({ "kind": "staff", "staff_id": MEMBER_ID }),
         ),
         (
-            "session:00000000-0000-4000-8000-000000001995",
+            MEMBER_CONVERSATION,
             "session-00000000-0000-4000-8000-000000001995",
             json!({
                 "kind": "conversation",
-                "native_id": "session:00000000-0000-4000-8000-000000001995",
+                "native_id": MEMBER_CONVERSATION,
             }),
         ),
     ] {
@@ -202,7 +241,7 @@ fn a_lookup_prints_the_recipient_of_each_address_form() -> io::Result<()> {
                 "role": "director",
                 "hold": "active",
                 "quiet_period": { "kind": "minutes", "minutes": 15.0 },
-                "current": "session:00000000-0000-4000-8000-000000001995",
+                "current": MEMBER_CONVERSATION,
             }),
             "{address}"
         );
@@ -214,7 +253,7 @@ fn a_lookup_prints_the_recipient_of_each_address_form() -> io::Result<()> {
 fn the_largest_lookup_reads_a_small_part_of_the_record() -> io::Result<()> {
     let staff = Staff::new()?;
     let index = fs::read(staff.index())?;
-    let header: Value = serde_json::from_slice(&index[..4_096])?;
+    let header: Value = serde_json::from_slice(&index[..HEADER_BYTES])?;
     let blocks: Vec<(usize, usize)> = serde_json::from_value(header["blocks"].clone())?;
     let (offset, length) = blocks
         .into_iter()
@@ -231,10 +270,10 @@ fn the_largest_lookup_reads_a_small_part_of_the_record() -> io::Result<()> {
     let read = staff.found(&address)?["bytes_read"]
         .as_u64()
         .unwrap_or_default();
-    let settings = staff.folder.path().join("machines.conf").metadata()?.len();
+    let settings = staff.folder.path().join(MACHINES).metadata()?.len();
     let row = entry["rows"][0][1].as_u64().unwrap_or_default();
     assert!(row > 0, "{entry}");
-    assert_eq!(read, settings + 4_096 + length as u64 + row);
+    assert_eq!(read, settings + HEADER_BYTES as u64 + length as u64 + row);
     assert!(read <= 65_536, "{read}");
     assert!(read * 4 < staff.record().metadata()?.len(), "{read}");
     Ok(())

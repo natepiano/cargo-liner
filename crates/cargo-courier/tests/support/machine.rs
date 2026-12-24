@@ -155,10 +155,4 @@ impl Machine {
 
 /// A temporary folder in memory, where the system has one. A change of a folder on the disk waits
 /// while another program flushes that disk.
-fn folder() -> io::Result<TempDir> {
-    if cfg!(target_os = "linux") {
-        TempDir::new_in("/dev/shm")
-    } else {
-        TempDir::new()
-    }
-}
+fn folder() -> io::Result<TempDir> { TempDir::new_in("/dev/shm").or_else(|_| TempDir::new()) }

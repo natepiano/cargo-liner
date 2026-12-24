@@ -1,27 +1,27 @@
 //! The command table and its dispatch.
 
 pub(crate) mod arguments;
+mod output;
 pub(crate) mod recipient_options;
 
 use std::ffi::OsString;
 use std::fmt::Write;
-use std::io;
 use std::process::ExitCode;
 
-use anyhow::Context;
 use arguments::Arguments;
+pub(crate) use output::load_settings;
+pub(crate) use output::print;
+pub(crate) use output::print_error;
 
 use crate::config::Settings;
-use crate::constants;
 use crate::constants::COMMAND_WIDTH;
-use crate::constants::FAILURE_STATUS;
 use crate::constants::HELP_OPTION;
 use crate::constants::PROGRAM;
+use crate::constants::RECEIVE;
 use crate::constants::USAGE_STATUS;
 use crate::constants::VERSION_OPTION;
 use crate::mailbox;
 use crate::measure;
-use crate::outcome::Report;
 use crate::prompt;
 use crate::remote;
 use crate::routing;
@@ -72,7 +72,7 @@ impl Command {
         match self {
             Self::Send => "send",
             Self::Status => "status",
-            Self::Receive => "receive",
+            Self::Receive => RECEIVE,
             Self::StaffIndex => "staff-index",
             Self::Wake => "wake",
             Self::Timer => "timer",
@@ -104,21 +104,32 @@ impl Command {
         }
     }
 
-    fn run(self, arguments: Arguments, settings: &Settings) -> ExitCode {
+    fn run(self, arguments: Arguments) -> ExitCode {
+        let run: fn(Arguments, &Settings) -> ExitCode = match self {
+            // Most tool calls need no settings, so the check loads them itself.
+            Self::HookCheck => return transport::claude::hook_check::run(arguments),
+            Self::Send => send::run,
+            Self::Status => status::run,
+            Self::Receive => remote::run,
+            Self::StaffIndex => routing::run,
+            Self::Wake => wake::pass::run,
+            Self::Timer => wake::timer::run,
+            Self::Repair => wake::repair::run,
+            Self::Restore => wake::restore::run,
+            Self::Prompt => prompt::run,
+            Self::Listen => transport::claude::listen::run,
+            Self::Review => mailbox::review::run,
+            Self::Measure => measure::run,
+        };
+        let error = match output::load_settings() {
+            Ok(settings) => return run(arguments, &settings),
+            Err(error) => format!("find the settings folder: {error}"),
+        };
         match self {
-            Self::Send => send::run(arguments, settings),
-            Self::Status => status::run(arguments, settings),
-            Self::Receive => remote::run(arguments, settings),
-            Self::StaffIndex => routing::run(arguments, settings),
-            Self::Wake => wake::pass::run(arguments, settings),
-            Self::Timer => wake::timer::run(arguments, settings),
-            Self::Repair => wake::repair::run(arguments, settings),
-            Self::Restore => wake::restore::run(arguments, settings),
-            Self::Prompt => prompt::run(arguments, settings),
-            Self::HookCheck => transport::claude::hook_check::run(arguments, settings),
-            Self::Listen => transport::claude::listen::run(arguments, settings),
-            Self::Review => mailbox::review::run(arguments, settings),
-            Self::Measure => measure::run(arguments, settings),
+            // The callers of these commands read a result line, so each one states what is proved.
+            Self::Send => send::run_without_settings(arguments, error),
+            Self::Status => status::run_without_settings(arguments, error),
+            _ => arguments.failure(error),
         }
     }
 }
@@ -129,62 +140,28 @@ pub(crate) fn run(arguments: impl Iterator<Item = OsString>) -> ExitCode {
     let first = words.next();
     let word = first.as_deref().and_then(|word| word.to_str());
     match word {
-        Some(HELP_OPTION) => {
-            print!("{}", usage());
-            ExitCode::SUCCESS
-        },
+        Some(HELP_OPTION) => output::print_text(usage()),
         Some(VERSION_OPTION) => {
-            println!("{PROGRAM} {}", env!("CARGO_PKG_VERSION"));
-            ExitCode::SUCCESS
+            output::print_text(format_args!("{PROGRAM} {}", env!("CARGO_PKG_VERSION")))
         },
         _ => word.and_then(Command::find).map_or_else(
             || {
-                eprint!("{}", usage());
+                output::print_error(usage());
                 ExitCode::from(USAGE_STATUS)
             },
-            |command| start(command, Arguments::new(command.word(), words)),
+            |command| command.run(Arguments::new(command.word(), words)),
         ),
     }
 }
 
-/// Prints the report to stdout and gives the exit code of the process.
-pub(crate) fn print(report: &Report) -> ExitCode {
-    match report.write(&mut io::stdout().lock()) {
-        Ok(()) => report.exit_code(),
-        Err(error) => {
-            eprintln!("{PROGRAM}: write the result: {error}");
-            ExitCode::from(FAILURE_STATUS)
-        },
-    }
-}
-
-fn start(command: Command, arguments: Arguments) -> ExitCode {
-    match load_settings() {
-        Ok(settings) => {
-            for fault in settings.faults() {
-                eprintln!("{PROGRAM}: {fault}");
-            }
-            command.run(arguments, &settings)
-        },
-        Err(error) => {
-            eprintln!("{PROGRAM} {}: {error:#}", command.word());
-            ExitCode::from(FAILURE_STATUS)
-        },
-    }
-}
-
-fn load_settings() -> anyhow::Result<Settings> {
-    let directory = constants::settings_directory().context("find the settings folder")?;
-    Ok(Settings::load(&directory))
-}
-
+/// The usage without a line end after its last line.
 fn usage() -> String {
     Command::ALL.into_iter().fold(
-        format!("Usage: {PROGRAM} <command> [options]\n\nCommands:\n"),
+        format!("Usage: {PROGRAM} <command> [options]\n\nCommands:"),
         |mut text, command| {
-            let _ = writeln!(
+            let _ = write!(
                 text,
-                "  {:<COMMAND_WIDTH$} {}",
+                "\n  {:<COMMAND_WIDTH$} {}",
                 command.word(),
                 command.purpose()
             );

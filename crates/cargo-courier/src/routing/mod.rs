@@ -2,25 +2,27 @@
 
 mod command;
 mod constants;
+mod duty;
 mod error;
-mod lookup;
-mod sender;
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
     reason = "tests should panic on unexpected values"
 )]
-mod sender_tests;
+mod fixture;
+mod lookup;
+mod sender;
 mod staff_index;
 mod staff_row;
 
 pub(crate) use command::run;
+pub(crate) use duty::Duty;
+pub(crate) use duty::DutyHolder;
+pub(crate) use duty::duty_holder;
 pub(crate) use error::RoutingError;
-pub(crate) use lookup::Duty;
-pub(crate) use lookup::DutyHolder;
+pub(crate) use lookup::CurrentConversation;
 pub(crate) use lookup::Recipient;
 pub(crate) use lookup::Scope;
-pub(crate) use lookup::duty_holder;
 pub(crate) use lookup::resolve_here;
 pub(crate) use lookup::resolve_recipient;
 pub(crate) use sender::SenderError;

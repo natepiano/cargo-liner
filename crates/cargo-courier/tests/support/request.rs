@@ -2,7 +2,6 @@
 
 use std::io;
 use std::process::Output;
-use std::time::Duration;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
@@ -19,13 +18,13 @@ use super::machine::Machine;
 /// One request to `receive`: the header and the body after it.
 pub(crate) struct Request {
     pub(crate) header: Value,
-    body:              Vec<u8>,
+    pub(crate) body:   Vec<u8>,
 }
 
 impl Request {
     /// A message from the member s00000000009 on the other machine to builder.
     pub(crate) fn new(body: &str) -> Self {
-        let now = time(Duration::ZERO);
+        let now = time(SystemTime::now());
         Self {
             header: json!({
                 "v": 1,
@@ -74,8 +73,10 @@ impl Request {
     }
 
     pub(crate) fn id(&self) -> String {
-        self.header["message"]["id"]
-            .as_str()
+        self.header
+            .pointer("/message/id")
+            .or_else(|| self.header.get("id"))
+            .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned()
     }
@@ -92,17 +93,14 @@ impl Request {
     pub(crate) fn assert_reply(&self, machine: &Machine, result: &str) -> io::Result<()> {
         let reply = self.send(machine)?;
         assert_eq!(reply["result"], result, "{reply}");
-        assert_eq!(reply["id"], self.header["message"]["id"], "{reply}");
+        assert_eq!(reply["id"], self.id(), "{reply}");
         Ok(())
     }
 }
 
-/// The time `before` now in the form of a message.
-pub(crate) fn time(before: Duration) -> String {
-    let since_1970 = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .saturating_sub(before);
+/// The text of `time` in the form of a message.
+pub(crate) fn time(time: SystemTime) -> String {
+    let since_1970 = time.duration_since(UNIX_EPOCH).unwrap_or_default();
     let time = i64::try_from(since_1970.as_micros())
         .ok()
         .and_then(|micros| Timestamp::from_microsecond(micros).ok())

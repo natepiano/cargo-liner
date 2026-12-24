@@ -47,6 +47,7 @@ use crate::message::QuietPeriod;
 use crate::message::StoredMessage;
 use crate::message::Timestamp;
 use crate::message::notice;
+use crate::routing::CurrentConversation;
 use crate::routing::Recipient;
 use crate::routing::RoutingError;
 use crate::transport::Destination;
@@ -75,9 +76,10 @@ impl From<Recipient> for RecipientFacts {
         Self {
             hold:        recipient.hold,
             quiet:       recipient.quiet_period,
-            destination: recipient
-                .current
-                .map(|native_id| Destination::new(native_id, bound)),
+            destination: match recipient.current {
+                CurrentConversation::Known(native_id) => Some(Destination::new(native_id, bound)),
+                CurrentConversation::None => None,
+            },
         }
     }
 }

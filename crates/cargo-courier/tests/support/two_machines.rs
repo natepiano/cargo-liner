@@ -26,7 +26,8 @@ pub(crate) enum Connection {
     LosesReply,
 }
 
-/// The content and the time of the last change of each file below a folder.
+/// The content and the time of the last change of each file and folder below a folder. The content
+/// of a folder is empty.
 pub(crate) type Tree = BTreeMap<PathBuf, (Vec<u8>, SystemTime)>;
 
 /// A running program. The drop ends it.
@@ -62,10 +63,10 @@ impl Machine {
         Ok(Running { process })
     }
 
-    /// Each file of the state, the settings and the staff record.
+    /// Each file and folder of the state, the settings and the staff record.
     pub(crate) fn tree(&self) -> io::Result<Tree> {
         let mut tree = Tree::new();
-        add_files(self.root(), &mut tree)?;
+        add_entries(self.root(), &mut tree)?;
         tree.remove(&self.log(SSH));
         Ok(tree)
     }
@@ -123,15 +124,19 @@ fn ssh(machines: &TwoMachines, connection: Connection) -> String {
     format!("while [ \"$1\" != -- ]; do shift; done\nshift\n{variables}{start}")
 }
 
-fn add_files(folder: &Path, tree: &mut Tree) -> io::Result<()> {
+fn add_entries(folder: &Path, tree: &mut Tree) -> io::Result<()> {
     for entry in fs::read_dir(folder)? {
         let path = entry?.path();
         let metadata = path.symlink_metadata()?;
-        if metadata.is_dir() {
-            add_files(&path, tree)?;
+        let content = if metadata.is_dir() {
+            add_entries(&path, tree)?;
+            Vec::new()
         } else if metadata.is_file() {
-            tree.insert(path.clone(), (fs::read(&path)?, metadata.modified()?));
-        }
+            fs::read(&path)?
+        } else {
+            continue;
+        };
+        tree.insert(path, (content, metadata.modified()?));
     }
     Ok(())
 }

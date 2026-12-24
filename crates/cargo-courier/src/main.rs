@@ -16,8 +16,15 @@ mod prompt;
 mod remote;
 mod routing;
 mod send;
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod shared_fixture;
 mod status;
 mod stream;
+mod support;
 mod transport;
 mod wake;
 mod zone;

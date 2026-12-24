@@ -6,6 +6,7 @@ use tempfile::TempDir;
 
 use super::AddressType;
 use super::BoundRecipient;
+use super::ReplyAddress;
 use super::ReplyRoute;
 use super::Sender;
 use super::SenderIdentity;
@@ -66,7 +67,7 @@ fn sender(name: &str, identity: SenderIdentity, address: &str) -> (Sender, Optio
             identity,
         },
         Some(ReplyRoute {
-            address: address.to_owned(),
+            address: ReplyAddress::try_from(address).unwrap(),
             machine: MachineName::try_from("laptop").unwrap(),
         }),
     )
@@ -126,12 +127,28 @@ fn one_message_has_the_sender_after_its_first_line() {
 }
 
 #[test]
+fn an_urgent_message_starts_with_its_label() {
+    let message = urgent(message(1, staff(), EARLY, "first\nsecond"));
+    let text = notice::single(&message, delivery(), &Zone::UTC);
+    assert!(
+        text.starts_with("URGENT: first\nSender native id: "),
+        "{text}"
+    );
+}
+
+#[test]
 fn a_sender_without_a_staff_record_has_its_machine_or_no_address_in_the_reply_line() {
     for (sender, native_id, name, address) in [
         (session(), "session:b-2", "tester", "session:b-2 on laptop"),
         (
             unavailable(UnavailableReason::NoSession),
             "unavailable (the sender has no session)",
+            "script",
+            "unavailable",
+        ),
+        (
+            unavailable(UnavailableReason::InvalidSession),
+            "unavailable (the session ID of the sender is not valid)",
             "script",
             "unavailable",
         ),
@@ -197,13 +214,26 @@ fn a_group_is_in_time_order_and_names_each_sender_one_time() {
 }
 
 #[test]
+fn a_group_tells_two_senders_with_one_name_apart() {
+    let (mut namesake, reply_route) = session();
+    namesake.name = staff().0.name;
+    let messages = [
+        message(1, staff(), EARLY, "a"),
+        message(2, (namesake, reply_route), EARLY, "b"),
+        message(3, unavailable(UnavailableReason::NoSession), EARLY, "c"),
+        message(4, staff(), EARLY, "d"),
+    ];
+    let text = notice::grouped(&messages, delivery(), &Zone::UTC);
+    assert_eq!(
+        text.lines().next(),
+        Some("Grouped messages: 4 from builder (codex:a-1), builder (session:b-2), script")
+    );
+}
+
+#[test]
 fn the_sent_line_has_the_zone_of_the_user() {
     let folder = TempDir::new().unwrap();
-    fs::write(
-        folder.path().join("Fixed"),
-        tests::zone_file(25_200, "+07", "<+07>-7"),
-    )
-    .unwrap();
+    fs::write(folder.path().join("Fixed"), tests::fixed_zone_file()).unwrap();
     let zone = Zone::read(
         "Fixed",
         &[folder.path().to_owned()],

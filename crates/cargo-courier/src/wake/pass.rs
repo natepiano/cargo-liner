@@ -23,6 +23,7 @@ use super::timer::TimerError;
 use super::timer::Timers;
 use crate::address::Address;
 use crate::budget::Budget;
+use crate::cli;
 use crate::cli::arguments::ArgumentError;
 use crate::cli::arguments::Arguments;
 use crate::config::Settings;
@@ -396,7 +397,10 @@ fn progress(delivered: Result<Delivered, DeliveryError>) -> Result<Progress, Pas
         ) => Ok(Progress::Moved),
         Ok(Delivered::Postponed) => Ok(Progress::Waits),
         Ok(Delivered::RouteRefused(error)) => {
-            eprintln!("{PROGRAM} {WAKE_COMMAND}: {:#}", anyhow::Error::from(error));
+            cli::print_error(format_args!(
+                "{PROGRAM} {WAKE_COMMAND}: {:#}",
+                anyhow::Error::from(error)
+            ));
             Ok(Progress::Blocked)
         },
         Ok(Delivered::SlotBusy) => Ok(Progress::Blocked),

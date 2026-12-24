@@ -13,3 +13,36 @@
 - Add `hook-check`, which approves the one tool call that carries a request.
 - Add `receive`, which stores a message from another machine or reads its result.
 - Add `status`, which prints the result of a message by its ID.
+- Add `wake`, which does the due work of one mailbox and starts the timer of its next pass.
+- Refuse a standard input of `listen` that cannot show the end of the Courier.
+- Remove the sockets that a stopped sender left when `listen` starts.
+- Return status 2 for each failure of `hook-check`, and deny an input above its size limit.
+- Remove the index files that a stopped `staff-index build` left.
+- Give a repeated `receive` request a stored result or an answer that states no failure.
+- Limit a `receive` request to the time and the read limit of the receiver.
+- Print `REFUSED` when `status` gets an address that the program does not deliver to.
+- Count each byte that `receive` reads of a refused text.
+- Read the settings files as the other readers of these files do: a section heading changes nothing.
+- Name the line of a host setting in the message about its fault.
+- Keep the timer machine when another machine setting has a fault.
+- Refuse a settings file, a zone file, a session record, a staff record or a staff index that is not a regular file.
+- Refuse a zone file with a label that one line cannot show, and continue the search after a folder where the file does not open.
+- Refuse a quiet time that is too long for the program.
+- Return the exit code of `PENDING` when the result line cannot be written, but keep the code of `REFUSED` and `FAILED`.
+- Print a result line for `send` and `status` when no home folder is known.
+- Refuse the name of an option as the value of another option, but not for `--text`.
+- Ignore a relative path in `XDG_STATE_HOME` and `XDG_RUNTIME_DIR`.
+- Show the conversation of each sender that has the same name as another sender of a group.
+- Never replace the index of a newer staff record when two builds of the index overlap.
+- Try the build of the index again when the staff record changes during a build that fails.
+- Refuse the staff record as the `--out` path of `staff-index build`.
+- Refuse a staff record with an unknown `schema` or above the size limit.
+- Keep a file of another program that has the name of a temporary index when it has other content.
+- Stop the build of the index at the deadline of a `receive` request, and count its bytes.
+- Find the staff member of a conversation also when many members of the other agent family have the same ID.
+- Print `assumed_machine` for a conversation that no staff member has.
+- Name the cause when the conversation of the sender is not known: a damaged session record, an unreadable process or an invalid `CODEX_THREAD_ID`.
+- Print `REFUSED` when `courier.attempt.read_bytes` is too small for a message.
+- Deny an input of `hook-check` with more than 128 levels.
+- Try again for a short time when another process holds the folder of a new `listen`.
+- End `listen` when its standard input closes, also while it waits for a sender.

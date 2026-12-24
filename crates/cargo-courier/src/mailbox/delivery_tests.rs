@@ -127,7 +127,7 @@ impl ScriptedTransport<'_> {
 
     pub(crate) fn with(submits: &[SubmitResult], checks: &[ReceiptCheck]) -> Self {
         Self {
-            submits: Mutex::new(submits.iter().copied().collect()),
+            submits: Mutex::new(submits.iter().cloned().collect()),
             checks: Mutex::new(checks.iter().copied().collect()),
             ..Self::new()
         }
@@ -1342,7 +1342,12 @@ fn a_transport_that_never_wrote_uses_one_attempt() {
     let message = scene.add_new("body", arrival());
     let transport = ScriptedTransport {
         asks: Asks::Never,
-        ..ScriptedTransport::with(&[SubmitResult::Rejected(RejectionReason::NoRequest)], &[])
+        ..ScriptedTransport::with(
+            &[SubmitResult::Rejected(RejectionReason::NoRequest(
+                String::new(),
+            ))],
+            &[],
+        )
     };
     let result = scene
         .deliver(&transport, &select(&[&message]), due())

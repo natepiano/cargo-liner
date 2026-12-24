@@ -20,20 +20,6 @@ pub(super) enum BodySource {
     StandardInput,
 }
 
-#[derive(Debug, thiserror::Error)]
-pub(super) enum BodyError {
-    #[error("give the message with `--text`, `--file` or the standard input")]
-    Absent,
-    #[error("the message is empty")]
-    Empty,
-    #[error("the message is not UTF-8 text")]
-    NotText,
-    #[error("the message has more than {limit} bytes")]
-    TooLarge { limit: u64 },
-    #[error("cannot read {origin}: {error}")]
-    Unreadable { origin: String, error: ReadError },
-}
-
 impl BodySource {
     /// Reads the body without the line ends after its last line. A body above `limit` bytes is not
     /// read to its end.
@@ -60,6 +46,20 @@ impl BodySource {
         }
         Ok(body)
     }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(super) enum BodyError {
+    #[error("give the message with `--text`, `--file` or the standard input")]
+    Absent,
+    #[error("the message is empty")]
+    Empty,
+    #[error("the message is not UTF-8 text")]
+    NotText,
+    #[error("the message has more than {limit} bytes")]
+    TooLarge { limit: u64 },
+    #[error("cannot read {origin}: {error}")]
+    Unreadable { origin: String, error: ReadError },
 }
 
 fn read_to_limit(

@@ -1,5 +1,7 @@
 //! The program at the other end of a socket.
 
+#[cfg(target_os = "linux")]
+use std::io::Error;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 
@@ -18,6 +20,9 @@ pub(super) enum PeerError {
     NoDescendant,
     #[error("the Courier process does not run")]
     NoCourier,
+    #[cfg(target_os = "linux")]
+    #[error("the end of the Courier process cannot be watched")]
+    Watch(#[source] Error),
 }
 
 /// The executable of this process. A new version at the same path is the same program.

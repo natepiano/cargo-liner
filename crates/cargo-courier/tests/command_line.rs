@@ -2,9 +2,14 @@
 
 mod support;
 
+use std::fs;
 use std::io;
+use std::path::Path;
 
+use serde_json::json;
 use support::courier;
+use support::courier_with;
+use tempfile::TempDir;
 
 const COMMANDS: [&str; 13] = [
     "send",
@@ -106,11 +111,13 @@ fn a_usage_error_names_the_command() -> io::Result<()> {
         ),
         (
             &["hook-check", "--other"],
-            "cargo-courier hook-check: unknown option `--other`",
+            "cargo-courier hook-check: unknown option `--other`. The other way to send the text is \
+             `cargo-courier send`.",
         ),
         (
             &["hook-check", "--otherwise"],
-            "cargo-courier hook-check: `--otherwise` needs a value",
+            "cargo-courier hook-check: `--otherwise` needs a value. The other way to send the text \
+             is `cargo-courier send`.",
         ),
         (
             &["listen", "--session", "c-1"],
@@ -131,6 +138,84 @@ fn a_usage_error_names_the_command() -> io::Result<()> {
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
         assert_eq!(stderr.lines().last(), Some(message));
     }
+    Ok(())
+}
+
+#[test]
+fn a_command_without_a_home_folder_states_what_is_proved() -> io::Result<()> {
+    let absent = Path::new("");
+    for (words, code, stdout) in [
+        (
+            "send --to builder --text a",
+            2,
+            "REFUSED: find the settings folder: `HOME` is not set\n",
+        ),
+        (
+            "send --key a",
+            2,
+            "REFUSED: cargo-courier does not handle --key; use send.py\n",
+        ),
+        ("send --text a", 2, ""),
+        (
+            "status --id 01900000-0000-7000-8000-00000000000a --to builder",
+            5,
+            "PENDING: find the settings folder: `HOME` is not set\n\
+             SEND_ID: 01900000-0000-7000-8000-00000000000a\n\
+             SEND_STATE: unknown\n",
+        ),
+        ("status --to builder", 2, ""),
+        ("measure", 3, ""),
+    ] {
+        let words: Vec<_> = words.split(' ').collect();
+        let output = courier_with(&words, b"", &[("HOME", absent), ("CONF_DIR", absent)])?;
+        assert_eq!(output.status.code(), Some(code), "{output:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), stdout);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_relative_xdg_folder_is_ignored() -> io::Result<()> {
+    let home = TempDir::new()?;
+    let socket = home.path().join(".local/state/cargo-courier/run/a/b");
+    let call = json!({
+        "session_id": "c-1",
+        "tool_name": "SendMessage",
+        "tool_input": { "to": format!("uds:{}", socket.display()), "message": "text" },
+    });
+    // A call to a socket outside the folder of the requests gets no decision.
+    let output = courier_with(
+        &["hook-check"],
+        call.to_string().as_bytes(),
+        &[
+            ("HOME", home.path()),
+            ("XDG_STATE_HOME", Path::new("state")),
+            ("XDG_RUNTIME_DIR", Path::new("run")),
+        ],
+    )?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("\"deny\""),
+        "{output:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn the_zone_folder_of_the_environment_comes_first() -> io::Result<()> {
+    let folder = TempDir::new()?;
+    fs::write(folder.path().join("user_zone.conf"), "zone=UTC\n")?;
+    fs::write(folder.path().join("UTC"), "not a zone")?;
+    let output = courier_with(
+        &["measure"],
+        b"",
+        &[("CONF_DIR", folder.path()), ("TZDIR", folder.path())],
+    )?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("user_zone.conf: zone: the file of the zone `UTC` cannot be used"),
+        "{stderr}"
+    );
     Ok(())
 }
 

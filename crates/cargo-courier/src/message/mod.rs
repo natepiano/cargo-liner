@@ -8,12 +8,15 @@ pub(crate) mod notice;
     reason = "tests should panic on unexpected values"
 )]
 mod notice_tests;
+mod reply_address;
 mod sender_key;
 mod timestamp;
 mod urgency;
 
 use std::time::Duration;
+use std::time::TryFromFloatSecsError;
 
+pub(crate) use reply_address::ReplyAddress;
 pub(crate) use sender_key::SenderKey;
 use serde::Deserialize;
 use serde::Serialize;
@@ -89,6 +92,8 @@ pub(crate) enum SenderIdentity {
 pub(crate) enum UnavailableReason {
     /// No agent conversation started the sender.
     NoSession,
+    /// The variable that names the conversation of the sender has no valid ID.
+    InvalidSession,
     /// The record that names the sender cannot be read.
     RecordUnreadable,
 }
@@ -112,11 +117,12 @@ pub(crate) enum BoundRecipient {
     Role { role: String, holder: StaffId },
 }
 
-/// Where a reply goes. The address is `staff:<id>` when the sender has a staff record.
+/// Where a reply goes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReplyRoute {
-    pub(crate) address: String,
+    pub(crate) address: ReplyAddress,
+    /// The machine of the sender.
     pub(crate) machine: MachineName,
 }
 
@@ -137,13 +143,20 @@ pub(crate) enum QuietPeriod {
     Minutes(f64),
 }
 
+impl QuietPeriod {
+    /// The time of `Self::Minutes`. A number that is below zero or too large is an error.
+    pub(crate) fn time(minutes: f64) -> Result<Duration, TryFromFloatSecsError> {
+        Duration::try_from_secs_f64(minutes * 60.0)
+    }
+}
+
 impl From<QuietPeriod> for Duration {
     fn from(quiet: QuietPeriod) -> Self {
         match quiet {
             QuietPeriod::None => Self::ZERO,
-            QuietPeriod::Minutes(minutes) => {
-                Self::try_from_secs_f64(minutes * 60.0).unwrap_or_default()
-            },
+            // A period that is too long for a `Duration` is never no period.
+            QuietPeriod::Minutes(minutes) => QuietPeriod::time(minutes)
+                .unwrap_or(if minutes > 0.0 { Self::MAX } else { Self::ZERO }),
         }
     }
 }
@@ -172,6 +185,8 @@ pub(crate) enum Protection {
     reason = "tests should panic on unexpected values"
 )]
 mod tests {
+    use std::time::Duration;
+
     use serde_json::Value;
     use serde_json::json;
 
@@ -180,6 +195,7 @@ mod tests {
     use super::Hold;
     use super::Protection;
     use super::QuietPeriod;
+    use super::ReplyAddress;
     use super::ReplyRoute;
     use super::Sender;
     use super::SenderIdentity;
@@ -209,7 +225,7 @@ mod tests {
                 holder: StaffId::try_from("s0a1b2c3d4e5").unwrap(),
             },
             reply_route:   Some(ReplyRoute {
-                address: "staff:sffffffffff0".to_owned(),
+                address: ReplyAddress::try_from("staff:sffffffffff0").unwrap(),
                 machine: MachineName::try_from("laptop").unwrap(),
             }),
             sent_at:       Timestamp::try_from("2026-02-28T23:59:59.000001Z").unwrap(),
@@ -289,6 +305,17 @@ mod tests {
             serde_json::from_value::<StoredMessage>(record(message_id)).unwrap(),
             message
         );
+    }
+
+    #[test]
+    fn a_quiet_period_that_is_too_long_is_the_longest_one() {
+        for (minutes, time) in [
+            (0.5, Duration::from_secs(30)),
+            (1e300, Duration::MAX),
+            (-1.0, Duration::ZERO),
+        ] {
+            assert_eq!(Duration::from(QuietPeriod::Minutes(minutes)), time);
+        }
     }
 
     #[test]

@@ -13,7 +13,7 @@ use std::io;
 use std::path::PathBuf;
 use std::process::Output;
 use std::thread;
-use std::time::Duration;
+use std::time::SystemTime;
 
 use machine::Machine;
 use machine::SYSTEMCTL;
@@ -91,7 +91,7 @@ fn unit_version(wake: &Value) -> &str {
 fn armed_wake(machine: &Machine) -> io::Result<Value> {
     let wake = stored(machine, SCHEDULE)?["wake"].take();
     let armed_for = wake["armed_for"].as_str().unwrap_or_default();
-    assert!(armed_for > time(Duration::ZERO).as_str(), "{wake}");
+    assert!(armed_for > time(SystemTime::now()).as_str(), "{wake}");
 
     let unit = wake["unit"].as_str().unwrap_or_default();
     let option = format!(" --unit={unit} ");

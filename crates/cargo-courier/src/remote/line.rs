@@ -59,6 +59,7 @@ mod tests {
     use std::io::Read;
 
     use super::LINE_BYTES;
+    use super::LINE_END;
     use super::read_line;
     use crate::bounded::ReadError;
     use crate::budget::tests;
@@ -78,7 +79,7 @@ mod tests {
     #[test]
     fn a_line_has_an_end_inside_the_limit() {
         let mut longest = vec![b'a'; LINE_BYTES - 1];
-        longest.push(b'\n');
+        longest.push(LINE_END);
         assert!(read_line(&mut longest.as_slice(), &mut tests::ample()).is_ok());
         longest.insert(0, b'a');
         assert!(matches!(

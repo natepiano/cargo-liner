@@ -18,6 +18,7 @@ use std::path::PathBuf;
 use std::process::Output;
 use std::thread;
 use std::time::Duration;
+use std::time::SystemTime;
 
 use machine::Machine;
 use machine::THERE;
@@ -32,6 +33,7 @@ use two_machines::TwoMachines;
 use uuid::Uuid;
 
 const BUILDER: &str = "staff-s00000000001";
+const MAILBOX_INDEX: &str = "index.json";
 const SSH_CALL: &str = "-o BatchMode=yes -o ConnectTimeout=5 server -- cargo-courier receive\n";
 
 impl Request {
@@ -44,6 +46,23 @@ impl Request {
         self.set("/message/sender_family", Value::Null);
         self.set("/message/reply_route", Value::Null);
         self
+    }
+
+    /// The question for the result of this message, which has no text.
+    fn question(&self, sender: &str) -> Self {
+        Self {
+            header: json!({
+                "v": self.header["v"],
+                "kind": "status",
+                "settings_version": self.header["settings_version"],
+                "sender_clock": self.header["sender_clock"],
+                "remaining": self.header["remaining"],
+                "id": self.id(),
+                "sender": sender,
+                "recipient": BUILDER,
+            }),
+            body:   Vec::new(),
+        }
     }
 }
 
@@ -113,10 +132,12 @@ fn many_processes_with_one_id_store_one_message() -> io::Result<()> {
 #[test]
 fn a_request_that_does_not_fit_is_refused_and_nothing_is_kept() -> io::Result<()> {
     let machines = TwoMachines::new(Connection::Works)?;
+    let now = SystemTime::now();
     let hour = Duration::from_hours(1);
     for request in [
         Request::new("text").with("/settings_version", json!(2)),
-        Request::new("text").with("/sender_clock", json!(time(hour))),
+        Request::new("text").with("/sender_clock", json!(time(now - hour))),
+        Request::new("text").with("/sender_clock", json!(time(now + hour))),
         Request::new("text").with("/body_checksum", json!(checksum(b"other"))),
         Request::new("text").with("/v", json!(2)),
         Request::new("text").with("/message/body", json!("text")),
@@ -135,13 +156,26 @@ fn a_request_that_does_not_fit_is_refused_and_nothing_is_kept() -> io::Result<()
 }
 
 #[test]
-fn a_large_request_is_refused_before_its_body() -> io::Result<()> {
+fn a_large_request_gets_its_answer_before_its_body() -> io::Result<()> {
     let machines = TwoMachines::new(Connection::Works)?;
     let large_body = Request::new("").with("/body_bytes", json!(16_385));
+    // A header that cannot be read can be the header of a retry.
     let large_header = Request::new("").with("/message/to", json!("a".repeat(4_096)));
-    for request in [large_body, large_header] {
+    for (request, result, detail) in [
+        (
+            large_body,
+            "refused",
+            "the text of the message cannot be read: the input is larger than its limit",
+        ),
+        (
+            large_header,
+            "unknown",
+            "the header cannot be read: the input is larger than its limit",
+        ),
+    ] {
         let mut receive = machines.there.start(&["receive"])?;
-        // The input stays open, so a command that waits for the body never ends.
+        // The input stays open, so a command that waits for the body gives the error of its
+        // deadline.
         let mut input = receive.input();
         if let Some(input) = &mut input {
             input.write_all(&request.header_line())?;
@@ -154,9 +188,27 @@ fn a_large_request_is_refused_before_its_body() -> io::Result<()> {
         }
         drop(input);
         let reply: Value = serde_json::from_str(&last)?;
-        assert_eq!(reply["result"], "refused", "{reply}");
+        assert_eq!(reply["result"], result, "{reply}");
+        assert_eq!(reply["detail"], detail, "{reply}");
     }
     assert!(!machines.there.state().exists());
+    Ok(())
+}
+
+#[test]
+fn the_bytes_of_a_refused_text_count() -> io::Result<()> {
+    let machines = TwoMachines::new(Connection::Works)?;
+    let text = "a".repeat(100);
+    let mut request = Request::new(&text).with("/body_bytes", json!(16_385));
+    let with_text = request.send(&machines.there)?;
+    request.body.clear();
+    let header_only = request.send(&machines.there)?;
+    assert_eq!(with_text["result"], "refused", "{with_text}");
+    let bytes_read = |reply: &Value| reply["bytes_read"].as_u64().unwrap_or_default();
+    assert_eq!(
+        bytes_read(&with_text),
+        bytes_read(&header_only) + text.len() as u64
+    );
     Ok(())
 }
 
@@ -181,7 +233,7 @@ fn a_receiver_builds_an_index_that_does_not_fit_the_record() -> io::Result<()> {
 #[test]
 fn an_expired_retry_with_no_record_stores_nothing() -> io::Result<()> {
     let machines = TwoMachines::new(Connection::Works)?;
-    let expired = json!(time(Duration::from_hours(25)));
+    let expired = json!(time(SystemTime::now() - Duration::from_hours(25)));
     Request::new("text")
         .with("/kind", json!("retry"))
         .with("/message/sent_at", expired)
@@ -193,6 +245,44 @@ fn an_expired_retry_with_no_record_stores_nothing() -> io::Result<()> {
     retry.assert_reply(&machines.there, "saved")?;
     assert_eq!(machines.there.pending(BUILDER)?.len(), 1);
     Ok(())
+}
+
+#[test]
+fn a_retry_never_says_that_a_stored_message_is_not_there() -> io::Result<()> {
+    let machines = TwoMachines::new(Connection::Works)?;
+    let request = Request::new("text");
+    request.assert_reply(&machines.there, "kept")?;
+
+    let retry = |id: &str| {
+        Request::new("text")
+            .with("/kind", json!("retry"))
+            .with("/message/id", json!(id))
+    };
+    let an_hour_ago = SystemTime::now() - Duration::from_hours(1);
+    for (pointer, value) in [
+        ("/settings_version", json!(2)),
+        ("/v", json!(2)),
+        ("/sender_clock", json!(time(an_hour_ago))),
+        ("/body_checksum", json!(checksum(b"other"))),
+        ("/message/to", json!("twin")),
+        ("/message/body", json!("text")),
+    ] {
+        retry(&request.id())
+            .with(pointer, value.clone())
+            .assert_reply(&machines.there, "saved")?;
+        retry(&Uuid::now_v7().to_string())
+            .with(pointer, value)
+            .assert_reply(&machines.there, "no_record")?;
+    }
+
+    fs::remove_file(machines.there.staff_file())?;
+    retry(&request.id()).assert_reply(&machines.there, "saved")?;
+    assert_eq!(machines.there.pending(BUILDER)?.len(), 1);
+
+    let index = machines.there.mailbox(BUILDER).join(MAILBOX_INDEX);
+    fs::remove_file(&index)?;
+    fs::write(&index, "{")?;
+    retry(&request.id()).assert_reply(&machines.there, "unknown")
 }
 
 #[test]
@@ -228,6 +318,26 @@ fn status_gives_the_result_and_changes_no_file() -> io::Result<()> {
 }
 
 #[test]
+fn a_question_needs_no_equal_settings_and_no_equal_clocks() -> io::Result<()> {
+    let machines = TwoMachines::new(Connection::Works)?;
+    let request = Request::new("text");
+    request.assert_reply(&machines.there, "kept")?;
+    let now = SystemTime::now();
+    let hour = Duration::from_hours(1);
+    for (pointer, value) in [
+        ("/settings_version", json!(2)),
+        ("/sender_clock", json!(time(now - hour))),
+        ("/sender_clock", json!(time(now + hour))),
+    ] {
+        request
+            .question("staff:s00000000009")
+            .with(pointer, value)
+            .assert_reply(&machines.there, "saved")?;
+    }
+    Ok(())
+}
+
+#[test]
 fn a_lost_reply_leaves_the_result_unknown() -> io::Result<()> {
     let machines = TwoMachines::new(Connection::LosesReply)?;
     let request = Request::new("text").without_session();
@@ -247,7 +357,7 @@ fn a_damaged_mailbox_proves_nothing_about_a_message() -> io::Result<()> {
     let machines = TwoMachines::new(Connection::Works)?;
     let request = Request::new("text").without_session();
     request.assert_reply(&machines.there, "kept")?;
-    let index = machines.there.mailbox(BUILDER).join("index.json");
+    let index = machines.there.mailbox(BUILDER).join(MAILBOX_INDEX);
     fs::remove_file(&index)?;
     fs::write(&index, "{")?;
 
@@ -258,6 +368,20 @@ fn a_damaged_mailbox_proves_nothing_about_a_message() -> io::Result<()> {
         assert!(text.contains("the index cannot be read"), "{text}");
     }
     Request::new("text").assert_reply(&machines.there, "failed")
+}
+
+#[test]
+fn status_refuses_an_address_that_has_no_mailbox() -> io::Result<()> {
+    let id = Uuid::now_v7().to_string();
+    for (address, form) in [("User", "user"), ("worker:a", "worker:")] {
+        let output = courier(&["status", "--id", &id, "--to", address], b"")?;
+        assert_eq!(output.status.code(), Some(2), "{address}: {output:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            format!("REFUSED: cargo-courier does not deliver to `{form}`; use send.py\n")
+        );
+    }
+    Ok(())
 }
 
 #[test]

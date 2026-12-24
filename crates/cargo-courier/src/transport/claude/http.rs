@@ -13,6 +13,7 @@ use crate::bounded;
 use crate::bounded::ReadError;
 use crate::budget::Budget;
 use crate::budget::Deadline;
+use crate::budget::ReadAllowance;
 use crate::stream::TimedStream;
 
 /// One request or one reply.
@@ -23,56 +24,71 @@ pub(super) struct HttpMessage {
     pub(super) body:       Vec<u8>,
 }
 
-#[derive(Debug, thiserror::Error)]
-pub(super) enum HttpError {
-    #[error(transparent)]
-    Read(#[from] ReadError),
-    #[error("the HTTP message has no end")]
-    Incomplete,
-    #[error("the HTTP message is not in the known form")]
-    Form,
-}
-
 impl HttpMessage {
     /// Reads one message of at most `MESSAGE_BYTES`. The other end can keep the connection open.
     pub(super) fn read(stream: &UnixStream, budget: &mut Budget) -> Result<Self, HttpError> {
-        let reservation = budget
-            .reads
-            .reserve(MESSAGE_BYTES as u64)
-            .map_err(ReadError::from)?;
-        let mut bytes = Vec::new();
-        let message = Self::receive(TimedStream::new(stream, budget.deadline), &mut bytes);
-        budget.reads.settle(reservation, bytes.len() as u64);
-        message
+        Self::receive(TimedStream::new(stream, budget.deadline), &mut budget.reads)
     }
 
-    fn receive(mut reader: impl Read, bytes: &mut Vec<u8>) -> Result<Self, HttpError> {
-        let mut chunk = [0; MESSAGE_CHUNK_BYTES];
+    fn receive(mut reader: impl Read, reads: &mut ReadAllowance) -> Result<Self, HttpError> {
+        let mut incoming = IncomingMessage::default();
         loop {
-            if let Some(message) = Self::parse(bytes)? {
+            if let ParsedMessage::Complete(message) = incoming.read_from(&mut reader, reads)? {
                 return Ok(message);
             }
-            let free = MESSAGE_BYTES - bytes.len();
-            if free == 0 {
-                return Err(ReadError::TooLarge.into());
-            }
-            let count = reader
-                .read(&mut chunk[..MESSAGE_CHUNK_BYTES.min(free)])
-                .map_err(ReadError::Io)?;
-            if count == 0 {
-                return Err(HttpError::Incomplete);
-            }
-            bytes.extend_from_slice(&chunk[..count]);
         }
     }
+}
 
-    /// Gives `None` while `bytes` is only a part of the message.
-    fn parse(bytes: &[u8]) -> Result<Option<Self>, HttpError> {
+/// The bytes of one message that arrived until now.
+#[derive(Default)]
+pub(super) struct IncomingMessage {
+    bytes: Vec<u8>,
+}
+
+impl IncomingMessage {
+    /// Reads from `reader` one time. A connection that is ready to read gives its bytes with no
+    /// wait.
+    pub(super) fn read_from(
+        &mut self,
+        mut reader: impl Read,
+        reads: &mut ReadAllowance,
+    ) -> Result<ParsedMessage, HttpError> {
+        let free = MESSAGE_BYTES - self.bytes.len();
+        if free == 0 {
+            return Err(ReadError::TooLarge.into());
+        }
+        let mut chunk = [0; MESSAGE_CHUNK_BYTES];
+        let length = MESSAGE_CHUNK_BYTES.min(free);
+        let reservation = reads.reserve(length as u64).map_err(ReadError::from)?;
+        let result = reader.read(&mut chunk[..length]);
+        reads.settle(
+            reservation,
+            result.as_ref().map_or(0, |count| *count as u64),
+        );
+        let count = result.map_err(ReadError::Io)?;
+        if count == 0 {
+            return Err(HttpError::Incomplete);
+        }
+        self.bytes.extend_from_slice(&chunk[..count]);
+        ParsedMessage::parse(&self.bytes)
+    }
+}
+
+/// The message in the bytes that arrived.
+pub(super) enum ParsedMessage {
+    Complete(HttpMessage),
+    /// The end of the message did not arrive.
+    Incomplete,
+}
+
+impl ParsedMessage {
+    fn parse(bytes: &[u8]) -> Result<Self, HttpError> {
         let Some(head_end) = bytes
             .windows(HEAD_END.len())
             .position(|window| window == HEAD_END)
         else {
-            return Ok(None);
+            return Ok(Self::Incomplete);
         };
         let head = str::from_utf8(&bytes[..head_end]).map_err(|_| HttpError::Form)?;
         let body = &bytes[head_end + HEAD_END.len()..];
@@ -84,11 +100,23 @@ impl HttpMessage {
             .map_or(Ok(0), |(_, length)| length.trim().parse())
             .map_err(|_| HttpError::Form)?;
         let length = bounded::check_length(declared, MESSAGE_BYTES as u64)?;
-        Ok(body.get(..length).map(|body| Self {
-            start_line,
-            body: body.to_vec(),
+        Ok(body.get(..length).map_or(Self::Incomplete, |body| {
+            Self::Complete(HttpMessage {
+                start_line,
+                body: body.to_vec(),
+            })
         }))
     }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(super) enum HttpError {
+    #[error(transparent)]
+    Read(#[from] ReadError),
+    #[error("the HTTP message has no end")]
+    Incomplete,
+    #[error("the HTTP message is not in the known form")]
+    Form,
 }
 
 /// Writes one message with a JSON body.
@@ -117,13 +145,15 @@ mod tests {
     use std::io;
     use std::io::Read;
 
+    use super::CONTENT_LENGTH;
     use super::HttpError;
     use super::HttpMessage;
     use super::MESSAGE_BYTES;
     use crate::bounded::ReadError;
+    use crate::budget::tests;
 
     fn receive(reader: impl Read) -> Result<HttpMessage, HttpError> {
-        HttpMessage::receive(reader, &mut Vec::new())
+        HttpMessage::receive(reader, &mut tests::ample().reads)
     }
 
     #[test]
@@ -155,7 +185,13 @@ mod tests {
             Err(HttpError::Form)
         ));
         let large = format!("POST /a\r\nContent-Length: {}\r\n\r\n", MESSAGE_BYTES + 1);
-        for result in [receive(io::repeat(b'a')), receive(large.as_bytes())] {
+        // The body alone is in the limit.
+        let head = format!("POST /a\r\n{CONTENT_LENGTH}: {MESSAGE_BYTES}\r\n\r\n");
+        for result in [
+            receive(io::repeat(b'a')),
+            receive(large.as_bytes()),
+            receive(head.as_bytes().chain(io::repeat(b'a'))),
+        ] {
             assert!(matches!(result, Err(HttpError::Read(ReadError::TooLarge))));
         }
     }

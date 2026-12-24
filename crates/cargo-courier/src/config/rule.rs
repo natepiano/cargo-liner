@@ -5,6 +5,7 @@ use std::fmt::Display;
 use std::fmt::Formatter;
 use std::time::Duration;
 
+use crate::message::QuietPeriod;
 use crate::transport::RouteState;
 use crate::zone::ZoneError;
 
@@ -18,7 +19,7 @@ pub(super) trait Rule {
 }
 
 /// Why a setting takes its default.
-#[derive(Debug, PartialEq, thiserror::Error)]
+#[derive(Debug, thiserror::Error)]
 pub(crate) enum SettingError {
     #[error("the setting is missing")]
     Missing,
@@ -150,21 +151,26 @@ impl Rule for Whole {
     }
 }
 
-/// A number that can have a fraction.
-pub(super) struct Decimal {
+/// The minutes of a `QuietPeriod`. A `Duration` can hold each value that `parse` gives.
+pub(super) struct Minutes {
     pub(super) key:     &'static str,
     pub(super) limits:  Limits<f64>,
     pub(super) default: f64,
 }
 
-impl Rule for Decimal {
+impl Rule for Minutes {
     type Value = f64;
 
     fn key(&self) -> &'static str { self.key }
 
     fn default(&self) -> f64 { self.default }
 
-    fn parse(&self, text: &str) -> Result<f64, SettingError> { decimal(text, self.limits) }
+    fn parse(&self, text: &str) -> Result<f64, SettingError> {
+        let minutes = decimal(text, self.limits)?;
+        QuietPeriod::time(minutes)
+            .map(|_| minutes)
+            .map_err(|_| SettingError::DecimalOutOfRange(self.limits))
+    }
 }
 
 /// A time in seconds that can have a fraction.

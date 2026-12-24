@@ -37,6 +37,7 @@ use constants::PROGRAM_NAME;
 use constants::RECEIPT_CHECK_BYTES;
 use constants::RECEIPT_CHECK_OFFSETS;
 use constants::RECEIPT_CHECK_SECONDS;
+use constants::RECEIPT_CHECKS_IN_ATTEMPT;
 use constants::RECEIPT_KEEP_HOURS;
 use constants::RECEIPT_PAGE_BYTES;
 use constants::RECEIPT_PAGE_ENTRIES;
@@ -129,7 +130,8 @@ pub(crate) struct DeliverySettings {
     urgent_total:              Duration,
 }
 
-/// The resident memory of a helper that stays active.
+/// The memory that one idle helper adds: the proportional set size on Linux and the physical
+/// footprint on macOS.
 #[derive(Debug, PartialEq, Eq)]
 struct HelperSettings {
     maximum_bytes: u64,
@@ -280,9 +282,12 @@ impl Settings {
             host,
             &mut load,
         ));
-        let (connect_timeout, known) = {
+        let (connect_timeout, aliases, known) = {
             let mut reader = SettingReader::open(directory, MACHINES_FILE, host, &mut load);
-            (reader.read(&PEER_CONNECT_TIMEOUT), reader.machines())
+            let connect_timeout = reader.read(&PEER_CONNECT_TIMEOUT);
+            let aliases = reader.aliases();
+            let known = reader.machines(&aliases);
+            (connect_timeout, aliases, known)
         };
         let zone = SettingReader::open(directory, ZONE_FILE, host, &mut load).zone(zone_folders);
         let mut reader = SettingReader::open(directory, SEND_FILE, host, &mut load);
@@ -292,7 +297,7 @@ impl Settings {
                 .iter()
                 .find(|machine| machine.hosts.iter().any(|key| key == host))
                 .map(|machine| machine.name.clone()),
-            timer: reader.timer_machine(&known),
+            timer: reader.timer_machine(&aliases),
             known,
         };
         let mut settings = Self {
@@ -366,7 +371,11 @@ impl Settings {
             .iter()
             .chain(self.receipts.check_offsets.last())
             .fold(Duration::ZERO, |sum, delay| sum.saturating_add(*delay));
-        if self.receipts.check_bytes.saturating_mul(3) > self.delivery.read_bytes {
+        let check_bytes = self
+            .receipts
+            .check_bytes
+            .saturating_mul(RECEIPT_CHECKS_IN_ATTEMPT);
+        if check_bytes > self.delivery.read_bytes {
             Some(RelatedRule::ReceiptChecksFitAttempt)
         } else if self.batch.bytes > self.mailbox.routine.bytes {
             Some(RelatedRule::BatchFitsMailbox)
@@ -563,25 +572,40 @@ receiver_rate_count=100
 max_keys=256
 ";
 
+    const UTC_MINUTE: &str = "1970-01-01 00:00 UTC";
+
     /// Loads the five files with `changes` in front of `SEND`, where the first line wins.
     fn load(changes: &str) -> Settings { load_with_zone(changes, "zone=Fixed") }
 
     fn load_with_zone(changes: &str, zone: &str) -> Settings {
+        load_from(&folder_with(changes, zone, Some(MACHINES)))
+    }
+
+    /// A folder with the settings files. `machines.conf` is absent where `machines` has no text.
+    fn folder_with(changes: &str, zone: &str, machines: Option<&str>) -> TempDir {
         let folder = TempDir::new().unwrap();
         for (file, text) in [
             (SEND_FILE, format!("{changes}\n{SEND}").as_str()),
-            (MACHINES_FILE, MACHINES),
             (CODEX_DAEMON_FILE, CODEX_DAEMON),
             (REPEAT_FILE, REPEATS),
             (ZONE_FILE, zone),
             ("broken", "not a zone"),
-        ] {
+        ]
+        .into_iter()
+        .chain(machines.map(|text| (MACHINES_FILE, text)))
+        {
             fs::write(folder.path().join(file), text).unwrap();
         }
-        let fixed = tests::zone_file(25_200, "+07", "<+07>-7");
-        fs::write(folder.path().join("Fixed"), fixed).unwrap();
+        fs::write(folder.path().join("Fixed"), tests::fixed_zone_file()).unwrap();
+        folder
+    }
+
+    fn load_from(folder: &TempDir) -> Settings {
         Settings::load_on(folder.path(), "builder", &[folder.path().to_owned()])
     }
+
+    /// The start of the year 1970 in the zone of the user.
+    fn first_minute(settings: &Settings) -> String { settings.zone.minute(Timestamp::UNIX_EPOCH) }
 
     fn fault_lines(settings: &Settings) -> Vec<String> {
         settings.faults().iter().map(ToString::to_string).collect()
@@ -616,13 +640,13 @@ max_keys=256
             ]
         );
         assert_eq!(empty.machines.known, [] as [Machine; 0]);
+        assert_eq!(first_minute(&empty), UTC_MINUTE);
         assert_eq!(empty.bytes_read, 0);
 
         let full = load("");
         assert_eq!(fault_lines(&full), [""; 0]);
-        let zone_file = tests::zone_file(25_200, "+07", "<+07>-7");
         let texts = ["\n", SEND, MACHINES, CODEX_DAEMON, REPEATS, "zone=Fixed"];
-        let bytes = texts.into_iter().map(str::len).sum::<usize>() + zone_file.len();
+        let bytes = texts.into_iter().map(str::len).sum::<usize>() + tests::fixed_zone_file().len();
         assert_eq!(full.bytes_read, bytes as u64);
         assert_eq!(values(empty), values(full));
     }
@@ -678,6 +702,13 @@ max_keys=256
                 "courier.message.body_bytes=16385",
                 "not in the range 1..16384",
             ),
+            // The fault names the line of the host.
+            (
+                "courier.urgent.total_seconds.builder=121",
+                "not in the range 1..120",
+            ),
+            ("producer_batch_minutes=1e300", "not in the range 0.001.."),
+            ("session_batch_minutes=1e300", "not in the range 0.001.."),
             ("courier.slots.urgent=0", "not in the range 1..8"),
             ("courier.batch.bytes=-1", "not a whole number"),
             ("courier.receipt.check_offsets_seconds=0 30 30", "ascending"),
@@ -685,6 +716,7 @@ max_keys=256
             ("courier.program=", "empty"),
             ("courier.route.codex=yes", "not `off` or `on`"),
             ("courier.timer.machine=other", "no alias"),
+            ("courier.timer.machine=a b", "not a machine name"),
         ] {
             let settings = load(line);
             let lines = fault_lines(&settings);
@@ -700,16 +732,34 @@ max_keys=256
     }
 
     #[test]
+    fn a_fault_of_the_machines_adds_no_fault_for_the_timer_machine() {
+        let timer = "courier.timer.machine=laptop";
+        let without_platform = MACHINES.replace("laptop.platform=darwin\n", "");
+        for (machines, fault) in [
+            (None, "machines.conf: "),
+            (
+                Some(without_platform.as_str()),
+                "machines.conf: laptop.platform: the setting is missing",
+            ),
+        ] {
+            let settings = load_from(&folder_with(timer, "zone=Fixed", machines));
+            let lines = fault_lines(&settings);
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            assert!(lines[0].starts_with(fault), "{lines:?}");
+            assert_eq!(settings.machines.timer, "laptop");
+        }
+    }
+
+    #[test]
     fn a_zone_that_cannot_be_used_gives_utc_and_one_fault() {
-        let minute = |settings: &Settings| settings.zone.minute(Timestamp::UNIX_EPOCH);
-        assert_eq!(minute(&load("")), "1970-01-01 07:00 +07");
+        assert_eq!(first_minute(&load("")), "1970-01-01 07:00 +07");
         for (line, reason) in [
             ("zone=", "`` is not the name of a time zone"),
             ("zone=../Fixed", "`../Fixed` is not the name of a time zone"),
             ("zone=Other", "no folder has the file of the zone `Other`"),
             (
                 "zone=broken",
-                "the file of the zone `broken` cannot be used",
+                "the file of the zone `broken` cannot be used: the file is not a zone file",
             ),
         ] {
             let settings = load_with_zone("", line);
@@ -717,7 +767,7 @@ max_keys=256
                 fault_lines(&settings),
                 [format!("user_zone.conf: zone: {reason}")]
             );
-            assert_eq!(minute(&settings), "1970-01-01 00:00 UTC");
+            assert_eq!(first_minute(&settings), UTC_MINUTE);
         }
     }
 
@@ -743,6 +793,7 @@ max_keys=256
                 "user_zone.conf: zone: the setting is missing",
             ]
         );
+        assert_eq!(first_minute(&settings), UTC_MINUTE);
         assert_eq!(values(settings), values(load("")));
     }
 

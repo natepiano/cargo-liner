@@ -70,6 +70,12 @@ impl ReadAllowance {
         self.remaining = self.remaining.saturating_sub(bytes);
     }
 
+    /// Counts `bytes` in `used` and leaves `remaining` as it is. The reads of these bytes had a
+    /// limit of their own.
+    pub(crate) const fn count(&mut self, bytes: u64) {
+        self.limit = self.limit.saturating_add(bytes);
+    }
+
     pub(crate) const fn remaining(&self) -> u64 { self.remaining }
 
     pub(crate) const fn used(&self) -> u64 { self.limit - self.remaining }
@@ -141,6 +147,14 @@ impl RemainingBudget {
             milliseconds: u64::try_from(time.as_millis()).unwrap_or(u64::MAX),
         }
     }
+
+    /// The smaller value of each limit.
+    pub(crate) fn within(self, limits: Self) -> Self {
+        Self {
+            read_bytes:   self.read_bytes.min(limits.read_bytes),
+            milliseconds: self.milliseconds.min(limits.milliseconds),
+        }
+    }
 }
 
 impl From<&Budget> for RemainingBudget {
@@ -169,6 +183,7 @@ pub(crate) mod tests {
     use super::ReadAllowance;
     use super::RemainingBudget;
     use crate::config::Settings;
+    use crate::constants::SHUTDOWN_HEADROOM;
 
     /// A budget that no test uses up.
     pub(crate) fn ample() -> Budget {
@@ -203,15 +218,16 @@ pub(crate) mod tests {
 
     #[test]
     fn a_child_deadline_never_extends_its_parent() {
-        let parent = Deadline::after(Duration::from_secs(10));
+        let limit = Duration::from_secs(10);
+        let parent = Deadline::after(limit);
         assert_eq!(parent.within(Duration::MAX).end, parent.end);
         assert!(parent.within(Duration::from_secs(1)).end < parent.end);
-        assert!(parent.remaining().unwrap() < Duration::from_millis(9_951));
+        assert!(parent.remaining().unwrap() + SHUTDOWN_HEADROOM <= limit);
     }
 
     #[test]
     fn the_headroom_is_not_available() {
-        let deadline = Deadline::after(Duration::from_millis(50));
+        let deadline = Deadline::after(SHUTDOWN_HEADROOM);
         assert_eq!(deadline.remaining(), Err(DeadlineError::Passed));
     }
 
@@ -220,13 +236,14 @@ pub(crate) mod tests {
         let folder = TempDir::new().unwrap();
         let mut settings = Settings::load(folder.path());
         settings.bytes_read = 3;
-        let first =
-            Budget::for_attempt(&settings, RemainingBudget::new(10, Duration::from_secs(5)));
+        let time = Duration::from_secs(5);
+        let first = Budget::for_attempt(&settings, RemainingBudget::new(10, time));
         assert_eq!((first.reads.remaining(), first.reads.used()), (7, 3));
 
         let carried = RemainingBudget::from(&first);
         assert_eq!(carried.read_bytes, 7);
-        assert!((1..=4_950).contains(&carried.milliseconds));
+        assert_ne!(carried.milliseconds, 0);
+        assert!(Duration::from_millis(carried.milliseconds) + SHUTDOWN_HEADROOM <= time);
         let next = Budget::for_attempt(&settings, carried);
         assert_eq!(next.reads.remaining(), 4);
 
