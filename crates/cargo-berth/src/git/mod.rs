@@ -23,6 +23,7 @@ mod protocol;
 mod reachability;
 mod read;
 mod refs;
+mod saved_merge;
 mod snapshot;
 #[cfg(not(test))]
 mod spawn_lock;
@@ -41,6 +42,7 @@ pub(crate) use command::command_fixture;
 pub(crate) use command::query;
 pub(crate) use command::with_spawn_lock;
 pub(crate) use constants::GIT_DIR_PREFIX;
+pub(crate) use constants::SAVED_MERGES_FILE;
 pub(crate) use discovery::hooks_directory;
 pub(crate) use error::GitError;
 pub(crate) use error::GitOutputSource;

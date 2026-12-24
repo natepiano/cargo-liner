@@ -4874,6 +4874,62 @@ fn a_part_of_finished_peer_work_is_a_unit_write() {
     fixture.assert_entered_by(&response, &part);
 }
 
+/// The peer merges the work of an active reservation, and the incursion belongs to the peer. The
+/// peer cannot checkpoint while the active branch still has that commit. After the active unit
+/// rewrites its commit, the peer can checkpoint. The lane then receives finished work and has
+/// nothing to correct.
+#[test]
+fn active_work_in_finished_peer_work_enters_only_through_the_peer() {
+    const ACTIVE_RUN: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1e";
+    let fixture = FinishedPeerWork::new(EarlierLaneMerge::None);
+    let (_active_directory, active) = foreign_worktree(&fixture.repository, "active-holder");
+    let active_id = claim(&active, "file:active.txt", ACTIVE_RUN);
+    let unfinished = commit_entering_path(&active, "active.txt", "active work\n");
+    dirty_source(&active, "active.txt");
+    merge_without_hooks(&fixture.peer, "active-holder");
+
+    let peer = json(&post_commit_drift(&fixture.peer, &[]));
+
+    let entered = incursion_for(&incursion_effects(&peer), "active.txt");
+    assert_eq!(
+        entered["foreign_reservation_ids"],
+        serde_json::json!([active_id]),
+        "{peer}"
+    );
+    assert_eq!(entered["commits"][0]["commit"], unfinished, "{peer}");
+    assert_success(&run_berth_with_run(
+        &fixture.peer,
+        &["resolve", &fixture.peer_id, "--every-incursion", "--json"],
+        SECOND_RUN,
+    ));
+    let refused = run_berth(&fixture.peer, &["release", &fixture.peer_id, "--json"]);
+    assert_eq!(refused.status.code(), Some(5), "{refused:?}");
+    assert_eq!(
+        json(&refused)["payload"]["checkpoint_ownership"],
+        serde_json::json!([{
+            "check": "foreign_work",
+            "commit": unfinished,
+            "reservation_id": active_id,
+        }]),
+        "{refused:?}"
+    );
+    fs::write(active.join("active.txt"), "active work, rewritten\n").expect("rewritten work");
+    GIT.run_without_hooks(&active, ["add", "active.txt"]);
+    GIT.run_without_hooks(&active, ["commit", "--quiet", "--amend", "--no-edit"]);
+    fixture.checkpoint_peer();
+    let finished = git_stdout(&fixture.peer, &["rev-parse", "HEAD"]);
+
+    let lane = fixture.merge_below_a_later_commit(&finished);
+
+    assert!(incursion_effects(&lane).is_empty(), "{lane}");
+    let charged = journal_events(fixture.repository.path())
+        .into_iter()
+        .filter(|event| event["op"] == "incursion")
+        .map(|event| event["reservation_id"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(charged, [serde_json::json!(fixture.peer_id)], "{lane}");
+}
+
 /// The order "holder before peer" still holds after the lane receives the peer's work. The
 /// check that refuses the lane is the trunk gate: `entering_reservations` finds the peer's
 /// protected tip in the proposed trunk, and the peer's order edge is not met.

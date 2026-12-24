@@ -6,6 +6,9 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::Path;
 
+use serde::Serialize;
+use uuid::Uuid;
+
 use super::FileOperationError;
 
 fn write_temporary_file(
@@ -65,6 +68,25 @@ pub(crate) fn replace(
         std::mem::drop(fs::remove_file(temporary_path));
     }
     publication
+}
+
+/// Replace one disposable record through a temporary file, so a reader never sees half of one.
+///
+/// No writer waits for a lock or for the disk, and a failure keeps the earlier record.
+pub(crate) fn publish_record(record_path: &Path, record: &impl Serialize) {
+    let (Ok(bytes), Some(file_name)) = (
+        serde_json::to_vec(record),
+        record_path.file_name().and_then(|name| name.to_str()),
+    ) else {
+        return;
+    };
+    let temporary_path = record_path.with_file_name(format!("{file_name}.{}.tmp", Uuid::now_v7()));
+    if fs::write(&temporary_path, bytes)
+        .and_then(|()| fs::rename(&temporary_path, record_path))
+        .is_err()
+    {
+        std::mem::drop(fs::remove_file(&temporary_path));
+    }
 }
 
 #[cfg(test)]
