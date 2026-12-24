@@ -7,6 +7,7 @@ use std::path::Path;
 
 use serde::de::DeserializeOwned;
 
+use super::constants::SCHEDULE_LIMITS;
 use crate::bounded;
 use crate::bounded::ReadError;
 use crate::bounded::json_shape;
@@ -25,6 +26,23 @@ pub(super) enum RecordError {
     Read(#[from] ReadError),
     #[error(transparent)]
     Json(#[from] JsonError),
+}
+
+/// The limits of a file that holds a list of at most `entries` entries.
+pub(super) const fn list_limits(
+    entries: usize,
+    entry_bytes: usize,
+    entry_values: usize,
+) -> ShapeLimits {
+    ShapeLimits {
+        bytes: entries
+            .saturating_mul(entry_bytes)
+            .saturating_add(SCHEDULE_LIMITS.bytes),
+        values: entries
+            .saturating_mul(entry_values)
+            .saturating_add(SCHEDULE_LIMITS.values),
+        ..SCHEDULE_LIMITS
+    }
 }
 
 pub(super) fn read<T: DeserializeOwned>(

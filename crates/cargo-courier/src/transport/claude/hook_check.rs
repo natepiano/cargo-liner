@@ -16,8 +16,6 @@ use serde::Deserialize;
 use serde_json::Error as SerdeError;
 use serde_json::Value;
 use serde_json::json;
-use sha2::Digest;
-use sha2::Sha256;
 
 use super::constants::ESCAPED_BYTES;
 use super::constants::HOOK_DEPTH;
@@ -292,7 +290,7 @@ impl ToolCall {
         let facts = serde_json::to_vec(&ToolCallFacts {
             session,
             to: address.to_owned(),
-            checksum: Checksum::from(<[u8; 32]>::from(Sha256::digest(message))),
+            checksum: Checksum::of(message),
             message_bytes: message.len(),
         })?;
         http::write(&stream, POST_VERIFY, &facts, budget.deadline)?;

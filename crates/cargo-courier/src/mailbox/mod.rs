@@ -4,6 +4,12 @@
 mod capacity;
 mod constants;
 mod durable;
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod fixture;
 mod index;
 #[cfg(test)]
 #[allow(
@@ -14,7 +20,25 @@ mod layout_tests;
 mod lock;
 #[cfg_attr(not(test), expect(dead_code, reason = "first user: the admission"))]
 mod pending;
+#[cfg_attr(not(test), expect(dead_code, reason = "first user: the admission"))]
+mod receipts;
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod receipts_tests;
 mod record;
+#[cfg_attr(not(test), expect(dead_code, reason = "first user: the admission"))]
+mod repeat;
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod repeat_tests;
+#[cfg_attr(not(test), expect(dead_code, reason = "first user: the admission"))]
+mod result;
 pub(crate) mod review;
 #[cfg_attr(not(test), expect(dead_code, reason = "first user: the admission"))]
 mod schedule;
@@ -27,7 +51,9 @@ use serde_json::Error;
 use self::constants::INDEX_FILE;
 use self::constants::MAILBOXES_FOLDER;
 use self::constants::PENDING_FOLDER;
+use self::constants::ROUTINE_RECEIPTS_FOLDER;
 use self::constants::TEMPORARY_FOLDER;
+use self::constants::URGENT_RECEIPTS_FOLDER;
 use self::durable::DurableError;
 use self::index::Index;
 use self::lock::LockError;
@@ -45,6 +71,7 @@ use crate::identity::MailboxId;
 /// The folder of one mailbox, with its schedule and its index.
 #[derive(Debug)]
 struct Mailbox {
+    id:      MailboxId,
     folder:  PathBuf,
     /// The largest number of messages that the settings permit.
     entries: usize,
@@ -108,6 +135,7 @@ impl Mailbox {
             .messages
             .saturating_add(settings.mailbox.urgent.messages);
         let mailbox = Self {
+            id:      id.clone(),
             folder:  root.join(id.to_string()),
             entries: usize::try_from(entries).unwrap_or(usize::MAX),
         };
@@ -153,7 +181,12 @@ impl Mailbox {
     /// Creates the folders and the first two files. The schedule is the last one, so an interrupted
     /// call starts again.
     fn create(&self, lock: &MailboxLock, budget: &mut Budget) -> Result<(), MailboxError> {
-        for folder in [PENDING_FOLDER, TEMPORARY_FOLDER] {
+        for folder in [
+            PENDING_FOLDER,
+            ROUTINE_RECEIPTS_FOLDER,
+            TEMPORARY_FOLDER,
+            URGENT_RECEIPTS_FOLDER,
+        ] {
             durable::create_folder(&self.folder.join(folder))?;
         }
         let index = match self.index(budget) {

@@ -23,6 +23,10 @@ pub(super) const REPLY_LABEL: &str = "Reply to:";
 pub(super) const SENDER_LABEL: &str = "Sender:";
 pub(super) const SENT_LABEL: &str = "Sent:";
 
+// sender
+pub(super) const NAME_KEY_PREFIX: &str = "name:";
+pub(super) const STAFF_KEY_PREFIX: &str = "staff:";
+
 // urgency
 /// The prefixes that make a message to a director urgent, in upper or lower case.
 pub(super) const DIRECTOR_URGENT_PREFIXES: [&str; 4] =

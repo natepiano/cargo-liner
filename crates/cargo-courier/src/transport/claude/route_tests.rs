@@ -29,8 +29,6 @@ use std::time::Duration;
 use serde_json::Deserializer;
 use serde_json::Value;
 use serde_json::json;
-use sha2::Digest;
-use sha2::Sha256;
 use tempfile::Builder;
 use tempfile::TempDir;
 
@@ -101,7 +99,7 @@ pub(super) fn submission(text: &str) -> Submission {
     Submission {
         delivery: DeliveryId::new(),
         text:     text.to_owned(),
-        checksum: Checksum::from(<[u8; 32]>::from(Sha256::digest(text))),
+        checksum: Checksum::of(text),
     }
 }
 

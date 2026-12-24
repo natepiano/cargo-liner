@@ -91,9 +91,9 @@ pub(crate) struct Settings {
     pub(crate) mailbox:    MailboxSettings,
     program:               String,
     pub(crate) quiet:      QuietSettings,
-    receipts:              ReceiptSettings,
+    pub(crate) receipts:   ReceiptSettings,
     repair_interval:       Duration,
-    repeats:               RepeatSettings,
+    pub(crate) repeats:    RepeatSettings,
     pub(crate) routes:     RouteSettings,
     slots:                 SlotSettings,
     temporary_expiry:      Duration,
@@ -181,24 +181,24 @@ pub(crate) struct QuietSettings {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct ReceiptSettings {
-    check_bytes:   u64,
+pub(crate) struct ReceiptSettings {
+    check_bytes:             u64,
     /// The time of each check after the submission.
-    check_offsets: Vec<Duration>,
-    check_timeout: Duration,
-    keep:          Duration,
-    page_bytes:    u64,
-    page_entries:  u64,
-    pages:         u64,
+    check_offsets:           Vec<Duration>,
+    check_timeout:           Duration,
+    pub(crate) keep:         Duration,
+    pub(crate) page_bytes:   u64,
+    pub(crate) page_entries: u64,
+    pub(crate) pages:        u64,
 }
 
 /// The limits of the rule that holds repeated messages.
 #[derive(Debug, PartialEq, Eq)]
-struct RepeatSettings {
-    count:         u64,
-    keys:          u64,
-    receiver_rate: u64,
-    window:        Duration,
+pub(crate) struct RepeatSettings {
+    pub(crate) count:  u64,
+    pub(crate) keys:   u64,
+    receiver_rate:     u64,
+    pub(crate) window: Duration,
 }
 
 #[derive(Debug, PartialEq, Eq)]

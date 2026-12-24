@@ -32,6 +32,9 @@ pub(crate) const VERSION_OPTION: &str = "--version";
 // identity
 pub(crate) const CHECKSUM_LENGTH: usize = 64;
 pub(crate) const CHECKSUM_PREFIX: &str = "sha256:";
+/// The longest conversation ID. A native ID is a UUID of 36 characters. The largest receipt entry
+/// must fit `RECEIPT_ENTRY_BYTES` with an ID of this length.
+pub(crate) const CONVERSATION_LENGTH: usize = 48;
 pub(crate) const STAFF_ID_LENGTH: usize = 12;
 pub(crate) const STAFF_ID_LETTER: char = 's';
 pub(crate) const STAFF_MAILBOX_PREFIX: &str = "staff-";
