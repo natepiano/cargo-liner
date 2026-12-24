@@ -13,6 +13,7 @@ use super::StoredMessage;
 use super::Timestamp;
 use super::UnavailableReason;
 use super::notice;
+use crate::budget;
 use crate::identity::DeliveryId;
 use crate::identity::Family;
 use crate::identity::MachineName;
@@ -29,7 +30,7 @@ const LATE: &str = "2026-02-03T04:06:00Z";
 
 fn delivery() -> DeliveryId { DeliveryId::try_from(DELIVERY).unwrap() }
 
-fn staff() -> (Sender, ReplyRoute) {
+fn staff() -> (Sender, Option<ReplyRoute>) {
     sender(
         "builder",
         SenderIdentity::Staff {
@@ -40,7 +41,7 @@ fn staff() -> (Sender, ReplyRoute) {
     )
 }
 
-fn session() -> (Sender, ReplyRoute) {
+fn session() -> (Sender, Option<ReplyRoute>) {
     sender(
         "tester",
         SenderIdentity::Session {
@@ -50,27 +51,31 @@ fn session() -> (Sender, ReplyRoute) {
     )
 }
 
-fn unavailable(reason: UnavailableReason) -> (Sender, ReplyRoute) {
-    sender("script", SenderIdentity::Unavailable { reason }, "script")
+fn unavailable(reason: UnavailableReason) -> (Sender, Option<ReplyRoute>) {
+    let sender = Sender {
+        name:     "script".to_owned(),
+        identity: SenderIdentity::Unavailable { reason },
+    };
+    (sender, None)
 }
 
-fn sender(name: &str, identity: SenderIdentity, address: &str) -> (Sender, ReplyRoute) {
+fn sender(name: &str, identity: SenderIdentity, address: &str) -> (Sender, Option<ReplyRoute>) {
     (
         Sender {
             name: name.to_owned(),
             identity,
         },
-        ReplyRoute {
+        Some(ReplyRoute {
             address: address.to_owned(),
             machine: MachineName::try_from("laptop").unwrap(),
-        },
+        }),
     )
 }
 
 /// A routine message whose ID ends in `last`.
 fn message(
     last: u8,
-    (from, reply_route): (Sender, ReplyRoute),
+    (from, reply_route): (Sender, Option<ReplyRoute>),
     sent: &str,
     body: &str,
 ) -> StoredMessage {
@@ -78,7 +83,7 @@ fn message(
     StoredMessage {
         id: MessageId::try_from(id.as_str()).unwrap(),
         from,
-        sender_family: Family::Codex,
+        sender_family: Some(Family::Codex),
         to: "director".to_owned(),
         address_type: AddressType::Name,
         recipient: BoundRecipient::Staff {
@@ -121,27 +126,27 @@ fn one_message_has_the_sender_after_its_first_line() {
 }
 
 #[test]
-fn a_sender_without_a_staff_record_has_its_machine_in_the_reply_line() {
+fn a_sender_without_a_staff_record_has_its_machine_or_no_address_in_the_reply_line() {
     for (sender, native_id, name, address) in [
-        (session(), "session:b-2", "tester", "session:b-2"),
+        (session(), "session:b-2", "tester", "session:b-2 on laptop"),
         (
             unavailable(UnavailableReason::NoSession),
             "unavailable (the sender has no session)",
             "script",
-            "script",
+            "unavailable",
         ),
         (
             unavailable(UnavailableReason::RecordUnreadable),
             "unavailable (the sender record is unreadable)",
             "script",
-            "script",
+            "unavailable",
         ),
     ] {
         assert_eq!(
             notice::single(&message(1, sender, LATE, "only"), delivery(), &Zone::UTC),
             format!(
                 "only\nSender native id: {native_id}\nSender: {name}\n\
-                 Reply to: {address} on laptop\nSent: 2026-02-03 04:06 UTC\n\n\
+                 Reply to: {address}\nSent: 2026-02-03 04:06 UTC\n\n\
                  Delivery ID: {DELIVERY}"
             )
         );
@@ -199,7 +204,12 @@ fn the_sent_line_has_the_zone_of_the_user() {
         tests::zone_file(25_200, "+07", "<+07>-7"),
     )
     .unwrap();
-    let zone = Zone::read("Fixed", &[folder.path().to_owned()]).unwrap();
+    let zone = Zone::read(
+        "Fixed",
+        &[folder.path().to_owned()],
+        &mut budget::tests::ample(),
+    )
+    .unwrap();
     let messages = [message(1, staff(), "2026-02-03T18:05:59Z", "only")];
     let grouped = notice::grouped(&messages, delivery(), &zone);
     assert_eq!(

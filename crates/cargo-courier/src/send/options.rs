@@ -17,8 +17,8 @@ use super::constants::TEXT;
 use super::constants::TIMEOUT;
 use super::constants::TO;
 use super::constants::URGENT;
-use super::constants::USER;
-use super::constants::USER_PUSH;
+use crate::address::Address;
+use crate::address::AddressError;
 use crate::cli::arguments::ArgumentError;
 use crate::cli::arguments::Arguments;
 use crate::cli::arguments::Flag;
@@ -28,36 +28,23 @@ use crate::identity::IdentityError;
 use crate::identity::MachineName;
 use crate::message::Protection;
 use crate::message::UrgentFlag;
+use crate::routing::Scope;
+use crate::routing::SenderName;
 
 /// The options of one `send` command after each check that needs no file.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct SendOptions {
     /// The recipient address as the sender wrote it.
     to:              String,
+    address:         Address,
     from:            SenderName,
     pub(super) body: BodySource,
     urgent:          UrgentFlag,
     /// A short label of the message. Without it, the message has no label.
     summary:         Option<String>,
     protection:      Protection,
-    location:        Location,
+    scope:           Scope,
     timeout:         Timeout,
-}
-
-/// The sender name that the recipient sees.
-#[derive(Debug, PartialEq, Eq)]
-enum SenderName {
-    /// The record of the sender gives the name.
-    FromRecord,
-    Given(String),
-}
-
-/// Where `send` looks for the recipient.
-#[derive(Debug, PartialEq, Eq)]
-enum Location {
-    Any,
-    Here,
-    Machine(MachineName),
 }
 
 /// How long the command tries to deliver routine mail.
@@ -69,6 +56,8 @@ enum Timeout {
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub(super) enum OptionError {
+    #[error(transparent)]
+    Address(#[from] AddressError),
     #[error(transparent)]
     Argument(#[from] ArgumentError),
     #[error("`{0}` is empty")]
@@ -96,30 +85,28 @@ impl SendOptions {
         if let Some(word) = read_arguments.words().first() {
             return Err(OptionError::UnexpectedWord(word.clone()));
         }
+        let to = filled(&read_arguments, TO)?.ok_or(OptionError::Missing(TO))?;
         Ok(Self {
-            to:         filled(&read_arguments, TO)?.ok_or(OptionError::Missing(TO))?,
-            from:       filled(&read_arguments, FROM)?
-                .map_or(SenderName::FromRecord, SenderName::Given),
-            body:       BodySource::try_from(&read_arguments)?,
-            urgent:     match read_arguments.flag(URGENT) {
+            address: Address::try_from(to.as_str())?,
+            to,
+            from: filled(&read_arguments, FROM)?.map_or(SenderName::FromRecord, SenderName::Given),
+            body: BodySource::try_from(&read_arguments)?,
+            urgent: match read_arguments.flag(URGENT) {
                 Flag::Present => UrgentFlag::Present,
                 Flag::Absent => UrgentFlag::Absent,
             },
-            summary:    filled(&read_arguments, SUMMARY)?,
+            summary: filled(&read_arguments, SUMMARY)?,
             protection: match read_arguments.flag(HUMAN) {
                 Flag::Present => Protection::Protected,
                 Flag::Absent => Protection::Normal,
             },
-            location:   Location::try_from(&read_arguments)?,
-            timeout:    Timeout::try_from(&read_arguments)?,
+            scope: scope(&read_arguments)?,
+            timeout: Timeout::try_from(&read_arguments)?,
         })
     }
 }
 
 fn refused_option(read_arguments: &ReadArguments) -> Option<&'static str> {
-    if read_arguments.values(TO).any(|address| address == USER) {
-        return Some(USER_PUSH);
-    }
     REFUSED_OPTIONS.iter().map(|(name, _)| *name).find(|name| {
         read_arguments.flag(name) == Flag::Present || read_arguments.values(name).next().is_some()
     })
@@ -149,18 +136,14 @@ impl TryFrom<&ReadArguments> for BodySource {
     }
 }
 
-impl TryFrom<&ReadArguments> for Location {
-    type Error = OptionError;
-
-    fn try_from(read_arguments: &ReadArguments) -> Result<Self, Self::Error> {
-        match (read_arguments.value(MACHINE)?, read_arguments.flag(HERE)) {
-            (Some(_), Flag::Present) => Err(OptionError::Exclusive(MACHINE, HERE)),
-            (Some(name), Flag::Absent) => MachineName::try_from(name)
-                .map(Self::Machine)
-                .map_err(OptionError::Machine),
-            (None, Flag::Present) => Ok(Self::Here),
-            (None, Flag::Absent) => Ok(Self::Any),
-        }
+fn scope(read_arguments: &ReadArguments) -> Result<Scope, OptionError> {
+    match (read_arguments.value(MACHINE)?, read_arguments.flag(HERE)) {
+        (Some(_), Flag::Present) => Err(OptionError::Exclusive(MACHINE, HERE)),
+        (Some(name), Flag::Absent) => MachineName::try_from(name)
+            .map(Scope::Machine)
+            .map_err(OptionError::Machine),
+        (None, Flag::Present) => Ok(Scope::Here),
+        (None, Flag::Absent) => Ok(Scope::Any),
     }
 }
 
@@ -189,14 +172,16 @@ mod tests {
     use std::path::PathBuf;
     use std::time::Duration;
 
+    use super::Address;
     use super::BodySource;
-    use super::Location;
     use super::OptionError;
+    use super::Scope;
     use super::SendOptions;
     use super::SenderName;
     use super::Timeout;
     use crate::cli::arguments::Arguments;
     use crate::identity::MachineName;
+    use crate::identity::NativeId;
     use crate::message::Protection;
     use crate::message::UrgentFlag;
 
@@ -210,12 +195,13 @@ mod tests {
             read(&["--to", "builder"]),
             Ok(SendOptions {
                 to:         "builder".to_owned(),
+                address:    Address::Name("builder".to_owned()),
                 from:       SenderName::FromRecord,
                 body:       BodySource::StandardInput,
                 urgent:     UrgentFlag::Absent,
                 summary:    None,
                 protection: Protection::Normal,
-                location:   Location::Any,
+                scope:      Scope::Any,
                 timeout:    Timeout::FromSettings,
             })
         );
@@ -229,19 +215,20 @@ mod tests {
             read(&words.split_whitespace().collect::<Vec<_>>()),
             Ok(SendOptions {
                 to:         "codex:a-1".to_owned(),
+                address:    Address::Conversation(NativeId::Codex("a-1".to_owned())),
                 from:       SenderName::Given("tester".to_owned()),
                 body:       BodySource::File(PathBuf::from("notes.txt")),
                 urgent:     UrgentFlag::Present,
                 summary:    Some("short".to_owned()),
                 protection: Protection::Protected,
-                location:   Location::Machine(MachineName::try_from("laptop").unwrap()),
+                scope:      Scope::Machine(MachineName::try_from("laptop").unwrap()),
                 timeout:    Timeout::Given(Duration::from_millis(1500)),
             })
         );
 
         let options = read(&["--to=builder", "--text=a=b", "--here"]).unwrap();
         assert_eq!(options.body, BodySource::Text("a=b".to_owned()));
-        assert_eq!(options.location, Location::Here);
+        assert_eq!(options.scope, Scope::Here);
         let options = read(&["--to", "builder", "--file", "-"]).unwrap();
         assert_eq!(options.body, BodySource::StandardInput);
     }

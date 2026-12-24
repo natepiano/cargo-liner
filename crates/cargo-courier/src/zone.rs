@@ -6,15 +6,13 @@ use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
 
-use chrono::DateTime;
-use chrono::FixedOffset;
-use chrono::Utc;
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 
+use crate::bounded;
+use crate::budget::Budget;
 use crate::constants::ZONE_FILE_BYTES;
 use crate::constants::ZONE_TIME_FORMAT;
-use crate::limited_read::LimitedRead;
 
 /// A time zone with the rules of its zone file.
 #[derive(Debug)]
@@ -35,7 +33,11 @@ impl Zone {
     pub(crate) const UTC: Self = Self(TimeZone::UTC);
 
     /// Reads the zone file `name` in the first of `folders` that has it.
-    pub(crate) fn read(name: &str, folders: &[PathBuf]) -> Result<Self, ZoneError> {
+    pub(crate) fn read(
+        name: &str,
+        folders: &[PathBuf],
+        budget: &mut Budget,
+    ) -> Result<Self, ZoneError> {
         let inside_folder = Path::new(name)
             .components()
             .all(|component| matches!(component, Component::Normal(_)));
@@ -48,28 +50,23 @@ impl Zone {
                 Err(error) if error.kind() == ErrorKind::NotFound => continue,
                 Err(_) => return Err(ZoneError::Unusable(name.to_owned())),
             };
-            return match LimitedRead::read(file, ZONE_FILE_BYTES) {
-                Ok(LimitedRead::Complete(bytes)) => TimeZone::tzif(name, &bytes).ok().map(Self),
-                Ok(LimitedRead::TooLarge) | Err(_) => None,
-            }
-            .ok_or_else(|| ZoneError::Unusable(name.to_owned()));
+            return bounded::read_capped(file, ZONE_FILE_BYTES, budget)
+                .ok()
+                .and_then(|bytes| TimeZone::tzif(name, &bytes).ok())
+                .map(Self)
+                .ok_or_else(|| ZoneError::Unusable(name.to_owned()));
         }
         Err(ZoneError::Absent(name.to_owned()))
     }
 
     /// The text `YYYY-MM-DD HH:MM <zone label>` of `time` in this zone.
-    pub(crate) fn minute(&self, time: DateTime<Utc>) -> String {
-        // The rules cover fewer years than `DateTime`. The last rule holds for each later time.
-        let instant =
-            Timestamp::from_microsecond(time.timestamp_micros()).unwrap_or(Timestamp::MAX);
-        let offset_info = self.0.to_offset_info(instant);
-        // A zone file can have an offset of one day or more, which `FixedOffset` cannot hold.
-        FixedOffset::east_opt(offset_info.offset().seconds()).map_or_else(
-            || Self::UTC.minute(time),
-            |east| {
-                let local = time.with_timezone(&east).format(ZONE_TIME_FORMAT);
-                format!("{local} {}", offset_info.abbreviation())
-            },
+    pub(crate) fn minute(&self, time: Timestamp) -> String {
+        let offset_info = self.0.to_offset_info(time);
+        let local = offset_info.offset().to_datetime(time);
+        format!(
+            "{} {}",
+            local.strftime(ZONE_TIME_FORMAT),
+            offset_info.abbreviation()
         )
     }
 }
@@ -83,11 +80,11 @@ pub(crate) mod tests {
     use std::fs;
     use std::path::PathBuf;
 
-    use chrono::DateTime;
     use tempfile::TempDir;
 
     use super::Zone;
     use super::ZoneError;
+    use crate::budget::tests;
     use crate::constants::ZONE_FILE_BYTES;
 
     /// The bytes of a zone file with one offset in its table and `rule` for each later time.
@@ -104,9 +101,7 @@ pub(crate) mod tests {
         [&block, &block, format!("\n{rule}\n").as_bytes()].concat()
     }
 
-    fn minute(zone: &Zone, time: &str) -> String {
-        zone.minute(DateTime::parse_from_rfc3339(time).unwrap().to_utc())
-    }
+    fn minute(zone: &Zone, time: &str) -> String { zone.minute(time.parse().unwrap()) }
 
     #[test]
     fn a_time_has_the_offset_and_the_label_of_its_zone() {
@@ -123,15 +118,15 @@ pub(crate) mod tests {
         ] {
             fs::write(folder.path().join(name), bytes).unwrap();
         }
-        let fixed = Zone::read("Area/Fixed", &folders).unwrap();
-        let summer = Zone::read("Area/Summer", &folders).unwrap();
-        let far = Zone::read("Area/Far", &folders).unwrap();
+        let fixed = Zone::read("Area/Fixed", &folders, &mut tests::ample()).unwrap();
+        let summer = Zone::read("Area/Summer", &folders, &mut tests::ample()).unwrap();
+        let far = Zone::read("Area/Far", &folders, &mut tests::ample()).unwrap();
         for (zone, time, text) in [
             (&fixed, "2026-02-03T17:05:59Z", "2026-02-04 00:05 +07"),
-            (&fixed, "9999-12-31T23:59:59Z", "+10000-01-01 06:59 +07"),
+            (&fixed, "9999-12-30T22:00:00Z", "9999-12-31 05:00 +07"),
             (&summer, "2026-01-01T04:59:00Z", "2025-12-31 23:59 EST"),
             (&summer, "2026-07-01T00:00:00Z", "2026-06-30 20:00 EDT"),
-            (&far, "2026-07-01T00:00:00Z", "2026-07-01 00:00 UTC"),
+            (&far, "2026-07-01T00:00:00Z", "2026-07-02 00:30 FAR"),
             (&Zone::UTC, "2026-07-01T00:00:00Z", "2026-07-01 00:00 UTC"),
         ] {
             assert_eq!(minute(zone, time), text);
@@ -145,12 +140,18 @@ pub(crate) mod tests {
         let time = "2026-02-03T04:05:00Z";
         fs::write(second.path().join("Zone"), zone_file(3_600, "BBB", "BBB-1")).unwrap();
         assert_eq!(
-            minute(&Zone::read("Zone", &folders).unwrap(), time),
+            minute(
+                &Zone::read("Zone", &folders, &mut tests::ample()).unwrap(),
+                time
+            ),
             "2026-02-03 05:05 BBB"
         );
         fs::write(first.path().join("Zone"), zone_file(7_200, "AAA", "AAA-2")).unwrap();
         assert_eq!(
-            minute(&Zone::read("Zone", &folders).unwrap(), time),
+            minute(
+                &Zone::read("Zone", &folders, &mut tests::ample()).unwrap(),
+                time
+            ),
             "2026-02-03 06:05 AAA"
         );
     }
@@ -161,7 +162,7 @@ pub(crate) mod tests {
         let folders = [PathBuf::from("absent"), folder.path().to_owned()];
         fs::write(folder.path().join("text"), "not a zone").unwrap();
         let mut large = zone_file(0, "UTC", "UTC0");
-        large.resize(usize::try_from(ZONE_FILE_BYTES).unwrap() + 1, 0);
+        large.resize(ZONE_FILE_BYTES + 1, 0);
         fs::write(folder.path().join("large"), large).unwrap();
         fs::create_dir(folder.path().join("folder")).unwrap();
         for (name, error) in [
@@ -173,7 +174,10 @@ pub(crate) mod tests {
             ("large", ZoneError::Unusable("large".to_owned())),
             ("folder", ZoneError::Unusable("folder".to_owned())),
         ] {
-            assert_eq!(Zone::read(name, &folders).unwrap_err(), error);
+            assert_eq!(
+                Zone::read(name, &folders, &mut tests::ample()).unwrap_err(),
+                error
+            );
         }
     }
 }

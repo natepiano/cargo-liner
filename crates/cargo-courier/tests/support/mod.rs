@@ -1,6 +1,7 @@
 use std::fs;
 use std::fs::File;
 use std::io;
+use std::path::Path;
 use std::process::Command;
 use std::process::Output;
 
@@ -9,6 +10,15 @@ use tempfile::TempDir;
 /// Runs the program in an empty home folder with no program of the machine in its `PATH`. The
 /// standard input has the bytes of `input`, and so has the file `input` in the working folder.
 pub(super) fn courier(words: &[&str], input: &[u8]) -> io::Result<Output> {
+    courier_with(words, input, &[])
+}
+
+/// The same with `variables` in place of the paths in the empty home folder.
+pub(super) fn courier_with(
+    words: &[&str],
+    input: &[u8],
+    variables: &[(&str, &Path)],
+) -> io::Result<Output> {
     let home = TempDir::new()?;
     let path = |name: &str| home.path().join(name);
     fs::write(path("input"), input)?;
@@ -22,6 +32,7 @@ pub(super) fn courier(words: &[&str], input: &[u8]) -> io::Result<Output> {
         .env("XDG_RUNTIME_DIR", path("run"))
         .env("CONF_DIR", path("config"))
         .env("STAFF_FILE", path("staff.json"))
+        .envs(variables.iter().copied())
         .stdin(File::open(path("input"))?)
         .output()
 }

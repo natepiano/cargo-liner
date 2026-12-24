@@ -76,7 +76,3 @@ pub(super) const REFUSED_OPTIONS: &[(&str, OptionForm)] = &[
     ("--forwarded-shown-sender", OptionForm::Value),
     ("--owner-generation", OptionForm::Value),
 ];
-/// The `--to` value that names the user and not an agent.
-pub(super) const USER: &str = "user";
-/// How a refusal names a push to the user.
-pub(super) const USER_PUSH: &str = "--to user";

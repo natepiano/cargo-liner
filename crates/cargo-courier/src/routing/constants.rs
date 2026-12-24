@@ -1,0 +1,62 @@
+//! Names and limits of the routing index.
+
+use crate::bounded::json_shape::ShapeLimits;
+use crate::cli::arguments::OptionForm;
+
+// command line
+pub(super) const BUILD: &str = "build";
+pub(super) const BUILD_COMMAND: &str = "staff-index build";
+pub(super) const BUILD_OPTIONS: [(&str, OptionForm); 2] = [
+    (OUT_OPTION, OptionForm::Value),
+    (STAFF_OPTION, OptionForm::Value),
+];
+pub(super) const LOOKUP: &str = "lookup";
+pub(super) const LOOKUP_COMMAND: &str = "staff-index lookup";
+pub(super) const OUT_OPTION: &str = "--out";
+pub(super) const STAFF_OPTION: &str = "--staff";
+
+// index
+/// The largest block that a build writes and a lookup reads.
+pub(super) const BLOCK_BYTES: usize = 49_152;
+/// The number of blocks. The checksum of a key selects one.
+pub(super) const GROUPS: usize = 16;
+/// The header has this length, with spaces after its JSON text.
+pub(super) const HEADER_BYTES: usize = 4_096;
+/// The name of the index in the folder of the staff record.
+pub(super) const INDEX_FILE: &str = "staff.index.json";
+pub(super) const INDEX_MODE: u32 = 0o600;
+pub(super) const LAYOUT: u64 = 1;
+/// The largest staff row that a build accepts and a lookup reads.
+pub(super) const ROW_BYTES: usize = 16_384;
+pub(super) const ROW_LIMITS: ShapeLimits = ShapeLimits {
+    bytes:  ROW_BYTES,
+    depth:  16,
+    values: 1_024,
+};
+/// The rows that a lookup reads for one key. A second row makes the key ambiguous.
+pub(super) const ROWS_PER_KEY: usize = 8;
+
+// sender
+/// The variable with the ID of the Codex conversation that started the command.
+pub(super) const CODEX_THREAD: &str = "CODEX_THREAD_ID";
+/// The parent processes that can have the session record of the sender.
+pub(super) const PARENT_STEPS: usize = 32;
+pub(super) const SESSION_LIMITS: ShapeLimits = ShapeLimits {
+    bytes:  4_096,
+    depth:  8,
+    values: 256,
+};
+
+// staff record
+pub(super) const CLAUDE_DELIVERY: &str = "claude-delivery";
+/// The start of the folder name of a Claude account.
+pub(super) const CLAUDE_FOLDER: &str = ".claude";
+pub(super) const CODEX_DELIVERY: &str = "codex-delivery";
+/// The start of the folder name of a Codex account.
+pub(super) const CODEX_FOLDER: &str = ".codex";
+/// The kinds that direct other members.
+pub(super) const DIRECTOR_KINDS: [&str; 3] = [PRODUCER, "showrunner", "unit"];
+pub(super) const PRODUCER: &str = "producer";
+pub(super) const TEST_KIND_PREFIX: &str = "test_";
+/// The director of a worker delivers its messages.
+pub(super) const WORKER: &str = "worker";

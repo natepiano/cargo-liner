@@ -175,10 +175,15 @@ pub(crate) enum NativeId {
 }
 
 impl NativeId {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "first user: the `send` command")
-    )]
+    /// Reads the `id` that the agent program of `family` gave.
+    pub(crate) fn new(family: Family, id: &str) -> Result<Self, IdentityError> {
+        let id = conversation(id).ok_or_else(|| IdentityError::new("a conversation ID", id))?;
+        Ok(match family {
+            Family::Claude => Self::Claude(id),
+            Family::Codex => Self::Codex(id),
+        })
+    }
+
     pub(crate) const fn family(&self) -> Family {
         match self {
             Self::Claude(_) => Family::Claude,
