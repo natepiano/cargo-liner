@@ -1283,6 +1283,7 @@ mod tests {
     use std::path::Path;
     use std::process::Command;
     use std::process::Stdio;
+    use std::sync::Mutex;
     use std::sync::mpsc;
     use std::time::Duration;
     use std::time::SystemTime;
@@ -1296,6 +1297,8 @@ mod tests {
     use super::MAXIMUM_HEAD_LOOKUPS;
     use super::MAXIMUM_STATUS_PATHSPECS;
     use super::RepositoryRead;
+    use super::SharedHistory;
+    use super::dirty_file_changes;
     use super::status;
     use crate::coordination_identity;
     use crate::git::child::ChildProcess;
@@ -1814,6 +1817,27 @@ mod tests {
                 merged.contains(&path),
                 "{acting} and {holder}"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dirty_file_comparisons_refuse_a_changed_history() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        let base = &fixture.phase_start_head;
+        fixture.write(PRIMARY_PATH, "later")?;
+        let later = fixture.commit("later")?;
+        let path = PRIMARY_PATH.parse()?;
+        let history = Mutex::new(SharedHistory::default());
+        let is_decided =
+            || dirty_file_changes(fixture.root(), base, &later, &[&path], &history).is_ok();
+        assert!(is_decided());
+        for file in [".git/shallow", ".git/info/grafts"] {
+            let file = fixture.root().join(file);
+            std::fs::write(&file, format!("{later}\n"))?;
+            assert!(!is_decided(), "{}", file.display());
+            std::fs::remove_file(file)?;
+            assert!(is_decided());
         }
         Ok(())
     }

@@ -46,7 +46,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A `PostToolUse` answer that stops the run and has a new line states all its lines, also those that the reader already received. The agent then finds in that answer which incident stops it. An answer without a new line stays quiet (List 6143).
 
-- `init --compact-journal --json` reports the removed and the remaining records and bytes of each journal operation in the new field `operations`. Each compaction plan, automatic or on demand, writes the same counts to `journal-operations.json` in the ledger directory (List 3020).
+- `init --compact-journal --json` reports the removed and the remaining records and bytes of each journal operation in the new field `operations`. Each complete compaction plan, automatic or on demand, writes the same counts to `journal-operations.json` in the ledger directory (List 3020).
 
 ### Changed
 
@@ -88,7 +88,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Drift reads the checkpoints of all released siblings with one history walk. Before, each released sibling started its own walk (List 6127).
 
-- A Bash hook that compares dirty files with the committed work of other worktrees reads the complete history at most one time. Before, it read the complete history again for each holder whose branch has a merge commit. The answers stay the same (List 6127).
+- When a Bash hook compares dirty files with the committed work of other worktrees and a branch has a merge commit, the comparisons share one read of the complete history. Before, each such comparison read it again. The fast search before that read is not shared. It can still read a long linear history for each holder. The answers stay the same (List 6127).
 
 - If a Bash hook records an incursion and then cannot verify the current incursions, it also states the other results of the check, for example an added claim. The next Bash call checks the same files again. Before, the hook stated only the stop (List 6127).
 
