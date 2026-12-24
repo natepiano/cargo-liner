@@ -5012,6 +5012,51 @@ mod merge_extent {
         }
     }
 
+    /// The checkpoint names the current commit of the holder. The work on the claim branch must not
+    /// lose its protection when only that commit is on the remote.
+    #[test]
+    fn a_release_with_work_on_two_branches_waits_for_both() {
+        let fixture = Repository::new();
+        let trunk = fixture.trunk();
+        let _origin = push_to_new_origin(trunk);
+        let id = claim(&fixture.holder, "tree:src", FIRST_RUN);
+        commit(&fixture.holder, "src/merged.rs", "merged work\n");
+        GIT.run(
+            &fixture.holder,
+            ["switch", "--quiet", "--create", "next", "origin/main"],
+        );
+        commit(&fixture.holder, "src/next.rs", "next work\n");
+        assert_reservation_open(&berth(
+            &fixture.holder,
+            &["release", &id, "--json"],
+            FIRST_RUN,
+        ));
+
+        GIT.run(&fixture.holder, ["push", "--quiet", "origin", "next:main"]);
+        GIT.run(trunk, ["pull", "--quiet", "--ff-only", "origin", "main"]);
+        for _ in 0..2 {
+            let waiting = board(trunk);
+            assert_ne!(
+                snapshot(&waiting, &id)["lifecycle"]["stage"],
+                "released",
+                "{waiting}"
+            );
+            assert_refused(&fixture.outsider, "file:src/merged.rs", SECOND_RUN, &id);
+        }
+
+        GIT.run(
+            trunk,
+            ["merge", "--quiet", "--no-ff", "-m", "merge", "holder"],
+        );
+        GIT.run(trunk, ["push", "--quiet", "origin", "main"]);
+        let landed = board(trunk);
+        assert_eq!(
+            snapshot(&landed, &id)["lifecycle"]["stage"],
+            "released",
+            "{landed}"
+        );
+    }
+
     /// Git finds a conflict between the claim branch and a later change of the squashed lines.
     #[test]
     fn a_removed_claim_branch_ends_a_squashed_claim() {
