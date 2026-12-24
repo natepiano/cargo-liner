@@ -6884,7 +6884,7 @@ fn post_commit_reports_corrupt_ledger_and_lock_deadline_without_removing_the_com
     lock.unlock().expect("test should release mutation lock");
     assert!(locked_commit.status.success());
     let lock_warning = String::from_utf8_lossy(&locked_commit.stderr);
-    assert!(lock_warning.contains("lock deadline was exhausted"));
+    assert!(lock_warning.contains("Timed out waiting for the ledger lock"));
     assert!(lock_warning.contains("cargo-berth drift --full"));
     assert!(lock_warning.contains("commit remains in place"));
 }

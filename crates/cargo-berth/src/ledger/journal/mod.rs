@@ -915,7 +915,7 @@ impl From<AnswerSubject> for AnswerSubjectWire {
 }
 
 /// The complete journal prefix represented by a session index.
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct SessionJournalPosition {
     #[serde(flatten)]
     file:       JournalFileIdentity,
@@ -1030,6 +1030,65 @@ pub(crate) fn read_session_journal_after(
         return Ok(None);
     }
     read_session_records(path, &mut journal, &metadata, Some(position), apply).map(Some)
+}
+
+/// How far one bounded read of the claim records came.
+pub(crate) enum ClaimRecordsRead {
+    /// More records can follow this position.
+    To(SessionJournalPosition),
+    /// The read reached the end of the journal.
+    All,
+}
+
+/// Read the claim records after `position`, one record at a time.
+///
+/// The read ends after `maximum_bytes`, at the end of a record. A position that names no prefix of
+/// the journal starts the read again at the first record. The text search finds the few claims
+/// before a decode, and memory holds one record.
+pub(crate) fn read_claim_records(
+    directory: &Path,
+    position: Option<SessionJournalPosition>,
+    maximum_bytes: u64,
+    mut apply: impl FnMut(&JournalEvent),
+) -> Result<ClaimRecordsRead, JournalError> {
+    const CLAIM_OPERATION: &str = r#""op":"claim""#;
+
+    let path = &directory.join(JOURNAL_FILE_NAME);
+    let (mut journal, metadata) = open_session_journal(path)?;
+    let start = position
+        .filter(|position| position.matches_prefix(&mut journal, &metadata))
+        .map_or(0, |position| position.end);
+    journal
+        .seek(SeekFrom::Start(start))
+        .map_err(FileOperationError::at(SEEK_JOURNAL, path))?;
+    let mut journal = BufReader::new(journal);
+    let mut record = Vec::new();
+    let mut end = start;
+    loop {
+        record.clear();
+        let bytes = journal
+            .read_until(b'\n', &mut record)
+            .map_err(FileOperationError::at(READ_JOURNAL, path))?;
+        let Some(complete) = record.strip_suffix(b"\n") else {
+            return Ok(ClaimRecordsRead::All);
+        };
+        end += u64::try_from(bytes).map_err(JournalError::too_large)?;
+        // The ledger read of the same command reports a damaged record.
+        if std::str::from_utf8(complete).is_ok_and(|text| text.contains(CLAIM_OPERATION))
+            && let Ok(event) = decode_record(complete, 1)
+        {
+            apply(&event);
+        }
+        if end - start >= maximum_bytes
+            && let Ok(header) = serde_json::from_slice::<JournalGenerationHeader>(complete)
+        {
+            return Ok(ClaimRecordsRead::To(SessionJournalPosition {
+                file: JournalFileIdentity::from(&metadata),
+                end,
+                generation: header.projection_generation,
+            }));
+        }
+    }
 }
 
 fn open_session_journal(path: &Path) -> Result<(File, Metadata), JournalError> {
@@ -3797,6 +3856,75 @@ mod tests {
             error.to_string(),
             format!("Cannot read the journal at {}: {cause}", path.display())
         );
+        Ok(())
+    }
+
+    fn write_claim_journal(
+        directory: &Path,
+        claims: usize,
+    ) -> Result<Vec<ReservationId>, Box<dyn std::error::Error>> {
+        let ids = (0..claims)
+            .map(|_| ReservationId::new())
+            .collect::<Vec<_>>();
+        let mut journal = fs::File::create(directory.join(JOURNAL_FILE_NAME))?;
+        for id in &ids {
+            let mut event = serde_json::to_value(fully_populated_claim_event())?;
+            event["reservation_id"] = serde_json::to_value(id)?;
+            // The journal keeps the field order of `JournalEvent`.
+            let event: JournalEvent = serde_json::from_value(event)?;
+            writeln!(journal, "{}", serde_json::to_string(&event)?)?;
+        }
+        Ok(ids)
+    }
+
+    /// Read parts of one record each, and return the claims and the number of parts.
+    fn read_claims_in_parts(
+        directory: &Path,
+        mut position: Option<super::SessionJournalPosition>,
+    ) -> Result<(Vec<ReservationId>, usize), JournalError> {
+        let mut claims = Vec::new();
+        for parts in 1.. {
+            let read = super::read_claim_records(directory, position, 1, |event| {
+                if let JournalOperation::Claim { reservation_id, .. } = &event.operation {
+                    claims.push(*reservation_id);
+                }
+            })?;
+            match read {
+                super::ClaimRecordsRead::To(end) => position = Some(end),
+                super::ClaimRecordsRead::All => return Ok((claims, parts)),
+            }
+        }
+        Ok((claims, 0))
+    }
+
+    /// The last part finds only a record that another process still writes.
+    #[test]
+    fn claim_record_parts_continue_where_the_last_part_ended()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempdir()?;
+        let ids = write_claim_journal(directory.path(), 3)?;
+        let mut journal = fs::File::options()
+            .append(true)
+            .open(directory.path().join(JOURNAL_FILE_NAME))?;
+        journal.write_all(br#"{"op":"claim""#)?;
+
+        assert_eq!(read_claims_in_parts(directory.path(), None)?, (ids, 4));
+        Ok(())
+    }
+
+    #[test]
+    fn a_replaced_journal_gives_its_claim_records_from_the_start()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (old, new) = (tempdir()?, tempdir()?);
+        write_claim_journal(old.path(), 1)?;
+        let super::ClaimRecordsRead::To(position) =
+            super::read_claim_records(old.path(), None, 1, |_| {})?
+        else {
+            return Err("the part should end at the first record".into());
+        };
+        let ids = write_claim_journal(new.path(), 2)?;
+
+        assert_eq!(read_claims_in_parts(new.path(), Some(position))?, (ids, 3));
         Ok(())
     }
 

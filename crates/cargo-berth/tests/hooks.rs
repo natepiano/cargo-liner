@@ -237,6 +237,7 @@ const RUN_MARKER_PATH: &str = ".git/cargo-berth-run-id";
 const SAVED_STATE_HOOK_WAIT_ENVIRONMENT: &str = "CARGO_BERTH_TEST_SAVED_STATE_HOOK_WAIT_MS";
 /// The refusal `hook pre-tool-use` states while another process rebuilds the saved state.
 const SAVED_STATE_PREPARATION_REFUSAL: &[u8] = b"cargo-berth prepares its saved state after an update. This edit was not made. Try the edit again.\n";
+const EARLIER_CLAIMS_LOCK_PATH: &str = ".git/cargo-berth/earlier-claims.lock";
 const SESSION_MAPPING_PATH: &str = ".git/cargo-berth/session-identities.json";
 const STALE_SESSION_RECOVERY_ENTRY: &str =
     "test_hooks_render_coordination_identity_recovery_actions_without_message";
@@ -4000,6 +4001,157 @@ fn a_released_claim_under_a_phase_name_brings_the_mismatch_back() -> TestResult 
     fs::write(root.join("added.rs"), "// later work\n")?;
     let answer = run_post_tool_use(root, &bash_payload(root, QUIET_DRIFT_SESSION))?;
     stated_mismatch(&answer).map(drop)
+}
+
+impl NamedClaims {
+    /// The saved session index.
+    fn index(&self) -> TestResult<Value> {
+        Ok(serde_json::from_slice(&fs::read(
+            self.repository.path().join(SESSION_MAPPING_PATH),
+        )?)?)
+    }
+
+    /// Make the index like the index of a program that did not know the renamed claims.
+    fn make_index_older(&self) -> TestResult {
+        let mut index = self.index()?;
+        let entries = index.as_object_mut().ok_or("the index is an object")?;
+        entries.remove("renamed_claims");
+        entries.remove("earlier_claims");
+        fs::write(
+            self.repository.path().join(SESSION_MAPPING_PATH),
+            serde_json::to_vec(&index)?,
+        )?;
+        Ok(())
+    }
+
+    /// Run the Bash hook of the session after it writes `path`.
+    fn answer_after_write(&self, path: &str) -> TestResult<Output> {
+        let root = self.repository.path();
+        fs::write(root.join(path), "// later work\n")?;
+        run_post_tool_use(root, &bash_payload(root, QUIET_DRIFT_SESSION))
+    }
+}
+
+/// A claim from before an update counts for the session that made it.
+#[test]
+fn a_session_finds_its_claim_in_an_older_index() -> TestResult {
+    let named = NamedClaims::new(&[("file:first.rs", PHASE_WORK_NAME, QUIET_DRIFT_SESSION)])?;
+    let id = &named.reservation_ids[0];
+    named.make_index_older()?;
+
+    let answer = String::from_utf8(named.answer_after_write("later.rs")?.stdout)?;
+
+    assert!(!answer.contains("session_worktree_mismatch"), "{answer}");
+    let index = named.index()?;
+    assert!(index["renamed_claims"][QUIET_DRIFT_SESSION][id].is_string());
+    assert_eq!(index["earlier_claims"], "read");
+    Ok(())
+}
+
+#[test]
+fn a_claim_of_another_session_in_an_older_index_keeps_the_mismatch() -> TestResult {
+    let named = NamedClaims::new(&[("file:first.rs", PHASE_WORK_NAME, HOLDER_SESSION)])?;
+    named.make_index_older()?;
+
+    // The first answer stated the mismatch, so this one names only the files without a claim.
+    let answer = String::from_utf8(named.answer_after_write("later.rs")?.stdout)?;
+    assert!(answer.contains("No active claim in"), "{answer}");
+    assert!(answer.contains("later.rs"), "{answer}");
+    let index = named.index()?;
+    assert!(index["renamed_claims"][QUIET_DRIFT_SESSION].is_null());
+    assert_eq!(index["earlier_claims"], "read");
+    Ok(())
+}
+
+/// Another process reads the older claims, so an absent claim proves nothing yet.
+#[test]
+fn a_check_states_no_mismatch_while_another_process_reads_the_older_claims() -> TestResult {
+    let named = NamedClaims::new(&[("file:first.rs", PHASE_WORK_NAME, HOLDER_SESSION)])?;
+    let root = named.repository.path();
+    named.make_index_older()?;
+    let older = named.index()?;
+    let reader = File::create(root.join(EARLIER_CLAIMS_LOCK_PATH))?;
+    reader.lock()?;
+
+    let output = named.answer_after_write("later.rs")?;
+
+    // This call appended a record, so the answer names the unfinished check.
+    let feedback = hook_feedback(&output, HookResponseEvent::PostToolUse, "unfinished check")?;
+    assert_eq!(feedback.system_message, UNFINISHED_CHECK_SUMMARY);
+    assert!(
+        !feedback.additional_context.contains("later.rs"),
+        "{feedback:?}"
+    );
+    assert_foreign_files_unavailable(&output)?;
+    let next = run_post_tool_use(root, &bash_payload(root, QUIET_DRIFT_SESSION))?;
+    assert_quiet_post_tool_use(&next)?;
+    assert_eq!(named.index()?["earlier_claims"], older["earlier_claims"]);
+    let direct = run_berth_with_session(root, &["drift", "--json"], QUIET_DRIFT_SESSION)?;
+    assert_eq!(json_output(&direct)?["status"], "contention");
+    let named_claim = [
+        "check",
+        "--reservation",
+        UNKNOWN_RESERVATION_ID,
+        "--path",
+        "later.rs",
+        "--json",
+    ];
+    let named_claim = run_berth_with_session(root, &named_claim, QUIET_DRIFT_SESSION)?;
+    assert_eq!(json_output(&named_claim)?["status"], "contention");
+    let check = ["check", "--path", "later.rs", "--json"];
+    let check = json_output(&run_berth_with_session(root, &check, QUIET_DRIFT_SESSION)?)?;
+    assert!(
+        check
+            .to_string()
+            .contains("does not know if this session has a claim"),
+        "{check}"
+    );
+
+    drop(reader);
+    let answer = run_post_tool_use(root, &bash_payload(root, QUIET_DRIFT_SESSION))?;
+    let answer = String::from_utf8(answer.stdout)?;
+    assert!(answer.contains("later.rs"), "{answer}");
+    assert_eq!(named.index()?["earlier_claims"], "read");
+    Ok(())
+}
+
+/// The saved position is after the claim record, so only a read from the start can find it.
+#[test]
+fn a_reader_continues_at_the_saved_position() -> TestResult {
+    let named = NamedClaims::new(&[("file:first.rs", PHASE_WORK_NAME, QUIET_DRIFT_SESSION)])?;
+    named.make_index_older()?;
+    let mut index = named.index()?;
+    index["earlier_claims"] = serde_json::json!({"read_to": index["journal_position"]});
+    fs::write(
+        named.repository.path().join(SESSION_MAPPING_PATH),
+        serde_json::to_vec(&index)?,
+    )?;
+
+    stated_mismatch(&named.answer_after_write("later.rs")?)?;
+
+    let index = named.index()?;
+    assert!(index.get("renamed_claims").is_none(), "{index}");
+    assert_eq!(index["earlier_claims"], "read");
+    Ok(())
+}
+
+/// The claim record stays in the journal after the claim ends.
+#[test]
+fn a_released_claim_in_an_older_index_does_not_count() -> TestResult {
+    let named = NamedClaims::new(&[("file:first.rs", PHASE_WORK_NAME, QUIET_DRIFT_SESSION)])?;
+    let root = named.repository.path();
+    let id = &named.reservation_ids[0];
+    fs::remove_file(root.join("added.rs"))?;
+    let released = run_berth_with_session(root, &["release", id, "--json"], PHASE_WORK_NAME)?;
+    require_success(&released, "release of the claim")?;
+    named.make_index_older()?;
+
+    stated_mismatch(&named.answer_after_write("later.rs")?)?;
+
+    let index = named.index()?;
+    assert!(index.get("renamed_claims").is_none(), "{index}");
+    assert_eq!(index["earlier_claims"], "read");
+    Ok(())
 }
 
 /// A linked worktree without work of its own, whose session claimed only in the main worktree.
