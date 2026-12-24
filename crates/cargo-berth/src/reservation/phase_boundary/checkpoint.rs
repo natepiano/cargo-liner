@@ -382,15 +382,7 @@ fn select_checkout_range(
             ),
         ));
     }
-    split_shared_start(
-        repository.repository_root(),
-        group,
-        shared_start,
-        claim_start,
-        head,
-        target,
-        read_checkpoint_path_case(repository)?,
-    )
+    split_shared_start(repository, group, shared_start, claim_start, head, target)
 }
 
 fn prove_checkout_scopes(
@@ -500,24 +492,29 @@ impl CommitOwners {
 
 /// Split the range of claims with one start by the scopes each commit touches.
 ///
-/// Commits that the target reaches are not phase work. Each other commit must fit the scope of one
-/// claim, and it is work of each claim that holds a file it changes. Between `reservation` and each
-/// sibling, the commits of only the earlier claim must come before those of only the later claim.
+/// Commits that the target reaches are not phase work, and `CommitPaths::phase_work` leaves out
+/// what a merge of the target brought. Each other commit must fit the scope of one claim, and it is
+/// work of each claim that holds a file it changes. Between `reservation` and each sibling, the
+/// commits of only the earlier claim must come before those of only the later claim.
 /// With an earlier sibling, the range of `reservation` starts before its first commit. With a later
 /// sibling, the range ends at its last commit. Return the start and the tip of that range.
 fn split_shared_start(
-    repository_root: &Path,
+    repository: &RepositorySnapshot,
     group: &PhaseGroup<'_>,
     siblings: &[&Reservation],
     start: &GitObjectId,
     head: &GitObjectId,
     target: &GitObjectId,
-    path_case: PathCase,
 ) -> Result<(GitObjectId, GitObjectId), CheckpointRefusal> {
     let reservation = group.reservation;
     let claimed_at = reservation.claimed_at();
     require_distinct_claim_times(reservation, siblings, start)?;
-    let commits = git::first_parent_commit_paths(repository_root, start, head, target)?;
+    let path_case = read_checkpoint_path_case(repository)?;
+    let commits =
+        git::first_parent_commit_paths(repository.repository_root(), start, head, target)?
+            .into_iter()
+            .filter_map(|commit| commit.phase_work(repository, target).transpose())
+            .collect::<Result<Vec<_>, _>>()?;
     let mut owners = Vec::new();
     let mut unowned_paths = Vec::new();
     let mut unassigned = None;
