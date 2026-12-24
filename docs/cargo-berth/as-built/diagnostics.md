@@ -3,7 +3,8 @@
 ## Release with incomplete evidence (List 3093)
 
 Git can prove ancestry while Berth cannot verify the remaining edits.
-When the holder worktree is unavailable, `release` reports the recorded path.
+When Git still lists the holder worktree but its folder is unavailable, `release` reports the recorded path.
+When Git lists the worktree no more, see [Release after the worktree is removed](#release-after-the-worktree-is-removed-list-6218).
 
 ```text
 Reservation <id> remains outstanding. Berth cannot derive the merge extent because the holder worktree <path> is unavailable. Berth cannot verify its remaining edits. Restore access to the holder worktree. Run `cargo-berth release <id>` again.
@@ -23,6 +24,27 @@ Their recovery text thus names no missing object. It gives the command that read
 
 ```text
 Berth cannot verify reservation <predecessor> against <target>. Run `cargo-berth release <predecessor>` to read the cause and its repair. After the repair, run `cargo-berth integrate <id>`.
+```
+
+## Release after the worktree is removed (List 6218)
+
+This applies to a reservation with a checkpoint. No folder can hold edits, so the saved commit decides.
+If the target has it, also through a squash or a rebase, the reservation ends with exit 0.
+If the target does not have it, the reservation stays open with exit 8, and the message names the commit.
+
+The claim branch can have later commits on reserved files that the target does not have. The reservation then stays open with exit 8:
+
+```text
+Reservation <id> remains outstanding; refs/heads/<target> has the saved commit <oid>, but not the later work of refs/heads/<branch>. Pending paths: <paths>. Integrate refs/heads/<branch>. Run `cargo-berth release <id>`.
+```
+
+If the branch is gone, only the saved commit decides.
+If the holder left the claim branch, `release` also reads the last recorded commit of the holder. The message then names `commit <oid>` and not a branch.
+A squash or a rebase in the history of the target is accepted, also when the target changed the same files later.
+If the last read of the worktree found uncommitted files, the message has one more line:
+
+```text
+At the last read, the removed worktree <path> had uncommitted changes in: <paths>.
 ```
 
 ## Active reservation without a checkpoint (List 3093)

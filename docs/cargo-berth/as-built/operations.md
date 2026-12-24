@@ -476,7 +476,8 @@ A rebase or an amend moves a branch in the same way, so the last recorded head
 cannot prove that work is lost.
 
 An outstanding orphan with no checkout cannot be observed, so it never settles
-on its own.
+on its own. When the target has its saved commit, `cargo-berth release <id>`
+ends it.
 Its notice names the dispositions that fit it and the observed tip of the
 branch it is judged at.
 

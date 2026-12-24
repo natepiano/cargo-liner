@@ -1172,8 +1172,8 @@ That action returns exit code 8 when it works and the reservation stays open.
 `payload.cause` is present only with exit code 9. Its `kind` has one of these
 values:
 
-- `holder_unavailable`: Berth cannot read the holder worktree. It carries
-  `holder_path`.
+- `holder_unavailable`: Git lists the holder worktree, but Berth cannot read it.
+  It carries `holder_path`.
 - `target_uncovered`: the integration target has no fresh cover. It carries
   `target`.
 - `object_missing`: Git confirmed that a required object is absent. It carries
@@ -1193,8 +1193,9 @@ A completed `release` response carries `payload.kind = "release"`.
   extent (`[]` when that extent is empty).
 - `checkpointed_pending_paths_unavailable`: the same checkpoint when the
   extent has no current observation. The message gives the holder worktree path and the cause. The payload omits `pending_paths`.
-- `outstanding`: the reservation's own merge extent still holds work. It
-  carries `pending_paths` and `marker`.
+- `outstanding`: the reservation's own merge extent still holds work, or its
+  worktree is removed and its holder has work after the saved commit that the
+  target does not have. It carries `pending_paths` and `marker`.
 - `resnapshotted`: the holder's HEAD moved past the protected tip, so the
   checkpoint moved to it. It carries `protected_tip`, `trunk_oid`, `marker`,
   and `pending_paths` (`[]` when the observed extent is empty).
