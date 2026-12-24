@@ -53,12 +53,8 @@ impl Outcome {
 }
 
 /// What a kept message waits for.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "first user: the `send` command")
-)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum HandoffWait {
+pub(crate) enum HandoffWait {
     /// The recipient is paused or stopped.
     Resume,
     /// The quiet period of the recipient.

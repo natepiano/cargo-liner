@@ -12,6 +12,8 @@ mod sender_key;
 mod timestamp;
 mod urgency;
 
+use std::time::Duration;
+
 pub(crate) use sender_key::SenderKey;
 use serde::Deserialize;
 use serde::Serialize;
@@ -133,6 +135,17 @@ pub(crate) enum QuietPeriod {
     /// Each message goes at once, alone.
     None,
     Minutes(f64),
+}
+
+impl From<QuietPeriod> for Duration {
+    fn from(quiet: QuietPeriod) -> Self {
+        match quiet {
+            QuietPeriod::None => Self::ZERO,
+            QuietPeriod::Minutes(minutes) => {
+                Self::try_from_secs_f64(minutes * 60.0).unwrap_or_default()
+            },
+        }
+    }
 }
 
 /// The hold of the staff row at the time of the read.

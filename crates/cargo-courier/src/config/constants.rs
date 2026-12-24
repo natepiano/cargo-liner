@@ -195,7 +195,7 @@ pub(super) const RECEIPT_PAGES: Whole = Whole {
 pub(super) const RECEIPT_PAGE_BYTES: Whole = Whole {
     key:     "courier.receipt.page_bytes",
     limits:  Limits::from(1),
-    default: 16_384,
+    default: 32_768,
 };
 pub(super) const RECEIPT_PAGE_ENTRIES: Whole = Whole {
     key:     "courier.receipt.page_entries",

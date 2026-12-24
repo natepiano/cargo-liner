@@ -148,8 +148,12 @@ fn pages(folder: &Path, settings: &Settings) -> BTreeMap<String, Value> {
 #[test]
 fn a_day_of_receipts_keeps_each_page_inside_its_limits() {
     let mut fixture = Fixture::new();
-    // Each write of a page waits for the disk, so the day has fewer pages.
-    fixture.settings.receipts.pages = 8;
+    // Small pages, with the proportion of the default limits. The time of the test grows with the
+    // square of the IDs in a page.
+    let page_entries = 16;
+    fixture.settings.receipts.pages = 4;
+    fixture.settings.receipts.page_entries = page_entries as u64;
+    fixture.settings.receipts.page_bytes = (page_entries * RECEIPT_ENTRY_BYTES) as u64;
     let mailbox = fixture.open().unwrap();
     let settings = &fixture.settings;
     let budget = &mut fixture::budget();
@@ -157,12 +161,13 @@ fn a_day_of_receipts_keeps_each_page_inside_its_limits() {
     let schedule = Schedule::first(1);
     let body = fixture::index_entry(&message("body"));
 
-    // Each page gets about 23 IDs. One page gets 128 more.
+    // Each page gets about 6 IDs. One page gets 32 more.
+    let (spread, additional) = (24, 32);
     let busy = receipts::page_of(ids(0).next().unwrap(), settings);
     let mut waiting: BTreeMap<PageNumber, Vec<MessageId>> = BTreeMap::new();
     for id in ids(0)
-        .take(184)
-        .chain(ids_of(busy, 184, settings).take(128))
+        .take(spread)
+        .chain(ids_of(busy, 24, settings).take(additional))
     {
         let page = receipts::page_of(id, settings);
         waiting.entry(page).or_default().push(id);
@@ -198,7 +203,7 @@ fn a_day_of_receipts_keeps_each_page_inside_its_limits() {
     }
 
     let refused: usize = waiting.values().map(Vec::len).sum();
-    assert_eq!(stored + refused, 312);
+    assert_eq!(stored + refused, spread + additional);
     // The page with the additional IDs has no place for each of them.
     assert_ne!(refused, 0);
     let counts: Vec<_> = pages(&mailbox.folder, settings)
@@ -207,7 +212,6 @@ fn a_day_of_receipts_keeps_each_page_inside_its_limits() {
         .collect();
     assert_eq!(counts.len(), page_count);
     assert_eq!(counts.iter().sum::<usize>(), stored);
-    let page_entries = usize::try_from(settings.receipts.page_entries).unwrap();
     assert!(counts.iter().all(|count| *count <= page_entries));
 }
 
@@ -303,13 +307,7 @@ fn a_receipt_has_a_fixed_form_and_one_place() {
             .collect::<Vec<_>>(),
         [page]
     );
-    let found = receipts::find(
-        &mailbox.folder,
-        message.id,
-        Priority::Routine,
-        settings,
-        budget,
-    );
+    let found = receipts::find(&mailbox.folder, message.id, settings, budget);
     assert_eq!(found.unwrap(), Some(confirmed));
 }
 
@@ -333,6 +331,32 @@ fn a_damaged_page_with_two_equal_receipts_gets_one_again() {
     assert_eq!(added.unwrap(), 0);
     let stored = pages(&mailbox.folder, settings).pop_first().unwrap();
     assert_eq!(stored.1, whole);
+}
+
+#[test]
+fn the_last_receipt_of_one_id_in_a_batch_stays() {
+    let mut fixture = Fixture::new();
+    let mailbox = fixture.open().unwrap();
+    let settings = &fixture.settings;
+    let budget = &mut fixture::budget();
+    let lock = mailbox.lock(budget).unwrap();
+    let first = receipts_of(ids(0).take(2), settings);
+    let last = ReceiptEntry {
+        result: ReceiptResult::Failed,
+        ..first[0].clone()
+    };
+    let batch = [first[0].clone(), first[1].clone(), last.clone()];
+    let added = receipts::record(&lock, &batch, settings, budget);
+    assert_eq!(added.unwrap(), 2);
+    for entry in [last, first[1].clone()] {
+        let found = receipts::find(&mailbox.folder, entry.id, settings, budget);
+        assert_eq!(found.unwrap(), Some(entry));
+    }
+    let stored: usize = pages(&mailbox.folder, settings)
+        .values()
+        .map(|page| page["entries"].as_array().unwrap().len())
+        .sum();
+    assert_eq!(stored, 2);
 }
 
 #[test]
@@ -375,7 +399,6 @@ fn an_answer_reads_one_page() {
         id:        first,
         sender:    SenderKey::try_from("session:a").unwrap(),
         recipient: mailbox.id.clone(),
-        priority:  Priority::Routine,
     };
     let mut budget = fixture::budget();
     budget.reads = ReadAllowance::new(settings.receipts.page_bytes);
@@ -408,7 +431,7 @@ fn only_an_expired_receipt_without_a_reference_leaves() {
         let count = receipts::expire(&lock, page, routine, now, &kept, settings, budget);
         assert_eq!(count.unwrap(), removed);
         for id in [plain, referenced, later] {
-            let found = receipts::find(&mailbox.folder, id, routine, settings, budget).unwrap();
+            let found = receipts::find(&mailbox.folder, id, settings, budget).unwrap();
             assert_eq!(found.is_some(), stored.contains(&id));
         }
     }
@@ -434,14 +457,7 @@ fn two_writers_of_one_page_lose_no_receipt() {
         }
     });
     for entry in entries {
-        let folder = &mailbox.folder;
-        let found = receipts::find(
-            folder,
-            entry.id,
-            entry.priority,
-            settings,
-            &mut fixture.budget,
-        );
+        let found = receipts::find(&mailbox.folder, entry.id, settings, &mut fixture.budget);
         assert_eq!(found.unwrap(), Some(entry));
     }
 }
@@ -454,11 +470,24 @@ fn only_the_sender_learns_the_state_of_a_message() {
     let budget = &mut fixture::budget();
     let lock = mailbox.lock(budget).unwrap();
     let delivery = DeliveryId::new();
-    let entries: Vec<_> = ["saved", "claimed", "confirmed", "failed", "rejected", "new"]
-        .iter()
-        .map(|body| fixture::index_entry(&message(body)))
-        .collect();
-    let [saved, claimed, confirmed, failed, rejected, unknown] = entries.try_into().unwrap();
+    let entries: Vec<_> = [
+        "saved",
+        "claimed",
+        "confirmed",
+        "failed",
+        "rejected",
+        "urgent",
+        "new",
+    ]
+    .iter()
+    .map(|body| fixture::index_entry(&message(body)))
+    .collect();
+    let [saved, claimed, confirmed, failed, rejected, urgent, unknown] =
+        entries.try_into().unwrap();
+    let urgent = IndexEntry {
+        priority: Priority::Urgent,
+        ..urgent
+    };
     let claimed = IndexEntry {
         state: EntryState::Claimed(delivery),
         ..claimed
@@ -470,6 +499,7 @@ fn only_the_sender_learns_the_state_of_a_message() {
         (&confirmed, ReceiptResult::Confirmed),
         (&failed, ReceiptResult::Failed),
         (&rejected, ReceiptResult::Rejected),
+        (&urgent, ReceiptResult::Confirmed),
     ]
     .map(|(entry, result)| receipt(entry, result, settings));
     receipts::record(&lock, &batch, settings, budget).unwrap();
@@ -481,13 +511,13 @@ fn only_the_sender_learns_the_state_of_a_message() {
         (confirmed, StoredResult::Confirmed { at }),
         (failed, StoredResult::Failed { at }),
         (rejected, StoredResult::Failed { at }),
+        (urgent, StoredResult::Confirmed { at }),
         (unknown, StoredResult::Unknown),
     ] {
         let query = ResultQuery {
             id:        entry.id,
             sender:    entry.sender,
             recipient: mailbox.id.clone(),
-            priority:  entry.priority,
         };
         let other_sender = ResultQuery {
             sender: SenderKey::try_from("session:b").unwrap(),
