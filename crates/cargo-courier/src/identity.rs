@@ -217,9 +217,8 @@ impl Display for NativeId {
 }
 
 /// One mailbox. The text is the name of its folder.
-#[cfg_attr(not(test), expect(dead_code, reason = "first user: the mailbox"))]
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-enum MailboxId {
+pub(crate) enum MailboxId {
     Staff(StaffId),
     Conversation(NativeId),
 }
@@ -301,6 +300,16 @@ impl Display for MachineName {
 /// The SHA-256 checksum of a text: `sha256:` and 64 lower-case hexadecimal digits.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Checksum(String);
+
+impl From<[u8; 32]> for Checksum {
+    fn from(digest: [u8; 32]) -> Self {
+        let digits = digest
+            .into_iter()
+            .flat_map(|byte| [byte >> 4, byte & 0xf])
+            .filter_map(|digit| char::from_digit(u32::from(digit), 16));
+        Self(CHECKSUM_PREFIX.chars().chain(digits).collect())
+    }
+}
 
 impl TryFrom<&str> for Checksum {
     type Error = IdentityError;

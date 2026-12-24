@@ -84,7 +84,7 @@ pub(crate) struct Settings {
     helper:                HelperSettings,
     log:                   LogSettings,
     machines:              MachineSettings,
-    mailbox:               MailboxSettings,
+    pub(crate) mailbox:    MailboxSettings,
     program:               String,
     quiet:                 QuietSettings,
     receipts:              ReceiptSettings,
@@ -102,9 +102,9 @@ pub(crate) struct Settings {
 
 /// The largest number of messages and of bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Capacity {
-    messages: u64,
-    bytes:    u64,
+pub(crate) struct Capacity {
+    pub(crate) messages: u64,
+    pub(crate) bytes:    u64,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -161,10 +161,10 @@ enum Platform {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct MailboxSettings {
-    routine: Capacity,
+pub(crate) struct MailboxSettings {
+    pub(crate) routine: Capacity,
     /// The part that only urgent mail can use.
-    urgent:  Capacity,
+    pub(crate) urgent:  Capacity,
 }
 
 /// The minutes that routine mail waits after the last prompt.
