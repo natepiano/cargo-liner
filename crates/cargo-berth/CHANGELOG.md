@@ -196,6 +196,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Calls from different worktrees now record the same evidence status for released work that has no proof on the target. Before, a call that did not ask Git for the target commit of the checkpoint recorded `object_unknown`, and the next call recorded `not_integrated` again. Each of these records ended the quiet answer of the other sessions (List 6127).
+
 - A command no longer stops with "projection is ahead of the journal" when other commands compact the journal three times during its read. It reads the new journal again (List 6127).
 
 - `release` no longer answers `integrated` for a commit that is not on the target when two reservations of one worktree have the same start and hold the same file. Before, a commit that fit the later reservation belonged only to that reservation. Now a commit that changes a file of both reservations belongs to both. The first reservation keeps that commit as its protected tip and stays open, with exit code 8, until the target reaches it. The other reservation does not change. The same rule applies to three or more reservations with one start. Before, `release` refused each of them with exit code 5, also when all their work was on the target (List 6189).

@@ -874,9 +874,9 @@ impl TargetIntegrationReachability {
                 },
                 ReservationEvidenceState::Released {
                     protected_tip,
+                    trunk_snapshot,
                     disposition,
                     integration_status,
-                    ..
                 } => {
                     candidate_ancestors.extend(proving_trunk(&integration_status).cloned());
                     if !matches!(
@@ -888,6 +888,8 @@ impl TargetIntegrationReachability {
                     match disposition.revalidation_subject() {
                         ReleaseRevalidationSubject::ProtectedTip => {
                             candidate_ancestors.insert(protected_tip.as_ref().clone());
+                            // The status of work without a proof depends on this commit.
+                            candidate_ancestors.insert(trunk_snapshot);
                         },
                         ReleaseRevalidationSubject::RewrittenIntegration(trunk_commit) => {
                             candidate_ancestors.insert(trunk_commit.as_ref().clone());
