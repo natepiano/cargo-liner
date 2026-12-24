@@ -104,6 +104,8 @@ const CONFIGURATION_PATH: &str = ".claude/config/berth.toml";
 const BOARD_LOCKED_READ_TIMEOUT: Duration = Duration::from_secs(60);
 const GIT_BINARY: &str = "git";
 const JOURNAL_PATH: &str = ".git/cargo-berth/journal.ndjson";
+/// The age of a release that finished long before the history audit window.
+const BEFORE_THE_AUDIT_WINDOW: &str = "2020-01-01T00:00:00.000Z";
 /// The rendered report's key for a live merge extent.
 const MERGE_EXTENT_LABEL: &str = "Merge extent";
 /// The rendered report's key for a released reservation's last observed merge extent.
@@ -4874,6 +4876,102 @@ fn the_lost_evidence_alert_waits_for_a_second_pass_to_agree() {
     assert!(
         lost_integration_evidence_alert(&confirming, &fixture.reservation_id).is_some(),
         "the pass that agrees with the row on file must report the proof lost: {confirming:#}"
+    );
+}
+
+/// A trunk rewrite after the audit window records no loss, because the history is ready for
+/// removal.
+#[test]
+fn work_that_finished_before_the_audit_window_gives_no_lost_evidence_alert() {
+    let fixture =
+        rewritten_reservation_fixture(TargetRewrite::Different, ReservationCompletion::Released);
+    let root = fixture.repository.path();
+    rewrite_operation_times(root, "release", BEFORE_THE_AUDIT_WINDOW);
+    let evidence_before = journal_operation_count_for_reservation(
+        root,
+        "evidence_revalidated",
+        &fixture.reservation_id,
+    );
+
+    // Two passes, because the alert speaks only when a second pass agrees with the first one.
+    for _ in 0..2 {
+        let data = board_data(root);
+        assert_eq!(
+            board_reservation_snapshot(&data, &fixture.reservation_id)["integration_evidence"]["status"]
+                ["status"],
+            "integrated",
+            "the last recorded proof stays: {data:#}"
+        );
+        assert!(
+            lost_integration_evidence_alert(&data, &fixture.reservation_id).is_none(),
+            "old finished work must not be reported lost: {data:#}"
+        );
+    }
+    assert_eq!(
+        journal_operation_count_for_reservation(
+            root,
+            "evidence_revalidated",
+            &fixture.reservation_id
+        ),
+        evidence_before,
+        "a recorded loss would keep the old reservation in the journal"
+    );
+}
+
+/// A loss that the ledger recorded inside the audit window stays visible after the window.
+#[test]
+fn a_loss_recorded_inside_the_audit_window_keeps_its_alert() {
+    let fixture =
+        rewritten_reservation_fixture(TargetRewrite::Different, ReservationCompletion::Released);
+    let root = fixture.repository.path();
+    let deriving = board_data(root);
+    assert!(lost_integration_evidence_alert(&deriving, &fixture.reservation_id).is_none());
+
+    rewrite_operation_times(root, "release", BEFORE_THE_AUDIT_WINDOW);
+    let confirming = board_data(root);
+    assert!(
+        lost_integration_evidence_alert(&confirming, &fixture.reservation_id).is_some(),
+        "the recorded loss must stay reported: {confirming:#}"
+    );
+}
+
+/// An unfinished successor needs the proof of its predecessor, whatever the age of that proof.
+#[test]
+fn old_finished_work_that_an_unfinished_successor_needs_keeps_its_alert() {
+    let fixture = ordered_fixture();
+    let root = fixture.repository.path();
+    checkpoint_predecessor(&fixture);
+    fs::write(root.join("src/lib.rs"), "pub fn predecessor() {}\n")
+        .expect("equivalent trunk source should write");
+    git(root, &["add", "src/lib.rs"]);
+    git(
+        root,
+        &[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "commit",
+            "--quiet",
+            "-m",
+            "equivalent trunk witness",
+        ],
+    );
+    board_data(root);
+    assert_eq!(
+        journal_operation_count_for_reservation(root, "release", &fixture.predecessor_id),
+        1
+    );
+    rewrite_operation_times(root, "release", BEFORE_THE_AUDIT_WINDOW);
+    git(
+        root,
+        &["-c", "core.hooksPath=/dev/null", "reset", "--hard", "HEAD^"],
+    );
+
+    let deriving = board_data(root);
+    assert!(lost_integration_evidence_alert(&deriving, &fixture.predecessor_id).is_none());
+    let confirming = board_data(root);
+    assert!(
+        lost_integration_evidence_alert(&confirming, &fixture.predecessor_id).is_some(),
+        "the successor needs this proof, so its loss must be reported: {confirming:#}"
     );
 }
 
