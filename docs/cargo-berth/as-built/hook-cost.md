@@ -53,6 +53,9 @@ When a rewrite of the branch moved the start of the work, a second `git log` com
 `SavedMerges` (`git/saved_merge.rs`) therefore keeps the paths of each successful merge in `merge-answers.json` in the ledger directory.
 `RepositorySnapshot::unmerged_branch_paths` reads it, so the recorded surface of a holder and the comparison of two worktrees both use it.
 `RepositorySnapshot::hand_merged_paths` also reads it. `drift` asks this for each merge commit that it judges, also in the call of the post-commit hook.
+The `PostToolUse` hook asks the same question before it states a `session_worktree_mismatch` (`head_commit_record`). Thus the first such call after a new clean merge waits for one `git merge-tree`, 0.8 to 2.7 s in a large repository and longer under load. Later calls and `drift` use the saved answer.
+Without a merge commit to judge, this check starts only its one `git rev-list`, as before.
+`the_hook_and_drift_share_the_merge_of_a_merge_commit` in `tests/hooks.rs` counts the merges.
 The file has only the committed part. Each caller adds the changed files of the worktree after it, as before.
 
 The key of an answer is `MergeComparison` (the two merged commits, in order, and the commit that the result is compared with) and `MergeSettings`, a digest of these inputs:
