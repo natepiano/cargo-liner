@@ -144,6 +144,8 @@ pub(crate) enum LedgerError {
     Config(ConfigError),
     /// The append-only journal could not be replayed safely.
     Journal(JournalError),
+    /// Another command replaced the journal during each read of it.
+    JournalReplaced(PathBuf),
     /// The ledger could not decode a record before the append.
     InvalidProposedRecord(PathBuf, usize, String),
     /// Recorded targets could not be reconstructed from the journal.
@@ -210,6 +212,7 @@ impl LedgerError {
             Self::Config(_) | Self::InvalidRepositoryTrunk(_) => Some(
                 "Correct the branch or configuration in berth.toml. Run `cargo-berth board --json`.",
             ),
+            Self::JournalReplaced(_) => Some("Run the command again."),
             Self::Projection(ProjectionError::Io(_)) => None,
             Self::Projection(_) => Some(
                 "Verify the journal first. Run `cargo-berth init --repair-projection` to rebuild the projection.",
@@ -341,6 +344,11 @@ impl Display for LedgerError {
             Self::Io(error)
             | Self::Journal(JournalError::Io(error))
             | Self::Projection(ProjectionError::Io(error)) => error.fmt(f),
+            Self::JournalReplaced(path) => write!(
+                f,
+                "the journal at {} was replaced during each read",
+                path.display()
+            ),
             Self::InvalidProposedRecord(path, line, error) => write!(
                 f,
                 "proposed record {line} for {} is corrupt: {error}",
@@ -663,6 +671,10 @@ mod tests {
             LedgerError::InvalidWorktreeId("/git/cargo-berth-worktree-id".into(), invalid())
                 .to_string(),
             "invalid stored worktree identity at /git/cargo-berth-worktree-id: 00000000-0000-0000-0000-000000000000 is not a UUID-v7 identifier"
+        );
+        assert_eq!(
+            LedgerError::JournalReplaced("/ledger/journal.ndjson".into()).to_string(),
+            "the journal at /ledger/journal.ndjson was replaced during each read"
         );
         assert_eq!(
             LedgerError::ProjectionGenerationExhausted("/ledger/reservations.json".into())

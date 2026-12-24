@@ -27,6 +27,8 @@ use super::constants::LOCK_FILE_NAME;
 use super::constants::MAXIMUM_JOURNAL_RECORD_BYTES;
 use super::constants::MUTATING_VERB_CONTENTION_TOLERANCE;
 use super::constants::PROJECTION_FILE_NAME;
+use super::constants::PROJECTION_READ_ATTEMPTS;
+use super::constants::REPLACED_JOURNAL_READ_ATTEMPTS;
 use super::constants::REPLAY_CHECKPOINT_FILE_NAME;
 use super::constants::REPLAY_CHECKPOINT_STORE_FAILURE_FILE_NAME;
 use super::constants::REPO_INSTANCE_ID_FILE_NAME;
@@ -1246,9 +1248,7 @@ impl Ledger {
         {
             Ok(())
         } else {
-            Err(LedgerError::Projection(ProjectionError::CacheAhead(
-                self.paths.projection.clone(),
-            )))
+            Err(LedgerError::JournalReplaced(self.paths.journal.clone()))
         }
     }
 
@@ -2715,21 +2715,27 @@ pub(super) struct LedgerPaths {
     pub(super) repository_root:    PathBuf,
 }
 
-/// A projection published after a lock-free journal read requires a fresh pair of reads.
+/// A projection published after a lock-free journal read requires a fresh pair of reads, and a
+/// journal that a compaction replaced requires a new replay.
+///
+/// The two causes have their own limits. A projection that stays ahead is a fault of the cache. A
+/// replaced journal shows only that another command completed its work.
 fn retry_concurrent_projection_publication<Read>(
     mut read: impl FnMut() -> Result<Read, LedgerError>,
 ) -> Result<Read, LedgerError> {
-    let mut result = read();
-    for _ in 1..3 {
-        if !matches!(
-            result,
-            Err(LedgerError::Projection(ProjectionError::CacheAhead(_)))
-        ) {
-            break;
+    let mut projection_retries = 1..PROJECTION_READ_ATTEMPTS;
+    let mut replacement_retries = 1..REPLACED_JOURNAL_READ_ATTEMPTS;
+    loop {
+        let result = read();
+        let retries = match result {
+            Err(LedgerError::Projection(ProjectionError::CacheAhead(_))) => &mut projection_retries,
+            Err(LedgerError::JournalReplaced(_)) => &mut replacement_retries,
+            _ => return result,
+        };
+        if retries.next().is_none() {
+            return result;
         }
-        result = read();
     }
-    result
 }
 
 pub(super) fn next_projection_generation(
@@ -4039,6 +4045,41 @@ mod tests {
     }
 
     #[test]
+    fn a_read_continues_after_successive_replacements_of_the_journal() {
+        const REPLACEMENTS: u32 = 5;
+        let repository = test_support::scratch_repository();
+        Ledger::initialize(repository.path()).expect("ledger should initialize");
+        let ledger = Ledger::open(repository.path()).expect("ledger should open");
+        let journal = &ledger.paths.journal;
+        let mut attempts = 0;
+        super::retry_concurrent_projection_publication(|| {
+            attempts += 1;
+            let source = super::JournalReplaySource::open(journal)?;
+            let replay = super::Journal::replay_read_only(journal)?;
+            if attempts <= REPLACEMENTS {
+                // A compaction publishes a new file at the same path.
+                let replacement = journal.with_extension("replacement");
+                fs::copy(journal, &replacement).expect("journal should copy");
+                fs::rename(&replacement, journal).expect("journal should be replaced");
+            }
+            ledger.validate_replay_source(&source, replay.end_offset)
+        })
+        .expect("the read after the last replacement should be valid");
+        assert_eq!(attempts, REPLACEMENTS + 1);
+    }
+
+    #[test]
+    fn a_journal_that_is_replaced_in_each_read_is_an_error() {
+        let mut attempts = 0;
+        let result = super::retry_concurrent_projection_publication::<()>(|| {
+            attempts += 1;
+            Err(LedgerError::JournalReplaced("/journal".into()))
+        });
+        assert_eq!(attempts, super::REPLACED_JOURNAL_READ_ATTEMPTS);
+        assert!(matches!(result, Err(LedgerError::JournalReplaced(_))));
+    }
+
+    #[test]
     fn lock_free_read_bounds_cache_ahead_retries_and_preserves_other_failures() {
         let mut attempts = 0;
         let result = super::retry_concurrent_projection_publication::<()>(|| {
@@ -4047,7 +4088,7 @@ mod tests {
                 "/projection".into(),
             )))
         });
-        assert_eq!(attempts, 3);
+        assert_eq!(attempts, super::PROJECTION_READ_ATTEMPTS);
         assert!(matches!(
             result,
             Err(LedgerError::Projection(ProjectionError::CacheAhead(_)))
