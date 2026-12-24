@@ -624,6 +624,13 @@ fn next_keeps_waits_and_queued_structure_on_a_build_turn() -> TestResult<()> {
     compare_groups(["build-turn-saved-waits", "build-turn-queued-structure"])
 }
 
+/// The merged read is the newest ticket row, but its assigned structure successor was issued last.
+/// A coverage turn would take the free types read before the approved names decision.
+#[test]
+fn next_keeps_a_build_turn_after_a_late_predecessor_merge() -> TestResult<()> {
+    compare_group("build-turn-merged-predecessor")
+}
+
 #[test]
 fn next_selects_only_eligible_decisions() -> TestResult<()> {
     compare_groups([
