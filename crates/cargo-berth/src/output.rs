@@ -128,6 +128,7 @@ use crate::reservation::ReservationConflict;
 use crate::reservation::ReservationLifecycleSnapshot;
 use crate::reservation::ReservationReplayError;
 use crate::reservation::RetainedReservationSet;
+use crate::reservation::phase_boundary::UnreservedCheckpointFile;
 use crate::session::CurrentSessionMappingRemoval;
 use crate::session::SessionIdentityMappingPublication;
 use crate::target_upstreams::TargetUpstreams;
@@ -3846,6 +3847,41 @@ impl OutputEnvelope {
         )
     }
 
+    /// Name the files that a checkpoint accepted without a reservation of the unit, and the open
+    /// reservations that hold them.
+    pub(crate) fn with_unreserved_checkpoint_files(
+        self,
+        files: &[UnreservedCheckpointFile],
+    ) -> Self {
+        let files = files
+            .iter()
+            .map(|file| {
+                let holders = file
+                    .holders
+                    .iter()
+                    .map(|holder| {
+                        format!(
+                            "reservation {} in worktree {}",
+                            holder.reservation_id, holder.worktree_root
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                if holders.is_empty() {
+                    file.path.to_string()
+                } else {
+                    format!("{} (held by {})", file.path, holders.join(" and "))
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.with_notices(
+            "The checkpoint contains files that this unit did not reserve.",
+            vec![format!(
+                "The checkpoint contains files that no reservation of this unit holds: {files}."
+            )],
+        )
+    }
+
     pub(crate) fn release_outstanding(
         reservation_id: ReservationId,
         pending_paths: Vec<ReservationScopePath>,
@@ -5914,7 +5950,19 @@ fn render_incursion_commits(commits: &[IncursionCommit]) -> String {
 /// refusal is why nothing was taken for the run that caused it; stating the refusal first
 /// would read as a rejection with nothing behind it.
 fn drift_message(report: &DriftReport) -> String {
-    let mut message = drift_effect_message(report);
+    let mut message = if report.unreserved_files.is_empty() {
+        drift_effect_message(report)
+    } else {
+        let unreserved = format!(
+            "Earlier commits changed files that no reservation holds: {}.",
+            joined_paths(&report.unreserved_files)
+        );
+        if report.has_reportable_effect() {
+            format!("{} {unreserved}", drift_effect_message(report))
+        } else {
+            unreserved
+        }
+    };
     if let DriftScopeAcquisition::RefusedToSecondRun { rejection } = &report.scope_acquisition {
         message.push(' ');
         message.push_str(&rejection.to_string());
@@ -5935,7 +5983,7 @@ fn drift_effect_message(report: &DriftReport) -> String {
         return if report.results.is_empty() {
             "No active reservation in this worktree required a drift check.".to_owned()
         } else {
-            "No changed path fell outside the selected reservation coverage.".to_owned()
+            "The drift check found no new problem and changed no reservation.".to_owned()
         };
     }
     let mut message = drift_path_attribution_message(&report.path_attribution);
