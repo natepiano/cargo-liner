@@ -157,7 +157,8 @@ const CHECK_CONTENTION_SUMMARY: &str = "cargo-berth rejected this edit because a
 /// The clause a hook-facing response states when the ledger could not be read at all.
 const LEDGER_UNREADABLE_CONDITION: &str = "cargo-berth could not read the reservation ledger";
 /// The summary while the session index does not hold the claims from before an update.
-const EARLIER_CLAIMS_NOT_READ_SUMMARY: &str = "cargo-berth made no decision, because it does not have the older claims of this repository yet.";
+const EARLIER_CLAIMS_NOT_READ_SUMMARY: &str = "cargo-berth made no decision, because it does not have the earlier claims of this repository yet.";
+const EARLIER_CLAIMS_NOT_READ_DETAIL: &str = "Repeat the edit or the cargo-berth command.";
 /// The clause a hook-facing response states when the bounded lock wait ran out.
 const LEDGER_LOCK_DEADLINE_CONDITION: &str = "cargo-berth exhausted its ledger-lock deadline";
 /// The summary a drift response states when it could not settle which reservation to compare.
@@ -3350,6 +3351,9 @@ impl OutputEnvelope {
         reservation_id: ReservationId,
         reason: CoordinationIdentityRejection,
     ) -> Self {
+        if reason.awaits_earlier_claims() {
+            return Self::earlier_claims_not_read(CommandVerb::Integrate);
+        }
         let message = reason.to_string();
         let summary = format!("cargo-berth rejected integration for reservation {reservation_id}.");
         let presentation = engine_result_presentation(&summary, &message);
@@ -3375,6 +3379,9 @@ impl OutputEnvelope {
         command_verb: CommandVerb,
         reason: CoordinationIdentityRejection,
     ) -> Self {
+        if reason.awaits_earlier_claims() {
+            return Self::earlier_claims_not_read(command_verb);
+        }
         let reservations = reason.reservation_ids();
         let message = reason.to_string();
         let mut output_envelope = Self {
@@ -3820,9 +3827,10 @@ impl OutputEnvelope {
             return output;
         }
         Self {
+            message: format!("{EARLIER_CLAIMS_NOT_READ_SUMMARY} {EARLIER_CLAIMS_NOT_READ_DETAIL}"),
             presentation: engine_result_presentation(
                 EARLIER_CLAIMS_NOT_READ_SUMMARY,
-                "Run the same command again.",
+                EARLIER_CLAIMS_NOT_READ_DETAIL,
             ),
             ..output
         }
