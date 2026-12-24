@@ -92,6 +92,8 @@ use crate::reservation::ReservationLifecycle;
 use crate::reservation::ReservationReplayError;
 use crate::reservation::RetainedReservationSet;
 use crate::reservation::RewrittenIntegrationTrunkCommit;
+use crate::reservation::phase_boundary::FirstCheckpoint;
+use crate::reservation::phase_boundary::UnreservedCheckpointFile;
 use crate::scope::PathCase;
 use crate::session::SessionIdentityMappingPublication;
 use crate::target_upstreams::TargetUpstreams;
@@ -1092,7 +1094,10 @@ fn checkpoint_operation(
         )
         .map_err(ReleaseRejection::Git)?
         .unwrap_or_else(|| checkpoint_commits.protected_tip.clone());
-    let tip = reservation::phase_boundary::first_checkpoint_tip(
+    let FirstCheckpoint {
+        tip,
+        unreserved_files,
+    } = reservation::phase_boundary::first_checkpoint(
         repository,
         reservations,
         reservation,
@@ -1118,21 +1123,28 @@ fn checkpoint_operation(
     let reservation_id = reservation.id();
     let protected_tip = ProtectedReservationTip::from(tip);
     let trunk_oid = checkpoint_commits.trunk;
+    let mut payload_seed = ReleasePayloadSeed::Checkpointed {
+        reservation_id,
+        protected_tip: protected_tip.clone(),
+        trunk_oid: trunk_oid.clone(),
+        pending_paths: ReleasePendingPaths::from_extent(
+            release_repository_context.merge_extent,
+            reservation.worktree_root(),
+        ),
+    };
+    if !unreserved_files.is_empty() {
+        payload_seed = ReleasePayloadSeed::WithUnreservedFiles {
+            outcome: Box::new(payload_seed),
+            unreserved_files,
+        };
+    }
     Ok(ReleaseAppend::new(
         JournalOperation::Checkpoint {
             reservation_id,
             protected_tip: protected_tip.clone(),
-            trunk_snapshot: trunk_oid.clone(),
+            trunk_snapshot: trunk_oid,
         },
-        ReleasePayloadSeed::Checkpointed {
-            reservation_id,
-            protected_tip: protected_tip.clone(),
-            trunk_oid,
-            pending_paths: ReleasePendingPaths::from_extent(
-                release_repository_context.merge_extent,
-                reservation.worktree_root(),
-            ),
-        },
+        payload_seed,
         reservation_id,
         protected_tip,
     ))
@@ -2370,6 +2382,11 @@ enum ReleasePayloadSeed {
         worktree_root:     CanonicalWorktreeRoot,
         uncommitted_paths: Vec<ReservationScopePath>,
     },
+    /// The checkpoint accepted files that no reservation of the unit holds.
+    WithUnreservedFiles {
+        outcome:          Box<Self>,
+        unreserved_files: Vec<UnreservedCheckpointFile>,
+    },
     Checkpointed {
         reservation_id: ReservationId,
         protected_tip:  ProtectedReservationTip,
@@ -2440,6 +2457,12 @@ impl ReleasePayloadSeed {
             } => outcome
                 .into_output(marker, session_mapping_publication)
                 .with_uncommitted_paths_of_removed_worktree(&worktree_root, &uncommitted_paths),
+            Self::WithUnreservedFiles {
+                outcome,
+                unreserved_files,
+            } => outcome
+                .into_output(marker, session_mapping_publication)
+                .with_unreserved_checkpoint_files(&unreserved_files),
             Self::Checkpointed {
                 reservation_id,
                 protected_tip,

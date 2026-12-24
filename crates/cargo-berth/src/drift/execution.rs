@@ -1060,6 +1060,7 @@ fn claim_unassigned_changes(
         path_attribution:  attribution.outcome,
         results:           attribution.results,
         scope_acquisition: DriftScopeAcquisition::Permitted,
+        unreserved_files:  Vec::new(),
     })
 }
 
@@ -2228,6 +2229,7 @@ mod tests {
                 path_attribution:  DriftPathAttributionOutcome::NotNeeded,
                 results:           Vec::new(),
                 scope_acquisition: DriftScopeAcquisition::Permitted,
+                unreserved_files:  Vec::new(),
             }
         );
         assert!(!report.has_reportable_effect());

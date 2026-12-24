@@ -4013,6 +4013,12 @@ fn an_answered_incursion_covers_a_sibling_claimed_after_the_answer() {
         !warning.to_lowercase().contains("incursion"),
         "the answered overlap must not warn again: {warning}"
     );
+    // The entered file is still outside the reservation, so the text must not deny it.
+    let answered = drift(repository.path(), &["--full", "--reservation", &first_id]);
+    assert_eq!(
+        json_output(&answered)["message"],
+        "The drift check found no new problem and changed no reservation."
+    );
     let incursions = journal_events(repository.path())
         .into_iter()
         .filter(|event| event["op"] == "incursion")
@@ -6042,6 +6048,40 @@ fn post_commit_drift_does_not_name_a_path_an_earlier_commit_touched() {
     );
     assert_eq!(
         json_output(&third_check)["payload"]["data"]["widening"]["status"],
+        "not_needed"
+    );
+}
+
+#[test]
+fn drift_names_an_unreserved_file_of_an_earlier_commit() {
+    let repository = initialized_repository();
+    claim(repository.path(), "file:first.txt", FIRST_RUN);
+    for path in ["outside.txt", "first.txt"] {
+        fs::write(repository.path().join(path), "committed work\n").expect("file should write");
+        git(repository.path(), &["add", path]);
+        // Without the hook, no drift check sees the file in the commit that adds it.
+        git(
+            repository.path(),
+            &[
+                "-c",
+                "core.hooksPath=/dev/null",
+                "commit",
+                "--quiet",
+                "-m",
+                path,
+            ],
+        );
+    }
+
+    let check = post_commit_drift(repository.path(), &[]);
+    assert!(check.status.success());
+    let output = json_output(&check);
+    assert_eq!(
+        output["message"],
+        "Earlier commits changed files that no reservation holds: outside.txt."
+    );
+    assert_eq!(
+        output["payload"]["data"]["widening"]["status"],
         "not_needed"
     );
 }
