@@ -3,10 +3,12 @@
 use std::env;
 use std::path::Path;
 use std::process::Command;
+use std::process::Stdio;
 use std::time::Duration;
 use std::time::Instant;
 
 use super::child;
+use super::child::ChildProcess;
 use super::command;
 use super::command::GitReply;
 use super::constants::DEFAULT_SSH_COMMAND;
@@ -172,7 +174,10 @@ fn fetch(
         refspec,
     ]);
     let source = child::description(&command);
-    let output = child::command_output(&mut command, deadline.remaining())
+    // The transport child can hold a pipe after Git ends. The exit code and the text of Git
+    // are then complete, so the stop of the group before the read makes them the answer.
+    let output = command::spawn_with_piped_output(command.stdin(Stdio::null()))
+        .and_then(|git| git.output(Vec::new(), deadline.remaining(), ChildProcess::stop))
         .map_err(|error| GitError::Io(command::command_error(&command, error)))?;
     Ok(GitReply { source, output })
 }
@@ -289,6 +294,39 @@ mod tests {
         }
 
         assert!(started.elapsed() < Duration::from_millis(900));
+    }
+
+    /// Git ends before a child of the remote program that holds the error pipe.
+    #[test]
+    fn a_fetch_answer_does_not_depend_on_a_child_that_outlives_git() {
+        let origin = repository_with_remote("unused");
+        let url = origin.path().to_str().expect("a UTF-8 path");
+        let root = repository_with_remote(url);
+        let program = root.path().join("upload-pack.sh");
+        fs::write(
+            &program,
+            "#!/bin/sh\nsleep 30 >/dev/null &\nexec git upload-pack \"$@\"\n",
+        )
+        .expect("remote program");
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755))
+            .expect("executable script");
+        git(
+            root.path(),
+            &[
+                "config",
+                "remote.origin.uploadpack",
+                program.to_str().expect("a UTF-8 path"),
+            ],
+        );
+
+        fetch_upstream(root.path(), "main", RemoteReadDeadline::start())
+            .expect("the remote has the branch");
+
+        git(origin.path(), &["update-ref", "-d", "refs/heads/main"]);
+        assert!(matches!(
+            fetch_upstream(root.path(), "main", RemoteReadDeadline::start()),
+            Err(UpstreamFetchError::BranchMissing { remote }) if remote == "origin"
+        ));
     }
 
     #[test]
