@@ -2723,8 +2723,10 @@ pub(super) struct LedgerPaths {
 /// A projection published after a lock-free journal read requires a fresh pair of reads, and a
 /// journal that a compaction replaced requires a new replay.
 ///
-/// The two causes have their own limits. A projection that stays ahead is a fault of the cache. A
-/// replaced journal shows only that another command completed its work.
+/// `PROJECTION_READ_ATTEMPTS` limits the reads for `ProjectionError::CacheAhead`, because a
+/// projection that stays ahead is a fault of the cache. `REPLACED_JOURNAL_READ_ATTEMPTS` limits the
+/// reads for `LedgerError::JournalReplaced`, which shows only that another command completed its
+/// work.
 fn retry_concurrent_projection_publication<Read>(
     mut read: impl FnMut() -> Result<Read, LedgerError>,
 ) -> Result<Read, LedgerError> {
@@ -2881,7 +2883,6 @@ mod tests {
     use crate::git;
     use crate::git::ReferenceLookup;
     use crate::ids::CoordinationRunId;
-    use crate::ids::EventId;
     use crate::ids::GitObjectId;
     use crate::ids::RepoInstanceId;
     use crate::ids::ReservationId;
@@ -2916,6 +2917,9 @@ mod tests {
     use crate::reservation::ReservationLifecycle;
     use crate::reservation::ReservationRunStatus;
     use crate::session::PreparedSessionMappingPublication;
+
+    /// The journal replacements that one lock-free read meets before the journal stays in place.
+    const SUCCESSIVE_JOURNAL_REPLACEMENTS: u32 = 5;
 
     thread_local! {
         static EXTRA_OPERATIONS: std::cell::RefCell<Vec<JournalOperation>> =
@@ -3838,25 +3842,14 @@ mod tests {
         let mut ledger = Ledger::open(repository.path())?;
         let repo_instance_id = ledger.repository_identity()?;
         let settled = journal::settled_history_events()?;
-        let revalidation = settled
-            .iter()
-            .find(|event| {
-                matches!(
-                    event.operation,
-                    JournalOperation::EvidenceRevalidated { .. }
-                )
-            })
-            .ok_or("expected an evidence revalidation")?;
-        let audit = journal::fold_sequence_events()?
-            .into_iter()
-            .find(|event| matches!(event.operation, JournalOperation::Bypass { .. }))
-            .ok_or("expected an audit record")?;
+        let revalidation = test_support::first_evidence_revalidation(&settled);
+        let fold_sequence = journal::fold_sequence_events()?;
+        let audit = test_support::first_bypass(&fold_sequence);
         let append = |events: &[&JournalEvent]| -> Result<(), Box<dyn std::error::Error>> {
             let events = events
                 .iter()
-                .map(|event| {
-                    let mut copy = (*event).clone();
-                    copy.event_id = EventId::new();
+                .flat_map(|event| test_support::copies_with_new_event_ids(event, 1))
+                .map(|mut copy| {
                     copy.actor.repository = repo_instance_id;
                     copy
                 })
@@ -3868,9 +3861,9 @@ mod tests {
         let ratio = usize::try_from(REPLAY_CHECKPOINT_MAXIMUM_WRITE_RATIO)?;
         append(&settled.iter().collect::<Vec<_>>())?;
         // These records keep the checkpoint too large for the budget of the next interval.
-        append(&vec![&audit; interval * ratio])?;
+        append(&vec![audit; interval * ratio])?;
         ledger.write_replay_checkpoint_for_test()?;
-        append(&vec![&audit; interval - 1])?;
+        append(&vec![audit; interval - 1])?;
         append(&[revalidation])?;
 
         let first_worktree = BTreeSet::from([WorktreeId::new()]);
@@ -4120,7 +4113,6 @@ mod tests {
 
     #[test]
     fn a_read_continues_after_successive_replacements_of_the_journal() {
-        const REPLACEMENTS: u32 = 5;
         let repository = test_support::scratch_repository();
         Ledger::initialize(repository.path()).expect("ledger should initialize");
         let ledger = Ledger::open(repository.path()).expect("ledger should open");
@@ -4130,16 +4122,13 @@ mod tests {
             attempts += 1;
             let source = super::JournalReplaySource::open(journal)?;
             let replay = super::Journal::replay_read_only(journal)?;
-            if attempts <= REPLACEMENTS {
-                // A compaction publishes a new file at the same path.
-                let replacement = journal.with_extension("replacement");
-                fs::copy(journal, &replacement).expect("journal should copy");
-                fs::rename(&replacement, journal).expect("journal should be replaced");
+            if attempts <= SUCCESSIVE_JOURNAL_REPLACEMENTS {
+                test_support::replace_journal(journal);
             }
             ledger.validate_replay_source(&source, replay.end_offset)
         })
         .expect("the read after the last replacement should be valid");
-        assert_eq!(attempts, REPLACEMENTS + 1);
+        assert_eq!(attempts, SUCCESSIVE_JOURNAL_REPLACEMENTS + 1);
     }
 
     #[test]

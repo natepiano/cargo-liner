@@ -262,6 +262,7 @@ The `candidate_reservation_ids` field and the envelope's `reservations` field li
 | `src/drift/classification.rs`, `src/drift/observation.rs` | released-sibling checkpoint guard |
 | `src/reservation/phase_boundary/checkpoint.rs`, `src/git/paths.rs` | Select the release boundary, check which claim owns each path, and check for pending work in other worktrees. |
 | `src/reservation/phase_boundary/phase_group.rs` | `PhaseGroup`, `PhaseCheckpointRange`, and `CheckpointScopeProof`. |
+| `src/reservation/phase_boundary/own_line.rs` | `OwnLine`: the first-parent commits of a `PhaseCheckpointRange`. |
 | `src/git/reachability.rs`, `src/verb/release/mod.rs` | Replay merges, check the Git version, and render refusal messages and recovery commands. |
 | `src/reservation/merge_extent.rs` | `MergeExtent::last_observed_key` |
 | `src/edge/graph.rs` | `bind_claim_sequence` |

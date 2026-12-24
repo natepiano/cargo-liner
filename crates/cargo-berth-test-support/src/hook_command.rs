@@ -7,6 +7,7 @@ use std::process::Stdio;
 
 use crate::TestProcessGroup;
 use crate::berth_command;
+use crate::constants::SESSION_ENVIRONMENT;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -85,10 +86,10 @@ fn spawn_hook_verb_for_discovery(
     }
     match *ambient_session {
         AmbientHarnessSession::Present(session_id) => {
-            command.env("CARGO_BERTH_SESSION_ID", session_id);
+            command.env(SESSION_ENVIRONMENT, session_id);
         },
         AmbientHarnessSession::Absent => {
-            command.env_remove("CARGO_BERTH_SESSION_ID");
+            command.env_remove(SESSION_ENVIRONMENT);
         },
     }
     let child = TestProcessGroup::spawn(

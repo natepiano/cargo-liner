@@ -1682,6 +1682,7 @@ struct ReconciliationRequest<'read> {
 }
 
 /// How much of the status of each other worktree a drift call must read.
+#[cfg_attr(test, derive(Debug, Eq, PartialEq))]
 pub(crate) enum ForeignHolderRead {
     /// The answer can depend on each changed file of the other worktree.
     Complete,
@@ -7741,6 +7742,9 @@ impl ReconcileError {
 }
 
 #[cfg(test)]
+pub(crate) use tests::ChangedFileFixture;
+
+#[cfg(test)]
 mod tests {
     use std::cell::RefCell;
     use std::collections::BTreeMap;
@@ -7771,6 +7775,7 @@ mod tests {
     use super::later_claim_allows_settlement;
     use super::rewrite_target_judgment;
     use super::rewrite_target_tip;
+    use crate::config::BerthConfig;
     use crate::config::Enrollment;
     use crate::drift::WorkingTreeFingerprint;
     use crate::edge::CrossTargetPredecessorEvidence;
@@ -7782,19 +7787,26 @@ mod tests {
     use crate::edge::RepositorySnapshot;
     use crate::edge::TargetObservation;
     use crate::gate::permit::PendingBranchRewriteMarker;
+    use crate::git;
     use crate::git::Reachability;
     use crate::git::ScopedPatchComparison;
     use crate::git::ScopedPatchComparison as Comparison;
+    use crate::ids::CoordinationRunId;
     use crate::ids::GitObjectId;
     use crate::ids::ReservationId;
     use crate::ids::WorktreeId;
+    use crate::ledger;
     use crate::ledger::IntegrationTarget;
     use crate::ledger::JournalActor;
     use crate::ledger::JournalEvent;
     use crate::ledger::JournalOperation;
+    use crate::ledger::Ledger;
+    use crate::ledger::LedgerTransactionOutcome;
     use crate::ledger::ObservedReservation;
     use crate::ledger::ReservationJudgingBranch;
     use crate::ledger::ScopeKind;
+    use crate::ledger::TransactionValidation;
+    use crate::ledger::WorktreeContext;
     use crate::output::CommandVerb;
     use crate::reservation::HolderMergeExtentCoverage;
     use crate::reservation::IntegrationEvidenceObservation;
@@ -8295,16 +8307,10 @@ mod tests {
 
     #[test]
     fn a_pass_limits_the_holders_it_reads_at_one_time() -> Result<(), Box<dyn std::error::Error>> {
-        let [claim, _] = checkpoint_events()?;
         let holder_count = 3 * super::CONCURRENT_HOLDER_OBSERVATIONS;
-        let events = (1..=holder_count)
-            .map(|generation| {
-                let mut event = serde_json::to_value(&claim)?;
-                event["reservation_id"] = json!(ReservationId::new());
-                event["actor"]["worktree"] = json!(crate::ids::WorktreeId::new());
-                event["projection_generation"] = json!(generation);
-                serde_json::from_value::<JournalEvent>(event)
-            })
+        let events = (1..)
+            .take(holder_count)
+            .map(|generation| foreign_claim(generation, "src", ScopeKind::Tree))
             .collect::<Result<Vec<_>, _>>()?;
         let reservations = RetainedReservationSet::replay(&events)?;
         let snapshot = RepositorySnapshot::new(
@@ -8532,7 +8538,8 @@ mod tests {
         serde_json::from_value(event)
     }
 
-    /// The limits of a status read count files, so a file that has two claims counts one time.
+    /// `MAXIMUM_HEAD_LOOKUPS` and `MAXIMUM_STATUS_PATHSPECS` of the `git` module count files, so a
+    /// file that has two claims counts one time.
     #[test]
     fn a_file_with_many_claims_is_judged_once() -> Result<(), Box<dyn std::error::Error>> {
         let mut events = vec![
@@ -8544,25 +8551,171 @@ mod tests {
         let acting = ["acting.rs".parse()?, "shared.rs".parse()?];
         let judged = |events: &[JournalEvent], holder| -> Result<_, Box<dyn std::error::Error>> {
             let reservations = RetainedReservationSet::replay(events)?;
-            Ok(
-                match holder_read_in_worktree(&acting, &reservations, holder) {
-                    ForeignHolderRead::Complete => None,
-                    ForeignHolderRead::Judged(files) => {
-                        let mut files = files.iter().map(ToString::to_string).collect::<Vec<_>>();
-                        files.sort();
-                        Some(files)
-                    },
-                },
-            )
+            let mut read = holder_read_in_worktree(&acting, &reservations, holder);
+            if let ForeignHolderRead::Judged(files) = &mut read {
+                files.sort_by_cached_key(ToString::to_string);
+            }
+            Ok(read)
         };
-        let every_file = ["acting.rs", "other.rs", "shared.rs"].map(str::to_owned);
-        assert_eq!(judged(&events, holder)?, Some(every_file.to_vec()));
+        let every_file = ForeignHolderRead::Judged(vec![
+            "acting.rs".parse()?,
+            "other.rs".parse()?,
+            "shared.rs".parse()?,
+        ]);
+        assert_eq!(judged(&events, holder)?, every_file);
 
         let tree = foreign_claim(4, "src", ScopeKind::Tree)?;
         let tree_holder = tree.actor.worktree;
         events.push(tree);
-        assert_eq!(judged(&events, tree_holder)?, Some(every_file.to_vec()));
-        assert_eq!(judged(&events, holder)?, None);
+        assert_eq!(judged(&events, tree_holder)?, every_file);
+        assert_eq!(judged(&events, holder)?, ForeignHolderRead::Complete);
+        Ok(())
+    }
+
+    /// A repository with one active reservation and one changed file outside its scope.
+    pub(crate) struct ChangedFileFixture {
+        directory:                 TempDir,
+        pub(crate) reservation_id: ReservationId,
+    }
+
+    impl ChangedFileFixture {
+        /// The changed file. No claim holds it.
+        pub(crate) const CHANGED_FILE: &str = "changed.txt";
+        /// The file that the active reservation holds.
+        const CLAIMED_FILE: &str = "claimed.txt";
+        /// A file that the fixture does not create. No claim holds it.
+        pub(crate) const NEW_FILE: &str = "new.txt";
+
+        /// Reconcile the change one time, then store a checkpoint of the complete journal.
+        pub(crate) fn new() -> Result<Self, Box<dyn std::error::Error>> {
+            let directory = cargo_berth_test_support::copy_git_repository_seed(
+                "drift-changed-file",
+                build_changed_file_seed,
+            );
+            let root = directory.path();
+            Ledger::initialize(root)?;
+            BerthConfig::exclude_from_git(&root.join(".git"))?;
+            let worktree_context = WorktreeContext::discover(root)?;
+            let worktree = ledger::worktree_identity(
+                worktree_context.administrative_directory(),
+                worktree_context.worktree_kind(),
+            )?;
+            let run = CoordinationRunId::new();
+            let reservation_id = append_file_claim(root, worktree.id, run, Self::CLAIMED_FILE)?;
+            worktree_context.publish_coordination_run_marker(run)?;
+            std::fs::write(root.join(Self::CHANGED_FILE), "changed content\n")?;
+            assert!(matches!(
+                super::reconcile_for_drift(root, |_, _, _| ((), ForeignHolderRead::Complete)),
+                Ok(Enrollment::Enrolled(_))
+            ));
+            Ledger::open(root)?.write_replay_checkpoint_for_test()?;
+            Ok(Self {
+                directory,
+                reservation_id,
+            })
+        }
+
+        pub(crate) fn root(&self) -> &Path { self.directory.path() }
+
+        /// Append a claim of `path` for a new run in a new worktree.
+        pub(crate) fn append_foreign_file_claim(
+            &self,
+            path: &str,
+        ) -> Result<ReservationId, Box<dyn std::error::Error>> {
+            append_file_claim(
+                self.root(),
+                WorktreeId::new(),
+                CoordinationRunId::new(),
+                path,
+            )
+        }
+    }
+
+    fn build_changed_file_seed(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
+        fixture_git(root, &["init", "--quiet", "--initial-branch=main"])?;
+        fixture_git(root, &["config", "user.name", "Drift Test"])?;
+        fixture_git(root, &["config", "user.email", "drift@example.com"])?;
+        std::fs::write(root.join(ChangedFileFixture::CLAIMED_FILE), "claimed\n")?;
+        std::fs::write(root.join(ChangedFileFixture::CHANGED_FILE), "original\n")?;
+        fixture_git(root, &["add", "."])?;
+        fixture_git(root, &["commit", "--quiet", "-m", "initial"])?;
+        Ok(())
+    }
+
+    /// Append a claim with a separate ledger handle, as another process does.
+    fn append_file_claim(
+        root: &Path,
+        worktree: WorktreeId,
+        run: CoordinationRunId,
+        path: &str,
+    ) -> Result<ReservationId, Box<dyn std::error::Error>> {
+        let reservation_id = ReservationId::new();
+        let head = git::head_object_id(root)?;
+        let worktree_root = root.canonicalize()?;
+        let claim: JournalOperation = serde_json::from_value(json!({
+            "op": "claim",
+            "reservation_id": reservation_id,
+            "scopes": [{"path": path, "kind": "file"}],
+            "source": {"kind": "explicit"},
+            "purpose": {"kind": "not_provided_by_caller"},
+            "trunk_at_claim": head,
+            "head_snapshot": {"kind": "branch", "full_ref": "refs/heads/main", "head": head},
+            "phase_start_head": head,
+            "worktree_root": worktree_root,
+            "worktree_administrative_locator": ".",
+            "authorization": {"kind": "no_conflict"},
+            "coordination_identity_provenance": "presented"
+        }))?;
+        let outcome = Ledger::open(root)?.transact(worktree, run, |_| {
+            TransactionValidation::<()>::Append(Box::new(claim.clone()))
+        })?;
+        assert!(matches!(outcome, LedgerTransactionOutcome::Appended { .. }));
+        Ok(reservation_id)
+    }
+
+    /// Another process claims a file after this call reads the reservations. The reconciliation
+    /// then prepares again, and that preparation must judge the file in each other worktree.
+    #[test]
+    fn a_claim_during_a_drift_call_adds_its_file_to_the_judged_files()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let fixture = ChangedFileFixture::new()?;
+        std::fs::write(fixture.root().join(ChangedFileFixture::NEW_FILE), "new\n")?;
+        let directory = tempfile::tempdir()?;
+        let acting = directory.path().join("acting");
+        fixture_git(
+            fixture.root(),
+            &[
+                OsStr::new("worktree"),
+                OsStr::new("add"),
+                OsStr::new("--quiet"),
+                OsStr::new("--detach"),
+                acting.as_os_str(),
+            ],
+        )?;
+
+        let Enrollment::Enrolled(preflight) = super::reconcile_for_drift(&acting, |_, _, _| {
+            let foreign_claim = fixture
+                .append_foreign_file_claim(ChangedFileFixture::NEW_FILE)
+                .map_err(|error| error.to_string());
+            (foreign_claim, ForeignHolderRead::Judged(Vec::new()))
+        })?
+        else {
+            return Err("the fixture repository should stay enrolled".into());
+        };
+        preflight.observation?;
+
+        let events = Ledger::open(fixture.root())?.journal_events_for_test()?;
+        let new_file = ChangedFileFixture::NEW_FILE.parse()?;
+        assert!(
+            events.iter().any(|event| matches!(
+                &event.operation,
+                JournalOperation::HolderMergeExtentObserved {
+                    extent: MergeExtent::Protected { scopes, .. },
+                    ..
+                } if scopes.as_slice().iter().any(|scope| scope.path == new_file)
+            )),
+            "the changed file of the other worktree should be recorded: {events:?}"
+        );
         Ok(())
     }
 

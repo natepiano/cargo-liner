@@ -261,8 +261,8 @@ fn current_ledger_directory() -> Option<PathBuf> {
         .map(|worktree_context| worktree_context.ledger_directory())
 }
 
-/// Remove every file of a hook reader, the saved merges and the failed merges, temporary ones
-/// included, last written before the retention.
+/// Remove every file of a [`HookReader`], [`SAVED_MERGES_FILE`] and [`FAILED_MERGES_FILE`],
+/// temporary ones included, last written before [`TOLD_RECORD_RETENTION`].
 fn remove_stale_records(ledger_directory: &Path, now: SystemTime) {
     let Ok(entries) = fs::read_dir(ledger_directory) else {
         return;
@@ -300,7 +300,9 @@ mod tests {
 
     use tempfile::TempDir;
 
+    use super::FAILED_MERGES_FILE;
     use super::HookReader;
+    use super::SAVED_MERGES_FILE;
     use super::TOLD_RECORD_RETENTION;
     use super::UntoldDetail;
     use super::remove_stale_records;
@@ -442,15 +444,16 @@ mod tests {
         let ledger_directory = TempDir::new().expect("a scratch ledger directory");
         let now = SystemTime::now();
         let expired = now - TOLD_RECORD_RETENTION - Duration::from_secs(60);
+        let temporary_saved_merges_file = format!("{SAVED_MERGES_FILE}.leftover.tmp");
         let paths = [
             ("hook-told-stale.json", expired, false),
             ("hook-told-stale.json.leftover.tmp", expired, false),
             ("hook-told-fresh.json", now, true),
             ("hook-quiet-stale.json", expired, false),
             ("hook-quiet-fresh.json", now, true),
-            ("merge-answers.json", now, true),
-            ("merge-answers.json.leftover.tmp", expired, false),
-            ("merge-failures.json", expired, false),
+            (SAVED_MERGES_FILE, now, true),
+            (temporary_saved_merges_file.as_str(), expired, false),
+            (FAILED_MERGES_FILE, expired, false),
             ("journal.ndjson", expired, true),
         ];
         for (name, modified, _) in paths {

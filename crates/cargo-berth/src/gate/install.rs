@@ -35,6 +35,7 @@ use super::constants::WRITE_REPLACEMENT;
 use super::permit::PENDING_BYPASS_FILE_PREFIX;
 use super::permit::PENDING_BYPASS_FILE_SUFFIX;
 use crate::git;
+use crate::git::EXECUTE_PERMISSION_BITS;
 use crate::git::GitError;
 use crate::ledger::FileOperationError;
 use crate::ledger::GATE_TARGETS_FILE_NAME;
@@ -202,8 +203,9 @@ fn install_scripts(
             let path = hooks_directory.join(hook.name);
             let verified = matches!(activation, ManagedHookActivationOutcome::Active { .. })
                 && fs::read(&path).is_ok_and(|bytes| bytes == hook.shared_script().as_bytes())
-                && fs::metadata(path)
-                    .is_ok_and(|metadata| metadata.permissions().mode() & 0o111 != 0)
+                && fs::metadata(path).is_ok_and(|metadata| {
+                    metadata.permissions().mode() & EXECUTE_PERMISSION_BITS != 0
+                })
                 && (matches!(hook.dispatch, ManagedHookDispatch::PostCommit)
                     || fs::read(hooks_directory.join(REFERENCE_TRANSACTION_CONTEXT_FILE_NAME))
                         .is_ok_and(|bytes| bytes == context.contents.as_bytes()));
@@ -947,6 +949,7 @@ mod tests {
 
     use super::EXECUTABLE_ENVIRONMENT;
     use super::EXECUTABLE_RESOLUTION;
+    use super::EXECUTE_PERMISSION_BITS;
     use super::POST_COMMIT_HOOK;
     use super::REFERENCE_TRANSACTION_CONTEXT_FILE_NAME;
     use super::REFERENCE_TRANSACTION_HOOK;
@@ -1136,7 +1139,7 @@ mod tests {
                     .expect("private context should exist")
                     .permissions()
                     .mode()
-                    & 0o111,
+                    & EXECUTE_PERMISSION_BITS,
                 0
             );
             let mut child = Command::new(&hook)

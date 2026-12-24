@@ -1065,7 +1065,7 @@ pub(super) enum BranchMergeSession {
 }
 
 impl BranchMergeSession {
-    /// The messages that a merge for paths asks for.
+    /// The [`MergeTreeMessages`] that [`BranchMergeSession::paths`] asks for.
     pub(super) const MESSAGES: MergeTreeMessages = MergeTreeMessages::Omit;
 
     /// Return the paths that differ between the merge result and the compared commit, plus every
@@ -1115,8 +1115,8 @@ pub(super) enum MergeTreeMessages {
 }
 
 impl MergeTreeMessages {
-    /// The arguments of the merge call. A saved answer names them, so a changed argument starts
-    /// a new merge.
+    /// The arguments of the `merge-tree` call. `AnswerForm::arguments` puts them in the
+    /// `MergeSettings` of a saved answer, so a changed argument starts a new merge.
     pub(super) const fn arguments(self) -> [&'static str; 6] {
         [
             GIT_MERGE_TREE_COMMAND,

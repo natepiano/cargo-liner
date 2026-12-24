@@ -147,6 +147,8 @@ pub(crate) use target::TargetSelectionOutcome;
 pub(crate) use target::TargetSelectionRequest;
 pub(crate) use target::TargetSource;
 pub(crate) use target::resolve_claim_target;
+#[cfg(test)]
+pub(crate) use test_support::replace_journal;
 pub(crate) use worktree_context::ExistingCoordinationRun;
 pub(crate) use worktree_context::GitFileLocation;
 pub(crate) use worktree_context::RegisteredWorktreeAvailability;

@@ -142,19 +142,17 @@ fn record_released_sibling_checkpoints(
     let checkpointed = git::commits_in_intervals(repository_root, &intervals).map_err(
         DriftFingerprintError::query_at("read commit history", repository_root),
     )?;
-    for anchor in anchors.values_mut() {
-        anchor
-            .finished_work
-            .extend(checkpointed.intersection(&anchor.range_commits).cloned());
-    }
+    record_finished_work(&checkpointed, anchors);
     Ok(())
 }
 
 /// Record, on each anchor, the finished work of other worktrees that the merge at `HEAD` received.
 ///
 /// A checkpoint fixes the work of its reservation, so the unit that merges that work did not write
-/// it. The trunk gate finds the protected tip in the merge and still applies each order of that
-/// reservation. The parent graph that the observation already read gives the commits.
+/// it. `entering_reservations` of the trunk gate finds the protected tip in the merge, and the gate
+/// still applies each order of that reservation.
+/// `PhaseStartTargetFirstParentHistories::finished_work_in_target_merge` gives the commits from
+/// the parent graph that the observation already read.
 fn record_received_finished_work(
     reservations: &RetainedReservationSet,
     ancestry: &PhaseStartTargetFirstParentHistories,
@@ -168,11 +166,19 @@ fn record_received_finished_work(
             reservation.phase_start_head().as_ref(),
             protected_tip.as_ref(),
         );
-        for anchor in anchors.values_mut() {
-            anchor
-                .finished_work
-                .extend(finished.intersection(&anchor.range_commits).cloned());
-        }
+        record_finished_work(&finished, anchors);
+    }
+}
+
+/// Add the `finished` commits in `range_commits` of each anchor to its `finished_work`.
+fn record_finished_work(
+    finished: &HashSet<GitObjectId>,
+    anchors: &mut HashMap<GitObjectId, IncursionAnchorAttribution>,
+) {
+    for anchor in anchors.values_mut() {
+        anchor
+            .finished_work
+            .extend(finished.intersection(&anchor.range_commits).cloned());
     }
 }
 
@@ -1015,6 +1021,21 @@ mod tests {
         }
     }
 
+    /// One usable anchor without finished work.
+    fn usable_anchor(
+        anchor: &GitObjectId,
+        range_commits: &[GitObjectId],
+    ) -> HashMap<GitObjectId, IncursionAnchorAttribution> {
+        HashMap::from([(
+            anchor.clone(),
+            IncursionAnchorAttribution {
+                state:         IncursionAttributionAnchorState::UsableAncestor,
+                range_commits: range_commits.iter().cloned().collect(),
+                finished_work: HashSet::new(),
+            },
+        )])
+    }
+
     /// Each of four released phases has one commit. An unowned commit is before each of them.
     /// The range of the subject starts after the first phase. The start commit of one more released
     /// phase is missing, so that phase gives no commit.
@@ -1036,14 +1057,7 @@ mod tests {
         journal.checkpoint(without_start, &commits[8])?;
         let subject = journal.claim("subject.rs", &commits[1])?;
         let reservations = RetainedReservationSet::replay(&journal.events)?;
-        let mut anchors = HashMap::from([(
-            commits[1].clone(),
-            IncursionAnchorAttribution {
-                state:         IncursionAttributionAnchorState::UsableAncestor,
-                range_commits: commits[2..].iter().cloned().collect(),
-                finished_work: HashSet::new(),
-            },
-        )]);
+        let mut anchors = usable_anchor(&commits[1], &commits[2..]);
 
         let work = WorkCounter::start();
         super::record_released_sibling_checkpoints(
@@ -1088,14 +1102,7 @@ mod tests {
         };
         let peer = journal.claim("f", &commits[0])?;
         let received = |events: &[JournalEvent]| -> Result<_, Box<dyn Error>> {
-            let mut anchors = HashMap::from([(
-                commits[0].clone(),
-                IncursionAnchorAttribution {
-                    state:         IncursionAttributionAnchorState::UsableAncestor,
-                    range_commits: commits[1..].iter().cloned().collect(),
-                    finished_work: HashSet::new(),
-                },
-            )]);
+            let mut anchors = usable_anchor(&commits[0], &commits[1..]);
             let work = WorkCounter::start();
             super::record_received_finished_work(
                 &RetainedReservationSet::replay(events)?,

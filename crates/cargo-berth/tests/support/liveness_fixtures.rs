@@ -13,6 +13,7 @@ pub(super) use cargo_berth_test_support::LedgerTemplate;
 pub(super) use cargo_berth_test_support::OptionalLocks;
 pub(super) use cargo_berth_test_support::RepositoryTemplate;
 pub(super) use cargo_berth_test_support::SECOND_RUN;
+use cargo_berth_test_support::SESSION_ENVIRONMENT;
 pub(super) use cargo_berth_test_support::TemplateBuildTiming;
 use cargo_berth_test_support::assert_reservation_open;
 pub(super) use cargo_berth_test_support::assert_success;
@@ -65,8 +66,6 @@ pub(super) const RECOVERY_SOURCES: RepositoryTemplate = RepositoryTemplate {
 pub(super) const MARKER_PATH: &str = ".git/cargo-berth-run-id";
 
 pub(super) const RUN_ENVIRONMENT: &str = "CARGO_BERTH_RUN";
-
-pub(super) const SESSION_ENVIRONMENT: &str = "CARGO_BERTH_SESSION_ID";
 
 pub(super) const SESSION_MAPPING_PATH: &str = ".git/cargo-berth/session-identities.json";
 

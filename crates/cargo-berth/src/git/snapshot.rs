@@ -3,6 +3,7 @@
 const RESOLVE_WORKTREE_DIRECTORY: &str = "resolve the worktree directory";
 
 use std::collections::HashMap;
+use std::hash::Hash;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -88,6 +89,16 @@ struct RepositoryFact<T>(OnceLock<Result<T, Arc<GitError>>>);
 
 impl<T> RepositoryFact<T> {
     const fn unread() -> Self { Self(OnceLock::new()) }
+
+    /// Return the fact of `key` in `facts`. All callers that use the same key share one fact.
+    fn shared<Key: Eq + Hash>(facts: &Mutex<HashMap<Key, Arc<Self>>>, key: Key) -> Arc<Self> {
+        facts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(key)
+            .or_insert_with(|| Arc::new(Self::unread()))
+            .clone()
+    }
 
     fn read(&self, observe: impl FnOnce() -> Result<T, GitError>) -> Result<&T, GitError> {
         self.0
@@ -209,13 +220,7 @@ impl RepositorySnapshot {
         if checkout == self.repository_root() {
             return self.working_tree_status().cloned();
         }
-        let fact = self
-            .other_checkout_status
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entry(checkout.clone())
-            .or_insert_with(|| Arc::new(RepositoryFact::unread()))
-            .clone();
+        let fact = RepositoryFact::shared(&self.other_checkout_status, checkout.clone());
         fact.read(|| Self::read_checkout_status(&checkout, &[]))
             .cloned()
     }
@@ -289,7 +294,7 @@ impl RepositorySnapshot {
     }
 
     /// Keep immutable branch-path evidence across generation retries and holders sharing an
-    /// object pair, and across calls through the saved merges. Return the actual Git queries
+    /// object pair, and across calls through [`SavedMerges`]. Return the actual Git queries
     /// this caller started, excluding cache hits.
     pub(crate) fn unmerged_branch_paths(
         &self,
@@ -305,26 +310,14 @@ impl RepositorySnapshot {
             trunk:    trunk.clone(),
             head:     head.clone(),
         };
-        let fact = self
-            .branch_paths
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entry(key)
-            .or_insert_with(|| Arc::new(RepositoryFact::unread()))
-            .clone();
+        let fact = RepositoryFact::shared(&self.branch_paths, key);
         let mut queries = 0;
         let paths = fact.read(|| {
             let ancestry_key = TrunkAncestryKey {
                 checkout: canonical_checkout(checkout)?,
                 trunk:    trunk.clone(),
             };
-            let ancestry = self
-                .trunk_ancestry
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .entry(ancestry_key)
-                .or_insert_with(|| Arc::new(RepositoryFact::unread()))
-                .clone();
+            let ancestry = RepositoryFact::shared(&self.trunk_ancestry, ancestry_key);
             let ancestry =
                 ancestry.read(|| ResolvedTrunkAncestry::read(checkout, trunk))?;
             if matches!(ancestry, ResolvedTrunkAncestry::Reachable(ancestors) if ancestors.contains(head)) {
@@ -339,19 +332,14 @@ impl RepositorySnapshot {
     }
 
     /// Read the paths of a merge commit that differ from Git's own merge of its two parents.
-    /// Write selection and incursion provenance share one merge for each commit.
+    /// `CommittedWriteSelection` and `IncursionAttributionBatch` share the [`HandMergedPathFacts`]
+    /// entry of each commit, so Git merges its parents one time.
     pub(crate) fn hand_merged_paths(
         &self,
         commit: &GitObjectId,
         parents: [&GitObjectId; 2],
     ) -> Result<Vec<ReservationScopePath>, GitError> {
-        let fact = self
-            .hand_merged_paths
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .entry(commit.clone())
-            .or_insert_with(|| Arc::new(RepositoryFact::unread()))
-            .clone();
+        let fact = RepositoryFact::shared(&self.hand_merged_paths, commit.clone());
         fact.read(|| {
             self.merge_paths(
                 self.repository_root(),
