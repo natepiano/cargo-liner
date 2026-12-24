@@ -2,6 +2,7 @@
 //! publish.
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::convert::Infallible;
 use std::error::Error;
 use std::fmt;
@@ -43,14 +44,18 @@ use super::selection::DriftSelectionError;
 use super::selection::PostCommitWideningSelection;
 use super::selection::PostWriteFirstTouchRequirement;
 use super::selection::ResolvedDriftSubjects;
+use crate::config::BerthConfig;
 use crate::config::Enrollment;
 use crate::coordination_identity;
 use crate::coordination_identity::CoordinationIdentityRejection;
 use crate::coordination_identity::CoordinationIdentityValidationContext;
 use crate::coordination_identity::CoordinationIdentityValidationError;
 use crate::coordination_identity::IssuingWorktreeRun;
+use crate::coordination_identity::IssuingWorktreeWork;
 use crate::coordination_identity::RecoveryCommandLine;
 use crate::edge::RepositorySnapshot;
+use crate::git;
+use crate::git::HeadCommitRecord;
 use crate::git::RetentionMaintenance;
 use crate::git::WorktreeOperation;
 use crate::git::WorktreeSettlement;
@@ -61,6 +66,7 @@ use crate::ids::ReservationScopePath;
 use crate::ids::WorktreeId;
 use crate::ledger;
 use crate::ledger::EditAuthorization;
+use crate::ledger::IntegrationTarget;
 use crate::ledger::Ledger;
 use crate::ledger::LedgerCommittedActionError;
 use crate::ledger::LedgerError;
@@ -83,6 +89,7 @@ use crate::reconcile::ReconciledJournalSnapshot;
 use crate::reconcile::ReconciliationReport;
 use crate::reservation::ActingHeadContainment;
 use crate::reservation::ReservationReplayError;
+use crate::reservation::RetainedProtectedTip;
 use crate::reservation::RetainedReservationSet;
 use crate::scope::DeclaredReservationScopeSet;
 use crate::scope::DeclaredReservationScopeSetError;
@@ -234,20 +241,68 @@ impl BashObservation {
             return error;
         };
         *self = Self::from_status(repository, authorization);
-        let unclaimed_files = match (
-            &*self,
-            PathCase::read(repository.context().common_git_directory()),
-        ) {
-            (Self::Observed { paths, .. }, Ok(path_case)) => {
-                unclaimed_files(paths, authorization.worktree_id, reservations, path_case)
+        let issuing_work = match &*self {
+            Self::Unavailable => IssuingWorktreeWork::Unknown,
+            Self::Observed { paths, .. } if paths.is_empty() => {
+                committed_work(repository, reservations)
             },
-            _ => Vec::new(),
+            Self::Observed { paths, .. } => {
+                PathCase::read(repository.context().common_git_directory()).map_or(
+                    IssuingWorktreeWork::Unknown,
+                    |path_case| IssuingWorktreeWork::Present {
+                        unclaimed_files: unclaimed_files(
+                            paths,
+                            authorization.worktree_id,
+                            reservations,
+                            path_case,
+                        ),
+                    },
+                )
+            },
         };
         DriftExecutionError::CoordinationIdentity(
             CoordinationIdentityRejection::SessionWorktreeMismatch(Box::new(
-                rejection.with_unclaimed_files(unclaimed_files),
+                rejection.with_issuing_work(issuing_work),
             )),
         )
+    }
+}
+
+/// The work of a worktree without a dirty file: the commits of `HEAD` that are neither on an
+/// integration branch nor in the checkpoint of an open reservation.
+fn committed_work(
+    repository: &crate::git::RepositorySnapshot,
+    reservations: &RetainedReservationSet,
+) -> IssuingWorktreeWork {
+    let Ok(Enrollment::Enrolled(berth_config)) =
+        BerthConfig::read(&repository.context().configuration_lookup())
+    else {
+        return IssuingWorktreeWork::Unknown;
+    };
+    let Ok(trunk) = berth_config.repository_trunk() else {
+        return IssuingWorktreeWork::Unknown;
+    };
+    let open_reservations = || {
+        reservations
+            .iter()
+            .filter(|reservation| !reservation.is_terminal())
+    };
+    let branches = open_reservations()
+        .map(|reservation| reservation.target().or_trunk(&trunk))
+        .chain(std::iter::once(&trunk))
+        .map(IntegrationTarget::short_name)
+        .collect::<BTreeSet<_>>();
+    let checkpoints =
+        open_reservations().filter_map(|reservation| match reservation.protected_checkpoint() {
+            RetainedProtectedTip::Retained(tip) => Some(tip.as_ref()),
+            RetainedProtectedTip::NotCheckpointed => None,
+        });
+    match git::head_commit_record(repository, &branches, checkpoints) {
+        Ok(HeadCommitRecord::Complete) => IssuingWorktreeWork::Nothing,
+        Ok(HeadCommitRecord::Incomplete) => IssuingWorktreeWork::Present {
+            unclaimed_files: Vec::new(),
+        },
+        Err(_) => IssuingWorktreeWork::Unknown,
     }
 }
 

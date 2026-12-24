@@ -5,8 +5,9 @@
 //! although most calls change nothing. After a completed check that tells the reader nothing new,
 //! this module writes a note with a digest of the state of this worktree and the list of the
 //! foreign-held files. When the next call of the same reader finds the same digest, the hook gives
-//! the quiet answer with that list again and loads nothing. A repeated `session_worktree_mismatch`
-//! is the one failed check that writes a note, because the complete check fails in the same way.
+//! the quiet answer with that list again and loads nothing. A `session_worktree_mismatch` that is
+//! repeated, or that has no work to protect, is the one failed check that writes a note, because
+//! the complete check fails in the same way.
 //!
 //! An answer that only repeats what the reader was told also writes a note, also when an incursion
 //! is still open. A new claim, a resolved incursion and a new incident each add a journal record,

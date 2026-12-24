@@ -4537,6 +4537,9 @@ impl OutputEnvelope {
                     effect:  FeedbackEffect::stop(StopCause::HistoryUnreadable),
                 }
             },
+            OutputFacts::CoordinationIdentity(
+                CoordinationIdentityRejection::SessionWorktreeMismatch(rejection),
+            ) if !rejection.leaves_work_unchecked() => PostToolUseRendering::NoFeedback,
             OutputFacts::CoordinationIdentity(rejection) => {
                 let block = presentation::coordination_identity_block(
                     self.coordination_identity_summary(),

@@ -406,17 +406,19 @@ impl PostToolUseAnswer {
     /// about unreadable Git data can end without a journal record: the repair of a ref changes the
     /// digest of the note, and the age limit of the note ends each other case. The caller excludes
     /// deferred maintenance. The notice of a [`DriftCheckEnd::WorktreeMismatch`]
-    /// also repeats, because the complete check fails in the same way and protects nothing. Every
+    /// also repeats, because the complete check fails in the same way and protects nothing. Its
+    /// silence repeats too: the first dirty file and the first commit change the digest. Every
     /// other failure can end by itself, and a refused claim must be asked for again.
     const fn repeats_after(&self, drift_check_end: DriftCheckEnd) -> bool {
         match drift_check_end {
             DriftCheckEnd::Completed => true,
             DriftCheckEnd::WorktreeMismatch => matches!(
                 self,
-                Self::Stated {
-                    effect: FeedbackEffect::Notice,
-                    ..
-                }
+                Self::Silent
+                    | Self::Stated {
+                        effect: FeedbackEffect::Notice,
+                        ..
+                    }
             ),
             DriftCheckEnd::ClaimRefused | DriftCheckEnd::NotCompleted => false,
         }
