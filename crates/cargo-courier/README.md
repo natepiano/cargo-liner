@@ -73,7 +73,9 @@ Each other command returns 0 for success, 2 for a usage error or a refusal, and 
 
 ## Settings
 
-The settings are in `send.conf`, `machines.conf`, `codex_daemon.conf` and `send_repeat_guard.conf`.
+The settings are in `send.conf`, `machines.conf`, `codex_daemon.conf`, `send_repeat_guard.conf` and `user_zone.conf`.
 The folder is `$CONF_DIR`, or `~/.claude/config`.
 A setting that is absent or not valid takes its default, and the command names it on stderr.
 `courier.route.claude` and `courier.route.codex` are `off` by default.
+`zone` in `user_zone.conf` names the time zone of the `Sent:` line in a message, for example `Europe/Paris`.
+A zone that is absent or not valid gives UTC.

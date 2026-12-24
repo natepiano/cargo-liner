@@ -9,6 +9,7 @@ use std::io::Read;
 use std::path::PathBuf;
 
 use super::constants::TEXT;
+use crate::limited_read::LimitedRead;
 
 /// Where the message body comes from.
 #[derive(Debug, PartialEq, Eq)]
@@ -26,15 +27,15 @@ pub(super) enum BodyError {
     Empty,
     #[error("the message is not UTF-8 text")]
     NotText,
-    #[error("the message has {bytes} bytes; the limit is {limit}")]
-    TooLarge { bytes: u64, limit: u64 },
+    #[error("the message has more than {limit} bytes")]
+    TooLarge { limit: u64 },
     #[error("cannot read {origin}: {error}")]
     Unreadable { origin: String, error: Error },
 }
 
 impl BodySource {
-    /// Reads the body without the line ends after its last line. Memory holds at most `limit`
-    /// bytes of a body that is too large.
+    /// Reads the body without the line ends after its last line. A body above `limit` bytes is not
+    /// read to its end.
     pub(super) fn read(self, limit: u64) -> Result<String, BodyError> {
         let bytes = match self {
             Self::Text(text) => read_to_limit(text.as_bytes(), limit, TEXT),
@@ -59,26 +60,16 @@ impl BodySource {
 }
 
 fn read_to_limit(
-    mut reader: impl Read,
+    reader: impl Read,
     limit: u64,
     origin: impl Display,
 ) -> Result<Vec<u8>, BodyError> {
-    let mut bytes = Vec::new();
-    let rest = reader
-        .by_ref()
-        .take(limit)
-        .read_to_end(&mut bytes)
-        .and_then(|_| io::copy(&mut reader, &mut io::sink()))
-        .map_err(|error| BodyError::Unreadable {
+    match LimitedRead::read(reader, limit) {
+        Ok(LimitedRead::Complete(bytes)) => Ok(bytes),
+        Ok(LimitedRead::TooLarge) => Err(BodyError::TooLarge { limit }),
+        Err(error) => Err(BodyError::Unreadable {
             origin: origin.to_string(),
             error,
-        })?;
-    if rest == 0 {
-        Ok(bytes)
-    } else {
-        Err(BodyError::TooLarge {
-            bytes: limit.saturating_add(rest),
-            limit,
-        })
+        }),
     }
 }

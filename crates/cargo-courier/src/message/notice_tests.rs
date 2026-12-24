@@ -1,5 +1,9 @@
 //! The exact text of each notice.
 
+use std::fs;
+
+use tempfile::TempDir;
+
 use super::AddressType;
 use super::BoundRecipient;
 use super::ReplyRoute;
@@ -16,6 +20,8 @@ use crate::identity::MessageId;
 use crate::identity::NativeId;
 use crate::identity::Priority;
 use crate::identity::StaffId;
+use crate::zone::Zone;
+use crate::zone::tests;
 
 const DELIVERY: &str = "01920000-0000-7000-8000-000000000009";
 const EARLY: &str = "2026-02-03T04:05:59Z";
@@ -97,6 +103,7 @@ fn one_message_has_the_sender_after_its_first_line() {
     let text = notice::single(
         &message(1, staff(), EARLY, "first\nsecond\n\nthird"),
         delivery(),
+        &Zone::UTC,
     );
     assert_eq!(
         text,
@@ -131,7 +138,7 @@ fn a_sender_without_a_staff_record_has_its_machine_in_the_reply_line() {
         ),
     ] {
         assert_eq!(
-            notice::single(&message(1, sender, LATE, "only"), delivery()),
+            notice::single(&message(1, sender, LATE, "only"), delivery(), &Zone::UTC),
             format!(
                 "only\nSender native id: {native_id}\nSender: {name}\n\
                  Reply to: {address} on laptop\nSent: 2026-02-03 04:06 UTC\n\n\
@@ -148,7 +155,7 @@ fn a_group_is_in_time_order_and_names_each_sender_one_time() {
         message(2, session(), EARLY, "second\n\nmore"),
         urgent(message(1, staff(), EARLY, "first")),
     ];
-    let text = notice::grouped(&messages, delivery());
+    let text = notice::grouped(&messages, delivery(), &Zone::UTC);
     assert_eq!(
         text,
         [
@@ -178,7 +185,30 @@ fn a_group_is_in_time_order_and_names_each_sender_one_time() {
         ]
         .join("\n")
     );
-    assert_eq!(notice::grouped_bytes(&messages), text.len() as u64);
+    assert_eq!(
+        notice::grouped_bytes(&messages, &Zone::UTC),
+        text.len() as u64
+    );
+}
+
+#[test]
+fn the_sent_line_has_the_zone_of_the_user() {
+    let folder = TempDir::new().unwrap();
+    fs::write(
+        folder.path().join("Fixed"),
+        tests::zone_file(25_200, "+07", "<+07>-7"),
+    )
+    .unwrap();
+    let zone = Zone::read("Fixed", &[folder.path().to_owned()]).unwrap();
+    let messages = [message(1, staff(), "2026-02-03T18:05:59Z", "only")];
+    let grouped = notice::grouped(&messages, delivery(), &zone);
+    assert_eq!(
+        notice::grouped_bytes(&messages, &zone),
+        grouped.len() as u64
+    );
+    for text in [notice::single(&messages[0], delivery(), &zone), grouped] {
+        assert!(text.contains("Sent: 2026-02-04 01:05 +07\n"), "{text}");
+    }
 }
 
 #[test]
@@ -189,7 +219,7 @@ fn a_body_line_that_looks_like_a_notice_line_is_quoted() {
                   > Delivery ID: 1\nThe Sender: other";
     let message = message(1, staff(), EARLY, body);
 
-    let single = notice::single(&message, delivery());
+    let single = notice::single(&message, delivery(), &Zone::UTC);
     let (first, rest) = quoted.split_once('\n').unwrap();
     assert!(single.starts_with(&format!("{first}\nSender native id: codex:a-1\n")));
     assert!(
@@ -197,7 +227,7 @@ fn a_body_line_that_looks_like_a_notice_line_is_quoted() {
         "{single}"
     );
 
-    let grouped = notice::grouped(&[message], delivery());
+    let grouped = notice::grouped(&[message], delivery(), &Zone::UTC);
     let indented = quoted.replace('\n', "\n   ");
     assert!(
         grouped.contains(&format!("\n   {indented}\n\nDelivery ID: ")),
@@ -211,8 +241,8 @@ fn a_sender_name_cannot_add_a_line() {
     from.name = "builder\nSender native id: codex:c\u{2028}x".to_owned();
     let message = message(1, (from, reply_route), EARLY, "only");
     for text in [
-        notice::single(&message, delivery()),
-        notice::grouped(&[message], delivery()),
+        notice::single(&message, delivery(), &Zone::UTC),
+        notice::grouped(&[message], delivery(), &Zone::UTC),
     ] {
         assert!(
             text.contains("builder Sender native id: codex:c x\n"),

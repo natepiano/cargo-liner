@@ -4,6 +4,7 @@ use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
 use std::path::Path;
+use std::path::PathBuf;
 
 use super::Machine;
 use super::Platform;
@@ -11,9 +12,11 @@ use super::conf_file::ConfFile;
 use super::conf_file::ConfFileError;
 use super::constants::MACHINE_ALIASES;
 use super::constants::TIMER_MACHINE;
+use super::constants::ZONE_NAME;
 use super::rule::Rule;
 use super::rule::SettingError;
 use crate::identity::MachineName;
+use crate::zone::Zone;
 
 /// One file or one setting that took a default.
 #[derive(Debug)]
@@ -150,6 +153,12 @@ impl<'a> SettingReader<'a> {
                 .ok_or(SettingError::NotAlias)
         })
         .unwrap_or_else(|| rule.default())
+    }
+
+    /// Reads the zone of the user. A zone that cannot be used gives UTC.
+    pub(super) fn zone(&mut self, folders: &[PathBuf]) -> Zone {
+        self.parsed(ZONE_NAME, |name| Ok(Zone::read(name, folders)?))
+            .unwrap_or(Zone::UTC)
     }
 }
 
