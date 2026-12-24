@@ -23,6 +23,7 @@ mod protocol;
 mod reachability;
 mod read;
 mod refs;
+mod saved_merge;
 mod snapshot;
 #[cfg(not(test))]
 mod spawn_lock;
@@ -124,6 +125,7 @@ pub(crate) use refs::reservation_retention_ref_name;
 pub(crate) use refs::update_local_branch;
 pub(crate) use refs::write_kept_work_ref;
 pub(crate) use refs::write_reservation_retention_ref;
+pub(crate) use saved_merge::SAVED_MERGES_FILE;
 pub(crate) use snapshot::CheckoutStatus;
 pub(crate) use snapshot::EditedPathStatus;
 pub(crate) use snapshot::RepositorySnapshot;

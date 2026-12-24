@@ -48,7 +48,7 @@ pub(crate) fn execute(
 
 `execute` runs `execute_with_capacity_recovery` with a `ClaimCapacityRecovery` and adds the releases it committed to the answer. The capacity scan at `maximum_reservations` is described in [worktree-coordination.md](worktree-coordination.md).
 
-`execute_with_capacity_recovery` calls `RepositorySnapshot::discover` once. Every decision pass, the reconcile and the locked acquisition take that snapshot. Each `decide` pass reads `check_repository_observation`, which is `RepositorySnapshot::fresh_observation`: it reads status, HEAD and the worktree list again, and keeps the object reader, the merge-pair cache, the trunk-ancestry cache and the `git merge-tree --stdin` sessions. So one check runs each merge pair and each trunk history read once.
+`execute_with_capacity_recovery` calls `RepositorySnapshot::discover` once. Every decision pass, the reconcile and the locked acquisition take that snapshot. Each `decide` pass reads `check_repository_observation`, which is `RepositorySnapshot::fresh_observation`: it reads status, HEAD and the worktree list again, and keeps the object reader, the merge-pair cache, the trunk-ancestry cache and the `git merge-tree --stdin` sessions. So one check runs each merge pair and each trunk history read once. A pair with a saved answer runs no merge ("Saved merges" in [hook-cost.md](hook-cost.md)).
 
 1. **`decide`, lock-free.**
    - `Ledger::read_for_edit_check(invocation_directory)` returns an `EditCheckLedgerSnapshot`: the replayed `RetainedReservationSet` (or its replay error), the `WorktreeContext` and the full `BerthConfig`. It is read without git, locking, repair or publication; replay goes through the checkpoint.
@@ -178,7 +178,7 @@ The hook's contention presentation leads with "cargo-berth rejected this edit be
 - Concurrency does not change reconcile output: the same journal operations in the same order with the same JSON, and git cost counts equal to the serial sum. Holder dedup stays keyed on `(worktree, recorded target)` in first-seen order.
 - Every observer starts before any is joined. A lazy spawn/join iterator runs them one at a time.
 - A reconcile failure in `check` answers with its own envelope, never as an overlap with no holder.
-- One check owns one `RepositorySnapshot`. Each merge pair, each trunk history read and each checkout's `git merge-tree --stdin` session start at most once in it. Later passes refresh only mutable facts: status, HEAD and the worktree list.
+- One check owns one `RepositorySnapshot`. Each merge pair without a saved answer, each trunk history read and each checkout's `git merge-tree --stdin` session start at most once in it. Later passes refresh only mutable facts: status, HEAD and the worktree list.
 - No test may take a second.
 
 ## Calibration and gotchas

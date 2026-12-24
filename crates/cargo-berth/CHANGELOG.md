@@ -48,6 +48,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A check, a claim, the board and a hook use the saved answer of an earlier `git merge-tree` for the same two commits. The answers are in `merge-answers.json` in the ledger directory. A changed Git program, configuration or attribute file starts a new merge.
+
 - An ordering refusal that cannot verify the predecessor no longer tells the reader to restore missing Git objects when no object is known to be missing. It gives the `release` command that reads the cause and its repair (List 3093).
 
 - The `SessionStart` hook gives the stop of an open incursion only to the worktree that entered the held paths. Before, each session that started or compacted in the repository got it. When no readable worktree holds the entering reservation, each opening session gets a notice without a stop (List 6192).

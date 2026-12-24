@@ -58,6 +58,7 @@ use cargo_berth_test_support::OptionalLocks;
 use cargo_berth_test_support::ReleasedWorkEvidence;
 use cargo_berth_test_support::TestProcessGroup;
 use cargo_berth_test_support::berth_command;
+use cargo_berth_test_support::capture_git_trace;
 use cargo_berth_test_support::git_command;
 use cargo_berth_test_support::spawn_hook_verb;
 use cargo_berth_test_support::spawn_hook_verb_with_ceiling;
@@ -7657,6 +7658,43 @@ fn a_bash_call_records_a_change_to_a_file_that_a_third_worktree_reserves() -> Te
             "an edit of a file that another worktree changed",
         )?;
     }
+    Ok(())
+}
+
+/// The next check has the saved merge of two unchanged commits. It still reads the changed files of
+/// the holder, and a new commit of the holder needs a new merge.
+#[test]
+fn a_check_after_a_saved_merge_reads_the_new_changes_of_the_holder() -> TestResult {
+    let repository = INITIALIZED_REPOSITORY.instantiate();
+    let root = repository.path();
+    let (_directory, holder) = add_worktree(&repository, "peer")?;
+    let foreign = run_berth_with_session(&holder, &["claim", "held.rs", "--json"], HOLDER_SESSION)?;
+    require_success(&foreign, "peer claim")?;
+    commit_fixture_file(&holder, "held.rs")?;
+    let foreign = claimed_reservation_id(&foreign)?;
+    let traces = TempDir::new()?;
+    let merges_of_refusal = |path: &str| -> TestResult<usize> {
+        let trace = traces.path().join(path);
+        let mut check = berth_command(BERTH_EXECUTABLE);
+        check
+            .args(["check", path, "--json"])
+            .current_dir(root)
+            .env("CARGO_BERTH_SESSION_ID", "reader");
+        let output = capture_git_trace(&mut check, &trace)?;
+        let refusal = json_output(&output)?;
+        assert_eq!(refusal["status"], "blocked_by_overlap", "{refusal}");
+        assert!(refusal.to_string().contains(&foreign), "{refusal}");
+        Ok(fs::read_to_string(&trace)?
+            .lines()
+            .filter(|command| command.starts_with("merge-tree "))
+            .count())
+    };
+
+    assert_eq!(merges_of_refusal("held.rs")?, 1);
+    dirty_source(&holder, "changed.rs")?;
+    assert_eq!(merges_of_refusal("changed.rs")?, 0);
+    commit_fixture_file(&holder, "next.rs")?;
+    assert_eq!(merges_of_refusal("next.rs")?, 1);
     Ok(())
 }
 

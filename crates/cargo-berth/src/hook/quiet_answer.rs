@@ -36,7 +36,6 @@ use sha2::Sha256;
 
 use super::bash_observation;
 use super::constants::WORKTREE_FOLDER_FILE;
-use super::told_record;
 use super::told_record::HookReader;
 use crate::config::BerthConfig;
 use crate::config::Enrollment;
@@ -47,6 +46,7 @@ use crate::git::WorktreeSettlement;
 use crate::ids::ReservationScopePath;
 use crate::ledger;
 use crate::ledger::WorktreeContext;
+use crate::ledger::publication;
 use crate::scope::PathCase;
 use crate::session;
 
@@ -119,7 +119,7 @@ impl<'reader> ObservedState<'reader> {
     /// module text names what the digest leaves out. A check that discarded its baseline compared
     /// no files, so it writes no note, unless it failed with a repeated mismatch.
     pub(super) fn remember_quiet_answer(&self, foreign_held_files: &[ReservationScopePath]) {
-        told_record::publish_record(
+        publication::publish_record(
             &self.note_path(),
             &QuietNote {
                 state:              self.digest,
