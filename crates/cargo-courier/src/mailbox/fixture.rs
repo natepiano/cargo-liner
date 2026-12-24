@@ -1,7 +1,13 @@
 //! A mailbox in a temporary folder and the messages of the scenarios.
 
+use std::cell::Cell;
+use std::cell::RefCell;
 use std::fs;
+use std::fs::File;
+use std::io;
 use std::path::Path;
+use std::path::PathBuf;
+use std::process;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -10,22 +16,36 @@ use tempfile::TempDir;
 
 use super::Mailbox;
 use super::MailboxError;
-use super::index::EntryState;
 use super::index::IndexEntry;
 use super::lock::MailboxLock;
 use super::pending;
+use super::receipts;
+use super::schedule::Reservation;
+use super::schedule::Writer;
 use crate::budget::Budget;
 use crate::budget::Deadline;
 use crate::budget::ReadAllowance;
 use crate::config::Settings;
+use crate::identity::MachineName;
 use crate::identity::MailboxId;
 use crate::identity::MessageId;
 use crate::identity::Priority;
-use crate::message::SenderKey;
 use crate::message::StoredMessage;
 use crate::message::Timestamp;
+use crate::process::Pid;
+use crate::process::process_start;
 
 pub(super) const WAIT: Duration = Duration::from_secs(10);
+
+/// A temporary folder in memory, where the system has one. A change of a folder on the disk waits
+/// while another program flushes that disk.
+pub(super) fn folder() -> TempDir {
+    if cfg!(target_os = "linux") {
+        TempDir::new_in("/dev/shm").unwrap()
+    } else {
+        TempDir::new().unwrap()
+    }
+}
 
 /// A mailbox in its own state folder.
 pub(super) struct Fixture {
@@ -35,27 +55,64 @@ pub(super) struct Fixture {
 }
 
 impl Fixture {
-    pub(super) fn new() -> Self {
-        let root = TempDir::new().unwrap();
-        // A folder with no settings file gives the approved defaults.
-        let settings = Settings::load(root.path());
+    pub(super) fn new() -> Self { Self::in_folder(folder()) }
+
+    /// A mailbox on the disk, for a test that measures the disk.
+    pub(super) fn on_disk() -> Self { Self::in_folder(TempDir::new().unwrap()) }
+
+    fn in_folder(root: TempDir) -> Self {
         Self {
-            root,
-            settings,
+            settings: settings(root.path()),
             budget: budget(),
+            root,
         }
     }
 
     pub(super) fn open(&mut self) -> Result<Mailbox, MailboxError> {
-        let id = MailboxId::try_from("staff-s0a1b2c3d4e5").unwrap();
-        Mailbox::open_in(self.root.path(), &id, &self.settings, &mut self.budget)
+        open_at(self.root.path(), &self.settings, &mut self.budget)
     }
+
+    /// The folder that has the mailbox.
+    pub(super) fn root(&self) -> &Path { self.root.path() }
+}
+
+/// The approved defaults on the machine that has the timers.
+pub(super) fn settings(root: &Path) -> Settings {
+    // The folder has no settings file.
+    let mut settings = Settings::load(root);
+    settings.machines.this = Some(MachineName::try_from("natedev").unwrap());
+    settings
+}
+
+pub(super) fn open_at(
+    root: &Path,
+    settings: &Settings,
+    budget: &mut Budget,
+) -> Result<Mailbox, MailboxError> {
+    let id = MailboxId::try_from("staff-s0a1b2c3d4e5").unwrap();
+    Mailbox::open_in(root, &id, settings, budget)
 }
 
 pub(super) fn budget() -> Budget {
     Budget {
         reads:    ReadAllowance::new(64 * 1_024 * 1_024),
         deadline: Deadline::after(WAIT),
+    }
+}
+
+/// The reservation of this process for a routine message.
+pub(super) fn reservation(id: MessageId, bytes: u64, settings: &Settings) -> Reservation {
+    let pid = Pid::from(process::id());
+    Reservation {
+        id,
+        priority: Priority::Routine,
+        bytes,
+        receipt_page: receipts::page_of(id, settings),
+        expires: time("2026-02-28T10:15:00Z"),
+        writer: Writer {
+            pid,
+            start: process_start(pid, &mut budget()).unwrap(),
+        },
     }
 }
 
@@ -82,15 +139,7 @@ pub(super) fn message_from(sender: &str, body: &str) -> StoredMessage {
 
 /// The index entry of a pending message, with a size that no scenario reads.
 pub(super) fn index_entry(message: &StoredMessage) -> IndexEntry {
-    IndexEntry {
-        id:       message.id,
-        priority: message.priority,
-        bytes:    500,
-        checksum: pending::checksum(message),
-        sent_at:  message.sent_at,
-        sender:   SenderKey::from(message),
-        state:    EntryState::Pending,
-    }
+    IndexEntry::pending(message, 500)
 }
 
 /// Publishes `message` and gives its index entry.
@@ -99,14 +148,70 @@ pub(super) fn publish(
     message: &StoredMessage,
     priority: Priority,
 ) -> IndexEntry {
-    let temporary = pending::write_temporary(lock.folder(), message).unwrap();
-    let bytes = temporary.bytes;
-    temporary.publish(lock).unwrap();
+    let bytes = pending::to_bytes(message).unwrap();
+    pending::write_temporary(lock.folder(), message.id, &bytes)
+        .unwrap()
+        .publish(lock)
+        .unwrap();
     IndexEntry {
         priority,
-        bytes,
-        ..index_entry(message)
+        ..IndexEntry::pending(message, bytes.len() as u64)
     }
+}
+
+/// What a flush does in this thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum FlushMode {
+    /// It is only counted. A real flush waits for a disk that can be busy.
+    Counted,
+    Real,
+    /// It first copies `state` to the folder `copies`, under the number of the flush. The copy is
+    /// what a writer leaves that stops at this flush.
+    Copied {
+        state:  PathBuf,
+        copies: PathBuf,
+    },
+}
+
+thread_local! {
+    static FLUSHES: Cell<u32> = const { Cell::new(0) };
+    static FLUSH_MODE: RefCell<FlushMode> = const { RefCell::new(FlushMode::Counted) };
+}
+
+/// The flush of the unit tests.
+pub(super) fn flush(file: &File) -> io::Result<()> {
+    let number = FLUSHES.get() + 1;
+    FLUSHES.set(number);
+    match FLUSH_MODE.with_borrow(FlushMode::clone) {
+        FlushMode::Counted => Ok(()),
+        FlushMode::Real => file.sync_all(),
+        FlushMode::Copied { state, copies } => {
+            copy_folder(&state, &copies.join(number.to_string()))
+        },
+    }
+}
+
+fn copy_folder(from: &Path, to: &Path) -> io::Result<()> {
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from)? {
+        let from = entry?.path();
+        let to = to.join(from.file_name().unwrap());
+        if from.is_dir() {
+            copy_folder(&from, &to)?;
+        } else {
+            fs::copy(&from, &to)?;
+        }
+    }
+    Ok(())
+}
+
+/// Runs `work` with flushes of `mode`, and gives the number of its flushes too.
+pub(super) fn with_flushes<T>(mode: FlushMode, work: impl FnOnce() -> T) -> (T, u32) {
+    let before = FLUSH_MODE.replace(mode);
+    FLUSHES.set(0);
+    let result = work();
+    FLUSH_MODE.set(before);
+    (result, FLUSHES.get())
 }
 
 pub(super) fn stored(folder: &Path, file: &str) -> Value {

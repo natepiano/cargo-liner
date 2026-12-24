@@ -1,6 +1,13 @@
 //! The files of a mailbox.
 
-#[cfg_attr(not(test), expect(dead_code, reason = "first user: the admission"))]
+mod admission;
+#[cfg(test)]
+#[allow(
+    clippy::panic,
+    clippy::unwrap_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod admission_tests;
 mod capacity;
 mod constants;
 mod durable;
@@ -18,9 +25,7 @@ mod index;
 )]
 mod layout_tests;
 mod lock;
-#[cfg_attr(not(test), expect(dead_code, reason = "first user: the admission"))]
 mod pending;
-#[cfg_attr(not(test), expect(dead_code, reason = "first user: the admission"))]
 mod receipts;
 #[cfg(test)]
 #[allow(
@@ -29,7 +34,6 @@ mod receipts;
 )]
 mod receipts_tests;
 mod record;
-#[cfg_attr(not(test), expect(dead_code, reason = "first user: the admission"))]
 mod repeat;
 #[cfg(test)]
 #[allow(
@@ -37,10 +41,8 @@ mod repeat;
     reason = "tests should panic on unexpected values"
 )]
 mod repeat_tests;
-#[cfg_attr(not(test), expect(dead_code, reason = "first user: the admission"))]
 mod result;
 pub(crate) mod review;
-#[cfg_attr(not(test), expect(dead_code, reason = "first user: the admission"))]
 mod schedule;
 
 use std::path::Path;
@@ -58,7 +60,10 @@ use self::durable::DurableError;
 use self::index::Index;
 use self::lock::LockError;
 use self::lock::MailboxLock;
+use self::pending::PendingError;
+use self::receipts::ReceiptError;
 use self::record::RecordError;
+use self::repeat::RepeatError;
 use self::schedule::Schedule;
 use self::schedule::ScheduleError;
 use crate::budget::Budget;
@@ -67,6 +72,8 @@ use crate::config::Settings;
 use crate::constants::HomeError;
 use crate::constants::state_root;
 use crate::identity::MailboxId;
+use crate::identity::MessageId;
+use crate::process::ProcessError;
 
 /// The folder of one mailbox, with its schedule and its index.
 #[derive(Debug)]
@@ -96,6 +103,16 @@ enum MailboxError {
     Index(#[source] RecordError),
     #[error(transparent)]
     Schedule(ScheduleError),
+    #[error(transparent)]
+    Receipt(#[from] ReceiptError),
+    #[error(transparent)]
+    Repeat(#[from] RepeatError),
+    #[error(transparent)]
+    Pending(#[from] PendingError),
+    #[error("the writer of a reservation is not known")]
+    Process(#[from] ProcessError),
+    #[error("the reservation of message {0} does not exist")]
+    ReservationLost(MessageId),
     #[error("the index has no JSON form")]
     Form(#[from] Error),
     #[error(transparent)]
@@ -113,7 +130,7 @@ impl From<ScheduleError> for MailboxError {
 
 impl Mailbox {
     /// Opens the mailbox `id` and creates its files when they are absent.
-    #[expect(dead_code, reason = "first user: the admission")]
+    #[expect(dead_code, reason = "first user: the `send` command")]
     fn open(
         id: &MailboxId,
         settings: &Settings,
@@ -157,7 +174,6 @@ impl Mailbox {
     }
 
     /// Reads the schedule and the index that belongs to it.
-    #[cfg_attr(not(test), expect(dead_code, reason = "first user: the admission"))]
     fn read(
         &self,
         _: &MailboxLock,

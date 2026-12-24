@@ -1,6 +1,7 @@
 //! The files of the messages that wait for a receipt. A published file is never changed.
 
 use std::ffi::OsStr;
+use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -19,14 +20,13 @@ use crate::identity::Checksum;
 use crate::identity::MessageId;
 use crate::message::StoredMessage;
 
-/// A complete message file that no reader can find yet.
+/// A complete message file that no reader can find yet. The file goes away with this value, or at
+/// its publication.
 #[derive(Debug)]
-#[must_use = "publish the message, or remove its file"]
+#[must_use = "publish the message"]
 pub(super) struct TemporaryMessage {
-    id:               MessageId,
-    path:             PathBuf,
-    /// The size of the file.
-    pub(super) bytes: u64,
+    id:   MessageId,
+    path: PathBuf,
 }
 
 /// Why a message file was not written or not read.
@@ -56,27 +56,52 @@ impl TemporaryMessage {
             &path(lock.folder(), self.id),
         )?)
     }
+
+    /// The size of the disk blocks of the file.
+    pub(super) fn allocated_bytes(&self) -> Result<u64, PendingError> {
+        Ok(durable::allocated_bytes(&self.path)?)
+    }
 }
 
-/// Writes the message to `tmp/` and flushes it. It needs no lock, because no reader uses the file.
+impl Drop for TemporaryMessage {
+    fn drop(&mut self) {
+        // A published file has no temporary name. The cleanup removes a file that stays.
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// The content of the file of `message`.
+pub(super) fn to_bytes(message: &StoredMessage) -> Result<Vec<u8>, PendingError> {
+    let bytes =
+        serde_json::to_vec(message).map_err(|error| PendingError::Form(message.id, error))?;
+    if bytes.len() > MESSAGE_LIMITS.bytes {
+        return Err(PendingError::TooLarge(message.id));
+    }
+    Ok(bytes)
+}
+
+/// Writes the content of message `id` to `tmp/` and flushes it. It needs no lock, because no reader
+/// uses the file.
 pub(super) fn write_temporary(
     folder: &Path,
-    message: &StoredMessage,
+    id: MessageId,
+    bytes: &[u8],
 ) -> Result<TemporaryMessage, PendingError> {
-    let id = message.id;
-    let bytes = serde_json::to_vec(message).map_err(|error| PendingError::Form(id, error))?;
-    if bytes.len() > MESSAGE_LIMITS.bytes {
-        return Err(PendingError::TooLarge(id));
-    }
-    let path = durable::temporary_path(folder, OsStr::new(&id.to_string()));
-    durable::write_flushed(&path, &bytes)?;
-    Ok(TemporaryMessage {
+    let temporary = TemporaryMessage {
         id,
-        path,
-        bytes: bytes.len() as u64,
-    })
+        path: durable::temporary_path(folder, OsStr::new(&id.to_string())),
+    };
+    durable::write_flushed(&temporary.path, bytes)?;
+    Ok(temporary)
 }
 
+/// Whether message `id` has its final file.
+pub(super) fn is_published(folder: &Path, id: MessageId) -> Result<bool, PendingError> {
+    let path = path(folder, id);
+    Ok(path.try_exists().map_err(DurableError::at(&path))?)
+}
+
+#[cfg_attr(not(test), expect(dead_code, reason = "first user: the claims"))]
 pub(super) fn read(
     folder: &Path,
     id: MessageId,
