@@ -173,6 +173,7 @@ impl CommitObjectProcess {
     }
 
     fn ended_reader(&mut self) -> Result<CommitObjectResolution, GitError> {
+        let deadline = self.child.output_deadline(child::GIT_COMMAND_DEADLINE);
         let status = self
             .child
             .wait(child::GIT_COMMAND_DEADLINE)
@@ -182,7 +183,7 @@ impl CommitObjectProcess {
             .finish_output()
             .map_err(|error| self.child.git_error(error))?;
         let stderr = completion
-            .receive(self.child.command(), &self.diagnostics)
+            .receive(&deadline, &self.diagnostics)
             .map_err(|error| self.child.git_error(error))?;
         completion
             .check(self.child.command())

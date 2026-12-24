@@ -476,7 +476,10 @@ A rebase or an amend moves a branch in the same way, so the last recorded head
 cannot prove that work is lost.
 
 An outstanding orphan with no checkout cannot be observed, so it never settles
-on its own.
+on its own. When the target has its saved commit and its last recorded commit,
+`cargo-berth release <id>` ends it. Each session can run this command from each
+worktree. Git must not list the worktree, and nothing must be at its recorded
+path.
 Its notice names the dispositions that fit it and the observed tip of the
 branch it is judged at.
 
@@ -518,7 +521,10 @@ cannot prove:
   a checkpoint. For a verified absent holder, the commit must contain the last
   recorded clean work head. If the holder left its claim branch with unmerged
   work, the commit must also contain the recorded tip of that branch, also after
-  a delete of the branch. A `release` for an absent holder has the same rule.
+  a delete of the branch. A `release` for an absent holder without a checkpoint
+  has the same rule. With a checkpoint, a `release` needs the saved commit on
+  the target, and also each later commit of the claim branch and of the last
+  record that changes a reserved file.
 - `--abandon --why <text>` records deliberate abandonment, the same
   disposition as `release --abandon`.
 - `--retire-orphan --why <text>` is the only confirmed orphan-retirement route,
@@ -591,17 +597,19 @@ The payload of `--json` also has `operations`: the removed and the remaining
 records and bytes of each journal operation, with the operation that has the most
 bytes first.
 
-Each compaction plan, automatic or on demand, writes the same counts to
-`journal-operations.json` beside the journal. To see which records make the
-journal large, read that file:
+Each complete compaction plan, automatic or on demand, replaces
+`journal-operations.json` beside the journal with the same counts. A refused plan
+keeps the earlier file. `init --reinitialize-after-review` removes it. To see
+which records make the journal large, read that file:
 
 ```sh
-cat "$(git rev-parse --git-common-dir)/cargo-berth/journal-operations.json"
+jq . "$(git rev-parse --git-common-dir)/cargo-berth/journal-operations.json"
 ```
 
 `planned_at` is the time of the plan. `rewrite` is `started` when the plan
-started a rewrite. A held lock can still stop its publication, and the next plan
-then writes the file again. `rewrite` is `too_few_bytes` when the journal stayed
+started a rewrite. It does not prove that the rewrite replaced the journal: a held
+lock, two replays that do not agree, or a file error can still stop it. The next
+complete plan writes the file again. `rewrite` is `too_few_bytes` when the journal stayed
 as it was. `removed` then shows what a rewrite could remove. Records that a
 command appended after the plan are not in the counts. No command reads the file.
 

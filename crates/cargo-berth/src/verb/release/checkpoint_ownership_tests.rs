@@ -146,6 +146,7 @@ fn check_release_refusal(
             lifecycle_admission:  ReleaseLifecycleAdmission::ActiveCheckpointOnly,
             selection:            &ReleaseSelection::IntegrationCheckpoint,
             target_upstreams:     &TargetUpstreams::default(),
+            observed_integration: None,
         },
     )
     .err()

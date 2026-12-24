@@ -18,6 +18,7 @@ use std::ops::ControlFlow;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Mutex;
 
 use gix::ObjectId;
 use gix::Repository;
@@ -86,10 +87,10 @@ use super::error::GitError;
 use super::error::GitOutputSource;
 use super::error::GitText;
 use super::installation;
+use super::merge_base::MergeRequired;
+use super::merge_base::SharedHistory;
 use super::object::BranchUpstream;
 use super::object::CommitObjectResolution;
-use super::reachability;
-use super::reachability::MergeRequired;
 use super::refs::GIT_SHOW_REF_COMMAND;
 use super::refs::HeadAttachment;
 use super::refs::ReferenceLookup;
@@ -1035,6 +1036,7 @@ pub(super) fn dirty_file_changes(
     acting: &GitObjectId,
     holder: &GitObjectId,
     requested: &[&ReservationScopePath],
+    history: &Mutex<SharedHistory>,
 ) -> Result<Vec<ReservationScopePath>, MergeRequired> {
     let RepositoryRead::InProcess(repository) = open(root).map_err(|_| MergeRequired)? else {
         return Err(MergeRequired);
@@ -1049,8 +1051,12 @@ pub(super) fn dirty_file_changes(
     };
     let local = oid(acting)?;
     let foreign = oid(holder)?;
-    let base = linear_merge_base(&repository, local, foreign)
-        .or_else(|_| oid(&reachability::unique_merge_base(root, acting, holder)?))?;
+    let base = linear_merge_base(&repository, local, foreign).or_else(|_| {
+        history
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unique_merge_base(&repository, local, foreign)
+    })?;
     let tree = |id: ObjectId| {
         repository
             .find_commit(id)
@@ -1277,6 +1283,7 @@ mod tests {
     use std::path::Path;
     use std::process::Command;
     use std::process::Stdio;
+    use std::sync::Mutex;
     use std::sync::mpsc;
     use std::time::Duration;
     use std::time::SystemTime;
@@ -1290,6 +1297,8 @@ mod tests {
     use super::MAXIMUM_HEAD_LOOKUPS;
     use super::MAXIMUM_STATUS_PATHSPECS;
     use super::RepositoryRead;
+    use super::SharedHistory;
+    use super::dirty_file_changes;
     use super::status;
     use crate::coordination_identity;
     use crate::git::child::ChildProcess;
@@ -1808,6 +1817,27 @@ mod tests {
                 merged.contains(&path),
                 "{acting} and {holder}"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dirty_file_comparisons_refuse_a_changed_history() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        let base = &fixture.phase_start_head;
+        fixture.write(PRIMARY_PATH, "later")?;
+        let later = fixture.commit("later")?;
+        let path = PRIMARY_PATH.parse()?;
+        let history = Mutex::new(SharedHistory::default());
+        let is_decided =
+            || dirty_file_changes(fixture.root(), base, &later, &[&path], &history).is_ok();
+        assert!(is_decided());
+        for file in [".git/shallow", ".git/info/grafts"] {
+            let file = fixture.root().join(file);
+            std::fs::write(&file, format!("{later}\n"))?;
+            assert!(!is_decided(), "{}", file.display());
+            std::fs::remove_file(file)?;
+            assert!(is_decided());
         }
         Ok(())
     }

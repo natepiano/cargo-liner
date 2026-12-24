@@ -56,6 +56,7 @@ use super::reachability::MergeTreeMessages;
 use super::reachability::MergeTreeProcess;
 use super::reachability::MergeTreeReply;
 use super::reachability::MergeTreeStatus;
+use super::snapshot::RepositorySnapshot;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationId;
 use crate::ids::ReservationScopePath;
@@ -703,8 +704,35 @@ pub(crate) struct CommitPaths {
     pub(crate) check:        CheckpointOwnershipCheck,
     /// The parent that the range walk follows.
     pub(crate) first_parent: Option<GitObjectId>,
+    /// The other parent of a merge of two commits.
+    merged:                  Option<GitObjectId>,
     /// The repository paths the commit changed.
     pub(crate) paths:        Vec<Vec<u8>>,
+}
+
+impl CommitPaths {
+    /// The commit with only the paths that are phase work, or `None` when it has no such path.
+    ///
+    /// In a merge of a commit that `target` reaches, a file equal to Git's own merge of the parents
+    /// is not phase work. If Git cannot repeat that merge, every path counts.
+    pub(crate) fn phase_work(
+        mut self,
+        repository: &RepositorySnapshot,
+        target: &GitObjectId,
+    ) -> Result<Option<Self>, CheckpointRefusal> {
+        if let (Some(first_parent), Some(merged)) = (&self.first_parent, &self.merged)
+            && checkpoint_ancestry(repository.repository_root(), merged, target)?
+            && let Ok(by_hand) = repository.hand_merged_paths(&self.id, [first_parent, merged])
+        {
+            self.paths.retain(|path| {
+                by_hand
+                    .iter()
+                    .any(|written| written.as_str().as_bytes() == path)
+            });
+            return Ok((!self.paths.is_empty()).then_some(self));
+        }
+        Ok(Some(self))
+    }
 }
 
 /// Read each first-parent commit after `start` through `end`, oldest first, with its paths.
@@ -778,26 +806,32 @@ fn parse_commit_paths(
                     )
                 })?
                 .split_ascii_whitespace();
-            let first_parent = parents
-                .next()
-                .map(str::parse)
-                .transpose()
-                .map_err(|error| {
-                    step.refusal(
-                        &id,
-                        format_args!("{source} returned an invalid first parent: {error}"),
-                    )
-                })?;
-            let check = if parents.next().is_some() {
+            let mut parent = |position| {
+                parents
+                    .next()
+                    .map(str::parse::<GitObjectId>)
+                    .transpose()
+                    .map_err(|error| {
+                        step.refusal(
+                            &id,
+                            format_args!("{source} returned an invalid {position} parent: {error}"),
+                        )
+                    })
+            };
+            let first_parent = parent("first")?;
+            let second_parent = parent("second")?;
+            let check = if second_parent.is_some() {
                 CheckpointOwnershipCheck::MergeFirstParent
             } else {
                 CheckpointOwnershipCheck::OrdinaryCommit
             };
+            let merged = second_parent.filter(|_| parents.next().is_none());
             let paths = record.paths.into_iter().map(<[u8]>::to_vec).collect();
             Ok(CommitPaths {
                 id,
                 check,
                 first_parent,
+                merged,
                 paths,
             })
         })

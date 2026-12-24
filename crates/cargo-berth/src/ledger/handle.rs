@@ -1833,6 +1833,7 @@ impl Ledger {
             "remove the replay checkpoint",
             &ledger.paths.replay_checkpoint,
         ))?;
+        ledger.remove_operations();
         let empty_path = ledger.paths.directory.join("journal.reinitialize.tmp");
         let empty = fs::File::create(&empty_path).map_err(LedgerError::io_at(
             "create the replacement journal",
@@ -2250,6 +2251,10 @@ impl Ledger {
         let _step = GateStep::JournalReplay.enter();
         retry_concurrent_projection_publication(|| {
             let checkpoint = ReplayCheckpoint::new(&self.paths.replay_checkpoint, repo_instance_id);
+            let checkpoint = match self.automatic_compaction {
+                AutomaticCompaction::AfterTransaction => checkpoint.for_ordinary_command(),
+                AutomaticCompaction::Deferred => checkpoint,
+            };
             let (replay, source) = checkpoint.replay_with_policy(&self.paths.journal, policy)?;
             self.validate_replay_source(&source, replay.end_offset)?;
             identity::validate_journal_repository(&self.paths.journal, repo_instance_id, &replay)?;
@@ -2876,6 +2881,7 @@ mod tests {
     use crate::git;
     use crate::git::ReferenceLookup;
     use crate::ids::CoordinationRunId;
+    use crate::ids::EventId;
     use crate::ids::GitObjectId;
     use crate::ids::RepoInstanceId;
     use crate::ids::ReservationId;
@@ -2887,11 +2893,15 @@ mod tests {
     use crate::ledger::ObservedReservation;
     use crate::ledger::ReservationScope;
     use crate::ledger::ScopeKind;
+    use crate::ledger::constants::JOURNAL_OPERATIONS_FILE_NAME;
     use crate::ledger::constants::MAXIMUM_DERIVED_JOURNAL_RECORD_BYTES;
+    use crate::ledger::constants::REPLAY_CHECKPOINT_INTERVAL_RECORDS;
+    use crate::ledger::constants::REPLAY_CHECKPOINT_MAXIMUM_WRITE_RATIO;
     use crate::ledger::journal;
     use crate::ledger::journal::SkippedIntegrationHoldSet;
     use crate::ledger::projection::Projection;
     use crate::ledger::projection::ProjectionError;
+    use crate::ledger::replay_checkpoint;
     use crate::ledger::test_support;
     use crate::ledger::worktree_context::WorktreeContext;
     use crate::output::CommandVerb;
@@ -3817,6 +3827,68 @@ mod tests {
             TransactionValidation::Reject(())
         })?;
         assert_eq!(attempts, 2);
+        Ok(())
+    }
+
+    #[test]
+    fn a_drift_call_loads_one_time_after_an_ordinary_command_read_named_history()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let repository = test_support::scratch_repository();
+        Ledger::initialize(repository.path())?;
+        let mut ledger = Ledger::open(repository.path())?;
+        let repo_instance_id = ledger.repository_identity()?;
+        let settled = journal::settled_history_events()?;
+        let revalidation = settled
+            .iter()
+            .find(|event| {
+                matches!(
+                    event.operation,
+                    JournalOperation::EvidenceRevalidated { .. }
+                )
+            })
+            .ok_or("expected an evidence revalidation")?;
+        let audit = journal::fold_sequence_events()?
+            .into_iter()
+            .find(|event| matches!(event.operation, JournalOperation::Bypass { .. }))
+            .ok_or("expected an audit record")?;
+        let append = |events: &[&JournalEvent]| -> Result<(), Box<dyn std::error::Error>> {
+            let events = events
+                .iter()
+                .map(|event| {
+                    let mut copy = (*event).clone();
+                    copy.event_id = EventId::new();
+                    copy.actor.repository = repo_instance_id;
+                    copy
+                })
+                .collect::<Vec<_>>();
+            Journal::open_existing(&ledger.paths.journal)?.append_events(&events)?;
+            Ok(())
+        };
+        let interval = usize::try_from(REPLAY_CHECKPOINT_INTERVAL_RECORDS)?;
+        let ratio = usize::try_from(REPLAY_CHECKPOINT_MAXIMUM_WRITE_RATIO)?;
+        append(&settled.iter().collect::<Vec<_>>())?;
+        // These records keep the checkpoint too large for the budget of the next interval.
+        append(&vec![&audit; interval * ratio])?;
+        ledger.write_replay_checkpoint_for_test()?;
+        append(&vec![&audit; interval - 1])?;
+        append(&[revalidation])?;
+
+        let first_worktree = BTreeSet::from([WorktreeId::new()]);
+        for (automatic_compaction, loads) in [
+            (AutomaticCompaction::Deferred, 2),
+            (AutomaticCompaction::AfterTransaction, 1),
+        ] {
+            ledger.automatic_compaction = automatic_compaction;
+            ledger.prepare_journal(repo_instance_id, CheckpointPolicy::BestEffort)?;
+            let (loaded, decodes) = replay_checkpoint::count_checkpoint_decodes(|| {
+                let policy = CheckpointPolicy::BestEffort;
+                let mut preparation =
+                    ledger.prepare_drift_journal(repo_instance_id, &first_worktree, policy)?;
+                ledger.load_requested_history(repo_instance_id, &mut preparation, policy)
+            });
+            loaded?;
+            assert_eq!(decodes, loads);
+        }
         Ok(())
     }
 
@@ -4847,6 +4919,21 @@ mod tests {
         fs::write(&ledger.paths.replay_checkpoint, b"stale").expect("checkpoint should write");
         Ledger::reinitialize_after_review(repository.path()).expect("ledger should reinitialize");
         assert!(!ledger.paths.replay_checkpoint.exists());
+    }
+
+    #[test]
+    fn reinitialization_removes_the_counts_of_the_discarded_journal() {
+        let repository = test_support::scratch_repository();
+        Ledger::initialize(repository.path()).expect("ledger should initialize");
+        let ledger = Ledger::open(repository.path()).expect("ledger should open");
+        ledger
+            .compact_journal()
+            .expect("an empty journal should compact");
+        let operations = ledger.paths.directory.join(JOURNAL_OPERATIONS_FILE_NAME);
+        assert!(operations.exists());
+
+        Ledger::reinitialize_after_review(repository.path()).expect("ledger should reinitialize");
+        assert!(!operations.exists());
     }
 
     fn append_renewal(ledger: Arc<Ledger>) -> JoinHandle<Result<(), LedgerTransactionError>> {

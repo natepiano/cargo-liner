@@ -5293,7 +5293,11 @@ mod merge_extent {
             remove_holder(&fixture);
 
             merge_and_push(trunk, merged_first);
-            berth(trunk, &["release", &id, "--json"], THIRD_RUN);
+            let open = berth(trunk, &["release", &id, "--json"], THIRD_RUN);
+            assert_eq!(open.status.code(), Some(8), "{}", json(&open));
+            if merged_first == "holder" {
+                assert_message_names(&json(&open), &["the later work of commit", "shared.rs"]);
+            }
             let observed = board(trunk);
             assert_eq!(
                 snapshot(&observed, &id)["lifecycle"]["stage"],
@@ -9430,6 +9434,299 @@ mod merge_extent {
             "retired_orphan",
             "a readable merged branch should let its orphan retire: {retired}"
         );
+    }
+
+    /// Save the first commit of the holder as a checkpoint. The reservation stays open.
+    fn save_checkpoint(fixture: &Repository) -> String {
+        let id = claim(&fixture.holder, "file:branch.rs", FIRST_RUN);
+        commit(&fixture.holder, "branch.rs", "saved work\n");
+        let saved = berth(&fixture.holder, &["release", &id, "--json"], FIRST_RUN);
+        assert_release_answer(&saved, 8, "open");
+        id
+    }
+
+    #[track_caller]
+    fn release_orphan(fixture: &Repository, id: &str, exit_code: i32, state: &str) -> Value {
+        let release = berth(fixture.trunk(), &["release", id, "--json"], THIRD_RUN);
+        assert_release_answer(&release, exit_code, state)
+    }
+
+    #[track_caller]
+    fn assert_message_names(response: &Value, facts: &[&str]) {
+        let message = response["message"].as_str().expect("message");
+        for fact in facts {
+            assert!(message.contains(fact), "{fact} is not in: {message}");
+        }
+    }
+
+    /// No checkout can add edits after Git forgets the worktree, so the saved commit decides.
+    #[test]
+    fn a_saved_orphan_ends_when_the_target_has_its_commit() {
+        for merge_kind in ["fast-forward", "squash", "rebase"] {
+            let fixture = Repository::with_trunk_requester();
+            let trunk = fixture.trunk();
+            let id = save_checkpoint(&fixture);
+            orphan_holder(&fixture);
+            if merge_kind == "fast-forward" {
+                GIT.run(trunk, ["merge", "--quiet", "--ff-only", "holder"]);
+            } else {
+                commit(trunk, "other.rs", "work of the target\n");
+            }
+            if merge_kind == "squash" {
+                GIT.run(trunk, ["merge", "--quiet", "--squash", "holder"]);
+                GIT.run(trunk, ["commit", "--quiet", "-m", "squash"]);
+            }
+            if merge_kind == "rebase" {
+                GIT.run(trunk, ["cherry-pick", "holder"]);
+            }
+
+            release_orphan(&fixture, &id, 0, "ended_now");
+            let ended = board(trunk);
+            assert_eq!(
+                snapshot(&ended, &id)["lifecycle"]["stage"],
+                "released",
+                "{merge_kind}: {ended}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_saved_orphan_ends_after_the_push_to_the_upstream_of_the_target() {
+        let fixture = Repository::with_trunk_requester();
+        let trunk = fixture.trunk();
+        let _origin = push_to_new_origin(trunk);
+        let id = save_checkpoint(&fixture);
+        remove_holder(&fixture);
+        GIT.run(trunk, ["merge", "--quiet", "--ff-only", "holder"]);
+        release_orphan(&fixture, &id, 8, "open");
+
+        GIT.run(trunk, ["push", "--quiet", "origin", "main"]);
+        release_orphan(&fixture, &id, 0, "ended_now");
+    }
+
+    /// The journal has the later commit, but the claim branch does not.
+    #[test]
+    fn a_saved_orphan_waits_for_its_last_recorded_commit() {
+        for case in ["second branch", "detached", "deleted", "made again"] {
+            let fixture = Repository::with_trunk_requester();
+            let trunk = fixture.trunk();
+            if case == "detached" {
+                GIT.run(&fixture.holder, ["checkout", "--quiet", "--detach"]);
+            }
+            let id = save_checkpoint(&fixture);
+            let saved = GIT.stdout(&fixture.holder, ["rev-parse", "HEAD"]);
+            if case == "second branch" {
+                GIT.run(&fixture.holder, ["switch", "--quiet", "--create", "next"]);
+            }
+            commit(&fixture.holder, "branch.rs", "later work\n");
+            let later = GIT.stdout(&fixture.holder, ["rev-parse", "HEAD"]);
+            board(trunk);
+            remove_holder(&fixture);
+            if case == "deleted" || case == "made again" {
+                GIT.run(trunk, ["branch", "-D", "holder"]);
+            }
+            if case == "made again" {
+                GIT.run(trunk, ["branch", "holder", &saved]);
+            }
+            GIT.run(trunk, ["merge", "--quiet", "--ff-only", &saved]);
+
+            let open = release_orphan(&fixture, &id, 8, "open");
+            let data = &open["payload"]["data"];
+            assert_eq!(data["status"], "outstanding", "{case}: {open}");
+            assert_eq!(data["pending_paths"], serde_json::json!(["branch.rs"]));
+            assert_message_names(&open, &[&format!("the later work of commit {later}")]);
+
+            GIT.run(trunk, ["merge", "--quiet", "--ff-only", &later]);
+            release_orphan(&fixture, &id, 0, "ended_now");
+        }
+    }
+
+    /// `cargo-berth` keeps the recorded commit in a ref. If that ref is lost, only a named commit
+    /// can end the wait.
+    #[test]
+    fn a_named_commit_ends_a_saved_orphan_whose_recorded_commit_is_lost() {
+        let fixture = Repository::with_trunk_requester();
+        let trunk = fixture.trunk();
+        let id = save_checkpoint(&fixture);
+        commit(&fixture.holder, "branch.rs", "later work\n");
+        let recorded = GIT.stdout(&fixture.holder, ["rev-parse", "HEAD"]);
+        board(trunk);
+        write(&fixture.holder, "branch.rs", "amended work\n");
+        GIT.run(
+            &fixture.holder,
+            ["commit", "--quiet", "--all", "--amend", "--no-edit"],
+        );
+        remove_holder(&fixture);
+        GIT.run(trunk, ["merge", "--quiet", "--ff-only", "holder"]);
+        let collect_garbage = || {
+            GIT.run(trunk, ["reflog", "expire", "--expire=now", "--all"]);
+            GIT.run(trunk, ["gc", "--quiet", "--prune=now"]);
+            GIT.output(trunk, ["cat-file", "-e", &recorded])
+                .status
+                .success()
+        };
+        assert!(collect_garbage(), "the ref must keep {recorded}");
+        release_orphan(&fixture, &id, 8, "open");
+
+        let kept = format!("refs/cargo-berth/heads/{id}/{recorded}");
+        GIT.run(trunk, ["update-ref", "-d", &kept]);
+        assert!(!collect_garbage(), "Git still has {recorded}");
+        release_orphan(&fixture, &id, 9, "open");
+
+        let merge = GIT.stdout(trunk, ["rev-parse", "HEAD"]);
+        succeed(&integrate_as(trunk, &id, &merge));
+        release_orphan(&fixture, &id, 0, "already_ended");
+    }
+
+    /// The folder can hold edits although Git does not list it, or lists it at a new path.
+    #[test]
+    fn a_saved_holder_with_a_folder_that_can_exist_stays_unjudged() {
+        for case in ["recorded folder", "moved worktree"] {
+            let fixture = Repository::with_trunk_requester();
+            let trunk = fixture.trunk();
+            let id = save_checkpoint(&fixture);
+            let away = fixture.worktrees.path().join("unavailable-holder");
+            if case == "recorded folder" {
+                orphan_holder(&fixture);
+                fs::rename(&away, &fixture.holder).expect("holder folder should return");
+                write(&fixture.holder, "branch.rs", "uncommitted work\n");
+            } else {
+                let moved = fixture.worktrees.path().join("moved-holder");
+                let [from, to] =
+                    [&fixture.holder, &moved].map(|path| path.to_str().expect("a UTF-8 path"));
+                GIT.run(trunk, ["worktree", "move", from, to]);
+                fs::rename(&moved, away).expect("moved holder should become unavailable");
+            }
+            GIT.run(trunk, ["merge", "--quiet", "--ff-only", "holder"]);
+
+            let unjudged = release_orphan(&fixture, &id, 9, "open");
+            assert_eq!(
+                unjudged["payload"]["cause"]["kind"], "holder_unavailable",
+                "{case}: {unjudged}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_saved_orphan_stays_open_until_the_target_has_its_commit() {
+        let fixture = Repository::with_trunk_requester();
+        let id = save_checkpoint(&fixture);
+        let saved = GIT.stdout(&fixture.holder, ["rev-parse", "HEAD"]);
+        orphan_holder(&fixture);
+
+        let open = release_orphan(&fixture, &id, 8, "open");
+        assert_message_names(&open, &[&saved, "is absent from refs/heads/main"]);
+        assert!(open["payload"].get("cause").is_none(), "{open}");
+        let observed = board(fixture.trunk());
+        assert_eq!(
+            snapshot(&observed, &id)["lifecycle"]["stage"],
+            "outstanding",
+            "{observed}"
+        );
+    }
+
+    /// The folder can hold edits while Git lists the worktree.
+    #[test]
+    fn a_saved_holder_that_git_still_lists_needs_its_folder() {
+        let fixture = Repository::with_trunk_requester();
+        let id = save_checkpoint(&fixture);
+        GIT.run(fixture.trunk(), ["merge", "--quiet", "--ff-only", "holder"]);
+        // The merge hook can settle the work of a readable holder, so take the folder first.
+        let unavailable = fixture.worktrees.path().join("unavailable-holder");
+        fs::rename(&fixture.holder, unavailable).expect("holder should become unavailable");
+
+        let unjudged = release_orphan(&fixture, &id, 9, "open");
+        assert_eq!(unjudged["payload"]["cause"]["kind"], "holder_unavailable");
+
+        GIT.run(fixture.trunk(), ["worktree", "prune"]);
+        release_orphan(&fixture, &id, 0, "ended_now");
+    }
+
+    #[test]
+    fn an_active_orphan_with_uncommitted_files_keeps_its_answer() {
+        let fixture = Repository::with_trunk_requester();
+        let trunk = fixture.trunk();
+        let id = claim(&fixture.holder, "file:branch.rs", FIRST_RUN);
+        commit(&fixture.holder, "branch.rs", "committed work\n");
+        write(&fixture.holder, "branch.rs", "uncommitted work\n");
+        board(trunk);
+        orphan_holder(&fixture);
+        GIT.run(trunk, ["merge", "--quiet", "--ff-only", "holder"]);
+
+        let refused = release_orphan(&fixture, &id, 5, "open");
+        assert_eq!(refused["status"], "invalid_input", "{refused}");
+        let observed = board(trunk);
+        assert_eq!(
+            snapshot(&observed, &id)["lifecycle"]["stage"],
+            "active",
+            "{observed}"
+        );
+    }
+
+    /// The saved commit is on the target, but the branch has more work in the reserved file.
+    #[test]
+    fn a_saved_orphan_waits_for_a_later_commit_on_its_branch() {
+        for ending in ["merge", "delete"] {
+            let fixture = Repository::with_trunk_requester();
+            let trunk = fixture.trunk();
+            let id = save_checkpoint(&fixture);
+            commit(&fixture.holder, "branch.rs", "later work\n");
+            orphan_holder(&fixture);
+            GIT.run(trunk, ["merge", "--quiet", "--ff-only", "holder~1"]);
+
+            let open = release_orphan(&fixture, &id, 8, "open");
+            let data = &open["payload"]["data"];
+            assert_eq!(data["status"], "outstanding", "{open}");
+            assert_eq!(data["pending_paths"], serde_json::json!(["branch.rs"]));
+            assert_message_names(&open, &["refs/heads/holder", "branch.rs"]);
+
+            if ending == "merge" {
+                GIT.run(trunk, ["merge", "--quiet", "--ff-only", "holder"]);
+            } else {
+                GIT.run(trunk, ["branch", "-D", "holder"]);
+            }
+            release_orphan(&fixture, &id, 0, "ended_now");
+        }
+    }
+
+    /// The branch and the target both changed the reserved file, but the later commit did not.
+    #[test]
+    fn a_later_commit_on_other_files_does_not_hold_a_saved_orphan() {
+        let fixture = Repository::with_trunk_requester();
+        let trunk = fixture.trunk();
+        let id = save_checkpoint(&fixture);
+        commit(
+            &fixture.holder,
+            "other.rs",
+            "work outside the reservation\n",
+        );
+        orphan_holder(&fixture);
+        GIT.run(trunk, ["merge", "--quiet", "--squash", "holder~1"]);
+        GIT.run(trunk, ["commit", "--quiet", "-m", "squash"]);
+        commit(trunk, "branch.rs", "later work of the target\n");
+
+        release_orphan(&fixture, &id, 0, "ended_now");
+    }
+
+    #[test]
+    fn a_saved_orphan_names_the_uncommitted_files_of_its_last_read() {
+        let fixture = Repository::with_trunk_requester();
+        let trunk = fixture.trunk();
+        let id = save_checkpoint(&fixture);
+        write(&fixture.holder, "branch.rs", "uncommitted work\n");
+        board(trunk);
+        orphan_holder(&fixture);
+        let lost = [
+            "had uncommitted changes in: branch.rs",
+            fixture.holder.to_str().expect("holder path"),
+        ];
+
+        let open = release_orphan(&fixture, &id, 8, "open");
+        assert_message_names(&open, &lost);
+
+        GIT.run(trunk, ["merge", "--quiet", "--ff-only", "holder"]);
+        let ended = release_orphan(&fixture, &id, 0, "ended_now");
+        assert_message_names(&ended, &lost);
     }
 
     /// Move the holder checkout away and prune its registration, which is what leaves

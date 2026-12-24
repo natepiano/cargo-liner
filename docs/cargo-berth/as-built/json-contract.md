@@ -3,7 +3,9 @@
 The wire contract for tools that consume `cargo-berth` output: the envelope
 `cargo berth board --json` emits, and the journal records the ledger appends.
 The journal is stable: a ledger written by an older binary must replay, so
-records gain new variants and never rename or drop a field. The envelope changes
+records gain new variants and never rename a field. A new record can omit a field
+only when an older binary has a default for it and no reader decides with it, as
+`identity_inputs` in a derived observation. The envelope changes
 with the binary; `output_contract_version` names its generation and rises
 whenever a field or section is renamed or removed.
 
@@ -502,7 +504,7 @@ The sections mean:
   judged branch, its own merge extent `empty`, and, at a present non-trunk
   target, a cover of that branch. If the target has a remote upstream, the same
   command must also fetch it. An orphan with no checkout has an
-  `unavailable` extent, so it never settles and keeps its orphan alert. The stale action names the reservation for `renew`; the bypass alert names
+  `unavailable` extent, so it never settles on its own and keeps its orphan alert until `release` or `resolve` ends it. The stale action names the reservation for `renew`; the bypass alert names
   the recovery step.
 - `git_cost`: exact Git-call counts used to build this board.
 
@@ -1180,8 +1182,8 @@ That action returns exit code 8 when it works and the reservation stays open.
 `payload.cause` is present only with exit code 9. Its `kind` has one of these
 values:
 
-- `holder_unavailable`: Berth cannot read the holder worktree. It carries
-  `holder_path`.
+- `holder_unavailable`: Berth cannot read the holder worktree, and Git lists it
+  or something is at its recorded path. It carries `holder_path`.
 - `target_uncovered`: the integration target has no fresh cover. It carries
   `target`.
 - `object_missing`: Git confirmed that a required object is absent. It carries
@@ -1201,8 +1203,9 @@ A completed `release` response carries `payload.kind = "release"`.
   extent (`[]` when that extent is empty).
 - `checkpointed_pending_paths_unavailable`: the same checkpoint when the
   extent has no current observation. The message gives the holder worktree path and the cause. The payload omits `pending_paths`.
-- `outstanding`: the reservation's own merge extent still holds work. It
-  carries `pending_paths` and `marker`.
+- `outstanding`: the reservation's own merge extent still holds work, or its
+  worktree is removed and its holder has work after the saved commit that the
+  target does not have. It carries `pending_paths` and `marker`.
 - `resnapshotted`: the holder's HEAD moved past the protected tip, so the
   checkpoint moved to it. It carries `protected_tip`, `trunk_oid`, `marker`,
   and `pending_paths` (`[]` when the observed extent is empty).
@@ -1393,7 +1396,8 @@ Either session variable can name the harness session: `CARGO_BERTH_SESSION_ID`
 when set, otherwise `CLAUDE_CODE_SESSION_ID` for any command other than
 `cargo-berth hook` and the managed git hooks. A `recorded` set may omit
 `claude_code_session_id`, meaning that input was not captured for the record;
-every other member is required, and every new mutation writes all six inputs.
+every other member is required. Every new record writes all six inputs, except a
+derived observation, which has no `identity_inputs`.
 
 Each environment field is `unset`, `utf8` with its exact raw `value`,
 `too_long` with `observed_bytes`, or `non_utf8`. `invocation_directory` is

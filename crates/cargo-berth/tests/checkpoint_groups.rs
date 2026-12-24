@@ -47,6 +47,19 @@ const GIT: GitDriver = GitDriver {
     cleared_environment: &["CARGO_BERTH_RUN", "CARGO_BERTH_SESSION_ID"],
 };
 
+/// A merge into the phase branch, after the commit of the claims.
+#[derive(Clone, Copy)]
+enum PhaseMerge {
+    /// Git merges the target with no conflict.
+    TargetWithoutConflict,
+    /// The target changed the claimed file too.
+    TargetWithConflict,
+    /// The unit changes a file of the target that no claim holds.
+    TargetWithHandEdit,
+    /// The merged branch is not on the target.
+    OtherBranch,
+}
+
 /// The work of the first claim when the second claim starts.
 #[derive(Clone, Copy)]
 enum FirstWork {
@@ -349,6 +362,27 @@ fn a_finished_first_claim_leaves_a_later_commit_to_the_second() {
     );
 }
 
+/// The files that a merge of the target brings are not work of the claims.
+#[test]
+fn a_merge_of_the_target_needs_no_owner() {
+    assert_first_claim_protects_the_merge(PhaseMerge::TargetWithoutConflict);
+}
+
+#[test]
+fn a_conflict_in_a_claimed_file_needs_no_other_owner() {
+    assert_first_claim_protects_the_merge(PhaseMerge::TargetWithConflict);
+}
+
+#[test]
+fn a_hand_edit_in_a_merge_of_the_target_needs_an_owner() {
+    assert_merge_needs_owners(PhaseMerge::TargetWithHandEdit, &["c.rs"]);
+}
+
+#[test]
+fn a_merge_of_work_that_is_not_on_the_target_needs_an_owner() {
+    assert_merge_needs_owners(PhaseMerge::OtherBranch, &["c.rs", "d.rs"]);
+}
+
 #[test]
 fn one_claim_protects_a_commit_with_other_files() {
     let repository = phase_repository();
@@ -377,6 +411,72 @@ fn shared_start_with_scopes(claims: [(&str, &[&str]); 2]) -> (TempDir, [String; 
     let root = repository.path();
     let ids = claim_and_commit(root, claims);
     assert_ne!(ids[0], ids[1]);
+    (repository, ids)
+}
+
+fn assert_first_claim_protects_the_merge(merge: PhaseMerge) {
+    let (repository, [first, _]) = merged_shared_start(merge);
+    let root = repository.path();
+
+    let release = berth(root, &["release", &first, "--json"], CLAIM_SESSION);
+
+    assert_reservation_open(&release);
+    assert_eq!(
+        json(&release)["payload"]["data"]["protected_tip"],
+        GIT.stdout(root, ["rev-parse", "HEAD"])
+    );
+}
+
+fn assert_merge_needs_owners(merge: PhaseMerge, unowned: &[&str]) {
+    let (repository, [first, _]) = merged_shared_start(merge);
+    let root = repository.path();
+
+    let release = berth(root, &["release", &first, "--json"], CLAIM_SESSION);
+
+    let response = json(&release);
+    assert_eq!(release.status.code(), Some(5), "{response:#}");
+    let message = response["message"].as_str().expect("read the refusal");
+    for path in ["c.rs", "d.rs"] {
+        assert_eq!(message.contains(path), unowned.contains(&path), "{message}");
+    }
+    assert!(!has_ended(root, &first));
+}
+
+/// Commit the work of two claims with one start, then merge a branch with `c.rs` and `d.rs`.
+fn merged_shared_start(merge: PhaseMerge) -> (TempDir, [String; 2]) {
+    let (repository, ids) = shared_start_with_scopes(OVERLAPPING_CLAIMS);
+    let root = repository.path();
+    let merged = match merge {
+        PhaseMerge::OtherBranch => "other",
+        PhaseMerge::TargetWithoutConflict
+        | PhaseMerge::TargetWithConflict
+        | PhaseMerge::TargetWithHandEdit => "main",
+    };
+    let files: &[&str] = match merge {
+        PhaseMerge::TargetWithConflict => &["a.rs", "c.rs", "d.rs"],
+        PhaseMerge::TargetWithoutConflict
+        | PhaseMerge::TargetWithHandEdit
+        | PhaseMerge::OtherBranch => &["c.rs", "d.rs"],
+    };
+    GIT.run_without_hooks(
+        root,
+        ["switch", "--quiet", "--force-create", merged, "main"],
+    );
+    for file in files {
+        fs::write(root.join(file), "// Work of the branch.\n").expect("write the file");
+    }
+    GIT.run(root, ["add", "."]);
+    GIT.run_without_hooks(root, ["commit", "--quiet", "-m", "Branch work"]);
+    GIT.run_without_hooks(root, ["switch", "--quiet", "phase"]);
+    // The merge keeps the target side of a conflict, so the claimed file changes.
+    GIT.run_without_hooks(
+        root,
+        ["merge", "--quiet", "--no-edit", "-X", "theirs", merged],
+    );
+    if matches!(merge, PhaseMerge::TargetWithHandEdit) {
+        fs::write(root.join("c.rs"), "// Hand edit in the merge.\n").expect("write c.rs");
+        GIT.run_without_hooks(root, ["commit", "--quiet", "--all", "--amend", "--no-edit"]);
+    }
     (repository, ids)
 }
 
