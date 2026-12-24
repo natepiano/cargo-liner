@@ -198,6 +198,8 @@ mod tests {
     use crate::rename_admission::BindingRename;
     use crate::rename_admission::OwnedRename;
     use crate::rename_admission::PolicyInput;
+    use crate::rename_applied;
+    use crate::rename_classifiers::QualifiedRename;
     use crate::test_process;
 
     const PATH: &str = "crates_io.rs";
@@ -239,6 +241,40 @@ mod tests {
                 serde_json::to_value(outcome)?,
                 json!({"status":"no_applied_check","kind":edit.kind.as_str()})
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_renamed_file_keeps_the_old_module_as_the_owner() -> Result<(), Box<dyn Error>> {
+        let fixture = test_process::private_directory("cargo-style-renamed-file-");
+        let repo = fixture.path();
+        let _ = git(repo, &["init", "-q"])?;
+        let rename = QualifiedRename {
+            owner: "lock",
+            old:   "LockError",
+            new:   "LockFailure",
+        };
+        for (body, expected) in [
+            (
+                "pub struct LockError;\n",
+                json!({"status":"not_applied","path":"lock.rs"}),
+            ),
+            (
+                "pub struct LockFailure;\n",
+                json!({"status":"applied_in_code"}),
+            ),
+        ] {
+            let target = commit(repo, body)?;
+            let mut source = FindingSource::open(repo)?;
+            let outcome = rename_applied::applied_in_renamed_file(
+                &rename,
+                "lock.rs",
+                PATH,
+                &target,
+                &mut source,
+            )?;
+            assert_eq!(serde_json::to_value(outcome)?, expected);
         }
         Ok(())
     }

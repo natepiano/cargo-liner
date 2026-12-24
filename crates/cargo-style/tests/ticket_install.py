@@ -127,7 +127,8 @@ def compare(database: Path, extension: Path, request: dict[str, object]) -> None
                 return SimpleNamespace(kind="unit", id=unit)
 
             vars(ledger).update(_connection=db, _publishing_selection=True, _ticket_source=source_kind,
-                                _ticket_writer=None, git_operation=Mock(return_value=nullcontext()), unit_row=unit_row,
+                                _ticket_writer=None, _lock_before_reads=False,
+                                git_operation=Mock(return_value=nullcontext()), unit_row=unit_row,
                                 _load_rules=Mock(return_value=catalog))
             adapter = hasattr(style_config, "ticket_source")
             if adapter:
