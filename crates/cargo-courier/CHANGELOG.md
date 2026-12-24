@@ -13,6 +13,7 @@
 - Add `hook-check`, which approves the one tool call that carries a request.
 - Add `receive`, which stores a message from another machine or reads its result.
 - Add `status`, which prints the result of a message by its ID.
+- Add `wake`, which does the due work of one mailbox and starts the timer of its next pass.
 - Refuse a standard input of `listen` that cannot show the end of the Courier.
 - Remove the sockets that a stopped sender left when `listen` starts.
 - Return status 2 for each failure of `hook-check`, and deny an input above its size limit.

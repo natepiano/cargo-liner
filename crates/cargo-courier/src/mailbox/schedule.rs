@@ -37,10 +37,10 @@ use crate::wake::timer::ArmedWake;
 /// The one record that decides when a mailbox has work.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Schedule {
+pub(crate) struct Schedule {
     layout:                       u64,
     /// It grows by one on each commit.
-    pub(super) version:           u64,
+    pub(crate) version:           u64,
     /// The version of the index that belongs to this schedule. Another version in `index.json`
     /// shows that a writer stopped between the two files.
     pub(super) index_version:     u64,
@@ -51,8 +51,8 @@ pub(super) struct Schedule {
     pub(super) last_user_prompt:  Option<Timestamp>,
     pub(super) prompt_holds:      Vec<PromptHold>,
     pub(super) deadlines:         Deadlines,
-    pub(super) wake:              Option<ArmedWake>,
-    pub(super) reservations:      Vec<Reservation>,
+    pub(crate) wake:              Option<ArmedWake>,
+    pub(crate) reservations:      Vec<Reservation>,
     pub(super) counts:            Counts,
     /// The last file that the cleanup inspected. It is absent after a complete cleanup.
     pub(super) cleanup_position:  Option<String>,
@@ -80,6 +80,7 @@ pub(super) struct PromptHold {
 #[serde(deny_unknown_fields)]
 pub(super) struct Deadlines {
     pub(super) delivery:      Option<Timestamp>,
+    /// Also the time when an attempt that did not submit yet must be over.
     pub(super) receipt_check: Option<Timestamp>,
     pub(super) retry:         Option<Timestamp>,
     pub(super) notice:        Option<Timestamp>,
@@ -89,9 +90,9 @@ pub(super) struct Deadlines {
 /// The room that a writer holds for a message before its publication.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Reservation {
+pub(crate) struct Reservation {
     pub(super) id:           MessageId,
-    pub(super) priority:     Priority,
+    pub(crate) priority:     Priority,
     pub(super) bytes:        u64,
     pub(super) receipt_page: PageNumber,
     pub(super) expires:      Timestamp,
@@ -134,13 +135,13 @@ pub(super) struct Counts {
 /// The number of messages and the bytes of their files.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Usage {
-    pub(super) messages: u64,
-    pub(super) bytes:    u64,
+pub(crate) struct Usage {
+    pub(crate) messages: u64,
+    pub(crate) bytes:    u64,
 }
 
 impl Usage {
-    pub(super) const fn add(&mut self, bytes: u64) {
+    pub(crate) const fn add(&mut self, bytes: u64) {
         self.messages = self.messages.saturating_add(1);
         self.bytes = self.bytes.saturating_add(bytes);
     }
@@ -287,7 +288,7 @@ impl Schedule {
     }
 
     /// The end of the quiet period of the waiting routine mail.
-    pub(super) fn delivery_due(&self, quiet: Duration) -> Option<Timestamp> {
+    pub(crate) fn delivery_due(&self, quiet: Duration) -> Option<Timestamp> {
         self.batch_start
             .map(|start| {
                 self.last_user_prompt
@@ -322,18 +323,20 @@ impl Schedule {
         Some(self.reservations.remove(position))
     }
 
-    /// Removes the reservation of a message that never entered, and gives its room back.
-    pub(super) fn release_reservation(&mut self, id: MessageId) {
+    /// Removes the reservation of a message that never entered. Its room and its part of the
+    /// delivery deadline go with it.
+    pub(super) fn release_reservation(&mut self, id: MessageId, index: &Index, quiet: Duration) {
         if let Some(Reservation {
             priority, bytes, ..
         }) = self.take_reservation(id)
         {
             self.usage(priority).remove(bytes);
+            self.restore_delivery(index, quiet);
         }
     }
 
     /// Sets the delivery deadline again after a reservation went away.
-    pub(super) fn restore_delivery(&mut self, index: &Index, quiet: Duration) {
+    pub(crate) fn restore_delivery(&mut self, index: &Index, quiet: Duration) {
         let waits = |priority| {
             index.oldest_unclaimed(priority).is_some()
                 || self
@@ -358,11 +361,11 @@ impl Schedule {
     }
 
     /// Whether a pass comes for work that is due at `due` and that version `version` added. The
-    /// writer of a later wake read that work.
-    pub(super) fn has_wake_for(&self, version: u64, due: Timestamp) -> bool {
-        self.wake
-            .as_ref()
-            .is_some_and(|wake| wake.version >= version || wake.armed_for <= due)
+    /// writer of a later wake read that work. A wake whose time is over brings no pass.
+    pub(super) fn has_wake_for(&self, version: u64, due: Timestamp, now: Timestamp) -> bool {
+        self.wake.as_ref().is_some_and(|wake| {
+            wake.armed_for >= now && (wake.version >= version || wake.armed_for <= due)
+        })
     }
 
     /// Stores `armed` when no later writer stored a wake, and gives the wake that has no use now.

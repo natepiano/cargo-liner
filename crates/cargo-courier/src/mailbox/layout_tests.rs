@@ -564,11 +564,11 @@ fn a_later_writer_keeps_its_wake() {
         unit: format!("wake-{version}"),
         version,
     };
-    assert!(!schedule.has_wake_for(3, late));
+    assert!(!schedule.has_wake_for(3, late, early));
     assert_eq!(schedule.keep_later_wake(wake(3, late)), None);
     // A wake of an earlier version covers only work that is not due before it.
-    assert!(schedule.has_wake_for(4, late));
-    assert!(!schedule.has_wake_for(4, early));
+    assert!(schedule.has_wake_for(4, late, early));
+    assert!(!schedule.has_wake_for(4, early, early));
     assert_eq!(
         schedule.keep_later_wake(wake(4, early)),
         Some(wake(3, late))
@@ -580,7 +580,11 @@ fn a_later_writer_keeps_its_wake() {
     );
     assert_eq!(schedule.wake, Some(wake(4, early)));
     schedule.wake = Some(wake(5, late));
-    assert!(schedule.has_wake_for(5, early));
+    assert!(schedule.has_wake_for(5, early, early));
+    // The pass of a wake begins at its time or later, and it is over some time after that.
+    assert!(schedule.has_wake_for(5, late, late));
+    let later = late.plus(Duration::from_secs(1));
+    assert!(!schedule.has_wake_for(5, later, later));
 }
 
 #[test]

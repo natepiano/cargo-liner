@@ -55,7 +55,6 @@ pub(crate) enum UncertainReason {
     UnknownReply,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "first user: the receipt check"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReceiptCheck {
     /// The conversation recorded the complete input.

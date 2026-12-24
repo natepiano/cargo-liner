@@ -23,18 +23,18 @@ use crate::message::Timestamp;
 /// The pending mail in arrival order.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Index {
+pub(crate) struct Index {
     pub(super) version: u64,
     pub(super) entries: Vec<IndexEntry>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "EntryRecord", into = "EntryRecord")]
-pub(super) struct IndexEntry {
-    pub(super) id:       MessageId,
+pub(crate) struct IndexEntry {
+    pub(crate) id:       MessageId,
     pub(super) priority: Priority,
     /// The size of the stored file.
-    pub(super) bytes:    u64,
+    pub(crate) bytes:    u64,
     /// The checksum of the body.
     pub(super) checksum: Checksum,
     pub(super) sent_at:  Timestamp,
@@ -154,9 +154,14 @@ impl Index {
     }
 
     /// The first message of `priority` that no delivery has.
-    pub(super) fn oldest_unclaimed(&self, priority: Priority) -> Option<&IndexEntry> {
+    pub(crate) fn oldest_unclaimed(&self, priority: Priority) -> Option<&IndexEntry> {
+        self.unclaimed(priority).next()
+    }
+
+    /// The messages of `priority` that no delivery has, in arrival order.
+    pub(crate) fn unclaimed(&self, priority: Priority) -> impl Iterator<Item = &IndexEntry> {
         self.entries
             .iter()
-            .find(|entry| entry.priority == priority && entry.state == EntryState::Pending)
+            .filter(move |entry| entry.priority == priority && entry.state == EntryState::Pending)
     }
 }

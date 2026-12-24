@@ -5,6 +5,8 @@ use super::MailboxError;
 use super::capacity;
 use super::capacity::RebuildNext;
 use super::claim;
+use super::claim::ClaimContent;
+use super::claim::NextAttempt;
 use super::claim::StoredClaim;
 use super::constants::RECOUNT_FILES;
 use super::index::EntryState;
@@ -23,7 +25,7 @@ use crate::process::Liveness;
 
 /// Whether a repair can still be open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum RecoveryStep {
+pub(crate) enum RecoveryStep {
     Clean,
     /// The call reached its limit. The next call continues.
     More,
@@ -55,11 +57,7 @@ impl Repairs {
 
 /// Finishes or takes back at most `limit` changes of stopped processes. A mailbox with no such
 /// change stays as it is.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "first user: the `wake` command")
-)]
-pub(super) fn recover(
+pub(crate) fn recover(
     mailbox: &Mailbox,
     terms: Terms<'_>,
     limit: usize,
@@ -122,16 +120,45 @@ impl Books<'_> {
         }
         self.schedule
             .restore_delivery(&self.index, self.terms.quiet);
-        // A delivery that removed its entries had its receipts, and only their count is absent.
+        self.adopt_receipts(budget)
+    }
+
+    /// A delivery that removed its entries had its receipts. When the stop was before the schedule,
+    /// their count and their deadline are absent.
+    fn adopt_receipts(&mut self, budget: &mut Budget) -> Result<(), MailboxError> {
+        let mut receipts = 0_u64;
         for delivery in claim::list(&self.mailbox.folder)? {
-            if let StoredClaim::Confirmed(claim) =
-                StoredClaim::read(self.mailbox, delivery, budget)?
+            if let ClaimContent::Readable(claim) =
+                StoredClaim::read_content(self.mailbox, delivery, budget)?
+                && let StoredClaim::Confirmed(claim) = *claim
             {
                 let messages = &claim.facts.messages;
                 let gone = messages.iter().filter(|id| self.index.find(**id).is_none());
-                self.count_receipts(gone.count());
+                receipts += gone.count() as u64;
             }
         }
+        if receipts == 0 {
+            return Ok(());
+        }
+        // The counts still have the mail that the change removed. A claim of an earlier change has
+        // its receipts in the count already.
+        let Schedule {
+            counts,
+            reservations,
+            ..
+        } = &self.schedule;
+        let held = self.index.entries.len() + reservations.len();
+        let removed = counts
+            .routine
+            .plus(counts.urgent)
+            .messages
+            .saturating_sub(held as u64);
+        self.count_receipts(receipts.min(removed));
+        let Terms { settings, now, .. } = self.terms;
+        schedule::keep_earliest(
+            &mut self.schedule.deadlines.cleanup,
+            now.plus(settings.receipts.keep),
+        );
         Ok(())
     }
 
@@ -151,9 +178,8 @@ impl Books<'_> {
             if published {
                 self.complete_publication(reservation.id, budget)?;
             } else {
-                self.schedule.release_reservation(reservation.id);
                 self.schedule
-                    .restore_delivery(&self.index, self.terms.quiet);
+                    .release_reservation(reservation.id, &self.index, self.terms.quiet);
                 // The writer can have left a temporary file.
                 schedule::keep_earliest(&mut self.schedule.deadlines.cleanup, reservation.expires);
             }
@@ -167,45 +193,58 @@ impl Books<'_> {
         budget: &mut Budget,
     ) -> Result<RecoveryStep, MailboxError> {
         for delivery in claim::list(&self.mailbox.folder)? {
-            let claim = StoredClaim::read(self.mailbox, delivery, budget)?;
-            if self.claim_change(delivery, &claim, budget)? == ClaimChange::Finished {
+            let content = StoredClaim::read_content(self.mailbox, delivery, budget)?;
+            if self.claim_change(delivery, &content, budget)? == ClaimChange::Finished {
                 continue;
             }
             if repairs.next() == RecoveryStep::More {
                 return Ok(RecoveryStep::More);
             }
-            match claim {
-                StoredClaim::Prepared(claim) => self.undo(claim, self.terms.now)?,
-                StoredClaim::Rejected(claim) => self.fail(&claim.facts, budget)?,
-                StoredClaim::Uncertain(claim) => self.doubt(claim)?,
-                StoredClaim::Confirmed(claim) => self.complete(claim.facts, budget)?,
-                StoredClaim::Submitting(_) => {},
+            match content {
+                ClaimContent::Damaged => {
+                    self.schedule
+                        .request_notice(NoticeCondition::Uncertain { delivery }, self.terms.now);
+                },
+                ClaimContent::Readable(claim) => match *claim {
+                    StoredClaim::Prepared(claim) => self.undo(claim, self.terms.now)?,
+                    StoredClaim::Rejected(claim) => self.settle_rejection(&claim, budget)?,
+                    StoredClaim::Uncertain(claim) => self.doubt(claim)?,
+                    StoredClaim::Confirmed(claim) => self.complete(claim.facts, budget)?,
+                    StoredClaim::Submitting(_) => {},
+                },
             }
         }
         Ok(RecoveryStep::Clean)
     }
 
     /// Finds a claim whose process stopped inside a change. A claim that can have reached the
-    /// recipient stays, and its receipt checks continue.
+    /// recipient stays, and its receipt checks continue. The file and the mail of a claim with
+    /// damaged content stay for a person, who gets one notice.
     fn claim_change(
         &self,
         delivery: DeliveryId,
-        claim: &StoredClaim,
+        content: &ClaimContent,
         budget: &mut Budget,
     ) -> Result<ClaimChange, MailboxError> {
-        let stopped = match claim {
-            StoredClaim::Prepared(claim) => claim.facts.owner.liveness(budget)? != Liveness::Alive,
-            StoredClaim::Rejected(claim) => {
-                claim.retry_at.is_none()
-                    && !self
-                        .schedule
-                        .has_notice(NoticeCondition::Failed { delivery })
+        let doubted = self
+            .schedule
+            .has_notice(NoticeCondition::Uncertain { delivery });
+        let failed = self
+            .schedule
+            .has_notice(NoticeCondition::Failed { delivery });
+        let stopped = match content {
+            ClaimContent::Damaged => !doubted,
+            ClaimContent::Readable(claim) => match claim.as_ref() {
+                StoredClaim::Prepared(claim) => {
+                    claim.facts.owner.liveness(budget)? != Liveness::Alive
+                },
+                StoredClaim::Rejected(claim) => {
+                    doubted || (claim.next_attempt == NextAttempt::Never && !failed)
+                },
+                StoredClaim::Uncertain(_) => !doubted,
+                StoredClaim::Confirmed(_) => true,
+                StoredClaim::Submitting(_) => false,
             },
-            StoredClaim::Uncertain(_) => !self
-                .schedule
-                .has_notice(NoticeCondition::Uncertain { delivery }),
-            StoredClaim::Confirmed(_) => true,
-            StoredClaim::Submitting(_) => false,
         };
         Ok(if stopped {
             ClaimChange::Stopped

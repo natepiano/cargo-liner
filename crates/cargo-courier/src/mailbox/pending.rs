@@ -47,6 +47,17 @@ pub(crate) enum PendingError {
     Durable(#[from] DurableError),
 }
 
+impl PendingError {
+    /// Whether the file of the message is absent or damaged, so that a later read finds no message.
+    pub(super) const fn is_lost(&self) -> bool {
+        match self {
+            Self::OtherMessage { .. } => true,
+            Self::Record(_, error) => error.is_lost(),
+            _ => false,
+        }
+    }
+}
+
 impl TemporaryMessage {
     /// Gives the file its name in `pending/`.
     pub(super) fn publish(self, lock: &MailboxLock) -> Result<(), PendingError> {
