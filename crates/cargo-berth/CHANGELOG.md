@@ -46,7 +46,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A `PostToolUse` answer that stops the run and has a new line states all its lines, also those that the reader already received. The agent then finds in that answer which incident stops it. An answer without a new line stays quiet (List 6143).
 
+- `init --compact-journal --json` reports the removed and the remaining records and bytes of each journal operation in the new field `operations`. Each compaction plan, automatic or on demand, writes the same counts to `journal-operations.json` in the ledger directory (List 3020).
+
 ### Changed
+
+- A journal record that holds only facts read from Git and from the journal has no `identity_inputs` now, so the journal grows more slowly. These are the merge extent observations, the evidence checks and the scoped patch checks. Older records stay as they are, and an older program reads the new records (List 3020).
 
 - Work that was released as integrated more than 24 hours ago gives no lost-evidence alert after a trunk rewrite. A board, a reconciliation and the gate do not judge its proof again, so they do less Git work, and compaction can remove it. The alert stays for active and younger work, for work that an unfinished reservation needs, for a loss that the ledger already recorded, and for a commit that `resolve --integrated-as` named (List 6087).
 
@@ -83,6 +87,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Drift reads the path history of a branch only from the start of the oldest reservation that it judges. Before, it read the complete history of the repository, up to two times in one call. The answers stay the same. Drift still reads the complete history when the limit needs more than 500 commit names. After an amend or a rebase, the read that finds the files of a phase has no limit until the reservations with an old start are released. A commit subject that is not UTF-8 now stops drift only when the commit is in the part that drift reads. `drift` and the Bash hook are faster after a merge and when committed work enters a foreign reservation (List 6127).
 
 - Drift reads the checkpoints of all released siblings with one history walk. Before, each released sibling started its own walk (List 6127).
+
+- A Bash hook that compares dirty files with the committed work of other worktrees reads the complete history at most one time. Before, it read the complete history again for each holder whose branch has a merge commit. The answers stay the same (List 6127).
 
 - If a Bash hook records an incursion and then cannot verify the current incursions, it also states the other results of the check, for example an added claim. The next Bash call checks the same files again. Before, the hook stated only the stop (List 6127).
 
@@ -190,6 +196,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Calls from different worktrees now record the same evidence status for released work that has no proof on the target. Before, a call that did not ask Git for the target commit of the checkpoint recorded `object_unknown`, and the next call recorded `not_integrated` again. Each of these records ended the quiet answer of the other sessions (List 6127).
+
 - A command no longer stops with "projection is ahead of the journal" when other commands compact the journal three times during its read. It reads the new journal again (List 6127).
 
 - `release` no longer answers `integrated` for a commit that is not on the target when two reservations of one worktree have the same start and hold the same file. Before, a commit that fit the later reservation belonged only to that reservation. Now a commit that changes a file of both reservations belongs to both. The first reservation keeps that commit as its protected tip and stays open, with exit code 8, until the target reaches it. The other reservation does not change. The same rule applies to three or more reservations with one start. Before, `release` refused each of them with exit code 5, also when all their work was on the target (List 6189).
@@ -211,6 +219,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A worktree that Git moved and then locked before the next cargo-berth command keeps its reservation. The board shows the new folder with liveness `unavailable` and no orphan alert. `check` and `claim` refuse a path that this worktree changed. For another reservation's first checkpoint, `release` checks for commits that the locked worktree shares and the target lacks. It refuses the checkpoint if such a commit changed a path the locked worktree claims. This rule excludes a linear checkpoint history that the locked worktree received only through merges. Both rules already applied to locked worktrees that stayed in their original folders (List 6072).
 
 - The `PostToolUse` hook no longer reports `session_worktree_mismatch` when the worktree has no dirty file and no new commit, because the refused check has nothing to protect there. A commit is new when no integration branch and no checkpoint of an open reservation contains it. The first dirty file or new commit brings the report back. The edit hook, the gate and the `drift` command refuse as before (List 6158).
+
+- The `PostToolUse` hook also reports no `session_worktree_mismatch` when the only new commits are clean merges, for example of the target branch. A merge with a resolved conflict, another strategy or an added change still brings the report. The first call after such a merge starts one `git merge-tree`, and later calls use its saved answer (List 6158).
 
 - When `session_worktree_mismatch` refuses the check after a Bash call, the `PostToolUse` hook now reads the Git status of the current folder. One new line names at most 20 changed files that no active claim in that folder covers, then gives the number of the others, and `foreign_held_files` lists the files that other units protect. Before, the message named no file and the hook omitted the list. No command refuses more than before (List 5975).
 

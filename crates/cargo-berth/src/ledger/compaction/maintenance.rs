@@ -323,7 +323,7 @@ impl Ledger {
                 },
             ));
         }
-        Ok(Some(prepared.result))
+        Ok(Some(prepared.result.clone()))
     }
 
     /// Store the `result` of the last attempt for `journal` in the check file. Without the

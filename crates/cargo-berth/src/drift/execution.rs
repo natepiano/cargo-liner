@@ -269,7 +269,8 @@ impl BashObservation {
 }
 
 /// The work of a worktree without a dirty file: the commits of `HEAD` that are neither on an
-/// integration branch nor in the checkpoint of an open reservation.
+/// integration branch nor in the checkpoint of an open reservation. A merge that Git makes by
+/// itself is not work.
 fn committed_work(
     repository: &crate::git::RepositorySnapshot,
     reservations: &RetainedReservationSet,

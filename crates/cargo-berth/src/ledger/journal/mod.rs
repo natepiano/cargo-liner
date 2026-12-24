@@ -131,7 +131,8 @@ pub(crate) struct JournalEvent {
     pub(super) event_id:              EventId,
     /// The coordination actor that recorded this fact.
     pub(crate) actor:                 JournalActor,
-    /// The process inputs available when this mutation actor was resolved.
+    /// The process inputs available when this mutation actor was resolved. A derived observation
+    /// has none ([`JournalOperation::is_derived_observation`]).
     #[serde(
         default,
         skip_serializing_if = "JournalMutationIdentityInputs::was_unrecorded"
@@ -169,7 +170,7 @@ impl JournalEvent {
             schema_version: SchemaVersion::from(CURRENT_SCHEMA_VERSION),
             event_id: EventId::new(),
             actor,
-            identity_inputs: JournalMutationIdentityInputs::record(),
+            identity_inputs: JournalMutationIdentityInputs::for_operation(&operation),
             resolved_session: ResolvedSessionAtMutation::record(),
             at: RecordedAt::now(),
             projection_generation,
@@ -251,10 +252,10 @@ impl JournalActor {
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 enum JournalMutationIdentityInputs {
-    /// No process inputs were captured for this record.
+    /// The record has no process inputs: it is a derived observation, or an older program wrote it.
     #[default]
     Unrecorded,
-    /// A new mutation captured the invocation, session, run, and Git environment inputs.
+    /// The mutation captured the invocation, session, run, and Git environment inputs.
     Recorded {
         /// The process working directory at append time.
         invocation_directory:   InvocationDirectoryAtMutation,
@@ -276,6 +277,15 @@ enum JournalMutationIdentityInputs {
 }
 
 impl JournalMutationIdentityInputs {
+    /// The process inputs that a new record of `operation` keeps.
+    fn for_operation(operation: &JournalOperation) -> Self {
+        if operation.is_derived_observation() {
+            Self::Unrecorded
+        } else {
+            Self::record()
+        }
+    }
+
     fn record() -> Self {
         Self::Recorded {
             invocation_directory:   InvocationDirectoryAtMutation::record(),
@@ -1142,6 +1152,51 @@ impl JournalOperation {
             | Self::SuccessorScopedPatchComparisonAttempted { .. }
             | Self::Incursion { .. }
             | Self::ResolveIncursion { .. }
+            | Self::RebindWorktree { .. }
+            | Self::RelocateWorktree { .. } => false,
+        }
+    }
+
+    /// Whether this record holds only facts that the program read from Git and from the journal.
+    ///
+    /// Each command that reads the same state derives the same facts, so the record needs no
+    /// process inputs of the command that wrote it. Every other record is an act of its caller.
+    ///
+    /// The match has no wildcard arm, so a new operation must be placed on one side.
+    const fn is_derived_observation(&self) -> bool {
+        match self {
+            Self::MergeExtentObserved { .. }
+            | Self::HolderMergeExtentObserved { .. }
+            | Self::EvidenceRevalidated { .. }
+            | Self::ScopedPatchEquivalenceChecked { .. }
+            | Self::ScopedPatchComparisonAttempted { .. }
+            | Self::SuccessorScopedPatchEquivalenceChecked { .. }
+            | Self::SuccessorScopedPatchComparisonAttempted { .. } => true,
+            Self::SelectSessionReservation { .. }
+            | Self::ClearSessionSelection { .. }
+            | Self::DelegatePhaseReservation { .. }
+            | Self::RebindSessionReservation { .. }
+            | Self::Claim { .. }
+            | Self::Widen { .. }
+            | Self::Narrow { .. }
+            | Self::Checkpoint { .. }
+            | Self::Resnapshot { .. }
+            | Self::Retarget { .. }
+            | Self::UnrecordedTargetsPinned { .. }
+            | Self::Renew { .. }
+            | Self::Release { .. }
+            | Self::IntegrateAbsentHolder { .. }
+            | Self::ReplaceReleaseDisposition { .. }
+            | Self::Answer { .. }
+            | Self::OverlapRefused { .. }
+            | Self::ResolveDefer { .. }
+            | Self::Sequence { .. }
+            | Self::RetireCyclicOrderingEdge { .. }
+            | Self::Incursion { .. }
+            | Self::ResolveIncursion { .. }
+            | Self::ForcedIntegrationPermit { .. }
+            | Self::ConsumeForcedIntegrationPermit { .. }
+            | Self::Bypass { .. }
             | Self::RebindWorktree { .. }
             | Self::RelocateWorktree { .. } => false,
         }
@@ -4271,6 +4326,42 @@ mod tests {
                 "coordination_identity_provenance": "presented",
             })
         );
+    }
+
+    #[test]
+    fn only_a_derived_observation_is_written_without_process_inputs()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (events, _) = round_trip_sequence_events()?;
+        let mut without_inputs = BTreeSet::new();
+        let mut with_inputs = BTreeSet::new();
+        for event in events {
+            let written = serde_json::to_value(JournalEvent::for_operation(
+                event.actor,
+                event.projection_generation,
+                event.operation,
+            ))?;
+            let operation = written["op"]
+                .as_str()
+                .ok_or("a record names its operation")?;
+            if written.get("identity_inputs").is_none() {
+                without_inputs.insert(operation.to_owned());
+            } else {
+                assert_eq!(written["identity_inputs"]["status"], "recorded");
+                with_inputs.insert(operation.to_owned());
+            }
+        }
+        assert!(without_inputs.contains("merge_extent_observed"));
+        assert!(
+            without_inputs.iter().all(|operation| {
+                operation == "evidence_revalidated"
+                    || operation.ends_with("merge_extent_observed")
+                    || operation.contains("scoped_patch")
+            }),
+            "{without_inputs:?}"
+        );
+        assert!(with_inputs.contains("claim"), "{with_inputs:?}");
+        assert!(with_inputs.is_disjoint(&without_inputs));
+        Ok(())
     }
 
     #[test]

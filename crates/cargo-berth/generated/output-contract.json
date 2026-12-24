@@ -8673,6 +8673,13 @@
             {
               "description": "`journal.ndjson` was rewritten without its superseded merge extent observations; every\nother record is unchanged and in order.",
               "properties": {
+                "operations": {
+                  "description": "The same records for each journal operation, the operation with the most bytes first.",
+                  "items": {
+                    "$ref": "#/$defs/journal_operation_records"
+                  },
+                  "type": "array"
+                },
                 "remaining": {
                   "$ref": "#/$defs/journal_records",
                   "description": "The records the compacted journal holds."
@@ -8689,11 +8696,35 @@
               "required": [
                 "status",
                 "removed",
-                "remaining"
+                "remaining",
+                "operations"
               ],
               "type": "object"
             }
           ]
+        },
+        "journal_operation_records": {
+          "description": "The journal records of one operation that a compaction removed and kept.",
+          "properties": {
+            "operation": {
+              "description": "The `op` value of the records.",
+              "type": "string"
+            },
+            "remaining": {
+              "$ref": "#/$defs/journal_records",
+              "description": "The records the compacted journal holds."
+            },
+            "removed": {
+              "$ref": "#/$defs/journal_records",
+              "description": "The records removed."
+            }
+          },
+          "required": [
+            "operation",
+            "removed",
+            "remaining"
+          ],
+          "type": "object"
         },
         "journal_records": {
           "description": "A number of journal records and their byte length, newlines included.",
@@ -17042,6 +17073,13 @@
             {
               "description": "`journal.ndjson` was rewritten without its superseded merge extent observations; every\nother record is unchanged and in order.",
               "properties": {
+                "operations": {
+                  "description": "The same records for each journal operation, the operation with the most bytes first.",
+                  "items": {
+                    "$ref": "#/$defs/journal_operation_records"
+                  },
+                  "type": "array"
+                },
                 "remaining": {
                   "$ref": "#/$defs/journal_records",
                   "description": "The records the compacted journal holds."
@@ -17058,11 +17096,35 @@
               "required": [
                 "status",
                 "removed",
-                "remaining"
+                "remaining",
+                "operations"
               ],
               "type": "object"
             }
           ]
+        },
+        "journal_operation_records": {
+          "description": "The journal records of one operation that a compaction removed and kept.",
+          "properties": {
+            "operation": {
+              "description": "The `op` value of the records.",
+              "type": "string"
+            },
+            "remaining": {
+              "$ref": "#/$defs/journal_records",
+              "description": "The records the compacted journal holds."
+            },
+            "removed": {
+              "$ref": "#/$defs/journal_records",
+              "description": "The records removed."
+            }
+          },
+          "required": [
+            "operation",
+            "removed",
+            "remaining"
+          ],
+          "type": "object"
         },
         "journal_records": {
           "description": "A number of journal records and their byte length, newlines included.",

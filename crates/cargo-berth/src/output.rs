@@ -90,6 +90,7 @@ use crate::ledger::IntegrationTarget;
 use crate::ledger::JournalCompaction;
 use crate::ledger::JournalCompactionError;
 use crate::ledger::JournalOperation;
+use crate::ledger::JournalRecords;
 use crate::ledger::LedgerError;
 use crate::ledger::LedgerInitialization;
 use crate::ledger::LedgerTransactionError;
@@ -1224,7 +1225,7 @@ struct ProjectionRepairPayload {
 }
 
 /// What explicit journal compaction removed.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 #[schemars(rename = "journal_compaction_payload")]
 #[serde(tag = "status", rename_all = "snake_case")]
 enum JournalCompactionPayload {
@@ -1234,10 +1235,24 @@ enum JournalCompactionPayload {
     /// other record is unchanged and in order.
     Compacted {
         /// The superseded merge extent observations removed.
-        removed:   JournalRecordsPayload,
+        removed:    JournalRecordsPayload,
         /// The records the compacted journal holds.
-        remaining: JournalRecordsPayload,
+        remaining:  JournalRecordsPayload,
+        /// The same records for each journal operation, the operation with the most bytes first.
+        operations: Vec<JournalOperationRecordsPayload>,
     },
+}
+
+/// The journal records of one operation that a compaction removed and kept.
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[schemars(rename = "journal_operation_records")]
+struct JournalOperationRecordsPayload {
+    /// The `op` value of the records.
+    operation: String,
+    /// The records removed.
+    removed:   JournalRecordsPayload,
+    /// The records the compacted journal holds.
+    remaining: JournalRecordsPayload,
 }
 
 /// A number of journal records and their byte length, newlines included.
@@ -1248,6 +1263,15 @@ struct JournalRecordsPayload {
     records: u64,
     /// The byte length of the records.
     bytes:   u64,
+}
+
+impl From<JournalRecords> for JournalRecordsPayload {
+    fn from(records: JournalRecords) -> Self {
+        Self {
+            records: records.records,
+            bytes:   records.bytes,
+        }
+    }
 }
 
 /// The exact destructive effect of confirmed ledger reinitialization.
@@ -2412,20 +2436,26 @@ impl OutputEnvelope {
                 JOURNAL_NOTHING_TO_COMPACT_MESSAGE.to_owned(),
                 JournalCompactionPayload::NothingToCompact,
             ),
-            JournalCompaction::Compacted { removed, remaining } => (
+            JournalCompaction::Compacted {
+                removed,
+                remaining,
+                operations,
+            } => (
                 format!(
                     "Compacted the journal: removed {} superseded or expired record(s) ({} bytes); {} record(s) ({} bytes) remain.",
                     removed.records, removed.bytes, remaining.records, remaining.bytes
                 ),
                 JournalCompactionPayload::Compacted {
-                    removed:   JournalRecordsPayload {
-                        records: removed.records,
-                        bytes:   removed.bytes,
-                    },
-                    remaining: JournalRecordsPayload {
-                        records: remaining.records,
-                        bytes:   remaining.bytes,
-                    },
+                    removed:    removed.into(),
+                    remaining:  remaining.into(),
+                    operations: operations
+                        .into_iter()
+                        .map(|operation| JournalOperationRecordsPayload {
+                            operation: operation.operation,
+                            removed:   operation.removed.into(),
+                            remaining: operation.remaining.into(),
+                        })
+                        .collect(),
                 },
             ),
         };
