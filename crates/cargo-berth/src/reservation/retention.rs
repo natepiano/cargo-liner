@@ -1883,7 +1883,7 @@ impl ReservationFacts {
             JournalOperation::Narrow {
                 reservation_id,
                 removed_scopes,
-            } => self.apply_narrow(*reservation_id, removed_scopes, event.recorded_at()),
+            } => self.apply_narrow(*reservation_id, removed_scopes),
             JournalOperation::Renew { reservation_id } => {
                 let reservation = self.find_mut(*reservation_id)?;
                 reservation.last_activity_at = event.recorded_at().clone();
@@ -2181,7 +2181,6 @@ impl ReservationFacts {
         &mut self,
         reservation_id: ReservationId,
         removed_scopes: &ReservationScopeRemovalSet,
-        recorded_at: &RecordedAt,
     ) -> Result<(), ReservationReplayError> {
         let reservation = self.find_mut(reservation_id)?;
         let removed = removed_scopes.as_slice();
@@ -2198,7 +2197,6 @@ impl ReservationFacts {
             .drift_added
             .retain(|scope| !removed.contains(scope));
         reservation.advance_integration_proof_subject_revision()?;
-        reservation.last_activity_at = recorded_at.clone();
         reservation.advance_revision()
     }
 
@@ -6074,7 +6072,12 @@ mod tests {
         let narrow = |scopes: &[ReservationScope]| {
             journal_event(
                 9,
-                &json!({"op": "narrow", "reservation_id": RESERVATION_ID, "removed_scopes": scopes}),
+                &json!({
+                    "op": "narrow",
+                    "reservation_id": RESERVATION_ID,
+                    "removed_scopes": scopes,
+                    "at": "2026-08-23T18:34:54.123Z",
+                }),
             )
         };
         let widened = RetainedReservationSet::replay(&[claim.clone(), widen.clone()])?;
@@ -6089,6 +6092,7 @@ mod tests {
         let declared = RetainedReservationSet::replay(std::slice::from_ref(&claim))?;
         assert_eq!(narrowed.scopes(), declared.reservation(id)?.scopes());
         assert_eq!(narrowed.removable_drift_files(), []);
+        assert_eq!(narrowed.last_activity_at, widened.last_activity_at);
 
         let emptied = narrow(widened.scopes().as_slice())?;
         assert!(matches!(
