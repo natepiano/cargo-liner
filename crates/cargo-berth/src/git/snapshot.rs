@@ -28,6 +28,7 @@ use super::reachability::BranchMergeSession;
 use super::reachability::ResolvedTrunkAncestry;
 use super::read;
 use super::refs::HeadAttachment;
+use super::saved_merge::SavedMerges;
 use super::worktree;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationScopePath;
@@ -94,6 +95,7 @@ pub(crate) struct RepositorySnapshot {
     hand_merged_paths:     Arc<Mutex<HandMergedPathFacts>>,
     trunk_ancestry:        Arc<Mutex<TrunkAncestryFacts>>,
     merge_sessions:        Arc<Mutex<HashMap<PathBuf, Arc<Mutex<BranchMergeSession>>>>>,
+    saved_merges:          Arc<SavedMerges>,
     head:                  Arc<RepositoryFact<GitObjectId>>,
     attachment:            Arc<RepositoryFact<HeadAttachment>>,
     objects:               OperationObjectReader,
@@ -114,6 +116,7 @@ impl RepositorySnapshot {
     pub(crate) fn new(context: WorktreeContext) -> Self {
         Self {
             objects: OperationObjectReader::new(context.repository_root()),
+            saved_merges: Arc::new(SavedMerges::new(&context.ledger_directory())),
             context,
             worktrees: Arc::new(RepositoryFact::unread()),
             status: Arc::new(RepositoryFact::unread()),
@@ -139,6 +142,7 @@ impl RepositorySnapshot {
             hand_merged_paths:     Arc::clone(&self.hand_merged_paths),
             trunk_ancestry:        Arc::clone(&self.trunk_ancestry),
             merge_sessions:        Arc::clone(&self.merge_sessions),
+            saved_merges:          Arc::clone(&self.saved_merges),
             head:                  Arc::new(RepositoryFact::unread()),
             attachment:            Arc::new(RepositoryFact::unread()),
             objects:               self.objects.clone(),
@@ -268,7 +272,8 @@ impl RepositorySnapshot {
     }
 
     /// Keep immutable branch-path evidence across generation retries and holders sharing an
-    /// object pair. Return the actual Git queries this caller started, excluding cache hits.
+    /// object pair, and across calls through the saved merges. Return the actual Git queries
+    /// this caller started, excluding cache hits.
     pub(crate) fn unmerged_branch_paths(
         &self,
         checkout: &Path,
@@ -308,10 +313,13 @@ impl RepositorySnapshot {
             if matches!(ancestry, ResolvedTrunkAncestry::Reachable(ancestors) if ancestors.contains(head)) {
                 return Ok(Vec::new());
             }
-            let session = self.merge_session(canonical_checkout(checkout)?);
-            let observation = session.lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .paths(checkout, trunk, head)?;
+            let checkout = canonical_checkout(checkout)?;
+            let observation = self.saved_merges.paths(&checkout, trunk, head, || {
+                self.merge_session(checkout.clone())
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .paths(&checkout, trunk, head)
+            })?;
             queries = observation.git_queries;
             Ok(observation.paths)
         })?;

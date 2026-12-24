@@ -48,6 +48,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A check, a claim, the board and a hook use the saved answer of an earlier `git merge-tree` for the same two commits. The answers are in `merge-answers.json` in the ledger directory. A changed Git program, configuration or attribute file starts a new merge. A version that asks Git or reads its answer in a different way also starts a new merge.
+
 - This version reads the journal record `narrow`, but it does not write one. The record names files that left an active reservation. A later version writes it, so this version is a safe way back from that version (List 6100).
 
 - An ordering refusal that cannot verify the predecessor no longer tells the reader to restore missing Git objects when no object is known to be missing. It gives the `release` command that reads the cause and its repair (List 3093).
@@ -184,7 +186,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - After a merge with a conflict, `drift` and the post-commit hook no longer count a file that Git merged by itself as an edit of the unit. A file that is equal to Git's own merge of the two parents adds no scope and enters no other reservation. A hand change in the merge still counts, also in a file without a conflict (List 5954).
 
-- A merge that brings in the finished work of another unit no longer enters the files that a third unit holds. The work is finished when its reservation has a checkpoint and the merge contains that checkpoint. Unfinished work, work after the checkpoint and only a part of the finished work still count. The order of the finished work still applies when the merged branch lands (List 5954).
+- A merge that brings in the finished work of another unit no longer enters the files that a third unit holds. The work is finished when its reservation has a checkpoint and the merge contains that checkpoint. Unfinished work that a unit merges directly, work after the checkpoint and only a part of the finished work still count. The order of the finished work still applies when the merged branch lands (List 5954).
 
 - `release` lets a unit release its work when an older session of the same unit reserved one of the files and both sessions have only plain session IDs. Two plain session IDs count as one unit only when the worktree and the run are both equal. Unit names compare by name, as before, and a plain session ID never matches a unit name (List 5920).
 
