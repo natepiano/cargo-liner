@@ -3929,6 +3929,226 @@ fn a_resolution_in_an_unrecorded_merge_branch_merge_still_enters_the_held_path()
     );
 }
 
+/// Peer work that enters a lane below the other parent of a merge.
+///
+/// The main checkout holds `held.txt` and still edits it. The peer changes that file after an
+/// order that puts the holder first, and checkpoints its work.
+struct FinishedPeerWork {
+    repository:   TempDir,
+    _directories: [TempDir; 2],
+    holder_id:    String,
+    peer:         PathBuf,
+    peer_id:      String,
+    lane:         PathBuf,
+}
+
+/// Whether the lane merged another branch before the merge under test.
+#[derive(Clone, Copy)]
+enum EarlierLaneMerge {
+    None,
+    Present,
+}
+
+impl FinishedPeerWork {
+    fn new(earlier_merge: EarlierLaneMerge) -> Self {
+        let repository = initialized_repository();
+        let main = repository.path();
+        let (peer_directory, peer) = foreign_worktree(&repository, "finished-peer");
+        let (lane_directory, lane) = foreign_worktree(&repository, "receiving-lane");
+        let holder_id = claim(main, "file:held.txt", FIRST_RUN);
+        dirty_source(main, "held.txt");
+        let ordered = run_berth(
+            &peer,
+            &[
+                "claim",
+                "file:held.txt",
+                "--run",
+                SECOND_RUN,
+                "--after",
+                &holder_id,
+                "--overlap-why",
+                "the holder lands first",
+                "--why",
+                "peer work",
+                "--json",
+            ],
+        );
+        assert_success(&ordered);
+        let peer_id = json(&ordered)["payload"]["data"]["reservation_id"]
+            .as_str()
+            .expect("peer reservation id")
+            .to_owned();
+        claim(&lane, "file:own.txt", THIRD_RUN);
+        if matches!(earlier_merge, EarlierLaneMerge::Present) {
+            git(&lane, &["switch", "--quiet", "-c", "earlier-branch"]);
+            commit_path_without_hooks(&lane, "earlier.txt", "earlier branch\n");
+            git(&lane, &["switch", "--quiet", "receiving-lane"]);
+            merge_without_hooks(&lane, "earlier-branch");
+        }
+        commit_path_without_hooks(&lane, "own.txt", "lane work\n");
+        Self {
+            repository,
+            _directories: [peer_directory, lane_directory],
+            holder_id,
+            peer,
+            peer_id,
+            lane,
+        }
+    }
+
+    fn checkpoint_peer(&self) {
+        let checkpointed = run_berth(&self.peer, &["release", &self.peer_id, "--json"]);
+        assert_reservation_open(&checkpointed);
+        assert_eq!(
+            json(&checkpointed)["payload"]["data"]["status"],
+            "checkpointed"
+        );
+    }
+
+    /// Put one more commit on `peer_commit`, merge that branch into the lane and check the merge.
+    fn merge_below_a_later_commit(&self, peer_commit: &str) -> serde_json::Value {
+        git(
+            &self.peer,
+            &["switch", "--quiet", "-c", "production", peer_commit],
+        );
+        commit_path_without_hooks(&self.peer, "later.txt", "later work\n");
+        merge_without_hooks(&self.lane, "production");
+        json(&post_commit_drift(&self.lane, &[]))
+    }
+
+    fn assert_received(&self, response: &serde_json::Value) {
+        assert!(incursion_effects(response).is_empty(), "{response}");
+        assert!(
+            !journal_events(self.repository.path())
+                .iter()
+                .any(|event| event["op"] == "incursion"),
+            "{response}"
+        );
+    }
+
+    fn assert_entered_by(&self, response: &serde_json::Value, commit: &str) {
+        let entered = incursion_for(&incursion_effects(response), "held.txt");
+        assert!(
+            entered["foreign_reservation_ids"]
+                .as_array()
+                .expect("entered holders")
+                .iter()
+                .any(|holder| *holder == self.holder_id),
+            "{response}"
+        );
+        assert!(
+            entered["commits"]
+                .as_array()
+                .expect("entering commits")
+                .iter()
+                .any(|entering| entering["commit"] == commit),
+            "{response}"
+        );
+    }
+}
+
+fn merge_without_hooks(root: &Path, branch: &str) {
+    git(
+        root,
+        &[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "merge",
+            "--quiet",
+            "--no-ff",
+            "--no-edit",
+            branch,
+        ],
+    );
+}
+
+fn assert_finished_peer_work_is_received(earlier_merge: EarlierLaneMerge) {
+    let fixture = FinishedPeerWork::new(earlier_merge);
+    let finished = commit_entering_path(&fixture.peer, "held.txt", "peer work\n");
+    fixture.checkpoint_peer();
+
+    let response = fixture.merge_below_a_later_commit(&finished);
+
+    fixture.assert_received(&response);
+}
+
+#[test]
+fn finished_peer_work_below_the_merged_parent_is_not_a_unit_write() {
+    assert_finished_peer_work_is_received(EarlierLaneMerge::None);
+}
+
+#[test]
+fn finished_peer_work_is_not_a_unit_write_after_an_earlier_merge() {
+    assert_finished_peer_work_is_received(EarlierLaneMerge::Present);
+}
+
+#[test]
+fn unfinished_peer_work_below_the_merged_parent_is_a_unit_write() {
+    let fixture = FinishedPeerWork::new(EarlierLaneMerge::Present);
+    let unfinished = commit_entering_path(&fixture.peer, "held.txt", "peer work\n");
+
+    let response = fixture.merge_below_a_later_commit(&unfinished);
+
+    fixture.assert_entered_by(&response, &unfinished);
+}
+
+#[test]
+fn peer_work_after_the_checkpoint_is_a_unit_write() {
+    let fixture = FinishedPeerWork::new(EarlierLaneMerge::Present);
+    commit_entering_path(&fixture.peer, "held.txt", "peer work\n");
+    fixture.checkpoint_peer();
+    let changed = commit_entering_path(&fixture.peer, "held.txt", "work after the checkpoint\n");
+
+    let response = fixture.merge_below_a_later_commit(&changed);
+
+    fixture.assert_entered_by(&response, &changed);
+}
+
+/// The gate judges an order by the protected tip. It cannot see a part of the finished work, so
+/// that part stays an incursion.
+#[test]
+fn a_part_of_finished_peer_work_is_a_unit_write() {
+    let fixture = FinishedPeerWork::new(EarlierLaneMerge::Present);
+    let part = commit_entering_path(&fixture.peer, "held.txt", "peer work\n");
+    commit_entering_path(&fixture.peer, "held.txt", "finished peer work\n");
+    fixture.checkpoint_peer();
+
+    let response = fixture.merge_below_a_later_commit(&part);
+
+    fixture.assert_entered_by(&response, &part);
+}
+
+/// The order "holder before peer" still holds after the lane receives the peer's work. The
+/// check that refuses the lane is the trunk gate: `entering_reservations` finds the peer's
+/// protected tip in the proposed trunk, and the peer's order edge is not met.
+#[test]
+fn the_trunk_gate_refuses_received_peer_work_before_its_predecessor() {
+    let fixture = FinishedPeerWork::new(EarlierLaneMerge::None);
+    let main = fixture.repository.path();
+    let finished = commit_entering_path(&fixture.peer, "held.txt", "peer work\n");
+    fixture.checkpoint_peer();
+    fixture.assert_received(&fixture.merge_below_a_later_commit(&finished));
+    enforce_gate(main);
+    let trunk = git_stdout(main, &["rev-parse", "main"]);
+    let landing = git_stdout(&fixture.lane, &["rev-parse", "HEAD"]);
+
+    let refused = git_output(main, &["update-ref", "refs/heads/main", &landing, &trunk]);
+
+    assert!(!refused.status.success(), "{refused:?}");
+    let diagnostic = String::from_utf8_lossy(&refused.stderr);
+    assert!(diagnostic.contains(&fixture.peer_id), "{diagnostic}");
+    assert!(diagnostic.contains(&fixture.holder_id), "{diagnostic}");
+    assert_eq!(git_stdout(main, &["rev-parse", "main"]), trunk);
+}
+
+fn enforce_gate(root: &Path) {
+    let path = root.join(CONFIGURATION_PATH);
+    let configuration = fs::read_to_string(&path).expect("configuration should read");
+    let enforced = configuration.replace("gate_mode = \"observe\"", "gate_mode = \"enforce\"");
+    assert_ne!(enforced, configuration, "the fixture gate observes");
+    fs::write(path, enforced).expect("configuration should write");
+}
+
 /// A lane that merges main. Git merges `held.txt` and `free.txt` by itself; `claimed.txt`
 /// conflicts.
 struct ConflictedMerge {
