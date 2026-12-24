@@ -9,8 +9,10 @@ use std::fs;
 use std::path::Path;
 use std::process::Output;
 
+use cargo_berth_test_support::CLAUDE_CODE_SESSION_ENVIRONMENT;
 use cargo_berth_test_support::CommandDeadlineExt as _;
 use cargo_berth_test_support::FIRST_RUN;
+use cargo_berth_test_support::FixtureCommand;
 use cargo_berth_test_support::GitDriver;
 use cargo_berth_test_support::IntegrationRepository;
 use cargo_berth_test_support::OptionalLocks;
@@ -146,6 +148,50 @@ fn an_older_plain_session_of_one_run_does_not_stop_the_release() {
         let release = berth(root, &["release", id, "--json"], newer);
         assert_reservation_open(&release);
         assert_eq!(json(&release)["payload"]["data"]["status"], "checkpointed");
+    }
+}
+
+/// A phase claims under its work name, and later edits claim under the plain session ID of the same
+/// agent. One commit holds the work of all the claims, and the last claim holds a file of the
+/// first.
+#[test]
+fn later_plain_session_claims_do_not_stop_the_release_of_a_named_phase() {
+    let plain = "9ee6e5e4-3643-40d6-a006-ad72b92068ab";
+    let repository = phase_repository();
+    let root = repository.path();
+    let claim = |(session, scopes): (&str, &[&str])| {
+        let claim = selected_command(root, &claim_arguments(scopes), session)
+            .env(CLAUDE_CODE_SESSION_ENVIRONMENT, plain)
+            .bounded_output()
+            .expect("run cargo-berth");
+        claimed_reservation(&claim)
+    };
+    let first = claim((CLAIM_SESSION, &["file:a.rs"]));
+    commit_file(root, "a.rs");
+    let later = [
+        ("widget.2026-12-14.12:13:09", &["file:b.rs"][..]),
+        (plain, &["file:c.rs"]),
+        (plain, &["file:a.rs"]),
+    ]
+    .map(claim);
+    fs::write(root.join("c.rs"), "// Later edit.\n").expect("write c.rs");
+    GIT.run(root, ["add", "c.rs"]);
+    commit_both_files(root);
+    let commit = GIT.stdout(root, ["rev-parse", "HEAD"]);
+
+    for id in later.iter().chain([&first]) {
+        let release = berth(root, &["release", id, "--json"], CLAIM_SESSION);
+        assert_reservation_open(&release);
+        let data = &json(&release)["payload"]["data"];
+        assert_eq!(data["status"], "checkpointed");
+        assert_eq!(data["protected_tip"], commit);
+    }
+
+    GIT.run_without_hooks(root, ["branch", "--force", "main", "HEAD"]);
+    for id in later.iter().chain([&first]) {
+        let release = berth(root, &["release", id, "--json"], CLAIM_SESSION);
+        assert_success(&release);
+        assert_eq!(json(&release)["status"], "integrated");
     }
 }
 
@@ -526,10 +572,16 @@ fn has_ended(root: &Path, reservation: &str) -> bool {
 
 /// Claim the scopes under one session and return the reservation ID.
 fn claim(root: &Path, (session, scopes): (&str, &[&str])) -> String {
-    let arguments = [&["claim"][..], scopes, &["--json"]].concat();
-    let claim = berth(root, &arguments, session);
-    assert_success(&claim);
-    json(&claim)["payload"]["data"]["reservation_id"]
+    claimed_reservation(&berth(root, &claim_arguments(scopes), session))
+}
+
+fn claim_arguments<'scope>(scopes: &[&'scope str]) -> Vec<&'scope str> {
+    [&["claim"][..], scopes, &["--json"]].concat()
+}
+
+fn claimed_reservation(claim: &Output) -> String {
+    assert_success(claim);
+    json(claim)["payload"]["data"]["reservation_id"]
         .as_str()
         .expect("read the reservation ID")
         .to_owned()
@@ -551,13 +603,19 @@ fn commit_both_files(root: &Path) {
 }
 
 fn berth(root: &Path, arguments: &[&str], session: &str) -> Output {
-    berth_command(BERTH)
+    selected_command(root, arguments, session)
+        .bounded_output()
+        .expect("run cargo-berth")
+}
+
+fn selected_command(root: &Path, arguments: &[&str], session: &str) -> FixtureCommand {
+    let mut command = berth_command(BERTH);
+    command
         .args(arguments)
         .current_dir(root)
         .env("CARGO_BERTH_RUN", FIRST_RUN)
-        .env("CARGO_BERTH_SESSION_ID", session)
-        .bounded_output()
-        .expect("run cargo-berth")
+        .env("CARGO_BERTH_SESSION_ID", session);
+    command
 }
 
 fn events(root: &Path) -> Vec<Value> {
