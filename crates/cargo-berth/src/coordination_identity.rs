@@ -16,6 +16,7 @@ use serde::Serialize;
 use serde::Serializer;
 
 use crate::answer::OrderingReplacement;
+use crate::constants::MAXIMUM_NAMED_UNCLAIMED_FILES;
 use crate::ids::CoordinationRunId;
 use crate::ids::ReservationId;
 use crate::ids::ReservationScopePath;
@@ -611,9 +612,20 @@ impl SessionWorktreeMismatchRejection {
             "\nNo active claim in {} covers {noun}",
             self.issuing_root
         )?;
-        for (index, path) in self.unclaimed_files.iter().enumerate() {
+        let named_files = self
+            .unclaimed_files
+            .iter()
+            .take(MAXIMUM_NAMED_UNCLAIMED_FILES);
+        for (index, path) in named_files.enumerate() {
             let separator = if index == 0 { ": " } else { ", " };
             write!(formatter, "{separator}{:?}", path.as_str())?;
+        }
+        let other_files = self
+            .unclaimed_files
+            .len()
+            .saturating_sub(MAXIMUM_NAMED_UNCLAIMED_FILES);
+        if other_files > 0 {
+            write!(formatter, ", and {other_files} more")?;
         }
         formatter.write_char('.')
     }
