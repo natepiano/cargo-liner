@@ -26,18 +26,18 @@ use crate::identity::StaffId;
 /// One message for one recipient, as the mailbox keeps it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct StoredMessage {
-    id:            MessageId,
-    from:          Sender,
-    sender_family: Family,
+pub(crate) struct StoredMessage {
+    pub(crate) id:   MessageId,
+    from:            Sender,
+    sender_family:   Family,
     /// The recipient address as the sender wrote it.
-    to:            String,
-    address_type:  AddressType,
-    recipient:     BoundRecipient,
-    reply_route:   ReplyRoute,
-    sent_at:       Timestamp,
-    priority:      Priority,
-    body:          String,
+    to:              String,
+    address_type:    AddressType,
+    recipient:       BoundRecipient,
+    reply_route:     ReplyRoute,
+    sent_at:         Timestamp,
+    priority:        Priority,
+    pub(crate) body: String,
 }
 
 /// The original sender. A program that delivers the message is never the sender.

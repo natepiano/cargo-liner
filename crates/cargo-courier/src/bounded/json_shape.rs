@@ -8,17 +8,17 @@ use serde_json::Error;
 
 /// The largest JSON text that `parse` gives to `serde_json`.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct ShapeLimits {
-    pub(super) bytes:  usize,
+pub(crate) struct ShapeLimits {
+    pub(crate) bytes:  usize,
     /// The number of arrays and objects that are open at the same time.
-    pub(super) depth:  usize,
+    pub(crate) depth:  usize,
     /// The number of values. An array or an object is one value, and a key is no value.
-    pub(super) values: usize,
+    pub(crate) values: usize,
 }
 
 /// Why `parse` gave no value.
 #[derive(Debug, thiserror::Error)]
-pub(super) enum JsonError {
+pub(crate) enum JsonError {
     #[error("the JSON text has too many bytes")]
     TooLarge,
     #[error("the JSON text has too many levels")]
@@ -155,8 +155,7 @@ impl<'text> Scan<'text> {
 }
 
 /// Checks the shape of `text` and then reads it with `serde_json`.
-#[cfg_attr(not(test), expect(dead_code, reason = "first user: the mailbox files"))]
-pub(super) fn parse<T: DeserializeOwned>(text: &[u8], limits: ShapeLimits) -> Result<T, JsonError> {
+pub(crate) fn parse<T: DeserializeOwned>(text: &[u8], limits: ShapeLimits) -> Result<T, JsonError> {
     if text.len() > limits.bytes {
         return Err(JsonError::TooLarge);
     }
