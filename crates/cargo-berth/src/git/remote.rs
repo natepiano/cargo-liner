@@ -174,20 +174,21 @@ mod tests {
     use std::time::Duration;
     use std::time::Instant;
 
+    use cargo_berth_test_support::CommandDeadlineExt as _;
+    use cargo_berth_test_support::fixture_git_command;
     use tempfile::TempDir;
     use tempfile::tempdir;
 
     use super::RemoteReadDeadline;
     use super::UpstreamFetchError;
     use super::fetch_upstream;
-    use crate::git::command;
 
     fn git(root: &Path, arguments: &[&str]) {
-        let arguments = arguments
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>();
-        let output = command::git_output_dynamic(root, &arguments).expect("Git should run");
+        let output = fixture_git_command()
+            .current_dir(root)
+            .args(arguments)
+            .bounded_output()
+            .expect("Git should run");
         assert!(output.status.success(), "{arguments:?}: {output:?}");
     }
 
