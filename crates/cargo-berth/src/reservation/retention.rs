@@ -2142,15 +2142,16 @@ impl ReservationFacts {
                 reservation_id,
             ));
         }
-        let mut scopes = reservation.race_scopes.as_slice().to_vec();
         // An explicit widening also names a drift-added file that the reservation already holds.
-        scopes.extend(
-            added_scopes
-                .as_slice()
-                .iter()
-                .filter(|scope| !reservation.race_scopes.as_slice().contains(scope))
-                .cloned(),
-        );
+        // An old drift record can name a file that the claim declared. That file stays declared.
+        let mut scopes = reservation.race_scopes.as_slice().to_vec();
+        let new_scopes = added_scopes
+            .as_slice()
+            .iter()
+            .filter(|scope| !scopes.contains(scope))
+            .cloned()
+            .collect::<Vec<_>>();
+        scopes.extend_from_slice(&new_scopes);
         reservation.race_scopes = ReservationScopeSet::try_from(scopes)
             .map_err(|_| ReservationReplayError::EmptyScopeSet(reservation_id))?;
         if matches!(
@@ -2164,11 +2165,9 @@ impl ReservationFacts {
         reservation.advance_revision()?;
         match cause {
             WidenCause::Drift => reservation.drift_added.extend(
-                added_scopes
-                    .as_slice()
-                    .iter()
-                    .filter(|scope| scope.kind == ScopeKind::File)
-                    .cloned(),
+                new_scopes
+                    .into_iter()
+                    .filter(|scope| scope.kind == ScopeKind::File),
             ),
             WidenCause::Explicit { .. } => reservation.keep_drift_files(added_scopes.as_slice()),
         }
@@ -6003,6 +6002,44 @@ mod tests {
             })
             .collect::<Result<Vec<_>, _>>()?;
         Ok(claims.into_iter().chain(widens).collect())
+    }
+
+    /// An old drift check recorded each changed file, also a file that the claim declared.
+    #[test]
+    fn a_drift_widen_of_a_declared_file_keeps_it_declared() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let claim = file_claim_event(
+            RESERVATION_ID,
+            WORKTREE_ID,
+            &["declared.rs"],
+            &ConflictAuthorization::NoConflict,
+        )?;
+        let widen = journal_event(
+            8,
+            &json!({
+                "op": "widen",
+                "reservation_id": RESERVATION_ID,
+                "added_scopes": [
+                    {"path": "declared.rs", "kind": "file"},
+                    {"path": "added.rs", "kind": "file"},
+                ],
+                "cause": {"kind": "drift"},
+                "authorization": ConflictAuthorization::NoConflict,
+                "edit_blocking_status": "blocking"
+            }),
+        )?;
+
+        let widened = RetainedReservationSet::replay(&[claim, widen])?;
+        let widened = widened.reservation(RESERVATION_ID.parse()?)?;
+
+        let added = test_scope_set(&[("added.rs", ScopeKind::File)])?;
+        assert_eq!(widened.drift_added, added.as_slice());
+        let held = test_scope_set(&[
+            ("declared.rs", ScopeKind::File),
+            ("added.rs", ScopeKind::File),
+        ])?;
+        assert_eq!(widened.scopes(), &held);
+        Ok(())
     }
 
     /// An answer names one reservation of a worktree. Its file stays in each reservation of both
