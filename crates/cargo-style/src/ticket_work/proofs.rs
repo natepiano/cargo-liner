@@ -145,11 +145,15 @@ impl RenameRequest {
             )?;
             let path = &finding.anchor.path;
             let applied = if let Some(destination) = self.moves.get(path)
-                && matches!(
-                    RenameIntent::read(path, &finding.edit),
-                    RenameIntent::Qualified(_)
-                ) {
-                rename_applied::applied_at(&finding.edit, destination, &self.snapshot, &mut source)?
+                && let RenameIntent::Qualified(rename) = RenameIntent::read(path, &finding.edit)
+            {
+                rename_applied::applied_in_renamed_file(
+                    &rename,
+                    path,
+                    destination,
+                    &self.snapshot,
+                    &mut source,
+                )?
             } else {
                 reading.outcome
             };
