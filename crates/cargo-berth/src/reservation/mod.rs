@@ -60,6 +60,7 @@ pub(crate) use lifecycle::RewrittenIntegrationTrunkCommit;
 pub(crate) use lifecycle::WorktreeRecoveryReason;
 pub(crate) use merge_extent::EffectiveMergeExtent;
 pub(crate) use merge_extent::HolderMergeExtentCoverage;
+pub(crate) use merge_extent::LeftClaimBranch;
 pub(crate) use merge_extent::MergeExtent;
 pub(crate) use merge_extent::MergeExtentKey;
 pub(crate) use partition::AuthorizedEditingIdentity;

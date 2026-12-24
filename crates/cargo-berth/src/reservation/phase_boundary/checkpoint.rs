@@ -1258,8 +1258,8 @@ pub(super) fn other_checkout_claims<'reservations>(
 pub(crate) fn recorded_claim_tip(reservation: &Reservation) -> &GitObjectId {
     reservation
         .merge_extent()
-        .last_observed_key()
-        .map_or_else(|| observed_claim_head(reservation), |key| &key.head)
+        .work_tip()
+        .unwrap_or_else(|| observed_claim_head(reservation))
 }
 
 /// Return the commit the checkout had when the claim was recorded.

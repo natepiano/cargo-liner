@@ -126,6 +126,7 @@ use crate::reservation::IntegrationProof;
 use crate::reservation::IntegrationProofSubjectRevision;
 use crate::reservation::IntegrationTrunkSnapshot;
 use crate::reservation::IntegrationWitness;
+use crate::reservation::LeftClaimBranch;
 use crate::reservation::MergeExtent;
 use crate::reservation::MergeExtentKey;
 use crate::reservation::OrphanRetirementReason;
@@ -1966,19 +1967,47 @@ fn holder_commit_protection_is_disjoint(
     else {
         return false;
     };
-    repository
-        .unmerged_branch_paths(reservation.worktree_root().as_ref(), trunk, &head)
-        .is_ok_and(|(paths, _)| {
-            paths.into_iter().all(|path| {
-                !edit_scope.overlaps(
-                    &ReservationScope {
-                        path,
-                        kind: ScopeKind::File,
-                    },
-                    path_case,
-                )
+    let is_disjoint = |tip: &GitObjectId| {
+        repository
+            .unmerged_branch_paths(reservation.worktree_root().as_ref(), trunk, tip)
+            .is_ok_and(|(paths, _)| {
+                paths.into_iter().all(|path| {
+                    !edit_scope.overlaps(
+                        &ReservationScope {
+                            path,
+                            kind: ScopeKind::File,
+                        },
+                        path_case,
+                    )
+                })
             })
+    };
+    if !is_disjoint(&head) {
+        return false;
+    }
+    // Only the reservation's own paths on its claim branch have protection after the holder leaves
+    // the branch. A holder that is still on the branch needs no more reads.
+    let ClaimHeadSnapshot::Branch { full_ref, .. } = reservation.head_snapshot() else {
+        return true;
+    };
+    if registry
+        .context_for_branch(full_ref)
+        .is_some_and(|context| {
+            context.repository_root() == AsRef::<Path>::as_ref(reservation.worktree_root())
         })
+        || !reservation
+            .scopes()
+            .as_slice()
+            .iter()
+            .any(|scope| scope.overlaps(edit_scope, path_case))
+    {
+        return true;
+    }
+    match reservation.claim_branch_tip(repository.repository_root()) {
+        Ok(Some(tip)) => tip == head || is_disjoint(&tip),
+        Ok(None) => true,
+        Err(_) => false,
+    }
 }
 
 /// Retain immutable object evidence throughout check's decision and acquisition passes.
@@ -3144,47 +3173,28 @@ fn prepare_reconciliation_transaction(
 struct HolderMergeProtection {
     extent:    MergeExtent,
     /// The work that each reservation still has on a claim branch that the holder left.
-    left_work: HashMap<ReservationId, LeftBranchWork>,
+    left_work: HashMap<ReservationId, LeftClaimBranch>,
 }
 
-/// The unmerged paths of one reservation on its claim branch while the holder is at another commit.
-#[derive(Clone)]
-struct LeftBranchWork {
-    tip:    GitObjectId,
-    scopes: Vec<ReservationScope>,
-}
-
-impl LeftBranchWork {
-    /// Add this work to the share that the reservation has at the current commit of the holder.
-    fn add_to(&self, share: MergeExtent) -> MergeExtent {
-        let (key, current) = match share {
-            MergeExtent::Empty { key } => (key, Vec::new()),
-            MergeExtent::Protected { key, scopes } => (key, scopes.as_slice().to_vec()),
-            extent @ (MergeExtent::NotDerived { .. } | MergeExtent::Unavailable { .. }) => {
-                return extent;
-            },
-        };
-        let only_uncommitted = current.iter().all(|scope| {
-            key.working_tree.tracked_paths.contains(&scope.path)
-                || key.working_tree.untracked_paths.contains(&scope.path)
-        });
-        let mut scopes = current;
-        scopes.extend_from_slice(&self.scopes);
-        scopes.sort_by_key(|scope| scope.path.to_string());
-        scopes.dedup();
-        // A key names one commit, and readers subtract the work of that commit. With commits at two
-        // tips no key is correct, so the paths stay protected without one.
-        if !only_uncommitted && let Ok(protection) = ReservationScopeSet::try_from(scopes.clone()) {
-            return MergeExtent::NotDerived { protection };
-        }
-        MergeExtent::derived(
-            MergeExtentKey {
-                head: self.tip.clone(),
-                ..key
-            },
-            scopes,
-        )
-    }
+/// Add the work on a claim branch to the share that its reservation has at the holder's commit.
+fn with_left_branch(share: MergeExtent, left_branch: &LeftClaimBranch) -> MergeExtent {
+    let (key, mut scopes) = match share {
+        MergeExtent::Empty { key } => (key, Vec::new()),
+        MergeExtent::Protected { key, scopes } => (key, scopes.as_slice().to_vec()),
+        extent @ (MergeExtent::NotDerived { .. } | MergeExtent::Unavailable { .. }) => {
+            return extent;
+        },
+    };
+    scopes.extend_from_slice(left_branch.scopes.as_slice());
+    scopes.sort_by_key(|scope| scope.path.to_string());
+    scopes.dedup();
+    MergeExtent::derived(
+        MergeExtentKey {
+            left_branch: Some(left_branch.clone()),
+            ..key
+        },
+        scopes,
+    )
 }
 
 /// One result per distinct holder and recorded target in a reconciliation pass.
@@ -3348,7 +3358,7 @@ fn derive_merge_extents_with_observer(
                     &observation.extent,
                 );
                 match observation.left_work.get(&reservation.id()) {
-                    Some(left_work) => left_work.add_to(share),
+                    Some(left_branch) => with_left_branch(share, left_branch),
                     None => share,
                 }
             },
@@ -3703,8 +3713,16 @@ fn observe_merge_extent(
         reservation_group: holder_extent_coverage(reservation, &cached),
         reservations: cached,
     };
-    if let Some(extent) =
-        inputs.recorded_extent(repository, reservations, snapshot, holder_status_read)
+    // A recorded extent with left work also depends on the tip of the claim branch.
+    let has_left_work = inputs.reservations.iter().any(|holder| {
+        holder
+            .merge_extent()
+            .last_observed_key()
+            .is_some_and(|key| key.left_branch.is_some())
+    });
+    if !has_left_work
+        && let Some(extent) =
+            inputs.recorded_extent(repository, reservations, snapshot, holder_status_read)
     {
         return Ok(extent);
     }
@@ -3714,6 +3732,7 @@ fn observe_merge_extent(
         head:              head.clone(),
         working_tree:      drift::observe_merge_working_tree(repository, root.as_ref(), trunk)?,
         reservation_group: inputs.reservation_group.clone(),
+        left_branch:       None,
     };
     if inputs
         .reservations
@@ -3754,7 +3773,7 @@ fn observe_left_work(
     holders: &[&Reservation],
     extent: &MergeExtent,
     git_cost: &mut MergeExtentGitCost,
-) -> Result<HashMap<ReservationId, LeftBranchWork>, String> {
+) -> Result<HashMap<ReservationId, LeftClaimBranch>, String> {
     let Some(key) = extent.last_observed_key() else {
         return Ok(HashMap::new());
     };
@@ -3789,8 +3808,8 @@ fn observe_left_work(
             .map_err(|error| error.to_string())?;
         git_cost.path_queries += path_queries;
         scopes.retain(|scope| missing.contains(&scope.path));
-        if !scopes.is_empty() {
-            left_work.insert(holder.id(), LeftBranchWork { tip, scopes });
+        if let Ok(scopes) = ReservationScopeSet::try_from(scopes) {
+            left_work.insert(holder.id(), LeftClaimBranch { tip, scopes });
         }
     }
     Ok(left_work)
@@ -4121,6 +4140,7 @@ fn later_holder_settlement_extent(
         return None;
     };
     if &key.trunk != trunk_oid
+        || key.left_branch.is_some()
         || !key.working_tree.tracked_paths.is_empty()
         || !key.working_tree.untracked_paths.is_empty()
     {
@@ -6218,6 +6238,7 @@ fn merged_run_head<'head>(
         MergeExtent::Empty { key } => key,
         MergeExtent::Protected { key, .. }
             if checkpoint_requested
+                && key.left_branch.is_none()
                 && key.working_tree.tracked_paths.is_empty()
                 && key.working_tree.untracked_paths.is_empty() =>
         {
@@ -8856,6 +8877,7 @@ mod tests {
     fn settlement_selection() -> Result<(), Box<dyn std::error::Error>> {
         let empty_extent = MergeExtent::Empty {
             key: MergeExtentKey {
+                left_branch:       None,
                 reservation_group: HolderMergeExtentCoverage::FullHolder,
                 trunk:             TRUNK.parse()?,
                 head:              TIP.parse()?,
@@ -8980,6 +9002,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let empty_extent = MergeExtent::Empty {
             key: MergeExtentKey {
+                left_branch:       None,
                 reservation_group: HolderMergeExtentCoverage::FullHolder,
                 trunk:             TRUNK.parse()?,
                 head:              TIP.parse()?,

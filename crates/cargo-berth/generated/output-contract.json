@@ -4705,6 +4705,24 @@
           ],
           "type": "object"
         },
+        "LeftClaimBranch": {
+          "description": "The unmerged paths of one reservation on its claim branch while the holder is at another commit.",
+          "properties": {
+            "scopes": {
+              "$ref": "#/$defs/ReservationScopeSet",
+              "description": "The paths of the reservation that the branch changes and the holder's commit does not have."
+            },
+            "tip": {
+              "description": "The tip of the claim branch.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "tip",
+            "scopes"
+          ],
+          "type": "object"
+        },
         "MergeExtent": {
           "description": "The branch's independently observed merge protection, including inability to answer.",
           "oneOf": [
@@ -4798,6 +4816,17 @@
             "head": {
               "description": "The branch tip whose net change will reach the reservation's target.",
               "type": "string"
+            },
+            "left_branch": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/LeftClaimBranch"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The work of this reservation on a claim branch that the holder left. A holder that returns\nto the branch has a key without this work, so no pass can use the older answer again."
             },
             "reservation_group": {
               "$ref": "#/$defs/HolderMergeExtentCoverage",
@@ -13550,6 +13579,24 @@
           ],
           "type": "object"
         },
+        "LeftClaimBranch": {
+          "description": "The unmerged paths of one reservation on its claim branch while the holder is at another commit.",
+          "properties": {
+            "scopes": {
+              "$ref": "#/$defs/ReservationScopeSet",
+              "description": "The paths of the reservation that the branch changes and the holder's commit does not have."
+            },
+            "tip": {
+              "description": "The tip of the claim branch.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "tip",
+            "scopes"
+          ],
+          "type": "object"
+        },
         "MergeExtent": {
           "description": "The branch's independently observed merge protection, including inability to answer.",
           "oneOf": [
@@ -13643,6 +13690,17 @@
             "head": {
               "description": "The branch tip whose net change will reach the reservation's target.",
               "type": "string"
+            },
+            "left_branch": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/LeftClaimBranch"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The work of this reservation on a claim branch that the holder left. A holder that returns\nto the branch has a key without this work, so no pass can use the older answer again."
             },
             "reservation_group": {
               "$ref": "#/$defs/HolderMergeExtentCoverage",
@@ -19485,6 +19543,24 @@
             }
           ]
         },
+        "LeftClaimBranch": {
+          "description": "The unmerged paths of one reservation on its claim branch while the holder is at another commit.",
+          "properties": {
+            "scopes": {
+              "$ref": "#/$defs/ReservationScopeSet",
+              "description": "The paths of the reservation that the branch changes and the holder's commit does not have."
+            },
+            "tip": {
+              "description": "The tip of the claim branch.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "tip",
+            "scopes"
+          ],
+          "type": "object"
+        },
         "MergeExtent": {
           "description": "The branch's independently observed merge protection, including inability to answer.",
           "oneOf": [
@@ -19578,6 +19654,17 @@
             "head": {
               "description": "The branch tip whose net change will reach the reservation's target.",
               "type": "string"
+            },
+            "left_branch": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/LeftClaimBranch"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The work of this reservation on a claim branch that the holder left. A holder that returns\nto the branch has a key without this work, so no pass can use the older answer again."
             },
             "reservation_group": {
               "$ref": "#/$defs/HolderMergeExtentCoverage",

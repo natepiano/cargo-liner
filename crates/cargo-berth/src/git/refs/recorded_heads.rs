@@ -217,9 +217,9 @@ pub(crate) fn protect_batch_heads(root: &Path, events: &[JournalEvent]) -> Resul
                 extent,
                 reservations,
             } => {
-                if let Some(key) = extent.last_observed_key() {
+                if let Some(tip) = extent.work_tip() {
                     for observed in reservations.as_slice() {
-                        protect_head(root, observed.reservation_id, &key.head)?;
+                        protect_head(root, observed.reservation_id, tip)?;
                     }
                 }
             },

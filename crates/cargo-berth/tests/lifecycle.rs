@@ -5026,11 +5026,12 @@ mod merge_extent {
             ["switch", "--quiet", "--create", "next", "origin/main"],
         );
         commit(&fixture.holder, "src/next.rs", "next work\n");
-        assert_reservation_open(&berth(
-            &fixture.holder,
-            &["release", &id, "--json"],
-            FIRST_RUN,
-        ));
+        let release = berth(&fixture.holder, &["release", &id, "--json"], FIRST_RUN);
+        assert_reservation_open(&release);
+        assert_eq!(
+            json(&release)["payload"]["data"]["pending_paths"],
+            serde_json::json!(["src/merged.rs", "src/next.rs"])
+        );
 
         GIT.run(&fixture.holder, ["push", "--quiet", "origin", "next:main"]);
         GIT.run(trunk, ["pull", "--quiet", "--ff-only", "origin", "main"]);
@@ -5055,6 +5056,143 @@ mod merge_extent {
             "released",
             "{landed}"
         );
+    }
+
+    /// The extent of a claim branch that the holder left has only the paths of the claim. It must
+    /// not answer for the complete branch after the holder returns.
+    #[test]
+    fn a_holder_that_returns_to_its_claim_branch_protects_all_its_work() {
+        let fixture = Repository::new();
+        let _origin = push_to_new_origin(fixture.trunk());
+        commit(&fixture.holder, "before.rs", "work before the claim\n");
+        let id = claim(&fixture.holder, "file:claimed.rs", FIRST_RUN);
+        commit(&fixture.holder, "claimed.rs", "claimed work\n");
+        board(fixture.trunk());
+        GIT.run(
+            &fixture.holder,
+            ["switch", "--quiet", "--create", "next", "origin/main"],
+        );
+        board(fixture.trunk());
+        GIT.run(&fixture.holder, ["switch", "--quiet", "holder"]);
+
+        for path in ["file:before.rs", "file:claimed.rs"] {
+            assert_refused(&fixture.outsider, path, SECOND_RUN, &id);
+        }
+    }
+
+    /// No pass saw the claimed work. Only the claim branch shows it after the holder leaves.
+    #[test]
+    fn the_first_edit_hook_reads_a_claim_branch_that_the_holder_left() {
+        let fixture = Repository::new();
+        let _origin = push_to_new_origin(fixture.trunk());
+        let id = claim(&fixture.holder, "file:pulled.rs", FIRST_RUN);
+        board(fixture.trunk());
+        GIT.run(&fixture.outsider, ["switch", "--quiet", "--create", "work"]);
+        commit(&fixture.outsider, "pulled.rs", "pulled work\n");
+        GIT.run(&fixture.outsider, ["switch", "--quiet", "outsider"]);
+        GIT.run(&fixture.holder, ["merge", "--quiet", "--ff-only", "work"]);
+        GIT.run(
+            &fixture.holder,
+            ["switch", "--quiet", "--create", "next", "origin/main"],
+        );
+
+        let edit = hook(
+            &fixture.outsider,
+            "pre-tool-use",
+            &serde_json::json!({
+                "cwd": fixture.outsider,
+                "session_id": "second-session",
+                "tool_name": "Edit",
+                "tool_input": { "file_path": fixture.outsider.join("pulled.rs") },
+            }),
+        );
+        assert_eq!(edit.status.code(), Some(2), "{edit:?}");
+        assert!(
+            String::from_utf8_lossy(&edit.stderr).contains(&id),
+            "{edit:?}"
+        );
+    }
+
+    /// A stacked checkout already contains the claim branch, but not the new branch of the holder.
+    #[test]
+    fn a_checkout_stacked_on_a_left_claim_branch_waits_only_for_the_other_branch() {
+        let fixture = Repository::new();
+        let trunk = fixture.trunk();
+        let _origin = push_to_new_origin(trunk);
+        let id = claim(&fixture.holder, "tree:src", FIRST_RUN);
+        commit(&fixture.holder, "src/left.rs", "left work\n");
+        let stacked = fixture.worktrees.path().join("stacked");
+        GIT.run(
+            trunk,
+            [
+                "worktree",
+                "add",
+                "--quiet",
+                "-b",
+                "stacked",
+                stacked.to_str().expect("worktree path should be UTF-8"),
+                "holder",
+            ],
+        );
+        GIT.run(
+            &fixture.holder,
+            ["switch", "--quiet", "--create", "next", "origin/main"],
+        );
+        commit(&fixture.holder, "src/next.rs", "next work\n");
+        board(trunk);
+
+        assert_allowed(&stacked, "file:src/left.rs", SECOND_RUN);
+        assert_refused(&stacked, "file:src/next.rs", SECOND_RUN, &id);
+        for path in ["file:src/left.rs", "file:src/next.rs"] {
+            assert_refused(&fixture.outsider, path, THIRD_RUN, &id);
+        }
+    }
+
+    #[test]
+    fn a_detached_holder_keeps_the_work_on_its_claim_branch() {
+        let (fixture, _origin, id) = unpushed_merge();
+        GIT.run(
+            &fixture.holder,
+            ["checkout", "--quiet", "--detach", "origin/main"],
+        );
+
+        let waiting = board(fixture.trunk());
+        assert_eq!(
+            snapshot(&waiting, &id)["lifecycle"]["stage"],
+            "active",
+            "{waiting}"
+        );
+        assert_refused(&fixture.outsider, "file:merged.rs", SECOND_RUN, &id);
+    }
+
+    /// The operations page names these limits. No cheap read finds the work of such a holder.
+    #[test]
+    fn work_that_the_claim_branch_does_not_name_is_not_found() {
+        for limit in ["moved", "deleted", "renamed", "second branch", "detached"] {
+            let fixture = Repository::new();
+            let holder = &fixture.holder;
+            let _origin = push_to_new_origin(fixture.trunk());
+            if limit == "detached" {
+                GIT.run(holder, ["checkout", "--quiet", "--detach"]);
+            }
+            claim(holder, "file:lost.rs", FIRST_RUN);
+            if limit == "second branch" {
+                GIT.run(holder, ["switch", "--quiet", "--create", "second"]);
+            }
+            commit(holder, "lost.rs", "lost work\n");
+            GIT.run(
+                holder,
+                ["switch", "--quiet", "--create", "next", "origin/main"],
+            );
+            match limit {
+                "moved" => GIT.run(holder, ["branch", "--force", "holder", "origin/main"]),
+                "deleted" => GIT.run(holder, ["branch", "-D", "holder"]),
+                "renamed" => GIT.run(holder, ["branch", "-m", "holder", "other"]),
+                _ => {},
+            }
+
+            assert_allowed(&fixture.outsider, "file:lost.rs", SECOND_RUN);
+        }
     }
 
     /// Git finds a conflict between the claim branch and a later change of the squashed lines.

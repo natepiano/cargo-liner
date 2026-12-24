@@ -29,7 +29,7 @@ Each incident records coverage evidence per entered path. Known entering commits
 - `reservation_merge_extent(reservation, reservations, snapshot, extent) -> MergeExtent` splits a `MergeExtent::Protected` observation into shares. A reservation keeps a path when its own scopes contain it (`scope.contains(path, PathCase::Sensitive)`), or when no member of the holder group contains it. The result goes through `MergeExtent::derived`, so an empty share becomes `MergeExtent::Empty` under the same key. Observations that are not `Protected` pass through unchanged. A failed observation becomes each reservation's own `merge_extent().unavailable(failure)`.
 - Journaling skips a reservation whose new share equals its stored extent. Reservations whose share changed get one `JournalOperation::HolderMergeExtentObserved` per distinct (holder, extent) pair; siblings share a record only when their shares are equal.
 
-**Cache coverage key** (`crates/cargo-berth/src/reservation/merge_extent.rs`). `MergeExtentKey { trunk, head, working_tree, reservation_group }` carries `reservation_group: HolderMergeExtentCoverage`, which has two variants:
+**Cache coverage key** (`crates/cargo-berth/src/reservation/merge_extent.rs`). `MergeExtentKey { trunk, head, working_tree, reservation_group, left_branch }` carries `left_branch: Option<LeftClaimBranch>` for the paths of a reservation on a claim branch that the holder left. An extent with `left_branch` never answers from the cache, because the branch can move. The key also carries `reservation_group: HolderMergeExtentCoverage`, which has two variants:
 
 - `FullHolder` is the default. It covers a lone reservation or a legacy record, and `skip_serializing_if` leaves it out of the JSON.
 - `ReservationShares { reservation_ids }` holds the group's ids, sorted.
@@ -99,7 +99,7 @@ Callers:
 
 ### Pending paths in release answers (`crates/cargo-berth/src/output.rs`)
 
-`ReleasePendingPaths` carries observed paths or an unavailable result with the holder worktree path and a cause. A `Protected` extent supplies its paths. An `Empty` extent supplies an empty list. A `NotDerived` extent reports that the ledger has no observation. An `Unavailable` extent reports the observation failure. Both checkpoint and resnapshot use this result to build the release message.
+`ReleasePendingPaths` carries observed paths or an unavailable result with the holder worktree path and a cause. A `Protected` extent supplies its paths. An `Empty` extent supplies an empty list. A `NotDerived` extent reports that the ledger has no observation. A holder with unmerged commits on its claim branch and on a new branch has a `Protected` extent, which supplies the paths of both. An `Unavailable` extent reports the observation failure. Both checkpoint and resnapshot use this result to build the release message.
 
 | `ReleasePayload` variant | `payload.data.status` | envelope `status` | `pending_paths` | message |
 |---|---|---|---|---|

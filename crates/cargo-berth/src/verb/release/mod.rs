@@ -1045,7 +1045,6 @@ fn checkpoint_operation(
         .left_branch_tip(
             release_repository_context.merge_extent,
             repository.repository_root(),
-            repository.head_object_id().map_err(ReleaseRejection::Git)?,
         )
         .map_err(ReleaseRejection::Git)?
         .unwrap_or_else(|| checkpoint_commits.protected_tip.clone());

@@ -433,21 +433,30 @@ branch other than the claim branch is not found.
 A live holder can change to a different branch before its claim branch is on the
 target. The unmerged paths of the reservation on the claim branch then stay in
 its merge extent. `check`, `claim` and the edit hook refuse them to other
-worktrees, and the reservation stays open until the target has them. `release`
-makes the checkpoint at the tip of the claim branch. The `merge_extent` of the
-board row names that tip and the paths. Unmerged paths outside the reservation
-do not count, because another holder can use the branch. Work that the current
-commit of the holder also has does not count, for example after a cherry-pick.
+worktrees, and the reservation stays open until the target has them. The
+`merge_extent` of the board row names that tip and its paths in `left_branch`.
+`release` makes the checkpoint at the tip of the claim branch. If the holder
+also has unmerged commits on its new branch, the checkpoint is at the current
+commit, and the work of both branches stays protected until the target has it.
+Unmerged paths outside the reservation do not count, because another holder can
+use the branch. Work that the current commit of the holder also has does not
+count, for example after a cherry-pick.
 
 If the target got that work as different commits, and later changed the same
 lines, Git finds a conflict and the paths stay. Delete the claim branch to end
-the wait.
+the wait. This is the decision of the holder: an active reservation then ends,
+and its record says `integrated`, although no command proved the merge.
 
-Work that no branch names is not found, and the reservation then ends as merged:
+Only the claim branch is read. In these cases, the work that the holder left is
+not found, and the reservation then ends as merged:
 
 - The claim branch was moved to a different commit, for example with
   `git reset --hard`, `git switch -C`, or a delete and a new branch.
 - The claim branch was deleted while its holder was live.
+- The claim branch was renamed, for example with `git branch -m`, and the holder
+  then changed to a different commit.
+- The commits were made on a second branch and not on the claim branch, and the
+  holder then changed to a third commit.
 - The claim was made on a detached HEAD, and the holder then changed to a
   different commit.
 

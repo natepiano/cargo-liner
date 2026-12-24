@@ -339,8 +339,7 @@ offset. Reservation rows occur at
 - `ahead_behind_main.status`: `counts` with `ahead` and `behind`; `unrelated`;
   or `unavailable`.
 - `merge_extent.status`: an active or outstanding row carries its live merge
-  extent: `not_derived` with `protection` (no observation yet, or unmerged
-  commits at both the holder HEAD and the claim branch that the holder left);
+  extent: `not_derived` with `protection` (no observation yet);
   `empty` with `key`; `protected` with
   `key` and `scopes`; or `unavailable` with `retained_evidence` (the
   `not_derived`, `empty`, or `protected` form) and `failure`. A released row
@@ -354,7 +353,10 @@ offset. Reservation rows occur at
   unreleased reservations, `reservation_group`:
   `{ "kind": "reservation_shares", "reservation_ids": [<uuid-v7>, ...] }`,
   ids sorted. A lone reservation's key omits `reservation_group`
-  (`full_holder`) and its extent covers the whole checkout.
+  (`full_holder`) and its extent covers the whole checkout. If the holder left
+  the claim branch of the reservation with unmerged work, the `key` also carries
+  `left_branch` with `tip` and `scopes`: the tip of that branch and the paths of
+  the reservation on it. `head` is still the commit of the holder.
 
 The remaining row enums are scalar strings:
 `edit_blocking_status = blocking | clear`, `visibility = active_constraint |

@@ -392,7 +392,7 @@ pub(crate) fn unconfirmed_merge(
         },
         _ => match &snapshot.reservation(id).ok()?.worktree_head {
             WorktreeHead::Resolved(head) => reservation
-                .left_branch_tip(reservation.merge_extent(), objects.root(), head)
+                .left_branch_tip(reservation.merge_extent(), objects.root())
                 .ok()?
                 .unwrap_or_else(|| head.clone()),
             WorktreeHead::Unavailable => return None,

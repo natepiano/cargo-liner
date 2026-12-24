@@ -235,24 +235,24 @@ impl Reservation {
         }
     }
 
-    /// The tip of a claim branch that the holder left with unmerged work.
-    ///
-    /// The merge extent then names that tip and not the current commit of the holder.
+    /// The tip of a claim branch that the holder left with all its unmerged committed work.
     pub(crate) fn left_branch_tip(
         &self,
         extent: &MergeExtent,
         repository_root: &Path,
-        head: &GitObjectId,
     ) -> Result<Option<GitObjectId>, GitError> {
         let MergeExtent::Protected { key, .. } = extent else {
             return Ok(None);
         };
-        if key.head == *head {
+        let Some(left_branch) = &key.left_branch else {
+            return Ok(None);
+        };
+        if extent.work_tip() != Some(&left_branch.tip) {
             return Ok(None);
         }
         Ok(self
             .claim_branch_tip(repository_root)?
-            .filter(|tip| *tip == key.head))
+            .filter(|tip| *tip == left_branch.tip))
     }
 
     /// Give recovery steps when the absent holder lacks a clean recorded HEAD.
@@ -276,13 +276,14 @@ impl Reservation {
     }
 
     /// Read the last successful observation instead of the immutable claim head.
-    pub(crate) const fn recorded_work_head(&self) -> RecordedWorkHead<'_> {
-        let Some(key) = self.merge_extent().last_observed_key() else {
+    pub(crate) fn recorded_work_head(&self) -> RecordedWorkHead<'_> {
+        let extent = self.merge_extent();
+        let (Some(key), Some(tip)) = (extent.last_observed_key(), extent.work_tip()) else {
             return RecordedWorkHead::Unverified;
         };
         if key.working_tree.tracked_paths.is_empty() && key.working_tree.untracked_paths.is_empty()
         {
-            RecordedWorkHead::Clean(&key.head)
+            RecordedWorkHead::Clean(tip)
         } else {
             RecordedWorkHead::Unverified
         }
