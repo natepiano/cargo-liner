@@ -2009,6 +2009,7 @@ mod tests {
                     phase_start_head: None,
                     protected_tip:    ProtectedReservationTip::from(unknown_tip),
                     trunk_oid:        checkpoint_trunk,
+                    accepted_files:   Vec::new(),
                 },
             },
         )?;

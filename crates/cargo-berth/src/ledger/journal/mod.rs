@@ -609,6 +609,10 @@ pub(crate) enum JournalOperation {
         protected_tip:  ProtectedReservationTip,
         /// The trunk commit observed at the checkpoint.
         trunk_snapshot: GitObjectId,
+        /// The files of the released commits that the reservation did not hold. Each of them must
+        /// be on the target before the reservation ends as integrated.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        accepted_files: Vec<ReservationScopePath>,
     },
     /// Replace the comparison points after a rebase or trunk rewrite.
     Resnapshot {
@@ -1622,6 +1626,14 @@ pub(crate) struct ReservationScope {
 }
 
 impl ReservationScope {
+    /// The scope of one file.
+    pub(crate) const fn file(path: ReservationScopePath) -> Self {
+        Self {
+            path,
+            kind: ScopeKind::File,
+        }
+    }
+
     /// Return whether this scope covers a case-sensitive raw repository path.
     pub(crate) fn covers_path(&self, repository_path: &[u8]) -> bool {
         self.covers_path_by(repository_path, |scope_component, repository_component| {
@@ -1663,10 +1675,10 @@ impl ReservationScopeSet {
         (&self.0[0], &self.0[1..])
     }
 
-    /// Union two nonempty footprints without weakening their construction guarantee.
-    pub(crate) fn with_added(&self, added: &Self) -> Self {
+    /// Add scopes to a nonempty footprint without weakening its construction guarantee.
+    pub(crate) fn with_added(&self, added: &[ReservationScope]) -> Self {
         let mut scopes = self.0.clone();
-        for scope in &added.0 {
+        for scope in added {
             if !scopes.contains(scope) {
                 scopes.push(scope.clone());
             }
@@ -2238,6 +2250,10 @@ pub(crate) enum ReservationSnapshot {
         /// A replacement phase baseline; legacy records preserve the existing baseline.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         phase_start_head: Option<ProtectedPhaseStartHead>,
+        /// More files of the released commits that the reservation did not hold. They join the
+        /// `accepted_files` of the checkpoint.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        accepted_files:   Vec<ReservationScopePath>,
     },
 }
 

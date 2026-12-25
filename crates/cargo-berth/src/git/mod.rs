@@ -7,6 +7,7 @@
 //! pending worktree operations.
 //! This root declares them and re-exports the names the rest of the crate uses.
 
+mod accepted_files;
 mod ancestor_set;
 mod checkpoint_evidence;
 mod child;
@@ -41,6 +42,10 @@ mod worktree_operation;
 #[cfg(test)]
 mod fixture;
 
+pub(crate) use accepted_files::UnlandedAcceptedFiles;
+pub(crate) use accepted_files::differing_files;
+pub(crate) use accepted_files::has_same_content;
+pub(crate) use accepted_files::rewritten_accepted_files;
 pub(crate) use checkpoint_evidence::CheckpointEvidenceStep;
 pub(crate) use command::GitReply;
 #[cfg(test)]
@@ -76,6 +81,7 @@ pub(crate) use paths::CheckpointOwnershipCheck;
 pub(crate) use paths::CheckpointPathOwnership;
 pub(crate) use paths::CheckpointRangeIntersection;
 pub(crate) use paths::CheckpointRefusal;
+pub(crate) use paths::CommitPaths;
 pub(crate) use paths::ForeignCheckpointWork;
 pub(crate) use paths::INCURSION_ATTRIBUTION_RECORD_MARKER;
 pub(crate) use paths::MarkedLogError;

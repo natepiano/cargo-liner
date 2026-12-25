@@ -1,14 +1,17 @@
 //! Scope ownership for claims of one unit.
 
+use std::collections::BTreeSet;
 use std::collections::HashMap;
-use std::path::Path;
 
 use super::checkpoint;
 use super::checkpoint::EndedClaim;
+use super::own_line;
 use super::own_line::OwnLine;
 use crate::git;
+use crate::git::CheckpointEvidenceStep;
 use crate::git::CheckpointPathOwnership;
 use crate::git::CheckpointRefusal;
+use crate::git::RepositorySnapshot;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationId;
 use crate::ids::ReservationScopePath;
@@ -24,8 +27,12 @@ use crate::session::HarnessSessionId;
 
 /// Whether the sessions of one claim name a unit.
 enum ClaimNaming {
-    /// Each `session::unit_part` of the claim is a plain session ID.
+    /// Each `session::unit_part` of the claim is a plain session ID, and `claim_event` records the
+    /// session that made the claim.
     PlainSession,
+    /// Only the session that selects the claim gives a `session::unit_part`, and it is a plain
+    /// session ID. `claim_event` does not record who made the claim.
+    UnrecordedClaimant,
     /// At least one `session::unit_part` of the claim names a unit.
     NamedUnit,
 }
@@ -49,11 +56,14 @@ impl<'event> ClaimNames<'event> {
     }
 
     fn units(&self) -> impl Iterator<Item = &'event str> {
-        let claimed_unit = self
-            .claim_event
+        std::iter::once(self.selected_unit).chain(self.claimed_unit())
+    }
+
+    /// The `session::unit_part` of the session that made the claim, when `claim_event` records it.
+    fn claimed_unit(&self) -> Option<&'event str> {
+        self.claim_event
             .and_then(JournalEvent::harness_session)
-            .map(|session| session::unit_part(session.as_str()));
-        std::iter::once(self.selected_unit).chain(claimed_unit)
+            .map(|session| session::unit_part(session.as_str()))
     }
 
     fn share_unit(&self, other: &Self) -> bool {
@@ -64,23 +74,27 @@ impl<'event> ClaimNames<'event> {
     /// Whether two claims with the same `run` in `Reservation::actor` are of one unit, although no
     /// `session::unit_part` is the same.
     ///
-    /// Two `ClaimNaming::PlainSession` claims are of one unit. A `ClaimNaming::PlainSession` claim
-    /// and a `ClaimNaming::NamedUnit` claim are of one unit only when `made` proves it. Two
+    /// Two `ClaimNaming::PlainSession` claims are of one unit. A `ClaimNaming::UnrecordedClaimant`
+    /// claim can be of another unit, so it does not join them. A `ClaimNaming::NamedUnit` claim and
+    /// a claim of another `ClaimNaming` are of one unit only when `made` proves it. Two
     /// `ClaimNaming::NamedUnit` claims are of different units.
     fn share_plain_session(&self, other: &Self) -> bool {
         match (self.naming(), other.naming()) {
             (ClaimNaming::PlainSession, ClaimNaming::PlainSession) => true,
-            (ClaimNaming::PlainSession, ClaimNaming::NamedUnit) => self.made(other),
-            (ClaimNaming::NamedUnit, ClaimNaming::PlainSession) => other.made(self),
             (ClaimNaming::NamedUnit, ClaimNaming::NamedUnit) => false,
+            (_, ClaimNaming::NamedUnit) => self.made(other),
+            (ClaimNaming::NamedUnit, _) => other.made(self),
+            (ClaimNaming::UnrecordedClaimant, _) | (_, ClaimNaming::UnrecordedClaimant) => false,
         }
     }
 
     fn naming(&self) -> ClaimNaming {
-        if self.units().all(session::is_plain_session_id) {
+        if !self.units().all(session::is_plain_session_id) {
+            ClaimNaming::NamedUnit
+        } else if self.claimed_unit().is_some() {
             ClaimNaming::PlainSession
         } else {
-            ClaimNaming::NamedUnit
+            ClaimNaming::UnrecordedClaimant
         }
     }
 
@@ -103,9 +117,45 @@ pub(super) struct PhaseCheckpointRange<'commit> {
     pub(super) shared_start: &'commit [&'commit Reservation],
 }
 
+/// The work of the first-parent commits of a range.
+pub(super) struct PhaseWork {
+    /// The first commit, when it does not continue from the start of the range.
+    pub(super) off_line: Option<GitObjectId>,
+    /// The changed files. A file that a trunk merge brought is not listed.
+    pub(super) files:    Vec<ReservationScope>,
+}
+
+impl PhaseWork {
+    /// Read the commits after `start` through `tip` that no tip of `landed` reaches.
+    pub(super) fn read(
+        repository: &RepositorySnapshot,
+        start: &GitObjectId,
+        tip: &GitObjectId,
+        landed: &[&GitObjectId],
+    ) -> Result<Self, CheckpointRefusal> {
+        let repository_root = repository.repository_root();
+        let commits = git::first_parent_commit_paths(repository_root, start, tip, landed)?;
+        let off_line = own_line::commit_off_line(repository_root, start, &commits)?
+            .map(|commit| commit.id.clone());
+        let mut changed = BTreeSet::new();
+        for commit in commits {
+            let phase_work = landed.iter().try_fold(Some(commit), |commit, tip| {
+                commit.map_or(Ok(None), |commit| commit.phase_work(repository, tip))
+            })?;
+            changed.extend(phase_work.into_iter().flat_map(|commit| commit.paths));
+        }
+        let files = changed
+            .iter()
+            .map(|path| checkpoint::file_scope(path))
+            .collect::<Result<_, _>>()?;
+        Ok(Self { off_line, files })
+    }
+}
+
 /// Which paths the checkpoint must prove.
 #[derive(Clone, Copy)]
 pub(super) enum CheckpointScopeProof<'target> {
+    /// Refuse a path that an earlier claim protects, and accept each other unreserved path.
     ExcludeEarlierWork,
     RequireOwnership,
     /// Require ownership, but accept an unreserved path that a commit of `OwnLine` changed.
@@ -123,9 +173,10 @@ pub(super) enum CheckpointScopeProof<'target> {
 ///
 /// Claims are of one unit when they share a `session::unit_part`. A plain session ID names no unit.
 /// Two claims that have only plain session IDs are of one unit when they share the `run` of
-/// `Reservation::actor`. A claim that has only plain session IDs is also of one unit with a named
-/// claim of its `run` when the same Claude Code session made the named claim. The
-/// `JournalEvent::claude_code_session` of the named claim identifies that session.
+/// `Reservation::actor` and the journal records the session that made each claim. A claim that has
+/// only plain session IDs is also of one unit with a named claim of its `run` when the same Claude
+/// Code session made the named claim. The `JournalEvent::claude_code_session` of the named claim
+/// identifies that session.
 pub(super) struct PhaseGroup<'claim> {
     pub(super) reservation: &'claim Reservation,
     members:                Vec<&'claim Reservation>,
@@ -213,11 +264,61 @@ impl<'claim> PhaseGroup<'claim> {
             .any(|claim| checkpoint::overlaps_scope(claim, scope, path_case))
     }
 
-    /// Prove the commits of `range`, and return the accepted paths that no claim of the group
-    /// holds.
+    /// Whether a claim of the group or a claim with the start of `range` holds the whole scope.
+    fn reserves(
+        &self,
+        scope: &ReservationScope,
+        range: PhaseCheckpointRange<'_>,
+        path_case: PathCase,
+    ) -> bool {
+        self.owns_scope(scope, path_case)
+            || range
+                .shared_start
+                .iter()
+                .any(|shared| checkpoint::owns_scope(shared, scope, path_case))
+    }
+
+    /// List the paths that the commits of `range` change and that the reservation does not hold.
+    ///
+    /// Use it when no other claim bounds the range, because it proves no ownership. A path that a
+    /// trunk merge brought is not listed. Refuse a listed path when the commits do not continue
+    /// from the start of `range`, because an older commit of another unit can hold it.
+    pub(super) fn unreserved_paths(
+        &self,
+        repository: &RepositorySnapshot,
+        range: PhaseCheckpointRange<'_>,
+        landed: &[&GitObjectId],
+        path_case: PathCase,
+    ) -> Result<Vec<ReservationScopePath>, CheckpointRefusal> {
+        if range.start == range.tip {
+            return Ok(Vec::new());
+        }
+        let PhaseWork { off_line, files } =
+            PhaseWork::read(repository, range.start, range.tip, landed)?;
+        let unreserved: Vec<_> = files
+            .into_iter()
+            .filter(|scope| !checkpoint::owns_scope(self.reservation, scope, path_case))
+            .map(|scope| scope.path)
+            .collect();
+        if let Some(commit) = off_line
+            && let Some(path) = unreserved.first()
+        {
+            return Err(CheckpointEvidenceStep::PhaseLine.refusal(
+                format_args!("{} through {}", range.start, range.tip),
+                format_args!(
+                    "commit {commit} does not continue from the start commit, so {:?} can be work of another unit",
+                    path.as_str(),
+                ),
+            ));
+        }
+        Ok(unreserved)
+    }
+
+    /// Prove the commits of `range`, and return the accepted paths that the reservation does not
+    /// hold. Another claim of the group or a claim with the start of `range` can hold them.
     pub(super) fn prove_range(
         &self,
-        repository_root: &Path,
+        repository: &RepositorySnapshot,
         range: PhaseCheckpointRange<'_>,
         proof: CheckpointScopeProof<'_>,
         landed: &[&GitObjectId],
@@ -227,24 +328,20 @@ impl<'claim> PhaseGroup<'claim> {
         if range.start == range.tip {
             return Ok(Vec::new());
         }
+        let repository_root = repository.repository_root();
         git::require_checkpoint_ancestry(repository_root, range.start, range.tip)?;
         let own_line = match proof {
             CheckpointScopeProof::ExcludeEarlierWork | CheckpointScopeProof::RequireOwnership => {
                 None
             },
             CheckpointScopeProof::AcceptOwnLine { target, ended } => {
-                Some(OwnLine::new(repository_root, range, target, ended))
+                Some(OwnLine::new(repository, range, target, ended))
             },
         };
         let assess = |commit: &GitObjectId, path: &[u8]| {
             let scope = checkpoint::file_scope(path)?;
-            if !matches!(proof, CheckpointScopeProof::ExcludeEarlierWork)
-                && !self.owns_scope(&scope, path_case)
-                && !range
-                    .shared_start
-                    .iter()
-                    .any(|shared| checkpoint::owns_scope(shared, &scope, path_case))
-            {
+            let reserved = self.reserves(&scope, range, path_case);
+            if !reserved && !matches!(proof, CheckpointScopeProof::ExcludeEarlierWork) {
                 let protecting_claim = protecting_claim(&scope);
                 if protecting_claim.is_none()
                     && let Some(own_line) = &own_line
@@ -268,7 +365,10 @@ impl<'claim> PhaseGroup<'claim> {
                     path: scope.path,
                     reservation_id,
                 },
-                None => CheckpointPathOwnership::Owned,
+                None if checkpoint::owns_scope(self.reservation, &scope, path_case) => {
+                    CheckpointPathOwnership::Owned
+                },
+                None => CheckpointPathOwnership::Unreserved(scope.path),
             })
         };
         // A trunk merge can import paths that an earlier claim protects.
@@ -353,6 +453,23 @@ mod tests {
             let events = [
                 claim_event_of_session(claimant, FIRST_ID, named, 1)?,
                 claim_event_of_session(claimant, SECOND_ID, second, 2)?,
+            ];
+            assert_group_sizes(&events, members)?;
+        }
+        Ok(())
+    }
+
+    /// The run is the same, but the journal does not record who made the second claim.
+    #[test]
+    fn a_plain_selector_does_not_join_a_claim_without_a_recorded_session()
+    -> Result<(), Box<dyn Error>> {
+        for (selector, members) in [(OTHER_PLAIN, 0), (PLAIN, 1)] {
+            let mut unrecorded = claim_record(SECOND_ID, (OTHER_PLAIN, RUN, WORKTREE), 2);
+            unrecorded["resolved_session"] = json!({"status": "unavailable"});
+            let events = [
+                claim_event(FIRST_ID, (PLAIN, RUN, WORKTREE), 1)?,
+                serde_json::from_value(unrecorded)?,
+                selection_event(SECOND_ID, selector, 3)?,
             ];
             assert_group_sizes(&events, members)?;
         }

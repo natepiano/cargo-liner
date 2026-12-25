@@ -737,6 +737,7 @@ mod cost_tests {
                 reservation_id,
                 protected_tip: protected_tip.clone().into(),
                 trunk_snapshot: trunk_snapshot.clone(),
+                accepted_files: Vec::new(),
             }))
         })?;
         assert!(matches!(
@@ -1432,6 +1433,7 @@ mod cost_tests {
                     reservation_id,
                     protected_tip: protected_tip.clone().into(),
                     trunk_snapshot: trunk_snapshot.clone(),
+                    accepted_files: Vec::new(),
                 }))
             })?;
             assert!(matches!(outcome, LedgerTransactionOutcome::Appended { .. }));

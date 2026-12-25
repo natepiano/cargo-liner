@@ -75,6 +75,7 @@ use crate::git::CheckpointOwnershipCheck;
 use crate::git::DeferredMaintenance;
 use crate::git::GitError;
 use crate::git::RetentionMaintenance;
+use crate::git::UnlandedAcceptedFiles;
 use crate::ids::CoordinationRunId;
 use crate::ids::EventId;
 use crate::ids::ForcedIntegrationPermitId;
@@ -118,8 +119,8 @@ use crate::presentation::NonEmptyRenderedBlocks;
 use crate::presentation::RenderedOutputBlock;
 use crate::reconcile::ReconciledSettlement;
 use crate::reconcile::ReconciliationReport;
+use crate::reconcile::StaleUnlandedReservation;
 use crate::reservation::EffectiveMergeExtent;
-use crate::reservation::IncursionIncident;
 use crate::reservation::IncursionIncidentStatus;
 use crate::reservation::IntegrationEvidenceStatus;
 use crate::reservation::IntegrationTrunkSnapshot;
@@ -139,6 +140,8 @@ use crate::session::SessionIdentityMappingPublication;
 use crate::target_upstreams::TargetUpstreams;
 use crate::target_upstreams::UnreadTargetReason;
 use crate::target_upstreams::UnreadTargetUpstream;
+use crate::told_incursion::ToldIncursion;
+use crate::told_incursion::ToldIncursions;
 use crate::verb::claim::ClaimAnswerPolicy;
 use crate::verb::claim::PhaseReservationCandidate;
 use crate::verb::claim::ReservationAcquisition;
@@ -473,13 +476,13 @@ pub(crate) enum PostToolUseRendering {
 }
 
 /// Which incursions of a drift response its rendering states.
-#[derive(Clone, Copy)]
 enum IncursionStatements<'answer> {
     /// The incidents of these reservations decide which incursions are still outstanding.
     DecidedBy {
-        reservations: &'answer RetainedReservationSet,
-        /// The lines that the reader of the answer was told.
-        told_lines:   &'answer BTreeSet<String>,
+        reservations:    &'answer RetainedReservationSet,
+        /// The incursions that the reader of the answer was told. The rendering adds those that it
+        /// states.
+        told_incursions: &'answer mut ToldIncursions,
     },
     /// The hook could not read the current incidents, so the hook of the next Bash call states
     /// them.
@@ -2184,12 +2187,24 @@ fn already_released_message(id: ReservationId, disposition: &ReleaseDisposition)
     )
 }
 
-fn joined_paths(paths: &[ReservationScopePath]) -> String {
+pub(crate) fn joined_paths(paths: &[ReservationScopePath]) -> String {
     paths
         .iter()
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// Name the commands for work that landed without a proof, and for work that does not land.
+fn unproved_work_exits(reservation_id: ReservationId) -> String {
+    format!(
+        "If a commit of the target has the work of all files of the reservation, run `cargo-berth resolve {reservation_id} --integrated-as <commit>`. If the owner dropped the work, or if later work replaced it and each file of the reservation is on the target with its final content, run `cargo-berth release {reservation_id} --abandon --why <why>`. This command ends the protection of all files of the reservation."
+    )
+}
+
+/// Name the command that ends the reservation when the target has its files.
+fn release_after_landing(reservation_id: ReservationId) -> String {
+    format!("When the files are there, run `cargo-berth release {reservation_id}`.")
 }
 
 fn release_message(id: ReservationId, disposition: &ReleaseDisposition) -> String {
@@ -3951,10 +3966,11 @@ impl OutputEnvelope {
         )
     }
 
-    /// Name the files that a checkpoint accepted without a reservation of the unit, and the open
-    /// reservations that hold them. Without such a file, the response stays the same.
+    /// Name the files that a checkpoint accepted and the reservation does not hold, and the other
+    /// open reservations that hold them. Without such a file, the response stays the same.
     pub(crate) fn with_unreserved_checkpoint_files(
         self,
+        reservation_id: ReservationId,
         files: &[UnreservedCheckpointFile],
     ) -> Self {
         if files.is_empty() {
@@ -3982,9 +3998,75 @@ impl OutputEnvelope {
             .collect::<Vec<_>>()
             .join(", ");
         self.with_notices(
-            "The checkpoint contains files that this unit did not reserve.",
+            "The checkpoint contains files that its reservation does not hold.",
             vec![format!(
-                "The checkpoint contains files that no reservation of this unit holds: {files}."
+                "The checkpoint contains files that reservation {reservation_id} does not hold: {files}. The reservation protects each of them until it is on the integration target. {}",
+                release_after_landing(reservation_id)
+            )],
+        )
+    }
+
+    /// Name the accepted files that the target does not have or can lack, and the commands that end
+    /// the reservation. Without such a file, the response stays the same.
+    pub(crate) fn with_unlanded_accepted_files(
+        self,
+        reservation_id: ReservationId,
+        files: &UnlandedAcceptedFiles,
+    ) -> Self {
+        let UnlandedAcceptedFiles { missing, unproved } = files;
+        let mut sentences = Vec::new();
+        if !missing.is_empty() {
+            sentences.push(format!(
+                "The integration target does not have these files of reservation {reservation_id}: {}. {}",
+                joined_paths(missing),
+                release_after_landing(reservation_id)
+            ));
+        }
+        if !unproved.is_empty() {
+            sentences.push(format!(
+                "Check these files of reservation {reservation_id}: {}. cargo-berth cannot prove that the integration target has their released work, because the content is different or Git cannot compare it.",
+                joined_paths(unproved)
+            ));
+        }
+        if sentences.is_empty() {
+            return self;
+        }
+        if !self.names_unproved_work_exits() {
+            sentences.push(unproved_work_exits(reservation_id));
+        }
+        self.with_notices(
+            "The reservation protects files that it does not hold.",
+            vec![sentences.join(" ")],
+        )
+    }
+
+    /// Whether the `release` message already has the text of `unproved_work_exits`.
+    const fn names_unproved_work_exits(&self) -> bool {
+        matches!(
+            self.payload.facts,
+            OutputFacts::Release(ReleasePayload::EvidenceRevalidated {
+                evidence: IntegrationEvidenceStatus::NotIntegrated,
+                ..
+            })
+        )
+    }
+
+    /// Name the later work that a second release does not protect, or the cause.
+    pub(crate) fn with_kept_tip_notices(self, notices: Vec<String>) -> Self {
+        self.with_notices("The reservation keeps its protected tip.", notices)
+    }
+
+    /// Tell the user to keep the claim branch, because it can have work that the kept ref lacks.
+    pub(crate) fn with_claim_branch_work(
+        self,
+        reservation_id: ReservationId,
+        kept_tip: &GitObjectId,
+        branch: &FullRefName,
+    ) -> Self {
+        self.with_notices(
+            "The claim branch can have work that the kept ref does not protect.",
+            vec![format!(
+                "cargo-berth keeps commit {kept_tip} for reservation {reservation_id}. The branch {branch} can have other work of this reservation. Do not delete the branch until the integration target has that work."
             )],
         )
     }
@@ -4152,7 +4234,8 @@ impl OutputEnvelope {
         let target = target.reference();
         let message = match &evidence {
             IntegrationEvidenceStatus::NotIntegrated => format!(
-                "Reservation {reservation_id} remains outstanding; its protected tip {protected_tip} is absent from {target}. Run `cargo-berth integrate {reservation_id}`."
+                "Reservation {reservation_id} remains outstanding; its protected tip {protected_tip} is absent from {target}. Run `cargo-berth integrate {reservation_id}`. {}",
+                unproved_work_exits(reservation_id)
             ),
             IntegrationEvidenceStatus::Integrated { trunk_oid, .. } => format!(
                 "Reservation {reservation_id} has integration evidence in integration target commit {trunk_oid}."
@@ -4636,6 +4719,17 @@ impl OutputEnvelope {
         self
     }
 
+    /// Name each stale reservation that stays for its released work, and its commands.
+    pub(crate) fn with_stale_unlanded_work(
+        self,
+        reservations: &[StaleUnlandedReservation],
+    ) -> Self {
+        self.with_notices(
+            "A stale reservation still protects released work.",
+            stale_unlanded_notices(reservations),
+        )
+    }
+
     /// State each target branch that the command could not read or compared only locally.
     pub(crate) fn with_target_upstreams(self, target_upstreams: &TargetUpstreams) -> Self {
         self.with_target_notices(target_upstreams.notices())
@@ -4972,14 +5066,14 @@ impl OutputEnvelope {
 
     /// Render drift-reported incursions against the reservations of a later reconciliation.
     ///
-    /// The rendering also states each other open incident of this worktree that `told_lines` does
-    /// not name: an earlier call can record an incident and then fail to state it. A later report
-    /// of that incident can add its commits, and the rendering does not state it again. The
+    /// The rendering also states each other open incident of this worktree that `told_incursions`
+    /// does not name: an earlier call can record an incident and then fail to state it. A later
+    /// report of that incident can add its commits, and the rendering does not state it again. The
     /// incursions stay undecided when these reservations have no record of one of them.
     pub(crate) fn post_tool_use_rendering_with_live_incursions(
         &self,
         reservations: &RetainedReservationSet,
-        told_lines: &BTreeSet<String>,
+        told_incursions: &mut ToldIncursions,
     ) -> PostToolUseRendering {
         let OutputFacts::Drift(DriftOutcome::Checked(report)) = &self.payload.facts else {
             return PostToolUseRendering::FeedbackDecidedByLiveIncursionState;
@@ -4988,7 +5082,7 @@ impl OutputEnvelope {
             report,
             IncursionStatements::DecidedBy {
                 reservations,
-                told_lines,
+                told_incursions,
             },
         ))
     }
@@ -5007,7 +5101,7 @@ impl OutputEnvelope {
     fn drift_effects_rendering(
         &self,
         report: &DriftReport,
-        incursion_statements: IncursionStatements<'_>,
+        mut incursion_statements: IncursionStatements<'_>,
     ) -> PostToolUseRendering {
         let mut feedback_lines = FeedbackLines::default();
         append_live_path_attribution_rendering(&report.path_attribution, &mut feedback_lines);
@@ -5033,8 +5127,8 @@ impl OutputEnvelope {
                     } => {
                         let IncursionStatements::DecidedBy {
                             reservations,
-                            told_lines,
-                        } = incursion_statements
+                            told_incursions,
+                        } = &mut incursion_statements
                         else {
                             continue;
                         };
@@ -5047,29 +5141,20 @@ impl OutputEnvelope {
                         if !matches!(incident.status(), IncursionIncidentStatus::Outstanding) {
                             continue;
                         }
-                        let entered_paths = paths
-                            .as_slice()
-                            .iter()
-                            .map(ToString::to_string)
-                            .collect::<Vec<_>>();
-                        let foreign_reservation_ids = foreign_reservation_ids
-                            .as_slice()
-                            .iter()
-                            .map(ToString::to_string)
-                            .collect::<Vec<_>>();
-                        let block = |commit_context: &str| {
-                            presentation::outstanding_incursion_block(
-                                &reservation_id.to_string(),
-                                &entered_paths,
-                                &foreign_reservation_ids,
-                                &incident_id.to_string(),
-                                commit_context,
-                            )
+                        let incursion = ToldIncursion {
+                            reservation_id: *reservation_id,
+                            incident_id:    *incident_id,
+                            paths:          paths.clone(),
+                            holders:        foreign_reservation_ids.clone(),
                         };
-                        let line = told_line(told_lines, &block("")).map_or_else(
-                            || block(&render_incursion_commits(commits)),
+                        // A commit of a stated incident is no new fact. `FeedbackLines` gets the
+                        // told line again, so `HookReader::tell_once` finds
+                        // `UntoldDetail::NothingNew` in it.
+                        let line = told_incursions.line_of(&incursion).map_or_else(
+                            || incursion.line(&render_incursion_commits(commits)),
                             str::to_owned,
                         );
+                        told_incursions.insert(line.clone(), incursion);
                         feedback_lines.state(effect.fact_effect(), line);
                     },
                     DriftEffect::Widened { added_scopes } => {
@@ -5095,10 +5180,10 @@ impl OutputEnvelope {
         }
         if let IncursionStatements::DecidedBy {
             reservations,
-            told_lines,
+            told_incursions,
         } = incursion_statements
         {
-            for block in untold_incursion_blocks(report, reservations, told_lines) {
+            for block in untold_incursion_blocks(report, reservations, told_incursions) {
                 feedback_lines.state(FactEffect::Stop(StopCause::Incursion), block);
             }
         }
@@ -5156,21 +5241,6 @@ impl OutputEnvelope {
     }
 }
 
-/// The told line that names the incident of `block` with the same paths and holders.
-///
-/// `block` is the line without a commit context. A commit of a stated incident is no new incident,
-/// but a new path or a new holder is a new fact. [`FeedbackLines`] gets the told line again, so
-/// `HookReader::tell_once` finds `UntoldDetail::NothingNew` in it.
-fn told_line<'told>(told_lines: &'told BTreeSet<String>, block: &str) -> Option<&'told str> {
-    let statement = block
-        .split_once(" STOP.")
-        .map_or(block, |(statement, _)| statement);
-    told_lines
-        .iter()
-        .map(String::as_str)
-        .find(|line| line.starts_with(statement))
-}
-
 /// State each open incident of the worktree of `report` that the report does not name and that the
 /// reader was not told.
 ///
@@ -5179,7 +5249,7 @@ fn told_line<'told>(told_lines: &'told BTreeSet<String>, block: &str) -> Option<
 fn untold_incursion_blocks(
     report: &DriftReport,
     reservations: &RetainedReservationSet,
-    told_lines: &BTreeSet<String>,
+    told_incursions: &mut ToldIncursions,
 ) -> Vec<String> {
     let mut reported = HashSet::new();
     let mut worktrees = HashSet::new();
@@ -5201,54 +5271,37 @@ fn untold_incursion_blocks(
             | DriftEffect::Collision { .. } => None,
         }));
     }
-    let mut untold = reservations
+    let untold = reservations
         .outstanding_incursion_incidents()
         .filter(|incident| {
             !reported.contains(&incident.id())
                 && reservations
                     .reservation(incident.reservation_id())
                     .is_ok_and(|entering| worktrees.contains(&entering.actor().worktree))
-                && {
-                    let incident_id = incident.id().to_string();
-                    !told_lines.iter().any(|line| line.contains(&incident_id))
-                }
-        });
-    let mut blocks = untold
-        .by_ref()
-        .take(MAXIMUM_EARLIER_INCIDENTS)
-        .map(earlier_incursion_block)
+                && !told_incursions.names_incident(incident.id())
+        })
         .collect::<Vec<_>>();
-    let unstated = untold.count();
+    let mut blocks = Vec::new();
+    for incident in untold.iter().take(MAXIMUM_EARLIER_INCIDENTS) {
+        let blocked_paths = incident.blocked_paths();
+        let incursion = ToldIncursion {
+            reservation_id: incident.reservation_id(),
+            incident_id:    incident.id(),
+            paths:          blocked_paths.paths(),
+            holders:        blocked_paths.holders(),
+        };
+        // The incident has no record of its commits, so the text differs from the line of a report.
+        let line = incursion.line(" An earlier check recorded it.");
+        told_incursions.insert(line.clone(), incursion);
+        blocks.push(line);
+    }
+    let unstated = untold.len().saturating_sub(MAXIMUM_EARLIER_INCIDENTS);
     if unstated > 0 {
         blocks.push(format!(
             "INCURSION: this worktree has {unstated} more open incidents from earlier checks. STOP. Run `cargo-berth board` to read them."
         ));
     }
     blocks
-}
-
-/// State an open incident that an earlier check recorded and the present report does not name.
-///
-/// The incident has no record of its commits, so the text differs from the line of a report.
-fn earlier_incursion_block(incident: &IncursionIncident) -> String {
-    let blocked_paths = incident.blocked_paths();
-    presentation::outstanding_incursion_block(
-        &incident.reservation_id().to_string(),
-        &blocked_paths
-            .paths()
-            .as_slice()
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>(),
-        &blocked_paths
-            .holders()
-            .as_slice()
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>(),
-        &incident.id().to_string(),
-        " An earlier check recorded it.",
-    )
 }
 
 /// Render the stored presentation for a drift response whose feedback the current incursions
@@ -5483,6 +5536,25 @@ pub(crate) fn automatic_release_notices(settlements: &[ReconciledSettlement]) ->
         ));
     }
     notices
+}
+
+/// Notices for stale reservations that stay, shared by the headless and the terminal board.
+pub(crate) fn stale_unlanded_notices(reservations: &[StaleUnlandedReservation]) -> Vec<String> {
+    reservations
+        .iter()
+        .map(|reservation| {
+            let StaleUnlandedReservation {
+                reservation_id,
+                protected_tip,
+                target,
+            } = reservation;
+            format!(
+                "Reservation {reservation_id} had no owner activity for 24 hours, but it stays open. cargo-berth cannot prove that {} has the work of its protected commit {protected_tip}. When the work is there, run `cargo-berth release {reservation_id}`. {}",
+                target.reference(),
+                unproved_work_exits(*reservation_id)
+            )
+        })
+        .collect()
 }
 
 /// The occasion an engine response is produced on, for the text that names it.
@@ -6875,7 +6947,6 @@ pub(crate) fn assert_release_answer(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
     use std::path::Path;
     use std::path::PathBuf;
 
@@ -6896,6 +6967,7 @@ mod tests {
     use super::RetainedReservationSet;
     use super::SequenceRejectionKind;
     use super::SessionIdentityMappingPublication;
+    use super::ToldIncursions;
     use super::assert_release_answer;
     use super::untold_incursion_blocks;
     use crate::config::ConfigError;
@@ -6929,6 +7001,7 @@ mod tests {
     use crate::presentation::EnvelopePresentation;
     use crate::reservation::LifecycleTransitionError;
     use crate::reservation::ReservationReplayError;
+    use crate::told_incursion::ToldIncursions;
 
     const CLAIM_HEAD: &str = "1111111111111111111111111111111111111111";
     const REPLAY_RESERVATION_ID: &str = "01991f4d-77d8-7f5f-9a1f-000000000001";
@@ -7019,7 +7092,7 @@ mod tests {
         assert_states_each_release(
             output.post_tool_use_rendering_with_live_incursions(
                 &RetainedReservationSet::default(),
-                &BTreeSet::new(),
+                &mut ToldIncursions::default(),
             ),
             released,
         )
@@ -7044,7 +7117,7 @@ mod tests {
         assert!(matches!(
             output.post_tool_use_rendering_with_live_incursions(
                 &RetainedReservationSet::default(),
-                &BTreeSet::new(),
+                &mut ToldIncursions::default(),
             ),
             PostToolUseRendering::FeedbackDecidedByLiveIncursionState
         ));
@@ -7132,12 +7205,12 @@ mod tests {
         let at_limit = untold_incursion_blocks(
             &report,
             &reservations_with_open_incidents(reservation_id, stated_ids)?,
-            &BTreeSet::new(),
+            &mut ToldIncursions::default(),
         );
         let above_limit = untold_incursion_blocks(
             &report,
             &reservations_with_open_incidents(reservation_id, &incident_ids)?,
-            &BTreeSet::new(),
+            &mut ToldIncursions::default(),
         );
 
         assert_states_each_incident(&at_limit);
@@ -7164,6 +7237,39 @@ mod tests {
                 "Reservation {id} remains outstanding; pending paths: src/lib.rs. Integrate the pending changes. Run `cargo-berth release {id}`."
             ),
         )?;
+        Ok(())
+    }
+
+    #[test]
+    fn unlanded_files_name_each_way_out_one_time() -> Result<(), Box<dyn std::error::Error>> {
+        let id = ReservationId::new();
+        let marker = super::CoordinationRunMarkerRetirement::AlreadyAbsent;
+        let files = super::UnlandedAcceptedFiles {
+            missing:  vec!["missing.rs".parse()?],
+            unproved: vec!["changed.rs".parse()?],
+        };
+        for open in [
+            OutputEnvelope::release_evidence_revalidated(
+                id,
+                IntegrationEvidenceStatus::NotIntegrated,
+                marker.clone(),
+                &IntegrationTarget::from_branch_argument("main")?,
+                &"2222222222222222222222222222222222222222".parse()?,
+                &super::ReleaseDiagnostic::Conclusive,
+            ),
+            OutputEnvelope::release_outstanding(id, vec!["changed.rs".parse()?], marker),
+        ] {
+            let message = open.with_unlanded_accepted_files(id, &files).message;
+            for text in [
+                "missing.rs",
+                "Check these files",
+                "--integrated-as",
+                "--abandon",
+                "if later work replaced it and each file of the reservation is on the target with its final content",
+            ] {
+                assert_eq!(message.matches(text).count(), 1, "{text}: {message}");
+            }
+        }
         Ok(())
     }
 

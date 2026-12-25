@@ -34,6 +34,7 @@ use crate::ledger::WorktreeContext;
 use crate::ledger::publication;
 use crate::session;
 use crate::session::HarnessSessionId;
+use crate::told_incursion::ToldIncursions;
 
 /// How long a record may go unwritten before `SessionStart` removes it.
 const TOLD_RECORD_RETENTION: Duration = FINISHED_HISTORY_RETENTION;
@@ -76,6 +77,9 @@ struct ToldRecordFile {
     /// Each line expires even when other notices keep this reader's file active.
     #[serde(default)]
     stated_at:          BTreeMap<String, SystemTime>,
+    /// The facts of each incursion line in `lines`.
+    #[serde(default)]
+    incursions:         ToldIncursions,
 }
 
 impl HookReader {
@@ -105,18 +109,26 @@ impl HookReader {
 
     /// Drop the lines of `detail` this reader was already told, and record the rest as told.
     ///
+    /// `told_incursions` gives the facts of the incursion lines. The record keeps them with the
+    /// lines.
+    ///
     /// A line is the unit because a notice states each standing alert on a line of its own, and
     /// a line whose facts change — a new incident, new commits, new paths — is new text. The
     /// record lives in the ledger directory of the repository this process has entered; with
     /// no such repository there is nothing to record against, and `detail` is stated whole.
-    pub(super) fn tell_once(&self, detail: &str) -> UntoldDetail {
+    pub(super) fn tell_once(&self, detail: &str, told_incursions: &ToldIncursions) -> UntoldDetail {
         current_ledger_directory().map_or_else(
             || UntoldDetail::Untold(detail.to_owned()),
-            |ledger_directory| self.tell_once_in(&ledger_directory, detail),
+            |ledger_directory| self.tell_once_in(&ledger_directory, detail, told_incursions),
         )
     }
 
-    fn tell_once_in(&self, ledger_directory: &Path, detail: &str) -> UntoldDetail {
+    fn tell_once_in(
+        &self,
+        ledger_directory: &Path,
+        detail: &str,
+        told_incursions: &ToldIncursions,
+    ) -> UntoldDetail {
         let stated_lines = detail
             .split('\n')
             .filter(|line| !line.is_empty())
@@ -139,15 +151,18 @@ impl HookReader {
             told_record_file.lines.insert((*line).to_owned());
             told_record_file.stated_at.insert((*line).to_owned(), now);
         }
+        told_record_file
+            .incursions
+            .update(told_incursions, &told_record_file.lines);
         publication::publish_record(&record_path, &told_record_file);
         UntoldDetail::Untold(untold_lines.join("\n"))
     }
 
-    /// The lines that this reader was told within [`TOLD_RECORD_RETENTION`].
-    pub(super) fn told_lines(&self) -> BTreeSet<String> {
-        current_ledger_directory().map_or_else(BTreeSet::new, |ledger_directory| {
+    /// The incursions that this reader was told within [`TOLD_RECORD_RETENTION`].
+    pub(super) fn told_incursions(&self) -> ToldIncursions {
+        current_ledger_directory().map_or_else(ToldIncursions::default, |ledger_directory| {
             self.read_unexpired_record(&self.told_record_path(&ledger_directory), SystemTime::now())
-                .lines
+                .incursions
         })
     }
 
@@ -199,6 +214,9 @@ impl HookReader {
             .stated_at
             .retain(|line, _| told_record_file.lines.contains(line));
         told_record_file
+            .incursions
+            .retain_lines(&told_record_file.lines);
+        told_record_file
     }
 
     /// Read this reader's record, taking a missing, unreadable or foreign one as empty.
@@ -211,6 +229,7 @@ impl HookReader {
             },
             lines:              BTreeSet::new(),
             stated_at:          BTreeMap::new(),
+            incursions:         ToldIncursions::default(),
         };
         fs::read(record_path)
             .ok()
@@ -307,6 +326,7 @@ mod tests {
     use super::remove_stale_records;
     use crate::ledger::publication;
     use crate::session::HarnessSessionId;
+    use crate::told_incursion::ToldIncursions;
 
     fn reader(agent_id: Option<&str>) -> HookReader {
         HookReader::for_payload(
@@ -318,7 +338,7 @@ mod tests {
     }
 
     fn untold(reader: &HookReader, ledger_directory: &TempDir, detail: &str) -> Option<String> {
-        match reader.tell_once_in(ledger_directory.path(), detail) {
+        match reader.tell_once_in(ledger_directory.path(), detail, &ToldIncursions::default()) {
             UntoldDetail::NothingNew => None,
             UntoldDetail::Untold(untold) => Some(untold),
         }

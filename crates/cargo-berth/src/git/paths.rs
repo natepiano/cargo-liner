@@ -273,7 +273,7 @@ impl CheckpointPathProof<'_> {
 
 /// Check every commit outside `start` and `landed`, including edits a later commit reverts.
 ///
-/// Return the accepted paths that no claim of the unit holds.
+/// Return the accepted paths that the reservation does not hold.
 pub(crate) fn unlanded_commit_paths_fit(
     repository_root: &Path,
     start: &GitObjectId,
@@ -320,6 +320,8 @@ pub(crate) fn unlanded_commit_paths_fit(
 enum InheritedTree<'history> {
     AtCommit(&'history str),
     FromMerge(GitObjectId),
+    /// The range holds the root commit, so its line inherits no file.
+    Empty,
 }
 
 fn record_merge_history(
@@ -367,7 +369,7 @@ fn record_merge_history(
                 }
             },
             [commit, _] => {
-                return Err(step.refusal(commit, "the range contains a root commit"));
+                inherited_trees.insert(*commit, InheritedTree::Empty);
             },
             [commit, _, _, _, _, ..] => {
                 return Err(step.refusal(commit, "the merge has more than two parents"));
@@ -632,19 +634,28 @@ impl MergeParent<'_> {
                 )?
             },
             InheritedTree::FromMerge(tree) => tree.clone(),
+            InheritedTree::Empty => read_object_id(
+                CheckpointEvidenceStep::InheritedTree,
+                "the root commit",
+                hash_object(repository_root, "tree", b""),
+            )?,
         };
         let identity = "cargo-berth <cargo-berth@localhost> 0 +0000";
         let content = format!(
             "tree {tree}\nparent {parent}\nauthor {identity}\ncommitter {identity}\n\nCheckpoint parent without range edits\n"
         );
-        let command = "hash-object";
-        let arguments = [command, "-t", "commit", "-w", GIT_STDIN_ARG].map(str::to_owned);
         read_object_id(
             CheckpointEvidenceStep::InheritedCommit,
             format_args!("parent {parent} and tree {tree}"),
-            command::query_with_input(repository_root, &arguments, content.as_bytes()),
+            hash_object(repository_root, "commit", content.as_bytes()),
         )
     }
+}
+
+/// Write one Git object of `kind` with `content`.
+fn hash_object(repository_root: &Path, kind: &str, content: &[u8]) -> Result<GitReply, GitError> {
+    let arguments = ["hash-object", "-t", kind, "-w", GIT_STDIN_ARG].map(str::to_owned);
+    command::query_with_input(repository_root, &arguments, content)
 }
 
 fn read_object_id(
@@ -728,11 +739,11 @@ fn merge_conflict_paths<'reply>(
     Ok(paths)
 }
 
-/// One commit and the paths it changed against its first parent.
+/// One commit and the paths it changed against its first parent, or against the empty tree.
 pub(crate) struct CommitPaths {
     pub(crate) id:           GitObjectId,
     pub(crate) check:        CheckpointOwnershipCheck,
-    /// The parent that the range walk follows.
+    /// The parent that the range walk follows. A root commit has none.
     pub(crate) first_parent: Option<GitObjectId>,
     /// The other parent of a merge of two commits.
     merged:                  Option<GitObjectId>,
@@ -767,27 +778,25 @@ impl CommitPaths {
 
 /// Read each first-parent commit after `start` through `end`, oldest first, with its paths.
 ///
-/// A commit that `target` reaches is not listed: a fast-forward to the target brought it, so it
-/// is not phase work.
+/// A commit that a tip of `landed` reaches is not listed: a fast-forward to that tip brought it, so
+/// it is not phase work. A root commit has no first parent, and each file in it is a changed file.
 pub(crate) fn first_parent_commit_paths(
     repository_root: &Path,
     start: &GitObjectId,
     end: &GitObjectId,
-    target: &GitObjectId,
+    landed: &[&GitObjectId],
 ) -> Result<Vec<CommitPaths>, CheckpointRefusal> {
-    let range = format!("{start}..{end}");
-    let excluded_target = format!("{GIT_EXCLUDE_REVISION_PREFIX}{target}");
-    let commits = read_commit_paths(
+    let mut revisions = vec![format!("{start}..{end}")];
+    revisions.extend(
+        landed
+            .iter()
+            .map(|tip| format!("{GIT_EXCLUDE_REVISION_PREFIX}{tip}")),
+    );
+    read_commit_paths(
         repository_root,
-        &format!("{range} {excluded_target}"),
-        [GIT_FIRST_PARENT_ARG, &range, &excluded_target],
-    )?;
-    if let Some(root) = commits.iter().find(|commit| commit.first_parent.is_none()) {
-        return Err(
-            CheckpointEvidenceStep::CommitPaths.refusal(&root.id, "the commit has no first parent")
-        );
-    }
-    Ok(commits)
+        &revisions.join(" "),
+        std::iter::once(GIT_FIRST_PARENT_ARG).chain(revisions.iter().map(String::as_str)),
+    )
 }
 
 fn read_commit_paths<'argument>(
@@ -804,6 +813,7 @@ fn read_commit_paths<'argument>(
         GIT_NUL_TERMINATED_ARG,
         GIT_NO_RENAMES_ARG,
         GIT_FIRST_PARENT_MERGE_DIFF_ARG,
+        GIT_ROOT_ARG,
     ]
     .into_iter()
     .map(str::to_owned)

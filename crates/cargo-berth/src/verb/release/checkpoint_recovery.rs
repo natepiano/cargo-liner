@@ -202,7 +202,7 @@ fn replay(
         context.repository.repository_root(),
         base,
         tip,
-        &commits.trunk,
+        &[&commits.trunk],
     ) else {
         return CheckpointRecovery::Review;
     };

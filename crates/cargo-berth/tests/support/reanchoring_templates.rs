@@ -293,11 +293,7 @@ fn build_apply_checkpoint(root: &Path, preparation: ApplyPreparation) {
     }
     let old_tip = fixture.head();
     fixture.checkpoint(&id);
-    assert!(
-        !journal_events(root)
-            .iter()
-            .any(|event| event["op"] == "widen" && event["reservation_id"] == id)
-    );
+    assert_unreserved_file_is_not_declared(root, &id);
     commit_file(
         root,
         "unreserved.txt",
@@ -871,6 +867,26 @@ fn journal_events(root: &Path) -> Vec<Value> {
         .lines()
         .map(|line| serde_json::from_str(line).expect("journal event should decode"))
         .collect()
+}
+
+/// Assert that the claim and the explicit widens of `id` do not name `unreserved.txt`.
+///
+/// The checkpoint accepts this file and adds it with a `drift` widen.
+pub(super) fn assert_unreserved_file_is_not_declared(root: &Path, id: &str) {
+    let names_the_file = |scopes: &Value| {
+        scopes
+            .as_array()
+            .is_some_and(|scopes| scopes.iter().any(|scope| scope["path"] == "unreserved.txt"))
+    };
+    for event in journal_events(root) {
+        if event["reservation_id"] != id || event["cause"]["kind"] == "drift" {
+            continue;
+        }
+        assert!(
+            !names_the_file(&event["scopes"]) && !names_the_file(&event["added_scopes"]),
+            "{event}"
+        );
+    }
 }
 
 fn commit_file(root: &Path, path: &str, content: &str, message: &str) {
