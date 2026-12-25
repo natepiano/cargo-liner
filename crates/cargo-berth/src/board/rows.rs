@@ -27,6 +27,7 @@ use crate::alert::AlertDelivery;
 use crate::alert::AlertRouting;
 use crate::alert::IncursionStatement;
 use crate::answer::OverlapAuthorizationReason;
+use crate::constants::IMMEDIATE_STOP_SUMMARY;
 use crate::edge::DeferralOrigin;
 use crate::edge::EdgeDeclaration;
 use crate::edge::EdgeHold;
@@ -619,7 +620,7 @@ impl BoardModel {
         }
         immediate_stop_details.extend(actionable_notice_details);
         vec![presentation::engine_message_block(
-            "cargo-berth detected drift that requires an immediate stop.",
+            IMMEDIATE_STOP_SUMMARY,
             &immediate_stop_details.join("\n"),
         )]
     }

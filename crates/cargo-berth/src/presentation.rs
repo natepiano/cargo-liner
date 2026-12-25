@@ -380,6 +380,7 @@ mod tests {
     use super::outstanding_incursion_block;
     use super::replay_failure_block;
     use super::unverifiable_incursion_block;
+    use crate::constants::IMMEDIATE_STOP_SUMMARY;
     use crate::verb::claim::PhaseReservationCandidate;
 
     const FRONT_END_CORPUS: &str = include_str!("../tests/fixtures/front_end_corpus.json");
@@ -607,10 +608,7 @@ mod tests {
             "incident-0",
             "",
         );
-        let block = engine_message_block(
-            "cargo-berth detected drift that requires an immediate stop.",
-            &detail,
-        );
+        let block = engine_message_block(IMMEDIATE_STOP_SUMMARY, &detail);
         assert_corpus_stdout_block("test_outstanding_incursion_emits_stop_text", &block)
     }
 

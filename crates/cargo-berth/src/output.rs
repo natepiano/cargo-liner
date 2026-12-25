@@ -36,6 +36,7 @@ use crate::config::DefaultAnswer;
 use crate::config::InitializationState;
 use crate::constants::EARLIER_CLAIMS_NOT_READ_DETAIL;
 use crate::constants::EARLIER_CLAIMS_NOT_READ_SUMMARY;
+use crate::constants::IMMEDIATE_STOP_SUMMARY;
 use crate::constants::LIST_RESERVATIONS;
 use crate::constants::MAXIMUM_EARLIER_INCIDENTS;
 use crate::constants::RETENTION_MAINTENANCE_DEFERRED_SUMMARY;
@@ -5125,6 +5126,9 @@ impl OutputEnvelope {
         if let Some(refusal) = scope_acquisition_refusal_line(&report.scope_acquisition) {
             feedback_lines.state(report.scope_acquisition_effect(), refusal);
         }
+        for line in unreadable_phase_start_lines(report) {
+            feedback_lines.state(FactEffect::Notice, line);
+        }
         for result in &report.results {
             let (reservation_id, effects) = match result {
                 ReservationDriftResult::Changed {
@@ -5200,27 +5204,30 @@ impl OutputEnvelope {
         // `DriftScopeAcquisition::RefusedToSecondRun` requires the run to stop acting in this
         // worktree whatever else was observed, so it always earns a message.
         // The `DriftCondition` arms below that build their own lines never quote `self.message`,
-        // so they add `refusal` as its own line.
+        // so they add `refusal` and each unreadable phase start as its own line.
         let refusal = scope_acquisition_refusal_line(&report.scope_acquisition);
         let refused = refusal.is_some();
+        let unquoted_lines = refusal
+            .into_iter()
+            .chain(unreadable_phase_start_lines(report));
         let messages = match &condition {
             DriftCondition::FirstTouch {
                 acquisition,
                 scopes,
             } => {
                 let mut lines = vec![first_touch_line(acquisition, scopes)];
-                lines.extend(refusal);
+                lines.extend(unquoted_lines);
                 lines
             },
             DriftCondition::Collision => {
                 let mut lines = automatic_widening_lines(report);
                 lines.extend(collision_details(report));
-                lines.extend(refusal);
+                lines.extend(unquoted_lines);
                 lines
             },
             DriftCondition::Widened => {
                 let mut lines = automatic_widening_lines(report);
-                lines.extend(refusal);
+                lines.extend(unquoted_lines);
                 lines
             },
             DriftCondition::Unremarkable if !report.has_hook_effect() && !refused => Vec::new(),
@@ -5383,7 +5390,8 @@ fn untold_incursion_blocks(
 /// tells the reader a footprint grew on the invocation that refused to grow it. Front ends
 /// publish these blocks and never parse `message`, so the summary is the whole of what the
 /// reader is told. It leads because a refusal is a stop, which is the order
-/// `post_tool_use_feedback` and the board's own notices already rank in.
+/// `post_tool_use_feedback` and the board's own notices already rank in. A collision is also a
+/// stop, so its block comes next. An unreadable phase start is a notice, so its block is last.
 fn drift_non_incursion_presentation(
     report: &DriftReport,
     alerts: &[Alert],
@@ -5399,6 +5407,13 @@ fn drift_non_incursion_presentation(
         blocks.push(presentation::engine_message_block(
             SCOPE_ACQUISITION_REFUSED_SUMMARY,
             &refusal,
+        ));
+    }
+    let collisions = collision_details(report);
+    if !collisions.is_empty() {
+        blocks.push(presentation::engine_message_block(
+            IMMEDIATE_STOP_SUMMARY,
+            &collisions.join("\n"),
         ));
     }
     match (
@@ -5419,6 +5434,14 @@ fn drift_non_incursion_presentation(
                 &widening_lines,
             ));
         },
+    }
+    let unreadable_phase_starts = unreadable_phase_start_lines(report);
+    if !unreadable_phase_starts.is_empty() {
+        let unreadable_lines = unreadable_phase_starts.join("\n");
+        blocks.push(presentation::engine_message_block(
+            &unreadable_lines,
+            &unreadable_lines,
+        ));
     }
     rendered_blocks_presentation(blocks)
 }
@@ -5455,6 +5478,29 @@ fn automatic_widening_lines(report: &DriftReport) -> Vec<String> {
             | ReservationDriftResult::PhaseStartObjectUnknown { .. } => None,
         })
         .collect()
+}
+
+/// One line per reservation whose phase-start commit Git cannot read.
+fn unreadable_phase_start_lines(report: &DriftReport) -> Vec<String> {
+    report
+        .results
+        .iter()
+        .filter_map(|result| match result {
+            ReservationDriftResult::PhaseStartObjectUnknown {
+                reservation_id,
+                phase_start,
+            } => Some(unreadable_phase_start_line(*reservation_id, phase_start)),
+            ReservationDriftResult::Unchanged { .. } | ReservationDriftResult::Changed { .. } => {
+                None
+            },
+        })
+        .collect()
+}
+
+fn unreadable_phase_start_line(reservation_id: ReservationId, phase_start: &GitObjectId) -> String {
+    format!(
+        "Reservation {reservation_id} could not be compared because git could not read phase-start object {phase_start}. Restore that object before using this drift result."
+    )
 }
 
 fn collision_details(report: &DriftReport) -> Vec<String> {
@@ -6253,10 +6299,7 @@ fn drift_effect_message(report: &DriftReport) -> String {
                 if !message.is_empty() {
                     message.push(' ');
                 }
-                let _ = write!(
-                    message,
-                    "Reservation {reservation_id} could not be compared because git could not read phase-start object {phase_start}. Restore that object before using this drift result."
-                );
+                message.push_str(&unreadable_phase_start_line(*reservation_id, phase_start));
                 continue;
             },
             ReservationDriftResult::Changed {
@@ -6504,7 +6547,7 @@ fn post_tool_use_feedback(
     let detail = lines_with_alerts(ToString::to_string);
     let effect = FeedbackEffect::from(stop_causes);
     let summary = if matches!(effect, FeedbackEffect::Stop(_)) {
-        "cargo-berth detected drift that requires an immediate stop.".to_owned()
+        IMMEDIATE_STOP_SUMMARY.to_owned()
     } else if protection_alerts
         .iter()
         .any(|alert| matches!(alert, Alert::LostIntegrationEvidence(_)))
@@ -7048,6 +7091,7 @@ mod tests {
 
     use super::CommandVerb;
     use super::DriftCheckEnd;
+    use super::FeedbackEffect;
     use super::IntegrationEvidenceStatus;
     use super::LEDGER_UNREADABLE_FAIL_OPEN_MESSAGE;
     use super::OutputEnvelope;
@@ -7059,14 +7103,16 @@ mod tests {
     use super::RetainedReservationSet;
     use super::SequenceRejectionKind;
     use super::SessionIdentityMappingPublication;
+    use super::StopCause;
     use super::ToldIncursions;
     use super::UndecidedIncursions;
     use super::assert_release_answer;
     use super::untold_incursion_blocks;
     use crate::config::ConfigError;
     use crate::config::InitializationState;
+    use crate::constants::IMMEDIATE_STOP_SUMMARY;
     use crate::constants::MAXIMUM_EARLIER_INCIDENTS;
-    use crate::drift::DriftOutcome;
+    use crate::drift::test_support;
     use crate::edge::EdgeHold;
     use crate::edge::EdgeOrderingTarget;
     use crate::edge::EdgeReadiness;
@@ -7104,17 +7150,18 @@ mod tests {
         Ok(())
     }
 
+    fn checked_drift(results: &Value) -> Result<OutputEnvelope, Error> {
+        let report = test_support::permitted_report(&json!({"status": "not_needed"}), results)?;
+        Ok(test_support::drift_envelope(report))
+    }
+
     /// A checked drift response with `results` that states one release of each of two
     /// reconciliations.
     fn drift_after_two_releases(
         results: &Value,
     ) -> Result<(OutputEnvelope, [ReservationId; 2]), Box<dyn std::error::Error>> {
-        let report = serde_json::from_value(json!({
-            "comparison": "cheap_delta", "widening": {"status": "not_needed"},
-            "results": results, "scope_acquisition": {"status": "permitted"}
-        }))?;
         let released = [ReservationId::new(), ReservationId::new()];
-        let mut output = OutputEnvelope::drift(DriftOutcome::Checked(Box::new(report)));
+        let mut output = checked_drift(results)?;
         for reservation_id in released {
             output = output.with_automatic_releases(&[ReconciledSettlement {
                 reservation_id,
@@ -7143,19 +7190,7 @@ mod tests {
     fn a_hook_is_quiet_when_drift_only_removes_unchanged_files()
     -> Result<(), Box<dyn std::error::Error>> {
         let id = ReservationId::new();
-        let report = serde_json::from_value(json!({
-            "comparison": "cheap_delta", "widening": {"status": "not_needed"},
-            "results": [{
-                "status": "changed",
-                "reservation_id": id,
-                "effects": [{
-                    "kind": "narrowed",
-                    "removed_scopes": [{"path": "src/lib.rs", "kind": "file"}]
-                }]
-            }],
-            "scope_acquisition": {"status": "permitted"}
-        }))?;
-        let output = OutputEnvelope::drift(DriftOutcome::Checked(Box::new(report)));
+        let output = checked_drift(&json!([narrowed(id)]))?;
 
         assert!(matches!(
             output.post_tool_use_rendering(),
@@ -7194,17 +7229,10 @@ mod tests {
     #[test]
     fn an_absent_incident_keeps_the_releases_of_both_reconciliations()
     -> Result<(), Box<dyn std::error::Error>> {
-        let (output, released) = drift_after_two_releases(&json!([{
-            "status": "changed",
-            "reservation_id": ReservationId::new(),
-            "effects": [{
-                "kind": "incursion",
-                "incident_id": REPLAY_RESERVATION_ID,
-                "foreign_reservation_ids": [ReservationId::new()],
-                "paths": ["path-0.rs"],
-                "commits": []
-            }]
-        }]))?;
+        let (output, released) = drift_after_two_releases(&json!([incursion(
+            ReservationId::new(),
+            &[IncursionIncidentId::new()]
+        )]))?;
 
         assert!(matches!(
             output.post_tool_use_rendering_with_live_incursions(
@@ -7226,20 +7254,8 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let reservation_id = ReservationId::new();
         let [present, absent] = [(); 2].map(|()| IncursionIncidentId::new());
-        let effects = [present, absent].map(|incident_id| {
-            json!({
-                "kind": "incursion",
-                "incident_id": incident_id,
-                "foreign_reservation_ids": [ReservationId::new()],
-                "paths": ["path-0.rs"],
-                "commits": []
-            })
-        });
-        let (output, _) = drift_after_two_releases(&json!([{
-            "status": "changed",
-            "reservation_id": reservation_id,
-            "effects": effects
-        }]))?;
+        let (output, _) =
+            drift_after_two_releases(&json!([incursion(reservation_id, &[present, absent])]))?;
         let mut told_incursions = ToldIncursions::default();
 
         let rendering = output.post_tool_use_rendering_with_live_incursions(
@@ -7304,18 +7320,10 @@ mod tests {
     fn earlier_incidents_above_the_limit_get_one_line_with_their_count()
     -> Result<(), Box<dyn std::error::Error>> {
         let reservation_id = ReservationId::new();
-        let report = serde_json::from_value(json!({
-            "comparison": "cheap_delta", "widening": {"status": "not_needed"},
-            "results": [{
-                "status": "changed",
-                "reservation_id": reservation_id,
-                "effects": [{
-                    "kind": "narrowed",
-                    "removed_scopes": [{"path": "src/lib.rs", "kind": "file"}]
-                }]
-            }],
-            "scope_acquisition": {"status": "permitted"}
-        }))?;
+        let report = test_support::permitted_report(
+            &json!({"status": "not_needed"}),
+            &json!([narrowed(reservation_id)]),
+        )?;
         let incident_ids = [(); MAXIMUM_EARLIER_INCIDENTS + 1].map(|()| IncursionIncidentId::new());
         let stated_ids = &incident_ids[..MAXIMUM_EARLIER_INCIDENTS];
         let assert_states_each_incident = |blocks: &[String]| {
@@ -7347,6 +7355,182 @@ mod tests {
         // The literal value fixes the documented limit of 5 earlier incidents on purpose.
         assert_eq!(stated.len(), 5, "{stated:?}");
         assert!(others.contains("has 1 more open incidents"), "{others}");
+        Ok(())
+    }
+
+    /// The result of a reservation that recorded one incursion for each of `incident_ids`.
+    fn incursion(reservation_id: ReservationId, incident_ids: &[IncursionIncidentId]) -> Value {
+        let effects = incident_ids
+            .iter()
+            .map(|incident_id| {
+                json!({
+                    "kind": "incursion",
+                    "incident_id": incident_id,
+                    "foreign_reservation_ids": [ReservationId::new()],
+                    "paths": ["path-0.rs"],
+                    "commits": []
+                })
+            })
+            .collect::<Vec<_>>();
+        test_support::changed(reservation_id, &effects)
+    }
+
+    /// The result of a reservation that lost a file without work.
+    fn narrowed(reservation_id: ReservationId) -> Value {
+        test_support::changed(
+            reservation_id,
+            &[json!({
+                "kind": "narrowed",
+                "removed_scopes": [{"path": "src/lib.rs", "kind": "file"}]
+            })],
+        )
+    }
+
+    fn first_touch() -> Value {
+        json!({
+            "status": "first_touch_claimed",
+            "acquisition": {
+                "kind": "appended",
+                "reservation_id": ReservationId::new(),
+                "target": {
+                    "ref": "refs/heads/main",
+                    "short_name": "main",
+                    "source": "repository_trunk",
+                    "commit": "2".repeat(40)
+                },
+                "coordination_run_id": CoordinationRunId::new(),
+                "phase_start_head": "2".repeat(40),
+                "marker_publication": {"status": "published"},
+                "session_mapping_publication": {"status": "published"}
+            },
+            "scopes": [{"path": "src/lib.rs", "kind": "file"}]
+        })
+    }
+
+    /// The detail and the effect that the hook states.
+    fn stated(
+        rendering: Result<PostToolUseRendering, UndecidedIncursions>,
+    ) -> Result<(String, FeedbackEffect), Box<dyn std::error::Error>> {
+        match rendering {
+            Ok(PostToolUseRendering::Feedback { detail, effect, .. }) => Ok((detail, effect)),
+            Ok(PostToolUseRendering::NoFeedback) => Err("the hook should state feedback".into()),
+            Err(UndecidedIncursions) => Err("the hook should decide the incursions".into()),
+        }
+    }
+
+    /// The line has the words of a report that holds only the unreadable phase start.
+    #[test]
+    fn an_unreadable_phase_start_is_stated_beside_an_incursion()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let entering = ReservationId::new();
+        let incident_id = IncursionIncidentId::new();
+        let unreadable = test_support::unreadable_phase_start(ReservationId::new());
+        let entered = incursion(entering, &[incident_id]);
+        let expected = checked_drift(&json!([unreadable]))?.message;
+        let reservations = reservations_with_open_incidents(entering, &[incident_id])?;
+
+        for results in [json!([unreadable, entered]), json!([entered, unreadable])] {
+            let output = checked_drift(&results)?;
+            let mut told_incursions = ToldIncursions::default();
+
+            assert_eq!(
+                stated(Ok(output.post_tool_use_rendering_without_live_incursions()))?,
+                (expected.clone(), FeedbackEffect::Notice)
+            );
+
+            let (detail, effect) = stated(output.post_tool_use_rendering_with_live_incursions(
+                &reservations,
+                &mut told_incursions,
+            ))?;
+            assert_eq!(effect, FeedbackEffect::stop(StopCause::Incursion));
+            assert!(detail.starts_with("INCURSION: reservation"), "{detail}");
+            assert_eq!(detail.matches(&expected).count(), 1, "{detail}");
+            assert!(told_incursions.names_incident(incident_id));
+        }
+        Ok(())
+    }
+
+    /// The hook states the line one time, also when it quotes the message that has the line.
+    #[test]
+    fn an_unreadable_phase_start_is_stated_once_without_an_incursion()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let not_needed = json!({"status": "not_needed"});
+        let unreadable = test_support::unreadable_phase_start(ReservationId::new());
+        let expected = checked_drift(&json!([unreadable]))?.message;
+
+        for (condition, path_attribution, other_results, expected_effect) in [
+            (
+                "a first touch",
+                first_touch(),
+                Vec::new(),
+                FeedbackEffect::Notice,
+            ),
+            (
+                "a collision",
+                not_needed.clone(),
+                vec![test_support::collision(
+                    ReservationId::new(),
+                    ReservationId::new(),
+                )],
+                FeedbackEffect::stop(StopCause::ScopeOverlap),
+            ),
+            (
+                "a widening",
+                not_needed.clone(),
+                vec![test_support::widening(ReservationId::new())],
+                FeedbackEffect::Notice,
+            ),
+            (
+                "an ambiguous attribution",
+                test_support::ambiguous_attribution([ReservationId::new(), ReservationId::new()]),
+                Vec::new(),
+                FeedbackEffect::stop(StopCause::AttributionRequired),
+            ),
+            (
+                "no other result",
+                not_needed,
+                Vec::new(),
+                FeedbackEffect::Notice,
+            ),
+        ] {
+            let mut results = other_results;
+            results.push(unreadable.clone());
+            let report = test_support::permitted_report(&path_attribution, &Value::Array(results))?;
+            let output = test_support::drift_envelope(report);
+
+            let (detail, effect) = stated(output.post_tool_use_rendering())?;
+
+            assert_eq!(effect, expected_effect, "{condition}");
+            assert_eq!(
+                detail.matches(&expected).count(),
+                1,
+                "{condition}: {detail}"
+            );
+        }
+        Ok(())
+    }
+
+    /// A front end reads the blocks and not the message.
+    #[test]
+    fn the_presentation_beside_an_incursion_has_collisions_and_unreadable_phase_starts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let entered = incursion(ReservationId::new(), &[IncursionIncidentId::new()]);
+        let collided = test_support::collision(ReservationId::new(), ReservationId::new());
+        let unreadable = test_support::unreadable_phase_start(ReservationId::new());
+        let (collision_line, _) =
+            stated(checked_drift(&json!([collided]))?.post_tool_use_rendering())?;
+        let unreadable_line = checked_drift(&json!([unreadable]))?.message;
+
+        let envelope =
+            serde_json::to_value(checked_drift(&json!([entered, collided, unreadable]))?)?;
+
+        assert_eq!(
+            envelope["presentation"]["blocks"],
+            json!([
+                {"summary": IMMEDIATE_STOP_SUMMARY, "detail": collision_line},
+                {"summary": unreadable_line, "detail": unreadable_line}
+            ])
+        );
         Ok(())
     }
 
