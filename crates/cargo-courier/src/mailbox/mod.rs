@@ -8,25 +8,26 @@ mod admission;
     reason = "tests should panic on unexpected values"
 )]
 mod admission_tests;
+pub(crate) mod arming;
 mod capacity;
 mod claim;
 mod constants;
-mod delivery;
+pub(crate) mod delivery;
 #[cfg(test)]
 #[allow(
     clippy::panic,
     clippy::unwrap_used,
     reason = "tests should panic on unexpected values"
 )]
-mod delivery_tests;
+pub(crate) mod delivery_tests;
 pub(crate) mod durable;
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
     reason = "tests should panic on unexpected values"
 )]
-mod fixture;
-mod index;
+pub(crate) mod fixture;
+pub(crate) mod index;
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -43,7 +44,7 @@ mod receipts;
 )]
 mod receipts_tests;
 pub(crate) mod record;
-mod recovery;
+pub(crate) mod recovery;
 #[cfg(test)]
 #[allow(
     clippy::panic,
@@ -60,8 +61,8 @@ mod repeat;
 mod repeat_tests;
 mod result;
 pub(crate) mod review;
-mod schedule;
-mod settlement;
+pub(crate) mod schedule;
+pub(crate) mod settlement;
 
 use std::path::Path;
 use std::path::PathBuf;
@@ -102,11 +103,12 @@ use crate::identity::MailboxId;
 use crate::identity::MessageId;
 use crate::message::Timestamp;
 use crate::process::ProcessError;
+use crate::wake::timer::TimerError;
 use crate::wake::timer::Timers;
 
 /// The folder of one mailbox, with its schedule and its index.
 #[derive(Debug)]
-struct Mailbox {
+pub(crate) struct Mailbox {
     id:      MailboxId,
     folder:  PathBuf,
     /// The largest number of messages that the settings permit.
@@ -146,6 +148,8 @@ pub(crate) enum MailboxError {
     Process(#[from] ProcessError),
     #[error("the reservation of message {0} does not exist")]
     ReservationLost(MessageId),
+    #[error("no wake is confirmed")]
+    Wake(#[from] TimerError),
     #[error("the index has no JSON form")]
     Form(#[from] Error),
     #[error(transparent)]
@@ -180,13 +184,15 @@ pub(crate) fn stored_result(
     settings: &Settings,
     budget: &mut Budget,
 ) -> Result<StoredResult, ResultError> {
-    let root = state_root()?.join(MAILBOXES_FOLDER);
-    let mailbox = Mailbox::at(&root, &query.recipient, settings);
+    let mailbox = Mailbox::at(&root()?, &query.recipient, settings);
     match result::lookup(&mailbox, query, settings, budget) {
         Err(ResultError::Index(RecordError::Missing)) => Ok(StoredResult::Unknown),
         result => result,
     }
 }
+
+/// The folder of the mailboxes of this machine.
+pub(crate) fn root() -> Result<PathBuf, HomeError> { Ok(state_root()?.join(MAILBOXES_FOLDER)) }
 
 impl Mailbox {
     /// Opens the mailbox `id` and creates its files when they are absent.
@@ -195,8 +201,21 @@ impl Mailbox {
         settings: &Settings,
         budget: &mut Budget,
     ) -> Result<Self, MailboxError> {
-        let root = state_root()?.join(MAILBOXES_FOLDER);
-        Self::open_in(&root, id, settings, budget)
+        Self::open_in(&root()?, id, settings, budget)
+    }
+
+    /// Opens the mailbox `id` in the folder `root`. A mailbox that never had a message is absent,
+    /// and this creates nothing.
+    pub(crate) fn existing(
+        root: &Path,
+        id: &MailboxId,
+        settings: &Settings,
+        budget: &mut Budget,
+    ) -> Result<Option<Self>, MailboxError> {
+        if !root.join(id.to_string()).is_dir() {
+            return Ok(None);
+        }
+        Self::open_in(root, id, settings, budget).map(Some)
     }
 
     fn open_in(
@@ -232,7 +251,7 @@ impl Mailbox {
     }
 
     /// Takes the lock inside the time of `budget`.
-    fn lock(&self, budget: &Budget) -> Result<MailboxLock, MailboxError> {
+    pub(crate) fn lock(&self, budget: &Budget) -> Result<MailboxLock, MailboxError> {
         let wait = budget.deadline.remaining()?;
         Ok(MailboxLock::acquire(&self.folder, wait)?)
     }

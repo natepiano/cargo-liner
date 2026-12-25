@@ -94,13 +94,13 @@ pub(crate) struct Settings {
     pub(crate) program:          String,
     pub(crate) quiet:            QuietSettings,
     pub(crate) receipts:         ReceiptSettings,
-    repair_interval:             Duration,
+    pub(crate) repair_interval:  Duration,
     pub(crate) repeats:          RepeatSettings,
     pub(crate) routes:           RouteSettings,
     pub(crate) slots:            SlotSettings,
     pub(crate) temporary_expiry: Duration,
     pub(crate) version:          u64,
-    wake:                        WakeSettings,
+    pub(crate) wake:             WakeSettings,
     /// The time zone of the user.
     pub(crate) zone:             Zone,
     faults:                      Vec<SettingFault>,
@@ -225,10 +225,10 @@ pub(crate) struct SlotSettings {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct WakeSettings {
-    cleanup_entries: u64,
-    cpu_time:        Duration,
-    retry_delays:    Vec<Duration>,
+pub(crate) struct WakeSettings {
+    pub(crate) cleanup_entries: u64,
+    pub(crate) cpu_time:        Duration,
+    retry_delays:               Vec<Duration>,
 }
 
 impl MachineSettings {

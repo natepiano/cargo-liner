@@ -45,7 +45,7 @@ enum RecipientMachine {
 /// The current conversation of a recipient.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
-enum CurrentConversation {
+pub(crate) enum CurrentConversation {
     Known(NativeId),
     /// The staff member has no conversation yet.
     None,
@@ -58,15 +58,15 @@ impl From<Option<NativeId>> for CurrentConversation {
 /// The one mailbox that an address names, with the facts that decide the delivery.
 #[derive(Debug, PartialEq, Serialize)]
 pub(crate) struct Recipient {
-    pub(crate) mailbox: MailboxId,
-    pub(crate) bound:   BoundRecipient,
-    family:             Family,
+    pub(crate) mailbox:      MailboxId,
+    pub(crate) bound:        BoundRecipient,
+    pub(crate) family:       Family,
     #[serde(flatten)]
-    machine:            RecipientMachine,
-    role:               RecipientRole,
-    hold:               Hold,
-    quiet_period:       QuietPeriod,
-    current:            CurrentConversation,
+    machine:                 RecipientMachine,
+    role:                    RecipientRole,
+    pub(crate) hold:         Hold,
+    pub(crate) quiet_period: QuietPeriod,
+    pub(crate) current:      CurrentConversation,
 }
 
 impl Recipient {

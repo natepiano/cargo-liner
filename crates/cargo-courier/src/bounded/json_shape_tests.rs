@@ -60,6 +60,22 @@ fn a_text_above_the_value_limit_stops() {
 }
 
 #[test]
+fn keys_with_no_value_stop_above_the_value_limit() {
+    let text = |keys: usize| {
+        let keys: Vec<String> = (0..keys).map(|key| format!("\"{key}\"")).collect();
+        format!("{{{}}}", keys.join(","))
+    };
+    assert!(matches!(
+        read(&text(LIMITS.values)),
+        Err(JsonError::Syntax(_))
+    ));
+    assert!(matches!(
+        read(&text(LIMITS.values + 1)),
+        Err(JsonError::TooManyValues)
+    ));
+}
+
+#[test]
 fn a_repeated_key_stops_at_each_level() {
     let message = "an object has the key `a` two times";
     assert_eq!(repeated_key(r#"{"a":1,"b":2,"a":3}"#), message);

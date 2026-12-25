@@ -1,9 +1,9 @@
 //! The forms of the process records.
 
 // linux record
-/// The process exited. Its parent can still have to collect its status.
+/// The process exited, and the system removes its record.
 #[cfg(target_os = "linux")]
-pub(super) const EXITED_STATES: [&str; 3] = ["Z", "X", "x"];
+pub(super) const EXITED_STATES: [&str; 2] = ["X", "x"];
 /// The position after the name of the process, as in each `_FIELD`. The name can hold spaces and
 /// parentheses.
 #[cfg(target_os = "linux")]
@@ -15,6 +15,12 @@ pub(super) const RECORD_BYTES: usize = 4_096;
 pub(super) const START_FIELD: usize = 19;
 #[cfg(target_os = "linux")]
 pub(super) const STATE_FIELD: usize = 0;
+/// The number of threads, with a first thread that exited.
+#[cfg(target_os = "linux")]
+pub(super) const THREADS_FIELD: usize = 17;
+/// The first thread exited. The process runs while it has another thread.
+#[cfg(target_os = "linux")]
+pub(super) const ZOMBIE_STATE: &str = "Z";
 
 // macos record
 /// `SZOMB` in `sys/proc.h`: the process exited and its parent did not collect its status.

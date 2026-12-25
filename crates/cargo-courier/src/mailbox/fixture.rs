@@ -4,7 +4,9 @@ use std::cell::Cell;
 use std::cell::RefCell;
 use std::fs;
 use std::fs::File;
+use std::fs::Permissions;
 use std::io;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process;
@@ -34,12 +36,52 @@ use crate::message::StoredMessage;
 use crate::message::Timestamp;
 use crate::process::Pid;
 use crate::process::process_start;
+use crate::wake::timer::Timers;
 
 pub(super) const WAIT: Duration = Duration::from_secs(10);
 
+const CALLS_FILE: &str = "calls";
+/// The mailbox of most scenarios.
+pub(super) const MAILBOX: &str = "staff-s0a1b2c3d4e5";
+/// The end of a `systemd-run` that starts no timer.
+pub(crate) const FAILS: &str = "echo no manager >&2; exit 1";
+/// The end of a `systemd-run` that starts each timer.
+pub(crate) const STARTS: &str = "exit 0";
+
+/// Scripts in the place of the programs of the service manager. Each one records its call.
+pub(crate) fn write_programs(folder: &Path, systemd_run: &str) {
+    for (name, end) in [("systemd-run", systemd_run), ("systemctl", STARTS)] {
+        let path = folder.join(name);
+        let calls = folder.join(CALLS_FILE);
+        let script = format!(
+            "#!/bin/sh\necho \"{name} $*\" >> '{}'\n{end}\n",
+            calls.display()
+        );
+        fs::write(&path, script).unwrap();
+        fs::set_permissions(&path, Permissions::from_mode(0o700)).unwrap();
+    }
+}
+
+/// The timers of a `systemd-run` that ends with the lines `end`, and the folder of the programs.
+pub(crate) fn scripted(end: &str) -> (Timers, TempDir) {
+    let programs = folder();
+    write_programs(programs.path(), end);
+    let timers = Timers::in_folders(programs.path().as_os_str()).unwrap();
+    (timers, programs)
+}
+
+/// The calls of the programs in `folder`.
+pub(crate) fn calls(folder: &Path) -> Vec<String> {
+    fs::read_to_string(folder.join(CALLS_FILE))
+        .unwrap_or_default()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
 /// A temporary folder in memory, where the system has one. A change of a folder on the disk waits
 /// while another program flushes that disk.
-pub(super) fn folder() -> TempDir {
+pub(crate) fn folder() -> TempDir {
     if cfg!(target_os = "linux") {
         TempDir::new_in("/dev/shm").unwrap()
     } else {
@@ -48,14 +90,14 @@ pub(super) fn folder() -> TempDir {
 }
 
 /// A mailbox in its own state folder.
-pub(super) struct Fixture {
+pub(crate) struct Fixture {
     root:                TempDir,
     pub(super) settings: Settings,
     pub(super) budget:   Budget,
 }
 
 impl Fixture {
-    pub(super) fn new() -> Self { Self::in_folder(folder()) }
+    pub(crate) fn new() -> Self { Self::in_folder(folder()) }
 
     /// A mailbox on the disk, for a test that measures the disk.
     pub(super) fn on_disk() -> Self { Self::in_folder(TempDir::new().unwrap()) }
@@ -73,7 +115,7 @@ impl Fixture {
     }
 
     /// The folder that has the mailbox.
-    pub(super) fn root(&self) -> &Path { self.root.path() }
+    pub(crate) fn root(&self) -> &Path { self.root.path() }
 }
 
 /// The approved defaults on the machine that has the timers.
@@ -89,7 +131,16 @@ pub(super) fn open_at(
     settings: &Settings,
     budget: &mut Budget,
 ) -> Result<Mailbox, MailboxError> {
-    let id = MailboxId::try_from("staff-s0a1b2c3d4e5").unwrap();
+    open_mailbox(root, MAILBOX, settings, budget)
+}
+
+pub(super) fn open_mailbox(
+    root: &Path,
+    name: &str,
+    settings: &Settings,
+    budget: &mut Budget,
+) -> Result<Mailbox, MailboxError> {
+    let id = MailboxId::try_from(name).unwrap();
     Mailbox::open_in(root, &id, settings, budget)
 }
 
@@ -118,7 +169,7 @@ pub(super) fn reservation(id: MessageId, bytes: u64, settings: &Settings) -> Res
 
 pub(super) fn time(text: &str) -> Timestamp { Timestamp::try_from(text).unwrap() }
 
-pub(super) fn message(body: &str) -> StoredMessage { message_from("session:a", body) }
+pub(crate) fn message(body: &str) -> StoredMessage { message_from("session:a", body) }
 
 /// A message of the conversation `sender`.
 pub(super) fn message_from(sender: &str, body: &str) -> StoredMessage {
@@ -175,11 +226,18 @@ pub(super) enum FlushMode {
 
 thread_local! {
     static FLUSHES: Cell<u32> = const { Cell::new(0) };
+    static ON_FLUSH: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
     static FLUSH_MODE: RefCell<FlushMode> = const { RefCell::new(FlushMode::Counted) };
 }
 
+/// Runs `work` one time, at the next flush of this thread. It gives a test a point inside a change.
+pub(super) fn at_next_flush(work: impl FnOnce() + 'static) { ON_FLUSH.set(Some(Box::new(work))); }
+
 /// The flush of the unit tests.
 pub(super) fn flush(file: &File) -> io::Result<()> {
+    if let Some(work) = ON_FLUSH.take() {
+        work();
+    }
     let number = FLUSHES.get() + 1;
     FLUSHES.set(number);
     match FLUSH_MODE.with_borrow(FlushMode::clone) {

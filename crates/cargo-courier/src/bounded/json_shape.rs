@@ -12,7 +12,8 @@ pub(crate) struct ShapeLimits {
     pub(crate) bytes:  usize,
     /// The number of arrays and objects that are open at the same time.
     pub(crate) depth:  usize,
-    /// The number of values. An array or an object is one value, and a key is no value.
+    /// The number of values. An array or an object is one value. The keys have a count of their
+    /// own with the same limit.
     pub(crate) values: usize,
 }
 
@@ -46,12 +47,14 @@ enum Position {
 /// One pass over JSON text.
 ///
 /// It does not find syntax errors. `serde_json` stops at the first one, and the counts are correct
-/// up to that byte.
+/// up to that byte. The scan continues after it, so `Scan::keys` limits the keys that have no
+/// value.
 struct Scan<'text> {
     text:       &'text [u8],
     next:       usize,
     containers: Vec<Container<'text>>,
     position:   Position,
+    keys:       usize,
     values:     usize,
 }
 
@@ -62,6 +65,7 @@ impl<'text> Scan<'text> {
             next: 0,
             containers: Vec::new(),
             position: Position::Value,
+            keys: 0,
             values: 0,
         }
     }
@@ -83,6 +87,7 @@ impl<'text> Scan<'text> {
                     self.skip_string();
                     match (&self.position, self.containers.last_mut()) {
                         (Position::Key, Some(Container::Object(keys))) => {
+                            count(&mut self.keys, limits)?;
                             let key = decoded(&self.text[start..self.next])?;
                             if let Some(repeated) = keys.replace(key) {
                                 return Err(JsonError::DuplicateKey(
@@ -90,12 +95,12 @@ impl<'text> Scan<'text> {
                                 ));
                             }
                         },
-                        _ => self.count(limits)?,
+                        _ => count(&mut self.values, limits)?,
                     }
                 },
                 _ => {
                     self.skip_scalar();
-                    self.count(limits)?;
+                    count(&mut self.values, limits)?;
                 },
             }
         }
@@ -103,20 +108,12 @@ impl<'text> Scan<'text> {
     }
 
     fn open(&mut self, container: Container<'text>, limits: ShapeLimits) -> Result<(), JsonError> {
-        self.count(limits)?;
+        count(&mut self.values, limits)?;
         if self.containers.len() >= limits.depth {
             return Err(JsonError::TooDeep);
         }
         self.containers.push(container);
         self.position = self.first_position();
-        Ok(())
-    }
-
-    const fn count(&mut self, limits: ShapeLimits) -> Result<(), JsonError> {
-        self.values += 1;
-        if self.values > limits.values {
-            return Err(JsonError::TooManyValues);
-        }
         Ok(())
     }
 
@@ -161,6 +158,17 @@ pub(crate) fn parse<T: DeserializeOwned>(text: &[u8], limits: ShapeLimits) -> Re
     }
     Scan::new(text).check(limits)?;
     Ok(serde_json::from_slice(text)?)
+}
+
+/// Adds one to `Scan::keys` or `Scan::values`.
+///
+/// Each key of valid JSON has a value, so only damaged JSON has more keys than values.
+const fn count(counter: &mut usize, limits: ShapeLimits) -> Result<(), JsonError> {
+    *counter += 1;
+    if *counter > limits.values {
+        return Err(JsonError::TooManyValues);
+    }
+    Ok(())
 }
 
 /// The bytes of a key in its quotes. A key with an escape gives the same bytes as its plain form.

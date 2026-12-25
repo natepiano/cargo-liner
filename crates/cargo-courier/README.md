@@ -3,8 +3,8 @@
 Send, store and confirm messages between agent sessions.
 One executable holds each command.
 
-No command delivers mail yet. `send` checks its options and its message, and then refuses.
-`status`, `receive`, `staff-index`, `listen` and `hook-check` work.
+`send` checks its options and its message, and then refuses.
+`status`, `receive`, `staff-index`, `wake`, `listen` and `hook-check` work.
 Each other command prints a `REFUSED` line and returns 2.
 
 ## Commands
@@ -89,6 +89,33 @@ A header that the command cannot read gives `unknown`.
 The sender can reduce the time and the read limit of a request. It cannot increase them above the settings of the receiver.
 To store a message, both machines need the same `courier.settings.version`, and their clocks can differ by `courier.clock.skew_seconds` at most. A question for the result needs neither.
 A login shell that prints text for a command without a terminal stops each request.
+
+## `wake`
+
+`wake --mailbox <name> [--version <number>]` does the due work of one mailbox and then ends.
+The name is `staff-<id>`, `session-<id>` or `codex-<id>`.
+A timer gives `--version` to name itself. A person can omit it. The due work always comes from the files of the mailbox.
+The command does the work in this order:
+
+1. Deliver each urgent message alone.
+2. Look for the receipt of each earlier delivery.
+3. Try the rejected urgent deliveries again, and then the rejected routine deliveries.
+4. Deliver one group of routine messages.
+
+`courier.batch.messages` and `courier.batch.bytes` limit a group. Mail for a recipient with no quiet period goes one message at a time.
+A hold of the recipient keeps the routine mail. Urgent mail still goes.
+A route that is `off` keeps all mail. The Codex route is not built, so its mail also stays.
+`courier.slots.routine` and `courier.slots.urgent` limit the deliveries at one time on the machine. When a delivery ends, the command wakes the mailbox that waits longest for a slot.
+Before the first byte leaves, the mailbox records that the delivery can reach the recipient. After that, only proof that the recipient got nothing permits another try.
+No route can read a receipt yet. A delivery without proof is not sent again.
+
+At its end, the command makes sure that a timer exists for the first work that remains. It keeps a timer that already covers this work. Work that no route or slot takes waits `courier.repair.interval_seconds`.
+After `courier.wake.cpu_seconds` of processor time, the command begins no more work and leaves the rest to the next timer.
+The timer is a unit of the systemd user manager, so `systemd-run` and `systemctl` must be in `PATH`. A timer on another machine is not built.
+An absent mailbox or a mailbox with no work starts no timer and gives success.
+A recipient that cannot be read at the start gives a failure, and no deadline changes.
+A failure in one part of the work does not stop the other parts. The command then returns 3.
+A route that refuses a delivery is no failure. Its cause goes to stderr, and the mail stays.
 
 ## Routing index
 

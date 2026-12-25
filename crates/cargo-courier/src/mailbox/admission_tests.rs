@@ -3,9 +3,8 @@
 use std::array;
 use std::env;
 use std::fs;
-use std::fs::Permissions;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::process;
 use std::process::Command;
 use std::process::Stdio;
 use std::thread;
@@ -27,15 +26,22 @@ use super::constants::INDEX_FILE;
 use super::constants::PENDING_FOLDER;
 use super::constants::SCHEDULE_FILE;
 use super::constants::TEMPORARY_FOLDER;
+use super::delivery_tests;
+use super::delivery_tests::QUIET;
 use super::fixture;
+use super::fixture::FAILS;
 use super::fixture::Fixture;
 use super::fixture::FlushMode;
+use super::fixture::STARTS;
 use super::index::Index;
 use super::result::StoredResult;
 use super::schedule::Reservation;
 use super::schedule::Schedule;
 use super::schedule::Writer;
+use crate::budget::Budget;
+use crate::budget::Deadline;
 use crate::config::Settings;
+use crate::identity::MessageId;
 use crate::identity::Priority;
 use crate::message::Hold;
 use crate::message::Protection;
@@ -45,32 +51,15 @@ use crate::message::Timestamp;
 use crate::outcome::HandoffWait;
 use crate::process::Pid;
 use crate::process::ProcessStart;
+use crate::wake::timer::ArmedWake;
 use crate::wake::timer::TimerError;
 use crate::wake::timer::Timers;
 
-const CALLS_FILE: &str = "calls";
 const MESSAGE_FILE: &str = "message.json";
 const COPIES_FOLDER: &str = "copies";
 const COPY_VARIABLE: &str = "COURIER_TEST_COPY_FOLDER";
 const COPY_TEST: &str = "mailbox::admission_tests::copy_an_admission_for_the_other_test";
 const STATE_FOLDER: &str = "state";
-
-const FAILS: &str = "echo no manager >&2; exit 1";
-const STARTS: &str = "exit 0";
-
-/// Scripts in the place of the programs of the service manager. Each one records its call.
-fn write_programs(folder: &Path, systemd_run: &str) {
-    for (name, end) in [("systemd-run", systemd_run), ("systemctl", STARTS)] {
-        let path = folder.join(name);
-        let calls = folder.join(CALLS_FILE);
-        let script = format!(
-            "#!/bin/sh\necho \"{name} $*\" >> '{}'\n{end}\n",
-            calls.display()
-        );
-        fs::write(&path, script).unwrap();
-        fs::set_permissions(&path, Permissions::from_mode(0o700)).unwrap();
-    }
-}
 
 /// A mailbox with its own service manager.
 struct Scene {
@@ -86,30 +75,35 @@ impl Scene {
     fn with_systemd_run(systemd_run: &str) -> Self { Self::of(Fixture::new(), systemd_run) }
 
     fn of(mut fixture: Fixture, systemd_run: &str) -> Self {
-        let programs = fixture::folder();
-        write_programs(programs.path(), systemd_run);
+        let (timers, programs) = fixture::scripted(systemd_run);
         Self {
             mailbox: fixture.open().unwrap(),
             fixture,
-            timers: Timers::in_folders(programs.path().as_os_str()).unwrap(),
+            timers,
             programs,
         }
     }
 
     fn admit(&self, request: &AdmitRequest, now: Timestamp) -> Result<Admitted, AdmitRefusal> {
-        let budget = &mut fixture::budget();
+        self.admit_within(fixture::WAIT, request, now)
+    }
+
+    fn admit_within(
+        &self,
+        time: Duration,
+        request: &AdmitRequest,
+        now: Timestamp,
+    ) -> Result<Admitted, AdmitRefusal> {
+        let budget = &mut Budget {
+            deadline: Deadline::after(time),
+            ..fixture::budget()
+        };
         let settings = &self.fixture.settings;
         admission::admit(&self.mailbox, request, now, &self.timers, settings, budget)
     }
 
     /// The calls of the service manager.
-    fn calls(&self) -> Vec<String> {
-        fs::read_to_string(self.programs.path().join(CALLS_FILE))
-            .unwrap_or_default()
-            .lines()
-            .map(str::to_owned)
-            .collect()
-    }
+    fn calls(&self) -> Vec<String> { fixture::calls(self.programs.path()) }
 
     fn state(&self) -> (Schedule, Index) {
         let budget = &mut fixture::budget();
@@ -125,6 +119,15 @@ impl Scene {
         let version = schedule.version;
         change(&mut schedule);
         schedule.commit(&lock, version, budget).unwrap();
+    }
+
+    /// Leaves the reservation of message `id` that a writer made at `start` before it stopped.
+    fn stop_a_writer(&self, id: MessageId, quiet: Duration) {
+        let mut reservation = fixture::reservation(id, 500, &self.fixture.settings);
+        reservation.writer.start = delivery_tests::other_start();
+        self.change(|schedule| {
+            schedule.reserve(reservation, quiet, start());
+        });
     }
 
     fn files(&self, folder: &str) -> Vec<String> { files(&self.mailbox.folder.join(folder)) }
@@ -295,6 +298,67 @@ fn a_failed_wake_leaves_the_mailbox_as_it_was() {
 }
 
 #[test]
+fn a_timer_program_that_does_not_end_leaves_time_for_the_withdrawal() {
+    let scene = Scene::with_systemd_run("exec sleep 5");
+    let refusal = scene
+        .admit_within(
+            Duration::from_millis(1_200),
+            &batched(fixture::message("body")),
+            start(),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(refusal, AdmitRefusal::WakeFailed(TimerError::Deadline(_))),
+        "{refusal}"
+    );
+    scene.assert_empty();
+}
+
+#[test]
+fn a_withdrawn_message_leaves_the_deadline_of_a_first_attempt() {
+    let scene = Scene::with_systemd_run(FAILS);
+    let other = delivery_tests::Scene::open(scene.fixture.root());
+    let routine = other.add_new("routine", start());
+    let now = delivery_tests::due();
+    other.claim(&routine, now);
+    let refusal = scene.admit(&urgent("urgent"), now).unwrap_err();
+    assert!(matches!(refusal, AdmitRefusal::WakeFailed(_)), "{refusal}");
+    let end = now.plus(scene.fixture.settings.delivery.timeout);
+    assert_eq!(scene.state().0.earliest_deadline(), Some(end));
+}
+
+#[test]
+fn a_wake_whose_time_is_over_is_no_wake_for_a_new_message() {
+    let scene = Scene::new();
+    scene
+        .admit(&request(fixture::message("first")), start())
+        .unwrap();
+    let later = start().plus(Duration::from_hours(1));
+    scene
+        .admit(&request(fixture::message("second")), later)
+        .unwrap();
+    assert_eq!(scene.state().0.wake.unwrap().armed_for, later);
+    let calls = scene.calls();
+    assert!(calls[1].starts_with("systemd-run "), "{calls:?}");
+}
+
+#[test]
+fn a_wake_whose_time_is_over_is_no_wake_for_a_new_notice() {
+    let scene = Scene::new();
+    scene
+        .admit(&request(fixture::message("first")), start())
+        .unwrap();
+    let messages = scene.fixture.settings.mailbox.routine.messages;
+    scene.change(|schedule| schedule.counts.routine.messages = messages);
+    let later = start().plus(Duration::from_hours(1));
+    let refusal = scene
+        .admit(&request(fixture::message("refused")), later)
+        .unwrap_err();
+    assert!(matches!(refusal, AdmitRefusal::RoutineFull), "{refusal}");
+    assert_eq!(scene.state().0.wake.unwrap().armed_for, later);
+}
+
+#[test]
 fn only_an_earlier_deadline_starts_another_timer() {
     let scene = Scene::new();
     let quiet = Duration::from_mins(15);
@@ -382,7 +446,7 @@ fn a_reservation_belongs_to_its_writer_while_it_runs() {
     scene.change(|schedule| {
         schedule.reservations = vec![Reservation {
             writer: Writer {
-                pid:   Pid::from(std::process::id()),
+                pid:   Pid::from(process::id()),
                 start: start_of_other,
             },
             ..reservation
@@ -398,6 +462,21 @@ fn a_reservation_belongs_to_its_writer_while_it_runs() {
     assert_eq!(
         (routine.messages, routine.bytes),
         (1, index.entries[0].bytes)
+    );
+}
+
+#[test]
+fn a_batch_after_a_stopped_writer_has_a_new_start() {
+    let scene = Scene::new();
+    let request = batched(fixture::message("body"));
+    scene.stop_a_writer(request.message.id, QUIET);
+    let now = start().plus(Duration::from_mins(20));
+    assert_eq!(
+        scene.admit(&request, now).unwrap(),
+        Admitted::Stored {
+            due:  now.plus(QUIET),
+            wait: Some(HandoffWait::Batch),
+        }
     );
 }
 
@@ -474,12 +553,13 @@ fn a_held_recipient_gets_its_mail_after_it_resumes() {
     }
 }
 
-/// Reserves `request`, lets another writer make `change`, and then stores the message.
+/// Reserves `request`, lets another writer make `change`, and then stores the message. It gives the
+/// wake that has no use after that.
 fn store_after(
     scene: &Scene,
     request: &AdmitRequest,
     change: impl FnOnce(&mut Schedule),
-) -> Result<(), AdmitRefusal> {
+) -> Result<Option<ArmedWake>, AdmitRefusal> {
     let Scene {
         fixture,
         mailbox,
@@ -502,7 +582,6 @@ fn store_after(
         settings,
         budget,
     )
-    .map(drop)
 }
 
 #[test]
@@ -538,6 +617,31 @@ fn a_wake_that_a_pass_used_is_armed_again() {
 }
 
 #[test]
+fn a_writer_keeps_the_later_wake_of_a_pass() {
+    let scene = Scene::new();
+    // The wake of the writer started a pass, which found the reservation.
+    let of_pass = |version| ArmedWake {
+        armed_for: start().plus(Duration::from_secs(1)),
+        unit: "pass".to_owned(),
+        version,
+    };
+    let mut stored = None;
+    let unused = store_after(&scene, &urgent("body"), |schedule| {
+        schedule.wake = Some(of_pass(schedule.version + 1));
+        stored.clone_from(&schedule.wake);
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(scene.state().0.wake, stored);
+    let calls = scene.calls();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert!(
+        calls[0].contains(&format!("--unit={} ", unused.unit)),
+        "{calls:?}"
+    );
+}
+
+#[test]
 fn a_wake_stays_while_a_reservation_needs_its_pass() {
     let scene = Scene::new();
     let pending = scene.mailbox.folder.join(PENDING_FOLDER);
@@ -567,7 +671,7 @@ fn scene_that_changes(change: &str) -> Scene {
     let scene = Scene::new();
     let folder = scene.mailbox.folder.display();
     let script = format!("cd '{folder}' && {change}");
-    write_programs(scene.programs.path(), &script);
+    fixture::write_programs(scene.programs.path(), &script);
     scene
 }
 
@@ -598,11 +702,7 @@ fn a_file_that_cannot_be_completed_stays_unsettled() {
     let scene = Scene::new();
     let request = request(fixture::message("body"));
     let id = request.message.id;
-    let mut reservation = fixture::reservation(id, 500, &scene.fixture.settings);
-    reservation.writer.start = serde_json::from_value(json!("another start")).unwrap();
-    scene.change(|schedule| {
-        schedule.reserve(reservation, Duration::ZERO, start());
-    });
+    scene.stop_a_writer(id, Duration::ZERO);
     let pending = scene.mailbox.folder.join(PENDING_FOLDER);
     fs::write(pending.join(format!("{id}.json")), "{}").unwrap();
     let refusal = scene.admit(&request, start()).unwrap_err();
@@ -684,7 +784,7 @@ fn a_stop_at_each_flush_leaves_a_known_state() {
     let fixture = Fixture::new();
     let folder = fixture.root();
     let request = request(fixture::message("body"));
-    write_programs(folder, STARTS);
+    fixture::write_programs(folder, STARTS);
     fs::write(
         folder.join(MESSAGE_FILE),
         json!(request.message).to_string(),

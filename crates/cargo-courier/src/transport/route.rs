@@ -17,6 +17,7 @@ use crate::config::Settings;
 use crate::identity::Family;
 use crate::identity::NativeId;
 use crate::identity::StaffId;
+use crate::message::BoundRecipient;
 
 /// The route to the conversations of one agent family.
 pub(crate) trait Transport {
@@ -62,8 +63,24 @@ pub(super) enum ConversationOwner {
     Staff {
         staff_id: StaffId,
     },
-    /// No staff record names the conversation.
+    /// The mail is for the conversation itself, not for a staff member.
     Unlisted,
+}
+
+impl Destination {
+    /// The conversation `native_id` of the recipient `bound`.
+    pub(crate) fn new(native_id: NativeId, bound: &BoundRecipient) -> Self {
+        let owner = match bound {
+            BoundRecipient::Staff { staff_id }
+            | BoundRecipient::Role {
+                holder: staff_id, ..
+            } => ConversationOwner::Staff {
+                staff_id: staff_id.clone(),
+            },
+            BoundRecipient::Conversation { .. } => ConversationOwner::Unlisted,
+        };
+        Self { native_id, owner }
+    }
 }
 
 /// A route that `Transport::prove` accepted. A claim stores it for each later check.
@@ -81,11 +98,11 @@ pub(crate) enum RouteState {
     On,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "first user: the `wake` command")
-)]
-fn for_family(family: Family, settings: &Settings) -> Result<Box<dyn Transport + '_>, RouteError> {
+/// The route to the conversations of `family`, when the settings permit it.
+pub(crate) fn for_family(
+    family: Family,
+    settings: &Settings,
+) -> Result<Box<dyn Transport + '_>, RouteError> {
     let state = match family {
         Family::Claude => settings.routes.claude,
         Family::Codex => settings.routes.codex,

@@ -20,6 +20,8 @@ pub(crate) use duty::Duty;
 pub(crate) use duty::DutyHolder;
 pub(crate) use duty::duty_holder;
 pub(crate) use error::RoutingError;
+pub(crate) use lookup::CurrentConversation;
+pub(crate) use lookup::Recipient;
 pub(crate) use lookup::Scope;
 pub(crate) use lookup::resolve_here;
 pub(crate) use lookup::resolve_recipient;
