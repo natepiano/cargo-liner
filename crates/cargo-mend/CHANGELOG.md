@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Find the file of a module whose path has a predicate that is always true, such as `#[cfg_attr(true, path = "x.rs")] mod child;`.
 - Keep a re-export that only code behind `#[cfg_attr(feature = "x", cfg(windows))]` uses. `--fix-compiler` used `--all-features` for such a crate and deleted the re-export.
 - Skip the import checks for a file that a literal `include!("child.rs")` names, and keep a re-export whose fix must add an import there. `--fix` added an import that the including file already had, so the build failed with E0252 and all fixes were rolled back.
+- Add, remove or rename no import in a file when the text that it includes with `include!` has the same name. The import checks give no finding for such a fix, and `--fix` and `--fix-pub-use` keep a re-export whose removal needs one. The fix changed the import, so the build failed with E0252 or E0425 and all fixes were rolled back.
+- Keep a function import in each scope of a file when its fix is not safe in one of them. `--fix` changed the calls in all scopes but the import in only one, so the build failed with E0433 and all fixes were rolled back.
 
 ## [0.23.0] - 2026-12-01
 

@@ -13,7 +13,10 @@ use rustc_hash::FxHashSet;
 use syn::File;
 use syn::parse_file;
 
+use super::IdentifierCharacter;
+use super::IncludedText;
 use super::SourcePathKey;
+use super::identifier_character;
 use super::module_map::ModuleMap;
 use super::source_path_key::SourcePathKeys;
 use crate::compiler::SOURCE_DIR_SRC;
@@ -28,6 +31,7 @@ thread_local! {
 pub(crate) struct ParsedSource {
     text:   String,
     syntax: OnceCell<syn::Result<File>>,
+    words:  OnceCell<FxHashSet<String>>,
 }
 
 impl ParsedSource {
@@ -40,6 +44,31 @@ impl ParsedSource {
             .get_or_init(|| parse_file(&self.text))
             .as_ref()
             .map_err(Clone::clone)
+    }
+
+    /// Whether the text has `word`, also in a comment or a literal. The word set is kept,
+    /// so a second call does not read the text again. A raw name has its word without `r#`.
+    pub(super) fn has_word(&self, word: &str) -> bool {
+        self.words
+            .get_or_init(|| {
+                self.text
+                    .split(|character| {
+                        identifier_character(character) == IdentifierCharacter::NonMember
+                    })
+                    .map(str::to_string)
+                    .collect()
+            })
+            .contains(word)
+    }
+}
+
+impl From<String> for ParsedSource {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            syntax: OnceCell::new(),
+            words: OnceCell::new(),
+        }
     }
 }
 
@@ -71,10 +100,7 @@ impl From<&BTreeMap<PathBuf, String>> for ParsedSources {
         for (path, text) in files {
             sources.sources.borrow_mut().insert(
                 sources.path_key(path),
-                Rc::new(ParsedSource {
-                    text:   text.clone(),
-                    syntax: OnceCell::new(),
-                }),
+                Rc::new(ParsedSource::from(text.clone())),
             );
         }
         sources
@@ -132,6 +158,12 @@ impl ParsedSources {
         self.included.borrow().contains(&self.path_key(path))
     }
 
+    /// The text that `include!` adds to `file`. A fix in `file` must not add,
+    /// remove or rename a binding whose name this text has.
+    pub(crate) fn included_text(&self, file: &Path) -> IncludedText {
+        IncludedText::for_file(file, self)
+    }
+
     /// Keep all declared paths for files that resolve through a symlink.
     pub(super) fn declared_source_aliases(&self) -> BTreeMap<SourcePathKey, BTreeSet<PathBuf>> {
         let mut paths = BTreeMap::<_, BTreeSet<_>>::new();
@@ -156,10 +188,7 @@ impl ParsedSources {
         }
         #[cfg(test)]
         SOURCE_READ_ATTEMPTS.set(SOURCE_READ_ATTEMPTS.get() + 1);
-        let source = Rc::new(ParsedSource {
-            text:   fs::read_to_string(path)?,
-            syntax: OnceCell::new(),
-        });
+        let source = Rc::new(ParsedSource::from(fs::read_to_string(path)?));
         self.sources.borrow_mut().insert(key, Rc::clone(&source));
         Ok(source)
     }

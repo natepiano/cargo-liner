@@ -69,7 +69,14 @@ fn scan_file(
         .with_context(|| format!("failed to parse {}", path.display()))?;
     let display_path = parsed_sources.display_path(analysis_root, path);
 
-    in_body_use_finder::scan_at_module(file, parsed_source.text(), path, &display_path, module)
+    in_body_use_finder::scan_at_module(
+        file,
+        parsed_source.text(),
+        path,
+        &display_path,
+        module,
+        parsed_sources.included_text(path),
+    )
 }
 
 #[cfg(test)]

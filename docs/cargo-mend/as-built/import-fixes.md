@@ -26,6 +26,14 @@ Every other `cfg_attr` path keeps the default file and the named file as candida
 All selected packages share this record, and it covers nested includes.
 The four import scans skip such a file, because its text shares the scope of each file that includes it.
 
+`ParsedSources::included_text` gives the text that `include!` adds to each inline module of a file, nested includes too.
+A new import must not bind a name that this text has as a word, and a fix must not remove or rename the import of such a name.
+`IncludedText::can_have_name` makes this check for the scans and for `plan_module_imports`.
+`ParsedSource` keeps one word set for each file, so all checks of one run split the text once.
+The check does not separate namespaces, and it counts a word in a comment or a literal.
+It uses the module scope also for an import in a function body.
+If the path is computed or the text cannot be read, each name in that inline module counts as a word of the text.
+
 `FileModulePath::{Known, SeveralParents}` records whether one relative module path is unambiguous.
 A file with several parents cannot safely receive a rewrite that assumes one meaning for `super`.
 Unknown package reach, including an unresolved nonliteral include, prevents an unsafe shared-source edit.
@@ -60,8 +68,11 @@ A switched-off import, such as one behind `#[cfg(false)]`, supplies no configura
 A destination glob that can provide the binding or trait prevents redundant import relocation.
 
 `plan_module_imports` declines an inserted import in an included file and permits the replacement of an existing one.
+It also declines an edit that adds, removes or renames a name that the included text of the file has.
 A declined import edit returns to the subtree re-export fact-exclusion loop.
 The planner repeats without that finding and keeps the affected re-export.
+`pub_use_fixes` has no such loop, so its scan skips a parent re-export whose name the included text can have.
+The skip keeps the parent edit and the child visibility edit together.
 Independent valid fixes remain eligible.
 Filtering duplicate lines after rendering would miss these dependencies.
 
@@ -73,6 +84,8 @@ This prevents an empty `use ;` edit.
 
 `fixes/prefer_module_import/scan.rs` preserves imports whose uses cannot accept a qualified replacement.
 These include macro bindings, possible macro field names, field shorthand, and descendant-module access.
+`RewriteBinding::collect` finds references by function name for the whole file.
+A function name that loses its candidate in one scope therefore drops in all scopes.
 Lexical scopes identify shorthand bindings.
 `descendant_imports.rs` records named imports, globs, qualified paths, and supported macro-token paths below the parent.
 A child using `super::name` therefore keeps the parent binding it needs.

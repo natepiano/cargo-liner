@@ -11,18 +11,12 @@ use anyhow::Result;
 use anyhow::bail;
 use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet;
-use syn::Block;
 use syn::Expr;
 use syn::Item;
 use syn::ItemMod;
 use syn::Lit;
-use syn::LitStr;
-use syn::Macro;
 use syn::Meta;
-use syn::Token;
 use syn::ext::IdentExt;
-use syn::parse::ParseStream;
-use syn::visit;
 use syn::visit::Visit;
 
 use super::AttributeBuildGate;
@@ -33,6 +27,8 @@ use super::attribute_build_gate;
 use super::attribute_test_gate;
 use super::cfg_predicate::PredicateValue;
 use super::file_module_path;
+use super::included_text::SourceReachEdge;
+use super::included_text::SourceReachEdges;
 use super::parse_cfg_attr;
 use super::source_path_key::SourcePathKeys;
 
@@ -309,8 +305,8 @@ impl ModuleMap {
                 let source = sources.source(file)?;
                 let mut includes = SourceReachEdges::default();
                 includes.visit_file(source.syntax()?);
-                for include in includes.targets {
-                    let literal = match include {
+                for target in includes.targets {
+                    let literal = match target.edge {
                         SourceReachEdge::LiteralInclude(literal) => literal,
                         SourceReachEdge::Unresolved => {
                             bail!("include target is not a literal path")
@@ -703,31 +699,8 @@ impl ModuleWalk<'_> {
     /// Record in `ParsedSources` each file that a literal `include!` in `file` names,
     /// and each file that such an included file names in turn.
     fn record_includes(&self, file: &Path) {
-        let mut pending = vec![file.to_path_buf()];
-        while let Some(including_file) = pending.pop() {
-            let Ok(parsed_source) = self.sources.source(&including_file) else {
-                continue;
-            };
-            // Most files have no include, so the text decides before a syntax visit.
-            if !parsed_source.text().contains("include") {
-                continue;
-            }
-            let (Ok(syntax), Some(directory)) = (parsed_source.syntax(), including_file.parent())
-            else {
-                continue;
-            };
-            let mut includes = SourceReachEdges::default();
-            includes.visit_file(syntax);
-            for include in includes.targets {
-                let SourceReachEdge::LiteralInclude(literal) = include else {
-                    continue;
-                };
-                let included_file = directory.join(literal);
-                if !self.sources.is_included(&included_file) {
-                    self.sources.record_included(&included_file);
-                    pending.push(included_file);
-                }
-            }
+        for included_file in self.sources.included_text(file).files() {
+            self.sources.record_included(included_file);
         }
     }
 
@@ -768,51 +741,6 @@ impl ModuleWalk<'_> {
                 );
             }
         }
-    }
-}
-
-enum SourceReachEdge {
-    LiteralInclude(String),
-    Unresolved,
-    UnplacedModule,
-}
-
-#[derive(Default)]
-struct SourceReachEdges {
-    targets: Vec<SourceReachEdge>,
-}
-
-impl<'ast> Visit<'ast> for SourceReachEdges {
-    fn visit_block(&mut self, node: &'ast Block) {
-        // Block-local modules have no crate module path this walk can place.
-        // Retaining Unknown protects their files without inventing a mount.
-        for statement in &node.stmts {
-            if matches!(statement, syn::Stmt::Item(Item::Mod(_))) {
-                self.targets.push(SourceReachEdge::UnplacedModule);
-            }
-        }
-        visit::visit_block(self, node);
-    }
-
-    fn visit_macro(&mut self, node: &'ast Macro) {
-        if node
-            .path
-            .segments
-            .last()
-            .is_some_and(|segment| segment.ident.unraw() == "include")
-        {
-            self.targets.push(
-                node.parse_body_with(|input: ParseStream<'_>| -> syn::Result<LitStr> {
-                    let literal = input.parse()?;
-                    input.parse::<Option<Token![,]>>()?;
-                    Ok(literal)
-                })
-                .map_or(SourceReachEdge::Unresolved, |literal| {
-                    SourceReachEdge::LiteralInclude(literal.value())
-                }),
-            );
-        }
-        visit::visit_macro(self, node);
     }
 }
 

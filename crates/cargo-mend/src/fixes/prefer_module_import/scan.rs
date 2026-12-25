@@ -294,7 +294,8 @@ fn scan_file(
         return Ok((Vec::new(), Vec::new()));
     }
 
-    let mut imports = ModuleImports::from_syntax(syntax, indexed, &current_module_path)?;
+    let mut imports = ModuleImports::from_syntax(syntax, indexed, &current_module_path)?
+        .with_included_text(crate_sources.sources.included_text(path));
 
     let mut module_to_functions = fixable_function_candidates(
         &FileScope {
@@ -398,6 +399,9 @@ fn fixable_function_candidates(
     inline_candidates: &mut Vec<InlineCallCandidate>,
 ) -> Result<BTreeMap<String, Vec<RawCandidate>>> {
     let mut module_to_functions = group_candidates_by_module(candidates);
+    let detected_counts = function_name_counts(&module_to_functions);
+
+    drop_names_of_included_text(scope.imports, &mut module_to_functions);
 
     drop_colliding_candidates(
         scope.file_context,
@@ -414,11 +418,40 @@ fn fixable_function_candidates(
         &mut module_to_functions,
     );
 
-    // `drop_candidates_colliding_with_each_other` runs last so the filters above can remove one
-    // side and eliminate a collision.
+    // `drop_candidates_colliding_with_each_other` runs after the other filters so they can remove
+    // one side and eliminate a collision.
     drop_candidates_colliding_with_each_other(&mut module_to_functions, inline_candidates);
 
+    drop_partly_dropped_names(&detected_counts, &mut module_to_functions);
+
     Ok(module_to_functions)
+}
+
+/// How many candidates of the file import each function name, in all scopes.
+fn function_name_counts(
+    module_to_functions: &BTreeMap<String, Vec<RawCandidate>>,
+) -> BTreeMap<String, usize> {
+    let mut counts = BTreeMap::new();
+    for candidate in module_to_functions.values().flatten() {
+        *counts.entry(candidate.function_name.clone()).or_default() += 1;
+    }
+    counts
+}
+
+/// Drop each function name that lost a candidate since `detected_counts`.
+/// `RewriteBinding::collect` finds references by function name for the whole file. A candidate
+/// that stays in one scope would also rewrite the calls in the scope that lost its candidate,
+/// and that scope gets no module import (E0433).
+fn drop_partly_dropped_names(
+    detected_counts: &BTreeMap<String, usize>,
+    module_to_functions: &mut BTreeMap<String, Vec<RawCandidate>>,
+) {
+    let partly_dropped_names = function_name_counts(module_to_functions)
+        .into_iter()
+        .filter(|(name, count)| detected_counts.get(name) != Some(count))
+        .map(|(name, _)| name)
+        .collect();
+    drop_preserved_import_candidates(&partly_dropped_names, module_to_functions);
 }
 
 fn group_candidates_by_module(
@@ -578,6 +611,23 @@ fn drop_colliding_candidates(
         ),
     });
     Ok(())
+}
+
+/// Drop candidates whose function the text that `include!` adds can call. The rewrite
+/// cannot change those calls, so removing the import would leave them unresolved (E0425).
+fn drop_names_of_included_text(
+    imports: &ModuleImports,
+    module_to_functions: &mut BTreeMap<String, Vec<RawCandidate>>,
+) {
+    module_to_functions.retain(|_, functions| {
+        functions.retain(|candidate| {
+            !imports.included_text_can_use(
+                imports.offset_for_scope(&candidate.inline_scope),
+                &candidate.function_name,
+            )
+        });
+        !functions.is_empty()
+    });
 }
 
 /// Drop candidates whose imports `preserved_imports` keeps, because an attribute
@@ -899,6 +949,20 @@ mod tests {
             }
         }
         Ok(rewritten)
+    }
+
+    /// The top-level import collides with `second::tools`. When only the import in `inner`
+    /// changed, the call in `check` became `tools::run()` and named `second::tools`.
+    #[test]
+    fn module_import_keeps_a_function_name_that_collides_in_one_scope() -> anyhow::Result<()> {
+        let text = "mod first { pub mod tools { pub fn run() {} } }\n\
+                    mod second { pub mod tools {} }\n\
+                    use crate::first::tools::run;\n\
+                    use crate::second::tools;\n\
+                    fn check() { run(); }\n\
+                    mod inner { use crate::first::tools::run; fn check() { run(); } }\n";
+        assert_eq!(rewrite_fixture(text)?, text);
+        Ok(())
     }
 
     fn assert_field_import_preserved(body: &str) -> anyhow::Result<()> {
