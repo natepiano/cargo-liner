@@ -656,7 +656,7 @@ fn normalize_label(label: &str) -> String {
 
 Module qualification shows where a function belongs at each call site. Direct function imports hide
 that relationship; import the parent module instead. The fixer rewrites the `use` statement and
-qualifies its bare references in the file.
+qualifies its bare references in the scope of that `use`.
 See the [included files policy](#policy-included-files) for skipped files.
 
 **Before**

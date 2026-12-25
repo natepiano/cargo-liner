@@ -89,9 +89,20 @@ This prevents an empty `use ;` edit.
 
 `fixes/prefer_module_import/scan.rs` preserves imports whose uses cannot accept a qualified replacement.
 These include macro bindings, possible macro field names, field shorthand, and descendant-module access.
-`RewriteBinding::collect` finds references by function name for the whole file.
-A function name that loses its candidate in one scope therefore drops in all scopes.
-Lexical scopes identify shorthand bindings.
+`ReferenceCollector` in `references.rs` declares the names of each scope in `LexicalScopes` in `name_lookup.rs`.
+`LexicalScopes::resolve` looks for the binding of each reference, from its block out to its module.
+A binding that names only a module or a type does not hide a function import, so the lookup continues past it.
+An inline module inherits no import, but a glob such as `use super::*` leads to the enclosing module.
+`RewriteBinding::collect` connects a reference to its import by the start of the `use` item.
+A reference stays when it uses a local name or an import that the fix keeps.
+All imports and references of a name stay in the file when one reference of an import can use a different binding:
+
+- A nearer binding, or a second binding in the same scope, has a `cfg` gate.
+- A block has a glob that the lookup does not follow. Only `use Choice::*` with an enum `Choice` of the same file does not count.
+- The crate sources do not show what a nearer import names.
+- The rewrite would write `tools::run()`, and a binding of `tools` nearer than the import is a different module, a type or an unknown import.
+
+The same scopes identify shorthand bindings.
 `descendant_imports.rs` records named imports, globs, qualified paths, and supported macro-token paths below the parent.
 A child using `super::name` therefore keeps the parent binding it needs.
 The macro-token walker treats ambiguous field uses conservatively.
