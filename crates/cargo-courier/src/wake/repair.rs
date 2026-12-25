@@ -33,7 +33,6 @@ use crate::cli::arguments::Arguments;
 use crate::config::Settings;
 use crate::constants;
 use crate::constants::HomeError;
-use crate::constants::PROGRAM;
 use crate::identity::MachineName;
 use crate::identity::MailboxId;
 use crate::mailbox;
@@ -245,10 +244,7 @@ impl Repair<'_> {
         };
         match (requested, self.arm(timers)) {
             (Err(error), Err(cause)) => {
-                cli::print_error(format_args!(
-                    "{PROGRAM} {REPAIR_COMMAND}: {:#}",
-                    anyhow::Error::from(error)
-                ));
+                cli::print_command_error(REPAIR_COMMAND, error);
                 Err(cause)
             },
             (requested, armed) => {
@@ -286,7 +282,7 @@ impl Repair<'_> {
     fn start_repair_wake(&self, timers: &Timers) -> Result<(), TimerError> {
         let at = self.now.plus(self.settings.repair_interval);
         timers.start(
-            &format!("{REPAIR_WAKE_PREFIX}{}-{at}", self.mailbox),
+            &format!("{REPAIR_WAKE_PREFIX}{}-{}-{at}", self.owner, self.mailbox),
             at,
             &[],
             &[

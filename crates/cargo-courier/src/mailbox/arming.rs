@@ -38,12 +38,10 @@ impl PreparedWake {
         schedule: &mut Schedule,
         mailbox: &Mailbox,
         at: Timestamp,
+        settings: &Settings,
     ) -> Result<Self, MailboxError> {
-        let request = WakeRequest {
-            mailbox: mailbox.id.clone(),
-            version: schedule::next_version(schedule.version)?,
-            at,
-        };
+        let version = schedule::next_version(schedule.version)?;
+        let request = WakeRequest::new(&mailbox.id, version, at, settings)?;
         let replaced = schedule.wake.replace(request.starting_wake());
         Ok(Self { request, replaced })
     }
@@ -154,7 +152,7 @@ fn wake_from(
     budget: &mut Budget,
 ) -> Result<(), MailboxError> {
     let version = schedule.version;
-    let prepared = PreparedWake::store_in(&mut schedule, mailbox, at)?;
+    let prepared = PreparedWake::store_in(&mut schedule, mailbox, at, settings)?;
     schedule.commit(&lock, version, budget)?;
     drop(lock);
     prepared.start(mailbox, timers, settings, budget)

@@ -9,8 +9,8 @@ use super::delivery;
 use super::delivery::Delivered;
 use super::delivery::DeliveryContext;
 use super::delivery::DeliveryError;
+use super::delivery::Mail;
 use super::delivery::ReadRecipient;
-use super::delivery::Selection;
 use super::delivery::SlotUse;
 use super::settlement;
 use super::support;
@@ -50,12 +50,11 @@ pub(crate) fn deliver_now(
         settings,
         now,
     };
-    let selection = Selection {
-        oldest:   message.id,
-        later:    Vec::new(),
+    let mail = Mail::Message {
+        id:       message.id,
         priority: message.priority,
     };
-    let delivered = delivery::deliver(&context, &selection, budget);
+    let delivered = delivery::deliver(&context, mail, budget);
     if !matches!(delivered, Ok(Delivered::Confirmed)) {
         let budget = &mut settlement::budget(settings);
         // The admission left a wake too, so the message is not lost after an error here.

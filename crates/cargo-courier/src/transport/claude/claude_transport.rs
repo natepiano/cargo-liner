@@ -96,7 +96,7 @@ impl<'settings> ClaudeTransport<'settings> {
         &self,
         route: &ClaudeRoute,
         submission: &Submission,
-        before_write: &dyn Fn() -> PreWrite,
+        before_write: &dyn Fn(&mut Budget) -> PreWrite,
         budget: &mut Budget,
     ) -> Result<SubmitResult, RejectionReason> {
         let endpoint =
@@ -167,7 +167,7 @@ impl Transport for ClaudeTransport<'_> {
         &self,
         route: &ProvenRoute,
         submission: &Submission,
-        before_write: &dyn Fn() -> PreWrite,
+        before_write: &dyn Fn(&mut Budget) -> PreWrite,
         budget: &mut Budget,
     ) -> SubmitResult {
         let ProvenRoute::Claude(route) = route else {
@@ -654,7 +654,7 @@ mod tests {
             let result = thread::scope(|scope| {
                 let sender = scope.spawn(|| {
                     self.transport()
-                        .submit(&route, &submission, &|| answer, &mut tests::ample())
+                        .submit(&route, &submission, &|_| answer, &mut tests::ample())
                 });
                 act(&Courier::wake(self));
                 sender.join().unwrap()
@@ -955,7 +955,7 @@ mod tests {
         let result = fixture.transport().submit(
             &route,
             &submission,
-            &|| PreWrite::Proceed,
+            &|_| PreWrite::Proceed,
             &mut tests::ample(),
         );
         assert_later(&result, start);
@@ -1100,7 +1100,7 @@ mod tests {
         let result = transport.submit(
             &route,
             &fixture::submission(TEXT),
-            &|| PreWrite::Proceed,
+            &|_| PreWrite::Proceed,
             &mut tests::ample(),
         );
         assert_nothing_written(&result);
@@ -1167,7 +1167,7 @@ mod tests {
         let result = fixture.transport().submit(
             &route,
             &submission,
-            &|| PreWrite::Proceed,
+            &|_| PreWrite::Proceed,
             &mut tests::ample(),
         );
         assert_nothing_written(&result);

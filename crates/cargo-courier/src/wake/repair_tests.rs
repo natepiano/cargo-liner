@@ -26,6 +26,7 @@ use super::timer::Timers;
 use super::timer::WakeRequest;
 use super::timer::WakeState;
 use crate::budget::tests;
+use crate::config::Settings;
 use crate::identity::MachineName;
 use crate::identity::MailboxId;
 use crate::mailbox::MailboxError;
@@ -44,6 +45,8 @@ use crate::message::Timestamp;
 /// with this version.
 const FAILED: WakeVersion = WakeVersion::Known(1);
 pub(super) const OTHER_MACHINE: &str = "laptop";
+/// Two machines that can have the same mailbox.
+pub(super) const OWNERS: [&str; 2] = [OTHER_MACHINE, "desktop"];
 const STATE_FOLDER: &str = "state";
 
 /// A mailbox with one routine message, whose pass failed on its machine.
@@ -66,6 +69,14 @@ impl Failed {
             scene,
             machine,
         }
+    }
+
+    /// The same mailbox on the machine `owner`.
+    fn on_machine(owner: &str) -> Self {
+        let mut failed = Self::new();
+        set_machine(&mut failed.scene.settings, owner);
+        failed.owner = MachineName::try_from(owner).unwrap();
+        failed
     }
 
     /// Runs `repair` after the pass `version` failed.
@@ -118,12 +129,9 @@ impl Failed {
 
     /// The unit that starts after the last failure of the wake `version`.
     fn failure_unit(&self, version: u64) -> String {
-        let request = WakeRequest {
-            mailbox: self.mailbox.clone(),
-            version,
-            at: delivery_tests::due(),
-        };
-        timer::failure_unit(&self.owner, &request).unwrap()
+        let settings = &self.scene.settings;
+        let request = WakeRequest::new(&self.mailbox, version, delivery_tests::due(), settings);
+        timer::failure_unit(&request.unwrap()).unwrap()
     }
 
     /// The folder of the mailbox.
@@ -144,6 +152,13 @@ impl Failed {
 }
 
 fn id(name: &str) -> MailboxId { MailboxId::try_from(name).unwrap() }
+
+/// Gives this machine the alias `name`. It also holds the timers.
+pub(super) fn set_machine(settings: &mut Settings, name: &str) {
+    let machines = &mut settings.machines;
+    machines.this = Some(MachineName::try_from(name).unwrap());
+    name.clone_into(&mut machines.timer);
+}
 
 /// The state root of the scenarios. It is not a mailbox, so its place is no problem for `restore`.
 pub(super) fn state_root(machine: &Machine) -> PathBuf { machine.fixture.root().join(STATE_FOLDER) }
@@ -282,48 +297,51 @@ fn a_request_with_no_usable_content_does_not_stop_the_wake() {
 
 #[test]
 fn a_wake_that_cannot_be_armed_gives_one_repair_wake() {
-    let failed = Failed::new();
-    let Failed {
-        machine,
-        scene,
-        owner,
-        mailbox,
-        ..
-    } = &failed;
-    let version = scene.schedule()["version"].as_u64().unwrap();
-    let absent = failed.failure_unit(version + 1);
-    fixture::forget_unit(machine.programs.path(), &absent);
     // The calendar time is in the future for the service manager.
     let now = Timestamp::now();
-    let result = failed.repair(FAILED, now);
-    assert!(
-        matches!(
-            &result,
-            Err(RepairError::Wake(MailboxError::Wake(TimerError::NoFailureAction(unit))))
-                if *unit == absent
-        ),
-        "{result:?}"
-    );
-    assert_eq!(pass_tests::stored_wake(scene), None);
-    assert_eq!(failed.request(), Some(failed.open_request(now)));
-    let calls = machine.calls();
-    assert_eq!(pass_tests::starts(&calls), 1, "{calls:?}");
-    let start = calls.last().unwrap();
-    let at = timer::calendar(now.plus(scene.settings.repair_interval));
-    let command = format!(" cargo-courier repair --owner {owner} --mailbox {mailbox}");
-    assert!(
-        start.contains(&format!(" --unit={REPAIR_WAKE_PREFIX}{mailbox}-")),
-        "{start}"
-    );
-    assert!(start.contains(&format!(" --on-calendar={at} ")), "{start}");
-    assert!(start.ends_with(&command), "{start}");
+    for owner in OWNERS {
+        let failed = Failed::on_machine(owner);
+        let Failed {
+            machine,
+            scene,
+            mailbox,
+            ..
+        } = &failed;
+        let version = scene.schedule()["version"].as_u64().unwrap();
+        let absent = failed.failure_unit(version + 1);
+        fixture::forget_unit(machine.programs.path(), &absent);
+        let result = failed.repair(FAILED, now);
+        assert!(
+            matches!(
+                &result,
+                Err(RepairError::Wake(MailboxError::Wake(TimerError::NoFailureAction(unit))))
+                    if *unit == absent
+            ),
+            "{result:?}"
+        );
+        assert_eq!(pass_tests::stored_wake(scene), None);
+        assert_eq!(failed.request(), Some(failed.open_request(now)));
+        let calls = machine.calls();
+        assert_eq!(pass_tests::starts(&calls), 1, "{calls:?}");
+        let start = calls.last().unwrap();
+        let at = now.plus(scene.settings.repair_interval);
+        let unit = format!("{REPAIR_WAKE_PREFIX}{owner}-{mailbox}-{at}");
+        assert!(start.contains(&format!(" --unit={unit} ")), "{start}");
+        let calendar = timer::calendar(at);
+        assert!(
+            start.contains(&format!(" --on-calendar={calendar} ")),
+            "{start}"
+        );
+        let command = format!(" cargo-courier repair --owner {owner} --mailbox {mailbox}");
+        assert!(start.ends_with(&command), "{start}");
 
-    fixture::write_programs(machine.programs.path(), FAILS);
-    let result = failed.repair(FAILED, now);
-    assert!(
-        matches!(result, Err(RepairError::NoRepairWake { .. })),
-        "{result:?}"
-    );
+        fixture::write_programs(machine.programs.path(), FAILS);
+        let result = failed.repair(FAILED, now);
+        assert!(
+            matches!(result, Err(RepairError::NoRepairWake { .. })),
+            "{result:?}"
+        );
+    }
 }
 
 #[test]

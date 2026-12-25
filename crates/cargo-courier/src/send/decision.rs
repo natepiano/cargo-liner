@@ -3,7 +3,6 @@
 //! A result never says more than the program can prove. `FAILED` has the proof that nothing went to
 //! the recipient. No text permits a second send after a possible write.
 
-use std::fmt::Display;
 use std::time::Duration;
 
 use anyhow::Error;
@@ -191,7 +190,7 @@ fn store_here(
             );
             delivered_report(delivered, &settings.zone)
         },
-        Err(error) => tried_again(Error::from(error)),
+        Err(error) => tried_again(error),
     }
 }
 
@@ -212,7 +211,7 @@ fn store_there(
             let error = Error::from(error).context("nothing was sent and nothing is stored");
             return Report::from(Answer::failed(error));
         },
-        Err(error @ SshError::ReplyLost(_)) => report::print_cause(Error::from(error)),
+        Err(error @ SshError::ReplyLost(_)) => report::print_cause(error),
     }
     let retry = Action::Retry(Box::new(Mail::from(request)));
     match ssh.call(machine, retry, budget, settings) {
@@ -221,7 +220,7 @@ fn store_there(
             retry_report(answer, first_request, &settings.zone)
         },
         Err(error) => {
-            report::print_cause(Error::from(error));
+            report::print_cause(error);
             ask_status("the other machine did not answer".to_owned())
         },
     }
@@ -288,7 +287,7 @@ fn known_report(answer: Answer, zone: &Zone) -> Report {
 /// other result, the recipient recorded the message or the mailbox keeps it.
 fn delivered_report(result: Result<Delivered, DeliveryError>, zone: &Zone) -> Report {
     match result {
-        Ok(Delivered::Confirmed) => Report::from(Answer::Confirmed),
+        Ok(Delivered::Confirmed | Delivered::ConfirmedOpen) => Report::from(Answer::Confirmed),
         Ok(Delivered::Submitted) => kept(
             "saved and submitted; receipt checks continue".to_owned(),
             DeliveryState::Submitted,
@@ -297,9 +296,9 @@ fn delivered_report(result: Result<Delivered, DeliveryError>, zone: &Zone) -> Re
             DeliveryState::Uncertain,
             "do not send again; the mailbox keeps the message",
         ),
-        Ok(Delivered::Postponed) => {
-            tried_again("the recipient or the routing index changed before the delivery")
-        },
+        Ok(Delivered::Postponed) => tried_again(Error::msg(
+            "the recipient or the routing index changed before the delivery",
+        )),
         Ok(Delivered::Later(at)) => kept(
             format!(
                 "saved; the limit of messages to the recipient is reached, and the mailbox tries \
@@ -313,14 +312,14 @@ fn delivered_report(result: Result<Delivered, DeliveryError>, zone: &Zone) -> Re
         Ok(Delivered::Lost) => Report::from(Answer::Failed {
             detail: "the file of the message was lost before the delivery".to_owned(),
         }),
-        Ok(Delivered::RouteRefused(error)) => tried_again(Error::from(error)),
+        Ok(Delivered::RouteRefused(error)) => tried_again(error),
         Ok(Delivered::SlotBusy) => tried_again(SlotError::Busy),
         Err(error) if error.is_done_elsewhere() => kept(
             "saved; another task delivers the message".to_owned(),
             DeliveryState::Saved,
         ),
         Err(error) => {
-            report::print_cause(Error::from(error));
+            report::print_cause(error);
             kept(
                 "saved; the mailbox continues the delivery".to_owned(),
                 DeliveryState::Saved,
@@ -330,7 +329,7 @@ fn delivered_report(result: Result<Delivered, DeliveryError>, zone: &Zone) -> Re
 }
 
 /// The result of a stored message that did not go because of `cause`.
-fn tried_again(cause: impl Display) -> Report {
+fn tried_again(cause: impl Into<Error>) -> Report {
     report::print_cause(cause);
     kept_for_retry()
 }
@@ -481,11 +480,10 @@ mod tests {
             free.to_second(&zone)
         );
         let again = "KEPT: saved; the mailbox tries again\nSEND_STATE: saved\n";
+        let recorded = "SENT: the recipient recorded the message\nSEND_STATE: confirmed\n";
         for (result, expected) in [
-            (
-                Ok(Delivered::Confirmed),
-                "SENT: the recipient recorded the message\nSEND_STATE: confirmed\n",
-            ),
+            (Ok(Delivered::Confirmed), recorded),
+            (Ok(Delivered::ConfirmedOpen), recorded),
             (
                 Ok(Delivered::Submitted),
                 "KEPT: saved and submitted; receipt checks continue\nSEND_STATE: submitted\n",

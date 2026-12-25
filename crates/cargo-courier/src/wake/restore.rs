@@ -31,7 +31,6 @@ use crate::cli::arguments::Arguments;
 use crate::config::Settings;
 use crate::constants;
 use crate::constants::HomeError;
-use crate::constants::PROGRAM;
 use crate::identity::MailboxId;
 use crate::mailbox;
 use crate::mailbox::Mailbox;
@@ -128,7 +127,7 @@ impl WakeCheck<'_> {
         if schedule.earliest_deadline().is_none() {
             return Ok(Checked::Verified);
         }
-        let used_unit = used.unit(id);
+        let used_unit = used.unit(id, self.settings);
         if let Some(wake) = &schedule.wake
             && used_unit.as_ref() != Some(&wake.unit)
             && self.timers.timer_state(wake, budget)? == UnitState::Loaded
@@ -190,14 +189,13 @@ impl Restore<'_> {
         let mut unverified = 0;
         let mut groups = mailboxes.chunks(size).peekable();
         while let Some(group) = groups.next() {
-            let budget = &mut pass::attempt_budget(settings);
             for id in group {
+                // Another process can hold the lock of a mailbox for the whole time of a budget.
+                let budget = &mut pass::attempt_budget(settings);
                 if let Err(error) = self.check.restore(id, budget) {
                     unverified += 1;
-                    cli::print_error(format_args!(
-                        "{PROGRAM} {RESTORE_COMMAND}: {id}: {:#}",
-                        anyhow::Error::from(error)
-                    ));
+                    let error = anyhow::Error::from(error).context(id.clone());
+                    cli::print_command_error(RESTORE_COMMAND, error);
                 }
             }
             // After the last group no position is necessary.
@@ -265,10 +263,8 @@ fn store_position(
 /// Counts and prints an error of the position file.
 fn count_error(errors: &mut usize, error: StateError) {
     *errors += 1;
-    cli::print_error(format_args!(
-        "{PROGRAM} {RESTORE_COMMAND}: {RESTORE_FILE}: {:#}",
-        anyhow::Error::from(error)
-    ));
+    let error = anyhow::Error::from(error).context(RESTORE_FILE);
+    cli::print_command_error(RESTORE_COMMAND, error);
 }
 
 /// The mailboxes that a call checks.

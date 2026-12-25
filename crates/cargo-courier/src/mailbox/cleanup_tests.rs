@@ -4,6 +4,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::iter;
 use std::num::NonZeroU64;
+use std::os::unix;
+use std::path::Path;
 use std::process;
 use std::process::Command;
 use std::slice;
@@ -19,9 +21,14 @@ use super::claim::StoredClaim;
 use super::cleanup;
 use super::cleanup::CleanupError;
 use super::cleanup::CleanupStep;
+use super::constants::DAMAGED_FOLDER;
 use super::constants::INDEX_FILE;
+use super::constants::RECEIPTS_FOLDER;
+use super::constants::RECORD_SUFFIX;
+use super::constants::REPEAT_FILE;
 use super::constants::TEMPORARY_FOLDER;
 use super::constants::TEMPORARY_SUFFIX;
+use super::constants::URGENT_RECEIPTS_FOLDER;
 use super::delivery::Delivered;
 use super::delivery_tests;
 use super::delivery_tests::QUIET;
@@ -58,6 +65,9 @@ const TWO_DAYS: Duration = Duration::from_hours(48);
 /// A change after which a mailbox keeps its schedule.
 type Keep = fn(&Scene);
 
+/// Makes an entry at the path. The other path is a folder with an item outside the mailbox.
+type MakeEntry = fn(&Path, &Path);
+
 /// The entries that one call inspects with the settings of `scene`.
 pub(super) fn limit(scene: &Scene) -> usize {
     usize::try_from(scene.settings.wake.cleanup_entries).unwrap()
@@ -74,7 +84,11 @@ fn clean_entries(scene: &Scene, now: Timestamp, limit: usize) -> CleanupStep {
 }
 
 /// The same as `clean_entries` for a call that can fail.
-fn try_clean(scene: &Scene, now: Timestamp, limit: usize) -> Result<CleanupStep, CleanupError> {
+pub(super) fn try_clean(
+    scene: &Scene,
+    now: Timestamp,
+    limit: usize,
+) -> Result<CleanupStep, CleanupError> {
     let terms = Terms {
         settings: &scene.settings,
         now,
@@ -110,7 +124,7 @@ fn ids_in_pages(count: usize, scene: &Scene) -> Vec<MessageId> {
 }
 
 /// Stores a receipt of the time `at` for each ID.
-fn record(scene: &Scene, ids: &[MessageId], priority: Priority, at: Timestamp) {
+pub(super) fn record(scene: &Scene, ids: &[MessageId], priority: Priority, at: Timestamp) {
     let message = fixture::index_entry(&fixture::message(BODY));
     let entries: Vec<_> = ids
         .iter()
@@ -130,16 +144,18 @@ fn record(scene: &Scene, ids: &[MessageId], priority: Priority, at: Timestamp) {
             )
         })
         .collect();
-    let budget = fixture::budget();
+    let budget = &mut fixture::budget();
     let pages = fixture::receipt_pages(&scene.settings);
-    let lock = scene.mailbox.lock(&budget).unwrap();
-    let added = receipts::record(&lock, &entries, pages, budget.deadline).unwrap();
+    let lock = scene.mailbox.lock(budget).unwrap();
+    let added = receipts::record(&lock, &entries, pages, budget).unwrap();
     drop(lock);
     scene.change(|schedule| schedule.counts.receipts.entries += added as u64);
 }
 
 /// The end of a receipt of the time `at`.
-fn end_of(scene: &Scene, at: Timestamp) -> Timestamp { at.plus(scene.settings.receipts.keep) }
+pub(super) fn end_of(scene: &Scene, at: Timestamp) -> Timestamp {
+    at.plus(scene.settings.receipts.keep)
+}
 
 /// The time when the cleanup looks again at an entry that it could not remove at `now`.
 fn repair_after(scene: &Scene, now: Timestamp) -> Timestamp {
@@ -356,7 +372,8 @@ fn an_uncertain_delivery_keeps_its_mail_after_48_hours() {
     scene
         .deliver(&transport, &selection, delivery_tests::due())
         .unwrap();
-    while let Some(at) = scene.state().0.deadlines.receipt_check {
+    for offset in &scene.settings.receipts.check_offsets[1..] {
+        let at = delivery_tests::due().plus(*offset);
         scene.check(&transport, scene.delivery(), at).unwrap();
     }
     let claims = scene.claims();
@@ -375,7 +392,7 @@ fn stopped_pid() -> u32 {
 }
 
 /// Writes a temporary file of a writer that stopped at `at`.
-fn write_abandoned(scene: &Scene, at: Timestamp) {
+pub(super) fn write_abandoned(scene: &Scene, at: Timestamp) {
     let name = format!("file.{}{TEMPORARY_SUFFIX}", stopped_pid());
     fixture::write_at(&scene.mailbox.folder.join(TEMPORARY_FOLDER).join(name), at);
 }
@@ -492,6 +509,11 @@ fn an_empty_mailbox_has_only_its_lock_and_no_work() {
     let result = scene.deliver(&transport, &selection, delivery_tests::due());
     assert!(matches!(result, Ok(Delivered::Confirmed)), "{result:?}");
     let end = cleanup_deadline(&scene).unwrap();
+    // An earlier mailbox with more pages can leave this one.
+    let more_pages = fixture::receipt_pages(&scene.settings).saturating_add(1);
+    let page = receipts::pages(more_pages).last().unwrap();
+    let file = receipts::file_name(page, Priority::Urgent);
+    fs::write(scene.mailbox.folder.join(file), r#"{"entries":[]}"#).unwrap();
     assert_eq!(clean(&scene, end), CleanupStep::Emptied);
 
     let budget = &mut fixture::budget();
@@ -559,6 +581,67 @@ fn an_open_notice_a_damaged_item_or_a_moved_writer_keeps_the_schedule() {
         );
         assert_eq!(schedule.deadlines.cleanup, next, "{name}");
         assert_eq!(item.exists(), had_item, "{name}");
+    }
+}
+
+#[test]
+fn an_unknown_entry_keeps_the_files_of_an_empty_mailbox() {
+    let file = |path: &Path, _: &Path| fs::write(path, BODY).unwrap();
+    let folder = |path: &Path, _: &Path| {
+        fs::create_dir(path).unwrap();
+        fs::write(path.join(ITEM), BODY).unwrap();
+    };
+    let link = |path: &Path, outside: &Path| unix::fs::symlink(outside, path).unwrap();
+    let file_for_folder = |path: &Path, _: &Path| {
+        fs::remove_dir(path).unwrap();
+        fs::write(path, BODY).unwrap();
+    };
+    let receipts_item = format!("{RECEIPTS_FOLDER}/{ITEM}");
+    let page_item = format!("{URGENT_RECEIPTS_FOLDER}/{ITEM}");
+    // The name of a page has three digits when its number is small.
+    let no_page = format!("{URGENT_RECEIPTS_FOLDER}/0001{RECORD_SUFFIX}");
+    let cases: [(&str, MakeEntry); 11] = [
+        (ITEM, file),
+        (ITEM, folder),
+        (&receipts_item, file),
+        (&receipts_item, folder),
+        (&page_item, file),
+        (&no_page, file),
+        (REPEAT_FILE, folder),
+        (REPEAT_FILE, link),
+        (DAMAGED_FOLDER, file),
+        (DAMAGED_FOLDER, link),
+        (URGENT_RECEIPTS_FOLDER, file_for_folder),
+    ];
+    for (number, (name, make)) in cases.into_iter().enumerate() {
+        let fixture = Fixture::new();
+        let outside = fixture::folder();
+        let outside_item = outside.path().join(ITEM);
+        fs::write(&outside_item, BODY).unwrap();
+        let scene = Scene::open(fixture.root());
+        let path = scene.mailbox.folder.join(name);
+        make(&path, outside.path());
+        let file_type = || fs::symlink_metadata(&path).unwrap().file_type();
+        let (before, files) = (file_type(), scene.files(""));
+        let had_item = path.join(ITEM).exists();
+        let now = delivery_tests::due();
+
+        let result = try_clean(&scene, now, limit(&scene));
+        let text = format!("{:#}", anyhow::Error::from(result.unwrap_err()));
+        assert!(text.contains(path.to_str().unwrap()), "{number}: {text}");
+        assert_eq!((file_type(), scene.files("")), (before, files), "{number}");
+        assert_eq!(path.join(ITEM).exists(), had_item, "{number}");
+        assert!(outside_item.exists(), "{number}");
+        assert_eq!(
+            cleanup_deadline(&scene),
+            Some(end_of(&scene, now)),
+            "{number}"
+        );
+        assert_eq!(
+            log_tests::results(&log_tests::log_lines(fixture.state_root())),
+            json!([["cleanup", "failed"]]),
+            "{number}"
+        );
     }
 }
 

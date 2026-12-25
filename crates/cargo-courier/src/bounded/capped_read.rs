@@ -109,6 +109,22 @@ pub(crate) fn read_capped(
     }
 }
 
+/// Reads at most the first `length` bytes of an input. The allowance must have `length` bytes, and
+/// only the bytes that the input gives stay debited.
+pub(crate) fn read_start(
+    reader: impl Read,
+    length: u64,
+    budget: &mut Budget,
+) -> Result<Vec<u8>, ReadError> {
+    budget.deadline.remaining()?;
+    let reservation = budget.reads.reserve(length)?;
+    let mut bytes = Vec::new();
+    let result = reader.take(length).read_to_end(&mut bytes);
+    budget.reads.settle(reservation, bytes.len() as u64);
+    result?;
+    Ok(bytes)
+}
+
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,

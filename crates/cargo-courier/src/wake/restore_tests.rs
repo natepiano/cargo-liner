@@ -33,6 +33,13 @@ use crate::transport::ReceiptCheck;
 
 /// The number of mailboxes in one group of `restore`.
 const GROUP: usize = 64;
+/// The whole time of each budget while a mailbox has a held lock. The later times are for a machine
+/// that starts no timer in the first one.
+const LOCK_TIMEOUTS: [Duration; 3] = [
+    Duration::from_millis(500),
+    Duration::from_secs(2),
+    Duration::from_secs(8),
+];
 const MAILBOXES: usize = 130;
 /// The file with the position of `restore` at each start of a timer.
 const POSITIONS_FILE: &str = "positions";
@@ -274,6 +281,33 @@ fn a_restore_continues_after_a_mailbox_that_cannot_be_read() {
     );
     assert!(is_armed(&scenes[1]));
     assert_eq!(fs::read_to_string(damaged).unwrap(), "{}");
+}
+
+#[test]
+fn a_restore_continues_after_a_mailbox_with_a_held_lock() {
+    let machine = Machine::new();
+    let [mut first, second] = [1, 2].map(|number| add_without_wake(&machine, number));
+    // The first start of a new script can be slow, so it is not in the short time.
+    machine
+        .timers
+        .retire(&name(0), &tests::ample().deadline)
+        .unwrap();
+    let held = first.mailbox.lock(&tests::ample()).unwrap();
+    // The first mailbox uses the whole time of its budget. With no budget of its own, the second
+    // one gets no wake at any of the times.
+    let result = LOCK_TIMEOUTS
+        .into_iter()
+        .map(|timeout| {
+            first.settings.delivery.timeout = timeout;
+            restore(&machine, &first.settings)
+        })
+        .find(|_| is_armed(&second));
+    drop(held);
+    assert!(
+        matches!(result, Some(Err(RestoreError::Unverified(1)))),
+        "{result:?}"
+    );
+    assert_eq!([&first, &second].map(is_armed), [false, true]);
 }
 
 #[test]

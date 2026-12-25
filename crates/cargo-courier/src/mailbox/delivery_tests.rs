@@ -24,19 +24,24 @@ use super::claim;
 use super::claim::ClaimError;
 use super::claim::NextAttempt;
 use super::claim::PreparedClaim;
+use super::claim::Sent;
 use super::claim::StoredClaim;
 use super::claim::SubmittingClaim;
 use super::claim::UncertainClaim;
+use super::cleanup_tests;
+use super::constants::CLAIM_BASE_BYTES;
 use super::constants::DELIVERY_FOLDER;
 use super::constants::INDEX_FILE;
 use super::constants::MAILBOX_MESSAGES;
 use super::constants::PENDING_FOLDER;
 use super::constants::SCHEDULE_FILE;
+use super::constants::SCHEDULE_HEAD_BYTES;
 use super::delivery;
 use super::delivery::Delivered;
 use super::delivery::DeliveryContext;
 use super::delivery::DeliveryError;
 use super::delivery::IndexBuild;
+use super::delivery::Mail;
 use super::delivery::RecipientFacts;
 use super::delivery::Selection;
 use super::fixture;
@@ -51,6 +56,9 @@ use super::lock::MailboxLock;
 use super::pending;
 use super::receipts;
 use super::receipts::ReceiptResult;
+use super::recovery_tests;
+use super::reserve;
+use super::reserve::Reserve;
 use super::result;
 use super::result::ResultQuery;
 use super::result::StoredResult;
@@ -64,6 +72,7 @@ use super::settlement::Books;
 use super::settlement::Terms;
 use crate::bounded::file_tail;
 use crate::budget::Budget;
+use crate::budget::ReadAllowance;
 use crate::config::Settings;
 use crate::identity::DeliveryId;
 use crate::identity::Family;
@@ -125,12 +134,16 @@ pub(crate) struct ScriptedTransport<'a> {
     pub(crate) on_check:      &'a (dyn Fn(&mut ProvenRoute, &mut Budget) + Sync),
     /// What another program does after the proof of the route.
     pub(crate) on_prove:      &'a (dyn Fn() + Sync),
+    /// What the submission reads, and what another program does, before the question to write.
+    pub(crate) on_submit:     &'a (dyn Fn(&mut Budget) + Sync),
     /// What another program does between the permission to write and the answer.
     pub(crate) on_permission: &'a (dyn Fn() + Sync),
     /// Runs when the text goes to the recipient.
     pub(crate) on_write:      &'a (dyn Fn() + Sync),
     pub(crate) asks:          Asks,
     pub(crate) proof:         Proof,
+    /// The bytes that the proof of the route reads.
+    pub(crate) proof_reads:   u64,
 }
 
 impl ScriptedTransport<'_> {
@@ -141,10 +154,12 @@ impl ScriptedTransport<'_> {
             submitted:     Mutex::default(),
             on_check:      &|_, _| (),
             on_prove:      &|| (),
+            on_submit:     &|_| (),
             on_permission: &|| (),
             on_write:      &|| (),
             asks:          Asks::Once,
             proof:         Proof::Given,
+            proof_reads:   0,
         }
     }
 
@@ -168,7 +183,8 @@ impl ScriptedTransport<'_> {
 }
 
 impl Transport for ScriptedTransport<'_> {
-    fn prove(&self, _: &Destination, _: &mut Budget) -> Result<ProvenRoute, RouteError> {
+    fn prove(&self, _: &Destination, budget: &mut Budget) -> Result<ProvenRoute, RouteError> {
+        budget.reads.debit(self.proof_reads);
         (self.on_prove)();
         if self.proof == Proof::Refused {
             return Err(RouteError::NoServer);
@@ -180,18 +196,19 @@ impl Transport for ScriptedTransport<'_> {
         &self,
         _: &ProvenRoute,
         submission: &Submission,
-        before_write: &dyn Fn() -> PreWrite,
-        _: &mut Budget,
+        before_write: &dyn Fn(&mut Budget) -> PreWrite,
+        budget: &mut Budget,
     ) -> SubmitResult {
         // A route with no free place does not ask, and no text goes out.
         if let Some(later) = self.take_later() {
             return later;
         }
-        if self.asks != Asks::Never && before_write() == PreWrite::Stop {
+        (self.on_submit)(budget);
+        if self.asks != Asks::Never && before_write(budget) == PreWrite::Stop {
             return SubmitResult::Rejected(RejectionReason::Stopped);
         }
         if self.asks == Asks::Twice {
-            assert_eq!(before_write(), PreWrite::Stop);
+            assert_eq!(before_write(budget), PreWrite::Stop);
         }
         (self.on_permission)();
         let result = self.submits.lock().unwrap().pop_front();
@@ -266,7 +283,7 @@ impl Scene {
     }
 
     /// The writer generation of the stored schedule.
-    fn generation(&self) -> u64 { self.state().0.writer_generation }
+    pub(super) fn generation(&self) -> u64 { self.state().0.writer_generation }
 
     pub(super) fn change(&self, change: impl FnOnce(&mut Schedule)) {
         let budget = &mut fixture::budget();
@@ -324,6 +341,17 @@ impl Scene {
         message
     }
 
+    /// Adds three messages and sets the size of a group to the bytes of their files. The text of
+    /// two messages is inside this size, and the text of three is not.
+    pub(super) fn add_group_above_its_size(&mut self) -> [StoredMessage; 3] {
+        // The text of a group indents each line, so short lines make it larger than the files.
+        let body = "ab\n".repeat(400);
+        let messages = [(); 3].map(|()| self.add_new(&body, arrival()));
+        let (_, index) = self.state();
+        self.settings.batch.bytes = index.entries.iter().map(|entry| entry.bytes).sum();
+        messages
+    }
+
     /// Stores a message and refuses its first attempt. It gives the claim and the transport.
     fn refuse_new(&self) -> (DeliveryId, ScriptedTransport<'static>) {
         let message = self.add_new("body", arrival());
@@ -353,9 +381,10 @@ impl Scene {
         let CurrentDestination::Known(destination) = self.recipient.destination.clone() else {
             panic!("the recipient has no conversation");
         };
-        let claim = books
-            .claim(&select(&[message]), destination, budget)
-            .unwrap();
+        let mail = select(&[message]);
+        let selection =
+            Selection::of(mail, &books.index, self.recipient.quiet, &self.settings).unwrap();
+        let claim = books.claim(&selection, destination, budget).unwrap();
         books.commit(budget).unwrap();
         claim
     }
@@ -428,25 +457,52 @@ impl Scene {
     pub(super) fn deliver(
         &self,
         transport: &ScriptedTransport<'_>,
-        selection: &Selection,
+        mail: &Mail,
         now: Timestamp,
     ) -> Result<Delivered, DeliveryError> {
         self.with_context(transport, now, |context| {
-            delivery::deliver(context, selection, &mut fixture::budget())
+            delivery::deliver(context, *mail, &mut fixture::budget())
         })
     }
 
+    /// Adds `count` messages that failed. Each one has the longest form of its entry, and a notice.
+    pub(super) fn add_failed(&self, count: usize) {
+        let budget = &mut fixture::budget();
+        let lock = self.mailbox.lock(budget).unwrap();
+        let (mut schedule, mut index) = Mailbox::read(&lock, budget).unwrap();
+        let version = schedule.version;
+        for entry in fixture::index_entries(count) {
+            let delivery = DeliveryId::new();
+            schedule.counts.routine.add(entry.bytes);
+            schedule.notices.push(Notice {
+                condition: NoticeCondition::Failed { delivery },
+                state:     NoticeState::Open,
+            });
+            index.entries.push(IndexEntry {
+                state: EntryState::Claimed(delivery),
+                ..entry
+            });
+        }
+        schedule
+            .commit_with_index(index, &lock, version, budget)
+            .unwrap();
+    }
+
+    /// The bytes that the settings give to one attempt.
+    pub(super) fn attempt_budget(&self) -> Budget {
+        let limits = self.settings.new_attempt(self.settings.delivery.timeout);
+        Budget::for_attempt(&self.settings, limits)
+    }
+
     /// Delivers with the bytes that the settings give to one attempt.
-    fn deliver_in_attempt(
+    pub(super) fn deliver_in_attempt(
         &self,
         transport: &ScriptedTransport<'_>,
-        selection: &Selection,
+        mail: &Mail,
         now: Timestamp,
     ) -> Result<Delivered, DeliveryError> {
-        let limits = self.settings.new_attempt(self.settings.delivery.timeout);
-        let budget = &mut Budget::for_attempt(&self.settings, limits);
         self.with_context(transport, now, |context| {
-            delivery::deliver(context, selection, budget)
+            delivery::deliver(context, *mail, &mut self.attempt_budget())
         })
     }
 
@@ -471,7 +527,7 @@ impl Scene {
     }
 
     /// The times of the checks after the first one, for a submission at `due`.
-    fn later_checks(&self) -> Vec<Timestamp> {
+    pub(super) fn later_checks(&self) -> Vec<Timestamp> {
         let offsets = self.settings.receipts.check_offsets.iter().skip(1);
         offsets.map(|offset| due().plus(*offset)).collect()
     }
@@ -487,6 +543,59 @@ impl Scene {
             .collect()
     }
 
+    /// The messages and the time of the next receipt check of each claim, in the order of the time.
+    pub(crate) fn next_checks(&self) -> Vec<(Vec<MessageId>, Timestamp)> {
+        let mut checks: Vec<_> = self
+            .claims()
+            .into_iter()
+            .map(|claim| match claim {
+                StoredClaim::Submitting(SubmittingClaim { facts, sent }) => {
+                    (facts.messages, sent.next_check(&self.settings))
+                },
+                claim => panic!("{claim:?}"),
+            })
+            .collect();
+        checks.sort_by_key(|(_, at)| *at);
+        checks
+    }
+
+    /// Makes the file of each claim larger with spaces, and gives the bytes of all files.
+    pub(crate) fn pad_claims(&self) -> u64 {
+        let length = usize::try_from(CLAIM_BASE_BYTES).unwrap();
+        fs::read_dir(self.mailbox.folder.join(DELIVERY_FOLDER))
+            .unwrap()
+            .map(|file| {
+                let path = file.unwrap().path();
+                let claim = fs::read_to_string(&path).unwrap();
+                fs::write(&path, format!("{claim:<length$}")).unwrap();
+                fs::metadata(&path).unwrap().len()
+            })
+            .sum()
+    }
+
+    /// Records a notice for each of `count` deliveries that failed.
+    pub(crate) fn add_failed_notices(&self, count: usize) {
+        self.change(|schedule| {
+            schedule.notices.extend((0..count).map(|_| Notice {
+                condition: NoticeCondition::Failed {
+                    delivery: DeliveryId::new(),
+                },
+                state:     NoticeState::Open,
+            }));
+        });
+    }
+
+    /// Records a notice that nothing proves the result of the one claim.
+    pub(crate) fn doubt_claim(&self) {
+        let delivery = self.delivery();
+        self.change(|schedule| {
+            schedule.notices.push(Notice {
+                condition: NoticeCondition::Uncertain { delivery },
+                state:     NoticeState::Open,
+            });
+        });
+    }
+
     /// The ID of the one claim.
     pub(crate) fn delivery(&self) -> DeliveryId {
         let claims = self.claims();
@@ -494,16 +603,19 @@ impl Scene {
         claims[0].facts().delivery
     }
 
-    /// The route of the one claim, which has a submission.
-    fn stored_route(&self) -> ProvenRoute {
+    /// The submission of the one claim.
+    pub(super) fn sent(&self) -> Sent {
         match self.claims().pop() {
             Some(
                 StoredClaim::Submitting(SubmittingClaim { sent, .. })
                 | StoredClaim::Uncertain(UncertainClaim { sent, .. }),
-            ) => sent.route,
+            ) => sent,
             claim => panic!("{claim:?}"),
         }
     }
+
+    /// The route of the one claim, which has a submission.
+    fn stored_route(&self) -> ProvenRoute { self.sent().route }
 
     /// The next attempt of the one claim, which is rejected.
     pub(super) fn next_attempt(&self) -> NextAttempt {
@@ -515,7 +627,7 @@ impl Scene {
     }
 
     /// Checks that the one claim is a rejected first attempt whose retry comes at `retry_at`.
-    fn assert_first_attempt(&self, retry_at: Timestamp) {
+    pub(super) fn assert_first_attempt(&self, retry_at: Timestamp) {
         let claims = self.claims();
         let [StoredClaim::Rejected(claim)] = &claims[..] else {
             panic!("{claims:?}");
@@ -687,12 +799,29 @@ pub(super) fn other_start() -> ProcessStart {
 /// The error of a delivery whose claim another process has.
 pub(crate) fn done_elsewhere() -> DeliveryError { ClaimError::NotReady(DeliveryId::new()).into() }
 
-pub(super) fn select(messages: &[&StoredMessage]) -> Selection {
-    Selection {
-        oldest:   messages[0].id,
-        later:    messages[1..].iter().map(|message| message.id).collect(),
-        priority: messages[0].priority,
+/// The mail of `messages`. More than one message must be the oldest group of the mailbox.
+pub(super) fn select(messages: &[&StoredMessage]) -> Mail {
+    let priority = messages[0].priority;
+    match messages {
+        [message] => Mail::Message {
+            id: message.id,
+            priority,
+        },
+        _ => Mail::Oldest(priority),
     }
+}
+
+/// Checks that a delivery found its message in a claim.
+pub(super) fn assert_not_waiting(result: &Result<Delivered, DeliveryError>) {
+    assert!(
+        matches!(
+            result,
+            Err(DeliveryError::Mailbox(MailboxError::Claim(
+                ClaimError::NotWaiting(_)
+            )))
+        ),
+        "{result:?}"
+    );
 }
 
 pub(crate) fn arrival() -> Timestamp { fixture::time("2026-02-28T10:00:00Z") }
@@ -745,13 +874,19 @@ fn four_groups_of_twelve_threads_submit_one_time() {
     for result in results {
         match result {
             Ok(Delivered::Submitted) => submitted += 1,
-            Ok(Delivered::SlotBusy)
+            // The submission starts one more quiet period.
+            Ok(Delivered::SlotBusy | Delivered::Postponed)
             | Err(DeliveryError::Mailbox(MailboxError::Claim(ClaimError::NotWaiting(_)))) => {},
             result => panic!("{result:?}"),
         }
     }
     assert_eq!((submitted, transport.count()), (1, 1));
     assert_eq!(scenes[0].claims().len(), 1);
+
+    // After this period, the claim still has the message.
+    let again = scenes[0].deliver(&transport, &selection, due().plus(QUIET));
+    assert_not_waiting(&again);
+    assert_eq!(transport.count(), 1);
 }
 
 #[test]
@@ -833,7 +968,7 @@ fn a_new_conversation_of_the_recipient_stops_the_write() {
             read_recipient: &read_recipient,
             ..*context
         };
-        delivery::deliver(&context, &select(&[&message]), &mut fixture::budget())
+        delivery::deliver(&context, select(&[&message]), &mut fixture::budget())
     });
     assert!(matches!(result, Ok(Delivered::Postponed)), "{result:?}");
     assert_eq!(transport.count(), 0);
@@ -855,7 +990,7 @@ fn assert_postponed_after(fit: IndexFit) {
         ..ScriptedTransport::with(&[], &[ReceiptCheck::Confirmed])
     };
     let result = index.with_context(&transport, arrival(), |context| {
-        delivery::deliver(context, &selection, &mut fixture::budget())
+        delivery::deliver(context, selection, &mut fixture::budget())
     });
     assert_eq!(index.take_builds(), []);
     assert!(matches!(result, Ok(Delivered::Postponed)), "{result:?}");
@@ -866,7 +1001,7 @@ fn assert_postponed_after(fit: IndexFit) {
     // The next delivery builds the index before it takes the lock.
     let transport = ScriptedTransport::with(&[], &[ReceiptCheck::Confirmed]);
     let result = index.with_context(&transport, arrival(), |context| {
-        delivery::deliver(context, &selection, &mut fixture::budget())
+        delivery::deliver(context, selection, &mut fixture::budget())
     });
     assert!(matches!(result, Ok(Delivered::Confirmed)), "{result:?}");
     assert_eq!(index.take_builds(), [BuildPlace::Free]);
@@ -1063,16 +1198,25 @@ fn a_slow_check_keeps_the_later_checks_and_their_bytes() {
         let [StoredClaim::Uncertain(claim)] = &claims[..] else {
             panic!("{claims:?}");
         };
-        (claim.sent.checks_done, claim.sent.remaining.read_bytes)
+        (claim.sent.checks_done, claim.sent.read_bytes_left)
     };
-    let before = stored();
+    let (checks_done, bytes_left) = stored();
+    let claim_bytes = reserve::length(&recovery_tests::claim_file(&scene)).unwrap();
+    let state_bytes = SCHEDULE_HEAD_BYTES + claim_bytes;
+    let StoredClaim::Submitting(submitting) = &old else {
+        panic!("{old:?}");
+    };
+    let budget = &mut Budget {
+        reads: ReadAllowance::new(submitting.sent.read_bytes_left),
+        ..fixture::budget()
+    };
 
     // This check read the claim before the two others and ends after them.
     let result = scene.with_context(&transport, after(30), |context| {
-        context.check_claim(old, generation, &mut fixture::budget())
+        context.check_claim(old, generation, budget)
     });
     assert!(matches!(result, Ok(Delivered::Uncertain)), "{result:?}");
-    assert_eq!(stored(), before);
+    assert_eq!(stored(), (checks_done, bytes_left - state_bytes));
 }
 
 #[test]
@@ -1213,18 +1357,26 @@ fn the_offsets_add_checks_and_all_checks_share_the_bytes_of_the_attempt() {
         let [StoredClaim::Submitting(claim)] = &claims[..] else {
             panic!("{claims:?}");
         };
-        claim.sent.remaining.read_bytes
+        claim.sent.read_bytes_left
     };
+    let body = fs::metadata(scene.body_file(message.id)).unwrap().len();
+    let reserve = Reserve::of(&scene.mailbox.folder, 1, body, settings).unwrap();
     let checks = scene.later_checks();
+    let (after_last, checks) = checks.split_last().unwrap();
     let (last, others) = checks.split_last().unwrap();
     for now in others {
         let before = bytes_left();
         let result = scene.check(&transport, delivery, *now);
         assert!(matches!(result, Ok(Delivered::Submitted)), "{result:?}");
-        // The process of each check reads the settings file again.
+        // The process of each check reads the settings file and the records of its claim again.
         let read = *reads.lock().unwrap().last().unwrap();
-        assert_eq!(bytes_left() + read + settings.bytes_read, before);
+        let used = before - bytes_left();
+        assert!(used > read + settings.bytes_read + body, "{used}");
+        assert!(used <= read + reserve.start(), "{used}");
     }
+    // This check uses the bytes up, so it is the last one, and the claim keeps its position.
+    let result = scene.check(&transport, delivery, *last);
+    assert!(matches!(result, Ok(Delivered::Uncertain)), "{result:?}");
     let before = reads.lock().unwrap().clone();
     assert_eq!(before.len(), offsets.len() - 1);
     let (rest, full) = before.split_last().unwrap();
@@ -1232,8 +1384,8 @@ fn the_offsets_add_checks_and_all_checks_share_the_bytes_of_the_attempt() {
     assert!((1..check_bytes).contains(rest), "{before:?}");
     assert!(before.iter().sum::<u64>() <= settings.delivery.read_bytes);
 
-    // The last check has no bytes. It reads nothing, and the claim stays with its position.
-    let result = scene.check(&transport, delivery, *last);
+    // One more check has no bytes. It reads nothing, and the claim stays with its position.
+    let result = scene.check(&transport, delivery, *after_last);
     assert!(matches!(result, Ok(Delivered::Uncertain)), "{result:?}");
     assert_eq!(*reads.lock().unwrap(), before);
     assert_eq!(scene.delivery(), delivery);
@@ -1616,10 +1768,16 @@ fn a_late_proof_completes_an_uncertain_delivery() {
     assert!(matches!(delivered, Delivered::Submitted), "{delivered:?}");
     let delivery = scene.delivery();
     let checks = scene.later_checks();
+    // A check with no proof stores only its claim, and the pass sets the deadline after it.
+    let set_deadline = |now| {
+        recovery_tests::recover(&scene, now, cleanup_tests::limit(&scene)).unwrap();
+    };
+    set_deadline(due());
     assert_eq!(scene.state().0.deadlines.receipt_check, Some(checks[0]));
     for (now, next) in checks.iter().zip(&checks[1..]) {
         let result = scene.check(&transport, delivery, *now).unwrap();
         assert!(matches!(result, Delivered::Submitted), "{result:?}");
+        set_deadline(*now);
         let (schedule, _) = scene.state();
         assert_eq!(schedule.deadlines.receipt_check, Some(*next));
         assert_eq!(schedule.notices.len(), 0);
@@ -1637,6 +1795,8 @@ fn a_late_proof_completes_an_uncertain_delivery() {
     assert_eq!(index.entries[0].state, EntryState::Claimed(delivery));
     assert_eq!(scene.files(PENDING_FOLDER), 1);
 
+    // The pass that submits the mail ends with this step.
+    scene.change(|schedule| schedule.restore_delivery(&index, QUIET));
     let after_last = |seconds| last.plus(Duration::from_secs(seconds));
     let later = scene.add_new("later", after_last(100));
     let later_due = Some(after_last(100).plus(QUIET));
@@ -1754,7 +1914,14 @@ fn a_check_that_the_system_stops_does_not_count() {
     scene
         .deliver(&transport, &select(&[&message]), due())
         .unwrap();
-    let before = scene.claims();
+    let stored = || {
+        let claims = scene.claims();
+        let [StoredClaim::Submitting(claim)] = &claims[..] else {
+            panic!("{claims:?}");
+        };
+        (claim.sent.checks_done, claim.sent.read_bytes_left)
+    };
+    let (checks_done, bytes_left) = stored();
     fixture::make_unreadable(&scene.body_file(message.id));
     let result = scene.check(&transport, scene.delivery(), after(30));
     assert!(
@@ -1764,7 +1931,10 @@ fn a_check_that_the_system_stops_does_not_count() {
         ),
         "{result:?}"
     );
-    assert_eq!(scene.claims(), before);
+    // Its bytes count before it starts.
+    let after = stored();
+    assert_eq!(after.0, checks_done);
+    assert!(after.1 < bytes_left, "{after:?}");
 }
 
 #[test]
@@ -1834,7 +2004,7 @@ fn a_claim_with_no_bytes_left_reads_nothing() {
         .unwrap()
         .push_back(ReceiptCheck::Confirmed);
     let result = scene.check(&transport, delivery, after(30)).unwrap();
-    assert!(matches!(result, Delivered::Submitted), "{result:?}");
+    assert!(matches!(result, Delivered::Uncertain), "{result:?}");
     assert_eq!(transport.checks.lock().unwrap().len(), 1);
 }
 
@@ -1946,29 +2116,8 @@ fn a_mailbox_at_its_fixed_limit_still_ends_each_delivery() {
             })
             .unwrap();
 
-        // Each other message has the longest form of its entry, and a notice.
         let message = scene.add_new("body", arrival());
-        {
-            let budget = &mut fixture::budget();
-            let lock = scene.mailbox.lock(budget).unwrap();
-            let (mut schedule, mut index) = Mailbox::read(&lock, budget).unwrap();
-            let version = schedule.version;
-            for entry in fixture::index_entries(full - 1) {
-                let delivery = DeliveryId::new();
-                schedule.counts.routine.add(entry.bytes);
-                schedule.notices.push(Notice {
-                    condition: NoticeCondition::Failed { delivery },
-                    state:     NoticeState::Open,
-                });
-                index.entries.push(IndexEntry {
-                    state: EntryState::Claimed(delivery),
-                    ..entry
-                });
-            }
-            schedule
-                .commit_with_index(index, &lock, version, budget)
-                .unwrap();
-        }
+        scene.add_failed(full - 1);
 
         let transport = ScriptedTransport::with(&[result], &[ReceiptCheck::Confirmed]);
         scene
@@ -1981,6 +2130,39 @@ fn a_mailbox_at_its_fixed_limit_still_ends_each_delivery() {
 }
 
 #[test]
+fn a_claim_that_gets_another_owner_after_the_proof_is_not_submitted() {
+    let fixture = Fixture::new();
+    let scene = Scene::open(fixture.root());
+    let message = scene.add_new("body", arrival());
+    let change_owner = |_: &mut Budget| {
+        recovery_tests::change_file(&recovery_tests::claim_file(&scene), |claim| {
+            claim["owner"]["start"] = json!(other_start());
+        });
+    };
+    let transport = ScriptedTransport {
+        on_submit: &change_owner,
+        ..ScriptedTransport::with(&[WRITTEN], &[])
+    };
+    let delivered = scene.deliver(&transport, &select(&[&message]), due());
+    assert!(
+        matches!(
+            delivered,
+            Err(DeliveryError::Mailbox(MailboxError::Claim(
+                ClaimError::NotOwner(_)
+            )))
+        ),
+        "{delivered:?}"
+    );
+    assert_eq!(transport.count(), 0);
+    // The claim of the other process stays as it is.
+    let claims = scene.claims();
+    let [StoredClaim::Prepared(claim)] = &claims[..] else {
+        panic!("{claims:?}");
+    };
+    assert_eq!(claim.facts.owner.start, other_start());
+}
+
+#[test]
 fn only_the_owner_of_a_claim_begins_its_submission() {
     let fixture = Fixture::new();
     let scene = Scene::open(fixture.root());
@@ -1988,30 +2170,17 @@ fn only_the_owner_of_a_claim_begins_its_submission() {
     let mut claim = scene.claim(&message, due());
     let budget = &mut fixture::budget();
     let lock = scene.mailbox.lock(budget).unwrap();
-    let mut sent = serde_json::to_value(StoredClaim::from(claim.clone())).unwrap();
-    sent["state"] = json!("submitting");
-    sent["text_checksum"] = json!(format!("sha256:{}", "0".repeat(64)));
-    sent["route"] = json!({ "kind": "codex", "native_id": "codex:a" });
-    sent["submitted_at"] = json!(due());
-    sent["remaining"] = json!({ "read_bytes": 1, "milliseconds": 1 });
-    let StoredClaim::Submitting(submitting) = serde_json::from_value(sent).unwrap() else {
-        panic!("the record has another state");
-    };
-
     claim.facts.owner = Writer {
         start: other_start(),
         ..claim.facts.owner
     };
-    let refused =
-        claim
-            .clone()
-            .begin_submission(&scene.mailbox, &lock, submitting.sent.clone(), budget);
+    let refused = claim.require_owner(&scene.mailbox, budget);
     assert!(
         matches!(refused, Err(ClaimError::NotOwner(_))),
         "{refused:?}"
     );
     StoredClaim::from(claim.clone()).save(&lock).unwrap();
-    let refused = claim.begin_submission(&scene.mailbox, &lock, submitting.sent, budget);
+    let refused = claim.require_owner(&scene.mailbox, budget);
     assert!(
         matches!(refused, Err(ClaimError::NotOwner(_))),
         "{refused:?}"
@@ -2022,12 +2191,9 @@ fn only_the_owner_of_a_claim_begins_its_submission() {
 fn a_batch_above_its_size_gives_back_its_newest_messages() {
     let fixture = Fixture::new();
     let mut scene = Scene::open(fixture.root());
-    scene.settings.batch.bytes = 2_600;
-    let messages: Vec<_> = (0..3)
-        .map(|_| scene.add_new(&"a".repeat(1_000), arrival()))
-        .collect();
+    let messages = scene.add_group_above_its_size();
     let transport = ScriptedTransport::with(&[], &[ReceiptCheck::Confirmed]);
-    let selection = select(&messages.iter().collect::<Vec<_>>());
+    let selection = select(&messages.each_ref());
     let result = scene.deliver(&transport, &selection, due()).unwrap();
     assert!(matches!(result, Delivered::Confirmed), "{result:?}");
     let (schedule, index) = scene.state();
@@ -2058,8 +2224,11 @@ fn a_transport_gets_one_permission_and_never_a_second_submission() {
             .unwrap();
         assert!(matches!(result, Delivered::Submitted), "{result:?}");
         assert!(matches!(scene.claims()[..], [StoredClaim::Submitting(_)]));
+        // The submission starts one more quiet period. After it, the claim refuses the message.
         let again = scene.deliver(&transport, &select(&[&message]), due());
-        assert!(again.is_err(), "{again:?}");
+        assert!(matches!(again, Ok(Delivered::Postponed)), "{again:?}");
+        let again = scene.deliver(&transport, &select(&[&message]), due().plus(QUIET));
+        assert_not_waiting(&again);
         let retried = scene.retry(&transport, scene.delivery(), after(30));
         assert!(retried.is_err(), "{retried:?}");
         assert_eq!(transport.count(), 1);

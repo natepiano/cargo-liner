@@ -8,6 +8,9 @@ use crate::constants::HERE;
 use crate::constants::MACHINE;
 use crate::constants::TO;
 
+// command line
+pub(super) const SEND_COMMAND: &str = "send";
+
 // direct delivery
 /// The time between two tries to take a slot, and between two receipt checks.
 pub(super) const DIRECT_INTERVAL: Duration = Duration::from_secs(1);

@@ -30,13 +30,13 @@ pub(crate) trait Transport {
     ) -> Result<ProvenRoute, RouteError>;
 
     /// Submits the exact text one time on the proven route. Calls `before_write` one time at most,
-    /// immediately before the first byte to the recipient. A route that takes no message now gives
-    /// `SubmitResult::Later` without this call.
+    /// immediately before the first byte to the recipient, and gives it `budget`. A route that
+    /// takes no message now gives `SubmitResult::Later` without this call.
     fn submit(
         &self,
         route: &ProvenRoute,
         submission: &Submission,
-        before_write: &dyn Fn() -> PreWrite,
+        before_write: &dyn Fn(&mut Budget) -> PreWrite,
         budget: &mut Budget,
     ) -> SubmitResult;
 
@@ -194,7 +194,7 @@ mod tests {
         ));
         let mut route = ProvenRoute::Codex(CodexRoute { native_id });
         assert!(matches!(
-            CodexTransport.submit(&route, &submission, &|| PreWrite::Proceed, &mut budget),
+            CodexTransport.submit(&route, &submission, &|_| PreWrite::Proceed, &mut budget),
             SubmitResult::Rejected(RejectionReason::NotBuilt)
         ));
         assert_eq!(

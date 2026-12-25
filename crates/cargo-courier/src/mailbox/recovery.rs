@@ -20,6 +20,7 @@ use super::log::LogOutcome;
 use super::log::LogSubject;
 use super::log::LossCause;
 use super::pending;
+use super::receipts;
 use super::repeat;
 use super::schedule;
 use super::schedule::NoticeCondition;
@@ -29,6 +30,7 @@ use super::settlement::Books;
 use super::settlement::PublishedFile;
 use super::settlement::Terms;
 use crate::budget::Budget;
+use crate::budget::Deadline;
 use crate::cli;
 use crate::constants::PROGRAM;
 use crate::identity::DeliveryId;
@@ -90,7 +92,7 @@ pub(crate) fn recover(
     let before = schedule.clone();
     let mut books = Books::new(mailbox, &lock, terms, (schedule, index));
     if index_is_newer {
-        books.adopt_index(budget)?;
+        books.adopt_index(budget.deadline)?;
     }
     books.schedule.forget_removed_items(&mailbox.folder)?;
     let mut repairs = Repairs { done: 0, limit };
@@ -100,9 +102,10 @@ pub(crate) fn recover(
     }
     if repairs.done > 0 || index_is_newer {
         books.recount(budget)?;
+        books.set_claim_deadlines(budget.deadline)?;
         books.commit(budget)?;
     } else {
-        books.set_claim_deadlines(budget)?;
+        books.set_claim_deadlines(budget.deadline)?;
         if books.schedule != before {
             books.commit_schedule(budget)?;
         }
@@ -113,7 +116,7 @@ pub(crate) fn recover(
 impl Books<'_> {
     /// Takes the index of a change that stopped before its schedule. The index is complete, because
     /// a reader never sees a part of a file.
-    fn adopt_index(&mut self, budget: &mut Budget) -> Result<(), MailboxError> {
+    fn adopt_index(&mut self, deadline: Deadline) -> Result<(), MailboxError> {
         for entry in &self.index.entries {
             self.schedule.take_reservation(entry.id);
         }
@@ -134,16 +137,16 @@ impl Books<'_> {
         }
         self.schedule
             .restore_delivery(&self.index, self.terms.quiet);
-        self.adopt_receipts(budget)
+        self.adopt_receipts(deadline)
     }
 
     /// A delivery that removed its entries had its receipts. When the stop was before the schedule,
     /// their count and their deadline are absent.
-    fn adopt_receipts(&mut self, budget: &mut Budget) -> Result<(), MailboxError> {
+    fn adopt_receipts(&mut self, deadline: Deadline) -> Result<(), MailboxError> {
         let mut receipts = 0_u64;
         for delivery in claim::list(&self.mailbox.folder)? {
             if let ClaimContent::Readable(claim) =
-                StoredClaim::read_content(self.mailbox, delivery, budget)?
+                StoredClaim::read_content(self.mailbox, delivery, deadline)?
                 && let StoredClaim::Confirmed(claim) = *claim
             {
                 let messages = &claim.facts.messages;
@@ -251,7 +254,7 @@ impl Books<'_> {
         budget: &mut Budget,
     ) -> Result<RecoveryStep, MailboxError> {
         for delivery in claim::list(&self.mailbox.folder)? {
-            let content = StoredClaim::read_content(self.mailbox, delivery, budget)?;
+            let content = StoredClaim::read_content(self.mailbox, delivery, budget.deadline)?;
             if self.claim_change(delivery, &content, budget)? == ClaimChange::Finished {
                 continue;
             }
@@ -259,16 +262,18 @@ impl Books<'_> {
                 return Ok(RecoveryStep::More);
             }
             match content {
-                ClaimContent::Damaged => {
-                    self.schedule
-                        .request_notice(NoticeCondition::Uncertain { delivery }, self.terms.now);
-                },
-                ClaimContent::Readable(claim) => match *claim {
-                    StoredClaim::Prepared(claim) => self.undo(claim, self.terms.now)?,
-                    StoredClaim::Rejected(claim) => self.settle_rejection(&claim, budget)?,
-                    StoredClaim::Uncertain(claim) => self.doubt(claim)?,
-                    StoredClaim::Confirmed(claim) => self.complete(claim.facts, budget)?,
-                    StoredClaim::Submitting(_) => {},
+                ClaimContent::Damaged => self.settle_doubt(delivery),
+                ClaimContent::Readable(claim) => {
+                    // The pages of one claim must not use the bytes of the next one.
+                    let messages = claim.facts().messages.len();
+                    let pages = &mut receipts::claim_budget(messages, budget.deadline);
+                    match *claim {
+                        StoredClaim::Prepared(claim) => self.undo(claim, self.terms.now)?,
+                        StoredClaim::Rejected(claim) => self.settle_rejection(&claim, pages)?,
+                        StoredClaim::Uncertain(claim) => self.settle_doubt(claim.facts.delivery),
+                        StoredClaim::Confirmed(claim) => self.complete(&claim, pages)?,
+                        StoredClaim::Submitting(_) => {},
+                    }
                 },
             }
         }

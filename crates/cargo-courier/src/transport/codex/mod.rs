@@ -27,7 +27,7 @@ impl Transport for CodexTransport {
         &self,
         _: &ProvenRoute,
         _: &Submission,
-        _: &dyn Fn() -> PreWrite,
+        _: &dyn Fn(&mut Budget) -> PreWrite,
         _: &mut Budget,
     ) -> SubmitResult {
         SubmitResult::Rejected(RejectionReason::NotBuilt)
