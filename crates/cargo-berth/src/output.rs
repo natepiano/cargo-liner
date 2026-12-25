@@ -4750,10 +4750,12 @@ impl OutputEnvelope {
 
     /// State each merge that blocks this request only because the remote did not confirm it.
     pub(crate) fn with_unconfirmed_merges(self, report: &ReconciliationReport) -> Self {
-        if !matches!(self.status, OutputStatus::BlockedByOverlap) {
+        let (OutputFacts::Check(CheckPayload::Blocked { conflicts, .. })
+        | OutputFacts::Claim(ClaimPayload::Blocked { conflicts, .. })) = &self.payload.facts
+        else {
             return self;
-        }
-        let notices = report.unconfirmed_merges(&self.blocked_by);
+        };
+        let notices = report.unconfirmed_merges(conflicts);
         self.with_target_notices(notices)
     }
 

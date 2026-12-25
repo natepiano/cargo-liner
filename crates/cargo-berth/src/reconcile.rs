@@ -136,6 +136,7 @@ use crate::reservation::ProtectedReservationTip;
 use crate::reservation::ReleaseDisposition;
 use crate::reservation::ReleaseRevalidationSubject;
 use crate::reservation::Reservation;
+use crate::reservation::ReservationConflict;
 use crate::reservation::ReservationEvidenceState;
 use crate::reservation::ReservationFacts;
 use crate::reservation::ReservationIntegrationJudgment;
@@ -154,11 +155,11 @@ use crate::reservation::SuccessorScopedPatchEquivalenceVerdict;
 use crate::reservation::SuccessorScopedPatchTargetVerdictAvailability;
 use crate::scope::PathCase;
 use crate::session::SessionIdentityMappingPublication;
-use crate::target_upstreams;
 use crate::target_upstreams::MergeConfirmation;
 use crate::target_upstreams::TargetUpstreamReads;
 use crate::target_upstreams::TargetUpstreams;
 use crate::target_upstreams::UpstreamReadOutcome;
+use crate::unconfirmed_merge;
 use crate::worktree;
 use crate::worktree::CoverObservation;
 use crate::worktree::WorktreeHead;
@@ -214,20 +215,21 @@ pub(crate) struct ReconciliationReport {
 }
 
 impl ReconciliationReport {
-    /// State each named merge that only the remote can confirm.
-    pub(crate) fn unconfirmed_merges(&self, reservations: &[ReservationId]) -> Vec<String> {
-        reservations
+    /// State each merge that blocks requested files only because the remote did not confirm it.
+    pub(crate) fn unconfirmed_merges(&self, conflicts: &[ReservationConflict]) -> Vec<String> {
+        conflicts
             .iter()
-            .filter_map(|reservation_id| {
+            .filter_map(|conflict| {
                 let reservation = self
                     .journal_snapshot
                     .reservations()
-                    .reservation(*reservation_id)
+                    .reservation(conflict.reservation_id)
                     .ok()?;
-                target_upstreams::unconfirmed_merge(
+                unconfirmed_merge::unconfirmed_merge(
                     &self.object_reader,
                     &self.repository_snapshot,
                     reservation,
+                    &conflict.overlapping_scopes,
                 )
             })
             .collect()
@@ -1670,6 +1672,15 @@ impl ReconciliationAction {
         cover_is_missing(
             &self.repository_snapshot,
             &self.covered_targets,
+            reservation_id,
+        )
+    }
+
+    /// Ask `TargetUpstreams` whether this merged reservation can end in this pass.
+    fn confirm_merge(&mut self, reservation_id: ReservationId) -> MergeConfirmation {
+        self.target_upstreams.confirm_merge(
+            &self.object_reader,
+            &self.repository_snapshot,
             reservation_id,
         )
     }
@@ -3853,8 +3864,7 @@ fn observe_merge_extent(
         .map_err(|error| format!("Cannot compare merge paths from {head} into {trunk}: {error}"))?;
     git_cost.path_queries += path_queries;
     let mut paths = committed_paths;
-    paths.extend(key.working_tree.tracked_paths.iter().cloned());
-    paths.extend(key.working_tree.untracked_paths.iter().cloned());
+    paths.extend(key.working_tree.uncommitted_paths().cloned());
     paths.sort_by_key(ToString::to_string);
     paths.dedup();
     let scopes = paths.into_iter().map(ReservationScope::file).collect();
@@ -6249,12 +6259,9 @@ fn append_settlement_operations(
         ) else {
             continue;
         };
+        let status = evidence.clone();
         if matches!(
-            reconciliation.action.target_upstreams.confirm_merge(
-                &reconciliation.action.object_reader,
-                &reconciliation.action.repository_snapshot,
-                reservation.id(),
-            ),
+            reconciliation.action.confirm_merge(reservation.id()),
             MergeConfirmation::Withheld
         ) {
             continue;
@@ -6265,8 +6272,8 @@ fn append_settlement_operations(
         reconciliation
             .operations
             .push(JournalOperation::EvidenceRevalidated {
-                reservation_id:       reservation.id(),
-                status:               evidence.clone(),
+                reservation_id: reservation.id(),
+                status,
                 edit_blocking_status: EditBlockingStatus::Clear,
             });
         reconciliation.operations.push(JournalOperation::Release {
@@ -6497,11 +6504,7 @@ fn append_merged_run_endings(
             continue;
         };
         if matches!(
-            reconciliation.action.target_upstreams.confirm_merge(
-                &reconciliation.action.object_reader,
-                &reconciliation.action.repository_snapshot,
-                reservation.id(),
-            ),
+            reconciliation.action.confirm_merge(reservation.id()),
             MergeConfirmation::Withheld
         ) {
             continue;
@@ -6623,19 +6626,15 @@ fn append_orphan_retirements(
             },
             OrphanBranchWork::NoCommit | OrphanBranchWork::Landed => {
                 if matches!(
-                    reconciliation.action.target_upstreams.confirm_merge(
-                        &reconciliation.action.object_reader,
-                        &reconciliation.action.repository_snapshot,
-                        reservation.id(),
-                    ),
+                    reconciliation.action.confirm_merge(reservation.id()),
                     MergeConfirmation::Confirmed
                 ) {
                     retired.push(reservation.id());
                 }
             },
-            OrphanBranchWork::Unmerged(branch) => {
+            OrphanBranchWork::Unmerged(merge_extent) => {
                 retained.push(JournalOperation::HolderMergeExtentObserved {
-                    extent:       branch
+                    extent:       merge_extent
                         .unavailable(MergeExtent::holder_unavailable(reservation.worktree_root())),
                     reservations: ObservedReservation {
                         reservation_id: reservation.id(),
@@ -6708,7 +6707,7 @@ fn orphan_branch_work(
         ..proved_empty.clone()
     };
     match MergeExtent::derived(key, scopes) {
-        branch @ MergeExtent::Protected { .. } => OrphanBranchWork::Unmerged(branch),
+        merge_extent @ MergeExtent::Protected { .. } => OrphanBranchWork::Unmerged(merge_extent),
         _ if at_phase_start => OrphanBranchWork::NoCommit,
         _ => OrphanBranchWork::Landed,
     }
@@ -6802,11 +6801,7 @@ fn append_stale_unchanged_releases(
         if (committed_in_scopes(repository, reservation, root.as_ref(), head, path_case)
             || !target_holds_claimed_work(repository, reservation))
             && matches!(
-                plan.action.target_upstreams.confirm_merge(
-                    &plan.action.object_reader,
-                    &plan.action.repository_snapshot,
-                    reservation.id(),
-                ),
+                plan.action.confirm_merge(reservation.id()),
                 MergeConfirmation::Withheld
             )
         {

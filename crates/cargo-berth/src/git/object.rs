@@ -26,13 +26,18 @@ use super::constants::GIT_BATCH_CHECK_OBJECT_FORMAT_ARG;
 use super::constants::GIT_BRANCH_CONFIGURATION_SECTION;
 use super::constants::GIT_BRANCH_MERGE_KEY;
 use super::constants::GIT_BRANCH_REMOTE_KEY;
+use super::constants::GIT_BRANCH_UPSTREAM_FORMAT_ARG;
 use super::constants::GIT_CAT_FILE_COMMAND;
+use super::constants::GIT_COMMAND_DEADLINE;
 use super::constants::GIT_COMMIT_OBJECT_TYPE;
 use super::constants::GIT_COMMIT_PEEL_SUFFIX;
 use super::constants::GIT_CONFIG_COMMAND;
+use super::constants::GIT_CONFIG_GET_REGEXP_ARG;
+use super::constants::GIT_FOLLOWED_BRANCH_KEY_PATTERN;
 use super::constants::GIT_FOR_EACH_REF_COMMAND;
 use super::constants::GIT_LOCAL_BRANCH_REF_PREFIX;
 use super::constants::GIT_MISSING_OBJECT_SUFFIX;
+use super::constants::GIT_NUL_TERMINATED_ARG;
 use super::constants::GIT_REMOTE_ADDRESS_KEY;
 use super::constants::GIT_REMOTE_CONFIGURATION_SECTION;
 use super::constants::GIT_REV_PARSE_COMMAND;
@@ -155,7 +160,7 @@ impl CommitObjectProcess {
         }
         let line = match self
             .child
-            .exchange(&self.pipes, expression, child::GIT_COMMAND_DEADLINE)
+            .exchange(&self.pipes, expression, GIT_COMMAND_DEADLINE)
         {
             Ok(line) => line,
             // Git may close stdin before the protocol worker writes its request.
@@ -173,10 +178,10 @@ impl CommitObjectProcess {
     }
 
     fn ended_reader(&mut self) -> Result<CommitObjectResolution, GitError> {
-        let deadline = self.child.output_deadline(child::GIT_COMMAND_DEADLINE);
+        let deadline = self.child.output_deadline(GIT_COMMAND_DEADLINE);
         let status = self
             .child
-            .wait(child::GIT_COMMAND_DEADLINE)
+            .wait(GIT_COMMAND_DEADLINE)
             .map_err(|error| self.child.git_error(error))?;
         let completion = self
             .child
@@ -266,6 +271,14 @@ impl BranchUpstream {
             source.reference(reference).map(Self::Configured)
         }
     }
+
+    /// The ref whose commit proves a merge into the branch.
+    pub(super) const fn proof_reference(&self) -> Option<&FullRefName> {
+        match self {
+            Self::Configured(reference) | Self::Unmapped(reference) => Some(reference),
+            Self::Unconfigured => None,
+        }
+    }
 }
 
 /// The remote branch that a local branch follows, as its configuration names it.
@@ -282,9 +295,9 @@ impl RemoteBranch {
             root,
             [
                 GIT_CONFIG_COMMAND,
-                "--null",
-                "--get-regexp",
-                r"^(branch\..*\.(remote|merge)|remote\..*\.url)$",
+                GIT_NUL_TERMINATED_ARG,
+                GIT_CONFIG_GET_REGEXP_ARG,
+                GIT_FOLLOWED_BRANCH_KEY_PATTERN,
             ],
         )?;
         // Git exits with 1 when no key matches.
@@ -373,8 +386,8 @@ impl OperationObjectReader {
                 &self.repository_root,
                 [
                     GIT_FOR_EACH_REF_COMMAND,
-                    "--format=%(refname)%00%(upstream)",
-                    "refs/heads/",
+                    GIT_BRANCH_UPSTREAM_FORMAT_ARG,
+                    GIT_LOCAL_BRANCH_REF_PREFIX,
                 ],
             )?
             .success()?;

@@ -5,18 +5,18 @@
 //! holder observations accumulate, then an incursion, its resolution, and a release.
 
 use std::fs;
-use std::io::Write as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 use std::process::Output;
-use std::process::Stdio;
 
+use cargo_berth_test_support::AmbientHarnessSession;
 use cargo_berth_test_support::DirectorySnapshot;
 use cargo_berth_test_support::FIRST_RUN;
 use cargo_berth_test_support::assert_success;
 use cargo_berth_test_support::berth_command;
 use cargo_berth_test_support::claim_id;
 use cargo_berth_test_support::json;
+use cargo_berth_test_support::spawn_hook_verb;
 use serde_json::Value;
 use tempfile::TempDir;
 
@@ -226,21 +226,13 @@ impl CompactionFixture {
 }
 
 fn hook(checkout: &Path, event: &str, payload: &Value) -> TestResult<Output> {
-    let mut child = berth_command(EXECUTABLE)
-        .args(["hook", event])
-        .current_dir(checkout)
-        .env_remove("CARGO_BERTH_RUN")
-        .env_remove("CARGO_BERTH_SESSION_ID")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    child
-        .stdin
-        .take()
-        .ok_or("hook stdin is piped")?
-        .write_all(&serde_json::to_vec(payload)?)?;
-    Ok(child.wait_with_output()?)
+    spawn_hook_verb(
+        Path::new(EXECUTABLE),
+        checkout,
+        event,
+        &serde_json::to_vec(payload)?,
+        &AmbientHarnessSession::Absent,
+    )
 }
 
 /// Standard output with its `journal_byte_offset` values, the one field a compaction may

@@ -6,6 +6,12 @@ use std::time::Duration;
 /// Keep internally spawned hooks on this berth executable unless the caller selected another.
 pub(super) const BERTH_EXECUTABLE_ENVIRONMENT: &str = "CARGO_BERTH_EXECUTABLE";
 
+/// The `ssh` command line of Git when no selector names one.
+pub(super) const DEFAULT_SSH_COMMAND: &str = "ssh";
+
+/// Selector for the program that asks for a password. An empty value selects none.
+pub(super) const GIT_ASKPASS_ENVIRONMENT: &str = "GIT_ASKPASS";
+
 /// Selector that ignores the system attributes file.
 pub(super) const GIT_ATTR_NOSYSTEM_ENVIRONMENT: &str = "GIT_ATTR_NOSYSTEM";
 
@@ -53,23 +59,6 @@ pub(super) const GIT_INHERITED_READ_ENVIRONMENT: [&str; 20] = [
 
 /// Locale selector used for machine-readable diagnostics.
 pub(super) const GIT_LOCALE_ENVIRONMENT: &str = "LC_ALL";
-/// Selector for interactive credential prompts.
-pub(super) const GIT_TERMINAL_PROMPT_ENVIRONMENT: &str = "GIT_TERMINAL_PROMPT";
-/// Selector for the program that asks for a password. An empty value selects none.
-pub(super) const GIT_ASKPASS_ENVIRONMENT: &str = "GIT_ASKPASS";
-/// Selector for the use of a password program by `ssh`.
-pub(super) const SSH_ASKPASS_REQUIRE_ENVIRONMENT: &str = "SSH_ASKPASS_REQUIRE";
-/// Selectors for the `ssh` command line and the `ssh` program of Git.
-pub(super) const GIT_SSH_COMMAND_ENVIRONMENT: &str = "GIT_SSH_COMMAND";
-pub(super) const GIT_SSH_ENVIRONMENT: &str = "GIT_SSH";
-pub(super) const GIT_SSH_COMMAND_CONFIG_KEY: &str = "core.sshCommand";
-pub(super) const DEFAULT_SSH_COMMAND: &str = "ssh";
-/// `ssh` refuses each prompt with this option.
-pub(super) const SSH_BATCH_MODE_ARG: &str = "-oBatchMode=yes";
-/// Text of a fetch from a remote that no longer has the branch.
-pub(super) const GIT_MISSING_REMOTE_REF: &str = "couldn't find remote ref";
-/// Text of a refused ref lock in Git's untranslated diagnostic.
-pub(super) const GIT_REF_LOCK_REFUSAL: &str = "cannot lock ref";
 
 /// Hook-local repository selectors must not redirect Git away from its requested checkout.
 pub(super) const GIT_REPOSITORY_ENVIRONMENT: [&str; 5] = [
@@ -80,6 +69,16 @@ pub(super) const GIT_REPOSITORY_ENVIRONMENT: [&str; 5] = [
     "GIT_PREFIX",
 ];
 
+/// Selectors for the `ssh` command line and the `ssh` program of Git.
+pub(super) const GIT_SSH_COMMAND_ENVIRONMENT: &str = "GIT_SSH_COMMAND";
+pub(super) const GIT_SSH_ENVIRONMENT: &str = "GIT_SSH";
+
+/// Selector for interactive credential prompts.
+pub(super) const GIT_TERMINAL_PROMPT_ENVIRONMENT: &str = "GIT_TERMINAL_PROMPT";
+
+/// Selector for the use of a password program by `ssh`.
+pub(super) const SSH_ASKPASS_REQUIRE_ENVIRONMENT: &str = "SSH_ASKPASS_REQUIRE";
+
 include!("constants/child.rs");
 
 // commit graph
@@ -89,13 +88,11 @@ pub(super) const COMMITS_PER_WORD: usize = 64;
 /// line, so a longer list could stop the log with an error.
 pub(super) const MAXIMUM_BOUNDARY_COMMITS: usize = 500;
 
-// Configuration spellings: `GIT_ATTRIBUTES_FILE_KEY` through `GIT_SPLIT_INDEX_KEY`.
+// Configuration spellings: `GIT_ATTRIBUTES_FILE_KEY` through `GIT_SSH_COMMAND_CONFIG_KEY`.
 /// File with the attributes of the user.
 pub(super) const GIT_ATTRIBUTES_FILE_KEY: &str = "core.attributesFile";
 /// Commit or tree that Git reads attributes from.
 pub(super) const GIT_ATTRIBUTES_TREE_KEY: &str = "attr.tree";
-/// Read the configuration.
-pub(super) const GIT_CONFIG_COMMAND: &str = "config";
 /// Configuration section for branch tracking rules.
 pub(super) const GIT_BRANCH_CONFIGURATION_SECTION: &str = "branch";
 /// Branch upstream merge reference key.
@@ -109,14 +106,11 @@ pub(super) const GIT_CONFIG_FALSE_VALUE: &str = "false";
 pub(super) const GIT_CONFIG_ZERO_VALUE: &str = "0";
 /// Filesystem monitor configuration.
 pub(super) const GIT_FILESYSTEM_MONITOR_KEY: &str = "core.fsmonitor";
+/// Keys that name the followed branch of each local branch, and the address of each remote.
+pub(super) const GIT_FOLLOWED_BRANCH_KEY_PATTERN: &str =
+    r"^(branch\..*\.(remote|merge)|remote\..*\.url)$";
 /// Automatic garbage collection configuration.
 pub(super) const GIT_GC_AUTO_KEY: &str = "gc.auto";
-/// Remote address key.
-pub(super) const GIT_REMOTE_ADDRESS_KEY: &str = "url";
-/// Configuration section for remotes.
-pub(super) const GIT_REMOTE_CONFIGURATION_SECTION: &str = "remote";
-/// Names of the local copies of remote branches.
-pub(super) const GIT_TRACKING_REF_PREFIX: &str = "refs/remotes/";
 /// Remote name for the same repository.
 pub(super) const GIT_LOCAL_REMOTE_VALUE: &str = ".";
 /// Automatic maintenance configuration.
@@ -129,12 +123,18 @@ pub(super) const GIT_OBJECT_FORMAT_KEY: &str = "extensions.objectFormat";
 pub(super) const GIT_REFTABLE_STORAGE_VALUE: &str = "reftable";
 /// Repository reference storage configuration.
 pub(super) const GIT_REF_STORAGE_KEY: &str = "extensions.refStorage";
+/// Remote address key.
+pub(super) const GIT_REMOTE_ADDRESS_KEY: &str = "url";
+/// Configuration section for remotes.
+pub(super) const GIT_REMOTE_CONFIGURATION_SECTION: &str = "remote";
 /// SHA-256 object hash format.
 pub(super) const GIT_SHA256_OBJECT_FORMAT_VALUE: &str = "sha256";
 /// Sparse checkout configuration.
 pub(super) const GIT_SPARSE_CHECKOUT_KEY: &str = "core.sparseCheckout";
 /// Split index configuration.
 pub(super) const GIT_SPLIT_INDEX_KEY: &str = "core.splitIndex";
+/// The `ssh` command line of Git.
+pub(super) const GIT_SSH_COMMAND_CONFIG_KEY: &str = "core.sshCommand";
 
 // Exit statuses: `GIT_MERGE_TREE_CLEAN_EXIT_CODE` through `GIT_NO_MERGE_BASE_EXIT_CODE`.
 /// Git's documented result when `merge-tree` completes without conflicts.
@@ -155,6 +155,8 @@ pub(super) const GIT_FILE_TYPE_MASK: u32 = 0o170_000;
 // Git subcommands
 /// The `cat-file` subcommand.
 pub(super) const GIT_CAT_FILE_COMMAND: &str = "cat-file";
+/// Read the configuration.
+pub(super) const GIT_CONFIG_COMMAND: &str = "config";
 /// The `diff` subcommand.
 pub(super) const GIT_DIFF_COMMAND: &str = "diff";
 /// The `diff-tree` subcommand.
@@ -182,16 +184,21 @@ pub(super) const GIT_UPDATE_REF_COMMAND: &str = "update-ref";
 /// The `worktree` subcommand.
 pub(super) const GIT_WORKTREE_COMMAND: &str = "worktree";
 
-// Argument spellings: `GIT_BATCH_CHECK_OBJECT_FORMAT_ARG` through `GIT_WRITE_TREE_ARG`.
+// Argument spellings: `GIT_BATCH_CHECK_OBJECT_FORMAT_ARG` through `SSH_BATCH_MODE_ARG`.
 /// Ask `cat-file` to classify one object per input line.
 /// Ask `cat-file` for the resolved object id and object type of each input expression.
 pub(super) const GIT_BATCH_CHECK_OBJECT_FORMAT_ARG: &str =
     "--batch-check=%(objectname) %(objecttype)";
+/// Print each local branch with its upstream.
+pub(super) const GIT_BRANCH_UPSTREAM_FORMAT_ARG: &str = "--format=%(refname)%00%(upstream)";
 /// Compare the index with the selected commit.
 pub(super) const GIT_CACHED_ARG: &str = "--cached";
 /// Mark commits that have a patch-equivalent on the other side of a symmetric difference.
 pub(super) const GIT_CHERRY_MARK_ARG: &str = "--cherry-mark";
-/// Ask `rev-parse` for the shared administrative directory.
+/// Read the value of one configuration key.
+pub(super) const GIT_CONFIG_GET_ARG: &str = "--get";
+/// Read each configuration key that matches a pattern.
+pub(super) const GIT_CONFIG_GET_REGEXP_ARG: &str = "--get-regexp";
 /// Report only the number of selected commits.
 pub(super) const GIT_COUNT_ARG: &str = "--count";
 /// Show a merge path only when its result differs from every parent.
@@ -270,6 +277,9 @@ pub(super) const GIT_RECURSIVE_ARG: &str = "-r";
 pub(super) const GIT_REFLOG_SHOW_ARG: &str = "show";
 /// Print only each reflog entry's subject.
 pub(super) const GIT_REFLOG_SUBJECT_FORMAT_ARG: &str = "--format=%gs";
+/// Print the remote of the upstream, the branch on that remote and its local copy.
+pub(super) const GIT_REMOTE_BRANCH_FORMAT_ARG: &str =
+    "--format=%(upstream:remotename)%00%(upstream:remoteref)%00%(upstream)";
 /// List a revision walk oldest first.
 pub(super) const GIT_REVERSE_ARG: &str = "--reverse";
 /// Compare a parentless commit with the empty tree.
@@ -283,6 +293,8 @@ pub(super) const GIT_STRATEGY_OPTION_NO_RENAMES_ARG: &str = "-Xno-renames";
 pub(super) const GIT_WORKTREE_LIST_ARG: &str = "list";
 /// Ask `merge-tree` to write its result tree object.
 pub(super) const GIT_WRITE_TREE_ARG: &str = "--write-tree";
+/// `ssh` refuses each prompt with this option.
+pub(super) const SSH_BATCH_MODE_ARG: &str = "-oBatchMode=yes";
 
 // Output spellings: `GIT_AMBIGUOUS_OBJECT_SUFFIX` through `GIT_RIGHT_COMMIT_MARK`.
 /// Suffix reported by `cat-file --batch-check` for an ambiguous object expression.
@@ -331,6 +343,8 @@ pub(super) const GIT_REBASE_MERGE_STATE_PATH: &str = "rebase-merge";
 pub(super) const GIT_REVERT_STATE_PATH: &str = "REVERT_HEAD";
 /// Infix selecting the commits reachable from exactly one of two revisions.
 pub(super) const GIT_SYMMETRIC_RANGE_INFIX: &str = "...";
+/// Names of the local copies of remote branches.
+pub(super) const GIT_TRACKING_REF_PREFIX: &str = "refs/remotes/";
 /// Suffix selecting a local branch's configured upstream.
 /// The private namespace used to retain reservation commits.
 pub(super) const KEPT_WORK_REF_PREFIX: &str = "refs/cargo-berth/kept-work/";
@@ -343,6 +357,10 @@ pub(super) const GIT_LOCK_EXTENSION: &str = "lock";
 pub(super) const GIT_LOCK_REFUSAL_PREFIX: &str = "Unable to create '";
 /// Suffix identifying an existing lock rather than another write error.
 pub(super) const GIT_LOCK_REFUSAL_SUFFIX: &str = "': File exists";
+/// Text of a fetch from a remote that no longer has the branch.
+pub(super) const GIT_MISSING_REMOTE_REF: &str = "couldn't find remote ref";
+/// Text of a refused ref lock in Git's untranslated diagnostic.
+pub(super) const GIT_REF_LOCK_REFUSAL: &str = "cannot lock ref";
 /// Per-process open file descriptors.
 #[cfg(target_os = "linux")]
 pub(super) const PROCESS_DESCRIPTORS_DIRECTORY: &str = "fd";
@@ -359,6 +377,10 @@ pub(super) const RETENTION_MAINTENANCE_CONFIG: &[(&str, &str)] = &[
 ];
 /// Configuration overlay for explicit private-ref writes.
 pub(super) const RETENTION_REF_CONFIG: &[(&str, &str)] = &[("core.hooksPath", "/dev/null")];
+
+// remote reads
+/// All remote reads of one command share this limit.
+pub(super) const REMOTE_READ_DEADLINE: Duration = Duration::from_secs(5);
 
 // saved merges
 /// The version of the way in which cargo-berth makes the paths from the output of the merge. Raise

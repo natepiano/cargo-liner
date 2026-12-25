@@ -9,8 +9,8 @@ use std::process::Output;
 use crate::child_process;
 use crate::child_process::ChildProcess;
 use crate::child_process::DescendantCleanup;
-use crate::child_process::GIT_COMMAND_DEADLINE;
-use crate::child_process::PIPE_EOF_DEADLINE;
+use crate::constants::GIT_COMMAND_DEADLINE;
+use crate::constants::PIPE_EOF_DEADLINE;
 
 /// Fixture command execution with the shared child-process deadline.
 pub trait CommandDeadlineExt {

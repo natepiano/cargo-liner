@@ -186,11 +186,15 @@ The merge into the branch <name> is not confirmed, because CARGO_BERTH_NO_REMOTE
 
 The local copy of the upstream also decides which paths a reservation protects.
 A merge that is only in the local target branch therefore keeps its files
-reserved. A refused `check`, `claim` or edit adds the reason:
+reserved. When the merged work is a commit of the holder, a refused `check`,
+`claim` or edit adds the reason:
 
 ```text
 Reservation <id>: the local branch <name> contains this work, but <remote>/<name> is not confirmed to contain it. Push <name>. If <remote> already has the merge, run `git fetch <remote>`. Then try again.
 ```
+
+The text gives the configured name of the remote. The name of the copy comes
+from the fetch refspec, so it can start with a different name.
 
 If this repository has no copy of the remote branch, the answer is:
 
@@ -200,9 +204,28 @@ Reservation <id>: a merge into <name> is not confirmed, because this repository 
 
 After the push or the fetch, the files are free without an additional command.
 
-Known limit: a remote can lose a commit after this repository read it, for
-example through a force push. The local copy still contains the commit until the
-next fetch. Until then, the files of that work are free.
+The refusal has neither line when one of the requested files that the
+reservation blocks has an uncommitted or untracked change in the holder's
+worktree. A push or a fetch is then not sufficient. A change in a different file
+does not remove the line. A holder with no commit after its claim also gets no
+line. The refusal always names the reservation that holds the files.
+
+Known limits:
+
+- When a holder has no commit after its claim, the line is also absent for a file
+  of the unpushed commits below its claim, although a push frees that file.
+- When a holder moves forward to a newer unpushed target commit, the push line can
+  appear without a commit of the holder, because Git does not show who
+  made the commits.
+- When the holder has a later commit that the local target branch does not
+  contain, the push line is absent for each file, although a push can free some
+  of them.
+- When a checkpointed holder makes a later commit on its claim branch and then
+  changes to a branch without the checkpoint, the push line can appear, although
+  a push does not free the files of the later commit.
+- A remote can lose a commit after this repository read it, for example through a
+  force push. The local copy still contains the commit until the next fetch.
+  Until then, the files of that work are free.
 
 For a released reservation, the repository trunk can independently prove integration when the recorded target does not resolve. Reconciliation checks whether the trunk contains the protected tip. A positive ancestry check prevents the lost evidence alert. A missing upstream never makes the local target branch a source of proof.
 

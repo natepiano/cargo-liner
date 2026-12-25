@@ -14,6 +14,7 @@ use super::command::GitReply;
 use super::constants::DEFAULT_SSH_COMMAND;
 use super::constants::GIT_ASKPASS_ENVIRONMENT;
 use super::constants::GIT_CONFIG_COMMAND;
+use super::constants::GIT_CONFIG_GET_ARG;
 use super::constants::GIT_FETCH_COMMAND;
 use super::constants::GIT_FOR_EACH_REF_COMMAND;
 use super::constants::GIT_LOCAL_BRANCH_REF_PREFIX;
@@ -24,19 +25,18 @@ use super::constants::GIT_NO_TAGS_ARG;
 use super::constants::GIT_NO_WRITE_FETCH_HEAD_ARG;
 use super::constants::GIT_QUIET_ARG;
 use super::constants::GIT_REF_LOCK_REFUSAL;
+use super::constants::GIT_REMOTE_BRANCH_FORMAT_ARG;
 use super::constants::GIT_SSH_COMMAND_CONFIG_KEY;
 use super::constants::GIT_SSH_COMMAND_ENVIRONMENT;
 use super::constants::GIT_SSH_ENVIRONMENT;
 use super::constants::GIT_TERMINAL_PROMPT_ENVIRONMENT;
+use super::constants::REMOTE_READ_DEADLINE;
 use super::constants::SSH_ASKPASS_REQUIRE_ENVIRONMENT;
 use super::constants::SSH_BATCH_MODE_ARG;
 use super::error::GitError;
 use super::error::GitOutputSource;
 use super::object::BranchUpstream;
 use super::object::RemoteBranch;
-
-/// All remote reads of one command share this limit.
-const REMOTE_READ_DEADLINE: Duration = Duration::from_secs(5);
 
 /// The moment at which every remote read of one command must be complete.
 #[derive(Clone, Copy)]
@@ -62,45 +62,27 @@ pub(crate) enum UpstreamFetchError {
     Unanswered { remote: String, error: GitError },
 }
 
-/// Update one branch's remote-tracking ref from its configured remote.
-///
-/// The deadline also limits the second try. Only the tracking ref changes, so
-/// every later integration proof reads the commit that the remote has now.
-pub(crate) fn fetch_upstream(
-    repository_root: &Path,
-    branch: &str,
-    deadline: RemoteReadDeadline,
-) -> Result<(), UpstreamFetchError> {
-    let upstream =
-        UpstreamBranch::read(repository_root, branch).map_err(UpstreamFetchError::UnknownRemote)?;
-    let remote = upstream.remote.clone();
-    match upstream.fetch(repository_root, deadline) {
-        Ok(RemoteAnswer::Copied) => Ok(()),
-        Ok(RemoteAnswer::BranchMissing) => Err(UpstreamFetchError::BranchMissing { remote }),
-        Err(error) => Err(UpstreamFetchError::Unanswered { remote, error }),
-    }
-}
-
 enum RemoteAnswer {
     Copied,
     BranchMissing,
 }
 
 /// A branch of a remote and the ref that keeps its copy.
-struct UpstreamBranch {
-    remote:             String,
-    remote_reference:   String,
-    tracking_reference: String,
+pub(super) struct UpstreamBranch {
+    pub(super) remote:             String,
+    pub(super) remote_reference:   String,
+    pub(super) tracking_reference: String,
 }
 
 impl UpstreamBranch {
-    fn read(repository_root: &Path, branch: &str) -> Result<Self, GitError> {
+    /// Read the names that a fetch of the followed branch uses.
+    pub(super) fn read(repository_root: &Path, branch: &str) -> Result<Self, GitError> {
         let branch = format!("{GIT_LOCAL_BRANCH_REF_PREFIX}{branch}");
         let reply = command::query(
             repository_root,
             [
                 GIT_FOR_EACH_REF_COMMAND,
-                "--format=%(upstream:remotename)%00%(upstream:remoteref)%00%(upstream)",
+                GIT_REMOTE_BRANCH_FORMAT_ARG,
                 &branch,
             ],
         )?
@@ -155,6 +137,25 @@ impl UpstreamBranch {
     }
 }
 
+/// Update one branch's remote-tracking ref from its configured remote.
+///
+/// The deadline also limits the second try. Only the tracking ref changes, so
+/// every later integration proof reads the commit that the remote has now.
+pub(crate) fn fetch_upstream(
+    repository_root: &Path,
+    branch: &str,
+    deadline: RemoteReadDeadline,
+) -> Result<(), UpstreamFetchError> {
+    let upstream =
+        UpstreamBranch::read(repository_root, branch).map_err(UpstreamFetchError::UnknownRemote)?;
+    let remote = upstream.remote.clone();
+    match upstream.fetch(repository_root, deadline) {
+        Ok(RemoteAnswer::Copied) => Ok(()),
+        Ok(RemoteAnswer::BranchMissing) => Err(UpstreamFetchError::BranchMissing { remote }),
+        Err(error) => Err(UpstreamFetchError::Unanswered { remote, error }),
+    }
+}
+
 fn fetch(
     repository_root: &Path,
     remote: &str,
@@ -204,7 +205,11 @@ fn ssh_command(repository_root: &Path) -> Result<Option<String>, GitError> {
     }
     let configured = command::query(
         repository_root,
-        [GIT_CONFIG_COMMAND, "--get", GIT_SSH_COMMAND_CONFIG_KEY],
+        [
+            GIT_CONFIG_COMMAND,
+            GIT_CONFIG_GET_ARG,
+            GIT_SSH_COMMAND_CONFIG_KEY,
+        ],
     )?;
     if configured.output.status.success() {
         let source = GitOutputSource::Child(&configured.source);
@@ -235,7 +240,9 @@ mod tests {
     use tempfile::TempDir;
     use tempfile::tempdir;
 
+    use super::GIT_SSH_COMMAND_CONFIG_KEY;
     use super::RemoteReadDeadline;
+    use super::SSH_BATCH_MODE_ARG;
     use super::UpstreamFetchError;
     use super::fetch_upstream;
 
@@ -347,7 +354,7 @@ mod tests {
             root.path(),
             &[
                 "config",
-                "core.sshCommand",
+                GIT_SSH_COMMAND_CONFIG_KEY,
                 &format!("{} -p 2222", ssh.display()),
             ],
         );
@@ -355,7 +362,10 @@ mod tests {
         assert!(fetch_upstream(root.path(), "main", RemoteReadDeadline::start()).is_err());
 
         let record = fs::read_to_string(record).expect("ssh arguments");
-        assert!(record.contains("-p 2222 -oBatchMode=yes"), "{record}");
+        assert!(
+            record.contains(&format!("-p 2222 {SSH_BATCH_MODE_ARG}")),
+            "{record}"
+        );
         assert!(record.contains("askpass=\nrequire=never"), "{record}");
     }
 }

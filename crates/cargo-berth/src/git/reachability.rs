@@ -36,6 +36,7 @@ use super::child::ChildProcess;
 use super::command;
 use super::command::GitReply;
 use super::constants::GIT_ANCESTOR_RANGE_INFIX;
+use super::constants::GIT_COMMAND_DEADLINE;
 use super::constants::GIT_DIFF_COMMAND;
 use super::constants::GIT_EXCLUDE_REVISION_PREFIX;
 use super::constants::GIT_HEAD_REVISION;
@@ -1069,11 +1070,8 @@ impl MergeTreeProcess {
         trunk: &GitObjectId,
         head: &GitObjectId,
     ) -> Result<MergeTreeReply, GitError> {
-        let deadline = ChildDeadline::new(
-            self.child.command(),
-            "batch reply",
-            child::GIT_COMMAND_DEADLINE,
-        );
+        let deadline =
+            ChildDeadline::new(self.child.command(), "batch reply", GIT_COMMAND_DEADLINE);
         let response = self
             .requests
             .send(format!("{trunk} {head}"))
@@ -1089,7 +1087,7 @@ impl MergeTreeProcess {
             {
                 let status = self
                     .child
-                    .wait(child::GIT_COMMAND_DEADLINE)
+                    .wait(GIT_COMMAND_DEADLINE)
                     .map_err(|error| self.child.git_error(error))?;
                 self.child.stop();
                 let diagnostics = self
