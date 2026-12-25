@@ -83,24 +83,27 @@ pub(super) fn select(db: &Connection, id: &str, path: String) -> Result<PathYiel
             json!({"status":"ready","revision":ticket.revision,"path":path,"freed":[],"kept":ticket.ids}),
         ));
     }
-    let mut query = db.prepare("SELECT path FROM held_findings WHERE finding_id=?")?;
+    let mut query = db.prepare("SELECT path,state FROM held_findings WHERE finding_id=?")?;
     let mut freed = Vec::new();
     let mut kept = Vec::new();
+    let mut keeps_filed = false;
     for identity in ticket.ids {
-        let location: String = query
-            .query_row([&identity], |row| row.get(0))
+        let (location, state): (String, String) = query
+            .query_row([&identity], |row| Ok((row.get(0)?, row.get(1)?)))
             .optional()?
             .ok_or_else(|| format!("unknown held finding {identity}"))?;
         if location == path {
             freed.push(identity);
         } else {
+            keeps_filed |= state == "filed";
             kept.push(identity);
         }
     }
     if freed.is_empty() {
         return Err(format!("{id}: no finding of the ticket is at {path}").into());
     }
-    if kept.is_empty() {
+    // Only a filed finding gives the ticket a decision to apply.
+    if !keeps_filed {
         return Err(format!("{id}: {path} holds every finding the ticket has left; drop the ticket with style_ledger.py ticket drop").into());
     }
     let commit = if ticket.base.is_empty() {

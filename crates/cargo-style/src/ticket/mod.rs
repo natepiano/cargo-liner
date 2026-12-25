@@ -141,6 +141,9 @@ fn answer(arguments: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[cfg(test)]
+#[path = "../../tests/support/ledger_schema.rs"]
+mod ledger_schema;
+#[cfg(test)]
 #[path = "../../tests/support/ticket_fixture.rs"]
 mod ticket_fixture;
 
@@ -153,10 +156,10 @@ mod tests {
     use super::PROTOCOL_VERSION;
     use super::ReaderRefusal;
     use super::ReaderRequirements;
+    use super::ledger_schema::SCHEMA;
     use super::store;
     use super::store::PROTOCOL;
     use super::store::Reply;
-    use super::ticket_fixture::SCHEMA;
     use super::ticket_fixture::draft;
 
     #[test]

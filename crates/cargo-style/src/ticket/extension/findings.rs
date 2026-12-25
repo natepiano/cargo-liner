@@ -246,7 +246,9 @@ fn later(db: &Connection, input: &str) -> Result<Value, WriteError> {
     if !missing.is_empty() {
         return Ok(json!({"pins":missing}));
     }
+    // A held judgment says that the cell still has a fault, so it settles no older finding.
     if latest.is_null()
+        || latest[1] == "held"
         || latest[2] == request.ticket
         || holder.contains(&latest[3])
         || (holder.is_empty() && !followed)
