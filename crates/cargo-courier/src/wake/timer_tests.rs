@@ -118,7 +118,9 @@ impl Drop for TestTimer {
 
 /// The template unit of one test, which goes away with the test.
 struct TestTemplate {
-    file: PathBuf,
+    file:  PathBuf,
+    /// The service manager makes this slice for the template and does not remove it.
+    slice: String,
 }
 
 impl TestTemplate {
@@ -128,7 +130,8 @@ impl TestTemplate {
         let folder = Path::new(&runtime).join("systemd/user");
         fs::create_dir_all(&folder).unwrap();
         let template = Self {
-            file: folder.join(format!("{name}@{SERVICE_SUFFIX}")),
+            file:  folder.join(format!("{name}@{SERVICE_SUFFIX}")),
+            slice: format!("app-{}.slice", name.replace('-', r"\x2d")),
         };
         let script = script.display();
         let unit = format!("[Service]\nType=oneshot\nExecStart=/bin/sh {script} %i\n");
@@ -142,6 +145,9 @@ impl Drop for TestTemplate {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.file);
         let _ = read_units_again();
+        let _ = Command::new(SYSTEMCTL)
+            .args([USER_MANAGER, STOP_COMMAND, &self.slice])
+            .output();
     }
 }
 
@@ -233,7 +239,7 @@ fn a_program_that_does_not_end_leaves_time_to_retire_its_timer() {
 fn a_child_that_keeps_the_error_output_does_not_delay_the_refusal() {
     // The script fails, and its child keeps the error output.
     let script =
-        format!("sleep 5 &\necho $! > \"${{0%/*}}/{CHILD_FILE}\"\necho no manager >&2\nexit 1");
+        format!("sleep 60 &\necho $! > \"${{0%/*}}/{CHILD_FILE}\"\necho no manager >&2\nexit 1");
     let (timers, programs) = fixture::scripted(&script);
     let started = timers.start(UNIT, Timestamp::now(), &[], &["true"], &deadline());
     let child = ScriptChild::in_folder(programs.path(), &started);
@@ -508,8 +514,11 @@ fn real_timer_failure_reaches_repair() {
     );
     wait_until(|| repairs.exists());
     test.wait_until_absent();
+    let slice = template.slice.clone();
+    assert_eq!(show("ActiveState", &slice), "active");
     drop(template);
     wait_until(|| is_absent(&failure_unit));
+    assert_eq!(show("ActiveState", &slice), "inactive");
 
     assert_eq!(
         fs::read_to_string(repairs).unwrap(),

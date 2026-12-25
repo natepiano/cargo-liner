@@ -2,18 +2,21 @@
 
 #[path = "support/claude_peers.rs"]
 mod claude_peers;
+#[path = "support/claude_recording.rs"]
+mod claude_recording;
 #[path = "support/folder.rs"]
 mod folder;
 #[path = "support/live_process.rs"]
 mod live_process;
 #[path = "support/machine.rs"]
 mod machine;
+#[path = "support/recorded_machine.rs"]
+mod recorded_machine;
 #[path = "support/two_machines.rs"]
 mod two_machines;
 
 use std::fs;
 use std::fs::File;
-use std::fs::OpenOptions;
 use std::io;
 use std::io::ErrorKind;
 use std::io::Read;
@@ -30,8 +33,8 @@ use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
 use claude_peers::ClaudePeers;
-use claude_peers::Recording;
 use claude_peers::Scene;
+use claude_recording::Recording;
 use jiff::Timestamp;
 use machine::BUILDER;
 use machine::Machine;
@@ -181,19 +184,7 @@ impl SendResult {
 
 /// The machine of each staff member with its index and with `settings`. It records each call of
 /// the service manager and starts no timer.
-fn machine(settings: &str) -> io::Result<Machine> {
-    let machine = Machine::new(THERE, PROGRAM)?;
-    for program in [SYSTEMCTL, SYSTEMD_RUN] {
-        machine.add_recorder(program, "")?;
-    }
-    OpenOptions::new()
-        .append(true)
-        .open(machine.settings().join("send.conf"))?
-        .write_all(settings.as_bytes())?;
-    let output = machine.run(&["staff-index", "build"], b"")?;
-    assert!(output.status.success(), "{output:?}");
-    Ok(machine)
-}
+fn machine(settings: &str) -> io::Result<Machine> { recorded_machine::new(PROGRAM, settings) }
 
 /// The Claude route with the fewest bytes that the settings can give to one attempt.
 fn fewest_bytes() -> String {

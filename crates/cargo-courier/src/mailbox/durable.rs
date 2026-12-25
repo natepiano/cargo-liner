@@ -53,7 +53,7 @@ impl DurableError {
 
 /// Checks that `folder` and each folder between it and `base` is a real folder. A link there leads
 /// a change out of `base`. An absent folder is no error, and `base` itself can be a link.
-pub(super) fn require_folders(base: &Path, folder: &Path) -> Result<(), DurableError> {
+pub(crate) fn require_folders(base: &Path, folder: &Path) -> Result<(), DurableError> {
     if folder == base {
         return Ok(());
     }
@@ -150,9 +150,10 @@ pub(super) fn expiry(path: &Path, keep: Duration) -> Result<Option<Timestamp>, D
     }
 }
 
-/// Creates `folder` with the folder of its temporary files, so that `replace` can write in it.
-pub(crate) fn create_record_folder(folder: &Path) -> Result<(), DurableError> {
-    create_folder(&folder.join(TEMPORARY_FOLDER))
+/// Creates `folder` below `base` with the folder of its temporary files, so that `replace` can
+/// write in it. `folder` can be `base` itself. A link below `base` is an error.
+pub(crate) fn create_record_folder_below(base: &Path, folder: &Path) -> Result<(), DurableError> {
+    create_folder_below(base, &folder.join(TEMPORARY_FOLDER))
 }
 
 /// Creates `folder` below `base` as `create_folder` does. A link between the two is an error.

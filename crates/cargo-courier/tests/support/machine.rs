@@ -181,7 +181,12 @@ impl Machine {
 
     /// The program with `words` on this machine, before its start.
     pub(crate) fn command(&self, words: &[&str]) -> Command {
-        let mut command = Command::new(&self.program);
+        self.command_through(&self.program, words)
+    }
+
+    /// The same through the executable `program`.
+    pub(crate) fn command_through(&self, program: &Path, words: &[&str]) -> Command {
+        let mut command = Command::new(program);
         command
             .args(words)
             .current_dir(self.root())

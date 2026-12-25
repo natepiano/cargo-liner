@@ -16,10 +16,12 @@ use super::claim;
 use super::claim::ClaimContent;
 use super::claim::StoredClaim;
 use super::constants::CLEANUP_RESERVATIONS;
+use super::constants::DAMAGED_FOLDER;
+use super::constants::DELIVERY_FOLDER;
 use super::constants::FIRST_GENERATION;
 use super::constants::INDEX_FILE;
 use super::constants::LOCK_FILE;
-use super::constants::MAIL_FOLDERS;
+use super::constants::PENDING_FOLDER;
 use super::constants::RECEIPT_FOLDERS;
 use super::constants::RECEIPTS_FOLDER;
 use super::constants::REPEAT_FILE;
@@ -48,6 +50,7 @@ use super::settlement::Terms;
 use super::support;
 use crate::budget::Budget;
 use crate::budget::Deadline;
+use crate::identity::DeliveryId;
 use crate::identity::MailboxId;
 use crate::identity::MessageId;
 use crate::identity::Priority;
@@ -124,6 +127,77 @@ enum Contents {
     Mail,
 }
 
+/// A folder that holds nothing in a mailbox with no mail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MailFolder {
+    Damaged,
+    Delivery,
+    Pending,
+    Temporary,
+}
+
+/// An item in `damaged/` ends the search for mail before an unknown entry in another folder.
+const _: () = assert!(matches!(MailFolder::ALL[0], MailFolder::Damaged));
+
+impl MailFolder {
+    /// The folders in the order of the search for mail.
+    const ALL: [Self; 4] = [
+        Self::Damaged,
+        Self::Delivery,
+        Self::Pending,
+        Self::Temporary,
+    ];
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Damaged => DAMAGED_FOLDER,
+            Self::Delivery => DELIVERY_FOLDER,
+            Self::Pending => PENDING_FOLDER,
+            Self::Temporary => TEMPORARY_FOLDER,
+        }
+    }
+
+    /// `Contents::Mail` when this folder of the folder `mailbox` holds mail. An absent folder holds
+    /// nothing, and a path that is no folder holds nothing too. An entry that is no mail is an
+    /// error.
+    fn contents(self, mailbox: &Path) -> Result<Contents, MailboxError> {
+        let path = mailbox.join(self.name());
+        let mut entries = match fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Contents::Nothing),
+            Ok(metadata) if !metadata.is_dir() => return Ok(Contents::Nothing),
+            metadata => metadata
+                .and_then(|_| fs::read_dir(&path))
+                .map_err(DurableError::at(&path))?,
+        };
+        // Whether a mailbox gives a name to a file of this folder.
+        let is_mail_name: fn(&str) -> bool = match self {
+            // Each entry is an item that a person must see, so the first one is sufficient.
+            Self::Damaged => {
+                let item = entries
+                    .next()
+                    .transpose()
+                    .map_err(DurableError::at(&path))?;
+                return Ok(item.map_or(Contents::Nothing, |_| Contents::Mail));
+            },
+            Self::Delivery => |name| capacity::record_id::<DeliveryId>(name).is_some(),
+            Self::Pending => |name| capacity::record_id::<MessageId>(name).is_some(),
+            Self::Temporary => |name| writer_of(name).is_some(),
+        };
+        let mut contents = Contents::Nothing;
+        for entry in entries {
+            let entry = entry.map_err(DurableError::at(&path))?;
+            let file_type = entry.file_type().map_err(DurableError::at(&path))?;
+            let is_mail = EntryType::from(file_type) == EntryType::Usual(EntryKind::File)
+                && entry.file_name().to_str().is_some_and(is_mail_name);
+            if !is_mail {
+                return Err(MailboxError::UnknownEntry(entry.path()));
+            }
+            contents = Contents::Mail;
+        }
+        Ok(contents)
+    }
+}
+
 /// The kinds of entries that the folder of a mailbox can have.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EntryKind {
@@ -140,7 +214,9 @@ impl EntryKind {
                 is_one_of(&[INDEX_FILE, LOCK_FILE, REPEAT_FILE, SCHEDULE_FILE])
                     || receipts::is_page(path)
             },
-            Self::Folder => is_one_of(&MAIL_FOLDERS) || is_one_of(&RECEIPT_FOLDERS),
+            Self::Folder => {
+                is_one_of(&MailFolder::ALL.map(MailFolder::name)) || is_one_of(&RECEIPT_FOLDERS)
+            },
         }
     }
 }
@@ -226,12 +302,15 @@ impl Sweep<'_> {
                 step = AreaStep::Full;
                 break;
             }
-            // Without a time, the writer gave the file its final name after the read of the folder.
-            if let Some(expires) = durable::expiry(&folder.join(&name), settings.temporary_expiry)?
+            // No cleanup removes a file with another name, so that file sets no time. Without a
+            // time, the writer gave the file its final name after the read of the folder.
+            if let Some(writer) = writer_of(&name)
+                && let Some(expires) =
+                    durable::expiry(&folder.join(&name), settings.temporary_expiry)?
             {
                 if now < expires {
                     self.keep_until(expires);
-                } else if self.is_abandoned(&name, budget)? {
+                } else if self.is_abandoned(writer, budget)? {
                     expired.push(format!("{TEMPORARY_FOLDER}/{name}"));
                 } else {
                     self.keep_until(self.books.repair_time());
@@ -243,17 +322,9 @@ impl Sweep<'_> {
         Ok(step)
     }
 
-    /// Whether the writer of the temporary file `name` stopped. The name has only the `Pid` of the
-    /// writer, and a reservation also has its start. A name with no `Pid` proves nothing.
-    fn is_abandoned(&self, name: &str, budget: &mut Budget) -> Result<bool, MailboxError> {
-        let Some(pid) = name
-            .strip_suffix(TEMPORARY_SUFFIX)
-            .and_then(|name| name.rsplit_once('.'))
-            .and_then(|(_, pid)| pid.parse::<u32>().ok())
-            .map(Pid::from)
-        else {
-            return Ok(false);
-        };
+    /// Whether the writer `pid` of a temporary file stopped. The name of the file has only the
+    /// `Pid`, and a reservation also has the start of the writer.
+    fn is_abandoned(&self, pid: Pid, budget: &mut Budget) -> Result<bool, MailboxError> {
         let mut writers = self
             .books
             .schedule
@@ -450,13 +521,20 @@ impl Sweep<'_> {
     fn finish(mut self, budget: &mut Budget) -> Result<CleanupStep, MailboxError> {
         let Terms { settings, now, .. } = self.books.terms;
         let later = now.plus(settings.receipts.keep);
-        let next = match self.contents(budget)? {
+        let next = match self.contents(budget) {
             // What stays can have no expiry, and an entry can come between two calls into an area
             // that the first call inspected.
-            Contents::Mail => Some(self.expiry.unwrap_or(later)),
-            Contents::Repeats(until) => Some(until),
-            Contents::Nothing if self.books.schedule.writer_generation != FIRST_GENERATION => None,
-            Contents::Nothing => match self.list_entries() {
+            Ok(Contents::Mail) => Some(self.expiry.unwrap_or(later)),
+            Err(error @ MailboxError::UnknownEntry(_)) => {
+                self.note_damage(error);
+                Some(self.expiry.unwrap_or(later))
+            },
+            Err(error) => return Err(error),
+            Ok(Contents::Repeats(until)) => Some(until),
+            Ok(Contents::Nothing) if self.books.schedule.writer_generation != FIRST_GENERATION => {
+                None
+            },
+            Ok(Contents::Nothing) => match self.list_entries() {
                 Ok(entries) => {
                     remove_files(self.books.lock, &entries)?;
                     return Ok(CleanupStep::Emptied);
@@ -504,7 +582,8 @@ impl Sweep<'_> {
         Ok(found)
     }
 
-    /// Looks at the files, because the counts can differ from them after a stop.
+    /// Looks at the files, because the counts can differ from them after a stop. An unknown entry
+    /// in a folder of the mail is an error.
     fn contents(&self, budget: &mut Budget) -> Result<Contents, MailboxError> {
         let Books {
             schedule,
@@ -522,10 +601,19 @@ impl Sweep<'_> {
         {
             return Ok(Contents::Mail);
         }
-        for name in MAIL_FOLDERS {
-            if has_entry(&lock.folder().join(name))? {
-                return Ok(Contents::Mail);
+        let mut found = Contents::Nothing;
+        // An item in `damaged/` ends the search. This reads each other folder to its end, so mail
+        // there hides no unknown entry.
+        for folder in MailFolder::ALL {
+            if folder.contents(lock.folder())? == Contents::Mail {
+                found = Contents::Mail;
+                if folder == MailFolder::Damaged {
+                    break;
+                }
             }
+        }
+        if found == Contents::Mail {
+            return Ok(found);
         }
         for (page, priority) in self.pages() {
             let entries = match receipts::expiries(lock.folder(), page, priority, budget) {
@@ -593,17 +681,10 @@ fn clean_files(
     }
 }
 
-/// Whether the folder `path` holds anything. An absent folder holds nothing, and a path that is no
-/// folder holds nothing too.
-fn has_entry(path: &Path) -> Result<bool, DurableError> {
-    match fs::symlink_metadata(path) {
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
-        Ok(metadata) if !metadata.is_dir() => Ok(false),
-        metadata => metadata
-            .and_then(|_| fs::read_dir(path))
-            .map(|mut entries| entries.next().is_some())
-            .map_err(DurableError::at(path)),
-    }
+/// The process that wrote the temporary file `name`. Another name gives nothing.
+fn writer_of(name: &str) -> Option<Pid> {
+    let (_, pid) = name.strip_suffix(TEMPORARY_SUFFIX)?.rsplit_once('.')?;
+    pid.parse::<u32>().ok().map(Pid::from)
 }
 
 /// Removes `entries` of an empty mailbox except the lock. The schedule goes first, so a stop after

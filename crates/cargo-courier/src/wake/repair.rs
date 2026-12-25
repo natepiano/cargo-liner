@@ -95,6 +95,7 @@ impl<'a> RequestFile<'a> {
     pub(super) fn new(state_root: &Path, owner: &'a MachineName, mailbox: &'a MailboxId) -> Self {
         Self {
             file: StateFile::new(
+                state_root,
                 state_root.join(REPAIRS_FOLDER),
                 format!("{owner}-{mailbox}{STATE_FILE_SUFFIX}"),
             ),

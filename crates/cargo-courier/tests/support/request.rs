@@ -83,11 +83,11 @@ impl Request {
 
     pub(crate) fn header_line(&self) -> Vec<u8> { format!("{}\n", self.header).into_bytes() }
 
+    /// The input of `receive`.
+    pub(crate) fn bytes(&self) -> Vec<u8> { [self.header_line(), self.body.clone()].concat() }
+
     pub(crate) fn send(&self, machine: &Machine) -> io::Result<Value> {
-        reply(&machine.run(
-            &["receive"],
-            &[self.header_line(), self.body.clone()].concat(),
-        )?)
+        reply(&machine.run(&["receive"], &self.bytes())?)
     }
 
     pub(crate) fn assert_reply(&self, machine: &Machine, result: &str) -> io::Result<()> {
@@ -117,7 +117,7 @@ pub(crate) fn checksum(bytes: &[u8]) -> String {
 }
 
 /// The last line of `receive`, which is the reply.
-fn reply(output: &Output) -> io::Result<Value> {
+pub(crate) fn reply(output: &Output) -> io::Result<Value> {
     let line = output.stdout.trim_ascii_end();
     let line = line
         .rsplit(|byte| *byte == b'\n')

@@ -197,9 +197,10 @@ After the deliveries, `wake` removes what expired in the mailbox: old temporary 
 One `wake` looks at about `courier.wake.cleanup_entries` entries, and a new timer continues the rest. The cleanup also runs when the route is off.
 It never removes a message that is not confirmed, or an item in `damaged/`.
 A damaged receipt page stays. The cleanup continues with the other pages, and the command then returns 3.
-A mailbox that holds nothing more loses its files and its timer. Only its `.lock` file stays, and the next message makes the files again. The cleanup removes only the files and folders of a mailbox. When the folder of an empty mailbox holds something else, or a symbolic link, the mailbox keeps all its files. The command then names the path and returns 3, and the next cleanup is after `courier.receipt.keep_hours`. When `schedule.json` is gone and another file cannot be removed, the command names the error on stderr and still returns 0. A mailbox that moved to another writer keeps its files.
+A mailbox that holds nothing more loses its files and its timer. Only its `.lock` file stays, and the next message makes the files again. The cleanup removes only the files and folders of a mailbox. When the folder of an empty mailbox holds something else, or a symbolic link, the mailbox keeps all its files. The command then names the path and returns 3, and the next cleanup is after `courier.receipt.keep_hours`. Each later cleanup fails in the same way until a person removes the entry. The next start of `wake` has no cleanup to do, so it succeeds and removes the repair request. Thus this error opens no alert. In `tmp/`, `pending/` and `delivery/`, only a file with the name of a temporary file, a message or a claim is mail. Any other entry there also keeps the files and gives the same error. When `schedule.json` is gone and another file cannot be removed, the command names the error on stderr and still returns 0. A mailbox that moved to another writer keeps its files.
 
 No command changes or removes a file through a symbolic link in a mailbox. When `mailboxes/` of the state folder, the folder of a mailbox, a folder in it, a temporary file or the `.lock` file is a link, the change stops with an error. The state folder itself can be a link.
+The same rule applies to the folders `repairs/`, `slots/`, `send_limit/` and `tmp/` of the state folder, and to the folders of the sockets. Without `XDG_RUNTIME_DIR`, the sockets are in `run/` of the state folder, and `run/` can be no link. With `XDG_RUNTIME_DIR`, its folder `cargo-courier/` can be a link. A link in the place of a record or a socket is replaced or removed, and its target stays the same.
 
 ## `repair`
 
@@ -467,7 +468,8 @@ Without a home folder and without `CONF_DIR`, `send` prints `REFUSED` and `statu
 The commands write one JSON line for each result to `log/courier.jsonl` in the state folder. Direct urgent mail writes no line.
 A line has the time, the step, the mailbox, the IDs of the messages and of the delivery, the outcome and the bytes. It never has the text of a message.
 When the file would pass `courier.log.file_bytes` (1 MiB), it becomes `courier.1.jsonl`, and each older file gets the next number. At most `courier.log.files` files (4) stay.
-The cleanup removes a log file that got no line for `courier.log.keep_days` days (7).
+When a folder or another entry that is no file has the name of a log file, for example `courier.5.jsonl`, the rotation moves and removes nothing. The commands still write their lines to `courier.jsonl` and name the entry on stderr. While the entry stays, `courier.jsonl` can pass its size limit.
+The cleanup removes a log file that got no line for `courier.log.keep_days` days (7), also while such an entry stays.
 When `log/` is a symbolic link, the commands write no line and remove no log file. When `courier.jsonl` is a symbolic link, the commands write no line.
 An error of the log gives one line on stderr. It changes no result and no exit code.
 
@@ -494,6 +496,19 @@ Routine mail leaves the places of `courier.mailbox.urgent_messages` free.
 A zone that is absent or not valid gives UTC.
 The zone file comes from the first of these folders that has it: `$TZDIR`, `/etc/zoneinfo` and `/usr/share/zoneinfo`.
 A relative path in `XDG_STATE_HOME` or `XDG_RUNTIME_DIR` is ignored.
+
+## Check of the removals
+
+This command runs the program on Linux with hostile entries in its folders:
+
+```text
+cargo nextest run -p cargo-courier --test removal --run-ignored only
+```
+
+It needs `bwrap` (bubblewrap) in `PATH` and user namespaces that the system permits. Without them, the tests fail and name `bwrap`.
+In the sandbox, the program can write only in the folders of the test: the state, the sockets, the log files of the fixtures and an outside folder. It has no network and no session bus.
+Links, unknown files, unknown folders and stored names lead to the outside folder or are not of the program. The tests prove for these cases that a command removes or replaces its own files, and that the outside folder and the unknown files stay the same.
+The normal test run ignores these tests.
 
 ## Memory of a helper
 
