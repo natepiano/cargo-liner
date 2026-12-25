@@ -57,21 +57,26 @@ Each other message goes to the mailbox on the machine of the recipient. Stored u
 | Case | Header | `SEND_STATE` |
 | --- | --- | --- |
 | The recipient recorded the urgent message | `SENT` | `confirmed` |
+| The session of the recipient accepted the direct message, and no proof of a record came in time | `SENT` | `submitted` |
 | The mailbox has the message, and the first line gives its due time or its next step | `KEPT` | `saved` |
 | The mailbox submitted the urgent message, and the receipt checks continue | `KEPT` | `submitted` |
 | The stored urgent message can be at the recipient, and the receipt checks ended with no proof | `PENDING` | `uncertain` |
-| The direct message can be at the recipient, and no proof came in time | `PENDING` | `unknown` |
+| The direct message can be at the recipient, but its session did not confirm that it accepted the message, and no proof came in time | `PENDING` | `unknown` |
 | Another task stores the message, or the mailbox or the other machine gave no sure answer | `PENDING` | `unknown` |
 | Proof exists that the message was not stored and did not go to the recipient. After a lost reply, this can also be the stored result: the delivery failed | `FAILED` | `failed` |
 | The file of the stored urgent message was absent or damaged before the delivery. Nothing went to the recipient, and no try follows. You can send the message again | `FAILED` | `failed` |
 | The mailbox is full, or the message or its address does not fit | `REFUSED` | none |
 | The repeat rule held the copy | `HELD` | none |
 
+`SENT` means that the session of the recipient has the message. `SEND_STATE` says if a record of it is proved (`confirmed`) or not proved (`submitted`).
+A session accepts a direct message when it replies to the complete message. A closed connection, a passed time limit or a reply that is not readable does not prove that.
+The wait for this reply is 10 seconds at most. The receipt checks use the time that is then left of `courier.urgent.total_seconds`, and it can be zero.
+After `SENT` with `submitted`, the session takes the message at its next step. Do not send the message again.
 After `PENDING`, do what `SEND_ACTION` says and do not send the message again.
 `status` knows only stored mail. For direct mail, ask the recipient.
 A `send` that is stopped before its end prints no result. The message can be stored or delivered, so ask the recipient before you send it again.
 The cause of a delivery that waits for the next try is on stderr. The cause of a lost message file is there too.
-An urgent delivery on this machine uses one of the `courier.slots.urgent`, also when no mailbox stores the message. After it, `send` wakes the mailbox that waits longest for an urgent slot. An error of this wake does not change the result.
+An urgent delivery on this machine uses one of the `courier.slots.urgent`, also when no mailbox stores the message. A direct delivery uses the slot only until its submission ends, and its receipt checks use no slot. When the slot is free again, `send` wakes the mailbox that waits longest for an urgent slot. An error of this wake does not change the result.
 `courier.urgent.total_seconds` is the time limit of urgent mail.
 
 ## `status`
@@ -286,12 +291,12 @@ A message with no proof after the last check stays in the mailbox, and the progr
 
 | Header | Exit | Meaning |
 | --- | ---: | --- |
-| `SENT` | 0 | The intended conversation recorded the complete input. |
+| `SENT` | 0 | The session of the recipient has the message. `SEND_STATE` says if a record of the complete input is proved. |
 | `KEPT` | 0 | The mailbox has the complete message and a recovery deadline. |
 | `REFUSED` | 2 | Rejected before any write. Nothing is kept. |
 | `FAILED` | 3 | Proof exists that the destination did not accept the message. |
 | `HELD` | 4 | The repeat rule held this copy. |
-| `PENDING` | 5 | The outcome is uncertain. A second send can make a duplicate. |
+| `PENDING` | 5 | The program does not know the outcome. A second send can make a duplicate. |
 
 These lines can follow, in this order:
 

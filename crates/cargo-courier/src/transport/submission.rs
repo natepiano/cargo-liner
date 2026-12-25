@@ -51,10 +51,9 @@ pub(crate) enum RejectionReason {
 }
 
 /// Why a submission has no reply that proves its result.
-#[expect(dead_code, reason = "first user: the Codex route")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum UncertainReason {
-    #[error("the deadline passed after the write could begin")]
+    #[error("the time limit passed before a complete reply")]
     Deadline,
     #[error("the connection closed before a reply")]
     Disconnected,

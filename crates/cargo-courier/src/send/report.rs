@@ -8,7 +8,8 @@ use crate::outcome::DeliveryState;
 use crate::outcome::Outcome;
 use crate::outcome::Report;
 
-/// The result of a possible write with no proof.
+/// The result of a delivery whose outcome is not known. Direct mail that the session of the
+/// recipient accepted is not such a delivery.
 pub(super) fn uncertain(state: DeliveryState, action: &str) -> Report {
     Report::new(Outcome::Pending, "the delivery is uncertain".to_owned())
         .with_state(state)

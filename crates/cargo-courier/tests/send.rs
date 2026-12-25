@@ -60,14 +60,15 @@ const COURIER_SESSION: &str = "00000000-0000-4000-8000-000000000006";
 /// The Claude route with one slot for urgent mail.
 const ONE_SLOT: &str = "courier.route.claude=on\ncourier.slots.urgent=1\n";
 /// Each first word that the command prints, with its exit code and its possible states. These are
-/// the rules of the programs that read the result.
+/// the rules of the programs that read the result. `SENT` alone does not prove a record, so each
+/// test of an arrival also requires the state.
 const OUTCOMES: [(&str, i32, &[&str]); 6] = [
     ("FAILED", 3, &["failed"]),
     ("HELD", 4, &[]),
     ("KEPT", 0, &["saved", "submitted"]),
     ("PENDING", 5, &["uncertain", "unknown"]),
     ("REFUSED", 2, &[]),
-    ("SENT", 0, &["confirmed"]),
+    ("SENT", 0, &["confirmed", "submitted"]),
 ];
 const PLANNER: &str = "staff-s00000000004";
 const PROGRAM: &str = env!("CARGO_BIN_EXE_cargo-courier");
@@ -772,11 +773,40 @@ fn a_direct_message_with_the_route_off_is_a_failure() -> io::Result<()> {
 }
 
 #[test]
-fn a_direct_message_is_uncertain_when_its_receipt_cannot_be_checked() -> io::Result<()> {
+fn a_direct_message_is_submitted_when_its_receipt_cannot_be_checked() -> io::Result<()> {
     let machine = machine(CLAUDE_ON)?;
     let peers = peers(&machine)?;
     let command = urgent(&machine, "text");
     let (output, _) = run_during(command, || peers.deliver_next(Recording::TranscriptEmptied))?;
+    SendResult::read(&output)?.assert((
+        [
+            "SENT",
+            "the session of the recipient accepted the message; no record is proved yet",
+        ],
+        [
+            None,
+            Some("submitted"),
+            Some(
+                "do not send again; the session takes the message at its next step. status has no \
+                 record of direct mail",
+            ),
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("the record of the conversation is shorter than before"),
+        "{stderr}"
+    );
+    peers.assert_no_arrival();
+    assert_nothing_stored(&machine)
+}
+
+#[test]
+fn a_direct_message_without_a_reply_is_uncertain() -> io::Result<()> {
+    let machine = machine(CLAUDE_ON)?;
+    let peers = peers(&machine)?;
+    let command = urgent(&machine, "text");
+    let (output, _) = run_during(command, || peers.deliver_next(Recording::Unanswered))?;
     SendResult::read(&output)?.assert((
         ["PENDING", "the delivery is uncertain"],
         [
@@ -787,7 +817,7 @@ fn a_direct_message_is_uncertain_when_its_receipt_cannot_be_checked() -> io::Res
     ));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("the record of the conversation is shorter than before"),
+        stderr.contains("the connection closed before a reply"),
         "{stderr}"
     );
     peers.assert_no_arrival();

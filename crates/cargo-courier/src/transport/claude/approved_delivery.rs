@@ -77,11 +77,12 @@ impl ApprovedDelivery {
             },
             WriteResult::Partial(error) => uncertain(&error),
             WriteResult::Complete { reply } => {
+                let result = after_write(&reply);
                 if let Ok(reply) = reply {
-                    // The reply is for the Courier only. It does not change the result.
+                    // A failed write to the Courier does not change the result.
                     let _ = TimedStream::new(&self.courier, budget.deadline).write_all(&reply);
                 }
-                SubmitResult::Submitted
+                result
             },
         }
     }
@@ -100,7 +101,21 @@ pub(super) enum DeliveryError {
     NotApproved,
 }
 
-/// The result after a write that stopped between its first and its last byte.
+/// The result after a write of each byte. Only a reply proves that the recipient took them, because
+/// the socket also takes the bytes for a process that does not read.
+fn after_write(reply: &Result<Vec<u8>, ReadError>) -> SubmitResult {
+    match reply {
+        Ok(reply) if reply.is_empty() => SubmitResult::Uncertain(UncertainReason::Disconnected),
+        Ok(_) => SubmitResult::Submitted,
+        Err(ReadError::Io(error)) => uncertain(error),
+        Err(ReadError::Deadline(_)) => SubmitResult::Uncertain(UncertainReason::Deadline),
+        Err(ReadError::TooLarge | ReadError::Allowance(_)) => {
+            SubmitResult::Uncertain(UncertainReason::UnknownReply)
+        },
+    }
+}
+
+/// The result when `error` stopped the write after its first byte or stopped the read of the reply.
 fn uncertain(error: &Error) -> SubmitResult {
     SubmitResult::Uncertain(if error.kind() == ErrorKind::TimedOut {
         UncertainReason::Deadline
@@ -113,8 +128,48 @@ fn uncertain(error: &Error) -> SubmitResult {
 mod tests {
     use std::io::ErrorKind;
 
+    use super::ReadError;
     use super::SubmitResult;
     use super::UncertainReason;
+    use crate::budget::AllowanceError;
+    use crate::budget::DeadlineError;
+
+    #[test]
+    fn only_a_reply_with_a_byte_proves_the_submission() {
+        let allowance = AllowanceError::Exhausted {
+            requested: 1,
+            remaining: 0,
+        };
+        for (reply, expected) in [
+            (Ok(b"a".to_vec()), SubmitResult::Submitted),
+            (
+                Ok(Vec::new()),
+                SubmitResult::Uncertain(UncertainReason::Disconnected),
+            ),
+            (
+                Err(ReadError::Io(ErrorKind::ConnectionReset.into())),
+                SubmitResult::Uncertain(UncertainReason::Disconnected),
+            ),
+            (
+                Err(ReadError::Io(ErrorKind::TimedOut.into())),
+                SubmitResult::Uncertain(UncertainReason::Deadline),
+            ),
+            (
+                Err(ReadError::Deadline(DeadlineError::Passed)),
+                SubmitResult::Uncertain(UncertainReason::Deadline),
+            ),
+            (
+                Err(ReadError::TooLarge),
+                SubmitResult::Uncertain(UncertainReason::UnknownReply),
+            ),
+            (
+                Err(ReadError::Allowance(allowance)),
+                SubmitResult::Uncertain(UncertainReason::UnknownReply),
+            ),
+        ] {
+            assert_eq!(super::after_write(&reply), expected, "{reply:?}");
+        }
+    }
 
     #[test]
     fn an_incomplete_write_keeps_its_reason() {
