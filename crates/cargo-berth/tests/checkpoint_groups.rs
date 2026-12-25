@@ -229,6 +229,34 @@ fn a_release_protects_its_file_in_a_commit_that_fits_a_sibling() {
     assert_claims_end_when_the_commit_lands(root, &[&first, &second], &head_commit(root));
 }
 
+/// The released commit also changes a file that only the sibling holds. The first claim waits for
+/// this file too, and the sibling keeps it.
+#[test]
+fn a_release_waits_for_the_file_of_a_sibling_in_its_commit() {
+    let (repository, [first, second]) = shared_start_with_files(OVERLAPPING_CLAIMS);
+    let root = repository.path();
+    let response = open_release_response(root, &first, CLAIM_SESSION);
+    let message = response["message"].as_str().expect("release message");
+    let named = format!(
+        "reservation {first} does not hold: {SECOND_FILE} (held by reservation {second} in worktree "
+    );
+    assert!(message.contains(&named), "{message}");
+    assert!(events(root).iter().all(|event| event["op"] != "widen"));
+
+    GIT.run_without_hooks(root, ["switch", "--quiet", "main"]);
+    GIT.run_without_hooks(root, ["checkout", "--quiet", "phase", "--", FIRST_FILE]);
+    GIT.run_without_hooks(root, ["commit", "--quiet", "-m", "Land the first file"]);
+    GIT.run_without_hooks(root, ["switch", "--quiet", "phase"]);
+    let response = open_release_response(root, &first, CLAIM_SESSION);
+    let data = &response["payload"]["data"];
+    assert_eq!(data["status"], "evidence_revalidated");
+    let message = response["message"].as_str().expect("release message");
+    let missing = format!(
+        "The integration target does not have these files of reservation {first}: {SECOND_FILE}. "
+    );
+    assert!(message.contains(&missing), "{message}");
+}
+
 /// A second claim of the same unit does not change the owner of the commit.
 #[test]
 fn a_release_of_a_group_protects_a_commit_that_fits_a_sibling() {
@@ -546,12 +574,18 @@ fn assert_integrated(root: &Path, ids: &[&str], session: &str) {
     }
 }
 
+/// Release a reservation that stays open, and return the answer.
+#[track_caller]
+fn open_release_response(root: &Path, id: &str, session: &str) -> Value {
+    let release = berth(root, &["release", id, "--json"], session);
+    assert_reservation_open(&release);
+    json(&release)
+}
+
 /// Release a reservation that stays open, and return `payload.data` of the answer.
 #[track_caller]
 fn open_release_data(root: &Path, id: &str, session: &str) -> Value {
-    let release = berth(root, &["release", id, "--json"], session);
-    assert_reservation_open(&release);
-    json(&release)["payload"]["data"].take()
+    open_release_response(root, id, session)["payload"]["data"].take()
 }
 
 /// Release a reservation that `cargo-berth` refuses to release, and return the `message` of the

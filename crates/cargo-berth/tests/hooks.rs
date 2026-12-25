@@ -11661,6 +11661,30 @@ fn an_incursion_answer_limits_the_earlier_incidents() -> TestResult {
     Ok(())
 }
 
+/// A file name can contain the text that ends the facts of an incursion line. The names are the
+/// same before that text, but the second file is a new fact.
+#[test]
+fn a_file_name_with_the_stop_text_does_not_hide_a_second_incident() -> TestResult {
+    let incursion = incursion_after_bash(1)?;
+    let (_second_directory, second) = add_worktree(&incursion.repository, "second-holder")?;
+    let entered = ["NOTES STOP.first.md", "NOTES STOP.second.md"];
+    for path in entered {
+        dirty_source(&second, path)?;
+        claim_path(&second, path, HOLDER_SESSION)?;
+    }
+    incursion.report_another_bash_call()?;
+
+    for path in entered {
+        fs::write(incursion.straying_root.join(path), "stray work\n")?;
+        let stated = incursion.report_another_bash_call()?;
+        assert_states_an_incursion(&stated)?;
+        let text = String::from_utf8_lossy(&stated.stdout);
+        assert!(text.contains(&format!("entered {path}")), "{stated:?}");
+        assert_quiet_post_tool_use(&incursion.report_another_bash_call()?)?;
+    }
+    Ok(())
+}
+
 /// A commit after the usual report of an incident adds no new fact.
 #[test]
 fn a_commit_of_a_reported_incident_is_quiet() -> TestResult {
