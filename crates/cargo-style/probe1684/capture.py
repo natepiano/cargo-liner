@@ -9,7 +9,7 @@ import subprocess
 import sys
 from contextlib import closing
 
-sys.path.insert(0, "/session/style-warm1684/warm1684-recall")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import pilot as p
 
 script = Path(__file__).resolve()
