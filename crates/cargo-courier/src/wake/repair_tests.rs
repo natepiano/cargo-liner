@@ -7,8 +7,12 @@ use std::path::PathBuf;
 
 use serde_json::json;
 
+use super::constants::CALENDAR_MARGIN;
 use super::constants::ERROR_TEXT_BYTES;
 use super::constants::REPAIR_WAKE_PREFIX;
+use super::constants::SERVICE_SUFFIX;
+use super::constants::SYSTEMD_RUN;
+use super::constants::TIMER_SUFFIX;
 use super::pass::WakeVersion;
 use super::pass_tests;
 use super::pass_tests::Machine;
@@ -38,6 +42,7 @@ use crate::mailbox::fixture;
 use crate::mailbox::fixture::FAILS;
 use crate::mailbox::fixture::MAILBOX;
 use crate::mailbox::fixture::STARTS;
+use crate::message::Hold;
 use crate::message::StoredMessage;
 use crate::message::Timestamp;
 
@@ -81,16 +86,37 @@ impl Failed {
 
     /// Runs `repair` after the pass `version` failed.
     fn repair(&self, version: WakeVersion, now: Timestamp) -> Result<(), RepairError> {
-        Repair {
+        self.with_repair(version, now, |repair| repair.run(self.timers()))
+    }
+
+    /// Runs the repair after a pass failed that no timer started.
+    fn repair_after_pass(&self, now: Timestamp) -> Result<(), RepairError> {
+        self.with_repair(WakeVersion::Unknown, now, |repair| {
+            repair.run_after_pass(self.timers())
+        })
+    }
+
+    /// Gives `work` the repair after the pass `version` failed.
+    fn with_repair<T>(
+        &self,
+        version: WakeVersion,
+        now: Timestamp,
+        work: impl FnOnce(&Repair<'_>) -> T,
+    ) -> T {
+        work(&Repair {
             state_root: &state_root(&self.machine),
             mailboxes: self.machine.fixture.root(),
             owner: &self.owner,
             mailbox: &self.mailbox,
             version,
+            read_facts: &|_, _, _| Ok(self.scene.recipient.clone()),
             settings: &self.scene.settings,
             now,
-        }
-        .run(Timers::in_folders(self.machine.programs.path().as_os_str()))
+        })
+    }
+
+    fn timers(&self) -> Result<Timers, TimerError> {
+        Timers::in_folders(self.machine.programs.path().as_os_str())
     }
 
     fn request_file(&self) -> RequestFile<'_> {
@@ -132,6 +158,15 @@ impl Failed {
         let settings = &self.scene.settings;
         let request = WakeRequest::new(&self.mailbox, version, delivery_tests::due(), settings);
         timer::failure_unit(&request.unwrap()).unwrap()
+    }
+
+    /// The name of the repair wake of the mailbox at `at`, which the service manager does not know.
+    fn absent_repair_wake(&self, at: Timestamp) -> String {
+        let unit = format!("{REPAIR_WAKE_PREFIX}{}-{}-{at}", self.owner, self.mailbox);
+        for suffix in [TIMER_SUFFIX, SERVICE_SUFFIX] {
+            fixture::forget_unit(self.machine.programs.path(), &format!("{unit}{suffix}"));
+        }
+        unit
     }
 
     /// The folder of the mailbox.
@@ -246,24 +281,39 @@ fn a_second_repair_keeps_the_request_and_the_wake() {
 }
 
 #[test]
-fn a_repair_wake_has_work_only_while_the_request_is_open() {
-    let failed = Failed::new();
+fn a_repair_wake_arms_the_wake_of_a_mailbox_with_work() {
     let now = delivery_tests::due();
-    let repair_again = || failed.repair(WakeVersion::Unknown, now).unwrap();
-    repair_again();
-    assert_eq!(failed.request(), None);
-    // The service manager still starts the pass again.
-    failed.record_failure(FAILED, "error", now);
-    repair_again();
-    assert_eq!(failed.request().unwrap().alert, AlertState::None);
-    assert_eq!(failed.machine.calls(), [""; 0]);
+    let repair_again = |failed: &Failed| failed.repair(WakeVersion::Unknown, now).unwrap();
+    // The store of the request failed. The second repair finds the wake of the first one.
+    let failed = Failed::new();
+    for _ in 0..2 {
+        repair_again(&failed);
+        assert!(pass_tests::stored_wake(&failed.scene).is_some());
+        assert_eq!(pass_tests::starts(&failed.machine.calls()), 1);
+        assert_eq!(failed.request(), None);
+    }
 
-    failed.request_file().end(&tests::ample()).unwrap();
+    // The pause keeps the only message, so a pass has no work.
+    let mut failed = Failed::new();
+    failed.scene.recipient.hold = Hold::Paused;
+    repair_again(&failed);
+    assert_eq!(pass_tests::stored_wake(&failed.scene), None);
+    assert_eq!(failed.machine.calls(), [""; 0]);
+    assert_eq!(failed.request(), None);
+
+    let failed = Failed::new();
+    // A pass that no timer started leaves this request.
+    failed.record_failure(WakeVersion::Unknown, "error", now);
+    repair_again(&failed);
+    assert_eq!(failed.request().unwrap().alert, AlertState::None);
+    assert!(pass_tests::stored_wake(&failed.scene).is_some());
+
+    let failed = Failed::new();
     fixture::write_programs(failed.machine.programs.path(), FAILS);
     failed.repair(FAILED, now).unwrap_err();
     assert_eq!(pass_tests::stored_wake(&failed.scene), None);
     fixture::write_programs(failed.machine.programs.path(), STARTS);
-    repair_again();
+    repair_again(&failed);
     assert!(pass_tests::stored_wake(&failed.scene).is_some());
     assert_eq!(failed.request(), Some(failed.open_request(now)));
 }
@@ -297,8 +347,9 @@ fn a_request_with_no_usable_content_does_not_stop_the_wake() {
 
 #[test]
 fn a_wake_that_cannot_be_armed_gives_one_repair_wake() {
-    // The calendar time is in the future for the service manager.
-    let now = Timestamp::now();
+    // This time is on the grid of the repair interval, and it is in the future for the service
+    // manager.
+    let grid_time = fixture::time("2100-01-01T00:00:00Z");
     for owner in OWNERS {
         let failed = Failed::on_machine(owner);
         let Failed {
@@ -307,9 +358,13 @@ fn a_wake_that_cannot_be_armed_gives_one_repair_wake() {
             mailbox,
             ..
         } = &failed;
+        let interval = scene.settings.repair_interval;
+        let now = grid_time.plus(interval / 2);
+        let at = grid_time.plus(interval);
         let version = scene.schedule()["version"].as_u64().unwrap();
         let absent = failed.failure_unit(version + 1);
         fixture::forget_unit(machine.programs.path(), &absent);
+        let unit = failed.absent_repair_wake(at);
         let result = failed.repair(FAILED, now);
         assert!(
             matches!(
@@ -324,8 +379,6 @@ fn a_wake_that_cannot_be_armed_gives_one_repair_wake() {
         let calls = machine.calls();
         assert_eq!(pass_tests::starts(&calls), 1, "{calls:?}");
         let start = calls.last().unwrap();
-        let at = now.plus(scene.settings.repair_interval);
-        let unit = format!("{REPAIR_WAKE_PREFIX}{owner}-{mailbox}-{at}");
         assert!(start.contains(&format!(" --unit={unit} ")), "{start}");
         let calendar = timer::calendar(at);
         assert!(
@@ -342,6 +395,47 @@ fn a_wake_that_cannot_be_armed_gives_one_repair_wake() {
             "{result:?}"
         );
     }
+}
+
+#[test]
+fn the_second_failed_check_opens_the_alert() {
+    let failed = Failed::new();
+    // The first time is on the grid of the repair interval.
+    let first = delivery_tests::due();
+    let interval = failed.scene.settings.repair_interval;
+    let [second, third] = [1, 2].map(|count| first.plus(interval * count));
+    let programs = failed.machine.programs.path();
+    let units = [second, third].map(|at| failed.absent_repair_wake(at));
+    failed.record_failure(WakeVersion::Unknown, "error", first);
+    // Without a readable schedule, each check fails.
+    fs::write(fixture::schedule_file(&failed.folder()), "{}").unwrap();
+    let assert_state = |result: Result<(), RepairError>, alert: AlertState, units: &[String]| {
+        assert!(matches!(result, Err(RepairError::Wake(_))), "{result:?}");
+        assert_eq!(failed.request().unwrap().alert, alert);
+        let mut calls = failed.machine.calls();
+        calls.retain(|call| call.starts_with(SYSTEMD_RUN));
+        assert_eq!(calls.len(), units.len(), "{calls:?}");
+        for (call, unit) in calls.iter().zip(units) {
+            assert!(call.contains(&format!(" --unit={unit} ")), "{call}");
+        }
+    };
+    let result = failed.repair_after_pass(first);
+    assert_state(result, AlertState::None, &units[..1]);
+
+    // A second `wake` in the same interval fails while the timer waits.
+    fixture::remember_unit(programs, &format!("{}{TIMER_SUFFIX}", units[0]));
+    let result = failed.repair_after_pass(first.plus(interval / 3));
+    assert_state(result, AlertState::None, &units[..1]);
+
+    // Its service runs after its timer is gone.
+    failed.absent_repair_wake(second);
+    fixture::remember_unit(programs, &format!("{}{SERVICE_SUFFIX}", units[0]));
+    let result = failed.repair_after_pass(first.plus(interval * 2 / 3));
+    assert_state(result, AlertState::None, &units[..1]);
+    // The clock of this service is a little early.
+    let early = first.plus(interval.saturating_sub(CALENDAR_MARGIN / 2));
+    let result = failed.repair(WakeVersion::Unknown, early);
+    assert_state(result, AlertState::Open, &units);
 }
 
 #[test]

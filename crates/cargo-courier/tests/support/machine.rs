@@ -26,8 +26,17 @@ pub(crate) const THERE: &str = "server";
 pub(crate) const SYSTEMCTL: &str = "systemctl";
 pub(crate) const SYSTEMD_RUN: &str = "systemd-run";
 
-/// The answer of the fixture `systemctl` to a question about a unit. It knows each unit.
-const KNOWS_EACH_UNIT: &str = "case \"$*\" in *' show '*) echo LoadState=loaded; exit 0;; esac\n";
+/// The answer of the fixture `systemctl` to a question about a unit. It knows each unit, but no
+/// repair wake.
+const KNOWS_EACH_WAKE: &str = "\
+case \"$*\" in *' show '*)
+for word; do case \"$word\" in *.service|*.timer)
+state=loaded
+case \"$word\" in *-repair-wake-*) state=not-found;; esac
+echo \"Id=$word\"; echo LoadState=$state; echo;;
+esac; done
+exit 0;; esac
+";
 
 /// The staff record that both machines have. Two members have the name twin, and courier delivers
 /// the Claude mail. Only builder, planner and sleeper have a quiet period, and sleeper is paused.
@@ -207,7 +216,7 @@ impl Machine {
 /// The lines of the program `name` that runs `script`.
 fn answers(name: &str, script: &str) -> String {
     let answer = if name == SYSTEMCTL {
-        KNOWS_EACH_UNIT
+        KNOWS_EACH_WAKE
     } else {
         ""
     };

@@ -77,7 +77,8 @@ impl Terms<'_> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ClaimWork {
     Check,
-    Retry,
+    /// The next attempt of the mail with this priority.
+    Retry(Priority),
     /// The time when an attempt or the end of a claim must be over. The recovery finds out whether
     /// its process stopped.
     Attempt,
@@ -87,7 +88,6 @@ pub(crate) enum ClaimWork {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ClaimTime {
     pub(crate) delivery: DeliveryId,
-    pub(crate) priority: Priority,
     pub(crate) work:     ClaimWork,
     pub(crate) at:       Timestamp,
 }
@@ -523,13 +523,27 @@ impl<'a> Books<'a> {
             if idle {
                 continue;
             }
-            if let ClaimContent::Readable(claim) =
-                StoredClaim::read_content(self.mailbox, delivery, deadline)?
-            {
-                times.extend(self.claim_time(&claim));
-            }
+            times.extend(
+                match StoredClaim::read_content(self.mailbox, delivery, deadline)? {
+                    ClaimContent::Damaged => self.doubt_time(delivery),
+                    ClaimContent::Readable(claim) => self.claim_time(&claim),
+                },
+            );
         }
         Ok(times)
+    }
+
+    /// The time of a delivery whose result nobody knows. A pass asks for its notice, and after that
+    /// it has no work.
+    fn doubt_time(&self, delivery: DeliveryId) -> Option<ClaimTime> {
+        let has_notice = self
+            .schedule
+            .has_notice(NoticeCondition::Uncertain { delivery });
+        (!has_notice).then_some(ClaimTime {
+            delivery,
+            work: ClaimWork::Attempt,
+            at: self.terms.now,
+        })
     }
 
     /// The time of `claim`, when it has work.
@@ -542,17 +556,11 @@ impl<'a> Books<'a> {
             StoredClaim::Rejected(RejectedClaim {
                 next_attempt: NextAttempt::At(retry_at),
                 ..
-            }) => (ClaimWork::Retry, *retry_at),
+            }) => (ClaimWork::Retry(facts.priority), *retry_at),
             StoredClaim::Prepared(_) => (ClaimWork::Attempt, now.plus(settings.delivery.timeout)),
             // The recovery finishes the end of these claims.
             StoredClaim::Confirmed(_) => (ClaimWork::Attempt, now),
-            StoredClaim::Uncertain(_)
-                if !self
-                    .schedule
-                    .has_notice(NoticeCondition::Uncertain { delivery }) =>
-            {
-                (ClaimWork::Attempt, now)
-            },
+            StoredClaim::Uncertain(_) => return self.doubt_time(delivery),
             StoredClaim::Rejected(_)
                 if !self
                     .schedule
@@ -560,14 +568,9 @@ impl<'a> Books<'a> {
             {
                 (ClaimWork::Attempt, now)
             },
-            StoredClaim::Uncertain(_) | StoredClaim::Rejected(_) => return None,
+            StoredClaim::Rejected(_) => return None,
         };
-        Some(ClaimTime {
-            delivery,
-            priority: facts.priority,
-            work,
-            at,
-        })
+        Some(ClaimTime { delivery, work, at })
     }
 
     /// Stores a claim before the commit that belongs to it, and keeps its time.
@@ -618,7 +621,7 @@ impl ClaimTime {
     fn keep_in(&self, deadlines: &mut Deadlines) {
         let deadline = match self.work {
             ClaimWork::Check | ClaimWork::Attempt => &mut deadlines.receipt_check,
-            ClaimWork::Retry => &mut deadlines.retry,
+            ClaimWork::Retry(_) => &mut deadlines.retry,
         };
         schedule::keep_earliest(deadline, self.at);
     }

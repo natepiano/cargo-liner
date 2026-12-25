@@ -16,11 +16,15 @@ use rustix::process::Signal;
 
 use super::constants::EXIT_RETRY;
 use super::constants::INSTANCE_MARK;
+use super::constants::LOAD_STATE_PREFIX;
 use super::constants::SERVICE_SUFFIX;
+use super::constants::SHOW_COMMAND;
 use super::constants::STOP_COMMAND;
 use super::constants::SYSTEMCTL;
 use super::constants::TIMER_SUFFIX;
 use super::constants::UNIT_ABSENT_STATUS;
+use super::constants::UNIT_ID_PREFIX;
+use super::constants::UNIT_LOADED;
 use super::constants::UNIT_NAME_BYTES;
 use super::constants::UNIT_NOT_FOUND;
 use super::constants::USER_MANAGER;
@@ -56,6 +60,8 @@ use crate::process::process_start;
 const CLOCK_STEP: Duration = Duration::from_millis(10);
 /// The file in which a script writes the ID of its child.
 const CHILD_FILE: &str = "child";
+/// The bytes that a pipe holds. A program that writes more waits for a read.
+const PIPE_BYTES: usize = 64 * 1_024;
 /// A service of the real service manager waits this long before each new start.
 const RETRY_DELAY: Duration = Duration::from_secs(1);
 /// The time of a program in a script that does not end by itself.
@@ -244,7 +250,8 @@ fn a_child_that_keeps_the_output_does_not_hide_the_state() {
     // The script ends well, and its child keeps the output.
     let state_with = |text: &str| {
         let script = format!(
-            "#!/bin/sh\nsleep 5 &\necho $! > \"${{0%/*}}/{CHILD_FILE}\"\nprintf '{text}'\n"
+            "#!/bin/sh\nsleep 60 &\necho $! > \"${{0%/*}}/{CHILD_FILE}\"\n\
+             echo Id={UNIT}\nprintf '{text}'\n"
         );
         fs::write(programs.path().join(SYSTEMCTL), script).unwrap();
         let state = timers.state(UNIT, &mut tests::ample());
@@ -267,6 +274,39 @@ fn a_child_that_keeps_the_output_does_not_hide_the_state() {
 }
 
 #[test]
+fn a_question_ends_at_its_deadline() {
+    let (timers, programs) = fixture::scripted(STARTS);
+    // The answer is complete, but the program does not end.
+    let script = format!(
+        "#!/bin/sh\nif [ \"$2\" = {SHOW_COMMAND} ]; then\necho {UNIT_ID_PREFIX}{UNIT}\n\
+         echo {LOAD_STATE_PREFIX}{UNIT_LOADED}\nexec sleep 60\nfi\n"
+    );
+    fs::write(programs.path().join(SYSTEMCTL), script).unwrap();
+    // The first start of a new script can be slow, so it is not in the short time.
+    timers.retire(UNIT, &deadline()).unwrap();
+    let mut budget = tests::ample();
+    budget.deadline = Deadline::after(SHORT_TIME);
+    let state = timers.state(UNIT, &mut budget);
+    assert!(matches!(state, Err(TimerError::Deadline(_))), "{state:?}");
+}
+
+#[test]
+fn an_answer_that_is_larger_than_a_pipe_is_complete() {
+    let (timers, programs) = fixture::scripted(STARTS);
+    // The answer has each name, so the names alone fill the pipe.
+    let width = UNIT_NAME_BYTES - TIMER_SUFFIX.len();
+    let units: Vec<_> = (0..PIPE_BYTES.div_ceil(UNIT_NAME_BYTES))
+        .map(|number| format!("{number:0width$}{TIMER_SUFFIX}"))
+        .collect();
+    let units: Vec<_> = units.iter().map(String::as_str).collect();
+    let (first, last) = (units[0], units[units.len() - 1]);
+    fixture::forget_unit(programs.path(), last);
+    let states = timers.states(&units, &mut tests::ample()).unwrap();
+    assert_eq!(states.of(first).unwrap(), UnitState::Loaded);
+    assert_eq!(states.of(last).unwrap(), UnitState::Absent);
+}
+
+#[test]
 fn a_timer_that_does_not_exist_is_stopped() {
     let (timers, programs) = fixture::scripted(STARTS);
     let stop_with = |status: i32| {
@@ -285,7 +325,7 @@ fn a_timer_that_does_not_exist_is_stopped() {
 #[test]
 fn a_unit_with_an_unexpected_state_is_an_error() {
     let (timers, programs) = fixture::scripted(STARTS);
-    let script = "#!/bin/sh\necho LoadState=masked\n";
+    let script = format!("#!/bin/sh\necho Id={UNIT}\necho LoadState=masked\n");
     fs::write(programs.path().join(SYSTEMCTL), script).unwrap();
     let result = timers.state(UNIT, &mut tests::ample());
     assert!(
@@ -296,6 +336,30 @@ fn a_unit_with_an_unexpected_state_is_an_error() {
         ),
         "{result:?}"
     );
+}
+
+#[test]
+fn the_name_in_the_answer_decides_the_state_of_a_unit() {
+    let (timers, programs) = fixture::scripted(STARTS);
+    let answer = |text: &str| {
+        let script = format!("#!/bin/sh\nprintf '{text}'\n");
+        fs::write(programs.path().join(SYSTEMCTL), script).unwrap();
+        timers
+            .states(&["first", "second"], &mut tests::ample())
+            .unwrap()
+    };
+    let states = answer(r"Id=second\nLoadState=not-found\n\nId=first\nLoadState=loaded\n");
+    assert_eq!(states.of("first").unwrap(), UnitState::Loaded);
+    assert_eq!(states.of("second").unwrap(), UnitState::Absent);
+
+    let states = answer(r"Id=first\nLoadState=loaded\n\nId=first\nLoadState=not-found\n");
+    for name in ["first", "second"] {
+        let state = states.of(name);
+        assert!(
+            matches!(&state, Err(TimerError::NoSingleState(unit)) if unit == name),
+            "{state:?}"
+        );
+    }
 }
 
 #[test]

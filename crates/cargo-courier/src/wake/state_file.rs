@@ -1,5 +1,8 @@
 //! The small files of the wakes in the state root.
 
+use std::fs;
+use std::io;
+use std::io::ErrorKind;
 use std::path::PathBuf;
 
 use serde::Serialize;
@@ -18,7 +21,8 @@ use crate::mailbox::lock::MailboxLock;
 use crate::mailbox::record;
 use crate::mailbox::record::RecordError;
 
-/// One small file in the state root. It holds a `RepairRequest` or a `RestorePosition`.
+/// One small file in the state root. It holds a `RepairRequest`, a `RestorePosition` or a
+/// `RestoreFailure`.
 pub(super) struct StateFile {
     folder: PathBuf,
     name:   String,
@@ -33,7 +37,7 @@ pub(super) enum StoredState<T> {
     Present(T),
 }
 
-/// Why the file of a `RepairRequest` or of a `RestorePosition` was not read or not changed.
+/// Why one of these files was not read or not changed.
 #[derive(Debug, thiserror::Error)]
 pub(super) enum StateError {
     #[error(transparent)]
@@ -89,9 +93,12 @@ impl StateFile {
         )?)
     }
 
-    /// Removes the file. When it is absent, this creates nothing.
+    /// Removes the file, or the link in its place. When it is absent, this creates nothing.
     pub(super) fn remove(&self, budget: &Budget) -> Result<(), StateError> {
-        if !self.path().exists() {
+        let is_absent = |error: io::Error| {
+            matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+        };
+        if fs::symlink_metadata(self.path()).is_err_and(is_absent) {
             return Ok(());
         }
         Ok(mailbox::remove_record(&self.lock(budget)?, &self.name)?)

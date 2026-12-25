@@ -268,11 +268,7 @@ impl Scene {
             mailbox: fixture::open_mailbox(root, name, &settings, budget).unwrap(),
             slots: Slots::open_in(root).unwrap(),
             settings,
-            recipient: RecipientFacts {
-                hold:        Hold::Active,
-                quiet:       QuietPeriod::Minutes(15.0),
-                destination: CurrentDestination::Known(destination("codex:a")),
-            },
+            recipient: active_recipient(),
         }
     }
 
@@ -822,6 +818,15 @@ pub(super) fn assert_not_waiting(result: &Result<Delivered, DeliveryError>) {
         ),
         "{result:?}"
     );
+}
+
+/// The recipient of most scenarios.
+pub(crate) fn active_recipient() -> RecipientFacts {
+    RecipientFacts {
+        hold:        Hold::Active,
+        quiet:       QuietPeriod::Minutes(15.0),
+        destination: CurrentDestination::Known(destination("codex:a")),
+    }
 }
 
 pub(crate) fn arrival() -> Timestamp { fixture::time("2026-02-28T10:00:00Z") }

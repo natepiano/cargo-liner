@@ -439,10 +439,25 @@ fn an_index_with_mail_and_no_schedule_is_kept() {
 
     let error = fixture.open().unwrap_err();
     assert!(matches!(error, MailboxError::ScheduleMissing), "{error}");
+    let root = fixture.root().to_owned();
+    let existing = Mailbox::existing(&root, &mailbox.id, &mut fixture.budget);
+    assert!(
+        matches!(existing, Err(MailboxError::ScheduleMissing)),
+        "{existing:?}"
+    );
     assert_eq!(
         Index::read(&mailbox.folder, &mut fixture.budget).unwrap(),
         index
     );
+
+    // Without mail, the mailbox is only absent.
+    let empty = Index {
+        entries: Vec::new(),
+        ..index
+    };
+    fs::write(mailbox.folder.join(INDEX_FILE), empty.to_bytes().unwrap()).unwrap();
+    let existing = Mailbox::existing(&root, &mailbox.id, &mut fixture.budget);
+    assert!(matches!(existing, Ok(None)), "{existing:?}");
 }
 
 #[test]

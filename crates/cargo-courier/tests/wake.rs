@@ -12,6 +12,7 @@ use std::array;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
+use std::os::unix::fs::symlink;
 use std::path::PathBuf;
 use std::process::Output;
 use std::thread;
@@ -56,13 +57,35 @@ fn stored(machine: &Machine, file: &str) -> io::Result<Value> {
     )?)?)
 }
 
+/// Writes a file in the mailbox of builder.
+fn store(machine: &Machine, file: &str, content: &Value) -> io::Result<()> {
+    fs::write(machine.mailbox(BUILDER).join(file), content.to_string())
+}
+
 /// Takes the wake out of the schedule of builder.
 fn forget_wake(machine: &Machine) -> io::Result<()> {
     let mut schedule = stored(machine, SCHEDULE)?;
     schedule["wake"] = Value::Null;
-    fs::write(
-        machine.mailbox(BUILDER).join(SCHEDULE),
-        schedule.to_string(),
+    store(machine, SCHEDULE, &schedule)
+}
+
+/// Leaves a staff record without builder.
+fn forget_staff(machine: &Machine) -> io::Result<()> {
+    let staff = machine.staff_file();
+    fs::remove_file(&staff)?;
+    fs::write(&staff, r#"{ "schema": 2, "rows": [] }"#)
+}
+
+/// Leaves an index that the recovery of a pass refuses.
+fn damage_index(machine: &Machine) -> io::Result<()> { store(machine, INDEX, &json!({})) }
+
+/// The service manager refuses only the next timer.
+fn refuse_next_timer(machine: &Machine) -> io::Result<()> {
+    let refused = machine.root().join("refused");
+    let refused = refused.display();
+    machine.add_recorder(
+        SYSTEMD_RUN,
+        &format!("if [ ! -e '{refused}' ]; then : > '{refused}'; exit 1; fi"),
     )
 }
 
@@ -96,6 +119,34 @@ fn assert_waiting(machine: &Machine, requests: &[Request]) -> io::Result<()> {
 fn repair_request(machine: &Machine) -> PathBuf {
     let name = format!("{THERE}-{BUILDER}.json");
     machine.state().join("cargo-courier/repairs").join(name)
+}
+
+/// The repair request of builder after a pass that no timer started and that fails.
+fn failed_wake(machine: &Machine) -> io::Result<Value> {
+    let output = machine.run(&WAKE, b"")?;
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    Ok(serde_json::from_slice(&fs::read(repair_request(machine))?)?)
+}
+
+/// The file with the last failure of a `restore` for all mailboxes.
+fn failure_file(machine: &Machine) -> PathBuf {
+    machine.state().join("cargo-courier/restore-failure.json")
+}
+
+/// Runs `restore` with `options`, which fails and asks for the units with the name `unit`.
+fn assert_restore_fails(machine: &Machine, options: &[&str], unit: &str) -> io::Result<()> {
+    let output = machine.run(&[&["restore"][..], options].concat(), b"")?;
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let calls = machine.calls(SYSTEMCTL)?;
+    let units = format!(" {unit}.timer {unit}.service");
+    assert!(
+        calls
+            .lines()
+            .last()
+            .is_some_and(|call| call.ends_with(&units)),
+        "{calls}"
+    );
+    Ok(())
 }
 
 /// The version in the unit name of `wake`. A pass that keeps a wake changes its stored version, and
@@ -142,6 +193,28 @@ fn a_wake_of_an_empty_mailbox_starts_no_timer() -> io::Result<()> {
     for program in [SYSTEMCTL, SYSTEMD_RUN] {
         assert_eq!(machine.calls(program)?, "", "{program}");
     }
+
+    // Here the mailbox has its files and no work.
+    Request::new("text").assert_reply(&machine, "kept")?;
+    for path in machine.pending(BUILDER)? {
+        fs::remove_file(path)?;
+    }
+    let mut index = stored(&machine, INDEX)?;
+    index["entries"] = json!([]);
+    store(&machine, INDEX, &index)?;
+    let mut schedule = stored(&machine, SCHEDULE)?;
+    schedule["wake"] = Value::Null;
+    schedule["batch_start"] = Value::Null;
+    schedule["deadlines"] = json!({});
+    schedule["counts"]["routine"] = json!({ "messages": 0, "bytes": 0 });
+    schedule["counts"]["allocated_bytes"] = json!(0);
+    store(&machine, SCHEDULE, &schedule)?;
+    let calls =
+        || -> io::Result<_> { Ok((machine.calls(SYSTEMCTL)?, machine.calls(SYSTEMD_RUN)?)) };
+    let before = calls()?;
+    assert_done(&machine.run(&WAKE, b"")?);
+    assert_eq!(calls()?, before);
+    assert_eq!(stored(&machine, SCHEDULE)?, schedule);
     Ok(())
 }
 
@@ -247,14 +320,13 @@ fn a_wake_for_an_unknown_recipient_fails_and_keeps_each_deadline() -> io::Result
             stored(&machine, SCHEDULE)?,
             messages(&machine)?,
             machine.calls(SYSTEMD_RUN)?,
-            machine.calls(SYSTEMCTL)?,
         ))
     };
     let before = state()?;
+    let earlier_calls = machine.calls(SYSTEMCTL)?;
     let staff = machine.staff_file();
     let members = fs::read(&staff)?;
-    fs::remove_file(&staff)?;
-    fs::write(&staff, r#"{ "schema": 2, "rows": [] }"#)?;
+    forget_staff(&machine)?;
 
     let output = machine.run(&WAKE, b"")?;
     assert_eq!(output.status.code(), Some(3), "{output:?}");
@@ -264,6 +336,12 @@ fn a_wake_for_an_unknown_recipient_fails_and_keeps_each_deadline() -> io::Result
         "{stderr}"
     );
     assert_eq!(state()?, before);
+    // The command asks only for the timer, which covers the work and stays.
+    let calls = machine.calls(SYSTEMCTL)?;
+    let new_calls = calls.strip_prefix(&earlier_calls).unwrap_or(&calls);
+    let timer = before.0["wake"]["unit"].as_str().unwrap_or_default();
+    let question = format!("--user show --property=Id --property=LoadState {timer}.timer\n");
+    assert_eq!(new_calls, question);
     let request: Value = serde_json::from_slice(&fs::read(repair_request(&machine))?)?;
     assert_eq!(
         (&request["owner"], &request["mailbox"], &request["version"]),
@@ -278,6 +356,62 @@ fn a_wake_for_an_unknown_recipient_fails_and_keeps_each_deadline() -> io::Result
 
     fs::remove_file(&staff)?;
     fs::write(&staff, members)?;
+    assert_done(&machine.run(&WAKE, b"")?);
+    assert!(!repair_request(&machine).exists());
+    Ok(())
+}
+
+#[test]
+fn a_failed_wake_without_a_version_leaves_one_timer() -> io::Result<()> {
+    // The failure is before the pass, in its recovery, or at the start of its timer.
+    let failures: [fn(&Machine) -> io::Result<()>; 3] =
+        [forget_staff, damage_index, refuse_next_timer];
+    for fail in failures {
+        let machine = machine()?;
+        Request::new("text").assert_reply(&machine, "kept")?;
+        forget_wake(&machine)?;
+        fail(&machine)?;
+        assert_eq!(failed_wake(&machine)?["alert"], "none");
+        armed_wake(&machine)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_failed_wake_opens_the_alert_only_when_no_timer_starts() -> io::Result<()> {
+    let only_repair_wakes = "case \"$*\" in *-repair-wake-*) exit 0;; esac\nexit 1";
+    for (script, alert) in [(only_repair_wakes, "none"), ("exit 1", "open")] {
+        let machine = machine()?;
+        Request::new("text").assert_reply(&machine, "kept")?;
+        forget_wake(&machine)?;
+        machine.add_recorder(SYSTEMD_RUN, script)?;
+        assert_eq!(failed_wake(&machine)?["alert"], alert);
+        assert_eq!(stored(&machine, SCHEDULE)?["wake"], Value::Null);
+        let starts = machine.calls(SYSTEMD_RUN)?;
+        let unit = format!(" --unit=cargo-courier-repair-wake-{THERE}-{BUILDER}-");
+        assert_eq!(starts.matches(&unit).count(), 1, "{starts}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_lost_schedule_is_an_error_until_it_is_there_again() -> io::Result<()> {
+    let machine = machine()?;
+    Request::new("text").assert_reply(&machine, "kept")?;
+    let sent = messages(&machine)?;
+    let schedule = stored(&machine, SCHEDULE)?;
+    fs::remove_file(machine.mailbox(BUILDER).join(SCHEDULE))?;
+    let first = failed_wake(&machine)?;
+    assert_eq!(
+        first["error"],
+        "the index holds mail and the schedule does not exist"
+    );
+    assert_eq!(failed_wake(&machine)?["opened"], first["opened"]);
+    let output = machine.run(&["restore"], b"")?;
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    assert_eq!(messages(&machine)?, sent);
+
+    store(&machine, SCHEDULE, &schedule)?;
     assert_done(&machine.run(&WAKE, b"")?);
     assert!(!repair_request(&machine).exists());
     Ok(())
@@ -337,6 +471,61 @@ fn a_restore_of_one_mailbox_prints_its_result() -> io::Result<()> {
     assert_done(&output);
     assert_eq!(output.stdout, b"");
     assert_eq!(armed_wake(&machine)?, wake);
+    Ok(())
+}
+
+#[test]
+fn the_second_failed_restore_in_sequence_opens_one_alert() -> io::Result<()> {
+    let machine = machine()?;
+    Request::new("text").assert_reply(&machine, "kept")?;
+    let failure = failure_file(&machine);
+    let read_failure =
+        || -> io::Result<Value> { Ok(serde_json::from_slice(&fs::read(&failure)?)?) };
+    let unit = format!("cargo-courier-restore-again-{THERE}");
+    let schedule = stored(&machine, SCHEDULE)?;
+    for alerts in [&["none", "open", "open"][..], &["none", "open"]] {
+        store(&machine, SCHEDULE, &json!({}))?;
+        for alert in alerts {
+            assert_restore_fails(&machine, &[], &unit)?;
+            assert_eq!(read_failure()?["alert"], *alert, "{alerts:?}");
+        }
+        // The program that tells the user about the alert stores this.
+        let mut sent = read_failure()?;
+        sent["alert"] = json!("sent");
+        fs::write(&failure, sent.to_string())?;
+        assert_restore_fails(&machine, &[], &unit)?;
+        assert_eq!(read_failure()?, sent);
+        // A call for one mailbox is not in the sequence.
+        let options = ["--mailbox", BUILDER];
+        assert_restore_fails(&machine, &options, &format!("{unit}-{BUILDER}"))?;
+        assert_eq!(read_failure()?, sent);
+        assert!(!repair_request(&machine).exists());
+
+        store(&machine, SCHEDULE, &schedule)?;
+        assert_done(&machine.run(&["restore"], b"")?);
+        assert!(!failure.exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_good_restore_removes_a_link_in_the_place_of_its_failure_file() -> io::Result<()> {
+    let machine = machine()?;
+    Request::new("text").assert_reply(&machine, "kept")?;
+    let failure = failure_file(&machine);
+    let target = machine.root().join("target.json");
+    let content = json!({ "error": "error", "alert": "open" }).to_string();
+    fs::write(&target, &content)?;
+    symlink(&target, &failure)?;
+    assert_done(&machine.run(&["restore"], b"")?);
+    assert!(!failure.is_symlink());
+    assert_eq!(fs::read_to_string(&target)?, content);
+
+    // The target of this link does not exist.
+    fs::remove_file(&target)?;
+    symlink(&target, &failure)?;
+    assert_done(&machine.run(&["restore"], b"")?);
+    assert!(!failure.is_symlink());
     Ok(())
 }
 

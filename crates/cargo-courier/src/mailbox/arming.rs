@@ -23,11 +23,11 @@ pub(crate) struct PreparedWake {
     replaced: Option<ArmedWake>,
 }
 
-/// What `replace_missing` did.
+/// What `replace_wake` did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Replacement {
     Armed,
-    /// The schedule has another wake or no work now.
+    /// The schedule has another wake, or its mailbox needs no new one now.
     NotNeeded,
 }
 
@@ -97,28 +97,28 @@ pub(crate) fn wake_again(
     }
 }
 
-/// Arms a wake for the first work of the mailbox in the place of the wake `missing`, which has no
-/// timer. The wake is not before `earliest`. Only the schedule under the lock decides, because
-/// another writer can change it before that.
-pub(crate) fn replace_missing(
+/// Arms a wake in the place of the wake `stored`, which has no timer or starts too late.
+/// `next_wake` gives its time from the schedule under the lock, or `None` when the mailbox needs no
+/// new wake. Only that schedule decides, because another writer can change it before the lock. Mail
+/// with no schedule is an error.
+pub(crate) fn replace_wake(
     mailbox: &Mailbox,
-    missing: Option<&ArmedWake>,
-    earliest: Timestamp,
+    stored: Option<&ArmedWake>,
+    next_wake: impl FnOnce(&MailboxLock, &Schedule, &mut Budget) -> Option<Timestamp>,
     timers: &Timers,
     settings: &Settings,
     budget: &mut Budget,
 ) -> Result<Replacement, MailboxError> {
     let lock = mailbox.lock(budget)?;
-    let StoredSchedule::Present(schedule) = StoredSchedule::read(mailbox, budget)? else {
+    let StoredSchedule::Present(schedule) = mailbox.stored_schedule(budget)? else {
         return Ok(Replacement::NotNeeded);
     };
-    if schedule.wake.as_ref() != missing {
+    if schedule.wake.as_ref() != stored {
         return Ok(Replacement::NotNeeded);
     }
-    let Some(deadline) = schedule.earliest_deadline() else {
+    let Some(at) = next_wake(&lock, &schedule, budget) else {
         return Ok(Replacement::NotNeeded);
     };
-    let at = deadline.max(earliest);
     wake_from(mailbox, lock, *schedule, at, timers, settings, budget)?;
     Ok(Replacement::Armed)
 }

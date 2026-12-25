@@ -232,7 +232,7 @@ fn a_message_enters_with_its_index_entry_and_its_wake() {
     assert_eq!(
         scene.calls(),
         [
-            format!("systemctl --user show --property=LoadState {repair}"),
+            format!("systemctl --user show --property=Id --property=LoadState {repair}"),
             format!(
                 "systemd-run --user --collect --unit={unit} --on-active=0.001000s \
                  --timer-property=AccuracySec=1ms --property=OnFailure={repair} \

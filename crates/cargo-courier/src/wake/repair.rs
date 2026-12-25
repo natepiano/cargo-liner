@@ -2,10 +2,12 @@
 
 use std::path::Path;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use serde::Deserialize;
 use serde::Serialize;
 
+use super::constants::CALENDAR_MARGIN;
 use super::constants::ERROR_TEXT_BYTES;
 use super::constants::INSTANCE_MARK;
 use super::constants::INSTANCE_OPTION;
@@ -20,6 +22,8 @@ use super::constants::STATE_FILE_SUFFIX;
 use super::pass;
 use super::pass::OptionError;
 use super::pass::WakeVersion;
+use super::restore;
+use super::restore::ReadFacts;
 use super::restore::WakeCheck;
 use super::state_file::StateError;
 use super::state_file::StateFile;
@@ -54,7 +58,7 @@ pub(super) struct RepairRequest {
     pub(super) alert:   AlertState,
 }
 
-/// The error text of the last pass that failed. The file form is a text or `null`.
+/// The error text of the last start that failed. The file form is a text or `null`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub(super) enum LastError {
@@ -63,11 +67,18 @@ pub(super) enum LastError {
     NotReported,
 }
 
-/// Whether a person gets an alert about the mailbox.
+impl LastError {
+    /// Keeps the start of `text` that a state file can hold.
+    pub(super) fn reported(text: &str) -> Self {
+        Self::Reported(text[..text.floor_char_boundary(ERROR_TEXT_BYTES)].to_owned())
+    }
+}
+
+/// Whether a person gets an alert about a mailbox or about `restore`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum AlertState {
-    /// The service manager still starts the pass again.
+    /// The service manager still starts the command again, or a repair wake comes.
     None,
     Open,
     Sent,
@@ -108,8 +119,7 @@ impl<'a> RequestFile<'a> {
         now: Timestamp,
         budget: &mut Budget,
     ) -> Result<(), StateError> {
-        let text = &text[..text.floor_char_boundary(ERROR_TEXT_BYTES)];
-        let error = LastError::Reported(text.to_owned());
+        let error = LastError::reported(text);
         let lock = self.file.lock(budget)?;
         let request = match self.read(budget)? {
             StoredState::Present(stored) => RepairRequest {
@@ -176,7 +186,7 @@ pub(super) enum RepairError {
     Request(#[from] StateError),
     #[error(transparent)]
     Timer(#[from] TimerError),
-    /// One repair wake comes after the repair interval.
+    /// One repair wake comes at the next time of the grid.
     #[error("the wake of the mailbox is not armed, and a repair wake tries again")]
     Wake(#[source] MailboxError),
     #[error("the wake of the mailbox is not armed ({cause}), and no repair wake started")]
@@ -218,40 +228,66 @@ pub(super) struct Repair<'a> {
     pub(super) mailboxes:  &'a Path,
     pub(super) owner:      &'a MachineName,
     pub(super) mailbox:    &'a MailboxId,
-    /// The version of the pass that failed. It is unknown for a repair wake, which has no work
-    /// when the request is absent or has no alert.
+    /// The version of the pass that failed. It is unknown for a repair wake and for a pass that no
+    /// timer started.
     pub(super) version:    WakeVersion,
+    pub(super) read_facts: &'a ReadFacts<'a>,
     pub(super) settings:   &'a Settings,
     pub(super) now:        Timestamp,
 }
 
 impl Repair<'_> {
-    /// Opens the alert and arms the wake that the schedule needs. The request stays until a pass
+    /// Arms the wake that the schedule needs. The last failure of a timer opens the alert before
+    /// that. A repair wake opens the alert only when its check fails. It checks the mailbox also
+    /// with no request, because the store of the request can fail. The request stays until a pass
     /// ends with no failure. An error of the request does not stop the wake, and the caller gets it
     /// after that.
     pub(super) fn run(&self, timers: Result<Timers, TimerError>) -> Result<(), RepairError> {
         let request = RequestFile::new(self.state_root, self.owner, self.mailbox);
         let budget = &mut pass::attempt_budget(self.settings);
         let requested = match self.version {
-            WakeVersion::Known(_) => request.open_alert(self.version, self.now, budget),
+            WakeVersion::Known(_) => self.open_alert(),
             WakeVersion::Unknown => match request.read(budget) {
-                Ok(StoredState::Present(stored)) if stored.alert != AlertState::None => Ok(()),
-                Ok(StoredState::Present(_) | StoredState::Absent) => return Ok(()),
-                // The request can have an alert.
+                Ok(StoredState::Present(_) | StoredState::Absent) => Ok(()),
                 Ok(StoredState::Damaged(error)) => Err(error.into()),
                 Err(error) => Err(error),
             },
         };
-        match (requested, self.arm(timers)) {
-            (Err(error), Err(cause)) => {
-                cli::print_command_error(REPAIR_COMMAND, error);
-                Err(cause)
-            },
-            (requested, armed) => {
-                armed?;
-                Ok(requested?)
-            },
+        let Err(cause) = self.arm(timers) else {
+            return Ok(requested?);
+        };
+        let alerted = match self.version {
+            WakeVersion::Known(_) => requested,
+            // This writes a damaged request again, so only its own error remains.
+            WakeVersion::Unknown => self.open_alert(),
+        };
+        if let Err(error) = alerted {
+            cli::print_command_error(REPAIR_COMMAND, error);
         }
+        Err(cause)
+    }
+
+    /// Arms the wake after a pass that no timer started, so nothing starts that pass again. It
+    /// opens the alert only when no repair wake comes.
+    pub(super) fn run_after_pass(
+        &self,
+        timers: Result<Timers, TimerError>,
+    ) -> Result<(), RepairError> {
+        let armed = self.arm(timers);
+        let needs_alert = !matches!(armed, Ok(()) | Err(RepairError::Wake(_)));
+        if needs_alert && let Err(error) = self.open_alert() {
+            cli::print_command_error(REPAIR_COMMAND, error);
+        }
+        armed
+    }
+
+    /// Opens the alert with its own budget.
+    fn open_alert(&self) -> Result<(), StateError> {
+        RequestFile::new(self.state_root, self.owner, self.mailbox).open_alert(
+            self.version,
+            self.now,
+            &mut pass::attempt_budget(self.settings),
+        )
     }
 
     fn arm(&self, timers: Result<Timers, TimerError>) -> Result<(), RepairError> {
@@ -260,10 +296,11 @@ impl Repair<'_> {
         }
         let timers = timers?;
         let check = WakeCheck {
-            mailboxes: self.mailboxes,
-            timers:    &timers,
-            settings:  self.settings,
-            now:       self.now,
+            mailboxes:  self.mailboxes,
+            timers:     &timers,
+            read_facts: self.read_facts,
+            settings:   self.settings,
+            now:        self.now,
         };
         let budget = &mut pass::attempt_budget(self.settings);
         let Err(cause) = check.repair(self.mailbox, self.version, budget) else {
@@ -278,10 +315,11 @@ impl Repair<'_> {
         }
     }
 
-    /// Starts one more repair of the mailbox after the repair interval.
+    /// Starts one more repair of the mailbox. The failures of one interval share one repair wake,
+    /// because its time on the grid gives its name.
     fn start_repair_wake(&self, timers: &Timers) -> Result<(), TimerError> {
-        let at = self.now.plus(self.settings.repair_interval);
-        timers.start(
+        let at = next_grid_time(self.now, self.settings.repair_interval);
+        timers.start_once(
             &format!("{REPAIR_WAKE_PREFIX}{}-{}-{at}", self.owner, self.mailbox),
             at,
             &[],
@@ -293,9 +331,19 @@ impl Repair<'_> {
                 MAILBOX_OPTION,
                 &self.mailbox.to_string(),
             ],
-            &pass::attempt_budget(self.settings).deadline,
+            &mut pass::attempt_budget(self.settings),
         )
     }
+}
+
+/// The first time on the grid of `interval` that is more than `CALENDAR_MARGIN` after `now`. A
+/// repair wake that starts at its own time, or a little before it, thus never gets its own name for
+/// the next one.
+fn next_grid_time(now: Timestamp, interval: Duration) -> Timestamp {
+    let epoch = Timestamp::from(jiff::Timestamp::UNIX_EPOCH);
+    let interval = interval.as_secs();
+    let passed = now.plus(CALENDAR_MARGIN).since(epoch).as_secs() / interval;
+    epoch.plus(Duration::from_secs((passed + 1) * interval))
 }
 
 pub(crate) fn run(arguments: Arguments, settings: &Settings) -> ExitCode {
@@ -335,12 +383,36 @@ fn repair(target: &Target, now: Timestamp, settings: &Settings) -> Result<(), Re
         owner: &target.owner,
         mailbox: &target.mailbox,
         version: target.version,
+        read_facts: &restore::read_facts,
         settings,
         now,
     }
     .run(Timers::from_path(settings.machines.timer_place()));
     log::append_repair(&state_root, &target.mailbox, &repaired, now, settings);
     repaired
+}
+
+/// Arms the wake of a mailbox of this machine after a failed pass that no timer started. A machine
+/// with no known name has no timer.
+pub(super) fn repair_after_pass(
+    mailbox: &MailboxId,
+    now: Timestamp,
+    settings: &Settings,
+) -> Result<(), RepairError> {
+    let Some(owner) = &settings.machines.this else {
+        return Ok(());
+    };
+    Repair {
+        state_root: &constants::state_root()?,
+        mailboxes: &mailbox::root()?,
+        owner,
+        mailbox,
+        version: WakeVersion::Unknown,
+        read_facts: &restore::read_facts,
+        settings,
+        now,
+    }
+    .run_after_pass(Timers::from_path(settings.machines.timer_place()))
 }
 
 /// Removes the request of a mailbox of this machine after a pass with no failure. A machine with no

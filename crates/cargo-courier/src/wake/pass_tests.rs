@@ -693,6 +693,9 @@ fn a_mailbox_that_gets_a_slot_later_wakes_the_next_one() {
     let kept = delivery_tests::due().plus(scene.settings.repair_interval);
     assert_eq!((transport.count(), wake(&scene)), (1, Some(kept)));
     assert_eq!(wake(&second), Some(delivery_tests::after(10)));
+    machine.pass(&scene, &transport, kept);
+    let cleanup = cleanup_after(&scene, delivery_tests::after(10));
+    assert_eq!(wake(&scene), Some(cleanup));
 }
 
 #[test]
