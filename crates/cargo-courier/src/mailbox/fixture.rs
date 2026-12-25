@@ -31,6 +31,7 @@ use super::index::IndexEntry;
 use super::lock::MailboxLock;
 use super::pending;
 use super::receipts;
+use super::schedule::Notice;
 use super::schedule::Reservation;
 use super::schedule::Schedule;
 use super::schedule::Writer;
@@ -239,6 +240,13 @@ pub(super) fn receipt_pages(settings: &Settings) -> NonZeroU64 {
 
 /// The schedule of a new mailbox with one receipt page.
 pub(super) fn first_schedule() -> Schedule { Schedule::first(1, NonZeroU64::MIN) }
+
+/// Marks `notice` as sent. One that shows what a sender knows is always sent.
+pub(super) fn mark_sent(notice: &mut Notice) {
+    if let Notice::Requested(notice) = notice {
+        notice.mark_sent();
+    }
+}
 
 /// The reservation of this process for a routine message.
 pub(super) fn reservation(id: MessageId, bytes: u64, settings: &Settings) -> Reservation {

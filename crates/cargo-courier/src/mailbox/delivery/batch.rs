@@ -1,6 +1,5 @@
 //! The selection of the messages of one delivery.
 
-use super::Mail;
 use crate::config::Capacity;
 use crate::config::Settings;
 use crate::identity::MessageId;
@@ -8,6 +7,33 @@ use crate::identity::Priority;
 use crate::mailbox::index::Index;
 use crate::mailbox::schedule::Usage;
 use crate::message::QuietPeriod;
+
+/// The mail that a delivery takes.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Mail {
+    Message {
+        id:       MessageId,
+        priority: Priority,
+    },
+    /// The oldest messages of a priority that go together.
+    Oldest(Priority),
+}
+
+impl Mail {
+    pub(super) const fn priority(self) -> Priority {
+        match self {
+            Self::Message { priority, .. } | Self::Oldest(priority) => priority,
+        }
+    }
+
+    /// The messages that are known before the selection.
+    pub(super) fn messages(self) -> Vec<MessageId> {
+        match self {
+            Self::Message { id, .. } => vec![id],
+            Self::Oldest(_) => Vec::new(),
+        }
+    }
+}
 
 /// The messages of one new claim in arrival order.
 #[derive(Clone, Debug)]

@@ -16,6 +16,7 @@ use super::constants::REPAIRS_FOLDER;
 use super::constants::RESTART;
 use super::constants::RESTART_FIRST;
 use super::constants::RESTORE_AGAIN_PREFIX;
+use super::constants::RESTORE_FAILURE_FILE;
 use super::constants::RESTORE_FILE;
 use super::constants::SERVICE_SUFFIX;
 use super::constants::SHOW_COMMAND;
@@ -23,6 +24,7 @@ use super::constants::SYSTEMCTL;
 use super::constants::SYSTEMD_RUN;
 use super::constants::TIMER_SUFFIX;
 use super::constants::USER_MANAGER;
+use super::notifier::Notifier;
 use super::pass::PassRoute;
 use super::pass_tests;
 use super::pass_tests::Machine;
@@ -30,14 +32,16 @@ use super::repair_tests;
 use super::repair_tests::Failed;
 use super::repair_tests::OTHER_MACHINE;
 use super::restore;
-use super::restore::Checked;
 use super::restore::Restore;
 use super::restore::RestoreError;
 use super::restore::Scope;
-use super::restore::WakeCheck;
+use super::restore_failure;
 use super::timer;
 use super::timer::ArmedWake;
 use super::timer::WakeState;
+use super::wake_check::Checked;
+use super::wake_check::WakeCheck;
+use crate::budget::Deadline;
 use crate::budget::tests;
 use crate::config::Settings;
 use crate::identity::MailboxId;
@@ -169,14 +173,27 @@ fn check<'a>(machine: &'a Machine, settings: &'a Settings) -> WakeCheck<'a> {
         read_facts: &|_, _, _| Ok(delivery_tests::active_recipient()),
         settings,
         now: delivery_tests::arrival(),
+        deadline: tests::ample().deadline,
     }
 }
 
 /// Checks each mailbox of the machine.
 fn restore(machine: &Machine, settings: &Settings) -> Result<(), RestoreError> {
+    restore_until(machine, settings, tests::ample().deadline)
+}
+
+/// Checks the mailboxes of the machine, but begins no check after `deadline`.
+fn restore_until(
+    machine: &Machine,
+    settings: &Settings,
+    deadline: Deadline,
+) -> Result<(), RestoreError> {
     Restore {
         state_root: &repair_tests::state_root(machine),
-        check:      check(machine, settings),
+        check:      WakeCheck {
+            deadline,
+            ..check(machine, settings)
+        },
     }
     .run()
 }
@@ -399,6 +416,25 @@ fn a_restore_with_no_usable_position_checks_each_mailbox() {
 }
 
 #[test]
+fn a_restore_with_an_absent_or_damaged_position_begins_at_the_first_mailbox() {
+    for content in [None, Some("{"), Some(r#"{"after":"no mailbox"}"#)] {
+        let machine = Machine::new();
+        let mut scenes = [1, 2].map(|number| add_without_wake(&machine, number));
+        scenes[0].settings.wake.cleanup_entries = 1;
+        if let Some(content) = content {
+            fs::create_dir(repair_tests::state_root(&machine)).unwrap();
+            fs::write(position_file(&machine), content).unwrap();
+        }
+        restore(&machine, &scenes[0].settings).unwrap();
+        assert_eq!(scenes.each_ref().map(is_armed), [true; 2], "{content:?}");
+        assert!(!position_file(&machine).exists(), "{content:?}");
+        let mut calls = machine.calls();
+        calls.retain(|call| call.starts_with(SYSTEMD_RUN));
+        assert!(calls[0].contains(&name(1)), "{content:?}: {calls:?}");
+    }
+}
+
+#[test]
 fn a_restore_continues_after_a_mailbox_that_cannot_be_read() {
     let machine = Machine::new();
     let scenes = [1, 2].map(|number| add_without_wake(&machine, number));
@@ -438,6 +474,78 @@ fn a_restore_continues_after_a_mailbox_with_a_held_lock() {
         "{result:?}"
     );
     assert_eq!([&first, &second].map(is_armed), [false, true]);
+}
+
+/// Ends the time for the checks in the first of four mailboxes, with `group` mailboxes in a group.
+fn restore_after_stop(group: u64) {
+    let machine = Machine::new();
+    let mut scenes = [1, 2, 3, 4].map(|number| add_without_wake(&machine, number));
+    scenes[0].settings.wake.cleanup_entries = group;
+    let [first, ..] = &scenes;
+    let held = first.mailbox.lock(&tests::ample()).unwrap();
+    // The time of one mailbox is longer than the time for all checks.
+    let [time, ..] = LOCK_TIMEOUTS;
+    assert!(first.settings.delivery.timeout > time);
+    let result = restore_until(&machine, &first.settings, Deadline::after(time));
+    drop(held);
+    assert!(
+        matches!(
+            result,
+            Err(RestoreError::Stopped {
+                unchecked:  3,
+                unverified: 1,
+            })
+        ),
+        "{result:?}"
+    );
+    let stored = fs::read_to_string(position_file(&machine)).unwrap();
+    assert_eq!(stored.trim_end(), position(1));
+
+    restore(&machine, &first.settings).unwrap();
+    assert_eq!(scenes.each_ref().map(is_armed), [true; 4]);
+    assert!(!position_file(&machine).exists());
+    let mut calls = machine.calls();
+    calls.retain(|call| call.starts_with(SYSTEMD_RUN));
+    assert!(calls[0].contains(&name(2)), "{calls:?}");
+}
+
+#[test]
+fn a_restore_with_no_time_left_continues_there_at_its_next_call() {
+    // The time ends at the end of a group, and inside a group.
+    restore_after_stop(1);
+    restore_after_stop(3);
+}
+
+#[test]
+fn a_question_with_too_little_time_is_no_check() {
+    let machine = Machine::new();
+    let mut scenes = [1, 2].map(|number| add_without_wake(&machine, number));
+    restore(&machine, &scenes[0].settings).unwrap();
+    let script = "#!/bin/sh\nexec sleep 60\n";
+    fs::write(machine.programs.path().join(SYSTEMCTL), script).unwrap();
+    let [time, ..] = LOCK_TIMEOUTS;
+    let settings = &mut scenes[0].settings;
+    assert!(settings.delivery.timeout > time);
+    let result = restore_until(&machine, settings, Deadline::after(time));
+    assert!(
+        matches!(
+            result,
+            Err(RestoreError::Stopped {
+                unchecked:  2,
+                unverified: 0,
+            })
+        ),
+        "{result:?}"
+    );
+    assert!(!position_file(&machine).exists());
+
+    // With the whole time of an attempt, the same question is an error of each mailbox.
+    settings.delivery.timeout = time;
+    let result = restore(&machine, settings);
+    assert!(
+        matches!(result, Err(RestoreError::Unverified(2))),
+        "{result:?}"
+    );
 }
 
 #[test]
@@ -565,7 +673,7 @@ fn a_restore_during_a_pause_arms_only_the_cleanup() {
 }
 
 #[test]
-fn a_restore_gives_a_damaged_claim_a_pass_that_opens_its_notice() {
+fn a_restore_gives_a_damaged_claim_a_pass_that_sends_its_notice() {
     let failed = Failed::new();
     let Failed { machine, scene, .. } = &failed;
     let transport = ScriptedTransport::with(&[WRITTEN], &[]);
@@ -588,12 +696,111 @@ fn a_restore_gives_a_damaged_claim_a_pass_that_opens_its_notice() {
     assert_eq!(transport.count(), 0);
     assert_eq!(
         scene.schedule()["notices"],
-        json!([{ "condition": { "kind": "uncertain", "delivery": delivery }, "state": "open" }])
+        json!([{
+            "condition": { "kind": "uncertain", "delivery": delivery },
+            "since": now,
+            "state": "sent",
+        }])
     );
     // The claim has no more work.
     let (checked, _) = failed.restore_at(now);
     assert_eq!(checked, Checked::Verified);
     assert_ne!(failed.armed_for(), Some(now));
+}
+
+#[test]
+fn a_restore_covers_an_open_notice_beside_the_timer_of_the_cleanup() {
+    // No hold keeps a notice back.
+    for hold in [Hold::Active, Hold::Paused] {
+        let failed = Failed::with_cleanup_timer(hold);
+        let Failed { machine, scene, .. } = &failed;
+        let now = delivery_tests::after(LATE);
+        assert!(failed.cleanup_time() > now);
+        scene.request_notice(now);
+        let (checked, _) = failed.restore_at(now);
+        assert_eq!((checked, failed.armed_for()), (Checked::Armed, Some(now)));
+
+        machine.pass(scene, &ScriptedTransport::new(), now);
+        assert_eq!(scene.schedule()["notices"][0]["state"], "sent");
+        assert_eq!(pass_tests::alerts(machine).len(), 1);
+    }
+}
+
+#[test]
+fn an_open_alert_about_failed_restores_goes_one_time() {
+    let machine = Machine::new();
+    let settings = machine.mailbox().settings;
+    let state_root = repair_tests::state_root(&machine);
+    let notifier = Notifier {
+        mailboxes:  machine.fixture.root(),
+        timers:     &machine.timers,
+        find_owner: &|_, _| Ok(pass_tests::owner()),
+        settings:   &settings,
+        now:        delivery_tests::arrival(),
+    };
+    // The second failure in sequence opens the alert.
+    for alerts in [0, 1, 1] {
+        restore_failure::record_failure(&state_root, "the reason", notifier.now, &settings)
+            .unwrap();
+        restore_failure::send_failure_alert(&state_root, &notifier).unwrap();
+        let text = "The restore of the wakes failed again. Last error: the reason.";
+        assert_eq!(pass_tests::alerts(&machine), vec![text; alerts]);
+    }
+}
+
+#[test]
+fn each_sequence_of_failed_restores_gives_one_alert_of_its_own() {
+    let machine = Machine::new();
+    let settings = machine.mailbox().settings;
+    let state_root = repair_tests::state_root(&machine);
+    let file = state_root.join(RESTORE_FAILURE_FILE);
+    // A `restore` with no error ends the old sequence. The second failure opens the alert.
+    let begin = |now: Timestamp| {
+        restore_failure::end_failure(&state_root, &settings).unwrap();
+        for _ in 0..2 {
+            restore_failure::record_failure(&state_root, "the reason", now, &settings).unwrap();
+        }
+    };
+    let send = |now: Timestamp, on_search: &dyn Fn()| {
+        let notifier = Notifier {
+            mailboxes: machine.fixture.root(),
+            timers: &machine.timers,
+            find_owner: &|_, _| {
+                on_search();
+                Ok(pass_tests::owner())
+            },
+            settings: &settings,
+            now,
+        };
+        restore_failure::send_failure_alert(&state_root, &notifier).unwrap();
+    };
+    let failure = || -> Value { serde_json::from_slice(&fs::read(&file).unwrap()).unwrap() };
+    let assert_state = |opened: Timestamp, alert: &str, alerts: usize| {
+        let failure = failure();
+        assert_eq!(
+            (&failure["opened"], &failure["alert"]),
+            (&json!(opened), &json!(alert))
+        );
+        assert_eq!(pass_tests::alerts(&machine).len(), alerts);
+    };
+    let [first, second, third] = [0, 10, 20].map(delivery_tests::after);
+    begin(first);
+    send(first, &|| ());
+    assert_state(first, "sent", 1);
+
+    // The process stopped before it stored that the alert was sent.
+    let mut open = failure();
+    open["alert"] = json!("open");
+    fs::write(&file, open.to_string()).unwrap();
+    send(second, &|| ());
+    assert_state(first, "sent", 1);
+
+    // A new sequence comes while the alert about the old one goes out.
+    begin(second);
+    send(second, &|| begin(third));
+    assert_state(third, "open", 2);
+    send(third, &|| ());
+    assert_state(third, "sent", 3);
 }
 
 #[test]

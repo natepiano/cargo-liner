@@ -46,7 +46,7 @@ use super::pending;
 use super::recovery;
 use super::recovery::RecoveryStep;
 use super::result::StoredResult;
-use super::schedule::NoticeCondition;
+use super::schedule::MailboxCondition;
 use super::schedule::Reservation;
 use super::schedule::Schedule;
 use super::schedule::Writer;
@@ -283,7 +283,7 @@ fn a_full_routine_mailbox_still_takes_urgent_mail() {
         let (schedule, _) = scene.state();
         assert_eq!(
             json!(schedule.notices),
-            json!([{ "condition": { "kind": "full" }, "state": "open" }])
+            json!([{ "condition": { "kind": "full" }, "since": start(), "state": "open" }])
         );
         // The notice goes before the batch.
         assert_eq!(schedule.wake.unwrap().armed_for, start());
@@ -530,7 +530,7 @@ fn a_reservation_belongs_to_its_writer_while_it_runs() {
 #[test]
 fn a_batch_after_a_stopped_writer_has_a_new_start() {
     let request = batched(fixture::message("body"));
-    let damaged = NoticeCondition::Damaged {
+    let damaged = MailboxCondition::Damaged {
         message: request.message.id,
         place:   ItemPlace::Pending,
     };

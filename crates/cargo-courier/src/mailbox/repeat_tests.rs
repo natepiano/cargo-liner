@@ -25,6 +25,7 @@ use super::receipts::ReceiptResult;
 use super::recovery_tests;
 use super::repeat;
 use super::repeat::RepeatDecision;
+use super::schedule::DeliveryNoticeState;
 use crate::budget::Budget;
 use crate::budget::Deadline;
 use crate::budget::ReadAllowance;
@@ -329,7 +330,7 @@ fn a_lost_message_takes_only_itself_out_of_the_copies() {
             matches!(delivered, Ok(Delivered::Confirmed)),
             "{delivered:?}"
         );
-        scene.assert_failed_alone(lost.id);
+        scene.assert_failed_alone(lost.id, delivery_tests::due(), &DeliveryNoticeState::Open);
         assert_eq!(copies(&scene), [[other.id.to_string()]]);
     }
 }
@@ -359,7 +360,7 @@ fn an_unreadable_record_does_not_stop_the_messages_beside_a_lost_one() {
         );
         assert_eq!(transport.count(), 1);
         assert_eq!(scene.receipt(other.id), Some(ReceiptResult::Confirmed));
-        scene.assert_failed_alone(lost.id);
+        scene.assert_failed_alone(lost.id, delivery_tests::due(), &DeliveryNoticeState::Open);
     }
 }
 

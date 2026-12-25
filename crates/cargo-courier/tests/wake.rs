@@ -13,12 +13,14 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::os::unix::fs::symlink;
+use std::path::Path;
 use std::path::PathBuf;
 use std::process::Output;
 use std::thread;
 use std::time::SystemTime;
 
 use machine::BUILDER;
+use machine::HERE;
 use machine::Machine;
 use machine::SYSTEMCTL;
 use machine::SYSTEMD_RUN;
@@ -31,7 +33,13 @@ use support::courier;
 
 const INDEX: &str = "index.json";
 const LOCK: &str = ".lock";
+/// The mailbox of planner.
+const PLANNER: &str = "staff-s00000000004";
+/// A time that is over, for a deadline.
+const PAST: &str = "2026-01-01T00:00:00Z";
 const PROGRAM: &str = env!("CARGO_BIN_EXE_cargo-courier");
+/// The mailbox of reader, who can get the alert duty.
+const READER: &str = "staff-s00000000007";
 const SCHEDULE: &str = "schedule.json";
 const WAKE: [&str; 3] = ["wake", "--mailbox", BUILDER];
 
@@ -74,6 +82,43 @@ fn forget_staff(machine: &Machine) -> io::Result<()> {
     let staff = machine.staff_file();
     fs::remove_file(&staff)?;
     fs::write(&staff, r#"{ "schema": 2, "rows": [] }"#)
+}
+
+/// Writes the staff record again after `change`.
+fn change_staff(machine: &Machine, change: fn(&mut Value)) -> io::Result<()> {
+    let file = machine.staff_file();
+    let mut staff = serde_json::from_slice(&fs::read(&file)?)?;
+    change(&mut staff);
+    fs::remove_file(&file)?;
+    fs::write(&file, staff.to_string())
+}
+
+/// Gives reader the duty that gets the alerts.
+fn add_alert_duty(staff: &mut Value) {
+    for row in staff["rows"].as_array_mut().into_iter().flatten() {
+        if row["name"] == "reader" {
+            row["duties"] = json!(["message-owner-notices"]);
+        }
+    }
+}
+
+/// The text of each message in the mailbox `mailbox`.
+fn texts(machine: &Machine, mailbox: &str) -> io::Result<Vec<String>> {
+    machine
+        .pending(mailbox)?
+        .into_iter()
+        .map(|path| {
+            let message: Value = serde_json::from_slice(&fs::read(path)?)?;
+            Ok(message["body"].as_str().unwrap_or_default().to_owned())
+        })
+        .collect()
+}
+
+/// Leaves a staff record that no command can read.
+fn damage_staff(machine: &Machine) -> io::Result<()> {
+    let staff = machine.staff_file();
+    fs::remove_file(&staff)?;
+    fs::write(&staff, "{")
 }
 
 /// Leaves an index that the recovery of a pass refuses.
@@ -309,7 +354,7 @@ fn a_wake_before_the_time_of_its_timer_starts_a_new_one() -> io::Result<()> {
 }
 
 #[test]
-fn a_wake_for_an_unknown_recipient_fails_and_keeps_each_deadline() -> io::Result<()> {
+fn a_wake_that_cannot_read_the_staff_record_fails_and_keeps_each_deadline() -> io::Result<()> {
     let machine = machine()?;
     // The urgent message is due, so a pass that continues changes the schedule.
     for request in [Request::new("first"), urgent("second")] {
@@ -326,13 +371,15 @@ fn a_wake_for_an_unknown_recipient_fails_and_keeps_each_deadline() -> io::Result
     let earlier_calls = machine.calls(SYSTEMCTL)?;
     let staff = machine.staff_file();
     let members = fs::read(&staff)?;
-    forget_staff(&machine)?;
+    damage_staff(&machine)?;
 
     let output = machine.run(&WAKE, b"")?;
     assert_eq!(output.status.code(), Some(3), "{output:?}");
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     assert!(
-        stderr.contains("the recipient cannot be read: no staff member has the address"),
+        stderr.contains(
+            "the recipient cannot be read: the staff index cannot be built: the staff record: "
+        ),
         "{stderr}"
     );
     assert_eq!(state()?, before);
@@ -362,10 +409,152 @@ fn a_wake_for_an_unknown_recipient_fails_and_keeps_each_deadline() -> io::Result
 }
 
 #[test]
+fn a_wake_for_an_unknown_recipient_keeps_the_mail_and_is_no_failure() -> io::Result<()> {
+    let machine = machine()?;
+    let requests = [Request::new("first"), urgent("second")];
+    for request in &requests {
+        request.assert_reply(&machine, "kept")?;
+    }
+    let sent = messages(&machine)?;
+    let staff = machine.staff_file();
+    let members = fs::read(&staff)?;
+    forget_staff(&machine)?;
+
+    assert_done(&machine.run(&WAKE, b"")?);
+    assert_eq!(messages(&machine)?, sent);
+    assert_waiting(&machine, &requests)?;
+    armed_wake(&machine)?;
+    assert!(!repair_request(&machine).exists());
+    let delay = || -> io::Result<Value> { Ok(stored(&machine, SCHEDULE)?["delay"].take()) };
+    assert_eq!(delay()?["kind"], "delayed");
+    assert_eq!(delay()?["cause"], "the recipient is not live");
+
+    // The route is off, so nobody expects a delivery to the member that is there again.
+    fs::remove_file(&staff)?;
+    fs::write(&staff, members)?;
+    assert_done(&machine.run(&WAKE, b"")?);
+    assert_eq!(delay()?["kind"], "not_delayed");
+    Ok(())
+}
+
+#[test]
+fn a_notice_goes_to_a_sender_of_this_machine_and_to_the_holder_of_the_alert_duty() -> io::Result<()>
+{
+    let unreachable = "did not get a notice: the sender is on the machine `laptop`.";
+    for sender_machine in [THERE, HERE] {
+        let is_here = sender_machine == THERE;
+        let machine = machine()?;
+        machine.add_recorder("ssh", "")?;
+        change_staff(&machine, add_alert_duty)?;
+        let body = "a text for the recipient only";
+        let route = json!({ "address": "staff:s00000000004", "machine": sender_machine });
+        let request = Request::new(body).with("/message/reply_route", route);
+        request.assert_reply(&machine, "kept")?;
+
+        // Nothing proves the end of a delivery whose claim is damaged.
+        let delivery = Request::new("").id();
+        let mut index = stored(&machine, INDEX)?;
+        index["entries"][0]["state"] = json!("claimed");
+        index["entries"][0]["delivery"] = json!(delivery);
+        store(&machine, INDEX, &index)?;
+        let claim = format!("delivery/{delivery}.json");
+        fs::write(machine.mailbox(BUILDER).join(claim), "{")?;
+
+        for _ in 0..2 {
+            assert_done(&machine.run(&WAKE, b"")?);
+            let [notices, alerts] = [texts(&machine, PLANNER)?, texts(&machine, READER)?];
+            assert_eq!((notices.len(), alerts.len()), (usize::from(is_here), 1));
+            for text in notices.iter().chain(&alerts) {
+                let line = format!("Delivery of message {} from tester ", request.id());
+                assert!(text.starts_with(&line) && !text.contains(body), "{text}");
+            }
+            assert_eq!(alerts[0].contains(unreachable), !is_here, "{alerts:?}");
+        }
+
+        // The alert was sent before, and only the notice to the sender is open.
+        fs::remove_dir_all(machine.mailbox(READER))?;
+        if is_here {
+            fs::remove_dir_all(machine.mailbox(PLANNER))?;
+        }
+        let mut schedule = stored(&machine, SCHEDULE)?;
+        schedule["notices"][0]["state"] = json!({ "alert_sent": [] });
+        schedule["deadlines"]["notice"] = json!(PAST);
+        store(&machine, SCHEDULE, &schedule)?;
+        let output = machine.run(&WAKE, b"")?;
+        assert_done(&output);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let lines = stderr.lines().filter(|line| line.contains(unreachable));
+        assert_eq!(lines.count(), usize::from(!is_here), "{stderr}");
+        let [notices, alerts] = [texts(&machine, PLANNER)?, texts(&machine, READER)?];
+        assert_eq!((notices.len(), alerts.len()), (usize::from(is_here), 0));
+        assert_eq!(stored(&machine, SCHEDULE)?["notices"][0]["state"], "sent");
+        assert_eq!(machine.calls("ssh")?, "");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_damaged_receipt_page_gives_one_alert_and_no_failure() -> io::Result<()> {
+    // The mailbox also works after the row of builder is gone.
+    let changes: [fn(&mut Value); 2] = [
+        |_| (),
+        |staff| {
+            if let Some(rows) = staff["rows"].as_array_mut() {
+                rows.retain(|row| row["name"] != "builder");
+            }
+        },
+    ];
+    for change in changes {
+        let machine = machine()?;
+        Request::new("text").assert_reply(&machine, "kept")?;
+        change_staff(&machine, change)?;
+        let page = machine.mailbox(BUILDER).join("receipts/routine/000.json");
+        fs::write(&page, "{")?;
+        let make_due = |deadline: &str| -> io::Result<()> {
+            let mut schedule = stored(&machine, SCHEDULE)?;
+            schedule["deadlines"][deadline] = json!(PAST);
+            store(&machine, SCHEDULE, &schedule)
+        };
+        let wake = || -> io::Result<String> {
+            let output = machine.run(&WAKE, b"")?;
+            assert_done(&output);
+            assert!(!repair_request(&machine).exists());
+            Ok(String::from_utf8_lossy(&output.stderr).into_owned())
+        };
+
+        make_due("cleanup")?;
+        let stderr = wake()?;
+        let error = format!(
+            "the receipt page `{}` cannot be read: EOF while parsing an object",
+            page.display()
+        );
+        assert!(stderr.contains(&error), "{stderr}");
+
+        // Nobody has the alert duty, so the notice waits and the command does not fail.
+        let stderr = wake()?;
+        let error = "the holder of the alert duty is not known";
+        assert!(stderr.contains(error), "{stderr}");
+        assert_eq!(stored(&machine, SCHEDULE)?["notices"][0]["state"], "open");
+
+        change_staff(&machine, add_alert_duty)?;
+        make_due("notice")?;
+        for _ in 0..3 {
+            wake()?;
+            let alerts = texts(&machine, READER)?;
+            assert_eq!(alerts.len(), 1, "{alerts:?}");
+            let text = format!("The receipt page {} of mailbox {BUILDER} ", page.display());
+            assert!(alerts[0].starts_with(&text), "{alerts:?}");
+        }
+        assert_eq!(fs::read_to_string(&page)?, "{");
+    }
+    Ok(())
+}
+
+#[test]
 fn a_failed_wake_without_a_version_leaves_one_timer() -> io::Result<()> {
     // The failure is before the pass, in its recovery, or at the start of its timer.
     let failures: [fn(&Machine) -> io::Result<()>; 3] =
-        [forget_staff, damage_index, refuse_next_timer];
+        [damage_staff, damage_index, refuse_next_timer];
     for fail in failures {
         let machine = machine()?;
         Request::new("text").assert_reply(&machine, "kept")?;
@@ -509,12 +698,60 @@ fn the_second_failed_restore_in_sequence_opens_one_alert() -> io::Result<()> {
 }
 
 #[test]
+fn an_open_alert_with_no_timer_program_stays_open_and_gives_one_line() -> io::Result<()> {
+    let machine = machine()?;
+    Request::new("text").assert_reply(&machine, "kept")?;
+    let version = unit_version(&armed_wake(&machine)?).to_owned();
+    fs::remove_file(machine.root().join("bin").join(SYSTEMCTL))?;
+    let assert_lines = |words: &[&str], count: usize| -> io::Result<()> {
+        let output = machine.run(words, b"")?;
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let line = "no timer program is available, so the alert stays open";
+        let lines = stderr.lines().filter(|found| found.contains(line));
+        assert_eq!(lines.count(), count, "{words:?}: {stderr}");
+        Ok(())
+    };
+    let read = |file: &Path| -> io::Result<Value> { Ok(serde_json::from_slice(&fs::read(file)?)?) };
+    let mark_sent = |file: &Path| -> io::Result<()> {
+        let mut sent = read(file)?;
+        sent["alert"] = json!("sent");
+        fs::write(file, sent.to_string())
+    };
+
+    let request = repair_request(&machine);
+    let instance = format!("{THERE}:{BUILDER}:{version}");
+    let repair = ["repair", "--instance", &instance];
+    assert_lines(&repair, 1)?;
+    assert_eq!(read(&request)?["alert"], "open");
+    mark_sent(&request)?;
+    assert_lines(&repair, 0)?;
+
+    // The second failure opens the alert. A call for one mailbox sends no alert.
+    let failure = failure_file(&machine);
+    for (alert, count) in [("none", 0), ("open", 1)] {
+        assert_lines(&["restore"], count)?;
+        assert_eq!(read(&failure)?["alert"], alert);
+    }
+    assert_lines(&["restore", "--mailbox", BUILDER], 0)?;
+    assert_eq!(read(&failure)?["alert"], "open");
+    mark_sent(&failure)?;
+    assert_lines(&["restore"], 0)?;
+    Ok(())
+}
+
+#[test]
 fn a_good_restore_removes_a_link_in_the_place_of_its_failure_file() -> io::Result<()> {
     let machine = machine()?;
     Request::new("text").assert_reply(&machine, "kept")?;
     let failure = failure_file(&machine);
     let target = machine.root().join("target.json");
-    let content = json!({ "error": "error", "alert": "open" }).to_string();
+    let content = json!({
+        "opened": "2026-02-28T10:00:00Z",
+        "error": "error",
+        "alert": "open",
+    })
+    .to_string();
     fs::write(&target, &content)?;
     symlink(&target, &failure)?;
     assert_done(&machine.run(&["restore"], b"")?);

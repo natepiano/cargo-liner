@@ -19,26 +19,33 @@ use super::constants::REPAIR_WAKE_PREFIX;
 use super::constants::REPAIRS_FOLDER;
 use super::constants::SCHEDULE_VERSION_OPTION;
 use super::constants::STATE_FILE_SUFFIX;
+use super::notifier;
+use super::notifier::FindOwner;
+use super::notifier::NoticeError;
+use super::notifier::Notifier;
 use super::pass;
 use super::pass::OptionError;
 use super::pass::WakeVersion;
-use super::restore;
-use super::restore::ReadFacts;
-use super::restore::WakeCheck;
 use super::state_file::StateError;
 use super::state_file::StateFile;
 use super::state_file::StoredState;
 use super::timer::TimerError;
 use super::timer::Timers;
+use super::wake_check;
+use super::wake_check::ReadFacts;
+use super::wake_check::WakeCheck;
 use crate::budget::Budget;
+use crate::budget::Deadline;
 use crate::cli;
 use crate::cli::arguments::ArgumentError;
 use crate::cli::arguments::Arguments;
 use crate::config::Settings;
 use crate::constants;
 use crate::constants::HomeError;
+use crate::constants::LONGEST_DEADLINE;
 use crate::identity::MachineName;
 use crate::identity::MailboxId;
+use crate::identity::MessageId;
 use crate::mailbox;
 use crate::mailbox::MailboxError;
 use crate::mailbox::log;
@@ -157,6 +164,27 @@ impl<'a> RequestFile<'a> {
         self.file.store(&lock, &request)
     }
 
+    /// Notes that the open alert of the request from the time `opened` was sent. A pass with no
+    /// failure can have ended that request.
+    fn mark_sent(&self, opened: Timestamp, budget: &mut Budget) -> Result<(), StateError> {
+        let lock = self.file.lock(budget)?;
+        match self.read(budget)? {
+            StoredState::Present(
+                stored @ RepairRequest {
+                    alert: AlertState::Open,
+                    ..
+                },
+            ) if stored.opened == opened => self.file.store(
+                &lock,
+                &RepairRequest {
+                    alert: AlertState::Sent,
+                    ..stored
+                },
+            ),
+            StoredState::Present(_) | StoredState::Absent | StoredState::Damaged(_) => Ok(()),
+        }
+    }
+
     /// Removes the request after a pass with no failure.
     pub(super) fn end(&self, budget: &Budget) -> Result<(), StateError> { self.file.remove(budget) }
 
@@ -233,6 +261,7 @@ pub(super) struct Repair<'a> {
     /// timer started.
     pub(super) version:    WakeVersion,
     pub(super) read_facts: &'a ReadFacts<'a>,
+    pub(super) find_owner: &'a FindOwner<'a>,
     pub(super) settings:   &'a Settings,
     pub(super) now:        Timestamp,
 }
@@ -242,7 +271,7 @@ impl Repair<'_> {
     /// that. A repair wake opens the alert only when its check fails. It checks the mailbox also
     /// with no request, because the store of the request can fail. The request stays until a pass
     /// ends with no failure. An error of the request does not stop the wake, and the caller gets it
-    /// after that.
+    /// after that. The last step sends an open alert.
     pub(super) fn run(&self, timers: Result<Timers, TimerError>) -> Result<(), RepairError> {
         let request = RequestFile::new(self.state_root, self.owner, self.mailbox);
         let budget = &mut pass::attempt_budget(self.settings);
@@ -254,31 +283,37 @@ impl Repair<'_> {
                 Err(error) => Err(error),
             },
         };
-        let Err(cause) = self.arm(timers) else {
-            return Ok(requested?);
+        let (armed, timers) = self.arm(timers);
+        let result = match armed {
+            Ok(()) => requested.map_err(RepairError::from),
+            Err(cause) => {
+                let alerted = match self.version {
+                    WakeVersion::Known(_) => requested,
+                    // This writes a damaged request again, so only its own error remains.
+                    WakeVersion::Unknown => self.open_alert(),
+                };
+                if let Err(error) = alerted {
+                    cli::print_command_error(REPAIR_COMMAND, error);
+                }
+                Err(cause)
+            },
         };
-        let alerted = match self.version {
-            WakeVersion::Known(_) => requested,
-            // This writes a damaged request again, so only its own error remains.
-            WakeVersion::Unknown => self.open_alert(),
-        };
-        if let Err(error) = alerted {
-            cli::print_command_error(REPAIR_COMMAND, error);
-        }
-        Err(cause)
+        self.send_alert(timers.as_ref());
+        result
     }
 
     /// Arms the wake after a pass that no timer started, so nothing starts that pass again. It
-    /// opens the alert only when no repair wake comes.
+    /// opens the alert only when no repair wake comes. The last step sends an open alert.
     pub(super) fn run_after_pass(
         &self,
         timers: Result<Timers, TimerError>,
     ) -> Result<(), RepairError> {
-        let armed = self.arm(timers);
+        let (armed, timers) = self.arm(timers);
         let needs_alert = !matches!(armed, Ok(()) | Err(RepairError::Wake(_)));
         if needs_alert && let Err(error) = self.open_alert() {
             cli::print_command_error(REPAIR_COMMAND, error);
         }
+        self.send_alert(timers.as_ref());
         armed
     }
 
@@ -291,23 +326,67 @@ impl Repair<'_> {
         )
     }
 
-    fn arm(&self, timers: Result<Timers, TimerError>) -> Result<(), RepairError> {
-        if self.settings.machines.this.as_ref() != Some(self.owner) {
-            return Err(TimerError::RemoteNotBuilt.into());
+    /// Sends the open alert of the request to the owner and marks it as sent. No lock is held
+    /// during that. Without `timers` or after an error the alert stays open, stderr has one line
+    /// about that, and the next repair sends it.
+    fn send_alert(&self, timers: Option<&Timers>) {
+        if let Err(error) = self.send_open_alert(timers) {
+            cli::print_command_error(REPAIR_COMMAND, error);
         }
-        let timers = timers?;
-        let check = WakeCheck {
+    }
+
+    fn send_open_alert(&self, timers: Option<&Timers>) -> Result<(), NoticeError> {
+        let request = RequestFile::new(self.state_root, self.owner, self.mailbox);
+        let StoredState::Present(RepairRequest {
+            alert: AlertState::Open,
+            error,
+            opened,
+            ..
+        }) = request.read(&mut pass::attempt_budget(self.settings))?
+        else {
+            return Ok(());
+        };
+        let notifier = Notifier {
             mailboxes:  self.mailboxes,
-            timers:     &timers,
-            read_facts: self.read_facts,
+            timers:     timers.ok_or(NoticeError::NoTimers)?,
+            find_owner: self.find_owner,
             settings:   self.settings,
             now:        self.now,
+        };
+        notifier.alert_owner(
+            MessageId::of_notice(opened, &format!("repair {} {}", self.owner, self.mailbox)),
+            notifier::repair_text(self.mailbox, &error, self.settings),
+            &mut pass::attempt_budget(self.settings),
+        )?;
+        Ok(request.mark_sent(opened, &mut pass::attempt_budget(self.settings))?)
+    }
+
+    /// Arms the wake, and gives back the timers for the alert.
+    fn arm(&self, timers: Result<Timers, TimerError>) -> (Result<(), RepairError>, Option<Timers>) {
+        if self.settings.machines.this.as_ref() != Some(self.owner) {
+            return (Err(TimerError::RemoteNotBuilt.into()), timers.ok());
+        }
+        match timers {
+            Ok(timers) => (self.arm_with(&timers), Some(timers)),
+            Err(error) => (Err(error.into()), None),
+        }
+    }
+
+    fn arm_with(&self, timers: &Timers) -> Result<(), RepairError> {
+        let check = WakeCheck {
+            mailboxes: self.mailboxes,
+            timers,
+            read_facts: self.read_facts,
+            settings: self.settings,
+            now: self.now,
+            // One mailbox needs no other end than the end of each budget.
+            deadline: Deadline::after(LONGEST_DEADLINE),
         };
         let budget = &mut pass::attempt_budget(self.settings);
         let Err(cause) = check.repair(self.mailbox, self.version, budget) else {
             return Ok(());
         };
-        match self.start_repair_wake(&timers) {
+        match self.start_repair_wake(timers) {
             Ok(()) => Err(RepairError::Wake(cause)),
             Err(source) => Err(RepairError::NoRepairWake {
                 cause: Box::new(cause),
@@ -384,7 +463,8 @@ fn repair(target: &Target, now: Timestamp, settings: &Settings) -> Result<(), Re
         owner: &target.owner,
         mailbox: &target.mailbox,
         version: target.version,
-        read_facts: &restore::read_facts,
+        read_facts: &wake_check::read_facts,
+        find_owner: &notifier::alert_holder,
         settings,
         now,
     }
@@ -409,7 +489,8 @@ pub(super) fn repair_after_pass(
         owner,
         mailbox,
         version: WakeVersion::Unknown,
-        read_facts: &restore::read_facts,
+        read_facts: &wake_check::read_facts,
+        find_owner: &notifier::alert_holder,
         settings,
         now,
     }

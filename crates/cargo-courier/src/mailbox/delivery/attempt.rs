@@ -20,6 +20,7 @@ use crate::constants::PROGRAM;
 use crate::identity::Checksum;
 use crate::identity::DeliveryId;
 use crate::identity::MessageId;
+use crate::mailbox::claim::Cause;
 use crate::mailbox::claim::ClaimError;
 use crate::mailbox::claim::ClaimFacts;
 use crate::mailbox::claim::PreparedClaim;
@@ -393,8 +394,7 @@ impl DeliveryContext<'_> {
             let pages = books.schedule.receipt_pages;
             let fitting = self.fitting_losses(&claim.facts, &lost, pages, budget)?;
             waiting = lost.split_off(fitting);
-            let ids: Vec<_> = lost.iter().map(|(id, _)| *id).collect();
-            let Some(remaining) = books.set_aside(claim, &ids, budget)? else {
+            let Some(remaining) = books.set_aside(claim, &lost, budget)? else {
                 books.commit(budget)?;
                 drop(lock);
                 print_losses(lost);
@@ -635,13 +635,14 @@ impl DeliveryContext<'_> {
         head.require_generation(generation)?;
         match stored {
             Some(
-                StoredClaim::Prepared(PreparedClaim { facts: stored })
+                StoredClaim::Prepared(PreparedClaim { facts: stored, .. })
                 | StoredClaim::Submitting(SubmittingClaim { facts: stored, .. })
                 | StoredClaim::Uncertain(UncertainClaim { facts: stored, .. }),
             ) if stored == facts => {
                 let claim = StoredClaim::from(RejectedClaim {
                     next_attempt: self.terms(Duration::ZERO).next_attempt(facts.attempt),
                     facts,
+                    cause: Cause::new(reason),
                 });
                 claim.save(&lock)?;
                 self.end(&lock, head, &claim, budget)?;

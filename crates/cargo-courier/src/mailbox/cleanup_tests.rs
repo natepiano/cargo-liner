@@ -49,7 +49,8 @@ use super::receipts;
 use super::receipts::ReceiptEntry;
 use super::receipts::ReceiptResult;
 use super::repeat;
-use super::schedule::NoticeState;
+use super::schedule::MailboxCondition;
+use super::schedule::Notice;
 use super::schedule::Schedule;
 use super::settlement::Terms;
 use crate::budget::Budget;
@@ -338,18 +339,125 @@ fn a_damaged_receipt_page_stops_no_other_page() {
     let scene = Scene::open(fixture.root());
     let ids = ids_in_pages(2, &scene);
     let page = receipts::page_of(ids[0], fixture::receipt_pages(&scene.settings));
-    let name = receipts::file_name(page, Priority::Routine);
-    let damaged = scene.mailbox.folder.join(&name);
+    let damaged = scene
+        .mailbox
+        .folder
+        .join(receipts::file_name(page, Priority::Routine));
     fs::write(&damaged, "{").unwrap();
     record(&scene, &ids[1..], Priority::Routine, delivery_tests::due());
     let end = end_of(&scene, delivery_tests::due());
 
-    let error = anyhow::Error::from(try_clean(&scene, end, limit(&scene)).unwrap_err());
-    let text = format!("{error:#}");
-    assert!(text.contains(&name), "{text}");
+    assert_eq!(clean(&scene, end), CleanupStep::Done);
+    assert!(
+        scene
+            .state()
+            .0
+            .has_notice(MailboxCondition::DamagedReceiptPage {
+                page,
+                priority: Priority::Routine,
+            })
+    );
     assert_eq!(scene.receipt(ids[1]), None);
     assert_eq!(fs::read_to_string(damaged).unwrap(), "{");
     assert_eq!(cleanup_deadline(&scene), Some(end_of(&scene, end)));
+}
+
+#[test]
+fn one_damaged_page_has_a_notice_until_a_cleanup_reads_it() {
+    let fixture = Fixture::new();
+    let scene = Scene::open(fixture.root());
+    let now = delivery_tests::due();
+    let ids = ids_in_pages(2, &scene);
+    record(&scene, &ids, Priority::Routine, now);
+    let pages = [ids[0], ids[1]].map(|id| {
+        let page = receipts::page_of(id, fixture::receipt_pages(&scene.settings));
+        let file = receipts::file_name(page, Priority::Routine);
+        let path = scene.mailbox.folder.join(file);
+        let content = fs::read_to_string(&path).unwrap();
+        (page, path, content)
+    });
+    // The pages that are damaged, and the one that has the notice.
+    for (damaged, noticed) in [
+        ([true, true], Some(0)),
+        ([false, true], Some(1)),
+        ([true, false], Some(0)),
+        ([false, false], None),
+    ] {
+        for ((_, path, content), is_damaged) in pages.iter().zip(damaged) {
+            fs::write(path, if is_damaged { "{" } else { content.as_str() }).unwrap();
+        }
+        assert_eq!(clean(&scene, now), CleanupStep::Done);
+        let notice = noticed.map(|number: usize| {
+            let condition = MailboxCondition::DamagedReceiptPage {
+                page:     pages[number].0,
+                priority: Priority::Routine,
+            };
+            Notice::open(condition, now)
+        });
+        assert_eq!(
+            scene.state().0.notices,
+            Vec::from_iter(notice),
+            "{damaged:?}"
+        );
+        scene.change(|schedule| {
+            for notice in &mut schedule.notices {
+                fixture::mark_sent(notice);
+            }
+        });
+    }
+}
+
+#[test]
+fn a_cleanup_in_more_calls_keeps_the_notice_about_a_damaged_page() {
+    let fixture = Fixture::new();
+    let scene = Scene::open(fixture.root());
+    let now = delivery_tests::due();
+    let ids = ids_in_pages(3, &scene);
+    record(&scene, &ids, Priority::Routine, now);
+    let page = receipts::page_of(ids[0], fixture::receipt_pages(&scene.settings));
+    let file = receipts::file_name(page, Priority::Routine);
+    fs::write(scene.mailbox.folder.join(file), "{").unwrap();
+    let condition = MailboxCondition::DamagedReceiptPage {
+        page,
+        priority: Priority::Routine,
+    };
+    // Only the first call reads the damaged page, and the last page needs one more call.
+    let mut calls = 1;
+    while clean_entries(&scene, now, 1) == CleanupStep::More {
+        assert!(scene.state().0.has_notice(condition), "{calls}");
+        calls += 1;
+    }
+    assert!(calls > 1);
+    assert!(scene.state().0.has_notice(condition));
+}
+
+#[test]
+fn a_file_in_the_place_of_a_page_folder_has_the_notice_of_a_damaged_page() {
+    let fixture = Fixture::new();
+    let scene = Scene::open(fixture.root());
+    let path = scene.mailbox.folder.join(URGENT_RECEIPTS_FOLDER);
+    fs::remove_dir(&path).unwrap();
+    fs::write(&path, BODY).unwrap();
+    let files = scene.files("");
+    let now = delivery_tests::due();
+    let mut notice = Notice::open(
+        MailboxCondition::DamagedReceiptPage {
+            page:     serde_json::from_value(json!(0)).unwrap(),
+            priority: Priority::Urgent,
+        },
+        now,
+    );
+    assert_eq!(clean(&scene, now), CleanupStep::Done);
+    assert_eq!(scene.state().0.notices, [notice.clone()]);
+
+    // The file stays also after the owner got the alert.
+    scene.change(|schedule| fixture::mark_sent(&mut schedule.notices[0]));
+    fixture::mark_sent(&mut notice);
+    assert_eq!(clean(&scene, now), CleanupStep::Done);
+    assert_eq!(scene.state().0.notices, [notice]);
+    assert_eq!(fs::read_to_string(&path).unwrap(), BODY);
+    assert_eq!(scene.files(""), files);
+    assert_eq!(cleanup_deadline(&scene), Some(end_of(&scene, now)));
 }
 
 #[test]
@@ -604,10 +712,6 @@ fn an_unknown_entry_keeps_the_files_of_an_empty_mailbox() {
         fs::write(path.join(ITEM), BODY).unwrap();
     };
     let link = |path: &Path, outside: &Path| unix::fs::symlink(outside, path).unwrap();
-    let file_for_folder = |path: &Path, _: &Path| {
-        fs::remove_dir(path).unwrap();
-        fs::write(path, BODY).unwrap();
-    };
     let receipts_item = format!("{RECEIPTS_FOLDER}/{ITEM}");
     let page_item = format!("{URGENT_RECEIPTS_FOLDER}/{ITEM}");
     // The name of a page has three digits when its number is small.
@@ -618,7 +722,7 @@ fn an_unknown_entry_keeps_the_files_of_an_empty_mailbox() {
     let claim = format!("{DELIVERY_FOLDER}/{}{RECORD_SUFFIX}", DeliveryId::new());
     let no_writer = format!("{TEMPORARY_FOLDER}/{ITEM}{TEMPORARY_SUFFIX}");
     let temporary = format!("{TEMPORARY_FOLDER}/{ITEM}.1{TEMPORARY_SUFFIX}");
-    let cases: [(&str, MakeEntry); 20] = [
+    let cases: [(&str, MakeEntry); 19] = [
         (ITEM, file),
         (ITEM, folder),
         (&receipts_item, file),
@@ -629,7 +733,6 @@ fn an_unknown_entry_keeps_the_files_of_an_empty_mailbox() {
         (REPEAT_FILE, link),
         (DAMAGED_FOLDER, file),
         (DAMAGED_FOLDER, link),
-        (URGENT_RECEIPTS_FOLDER, file_for_folder),
         (&pending_item, file),
         (&message, folder),
         (&message, link),
@@ -677,7 +780,7 @@ fn a_sent_notice_does_not_keep_the_files() {
     let fixture = Fixture::new();
     let scene = Scene::open(fixture.root());
     scene.request_notice(delivery_tests::due());
-    scene.change(|schedule| schedule.notices[0].state = NoticeState::Sent);
+    scene.change(|schedule| fixture::mark_sent(&mut schedule.notices[0]));
     let step = clean(&scene, delivery_tests::due());
     assert_eq!(step, CleanupStep::Emptied);
 }

@@ -17,6 +17,7 @@ use rustix::process::Signal;
 use super::constants::EXIT_RETRY;
 use super::constants::INSTANCE_MARK;
 use super::constants::LOAD_STATE_PREFIX;
+use super::constants::QUESTION_UNITS;
 use super::constants::SERVICE_SUFFIX;
 use super::constants::SHOW_COMMAND;
 use super::constants::STOP_COMMAND;
@@ -299,7 +300,7 @@ fn a_question_ends_at_its_deadline() {
 #[test]
 fn an_answer_that_is_larger_than_a_pipe_is_complete() {
     let (timers, programs) = fixture::scripted(STARTS);
-    // The answer has each name, so the names alone fill the pipe.
+    // The first answer has 256 names with their properties, so it is larger than the pipe.
     let width = UNIT_NAME_BYTES - TIMER_SUFFIX.len();
     let units: Vec<_> = (0..PIPE_BYTES.div_ceil(UNIT_NAME_BYTES))
         .map(|number| format!("{number:0width$}{TIMER_SUFFIX}"))
@@ -308,6 +309,12 @@ fn an_answer_that_is_larger_than_a_pipe_is_complete() {
     let (first, last) = (units[0], units[units.len() - 1]);
     fixture::forget_unit(programs.path(), last);
     let states = timers.states(&units, &mut tests::ample()).unwrap();
+    // The last unit is in a second question.
+    assert!(units.len() > QUESTION_UNITS);
+    assert_eq!(
+        fixture::calls(programs.path()).len(),
+        units.len().div_ceil(QUESTION_UNITS)
+    );
     assert_eq!(states.of(first).unwrap(), UnitState::Loaded);
     assert_eq!(states.of(last).unwrap(), UnitState::Absent);
 }

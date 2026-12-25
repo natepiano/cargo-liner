@@ -14,6 +14,7 @@ use super::durable::DurableError;
 use super::lock::MailboxLock;
 use super::record;
 use super::record::RecordError;
+use super::support;
 use crate::budget::Budget;
 use crate::identity::Checksum;
 use crate::identity::MessageId;
@@ -58,16 +59,20 @@ impl PendingError {
         }
     }
 
-    /// The text about a message that is lost for this cause. A `JsonError` can quote the text of
-    /// the message, so its own text is not here.
-    pub(super) fn into_loss_text(self) -> String {
-        let cause = match self {
+    /// The text of this error and of each error below it. A `JsonError` can quote the text of the
+    /// message, so its own text is not here.
+    pub(super) fn cause_text(&self) -> String {
+        match self {
             Self::Record(_, RecordError::Json(_)) => {
                 format!("{self}: the file holds no valid message")
             },
-            cause => format!("{:#}", anyhow::Error::from(cause)),
-        };
-        format!("a stored message is lost: {cause}")
+            cause => support::text_with_causes(cause),
+        }
+    }
+
+    /// The text about a message that is lost for this cause.
+    pub(super) fn into_loss_text(self) -> String {
+        format!("a stored message is lost: {}", self.cause_text())
     }
 }
 

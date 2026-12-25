@@ -26,6 +26,8 @@ pub(super) enum Work {
     },
     /// The cleanup, which needs no route.
     Clean,
+    /// The notices, which need no route.
+    Notify,
 }
 
 /// Work that a pass did not do.
@@ -81,11 +83,12 @@ impl Agenda<'_> {
         due.extend(mail_is_due(Priority::Routine).then_some(Work::Deliver(Priority::Routine)));
         let cleanup_is_due = self.cleanup_time().is_some_and(|at| at <= now);
         due.extend(cleanup_is_due.then_some(Work::Clean));
+        due.extend(self.notices_are_due().then_some(Work::Notify));
         due
     }
 
-    /// The time of the next pass. Only the work in `undone` waits longer than its own time. A pass
-    /// does no notice, so its deadline does not count.
+    /// The time of the next pass. Only the work in `undone` waits longer than its own time. The
+    /// notice about a delay needs no time here, because the mail that waits gives a later pass.
     pub(super) fn next_wake(&self, undone: &[Undone]) -> Option<Timestamp> {
         let now = self.books.terms.now;
         let next_time = |work: Work, at: Timestamp| {
@@ -114,7 +117,7 @@ impl Agenda<'_> {
             .claim_times
             .iter()
             .filter_map(|claim| match claim.work {
-                ClaimWork::Attempt => Some(claim.at),
+                ClaimWork::Attempt | ClaimWork::End => Some(claim.at),
                 ClaimWork::Check | ClaimWork::Retry(_) => {
                     Some(next_time(self.claim_work(claim)?, claim.at))
                 },
@@ -127,7 +130,23 @@ impl Agenda<'_> {
             .filter(|held| self.can_go(held.priority))
             .map(|held| self.due_time(held.priority).max(now.plus(RESERVATION_WAIT)));
         let cleanup = self.cleanup_time().map(|at| next_time(Work::Clean, at));
-        mail.chain(claims).chain(reservations).chain(cleanup).min()
+        let notices = self
+            .books
+            .schedule
+            .notice_due()
+            .map(|at| next_time(Work::Notify, at));
+        mail.chain(claims)
+            .chain(reservations)
+            .chain(cleanup)
+            .chain(notices)
+            .min()
+    }
+
+    /// Whether a condition has a due notice, or due mail waits too long. No hold keeps the notice
+    /// of a condition.
+    fn notices_are_due(&self) -> bool {
+        self.books.condition_notices_are_due()
+            || (self.hold == Hold::Active && !self.books.delayed_mail(self.claim_times).is_empty())
     }
 
     /// The time of the cleanup. No hold keeps it.
@@ -159,7 +178,7 @@ impl Agenda<'_> {
             ClaimWork::Retry(priority) => self
                 .can_go(priority)
                 .then_some(Work::Retry { delivery, priority }),
-            ClaimWork::Attempt => None,
+            ClaimWork::Attempt | ClaimWork::End => None,
         }
     }
 }

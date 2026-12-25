@@ -6,6 +6,7 @@ use std::fmt::Formatter;
 
 use sha2::Digest;
 use sha2::Sha256;
+use uuid::Builder;
 use uuid::Uuid;
 use uuid::Version;
 
@@ -18,6 +19,8 @@ use crate::constants::CONVERSATION_MARK;
 use crate::constants::STAFF_ID_LENGTH;
 use crate::constants::STAFF_ID_LETTER;
 use crate::constants::STAFF_MAILBOX_PREFIX;
+use crate::constants::UUID_RANDOM_BYTES;
+use crate::message::Timestamp;
 
 /// Serializes a type as its `Display` text and reads it back with `TryFrom<&str>`.
 macro_rules! serde_through_text {
@@ -75,6 +78,18 @@ pub(crate) struct MessageId(Uuid);
 
 impl MessageId {
     pub(crate) fn new() -> Self { Self(Uuid::now_v7()) }
+
+    /// The ID of the notice `notice` about a condition that started at `start`. The same start and
+    /// words give the same ID, so a second try finds the notice of the first one. A later condition
+    /// has another start.
+    pub(crate) fn of_notice(start: Timestamp, notice: &str) -> Self {
+        let digest = Sha256::digest(format!("{start} {notice}"));
+        let mut random = [0; UUID_RANDOM_BYTES];
+        for (byte, other) in random.iter_mut().zip(digest) {
+            *byte = other;
+        }
+        Self(Builder::from_unix_timestamp_millis(start.unix_millis(), &random).into_uuid())
+    }
 }
 
 impl TryFrom<&str> for MessageId {
@@ -393,6 +408,7 @@ mod tests {
     use super::Priority;
     use super::StaffId;
     use crate::constants::CONVERSATION_LENGTH;
+    use crate::message::Timestamp;
 
     const VERSION_4: &str = "0b0e5c1a-8d5f-4c55-9a3e-2f1d6c7b8a90";
     const VERSION_7: &str = "01900000-0000-7000-8000-00000000000a";
@@ -425,6 +441,20 @@ mod tests {
             &simple.to_uppercase(),
         ] {
             assert_eq!(DeliveryId::from_compact(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_notice_id_comes_from_the_start_and_the_words_of_the_notice() {
+        let start = Timestamp::try_from("2026-02-28T10:00:00Z").unwrap();
+        let id = MessageId::of_notice(start, "full");
+        assert_eq!(MessageId::of_notice(start, "full"), id);
+        assert_eq!(MessageId::try_from(id.to_string().as_str()), Ok(id));
+        assert_ne!(MessageId::of_notice(start, "stalled"), id);
+        // The first of these times is in the same millisecond.
+        for later in ["2026-02-28T10:00:00.000001Z", "2026-02-28T10:00:01Z"] {
+            let later = Timestamp::try_from(later).unwrap();
+            assert_ne!(MessageId::of_notice(later, "full"), id, "{later}");
         }
     }
 
