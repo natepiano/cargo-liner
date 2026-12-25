@@ -20,17 +20,13 @@ pub(super) enum Namespace {
 pub(super) enum NameBinding {
     /// A function, another value item, a parameter or a pattern binding.
     Local,
-    FunctionImport {
-        start:       LineColumn,
-        module_path: Vec<String>,
-    },
+    /// The start of the `use` item of a function.
+    FunctionImport(LineColumn),
     /// The crate path of a module that an item or an import binds.
     Module(Vec<String>),
-    /// The module name that the rewrite of the function import at `start` binds in its scope.
-    WrittenModule {
-        start:       LineColumn,
-        module_path: Vec<String>,
-    },
+    /// The crate path of the module whose name the rewrite of a function import binds in the
+    /// scope of the import.
+    WrittenModule(Vec<String>),
     /// The names of the variants, which a glob of the enum brings in.
     Enum(Vec<String>),
     Type,
@@ -49,7 +45,7 @@ impl Declaration {
         matches!(
             (&self.binding, namespace),
             (
-                NameBinding::Local | NameBinding::FunctionImport { .. },
+                NameBinding::Local | NameBinding::FunctionImport(_),
                 Namespace::Value
             ) | (
                 NameBinding::Module(_) | NameBinding::Enum(_) | NameBinding::Type,
@@ -59,8 +55,9 @@ impl Declaration {
     }
 }
 
-/// Whether a block has a glob that can bring in a function or a module and that names no
-/// enclosing module of the file.
+/// Whether a scope has a glob that can bring in a function or a module and that names no
+/// enclosing module of the file. The glob of a module counts only when a glob of a block leads to
+/// that module. The glob of a block hides the names of the outer scopes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum UnfollowedGlob {
     Present,
@@ -158,7 +155,7 @@ impl<'a> NameLookup<'a> {
     /// Adds the declarations of one name in one scope. A `NameBinding::Unresolved` that exists
     /// in each build of a known binding cannot bind the same namespace (E0252 or E0255), so it
     /// is not a target. A `NameBinding::WrittenModule` does not end the lookup, because
-    /// `preserved_imports` can still stop its rewrite.
+    /// `preserved_imports` or `kept_imports` can still stop its rewrite.
     fn add_declarations(&mut self, declarations: &'a [Declaration]) -> LookupProgress {
         let mut lookup_progress = LookupProgress::Incomplete;
         for declaration in declarations {
@@ -174,7 +171,7 @@ impl<'a> NameLookup<'a> {
                     other.is_known_in(self.namespace)
                         && declaration.gates.is_subset_of(&other.gates)
                 }),
-                NameBinding::WrittenModule { .. } => self.namespace == Namespace::Type,
+                NameBinding::WrittenModule(_) => self.namespace == Namespace::Type,
                 _ => false,
             };
             if is_target {
@@ -188,8 +185,11 @@ impl<'a> NameLookup<'a> {
 pub(super) enum ResolvedName {
     /// The start of the `use` item that a call uses in every build.
     Import(LineColumn),
-    /// The call can reach a different binding, or its rewrite would name a different module.
-    PreservedImport,
+    /// The start of the `use` item that a call uses in every build. The module name of the rewrite
+    /// can name a different module at the call.
+    KeptImport(LineColumn),
+    /// The call can reach a binding other than the import.
+    PreservedName,
     NoImport,
 }
 
@@ -242,50 +242,47 @@ impl LexicalScopes {
         }
     }
 
-    /// The import that a call of `name` uses. `written_modules` holds the module name that the
-    /// rewrite of each import writes, by the start of the `use` item.
+    /// The import that a call of `name` uses. `written_modules` holds the crate path of the module
+    /// that the rewrite of each import names, by the start of the `use` item.
     pub(super) fn resolve(
         &self,
         name: &str,
-        written_modules: &BTreeMap<LineColumn, String>,
+        written_modules: &BTreeMap<LineColumn, Vec<String>>,
     ) -> ResolvedName {
         let bindings = self.lookup(name, Namespace::Value);
-        let Some((start, module_path)) = bindings.iter().find_map(|binding| match binding {
-            NameBinding::FunctionImport { start, module_path } => Some((*start, module_path)),
+        let Some(start) = bindings.iter().find_map(|binding| match binding {
+            NameBinding::FunctionImport(start) => Some(*start),
             _ => None,
         }) else {
             return ResolvedName::NoImport;
         };
-        if bindings.len() == 1
-            && written_modules
-                .get(&start)
-                .is_none_or(|module| self.reaches_module(module, start, module_path))
+        if bindings.len() > 1 {
+            return ResolvedName::PreservedName;
+        }
+        if written_modules
+            .get(&start)
+            .is_none_or(|module_path| self.reaches_module(module_path))
         {
             ResolvedName::Import(start)
         } else {
-            ResolvedName::PreservedImport
+            ResolvedName::KeptImport(start)
         }
     }
 
-    /// Whether `name` in front of `::` names `module_path` in every build, after the rewrite of
-    /// the import at `import_start`. A binding outside the scope of that import has no effect.
-    fn reaches_module(&self, name: &str, import_start: LineColumn, module_path: &[String]) -> bool {
-        self.lookup(name, Namespace::Type)
-            .into_iter()
-            .take_while(|binding| {
-                !matches!(
-                    binding,
-                    NameBinding::WrittenModule { start, .. } if *start == import_start
-                )
-            })
-            .all(|binding| {
-                matches!(
-                    binding,
-                    NameBinding::Module(path)
-                        | NameBinding::WrittenModule { module_path: path, .. }
-                        if path.as_slice() == module_path
-                )
-            })
+    /// Whether each binding of the last segment of `module_path` that the lookup reaches is that
+    /// module. The rewrite can then write the segment in front of `::` or in an import here.
+    pub(super) fn reaches_module(&self, module_path: &[String]) -> bool {
+        module_path.last().is_some_and(|module_name| {
+            self.lookup(module_name, Namespace::Type)
+                .into_iter()
+                .all(|binding| {
+                    matches!(
+                        binding,
+                        NameBinding::Module(path) | NameBinding::WrittenModule(path)
+                            if path.as_slice() == module_path
+                    )
+                })
+        })
     }
 
     /// Goes outward until each build has a binding of `name`, or until the enclosing module.
@@ -295,7 +292,8 @@ impl LexicalScopes {
             bindings: Vec::new(),
         };
         for scope in self.scopes().rev() {
-            if self.look_in_scope(scope, name, &mut name_lookup) == LookupProgress::Complete
+            if self.look_in_scope(scope, scope.kind, name, &mut name_lookup)
+                == LookupProgress::Complete
                 || scope.kind == ScopeKind::Module
             {
                 break;
@@ -306,10 +304,12 @@ impl LexicalScopes {
 
     /// Adds what `scope` binds, and then what its globs bring in from an enclosing module. Only
     /// a block has a glob to its own module, and each other glob names a module nearer the file
-    /// scope, so the recursion ends.
+    /// scope, so the recursion ends. `origin` is the kind of the scope whose globs lead to
+    /// `scope`, or the kind of `scope` itself.
     fn look_in_scope<'a>(
         &'a self,
         scope: &'a LexicalScope,
+        origin: ScopeKind,
         name: &str,
         name_lookup: &mut NameLookup<'a>,
     ) -> LookupProgress {
@@ -329,15 +329,14 @@ impl LexicalScopes {
                 .filter(|enclosing| enclosing.kind == ScopeKind::Module)
                 .nth(*depth);
             if let Some(enclosing_module) = enclosing_module
-                && self.look_in_scope(enclosing_module, name, name_lookup)
+                && self.look_in_scope(enclosing_module, origin, name, name_lookup)
                     == LookupProgress::Complete
             {
                 return LookupProgress::Complete;
             }
         }
-        match scope.unfollowed_glob {
-            UnfollowedGlob::Present => name_lookup.add(&NameBinding::Unresolved),
-            UnfollowedGlob::Absent => {},
+        if origin == ScopeKind::Block && scope.unfollowed_glob == UnfollowedGlob::Present {
+            name_lookup.add(&NameBinding::Unresolved);
         }
         LookupProgress::Incomplete
     }
