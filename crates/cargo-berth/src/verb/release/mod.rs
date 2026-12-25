@@ -1,5 +1,9 @@
 //! Checkpoint, resnapshot, release, and evidence revalidation.
 
+mod checkpoint_recovery;
+mod kept_tip;
+mod older_claim;
+
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
@@ -7,6 +11,9 @@ use std::fmt::Write as _;
 use std::iter;
 use std::path::Path;
 use std::path::PathBuf;
+
+use checkpoint_recovery::CheckpointRecovery;
+use checkpoint_recovery::checkpoint_recovery;
 
 use crate::config::BerthConfig;
 use crate::config::ConfigError;
@@ -103,12 +110,6 @@ use crate::worktree::WorktreeHead;
 use crate::worktree::WorktreeLiveness;
 use crate::worktree::WorktreeRegistry;
 use crate::worktree::liveness::ReservationHolderPresence;
-
-mod checkpoint_recovery;
-mod kept_tip;
-
-use checkpoint_recovery::CheckpointRecovery;
-use checkpoint_recovery::checkpoint_recovery;
 
 /// A parsed request to checkpoint or explicitly end one reservation.
 pub(crate) struct ReleaseRequest {
@@ -551,9 +552,10 @@ fn checkpoint_ownership_output(
     };
     let mut findings = Vec::with_capacity(unowned_paths.len() + foreign_work.len());
     for finding in unowned_paths {
+        let check = finding.check();
         let Some(command) = checkpoint_recovery_command(
             reservation_id,
-            finding.check,
+            check,
             &finding.path,
             &finding.commit,
             recovery,
@@ -575,7 +577,7 @@ fn checkpoint_ownership_output(
         findings.push(CheckpointOwnershipFinding::Path(CheckpointOwnershipPath {
             path: finding.path,
             commit: finding.commit,
-            check: finding.check,
+            check,
             command,
         }));
     }
@@ -2857,7 +2859,7 @@ fn fmt_checkpoint_refusal(
                     finding.commit,
                 )?;
                 if let CheckpointOwnershipCheck::ProtectedByOtherWork { reservation_id } =
-                    finding.check
+                    finding.check()
                 {
                     write!(
                         formatter,

@@ -18,8 +18,9 @@ use crate::ledger::publication;
 
 #[derive(Deserialize, Serialize)]
 struct FailedMerge {
-    comparison: MergeComparison,
-    failed_at:  SystemTime,
+    #[serde(rename = "comparison")]
+    merge_comparison: MergeComparison,
+    failed_at:        SystemTime,
 }
 
 impl FailedMerge {
@@ -44,19 +45,19 @@ impl FailedMerges {
     }
 
     /// Whether this merge failed within [`FAILED_MERGE_LIFETIME`].
-    pub(super) fn contains(&self, comparison: &MergeComparison) -> bool {
+    pub(super) fn contains(&self, merge_comparison: &MergeComparison) -> bool {
         self.recent()
             .iter()
-            .any(|failed| failed.comparison == *comparison)
+            .any(|failed| failed.merge_comparison == *merge_comparison)
     }
 
     /// Add a merge that failed now. When two writers replace the file at one moment, the entry of
     /// the first is absent, and its merge starts one more time.
-    pub(super) fn add(&self, comparison: MergeComparison) {
+    pub(super) fn add(&self, merge_comparison: MergeComparison) {
         let mut merges = self.recent();
-        merges.retain(|failed| failed.comparison != comparison);
+        merges.retain(|failed| failed.merge_comparison != merge_comparison);
         merges.push(FailedMerge {
-            comparison,
+            merge_comparison,
             failed_at: SystemTime::now(),
         });
         publication::publish_record(&self.file, &merges);
@@ -99,8 +100,8 @@ mod tests {
             (&old, now - FAILED_MERGE_LIFETIME - minute),
             (&future, now + minute),
         ]
-        .map(|(comparison, failed_at)| FailedMerge {
-            comparison: comparison.clone(),
+        .map(|(merge_comparison, failed_at)| FailedMerge {
+            merge_comparison: merge_comparison.clone(),
             failed_at,
         });
         fs::write(&failed_merges.file, serde_json::to_vec(&merges)?)?;

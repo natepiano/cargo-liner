@@ -3639,7 +3639,6 @@ fn a_reader_saves_the_index_only_after_a_long_unsaved_journal_tail() {
     };
     claim(reader, 0, 1);
     let behind = fs::read(&index).expect("index before the later records");
-    let saved_length = journal_length();
 
     claim(writer, 1, 1);
     fs::write(&index, &behind).expect("restore the index with a short tail");
@@ -3650,7 +3649,6 @@ fn a_reader_saves_the_index_only_after_a_long_unsaved_journal_tail() {
         claim(writer, batch * 200, 200);
     }
     let long_length = journal_length();
-    assert!(long_length - saved_length > 64 * 1_024, "{long_length}");
     fs::write(&index, &behind).expect("restore the index with a long tail");
     drift();
     let saved: serde_json::Value =

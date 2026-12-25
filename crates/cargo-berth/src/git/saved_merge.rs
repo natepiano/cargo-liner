@@ -33,14 +33,15 @@ use crate::ledger::publication;
 /// One finished merge and the paths that it gave.
 #[derive(Clone, Deserialize, Serialize)]
 struct SavedMerge {
-    settings:   MergeSettings,
-    comparison: MergeComparison,
-    paths:      Vec<ReservationScopePath>,
+    settings:         MergeSettings,
+    #[serde(rename = "comparison")]
+    merge_comparison: MergeComparison,
+    paths:            Vec<ReservationScopePath>,
 }
 
 impl SavedMerge {
-    fn answers(&self, settings: MergeSettings, comparison: &MergeComparison) -> bool {
-        self.settings == settings && self.comparison == *comparison
+    fn answers(&self, settings: MergeSettings, merge_comparison: &MergeComparison) -> bool {
+        self.settings == settings && self.merge_comparison == *merge_comparison
     }
 
     /// The bytes of this answer and its separator in the file. An answer that has no saved form is
@@ -66,14 +67,14 @@ impl OperationMerges {
         &mut self,
         file: &Path,
         settings: MergeSettings,
-        comparison: &MergeComparison,
+        merge_comparison: &MergeComparison,
     ) -> Option<Vec<ReservationScopePath>> {
-        self.used_compared.insert(comparison.compared.clone());
+        self.used_compared.insert(merge_comparison.compared.clone());
         self.saved
             .get_or_insert_with(|| read_saved(file))
             .iter()
             .chain(self.added.iter().map(|(_, merge)| merge))
-            .find(|merge| merge.answers(settings, comparison))
+            .find(|merge| merge.answers(settings, merge_comparison))
             .map(|merge| merge.paths.clone())
     }
 }
@@ -107,13 +108,13 @@ impl SavedMerges {
     pub(super) fn paths(
         &self,
         checkout: &Path,
-        comparison: &MergeComparison,
+        merge_comparison: &MergeComparison,
         merge: impl FnOnce() -> Result<UnmergedBranchPaths, GitError>,
     ) -> Result<UnmergedBranchPaths, GitError> {
         let Ok(settings) = self.settings(checkout, MergeSettings::present) else {
             return merge();
         };
-        if let Some(paths) = self.known_paths(settings, comparison) {
+        if let Some(paths) = self.known_paths(settings, merge_comparison) {
             return Ok(UnmergedBranchPaths {
                 paths,
                 git_queries: 0,
@@ -124,7 +125,7 @@ impl SavedMerges {
             checkout.to_owned(),
             SavedMerge {
                 settings,
-                comparison: comparison.clone(),
+                merge_comparison: merge_comparison.clone(),
                 paths: answer.paths.clone(),
             },
         ));
@@ -132,18 +133,18 @@ impl SavedMerges {
     }
 
     /// Whether the paths of this comparison are known without a merge.
-    pub(super) fn contains(&self, checkout: &Path, comparison: &MergeComparison) -> bool {
+    pub(super) fn contains(&self, checkout: &Path, merge_comparison: &MergeComparison) -> bool {
         self.settings(checkout, MergeSettings::present)
-            .is_ok_and(|settings| self.known_paths(settings, comparison).is_some())
+            .is_ok_and(|settings| self.known_paths(settings, merge_comparison).is_some())
     }
 
     fn known_paths(
         &self,
         settings: MergeSettings,
-        comparison: &MergeComparison,
+        merge_comparison: &MergeComparison,
     ) -> Option<Vec<ReservationScopePath>> {
         self.operation_merges()
-            .known_paths(&self.file, settings, comparison)
+            .known_paths(&self.file, settings, merge_comparison)
     }
 
     fn operation_merges(&self) -> MutexGuard<'_, OperationMerges> {
@@ -219,9 +220,9 @@ fn save(file: &Path, mut added: Vec<SavedMerge>, used_compared: &HashSet<GitObje
     merges.retain(|saved| {
         !added
             .iter()
-            .any(|merge| saved.answers(merge.settings, &merge.comparison))
+            .any(|merge| saved.answers(merge.settings, &merge.merge_comparison))
     });
-    merges.sort_by_key(|merge| used_compared.contains(&merge.comparison.compared));
+    merges.sort_by_key(|merge| used_compared.contains(&merge.merge_comparison.compared));
     merges.extend(added);
     let mut bytes = 0;
     let kept = merges
@@ -567,9 +568,9 @@ mod tests {
     /// A merge of a numbered head into a numbered trunk, with one path of this length.
     fn merge(trunk: usize, head: usize, path_length: usize) -> FixtureResult<SavedMerge> {
         Ok(SavedMerge {
-            settings:   MergeSettings([0; 32]),
-            comparison: MergeComparison::into_trunk(&commit(trunk)?, &commit(head)?),
-            paths:      vec!["p".repeat(path_length).parse()?],
+            settings:         MergeSettings([0; 32]),
+            merge_comparison: MergeComparison::into_trunk(&commit(trunk)?, &commit(head)?),
+            paths:            vec!["p".repeat(path_length).parse()?],
         })
     }
 
@@ -579,7 +580,7 @@ mod tests {
         let trunk = commit(trunk)?;
         Ok(read_saved(file)
             .iter()
-            .filter(|merge| merge.comparison.compared == trunk)
+            .filter(|merge| merge.merge_comparison.compared == trunk)
             .count())
     }
 
@@ -623,7 +624,7 @@ mod tests {
         let saved = fs::read(&file)?;
         assert_eq!(read_saved(&file).len(), MAXIMUM_SAVED_MERGES);
         assert!(
-            read_saved(&file)[0].comparison
+            read_saved(&file)[0].merge_comparison
                 == MergeComparison::into_trunk(&commit(1)?, &commit(1)?)
         );
 

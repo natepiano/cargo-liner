@@ -16,16 +16,16 @@ use crate::ledger::ReservationScopeRemovalSet;
 use crate::reservation::Reservation;
 use crate::reservation::RetainedReservationSet;
 
-/// The files without work that this drift check can remove, found before the ledger lock.
-#[derive(Default)]
-pub(super) struct UnchangedDriftFiles(Vec<UnchangedReservationFiles>);
-
 struct UnchangedReservationFiles {
     reservation_id: ReservationId,
     /// The start of the work that the files were compared with.
     phase_start:    ProtectedPhaseStartHead,
     files:          Vec<ReservationScope>,
 }
+
+/// The files without work that this drift check can remove, found before the ledger lock.
+#[derive(Default)]
+pub(super) struct UnchangedDriftFiles(Vec<UnchangedReservationFiles>);
 
 impl UnchangedDriftFiles {
     /// Find the drift-added files of `reporting` that are the same as at the start of the work.

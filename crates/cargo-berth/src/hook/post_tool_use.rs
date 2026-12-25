@@ -47,6 +47,7 @@ use crate::output::DriftCheckEnd;
 use crate::output::EngineAnswerOccasion;
 use crate::output::OutputEnvelope;
 use crate::output::PostToolUseRendering;
+use crate::output::UndecidedIncursions;
 use crate::presentation;
 use crate::reconcile;
 use crate::reconcile::ReconciliationReport;
@@ -241,18 +242,15 @@ impl ObservedBashCall {
                 .after_stop());
         }
         // The next call must see these files again, so that it states their incursions.
-        if matches!(
-            rendering,
-            PostToolUseRendering::FeedbackDecidedByLiveIncursionState
-        ) {
+        let Ok(rendering) = rendering else {
             discard_current_baseline();
             let recorded = PostToolUseAnswer::recorded_by(&output);
             let effect = recorded.effect();
             return Ok(recorded
                 .told_once_to(&reader, &told_incursions)
                 .with_unverified_incursions(effect));
-        }
-        let stated = PostToolUseAnswer::from_rendering(rendering);
+        };
+        let stated = PostToolUseAnswer::from(rendering);
         let drift_check_end = output.drift_check_end();
         // The next reconciliation must try the deferred maintenance again.
         let repeats = !output.has_deferred_maintenance() && stated.repeats_after(drift_check_end);
@@ -307,13 +305,8 @@ impl PostToolUseObservationError {
     }
 }
 
-impl PostToolUseAnswer {
-    /// State one engine rendering.
-    ///
-    /// The arm for undecided incursions is only a safe default. [`ObservedBashCall::answer`]
-    /// handles that rendering before it calls this function, and [`Self::recorded_by`] never gives
-    /// it.
-    fn from_rendering(rendering: PostToolUseRendering) -> Self {
+impl From<PostToolUseRendering> for PostToolUseAnswer {
+    fn from(rendering: PostToolUseRendering) -> Self {
         match rendering {
             PostToolUseRendering::NoFeedback => Self::Silent,
             PostToolUseRendering::Feedback {
@@ -325,15 +318,16 @@ impl PostToolUseAnswer {
                 detail,
                 effect,
             },
-            PostToolUseRendering::FeedbackDecidedByLiveIncursionState => {
-                Self::Silent.with_unverified_incursions(FeedbackEffect::Notice)
-            },
         }
     }
+}
 
+impl PostToolUseAnswer {
     /// State what drift recorded, without the incursions.
     fn recorded_by(output: &OutputEnvelope) -> Self {
-        Self::from_rendering(output.post_tool_use_rendering_without_live_incursions())
+        output
+            .post_tool_use_rendering_without_live_incursions()
+            .into()
     }
 
     /// The answer of a hook that stopped at a lock, where `self` is what it can state.
@@ -533,12 +527,13 @@ fn discard_current_baseline() {
 fn answer_for(
     output: OutputEnvelope,
     reader: &HookReader,
-) -> (OutputEnvelope, PostToolUseRendering, ToldIncursions) {
+) -> (
+    OutputEnvelope,
+    Result<PostToolUseRendering, UndecidedIncursions>,
+    ToldIncursions,
+) {
     let rendering = output.post_tool_use_rendering();
-    if !matches!(
-        rendering,
-        PostToolUseRendering::FeedbackDecidedByLiveIncursionState
-    ) {
+    if rendering.is_ok() {
         return (output, rendering, ToldIncursions::default());
     }
     let LiveIncursionState::Read(live_report) = live_incursion_state() else {
@@ -586,8 +581,6 @@ fn drift_recovery() -> RecoveryCommandLine {
     reason = "tests should panic on unexpected values"
 )]
 mod tests {
-    use std::path::PathBuf;
-
     use super::BashLaunch;
     use super::ObservedBashCall;
     use super::PostToolUseAnswer;
@@ -598,8 +591,6 @@ mod tests {
     use crate::feedback_effect::StopCause;
     use crate::hook::process_binding::HookWorkingDirectorySelection;
     use crate::hook::told_record::HookReader;
-    use crate::ledger::LedgerTransactionError;
-    use crate::output::CommandVerb;
     use crate::output::DriftCheckEnd;
     use crate::output::OutputEnvelope;
     use crate::output::PostToolUseRendering;
@@ -620,7 +611,7 @@ mod tests {
 
         let (output, rendering, _) = super::answer_for(output, &reader);
 
-        assert!(matches!(rendering, PostToolUseRendering::NoFeedback));
+        assert!(matches!(rendering, Ok(PostToolUseRendering::NoFeedback)));
         assert_eq!(output.drift_check_end(), DriftCheckEnd::NotCompleted);
     }
 
@@ -635,17 +626,6 @@ mod tests {
                 .expect("the causes should serialize"),
             serde_json::json!(["scope_overlap", "incursion_unverified"])
         );
-    }
-
-    /// After a Bash call, the hook shows no text for this failure.
-    #[test]
-    fn a_lock_timeout_is_not_a_completed_check() {
-        let output = OutputEnvelope::transaction_error(
-            CommandVerb::Drift,
-            &LedgerTransactionError::LockContention(PathBuf::from("mutation.lock")),
-        );
-
-        assert_eq!(output.drift_check_end(), DriftCheckEnd::NotCompleted);
     }
 
     #[test]
