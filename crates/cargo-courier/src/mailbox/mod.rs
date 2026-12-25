@@ -43,6 +43,12 @@ pub(crate) mod index;
     reason = "tests should panic on unexpected values"
 )]
 mod layout_tests;
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod link_tests;
 pub(crate) mod lock;
 pub(crate) mod log;
 #[cfg(test)]
@@ -76,6 +82,13 @@ mod repeat;
     reason = "tests should panic on unexpected values"
 )]
 mod repeat_tests;
+mod reserve;
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod reserve_tests;
 mod result;
 pub(crate) mod review;
 pub(crate) mod schedule;
@@ -171,6 +184,8 @@ pub(crate) enum MailboxError {
     Process(#[from] ProcessError),
     #[error("the reservation of message {0} does not exist")]
     ReservationLost(MessageId),
+    #[error("`{0}` is no part of a mailbox, so the empty mailbox keeps its files")]
+    UnknownEntry(PathBuf),
     #[error("no wake is confirmed")]
     Wake(#[from] TimerError),
     #[error("the index has no JSON form in its limits")]
@@ -246,7 +261,7 @@ impl Mailbox {
         budget: &mut Budget,
     ) -> Result<Self, MailboxError> {
         let mailbox = Self::at(root, id);
-        durable::create_folder(&mailbox.folder)?;
+        durable::create_folder_below(mailbox.state_root(), &mailbox.folder)?;
         let lock = mailbox.lock(budget)?;
         match Schedule::read(&mailbox.folder, budget) {
             Err(ScheduleError::Record(RecordError::Missing)) => {
@@ -270,8 +285,10 @@ impl Mailbox {
     /// The state root, which has the folder of the mailboxes.
     fn state_root(&self) -> &Path { self.folder.ancestors().nth(2).unwrap_or(&self.folder) }
 
-    /// Takes the lock inside the time of `budget`.
+    /// Takes the lock inside the time of `budget`. A link in the place of the folder is an error,
+    /// so no change of the mailbox leaves the state root.
     pub(crate) fn lock(&self, budget: &Budget) -> Result<MailboxLock, MailboxError> {
+        durable::require_folders(self.state_root(), &self.folder)?;
         let wait = budget.deadline.remaining()?;
         Ok(MailboxLock::acquire(&self.folder, wait)?)
     }
@@ -315,7 +332,7 @@ impl Mailbox {
             TEMPORARY_FOLDER,
             URGENT_RECEIPTS_FOLDER,
         ] {
-            durable::create_folder(&self.folder.join(folder))?;
+            durable::create_folder_below(&self.folder, &self.folder.join(folder))?;
         }
         // An interrupted call can leave a folder whose name is not durable. One flush of each
         // parent is sufficient: the state root, the folder of all mailboxes, this folder and the

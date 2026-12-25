@@ -78,10 +78,12 @@ pub(crate) struct Timers {
 /// The pass that a mailbox needs. A time that is over starts the pass at once.
 #[derive(Debug)]
 pub(crate) struct WakeRequest {
-    pub(crate) mailbox: MailboxId,
+    /// The machine of the mailbox.
+    owner:   MachineName,
+    mailbox: MailboxId,
     /// The version of the schedule that needs the pass. It makes the name of the timer unique.
-    pub(crate) version: u64,
-    pub(crate) at:      Timestamp,
+    version: u64,
+    at:      Timestamp,
 }
 
 /// Whether the service manager has the timer of a wake.
@@ -115,8 +117,28 @@ pub(crate) struct ArmedWake {
 }
 
 impl WakeRequest {
+    /// A pass of a mailbox of this machine. This machine must have an alias and hold the timers.
+    pub(crate) fn new(
+        mailbox: &MailboxId,
+        version: u64,
+        at: Timestamp,
+        settings: &Settings,
+    ) -> Result<Self, TimerError> {
+        let (TimerPlace::ThisMachine, Some(owner)) =
+            (settings.machines.timer_place(), &settings.machines.this)
+        else {
+            return Err(TimerError::RemoteNotBuilt);
+        };
+        Ok(Self {
+            owner: owner.clone(),
+            mailbox: mailbox.clone(),
+            version,
+            at,
+        })
+    }
+
     /// The name of the timer.
-    pub(crate) fn unit(&self) -> String { unit_name(&self.mailbox, self.version) }
+    pub(crate) fn unit(&self) -> String { unit_name(&self.owner, &self.mailbox, self.version) }
 
     /// The wake for the schedule before the start of its timer.
     pub(crate) fn starting_wake(&self) -> ArmedWake { self.wake(WakeState::Starting) }
@@ -192,12 +214,7 @@ impl Timers {
         settings: &Settings,
         budget: &mut Budget,
     ) -> Result<ArmedWake, TimerError> {
-        let (TimerPlace::ThisMachine, Some(owner)) =
-            (settings.machines.timer_place(), &settings.machines.this)
-        else {
-            return Err(TimerError::RemoteNotBuilt);
-        };
-        let failure_unit = failure_unit(owner, request)?;
+        let failure_unit = failure_unit(request)?;
         if self.state(&failure_unit, budget)? == UnitState::Absent {
             return Err(TimerError::NoFailureAction(failure_unit));
         }
@@ -230,6 +247,8 @@ impl Timers {
         command: &[&str],
         deadline: &Deadline,
     ) -> Result<(), TimerError> {
+        // The service has the longest name of the units that this start makes.
+        check_name_length(&format!("{unit}{SERVICE_SUFFIX}"))?;
         let delay = at.since(Timestamp::now());
         // The service manager never starts a calendar time that is over, and only a calendar time
         // continues while the machine sleeps.
@@ -312,26 +331,32 @@ const fn require_this_machine(place: TimerPlace) -> Result<(), TimerError> {
     }
 }
 
-/// The name of the timer that the writer of `version` starts for `mailbox`.
-pub(super) fn unit_name(mailbox: &MailboxId, version: u64) -> String {
-    format!("{WAKE_UNIT_PREFIX}{mailbox}-{version}")
+/// The name of the timer that the writer of `version` starts for `mailbox` of the machine `owner`.
+pub(super) fn unit_name(owner: &MachineName, mailbox: &MailboxId, version: u64) -> String {
+    format!("{WAKE_UNIT_PREFIX}{owner}-{mailbox}-{version}")
+}
+
+/// Refuses `unit`, a name with its suffix, when it is too long for the service manager.
+fn check_name_length(unit: &str) -> Result<(), TimerError> {
+    if unit.len() > UNIT_NAME_BYTES {
+        return Err(TimerError::NameTooLong(unit.to_owned()));
+    }
+    Ok(())
 }
 
 /// The instance of the repair template that starts when the last start of a wake fails. Each
 /// character of the three parts is permitted in the name of a unit.
-pub(super) fn failure_unit(
-    owner: &MachineName,
-    request: &WakeRequest,
-) -> Result<String, TimerError> {
+pub(super) fn failure_unit(request: &WakeRequest) -> Result<String, TimerError> {
     let WakeRequest {
-        mailbox, version, ..
+        owner,
+        mailbox,
+        version,
+        ..
     } = request;
     let unit = format!(
         "{REPAIR_UNIT_PREFIX}{owner}{INSTANCE_MARK}{mailbox}{INSTANCE_MARK}{version}{SERVICE_SUFFIX}"
     );
-    if unit.len() > UNIT_NAME_BYTES {
-        return Err(TimerError::NameTooLong(unit));
-    }
+    check_name_length(&unit)?;
     Ok(unit)
 }
 
@@ -405,11 +430,23 @@ fn run_to_end(
     })
 }
 
-/// What a program that ended wrote to its output. A child of the program can keep the pipe open, so
-/// the read does not wait for its end.
+/// What a program that ended wrote to its output.
 fn state_text(output: ChildStdout, budget: &mut Budget) -> Result<Vec<u8>, ReadError> {
     rustix::io::ioctl_fionbio(&output, true).map_err(Error::from)?;
-    bounded::read_capped(output, UNIT_STATE_BYTES, budget)
+    bounded::read_capped(EndedOutput(output), UNIT_STATE_BYTES, budget)
+}
+
+/// The output of a program that ended, so its text is in the pipe. A child of the program can keep
+/// the pipe open, so an empty pipe is the end of the text. Its reads do not wait.
+struct EndedOutput(ChildStdout);
+
+impl Read for EndedOutput {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        match self.0.read(buffer) {
+            Err(error) if error.kind() == ErrorKind::WouldBlock => Ok(0),
+            result => result,
+        }
+    }
 }
 
 /// The start of what the program wrote to its error output. The program ended, so its text is in

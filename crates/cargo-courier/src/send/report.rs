@@ -1,9 +1,9 @@
 //! The parts of a result that the stored path and the direct path share.
 
-use std::fmt::Display;
+use anyhow::Error;
 
+use super::constants::SEND_COMMAND;
 use crate::cli;
-use crate::constants::PROGRAM;
 use crate::outcome::DeliveryState;
 use crate::outcome::Outcome;
 use crate::outcome::Report;
@@ -17,6 +17,6 @@ pub(super) fn uncertain(state: DeliveryState, action: &str) -> Report {
 }
 
 /// Prints `cause` with each error below it. The result on stdout does not have it.
-pub(super) fn print_cause(cause: impl Display) {
-    cli::print_error(format_args!("{PROGRAM} send: {cause:#}"));
+pub(super) fn print_cause(cause: impl Into<Error>) {
+    cli::print_command_error(SEND_COMMAND, cause);
 }

@@ -11,6 +11,7 @@ use std::process::ExitCode;
 use arguments::Arguments;
 pub(crate) use output::load_settings;
 pub(crate) use output::print;
+pub(crate) use output::print_command_error;
 pub(crate) use output::print_error;
 
 use crate::config::Settings;

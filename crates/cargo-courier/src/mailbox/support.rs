@@ -5,10 +5,15 @@ use anyhow::Error;
 use crate::cli;
 use crate::constants::PROGRAM;
 
+/// Prints `error` with its causes on stderr.
+pub(super) fn print_with_causes(error: impl Into<Error>) {
+    let error: Error = error.into();
+    cli::print_error(format_args!("{PROGRAM}: {error:#}"));
+}
+
 /// Prints the error of `result` with its causes on stderr.
 pub(super) fn print_failure<E: Into<Error>>(result: Result<(), E>) {
     if let Err(error) = result {
-        let error: Error = error.into();
-        cli::print_error(format_args!("{PROGRAM}: {error:#}"));
+        print_with_causes(error);
     }
 }

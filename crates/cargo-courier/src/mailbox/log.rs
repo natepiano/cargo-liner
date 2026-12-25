@@ -28,6 +28,7 @@ use super::constants::LOG_FILE_NAME;
 use super::constants::LOG_FILE_SUFFIX;
 use super::constants::LOG_FOLDER;
 use super::constants::LOG_LOCK_WAIT;
+use super::constants::NO_FOLLOW;
 use super::constants::PRIVATE_FILE_MODE;
 use super::damaged::ItemPlace;
 use super::delivery::Delivered;
@@ -209,7 +210,7 @@ impl From<&Result<CleanupStep, MailboxError>> for LogOutcome {
 impl From<&Result<Delivered, DeliveryError>> for LogOutcome {
     fn from(result: &Result<Delivered, DeliveryError>) -> Self {
         match result {
-            Ok(Delivered::Confirmed) => Self::Confirmed,
+            Ok(Delivered::Confirmed | Delivered::ConfirmedOpen) => Self::Confirmed,
             Ok(Delivered::Submitted) => Self::Submitted,
             Ok(Delivered::Later(_)) => Self::Later,
             Ok(Delivered::Postponed) => Self::Postponed,
@@ -325,10 +326,12 @@ pub(crate) fn append_repair<E>(
     append(root, &event, settings);
 }
 
-/// Does `work` in the folder of the log with the lock of the log. The log can be lost after a stop
-/// of the machine, so its folder and its files get no flush.
+/// Does `work` in the folder of the log with the lock of the log. A link in the place of the folder
+/// is an error, so no removal leaves the state root. The log can be lost after a stop of the
+/// machine, so its folder and its files get no flush.
 fn change(root: &Path, work: impl FnOnce(&Path) -> Result<(), LogError>) -> Result<(), LogError> {
     let folder = root.join(LOG_FOLDER);
+    durable::require_folders(root, &folder)?;
     DirBuilder::new()
         .recursive(true)
         .mode(PRIVATE_FOLDER_MODE)
@@ -354,6 +357,7 @@ fn append_line(folder: &Path, event: &LogEvent, settings: &Settings) -> Result<(
         .append(true)
         .create(true)
         .mode(PRIVATE_FILE_MODE)
+        .custom_flags(NO_FOLLOW)
         .open(&current)?
         .write_all(&line)?;
     Ok(())

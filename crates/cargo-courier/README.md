@@ -145,7 +145,10 @@ The command does the work in this order:
 4. Deliver one group of routine messages.
 
 `courier.batch.messages` and `courier.batch.bytes` limit a group. Mail for a recipient with no quiet period goes one message at a time.
+A delivery can hold fewer messages than `courier.batch.messages`. It becomes smaller when `courier.attempt.read_bytes` cannot hold its reads, its receipt checks and the store of its result. The other messages wait for the next group. Mail that does not fit at any size waits for `courier.repair.interval_seconds`.
+When the files of the route are near all of their limits, the attempt can end before the write. Nothing is then sent, and the mail waits for the same time. The error text names the bytes that the attempt permits or has left, and the bytes that it read or still needs.
 A hold of the recipient keeps the routine mail. Urgent mail still goes.
+The end of a pause starts no wake. The program that ends the pause must run `wake --mailbox staff-<id>`. It must also run `wake` for the `session-<id>` or `codex-<id>` mailbox of the conversation, because the pause also holds the routine mail there.
 A route that is `off` keeps all mail. The Codex route is not built, so its mail also stays.
 `courier.slots.routine` and `courier.slots.urgent` limit the deliveries at one time on the machine. When a delivery ends, the command wakes the mailbox that waits longest for a slot.
 Before the first byte leaves, the mailbox records that the delivery can reach the recipient. After that, only proof that the recipient got nothing permits another try.
@@ -154,6 +157,7 @@ A delivery without proof is not sent again.
 At its end, the command makes sure that a timer exists for the first work that remains. It keeps a timer that already covers this work. Work that no route or slot takes waits `courier.repair.interval_seconds`. Mail that is at the limit of messages to the recipient waits only until the next message can go. The other work keeps its time.
 After `courier.wake.cpu_seconds` of processor time, the command begins no more work and leaves the rest to the next timer.
 The timer is a unit of the systemd user manager, so `systemd-run` and `systemctl` must be in `PATH`. A timer on another machine is not built.
+The name of the timer is `cargo-courier-wake-<owner>-<mailbox>-<version>`. `<owner>` is the alias of the machine of the mailbox in `machines.conf`. A name that is too long for a unit starts no timer and gives a failure.
 An absent mailbox or a mailbox with no work starts no timer and gives success.
 A recipient that cannot be read at the start gives a failure, and no deadline changes.
 A message whose file is absent or damaged before its delivery ends as `failed`, and the other mail goes. The command names the message and the cause on stderr.
@@ -186,7 +190,9 @@ After the deliveries, `wake` removes what expired in the mailbox: old temporary 
 One `wake` looks at about `courier.wake.cleanup_entries` entries, and a new timer continues the rest. The cleanup also runs when the route is off.
 It never removes a message that is not confirmed, or an item in `damaged/`.
 A damaged receipt page stays. The cleanup continues with the other pages, and the command then returns 3.
-A mailbox that holds nothing more loses its files and its timer. Only its `.lock` file stays, and the next message makes the files again. When `schedule.json` is gone and another file cannot be removed, the command names the error on stderr and still returns 0. A mailbox that moved to another writer keeps its files.
+A mailbox that holds nothing more loses its files and its timer. Only its `.lock` file stays, and the next message makes the files again. The cleanup removes only the files and folders of a mailbox. When the folder of an empty mailbox holds something else, or a symbolic link, the mailbox keeps all its files. The command then names the path and returns 3, and the next cleanup is after `courier.receipt.keep_hours`. When `schedule.json` is gone and another file cannot be removed, the command names the error on stderr and still returns 0. A mailbox that moved to another writer keeps its files.
+
+No command changes or removes a file through a symbolic link in a mailbox. When `mailboxes/` of the state folder, the folder of a mailbox, a folder in it, a temporary file or the `.lock` file is a link, the change stops with an error. The state folder itself can be a link.
 
 ## `repair`
 
@@ -201,14 +207,15 @@ Then the command asks the service manager for the timer of the mailbox. When the
 A request that cannot be read does not stop this step, and the command returns 3 at the end. The same is true for a damaged request without a version.
 The request stays until a `wake` ends with no failure.
 
-When the timer cannot be armed, the command returns 3 and starts one timer that runs `repair` again after `courier.repair.interval_seconds`.
+When the timer cannot be armed, the command returns 3 and starts one timer that runs `repair` again after `courier.repair.interval_seconds`. The name of this timer is `cargo-courier-repair-wake-<owner>-<mailbox>-<time>`.
 For a mailbox of another machine, the command keeps the request and returns 3, because a timer on another machine is not built.
 
 ## `restore`
 
 `restore` looks at each mailbox of this machine and arms each timer that the service manager does not have, for example after a restart of the machine.
 It reads no message and starts no delivery. Work that is already due gets a timer that starts at once.
-One group has at most `courier.wake.cleanup_entries` mailboxes, and each group has its own time limit and read limit.
+Each mailbox has its own time limit and read limit, so a mailbox whose lock another process holds does not use the limits of the others.
+One group has at most `courier.wake.cleanup_entries` mailboxes.
 After each group, the command stores its position in `restore.json` in the state folder. A call after a stop checks the mailboxes after this position first. Then it checks the mailboxes up to and with the position, because a restart of the machine loses their timers too.
 An error of `restore.json` does not stop the command. The command names the error on stderr, checks each mailbox and then returns 3.
 An error of one mailbox does not stop the others. The command names the mailbox on stderr and then returns 3.
@@ -360,7 +367,7 @@ Direct mail has one check each second until its time limit `courier.urgent.total
 Each check starts where the last one stopped, and reads `courier.receipt.check_bytes` at most. The default is 1,048,576.
 This limit is also valid for the last check. It can miss an input that comes after more bytes of other records, and the delivery is then `uncertain`.
 The smallest value of `courier.receipt.check_bytes` is 147,466, which is enough for the record of a group with the default `courier.batch.bytes`. For larger groups, or for text with many quotes or line ends, increase it.
-All checks of one attempt share `courier.attempt.read_bytes`. Its default and its largest value are 2,097,152. A check with no bytes left reads nothing.
+All checks of one attempt share `courier.attempt.read_bytes`. Its default and its largest value are 2,097,152. When too few bytes are left for one more check of stored mail, the delivery is `uncertain` before the last check.
 `courier.receipt.check_bytes` must be at most `courier.attempt.read_bytes`. If it is larger, both settings take their defaults.
 
 A stored message with no proof after the last check stays in the mailbox, and the program does not send it again.
@@ -404,6 +411,7 @@ The commands write one JSON line for each result to `log/courier.jsonl` in the s
 A line has the time, the step, the mailbox, the IDs of the messages and of the delivery, the outcome and the bytes. It never has the text of a message.
 When the file would pass `courier.log.file_bytes` (1 MiB), it becomes `courier.1.jsonl`, and each older file gets the next number. At most `courier.log.files` files (4) stay.
 The cleanup removes a log file that got no line for `courier.log.keep_days` days (7).
+When `log/` is a symbolic link, the commands write no line and remove no log file. When `courier.jsonl` is a symbolic link, the commands write no line.
 An error of the log gives one line on stderr. It changes no result and no exit code.
 
 ## Settings

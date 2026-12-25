@@ -152,10 +152,7 @@ fn each_result_has_one_line_in_the_log() {
 fn a_delivery_that_puts_a_message_back_logs_only_the_messages_that_it_sent() {
     let fixture = Fixture::new();
     let mut scene = Scene::open(fixture.root());
-    // The text of two messages is inside this limit, and the text of three is not.
-    scene.settings.batch.bytes = 2_600;
-    let body = "a".repeat(1_000);
-    let messages = [(); 3].map(|()| scene.add_new(&body, delivery_tests::arrival()));
+    let messages = scene.add_group_above_its_size();
     let transport = ScriptedTransport::new();
     let selection = delivery_tests::select(&messages.each_ref());
     scene

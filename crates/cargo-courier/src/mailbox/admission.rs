@@ -303,7 +303,7 @@ pub(super) fn reserve(
             if schedule.request_notice(NoticeCondition::Full, now) == NoticeRequest::New {
                 let covered = schedule.has_wake_for(schedule::next_version(version)?, now, now);
                 let wake = (!covered)
-                    .then(|| PreparedWake::store_in(&mut schedule, mailbox, now))
+                    .then(|| PreparedWake::store_in(&mut schedule, mailbox, now, settings))
                     .transpose()?;
                 schedule.commit(&lock, version, budget)?;
                 // The commit also stores the end of an earlier reservation, so no later repair
@@ -518,13 +518,9 @@ fn arm(
     settings: &Settings,
     budget: &mut Budget,
 ) -> Result<ArmedWake, AdmitRefusal> {
-    let request = WakeRequest {
-        mailbox: mailbox.id.clone(),
-        version: schedule.version,
-        at:      schedule.earliest_deadline().map_or(now, |at| at.max(now)),
-    };
-    timers
-        .arm(&request, settings, budget)
+    let at = schedule.earliest_deadline().map_or(now, |at| at.max(now));
+    WakeRequest::new(&mailbox.id, schedule.version, at, settings)
+        .and_then(|request| timers.arm(&request, settings, budget))
         .map_err(AdmitRefusal::WakeFailed)
 }
 

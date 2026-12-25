@@ -30,7 +30,7 @@ pub(super) enum EntryState {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "EntryRecord", into = "EntryRecord")]
 pub(crate) struct IndexEntry {
-    pub(crate) id:       MessageId,
+    pub(super) id:       MessageId,
     pub(super) priority: Priority,
     /// The size of the stored file.
     pub(crate) bytes:    u64,
@@ -158,7 +158,7 @@ impl Index {
     }
 
     /// The messages of `priority` that no delivery has, in arrival order.
-    pub(crate) fn unclaimed(&self, priority: Priority) -> impl Iterator<Item = &IndexEntry> {
+    pub(super) fn unclaimed(&self, priority: Priority) -> impl Iterator<Item = &IndexEntry> {
         self.entries
             .iter()
             .filter(move |entry| entry.priority == priority && entry.state == EntryState::Pending)

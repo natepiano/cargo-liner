@@ -74,6 +74,8 @@
 - Accept for `courier.wake.retry_delays_seconds` only a geometric series that stays equal or increases. Another list takes the default.
 - Add `repair`, which opens an alert for a mailbox whose last `wake` failed and arms its timer again.
 - Add `restore`, which arms each timer that the service manager does not have.
+- Put the machine of the mailbox in the name of each timer: `cargo-courier-wake-<owner>-<mailbox>-<version>` and `cargo-courier-repair-wake-<owner>-<mailbox>-<time>`. A name that is too long starts no timer.
+- Give each mailbox its own time limit and read limit in `restore`.
 - Store a timer in the mailbox before its start, so `restore` finds a timer that never started. The admission of a message starts its timer first and then stores it.
 - Look for the receipt of stored mail also 300 and 900 seconds after its submission. The delivery is `uncertain` only after the last check.
 - Raise the default of `courier.receipt.check_bytes` to 1,048,576, and the default and the largest value of `courier.attempt.read_bytes` to 2,097,152.
@@ -81,5 +83,8 @@
 - Check an old settings file against the new defaults. With a `courier.attempt.read_bytes` below 1,048,576, also set a `courier.receipt.check_bytes` that is not larger, or both settings take their defaults. With the default checks, `courier.receipt.keep_hours` must now cover the sum of `courier.retry.delays_seconds` plus 900 seconds, not 90. If it does not, these two settings and `courier.receipt.check_offsets_seconds` take their defaults.
 - Refuse a count in the settings that is above its largest value: `courier.batch.messages` above 32, `courier.receipt.page_entries` above 256, and `courier.mailbox.routine_messages`, `courier.mailbox.urgent_messages` or `max_keys` above 512. The setting then takes its default.
 - Refuse a sum of `courier.mailbox.routine_messages` and `courier.mailbox.urgent_messages` above 512. Both settings then take their defaults.
-- Remove expired receipts, old temporary files and old reservations in `wake`. A mailbox that holds nothing more keeps only its lock file.
+- Remove expired receipts, old temporary files and old reservations in `wake`. A mailbox that holds nothing more keeps only its lock file. When its folder holds an unknown entry, it keeps all its files and `wake` names the path.
+- Refuse each change of a mailbox that would follow a symbolic link out of the state folder. The state folder itself can be a link.
 - Write one line without message text for each result to `log/courier.jsonl` in the state folder. The log has at most `courier.log.files` files of `courier.log.file_bytes` bytes, and a file without a new line for `courier.log.keep_days` days is removed.
+- Keep all reads of one delivery of stored mail, with its receipt checks, in `courier.attempt.read_bytes`. A group becomes smaller when its reads do not fit, and mail that does not fit at any size waits for `courier.repair.interval_seconds`.
+- Do not count a message whose file is absent or damaged as a copy of its text, so a new send of the text is not a repeat of it.

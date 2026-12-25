@@ -29,6 +29,7 @@ use serde_json::json;
 use support::courier;
 
 const INDEX: &str = "index.json";
+const LOCK: &str = ".lock";
 const PROGRAM: &str = env!("CARGO_BIN_EXE_cargo-courier");
 const SCHEDULE: &str = "schedule.json";
 const WAKE: [&str; 3] = ["wake", "--mailbox", BUILDER];
@@ -53,6 +54,16 @@ fn stored(machine: &Machine, file: &str) -> io::Result<Value> {
     Ok(serde_json::from_slice(&fs::read(
         machine.mailbox(BUILDER).join(file),
     )?)?)
+}
+
+/// Takes the wake out of the schedule of builder.
+fn forget_wake(machine: &Machine) -> io::Result<()> {
+    let mut schedule = stored(machine, SCHEDULE)?;
+    schedule["wake"] = Value::Null;
+    fs::write(
+        machine.mailbox(BUILDER).join(SCHEDULE),
+        schedule.to_string(),
+    )
 }
 
 /// The message files of builder with their content.
@@ -317,12 +328,7 @@ fn a_restore_of_one_mailbox_prints_its_result() -> io::Result<()> {
         Ok(())
     };
     restore("verified\n")?;
-    let mut schedule = stored(&machine, SCHEDULE)?;
-    schedule["wake"] = Value::Null;
-    fs::write(
-        machine.mailbox(BUILDER).join(SCHEDULE),
-        schedule.to_string(),
-    )?;
+    forget_wake(&machine)?;
     restore("armed\n")?;
     let wake = armed_wake(&machine)?;
     restore("verified\n")?;
@@ -331,6 +337,31 @@ fn a_restore_of_one_mailbox_prints_its_result() -> io::Result<()> {
     assert_done(&output);
     assert_eq!(output.stdout, b"");
     assert_eq!(armed_wake(&machine)?, wake);
+    Ok(())
+}
+
+#[test]
+fn an_error_line_has_the_program_the_command_and_each_cause() -> io::Result<()> {
+    let machine = machine()?;
+    Request::new("text").assert_reply(&machine, "kept")?;
+    forget_wake(&machine)?;
+    // No process can lock a folder.
+    let lock = machine.mailbox(BUILDER).join(LOCK);
+    fs::remove_file(&lock)?;
+    fs::create_dir(&lock)?;
+    let cause = fs::read(&lock)
+        .err()
+        .map_or_default(|error| error.to_string());
+
+    let output = machine.run(&["restore"], b"")?;
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let line = format!("cargo-courier restore: {BUILDER}: the lock cannot be used: {cause}");
+    assert_eq!(
+        stderr.lines().filter(|found| *found == line).count(),
+        1,
+        "{stderr}"
+    );
     Ok(())
 }
 

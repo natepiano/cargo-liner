@@ -5,6 +5,7 @@ use std::fs;
 use std::fs::OpenOptions;
 use std::io;
 use std::io::Read;
+use std::num::NonZeroU64;
 use std::path::Path;
 use std::process::Command;
 use std::process::Stdio;
@@ -30,6 +31,7 @@ use super::constants::MAILBOX_MESSAGES;
 use super::constants::PENDING_FOLDER;
 use super::constants::RECOUNT_FILES;
 use super::constants::SCHEDULE_FILE;
+use super::constants::SCHEDULE_HEAD_BYTES;
 use super::constants::SCHEDULE_LIMITS;
 use super::constants::TEMPORARY_FOLDER;
 use super::durable;
@@ -53,7 +55,10 @@ use super::schedule::NoticeState;
 use super::schedule::Reservation;
 use super::schedule::Schedule;
 use super::schedule::ScheduleError;
+use super::schedule::ScheduleHead;
+use crate::budget::Budget;
 use crate::budget::Deadline;
+use crate::budget::ReadAllowance;
 use crate::identity::DeliveryId;
 use crate::identity::MessageId;
 use crate::identity::Priority;
@@ -214,6 +219,37 @@ fn a_stale_commit_keeps_the_stored_deadline() {
     );
     let stored = Schedule::read(&mailbox.folder, budget).unwrap();
     assert_eq!(stored.earliest_deadline(), Some(early));
+}
+
+#[test]
+fn the_start_of_a_long_schedule_has_each_field_of_its_head() {
+    let mut fixture = Fixture::new();
+    let budget = &mut fixture::budget();
+    let mailbox = fixture.open().unwrap();
+    let lock = mailbox.lock(budget).unwrap();
+    let (mut schedule, _) = Mailbox::read(&lock, budget).unwrap();
+    let version = schedule.version;
+    // Each number has its longest form.
+    schedule.writer_generation = u64::MAX;
+    schedule.receipt_pages = NonZeroU64::MAX;
+    for _ in 0..SCHEDULE_HEAD_BYTES {
+        let condition = NoticeCondition::Failed {
+            delivery: DeliveryId::new(),
+        };
+        schedule.request_notice(condition, fixture::time("2026-02-28T10:00:00Z"));
+    }
+    schedule.commit(&lock, version, budget).unwrap();
+
+    // The complete schedule does not fit in these bytes.
+    let budget = &mut Budget {
+        reads: ReadAllowance::new(SCHEDULE_HEAD_BYTES),
+        ..fixture::budget()
+    };
+    let head = ScheduleHead::read(&mailbox.folder, budget).unwrap();
+    assert_eq!(
+        (head.writer_generation, head.receipt_pages),
+        (u64::MAX, NonZeroU64::MAX)
+    );
 }
 
 #[test]

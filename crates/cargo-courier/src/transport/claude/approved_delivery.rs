@@ -69,7 +69,7 @@ impl ApprovedDelivery {
         self,
         recipient: &LiveSession,
         take_place: impl FnOnce(&mut Budget) -> Result<Place, LimitError>,
-        before_write: &dyn Fn() -> PreWrite,
+        before_write: &dyn Fn(&mut Budget) -> PreWrite,
         budget: &mut Budget,
     ) -> SubmitResult {
         let connection = match VerifiedConnection::connect(recipient, budget) {
@@ -81,7 +81,7 @@ impl ApprovedDelivery {
             Ok(Place::Later(at)) => return SubmitResult::Later(at),
             Err(error) => return nothing_written(error),
         }
-        if before_write() == PreWrite::Stop {
+        if before_write(budget) == PreWrite::Stop {
             return SubmitResult::Rejected(RejectionReason::Stopped);
         }
         match connection.write_once(&self.frame, CLOSE_WAIT, budget) {

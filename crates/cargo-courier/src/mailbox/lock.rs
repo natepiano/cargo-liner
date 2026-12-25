@@ -13,6 +13,7 @@ use std::time::Instant;
 
 use super::constants::LOCK_FILE;
 use super::constants::LOCK_RETRY;
+use super::constants::NO_FOLLOW;
 use super::constants::PRIVATE_FILE_MODE;
 
 /// A locked file of a folder. The lock ends with this value or with its process.
@@ -40,13 +41,15 @@ pub(crate) enum LockError {
 
 impl LockedFile {
     /// Locks the file `name` of `folder`, or gives `LockError::Busy` after `wait`. It creates an
-    /// absent file. With no wait it tries one time.
+    /// absent file, and a link in the place of the file is an error. With no wait it tries one
+    /// time.
     pub(crate) fn acquire(folder: &Path, name: &str, wait: Duration) -> Result<Self, LockError> {
         let file = OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(false)
             .mode(PRIVATE_FILE_MODE)
+            .custom_flags(NO_FOLLOW)
             .open(folder.join(name))?;
         let start = Instant::now();
         loop {

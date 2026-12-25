@@ -3,8 +3,11 @@
 //! A call can stop after each entry. The entries that it removed are absent for the next call.
 
 use std::fs;
+use std::fs::FileType;
 use std::io::ErrorKind;
+use std::iter;
 use std::path::Path;
+use std::path::PathBuf;
 
 use super::Mailbox;
 use super::MailboxError;
@@ -12,14 +15,14 @@ use super::capacity;
 use super::claim;
 use super::claim::ClaimContent;
 use super::claim::StoredClaim;
-use super::constants::CLEANUP_RECEIPTS;
 use super::constants::CLEANUP_RESERVATIONS;
-use super::constants::DAMAGED_FOLDER;
-use super::constants::DELIVERY_FOLDER;
 use super::constants::FIRST_GENERATION;
 use super::constants::INDEX_FILE;
 use super::constants::LOCK_FILE;
-use super::constants::PENDING_FOLDER;
+use super::constants::MAIL_FOLDERS;
+use super::constants::RECEIPT_FOLDERS;
+use super::constants::RECEIPTS_FOLDER;
+use super::constants::REPEAT_FILE;
 use super::constants::SCHEDULE_FILE;
 use super::constants::TEMPORARY_FOLDER;
 use super::constants::TEMPORARY_SUFFIX;
@@ -35,7 +38,6 @@ use super::log::LogSubject;
 use super::pending;
 use super::receipts;
 use super::receipts::PageNumber;
-use super::receipts::ReceiptError;
 use super::repeat;
 use super::schedule;
 use super::schedule::CleanupPosition;
@@ -45,6 +47,7 @@ use super::settlement::Books;
 use super::settlement::Terms;
 use super::support;
 use crate::budget::Budget;
+use crate::budget::Deadline;
 use crate::identity::MailboxId;
 use crate::identity::MessageId;
 use crate::identity::Priority;
@@ -89,7 +92,7 @@ impl Area {
         match self {
             Self::Temporary => TEMPORARY_FOLDER,
             Self::Reservations => CLEANUP_RESERVATIONS,
-            Self::Receipts => CLEANUP_RECEIPTS,
+            Self::Receipts => RECEIPTS_FOLDER,
         }
     }
 
@@ -121,6 +124,47 @@ enum Contents {
     Mail,
 }
 
+/// The kinds of entries that the folder of a mailbox can have.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EntryKind {
+    File,
+    Folder,
+}
+
+impl EntryKind {
+    /// Whether an empty mailbox can have an entry of this kind at `path` in its folder.
+    fn is_known_at(self, path: &Path) -> bool {
+        let is_one_of = |names: &[&str]| names.iter().any(|name| path == Path::new(name));
+        match self {
+            Self::File => {
+                is_one_of(&[INDEX_FILE, LOCK_FILE, REPEAT_FILE, SCHEDULE_FILE])
+                    || receipts::is_page(path)
+            },
+            Self::Folder => is_one_of(&MAIL_FOLDERS) || is_one_of(&RECEIPT_FOLDERS),
+        }
+    }
+}
+
+/// The type of an entry on the disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EntryType {
+    Usual(EntryKind),
+    /// A symbolic link, a pipe, a socket or a device. No mailbox has one.
+    Special,
+}
+
+impl From<FileType> for EntryType {
+    fn from(file_type: FileType) -> Self {
+        if file_type.is_file() {
+            Self::Usual(EntryKind::File)
+        } else if file_type.is_dir() {
+            Self::Usual(EntryKind::Folder)
+        } else {
+            Self::Special
+        }
+    }
+}
+
 /// The entries that one call can still inspect, with the records that it changes.
 struct Sweep<'a> {
     books:  Books<'a>,
@@ -129,8 +173,9 @@ struct Sweep<'a> {
     left:   usize,
     /// The first expiry that this cleanup saw, also in its earlier calls.
     expiry: Option<Timestamp>,
-    /// The error of the first damaged receipt page. The call gives it after its other work.
-    damage: Result<(), ReceiptError>,
+    /// The first error about a damaged receipt page or about an unknown entry. The call gives it
+    /// after its other work.
+    damage: Result<(), MailboxError>,
 }
 
 impl Sweep<'_> {
@@ -300,7 +345,7 @@ impl Sweep<'_> {
     ) -> Result<AreaStep, MailboxError> {
         let Terms { settings, now, .. } = self.books.terms;
         let lock = self.books.lock;
-        let referenced = self.referenced(budget)?;
+        let referenced = self.referenced(budget.deadline)?;
         let pages: Vec<_> = self
             .pages()
             .map(|(page, priority)| (page, priority, receipts::file_name(page, priority)))
@@ -311,9 +356,7 @@ impl Sweep<'_> {
         for (page, priority, file) in pages.into_iter().skip(start) {
             let entries = match receipts::expiries(lock.folder(), page, priority, budget) {
                 Err(error) if error.is_damaged() => {
-                    if self.damage.is_ok() {
-                        self.damage = Err(error);
-                    }
+                    self.note_damage(error.into());
                     Vec::new()
                 },
                 entries => entries?,
@@ -353,7 +396,7 @@ impl Sweep<'_> {
     }
 
     /// The messages that the index or a claim names.
-    fn referenced(&self, budget: &mut Budget) -> Result<Vec<MessageId>, MailboxError> {
+    fn referenced(&self, deadline: Deadline) -> Result<Vec<MessageId>, MailboxError> {
         let mailbox = self.books.mailbox;
         let mut messages: Vec<_> = self
             .books
@@ -365,7 +408,7 @@ impl Sweep<'_> {
         for delivery in claim::list(&mailbox.folder)? {
             // The index still names the messages of a claim with damaged content.
             if let ClaimContent::Readable(claim) =
-                StoredClaim::read_content(mailbox, delivery, budget)?
+                StoredClaim::read_content(mailbox, delivery, deadline)?
             {
                 messages.extend(&claim.facts().messages);
             }
@@ -385,6 +428,13 @@ impl Sweep<'_> {
     /// Notes that an entry stays, and that the cleanup looks at it again at `at`.
     fn keep_until(&mut self, at: Timestamp) { schedule::keep_earliest(&mut self.expiry, at); }
 
+    /// Notes `error` for the end of the call. The first error stays.
+    fn note_damage(&mut self, error: MailboxError) {
+        if self.damage.is_ok() {
+            self.damage = Err(error);
+        }
+    }
+
     /// Notes that the next call continues after `entry`. Call `keep_until` for that entry before
     /// this.
     fn move_after(&mut self, entry: String) {
@@ -394,33 +444,64 @@ impl Sweep<'_> {
         };
     }
 
-    /// Ends the cleanup after its last entry. An empty mailbox loses its files. The schedule of a
-    /// mailbox that moved to another writer keeps the generation that refuses the earlier writer,
-    /// so the files of that mailbox stay.
+    /// Ends the cleanup after its last entry. An empty mailbox loses its files, but one with an
+    /// unknown entry keeps them all. The schedule of a mailbox that moved to another writer keeps
+    /// the generation that refuses the earlier writer, so the files of that mailbox stay too.
     fn finish(mut self, budget: &mut Budget) -> Result<CleanupStep, MailboxError> {
         let Terms { settings, now, .. } = self.books.terms;
-        let contents = self.contents(budget)?;
-        if contents == Contents::Nothing
-            && self.books.schedule.writer_generation == FIRST_GENERATION
-        {
-            remove_files(self.books.lock)?;
-            return Ok(CleanupStep::Emptied);
-        }
-        let schedule = &mut self.books.schedule;
-        schedule.cleanup_position = CleanupPosition::Complete;
-        schedule.deadlines.cleanup = match contents {
-            Contents::Nothing => None,
-            Contents::Repeats(until) => Some(until),
+        let later = now.plus(settings.receipts.keep);
+        let next = match self.contents(budget)? {
             // What stays can have no expiry, and an entry can come between two calls into an area
             // that the first call inspected.
-            Contents::Mail => Some(
-                self.expiry
-                    .unwrap_or_else(|| now.plus(settings.receipts.keep)),
-            ),
+            Contents::Mail => Some(self.expiry.unwrap_or(later)),
+            Contents::Repeats(until) => Some(until),
+            Contents::Nothing if self.books.schedule.writer_generation != FIRST_GENERATION => None,
+            Contents::Nothing => match self.list_entries() {
+                Ok(entries) => {
+                    remove_files(self.books.lock, &entries)?;
+                    return Ok(CleanupStep::Emptied);
+                },
+                Err(error) => {
+                    self.note_damage(error);
+                    Some(later)
+                },
+            },
         };
+        let schedule = &mut self.books.schedule;
+        schedule.cleanup_position = CleanupPosition::Complete;
+        schedule.deadlines.cleanup = next;
         self.books.commit_schedule(budget)?;
         self.damage?;
         Ok(CleanupStep::Done)
+    }
+
+    /// Each entry of an empty mailbox. A folder comes after the entries that it holds. An entry
+    /// that no mailbox has, or that has another kind, is an error.
+    fn list_entries(&self) -> Result<Vec<(PathBuf, EntryKind)>, MailboxError> {
+        let mailbox = self.books.lock.folder();
+        let mut found = Vec::new();
+        // The empty name is the folder of the mailbox.
+        for folder in iter::once("").chain(RECEIPT_FOLDERS).map(Path::new) {
+            let path = mailbox.join(folder);
+            let entries = match fs::read_dir(&path) {
+                Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                entries => entries.map_err(DurableError::at(&path))?,
+            };
+            for entry in entries {
+                let entry = entry.map_err(DurableError::at(&path))?;
+                let path = entry.path();
+                let file_type = entry.file_type().map_err(DurableError::at(&path))?;
+                let name = folder.join(entry.file_name());
+                match EntryType::from(file_type) {
+                    EntryType::Usual(kind) if kind.is_known_at(&name) => found.push((path, kind)),
+                    EntryType::Usual(_) | EntryType::Special => {
+                        return Err(MailboxError::UnknownEntry(path));
+                    },
+                }
+            }
+        }
+        found.reverse();
+        Ok(found)
     }
 
     /// Looks at the files, because the counts can differ from them after a stop.
@@ -441,12 +522,7 @@ impl Sweep<'_> {
         {
             return Ok(Contents::Mail);
         }
-        for name in [
-            DAMAGED_FOLDER,
-            DELIVERY_FOLDER,
-            PENDING_FOLDER,
-            TEMPORARY_FOLDER,
-        ] {
+        for name in MAIL_FOLDERS {
             if has_entry(&lock.folder().join(name))? {
                 return Ok(Contents::Mail);
             }
@@ -468,8 +544,8 @@ impl Sweep<'_> {
 
 /// Removes expired entries of the mailbox and inspects at most `limit` entries. It looks only at
 /// file metadata, at the records and at the receipt pages. It never removes a pending message, an
-/// item in `damaged/`, a claim or a damaged receipt page. Such a page stops no other work, and its
-/// error is the result.
+/// item in `damaged/`, a claim, a damaged receipt page or an entry that no mailbox has. Such a page
+/// or entry stops no other work, and its error is the result.
 pub(crate) fn clean(
     mailbox: &Mailbox,
     terms: Terms<'_>,
@@ -517,49 +593,53 @@ fn clean_files(
     }
 }
 
-/// Whether `folder` holds anything. An absent folder holds nothing.
-fn has_entry(folder: &Path) -> Result<bool, DurableError> {
-    match fs::read_dir(folder) {
+/// Whether the folder `path` holds anything. An absent folder holds nothing, and a path that is no
+/// folder holds nothing too.
+fn has_entry(path: &Path) -> Result<bool, DurableError> {
+    match fs::symlink_metadata(path) {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
-        entries => Ok(entries.map_err(DurableError::at(folder))?.next().is_some()),
+        Ok(metadata) if !metadata.is_dir() => Ok(false),
+        metadata => metadata
+            .and_then(|_| fs::read_dir(path))
+            .map(|mut entries| entries.next().is_some())
+            .map_err(DurableError::at(path)),
     }
 }
 
-/// Removes each file of an empty mailbox except the lock. The schedule goes first, so a stop after
+/// Removes `entries` of an empty mailbox except the lock. The schedule goes first, so a stop after
 /// it leaves a mailbox with no work. An error after that changes no result, because the next
 /// admission makes the files again.
-fn remove_files(lock: &MailboxLock) -> Result<(), DurableError> {
+fn remove_files(lock: &MailboxLock, entries: &[(PathBuf, EntryKind)]) -> Result<(), DurableError> {
     let schedule = lock.folder().join(SCHEDULE_FILE);
     match durable::remove(lock, &[SCHEDULE_FILE.to_owned()]) {
         // Without a proof that the schedule is gone, the mailbox still has it.
         Err(error) if schedule.try_exists().unwrap_or(true) => Err(error),
         removed => {
-            support::print_failure(removed.and_then(|_| remove_other_files(lock)));
+            support::print_failure(removed.and_then(|_| remove_other_files(lock, entries)));
             Ok(())
         },
     }
 }
 
-/// Removes what `remove_files` left after the schedule.
-fn remove_other_files(lock: &MailboxLock) -> Result<(), DurableError> {
-    durable::remove(lock, &[INDEX_FILE.to_owned()])?;
-    let folder = lock.folder();
-    for entry in fs::read_dir(folder).map_err(DurableError::at(folder))? {
-        let entry = entry.map_err(DurableError::at(folder))?;
-        if entry.file_name() == LOCK_FILE {
+/// Removes what `remove_files` left after the schedule. It continues after an error and gives the
+/// first one. A folder that is not empty stays.
+fn remove_other_files(
+    lock: &MailboxLock,
+    entries: &[(PathBuf, EntryKind)],
+) -> Result<(), DurableError> {
+    let lock_file = lock.folder().join(LOCK_FILE);
+    let schedule = lock.folder().join(SCHEDULE_FILE);
+    let mut result = Ok(());
+    for (path, kind) in entries {
+        if *path == lock_file || *path == schedule {
             continue;
         }
-        let path = entry.path();
-        entry
-            .file_type()
-            .and_then(|kind| {
-                if kind.is_dir() {
-                    fs::remove_dir_all(&path)
-                } else {
-                    fs::remove_file(&path)
-                }
-            })
-            .map_err(DurableError::at(&path))?;
+        let removed = match kind {
+            EntryKind::File => fs::remove_file(path),
+            EntryKind::Folder => fs::remove_dir(path),
+        };
+        result = result.and_then(|()| removed.map_err(DurableError::at(path)));
     }
-    durable::flush_parent(&folder.join(LOCK_FILE))
+    let flushed = durable::flush_parent(&lock_file);
+    result.and(flushed)
 }

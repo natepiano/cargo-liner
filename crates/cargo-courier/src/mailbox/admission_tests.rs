@@ -226,11 +226,9 @@ fn a_message_enters_with_its_index_entry_and_its_wake() {
     let routine = schedule.counts.routine;
     assert_eq!((routine.messages, routine.bytes), (1, bytes));
 
-    let unit = "cargo-courier-wake-staff-s0a1b2c3d4e5-2";
-    let repair = format!(
-        "cargo-courier-repair@{}:staff-s0a1b2c3d4e5:2.service",
-        scene.fixture.settings.machines.timer
-    );
+    let owner = &scene.fixture.settings.machines.timer;
+    let unit = format!("cargo-courier-wake-{owner}-staff-s0a1b2c3d4e5-2");
+    let repair = format!("cargo-courier-repair@{owner}:staff-s0a1b2c3d4e5:2.service");
     assert_eq!(
         scene.calls(),
         [
@@ -996,7 +994,9 @@ fn a_writer_keeps_its_timer_while_a_later_wake_can_fail() {
 fn prepare(scene: &Scene) -> (PreparedWake, String) {
     let mut prepared = None;
     scene.change(|schedule| {
-        prepared = Some(PreparedWake::store_in(schedule, &scene.mailbox, start()).unwrap());
+        let settings = &scene.fixture.settings;
+        let stored = PreparedWake::store_in(schedule, &scene.mailbox, start(), settings);
+        prepared = Some(stored.unwrap());
     });
     (prepared.unwrap(), stored_unit(scene))
 }

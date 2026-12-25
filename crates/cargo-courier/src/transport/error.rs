@@ -43,6 +43,13 @@ pub(crate) enum RouteError {
     ServerRefused,
     #[error("the recipient takes no direct mail")]
     RecipientRefused,
+    /// The attempt read almost all of its bytes, or had too few left for the next read.
+    #[error("the attempt read {read} of the {allowance} bytes that it permits before the write")]
+    ReadLimit { allowance: u64, read: u64 },
+    /// A size test found that the bytes that are left are too few. `required` is for the smallest
+    /// delivery that is possible.
+    #[error("the delivery needs {required} more bytes, and the attempt has {allowance} bytes left")]
+    ReadsTooLarge { allowance: u64, required: u64 },
     #[error(transparent)]
     Allowance(#[from] AllowanceError),
     #[error(transparent)]
