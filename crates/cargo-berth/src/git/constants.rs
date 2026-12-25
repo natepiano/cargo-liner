@@ -82,6 +82,13 @@ pub(super) const GIT_REPOSITORY_ENVIRONMENT: [&str; 5] = [
 
 include!("constants/child.rs");
 
+// commit graph
+/// The number of commits that one word of a `CommitBits` holds.
+pub(super) const COMMITS_PER_WORD: usize = 64;
+/// The most commits that one path log names with `^`. The system limits the length of a command
+/// line, so a longer list could stop the log with an error.
+pub(super) const MAXIMUM_BOUNDARY_COMMITS: usize = 500;
+
 // Configuration spellings: `GIT_ATTRIBUTES_FILE_KEY` through `GIT_SPLIT_INDEX_KEY`.
 /// File with the attributes of the user.
 pub(super) const GIT_ATTRIBUTES_FILE_KEY: &str = "core.attributesFile";
@@ -129,6 +136,16 @@ pub(super) const GIT_SPARSE_CHECKOUT_KEY: &str = "core.sparseCheckout";
 /// Split index configuration.
 pub(super) const GIT_SPLIT_INDEX_KEY: &str = "core.splitIndex";
 
+// Exit statuses: `GIT_MERGE_TREE_CLEAN_EXIT_CODE` through `GIT_NO_MERGE_BASE_EXIT_CODE`.
+/// Git's documented result when `merge-tree` completes without conflicts.
+pub(super) const GIT_MERGE_TREE_CLEAN_EXIT_CODE: i32 = 0;
+/// Git's documented result when `merge-tree` writes a tree containing conflicts.
+pub(super) const GIT_MERGE_TREE_CONFLICT_EXIT_CODE: i32 = 1;
+/// Git's documented result when `merge-base --is-ancestor` finds no ancestry.
+pub(super) const GIT_NOT_ANCESTOR_EXIT_CODE: i32 = 1;
+/// Git's documented result when two commits have no merge base.
+pub(super) const GIT_NO_MERGE_BASE_EXIT_CODE: i32 = 1;
+
 // File-mode bits: `EXECUTE_PERMISSION_BITS` through `GIT_FILE_TYPE_MASK`.
 /// Execute permission of the owner, the group and the other users.
 pub(crate) const EXECUTE_PERMISSION_BITS: u32 = 0o111;
@@ -165,7 +182,7 @@ pub(super) const GIT_UPDATE_REF_COMMAND: &str = "update-ref";
 /// The `worktree` subcommand.
 pub(super) const GIT_WORKTREE_COMMAND: &str = "worktree";
 
-// Argument spellings: `GIT_BATCH_CHECK_OBJECT_FORMAT_ARG` through `GIT_WORKTREE_LIST_ARG`.
+// Argument spellings: `GIT_BATCH_CHECK_OBJECT_FORMAT_ARG` through `GIT_WRITE_TREE_ARG`.
 /// Ask `cat-file` to classify one object per input line.
 /// Ask `cat-file` for the resolved object id and object type of each input expression.
 pub(super) const GIT_BATCH_CHECK_OBJECT_FORMAT_ARG: &str =
@@ -183,6 +200,10 @@ pub(super) const GIT_DENSE_COMBINED_ARG: &str = "--diff-merges=dense-combined";
 pub(super) const GIT_FIRST_PARENT_ARG: &str = "--first-parent";
 /// List merge changes against the first parent.
 pub(super) const GIT_FIRST_PARENT_MERGE_DIFF_ARG: &str = "--diff-merges=first-parent";
+/// Keep each commit that touches a path, also when a merge gives the path the same content again.
+pub(super) const GIT_FULL_HISTORY_ARG: &str = "--full-history";
+/// Print the complete reference name from `for-each-ref`.
+pub(super) const GIT_FULL_REF_FORMAT_ARG: &str = "--format=%(refname)";
 /// Continue a revision walk when one supplied object cannot be resolved.
 pub(super) const GIT_IGNORE_MISSING_ARG: &str = "--ignore-missing";
 /// Delimit incursion-log commit fields with NUL and start each record with NUL.
@@ -194,26 +215,24 @@ pub(super) const GIT_LEFT_RIGHT_ARG: &str = "--left-right";
 pub(super) const GIT_MAX_COUNT_ARG_PREFIX: &str = "--max-count=";
 /// Read only the newest reflog entry.
 pub(super) const GIT_MAX_COUNT_ONE_ARG: &str = "--max-count=1";
-/// Print only affected repository paths.
-pub(super) const GIT_NAME_ONLY_ARG: &str = "--name-only";
-/// Print each affected repository path with its change status.
-pub(super) const GIT_NAME_STATUS_ARG: &str = "--name-status";
-/// Keep each commit that touches a path, also when a merge gives the path the same content again.
-pub(super) const GIT_FULL_HISTORY_ARG: &str = "--full-history";
+/// Supply an explicit merge base to `merge-tree`.
+pub(super) const GIT_MERGE_BASE_ARG_PREFIX: &str = "--merge-base=";
 /// Compare a merge commit with each of its parents.
 ///
 /// The short form `-m` takes its format from `log.diffMerges`, which can hide a merge.
 pub(super) const GIT_MERGE_DIFF_PER_PARENT_ARG: &str = "--diff-merges=separate";
-/// Print the complete reference name from `for-each-ref`.
-pub(super) const GIT_FULL_REF_FORMAT_ARG: &str = "--format=%(refname)";
-/// Supply an explicit merge base to `merge-tree`.
-pub(super) const GIT_MERGE_BASE_ARG_PREFIX: &str = "--merge-base=";
 /// Ask `merge-tree` for its messages.
 pub(super) const GIT_MESSAGES_ARG: &str = "--messages";
+/// Print only affected repository paths.
+pub(super) const GIT_NAME_ONLY_ARG: &str = "--name-only";
+/// Print each affected repository path with its change status.
+pub(super) const GIT_NAME_STATUS_ARG: &str = "--name-status";
 /// Do not start maintenance after a fetch.
 pub(super) const GIT_NO_AUTO_MAINTENANCE_ARG: &str = "--no-auto-maintenance";
 /// Omit commit headers from a path listing.
 pub(super) const GIT_NO_COMMIT_FORMAT_ARG: &str = "--format=";
+/// Do not follow a file through a rename.
+pub(super) const GIT_NO_FOLLOW_ARG: &str = "--no-follow";
 /// Omit merge commits, which carry no patch of their own to compare.
 pub(super) const GIT_NO_MERGES_ARG: &str = "--no-merges";
 /// Omit `merge-tree`'s informational messages, leaving the tree id and conflicted paths.
@@ -222,6 +241,8 @@ pub(super) const GIT_NO_MESSAGES_ARG: &str = "--no-messages";
 pub(super) const GIT_NO_RECURSE_SUBMODULES_ARG: &str = "--no-recurse-submodules";
 /// Compare renames as their deletion and addition patches.
 pub(super) const GIT_NO_RENAMES_ARG: &str = "--no-renames";
+/// Leave out the signature check of each commit.
+pub(super) const GIT_NO_SHOW_SIGNATURE_ARG: &str = "--no-show-signature";
 /// Do not fetch tags.
 pub(super) const GIT_NO_TAGS_ARG: &str = "--no-tags";
 /// Leave `FETCH_HEAD` unchanged.
@@ -231,12 +252,12 @@ pub(super) const GIT_NUL_TERMINATED_ARG: &str = "-z";
 /// Find one common ancestor across every supplied commit.
 /// Print each selected commit with its direct parents.
 pub(super) const GIT_PARENTS_ARG: &str = "--parents";
-/// Ask `rev-parse` to resolve its path result to an absolute path.
-pub(super) const GIT_PATH_FORMAT_ABSOLUTE_ARG: &str = "--path-format=absolute";
-/// Ask `rev-parse` to resolve a repository path after configuration overrides.
-pub(super) const GIT_PATH_ARG: &str = "--git-path";
 /// Separate revision arguments from repository pathspecs.
 pub(super) const GIT_PATHSPEC_SEPARATOR: &str = "--";
+/// Ask `rev-parse` to resolve a repository path after configuration overrides.
+pub(super) const GIT_PATH_ARG: &str = "--git-path";
+/// Ask `rev-parse` to resolve its path result to an absolute path.
+pub(super) const GIT_PATH_FORMAT_ABSOLUTE_ARG: &str = "--path-format=absolute";
 /// Prefix a `for-each-ref` object-tip filter.
 pub(super) const GIT_POINTS_AT_ARG_PREFIX: &str = "--points-at=";
 /// Request a stable machine-readable worktree listing.
@@ -245,23 +266,23 @@ pub(super) const GIT_PORCELAIN_ARG: &str = "--porcelain";
 pub(super) const GIT_QUIET_ARG: &str = "--quiet";
 /// Recurse into subtrees while comparing tree objects.
 pub(super) const GIT_RECURSIVE_ARG: &str = "-r";
-/// List a revision walk oldest first.
-pub(super) const GIT_REVERSE_ARG: &str = "--reverse";
-/// Compare a parentless commit with the empty tree.
-pub(super) const GIT_ROOT_ARG: &str = "--root";
 /// Show entries from the named reflog.
 pub(super) const GIT_REFLOG_SHOW_ARG: &str = "show";
 /// Print only each reflog entry's subject.
 pub(super) const GIT_REFLOG_SUBJECT_FORMAT_ARG: &str = "--format=%gs";
+/// List a revision walk oldest first.
+pub(super) const GIT_REVERSE_ARG: &str = "--reverse";
+/// Compare a parentless commit with the empty tree.
+pub(super) const GIT_ROOT_ARG: &str = "--root";
 /// Ask `rev-parse` for the repository worktree root.
 /// Read revision arguments from standard input.
 pub(super) const GIT_STDIN_ARG: &str = "--stdin";
 /// Disable rename detection through the merge strategy option boundary.
 pub(super) const GIT_STRATEGY_OPTION_NO_RENAMES_ARG: &str = "-Xno-renames";
-/// Ask `merge-tree` to write its result tree object.
-pub(super) const GIT_WRITE_TREE_ARG: &str = "--write-tree";
 /// List registered worktrees.
 pub(super) const GIT_WORKTREE_LIST_ARG: &str = "list";
+/// Ask `merge-tree` to write its result tree object.
+pub(super) const GIT_WRITE_TREE_ARG: &str = "--write-tree";
 
 // Output spellings: `GIT_AMBIGUOUS_OBJECT_SUFFIX` through `GIT_RIGHT_COMMIT_MARK`.
 /// Suffix reported by `cat-file --batch-check` for an ambiguous object expression.
@@ -278,17 +299,6 @@ pub(super) const GIT_MISSING_OBJECT_SUFFIX: &str = " missing";
 pub(super) const GIT_RANGE_COMMIT_RECORD_MARKER: &str = "cargo-berth-range-commit";
 /// Prefix `--left-right` gives a commit found only on the right side.
 pub(super) const GIT_RIGHT_COMMIT_MARK: char = '>';
-
-// Status of some files: `GIT_LITERAL_TOP_PATHSPEC_PREFIX` through `MAXIMUM_STATUS_PATHSPECS`.
-/// Prefix that makes a repository-root-relative pathspec literal.
-pub(super) const GIT_LITERAL_TOP_PATHSPEC_PREFIX: &str = ":(top,literal)";
-/// The largest number of files that a status finds in the trees of `HEAD` one by one. In a checkout
-/// of 4,000 files, the complete status costs as much as about 500 files.
-pub(super) const MAXIMUM_HEAD_LOOKUPS: usize = 500;
-/// The largest number of files that one status names as pathspecs. Each pathspec is compared with
-/// each index entry. In a checkout of 4,000 files, the complete status costs as much as about 75
-/// files.
-pub(super) const MAXIMUM_STATUS_PATHSPECS: usize = 75;
 
 // Reference spellings: `GIT_ANCESTOR_RANGE_INFIX` through `RESERVATION_RETENTION_REF_PREFIX`.
 /// Infix selecting the commits reachable from the second revision but not the first.
@@ -325,16 +335,6 @@ pub(super) const GIT_SYMMETRIC_RANGE_INFIX: &str = "...";
 /// The private namespace used to retain reservation commits.
 pub(super) const KEPT_WORK_REF_PREFIX: &str = "refs/cargo-berth/kept-work/";
 pub(super) const RESERVATION_RETENTION_REF_PREFIX: &str = "refs/cargo-berth/reservations/";
-
-// Exit statuses: `GIT_NO_MERGE_BASE_EXIT_CODE` through `GIT_NOT_ANCESTOR_EXIT_CODE`.
-/// Git's documented result when two commits have no merge base.
-pub(super) const GIT_NO_MERGE_BASE_EXIT_CODE: i32 = 1;
-/// Git's documented result when `merge-tree` completes without conflicts.
-pub(super) const GIT_MERGE_TREE_CLEAN_EXIT_CODE: i32 = 0;
-/// Git's documented result when `merge-tree` writes a tree containing conflicts.
-pub(super) const GIT_MERGE_TREE_CONFLICT_EXIT_CODE: i32 = 1;
-/// Git's documented result when `merge-base --is-ancestor` finds no ancestry.
-pub(super) const GIT_NOT_ANCESTOR_EXIT_CODE: i32 = 1;
 
 // refusal diagnostics and process inspection
 /// Extension of a Git lock file.
@@ -398,3 +398,16 @@ pub(super) const UNRELATED_SECTIONS: [&str; 4] = [
     "gc",
     "maintenance",
 ];
+
+// status of some files
+/// Prefix that makes a repository-root-relative pathspec literal.
+pub(super) const GIT_LITERAL_TOP_PATHSPEC_PREFIX: &str = ":(top,literal)";
+/// The largest number of files that a status finds in the trees of `HEAD` one by one. In a checkout
+/// of 4,000 files, the complete status costs as much as about 500 files.
+pub(super) const MAXIMUM_HEAD_LOOKUPS: usize = 500;
+/// The largest number of files that one status names as pathspecs. Each pathspec is compared with
+/// each index entry. In a checkout of 4,000 files, the complete status costs as much as about 75
+/// files.
+pub(super) const MAXIMUM_STATUS_PATHSPECS: usize = 75;
+/// The reason of a failure when Git status reports a rename.
+pub(super) const RENAME_TRACKING_ENABLED: &str = "rename tracking remained enabled";

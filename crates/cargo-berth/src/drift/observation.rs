@@ -472,12 +472,12 @@ impl FingerprintObservation {
         &mut self,
         repository: &RepositorySnapshot,
         first_touch: bool,
-        prior: &mut PriorBaseline,
+        prior_baseline: &mut PriorBaseline,
         checked_and_held: impl Fn(&ReservationScopePath, CoordinationRunId) -> bool,
     ) -> Result<(), DriftFingerprintError> {
         let current = &self.cache_value;
         let Some(mut excluded) =
-            hook::unchanged_files(repository, current, prior, checked_and_held)
+            hook::unchanged_files(repository, current, prior_baseline, checked_and_held)
         else {
             return Ok(());
         };

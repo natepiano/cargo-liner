@@ -63,7 +63,7 @@ impl Fixture {
     }
 }
 
-fn frame(text: &str) -> Frame {
+pub(super) fn frame(text: &str) -> Frame {
     let row = json!({
         "type": "user",
         "priority": "next",
@@ -141,7 +141,7 @@ fn a_write_that_stops_before_its_first_byte_wrote_nothing() {
     drop(fixture.accept());
     assert!(matches!(
         connection.write_once(&frame("text"), &mut tests::ample()),
-        WriteResult::NothingWritten(_)
+        WriteResult::NothingWritten
     ));
 
     let connection = fixture.connect().unwrap();
@@ -149,7 +149,7 @@ fn a_write_that_stops_before_its_first_byte_wrote_nothing() {
     late.deadline = Deadline::after(Duration::ZERO);
     assert!(matches!(
         connection.write_once(&frame("text"), &mut late),
-        WriteResult::NothingWritten(error) if error.kind() == ErrorKind::TimedOut
+        WriteResult::NothingWritten
     ));
     assert_eq!(received(fixture.accept()), [] as [u8; 0]);
 }

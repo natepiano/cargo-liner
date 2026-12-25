@@ -78,7 +78,7 @@ use crate::zone::Zone;
 #[derive(Debug)]
 pub(crate) struct Settings {
     alert_duty:                  String,
-    batch:                       Capacity,
+    pub(crate) batch:            Capacity,
     pub(crate) body_bytes:       u64,
     /// The bytes of the settings files and the zone file.
     pub(crate) bytes_read:       u64,
@@ -96,12 +96,12 @@ pub(crate) struct Settings {
     repair_interval:             Duration,
     pub(crate) repeats:          RepeatSettings,
     pub(crate) routes:           RouteSettings,
-    slots:                       SlotSettings,
+    pub(crate) slots:            SlotSettings,
     pub(crate) temporary_expiry: Duration,
-    version:                     u64,
+    pub(crate) version:          u64,
     wake:                        WakeSettings,
     /// The time zone of the user.
-    zone:                        Zone,
+    pub(crate) zone:             Zone,
     faults:                      Vec<SettingFault>,
 }
 
@@ -121,12 +121,12 @@ struct CodexDaemonSettings {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct DeliverySettings {
     /// The bytes that one attempt can read.
-    read_bytes:         u64,
-    remote_timeout:     Duration,
+    pub(crate) read_bytes:     u64,
+    pub(crate) remote_timeout: Duration,
     /// The wait before each retry. The count is the retry limit.
-    retry_delays:       Vec<Duration>,
-    pub(crate) timeout: Duration,
-    urgent_total:       Duration,
+    pub(crate) retry_delays:   Vec<Duration>,
+    pub(crate) timeout:        Duration,
+    urgent_total:              Duration,
 }
 
 /// The resident memory of a helper that stays active.
@@ -145,12 +145,12 @@ struct LogSettings {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct MachineSettings {
-    connect_timeout: Duration,
-    known:           Vec<Machine>,
+    pub(crate) connect_timeout: Duration,
+    known:                      Vec<Machine>,
     /// The alias of this machine.
-    pub(crate) this: Option<MachineName>,
+    pub(crate) this:            Option<MachineName>,
     /// The alias of the machine that holds each timer.
-    timer:           String,
+    timer:                      String,
 }
 
 /// The machine whose service manager has the timers.
@@ -190,14 +190,14 @@ pub(crate) struct QuietSettings {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ReceiptSettings {
-    check_bytes:             u64,
+    pub(crate) check_bytes:   u64,
     /// The time of each check after the submission.
-    check_offsets:           Vec<Duration>,
-    check_timeout:           Duration,
-    pub(crate) keep:         Duration,
-    pub(crate) page_bytes:   u64,
-    pub(crate) page_entries: u64,
-    pub(crate) pages:        u64,
+    pub(crate) check_offsets: Vec<Duration>,
+    pub(crate) check_timeout: Duration,
+    pub(crate) keep:          Duration,
+    pub(crate) page_bytes:    u64,
+    pub(crate) page_entries:  u64,
+    pub(crate) pages:         u64,
 }
 
 /// The limits of the rule that holds repeated messages.
@@ -217,9 +217,9 @@ pub(crate) struct RouteSettings {
 
 /// The number of deliveries that can run at the same time.
 #[derive(Debug, PartialEq, Eq)]
-struct SlotSettings {
-    routine: u64,
-    urgent:  u64,
+pub(crate) struct SlotSettings {
+    pub(crate) routine: u64,
+    pub(crate) urgent:  u64,
 }
 
 #[derive(Debug, PartialEq, Eq)]

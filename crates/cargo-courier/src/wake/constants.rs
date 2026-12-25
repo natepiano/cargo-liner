@@ -15,6 +15,19 @@ pub(super) const MAILBOX_OPTION: &str = "--mailbox";
 pub(super) const SCHEDULE_VERSION_OPTION: &str = "--version";
 pub(super) const WAKE_COMMAND: &str = "wake";
 
+// slots
+pub(super) const ROUTINE_SLOT: &str = "routine";
+pub(super) const SLOT_SUFFIX: &str = ".lock";
+/// The folder of the slots in the state root.
+pub(super) const SLOTS_FOLDER: &str = "slots";
+pub(super) const URGENT_SLOT: &str = "urgent";
+/// The largest number of mailboxes that wait for a slot.
+pub(super) const WAITING_ENTRIES: usize = 64;
+/// The largest share of one mailbox in the waiting list.
+pub(super) const WAITING_ENTRY_BYTES: usize = 128;
+pub(super) const WAITING_ENTRY_VALUES: usize = 3;
+pub(super) const WAITING_FILE: &str = "waiting.json";
+
 // service manager
 /// A pass that is due sooner has a delay in place of a calendar time.
 pub(super) const CALENDAR_MARGIN: Duration = Duration::from_secs(10);

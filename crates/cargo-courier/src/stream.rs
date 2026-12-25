@@ -1,0 +1,134 @@
+//! Local stream sockets whose transfers end at the deadline of an attempt.
+
+use std::fs::DirBuilder;
+use std::io::Error;
+use std::io::ErrorKind;
+use std::io::Read;
+use std::io::Result as IoResult;
+use std::io::Write;
+use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::net::UnixListener;
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+
+use rustix::event;
+use rustix::event::PollFd;
+use rustix::event::PollFlags;
+use rustix::event::Timespec;
+use rustix::io;
+use rustix::io::Errno;
+use rustix::io::FdFlags;
+use rustix::net;
+use rustix::net::AddressFamily;
+use rustix::net::SocketAddrUnix;
+use rustix::net::SocketType;
+
+use crate::budget::Deadline;
+use crate::constants::PRIVATE_FOLDER_MODE;
+
+/// Limits each transfer of a nonblocking socket to the time that the attempt still has.
+///
+/// The socket stays nonblocking, because macOS refuses a new timeout option after the other end
+/// closed the connection, also when bytes are still there to read.
+pub(crate) struct TimedStream<'stream> {
+    stream:   &'stream UnixStream,
+    deadline: Deadline,
+}
+
+impl<'stream> TimedStream<'stream> {
+    pub(crate) const fn new(stream: &'stream UnixStream, deadline: Deadline) -> Self {
+        Self { stream, deadline }
+    }
+
+    /// Repeats `transfer` until the socket is ready for it or the deadline passes.
+    fn when_ready(
+        &self,
+        ready: PollFlags,
+        mut transfer: impl FnMut(&UnixStream) -> IoResult<usize>,
+    ) -> IoResult<usize> {
+        loop {
+            time_left(&self.deadline)?;
+            match transfer(self.stream) {
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    wait(&mut [PollFd::new(self.stream, ready)], &self.deadline)?;
+                },
+                Err(error) if error.kind() == ErrorKind::Interrupted => {},
+                result => return result,
+            }
+        }
+    }
+}
+
+impl Read for TimedStream<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> IoResult<usize> {
+        self.when_ready(PollFlags::IN, |mut stream| stream.read(buffer))
+    }
+}
+
+impl Write for TimedStream<'_> {
+    fn write(&mut self, bytes: &[u8]) -> IoResult<usize> {
+        self.when_ready(PollFlags::OUT, |mut stream| stream.write(bytes))
+    }
+
+    fn flush(&mut self) -> IoResult<()> { Ok(()) }
+}
+
+/// Waits until one of `sockets` is ready. A signal can end the wait early.
+pub(crate) fn wait(sockets: &mut [PollFd<'_>], deadline: &Deadline) -> IoResult<()> {
+    match event::poll(sockets, Some(&time_left(deadline)?)) {
+        Ok(_) | Err(Errno::INTR) => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Connects without a wait. `UnixStream::connect` has no time limit, and it waits while the queue
+/// of the listener is full.
+pub(crate) fn connect(path: &Path) -> IoResult<UnixStream> {
+    let address = SocketAddrUnix::new(path)?;
+    let socket = net::socket(AddressFamily::UNIX, SocketType::STREAM, None)?;
+    io::fcntl_setfd(&socket, FdFlags::CLOEXEC)?;
+    let stream = UnixStream::from(socket);
+    stream.set_nonblocking(true)?;
+    net::connect(&stream, &address)?;
+    Ok(stream)
+}
+
+/// Creates `folder` and each missing parent for this user only.
+pub(crate) fn create_folder(folder: &Path) -> IoResult<()> {
+    DirBuilder::new()
+        .recursive(true)
+        .mode(PRIVATE_FOLDER_MODE)
+        .create(folder)
+}
+
+pub(crate) fn listen(path: &Path) -> IoResult<UnixListener> {
+    let listener = UnixListener::bind(path)?;
+    listener.set_nonblocking(true)?;
+    Ok(listener)
+}
+
+/// Gives the next connection, or `None` when no other end waits now.
+pub(crate) fn accept(listener: &UnixListener) -> IoResult<Option<UnixStream>> {
+    match listener.accept() {
+        Ok((stream, _)) => {
+            stream.set_nonblocking(true)?;
+            Ok(Some(stream))
+        },
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::WouldBlock | ErrorKind::Interrupted | ErrorKind::ConnectionAborted
+            ) =>
+        {
+            Ok(None)
+        },
+        Err(error) => Err(error),
+    }
+}
+
+fn time_left(deadline: &Deadline) -> IoResult<Timespec> {
+    let time_left = deadline
+        .remaining()
+        .map_err(|error| Error::new(ErrorKind::TimedOut, error))?;
+    Timespec::try_from(time_left).map_err(Error::other)
+}

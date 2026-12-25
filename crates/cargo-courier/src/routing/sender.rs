@@ -38,19 +38,15 @@ pub(crate) enum SenderName {
 }
 
 /// The original sender with the facts that a stored message keeps about it.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "first user: the `send` command")
-)]
 #[derive(Debug, PartialEq, Eq)]
-pub(super) struct ResolvedSender {
-    pub(super) sender:      Sender,
+pub(crate) struct ResolvedSender {
+    pub(crate) sender:      Sender,
     /// Absent when a reply cannot reach the sender.
     pub(super) reply_route: Option<ReplyRoute>,
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(super) enum SenderError {
+pub(crate) enum SenderError {
     #[error("no record names the sender; use `--from`")]
     NoName,
     #[error(transparent)]
@@ -75,8 +71,7 @@ impl SenderError {
 }
 
 /// Finds the conversation that started this command and its staff member.
-#[expect(dead_code, reason = "first user: the `send` command")]
-fn resolve_sender(
+pub(crate) fn resolve_sender(
     name: SenderName,
     settings: &Settings,
     budget: &mut Budget,
@@ -201,8 +196,14 @@ impl Caller {
     ) -> Result<Option<StaffRow>, RoutingError> {
         let mut members = Vec::new();
         for row in staff_index::lookup(&self.staff, &IndexKey::from(native_id), budget)? {
-            // The index key has no family, so a row can have the same ID in the other family.
-            if row.native_id()?.as_ref() == Some(native_id) {
+            // The index key has no family, so a row can have the same ID in the other family. A row
+            // that names no family is the member, because a sender needs no route.
+            let member = match row.native_id() {
+                Ok(id) => id.as_ref() == Some(native_id),
+                Err(RoutingError::NoFamily(_)) => true,
+                Err(error) => return Err(error),
+            };
+            if member {
                 members.push(row);
             }
         }

@@ -4,6 +4,7 @@ use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
 
+use super::Sender;
 use super::SenderIdentity;
 use super::StoredMessage;
 use super::constants::NAME_KEY_PREFIX;
@@ -31,11 +32,15 @@ pub(crate) enum SenderKey {
 pub(crate) struct SenderKeyError(String);
 
 impl From<&StoredMessage> for SenderKey {
-    fn from(message: &StoredMessage) -> Self {
-        match &message.from.identity {
+    fn from(message: &StoredMessage) -> Self { Self::from(&message.from) }
+}
+
+impl From<&Sender> for SenderKey {
+    fn from(sender: &Sender) -> Self {
+        match &sender.identity {
             SenderIdentity::Staff { staff_id, .. } => Self::Staff(staff_id.clone()),
             SenderIdentity::Session { native_id } => Self::Conversation(native_id.clone()),
-            SenderIdentity::Unavailable { .. } => Self::Name(Checksum::of(&message.from.name)),
+            SenderIdentity::Unavailable { .. } => Self::Name(Checksum::of(&sender.name)),
         }
     }
 }

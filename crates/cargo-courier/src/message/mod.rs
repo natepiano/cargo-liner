@@ -1,7 +1,7 @@
 //! The record of one stored message and the facts that decide its delivery.
 
 mod constants;
-mod notice;
+pub(crate) mod notice;
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -32,19 +32,19 @@ use crate::identity::StaffId;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct StoredMessage {
-    pub(crate) id:       MessageId,
-    from:                Sender,
+    pub(crate) id:        MessageId,
+    from:                 Sender,
     /// Absent when no conversation of the sender is known.
-    sender_family:       Option<Family>,
+    sender_family:        Option<Family>,
     /// The recipient address as the sender wrote it.
-    to:                  String,
-    address_type:        AddressType,
-    recipient:           BoundRecipient,
+    pub(crate) to:        String,
+    address_type:         AddressType,
+    pub(crate) recipient: BoundRecipient,
     /// Absent when a reply cannot reach the sender.
-    reply_route:         Option<ReplyRoute>,
-    pub(crate) sent_at:  Timestamp,
-    pub(crate) priority: Priority,
-    pub(crate) body:     String,
+    reply_route:          Option<ReplyRoute>,
+    pub(crate) sent_at:   Timestamp,
+    pub(crate) priority:  Priority,
+    pub(crate) body:      String,
 }
 
 impl StoredMessage {

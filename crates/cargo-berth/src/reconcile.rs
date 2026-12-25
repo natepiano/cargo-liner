@@ -25,6 +25,7 @@ use crate::alert::OrphanIntegrationEvidence;
 use crate::config::BerthConfig;
 use crate::config::ConfigError;
 use crate::config::Enrollment;
+use crate::constants::CONCURRENT_HOLDER_OBSERVATIONS;
 use crate::drift;
 use crate::edge::CrossTargetPredecessorEvidence;
 use crate::edge::CrossTargetPredecessorReachability;
@@ -3607,12 +3608,6 @@ fn reservation_merge_extent(
             .collect(),
     )
 }
-
-/// The largest number of holder worktrees that one pass reads at the same time.
-///
-/// Each read holds the decoded Git index of its worktree, so the memory of a pass grows with this
-/// number and not with the number of holders.
-const CONCURRENT_HOLDER_OBSERVATIONS: usize = 8;
 
 /// Observe distinct holder keys concurrently, but only a few at one time.
 fn observe_holder_merge_extents(
@@ -7837,6 +7832,7 @@ mod tests {
     use serde_json::json;
     use tempfile::TempDir;
 
+    use super::CONCURRENT_HOLDER_OBSERVATIONS;
     use super::ForeignHolderRead;
     use super::HistoricalIntegrationCandidateDiscovery;
     use super::HistoricalIntegrationCandidateDiscovery as Discovery;
@@ -8383,7 +8379,7 @@ mod tests {
 
     #[test]
     fn a_pass_limits_the_holders_it_reads_at_one_time() -> Result<(), Box<dyn std::error::Error>> {
-        let holder_count = 3 * super::CONCURRENT_HOLDER_OBSERVATIONS;
+        let holder_count = 3 * CONCURRENT_HOLDER_OBSERVATIONS;
         let events = (1..)
             .take(holder_count)
             .map(|generation| foreign_claim(generation, "src", ScopeKind::Tree))
@@ -8423,8 +8419,28 @@ mod tests {
         );
         assert_eq!(observed.len(), holder_count);
         assert_eq!(cost.worktree_status_queries, u64::try_from(holder_count)?);
-        assert!(highest.into_inner() <= super::CONCURRENT_HOLDER_OBSERVATIONS);
+        assert!(highest.into_inner() <= CONCURRENT_HOLDER_OBSERVATIONS);
         Ok(())
+    }
+
+    /// The state of each reservation in a [`MergeExtentComparisonFixture`].
+    enum ComparedReservationState {
+        Active,
+        Outstanding(IntegrationEvidenceStatus),
+    }
+
+    impl ComparedReservationState {
+        fn evidence(&self, tip: &GitObjectId) -> RepositoryReservationEvidence {
+            match self {
+                Self::Active => RepositoryReservationEvidence::Active,
+                Self::Outstanding(integration_status) => {
+                    RepositoryReservationEvidence::Outstanding {
+                        protected_tip:      tip.clone().into(),
+                        integration_status: integration_status.clone(),
+                    }
+                },
+            }
+        }
     }
 
     /// Real Git inputs for comparing serial and concurrent holder observations.
@@ -8436,7 +8452,7 @@ mod tests {
     }
 
     fn merge_extent_comparison_fixture(
-        integration_status: Option<&IntegrationEvidenceStatus>,
+        reservation_state: &ComparedReservationState,
     ) -> Result<MergeExtentComparisonFixture, Box<dyn std::error::Error>> {
         let directory = tempfile::tempdir()?;
         let root = directory.path();
@@ -8511,13 +8527,7 @@ mod tests {
                     WorktreeLiveness::Live
                 },
                 worktree_head:     WorktreeHead::Resolved(head.clone()),
-                evidence:          integration_status.map_or(
-                    RepositoryReservationEvidence::Active,
-                    |integration_status| RepositoryReservationEvidence::Outstanding {
-                        protected_tip:      head.clone().into(),
-                        integration_status: integration_status.clone(),
-                    },
-                ),
+                evidence:          reservation_state.evidence(&head),
             });
         }
         let reservations = RetainedReservationSet::replay(&events)?;
@@ -8804,17 +8814,20 @@ mod tests {
             proof:     IntegrationProof::default(),
             witness:   IntegrationWitness::default(),
         };
-        for (integration_status, landed) in [
-            (None, 0),
-            (Some(IntegrationEvidenceStatus::NotIntegrated), 0),
-            (Some(integrated), 1),
+        for (reservation_state, landed) in [
+            (ComparedReservationState::Active, 0),
+            (
+                ComparedReservationState::Outstanding(IntegrationEvidenceStatus::NotIntegrated),
+                0,
+            ),
+            (ComparedReservationState::Outstanding(integrated), 1),
         ] {
             let MergeExtentComparisonFixture {
                 worktree,
                 mut events,
                 reservations,
                 snapshot,
-            } = merge_extent_comparison_fixture(integration_status.as_ref())?;
+            } = merge_extent_comparison_fixture(&reservation_state)?;
             let (serial, _) = serial_merge_extent_reference(&reservations, &snapshot)?;
             // The claim of the third worktree holds a folder.
             events.truncate(2);
@@ -8879,7 +8892,7 @@ mod tests {
             reservations,
             snapshot,
             ..
-        } = merge_extent_comparison_fixture(None)?;
+        } = merge_extent_comparison_fixture(&ComparedReservationState::Active)?;
         let (serial, serial_cost) = serial_merge_extent_reference(&reservations, &snapshot)?;
         assert_eq!(
             serial.observed_by_holder.len(),

@@ -23,6 +23,9 @@ use std::time::SystemTime;
 use serde::Deserialize;
 use serde::Serialize;
 
+use super::constants::QUIET_NOTE_FILE_PREFIX;
+use super::constants::READER_FILE_SUFFIX;
+use super::constants::TOLD_RECORD_FILE_PREFIX;
 use super::process_binding::HarnessSessionIdentityAvailability;
 use crate::git::FAILED_MERGES_FILE;
 use crate::git::SAVED_MERGES_FILE;
@@ -33,12 +36,6 @@ use crate::session;
 use crate::session::HarnessSessionId;
 use crate::told_incursion::ToldIncursions;
 
-/// The prefix every told-record file carries, a temporary one included.
-const TOLD_RECORD_FILE_PREFIX: &str = "hook-told-";
-/// The prefix every remembered quiet answer carries, a temporary file included.
-const QUIET_NOTE_FILE_PREFIX: &str = "hook-quiet-";
-/// The suffix every published file of one reader carries.
-const READER_FILE_SUFFIX: &str = ".json";
 /// How long a record may go unwritten before `SessionStart` removes it.
 const TOLD_RECORD_RETENTION: Duration = FINISHED_HISTORY_RETENTION;
 /// The FNV-1a 64-bit offset basis the record file name starts from.
@@ -321,6 +318,8 @@ mod tests {
 
     use super::FAILED_MERGES_FILE;
     use super::HookReader;
+    use super::QUIET_NOTE_FILE_PREFIX;
+    use super::READER_FILE_SUFFIX;
     use super::SAVED_MERGES_FILE;
     use super::TOLD_RECORD_RETENTION;
     use super::UntoldDetail;
@@ -465,12 +464,14 @@ mod tests {
         let now = SystemTime::now();
         let expired = now - TOLD_RECORD_RETENTION - Duration::from_secs(60);
         let temporary_saved_merges_file = format!("{SAVED_MERGES_FILE}.leftover.tmp");
+        let stale_quiet_note = format!("{QUIET_NOTE_FILE_PREFIX}stale{READER_FILE_SUFFIX}");
+        let fresh_quiet_note = format!("{QUIET_NOTE_FILE_PREFIX}fresh{READER_FILE_SUFFIX}");
         let paths = [
             ("hook-told-stale.json", expired, false),
             ("hook-told-stale.json.leftover.tmp", expired, false),
             ("hook-told-fresh.json", now, true),
-            ("hook-quiet-stale.json", expired, false),
-            ("hook-quiet-fresh.json", now, true),
+            (stale_quiet_note.as_str(), expired, false),
+            (fresh_quiet_note.as_str(), now, true),
             (SAVED_MERGES_FILE, now, true),
             (temporary_saved_merges_file.as_str(), expired, false),
             (FAILED_MERGES_FILE, expired, false),

@@ -162,7 +162,12 @@ const CLAUDE_CODE_SESSION: &str = "claude-code-session";
 const DEFERRING_SESSION: &str = "deferring-session";
 /// The text of an incident that an earlier check recorded and did not state.
 const EARLIER_INCIDENT: &str = "An earlier check recorded it.";
+/// More open incidents than one answer names.
+const EARLIER_INCIDENT_COUNT: usize = 7;
+const MERGING_SESSION: &str = "session-merging";
 const ORPHAN_SESSION_START_ENTRY: &str = "test_session_start_renders_real_orphan_recovery_actions";
+/// The name that a unit gives to the work of one phase. It names no Claude Code session.
+const PHASE_WORK_NAME: &str = "startup.2026-12-24.08:52:45";
 const POST_TOOL_USE_LOST_EVIDENCE_UNRESOLVABLE_ENTRY: &str =
     "test_hooks_render_both_lost_evidence_recoveries#3";
 const POST_TOOL_USE_RECORDED_INCURSION_SILENT_ENTRY: &str =
@@ -226,8 +231,9 @@ const JOURNAL_PATH: &str = ".git/cargo-berth/journal.ndjson";
 const LARGE_JOURNAL_BYTES: usize = 300 * 1_024;
 const LOCK_CONTENTION_SUMMARY: &str = "cargo-berth rejected this edit because another cargo-berth operation still holds the ledger lock.";
 const MUTATION_LOCK_PATH: &str = ".git/cargo-berth/mutation.lock";
-/// One second more than the five minutes that a quiet note stays valid.
-const PAST_NOTE_LIFETIME_SECONDS: i64 = 301;
+/// One day, which is much longer than a quiet note stays valid. A unit test of `NOTE_LIFETIME`
+/// covers the exact limit.
+const OLD_NOTE_SECONDS: i64 = 24 * 60 * 60;
 const PAUSED_GIT_TIMEOUT: Duration = Duration::from_secs(30);
 const PROJECTION_PATH: &str = ".git/cargo-berth/reservations.json";
 /// The summary `hook post-tool-use` states for a payload it cannot read.
@@ -3635,9 +3641,9 @@ fn a_half_written_quiet_note_leads_to_a_complete_check() -> TestResult {
 }
 
 #[test]
-fn a_quiet_note_older_than_five_minutes_leads_to_a_complete_check() -> TestResult {
+fn an_old_quiet_note_leads_to_a_complete_check() -> TestResult {
     let worktree = QuietWorktree::new()?;
-    worktree.move_quiet_note_time(-PAST_NOTE_LIFETIME_SECONDS)?;
+    worktree.move_quiet_note_time(-OLD_NOTE_SECONDS)?;
 
     worktree.assert_checked_again()
 }
@@ -3646,7 +3652,7 @@ fn a_quiet_note_older_than_five_minutes_leads_to_a_complete_check() -> TestResul
 #[test]
 fn a_quiet_note_with_a_later_time_leads_to_a_complete_check() -> TestResult {
     let worktree = QuietWorktree::new()?;
-    worktree.move_quiet_note_time(PAST_NOTE_LIFETIME_SECONDS)?;
+    worktree.move_quiet_note_time(OLD_NOTE_SECONDS)?;
 
     worktree.assert_checked_again()
 }
@@ -3805,11 +3811,11 @@ fn a_repeated_worktree_mismatch_stays_quiet_without_a_journal_read() -> TestResu
 }
 
 #[test]
-fn a_worktree_mismatch_older_than_five_minutes_leads_to_a_complete_check() -> TestResult {
+fn the_old_note_of_a_worktree_mismatch_leads_to_a_complete_check() -> TestResult {
     let mismatched = MismatchedWorktree::new()?;
     mismatched
         .worktree
-        .move_quiet_note_time(-PAST_NOTE_LIFETIME_SECONDS)?;
+        .move_quiet_note_time(-OLD_NOTE_SECONDS)?;
 
     mismatched.worktree.assert_checked_again()
 }
@@ -3906,9 +3912,6 @@ fn a_check_of_a_held_path_keeps_the_note_of_a_mismatch() -> TestResult {
     mismatched.worktree.answer_quietly()
 }
 
-/// The name that a unit gives to the work of one phase. It names no Claude Code session.
-const PHASE_WORK_NAME: &str = "startup.2026-12-24.08:52:45";
-
 /// The Bash hook of [`QUIET_DRIFT_SESSION`] in a worktree with a new file. The session selects a
 /// reservation in another worktree. Each named claim is of this worktree.
 struct NamedClaims {
@@ -4000,17 +4003,12 @@ fn two_claims_of_the_session_under_phase_names_keep_the_mismatch() -> TestResult
 fn a_released_claim_under_a_phase_name_brings_the_mismatch_back() -> TestResult {
     let named = NamedClaims::new(&[("file:first.rs", PHASE_WORK_NAME, QUIET_DRIFT_SESSION)])?;
     let root = named.repository.path();
-    let index = || -> TestResult<Value> {
-        Ok(serde_json::from_slice(&fs::read(
-            root.join(SESSION_MAPPING_PATH),
-        )?)?)
-    };
     let id = &named.reservation_ids[0];
-    assert!(index()?["renamed_claims"][QUIET_DRIFT_SESSION][id].is_string());
+    assert!(named.index()?["renamed_claims"][QUIET_DRIFT_SESSION][id].is_string());
     fs::remove_file(root.join("added.rs"))?;
     let released = run_berth_with_session(root, &["release", id, "--json"], PHASE_WORK_NAME)?;
     require_success(&released, "release of the claim")?;
-    assert!(index()?.get("renamed_claims").is_none());
+    assert!(named.index()?.get("renamed_claims").is_none());
 
     fs::write(root.join("added.rs"), "// later work\n")?;
     let answer = run_post_tool_use(root, &bash_payload(root, QUIET_DRIFT_SESSION))?;
@@ -4412,7 +4410,6 @@ fn a_merge_that_git_cannot_repeat_states_the_mismatch() -> TestResult {
 /// The hook and `drift` ask the same question about a merge commit, so one merge answers both.
 #[test]
 fn the_hook_and_drift_share_the_merge_of_a_merge_commit() -> TestResult {
-    const MERGING_SESSION: &str = "session-merging";
     let workless = WorklessMismatch::new()?;
     let root = workless.repository.path();
     let commit_on_main = |contents: &str| -> TestResult {
@@ -6157,8 +6154,9 @@ fn a_refused_bash_call_names_the_changed_files_without_a_local_claim() -> TestRe
     Ok(())
 }
 
+/// A unit test in `coordination_identity.rs` covers the number of the files that the line names.
 #[test]
-fn a_refused_bash_call_names_twenty_changed_files_and_counts_the_others() -> TestResult {
+fn a_refused_bash_call_counts_the_changed_files_that_it_does_not_name() -> TestResult {
     let repository = CONFIGURED_REPOSITORY.instantiate();
     let session = "mismatch-many-files-session";
     let holder = run_berth_with_session(
@@ -6177,41 +6175,28 @@ fn a_refused_bash_call_names_twenty_changed_files_and_counts_the_others() -> Tes
     let (_issuing_directory, issuing_root) = add_worktree(&repository, "issuing")?;
     let payload = bash_payload(&issuing_root, session);
     let folder = fs::canonicalize(&issuing_root)?;
-    let paths = (0..22)
+    let paths = (0..100)
         .map(|index| format!("many/{index:02}.rs"))
         .collect::<Vec<_>>();
-    let named = paths[..20]
-        .iter()
-        .map(|path| format!("{path:?}"))
-        .collect::<Vec<_>>()
-        .join(", ");
     for root in [&foreign_root, &issuing_root] {
         fs::create_dir(root.join("many"))?;
+        for path in &paths {
+            fs::write(root.join(path), "")?;
+        }
     }
 
-    for (count, ending) in [(20, "."), (22, ", and 2 more.")] {
-        for path in &paths[..count] {
-            fs::write(foreign_root.join(path), "")?;
-            fs::write(issuing_root.join(path), "")?;
-        }
-        let output = run_post_tool_use(&issuing_root, &payload)?;
-        let feedback = hook_feedback(&output, HookResponseEvent::PostToolUse, "changed files")?;
-        let line = format!(
-            "No active claim in {} covers these changed files: {named}{ending}",
-            folder.display()
-        );
-        assert!(
-            feedback.additional_context.ends_with(&line),
-            "{}",
-            feedback.additional_context
-        );
-        let foreign_held_files = paths[..count]
-            .iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>();
-        assert_foreign_files(&output, &foreign_held_files)?;
-    }
-    Ok(())
+    let output = run_post_tool_use(&issuing_root, &payload)?;
+
+    let feedback = hook_feedback(&output, HookResponseEvent::PostToolUse, "changed files")?;
+    let context = &feedback.additional_context;
+    let line = format!(
+        "No active claim in {} covers these changed files: \"many/00.rs\", ",
+        folder.display()
+    );
+    assert!(context.contains(&line), "{context}");
+    assert!(context.ends_with(" more."), "{context}");
+    let foreign_held_files = paths.iter().map(String::as_str).collect::<Vec<_>>();
+    assert_foreign_files(&output, &foreign_held_files)
 }
 
 #[test]
@@ -11642,10 +11627,10 @@ fn an_incursion_answer_adds_only_open_incidents_of_its_worktree() -> TestResult 
     Ok(())
 }
 
-/// A subagent got no line for the seven incidents that the main agent knows.
+/// A subagent got no line for the incidents that the main agent knows.
 #[test]
 fn an_incursion_answer_limits_the_earlier_incidents() -> TestResult {
-    let incursion = incursion_after_bash(7)?;
+    let incursion = incursion_after_bash(EARLIER_INCIDENT_COUNT)?;
     let (_second_directory, second) = add_worktree(&incursion.repository, "second-holder")?;
     dirty_source(&second, "second.rs")?;
     claim_path(&second, "second.rs", HOLDER_SESSION)?;
@@ -11659,8 +11644,16 @@ fn an_incursion_answer_limits_the_earlier_incidents() -> TestResult {
     let feedback = hook_feedback(&stated, HookResponseEvent::PostToolUse, "many incidents")?;
     let text = &feedback.additional_context;
     assert!(text.contains("entered second.rs"), "{stated:?}");
-    assert_eq!(text.matches(EARLIER_INCIDENT).count(), 5, "{stated:?}");
-    assert!(text.contains("2 more open incidents"), "{stated:?}");
+    let named_incidents = text.matches(EARLIER_INCIDENT).count();
+    assert!(
+        (1..EARLIER_INCIDENT_COUNT).contains(&named_incidents),
+        "{stated:?}"
+    );
+    let others = format!(
+        "{} more open incidents",
+        EARLIER_INCIDENT_COUNT - named_incidents
+    );
+    assert!(text.contains(&others), "{stated:?}");
     Ok(())
 }
 

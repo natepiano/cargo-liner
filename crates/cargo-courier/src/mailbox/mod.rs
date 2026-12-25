@@ -9,8 +9,17 @@ mod admission;
 )]
 mod admission_tests;
 mod capacity;
+mod claim;
 mod constants;
-mod durable;
+mod delivery;
+#[cfg(test)]
+#[allow(
+    clippy::panic,
+    clippy::unwrap_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod delivery_tests;
+pub(crate) mod durable;
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -24,7 +33,7 @@ mod index;
     reason = "tests should panic on unexpected values"
 )]
 mod layout_tests;
-mod lock;
+pub(crate) mod lock;
 mod pending;
 mod receipts;
 #[cfg(test)]
@@ -33,7 +42,15 @@ mod receipts;
     reason = "tests should panic on unexpected values"
 )]
 mod receipts_tests;
-mod record;
+pub(crate) mod record;
+mod recovery;
+#[cfg(test)]
+#[allow(
+    clippy::panic,
+    clippy::unwrap_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod recovery_tests;
 mod repeat;
 #[cfg(test)]
 #[allow(
@@ -44,12 +61,22 @@ mod repeat_tests;
 mod result;
 pub(crate) mod review;
 mod schedule;
+mod settlement;
 
 use std::path::Path;
 use std::path::PathBuf;
 
+pub(crate) use admission::AdmitRefusal;
+pub(crate) use admission::AdmitRequest;
+pub(crate) use admission::Admitted;
+pub(crate) use result::ResultError;
+pub(crate) use result::ResultQuery;
+pub(crate) use result::StoredResult;
 use serde_json::Error;
 
+use self::capacity::CapacityError;
+use self::claim::ClaimError;
+use self::constants::DELIVERY_FOLDER;
 use self::constants::INDEX_FILE;
 use self::constants::MAILBOXES_FOLDER;
 use self::constants::PENDING_FOLDER;
@@ -73,7 +100,9 @@ use crate::constants::HomeError;
 use crate::constants::state_root;
 use crate::identity::MailboxId;
 use crate::identity::MessageId;
+use crate::message::Timestamp;
 use crate::process::ProcessError;
+use crate::wake::timer::Timers;
 
 /// The folder of one mailbox, with its schedule and its index.
 #[derive(Debug)]
@@ -86,7 +115,7 @@ struct Mailbox {
 
 /// Why the mailbox cannot be used.
 #[derive(Debug, thiserror::Error)]
-enum MailboxError {
+pub(crate) enum MailboxError {
     #[error(transparent)]
     Home(#[from] HomeError),
     #[error(transparent)]
@@ -109,7 +138,11 @@ enum MailboxError {
     Repeat(#[from] RepeatError),
     #[error(transparent)]
     Pending(#[from] PendingError),
-    #[error("the writer of a reservation is not known")]
+    #[error(transparent)]
+    Claim(#[from] ClaimError),
+    #[error(transparent)]
+    Capacity(#[from] CapacityError),
+    #[error("the writer of a record is not known")]
     Process(#[from] ProcessError),
     #[error("the reservation of message {0} does not exist")]
     ReservationLost(MessageId),
@@ -128,9 +161,35 @@ impl From<ScheduleError> for MailboxError {
     }
 }
 
+/// Stores one message in the mailbox of its recipient on this machine.
+pub(crate) fn admit(
+    request: &AdmitRequest,
+    now: Timestamp,
+    settings: &Settings,
+    budget: &mut Budget,
+) -> Result<Admitted, AdmitRefusal> {
+    // The programs come first, so a machine without them gets no folder.
+    let timers = Timers::from_path().map_err(AdmitRefusal::WakeFailed)?;
+    let mailbox = Mailbox::open(&request.message.mailbox(), settings, budget)?;
+    admission::admit(&mailbox, request, now, &timers, settings, budget)
+}
+
+/// Reads the stored result of one message on this machine. It creates nothing and takes no lock.
+pub(crate) fn stored_result(
+    query: &ResultQuery,
+    settings: &Settings,
+    budget: &mut Budget,
+) -> Result<StoredResult, ResultError> {
+    let root = state_root()?.join(MAILBOXES_FOLDER);
+    let mailbox = Mailbox::at(&root, &query.recipient, settings);
+    match result::lookup(&mailbox, query, settings, budget) {
+        Err(ResultError::Index(RecordError::Missing)) => Ok(StoredResult::Unknown),
+        result => result,
+    }
+}
+
 impl Mailbox {
     /// Opens the mailbox `id` and creates its files when they are absent.
-    #[expect(dead_code, reason = "first user: the `send` command")]
     fn open(
         id: &MailboxId,
         settings: &Settings,
@@ -146,16 +205,7 @@ impl Mailbox {
         settings: &Settings,
         budget: &mut Budget,
     ) -> Result<Self, MailboxError> {
-        let entries = settings
-            .mailbox
-            .routine
-            .messages
-            .saturating_add(settings.mailbox.urgent.messages);
-        let mailbox = Self {
-            id:      id.clone(),
-            folder:  root.join(id.to_string()),
-            entries: usize::try_from(entries).unwrap_or(usize::MAX),
-        };
+        let mailbox = Self::at(root, id, settings);
         durable::create_folder(&mailbox.folder)?;
         let lock = mailbox.lock(budget)?;
         match Schedule::read(&mailbox.folder, budget) {
@@ -165,6 +215,20 @@ impl Mailbox {
             },
         }
         Ok(mailbox)
+    }
+
+    /// The mailbox `id` as it is. Its files can be absent.
+    fn at(root: &Path, id: &MailboxId, settings: &Settings) -> Self {
+        let entries = settings
+            .mailbox
+            .routine
+            .messages
+            .saturating_add(settings.mailbox.urgent.messages);
+        Self {
+            id:      id.clone(),
+            folder:  root.join(id.to_string()),
+            entries: usize::try_from(entries).unwrap_or(usize::MAX),
+        }
     }
 
     /// Takes the lock inside the time of `budget`.
@@ -198,6 +262,7 @@ impl Mailbox {
     /// call starts again.
     fn create(&self, lock: &MailboxLock, budget: &mut Budget) -> Result<(), MailboxError> {
         for folder in [
+            DELIVERY_FOLDER,
             PENDING_FOLDER,
             ROUTINE_RECEIPTS_FOLDER,
             TEMPORARY_FOLDER,

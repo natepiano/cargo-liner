@@ -676,6 +676,7 @@ fn overlapping_holders(
 mod tests {
     use std::collections::HashSet;
     use std::fs;
+    use std::path::Path;
 
     use cargo_berth_test_support::CommandDeadlineExt as _;
     use serde_json::Error;
@@ -733,6 +734,18 @@ mod tests {
         Siblings,
     }
 
+    fn git(root: &Path, args: &[&str]) -> Result<(), Box<dyn std::error::Error>> {
+        let output = cargo_berth_test_support::fixture_git_command()
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .bounded_output()?;
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).into_owned().into());
+        }
+        Ok(())
+    }
+
     fn containment_fixture(
         layout: HolderLayout,
     ) -> Result<
@@ -744,24 +757,13 @@ mod tests {
             HolderLayout::Siblings => ("requested-sibling-containment", "first"),
         };
         let root = cargo_berth_test_support::copy_git_repository_seed(seed, |root| {
-            let git = |args: &[&str]| -> Result<(), Box<dyn std::error::Error>> {
-                let output = cargo_berth_test_support::fixture_git_command()
-                    .arg("-C")
-                    .arg(root)
-                    .args(args)
-                    .bounded_output()?;
-                if !output.status.success() {
-                    return Err(String::from_utf8_lossy(&output.stderr).into_owned().into());
-                }
-                Ok(())
-            };
-            git(&["init", "--quiet", "--initial-branch", "main"])?;
-            git(&["config", "user.name", "Test"])?;
-            git(&["config", "user.email", "test@example.com"])?;
+            git(root, &["init", "--quiet", "--initial-branch", "main"])?;
+            git(root, &["config", "user.name", "Test"])?;
+            git(root, &["config", "user.email", "test@example.com"])?;
             fs::create_dir_all(root.join("src"))?;
             fs::write(root.join("src/base.rs"), "base")?;
-            git(&["add", "."])?;
-            git(&["commit", "--quiet", "-m", "base"])?;
+            git(root, &["add", "."])?;
+            git(root, &["commit", "--quiet", "-m", "base"])?;
             for (branch, path) in [
                 ("first", "src/first.rs"),
                 ("second", "src/second.rs"),
@@ -772,10 +774,10 @@ mod tests {
                 } else {
                     "main"
                 };
-                git(&["checkout", "--quiet", "-b", branch, base])?;
+                git(root, &["checkout", "--quiet", "-b", branch, base])?;
                 fs::write(root.join(path), branch)?;
-                git(&["add", "."])?;
-                git(&["commit", "--quiet", "-m", branch])?;
+                git(root, &["add", "."])?;
+                git(root, &["commit", "--quiet", "-m", branch])?;
             }
             fs::create_dir_all(root.join(".claude/config"))?;
             fs::write(root.join(".claude/config/berth.toml"), "trunk = \"main\"\n")?;
@@ -879,26 +881,15 @@ mod tests {
     /// Make one branch for each kind of holder. The acting branch contains `contained`.
     fn drift_repository() -> TempDir {
         cargo_berth_test_support::copy_git_repository_seed("drift-holder-containment", |root| {
-            let git = |args: &[&str]| -> Result<(), Box<dyn std::error::Error>> {
-                let output = cargo_berth_test_support::fixture_git_command()
-                    .arg("-C")
-                    .arg(root)
-                    .args(args)
-                    .bounded_output()?;
-                if !output.status.success() {
-                    return Err(String::from_utf8_lossy(&output.stderr).into_owned().into());
-                }
-                Ok(())
-            };
-            git(&["init", "--quiet", "--initial-branch", "main"])?;
-            git(&["config", "user.name", "Test"])?;
-            git(&["config", "user.email", "test@example.com"])?;
+            git(root, &["init", "--quiet", "--initial-branch", "main"])?;
+            git(root, &["config", "user.name", "Test"])?;
+            git(root, &["config", "user.email", "test@example.com"])?;
             for folder in ["src", "docs", "area"] {
                 fs::create_dir_all(root.join(folder))?;
             }
             fs::write(root.join("docs/old.md"), "one\ntwo\nthree\nfour\n")?;
-            git(&["add", "."])?;
-            git(&["commit", "--quiet", "-m", "base"])?;
+            git(root, &["add", "."])?;
+            git(root, &["commit", "--quiet", "-m", "base"])?;
             for (branch, base, path) in [
                 ("renamed", "main", None),
                 ("folder", "main", Some("area/inside.rs")),
@@ -907,15 +898,15 @@ mod tests {
                 ("unrelated", "main", Some("src/unrelated.rs")),
                 ("acting", "contained", Some("src/acting.rs")),
             ] {
-                git(&["checkout", "--quiet", "-b", branch, base])?;
+                git(root, &["checkout", "--quiet", "-b", branch, base])?;
                 if let Some(path) = path {
                     fs::create_dir_all(root.join(path).parent().ok_or("the folder of the file")?)?;
                     fs::write(root.join(path), branch)?;
                 } else {
-                    git(&["mv", "docs/old.md", "docs/new.md"])?;
+                    git(root, &["mv", "docs/old.md", "docs/new.md"])?;
                 }
-                git(&["add", "."])?;
-                git(&["commit", "--quiet", "-m", branch])?;
+                git(root, &["add", "."])?;
+                git(root, &["commit", "--quiet", "-m", branch])?;
             }
             fs::create_dir_all(root.join(".claude/config"))?;
             fs::write(root.join(".claude/config/berth.toml"), "trunk = \"main\"\n")?;

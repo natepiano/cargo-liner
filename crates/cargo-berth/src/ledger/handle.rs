@@ -17,23 +17,27 @@ use std::time::Duration;
 use super::compaction;
 use super::constants;
 use super::constants::COORDINATION_RUN_MARKER_FILE_NAME;
+use super::constants::CREATE_REPLACEMENT_JOURNAL;
 use super::constants::GATE_TARGETS_FILE_NAME;
 use super::constants::GATE_TARGETS_TEMPORARY_FILE_NAME;
 use super::constants::JOURNAL_COMPACTION_REFUSAL_FILE_NAME;
 use super::constants::JOURNAL_COMPACTION_THRESHOLD_BYTES;
 use super::constants::JOURNAL_FILE_NAME;
+use super::constants::JOURNAL_REINITIALIZATION_TEMPORARY_FILE_NAME;
 use super::constants::LEDGER_DIRECTORY_NAME;
 use super::constants::LOCK_FILE_NAME;
 use super::constants::MAXIMUM_JOURNAL_RECORD_BYTES;
 use super::constants::MUTATING_VERB_CONTENTION_TOLERANCE;
 use super::constants::PROJECTION_FILE_NAME;
 use super::constants::PROJECTION_READ_ATTEMPTS;
+use super::constants::REPLACE_JOURNAL;
 use super::constants::REPLACED_JOURNAL_READ_ATTEMPTS;
 use super::constants::REPLAY_CHECKPOINT_FILE_NAME;
 use super::constants::REPLAY_CHECKPOINT_STORE_FAILURE_FILE_NAME;
 use super::constants::REPO_INSTANCE_ID_FILE_NAME;
 use super::constants::SAVED_STATE_HOOK_WAIT;
 use super::constants::SAVED_STATE_HOOK_WAIT_ENVIRONMENT;
+use super::constants::SYNC_REPLACEMENT_JOURNAL;
 use super::error::CorrectableTransactionInput;
 use super::error::LedgerCommittedActionError;
 use super::error::LedgerError;
@@ -796,11 +800,6 @@ pub(crate) enum LedgerCommittedActionOutcome<Rejection, CommittedActionOutput> {
     },
     /// Validation rejected the operation before any append or side effect.
     Rejected(Rejection),
-}
-
-/// How long after its start a hook can wait while another process prepares the ledger.
-fn saved_state_hook_wait() -> Duration {
-    constants::shortened_by_environment(SAVED_STATE_HOOK_WAIT_ENVIRONMENT, SAVED_STATE_HOOK_WAIT)
 }
 
 impl Ledger {
@@ -1833,20 +1832,7 @@ impl Ledger {
             "remove the replay checkpoint",
             &ledger.paths.replay_checkpoint,
         ))?;
-        ledger.remove_operations();
-        let empty_path = ledger.paths.directory.join("journal.reinitialize.tmp");
-        let empty = fs::File::create(&empty_path).map_err(LedgerError::io_at(
-            "create the replacement journal",
-            &empty_path,
-        ))?;
-        empty.sync_all().map_err(LedgerError::io_at(
-            "sync the replacement journal",
-            &empty_path,
-        ))?;
-        fs::rename(empty_path, &ledger.paths.journal).map_err(LedgerError::io_at(
-            "replace the journal",
-            &ledger.paths.journal,
-        ))?;
+        ledger.replace_with_empty_journal()?;
         let replay = JournalReplay::empty();
         gate_policy.publish_projection(
             &ledger.paths,
@@ -1865,6 +1851,28 @@ impl Ledger {
             ))?;
         std::mem::drop(lock);
         Ok(result)
+    }
+
+    /// Replace the journal with an empty one and remove the counts of the discarded journal.
+    fn replace_with_empty_journal(&self) -> Result<(), LedgerError> {
+        let empty_path = self
+            .paths
+            .directory
+            .join(JOURNAL_REINITIALIZATION_TEMPORARY_FILE_NAME);
+        let empty = fs::File::create(&empty_path)
+            .map_err(LedgerError::io_at(CREATE_REPLACEMENT_JOURNAL, &empty_path))?;
+        empty
+            .sync_all()
+            .map_err(LedgerError::io_at(SYNC_REPLACEMENT_JOURNAL, &empty_path))?;
+        // If only this lock call fails, the replacement continues without the lock. An old
+        // compaction can then store its counts after `remove_operations`. The result is a wrong
+        // diagnostic file that no command reads.
+        let operations_lock = self.lock_operations();
+        self.remove_operations();
+        fs::rename(empty_path, &self.paths.journal)
+            .map_err(LedgerError::io_at(REPLACE_JOURNAL, &self.paths.journal))?;
+        std::mem::drop(operations_lock);
+        Ok(())
     }
 
     fn locate(repository_root: &Path) -> Result<Self, LedgerError> {
@@ -2720,6 +2728,11 @@ pub(super) struct LedgerPaths {
     pub(super) repository_root:    PathBuf,
 }
 
+/// How long after its start a hook can wait while another process prepares the ledger.
+fn saved_state_hook_wait() -> Duration {
+    constants::shortened_by_environment(SAVED_STATE_HOOK_WAIT_ENVIRONMENT, SAVED_STATE_HOOK_WAIT)
+}
+
 /// A projection published after a lock-free journal read requires a fresh pair of reads, and a
 /// journal that a compaction replaced requires a new replay.
 ///
@@ -2954,6 +2967,12 @@ mod tests {
     }
 
     impl Ledger {
+        /// Do the journal step of a reinitialization without its other steps.
+        #[cfg(target_os = "linux")]
+        pub(in crate::ledger) fn discard_journal(&self) -> Result<(), LedgerError> {
+            self.replace_with_empty_journal()
+        }
+
         // Add a bad operation after the caller accepts the initial replay.
         pub(crate) fn check_failed_batch_heads(
             run: impl FnOnce(&Path, &GitObjectId) -> Result<(), Box<dyn std::error::Error>>,

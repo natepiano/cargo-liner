@@ -12,7 +12,6 @@ use crate::edge::JudgedTargetTip;
 use crate::git;
 use crate::git::BlockingCheckpointClaim;
 use crate::git::CheckpointEvidenceStep;
-use crate::git::CheckpointOwnershipCheck;
 use crate::git::CheckpointPathOwnership;
 use crate::git::CheckpointRangeIntersection;
 use crate::git::CheckpointRefusal;
@@ -23,6 +22,7 @@ use crate::git::OpenCheckpointOwner;
 use crate::git::PhaseStartTargetFirstParentHistories;
 use crate::git::Reachability;
 use crate::git::RepositorySnapshot;
+use crate::git::UnownedCheckpointPath;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationId;
 use crate::ids::ReservationScopePath;
@@ -348,7 +348,7 @@ impl<'claim> OutsideClaimWork<'claim> {
         } = &mut refusal
             && unowned_paths
                 .iter()
-                .any(|path| path.protecting_claim.is_none())
+                .any(|path| path.protecting_claim().is_none())
         {
             *blocking_claims = match self {
                 Self::Open(claims) => claims
@@ -881,16 +881,17 @@ fn split_shared_start(
             let holder = siblings
                 .iter()
                 .find(|sibling| owns_scope(sibling, &scope, path_case));
-            let check = if let Some(sibling) = holder {
-                CheckpointOwnershipCheck::ProtectedByOtherWork {
-                    reservation_id: sibling.id(),
-                }
-            } else if !group.owns_scope(&scope, path_case) {
-                commit.check
-            } else {
-                return None;
-            };
-            Some(check.finding(&commit.id, scope.path))
+            match holder {
+                Some(sibling) => Some(UnownedCheckpointPath::protected_by(
+                    sibling.id(),
+                    &commit.id,
+                    scope.path,
+                )),
+                None if !group.owns_scope(&scope, path_case) => {
+                    Some(commit.unheld_path(scope.path))
+                },
+                None => None,
+            }
         }));
     }
     CheckpointRefusal::check_ownership(unowned_paths, Vec::new())?;
@@ -931,7 +932,7 @@ fn split_shared_start(
     let boundary_before = |index: usize| {
         commits
             .get(index)
-            .map_or(head, |commit| commit.first_parent.as_ref().unwrap_or(start))
+            .map_or(head, |commit| commit.first_parent().unwrap_or(start))
             .clone()
     };
     let protects = |commit_owners: &CommitOwners| commit_owners.include(reservation.id());

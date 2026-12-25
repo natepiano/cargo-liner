@@ -3,8 +3,10 @@
 //! The message has its room and a confirmed wake before its file has the final name. A writer that
 //! stops leaves a reservation. It can also leave a temporary file, or the final file.
 
-use std::process;
 use std::time::Duration;
+
+use serde::Deserialize;
+use serde::Serialize;
 
 use super::Mailbox;
 use super::MailboxError;
@@ -21,12 +23,14 @@ use super::result;
 use super::result::MessageFacts;
 use super::result::Sameness;
 use super::result::StoredResult;
-use super::schedule::FullAlert;
 use super::schedule::NoticeCondition;
+use super::schedule::NoticeRequest;
 use super::schedule::Reservation;
 use super::schedule::Schedule;
 use super::schedule::ScheduleError;
 use super::schedule::Writer;
+use super::settlement::Books;
+use super::settlement::Terms;
 use crate::budget::Budget;
 use crate::config::Settings;
 use crate::identity::MessageId;
@@ -38,25 +42,22 @@ use crate::message::StoredMessage;
 use crate::message::Timestamp;
 use crate::outcome::HandoffWait;
 use crate::process::Liveness;
-use crate::process::Pid;
-use crate::process::liveness;
-use crate::process::process_start;
 use crate::wake::timer::ArmedWake;
 use crate::wake::timer::TimerError;
 use crate::wake::timer::Timers;
 use crate::wake::timer::WakeRequest;
 
 /// A message with the facts about its recipient that decide when it is due.
-#[derive(Clone, Debug)]
-pub(super) struct AdmitRequest {
-    pub(super) message:    StoredMessage,
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct AdmitRequest {
+    pub(crate) message:    StoredMessage,
     pub(super) quiet:      QuietPeriod,
     pub(super) hold:       Hold,
     pub(super) protection: Protection,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum Admitted {
+pub(crate) enum Admitted {
     Stored {
         due:  Timestamp,
         /// What the message waits for. It is absent for a message that goes at once.
@@ -68,7 +69,7 @@ pub(super) enum Admitted {
 
 /// Why the message did not enter.
 #[derive(Debug, thiserror::Error)]
-pub(super) enum AdmitRefusal {
+pub(crate) enum AdmitRefusal {
     #[error("the mailbox has no room for routine mail")]
     RoutineFull,
     #[error("the mailbox has no room for urgent mail")]
@@ -88,10 +89,13 @@ pub(super) enum AdmitRefusal {
     ClockSkew,
     #[error("the mailbox moved to another writer")]
     StaleGeneration,
+    /// The message is in the mailbox. A new send gives two copies, so this is not a failure.
+    #[error("the message has its final file, and the mailbox completes it")]
+    Unsettled,
     #[error("a writer stopped before the end of its change")]
     Inconsistent,
     #[error("no wake is confirmed")]
-    WakeFailed(TimerError),
+    WakeFailed(#[source] TimerError),
     #[error(transparent)]
     Storage(MailboxError),
 }
@@ -122,11 +126,24 @@ pub(super) struct Place {
     schedule: Schedule,
 }
 
-/// Stores one message, or refuses it and leaves the mailbox without it.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "first user: the `send` command")
-)]
+/// What `store` did before its end.
+#[derive(Debug, Default)]
+pub(super) struct StoreProgress {
+    /// The wake that this writer started.
+    armed:       Option<ArmedWake>,
+    publication: Publication,
+}
+
+/// Whether the message can have its final file.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Publication {
+    #[default]
+    NotStarted,
+    Started,
+}
+
+/// Stores one message, or refuses it and leaves the mailbox without it. After
+/// `AdmitRefusal::Unsettled` the mailbox has the message.
 pub(super) fn admit(
     mailbox: &Mailbox,
     request: &AdmitRequest,
@@ -139,8 +156,16 @@ pub(super) fn admit(
         Reserved::Place(place) => place,
         Reserved::AlreadyStored(result) => return Ok(Admitted::AlreadyStored(result)),
     };
-    let mut armed = None;
-    match store(mailbox, &place, &mut armed, now, timers, settings, budget) {
+    let mut progress = StoreProgress::default();
+    match store(
+        mailbox,
+        &place,
+        &mut progress,
+        now,
+        timers,
+        settings,
+        budget,
+    ) {
         Ok(unused) => {
             retire(unused, timers, budget);
             Ok(Admitted::Stored {
@@ -149,15 +174,19 @@ pub(super) fn admit(
             })
         },
         Err(refusal) => {
-            // After an error here, the state is the state of a writer that stopped. The wake stays,
-            // because its pass repairs that state.
-            if matches!(
-                withdraw(mailbox, &place, request.quiet.into(), budget),
-                Ok(Withdrawn::Removed)
-            ) {
-                retire(armed, timers, budget);
+            let withdrawn = withdraw(mailbox, &place, request.quiet.into(), budget);
+            match (withdrawn, progress.publication) {
+                (Ok(Withdrawn::Removed), _) => {
+                    retire(progress.armed, timers, budget);
+                    Err(refusal)
+                },
+                // The state is the state of a writer that stopped. The wake stays, because its pass
+                // repairs that state.
+                (Ok(Withdrawn::Published), _) | (Err(_), Publication::Started) => {
+                    Err(AdmitRefusal::Unsettled)
+                },
+                (Err(_), Publication::NotStarted) => Err(refusal),
             }
-            Err(refusal)
         },
     }
 }
@@ -192,7 +221,19 @@ pub(super) fn reserve(
     if let Some(result) = stored_result(mailbox, &index, message, settings, budget)? {
         return Ok(Reserved::AlreadyStored(result));
     }
-    release_stopped_writer(mailbox, &mut schedule, message.id, budget)?;
+    match earlier_writer(mailbox, &schedule, message.id, budget)? {
+        EarlierWriter::Absent => {},
+        EarlierWriter::Stopped => schedule.release_reservation(message.id),
+        EarlierWriter::Published => {
+            let terms = Terms {
+                settings,
+                now,
+                quiet: (*quiet).into(),
+            };
+            let books = Books::new(mailbox, &lock, terms, (schedule, index));
+            return complete_publication(books, message, budget).map(Reserved::AlreadyStored);
+        },
+    }
     if let RepeatDecision::Hold { copy } =
         repeat::count(&lock, message, *protection, now, settings, budget)?
     {
@@ -202,9 +243,7 @@ pub(super) fn reserve(
         Admission::Fits => {},
         Admission::UrgentReserveFull => return Err(AdmitRefusal::UrgentReserveFull),
         Admission::RoutineFull => {
-            if schedule.alerts.full == FullAlert::Clear {
-                schedule.alerts.full = FullAlert::Open;
-                schedule.request_notice(NoticeCondition::Full, now);
+            if schedule.request_notice(NoticeCondition::Full, now) == NoticeRequest::New {
                 let schedule = schedule.commit(&lock, version, budget)?;
                 drop(lock);
                 // The refusal is the result. A later pass sends the notice after an error here.
@@ -218,17 +257,13 @@ pub(super) fn reserve(
         return Err(AdmitRefusal::ReceiptPageFull);
     }
 
-    let pid = Pid::from(process::id());
     let reservation = Reservation {
         id:           entry.id,
         priority:     entry.priority,
         bytes:        entry.bytes,
         receipt_page: receipts::page_of(entry.id, settings),
         expires:      now.plus(settings.temporary_expiry),
-        writer:       Writer {
-            pid,
-            start: process_start(pid, budget)?,
-        },
+        writer:       Writer::current(budget)?,
     };
     let due = schedule.reserve(reservation, (*quiet).into(), now);
     let schedule = schedule.commit(&lock, version, budget)?;
@@ -266,24 +301,52 @@ fn stored_result(
     }
 }
 
-/// Removes the reservation that a stopped writer left for the same message.
-fn release_stopped_writer(
+/// What an earlier writer of the same message left.
+enum EarlierWriter {
+    Absent,
+    /// It stopped before the message had its final file.
+    Stopped,
+    /// It stopped after the message had its final file.
+    Published,
+}
+
+fn earlier_writer(
     mailbox: &Mailbox,
-    schedule: &mut Schedule,
+    schedule: &Schedule,
     id: MessageId,
     budget: &mut Budget,
-) -> Result<(), AdmitRefusal> {
+) -> Result<EarlierWriter, AdmitRefusal> {
     let Some(held) = schedule.reservations.iter().find(|held| held.id == id) else {
-        return Ok(());
+        return Ok(EarlierWriter::Absent);
     };
-    if liveness(held.writer.pid, &held.writer.start, budget)? == Liveness::Alive {
+    if held.writer.liveness(budget)? == Liveness::Alive {
         return Err(AdmitRefusal::InProgress);
     }
     if pending::is_published(&mailbox.folder, id)? {
-        return Err(AdmitRefusal::Inconsistent);
+        Ok(EarlierWriter::Published)
+    } else {
+        Ok(EarlierWriter::Stopped)
     }
-    schedule.release_reservation(id);
-    Ok(())
+}
+
+/// Completes the message that a stopped writer published, and gives its result.
+fn complete_publication(
+    mut books: Books<'_>,
+    message: &StoredMessage,
+    budget: &mut Budget,
+) -> Result<StoredResult, AdmitRefusal> {
+    let settings = books.terms.settings;
+    let complete = move || {
+        books.complete_publication(message.id, budget)?;
+        let result = stored_result(books.mailbox, &books.index, message, settings, budget);
+        books.commit(budget)?;
+        result
+    };
+    match complete() {
+        Ok(Some(result)) => Ok(result),
+        Err(AdmitRefusal::IdReused) => Err(AdmitRefusal::IdReused),
+        Ok(None) | Err(_) => Err(AdmitRefusal::Unsettled),
+    }
 }
 
 /// Confirms a wake and gives the message its final name, its index entry and its room. It gives the
@@ -291,7 +354,7 @@ fn release_stopped_writer(
 pub(super) fn store(
     mailbox: &Mailbox,
     place: &Place,
-    armed: &mut Option<ArmedWake>,
+    progress: &mut StoreProgress,
     now: Timestamp,
     timers: &Timers,
     settings: &Settings,
@@ -299,6 +362,7 @@ pub(super) fn store(
 ) -> Result<Option<ArmedWake>, AdmitRefusal> {
     let id = place.entry.id;
     let reserved = place.schedule.version;
+    let StoreProgress { armed, publication } = progress;
     if !place.schedule.has_wake_for(reserved, place.due) {
         *armed = Some(arm(
             mailbox,
@@ -330,6 +394,7 @@ pub(super) fn store(
             .and_then(|armed| schedule.keep_later_wake(armed));
         let allocated = &mut schedule.counts.allocated_bytes;
         *allocated = allocated.saturating_add(temporary.allocated_bytes()?);
+        *publication = Publication::Started;
         temporary.publish(&lock)?;
         index.entries.push(place.entry.clone());
         schedule.commit_with_index(index, &lock, version, budget)?;

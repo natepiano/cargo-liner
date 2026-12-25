@@ -150,7 +150,6 @@ fn a_new_mailbox_has_the_first_layout() {
                 "allocated_bytes": 0,
             },
             "cleanup_position": null,
-            "alerts": { "full": "clear", "uncertain": [] },
             "notices": [],
         })
     );
@@ -269,7 +268,7 @@ fn an_index_with_mail_and_no_schedule_is_kept() {
     };
     let bytes = serde_json::to_vec(&index).unwrap();
     durable::replace(&lock, &mailbox.folder.join(INDEX_FILE), &bytes).unwrap();
-    durable::remove(&lock, &mailbox.folder.join(SCHEDULE_FILE)).unwrap();
+    durable::remove(&lock, &[mailbox.folder.join(SCHEDULE_FILE)]).unwrap();
     drop(lock);
 
     let error = fixture.open().unwrap_err();

@@ -24,7 +24,14 @@ const COMMANDS: [&str; 13] = [
 
 #[test]
 fn a_command_that_is_not_built_is_refused() -> io::Result<()> {
-    let built = ["send", "staff-index"];
+    let built = [
+        "send",
+        "status",
+        "receive",
+        "staff-index",
+        "hook-check",
+        "listen",
+    ];
     for command in COMMANDS
         .into_iter()
         .filter(|command| !built.contains(command))
@@ -95,6 +102,22 @@ fn a_usage_error_names_the_command() -> io::Result<()> {
         (
             &["staff-index", "lookup", "staff:one"],
             "cargo-courier staff-index lookup: `one` is not a staff ID",
+        ),
+        (
+            &["hook-check", "--other"],
+            "cargo-courier hook-check: unknown option `--other`",
+        ),
+        (
+            &["hook-check", "--otherwise"],
+            "cargo-courier hook-check: `--otherwise` needs a value",
+        ),
+        (
+            &["listen", "--session", "c-1"],
+            "cargo-courier listen: `--generation` is required",
+        ),
+        (
+            &["listen", "--session", "c-1", "--generation", "0"],
+            "cargo-courier listen: `0` is not a delivery generation",
         ),
         (
             &["prompt", "hold", "--id=1"],

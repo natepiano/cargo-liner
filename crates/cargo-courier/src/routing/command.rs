@@ -117,6 +117,15 @@ fn read_address(arguments: &Arguments) -> Result<Address, LookupError> {
     }
 }
 
+/// Builds the index of the current staff record at its usual place.
+pub(super) fn build_index() -> Result<(), IndexError> {
+    Paths {
+        staff: None,
+        index: None,
+    }
+    .build()
+}
+
 /// The paths that the options name.
 struct Paths {
     staff: Option<PathBuf>,
@@ -126,9 +135,7 @@ struct Paths {
 impl Paths {
     fn read(arguments: &Arguments) -> Result<Self, ArgumentError> {
         let read = arguments.read(&BUILD_OPTIONS)?;
-        if let Some(word) = read.words().first() {
-            return Err(ArgumentError::UnexpectedWord(word.clone()));
-        }
+        read.no_words()?;
         let path = |option| read.value(option).map(|value| value.map(PathBuf::from));
         Ok(Self {
             staff: path(STAFF_OPTION)?,
@@ -177,7 +184,7 @@ fn replace_index(
 }
 
 #[derive(Debug, thiserror::Error)]
-enum IndexError {
+pub(crate) enum IndexError {
     #[error(transparent)]
     Home(#[from] HomeError),
     #[error("read `{}`: {error}", .path.display())]

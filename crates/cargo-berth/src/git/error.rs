@@ -981,7 +981,8 @@ mod tests {
             2,
             "the primary answer is independent of the single attached maintenance outcome"
         );
-        let PostToolUseRendering::Feedback { detail, .. } = output.post_tool_use_rendering() else {
+        let Ok(PostToolUseRendering::Feedback { detail, .. }) = output.post_tool_use_rendering()
+        else {
             return Err("expected hook feedback".into());
         };
         assert_eq!(

@@ -13,6 +13,7 @@ pub(super) const JOURNAL_COMPACTION_TEMPORARY_FILE_NAME: &str = "journal.ndjson.
 pub(crate) const JOURNAL_FILE_NAME: &str = "journal.ndjson";
 /// The counts of the last compaction plan for each operation, which a person can read.
 pub(super) const JOURNAL_OPERATIONS_FILE_NAME: &str = "journal-operations.json";
+pub(super) const JOURNAL_REINITIALIZATION_TEMPORARY_FILE_NAME: &str = "journal.reinitialize.tmp";
 pub(super) const LOCK_FILE_NAME: &str = "mutation.lock";
 pub(super) const PROJECTION_FILE_NAME: &str = "reservations.json";
 pub(super) const PROJECTION_TEMPORARY_FILE_NAME: &str = "reservations.json.tmp";
@@ -25,11 +26,14 @@ pub(crate) const WORKTREE_ID_FILE_NAME: &str = "cargo-berth-worktree-id";
 // file operations
 pub(super) const ACQUIRE_LEDGER_MUTATION_LOCK: &str = "acquire the ledger mutation lock";
 pub(super) const CREATE_JOURNAL: &str = "create the journal";
+pub(super) const CREATE_REPLACEMENT_JOURNAL: &str = "create the replacement journal";
 pub(super) const CREATE_TEMPORARY_PROJECTION: &str = "create the temporary projection";
 pub(super) const INSPECT_JOURNAL: &str = "inspect the journal";
 pub(super) const LOCK_JOURNAL_FOR_REBUILD: &str =
     "lock the journal to rebuild the replay checkpoint";
 pub(super) const OPEN_JOURNAL: &str = "open the journal";
+/// The step in which a compaction opens the original journal.
+pub(super) const OPEN_JOURNAL_FOR_COMPACTION: &str = "open the journal for compaction";
 pub(super) const OPEN_LEDGER_MUTATION_LOCK: &str = "open the ledger mutation lock";
 pub(super) const OPEN_LOCK_ACQUISITION_LOG: &str = "open the lock acquisition log";
 pub(super) const OPEN_LOCK_WAIT_LOG: &str = "open the lock wait log";
@@ -37,11 +41,13 @@ pub(super) const READ_JOURNAL: &str = "read the journal";
 /// The step in which a compaction reads the original journal to copy it or to inspect its end.
 pub(super) const READ_JOURNAL_FOR_COMPACTION: &str = "read the journal for compaction";
 pub(super) const READ_PROJECTION: &str = "read the projection";
+pub(super) const REPLACE_JOURNAL: &str = "replace the journal";
 pub(super) const REPLACE_PROJECTION: &str = "replace the projection";
 pub(super) const SEEK_JOURNAL: &str = "seek in the journal";
 pub(super) const START_WAITER_LEDGER_MUTATION_LOCK: &str =
     "start the waiter for the ledger mutation lock";
 pub(super) const SYNC_JOURNAL: &str = "sync the journal";
+pub(super) const SYNC_REPLACEMENT_JOURNAL: &str = "sync the replacement journal";
 pub(super) const TRUNCATE_JOURNAL: &str = "truncate the journal";
 /// The step in which a compaction writes the kept records to its temporary journal.
 pub(super) const WRITE_COMPACTED_JOURNAL: &str = "write the compacted journal";
@@ -92,6 +98,10 @@ pub(super) const MAXIMUM_JOURNAL_RECORD_BYTES: usize = 16 * 1_024;
 pub(super) const MAXIMUM_DERIVED_JOURNAL_RECORD_BYTES: usize = 4 * 1_024 * 1_024;
 /// Maximum JSON-encoded string-content bytes retained for one actor identity input.
 pub(super) const MAXIMUM_RECORDED_IDENTITY_INPUT_VALUE_BYTES: usize = 256;
+
+// journal record text
+/// The text that each claim record holds. A search for it finds the claims before a decode.
+pub(super) const CLAIM_OPERATION: &str = r#""op":"claim""#;
 
 // ledger layout
 pub(super) const LEDGER_DIRECTORY_NAME: &str = "cargo-berth";
@@ -150,6 +160,11 @@ pub(super) const REPLAY_CHECKPOINT_INTERVAL_RECORDS: u64 = 256;
 /// In a 79-call Mac release cycle at ratio 8, the smaller fold reduced mean hook CPU
 /// from 276 ms to 199 ms and checkpoint bytes written from 43.4 MB to 28.7 MB.
 pub(super) const REPLAY_CHECKPOINT_MAXIMUM_WRITE_RATIO: u64 = 8;
+
+// session journal reads
+/// The size of the first read that finds the record before a saved session position. Most records
+/// fit in it. Each later read is two times as large.
+pub(super) const FIRST_SESSION_RECORD_READ_BYTES: u64 = 4_096;
 
 // test deadlines
 /// Test-only milliseconds that replace the total gate deadline in debug builds. The shorter

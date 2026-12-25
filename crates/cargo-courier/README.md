@@ -4,7 +4,8 @@ Send, store and confirm messages between agent sessions.
 One executable holds each command.
 
 No command delivers mail yet. `send` checks its options and its message, and then refuses.
-`staff-index` builds and reads the routing index. Each other command prints a `REFUSED` line and returns 2.
+`status`, `receive`, `staff-index`, `listen` and `hook-check` work.
+Each other command prints a `REFUSED` line and returns 2.
 
 ## Commands
 
@@ -47,6 +48,30 @@ With no `--text` and no `--file`, the message comes from the standard input.
 A message above `courier.message.body_bytes` is refused.
 Each other option of `send.py` is refused, and the refusal names the option.
 
+## `status`
+
+`status --id <ID> --to <address>` shows the result of a message that was sent before. It changes no file.
+`--from`, `--machine` and `--here` have the same meaning as for `send`. Give the same sender and recipient as for the message.
+
+| Result of the message | Header | `SEND_STATE` |
+| --- | --- | --- |
+| The recipient recorded it | `SENT` | `confirmed` |
+| The mailbox has it | `KEPT` | `saved` |
+| The delivery failed | `FAILED` | `failed` |
+| No proof exists | `PENDING` | `unknown` |
+
+`PENDING` includes a message that the mailbox does not know, a mailbox that is damaged and a machine that did not answer.
+
+## `receive`
+
+`receive` accepts one request from another machine through SSH.
+The request comes from the standard input: one line of JSON and then the text of the message. No command line holds the text.
+The command first prints the line `cargo-courier receive 1`. The sender sends nothing before it reads this line.
+Then the command stores the message or reads its result, and prints one line of JSON.
+The same request two times stores one message.
+Both machines need the same `courier.settings.version`, and their clocks can differ by `courier.clock.skew_seconds` at most.
+A login shell that prints text for a command without a terminal stops each request.
+
 ## Routing index
 
 `staff-index build` reads the staff record and replaces its index in one step.
@@ -59,6 +84,38 @@ A record that changes during the build starts it again. After three tries the bu
 It reads the index in the folder of the record and writes nothing.
 An address that names no recipient or more than one gives `REFUSED`.
 An index that is absent or does not fit the record gives `FAILED`.
+
+## Claude Courier
+
+The Courier is the Claude session of the staff member that has the duty `claude-delivery`.
+A sender gives it one request at a time through sockets. No file holds the text of a message.
+The folder of the sockets is `$XDG_RUNTIME_DIR/cargo-courier`.
+With no `XDG_RUNTIME_DIR`, it is `run` in the state folder `$XDG_STATE_HOME/cargo-courier`.
+
+### `listen`
+
+`listen --session <ID> --generation <number>` waits for the requests to the Courier.
+The Courier starts it as a child process and reads its output.
+`--session` is the conversation of the Courier. `--generation` is the `delivery_generation` in its staff row.
+The command prints one line for each request:
+
+```json
+{"request_socket":"<path>"}
+```
+
+It accepts a request only from a process that runs the same program.
+Only one process can listen for one generation.
+The command ends when the other end of its standard input closes, and then removes its files.
+
+### `hook-check`
+
+`hook-check [--otherwise <program> <argument>...]` reads the input of a `PreToolUse` hook from the standard input.
+A `SendMessage` call to the socket of a request needs the approval of the sender.
+The sender approves one call with the exact text and address, from the Courier only.
+The command prints the decision `allow` or `deny` in the form that Claude reads.
+An input with a repeated key is always denied.
+Each other input goes to the `--otherwise` program without a change. The command gives the output and the exit code of that program.
+With no `--otherwise`, the command prints nothing and returns 0.
 
 ## Results
 

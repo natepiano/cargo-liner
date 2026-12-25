@@ -4,9 +4,12 @@ use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
 use std::num::NonZeroU64;
+use std::path::Path;
 
+use serde::Deserialize;
 use serde::Serialize;
 
+use super::command;
 use super::constants::CLAUDE_DELIVERY;
 use super::constants::CODEX_DELIVERY;
 use super::constants::WORKER;
@@ -40,20 +43,20 @@ pub(crate) enum Scope {
 
 /// The one mailbox that an address names, with the facts that decide the delivery.
 #[derive(Debug, PartialEq, Serialize)]
-pub(super) struct Recipient {
-    mailbox:      MailboxId,
-    bound:        BoundRecipient,
-    family:       Family,
-    machine:      MachineName,
-    role:         RecipientRole,
-    hold:         Hold,
-    quiet_period: QuietPeriod,
+pub(crate) struct Recipient {
+    pub(crate) mailbox: MailboxId,
+    pub(crate) bound:   BoundRecipient,
+    family:             Family,
+    pub(crate) machine: MachineName,
+    role:               RecipientRole,
+    hold:               Hold,
+    quiet_period:       QuietPeriod,
     /// The current conversation. A staff member can have none.
-    current:      Option<NativeId>,
+    current:            Option<NativeId>,
 }
 
 /// Finds the recipient through the index of the staff record.
-pub(super) fn resolve_recipient(
+pub(crate) fn resolve_recipient(
     address: &Address,
     scope: &Scope,
     settings: &Settings,
@@ -62,6 +65,22 @@ pub(super) fn resolve_recipient(
     let staff = constants::staff_record()?;
     let rows = staff_index::lookup(&staff, &IndexKey::from(address), budget)?;
     recipient(address, scope, rows, settings)
+}
+
+/// Finds a recipient on this machine for a request of another machine. An index that does not fit
+/// the staff record is built again one time, because the sender cannot do that.
+pub(crate) fn resolve_here(
+    address: &Address,
+    settings: &Settings,
+    budget: &mut Budget,
+) -> Result<Recipient, RoutingError> {
+    match resolve_recipient(address, &Scope::Here, settings, budget) {
+        Err(RoutingError::NoIndex | RoutingError::StaleIndex) => {
+            command::build_index()?;
+            resolve_recipient(address, &Scope::Here, settings, budget)
+        },
+        result => result,
+    }
 }
 
 /// Selects the recipient from `rows`, the staff rows that the key of `address` finds.
@@ -150,10 +169,10 @@ fn selected<'a>(
 }
 
 /// The delivery of the messages for one agent family. One staff member holds each duty.
-#[cfg_attr(not(test), expect(dead_code, reason = "first user: the Claude route"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Duty {
+pub(crate) enum Duty {
     ClaudeDelivery,
+    #[cfg_attr(not(test), expect(dead_code, reason = "first user: the Codex route"))]
     CodexDelivery,
 }
 
@@ -178,29 +197,28 @@ impl Display for Duty {
 }
 
 /// The one staff member that delivers the messages of a family.
-#[cfg_attr(not(test), expect(dead_code, reason = "first user: the Claude route"))]
-#[derive(Debug, PartialEq)]
-struct DutyHolder {
-    staff_id:   StaffId,
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DutyHolder {
+    staff_id:              StaffId,
     /// The current conversation, with its family.
-    session:    NativeId,
-    machine:    MachineName,
+    pub(crate) session:    NativeId,
+    pub(crate) machine:    MachineName,
     /// An endpoint of the holder with a different number is stale.
-    generation: NonZeroU64,
+    pub(crate) generation: NonZeroU64,
 }
 
-/// Finds the holder of `duty` through the index of the staff record.
-#[expect(dead_code, reason = "first user: the Claude route")]
-fn duty_holder(
+/// Finds the holder of `duty` through the index of the staff record `staff`.
+pub(crate) fn duty_holder(
     duty: Duty,
+    staff: &Path,
     settings: &Settings,
     budget: &mut Budget,
 ) -> Result<DutyHolder, RoutingError> {
-    let staff = constants::staff_record()?;
     let key = IndexKey::Duty(duty.name().to_owned());
     holder(
         duty,
-        staff_index::lookup(&staff, &key, budget)?,
+        staff_index::lookup(staff, &key, budget)?,
         &settings.machines,
     )
 }

@@ -72,7 +72,7 @@ pub(super) enum Room {
 
 /// Why a page was not read or not changed.
 #[derive(Debug, thiserror::Error)]
-pub(super) enum ReceiptError {
+pub(crate) enum ReceiptError {
     #[error("the receipt page `{0}` cannot be read")]
     Read(PathBuf, #[source] RecordError),
     #[error("the receipt page `{0}` has no room for its new entries")]
@@ -91,7 +91,6 @@ struct Page {
 
 impl ReceiptEntry {
     /// The receipt of the message that `message` names in the index of `recipient`.
-    #[cfg_attr(not(test), expect(dead_code, reason = "first user: the deliveries"))]
     pub(super) fn new(
         message: &IndexEntry,
         recipient: &MailboxId,
@@ -169,7 +168,6 @@ pub(super) fn has_room(
 /// Stores each entry in place of the entry with the same ID, and gives the number of new IDs. The
 /// last one of several entries with one ID stays. It writes each page one time, and no page when
 /// one of them has no room.
-#[cfg_attr(not(test), expect(dead_code, reason = "first user: the deliveries"))]
 pub(super) fn record(
     lock: &MailboxLock,
     entries: &[ReceiptEntry],

@@ -4,6 +4,8 @@ use std::env;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use crate::cli::arguments::OptionForm;
+
 // address
 /// The prefixes of a conversation address. `NativeId` reads each one.
 pub(crate) const CONVERSATION_PREFIXES: [&str; 2] = ["codex:", "session:"];
@@ -38,6 +40,22 @@ pub(crate) const CONVERSATION_LENGTH: usize = 48;
 pub(crate) const STAFF_ID_LENGTH: usize = 12;
 pub(crate) const STAFF_ID_LETTER: char = 's';
 pub(crate) const STAFF_MAILBOX_PREFIX: &str = "staff-";
+
+// message options
+pub(crate) const FROM: &str = "--from";
+pub(crate) const HERE: &str = "--here";
+/// The ID of a message.
+pub(crate) const ID: &str = "--id";
+pub(crate) const MACHINE: &str = "--machine";
+/// Each option of `status`.
+pub(crate) const STATUS_OPTIONS: [(&str, OptionForm); 5] = [
+    (FROM, OptionForm::Value),
+    (HERE, OptionForm::Flag),
+    (ID, OptionForm::Value),
+    (MACHINE, OptionForm::Value),
+    (TO, OptionForm::Value),
+];
+pub(crate) const TO: &str = "--to";
 
 // paths
 const HOME_SESSIONS: &str = ".claude/sessions";
@@ -87,8 +105,7 @@ pub(crate) fn state_root() -> Result<PathBuf, HomeError> {
 }
 
 /// The folder of the sockets. It is inside the state root where no runtime folder exists.
-#[expect(dead_code, reason = "first user: the `listen` command")]
-fn run_root() -> Result<PathBuf, HomeError> {
+pub(crate) fn run_root() -> Result<PathBuf, HomeError> {
     path_variable(RUNTIME_DIRECTORY).map_or_else(
         || Ok(state_root()?.join(RUN_FOLDER)),
         |runtime| Ok(runtime.join(PROGRAM)),
