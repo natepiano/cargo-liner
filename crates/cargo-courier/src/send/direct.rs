@@ -162,7 +162,6 @@ impl DirectDelivery<'_> {
                 return Err(stop.into_inner().unwrap_or_else(|| reason.into()));
             },
             SubmitResult::Later(at) => return Err(DirectError::Later(at)),
-            SubmitResult::Submitted => Progress::Submitted,
             SubmitResult::Uncertain(reason) => Progress::Uncertain(reason),
         };
         Ok(UnprovenDelivery { route, progress })
@@ -332,6 +331,7 @@ mod tests {
     use crate::mailbox::delivery_tests::Proof;
     use crate::mailbox::delivery_tests::REFUSED;
     use crate::mailbox::delivery_tests::ScriptedTransport;
+    use crate::mailbox::delivery_tests::WRITTEN;
     use crate::mailbox::fixture;
     use crate::message::BoundRecipient;
     use crate::message::StoredMessage;
@@ -474,15 +474,20 @@ mod tests {
             on_check: &|_, _| {
                 checks.fetch_add(1, Ordering::Relaxed);
             },
-            ..ScriptedTransport::new()
+            ..ScriptedTransport::with(&[], &[ReceiptCheck::Queued; 4])
         };
         // The lookup before the write uses one byte, and each check uses one byte. A message that
-        // went out has one check also after the deadline.
-        for (limits, expected) in [(budget(4), 3), (budget(1), 0), (passed(), 1)] {
+        // went out has one check also after the deadline. With no check, nothing proves that the
+        // input queue has the message.
+        for (limits, expected_checks, expected) in [
+            (budget(4), 3, SUBMITTED),
+            (budget(1), 0, UNKNOWN),
+            (passed(), 1, SUBMITTED),
+        ] {
             checks.store(0, Ordering::Relaxed);
             let result = scene.deliver(&transport, || Ok(conversation("a")), limits);
-            assert_eq!(result.unwrap(), SUBMITTED);
-            assert_eq!(checks.load(Ordering::Relaxed), expected);
+            assert_eq!(result.unwrap(), expected);
+            assert_eq!(checks.load(Ordering::Relaxed), expected_checks);
         }
         assert_eq!(transport.count(), 3);
     }
@@ -501,7 +506,7 @@ mod tests {
                     thread::sleep(remaining);
                 }
             },
-            ..ScriptedTransport::new()
+            ..ScriptedTransport::with(&[], &[ReceiptCheck::Queued])
         };
         let limits = Budget {
             deadline: Deadline::after(SHUTDOWN_HEADROOM + Duration::from_millis(5)),
@@ -551,10 +556,7 @@ mod tests {
                 on_check: &|_, _| {
                     checks.fetch_add(1, Ordering::Relaxed);
                 },
-                ..ScriptedTransport::with(
-                    &[SubmitResult::Uncertain(UncertainReason::Unproven)],
-                    &script,
-                )
+                ..ScriptedTransport::with(&[WRITTEN], &script)
             };
             let result = scene.deliver(&transport, || Ok(conversation("a")), budget(4));
             assert_eq!(result.unwrap(), SUBMITTED);
@@ -627,7 +629,7 @@ mod tests {
             ..ScriptedTransport::new()
         };
         let rejected = ScriptedTransport::with(&[REFUSED], &[ReceiptCheck::Confirmed]);
-        let submitted = ScriptedTransport::with(&[SubmitResult::Submitted], &[]);
+        let submitted = ScriptedTransport::with(&[WRITTEN], &[ReceiptCheck::Queued]);
         let uncertain = ScriptedTransport::with(
             &[SubmitResult::Uncertain(UncertainReason::Disconnected)],
             &[],

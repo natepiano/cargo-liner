@@ -27,9 +27,6 @@ pub(crate) enum SubmitResult {
     Rejected(RejectionReason),
     /// Nothing went out. The route takes the message from this time.
     Later(Timestamp),
-    /// The peer accepted the request. This is not a receipt.
-    #[cfg_attr(not(test), expect(dead_code, reason = "first user: the Codex route"))]
-    Submitted,
     /// A write is possible.
     Uncertain(UncertainReason),
 }

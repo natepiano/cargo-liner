@@ -38,6 +38,7 @@ use crate::mailbox::delivery_tests::REFUSED;
 use crate::mailbox::delivery_tests::Scene;
 use crate::mailbox::delivery_tests::ScriptedTransport;
 use crate::mailbox::delivery_tests::StaffIndex;
+use crate::mailbox::delivery_tests::WRITTEN;
 use crate::mailbox::delivery_tests::WriterState;
 use crate::mailbox::fixture;
 use crate::mailbox::fixture::FAILS;
@@ -393,7 +394,7 @@ fn a_retry_at_the_limit_wakes_at_the_next_free_place() {
 fn a_refusal_at_the_limit_keeps_the_earlier_wake_of_a_claim() {
     let free = delivery_tests::after(600);
     // The routine mail has its first receipt check or its retry at the same time.
-    for first in [SubmitResult::Submitted, REFUSED] {
+    for first in [WRITTEN, REFUSED] {
         let machine = Machine::new();
         let scene = machine.mailbox();
         scene.add_new("routine", delivery_tests::arrival());
