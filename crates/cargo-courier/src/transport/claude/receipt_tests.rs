@@ -118,7 +118,7 @@ fn an_input_before_the_cursor_is_not_found() {
 }
 
 #[test]
-fn a_record_of_the_input_queue_is_no_receipt() {
+fn an_input_in_the_queue_is_queued_until_the_conversation_reads_it() {
     for records in [IDLE, BUSY] {
         let fixture = Fixture::new(EARLIER);
         let mut cursor = fixture.end();
@@ -126,7 +126,7 @@ fn a_record_of_the_input_queue_is_no_receipt() {
         assert!(queue.contains("enqueue"));
         fixture.append(queue.as_bytes());
         let answer = check(&mut cursor, &mut tests::ample());
-        assert_eq!(answer, ReceiptCheck::NotFound);
+        assert_eq!(answer, ReceiptCheck::Queued);
 
         fixture.append(last_record(records).as_bytes());
         let answer = check(&mut cursor, &mut tests::ample());
@@ -161,6 +161,28 @@ fn only_a_peer_input_of_the_conversation_is_a_receipt() {
         fixture.append(format!("{record}\n").as_bytes());
         let answer = check(&mut cursor, &mut tests::ample());
         assert_eq!(answer, ReceiptCheck::NotFound, "{changes}");
+    }
+}
+
+#[test]
+fn only_the_exact_text_in_the_queue_of_the_conversation_is_queued() {
+    let row: Value = serde_json::from_str(IDLE.lines().next().unwrap()).unwrap();
+    // The other text has the same delivery ID.
+    let other_text = row["content"].as_str().unwrap().replace("yes", "yet");
+    for (changes, expected) in [
+        (json!({}), ReceiptCheck::Queued),
+        (json!({ "sessionId": "c-other" }), ReceiptCheck::NotFound),
+        (json!({ "content": other_text }), ReceiptCheck::NotFound),
+        (json!({ "content": 1 }), ReceiptCheck::NotFound),
+        (json!({ "operation": "remove" }), ReceiptCheck::NotFound),
+        (json!({ "type": "other" }), ReceiptCheck::NotFound),
+    ] {
+        let fixture = Fixture::new(EARLIER);
+        let mut cursor = fixture.end();
+        let row = shared_fixture::changed(row.clone(), &changes);
+        fixture.append(format!("{row}\n").as_bytes());
+        let answer = check(&mut cursor, &mut tests::ample());
+        assert_eq!(answer, expected, "{changes}");
     }
 }
 
@@ -300,21 +322,32 @@ fn a_record_that_can_be_the_input_stays_for_a_check_with_more_bytes() {
 
 #[test]
 fn a_check_continues_where_the_last_one_used_its_bytes() {
-    let fixture = Fixture::new(EARLIER);
-    let mut cursor = fixture.end();
-    let bytes = fixture.settings().receipts.check_bytes;
-    // The records before the input use more than one check and less than two.
-    let mut earlier = String::new();
-    while (earlier.len() as u64) < bytes * 5 / 4 {
-        earlier.push_str(EARLIER);
+    let bytes = Fixture::new(EARLIER).settings().receipts.check_bytes;
+    // The other records use more than one check and less than two.
+    let mut others = String::new();
+    while (others.len() as u64) < bytes * 5 / 4 {
+        others.push_str(EARLIER);
     }
-    fixture.append(format!("{earlier}{IDLE}").as_bytes());
-    for expected in [
-        ReceiptCheck::Stopped(StopReason::Allowance),
-        ReceiptCheck::Confirmed,
+    let read_record = last_record(IDLE);
+    let queue = IDLE.strip_suffix(read_record).unwrap();
+    for (records, first) in [
+        (
+            format!("{others}{IDLE}"),
+            ReceiptCheck::Stopped(StopReason::Allowance),
+        ),
+        // The stop does not hide the queue row before it.
+        (
+            format!("{queue}{others}{read_record}"),
+            ReceiptCheck::Queued,
+        ),
     ] {
-        let mut budget = fixture::budget(bytes);
-        assert_eq!(check(&mut cursor, &mut budget), expected);
+        let fixture = Fixture::new(EARLIER);
+        let mut cursor = fixture.end();
+        fixture.append(records.as_bytes());
+        for expected in [first, ReceiptCheck::Confirmed] {
+            let mut budget = fixture::budget(bytes);
+            assert_eq!(check(&mut cursor, &mut budget), expected);
+        }
     }
 }
 

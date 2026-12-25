@@ -178,14 +178,19 @@ fn store_here(
     // The typed address can be a name, and that name can have another owner now.
     let address = Address::from(&request.message.mailbox());
     match transport::for_family(family, settings) {
-        Ok(transport) => delivered_report(mailbox::deliver_now(
-            &request.message,
-            transport.as_ref(),
-            &|index_build, budget| RecipientFacts::read(&address, index_build, settings, budget),
-            now,
-            settings,
-            budget,
-        )),
+        Ok(transport) => {
+            let delivered = mailbox::deliver_now(
+                &request.message,
+                transport.as_ref(),
+                &|index_build, budget| {
+                    RecipientFacts::read(&address, index_build, settings, budget)
+                },
+                now,
+                settings,
+                budget,
+            );
+            delivered_report(delivered, &settings.zone)
+        },
         Err(error) => tried_again(Error::from(error)),
     }
 }
@@ -203,7 +208,10 @@ fn store_there(
     let first = Action::New(Box::new(Mail::from(request.clone())));
     match ssh.call(machine, first, budget, settings) {
         Ok(answer) => return first_report(answer, &settings.zone),
-        Err(error @ SshError::NotSent(_)) => return Report::from(Answer::failed(error)),
+        Err(error @ SshError::NotSent(_)) => {
+            let error = Error::from(error).context("nothing was sent and nothing is stored");
+            return Report::from(Answer::failed(error));
+        },
         Err(error @ SshError::ReplyLost(_)) => report::print_cause(Error::from(error)),
     }
     let retry = Action::Retry(Box::new(Mail::from(request)));
@@ -278,7 +286,7 @@ fn known_report(answer: Answer, zone: &Zone) -> Report {
 
 /// The result of the delivery of a stored message. Only `Delivered::Lost` is a failure. After each
 /// other result, the recipient recorded the message or the mailbox keeps it.
-fn delivered_report(result: Result<Delivered, DeliveryError>) -> Report {
+fn delivered_report(result: Result<Delivered, DeliveryError>, zone: &Zone) -> Report {
     match result {
         Ok(Delivered::Confirmed) => Report::from(Answer::Confirmed),
         Ok(Delivered::Submitted) => kept(
@@ -292,6 +300,14 @@ fn delivered_report(result: Result<Delivered, DeliveryError>) -> Report {
         Ok(Delivered::Postponed) => {
             tried_again("the recipient or the routing index changed before the delivery")
         },
+        Ok(Delivered::Later(at)) => kept(
+            format!(
+                "saved; the limit of messages to the recipient is reached, and the mailbox tries \
+                 again at {}",
+                at.to_second(zone)
+            ),
+            DeliveryState::Saved,
+        ),
         // The delivery printed the cause.
         Ok(Delivered::Rejected) => kept_for_retry(),
         Ok(Delivered::Lost) => Report::from(Answer::Failed {
@@ -456,6 +472,14 @@ mod tests {
 
     #[test]
     fn a_stored_urgent_message_fails_only_when_its_file_is_lost() {
+        let folder = TempDir::new().unwrap();
+        let zone = shared_fixture::settings(folder.path()).zone;
+        let free = Timestamp::try_from("2026-02-28T10:00:03Z").unwrap();
+        let later = format!(
+            "KEPT: saved; the limit of messages to the recipient is reached, and the mailbox tries \
+             again at {}\nSEND_STATE: saved\n",
+            free.to_second(&zone)
+        );
         let again = "KEPT: saved; the mailbox tries again\nSEND_STATE: saved\n";
         for (result, expected) in [
             (
@@ -472,6 +496,7 @@ mod tests {
                  send again; the mailbox keeps the message\n",
             ),
             (Ok(Delivered::Postponed), again),
+            (Ok(Delivered::Later(free)), later.as_str()),
             (Ok(Delivered::Rejected), again),
             (
                 Ok(Delivered::Lost),
@@ -489,7 +514,10 @@ mod tests {
                 "KEPT: saved; the mailbox continues the delivery\nSEND_STATE: saved\n",
             ),
         ] {
-            assert_eq!(tests::text(&super::delivered_report(result)), expected);
+            assert_eq!(
+                tests::text(&super::delivered_report(result, &zone)),
+                expected
+            );
         }
     }
 

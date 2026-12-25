@@ -138,6 +138,8 @@ impl DeliveryContext<'_> {
             // Another process changed the claim during the check.
             stored => return super::answer(books, stored, budget),
         };
+        // `ReceiptCheck::Queued` changes nothing here, because an input can leave the queue without
+        // an arrival.
         if found == ReceiptCheck::Confirmed {
             return super::answer(books, Some(ConfirmedClaim { facts }.into()), budget);
         }

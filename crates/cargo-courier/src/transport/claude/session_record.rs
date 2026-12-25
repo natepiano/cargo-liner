@@ -36,8 +36,9 @@ pub(super) struct SessionRecord {
     pub(crate) pid:                   Pid,
     pub(super) session_id:            String,
     pub(super) proc_start:            ProcessStart,
-    /// `null` when the process accepts no messages. Only the search for a recipient uses the path,
-    /// so another form does not make the record unusable for a sender.
+    /// `null` when the process accepts no messages. Only `live_session::find` and
+    /// `live_session::courier_socket` use the path, so another form does not make the record
+    /// unusable for the search of a parent process.
     #[serde(default)]
     pub(super) messaging_socket_path: Value,
 }
@@ -119,6 +120,11 @@ pub(crate) fn find_parent(
     Err(ParentError::ManyParents)
 }
 
+/// The path of the record of the process `pid` in the folder `sessions`.
+pub(super) fn path(pid: Pid, sessions: &Path) -> PathBuf {
+    sessions.join(format!("{pid}.{RECORD_EXTENSION}"))
+}
+
 pub(super) fn read(path: &Path, budget: &mut Budget) -> Result<SessionRecord, RecordError> {
     let text = bounded::read_capped(regular_file::open(path)?, RECORD_LIMITS.bytes, budget)?;
     Ok(json_shape::parse(&text, RECORD_LIMITS)?)
@@ -132,7 +138,7 @@ fn session_of(
     sessions: &Path,
     budget: &mut Budget,
 ) -> Result<Option<SessionProcess>, ParentError> {
-    let path = sessions.join(format!("{pid}.{RECORD_EXTENSION}"));
+    let path = path(pid, sessions);
     let record = match read(&path, budget) {
         Ok(record) => record,
         Err(RecordError::Absent) => return Ok(None),

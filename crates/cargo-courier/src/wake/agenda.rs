@@ -22,6 +22,21 @@ pub(super) enum Work {
     },
 }
 
+/// Work that a pass did not do.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Undone {
+    pub(super) work: Work,
+    pub(super) wait: Wait,
+}
+
+/// How long `Undone` work waits. A pass at once would find the same state.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Wait {
+    RepairInterval,
+    /// The route takes the work from this time.
+    Until(Timestamp),
+}
+
 /// What a mailbox waits for. A hold keeps the routine mail and its retries.
 pub(super) struct Agenda<'a> {
     pub(super) books:       &'a Books<'a>,
@@ -61,17 +76,23 @@ impl Agenda<'_> {
         due
     }
 
-    /// The time of the next pass. The work in `undone` waits for the repair interval, because a
-    /// pass at once finds the same state. A pass does no notice and no cleanup, so their deadlines
-    /// do not count.
-    pub(super) fn next_wake(&self, undone: &[Work]) -> Option<Timestamp> {
+    /// The time of the next pass. Only the work in `undone` waits longer than its own time. A pass
+    /// does no notice and no cleanup, so their deadlines do not count.
+    pub(super) fn next_wake(&self, undone: &[Undone]) -> Option<Timestamp> {
         let now = self.books.terms.now;
         let next_time = |work: Work, at: Timestamp| {
-            if undone.contains(&work) {
-                at.max(self.books.repair_time())
-            } else {
-                at.max(now)
-            }
+            let start = match undone.iter().find(|undone| undone.work == work) {
+                None => now,
+                Some(Undone {
+                    wait: Wait::RepairInterval,
+                    ..
+                }) => self.books.repair_time(),
+                Some(Undone {
+                    wait: Wait::Until(free),
+                    ..
+                }) => now.max(*free),
+            };
+            at.max(start)
         };
         let mail = [Priority::Urgent, Priority::Routine]
             .into_iter()

@@ -22,6 +22,7 @@ use crate::mailbox;
 use crate::mailbox::delivery;
 use crate::mailbox::lock::LockedFile;
 use crate::message::StoredMessage;
+use crate::message::Timestamp;
 use crate::message::notice;
 use crate::outcome::DeliveryState;
 use crate::outcome::Outcome;
@@ -41,8 +42,10 @@ use crate::transport::StopReason;
 use crate::transport::Submission;
 use crate::transport::SubmitResult;
 use crate::transport::Transport;
+use crate::transport::UncertainReason;
 use crate::wake::slots::SlotError;
 use crate::wake::slots::Slots;
+use crate::zone::Zone;
 
 /// The proof that nothing went to the recipient.
 #[derive(Debug, thiserror::Error)]
@@ -57,16 +60,26 @@ enum DirectError {
     Moved,
     #[error(transparent)]
     Rejected(#[from] RejectionReason),
+    /// The next place is free at this time. `failed_report` shows it in the zone of the settings.
+    #[error("nothing was sent, because the limit of messages to the recipient is reached")]
+    Later(Timestamp),
 }
 
 /// Reads the present conversation of the recipient again at each call.
 type ReadDestination<'a> = dyn Fn(&mut Budget) -> Result<CurrentDestination, RoutingError> + 'a;
 
+/// What is known about a text that went out, before a receipt check finds its arrival.
+enum Progress {
+    /// The session of the recipient has the text.
+    Submitted,
+    Uncertain(UncertainReason),
+}
+
 /// A text that can be at the recipient, before a receipt check finds it.
 struct UnprovenDelivery {
     /// The route has the position where the next receipt check starts.
-    route:                ProvenRoute,
-    report_without_proof: Report,
+    route:    ProvenRoute,
+    progress: Progress,
 }
 
 /// What each step of a direct delivery uses.
@@ -144,12 +157,54 @@ impl DirectDelivery<'_> {
             .submit(&route, submission, &before_write, budget);
         drop(slot);
         budget.reads.debit(lookup.into_inner().reads.used());
-        // No record keeps the state of direct mail, so nothing later can settle it.
-        let report_without_proof = match result {
+        let progress = match result {
             SubmitResult::Rejected(reason) => {
                 return Err(stop.into_inner().unwrap_or_else(|| reason.into()));
             },
-            SubmitResult::Submitted => Report::new(
+            SubmitResult::Later(at) => return Err(DirectError::Later(at)),
+            SubmitResult::Submitted => Progress::Submitted,
+            SubmitResult::Uncertain(reason) => Progress::Uncertain(reason),
+        };
+        Ok(UnprovenDelivery { route, progress })
+    }
+
+    /// Checks for the receipt of `submission` until its arrival is proved or `budget` ends. A
+    /// record of the input queue proves only the submission, so the checks continue after it.
+    fn look_for_proof(
+        &self,
+        unproven_delivery: UnprovenDelivery,
+        submission: &Submission,
+        budget: &mut Budget,
+    ) -> Report {
+        let UnprovenDelivery {
+            mut route,
+            mut progress,
+        } = unproven_delivery;
+        let stop = loop {
+            match delivery::check_receipt(
+                self.transport,
+                &mut route,
+                submission,
+                self.settings,
+                budget,
+            ) {
+                ReceiptCheck::Confirmed => return Report::from(Answer::Confirmed),
+                ReceiptCheck::Queued => progress = Progress::Submitted,
+                ReceiptCheck::NotFound
+                | ReceiptCheck::Stopped(StopReason::Allowance | StopReason::Deadline) => {},
+                ReceiptCheck::Stopped(reason) => break Some(reason),
+            }
+            if budget.reads.remaining() == 0 {
+                break None;
+            }
+            let Ok(remaining) = budget.deadline.remaining() else {
+                break None;
+            };
+            thread::sleep(self.interval.min(remaining));
+        };
+        // No record keeps the state of direct mail, so nothing later can settle it.
+        match progress {
+            Progress::Submitted => Report::new(
                 Outcome::Sent,
                 "the session of the recipient accepted the message; no record is proved yet"
                     .to_owned(),
@@ -160,56 +215,17 @@ impl DirectDelivery<'_> {
                  record of direct mail"
                     .to_owned(),
             ),
-            SubmitResult::Uncertain(reason) => {
+            Progress::Uncertain(reason) => {
                 report::print_cause(reason);
+                if let Some(reason) = stop {
+                    report::print_cause(reason);
+                }
                 report::uncertain(
                     DeliveryState::Unknown,
                     "do not send again; ask the recipient. status has no record of direct mail",
                 )
             },
-        };
-        Ok(UnprovenDelivery {
-            route,
-            report_without_proof,
-        })
-    }
-
-    /// Checks for the receipt of `submission` until the first match or the end of `budget`.
-    fn look_for_proof(
-        &self,
-        unproven_delivery: UnprovenDelivery,
-        submission: &Submission,
-        budget: &mut Budget,
-    ) -> Report {
-        let UnprovenDelivery {
-            mut route,
-            report_without_proof,
-        } = unproven_delivery;
-        loop {
-            match delivery::check_receipt(
-                self.transport,
-                &mut route,
-                submission,
-                self.settings,
-                budget,
-            ) {
-                ReceiptCheck::Confirmed => return Report::from(Answer::Confirmed),
-                ReceiptCheck::NotFound
-                | ReceiptCheck::Stopped(StopReason::Allowance | StopReason::Deadline) => {},
-                ReceiptCheck::Stopped(reason) => {
-                    report::print_cause(reason);
-                    break;
-                },
-            }
-            if budget.reads.remaining() == 0 {
-                break;
-            }
-            let Ok(remaining) = budget.deadline.remaining() else {
-                break;
-            };
-            thread::sleep(self.interval.min(remaining));
         }
-        report_without_proof
     }
 
     /// Tries to take an urgent slot until the deadline. A direct message has no mailbox, so it
@@ -261,7 +277,20 @@ pub(super) fn direct(
         }
         .run(message, recipient.destination(), budget)
     };
-    deliver().unwrap_or_else(|error| Report::from(Answer::failed(error)))
+    deliver().unwrap_or_else(|error| failed_report(error, &settings.zone))
+}
+
+/// The result of a message that did not go to the recipient because of `error`.
+fn failed_report(error: DirectError, zone: &Zone) -> Report {
+    Report::from(match error {
+        DirectError::Later(at) => Answer::Failed {
+            detail: format!(
+                "{error}; the next message can go from {}",
+                at.to_second(zone)
+            ),
+        },
+        error => Answer::failed(error),
+    })
 }
 
 #[cfg(test)]
@@ -294,6 +323,7 @@ mod tests {
     use super::Slots;
     use super::StopReason;
     use super::SubmitResult;
+    use super::Timestamp;
     use crate::budget::Deadline;
     use crate::config::Settings;
     use crate::constants::SHUTDOWN_HEADROOM;
@@ -424,6 +454,8 @@ mod tests {
                 ReceiptCheck::NotFound,
                 ReceiptCheck::Stopped(StopReason::Allowance),
                 ReceiptCheck::Stopped(StopReason::Deadline),
+                ReceiptCheck::Queued,
+                ReceiptCheck::NotFound,
                 ReceiptCheck::Confirmed,
             ],
         );
@@ -501,6 +533,53 @@ mod tests {
             assert_eq!(result.unwrap(), UNKNOWN, "{reason:?}");
             assert_eq!(transport.count(), 1, "{reason:?}");
         }
+    }
+
+    #[test]
+    fn a_queue_row_proves_the_submission_and_the_checks_continue() {
+        let scene = Scene::new();
+        let queued = ReceiptCheck::Queued;
+        let unreadable = ReceiptCheck::Stopped(StopReason::Unreadable);
+        // The lookup before the write uses one byte, and each check uses one byte.
+        for (script, expected) in [
+            ([queued; 3], 3),
+            ([queued, ReceiptCheck::NotFound, ReceiptCheck::NotFound], 3),
+            ([queued, unreadable, ReceiptCheck::Confirmed], 2),
+        ] {
+            let checks = AtomicUsize::new(0);
+            let transport = ScriptedTransport {
+                on_check: &|_, _| {
+                    checks.fetch_add(1, Ordering::Relaxed);
+                },
+                ..ScriptedTransport::with(
+                    &[SubmitResult::Uncertain(UncertainReason::Unproven)],
+                    &script,
+                )
+            };
+            let result = scene.deliver(&transport, || Ok(conversation("a")), budget(4));
+            assert_eq!(result.unwrap(), SUBMITTED);
+            assert_eq!(checks.load(Ordering::Relaxed), expected);
+            assert_eq!(transport.count(), 1);
+        }
+    }
+
+    #[test]
+    fn a_recipient_at_its_limit_gets_nothing() {
+        let scene = Scene::new();
+        let free = Timestamp::try_from("2026-02-28T10:00:03Z").unwrap();
+        let transport =
+            ScriptedTransport::with(&[SubmitResult::Later(free)], &[ReceiptCheck::Confirmed]);
+        let result = scene.deliver(&transport, || Ok(conversation("a")), budget(100));
+        let zone = &scene.settings.zone;
+        let expected = format!(
+            "FAILED: nothing was sent, because the limit of messages to the recipient is reached; \
+             the next message can go from {}\nSEND_STATE: failed\n",
+            free.to_second(zone)
+        );
+        let report = super::failed_report(result.unwrap_err(), zone);
+        assert_eq!(tests::text(&report), expected);
+        assert_eq!(transport.count(), 0);
+        assert_eq!(scene.wakes.load(Ordering::Relaxed), 1);
     }
 
     #[test]

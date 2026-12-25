@@ -50,6 +50,7 @@ use crate::message::StoredMessage;
 use crate::message::Timestamp;
 use crate::routing::RoutingError;
 use crate::transport::ReceiptCheck;
+use crate::transport::SubmitResult;
 
 const SECOND_MAILBOX: &str = "staff-s0a1b2c3d4e6";
 /// A `systemd-run` of `waits_once` waits while this file is in its folder.
@@ -349,6 +350,86 @@ fn a_refused_retry_waits_for_the_repair_interval() {
     machine.pass(&scene, &refuses, delivery_tests::after(31));
     assert_eq!(wake(&scene), Some(next));
     assert_eq!(machine.calls(), calls);
+}
+
+#[test]
+fn one_refusal_at_the_limit_starts_one_timer_for_the_next_free_place() {
+    let free = delivery_tests::after(3);
+    for add in [Scene::add_new, Scene::add_urgent] {
+        let machine = Machine::new();
+        let scene = machine.mailbox();
+        add(&scene, "body", delivery_tests::arrival());
+        let transport =
+            ScriptedTransport::with(&[SubmitResult::Later(free)], &[ReceiptCheck::Confirmed]);
+        machine.pass(&scene, &transport, delivery_tests::due());
+        assert_eq!((transport.count(), scene.unclaimed()), (0, 1));
+        assert_eq!(wake(&scene), Some(free));
+        assert_eq!(starts(&machine.calls()), 1);
+
+        machine.pass(&scene, &transport, free);
+        assert_eq!((transport.count(), scene.unclaimed()), (1, 0));
+        assert_eq!(wake(&scene), None);
+    }
+}
+
+#[test]
+fn a_retry_at_the_limit_wakes_at_the_next_free_place() {
+    let machine = Machine::new();
+    let scene = machine.mailbox();
+    scene.add_new("body", delivery_tests::arrival());
+    let free = delivery_tests::after(33);
+    let transport = ScriptedTransport::with(
+        &[REFUSED, SubmitResult::Later(free)],
+        &[ReceiptCheck::Confirmed],
+    );
+    machine.pass(&scene, &transport, delivery_tests::due());
+    machine.pass(&scene, &transport, delivery_tests::after(30));
+    assert_eq!((transport.count(), wake(&scene)), (1, Some(free)));
+    machine.pass(&scene, &transport, free);
+    assert_eq!((transport.count(), wake(&scene)), (2, None));
+}
+
+#[test]
+fn a_refusal_at_the_limit_keeps_the_earlier_wake_of_a_claim() {
+    let free = delivery_tests::after(600);
+    // The routine mail has its first receipt check or its retry at the same time.
+    for first in [SubmitResult::Submitted, REFUSED] {
+        let machine = Machine::new();
+        let scene = machine.mailbox();
+        scene.add_new("routine", delivery_tests::arrival());
+        let transport = ScriptedTransport::with(&[first, SubmitResult::Later(free)], &[]);
+        machine.pass(&scene, &transport, delivery_tests::due());
+        scene.add_urgent("urgent", delivery_tests::after(1));
+        machine.pass(&scene, &transport, delivery_tests::after(1));
+        assert_eq!((transport.count(), scene.unclaimed()), (1, 1));
+        assert_eq!(wake(&scene), Some(delivery_tests::after(30)));
+        assert_eq!(starts(&machine.calls()), 1);
+    }
+}
+
+#[test]
+fn a_refusal_at_the_limit_keeps_the_earlier_wake_of_other_mail() {
+    let arrival = delivery_tests::arrival();
+    let free = delivery_tests::after(600);
+    let add_routine: fn(&Scene) = |scene| {
+        scene.add_new("routine", delivery_tests::arrival());
+    };
+    let reserve: fn(&Scene) =
+        |scene| scene.reserve_urgent(WriterState::Running, delivery_tests::arrival());
+    for (add_other, next) in [
+        (add_routine, delivery_tests::due()),
+        (reserve, arrival.plus(RESERVATION_WAIT)),
+    ] {
+        let machine = Machine::new();
+        let scene = machine.mailbox();
+        scene.add_urgent("urgent", arrival);
+        add_other(&scene);
+        let transport = ScriptedTransport::with(&[SubmitResult::Later(free)], &[]);
+        machine.pass(&scene, &transport, arrival);
+        assert_eq!(transport.count(), 0);
+        assert_eq!(wake(&scene), Some(next));
+        assert_eq!(starts(&machine.calls()), 1);
+    }
 }
 
 #[test]

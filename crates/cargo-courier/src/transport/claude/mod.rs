@@ -28,6 +28,7 @@ mod receipt;
 )]
 mod receipt_tests;
 mod request;
+mod send_limit;
 pub(crate) mod session_record;
 
 pub(super) use claude_transport::ClaudeRoute;
