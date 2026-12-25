@@ -4,18 +4,21 @@ use std::rc::Rc;
 
 use rustc_hash::FxHashSet;
 use syn::Block;
+use syn::Expr;
+use syn::ExprLit;
 use syn::Item;
 use syn::ItemMod;
-use syn::LitStr;
+use syn::Lit;
 use syn::Macro;
 use syn::Token;
 use syn::ext::IdentExt;
-use syn::parse::ParseStream;
+use syn::punctuated::Punctuated;
 use syn::visit;
 use syn::visit::Visit;
 
 use super::ParsedSource;
 use super::ParsedSources;
+use crate::constants::PACKAGE_ROOT_ENV;
 
 /// One result of an `include!` in a file or in a file that it includes.
 enum IncludedSource {
@@ -25,8 +28,9 @@ enum IncludedSource {
     },
     /// `fs::read_to_string` failed for this path.
     Unreadable(PathBuf),
-    /// The `include!` argument is not a literal, or the included text can have an
-    /// `include!` but does not parse as a file.
+    /// The `include!` gives `SourceReachEdge::Unresolved`, no recorded package compiles a file
+    /// that has `SourceReachEdge::ManifestInclude`, or the included text can have an `include!`
+    /// but does not parse as a file.
     Unresolved,
 }
 
@@ -51,6 +55,8 @@ impl IncludedText {
         else {
             return included_text;
         };
+        // The package that compiles `file` also compiles the text of each nested include.
+        let manifest_directories = sources.manifest_directories(file);
         let mut visited = FxHashSet::default();
         let mut pending = vec![(file.to_path_buf(), targets)];
         while let Some((including_file, targets)) = pending.pop() {
@@ -59,38 +65,46 @@ impl IncludedText {
                 edge,
             } in targets
             {
-                let literal = match edge {
-                    SourceReachEdge::LiteralInclude(literal) => literal,
-                    SourceReachEdge::Unresolved => {
-                        included_text.push(inline_module, IncludedSource::Unresolved);
-                        continue;
+                let paths = match edge {
+                    SourceReachEdge::LiteralInclude(literal) => {
+                        vec![including_file.with_file_name(literal)]
                     },
+                    SourceReachEdge::ManifestInclude(relative_path) => manifest_directories
+                        .iter()
+                        .map(|directory| directory.join(&relative_path))
+                        .collect(),
+                    SourceReachEdge::Unresolved => Vec::new(),
                     SourceReachEdge::UnplacedModule => continue,
                 };
-                let path = including_file.with_file_name(literal);
-                if !visited.insert((inline_module.clone(), sources.path_key(&path))) {
+                if paths.is_empty() {
+                    included_text.push(inline_module, IncludedSource::Unresolved);
                     continue;
                 }
-                let Ok(parsed_source) = sources.source(&path) else {
-                    included_text.push(inline_module, IncludedSource::Unreadable(path));
-                    continue;
-                };
-                if let Ok(mut nested_targets) = include_targets(&parsed_source) {
-                    // The nested text goes to the module that has the outer `include!`.
-                    for target in &mut nested_targets {
-                        target.inline_module.clone_from(&inline_module);
+                for path in paths {
+                    if !visited.insert((inline_module.clone(), sources.path_key(&path))) {
+                        continue;
                     }
-                    pending.push((path.clone(), nested_targets));
-                } else {
-                    included_text.push(inline_module.clone(), IncludedSource::Unresolved);
+                    let Ok(parsed_source) = sources.source(&path) else {
+                        included_text.push(inline_module.clone(), IncludedSource::Unreadable(path));
+                        continue;
+                    };
+                    if let Ok(mut nested_targets) = include_targets(&parsed_source) {
+                        // The nested text goes to the module that has the outer `include!`.
+                        for target in &mut nested_targets {
+                            target.inline_module.clone_from(&inline_module);
+                        }
+                        pending.push((path.clone(), nested_targets));
+                    } else {
+                        included_text.push(inline_module.clone(), IncludedSource::Unresolved);
+                    }
+                    included_text.push(
+                        inline_module.clone(),
+                        IncludedSource::Text {
+                            path,
+                            parsed_source,
+                        },
+                    );
                 }
-                included_text.push(
-                    inline_module,
-                    IncludedSource::Text {
-                        path,
-                        parsed_source,
-                    },
-                );
             }
         }
         included_text
@@ -126,7 +140,8 @@ impl IncludedText {
                 })
     }
 
-    /// Each path that a literal `include!` names, also when the file cannot be read.
+    /// Each path of a `SourceReachEdge::LiteralInclude` or `SourceReachEdge::ManifestInclude`,
+    /// also when the file cannot be read.
     pub(super) fn files(&self) -> impl Iterator<Item = &Path> {
         self.includes
             .iter()
@@ -153,9 +168,30 @@ fn include_targets(parsed_source: &ParsedSource) -> syn::Result<Vec<SourceReachT
 }
 
 pub(super) enum SourceReachEdge {
+    /// The path in `include!("path")`, relative to the directory of the including file.
     LiteralInclude(String),
+    /// The path in `include!(concat!(env!("CARGO_MANIFEST_DIR"), "/path"))`, relative to the
+    /// manifest directory of the package that compiles the including file.
+    ManifestInclude(String),
     Unresolved,
     UnplacedModule,
+}
+
+impl From<&Macro> for SourceReachEdge {
+    /// The edge of an `include!` call.
+    fn from(include: &Macro) -> Self {
+        let arguments = macro_arguments(include);
+        let [argument] = arguments.as_slice() else {
+            return Self::Unresolved;
+        };
+        if let Expr::Macro(expr_macro) = argument
+            && is_macro(&expr_macro.mac, "concat")
+        {
+            manifest_relative_path(&expr_macro.mac).map_or(Self::Unresolved, Self::ManifestInclude)
+        } else {
+            string_literal(argument).map_or(Self::Unresolved, Self::LiteralInclude)
+        }
+    }
 }
 
 pub(super) struct SourceReachTarget {
@@ -198,23 +234,55 @@ impl<'ast> Visit<'ast> for SourceReachEdges {
     }
 
     fn visit_macro(&mut self, node: &'ast Macro) {
-        if node
-            .path
-            .segments
-            .last()
-            .is_some_and(|segment| segment.ident.unraw() == "include")
-        {
-            self.push(
-                node.parse_body_with(|input: ParseStream<'_>| -> syn::Result<LitStr> {
-                    let literal = input.parse()?;
-                    input.parse::<Option<Token![,]>>()?;
-                    Ok(literal)
-                })
-                .map_or(SourceReachEdge::Unresolved, |literal| {
-                    SourceReachEdge::LiteralInclude(literal.value())
-                }),
-            );
+        if is_macro(node, "include") {
+            self.push(SourceReachEdge::from(node));
         }
         visit::visit_macro(self, node);
     }
+}
+
+fn is_macro(call: &Macro, name: &str) -> bool {
+    call.path
+        .segments
+        .last()
+        .is_some_and(|segment| segment.ident.unraw() == name)
+}
+
+/// The arguments of `call`, or none when they are not a list of expressions.
+fn macro_arguments(call: &Macro) -> Vec<Expr> {
+    call.parse_body_with(Punctuated::<Expr, Token![,]>::parse_terminated)
+        .map_or_default(|arguments| arguments.into_iter().collect())
+}
+
+/// The value of a string literal expression.
+pub(super) fn string_literal(expression: &Expr) -> Option<String> {
+    let Expr::Lit(ExprLit {
+        lit: Lit::Str(literal),
+        ..
+    }) = expression
+    else {
+        return None;
+    };
+    Some(literal.value())
+}
+
+/// The text of the string literals after `env!("CARGO_MANIFEST_DIR")` in `concat`, without its
+/// first `/`. `Path::join` drops the manifest directory before a path that starts with `/`.
+fn manifest_relative_path(concat: &Macro) -> Option<String> {
+    let arguments = macro_arguments(concat);
+    let [Expr::Macro(expr_macro), literals @ ..] = arguments.as_slice() else {
+        return None;
+    };
+    let variable = macro_arguments(&expr_macro.mac)
+        .first()
+        .and_then(string_literal)?;
+    if !is_macro(&expr_macro.mac, "env") || variable != PACKAGE_ROOT_ENV {
+        return None;
+    }
+    let path = literals
+        .iter()
+        .map(string_literal)
+        .collect::<Option<String>>()?;
+    path.strip_prefix('/')
+        .map(|path| path.trim_start_matches('/').to_string())
 }

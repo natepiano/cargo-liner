@@ -7,7 +7,7 @@ Paths below are relative to `crates/cargo-mend/src/`.
 
 ## Module identity and shared sources
 
-`rust_syntax/module_map.rs` follows module declarations, literal `include!` paths, and `#[path]` mounts.
+`rust_syntax/module_map.rs` follows module declarations, resolved `include!` paths, and `#[path]` mounts.
 It recognizes raw identifier spellings and declarations inside supported nested syntax.
 `ModuleMap` derives module ancestry from these mounts rather than the physical folder hierarchy.
 Plain `mod` declarations and top-level `#[path]` attributes can resolve relative to different directories.
@@ -22,9 +22,14 @@ A `cfg_attr` whose predicate is true in every build applies its `#[path]` direct
 Every other `cfg_attr` path keeps the default file and the named file as candidates.
 `compiler/cfg_excluded_references.rs` still reads a switched-off file, so an item that the file names keeps its visibility.
 
-`ParsedSources::is_included` in `rust_syntax/parsed_sources.rs` names the files that a literal `include!` mounts.
+`ParsedSources::is_included` in `rust_syntax/parsed_sources.rs` names the files that an `include!` with a resolved path mounts.
 All selected packages share this record, and it covers nested includes.
 The four import scans skip such a file, because its text shares the scope of each file that includes it.
+`SourceReachEdge` in `rust_syntax/included_text.rs` resolves a literal path and `concat!(env!("CARGO_MANIFEST_DIR"), "/path")`.
+`ParsedSources` records the manifest directory of each package whose targets compile the including file.
+`ParsedSources::with_proposed_text` keeps these directories for the later passes of a re-export chain.
+A file that several packages compile gives one path for each package.
+Each other computed path, such as one with `OUT_DIR`, stays unresolved, so mend does not know the included file.
 
 `ParsedSources::included_text` gives the text that `include!` adds to each inline module of a file, nested includes too.
 A new import must not bind a name that this text has as a word, and a fix must not remove or rename the import of such a name.
@@ -32,11 +37,11 @@ A new import must not bind a name that this text has as a word, and a fix must n
 `ParsedSource` keeps one word set for each file, so all checks of one run split the text once.
 The check does not separate namespaces, and it counts a word in a comment or a literal.
 It uses the module scope also for an import in a function body.
-If the path is computed or the text cannot be read, each name in that inline module counts as a word of the text.
+If the path is unresolved or the text cannot be read, each name in that inline module counts as a word of the text.
 
 `FileModulePath::{Known, SeveralParents}` records whether one relative module path is unambiguous.
 A file with several parents cannot safely receive a rewrite that assumes one meaning for `super`.
-Unknown package reach, including an unresolved nonliteral include, prevents an unsafe shared-source edit.
+Unknown package reach, including each nonliteral include, prevents an unsafe shared-source edit.
 Renamed custom macros and attribute or derive expansion lie outside this syntax-only mount guarantee.
 
 `compiler/persistence/visibility_constraint.rs` defines `SourceModuleMount` and visibility agreement.
