@@ -43,7 +43,8 @@ use super::receipts::PageNumber;
 use super::repeat;
 use super::schedule;
 use super::schedule::CleanupPosition;
-use super::schedule::NoticeState;
+use super::schedule::MailboxCondition;
+use super::schedule::NoticeCondition;
 use super::schedule::Reservation;
 use super::settlement::Books;
 use super::settlement::Terms;
@@ -249,9 +250,8 @@ struct Sweep<'a> {
     left:   usize,
     /// The first expiry that this cleanup saw, also in its earlier calls.
     expiry: Option<Timestamp>,
-    /// The first error about a damaged receipt page or about an unknown entry. The call gives it
-    /// after its other work.
-    damage: Result<(), MailboxError>,
+    /// The first damaged receipt page that this call read.
+    damage: Option<(PageNumber, Priority)>,
 }
 
 impl Sweep<'_> {
@@ -427,10 +427,20 @@ impl Sweep<'_> {
         for (page, priority, file) in pages.into_iter().skip(start) {
             let entries = match receipts::expiries(lock.folder(), page, priority, budget) {
                 Err(error) if error.is_damaged() => {
-                    self.note_damage(error.into());
+                    // A file in the place of a folder damages each page of this folder.
+                    if self.damage.is_none() {
+                        support::print_with_causes(error);
+                        self.damage = Some((page, priority));
+                    }
                     Vec::new()
                 },
-                entries => entries?,
+                entries => {
+                    let entries = entries?;
+                    self.books
+                        .schedule
+                        .clear_notice(MailboxCondition::DamagedReceiptPage { page, priority });
+                    entries
+                },
             };
             if entries.len() > self.left && self.left < self.limit {
                 return Ok(AreaStep::Full);
@@ -499,10 +509,21 @@ impl Sweep<'_> {
     /// Notes that an entry stays, and that the cleanup looks at it again at `at`.
     fn keep_until(&mut self, at: Timestamp) { schedule::keep_earliest(&mut self.expiry, at); }
 
-    /// Notes `error` for the end of the call. The first error stays.
-    fn note_damage(&mut self, error: MailboxError) {
-        if self.damage.is_ok() {
-            self.damage = Err(error);
+    /// Asks for the notice about the first damaged receipt page. A mailbox has at most one such
+    /// notice at a time.
+    fn request_page_notice(&mut self) {
+        let schedule = &mut self.books.schedule;
+        let has_page_notice = schedule.requested_notices().any(|notice| {
+            matches!(
+                notice.condition(),
+                NoticeCondition::Mailbox(MailboxCondition::DamagedReceiptPage { .. })
+            )
+        });
+        if let Some((page, priority)) = self.damage
+            && !has_page_notice
+        {
+            let condition = MailboxCondition::DamagedReceiptPage { page, priority };
+            schedule.request_notice(condition, self.books.terms.now);
         }
     }
 
@@ -521,12 +542,14 @@ impl Sweep<'_> {
     fn finish(mut self, budget: &mut Budget) -> Result<CleanupStep, MailboxError> {
         let Terms { settings, now, .. } = self.books.terms;
         let later = now.plus(settings.receipts.keep);
+        self.request_page_notice();
+        let mut unknown_entry = Ok(());
         let next = match self.contents(budget) {
             // What stays can have no expiry, and an entry can come between two calls into an area
             // that the first call inspected.
             Ok(Contents::Mail) => Some(self.expiry.unwrap_or(later)),
             Err(error @ MailboxError::UnknownEntry(_)) => {
-                self.note_damage(error);
+                unknown_entry = Err(error);
                 Some(self.expiry.unwrap_or(later))
             },
             Err(error) => return Err(error),
@@ -540,7 +563,7 @@ impl Sweep<'_> {
                     return Ok(CleanupStep::Emptied);
                 },
                 Err(error) => {
-                    self.note_damage(error);
+                    unknown_entry = Err(error);
                     Some(later)
                 },
             },
@@ -549,8 +572,7 @@ impl Sweep<'_> {
         schedule.cleanup_position = CleanupPosition::Complete;
         schedule.deadlines.cleanup = next;
         self.books.commit_schedule(budget)?;
-        self.damage?;
-        Ok(CleanupStep::Done)
+        unknown_entry.map(|()| CleanupStep::Done)
     }
 
     /// Each entry of an empty mailbox. A folder comes after the entries that it holds. An entry
@@ -594,10 +616,7 @@ impl Sweep<'_> {
         } = &self.books;
         if !index.entries.is_empty()
             || !schedule.reservations.is_empty()
-            || schedule
-                .notices
-                .iter()
-                .any(|notice| notice.state == NoticeState::Open)
+            || schedule.open_notices().next().is_some()
         {
             return Ok(Contents::Mail);
         }
@@ -633,7 +652,7 @@ impl Sweep<'_> {
 /// Removes expired entries of the mailbox and inspects at most `limit` entries. It looks only at
 /// file metadata, at the records and at the receipt pages. It never removes a pending message, an
 /// item in `damaged/`, a claim, a damaged receipt page or an entry that no mailbox has. Such a page
-/// or entry stops no other work, and its error is the result.
+/// gives a notice and no error. The error about such an entry is the result after the other work.
 pub(crate) fn clean(
     mailbox: &Mailbox,
     terms: Terms<'_>,
@@ -668,14 +687,14 @@ fn clean_files(
         limit,
         left: limit,
         expiry: None,
-        damage: Ok(()),
+        damage: None,
     };
     match sweep.run(budget)? {
         AreaStep::Complete => sweep.finish(budget),
         AreaStep::Full => {
+            sweep.request_page_notice();
             sweep.books.schedule.deadlines.cleanup = Some(terms.now);
             sweep.books.commit_schedule(budget)?;
-            sweep.damage?;
             Ok(CleanupStep::More)
         },
     }

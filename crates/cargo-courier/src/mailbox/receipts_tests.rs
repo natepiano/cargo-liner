@@ -56,9 +56,8 @@ use super::result::MessageFacts;
 use super::result::ResultQuery;
 use super::result::Sameness;
 use super::result::StoredResult;
+use super::schedule::DeliveryCondition;
 use super::schedule::Notice;
-use super::schedule::NoticeCondition;
-use super::schedule::NoticeState;
 use super::schedule::Reservation;
 use super::schedule::Schedule;
 use super::schedule::Writer;
@@ -179,11 +178,11 @@ fn the_largest_entries_fit_their_shares() {
     assert!(entry_bytes(&reservation) <= SCHEDULE_MESSAGE_BYTES);
     let delivery = DeliveryId::new();
     for condition in [
-        NoticeCondition::Failed { delivery },
-        NoticeCondition::Uncertain { delivery },
+        DeliveryCondition::Failed { delivery },
+        DeliveryCondition::Uncertain { delivery },
     ] {
-        let state = NoticeState::Open;
-        assert!(entry_bytes(&Notice { condition, state }) <= SCHEDULE_MESSAGE_BYTES);
+        let notice = Notice::open(condition, end());
+        assert!(entry_bytes(&notice) <= SCHEDULE_MESSAGE_BYTES);
     }
 }
 
@@ -557,6 +556,7 @@ fn lost_messages_that_do_not_fit_end_in_the_next_passes() {
     scene.settings.batch.messages = 16;
     scene.settings.mailbox.routine.messages = scene.settings.batch.messages;
     let messages = fill_with_full_pages(&scene);
+    let (lost, others) = messages.split_at(12);
     let folder = &scene.mailbox.folder;
     let bodies = scene.settings.batch.bytes;
     let reserve = Reserve::of(folder, messages.len(), bodies, &scene.settings).unwrap();
@@ -564,7 +564,6 @@ fn lost_messages_that_do_not_fit_end_in_the_next_passes() {
     // The attempt pays for its group, but not for the page of each lost message.
     scene.settings.delivery.read_bytes =
         reserve.at_claim() + reserve.schedule_change() + index + PROCESS_BYTES;
-    let (lost, others) = messages.split_at(12);
     for message in lost {
         fs::remove_file(scene.body_file(message.id)).unwrap();
     }

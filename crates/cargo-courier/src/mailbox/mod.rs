@@ -20,6 +20,7 @@ pub(crate) mod cleanup;
 mod cleanup_tests;
 mod constants;
 mod damaged;
+pub(crate) mod delay;
 pub(crate) mod delivery;
 #[cfg(test)]
 #[allow(
@@ -57,6 +58,7 @@ pub(crate) mod log;
     reason = "tests should panic on unexpected values"
 )]
 mod log_tests;
+pub(crate) mod notices;
 mod pending;
 mod prompt;
 mod receipts;
@@ -102,9 +104,12 @@ use std::path::PathBuf;
 pub(crate) use admission::AdmitRefusal;
 pub(crate) use admission::AdmitRequest;
 pub(crate) use admission::Admitted;
+pub(crate) use admission::admit_with;
+pub(crate) use constants::DELAY_MINUTES;
 pub(crate) use constants::DELIVERY_FOLDER;
 pub(crate) use constants::MAILBOX_MESSAGES;
 pub(crate) use constants::MAILBOXES_FOLDER;
+pub(crate) use constants::NOTICE_MESSAGES;
 pub(crate) use constants::RECEIPT_PAGE_ENTRIES;
 pub(crate) use constants::REPEAT_TEXTS;
 pub(crate) use constants::SCHEDULE_FILE;
@@ -283,6 +288,8 @@ impl Mailbox {
             folder: root.join(id.to_string()),
         }
     }
+
+    pub(crate) const fn id(&self) -> &MailboxId { &self.id }
 
     /// The state root, which has the folder of the mailboxes.
     fn state_root(&self) -> &Path { self.folder.ancestors().nth(2).unwrap_or(&self.folder) }

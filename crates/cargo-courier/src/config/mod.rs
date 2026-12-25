@@ -79,7 +79,7 @@ use crate::zone::Zone;
 #[expect(dead_code, reason = "first user: each command reads its own settings")]
 #[derive(Debug)]
 pub(crate) struct Settings {
-    alert_duty:                  String,
+    pub(crate) alert_duty:       String,
     pub(crate) batch:            Capacity,
     pub(crate) body_bytes:       u64,
     /// The bytes of the settings files and the zone file.

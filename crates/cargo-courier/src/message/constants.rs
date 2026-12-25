@@ -23,6 +23,8 @@ pub(super) const UNAVAILABLE: &str = "unavailable";
 
 // sender
 pub(super) const NAME_KEY_PREFIX: &str = "name:";
+/// The sender name of each notice of this program.
+pub(super) const SERVICE_NAME: &str = "delivery service";
 pub(super) const STAFF_KEY_PREFIX: &str = "staff:";
 
 // urgency

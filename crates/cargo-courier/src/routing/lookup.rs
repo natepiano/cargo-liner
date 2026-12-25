@@ -188,6 +188,33 @@ pub(crate) fn current_member(
     Ok(member.map_or(CurrentMember::None, |row| CurrentMember::Known(row.id)))
 }
 
+/// Finds the holder of the duty `name` on this machine as the recipient of a message. It compares
+/// no family with the duty and needs no `delivery_generation`. An index that does not fit the staff
+/// record is built again one time.
+pub(crate) fn duty_recipient(
+    name: &str,
+    settings: &Settings,
+    budget: &mut Budget,
+) -> Result<Recipient, RoutingError> {
+    let holder = match duty_member(name, budget) {
+        Err(error @ (RoutingError::NoIndex | RoutingError::StaleIndex)) => {
+            rebuild_index(error, budget)?;
+            duty_member(name, budget)
+        },
+        holder => holder,
+    }?;
+    resolve_here(&Address::Staff(holder), settings, budget)
+}
+
+/// The one staff member that holds the duty `name`.
+fn duty_member(name: &str, budget: &mut Budget) -> Result<StaffId, RoutingError> {
+    let staff = constants::staff_record()?;
+    let rows = staff_index::lookup(&staff, &IndexKey::Duty(name.to_owned()), budget)?;
+    StaffRow::only(name, rows)?
+        .map(|row| row.id)
+        .ok_or_else(|| RoutingError::Unknown(name.to_owned()))
+}
+
 impl From<&MailboxId> for Address {
     /// The address that always names the owner of the mailbox. A name can get another owner.
     fn from(id: &MailboxId) -> Self {

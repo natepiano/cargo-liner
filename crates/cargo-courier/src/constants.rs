@@ -46,6 +46,8 @@ pub(crate) const CONVERSATION_LENGTH: usize = 48;
 pub(crate) const STAFF_ID_LENGTH: usize = 12;
 pub(crate) const STAFF_ID_LETTER: char = 's';
 pub(crate) const STAFF_MAILBOX_PREFIX: &str = "staff-";
+/// The bytes of an ID after its time.
+pub(crate) const UUID_RANDOM_BYTES: usize = 10;
 
 // message options
 pub(crate) const FROM: &str = "--from";

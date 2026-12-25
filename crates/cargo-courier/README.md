@@ -160,26 +160,29 @@ The command does the work in this order:
 2. Look for the receipt of each earlier delivery.
 3. Try the rejected urgent deliveries again, and then the rejected routine deliveries.
 4. Deliver one group of routine messages.
+5. Remove what expired.
+6. Send the notices to the senders and the alerts to the owner.
 
 `courier.batch.messages` and `courier.batch.bytes` limit a group. Mail for a recipient with no quiet period goes one message at a time.
 A delivery can hold fewer messages than `courier.batch.messages`. It becomes smaller when `courier.attempt.read_bytes` cannot hold its reads, its receipt checks and the store of its result. The other messages wait for the next group. Mail that does not fit at any size waits for `courier.repair.interval_seconds`.
 When the files of the route are near all of their limits, the attempt can end before the write. Nothing is then sent, and the mail waits for the same time. The error text names the bytes that the attempt permits or has left, and the bytes that it read or still needs.
 A hold of the recipient keeps the routine mail. Urgent mail still goes.
 The end of a pause starts no wake. The next `restore` finds the mail that waits. For a delivery at once, the program that ends the pause must run `wake --mailbox staff-<id>`. It must also run `wake` for the `session-<id>` or `codex-<id>` mailbox of the conversation, because the pause also holds the routine mail there.
+Mail for a conversation that never returns stays in the mailbox. It has one `wake` each `courier.repair.interval_seconds`, 300 seconds by default, with no end. No program removes this mail.
 A route that is `off` keeps all mail. The Codex route is not built, so its mail also stays.
 `courier.slots.routine` and `courier.slots.urgent` limit the deliveries at one time on the machine. When a delivery ends, the command wakes the mailbox that waits longest for a slot.
 Before the first byte leaves, the mailbox records that the delivery can reach the recipient. After that, only proof that the recipient got nothing permits another try.
 A delivery without proof is not sent again.
 
 At its end, the command makes sure that a timer exists for the first work that remains. It keeps a timer that already covers this work. Work that no route or slot takes waits `courier.repair.interval_seconds`. Mail that is at the limit of messages to the recipient waits only until the next message can go. The other work keeps its time.
-After `courier.wake.cpu_seconds` of processor time, the command begins no more work and leaves the rest to the next timer.
+After `courier.wake.cpu_seconds` of processor time, the command begins no more work and leaves the rest to the next timer. When no work moved in this time, the rest waits `courier.repair.interval_seconds`, and the owner gets an alert.
 The timer is a unit of the systemd user manager, so `systemd-run` and `systemctl` must be in `PATH`. A timer on another machine is not built.
 The name of the timer is `cargo-courier-wake-<owner>-<mailbox>-<version>`. `<owner>` is the alias of the machine of the mailbox in `machines.conf`. A name that is too long for a unit starts no timer and gives a failure.
 An absent mailbox or a mailbox with no work starts no timer and gives success. A mailbox whose `schedule.json` is absent while `index.json` holds mail is not absent. It gives a failure.
-A recipient that cannot be read at the start gives a failure, and no deadline of the mail changes.
+A recipient that cannot be read at the start gives a failure, and no deadline of the mail changes. A recipient that is not in the staff record is no failure. Its mail stays, and the command tries again after `courier.repair.interval_seconds`.
 A message whose file is absent or damaged before its delivery ends as `failed`, and the other mail goes. The command names the message and the cause on stderr.
 
-If the sender does not know that the message was stored, the command keeps the damaged file. It moves the file unchanged to `damaged/` in the folder of the mailbox and records one notice. The message then leaves the mailbox. `damaged/` holds at most 64 items. When it is full, or has an item of the same message, the file stays in `pending/` and keeps its place in the mailbox. The other mail continues. No command deletes an item in `damaged/`. To free a place there, remove the item by hand. The place of a file that stays in `pending/` becomes free when its notice was sent and you removed the file. It also becomes free when the sender sends the same message again, which replaces the file. The program does not send the notice yet, so only a new send of the same message frees the place now.
+If the sender does not know that the message was stored, the command keeps the damaged file. It moves the file unchanged to `damaged/` in the folder of the mailbox and records one notice. The message then leaves the mailbox. `damaged/` holds at most 64 items. When it is full, or has an item of the same message, the file stays in `pending/` and keeps its place in the mailbox. The other mail continues. No command deletes an item in `damaged/`. To free a place there, remove the item by hand. The place of a file that stays in `pending/` becomes free when its notice was sent and you removed the file. It also becomes free when the sender sends the same message again, which replaces the file.
 
 When the routing index is absent or does not fit the staff record, the command builds it again. The build uses the time limit and the read limit of a delivery.
 A staff record above the read limit that is left is not read, and the old index stays. At the start, the command then returns 3. Run `staff-index build`. A later start of `wake` then delivers the mail.
@@ -202,6 +205,8 @@ MemoryMax=128M
 MemorySwapMax=0
 ```
 
+`TimeoutStartSec` must be larger than 3 times `delivery_timeout`: the store of the alert, one check that uses its whole time, and the start of the timer that runs `repair` again. The default `delivery_timeout` is 40 seconds, so the three steps use at most 120 seconds. With a value of 50 seconds or more, make `TimeoutStartSec` larger too. When more steps are slow, the service manager can stop the command before its end. The next `restore` then arms the wake. A stored alert stays open until the next `repair` sends it, or until a `wake` with no failure removes it.
+
 The template needs the same `PATH` and the same variables for the folders as the other commands.
 
 When a `wake` without `--version` fails, nothing starts it again. The command then makes sure that a timer covers the work. When no timer does, it arms a new one for `courier.repair.interval_seconds` from now or later. When it cannot arm this timer, it starts one timer that runs `repair`, or keeps the one that exists. The command still returns 3.
@@ -213,17 +218,52 @@ A machine whose name is not known has no repair request and no timer. The comman
 After the deliveries, `wake` removes what expired in the mailbox: old temporary files and reservations of stopped commands after `courier.temporary.expire_minutes`, and receipts after their end.
 One `wake` looks at about `courier.wake.cleanup_entries` entries, and a new timer continues the rest. The cleanup also runs when the route is off.
 It never removes a message that is not confirmed, or an item in `damaged/`.
-A damaged receipt page stays. The cleanup continues with the other pages, and the command then returns 3.
+A damaged receipt page stays. The cleanup continues with the other pages, and the owner gets an alert. The command names the first damaged page and the cause on stderr, and this is no failure.
 A mailbox that holds nothing more loses its files and its timer. Only its `.lock` file stays, and the next message makes the files again. The cleanup removes only the files and folders of a mailbox. When the folder of an empty mailbox holds something else, or a symbolic link, the mailbox keeps all its files. The command then names the path and returns 3, and the next cleanup is after `courier.receipt.keep_hours`. Each later cleanup fails in the same way until a person removes the entry. The next start of `wake` has no cleanup to do, so it succeeds and removes the repair request. Thus this error opens no alert. In `tmp/`, `pending/` and `delivery/`, only a file with the name of a temporary file, a message or a claim is mail. Any other entry there also keeps the files and gives the same error. When `schedule.json` is gone and another file cannot be removed, the command names the error on stderr and still returns 0. A mailbox that moved to another writer keeps its files.
 
 No command changes or removes a file through a symbolic link in a mailbox. When `mailboxes/` of the state folder, the folder of a mailbox, a folder in it, a temporary file or the `.lock` file is a link, the change stops with an error. The state folder itself can be a link.
 The same rule applies to the folders `repairs/`, `slots/`, `send_limit/` and `tmp/` of the state folder, and to the folders of the sockets. Without `XDG_RUNTIME_DIR`, the sockets are in `run/` of the state folder, and `run/` can be no link. With `XDG_RUNTIME_DIR`, its folder `cargo-courier/` can be a link. A link in the place of a record or a socket is replaced or removed, and its target stays the same.
 
+### Notices and alerts
+
+A notice goes to the sender of a stored message. An alert goes to the staff member that holds the duty in `courier.alert.duty`. An alert is urgent.
+Both are normal messages from `delivery service` in the mailbox of their receiver. They name the messages and never have their text.
+
+| Condition | Notice to the sender | Alert to the owner |
+| --- | --- | --- |
+| A delivery is `failed` | yes | yes |
+| A delivery is `uncertain` | yes | yes |
+| Something keeps due mail for 15 minutes | yes | no |
+| The stored file of a message is damaged | no | yes |
+| The routine mailbox is full | no | yes |
+| A `wake` used its processor time and no work moved | no | yes |
+| A receipt page is damaged | no | yes |
+
+Each open condition gives one notice to each sender and one alert, as the table shows. A part that was sent is not sent again, also when another part cannot be stored for a long time. When a condition ends and starts again, it gives new ones. A hold of the recipient and a route that is `off` do not keep them back.
+A sender on another machine, a sender with no reply route and a sender that the staff record does not know get no notice. The same is true for the sender of a message whose file cannot be read. The alert about a delivery names these senders and the reason.
+A notice of the delivery service itself gives no other notice when its delivery fails.
+A mailbox keeps the requests of at most 576 damaged messages. A new one then replaces the oldest one whose file is gone.
+
+The notice about due mail has the cause in its text. These causes keep mail:
+
+- The recipient is not live: it has no conversation, its conversation does not run or the staff record does not have it.
+- The route to the conversation is not proved.
+- The delivery needs more reads than `courier.attempt.read_bytes` permits.
+- The send limit of the recipient is reached, or each delivery slot is in use.
+- The `wake` used its processor time before the delivery and no work moved.
+- Another error stops the delivery before its text goes out.
+
+The 15 minutes start when a `wake` finds a cause, and not before the message is due. A routine message is due at the end of the quiet period of its batch. A retry is due when the quiet period after the last prompt is over. A different cause does not start the 15 minutes again. Each sender with a due message gets one notice while the delay continues.
+The delay ends when a `wake` tries all mail that something kept, an attempt has the proof of its route and nothing keeps mail. New mail that is not due does not keep the delay. It also ends when no mail waits, or when a hold or a route that is `off` keeps the mail. A paused, stopped or held recipient and a route that is `off` give no such notice.
+One `wake` stores one cause for all mail of the mailbox: the first one that it finds. The notice names the cause that the `wake` before it stored.
+
+When a notice or an alert cannot be stored, for example because no staff member holds the duty, the command names the cause on stderr and tries again after `courier.repair.interval_seconds`. This is no failure of `wake`.
+
 ## `repair`
 
 `repair --owner <machine> --mailbox <name> [--version <number>]` arms the wake of a mailbox after its last `wake` failed.
 `repair --instance <machine>:<mailbox>:<version>` does the same for the template unit. `--instance` excludes the other options.
-The command sends no message and resets no limit of a delivery.
+The command delivers no mail of the mailbox and resets no limit of a delivery.
 
 With a version, the command first opens the alert in the repair request `repairs/<machine>-<mailbox>.json` in the state folder. An alert that is open or sent stays as it is.
 It writes a damaged request again.
@@ -236,6 +276,8 @@ When the timer cannot be armed, the command opens the alert, returns 3 and start
 The name of this timer is `cargo-courier-repair-wake-<owner>-<mailbox>-<time>`. `<time>` is a multiple of `courier.repair.interval_seconds` since 1970: the first one that is more than 10 seconds after the start of the command. When the service manager already has this timer or its service, the command starts no other one. Thus one mailbox has one sequence of these timers, also after many failures.
 For a mailbox of another machine, the command keeps the request and returns 3, because a timer on another machine is not built.
 
+As its last step, the command sends an open alert to the holder of the duty in `courier.alert.duty` and marks it as sent in the request. It does this also when the timer cannot be armed. When no timer program is available, the alert stays open, and one line on stderr says this. When the alert cannot be stored, it stays open, the cause goes to stderr, and the next `repair` sends it.
+
 ## `restore`
 
 `restore` looks at each mailbox of this machine and arms each timer that is missing or too late. A restart of the machine loses all timers.
@@ -243,10 +285,12 @@ A timer covers the work when it starts at most `courier.repair.interval_seconds`
 When a timer does not cover the work, the command reads the recipient one time. A hold keeps the routine mail, so that mail needs no timer. The mailbox then has only a timer for its cleanup, or no timer when no cleanup is due. When the recipient cannot be read, the command names the error on stderr and arms the timer as if there is no hold.
 It reads no message and starts no delivery. Work that is already due gets a timer that starts at once.
 Each mailbox has its own time limit and read limit, so a mailbox whose lock another process holds does not use the limits of the others.
-One group has at most `courier.wake.cleanup_entries` mailboxes. One `systemctl` process gives the states of all timers of a group. When it fails, each mailbox of the group that has work has an error.
+One group has at most `courier.wake.cleanup_entries` mailboxes. One `systemctl` process gives the states of at most 256 timers. When it fails, each mailbox of the group that has work has an error. When the end of the 60 seconds stops it, these mailboxes count as not checked.
 After a group in which it armed a timer or found an error, the command stores its position in `restore.json` in the state folder. A run that finds nothing to do writes no file. A call after a stop checks the mailboxes after this position first. Then it checks the mailboxes up to and with the position, because a restart of the machine loses their timers too.
-An error of `restore.json` does not stop the command. The command names the error on stderr, checks each mailbox and then returns 3.
+When `restore.json` is absent or damaged, the command begins with the first mailbox, and this is no error. When the file cannot be read or written, the command does not stop. The command names the error on stderr, checks each mailbox and then returns 3.
 An error of one mailbox does not stop the others. The command names the mailbox on stderr and then returns 3.
+The checks end 60 seconds after the start of the command. When mailboxes remain, the command stores its position, so the next call begins with them. It returns 3, and its error text has the number of the mailboxes that got no check. Its service has 150 seconds, so the command can store this failure before the service manager stops it. This is true for a `delivery_timeout` of less than 45 seconds. The rule is below, next to the unit files.
+When a mailbox with mail lost its `schedule.json`, stderr names the mailbox, and no command makes this file again. Move the folder of the mailbox out of `mailboxes/` of the state folder, and tell the senders of the messages in it that this mail was not delivered or is uncertain.
 
 `restore --mailbox <name>` checks one mailbox and prints one line:
 
@@ -259,7 +303,7 @@ When `restore` returns 3, it starts one timer that runs `restore` with the same 
 The name of this timer is `cargo-courier-restore-again-<owner>`. For one mailbox, `-<mailbox>` follows. When the service manager already has this timer or its service, the command starts no other one.
 An error of this start goes to stderr. A machine whose name is not known starts no such timer.
 
-Each failure of a `restore` for all mailboxes stores its error text in `restore-failure.json` in the state folder. The second failure in sequence opens one alert in this file. The first `restore` for all mailboxes with no error removes the file. A `restore` that the service manager stops at its time limit stores no failure.
+Each failure of a `restore` for all mailboxes stores its error text in `restore-failure.json` in the state folder. The second failure in sequence opens one alert in this file. The command then sends this alert to the holder of the duty in `courier.alert.duty` and marks it as sent. An alert that cannot be stored stays open, and the next failure sends it. The same is true when no timer program is available, and one line on stderr says this. The first `restore` for all mailboxes with no error removes the file.
 `restore --mailbox` does not read or change this file and opens no alert. The regular `restore` for all mailboxes finds the same failure and opens the alert. A machine whose name is not known has no such file.
 
 Two units of the systemd user manager run `restore` regularly. They also find work when no program of `cargo-courier` ran. `cargo-courier-restore.service` has this text:
@@ -275,6 +319,8 @@ TimeoutStartSec=150
 MemoryMax=128M
 MemorySwapMax=0
 ```
+
+`TimeoutStartSec` must be larger than 60 seconds plus 2 times `delivery_timeout`: the checks, the store of the position and the store of the failure. With the default of 40 seconds these use at most 140 seconds. With a `delivery_timeout` of 45 seconds or more, make `TimeoutStartSec` larger too. If you do not, the service manager can stop the command before it stores its failure, and then no alert opens.
 
 `cargo-courier-restore.timer` starts it at the start of the user manager and then each 15 minutes:
 
@@ -300,7 +346,7 @@ loginctl enable-linger
 
 The second command starts the timer now and at each start of the user manager. The third one starts the user manager at each boot, also when the user does not log in.
 To remove the units, run `systemctl --user disable --now --no-reload cargo-courier-restore.timer`, remove both files, and run `systemctl --user daemon-reload`.
-Without `--no-reload`, `enable` and `disable` each reload the user manager one more time.
+Without `--no-reload`, `enable` and `disable` each reload the user manager one more time. With it, `systemctl` can print the warning that a unit file changed on disk until the next reload. You can ignore this warning here.
 
 ## `prompt record`
 
@@ -447,8 +493,8 @@ All checks of one attempt share `courier.attempt.read_bytes`. Its default and it
 `courier.receipt.check_bytes` must be at most `courier.attempt.read_bytes`. If it is larger, both settings take their defaults.
 
 A stored message with no proof after the last check stays in the mailbox, and the program does not send it again.
-Its delivery is then `uncertain`, and the mailbox stores one request for a notice to the owner.
-A damaged delivery record in the mailbox also gives one request for this notice, at any time. The program does not send the notice yet.
+Its delivery is then `uncertain`, and the sender and the owner each get one message about it.
+A damaged delivery record in the mailbox also gives these messages, at any time.
 No mailbox stores a direct message. With no proof that the conversation read it at the end of its checks, `send` prints `submitted` or `unknown`, and no later check follows.
 
 ## Results

@@ -50,8 +50,7 @@ use super::lock::MailboxLock;
 use super::pending;
 use super::pending::PendingError;
 use super::record;
-use super::schedule::NoticeCondition;
-use super::schedule::NoticeState;
+use super::schedule::DeliveryCondition;
 use super::schedule::Reservation;
 use super::schedule::Schedule;
 use super::schedule::ScheduleError;
@@ -179,6 +178,7 @@ fn a_new_mailbox_has_the_first_layout() {
                 "allocated_bytes": 0,
             },
             "cleanup_position": null,
+            "delay": { "kind": "not_delayed" },
             "notices": [],
         })
     );
@@ -233,7 +233,7 @@ fn the_start_of_a_long_schedule_has_each_field_of_its_head() {
     schedule.writer_generation = u64::MAX;
     schedule.receipt_pages = NonZeroU64::MAX;
     for _ in 0..SCHEDULE_HEAD_BYTES {
-        let condition = NoticeCondition::Failed {
+        let condition = DeliveryCondition::Failed {
             delivery: DeliveryId::new(),
         };
         schedule.request_notice(condition, fixture::time("2026-02-28T10:00:00Z"));
@@ -821,8 +821,8 @@ fn a_notice_is_requested_one_time_until_its_condition_ends() {
     let mut schedule = fixture::first_schedule();
     let now = fixture::time("2026-02-28T10:00:00Z");
     let delivery = DeliveryId::new();
-    let failed = NoticeCondition::Failed { delivery };
-    let uncertain = NoticeCondition::Uncertain { delivery };
+    let failed = DeliveryCondition::Failed { delivery };
+    let uncertain = DeliveryCondition::Uncertain { delivery };
     for condition in [failed, uncertain, failed] {
         schedule.request_notice(condition, now);
     }
@@ -830,12 +830,20 @@ fn a_notice_is_requested_one_time_until_its_condition_ends() {
     assert_eq!(
         serde_json::to_value(&schedule.notices).unwrap(),
         json!([
-            { "condition": { "kind": "failed", "delivery": delivery }, "state": "open" },
-            { "condition": { "kind": "uncertain", "delivery": delivery }, "state": "open" },
+            {
+                "condition": { "kind": "failed", "delivery": delivery },
+                "since": now,
+                "state": "open",
+            },
+            {
+                "condition": { "kind": "uncertain", "delivery": delivery },
+                "since": now,
+                "state": "open",
+            },
         ])
     );
 
-    schedule.notices[1].state = NoticeState::Sent;
+    fixture::mark_sent(&mut schedule.notices[1]);
     schedule.clear_notice(failed);
     assert_eq!(schedule.notices.len(), 1);
     assert_eq!(schedule.deadlines.notice, None);

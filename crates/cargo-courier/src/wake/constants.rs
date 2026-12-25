@@ -53,6 +53,11 @@ pub(super) const RESTORE_AGAIN_PREFIX: &str = "cargo-courier-restore-again-";
 pub(super) const RESTORE_FAILURE_FILE: &str = "restore-failure.json";
 /// The file in the state root with the position of `cargo-courier restore`.
 pub(super) const RESTORE_FILE: &str = "restore.json";
+/// The time for the checks of one `cargo-courier restore`. The service manager stops the command
+/// after 150 seconds. At most two steps come after the checks: the store of the position or the
+/// removal of an old failure, and the store of the failure. Each has at most the time of one
+/// attempt, 40 seconds by default. With 45 seconds or more they can end too late.
+pub(super) const RESTORE_TIME: Duration = Duration::from_mins(1);
 pub(super) const STATE_FILE_SUFFIX: &str = ".json";
 /// The limits of a repair request, of the last failure of `restore` and of its position. JSON can
 /// write one byte of the error text as six.
@@ -74,6 +79,9 @@ pub(super) const NO_START_LIMIT: &str = "--property=StartLimitIntervalSec=0";
 /// The property with the unit that starts when the service fails for the last time.
 pub(super) const ON_FAILURE: &str = "--property=OnFailure=";
 pub(super) const PATH_VARIABLE: &str = "PATH";
+/// The largest number of units in one question. `courier.wake.cleanup_entries` has no limit, but
+/// the arguments of a process have one.
+pub(super) const QUESTION_UNITS: usize = 256;
 /// The start of the name of an instance of the template that starts `cargo-courier repair`.
 pub(super) const REPAIR_UNIT_PREFIX: &str = "cargo-courier-repair@";
 /// The start of the name of a timer that starts `cargo-courier repair` again.
@@ -114,7 +122,7 @@ pub(super) const UNIT_ID_PREFIX: &str = "Id=";
 /// The answer for a unit that the service manager knows.
 pub(super) const UNIT_LOADED: &str = "loaded";
 /// The longest name of a unit with its suffix.
-pub(super) const UNIT_NAME_BYTES: usize = 255;
+pub(crate) const UNIT_NAME_BYTES: usize = 255;
 /// The answer for a unit that the service manager does not know.
 pub(super) const UNIT_NOT_FOUND: &str = "not-found";
 /// The largest answer for one unit: its longest name, its state and the names of the two

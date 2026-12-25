@@ -42,6 +42,7 @@ use super::recovery::RecoveryStep;
 use super::recovery_tests;
 use super::reserve;
 use super::reserve::Reserve;
+use super::schedule::DeliveryCondition;
 use super::schedule::NoticeCondition;
 use crate::budget::Budget;
 use crate::budget::ReadAllowance;
@@ -59,10 +60,9 @@ use crate::transport::claude;
 
 /// The body of a message whose place in a group costs more bytes than a change of the group.
 const LARGE_BODY_BYTES: usize = 8_000;
-const NO_REQUEST: SubmitResult = SubmitResult::Rejected(RejectionReason::NoRequest(String::new()));
+const NO_REQUEST: RejectionReason = RejectionReason::NoRequest(String::new());
 /// A failure that can come from a read that did not fit.
-const NOTHING_WRITTEN: SubmitResult =
-    SubmitResult::Rejected(RejectionReason::NothingWritten(String::new()));
+const NOTHING_WRITTEN: RejectionReason = RejectionReason::NothingWritten(String::new());
 /// The bytes of a settings file, which each process reads.
 const SETTINGS_BYTES: u64 = 1_000;
 /// What a group of small messages has at least for its checks.
@@ -184,9 +184,14 @@ fn claimed(scene: &Scene) -> Vec<MessageId> {
 /// The number of notices about a claim with no proof.
 fn doubts(scene: &Scene) -> usize {
     let (schedule, _) = scene.state();
-    let notices = schedule.notices.iter();
-    notices
-        .filter(|notice| matches!(notice.condition, NoticeCondition::Uncertain { .. }))
+    schedule
+        .requested_notices()
+        .filter(|notice| {
+            matches!(
+                notice.condition(),
+                NoticeCondition::Delivery(DeliveryCondition::Uncertain { .. })
+            )
+        })
         .count()
 }
 
@@ -390,9 +395,13 @@ fn only_a_submission_has_its_bytes_in_the_claim_file() {
     submit_new(&scene);
     let file = recovery_tests::claim_file(&scene);
     let record: Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
-    for state in ["submitting", "uncertain"] {
+    for (state, last_check) in [
+        ("submitting", Value::Null),
+        ("uncertain", json!({ "kind": "no_stop" })),
+    ] {
         let mut record = record.clone();
         record["state"] = json!(state);
+        record["last_check"] = last_check;
         record["read_bytes_left"] = json!(1);
         let claim: StoredClaim = serde_json::from_value(record.clone()).unwrap();
         assert_eq!(serde_json::to_value(claim).unwrap(), record);
@@ -644,7 +653,7 @@ fn a_transport_that_reads_all_its_bytes_before_the_write_uses_no_attempt() {
             let read_too_much = || ScriptedTransport {
                 on_submit: &|budget: &mut Budget| leave(budget, 0),
                 asks,
-                ..ScriptedTransport::with(&[NOTHING_WRITTEN], &[])
+                ..ScriptedTransport::with(&[SubmitResult::Rejected(NOTHING_WRITTEN)], &[])
             };
             let due = delivery_tests::due();
             let delivered = scene.deliver_in_attempt(&read_too_much(), &mail, due);
@@ -678,18 +687,19 @@ enum Unasked {
 #[test]
 fn only_a_failure_with_almost_no_bytes_left_ends_at_the_read_limit() {
     let most = LAST_READ_BYTES - 1;
-    for (rejection, left, unasked) in [
+    for (reason, left, unasked) in [
         (NOTHING_WRITTEN, 1, Unasked::ReadLimit),
         (NOTHING_WRITTEN, most, Unasked::ReadLimit),
         (NOTHING_WRITTEN, LAST_READ_BYTES, Unasked::Rejected),
         (NO_REQUEST, most, Unasked::ReadLimit),
-        (REFUSED, 1, Unasked::Rejected),
-        (REFUSED, most, Unasked::Rejected),
+        (RejectionReason::Refused, 1, Unasked::Rejected),
+        (RejectionReason::Refused, most, Unasked::Rejected),
     ] {
         let fixture = Fixture::new();
         let scene = open_scene(&fixture);
         let message = scene.add_new("body", delivery_tests::arrival());
         let read = |budget: &mut Budget| leave(budget, left);
+        let rejection = SubmitResult::Rejected(reason.clone());
         let transport = ScriptedTransport {
             on_submit: &read,
             asks: Asks::Never,
@@ -715,7 +725,8 @@ fn only_a_failure_with_almost_no_bytes_left_ends_at_the_read_limit() {
                     matches!(delivered, Ok(Delivered::Rejected)),
                     "{rejection:?} with {left}: {delivered:?}"
                 );
-                scene.assert_first_attempt(due.plus(scene.settings.delivery.retry_delays[0]));
+                let retry_at = due.plus(scene.settings.delivery.retry_delays[0]);
+                scene.assert_first_attempt_after(&reason, retry_at);
             },
         }
     }

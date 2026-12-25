@@ -30,7 +30,7 @@ use super::result::MessageFacts;
 use super::result::Sameness;
 use super::result::StoredResult;
 use super::schedule;
-use super::schedule::NoticeCondition;
+use super::schedule::MailboxCondition;
 use super::schedule::NoticeRequest;
 use super::schedule::Reservation;
 use super::schedule::Schedule;
@@ -168,6 +168,22 @@ pub(super) fn admit_in(
     admitted
 }
 
+/// Stores one message in its mailbox in the folder `root` with ready timers, and writes one line
+/// for the result in the log.
+pub(crate) fn admit_with(
+    root: &Path,
+    request: &AdmitRequest,
+    now: Timestamp,
+    timers: &Timers,
+    settings: &Settings,
+    budget: &mut Budget,
+) -> Result<Admitted, AdmitRefusal> {
+    let admitted = open_and_admit(root, request, now, timers, settings, budget);
+    let mailbox = Mailbox::at(root, &request.message.mailbox());
+    log::append_admission(mailbox.state_root(), request, &admitted, now, settings);
+    admitted
+}
+
 /// Opens the mailbox of the message in the folder `root`, and stores the message there.
 fn open_and_admit(
     root: &Path,
@@ -279,7 +295,7 @@ pub(super) fn reserve(
         EarlierWriter::Absent => {},
         EarlierWriter::Stopped => {
             // The owner of the mailbox can have removed the damaged file of the message.
-            schedule.clear_notice(NoticeCondition::Damaged {
+            schedule.clear_notice(MailboxCondition::Damaged {
                 message: message.id,
                 place:   ItemPlace::Pending,
             });
@@ -302,7 +318,7 @@ pub(super) fn reserve(
         Admission::Fits => {},
         Admission::UrgentReserveFull => return Err(AdmitRefusal::UrgentReserveFull),
         Admission::RoutineFull => {
-            if schedule.request_notice(NoticeCondition::Full, now) == NoticeRequest::New {
+            if schedule.request_notice(MailboxCondition::Full, now) == NoticeRequest::New {
                 let covered = schedule.has_wake_for(schedule::next_version(version)?, now, now);
                 let wake = (!covered)
                     .then(|| PreparedWake::store_in(&mut schedule, mailbox, now, settings))
@@ -422,7 +438,7 @@ fn complete_publication(
 ) -> Result<Completed, AdmitRefusal> {
     let id = message.id;
     // The message gets its index entry or a new file, so the notice about its damaged file ends.
-    let notice = NoticeCondition::Damaged {
+    let notice = MailboxCondition::Damaged {
         message: id,
         place:   ItemPlace::Pending,
     };

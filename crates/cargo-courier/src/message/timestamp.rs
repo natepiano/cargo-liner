@@ -45,6 +45,11 @@ impl Timestamp {
         Duration::try_from(self.0.duration_since(earlier.0)).unwrap_or(Duration::ZERO)
     }
 
+    /// The milliseconds since 1970, or zero for an earlier time.
+    pub(crate) fn unix_millis(self) -> u64 {
+        u64::try_from(self.0.as_millisecond()).unwrap_or_default()
+    }
+
     /// The text `YYYY-MM-DD HH:MM <zone label>` in `zone`.
     pub(crate) fn to_minute(self, zone: &Zone) -> String { zone.minute(self.0) }
 

@@ -29,6 +29,7 @@ pub(crate) use lookup::MessageEnds;
 pub(crate) use lookup::Recipient;
 pub(crate) use lookup::Scope;
 pub(crate) use lookup::current_member;
+pub(crate) use lookup::duty_recipient;
 pub(crate) use lookup::resolve_ends;
 pub(crate) use lookup::resolve_here;
 pub(crate) use lookup::resolve_recipient;

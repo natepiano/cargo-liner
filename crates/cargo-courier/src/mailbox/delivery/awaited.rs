@@ -7,9 +7,11 @@ use crate::budget::Budget;
 use crate::budget::Deadline;
 use crate::budget::ReadAllowance;
 use crate::identity::DeliveryId;
+use crate::mailbox::claim::Cause;
 use crate::mailbox::claim::ClaimError;
 use crate::mailbox::claim::ClaimFacts;
 use crate::mailbox::claim::ConfirmedClaim;
+use crate::mailbox::claim::LastCheck;
 use crate::mailbox::claim::Sent;
 use crate::mailbox::claim::StoredClaim;
 use crate::mailbox::claim::SubmittingClaim;
@@ -41,17 +43,22 @@ pub(super) struct Awaited {
 }
 
 /// Whether a claim that can have reached the recipient has more checks to come.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Checks {
     Open,
-    Ended,
+    Ended(LastCheck),
 }
 
 impl Checks {
     fn claim(self, facts: ClaimFacts, sent: Sent) -> StoredClaim {
         match self {
             Self::Open => SubmittingClaim { facts, sent }.into(),
-            Self::Ended => UncertainClaim { facts, sent }.into(),
+            Self::Ended(last_check) => UncertainClaim {
+                facts,
+                sent,
+                last_check,
+            }
+            .into(),
         }
     }
 }
@@ -75,7 +82,9 @@ impl DeliveryContext<'_> {
             StoredClaim::Submitting(claim) if claim.sent.next_check(self.settings) <= self.now => {
                 (claim.facts, claim.sent, Checks::Open)
             },
-            StoredClaim::Uncertain(claim) => (claim.facts, claim.sent, Checks::Ended),
+            StoredClaim::Uncertain(claim) => {
+                (claim.facts, claim.sent, Checks::Ended(claim.last_check))
+            },
             // No check follows, so no byte of the attempt is necessary.
             claim => {
                 drop(lock);
@@ -92,7 +101,11 @@ impl DeliveryContext<'_> {
         let free = left.saturating_sub(reserve.hard());
         if free <= bodies {
             sent.read_bytes_left = left;
-            let claim = Checks::Ended.claim(facts, sent);
+            let ended = match checks {
+                Checks::Open => Checks::Ended(LastCheck::NoStop),
+                ended @ Checks::Ended(_) => ended,
+            };
+            let claim = ended.claim(facts, sent);
             claim.save(&lock)?;
             budget
                 .reads
@@ -221,7 +234,7 @@ impl DeliveryContext<'_> {
                 (claim.sent, Checks::Open)
             },
             Some(StoredClaim::Uncertain(claim)) if claim.facts == facts => {
-                (claim.sent, Checks::Ended)
+                (claim.sent, Checks::Ended(claim.last_check))
             },
             // Another process changed the claim during the check.
             stored => return self.answer(&lock, head, stored, budget),
@@ -257,7 +270,15 @@ impl DeliveryContext<'_> {
             Checks::Open.claim(facts, sent).save(&lock)?;
             return Ok(Delivered::Submitted);
         }
-        let claim = Checks::Ended.claim(facts, sent);
+        let last_check = match found {
+            ReceiptCheck::Stopped(reason) | ReceiptCheck::QueuedThenStopped(reason) => {
+                LastCheck::Stopped(Cause::new(reason))
+            },
+            ReceiptCheck::Confirmed | ReceiptCheck::Queued | ReceiptCheck::NotFound => {
+                LastCheck::NoStop
+            },
+        };
+        let claim = Checks::Ended(last_check).claim(facts, sent);
         claim.save(&lock)?;
         self.end(&lock, head, &claim, budget)?;
         Ok(Delivered::Uncertain)
