@@ -766,10 +766,10 @@ tagged by `status`:
   "bytes" } }`. `operation` is the `op` value of the records. The operation with the
   most bytes is first, and the sums of the entries are `removed` and `remaining`.
 
-An automatic compaction has no response. It stores its counts in
-`journal-operations.json` in the ledger directory
-([operations.md](operations.md)). If another file replaced the journal that it
-read, it stores no counts.
+An automatic compaction has no response. It stores its counts, and the kept
+records and bytes of each cause, in `journal-operations.json` in the ledger
+directory ([operations.md](operations.md)). If another file replaced the journal
+that it read, it stores no counts.
 
 A refused compaction returns status `ledger_unreadable` and exit code `4`, with
 a `message` that names the cause and ends with `The journal is unchanged.`. Lock

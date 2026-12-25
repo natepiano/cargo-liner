@@ -47,6 +47,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A `PostToolUse` answer that stops the run and has a new line states all its lines, also those that the reader already received. The agent then finds in that answer which incident stops it. An answer without a new line stays quiet (List 6143).
 
 - `init --compact-journal --json` reports the removed and the remaining records and bytes of each journal operation in the new field `operations`. Each complete compaction plan, automatic or on demand, writes the same counts to `journal-operations.json` in the ledger directory (List 3020).
+- `journal-operations.json` has the new field `kept_history`: the kept records and bytes for each rule that keeps history, and the ids of the reservations that keep the most bytes. After the upgrade, a command that can compact makes one new plan if at least 16 MiB are due, also when an older program saved a result. The check for expired history runs at most once per minute, so this can be a later command. A refusal marker prevents this plan until the journal grows by 16 MiB, and a saved result that was not published delays it for at most 10 minutes (List 3020).
 
 ### Changed
 

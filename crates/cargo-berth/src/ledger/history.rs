@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::collections::btree_map::Entry;
 use std::mem::Discriminant;
 use std::path::Path;
@@ -25,6 +26,7 @@ use crate::git::RepositorySnapshot;
 use crate::ids::GitObjectId;
 use crate::ids::RecordedAt;
 use crate::ids::ReservationId;
+use crate::reservation::IncursionIncidentStatus;
 use crate::reservation::IntegrationEvidenceStatus;
 use crate::reservation::KeptWork;
 use crate::reservation::RecordedTarget;
@@ -219,12 +221,12 @@ const fn owning_reservation(operation: &JournalOperation) -> Option<ReservationI
     }
 }
 
-/// Whether compaction must keep the reservation's evidence.
-fn keeps_evidence(
+/// Why compaction must keep the evidence of an expired reservation, if a rule needs it.
+fn evidence_cause(
     reservation: &Reservation,
     reservations: &RetainedReservationSet,
     repository_root: &Path,
-) -> bool {
+) -> Option<RetentionCause> {
     if let ReservationLifecycle::Released {
         disposition: ReleaseDisposition::KeptOnBranch(kept),
     } = reservation.lifecycle()
@@ -233,39 +235,42 @@ fn keeps_evidence(
             KeptWork::Known(tip)
                 if !kept_work_can_expire(repository_root, reservation, tip, reservations) =>
             {
-                return true;
+                return Some(RetentionCause::KeptWork);
             },
-            KeptWork::Unknown => return true,
+            KeptWork::Unknown => return Some(RetentionCause::KeptWork),
             KeptWork::HoldTransfer | KeptWork::Known(_) => {},
         }
     }
     match reservation.evidence_state() {
         // An outstanding checkpoint may be needed for an orphan alert.
-        Ok(ReservationEvidenceState::Outstanding { .. }) | Err(_) => true,
+        Ok(ReservationEvidenceState::Outstanding { .. }) => Some(RetentionCause::Outstanding),
         Ok(ReservationEvidenceState::Released {
             disposition,
             integration_status,
             ..
-        }) => {
-            !matches!(
-                disposition.revalidation_subject(),
-                ReleaseRevalidationSubject::None
-            ) && !matches!(
-                integration_status,
-                IntegrationEvidenceStatus::Integrated { .. }
-            )
-        },
-        Ok(ReservationEvidenceState::IntegrationVerifiedWithoutCheckpoint {
-            integration_status,
-            ..
-        }) => !matches!(
+        }) if matches!(
+            disposition.revalidation_subject(),
+            ReleaseRevalidationSubject::None
+        ) || matches!(
             integration_status,
             IntegrationEvidenceStatus::Integrated { .. }
-        ),
+        ) =>
+        {
+            None
+        },
         Ok(
             ReservationEvidenceState::Active { .. }
-            | ReservationEvidenceState::ReleasedWithoutCheckpoint { .. },
-        ) => false,
+            | ReservationEvidenceState::ReleasedWithoutCheckpoint { .. }
+            | ReservationEvidenceState::IntegrationVerifiedWithoutCheckpoint {
+                integration_status: IntegrationEvidenceStatus::Integrated { .. },
+                ..
+            },
+        ) => None,
+        Ok(
+            ReservationEvidenceState::Released { .. }
+            | ReservationEvidenceState::IntegrationVerifiedWithoutCheckpoint { .. },
+        )
+        | Err(_) => Some(RetentionCause::UnprovenIntegration),
     }
 }
 
@@ -309,6 +314,85 @@ fn kept_work_can_expire(
                     if candidates.iter().all(|candidate| *candidate == CommitCandidateReachability::Ancestor)
             )
         })
+}
+
+/// Why a compaction keeps a reservation. The order decides which cause counts a record that more
+/// than one cause keeps.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum RetentionCause {
+    /// The holder can still change the reserved paths.
+    Active,
+    /// A checkpoint waits for its integration, or an orphan alert can need its protected tip.
+    Outstanding,
+    /// The retention window of the release did not end.
+    RecentlyFinished,
+    /// An incident without a resolution names the reservation.
+    OpenIncursion,
+    /// The evidence of the release is lost, not integrated or not readable.
+    UnprovenIntegration,
+    /// The release kept work that cannot expire.
+    KeptWork,
+    /// The last record names the reservation. It keeps the generation of the journal.
+    FinalRecord,
+    /// A rebind receipt or a phase delegation names the reservation.
+    SessionReceipt,
+    /// The reservation is the last selection of a session.
+    LastSelection,
+}
+
+impl RetentionCause {
+    /// Every cause, in the order of the variants. It gives the zero rows of `KeptHistory::empty`. A
+    /// variant that is not in this list loses only its zero row.
+    pub(super) const ALL: [Self; 9] = [
+        Self::Active,
+        Self::Outstanding,
+        Self::RecentlyFinished,
+        Self::OpenIncursion,
+        Self::UnprovenIntegration,
+        Self::KeptWork,
+        Self::FinalRecord,
+        Self::SessionReceipt,
+        Self::LastSelection,
+    ];
+
+    /// The cause that keeps a reservation with this `lifecycle` before it expires.
+    const fn of_unexpired(lifecycle: &ReservationLifecycle) -> Self {
+        match lifecycle {
+            ReservationLifecycle::Active => Self::Active,
+            ReservationLifecycle::Outstanding { .. } => Self::Outstanding,
+            ReservationLifecycle::Released { .. } => Self::RecentlyFinished,
+        }
+    }
+
+    /// The root that this cause makes of each reservation.
+    fn roots<'ids>(
+        self,
+        reservations: impl IntoIterator<Item = &'ids ReservationId>,
+    ) -> impl Iterator<Item = HistoryRoot> {
+        reservations.into_iter().map(move |id| HistoryRoot {
+            cause:          self,
+            reservation_id: *id,
+        })
+    }
+}
+
+/// A reservation that a compaction keeps, also when no other kept record names it.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+pub(super) struct HistoryRoot {
+    pub(super) cause: RetentionCause,
+    reservation_id:   ReservationId,
+}
+
+/// How a compaction plan reaches a kept record.
+pub(super) enum RecordRoot {
+    /// The record names no reservation of the journal.
+    NoReservation,
+    /// The record names the root.
+    Direct(HistoryRoot),
+    /// The record does not name the root. Other records connect a reservation that it names to the
+    /// root.
+    Chained(HistoryRoot),
 }
 
 /// The records that a compaction plan treats differently.
@@ -392,6 +476,8 @@ pub(super) struct ExpiredHistory {
     ids:        BTreeSet<ReservationId>,
     /// The reservation references of each complete record, in journal order.
     references: Vec<BTreeSet<ReservationId>>,
+    /// The root that keeps each retained reservation.
+    retained:   BTreeMap<ReservationId, HistoryRoot>,
 }
 
 impl ExpiredHistory {
@@ -410,6 +496,7 @@ impl ExpiredHistory {
             return Ok(Self {
                 ids:        BTreeSet::new(),
                 references: Vec::new(),
+                retained:   BTreeMap::new(),
             });
         };
         let known = reservations
@@ -417,27 +504,26 @@ impl ExpiredHistory {
             .map(Reservation::id)
             .collect::<BTreeSet<_>>();
         let expired = replay.finished_history.expired(now);
-        let candidates = reservations
+        let mut roots = reservations
             .iter()
-            .filter(|reservation| {
-                expired.contains(&reservation.id())
-                    && !keeps_evidence(reservation, reservations, repository_root)
+            .filter_map(|reservation| {
+                let cause = if expired.contains(&reservation.id()) {
+                    evidence_cause(reservation, reservations, repository_root)
+                } else {
+                    Some(RetentionCause::of_unexpired(reservation.lifecycle()))
+                };
+                cause.map(|cause| HistoryRoot {
+                    cause,
+                    reservation_id: reservation.id(),
+                })
             })
-            .map(Reservation::id)
             .collect::<BTreeSet<_>>();
-        let mut retained = known
-            .difference(&candidates)
-            .copied()
-            .collect::<BTreeSet<_>>();
-        retained.extend(session_roots.intersection(&known));
+        roots.extend(RetentionCause::LastSelection.roots(session_roots.intersection(&known)));
         let mut incident_references = HashMap::new();
         for incident in reservations.incursion_incidents() {
             let refs = reservation_references(&serde_json::to_value(incident)?, &known);
-            if matches!(
-                incident.status(),
-                crate::reservation::IncursionIncidentStatus::Outstanding
-            ) {
-                retained.extend(&refs);
+            if matches!(incident.status(), IncursionIncidentStatus::Outstanding) {
+                roots.extend(RetentionCause::OpenIncursion.roots(&refs));
             }
             incident_references.insert(incident.id(), refs);
         }
@@ -447,28 +533,36 @@ impl ExpiredHistory {
             .collect::<Vec<_>>();
         for (record, references) in records.iter().zip(&references) {
             if matches!(record.kind, RecordKind::SessionReceipt) {
-                retained.extend(references);
+                roots.extend(RetentionCause::SessionReceipt.roots(references));
             }
         }
         // Keep the final record to preserve the monotonic generation even if its owner expired.
         if let Some(last) = references.last() {
-            retained.extend(last);
+            roots.extend(RetentionCause::FinalRecord.roots(last));
         }
-        loop {
-            let before = retained.len();
-            for (refs, extent) in references.iter().zip(extent_retentions) {
-                if matches!(extent, RecordRetention::Keep) && !refs.is_disjoint(&retained) {
-                    retained.extend(refs);
-                }
-            }
-            if retained.len() == before {
-                break;
-            }
-        }
+        let retained = retained_reservations(&roots, &references, extent_retentions);
         Ok(Self {
-            ids: known.difference(&retained).copied().collect(),
+            ids: known
+                .into_iter()
+                .filter(|id| !retained.contains_key(id))
+                .collect(),
             references,
+            retained,
         })
+    }
+
+    /// The root that keeps the record at `ordinal`. The compaction must keep this record.
+    pub(super) fn record_root(&self, ordinal: usize) -> RecordRoot {
+        let references = &self.references[ordinal];
+        let root = references
+            .iter()
+            .filter_map(|id| self.retained.get(id))
+            .min();
+        match root {
+            None => RecordRoot::NoReservation,
+            Some(root) if references.contains(&root.reservation_id) => RecordRoot::Direct(*root),
+            Some(root) => RecordRoot::Chained(*root),
+        }
     }
 
     /// The reservations that compaction removes.
@@ -491,6 +585,50 @@ impl ExpiredHistory {
         replay.finished_history.remove(&self.ids);
         Ok(())
     }
+}
+
+/// The `roots` and each reservation that kept records connect to them, with the root that reaches
+/// it first. The causes go in their order, and each record is followed at most one time.
+fn retained_reservations(
+    roots: &BTreeSet<HistoryRoot>,
+    references: &[BTreeSet<ReservationId>],
+    extent_retentions: &[RecordRetention],
+) -> BTreeMap<ReservationId, HistoryRoot> {
+    // A superseded observation connects nothing, because the plan removes it.
+    let mut unread = references
+        .iter()
+        .zip(extent_retentions)
+        .map(|(names, extent)| matches!(extent, RecordRetention::Keep).then_some(names))
+        .collect::<Vec<_>>();
+    let mut records_naming = BTreeMap::<ReservationId, Vec<usize>>::new();
+    for (ordinal, names) in unread.iter().enumerate() {
+        for id in names.iter().copied().flatten() {
+            records_naming.entry(*id).or_default().push(ordinal);
+        }
+    }
+    // The set has the order of the causes, so the roots of one cause are together.
+    let roots = roots.iter().copied().collect::<Vec<_>>();
+    let mut retained = BTreeMap::new();
+    for roots_of_cause in roots.chunk_by(|root, next| root.cause == next.cause) {
+        let mut reached = VecDeque::new();
+        for root in roots_of_cause {
+            if let Entry::Vacant(entry) = retained.entry(root.reservation_id) {
+                entry.insert(*root);
+                reached.push_back((root.reservation_id, *root));
+            }
+        }
+        while let Some((id, root)) = reached.pop_front() {
+            for ordinal in records_naming.get(&id).into_iter().flatten() {
+                for other in unread[*ordinal].take().into_iter().flatten() {
+                    if let Entry::Vacant(entry) = retained.entry(*other) {
+                        entry.insert(root);
+                        reached.push_back((*other, root));
+                    }
+                }
+            }
+        }
+    }
+    retained
 }
 
 /// Whether a record in `records` names one of `reservations`. Replay reports a record that does not

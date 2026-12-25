@@ -669,6 +669,46 @@ complete plan writes the file again. `rewrite` is `too_few_bytes` when the journ
 as it was. `removed` then shows what a rewrite could remove. Records that a
 command appended after the plan are not in the counts. No command reads the file.
 
+`kept_history` shows which rule keeps the records that stay. A reservation that a
+rule keeps is a root, and the rule is its cause. The causes have this order:
+
+| Cause | Rule |
+| --- | --- |
+| `active` | The reservation is active. |
+| `outstanding` | A checkpoint waits for its integration, or an orphan alert can need it. |
+| `recently_finished` | The reservation finished at most 24 hours ago. |
+| `open_incursion` | An incident without a resolution names the reservation. |
+| `unproven_integration` | The evidence of the release is lost, not integrated or not readable. |
+| `kept_work` | The release kept work that cannot expire. |
+| `final_record` | The last record names the reservation. This record keeps the generation. |
+| `session_receipt` | A rebind receipt or a phase delegation names the reservation. |
+| `last_selection` | The reservation is the last selection of a session. |
+
+Only `recently_finished` has a time limit.
+
+Each cause gets the kept records that its roots reach, but only the records that no
+earlier cause has. A record is `direct` when it names its root. It is `chained`
+when it does not name its root. Other records then connect a reservation that it
+names to the root. `without_reservation` counts the kept records that name no
+reservation of the journal. Thus each kept record is in exactly one count, and
+this check gives `true`:
+
+```sh
+jq '(.kept_history | .without_reservation.bytes + ([.causes[] | .direct.bytes + .chained.bytes] | add))
+    == ([.operations[].remaining.bytes] | add)' \
+  "$(git rev-parse --git-common-dir)/cargo-berth/journal-operations.json"
+```
+
+`largest_roots` names at most 10 roots by reservation id and cause, the root that
+keeps the most bytes first. The counts hold no file name and no message text.
+
+The bytes of a cause are not all removable when that cause ends, because a later
+cause can also keep them. The same is true for one root. The count of
+`last_selection` is the smallest number of bytes that become removable without that
+rule. For example, a superseded observation can stay only because it records the end
+of a selection. An earlier cause, for example `recently_finished`, can count that
+observation.
+
 Compaction writes the kept records to its own `journal.ndjson.compact.tmp.<uuid>`
 file, holds a lock on it, replays it, and replaces the journal only when both
 replays agree. A compaction that does not publish deletes its file. A file left

@@ -59,6 +59,9 @@ pub(super) const WRITE_TEMPORARY_PROJECTION: &str = "write the temporary project
 pub(super) const DELETE_CONTROL_BYTE: u8 = 0x7f;
 
 // journal compaction
+/// The version of the compaction plan. Increase it when a plan writes new facts or removes other
+/// records, so that the saved result of an older plan does not hold back the first new plan.
+pub(super) const COMPACTION_PLAN_VERSION: u32 = 1;
 /// How long an automatic compaction with a verified rewrite waits for the mutation lock. The wait
 /// is short because a command waits for the compaction.
 pub(super) const COMPACTION_PUBLICATION_LOCK_WAIT: Duration = Duration::from_millis(250);
@@ -76,6 +79,8 @@ pub(super) const JOURNAL_COMPACTION_TEMPORARY_GRACE: Duration = Duration::from_h
 /// removable bytes grow by this many. After a refusal, retry when the journal grows by this many
 /// bytes.
 pub(super) const JOURNAL_COMPACTION_THRESHOLD_BYTES: u64 = 16 * 1_024 * 1_024;
+/// How many roots `journal-operations.json` names, the root that keeps the most bytes first.
+pub(super) const LARGEST_HISTORY_ROOTS: usize = 10;
 
 // journal limits
 /// Maximum encoded caller-input bytes, excluding the evidence accompanying a declaration.

@@ -28,6 +28,7 @@ use super::journal_compaction::OriginalJournalLockAttempt;
 use super::journal_compaction::replays_agree;
 use crate::ids::RecordedAt;
 use crate::ids::ReservationId;
+use crate::ledger::constants::COMPACTION_PLAN_VERSION;
 use crate::ledger::constants::COMPACTION_PUBLICATION_LOCK_WAIT;
 use crate::ledger::constants::COMPACTION_PUBLICATION_RETRY_INTERVAL;
 use crate::ledger::constants::HISTORY_COMPACTION_CHECK_FILE_NAME;
@@ -61,11 +62,29 @@ struct CompactionRefusalMarker {
 #[derive(Debug, Deserialize, Serialize)]
 struct LastCompactionAttempt {
     /// The device of the journal file.
-    device: u64,
+    device:       u64,
     /// The inode of the journal file.
-    inode:  u64,
+    inode:        u64,
+    /// The version of the plan. A saved plan of an older version does not hold back a new plan.
+    #[serde(default)]
+    plan_version: CompactionPlanVersion,
     /// What the attempt did, which sets when the next attempt of this file can start.
-    result: LastCompactionResult,
+    result:       LastCompactionResult,
+}
+
+/// The [`COMPACTION_PLAN_VERSION`] of the program that made a plan, the oldest first.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(untagged)]
+enum CompactionPlanVersion {
+    /// The program stored no version, because it is older than the first version.
+    #[default]
+    NotStored,
+    /// The program stored this version.
+    Stored(u32),
+}
+
+impl CompactionPlanVersion {
+    const CURRENT: Self = Self::Stored(COMPACTION_PLAN_VERSION);
 }
 
 /// What the last automatic compaction of a journal file did.
@@ -74,7 +93,8 @@ struct LastCompactionAttempt {
 enum LastCompactionResult {
     /// The plan left these removable bytes in the file. Evidence or a dependency can keep history
     /// that the replay counts. The next plan waits until the counted bytes grow by the compaction
-    /// threshold, also when the kept history becomes removable before that.
+    /// threshold, also when the kept history becomes removable before that. A plan of an older
+    /// [`CompactionPlanVersion`] does not make it wait.
     Planned { removable_bytes: u64 },
     /// A held lock or a new record stopped the publication of a verified rewrite. The next attempt
     /// waits for [`COMPACTION_PUBLICATION_RETRY_INTERVAL`].
@@ -338,6 +358,7 @@ impl Ledger {
         let attempt = LastCompactionAttempt {
             device: journal.dev(),
             inode: journal.ino(),
+            plan_version: CompactionPlanVersion::CURRENT,
             result,
         };
         if let Some(marker) = marker {
@@ -393,8 +414,9 @@ impl Ledger {
                 && attempt.inode == journal.ino()
                 && match attempt.result {
                     LastCompactionResult::Planned { removable_bytes } => {
-                        counted_bytes
-                            < removable_bytes.saturating_add(self.compaction_threshold_bytes)
+                        attempt.plan_version >= CompactionPlanVersion::CURRENT
+                            && counted_bytes
+                                < removable_bytes.saturating_add(self.compaction_threshold_bytes)
                     },
                     LastCompactionResult::NotPublished { at } => {
                         at.elapsed_until(now) < COMPACTION_PUBLICATION_RETRY_INTERVAL
@@ -518,6 +540,7 @@ mod tests {
     use std::time::Instant;
     use std::time::SystemTime;
 
+    use serde::Deserialize;
     use uuid::Uuid;
 
     use super::CompactionRefusalMarker;
@@ -535,6 +558,7 @@ mod tests {
     use crate::ledger::compaction::journal_compaction::CompactionRefusal;
     use crate::ledger::compaction::journal_compaction::JournalCompaction;
     use crate::ledger::compaction::journal_compaction::JournalCompactionError;
+    use crate::ledger::constants::COMPACTION_PLAN_VERSION;
     use crate::ledger::constants::COMPACTION_PUBLICATION_RETRY_INTERVAL;
     use crate::ledger::constants::HISTORY_COMPACTION_CHECK_FILE_NAME;
     use crate::ledger::constants::HISTORY_COMPACTION_CHECK_INTERVAL;
@@ -906,6 +930,84 @@ mod tests {
             Some(JournalCompaction::Compacted { .. })
         ));
         assert_eq!(freed_bytes(&fixture, &grown)?, counted);
+        Ok(())
+    }
+
+    /// A journal whose only expired reservation stays, and its counted bytes. These bytes are also
+    /// the compaction threshold.
+    fn kept_candidate() -> Result<(CompactionFixture, u64), Box<dyn Error>> {
+        let (mut events, expired, _) = fixtures::finished_history_events()?;
+        // Without the live claim, the final record keeps the only candidate.
+        events.pop().ok_or("the fixture has a live claim")?;
+        let mut fixture = CompactionFixture::holding(events)?;
+        let replay = Journal::replay_read_only(&fixture.ledger.paths.journal)?;
+        let counted = removable_bytes(&replay, &BTreeSet::from([expired]));
+        fixture.ledger.compaction_threshold_bytes = counted;
+        Ok((fixture, counted))
+    }
+
+    #[test]
+    fn a_saved_plan_of_a_newer_program_holds_back_the_next_plan() -> Result<(), Box<dyn Error>> {
+        let (fixture, counted) = kept_candidate()?;
+        let ledger = &fixture.ledger;
+        let journal = fs::metadata(&ledger.paths.journal)?;
+        let marker = ledger
+            .paths
+            .directory
+            .join(HISTORY_COMPACTION_CHECK_FILE_NAME);
+        let saved = serde_json::to_vec(&serde_json::json!({
+            "device": journal.dev(), "inode": journal.ino(),
+            "plan_version": COMPACTION_PLAN_VERSION + 1,
+            "result": {"planned": {"removable_bytes": counted}},
+        }))?;
+        fs::write(&marker, &saved)?;
+        let now = RecordedAt::now();
+
+        assert_eq!(
+            ledger.attempt_due_compaction(counted, replays_agree, None, &now)?,
+            None
+        );
+        assert_eq!(fs::read(&marker)?, saved, "the newer result stays");
+        Ok(())
+    }
+
+    #[test]
+    fn a_saved_plan_of_an_older_program_does_not_hold_back_one_new_plan()
+    -> Result<(), Box<dyn Error>> {
+        /// The attempt that an older program reads.
+        #[derive(Deserialize)]
+        struct OlderAttempt {
+            inode:  u64,
+            result: LastCompactionResult,
+        }
+
+        let (fixture, counted) = kept_candidate()?;
+        let ledger = &fixture.ledger;
+        let journal = fs::metadata(&ledger.paths.journal)?;
+        let marker = ledger
+            .paths
+            .directory
+            .join(HISTORY_COMPACTION_CHECK_FILE_NAME);
+        fs::write(
+            &marker,
+            serde_json::to_vec(&serde_json::json!({
+                "device": journal.dev(), "inode": journal.ino(),
+                "result": {"planned": {"removable_bytes": counted}},
+            }))?,
+        )?;
+        let now = RecordedAt::now();
+        let attempt = || ledger.attempt_due_compaction(counted, replays_agree, None, &now);
+
+        assert_eq!(attempt()?, Some(JournalCompaction::NothingToCompact));
+        assert_eq!(attempt()?, None, "the new result holds back the next plan");
+        let older = serde_json::from_slice::<OlderAttempt>(&fs::read(&marker)?)?;
+        assert_eq!(older.inode, journal.ino());
+        assert_eq!(
+            older.result,
+            LastCompactionResult::Planned {
+                removable_bytes: counted,
+            }
+        );
         Ok(())
     }
 
