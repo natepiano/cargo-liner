@@ -126,8 +126,8 @@ fn a_wake_of_an_empty_mailbox_starts_no_timer() -> io::Result<()> {
     let machine = machine()?;
     fs::create_dir_all(machine.mailbox(BUILDER))?;
     assert_done(&machine.run(&WAKE, b"")?);
-    assert_eq!(stored(&machine, INDEX)?["entries"], json!([]));
-    assert_eq!(stored(&machine, SCHEDULE)?["wake"], Value::Null);
+    // The command makes no files for a mailbox that has none.
+    assert_eq!(fs::read_dir(machine.mailbox(BUILDER))?.count(), 0);
     for program in [SYSTEMCTL, SYSTEMD_RUN] {
         assert_eq!(machine.calls(program)?, "", "{program}");
     }

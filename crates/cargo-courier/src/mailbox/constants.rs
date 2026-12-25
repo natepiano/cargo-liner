@@ -6,6 +6,12 @@ use std::time::Duration;
 use super::record;
 use crate::bounded::json_shape::ShapeLimits;
 
+// cleanup
+/// The first part of a position in the receipt pages. The rest names a page.
+pub(super) const CLEANUP_RECEIPTS: &str = "receipts";
+/// The first part of a position in the reservations. The rest is the ID of a message.
+pub(super) const CLEANUP_RESERVATIONS: &str = "reservations";
+
 // delivery
 /// The time for a change of the mailbox after its attempt used the time of its own budget.
 pub(super) const SETTLEMENT_TIME: Duration = Duration::from_secs(5);
@@ -13,6 +19,9 @@ pub(super) const SETTLEMENT_TIME: Duration = Duration::from_secs(5);
 // files
 pub(super) const INDEX_FILE: &str = "index.json";
 pub(super) const LOCK_FILE: &str = ".lock";
+/// The start of the name of each log file. An older file has its number after it.
+pub(super) const LOG_FILE_NAME: &str = "courier";
+pub(super) const LOG_FILE_SUFFIX: &str = ".jsonl";
 pub(super) const RECORD_SUFFIX: &str = ".json";
 pub(super) const REPEAT_FILE: &str = "repeat.json";
 pub(super) const SCHEDULE_FILE: &str = "schedule.json";
@@ -22,12 +31,18 @@ pub(super) const TEMPORARY_SUFFIX: &str = ".tmp";
 /// The folder of the items that gave no message. The owner of the mailbox removes them.
 pub(super) const DAMAGED_FOLDER: &str = "damaged";
 pub(super) const DELIVERY_FOLDER: &str = "delivery";
+/// The folder of the log in the state root.
+pub(super) const LOG_FOLDER: &str = "log";
 /// The folder of all mailboxes in the state root.
 pub(super) const MAILBOXES_FOLDER: &str = "mailboxes";
 pub(super) const PENDING_FOLDER: &str = "pending";
 pub(super) const ROUTINE_RECEIPTS_FOLDER: &str = "receipts/routine";
 pub(super) const TEMPORARY_FOLDER: &str = "tmp";
 pub(super) const URGENT_RECEIPTS_FOLDER: &str = "receipts/urgent";
+
+// generation
+/// The writer generation of a mailbox that never moved to another writer.
+pub(super) const FIRST_GENERATION: u64 = 1;
 
 // layout
 /// The form of the mailbox files that this program reads and writes.
@@ -108,6 +123,8 @@ pub(super) const SCHEDULE_MESSAGE_VALUES: usize = 9;
 // lock
 /// The wait between two tries to take the lock.
 pub(super) const LOCK_RETRY: Duration = Duration::from_millis(2);
+/// The wait for the lock of the log. A result waits no longer for its line.
+pub(super) const LOG_LOCK_WAIT: Duration = Duration::from_millis(100);
 
 // storage
 /// The unit of the block count in file metadata.

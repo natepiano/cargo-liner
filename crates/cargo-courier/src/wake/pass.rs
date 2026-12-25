@@ -46,6 +46,9 @@ use crate::mailbox::Mailbox;
 use crate::mailbox::MailboxError;
 use crate::mailbox::arming;
 use crate::mailbox::arming::PreparedWake;
+use crate::mailbox::cleanup;
+use crate::mailbox::cleanup::CleanupError;
+use crate::mailbox::cleanup::CleanupStep;
 use crate::mailbox::delivery;
 use crate::mailbox::delivery::Delivered;
 use crate::mailbox::delivery::DeliveryContext;
@@ -57,6 +60,7 @@ use crate::mailbox::delivery::Selection;
 use crate::mailbox::delivery::SlotUse;
 use crate::mailbox::recovery;
 use crate::mailbox::recovery::RecoveryStep;
+use crate::mailbox::schedule::StoredSchedule;
 use crate::mailbox::settlement::Books;
 use crate::mailbox::settlement::Terms;
 use crate::message::Timestamp;
@@ -131,6 +135,8 @@ pub(super) enum PassError {
     Slot(#[from] SlotError),
     #[error(transparent)]
     Delivery(#[from] DeliveryError),
+    #[error(transparent)]
+    Cleanup(#[from] CleanupError),
     #[error("the repair request cannot be removed")]
     Request(#[from] StateError),
 }
@@ -154,6 +160,8 @@ enum Progress {
     WaitsUntil(Timestamp),
     /// No route or no slot takes the work now.
     Blocked,
+    /// The mailbox has no files and no work.
+    Emptied,
 }
 
 /// Whether a pass gave any work a new state.
@@ -179,11 +187,22 @@ pub(super) struct Pass<'a> {
 }
 
 impl Pass<'_> {
-    /// Does the due work for a recipient that had the facts `recipient` at the start. After an
-    /// error the other work continues, and the first error is the result.
+    /// Does the due work for a recipient that had the facts `recipient` at the start. A mailbox
+    /// that another pass emptied during this one has no work, so the errors from that are no
+    /// failure.
     pub(super) fn run(&self, recipient: &RecipientFacts) -> Result<(), PassError> {
+        self.do_due_work(recipient).or_else(|error| {
+            match StoredSchedule::read(self.mailbox, &mut attempt_budget(self.settings)) {
+                Ok(StoredSchedule::Absent) => Ok(()),
+                _ => Err(error),
+            }
+        })
+    }
+
+    /// After an error the other work continues, and the first error is the result.
+    fn do_due_work(&self, recipient: &RecipientFacts) -> Result<(), PassError> {
         let budget = &mut attempt_budget(self.settings);
-        let limit = usize::try_from(self.settings.wake.cleanup_entries).unwrap_or(usize::MAX);
+        let limit = self.entry_limit();
         let step = recovery::recover(self.mailbox, self.terms(recipient), limit, budget)?;
         if step == RecoveryStep::More {
             arming::wake_again(self.mailbox, self.now, self.timers, self.settings, budget)?;
@@ -210,6 +229,7 @@ impl Pass<'_> {
                     work,
                     wait: Wait::RepairInterval,
                 }),
+                Ok(Progress::Emptied) => return Ok(()),
                 Err(error) => {
                     undone.push(Undone {
                         work,
@@ -233,6 +253,11 @@ impl Pass<'_> {
         // The wake is necessary also after an error.
         let wake_left = self.leave_wake(recipient, &undone);
         result.and(wake_left)
+    }
+
+    /// The entries that one repair or one cleanup can inspect.
+    fn entry_limit(&self) -> usize {
+        usize::try_from(self.settings.wake.cleanup_entries).unwrap_or(usize::MAX)
     }
 
     fn terms(&self, recipient: &RecipientFacts) -> Terms<'_> {
@@ -262,7 +287,10 @@ impl Pass<'_> {
     /// Does one part of the work with its own budget.
     fn perform(&self, work: Work, recipient: &RecipientFacts) -> Result<Progress, PassError> {
         let PassRoute::On(transport) = self.route else {
-            return Ok(Progress::Blocked);
+            return match work {
+                Work::Clean => self.clean(recipient),
+                Work::Deliver(_) | Work::Check(_) | Work::Retry { .. } => Ok(Progress::Blocked),
+            };
         };
         let slot_use = Cell::default();
         let context = DeliveryContext {
@@ -277,6 +305,7 @@ impl Pass<'_> {
         let budget = &mut attempt_budget(self.settings);
         let (delivered, priority) = match work {
             Work::Check(delivery) => return progress(delivery::check(&context, delivery)),
+            Work::Clean => return self.clean(recipient),
             Work::Retry { delivery, priority } => {
                 (delivery::retry(&context, delivery, budget), priority)
             },
@@ -303,6 +332,21 @@ impl Pass<'_> {
             );
         }
         progress(delivered)
+    }
+
+    /// Removes what expired. A mailbox that is empty after this has no use for its wake.
+    fn clean(&self, recipient: &RecipientFacts) -> Result<Progress, PassError> {
+        let budget = &mut attempt_budget(self.settings);
+        let limit = self.entry_limit();
+        let wake = arming::stored_wake(self.mailbox, budget)?;
+        match cleanup::clean(self.mailbox, self.terms(recipient), limit, budget)? {
+            CleanupStep::Done | CleanupStep::More => Ok(Progress::Moved),
+            CleanupStep::Emptied => {
+                let unused = wake.filter(|wake| self.used_unit != Some(wake.unit.as_str()));
+                arming::retire(unused, self.timers, &attempt_budget(self.settings));
+                Ok(Progress::Emptied)
+            },
+        }
     }
 
     fn select(
@@ -421,7 +465,7 @@ fn wake(
 ) -> Result<(), PassError> {
     let budget = &mut attempt_budget(settings);
     let root = mailbox::root()?;
-    let Some(mailbox) = Mailbox::existing(&root, id, settings, budget)? else {
+    let Some(mailbox) = Mailbox::existing(&root, id, budget)? else {
         return Ok(());
     };
     let timers = Timers::from_path(settings.machines.timer_place())?;
@@ -466,7 +510,7 @@ pub(crate) fn wake_waiting(
     let Ok(Some(id)) = slots.oldest_waiting(priority, budget) else {
         return;
     };
-    if let Ok(Some(mailbox)) = Mailbox::existing(root, &id, settings, budget) {
+    if let Ok(Some(mailbox)) = Mailbox::existing(root, &id, budget) {
         let _ = arming::wake_again(&mailbox, now, timers, settings, budget);
     }
 }

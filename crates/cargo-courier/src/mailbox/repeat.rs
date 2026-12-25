@@ -169,6 +169,24 @@ pub(super) fn take_back(lock: &MailboxLock, id: MessageId, settings: &Settings) 
     record.save(lock);
 }
 
+/// The time when the last text leaves its window. It is absent when each text is outside its window
+/// at `now`.
+pub(super) fn window_end(
+    lock: &MailboxLock,
+    now: Timestamp,
+    settings: &Settings,
+    budget: &mut Budget,
+) -> Result<Option<Timestamp>, RecordError> {
+    let record = RepeatRecord::read(lock, budget)?;
+    Ok(record
+        .entries
+        .iter()
+        .filter(|entry| entry.is_recent(now, settings))
+        .filter_map(|entry| entry.copies.last())
+        .map(|last| last.at.plus(settings.repeats.window))
+        .max())
+}
+
 fn fingerprint(message: &StoredMessage) -> Checksum {
     Checksum::of(format!("{}\n{}", SenderKey::from(message), message.body))
 }

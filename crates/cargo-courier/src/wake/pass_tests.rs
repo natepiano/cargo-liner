@@ -86,7 +86,7 @@ impl Machine {
         self.pass_on(scene, PassRoute::On(transport), now).unwrap();
     }
 
-    fn pass_on(
+    pub(super) fn pass_on(
         &self,
         scene: &Scene,
         route: PassRoute<'_>,
@@ -129,6 +129,11 @@ pub(super) fn stored_wake(scene: &Scene) -> Option<ArmedWake> {
 
 /// The time of the stored wake.
 fn wake(scene: &Scene) -> Option<Timestamp> { stored_wake(scene).map(|wake| wake.armed_for) }
+
+/// The time of the cleanup when the first receipt of `scene` is from `at`.
+fn cleanup_after(scene: &Scene, at: Timestamp) -> Timestamp {
+    at.plus(scene.settings.receipts.keep)
+}
 
 /// The call that stops the timer of `wake`.
 pub(super) fn stop_of(wake: &ArmedWake) -> String {
@@ -210,9 +215,10 @@ fn a_batch_has_a_limit_and_the_rest_waits_one_more_quiet_period() {
 
     machine.pass(&scene, &transport, delivery_tests::due().plus(QUIET));
     assert_eq!((transport.count(), scene.unclaimed()), (2, 0));
-    // The receipts have an end, but a pass does no cleanup.
+    // The next work is the cleanup of the first receipts.
     assert!(!scene.schedule()["deadlines"]["cleanup"].is_null());
-    assert_eq!(wake(&scene), None);
+    let cleanup = cleanup_after(&scene, delivery_tests::due());
+    assert_eq!(wake(&scene), Some(cleanup));
 }
 
 #[test]
@@ -256,9 +262,11 @@ fn a_prompt_moves_only_the_batch_of_its_mailbox() {
     assert_eq!(transport.count(), 0);
     assert_eq!(wake(&scene), Some(prompt.plus(QUIET)));
     machine.pass(&second, &transport, delivery_tests::due());
-    assert_eq!((transport.count(), wake(&second)), (1, None));
+    let cleanup = cleanup_after(&second, delivery_tests::due());
+    assert_eq!((transport.count(), wake(&second)), (1, Some(cleanup)));
     machine.pass(&scene, &transport, prompt.plus(QUIET));
-    assert_eq!((transport.count(), wake(&scene)), (2, None));
+    let cleanup = cleanup_after(&scene, prompt.plus(QUIET));
+    assert_eq!((transport.count(), wake(&scene)), (2, Some(cleanup)));
 }
 
 #[test]
@@ -294,12 +302,13 @@ fn a_pause_keeps_routine_mail_and_starts_no_pass_for_it() {
     assert_eq!((transport.count(), scene.unclaimed()), (1, 1));
     assert_eq!(wake(&scene), Some(delivery_tests::after(30)));
     machine.pass(&scene, &transport, delivery_tests::after(30));
-    assert_eq!((transport.count(), wake(&scene)), (1, None));
+    let cleanup = Some(cleanup_after(&scene, delivery_tests::after(30)));
+    assert_eq!((transport.count(), wake(&scene)), (1, cleanup));
 
     scene.recipient.hold = Hold::Active;
     machine.pass(&scene, &transport, delivery_tests::after(60));
     assert_eq!((transport.count(), scene.unclaimed()), (2, 0));
-    assert_eq!(wake(&scene), None);
+    assert_eq!(wake(&scene), cleanup);
 }
 
 #[test]
@@ -324,11 +333,12 @@ fn a_paused_retry_hides_no_urgent_one_and_needs_no_wake() {
     let urgent = Some(delivery_tests::after(31));
     assert_eq!((transport.count(), wake(&scene)), (2, urgent));
     machine.pass(&scene, &transport, delivery_tests::after(31));
-    assert_eq!((transport.count(), wake(&scene)), (3, None));
+    let cleanup = Some(cleanup_after(&scene, delivery_tests::after(31)));
+    assert_eq!((transport.count(), wake(&scene)), (3, cleanup));
 
     scene.recipient.hold = Hold::Active;
     machine.pass(&scene, &transport, delivery_tests::after(40));
-    assert_eq!((transport.count(), wake(&scene)), (4, None));
+    assert_eq!((transport.count(), wake(&scene)), (4, cleanup));
 }
 
 #[test]
@@ -368,7 +378,7 @@ fn one_refusal_at_the_limit_starts_one_timer_for_the_next_free_place() {
 
         machine.pass(&scene, &transport, free);
         assert_eq!((transport.count(), scene.unclaimed()), (1, 0));
-        assert_eq!(wake(&scene), None);
+        assert_eq!(wake(&scene), Some(cleanup_after(&scene, free)));
     }
 }
 
@@ -386,7 +396,8 @@ fn a_retry_at_the_limit_wakes_at_the_next_free_place() {
     machine.pass(&scene, &transport, delivery_tests::after(30));
     assert_eq!((transport.count(), wake(&scene)), (1, Some(free)));
     machine.pass(&scene, &transport, free);
-    assert_eq!((transport.count(), wake(&scene)), (2, None));
+    let cleanup = cleanup_after(&scene, free);
+    assert_eq!((transport.count(), wake(&scene)), (2, Some(cleanup)));
 }
 
 #[test]
@@ -478,7 +489,7 @@ fn mail_that_comes_during_the_pass_of_its_wake_has_a_new_wake() {
     let transport = confirms(1);
     machine.pass(&scene, &transport, due);
     assert_eq!((transport.count(), scene.unclaimed()), (1, 0));
-    assert_eq!(wake(&scene), None);
+    assert_eq!(wake(&scene), Some(cleanup_after(&scene, due)));
 }
 
 #[test]
@@ -496,10 +507,11 @@ fn a_free_slot_wakes_the_mailbox_that_waits() {
 
     drop(slots);
     machine.pass(&second, &transport, delivery_tests::after(10));
-    assert_eq!((transport.count(), wake(&second)), (1, None));
+    let cleanup = Some(cleanup_after(&second, delivery_tests::after(10)));
+    assert_eq!((transport.count(), wake(&second)), (1, cleanup));
     assert_eq!(wake(&scene), Some(delivery_tests::after(10)));
     machine.pass(&scene, &transport, delivery_tests::after(10));
-    assert_eq!((transport.count(), wake(&scene)), (2, None));
+    assert_eq!((transport.count(), wake(&scene)), (2, cleanup));
 }
 
 #[test]
@@ -516,7 +528,9 @@ fn a_mailbox_that_gets_a_slot_later_wakes_the_next_one() {
 
     drop(slots);
     machine.pass(&scene, &transport, delivery_tests::after(10));
-    assert_eq!((transport.count(), wake(&scene)), (1, None));
+    // The wake of the first pass covers the cleanup, so it stays.
+    let kept = delivery_tests::due().plus(scene.settings.repair_interval);
+    assert_eq!((transport.count(), wake(&scene)), (1, Some(kept)));
     assert_eq!(wake(&second), Some(delivery_tests::after(10)));
 }
 
@@ -921,6 +935,80 @@ fn a_route_that_is_off_keeps_the_mail() {
 }
 
 #[test]
+fn a_mailbox_that_another_pass_emptied_is_no_failure() {
+    let machine = Machine::new();
+    let scene = machine.mailbox();
+    scene.add_new("body", delivery_tests::arrival());
+    machine.pass(&scene, &confirms(1), delivery_tests::due());
+    let end = wake(&scene).unwrap();
+    machine.pass_on(&scene, PassRoute::Off, end).unwrap();
+    let schedule = fixture::schedule_file(&machine.fixture.root().join(MAILBOX));
+    assert!(!schedule.exists());
+
+    // This pass opened the mailbox before the cleanup emptied it.
+    let calls = machine.calls();
+    machine.pass_on(&scene, PassRoute::Off, end).unwrap();
+    assert!(!schedule.exists());
+    assert_eq!(machine.calls(), calls);
+}
+
+#[test]
+fn a_file_that_an_empty_mailbox_cannot_remove_stops_no_pass() {
+    let machine = Machine::new();
+    let scene = machine.mailbox();
+    scene.add_new("body", delivery_tests::arrival());
+    machine.pass(&scene, &confirms(1), delivery_tests::due());
+    let end = wake(&scene).unwrap();
+    let stop = stop_call(&scene);
+    let mailbox = machine.fixture.root().join(MAILBOX);
+    let folder = mailbox.join("folder");
+    let file = folder.join("file");
+    fs::create_dir(&folder).unwrap();
+    fs::write(&file, "").unwrap();
+    let result =
+        fixture::with_fixed_names(&folder, || machine.pass_on(&scene, PassRoute::Off, end));
+    result.unwrap();
+    assert!(file.exists());
+    assert!(!fixture::schedule_file(&mailbox).exists());
+    assert_eq!(machine.calls().last(), Some(&stop));
+}
+
+#[test]
+fn a_cleanup_follows_the_delivery_and_continues_in_a_pass_at_once() {
+    let machine = Machine::new();
+    let mut scene = machine.mailbox();
+    scene.settings.wake.cleanup_entries = 1;
+    scene.add_new("first", delivery_tests::arrival());
+    machine.pass(&scene, &confirms(1), delivery_tests::due());
+    let end = cleanup_after(&scene, delivery_tests::due());
+    let quiet_start =
+        delivery_tests::due().plus(scene.settings.receipts.keep.saturating_sub(QUIET));
+    scene.add_new("second", quiet_start);
+    // The cleanup inspects the reservations before the receipts, one in each call.
+    for _ in 0..2 {
+        scene.reserve_urgent(WriterState::Running, quiet_start);
+    }
+
+    let assert_no_cleanup = || assert!(scene.schedule()["cleanup_position"].is_null());
+    let transport = ScriptedTransport {
+        on_write: &assert_no_cleanup,
+        ..confirms(1)
+    };
+    machine.pass(&scene, &transport, end);
+    assert_eq!((transport.count(), scene.unclaimed()), (1, 0));
+    assert!(!scene.schedule()["cleanup_position"].is_null());
+    assert_eq!(wake(&scene), Some(end));
+
+    // The last calls inspect the second reservation and the page of each receipt.
+    for _ in 0..4 {
+        machine.pass(&scene, &transport, end);
+    }
+    assert_eq!(scene.schedule()["counts"]["receipts"]["entries"], 1);
+    assert!(scene.schedule()["cleanup_position"].is_null());
+    assert_eq!(wake(&scene), Some(end.plus(RESERVATION_WAIT)));
+}
+
+#[test]
 fn a_notice_alone_starts_no_pass() {
     let machine = Machine::new();
     let scene = machine.mailbox();
@@ -1003,7 +1091,8 @@ fn a_message_that_is_lost_does_not_stop_later_mail() {
             assert!(!submitted[0].text.contains("lost"));
             scene.assert_failed_alone(lost.id);
             assert_eq!(file.exists(), content.is_some());
-            assert_eq!(wake(&scene), None);
+            let cleanup = cleanup_after(&scene, delivery_tests::due());
+            assert_eq!(wake(&scene), Some(cleanup));
         }
     }
 }
@@ -1032,7 +1121,8 @@ fn a_lost_message_leaves_its_batch() {
         let texts = submitted.iter().filter(|one| one.text.contains(body));
         assert_eq!(texts.count(), count, "{body}");
     }
-    assert_eq!((scene.unclaimed(), wake(&scene)), (0, None));
+    let cleanup = cleanup_after(&scene, delivery_tests::due());
+    assert_eq!((scene.unclaimed(), wake(&scene)), (0, Some(cleanup)));
 }
 
 #[test]
@@ -1048,7 +1138,8 @@ fn a_lost_message_uses_no_attempt_of_its_batch() {
         machine.pass(&scene, &transport, now);
     }
     assert_eq!(transport.count(), attempts);
-    assert_eq!(wake(&scene), None);
+    let cleanup = cleanup_after(&scene, delivery_tests::due());
+    assert_eq!(wake(&scene), Some(cleanup));
 }
 
 #[test]
@@ -1069,7 +1160,8 @@ fn a_message_that_is_lost_before_a_retry_leaves_its_claim() {
     assert!(submitted[1].text.contains("early"));
     assert!(!submitted[1].text.contains("lost"));
     assert_eq!(scene.schedule()["counts"]["receipts"]["entries"], 2);
-    assert_eq!((scene.unclaimed(), wake(&scene)), (0, None));
+    let cleanup = cleanup_after(&scene, delivery_tests::after(30));
+    assert_eq!((scene.unclaimed(), wake(&scene)), (0, Some(cleanup)));
 }
 
 #[test]
@@ -1093,7 +1185,7 @@ fn a_claim_that_another_process_completes_during_the_pass_is_no_failure() {
     };
     machine.pass(&scene, &transport, now);
     assert_eq!((transport.count(), scene.unclaimed()), (1, 0));
-    assert_eq!(wake(&scene), None);
+    assert_eq!(wake(&scene), Some(cleanup_after(&scene, now)));
 }
 
 #[test]
@@ -1143,5 +1235,6 @@ fn a_repair_above_the_limit_continues_in_a_pass_at_once() {
 
     scene.settings.wake.cleanup_entries = limit;
     machine.pass(&scene, &transport, delivery_tests::arrival());
-    assert_eq!(wake(&scene), None);
+    // The next work is the cleanup at the end of the reservation.
+    assert_eq!(wake(&scene), Some(delivery_tests::due()));
 }
