@@ -542,8 +542,8 @@ impl From<bool> for DriverSelection {
 /// Require Git if the status of one file can start a filter driver.
 ///
 /// A file with unreadable attributes can select a driver, so an error counts as
-/// `DriverSelection::Selected`. An error of the status is not safe here: an edit check that gets
-/// no status can let the edit pass.
+/// `DriverSelection::Selected`. An error of the status is not safe here: the holder then counts
+/// as not read, and an edit of a file that it did not reserve can pass.
 fn filter_driver_read<E>(
     driver_selection: Result<DriverSelection, E>,
     content_read_is_possible: impl FnOnce() -> bool,

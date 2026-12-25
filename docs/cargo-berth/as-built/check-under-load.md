@@ -77,7 +77,7 @@ pub(crate) fn execute(
 1. Runs `reconcile::reconcile_for_check(repository)`.
 2. If reconciliation fails, return `error.into_output(CommandVerb::Check)`.
 3. Otherwise calls `decide` again.
-4. With no conflicts, or a configured `default_answer`, runs the locked `acquire_first_touch`; otherwise records the refusal through `refusal::record` and answers `blocked_check`. Reconcile alerts, retention maintenance and automatic releases are attached to either answer.
+4. With no conflicts, or a configured `default_answer`, `unread_holder::judge` reads the requested files of each holder that the pass could not read. A refusal answers `holder_unread`, exit 6 ([hook-cost.md](hook-cost.md#the-second-read-of-a-holder)). Without a refusal, the locked `acquire_first_touch` runs. With conflicts and no `default_answer`, it records the refusal through `refusal::record` and answers `blocked_check`. Reconcile alerts, retention maintenance and automatic releases are attached to either answer.
 
 ### Fast-path selection (`verb/claim/acquisition.rs`)
 

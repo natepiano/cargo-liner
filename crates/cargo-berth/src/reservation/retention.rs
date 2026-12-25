@@ -2821,6 +2821,22 @@ impl ReservationFacts {
         }
     }
 
+    /// The scopes that the overlap rule protects from `acting_worktree` for the checkout of
+    /// `holder`.
+    ///
+    /// With a containment, the earlier work that the acting HEAD contains is not in the result.
+    pub(crate) fn scopes_protected_from(
+        &self,
+        holder: &Reservation,
+        acting_worktree: WorktreeId,
+        path_case: PathCase,
+    ) -> Vec<ReservationScope> {
+        match self.protection_for_conflict(holder, acting_worktree, path_case) {
+            ConflictProtection::Clear => Vec::new(),
+            ConflictProtection::Protected { scopes, .. } => scopes.as_slice().to_vec(),
+        }
+    }
+
     fn conflicts_with_holders(
         &self,
         candidate: &ReservationScopeSet,

@@ -60,6 +60,8 @@ struct CheckDecision {
     requester:         ResolvedJournalMutationActor,
     acquisition:       CheckAcquisitionDecision,
     scopes:            ReservationScopeSet,
+    /// The reservations with the `ActingHeadContainment` of this edit.
+    reservations:      ReservationFacts,
     conflicts:         Vec<ReservationConflict>,
     merge_observation: MergeObservationRequirement,
     approver:          Option<OverlapApprover>,
@@ -314,41 +316,44 @@ fn reconcile_and_retry(
         },
     };
     // A configured default answer records itself under the lock before the edit is protected.
-    let output = if retried_decision.conflicts.is_empty()
-        || retried_decision.default_answer.is_some()
-    {
-        match unread_holder::judge(&reconciliation_report, repository, declared_scopes.clone()) {
-            Ok(alerts) => render_acquisition(
-                acquire_first_touch(
+    let output =
+        if retried_decision.conflicts.is_empty() || retried_decision.default_answer.is_some() {
+            match unread_holder::judge(
+                &reconciliation_report,
+                repository,
+                &retried_decision.reservations,
+                &retried_decision.scopes,
+            ) {
+                Ok(alerts) => alerts.show_on(render_acquisition(
+                    acquire_first_touch(
+                        ledger,
+                        repository,
+                        declared_scopes,
+                        reservation_selection,
+                        FirstTouchObservation::Retained,
+                        recovery_command_line,
+                        capacity_recovery,
+                    ),
+                    retried_decision.approver,
+                    retried_decision.requester,
                     ledger,
-                    repository,
-                    declared_scopes,
-                    reservation_selection,
-                    FirstTouchObservation::Retained,
-                    recovery_command_line,
-                    capacity_recovery,
-                ),
-                retried_decision.approver,
-                retried_decision.requester,
+                )),
+                Err(refusal) => OutputEnvelope::holder_unread(CommandVerb::Check, refusal),
+            }
+        } else {
+            refusal::record(
                 ledger,
+                retried_decision.requester,
+                RefusedVerb::Check,
+                &retried_decision.scopes,
+                &retried_decision.conflicts,
+            );
+            OutputEnvelope::blocked_check(
+                retried_decision.scopes,
+                retried_decision.conflicts,
+                retried_decision.approver,
             )
-            .with_unread_holders(alerts),
-            Err(refusal) => OutputEnvelope::holder_unread(CommandVerb::Check, refusal),
-        }
-    } else {
-        refusal::record(
-            ledger,
-            retried_decision.requester,
-            RefusedVerb::Check,
-            &retried_decision.scopes,
-            &retried_decision.conflicts,
-        );
-        OutputEnvelope::blocked_check(
-            retried_decision.scopes,
-            retried_decision.conflicts,
-            retried_decision.approver,
-        )
-    };
+        };
     output
         .with_unconfirmed_merges(&reconciliation_report)
         .with_alerts(reconciliation_report.alerts)
@@ -498,14 +503,14 @@ fn decide(
     } else {
         CheckAcquisitionDecision::NeedsLockedDecision
     };
+    let merge_observation =
+        merge_observation_requirement(&reservations, resolved_edit_authorization.worktree_id);
     Ok(Enrollment::Enrolled(CheckDecision {
         acquisition,
         scopes,
+        reservations,
         conflicts,
-        merge_observation: merge_observation_requirement(
-            &reservations,
-            resolved_edit_authorization.worktree_id,
-        ),
+        merge_observation,
         approver: configuration.overlap_approver(worktree_context.repository_root()),
         default_answer: configuration.default_answer,
         requester: resolved_edit_authorization
@@ -1145,6 +1150,31 @@ mod cost_tests {
         )
     }
 
+    /// An edit that is not permitted must not use the one alert of the day.
+    #[test]
+    fn edit_hook_states_an_unread_holder_after_a_failed_acquisition() -> Result<(), Box<dyn Error>>
+    {
+        run_edit_observation_test(
+            "verb::check::cost_tests::edit_hook_states_an_unread_holder_after_a_failed_acquisition",
+            || {
+                let fixture = EditCheckFixture::new()?;
+                fixture.record_a_clean_holder()?;
+                fixture.damage_holder_index()?;
+                fixture.set_reservation_limit_to_one()?;
+                let failed = edit_check(fixture.root(), UNRESERVED_PATH)?;
+                assert_ne!(failed.exit_code(), BerthExit::Clear, "{failed:?}");
+
+                fs::write(
+                    fixture
+                        .root()
+                        .join(crate::config::BerthConfig::relative_path()),
+                    "trunk = \"main\"\n",
+                )?;
+                fixture.assert_unread_holder_alert(UNRESERVED_PATH)
+            },
+        )
+    }
+
     /// The last extent still protects its files, but it says nothing about the other files.
     #[test]
     fn edit_hook_keeps_the_last_protection_of_a_holder_that_it_cannot_read()
@@ -1211,14 +1241,18 @@ mod cost_tests {
                 report
                     .unread_holders
                     .insert((worktree, target), "the HEAD changed".to_owned());
+                let reservations = report.journal_snapshot.reservations().checkpoint();
                 let refusal = |file: &str| -> Result<Option<String>, Box<dyn Error>> {
-                    let declared = DeclaredReservationScopeSet::parse(
+                    let requested = DeclaredReservationScopeSet::parse(
                         vec![PathBuf::from(file)],
                         ScopeKind::File,
-                    )?;
-                    Ok(match unread_holder::judge(&report, &repository, declared) {
-                        Ok(alerts) => {
-                            assert!(alerts.is_empty(), "the second read must succeed");
+                    )?
+                    .into_minimal_antichain(PathCase::Sensitive);
+                    let judged =
+                        unread_holder::judge(&report, &repository, reservations, &requested);
+                    Ok(match judged {
+                        Ok(judged) => {
+                            assert!(judged.alerts.is_empty(), "the second read must succeed");
                             None
                         },
                         Err(refusal) => Some(refusal.message),

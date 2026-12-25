@@ -1,8 +1,12 @@
 //! The answer to an edit or a claim when the reconciliation could not read a holder worktree.
 
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+
 use crate::alert::Alert;
 use crate::constants::NAMED_UNREAD_HOLDER_FILES;
 use crate::edge::JudgedTargetTip;
+use crate::exit::BerthExit;
 use crate::git::HolderFilesRead;
 use crate::git::HolderFilesRequest;
 use crate::git::RepositorySnapshot;
@@ -13,24 +17,53 @@ use crate::ids::WorktreeId;
 use crate::ledger::ClaimHeadSnapshot;
 use crate::ledger::IntegrationTarget;
 use crate::ledger::ReservationScope;
+use crate::ledger::ReservationScopeSet;
+use crate::output::OutputEnvelope;
 use crate::reconcile::ReconciliationReport;
 use crate::reservation::Reservation;
+use crate::reservation::ReservationFacts;
 use crate::reservation::ReservationLifecycle;
-use crate::scope::DeclaredReservationScopeSet;
 use crate::scope::PathCase;
 use crate::scope::ScopeContainmentIndex;
 
 /// A change that stops because of a holder worktree.
+#[derive(Debug)]
 pub(crate) struct UnreadHolderRefusal {
     /// The open reservations of that worktree.
     pub(crate) reservations: Vec<ReservationId>,
     pub(crate) message:      String,
 }
 
+/// The alerts of one request, until the answer to that request is known.
+#[derive(Debug)]
+pub(crate) struct UnreadHolderAlerts {
+    pub(crate) alerts: Vec<Alert>,
+    ledger_directory:  PathBuf,
+}
+
+impl UnreadHolderAlerts {
+    /// Show the alerts on an answer that permits the change.
+    ///
+    /// The repository gets each alert one time in 24 hours. A change that fails after the judgment
+    /// records nothing, so the next try shows the alert.
+    pub(crate) fn show_on(mut self, answer: OutputEnvelope) -> OutputEnvelope {
+        if answer.exit_code() != BerthExit::Clear {
+            return answer;
+        }
+        self.alerts.retain(|alert| {
+            matches!(
+                hook::tell_repository_once(&self.ledger_directory, &alert.to_string()),
+                UntoldDetail::Untold(_)
+            )
+        });
+        answer.with_unread_holders(self.alerts)
+    }
+}
+
 /// The files of one request that an unread holder can have changed.
-struct UnjudgedFiles<'report> {
+struct UnjudgedFiles<'facts> {
     /// The open reservations of the holder.
-    reservations: Vec<&'report Reservation>,
+    reservations: Vec<&'facts Reservation>,
     scopes:       Vec<ReservationScope>,
     path_case:    PathCase,
 }
@@ -72,6 +105,8 @@ impl UnjudgedFiles<'_> {
                 };
                 Some(full_ref.to_string())
             })
+            .collect::<BTreeSet<_>>()
+            .into_iter()
             .collect()
     }
 
@@ -96,46 +131,52 @@ impl UnjudgedFiles<'_> {
 /// holder has no protection. This read is after the pass and holds no lock. It starts no Git
 /// process, because the edit hook waits for it.
 ///
-/// The result has only the alerts that this repository did not get in the last 24 hours.
+/// `reservations` must have the `ActingHeadContainment` that the overlap check of the caller uses.
+/// This function skips a file only when `ReservationFacts::scopes_protected_from` names it.
 pub(crate) fn judge(
     report: &ReconciliationReport,
     repository: &RepositorySnapshot,
-    declared: DeclaredReservationScopeSet,
-) -> Result<Vec<Alert>, UnreadHolderRefusal> {
+    reservations: &ReservationFacts,
+    requested: &ReservationScopeSet,
+) -> Result<UnreadHolderAlerts, UnreadHolderRefusal> {
+    let mut judged = UnreadHolderAlerts {
+        alerts:           Vec::new(),
+        ledger_directory: repository.context().ledger_directory(),
+    };
     if report.unread_holders.is_empty() {
-        return Ok(Vec::new());
+        return Ok(judged);
     }
     // After a failed read of the `PathCase`, `Insensitive` is safe, because it finds more overlaps.
     let path_case = PathCase::read(repository.common_directory()).unwrap_or(PathCase::Insensitive);
-    let requested = declared.into_minimal_antichain(path_case);
-    let mut alerts = Vec::new();
     for (holder, failure) in &report.unread_holders {
-        let files = unjudged_files(report, holder, requested.as_slice(), path_case);
-        alerts.extend(judge_holder(report, repository, &files, failure)?);
+        let files = unjudged_files(
+            report,
+            reservations,
+            holder,
+            requested.as_slice(),
+            path_case,
+        );
+        judged
+            .alerts
+            .extend(judge_holder(report, repository, &files, failure)?);
     }
-    let ledger_directory = repository.context().ledger_directory();
-    alerts.retain(|alert| {
-        matches!(
-            hook::tell_repository_once(&ledger_directory, &alert.to_string()),
-            UntoldDetail::Untold(_)
-        )
-    });
-    Ok(alerts)
+    Ok(judged)
 }
 
 /// Select the files that no other rule judges.
 ///
-/// The caller already holds some files. The last extent of the holder protects some others, and
-/// the normal overlap answer applies to them.
-fn unjudged_files<'report>(
-    report: &'report ReconciliationReport,
+/// The caller already holds some files. `ReservationFacts::scopes_protected_from` names others, and
+/// the overlap answer applies to them. It does not name earlier work of the holder that the acting
+/// HEAD contains, so this function keeps those files.
+fn unjudged_files<'facts>(
+    report: &ReconciliationReport,
+    facts: &'facts ReservationFacts,
     (worktree, target): &(WorktreeId, IntegrationTarget),
     requested: &[ReservationScope],
     path_case: PathCase,
-) -> UnjudgedFiles<'report> {
+) -> UnjudgedFiles<'facts> {
     let acting_worktree = report.invoking_worktree();
-    let all = report.journal_snapshot.reservations();
-    let reservations = all
+    let reservations = facts
         .iter()
         .filter(|reservation| {
             reservation.actor().worktree == *worktree
@@ -148,21 +189,20 @@ fn unjudged_files<'report>(
         })
         .collect::<Vec<_>>();
     let held = ScopeContainmentIndex::new(
-        all.iter()
+        facts
+            .iter()
             .filter(|reservation| {
                 reservation.actor().worktree == acting_worktree
                     && matches!(reservation.lifecycle(), ReservationLifecycle::Active)
             })
             .flat_map(|reservation| reservation.scopes().as_slice()),
     );
-    let is_protected = |scope: &ReservationScope| {
-        reservations
-            .iter()
-            .any(|reservation| reservation.merge_extent().protects_all(scope, path_case))
-    };
+    let protected = reservations.first().map_or_else(Vec::new, |holder| {
+        facts.scopes_protected_from(holder, acting_worktree, path_case)
+    });
     let scopes = requested
         .iter()
-        .filter(|scope| !held.contains(scope) && !is_protected(scope))
+        .filter(|scope| !held.contains(scope) && !protects_all(&protected, scope, path_case))
         .cloned()
         .collect();
     UnjudgedFiles {
@@ -170,6 +210,17 @@ fn unjudged_files<'report>(
         scopes,
         path_case,
     }
+}
+
+/// Whether these scopes protect each path of `requested`.
+fn protects_all(
+    protected: &[ReservationScope],
+    requested: &ReservationScope,
+    path_case: PathCase,
+) -> bool {
+    protected
+        .iter()
+        .any(|scope| scope.contains(requested, path_case))
 }
 
 /// Judge one holder. An alert is the answer when the edit passes and the holder stays unreadable.
@@ -242,3 +293,32 @@ fn named_files(scopes: &[ReservationScope]) -> String {
 
 /// The told record compares complete lines, so an error must be one line.
 fn one_line(error: &str) -> String { error.split_whitespace().collect::<Vec<_>>().join(" ") }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::Error;
+    use serde_json::json;
+
+    use super::protects_all;
+    use crate::ledger::ReservationScope;
+    use crate::scope::PathCase;
+
+    #[test]
+    fn a_protected_file_does_not_protect_its_complete_folder() -> Result<(), Error> {
+        let scope = |kind: &str, path: &str| {
+            serde_json::from_value::<ReservationScope>(json!({"kind": kind, "path": path}))
+        };
+        let protected = [scope("file", "src/lib.rs")?];
+        assert!(protects_all(
+            &protected,
+            &scope("file", "src/lib.rs")?,
+            PathCase::Sensitive
+        ));
+        assert!(!protects_all(
+            &protected,
+            &scope("tree", "src")?,
+            PathCase::Sensitive
+        ));
+        Ok(())
+    }
+}

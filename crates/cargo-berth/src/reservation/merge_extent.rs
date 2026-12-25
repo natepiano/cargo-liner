@@ -10,7 +10,6 @@ use crate::ids::ReservationId;
 use crate::ledger::CanonicalWorktreeRoot;
 use crate::ledger::ReservationScope;
 use crate::ledger::ReservationScopeSet;
-use crate::scope::PathCase;
 use crate::scope::ScopeContainmentIndex;
 
 /// Every repository fact whose movement can change the branch's merge surface.
@@ -294,17 +293,6 @@ impl MergeExtent {
         }
     }
 
-    /// Whether this ground protects each path of the given scope.
-    pub(crate) fn protects_all(&self, scope: &ReservationScope, path_case: PathCase) -> bool {
-        let ReservationProtection::Protected(protected) = self.protection() else {
-            return false;
-        };
-        protected
-            .as_slice()
-            .iter()
-            .any(|path| path.contains(scope, path_case))
-    }
-
     /// Whether this ground protects a path of the given scopes.
     pub(crate) fn protects_any(&self, scopes: &ReservationScopeSet) -> bool {
         let ReservationProtection::Protected(protected) = self.protection() else {
@@ -350,28 +338,12 @@ mod tests {
 
     use super::EffectiveMergeExtent;
     use super::MergeExtent;
-    use crate::ledger::ReservationScope;
-    use crate::scope::PathCase;
 
     fn not_derived_merge_extent() -> Result<MergeExtent, Box<dyn std::error::Error>> {
         Ok(serde_json::from_value(json!({
             "status": "not_derived",
             "protection": [{"kind": "file", "path": "src/lib.rs"}],
         }))?)
-    }
-
-    #[test]
-    fn a_protected_file_does_not_protect_its_complete_folder()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let extent = not_derived_merge_extent()?;
-        let protects_all = |kind: &str, path: &str| {
-            serde_json::from_value::<ReservationScope>(json!({"kind": kind, "path": path}))
-                .map(|scope| extent.protects_all(&scope, PathCase::Sensitive))
-        };
-
-        assert!(protects_all("file", "src/lib.rs")?);
-        assert!(!protects_all("tree", "src")?);
-        Ok(())
     }
 
     #[test]

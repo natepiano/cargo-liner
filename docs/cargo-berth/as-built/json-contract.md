@@ -810,7 +810,8 @@ for each folder and error in one repository:
 ```
 
 The board does not show this alert. It shows `merge_extent_unavailable` for each
-reservation that a failed read left with its last extent.
+reservation that a failed read left with a last extent that protects files. If the
+last extent is empty, the board shows nothing.
 
 The rejection object is one of these tagged alternatives:
 

@@ -4863,6 +4863,18 @@ impl OutputEnvelope {
         self
     }
 
+    /// Give the text of the unread holder alerts, which the edit hook must show to the agent.
+    pub(crate) fn unread_holder_text(&self) -> Option<String> {
+        let texts = self
+            .payload
+            .alerts
+            .iter()
+            .filter(|alert| matches!(alert, Alert::HolderUnread { .. }))
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        (!texts.is_empty()).then(|| texts.join("\n"))
+    }
+
     /// Attach alerts derived by the reconciliation that preceded this command.
     ///
     /// An `Alert::HolderUnread` of this command stays, because cargo-berth shows it one time.

@@ -143,7 +143,7 @@ A comparison also needs the complete status in these cases:
 - the observation asks for released history. Drift then observes its files a second time, and that observation can find more files.
 
 `status_for_files` in `git/read.rs` proves an unchanged file from its metadata, as Git does, and compares only the other files with their content and the ignore rules. If the read can need the content of a file that selects a filter driver, Git reads the status (`filter_drivers`, List 6409).
-If a driver is configured and the attributes of a file are not readable, the file counts as a file with a filter driver. After such an error, each later file of the check counts as one too. An error of the status is not safe here: the full pass of an edit check can let the edit pass when a status of the holder fails.
+If a driver is configured and the attributes of a file are not readable, the file counts as a file with a filter driver. After such an error, each later file of the check counts as one too. An error of the status is not safe here: the holder then counts as not read, and an edit of a file that it did not reserve can pass with only an alert.
 Before drift removes files from a reservation, `files_that_status_can_show` reads the metadata of each file that a status can show. It also reads the attribute files for each of them that exists, with or without a configured driver. This starts no Git process.
 Metadata proves nothing for a file that changed in the second of the index file.
 
@@ -157,7 +157,7 @@ Known limits of the check for filter drivers:
 
 A full pass can have no answer about a holder: the read of its worktree failed, or its `HEAD` moved during the pass. The last extent of the holder then stays, but it does not have the new work.
 `unread_holder::judge` closes this gap for `check`, `claim` and the edit hook. It runs after the pass and holds no lock.
-It reads such a holder one more time, but only for the requested files that no other rule judges. The caller does not hold these files, and the last extent of the holder does not protect them.
+It reads such a holder one more time, but only for the requested files that no other rule judges. The caller does not hold these files, and the usual overlap rule does not protect them for the holder. That rule permits earlier work of the holder that the `HEAD` of the caller contains, for example in a worktree on top of the holder's branch. The second read judges such a file (`ReservationFacts::scopes_protected_from`).
 It reads `HEAD`, the status of these files and the files in the `HEAD` commit. If the holder reserved one of the files, it also reads them in the claim branch. Then it reads `HEAD` again (`RepositorySnapshot::holder_files`).
 
 | Result | Answer |
@@ -170,20 +170,26 @@ It reads `HEAD`, the status of these files and the files in the `HEAD` commit. I
 | Not readable, and the holder reserved none of the files | The change passes with the alert `holder_unread` |
 
 The second read is in process. It starts no Git process and waits for none. Where a read needs Git, for example for submodules, a filter driver or more than one merge base, the holder counts as not readable. A file that only the target has also counts as not readable, because a rename in the target can move work of the holder to it.
-A pass that read each holder makes no second read, so the usual check has no added cost. The cost of one second read is counted from the code, not measured. For each group of 75 requested files, it decodes the index of the holder and reads one status. For `HEAD`, and for each claim branch with a different commit, it finds the merge base and compares two pairs of complete trees. A `HEAD` that is the target commit needs no comparison.
+A pass that read each holder makes no second read, so the usual check has no added cost. The cost of one second read is counted from the code, not measured. For each group of 75 requested files, it decodes the index of the holder and reads one status. For `HEAD`, and for each claim branch with a different commit, it finds the merge base and compares two pairs of complete trees. A `HEAD` that is the target commit needs no comparison. One second read opens the repository three times, or four times when `HEAD` is not the target commit. Each claim branch adds one open. If its commit is not `HEAD` and not the target commit, it adds one more. Each further group of 75 files adds one. Holders are read one after the other. An alert reads and writes the told record one time.
 
 A commit of a holder does not refuse each edit. It refuses an edit when the holder has work in a requested file, when it moves `HEAD` one more time during the second read, or when it is not readable and reserved the file. In the second case the next try passes, if the holder has no work in the file and does not commit again at that moment.
 
-`hook/told_record.rs` keeps the alert in one record for the repository. Thus the repository gets the same folder and error one time in 24 hours. Two checks at one moment can both give it.
+`hook/told_record.rs` keeps the alert in one record for the repository. Thus the repository gets the same folder and error one time in 24 hours. Two checks at one moment can both give it. The record gets the alert only after the change is permitted, so a check or a claim that fails does not use it. The edit hook gives the alert in `additionalContext`, because Claude does not get the reason of an "allow" decision.
+The key is the complete text of the alert. An error text that names a different file or object gives a new alert. If the record is not writable, each permitted change shows the alert. If the clock goes back, the alert stays silent until 24 hours after the recorded time.
 
 Known limits of the second read:
 
 - The identity of the holder worktree is not readable. The change passes, because it is not proved that the folder is the holder.
 - The holder is locked, and its registration gives no `HEAD` value. The change passes, because the folder can be absent.
 - The target or the trunk has no readable commit. The change passes.
+- The folder of the holder is absent, and its last commit came after the last complete read. The change passes.
+- The holder changes a file after the second read and before the ledger records the claim of the caller. The change passes.
+- A Bash command changed a file while the holder was not readable. Drift then reserves the file for the caller without a statement, and later edits of this file pass.
+- The ledger was full, and the maintenance of the claim read the holders a second time. This claim does not judge a holder that only this second pass could not read.
 - The holder commits and resets to the same commit during one check. The comparison of `HEAD` finds no move.
 - The holder is not readable, and it changed a file that it did not reserve. The change of this file passes with the alert.
-- The target renamed a folder, and the holder added a file to the old folder. Git can move that file to a requested file, and the comparison of the requested file does not see it. The next complete read of the holder finds it.
+- The target renamed a folder, and the holder added a file to the old folder. Git can move that file to a requested file, and the comparison of the requested file does not see it. The same is true for a requested folder that has a file which the target renamed and the holder changed under its old name. The next complete read of the holder finds it.
+- While a holder is not readable, some answers are more strict than usual. An overlap answer does not permit a file that the holder reserved and that its last extent does not protect. An outstanding reservation with an empty extent also refuses the files that it declared. The read compares the holder with the target, so a caller that contains the work of the holder can also get a refusal.
 - The first-touch proof (`observe_edit_path`) does not read `HEAD` of the holders again. A commit of a holder during this proof can stay unseen, and the edit then passes.
 
 Git reports a changed file as unchanged while its index entry has the `skip-worktree` or the `assume-unchanged` flag. The complete status and this read give the same answer, so Berth does not see such a change.

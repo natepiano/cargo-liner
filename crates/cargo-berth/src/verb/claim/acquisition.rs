@@ -28,7 +28,6 @@ use super::request::ClaimReservationSelection;
 use super::request::ClaimRunValidation;
 use super::request::ClaimRunValidationError;
 use super::request::ClaimValidationContext;
-use crate::alert::Alert;
 use crate::answer::AuthorizedOverlap;
 use crate::answer::AuthorizedOverlapSet;
 use crate::answer::ClaimSequenceBinding;
@@ -119,7 +118,7 @@ use crate::session::PreparedSessionSelection;
 use crate::session::SessionIdentityMappingPublication;
 use crate::session::SessionReservationIdentity;
 use crate::unread_holder;
-use crate::unread_holder::UnreadHolderRefusal;
+use crate::unread_holder::UnreadHolderAlerts;
 use crate::verb::refusal;
 
 /// Maintenance committed while a claim retries a full ledger, reported by this invocation.
@@ -200,22 +199,27 @@ pub(crate) fn execute(
     } = &claim_request;
     let answer_recovery = answer_recovery.clone();
     let reservation_selection = *reservation_selection;
-    let mut capacity_recovery = ClaimCapacityRecovery::default();
+    let mut observations = ClaimObservations {
+        report:               &reconciliation_report,
+        capacity_recovery:    ClaimCapacityRecovery::default(),
+        unread_holder_alerts: None,
+    };
     let target_upstreams = reconciliation_report.target_upstreams.clone();
-    let answer = match judge_unread_holders(
-        &reconciliation_report,
+    let answer = claim_acquisition_output(
+        acquire(claim_request, recovery_command_line, &mut observations),
+        reservation_selection,
+        &answer_recovery,
+        recovery_command_line,
         &invocation_directory,
-        &claim_request.declared_scopes,
-    ) {
-        Ok(alerts) => claim_acquisition_output(
-            acquire(claim_request, recovery_command_line, &mut capacity_recovery),
-            reservation_selection,
-            &answer_recovery,
-            recovery_command_line,
-            &invocation_directory,
-        )
-        .with_unread_holders(alerts),
-        Err(refusal) => OutputEnvelope::holder_unread(CommandVerb::Claim, refusal),
+    );
+    let ClaimObservations {
+        capacity_recovery,
+        unread_holder_alerts,
+        ..
+    } = observations;
+    let answer = match unread_holder_alerts {
+        Some(alerts) => alerts.show_on(answer),
+        None => answer,
     }
     .with_unconfirmed_merges(&reconciliation_report);
     let output = reconciliation_report.into_output(answer);
@@ -224,20 +228,46 @@ pub(crate) fn execute(
         .with_target_upstreams(&target_upstreams)
 }
 
-/// Judge the requested files in each holder worktree that the reconciliation did not read.
-fn judge_unread_holders(
-    report: &ReconciliationReport,
-    directory: &Path,
-    declared: &DeclaredReservationScopeSet,
-) -> Result<Vec<Alert>, UnreadHolderRefusal> {
-    if report.unread_holders.is_empty() {
-        return Ok(Vec::new());
+/// What one explicit claim reads beside its own transaction.
+struct ClaimObservations<'report> {
+    report:               &'report ReconciliationReport,
+    capacity_recovery:    ClaimCapacityRecovery,
+    unread_holder_alerts: Option<UnreadHolderAlerts>,
+}
+
+impl ClaimObservations<'_> {
+    /// Judge the requested files in each holder worktree that the reconciliation did not read.
+    fn judge_unread_holders(
+        &mut self,
+        context: &ClaimValidationContext,
+        target: &IntegrationTarget,
+        scopes: &ReservationScopeSet,
+    ) -> Result<(), ClaimError> {
+        if self.report.unread_holders.is_empty() {
+            return Ok(());
+        }
+        let reservations = self.report.journal_snapshot.reservations().checkpoint();
+        let containment = ActingHeadContainment::observe_for_claim(
+            reservations,
+            &context.repository,
+            context.worktree_id,
+            target,
+            &context.repository_trunk,
+            scopes,
+            context.path_case,
+        );
+        let alerts = unread_holder::judge(
+            self.report,
+            &context.repository,
+            &reservations
+                .clone()
+                .with_acting_head_containment(containment),
+            scopes,
+        )
+        .map_err(ClaimError::HolderUnread)?;
+        self.unread_holder_alerts = Some(alerts);
+        Ok(())
     }
-    // The acquisition reports a repository that it cannot discover.
-    RepositorySnapshot::discover(directory).map_or_else(
-        |_| Ok(Vec::new()),
-        |repository| unread_holder::judge(report, &repository, declared.clone()),
-    )
 }
 
 /// Render one acquisition result while preserving its blocked envelope contract.
@@ -886,7 +916,7 @@ enum AlreadyHeldSessionMapping {
 fn acquire(
     claim_request: ClaimRequest,
     recovery_command_line: &RecoveryCommandLine,
-    capacity_recovery: &mut ClaimCapacityRecovery,
+    observations: &mut ClaimObservations<'_>,
 ) -> Result<Enrollment<ClaimExecution>, ClaimError> {
     let ClaimRequest {
         reservation_selection,
@@ -900,11 +930,14 @@ fn acquire(
         answer_recovery: _,
     } = &claim_request;
     match *reservation_selection {
-        ClaimReservationSelection::Existing(reservation_id) => {
-            acquire_named(claim_request, reservation_id, recovery_command_line)
-        },
+        ClaimReservationSelection::Existing(reservation_id) => acquire_named(
+            claim_request,
+            reservation_id,
+            recovery_command_line,
+            observations,
+        ),
         ClaimReservationSelection::NewReservation => {
-            acquire_new(claim_request, recovery_command_line, capacity_recovery)
+            acquire_new(claim_request, recovery_command_line, observations)
         },
     }
 }
@@ -912,7 +945,7 @@ fn acquire(
 fn acquire_new(
     claim_request: ClaimRequest,
     recovery_command_line: &RecoveryCommandLine,
-    capacity_recovery: &mut ClaimCapacityRecovery,
+    observations: &mut ClaimObservations<'_>,
 ) -> Result<Enrollment<ClaimExecution>, ClaimError> {
     let ClaimRequest {
         reservation_selection: _,
@@ -992,12 +1025,14 @@ fn acquire_new(
         maximum_ordering_edges: berth_config.maximum_ordering_edges,
         repository_trunk,
     };
+    let claim_target = &prepared_claim.target.target;
+    observations.judge_unread_holders(&validation_context, claim_target, &scopes)?;
     let outcome = prepared_claim.transact_with_capacity_recovery(
         &ledger,
         journal_mutation_actor,
         &mut validation_context,
         &berth_config,
-        capacity_recovery,
+        &mut observations.capacity_recovery,
     )?;
     finish_new_claim(
         outcome,
@@ -3510,6 +3545,7 @@ fn acquire_named(
     request: ClaimRequest,
     reservation_id: ReservationId,
     recovery: &RecoveryCommandLine,
+    observations: &mut ClaimObservations<'_>,
 ) -> Result<Enrollment<ClaimExecution>, ClaimError> {
     let ClaimRequest {
         reservation_selection: _,
@@ -3554,6 +3590,15 @@ fn acquire_named(
         maximum_ordering_edges: config.maximum_ordering_edges,
         repository_trunk,
     };
+    let target = observations
+        .report
+        .journal_snapshot
+        .reservations()
+        .reservation(reservation_id)
+        .map_or(&context.repository_trunk, |reservation| {
+            reservation.target().or_trunk(&context.repository_trunk)
+        });
+    observations.judge_unread_holders(&context, target, &scopes)?;
     let intent = NamedClaimIntent::from_policy(&context.answer_policy);
     let result = ledger.transact_with_committed_action_and_consume_locked_outcome(
         actor.worktree_id,
