@@ -8,9 +8,11 @@ use std::time::Duration;
 use serde_json::Value;
 use serde_json::json;
 
+use super::constants::REPAIRS_FOLDER;
 use super::constants::RESTORE_FILE;
 use super::constants::SYSTEMD_RUN;
 use super::constants::TIMER_SUFFIX;
+use super::pass::PassRoute;
 use super::pass_tests;
 use super::pass_tests::Machine;
 use super::repair_tests;
@@ -25,7 +27,9 @@ use crate::budget::tests;
 use crate::config::Settings;
 use crate::mailbox::delivery_tests;
 use crate::mailbox::delivery_tests::Scene;
+use crate::mailbox::delivery_tests::ScriptedTransport;
 use crate::mailbox::fixture;
+use crate::transport::ReceiptCheck;
 
 /// The number of mailboxes in one group of `restore`.
 const GROUP: usize = 64;
@@ -270,4 +274,34 @@ fn a_restore_continues_after_a_mailbox_that_cannot_be_read() {
     );
     assert!(is_armed(&scenes[1]));
     assert_eq!(fs::read_to_string(damaged).unwrap(), "{}");
+}
+
+#[test]
+fn a_restore_finds_no_work_in_a_mailbox_that_a_pass_emptied() {
+    let failed = Failed::new();
+    let Failed { machine, scene, .. } = &failed;
+    let transport = ScriptedTransport::with(&[], &[ReceiptCheck::Confirmed]);
+    machine.pass(scene, &transport, delivery_tests::due());
+    let wake = pass_tests::stored_wake(scene).unwrap();
+    assert_eq!(
+        wake.armed_for,
+        delivery_tests::due().plus(scene.settings.receipts.keep)
+    );
+    // The cleanup needs no route.
+    machine
+        .pass_on(scene, PassRoute::Off, wake.armed_for)
+        .unwrap();
+    let calls = machine.calls();
+    restore(machine, &scene.settings).unwrap();
+    assert_eq!(machine.calls(), calls);
+    let left: Vec<_> = fs::read_dir(failed.folder())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(left, [fixture::lock_file(&failed.folder())]);
+    assert!(
+        !repair_tests::state_root(machine)
+            .join(REPAIRS_FOLDER)
+            .exists()
+    );
 }

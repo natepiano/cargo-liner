@@ -20,6 +20,8 @@ pub(super) enum Work {
         delivery: DeliveryId,
         priority: Priority,
     },
+    /// The cleanup, which needs no route.
+    Clean,
 }
 
 /// Work that a pass did not do.
@@ -73,11 +75,13 @@ impl Agenda<'_> {
         due.extend(retries(Priority::Urgent));
         due.extend(retries(Priority::Routine));
         due.extend(mail_is_due(Priority::Routine).then_some(Work::Deliver(Priority::Routine)));
+        let cleanup_is_due = self.cleanup_time().is_some_and(|at| at <= now);
+        due.extend(cleanup_is_due.then_some(Work::Clean));
         due
     }
 
     /// The time of the next pass. Only the work in `undone` waits longer than its own time. A pass
-    /// does no notice and no cleanup, so their deadlines do not count.
+    /// does no notice, so its deadline does not count.
     pub(super) fn next_wake(&self, undone: &[Undone]) -> Option<Timestamp> {
         let now = self.books.terms.now;
         let next_time = |work: Work, at: Timestamp| {
@@ -118,8 +122,12 @@ impl Agenda<'_> {
             .open_reservations()
             .filter(|held| self.can_go(held.priority))
             .map(|held| self.due_time(held.priority).max(now.plus(RESERVATION_WAIT)));
-        mail.chain(claims).chain(reservations).min()
+        let cleanup = self.cleanup_time().map(|at| next_time(Work::Clean, at));
+        mail.chain(claims).chain(reservations).chain(cleanup).min()
     }
+
+    /// The time of the cleanup. No hold keeps it.
+    const fn cleanup_time(&self) -> Option<Timestamp> { self.books.schedule.cleanup_due() }
 
     fn can_go(&self, priority: Priority) -> bool {
         priority == Priority::Urgent || self.hold == Hold::Active

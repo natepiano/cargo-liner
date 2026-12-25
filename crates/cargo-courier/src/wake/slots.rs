@@ -211,6 +211,8 @@ mod tests {
     use super::WAITING_ENTRY_BYTES;
     use super::WAITING_ENTRY_VALUES;
     use super::WAITING_FILE;
+    use super::WaitingEntry;
+    use super::WaitingRecord;
     use super::record;
     use crate::budget::tests;
     use crate::config::Settings;
@@ -274,17 +276,30 @@ mod tests {
         let root = TempDir::new().unwrap();
         let slots = Slots::open_in(root.path()).unwrap();
         let budget = &mut tests::ample();
-        for number in 0..=WAITING_ENTRIES {
+        let file = root.path().join(SLOTS_FOLDER).join(WAITING_FILE);
+        let last = WAITING_ENTRIES - 1;
+        // One plain write makes the list, because each `add_waiting` waits for the disk.
+        let entries = (0..last)
+            .map(|number| WaitingEntry {
+                mailbox:  mailbox(number),
+                priority: Priority::Routine,
+            })
+            .collect();
+        let waiting = WaitingRecord { entries };
+        fs::write(&file, serde_json::to_vec(&waiting).unwrap()).unwrap();
+        for number in [last, WAITING_ENTRIES] {
             slots
                 .add_waiting(&mailbox(number), Priority::Routine, budget)
                 .unwrap();
+            let entries = slots.waiting(budget).unwrap().entries;
+            assert_eq!(entries.len(), WAITING_ENTRIES);
+            assert!(
+                entries
+                    .last()
+                    .is_some_and(|entry| entry.mailbox == mailbox(last))
+            );
         }
-        assert_eq!(
-            slots.waiting(budget).unwrap().entries.len(),
-            WAITING_ENTRIES
-        );
 
-        let file = root.path().join(SLOTS_FOLDER).join(WAITING_FILE);
         fs::write(file, "{").unwrap();
         assert_eq!(
             slots.oldest_waiting(Priority::Routine, budget).unwrap(),

@@ -154,7 +154,7 @@ pub(super) fn rebuild(
 
 /// The first `limit` names of files in `folder` after `after`, in the order of the names. It holds
 /// no more names.
-fn names_after(
+pub(super) fn names_after(
     folder: &Path,
     limit: usize,
     after: Option<&str>,

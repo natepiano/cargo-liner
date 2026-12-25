@@ -182,6 +182,12 @@ The template needs the same `PATH` and the same variables for the folders as the
 Each failure of `wake` stores its error text in the repair request of the mailbox. A `wake` with no failure removes the request.
 A machine whose name is not known has no repair request.
 
+After the deliveries, `wake` removes what expired in the mailbox: old temporary files and reservations of stopped commands after `courier.temporary.expire_minutes`, and receipts after their end.
+One `wake` looks at about `courier.wake.cleanup_entries` entries, and a new timer continues the rest. The cleanup also runs when the route is off.
+It never removes a message that is not confirmed, or an item in `damaged/`.
+A damaged receipt page stays. The cleanup continues with the other pages, and the command then returns 3.
+A mailbox that holds nothing more loses its files and its timer. Only its `.lock` file stays, and the next message makes the files again. When `schedule.json` is gone and another file cannot be removed, the command names the error on stderr and still returns 0. A mailbox that moved to another writer keeps its files.
+
 ## `repair`
 
 `repair --owner <machine> --mailbox <name> [--version <number>]` arms the wake of a mailbox after its last `wake` failed.
@@ -391,6 +397,14 @@ When the first request of `send` gives `KEPT`, an absent line means that no paus
 Each other command returns 0 for success, 2 for a usage error or a refusal, and 3 for a failure.
 When the result line cannot be written, `REFUSED` and `FAILED` keep their exit codes. Each other result returns 5, because the caller does not know it.
 Without a home folder and without `CONF_DIR`, `send` prints `REFUSED` and `status` prints `PENDING`.
+
+## Log
+
+The commands write one JSON line for each result to `log/courier.jsonl` in the state folder. Direct urgent mail writes no line.
+A line has the time, the step, the mailbox, the IDs of the messages and of the delivery, the outcome and the bytes. It never has the text of a message.
+When the file would pass `courier.log.file_bytes` (1 MiB), it becomes `courier.1.jsonl`, and each older file gets the next number. At most `courier.log.files` files (4) stay.
+The cleanup removes a log file that got no line for `courier.log.keep_days` days (7).
+An error of the log gives one line on stderr. It changes no result and no exit code.
 
 ## Settings
 

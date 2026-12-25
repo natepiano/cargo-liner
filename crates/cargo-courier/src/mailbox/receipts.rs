@@ -89,6 +89,13 @@ pub(crate) enum ReceiptError {
     Durable(#[from] DurableError),
 }
 
+impl ReceiptError {
+    /// Whether the page exists and its content gives no entries.
+    pub(super) const fn is_damaged(&self) -> bool {
+        matches!(self, Self::Read(_, error) if error.is_damaged())
+    }
+}
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Page {
@@ -249,7 +256,6 @@ pub(super) fn find(
 }
 
 /// Removes each entry of a page that expired and is not in `referenced`, and gives their number.
-#[cfg_attr(not(test), expect(dead_code, reason = "first user: the cleanup"))]
 pub(super) fn expire(
     lock: &MailboxLock,
     page: PageNumber,
@@ -270,8 +276,28 @@ pub(super) fn expire(
     Ok(removed)
 }
 
+/// Each page of one priority in a mailbox with `pages` pages.
+pub(super) fn pages(pages: NonZeroU64) -> impl Iterator<Item = PageNumber> {
+    (0..pages.get()).map(PageNumber)
+}
+
+/// The ID and the end of each entry of a page.
+pub(super) fn expiries(
+    folder: &Path,
+    page: PageNumber,
+    priority: Priority,
+    budget: &mut Budget,
+) -> Result<Vec<(MessageId, Timestamp)>, ReceiptError> {
+    let page = Page::read(folder, &file_name(page, priority), budget)?;
+    Ok(page
+        .entries
+        .into_iter()
+        .map(|entry| (entry.id, entry.expires))
+        .collect())
+}
+
 /// The file of a page in the folder of the mailbox.
-fn file_name(PageNumber(page): PageNumber, priority: Priority) -> String {
+pub(super) fn file_name(PageNumber(page): PageNumber, priority: Priority) -> String {
     let area = match priority {
         Priority::Routine => ROUTINE_RECEIPTS_FOLDER,
         Priority::Urgent => URGENT_RECEIPTS_FOLDER,

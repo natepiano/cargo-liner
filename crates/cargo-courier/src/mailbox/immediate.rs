@@ -4,6 +4,7 @@ use std::cell::Cell;
 
 use super::Mailbox;
 use super::arming;
+use super::claim::ClaimError;
 use super::delivery;
 use super::delivery::Delivered;
 use super::delivery::DeliveryContext;
@@ -12,10 +13,9 @@ use super::delivery::ReadRecipient;
 use super::delivery::Selection;
 use super::delivery::SlotUse;
 use super::settlement;
+use super::support;
 use crate::budget::Budget;
-use crate::cli;
 use crate::config::Settings;
-use crate::constants::PROGRAM;
 use crate::identity::Priority;
 use crate::message::StoredMessage;
 use crate::message::Timestamp;
@@ -37,7 +37,9 @@ pub(crate) fn deliver_now(
 ) -> Result<Delivered, DeliveryError> {
     let timers = Timers::from_path(settings.machines.timer_place())?;
     let slots = Slots::open().map_err(DeliveryError::Slot)?;
-    let mailbox = Mailbox::open(&message.mailbox(), settings, budget)?;
+    let Some(mailbox) = Mailbox::existing(&super::root()?, &message.mailbox(), budget)? else {
+        return Err(ClaimError::NotWaiting(message.id).into());
+    };
     let slot_use = Cell::default();
     let context = DeliveryContext {
         mailbox: &mailbox,
@@ -57,9 +59,7 @@ pub(crate) fn deliver_now(
     if !matches!(delivered, Ok(Delivered::Confirmed)) {
         let budget = &mut settlement::budget(settings);
         // The admission left a wake too, so the message is not lost after an error here.
-        if let Err(error) = arming::wake_again(&mailbox, now, &timers, settings, budget) {
-            cli::print_error(format_args!("{PROGRAM}: {:#}", anyhow::Error::from(error)));
-        }
+        support::print_failure(arming::wake_again(&mailbox, now, &timers, settings, budget));
     }
     if slot_use.get() == SlotUse::Held {
         wake_next(&slots, message.priority, settings);

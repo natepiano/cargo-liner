@@ -13,6 +13,12 @@ use super::damaged;
 use super::damaged::ItemPlace;
 use super::index::EntryState;
 use super::index::Index;
+use super::log;
+use super::log::LogCommand;
+use super::log::LogEvent;
+use super::log::LogOutcome;
+use super::log::LogSubject;
+use super::log::LossCause;
 use super::pending;
 use super::repeat;
 use super::schedule;
@@ -190,7 +196,19 @@ impl Books<'_> {
                 match self.complete_publication(id, budget)? {
                     PublishedFile::Complete => continue,
                     PublishedFile::Lost(cause) => {
+                        let subject = LogSubject::lost(self.mailbox, id);
                         let place = damaged::keep(self.lock, id)?;
+                        let event = LogEvent {
+                            at: self.terms.now,
+                            command: LogCommand::Recovery,
+                            mailbox: self.mailbox.id.clone(),
+                            subject,
+                            outcome: LogOutcome::Lost {
+                                cause: LossCause::from(&cause),
+                                place,
+                            },
+                        };
+                        log::append(self.mailbox.state_root(), &event, self.terms.settings);
                         cli::print_error(format_args!("{PROGRAM}: {}", cause.into_loss_text()));
                         self.settle_damaged(id, place);
                     },

@@ -3,6 +3,8 @@
 //! The message has its room and a confirmed wake before its file has the final name. A writer that
 //! stops leaves a reservation. It can also leave a temporary file, or the final file.
 
+use std::path::Path;
+
 use serde::Deserialize;
 use serde::Serialize;
 
@@ -12,12 +14,15 @@ use super::arming;
 use super::arming::PreparedWake;
 use super::capacity;
 use super::capacity::Admission;
+use super::constants::MAILBOXES_FOLDER;
 use super::damaged::ItemPlace;
 use super::index::Index;
 use super::index::IndexEntry;
+use super::log;
 use super::pending;
 use super::receipts;
 use super::receipts::Room;
+use super::record::RecordError;
 use super::repeat;
 use super::repeat::RepeatDecision;
 use super::result;
@@ -144,6 +149,46 @@ enum Publication {
     #[default]
     NotStarted,
     Started,
+}
+
+/// Stores one message in its mailbox below `state_root`, and writes one line for the result in the
+/// log.
+pub(super) fn admit_in(
+    state_root: &Path,
+    request: &AdmitRequest,
+    now: Timestamp,
+    timers: Result<Timers, AdmitRefusal>,
+    settings: &Settings,
+    budget: &mut Budget,
+) -> Result<Admitted, AdmitRefusal> {
+    let root = state_root.join(MAILBOXES_FOLDER);
+    let admitted =
+        timers.and_then(|timers| open_and_admit(&root, request, now, &timers, settings, budget));
+    log::append_admission(state_root, request, &admitted, now, settings);
+    admitted
+}
+
+/// Opens the mailbox of the message in the folder `root`, and stores the message there.
+fn open_and_admit(
+    root: &Path,
+    request: &AdmitRequest,
+    now: Timestamp,
+    timers: &Timers,
+    settings: &Settings,
+    budget: &mut Budget,
+) -> Result<Admitted, AdmitRefusal> {
+    let id = request.message.mailbox();
+    let mut try_admit = || {
+        let mailbox = Mailbox::open_in(root, &id, settings, budget)?;
+        admit(&mailbox, request, now, timers, settings, budget)
+    };
+    match try_admit() {
+        // A cleanup removed the files of the empty mailbox before the lock of the admission.
+        Err(AdmitRefusal::Storage(MailboxError::Schedule(ScheduleError::Record(
+            RecordError::Missing,
+        )))) => try_admit(),
+        admitted => admitted,
+    }
 }
 
 /// Stores one message, or refuses it and leaves the mailbox without it. After

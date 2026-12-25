@@ -87,7 +87,7 @@ pub(crate) struct Settings {
     codex_daemon:                CodexDaemonSettings,
     pub(crate) delivery:         DeliverySettings,
     helper:                      HelperSettings,
-    log:                         LogSettings,
+    pub(crate) log:              LogSettings,
     pub(crate) machines:         MachineSettings,
     pub(crate) mailbox:          MailboxSettings,
     /// The program that a timer starts.
@@ -139,10 +139,10 @@ struct HelperSettings {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct LogSettings {
-    file_bytes: u64,
-    files:      u64,
-    keep:       Duration,
+pub(crate) struct LogSettings {
+    pub(crate) file_bytes: u64,
+    pub(crate) files:      u64,
+    pub(crate) keep:       Duration,
 }
 
 #[derive(Debug, PartialEq, Eq)]
