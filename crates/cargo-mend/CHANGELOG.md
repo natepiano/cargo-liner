@@ -23,6 +23,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Change a call only in the scope that owns the function import. `--fix` changed calls with the same name in other scopes, so the build failed with E0433 and all fixes were rolled back.
 - Write the correct number of `super` segments for a function import in an inline module. `--fix` counted from the file and wrote `super::super::super::run()` for `super::run()`, so the build failed with E0433 and all fixes were rolled back.
 - Keep a function import and its calls when a call can use a different binding of the name. Examples are two imports with different `cfg` gates and a glob import in a block. Also keep them when a nearer import gives the module name to a different module. `--fix` gave the call one module, so a build failed or the call used a different function.
+- Keep a function import, or the full path of a call, when the module name that `--fix` writes can name a different module there. Examples are a `tools` import in the same block or in an outer block, and a glob import. The call could use a different function, or the build failed with E0252 and all fixes were rolled back.
+- Change the calls of a function import in signatures, types, patterns and generic arguments. `--fix` changed the import but not these calls, so the build failed with E0425 or the call used a different function.
+- Keep a path that starts with `crate::` in a block when the shorter path can find a different module. `--fix` and `--fix-pub-use` wrote `tools::Item` next to a different `tools` import. The code then used a different item, or the build failed and all fixes were rolled back.
+- Keep an import in its block when a nearer import, item or glob of an outer block can take its name after the move. Also keep it when its path starts with a name of a block, such as `use Choice::First` with a local enum `Choice`. `--fix` moved the import, so the code used a different item, or the build failed and all fixes were rolled back.
 
 ## [0.23.0] - 2026-12-01
 

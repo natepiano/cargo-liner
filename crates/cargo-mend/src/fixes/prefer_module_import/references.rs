@@ -3,10 +3,7 @@ use std::collections::BTreeSet;
 
 use anyhow::Result;
 use proc_macro2::LineColumn;
-use proc_macro2::Spacing;
 use proc_macro2::Span;
-use proc_macro2::TokenStream;
-use proc_macro2::TokenTree;
 use syn::Arm;
 use syn::Block;
 use syn::Expr;
@@ -19,6 +16,9 @@ use syn::Fields;
 use syn::File;
 use syn::FnArg;
 use syn::ForeignItem;
+use syn::GenericParam;
+use syn::Generics;
+use syn::ImplItem;
 use syn::ImplItemFn;
 use syn::Item;
 use syn::ItemFn;
@@ -29,12 +29,18 @@ use syn::Local;
 use syn::Macro;
 use syn::Member;
 use syn::Pat;
+use syn::PatGuard;
+use syn::Path;
+use syn::Signature;
 use syn::Stmt;
+use syn::TraitItem;
 use syn::TraitItemFn;
 use syn::spanned::Spanned;
 use syn::visit;
 use syn::visit::Visit;
 
+use super::bare_reference;
+use super::bare_reference::BareReference;
 use super::name_lookup::LexicalScope;
 use super::name_lookup::LexicalScopes;
 use super::name_lookup::NameBinding;
@@ -55,16 +61,6 @@ use crate::fixes::imports::UseBinding;
 use crate::rust_syntax;
 use crate::rust_syntax::PathAnchor;
 
-pub(super) struct BareReference {
-    pub(super) name:             String,
-    pub(super) byte_start:       usize,
-    pub(super) byte_end:         usize,
-    /// Inline `mod` nesting at the reference site, counted from the file scope.
-    /// `build_reference_fixes` subtracts the depth of the import to count the `super` segments
-    /// of a parent-module rewrite.
-    pub(super) inline_mod_depth: usize,
-}
-
 /// A `BareReference` and the one function import that it names in every build.
 pub(super) struct ImportReference {
     /// The start of the `use` item, equal to `RawCandidate::span_start` for a candidate.
@@ -75,14 +71,23 @@ pub(super) struct ImportReference {
 /// The names that the rewrite of a file changes and writes.
 pub(super) struct ImportedNames {
     pub(super) functions:       BTreeSet<String>,
-    /// The module name that the rewrite puts in front of the function, by the start of the `use`
+    /// The crate path of the module that the rewrite of an import names, by the start of the `use`
     /// item. A rewrite to `super::` writes no module name.
-    pub(super) written_modules: BTreeMap<LineColumn, String>,
+    pub(super) written_modules: BTreeMap<LineColumn, Vec<String>>,
+    /// The crate path of the module of each call that the rewrite can shorten to
+    /// `module::function`. The key is the start of the path.
+    pub(super) inline_calls:    BTreeMap<LineColumn, Vec<String>>,
 }
 
 impl ImportedNames {
     fn contains(&self, name: &str) -> bool {
-        self.functions.contains(name) || self.written_modules.values().any(|module| module == name)
+        self.functions.contains(name)
+            || self
+                .written_modules
+                .values()
+                .chain(self.inline_calls.values())
+                .filter_map(|module_path| module_path.last())
+                .any(|module_name| module_name == name)
     }
 }
 
@@ -100,64 +105,16 @@ pub(super) struct ReferenceCollector<'a> {
     current_module_path:          &'a [String],
     imported_names:               &'a ImportedNames,
     pub(super) references:        Result<Vec<ImportReference>>,
+    /// The function names whose imports and calls all stay.
     pub(super) preserved_imports: BTreeSet<String>,
+    /// The starts of the `use` items that stay with their calls. The module name of the rewrite
+    /// can name a different module at the import or at one of its calls.
+    pub(super) kept_imports:      BTreeSet<LineColumn>,
+    /// The starts of the `ImportedNames::inline_calls` whose module name reaches their module. A
+    /// call that this visitor does not see is not here, so it keeps its full path.
+    pub(super) short_calls:       BTreeSet<LineColumn>,
     scopes:                       LexicalScopes,
     inline_modules:               Vec<String>,
-}
-
-/// Whether the `PreviousToken` permits an unqualified imported name to be rewritten;
-/// `PreviousToken::ColonColon` and `PreviousToken::Dot` block it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BareReferencePermission {
-    Allowed,
-    Blocked,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PreviousToken {
-    Other,
-    JointColon,
-    ColonColon,
-    JointDot,
-    Dot,
-}
-
-impl PreviousToken {
-    const fn bare_reference_permission(self) -> BareReferencePermission {
-        match self {
-            Self::ColonColon | Self::Dot => BareReferencePermission::Blocked,
-            Self::Other | Self::JointColon | Self::JointDot => BareReferencePermission::Allowed,
-        }
-    }
-
-    const fn after_colon(self, spacing: Spacing) -> Self {
-        match self {
-            Self::JointColon => Self::ColonColon,
-            _ if matches!(spacing, Spacing::Joint) => Self::JointColon,
-            _ => Self::Other,
-        }
-    }
-
-    /// A single `.` introduces a field access or a method name — `progress.normalized()`
-    /// names an inherent method, never a path root, so rewriting the ident to
-    /// `ledger::normalized` produces `progress.ledger::normalized()`, which the
-    /// macro matcher rejects with "no rules expected `::`". `..` and `..=` are
-    /// range operators whose endpoint *is* a value path, so they must keep
-    /// allowing the ident that follows.
-    const fn after_dot(self, spacing: Spacing) -> Self {
-        match self {
-            Self::JointDot => Self::Other,
-            _ if matches!(spacing, Spacing::Joint) => Self::JointDot,
-            _ => Self::Dot,
-        }
-    }
-
-    const fn after_group(self) -> Self {
-        match self {
-            Self::ColonColon | Self::Dot => Self::Other,
-            other => other,
-        }
-    }
 }
 
 impl<'a> ReferenceCollector<'a> {
@@ -174,6 +131,8 @@ impl<'a> ReferenceCollector<'a> {
             imported_names,
             references: Ok(Vec::new()),
             preserved_imports: BTreeSet::new(),
+            kept_imports: BTreeSet::new(),
+            short_calls: BTreeSet::new(),
             scopes: LexicalScopes::new(),
             inline_modules: Vec::new(),
         }
@@ -181,7 +140,9 @@ impl<'a> ReferenceCollector<'a> {
 
     /// The start of the function import that `name` uses here, when `name` is one of
     /// `imported_names`. A name that the rewrite cannot qualify goes to `preserved_imports`, and
-    /// `scan_file` then drops each candidate of that name, so the imports and the calls stay.
+    /// `scan_file` then drops each candidate of that name, so the imports and the calls stay. An
+    /// import whose module name is wrong here goes to `kept_imports`, and `scan_file` drops only
+    /// its candidate.
     fn import_start(&mut self, name: &str) -> Option<LineColumn> {
         if !self.imported_names.functions.contains(name) {
             return None;
@@ -191,7 +152,11 @@ impl<'a> ReferenceCollector<'a> {
             .resolve(name, &self.imported_names.written_modules)
         {
             ResolvedName::Import(start) => Some(start),
-            ResolvedName::PreservedImport => {
+            ResolvedName::KeptImport(start) => {
+                self.kept_imports.insert(start);
+                None
+            },
+            ResolvedName::PreservedName => {
                 self.preserved_imports.insert(name.to_owned());
                 None
             },
@@ -236,10 +201,6 @@ impl<'a> ReferenceCollector<'a> {
                 }
             }
         }
-        // The lookup ignores a module glob that it does not follow.
-        if kind == ScopeKind::Module {
-            scope.unfollowed_glob = UnfollowedGlob::Absent;
-        }
         (scope, glob_names)
     }
 
@@ -257,6 +218,14 @@ impl<'a> ReferenceCollector<'a> {
                             .any(|variant| self.imported_names.contains(variant))
                 )
             })
+    }
+
+    /// Sets `unfollowed_glob` of the active scope when one of `glob_names` is not a glob of an
+    /// enum. The enum can be in this scope or in an outer scope, so callers enter the scope first.
+    fn record_glob_names(&mut self, glob_names: &[String]) {
+        if glob_names.iter().any(|name| !self.is_enum_glob(name)) {
+            self.scopes.active_scope.unfollowed_glob = UnfollowedGlob::Present;
+        }
     }
 
     /// Declares the names that `item` binds in its module or block. A `macro_rules!` name is in
@@ -373,24 +342,16 @@ impl<'a> ReferenceCollector<'a> {
             function_definition =
                 support::function_definition(self.crate_sources, module_path, leaf);
             if function_definition == FunctionDefinition::Defined {
-                if let Some(module) = self.imported_names.written_modules.get(&start) {
+                if let Some(written_module) = self.imported_names.written_modules.get(&start)
+                    && let Some(module_name) = written_module.last()
+                {
                     scope.declare(
-                        module.clone(),
-                        NameBinding::WrittenModule {
-                            start,
-                            module_path: module_path.to_vec(),
-                        },
+                        module_name.clone(),
+                        NameBinding::WrittenModule(written_module.clone()),
                         gates,
                     );
                 }
-                scope.declare(
-                    name.clone(),
-                    NameBinding::FunctionImport {
-                        start,
-                        module_path: module_path.to_vec(),
-                    },
-                    gates,
-                );
+                scope.declare(name.clone(), NameBinding::FunctionImport(start), gates);
             }
         }
         match (
@@ -451,6 +412,60 @@ impl<'a> ReferenceCollector<'a> {
         }
     }
 
+    /// Enters a scope with the names that `generics` binds. A const parameter is a value, and a
+    /// type parameter can hide a module.
+    fn enter_generics(&mut self, generics: &Generics) {
+        let mut scope = LexicalScope::new(ScopeKind::Block);
+        for generic_param in &generics.params {
+            match generic_param {
+                GenericParam::Const(const_param) => scope.bind_variables(
+                    BTreeSet::from([const_param.ident.to_string()]),
+                    &ConditionalAttributes::from_attributes(self.source, &const_param.attrs),
+                ),
+                GenericParam::Type(type_param) => scope.declare(
+                    type_param.ident.to_string(),
+                    NameBinding::Type,
+                    &ConditionalAttributes::from_attributes(self.source, &type_param.attrs),
+                ),
+                GenericParam::Lifetime(_) => {},
+            }
+        }
+        self.scopes.enter(scope);
+    }
+
+    /// The parameters are in scope only in `body`, so `visit_function` visits the
+    /// signature first.
+    fn visit_function(&mut self, signature: &Signature, body: &Block) {
+        self.visit_signature(signature);
+        let mut params = BTreeSet::new();
+        collect_fn_param_bindings(signature.inputs.iter(), &mut params);
+        self.scopes.enter_with(params);
+        self.visit_block(body);
+        self.scopes.exit();
+    }
+
+    /// Records a function name that uses an import, or a call with a full path that the rewrite can
+    /// shorten.
+    fn record_function_path(&mut self, path: &Path) {
+        let path_segment = &path.segments[0];
+        if path.segments.len() == 1 {
+            let name = path_segment.ident.to_string();
+            if let Some(import_start) = self.import_start(&name) {
+                self.record_reference(name, import_start, path_segment.ident.span());
+            }
+            return;
+        }
+        let start = path_segment.ident.span().start();
+        if self
+            .imported_names
+            .inline_calls
+            .get(&start)
+            .is_some_and(|module_path| self.scopes.reaches_module(module_path))
+        {
+            self.short_calls.insert(start);
+        }
+    }
+
     /// A successful let-chain operand binds names for the operands to its
     /// right and the conditional body. Its initializer still sees the outer
     /// bindings. Both `if` and `while` use this traversal in a temporary scope.
@@ -460,6 +475,7 @@ impl<'a> ReferenceCollector<'a> {
                 for attr in &binding.attrs {
                     self.visit_attribute(attr);
                 }
+                self.visit_pat(&binding.pat);
                 self.visit_expr(&binding.expr);
                 let mut bindings = BTreeSet::new();
                 collect_pat_bindings(&binding.pat, &mut bindings);
@@ -482,7 +498,9 @@ impl<'a> ReferenceCollector<'a> {
 impl Visit<'_> for ReferenceCollector<'_> {
     fn visit_file(&mut self, node: &File) {
         self.preserved_imports = preserved_imports::collect(node);
-        (self.scopes.active_scope, _) = self.item_scope(ScopeKind::Module, &node.items);
+        let (scope, glob_names) = self.item_scope(ScopeKind::Module, &node.items);
+        self.scopes.active_scope = scope;
+        self.record_glob_names(&glob_names);
         visit::visit_file(self, node);
     }
 
@@ -494,11 +512,59 @@ impl Visit<'_> for ReferenceCollector<'_> {
             return;
         }
         let hidden_variables = self.scopes.take_variables();
-        visit::visit_item(self, item);
+        if let Some(generics) = item_generics(item) {
+            self.enter_generics(generics);
+            visit::visit_item(self, item);
+            self.scopes.exit();
+        } else {
+            visit::visit_item(self, item);
+        }
         self.scopes.restore_variables(hidden_variables);
     }
 
-    fn visit_item_use(&mut self, _: &ItemUse) {}
+    fn visit_impl_item(&mut self, impl_item: &ImplItem) {
+        let generics = match impl_item {
+            ImplItem::Const(impl_item_const) => &impl_item_const.generics,
+            ImplItem::Fn(impl_item_fn) => &impl_item_fn.sig.generics,
+            ImplItem::Type(impl_item_type) => &impl_item_type.generics,
+            _ => {
+                visit::visit_impl_item(self, impl_item);
+                return;
+            },
+        };
+        self.enter_generics(generics);
+        visit::visit_impl_item(self, impl_item);
+        self.scopes.exit();
+    }
+
+    fn visit_trait_item(&mut self, trait_item: &TraitItem) {
+        let generics = match trait_item {
+            TraitItem::Const(trait_item_const) => &trait_item_const.generics,
+            TraitItem::Fn(trait_item_fn) => &trait_item_fn.sig.generics,
+            TraitItem::Type(trait_item_type) => &trait_item_type.generics,
+            _ => {
+                visit::visit_trait_item(self, trait_item);
+                return;
+            },
+        };
+        self.enter_generics(generics);
+        visit::visit_trait_item(self, trait_item);
+        self.scopes.exit();
+    }
+
+    /// The rewrite of an import binds its module name also when no call uses the import. The import
+    /// stays when that name can hide a different module.
+    fn visit_item_use(&mut self, item_use: &ItemUse) {
+        let start = item_use.span().start();
+        if self
+            .imported_names
+            .written_modules
+            .get(&start)
+            .is_some_and(|module_path| !self.scopes.reaches_module(module_path))
+        {
+            self.kept_imports.insert(start);
+        }
+    }
 
     fn visit_item_mod(&mut self, item_mod: &ItemMod) {
         let Some((_, items)) = &item_mod.content else {
@@ -512,8 +578,9 @@ impl Visit<'_> for ReferenceCollector<'_> {
         // matters — rewriting the call to `reconcile::reconcile()` resolves
         // to the local fn, not a module (E0433).
         self.inline_modules.push(item_mod.ident.to_string());
-        let (scope, _) = self.item_scope(ScopeKind::Module, items);
+        let (scope, glob_names) = self.item_scope(ScopeKind::Module, items);
         self.scopes.enter(scope);
+        self.record_glob_names(&glob_names);
         visit::visit_item_mod(self, item_mod);
         self.scopes.exit();
         self.inline_modules.pop();
@@ -526,10 +593,7 @@ impl Visit<'_> for ReferenceCollector<'_> {
         });
         let (scope, glob_names) = self.item_scope(ScopeKind::Block, items);
         self.scopes.enter(scope);
-        // The enum of a glob can be in this block or in an outer scope.
-        if glob_names.iter().any(|name| !self.is_enum_glob(name)) {
-            self.scopes.active_scope.unfollowed_glob = UnfollowedGlob::Present;
-        }
+        self.record_glob_names(&glob_names);
         visit::visit_block(self, block);
         self.scopes.exit();
     }
@@ -538,6 +602,7 @@ impl Visit<'_> for ReferenceCollector<'_> {
         for attribute in &local.attrs {
             self.visit_attribute(attribute);
         }
+        self.visit_pat(&local.pat);
         if let Some(local_init) = &local.init {
             self.visit_expr(&local_init.expr);
             if let Some((_, diverge)) = &local_init.diverge {
@@ -554,22 +619,14 @@ impl Visit<'_> for ReferenceCollector<'_> {
         for attribute in &item_fn.attrs {
             self.visit_attribute(attribute);
         }
-        let mut params = BTreeSet::new();
-        collect_fn_param_bindings(item_fn.sig.inputs.iter(), &mut params);
-        self.scopes.enter_with(params);
-        self.visit_block(&item_fn.block);
-        self.scopes.exit();
+        self.visit_function(&item_fn.sig, &item_fn.block);
     }
 
     fn visit_impl_item_fn(&mut self, impl_item_fn: &ImplItemFn) {
         for attribute in &impl_item_fn.attrs {
             self.visit_attribute(attribute);
         }
-        let mut params = BTreeSet::new();
-        collect_fn_param_bindings(impl_item_fn.sig.inputs.iter(), &mut params);
-        self.scopes.enter_with(params);
-        self.visit_block(&impl_item_fn.block);
-        self.scopes.exit();
+        self.visit_function(&impl_item_fn.sig, &impl_item_fn.block);
     }
 
     fn visit_trait_item_fn(&mut self, trait_item_fn: &TraitItemFn) {
@@ -577,11 +634,9 @@ impl Visit<'_> for ReferenceCollector<'_> {
             self.visit_attribute(attribute);
         }
         if let Some(body) = &trait_item_fn.default {
-            let mut params = BTreeSet::new();
-            collect_fn_param_bindings(trait_item_fn.sig.inputs.iter(), &mut params);
-            self.scopes.enter_with(params);
-            self.visit_block(body);
-            self.scopes.exit();
+            self.visit_function(&trait_item_fn.sig, body);
+        } else {
+            self.visit_signature(&trait_item_fn.sig);
         }
     }
 
@@ -591,8 +646,10 @@ impl Visit<'_> for ReferenceCollector<'_> {
         }
         let mut params = BTreeSet::new();
         for input in &expr_closure.inputs {
+            self.visit_pat(input);
             collect_pat_bindings(input, &mut params);
         }
+        self.visit_return_type(&expr_closure.output);
         self.scopes.enter_with(params);
         self.visit_expr(&expr_closure.body);
         self.scopes.exit();
@@ -605,6 +662,7 @@ impl Visit<'_> for ReferenceCollector<'_> {
         if let Some(label) = &expr_for_loop.label {
             self.visit_label(label);
         }
+        self.visit_pat(&expr_for_loop.pat);
         self.visit_expr(&expr_for_loop.expr);
         let mut bindings = BTreeSet::new();
         collect_pat_bindings(&expr_for_loop.pat, &mut bindings);
@@ -643,13 +701,24 @@ impl Visit<'_> for ReferenceCollector<'_> {
         for attribute in &arm.attrs {
             self.visit_attribute(attribute);
         }
+        self.visit_pat(&arm.pat);
         let mut bindings = BTreeSet::new();
         collect_pat_bindings(&arm.pat, &mut bindings);
         self.scopes.enter_with(bindings);
-        if let Pat::Guard(pat_guard) = &arm.pat {
-            self.visit_expr(&pat_guard.guard);
-        }
         self.visit_expr(&arm.body);
+        self.scopes.exit();
+    }
+
+    /// The guard sees the names that its pattern binds.
+    fn visit_pat_guard(&mut self, pat_guard: &PatGuard) {
+        for attribute in &pat_guard.attrs {
+            self.visit_attribute(attribute);
+        }
+        self.visit_pat(&pat_guard.pat);
+        let mut bindings = BTreeSet::new();
+        collect_pat_bindings(&pat_guard.pat, &mut bindings);
+        self.scopes.enter_with(bindings);
+        self.visit_expr(&pat_guard.guard);
         self.scopes.exit();
     }
 
@@ -676,13 +745,11 @@ impl Visit<'_> for ReferenceCollector<'_> {
     fn visit_expr(&mut self, node: &Expr) {
         match node {
             Expr::Path(expr_path) => {
-                if expr_path.qself.is_none() && expr_path.path.segments.len() == 1 {
-                    let path_segment = &expr_path.path.segments[0];
-                    let name = path_segment.ident.to_string();
-                    if let Some(import_start) = self.import_start(&name) {
-                        self.record_reference(name, import_start, path_segment.ident.span());
-                    }
+                if expr_path.qself.is_none() {
+                    self.record_function_path(&expr_path.path);
                 }
+                // The generic arguments and the `qself` type can hold calls.
+                visit::visit_expr_path(self, expr_path);
             },
             _ => visit::visit_expr(self, node),
         }
@@ -692,7 +759,7 @@ impl Visit<'_> for ReferenceCollector<'_> {
         // `collect_bare_refs_from_tokens` sees identifiers, not scopes, so `import_start` finds
         // the import of each hit in the scopes of the macro call site.
         let mut bare_references = Vec::new();
-        let result = collect_bare_refs_from_tokens(
+        let result = bare_reference::collect_bare_refs_from_tokens(
             &node.tokens,
             self.source,
             &self.imported_names.functions,
@@ -717,6 +784,21 @@ impl Visit<'_> for ReferenceCollector<'_> {
             Err(error) => self.references = Err(error),
         }
         visit::visit_macro(self, node);
+    }
+}
+
+const fn item_generics(item: &Item) -> Option<&Generics> {
+    match item {
+        Item::Const(item_const) => Some(&item_const.generics),
+        Item::Enum(item_enum) => Some(&item_enum.generics),
+        Item::Fn(item_fn) => Some(&item_fn.sig.generics),
+        Item::Impl(item_impl) => Some(&item_impl.generics),
+        Item::Struct(item_struct) => Some(&item_struct.generics),
+        Item::Trait(item_trait) => Some(&item_trait.generics),
+        Item::TraitAlias(item_trait_alias) => Some(&item_trait_alias.generics),
+        Item::Type(item_type) => Some(&item_type.generics),
+        Item::Union(item_union) => Some(&item_union.generics),
+        _ => None,
     }
 }
 
@@ -772,59 +854,6 @@ fn collect_fn_param_bindings<'a>(
     }
 }
 
-fn collect_bare_refs_from_tokens(
-    token_stream: &TokenStream,
-    source: &ImportSource<'_>,
-    imported_names: &BTreeSet<String>,
-    inline_mod_depth: usize,
-    references: &mut Vec<BareReference>,
-) -> Result<()> {
-    let mut previous_token = PreviousToken::Other;
-    for token_tree in token_stream.clone() {
-        match token_tree {
-            TokenTree::Ident(ref ident) => {
-                let name = ident.to_string();
-                if matches!(
-                    previous_token.bare_reference_permission(),
-                    BareReferencePermission::Allowed
-                ) && imported_names.contains(&name)
-                {
-                    let span = ident.span();
-                    let location = SourceSpan::new(source, span.start(), span.end())?;
-                    references.push(BareReference {
-                        name,
-                        byte_start: location.start().byte(),
-                        byte_end: location.end(),
-                        inline_mod_depth,
-                    });
-                }
-                previous_token = PreviousToken::Other;
-            },
-            TokenTree::Punct(ref punct) => {
-                previous_token = match punct.as_char() {
-                    ':' => previous_token.after_colon(punct.spacing()),
-                    '.' => previous_token.after_dot(punct.spacing()),
-                    _ => PreviousToken::Other,
-                };
-            },
-            TokenTree::Group(ref group) => {
-                collect_bare_refs_from_tokens(
-                    &group.stream(),
-                    source,
-                    imported_names,
-                    inline_mod_depth,
-                    references,
-                )?;
-                previous_token = previous_token.after_group();
-            },
-            TokenTree::Literal(_) => {
-                previous_token = PreviousToken::Other;
-            },
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 #[allow(
     clippy::expect_used,
@@ -832,7 +861,6 @@ fn collect_bare_refs_from_tokens(
 )]
 mod tests {
     use std::collections::BTreeMap;
-    use std::collections::BTreeSet;
 
     use proc_macro2::TokenStream;
     use syn::Item;
@@ -840,11 +868,10 @@ mod tests {
     use syn::visit::Visit;
     use tempfile::TempDir;
 
-    use super::BareReference;
     use super::CrateSources;
     use super::ImportedNames;
     use super::ReferenceCollector;
-    use super::collect_bare_refs_from_tokens;
+    use super::bare_reference;
     use crate::fixes::imports::ImportSource;
     use crate::rust_syntax::ParsedSources;
 
@@ -881,6 +908,7 @@ mod tests {
         ImportedNames {
             functions:       functions.iter().map(|&name| name.to_owned()).collect(),
             written_modules: BTreeMap::new(),
+            inline_calls:    BTreeMap::new(),
         }
     }
 
@@ -935,54 +963,6 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(actual, expected, "{text}");
         Ok(())
-    }
-
-    #[test]
-    fn collect_bare_refs_finds_ident_in_macro_tokens() {
-        let src = r"matches!(do_thing(x), MyEnum::Variant)";
-        let source = ImportSource::new(src);
-        let mut names = BTreeSet::new();
-        names.insert("do_thing".to_string());
-        let token_stream: TokenStream = src.parse().expect("parse tokens");
-        let mut bare_references: Vec<BareReference> = Vec::new();
-        collect_bare_refs_from_tokens(&token_stream, &source, &names, 0, &mut bare_references)
-            .expect("valid source positions");
-        assert_eq!(bare_references.len(), 1);
-        assert_eq!(bare_references[0].name, "do_thing");
-        assert_eq!(
-            &src[bare_references[0].byte_start..bare_references[0].byte_end],
-            "do_thing"
-        );
-    }
-
-    #[test]
-    fn collect_bare_refs_skips_qualified_ident_in_macro_tokens() {
-        let src = r"matches!(module::do_thing(x), MyEnum::Variant)";
-        let source = ImportSource::new(src);
-        let mut names = BTreeSet::new();
-        names.insert("do_thing".to_string());
-        let token_stream: TokenStream = src.parse().expect("parse tokens");
-        let mut bare_references: Vec<BareReference> = Vec::new();
-        collect_bare_refs_from_tokens(&token_stream, &source, &names, 0, &mut bare_references)
-            .expect("valid source positions");
-        assert!(
-            bare_references.is_empty(),
-            "qualified path should not match"
-        );
-    }
-
-    #[test]
-    fn collect_bare_refs_finds_nested_in_group() {
-        let src = r"assert!(do_thing(foo(bar())))";
-        let source = ImportSource::new(src);
-        let mut names = BTreeSet::new();
-        names.insert("do_thing".to_string());
-        let token_stream: TokenStream = src.parse().expect("parse tokens");
-        let mut bare_references: Vec<BareReference> = Vec::new();
-        collect_bare_refs_from_tokens(&token_stream, &source, &names, 0, &mut bare_references)
-            .expect("valid source positions");
-        assert_eq!(bare_references.len(), 1);
-        assert_eq!(bare_references[0].name, "do_thing");
     }
 
     #[test]
@@ -1066,7 +1046,7 @@ fn inspect(value: i32) {
         assert!(collector.references.is_err());
         let tokens: TokenStream = "run()".parse().expect("parse tokens");
         assert!(
-            collect_bare_refs_from_tokens(
+            bare_reference::collect_bare_refs_from_tokens(
                 &tokens,
                 &wrong_source,
                 &names.functions,

@@ -7,5 +7,7 @@ mod scan;
 mod scope;
 mod visitor;
 
+pub(super) use block_bindings::BlockBinding;
+pub(super) use block_bindings::BlockBindings;
 pub(crate) use scan::InlinePathScan;
 pub(crate) use scan::scan_selection;

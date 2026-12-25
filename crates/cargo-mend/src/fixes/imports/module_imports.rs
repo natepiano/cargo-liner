@@ -38,6 +38,7 @@ use crate::reporting::FixKind;
 use crate::rust_syntax::FileModulePath;
 use crate::rust_syntax::IncludedText;
 use crate::rust_syntax::ParsedSources;
+use crate::rust_syntax::PathAnchor;
 
 /// A resolved target and the identifier it binds in one lexical scope.
 #[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
@@ -535,10 +536,12 @@ impl ModuleImports {
         })
     }
 
+    /// Plans the move of `item`, which starts at `item_offset`, to the scope at `offset`.
     pub(in crate::fixes) fn move_import(
         &mut self,
         offset: usize,
         item: &ItemUse,
+        item_offset: usize,
         gates: &ConditionalAttributes,
     ) -> ImportMove {
         let scope_index = self.scope_at(offset);
@@ -553,6 +556,9 @@ impl ModuleImports {
         match self.scope_globs(scope_index, &condition) {
             ScopeGlobs::Unlisted => return ImportMove::Blocked,
             ScopeGlobs::Absent => {},
+        }
+        if self.enclosing_blocks_conflict(scope_index, item, item_offset, &condition) {
+            return ImportMove::Blocked;
         }
         let scope = &self.scopes[scope_index];
         let conditional = !gates.is_empty();
@@ -589,6 +595,80 @@ impl ModuleImports {
         self.add_candidate(scope_index, moved, ImportOrigin::Reservation);
         self.reserve_candidates();
         ImportMove::Insert
+    }
+
+    /// Whether a block between `item` and `target_scope` conflicts with the move of `item`.
+    /// After the move, a nearer binding of the same name would hide the import. A path that
+    /// starts with a name of such a block would not resolve in `target_scope`.
+    fn enclosing_blocks_conflict(
+        &self,
+        target_scope: usize,
+        item: &ItemUse,
+        item_offset: usize,
+        condition: &ImportCondition,
+    ) -> bool {
+        let absolute = item.leading_colon.is_some();
+        let bindings = collect_use_bindings(&item.tree);
+        self.scopes
+            .iter()
+            .enumerate()
+            .skip(target_scope + 1)
+            .filter(|(_, scope)| scope.range.contains(&item_offset))
+            .any(|(index, scope)| {
+                matches!(self.scope_globs(index, condition), ScopeGlobs::Unlisted)
+                    || bindings.iter().any(|binding| {
+                        let key = ImportedName::resolve(binding, absolute, scope);
+                        scope.items.contains_key(&key.name)
+                            || scope.names.iter().any(|(existing, claims)| {
+                                existing.name == key.name
+                                    && existing.target != key.target
+                                    && claims
+                                        .iter()
+                                        .any(|claim| claim.condition.overlaps(condition))
+                            })
+                            || (!absolute
+                                && self.supplies_first_name(index, binding, item_offset, condition))
+                    })
+            })
+    }
+
+    /// Whether `scope` binds the first name of the path of `binding`.
+    ///
+    /// The import at `item_offset`, which holds `binding`, does not count. Imports such as
+    /// `use anyhow` and `use anyhow::anyhow` also do not count. Their own path starts with the
+    /// name that they bind, so that name comes from outside `scope`. This is wrong when the inner
+    /// `anyhow` is a module, but `ModuleImports` cannot see what an external path names.
+    fn supplies_first_name(
+        &self,
+        scope: usize,
+        binding: &UseBinding,
+        item_offset: usize,
+        condition: &ImportCondition,
+    ) -> bool {
+        let path = binding.path();
+        let first_name = path.split_once("::").map_or(path, |(first, _)| first);
+        if PathAnchor::from(first_name) != PathAnchor::Name {
+            return false;
+        }
+        self.scopes[scope].items.contains_key(first_name)
+            || self.candidates.iter().any(|candidate| {
+                let is_moving_import = matches!(
+                    &candidate.origin,
+                    ImportOrigin::Retained(range) if range.start == item_offset
+                );
+                candidate.scope == scope
+                    && !is_moving_import
+                    && candidate.gates.overlaps(condition)
+                    && collect_use_bindings(&candidate.item.tree)
+                        .iter()
+                        .any(|supplier| {
+                            let path = supplier.path();
+                            let names_itself = path == first_name
+                                || path.split_once("::") == Some((first_name, first_name));
+                            supplier.name() == Some(first_name)
+                                && (candidate.item.leading_colon.is_some() || !names_itself)
+                        })
+            })
     }
 
     fn add_candidate(&mut self, scope: usize, item: ItemUse, origin: ImportOrigin) {

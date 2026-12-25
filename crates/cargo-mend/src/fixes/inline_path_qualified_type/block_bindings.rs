@@ -22,13 +22,13 @@ use crate::fixes::imports;
 use crate::fixes::imports::UseBinding;
 use crate::rust_syntax;
 
-pub(super) enum BlockBindings {
+pub(in crate::fixes) enum BlockBindings {
     Named(BTreeSet<String>),
     Unknown,
 }
 
 #[derive(PartialEq, Eq)]
-pub(super) enum BlockBinding {
+pub(in crate::fixes) enum BlockBinding {
     MayBind,
     Absent,
 }
@@ -109,7 +109,7 @@ const BUILT_IN_ATTRIBUTES: BuiltInAttributes = BuiltInAttributes {
 };
 
 impl BlockBindings {
-    pub(super) fn collect(block: &Block, binds_no_name: impl Fn(&Path) -> bool) -> Self {
+    pub(in crate::fixes) fn collect(block: &Block, binds_no_name: impl Fn(&Path) -> bool) -> Self {
         let mut names = BTreeSet::new();
         for statement in &block.stmts {
             let item = match statement {
@@ -194,11 +194,16 @@ impl BlockBindings {
         if scopes.is_empty() {
             return BlockBinding::Absent;
         }
-        let name = name.unraw().to_string();
+        Self::lookup_name(scopes, &name.to_string())
+    }
+
+    /// The lookup of a path segment that has no `Ident`. `name` can start with `r#`.
+    pub(in crate::fixes) fn lookup_name(scopes: &[Self], name: &str) -> BlockBinding {
+        let name = rust_syntax::unraw_name(name);
         for scope in scopes.iter().rev() {
             match scope {
                 Self::Unknown => return BlockBinding::MayBind,
-                Self::Named(names) if names.contains(&name) => return BlockBinding::MayBind,
+                Self::Named(names) if names.contains(name) => return BlockBinding::MayBind,
                 Self::Named(_) => {},
             }
         }

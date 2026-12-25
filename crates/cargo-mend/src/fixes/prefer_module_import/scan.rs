@@ -5,11 +5,13 @@ use std::path::Path;
 
 use anyhow::Context;
 use anyhow::Result;
+use proc_macro2::LineColumn;
 use syn::File;
 use syn::Item;
 use syn::spanned::Spanned;
 use syn::visit::Visit;
 
+use super::bare_reference::BareReference;
 use super::descendant_imports;
 use super::function_imports::ImportDetector;
 use super::function_imports::ImportTarget;
@@ -17,7 +19,6 @@ use super::function_imports::RawCandidate;
 use super::inline_calls;
 use super::inline_calls::InlineCallCandidate;
 use super::inline_calls::InlineCallDetector;
-use super::references::BareReference;
 use super::references::ImportReference;
 use super::references::ImportedNames;
 use super::references::ReferenceCollector;
@@ -318,20 +319,7 @@ fn scan_file(
         return Ok((Vec::new(), Vec::new()));
     }
 
-    let imported_names = ImportedNames {
-        functions:       module_to_functions
-            .values()
-            .flatten()
-            .map(|candidate| candidate.function_name.clone())
-            .collect(),
-        written_modules: module_to_functions
-            .values()
-            .flatten()
-            .filter(|candidate| candidate.import_target == ImportTarget::OtherModule)
-            .map(|candidate| (candidate.span_start, candidate.module_name.clone()))
-            .collect(),
-    };
-
+    let imported_names = collect_imported_names(&module_to_functions, &inline_candidates);
     let mut collector = ReferenceCollector::new(
         indexed,
         crate_sources,
@@ -340,7 +328,15 @@ fn scan_file(
     );
     Visit::visit_file(&mut collector, syntax);
 
-    drop_preserved_import_candidates(&collector.preserved_imports, &mut module_to_functions);
+    drop_preserved_import_candidates(
+        &collector.preserved_imports,
+        &collector.kept_imports,
+        &mut module_to_functions,
+    );
+    inline_candidates.retain(|candidate| match candidate.import_target {
+        ImportTarget::ParentModule => true,
+        ImportTarget::OtherModule => collector.short_calls.contains(&candidate.prefix_start),
+    });
     let references = collector.references?;
     let bindings = RewriteBinding::collect(indexed, &module_to_functions, &references)?;
 
@@ -392,6 +388,27 @@ fn detect_candidates<'a>(
     };
     inline_call_detector.visit_file(syntax, source);
     (import_detector.candidates, inline_call_detector.candidates)
+}
+
+fn collect_imported_names(
+    module_to_functions: &BTreeMap<String, Vec<RawCandidate>>,
+    inline_candidates: &[InlineCallCandidate],
+) -> ImportedNames {
+    let functions = || module_to_functions.values().flatten();
+    ImportedNames {
+        functions:       functions()
+            .map(|candidate| candidate.function_name.clone())
+            .collect(),
+        written_modules: functions()
+            .filter(|candidate| candidate.import_target == ImportTarget::OtherModule)
+            .map(|candidate| (candidate.span_start, candidate.absolute_module.clone()))
+            .collect(),
+        inline_calls:    inline_candidates
+            .iter()
+            .filter(|candidate| candidate.import_target == ImportTarget::OtherModule)
+            .map(|candidate| (candidate.prefix_start, candidate.absolute_module.clone()))
+            .collect(),
+    }
 }
 
 /// What the candidate drops read about the scanned file.
@@ -617,14 +634,20 @@ fn drop_names_of_included_text(
 /// or a macro names them, or a struct field shorthand uses them. The rewrite
 /// cannot change those uses into paths, so removing the import would leave them
 /// unresolved (E0425). `preserved_imports` also has a name whose call can reach a
-/// different binding in some build, because one path cannot name both targets. It also
-/// has a name with a call where the module name of the rewrite names something else.
+/// different binding in some build, because one path cannot name both targets.
+///
+/// `kept_imports` drops one candidate by its `span_start`. `RewriteBinding::collect` connects a
+/// call to its import by the same start, so the calls of a dropped candidate get no edit.
 fn drop_preserved_import_candidates(
     preserved_names: &BTreeSet<String>,
+    kept_imports: &BTreeSet<LineColumn>,
     module_to_functions: &mut BTreeMap<String, Vec<RawCandidate>>,
 ) {
     module_to_functions.retain(|_, functions| {
-        functions.retain(|candidate| !preserved_names.contains(&candidate.function_name));
+        functions.retain(|candidate| {
+            !preserved_names.contains(&candidate.function_name)
+                && !kept_imports.contains(&candidate.span_start)
+        });
         !functions.is_empty()
     });
 }
@@ -968,6 +991,40 @@ mod tests {
         )])
     }
 
+    /// The short path `tools::sub` found `second::tools` in the block (E0432).
+    #[test]
+    fn block_import_keeps_the_crate_path_of_a_child_module() -> anyhow::Result<()> {
+        assert_scopes_rewritten(&[(
+            "mod outer { pub mod tools { pub mod sub { pub fn run() {} } }\n\
+             fn run() {}\n\
+             fn check() { use crate::second::tools; use crate::outer::tools::sub::run; run(); } }\n",
+            "mod outer { pub mod tools { pub mod sub { pub fn run() {} } }\n\
+             fn run() {}\n\
+             fn check() { use crate::second::tools; use crate::outer::tools::sub; sub::run(); } }\n",
+        )])
+    }
+
+    /// A block cannot change the path of an import at the module or a `super` path.
+    #[test]
+    fn safe_short_module_paths_are_still_written() -> anyhow::Result<()> {
+        assert_scopes_rewritten(&[
+            (
+                "mod outer { pub mod tools { pub mod sub { pub fn run() {} } }\n\
+                 fn check() { run(); }\n\
+                 use crate::outer::tools::sub::run; }\n",
+                "mod outer { pub mod tools { pub mod sub { pub fn run() {} } }\n\
+                 fn check() { sub::run(); }\n\
+                 use tools::sub; }\n",
+            ),
+            (
+                "mod outer { pub mod tools { pub mod sub { pub fn run() {} } }\n\
+                 mod inner { fn check() { use crate::outer::tools::sub::run; run(); } } }\n",
+                "mod outer { pub mod tools { pub mod sub { pub fn run() {} } }\n\
+                 mod inner { fn check() { use super::tools::sub; sub::run(); } } }\n",
+            ),
+        ])
+    }
+
     /// A call changed when an import in a different scope had its name (E0433).
     #[test]
     fn module_import_changes_calls_only_in_the_scope_of_the_import() -> anyhow::Result<()> {
@@ -1204,6 +1261,308 @@ mod tests {
             assert_scopes_rewritten(&[(scopes, scopes)])?;
         }
         Ok(())
+    }
+
+    /// `tools::run()` would name `second::tools`, which the block imports.
+    #[test]
+    fn inline_call_keeps_its_path_near_an_import_of_a_different_module() -> anyhow::Result<()> {
+        let scopes = "use crate::second::helpers;\n\
+                      fn check() { use crate::second::tools; \
+                      crate::first::tools::run(); tools::help(); }\n";
+        assert_scopes_rewritten(&[(scopes, scopes)])
+    }
+
+    /// The glob of the block brings in `second::tools`.
+    #[test]
+    fn inline_call_keeps_its_path_near_a_glob_with_a_different_module() -> anyhow::Result<()> {
+        let scopes = "use crate::second::helpers;\n\
+                      fn check() { use crate::second::*; \
+                      crate::first::tools::run(); tools::help(); }\n";
+        assert_scopes_rewritten(&[(scopes, scopes)])
+    }
+
+    /// `tools::run()` would name `second::tools` only in the builds that have the import.
+    #[test]
+    fn inline_call_keeps_its_path_near_a_gated_import() -> anyhow::Result<()> {
+        let scopes = "use crate::second::helpers;\n\
+                      fn check() { #[cfg(unix)] use crate::second::tools; \
+                      crate::first::tools::run(); }\n";
+        assert_scopes_rewritten(&[(scopes, scopes)])
+    }
+
+    /// The import of `second::tools` in `check` does not stop the change in `other`.
+    #[test]
+    fn inline_call_is_shortened_where_no_nearer_name_exists() -> anyhow::Result<()> {
+        assert_scopes_rewritten(&[(
+            "use crate::second::helpers;\n\
+             fn check() { use crate::second::tools; crate::first::tools::run(); tools::help(); }\n\
+             fn other() { crate::first::tools::run(); }\n",
+            "use crate::second::helpers;\n\
+             use crate::first::tools;\n\
+             fn check() { use crate::second::tools; crate::first::tools::run(); tools::help(); }\n\
+             fn other() { tools::run(); }\n",
+        )])
+    }
+
+    #[test]
+    fn inline_call_in_a_signature_is_shortened() -> anyhow::Result<()> {
+        assert_scopes_rewritten(&[(
+            "use crate::second::helpers;\n\
+             fn check(_: [u8; crate::first::tools::run()]) {}\n",
+            "use crate::second::helpers;\n\
+             use crate::first::tools;\n\
+             fn check(_: [u8; tools::run()]) {}\n",
+        )])
+    }
+
+    /// The import of the file stays. The call in the signature of `size` must change with the
+    /// import in `other`, or it would use the import of the file.
+    #[test]
+    fn call_in_a_signature_changes_with_its_import() -> anyhow::Result<()> {
+        assert_scopes_rewritten(&[(
+            "use crate::first::tools::run;\n\
+             fn check() { use crate::second::tools; run(); tools::help(); }\n\
+             fn other() { use crate::second::helpers::run; fn size(_: [u8; run()]) {} }\n",
+            "use crate::first::tools::run;\n\
+             fn check() { use crate::second::tools; run(); tools::help(); }\n\
+             fn other() { use crate::second::helpers; fn size(_: [u8; helpers::run()]) {} }\n",
+        )])
+    }
+
+    #[test]
+    fn call_in_a_type_or_a_pattern_changes_with_its_import() -> anyhow::Result<()> {
+        for scope in [
+            "fn check() -> [u8; run()] { [0] }",
+            "trait Size { fn size(_: [u8; run()]); fn other(_: [u8; run()]) {} }",
+            "impl Row { fn size(_: [u8; run()]) {} }",
+            "fn check() { let row: [u8; run()] = [0]; }",
+            "fn check() { let row = |_: [u8; run()]| -> [u8; run()] { [0] }; }",
+            "fn check() { size::<{ run() }>(); }",
+            "fn check() { <[u8; run()]>::default(); }",
+            "fn check() { if let Row::<{ run() }>(_) = row() {} }",
+            "fn check() { for Row::<{ run() }>(_) in rows() {} }",
+            "fn check() { match row() { Row::<{ run() }>(_) if run() == 1 => {}, _ => {} } }",
+        ] {
+            let scopes = format!("use crate::first::tools::run;\n{scope}\n");
+            let expected = format!(
+                "use crate::first::tools;\n{}\n",
+                scope.replace("run()", "tools::run()")
+            );
+            assert_scopes_rewritten(&[(scopes.as_str(), expected.as_str())]).context(scope)?;
+        }
+        Ok(())
+    }
+
+    /// The parameter hides the import in the body, but not in the signature.
+    #[test]
+    fn parameter_does_not_hide_an_import_in_its_signature() -> anyhow::Result<()> {
+        assert_scopes_rewritten(&[(
+            "use crate::first::tools::run;\n\
+             fn check(run: [u8; run()]) -> [u8; run()] { run }\n\
+             fn other() { let size = |run: [u8; run()]| run; }\n",
+            "use crate::first::tools;\n\
+             fn check(run: [u8; tools::run()]) -> [u8; tools::run()] { run }\n\
+             fn other() { let size = |run: [u8; tools::run()]| run; }\n",
+        )])
+    }
+
+    #[test]
+    fn const_parameter_hides_an_import_in_its_item() -> anyhow::Result<()> {
+        for scope in [
+            "fn check<const run: usize>(_: [u8; run]) -> usize { run }",
+            "struct Row<const run: usize>([u8; run]);",
+            "impl<const run: usize> Row<run> { fn size(_: [u8; run]) -> usize { run } }",
+            "impl Row { fn size<const run: usize>(_: [u8; run]) -> usize { run } }",
+            "trait Size { fn size<const run: usize>(_: [u8; run]); }",
+        ] {
+            let scopes =
+                format!("use crate::first::tools::run;\nfn other() {{ run(); }}\n{scope}\n");
+            let expected =
+                format!("use crate::first::tools;\nfn other() {{ tools::run(); }}\n{scope}\n");
+            assert_scopes_rewritten(&[(scopes.as_str(), expected.as_str())]).context(scope)?;
+        }
+        Ok(())
+    }
+
+    /// `tools::run()` would name the type parameter.
+    #[test]
+    fn type_parameter_with_the_module_name_keeps_the_import() -> anyhow::Result<()> {
+        let scopes = "use crate::first::tools::run;\n\
+                      fn check<tools>(_: tools) { run(); }\n";
+        assert_scopes_rewritten(&[(scopes, scopes)])
+    }
+
+    /// `syn` does not parse the macro of a pattern or the item with no body.
+    #[test]
+    fn name_in_unparsed_tokens_keeps_the_import() -> anyhow::Result<()> {
+        for scopes in [
+            "use crate::first::tools::run;\n\
+             fn check() { run(); let bind!(run) = 1; }\n",
+            "use crate::first::tools::run;\n\
+             fn check() { run(); }\n\
+             fn size(_: [u8; run()]);\n",
+        ] {
+            assert_scopes_rewritten(&[(scopes, scopes)])?;
+        }
+        Ok(())
+    }
+
+    /// The import in the inner block of `check` stays with its call. The import of the file has
+    /// the same function name and changes with the call in `other`.
+    #[test]
+    fn kept_block_import_does_not_stop_the_import_of_the_file() -> anyhow::Result<()> {
+        assert_scopes_rewritten(&[(
+            "use crate::first::tools::run;\n\
+             fn other() { run(); }\n\
+             fn check() { use crate::second::tools; \
+             { use crate::first::tools::run; run(); tools::help(); } }\n",
+            "use crate::first::tools;\n\
+             fn other() { tools::run(); }\n\
+             fn check() { use crate::second::tools; \
+             { use crate::first::tools::run; run(); tools::help(); } }\n",
+        )])
+    }
+
+    /// `tools::run()` in `check` would name `second::tools`, so the import of the file stays with
+    /// both of its calls. The import in `inner` changes with its call.
+    #[test]
+    fn kept_file_import_does_not_stop_the_import_of_a_child() -> anyhow::Result<()> {
+        assert_scopes_rewritten(&[(
+            "use crate::first::tools::run;\n\
+             fn other() { run(); }\n\
+             fn check() { use crate::second::tools; run(); tools::help(); }\n\
+             mod inner { use crate::second::helpers::run; fn check() { run(); } }\n",
+            "use crate::first::tools::run;\n\
+             fn other() { run(); }\n\
+             fn check() { use crate::second::tools; run(); tools::help(); }\n\
+             mod inner { use crate::second::helpers; fn check() { helpers::run(); } }\n",
+        )])
+    }
+
+    /// An import of `first::tools` in the inner block would change the module of `tools::help()`.
+    #[test]
+    fn block_import_does_not_hide_a_module_of_an_outer_block() -> anyhow::Result<()> {
+        let scopes = "fn check() { use crate::second::tools; \
+                      { use crate::first::tools::run; run(); tools::help(); } }\n";
+        assert_scopes_rewritten(&[(scopes, scopes)])
+    }
+
+    /// The import has no call, but its module name would still hide `second::tools`.
+    #[test]
+    fn block_import_without_a_call_does_not_hide_an_outer_module() -> anyhow::Result<()> {
+        let scopes = "fn check() { use crate::second::tools; \
+                      { use crate::first::tools::run; tools::help(); } }\n";
+        assert_scopes_rewritten(&[(scopes, scopes)])
+    }
+
+    /// An import of `first::tools` would win over `second::tools` from the glob.
+    #[test]
+    fn block_import_does_not_hide_a_module_from_a_glob_of_its_block() -> anyhow::Result<()> {
+        let scopes = "fn check() { use crate::first::tools::run; use crate::second::*; \
+                      run(); tools::help(); }\n";
+        assert_scopes_rewritten(&[(scopes, scopes)])
+    }
+
+    /// The outer block has no `tools`.
+    #[test]
+    fn block_import_changes_when_the_outer_block_has_no_such_name() -> anyhow::Result<()> {
+        assert_scopes_rewritten(&[(
+            "fn check() { use crate::second::helpers; \
+             { use crate::first::tools::run; run(); helpers::run(); } }\n",
+            "fn check() { use crate::second::helpers; \
+             { use crate::first::tools; tools::run(); helpers::run(); } }\n",
+        )])
+    }
+
+    /// Both blocks give `tools` the same module.
+    #[test]
+    fn block_import_changes_when_the_outer_block_has_the_same_module() -> anyhow::Result<()> {
+        assert_scopes_rewritten(&[(
+            "fn check() { use crate::first::tools; \
+             { use crate::first::tools::run; run(); tools::other(); } }\n",
+            "fn check() { use crate::first::tools; \
+             { use crate::first::tools; tools::run(); tools::other(); } }\n",
+        )])
+    }
+
+    /// Two imports would give the block the name `tools` (E0252).
+    #[test]
+    fn block_import_does_not_repeat_the_name_of_a_later_import() -> anyhow::Result<()> {
+        let scopes = "fn check() { use crate::first::tools::run; use crate::second::tools; \
+                      run(); }\n";
+        assert_scopes_rewritten(&[(scopes, scopes)])
+    }
+
+    /// An import and a module would give the block the name `tools` (E0255).
+    #[test]
+    fn block_import_does_not_repeat_the_name_of_a_module_in_its_block() -> anyhow::Result<()> {
+        let scopes = "fn check() { use crate::first::tools::run; mod tools {} run(); }\n";
+        assert_scopes_rewritten(&[(scopes, scopes)])
+    }
+
+    /// Two imports would give the block the name `tools` (E0252).
+    #[test]
+    fn block_import_does_not_repeat_the_name_of_an_earlier_import() -> anyhow::Result<()> {
+        let scopes = "fn check() { use crate::second::tools; use crate::first::tools::run; \
+                      run(); }\n";
+        assert_scopes_rewritten(&[(scopes, scopes)])
+    }
+
+    /// The block already imports the module, so the function import goes away.
+    #[test]
+    fn block_import_joins_an_import_of_the_same_module() -> anyhow::Result<()> {
+        assert_scopes_rewritten(&[(
+            "fn check() {\n\
+             use crate::first::tools::run;\n\
+             use crate::first::tools;\n\
+             run(); tools::other(); }\n",
+            "fn check() {\n\
+             use crate::first::tools;\n\
+             tools::run(); tools::other(); }\n",
+        )])
+    }
+
+    /// `super::*` in the block reaches `second::helpers::run` through the glob of the file.
+    #[test]
+    fn block_glob_counts_an_unknown_glob_of_the_module_it_reaches() -> anyhow::Result<()> {
+        let scopes = "use crate::second::helpers::*;\n\
+                      mod inner { use crate::first::tools::run; \
+                      fn check() { use super::*; run(); } }\n";
+        assert_scopes_rewritten(&[(scopes, scopes)])
+    }
+
+    /// The glob of the file has a path of one name, `helpers`.
+    #[test]
+    fn block_glob_counts_a_glob_with_one_name_of_the_module_it_reaches() -> anyhow::Result<()> {
+        let scopes = "mod helpers { pub fn run() {} }\n\
+                      use helpers::*;\n\
+                      mod inner { use crate::first::tools::run; \
+                      fn check() { use super::*; run(); } }\n";
+        assert_scopes_rewritten(&[(scopes, scopes)])
+    }
+
+    /// No glob in `inner` reaches the glob of the file.
+    #[test]
+    fn unknown_glob_of_a_module_does_not_stop_repairs_in_its_child() -> anyhow::Result<()> {
+        assert_scopes_rewritten(&[(
+            "use crate::second::helpers::*;\n\
+             mod inner { use crate::first::tools::run; fn check() { run(); } }\n",
+            "use crate::second::helpers::*;\n\
+             mod inner { use crate::first::tools; fn check() { tools::run(); } }\n",
+        )])
+    }
+
+    /// The glob of the file brings in enum variants, not functions.
+    #[test]
+    fn enum_glob_of_a_module_does_not_stop_repairs_below_a_block_glob() -> anyhow::Result<()> {
+        assert_scopes_rewritten(&[(
+            "enum Choice { First }\n\
+             use Choice::*;\n\
+             mod inner { use crate::first::tools::run; fn check() { use super::*; run(); } }\n",
+            "enum Choice { First }\n\
+             use Choice::*;\n\
+             mod inner { use crate::first::tools; fn check() { use super::*; tools::run(); } }\n",
+        )])
     }
 
     fn assert_field_import_preserved(body: &str) -> anyhow::Result<()> {
@@ -1542,6 +1901,7 @@ fn collect(identity: u64) {
         let names = super::ImportedNames {
             functions:       BTreeSet::from(["run".to_string()]),
             written_modules: BTreeMap::new(),
+            inline_calls:    BTreeMap::new(),
         };
         let mut collector = super::ReferenceCollector::new(&source, crate_sources, &[], &names);
         syn::visit::Visit::visit_file(&mut collector, &syntax);
