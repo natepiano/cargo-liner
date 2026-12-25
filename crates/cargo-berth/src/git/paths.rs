@@ -19,6 +19,7 @@ use super::checkpoint_evidence::CheckpointEvidence;
 use super::checkpoint_evidence::CheckpointEvidenceStep;
 use super::command;
 use super::command::GitReply;
+use super::constants::GIT_ANCESTOR_RANGE_INFIX;
 use super::constants::GIT_DENSE_COMBINED_ARG;
 use super::constants::GIT_DIFF_TREE_COMMAND;
 use super::constants::GIT_EXCLUDE_REVISION_PREFIX;
@@ -51,6 +52,7 @@ use super::constants::GIT_ROOT_ARG;
 use super::constants::GIT_STDIN_ARG;
 use super::constants::GIT_SYMMETRIC_RANGE_INFIX;
 use super::error::GitError;
+use super::error::GitOutputSource;
 use super::error::GitText;
 use super::object::CommitObjectResolution;
 use super::object::OperationObjectReader;
@@ -1096,7 +1098,8 @@ pub(crate) fn checkpoint_range_intersection(
     unlanded_commit(repository_root, bases.lines(), excluded)
 }
 
-fn merge_bases(
+/// The merge bases of `left` and `right`, one in each line. Unrelated commits give no line.
+pub(crate) fn merge_bases(
     repository_root: &Path,
     left: &str,
     right: &str,
@@ -1425,11 +1428,55 @@ pub(crate) fn files_without_commits_since(
     branch: &FullRefName,
     mut files: Vec<ReservationScopePath>,
 ) -> Result<Vec<ReservationScopePath>, GitError> {
+    let reply = touched_file_log(
+        repository_root,
+        GIT_MERGE_DIFF_PER_PARENT_ARG,
+        format!("{start}{GIT_SYMMETRIC_RANGE_INFIX}{branch}"),
+        &files,
+    )?;
+    let touched = touched_file_names(&reply).collect::<HashSet<_>>();
+    files.retain(|file| !touched.contains(file.as_str().as_bytes()));
+    Ok(files)
+}
+
+/// Return each file that a commit changed. The commits are those of `end` that `start` does not
+/// have.
+///
+/// A file stays in the result when a later commit removed it or gave it back its first content. A
+/// merge adds only the files that differ from all its parents.
+pub(crate) fn files_changed_since(
+    repository_root: &Path,
+    start: &GitObjectId,
+    end: &GitObjectId,
+) -> Result<Vec<ReservationScopePath>, GitError> {
+    let reply = touched_file_log(
+        repository_root,
+        GIT_DENSE_COMBINED_ARG,
+        format!("{start}{GIT_ANCESTOR_RANGE_INFIX}{end}"),
+        &[],
+    )?;
+    touched_file_names(&reply)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|name| {
+            let name = GitOutputSource::Child(&reply.source).text(name.to_vec())?;
+            GitOutputSource::Child(&reply.source).path(&name)
+        })
+        .collect()
+}
+
+/// Read the files that each commit of `range` touches. An empty list of `files` selects all files.
+fn touched_file_log(
+    repository_root: &Path,
+    merge_diff: &str,
+    range: String,
+    files: &[ReservationScopePath],
+) -> Result<GitReply, GitError> {
     let mut arguments = [
         GIT_LOG_COMMAND,
         GIT_NO_COMMIT_FORMAT_ARG,
         GIT_FULL_HISTORY_ARG,
-        GIT_MERGE_DIFF_PER_PARENT_ARG,
+        merge_diff,
         GIT_NAME_ONLY_ARG,
         GIT_NUL_TERMINATED_ARG,
         GIT_NO_RENAMES_ARG,
@@ -1439,15 +1486,19 @@ pub(crate) fn files_without_commits_since(
     ]
     .map(str::to_owned)
     .to_vec();
-    arguments.push(format!("{start}{GIT_SYMMETRIC_RANGE_INFIX}{branch}"));
+    arguments.push(range);
     arguments.push(GIT_PATHSPEC_SEPARATOR.to_owned());
     arguments.extend(
         files
             .iter()
             .map(|file| format!("{GIT_LITERAL_TOP_PATHSPEC_PREFIX}{file}")),
     );
-    let reply = command::query(repository_root, arguments)?.success()?;
-    let touched = reply
+    command::query(repository_root, arguments)?.success()
+}
+
+/// The file names of a [`touched_file_log`] reply.
+fn touched_file_names(reply: &GitReply) -> impl Iterator<Item = &[u8]> {
+    reply
         .output
         .stdout
         .split(|byte| *byte == 0)
@@ -1456,9 +1507,7 @@ pub(crate) fn files_without_commits_since(
             let start = name.iter().take_while(|byte| **byte == b'\n').count();
             &name[start..]
         })
-        .collect::<HashSet<_>>();
-    files.retain(|file| !touched.contains(file.as_str().as_bytes()));
-    Ok(files)
+        .filter(|name| !name.is_empty())
 }
 
 /// The record boundary emitted by the batched incursion-attribution log.

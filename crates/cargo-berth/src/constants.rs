@@ -24,6 +24,18 @@ pub(crate) const GATE_TIMINGS_ENVIRONMENT: &str = "CARGO_BERTH_GATE_TIMINGS";
 pub(crate) const IMMEDIATE_STOP_SUMMARY: &str =
     "cargo-berth detected drift that requires an immediate stop.";
 
+// kept work
+/// The `--why` value of each `release --keep-work` command that a refusal proposes.
+pub(crate) const KEEP_WORK_REASON: &str = "Keep the saved work";
+/// File in the ledger directory with the judgments and the messages of the kept commits.
+pub(crate) const KEPT_WORK_RECORD_FILE_NAME: &str = "kept-work.json";
+/// Summary of each message about kept commits.
+pub(crate) const KEPT_WORK_SUMMARY: &str =
+    "cargo-berth keeps commits that have no proof on the target.";
+/// Most kept commits that one full pass judges, and also most proofs that it gives. Each commit of
+/// a range needs its own proof. The next pass continues after the proved commits.
+pub(crate) const MAXIMUM_KEPT_WORK_PROOFS: usize = 8;
+
 // orphan retirement
 /// The explanation `OrphanRetirementReason::derived` records when reconciliation, rather than the
 /// user, ends an orphaned reservation. It names the two facts that authorized it, because the

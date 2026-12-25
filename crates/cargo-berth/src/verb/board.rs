@@ -1,5 +1,6 @@
 //! Board command over one reconciled locked replay shared by both renderers.
 
+use std::io::Write as _;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -16,6 +17,7 @@ use crate::cli::CliOutputFormat;
 use crate::config::Enrollment;
 use crate::git::RetentionMaintenance;
 use crate::ids::ReservationId;
+use crate::kept_work;
 use crate::ledger::JournalPosition;
 use crate::ledger::Ledger;
 use crate::output;
@@ -140,6 +142,12 @@ pub(crate) fn execute(
             return BoardDisplayOutcome::FactsUnavailable(error.into_output(CommandVerb::Board));
         },
     };
+    let ended = report.ended().collect::<Vec<_>>();
+    let kept_work = kept_work::review(
+        &invocation_directory,
+        &ended,
+        report.journal_snapshot.reservations(),
+    );
     let outcome = match output_selection {
         BoardOutputSelection::CompleteBoard => {
             execute_complete_board(&invocation_directory, &report, output_format)
@@ -151,7 +159,8 @@ pub(crate) fn execute(
     let with_report = |output: OutputEnvelope| {
         let output = output
             .with_retention_maintenance(&report.retention_maintenance)
-            .with_automatic_releases(&report.settlements);
+            .with_automatic_releases(&report.settlements)
+            .with_kept_work(kept_work.clone());
         // A hook reads no remote and asks for no action, so it does not name the branches.
         match EngineAnswerOccasion::current() {
             EngineAnswerOccasion::DirectInvocation => {
@@ -176,7 +185,12 @@ pub(crate) fn execute(
         BoardDisplayOutcome::TerminalFailedAfterOpening(output) => {
             BoardDisplayOutcome::TerminalFailedAfterOpening(with_report(output))
         },
-        BoardDisplayOutcome::TerminalRestored => BoardDisplayOutcome::TerminalRestored,
+        BoardDisplayOutcome::TerminalRestored => {
+            for message in &kept_work {
+                let _ = writeln!(std::io::stderr().lock(), "{message}");
+            }
+            BoardDisplayOutcome::TerminalRestored
+        },
         BoardDisplayOutcome::FactsUnavailable(output) => {
             BoardDisplayOutcome::FactsUnavailable(with_complete_report(output))
         },

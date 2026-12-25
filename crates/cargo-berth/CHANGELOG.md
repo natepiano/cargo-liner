@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- An open `release` with the status `evidence_revalidated` and the evidence
+  `not_integrated` has `pending_paths`: the reserved or accepted files that the
+  integration target does not have or can lack. The list is absent if Git cannot compare the files (List 6322).
 - Refused `check` and `claim` requests append an `overlap_refused` journal
   record naming the requester, the refused paths and each overlapping holder.
   Recording is best effort and leaves the blocked envelope unchanged if the
@@ -47,6 +50,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A `PostToolUse` answer that stops the run and has a new line states all its lines, also those that the reader already received. The agent then finds in that answer which incident stops it. An answer without a new line stays quiet (List 6143).
 
 - `init --compact-journal --json` reports the removed and the remaining records and bytes of each journal operation in the new field `operations`. Each complete compaction plan, automatic or on demand, writes the same counts to `journal-operations.json` in the ledger directory (List 3020).
+- `journal-operations.json` has the new field `kept_history`: the kept records and bytes for each rule that keeps history, and the ids of the reservations that keep the most bytes. After the upgrade, a command that can compact makes one new plan if at least 16 MiB are due, also when an older program saved a result. The check for expired history runs at most once per minute, so this can be a later command. A refusal marker prevents this plan until the journal grows by 16 MiB, and a saved result that was not published delays it for at most 10 minutes. An automatic compaction now saves that result before its plan starts. If the command is killed during the plan, the next automatic plan waits 10 minutes, not only until the next check (List 3020).
 
 ### Changed
 
@@ -442,6 +446,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   widening or a first touch. Before, the hook left out that reservation, and nothing
   told the session to restore the commit. Beside an incursion, the `presentation` of
   `drift --json` now also has the collisions and these reservations.
+- `cargo-berth` never removes the last ref of a commit that has no proof on the
+  integration target. Before, the end of a reservation deleted the refs of its later
+  commits and of its commits from before the claim. A moved HEAD and the end of a plan
+  shrink hold also deleted refs without a proof, and a new checkpoint kept no ref to the
+  old one. Now the commits stay at
+  `refs/cargo-berth/kept-work/<id>/<commit>` until the target has the work. A commit
+  with a file, or a part of a file, that a later commit removed also stays.
+  `release --keep-work` also keeps the protected commit. `--abandon` and
+  `--retire-orphan` keep no ref. A commit that an earlier version left only at
+  `refs/cargo-berth/reservations/<id>` also gets a ref before `cargo-berth` deletes that
+  one (List 6291).
+- The owner of an ended reservation gets one message when no local branch and no worktree
+  has a commit without a proof. The message names the commit and the commands that get it
+  back or drop it (List 6291).
+- A stale outstanding reservation ends when its protected commit has the content of the
+  start of the work. Before, it stayed open, because no target commit could prove work
+  that does not exist (List 6291).
+- A refusal can name a holder that did not reserve the file, but its saved commit changed
+  it. The refusal then names the `release` command that frees the file (List 6291).
 
 ### Notes
 
