@@ -2,6 +2,14 @@
 
 mod agenda;
 pub(crate) mod constants;
+mod notices;
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod notices_tests;
+mod notifier;
 pub(crate) mod pass;
 #[cfg(test)]
 #[allow(
@@ -9,6 +17,7 @@ pub(crate) mod pass;
     reason = "tests should panic on unexpected values"
 )]
 mod pass_tests;
+mod program;
 pub(crate) mod repair;
 #[cfg(test)]
 #[allow(
@@ -17,6 +26,7 @@ pub(crate) mod repair;
 )]
 mod repair_tests;
 pub(crate) mod restore;
+mod restore_failure;
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -32,3 +42,4 @@ pub(crate) mod timer;
     reason = "tests should panic on unexpected values"
 )]
 mod timer_tests;
+mod wake_check;

@@ -8,36 +8,37 @@ use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::Duration;
 
 use serde::Deserialize;
 use serde::Serialize;
 
-use super::agenda;
 use super::constants::MAILBOX_OPTION;
 use super::constants::NO_START_LIMIT;
-use super::constants::REPAIR_COMMAND;
 use super::constants::RESTART;
 use super::constants::RESTART_FIRST;
 use super::constants::RESTORE_AGAIN_PREFIX;
 use super::constants::RESTORE_COMMAND;
-use super::constants::RESTORE_FAILURE_FILE;
 use super::constants::RESTORE_FILE;
 use super::constants::RESTORE_OPTIONS;
+use super::constants::RESTORE_TIME;
+use super::notifier;
+use super::notifier::NoticeError;
+use super::notifier::Notifier;
 use super::pass;
 use super::pass::OptionError;
-use super::pass::WakeVersion;
-use super::repair::AlertState;
-use super::repair::LastError;
+use super::restore_failure;
 use super::state_file::StateError;
 use super::state_file::StateFile;
 use super::state_file::StoredState;
-use super::timer::ArmedWake;
 use super::timer::TimerError;
 use super::timer::Timers;
 use super::timer::UnitState;
-use crate::address::Address;
+use super::wake_check;
+use super::wake_check::CheckReason;
+use super::wake_check::Checked;
+use super::wake_check::WakeCheck;
 use crate::budget::Budget;
+use crate::budget::Deadline;
 use crate::cli;
 use crate::cli::arguments::Arguments;
 use crate::config::Settings;
@@ -46,20 +47,8 @@ use crate::constants::HomeError;
 use crate::identity::MachineName;
 use crate::identity::MailboxId;
 use crate::mailbox;
-use crate::mailbox::Mailbox;
 use crate::mailbox::MailboxError;
-use crate::mailbox::arming;
-use crate::mailbox::arming::Replacement;
-use crate::mailbox::delivery::IndexBuild;
-use crate::mailbox::delivery::RecipientFacts;
-use crate::mailbox::lock::MailboxLock;
-use crate::mailbox::schedule;
-use crate::mailbox::schedule::Schedule;
-use crate::mailbox::schedule::StoredSchedule;
-use crate::mailbox::settlement::Terms;
-use crate::message::Hold;
 use crate::message::Timestamp;
-use crate::routing::RoutingError;
 
 /// Why `restore` did not check each wake.
 #[derive(Debug, thiserror::Error)]
@@ -80,269 +69,29 @@ pub(super) enum RestoreError {
     Output(#[source] Error),
     #[error("{0} mailboxes have no verified wake")]
     Unverified(usize),
-}
-
-/// What the check of a mailbox gave.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Checked {
-    /// A timer covers the work, another writer changed the schedule during the check, or the
-    /// mailbox needs no wake.
-    Verified,
-    /// The wake was missing or too late.
-    Armed,
-}
-
-impl Checked {
-    const fn word(self) -> &'static str {
-        match self {
-            Self::Verified => "verified",
-            Self::Armed => "armed",
-        }
-    }
-}
-
-/// Reads the facts about the recipient of a mailbox.
-pub(super) type ReadFacts<'a> =
-    dyn Fn(&MailboxId, &Settings, &mut Budget) -> Result<RecipientFacts, RoutingError> + 'a;
-
-/// Why a mailbox gets a check.
-#[derive(Clone, Copy, Debug)]
-enum CheckReason {
-    Restore,
-    /// The pass of this version failed.
-    Repair(WakeVersion),
-}
-
-impl CheckReason {
-    const fn command(self) -> &'static str {
-        match self {
-            Self::Restore => RESTORE_COMMAND,
-            Self::Repair(_) => REPAIR_COMMAND,
-        }
-    }
-
-    /// The timer that started the failed pass. It starts no other pass.
-    fn used_unit(self, id: &MailboxId, settings: &Settings) -> Option<String> {
-        match self {
-            Self::Restore => None,
-            Self::Repair(failed) => failed.unit(id, settings),
-        }
-    }
-}
-
-/// The wake that the schedule of a mailbox names.
-enum StoredWake {
-    Absent,
-    /// Its timer started the failed pass, so it starts no other one.
-    Used(ArmedWake),
-    /// It starts a pass when the service manager has `timer`, its timer with the suffix.
-    Usable {
-        wake:  ArmedWake,
-        timer: String,
+    #[error(
+        "the time for the checks ended: {unchecked} mailboxes got no check, and {unverified} \
+         others have no verified wake"
+    )]
+    Stopped {
+        unchecked:  usize,
+        unverified: usize,
     },
-}
-
-impl StoredWake {
-    const fn armed(&self) -> Option<&ArmedWake> {
-        match self {
-            Self::Absent => None,
-            Self::Used(wake) | Self::Usable { wake, .. } => Some(wake),
-        }
-    }
-
-    /// The timer that can start a pass.
-    fn timer(&self) -> Option<&str> {
-        match self {
-            Self::Absent | Self::Used(_) => None,
-            Self::Usable { timer, .. } => Some(timer),
-        }
-    }
-}
-
-/// What the recipient of a mailbox says about its mail.
-#[derive(Clone, Copy)]
-enum RecipientState {
-    Known {
-        hold:  Hold,
-        quiet: Duration,
-    },
-    /// No hold counts, and the pass reports the cause again.
-    Unreadable,
-}
-
-/// A mailbox with work for a pass.
-struct Candidate<'a> {
-    id:   &'a MailboxId,
-    /// The first time of the mail, the receipt checks and the retries.
-    due:  Option<Timestamp>,
-    wake: StoredWake,
-}
-
-/// The check of the wakes at one time. It reads no message and starts no delivery.
-#[derive(Clone, Copy)]
-pub(super) struct WakeCheck<'a> {
-    /// The folder of the mailboxes.
-    pub(super) mailboxes:  &'a Path,
-    pub(super) timers:     &'a Timers,
-    pub(super) read_facts: &'a ReadFacts<'a>,
-    pub(super) settings:   &'a Settings,
-    pub(super) now:        Timestamp,
-}
-
-impl WakeCheck<'_> {
-    /// Arms a wake at the time of the work when no timer covers it.
-    pub(super) fn restore(
-        &self,
-        id: &MailboxId,
-        budget: &mut Budget,
-    ) -> Result<Checked, MailboxError> {
-        self.check(id, CheckReason::Restore, budget)
-    }
-
-    /// Arms a wake after the repair interval when no timer covers the work. The wake that started
-    /// the pass `failed` is used, so it covers nothing.
-    pub(super) fn repair(
-        &self,
-        id: &MailboxId,
-        failed: WakeVersion,
-        budget: &mut Budget,
-    ) -> Result<Checked, MailboxError> {
-        self.check(id, CheckReason::Repair(failed), budget)
-    }
-
-    fn check(
-        &self,
-        id: &MailboxId,
-        reason: CheckReason,
-        budget: &mut Budget,
-    ) -> Result<Checked, MailboxError> {
-        let Some(candidate) = self.candidate(id, reason, budget)? else {
-            return Ok(Checked::Verified);
-        };
-        let timer = candidate
-            .wake
-            .timer()
-            .map_or(Ok(UnitState::Absent), |unit| {
-                self.timers.state(unit, budget)
-            })?;
-        self.cover(&candidate, timer, reason)
-    }
-
-    /// Reads the schedule of the mailbox `id`. It gives nothing when no pass has work there.
-    fn candidate<'id>(
-        &self,
-        id: &'id MailboxId,
-        reason: CheckReason,
-        budget: &mut Budget,
-    ) -> Result<Option<Candidate<'id>>, MailboxError> {
-        let StoredSchedule::Present(schedule) =
-            schedule::stored_schedule(self.mailboxes, id, budget)?
-        else {
-            return Ok(None);
-        };
-        if schedule.pass_due().is_none() {
-            return Ok(None);
-        }
-        let due = schedule.mail_due();
-        let used_unit = reason.used_unit(id, self.settings);
-        let wake = match schedule.wake {
-            None => StoredWake::Absent,
-            Some(wake) if used_unit.as_ref() == Some(&wake.unit) => StoredWake::Used(wake),
-            Some(wake) => StoredWake::Usable {
-                timer: wake.timer()?,
-                wake,
-            },
-        };
-        Ok(Some(Candidate { id, due, wake }))
-    }
-
-    /// Arms a wake for the `candidate` when its timer with the state `timer` does not cover the
-    /// work. The stored times do not show what a hold keeps, so only a gap in them needs the facts
-    /// about the recipient. The facts can change until the lock. The pass then reads them again.
-    fn cover(
-        &self,
-        candidate: &Candidate<'_>,
-        timer: UnitState,
-        reason: CheckReason,
-    ) -> Result<Checked, MailboxError> {
-        let Candidate { id, due, wake } = candidate;
-        let loaded = wake.armed().filter(|_| timer == UnitState::Loaded);
-        let is_covered = |work: Timestamp| loaded.is_some_and(|wake| self.covers(wake, work));
-        if loaded.is_some() && due.is_none_or(is_covered) {
-            return Ok(Checked::Verified);
-        }
-        let recipient = self.recipient(id, reason);
-        let mailbox = Mailbox::at(self.mailboxes, id);
-        let earliest = match reason {
-            CheckReason::Restore => self.now,
-            CheckReason::Repair(_) => self.now.plus(self.settings.repair_interval),
-        };
-        let next_wake = |lock: &MailboxLock, schedule: &Schedule, budget: &mut Budget| {
-            let stored = schedule.pass_due()?;
-            let next = match recipient {
-                RecipientState::Unreadable => Ok(Some(stored)),
-                RecipientState::Known { hold, quiet } => {
-                    let terms = Terms {
-                        settings: self.settings,
-                        now: self.now,
-                        quiet,
-                    };
-                    agenda::read(&mailbox, lock, terms, hold, budget, |agenda| {
-                        agenda.next_wake(&[])
-                    })
-                },
-            };
-            // The pass finds the same error. It repairs the index or reports the error.
-            let work = next.unwrap_or(Some(stored))?;
-            (!is_covered(work)).then(|| work.max(earliest))
-        };
-        let replacement = arming::replace_wake(
-            &mailbox,
-            wake.armed(),
-            next_wake,
-            self.timers,
-            self.settings,
-            // The read of the recipient can use the whole time of its own budget.
-            &mut pass::attempt_budget(self.settings),
-        )?;
-        Ok(match replacement {
-            Replacement::Armed => Checked::Armed,
-            Replacement::NotNeeded => Checked::Verified,
-        })
-    }
-
-    /// Whether `wake` is early enough for work at `work`. A pass that no route or slot takes waits
-    /// for the repair interval, so its wake must stay.
-    fn covers(&self, wake: &ArmedWake, work: Timestamp) -> bool {
-        wake.armed_for <= work.max(self.now).plus(self.settings.repair_interval)
-    }
-
-    /// Reads the recipient, and prints an error of the read.
-    fn recipient(&self, id: &MailboxId, reason: CheckReason) -> RecipientState {
-        let budget = &mut pass::attempt_budget(self.settings);
-        match (self.read_facts)(id, self.settings, budget) {
-            Ok(facts) => RecipientState::Known {
-                hold:  facts.hold,
-                quiet: facts.quiet.into(),
-            },
-            Err(error) => {
-                let error = anyhow::Error::from(error).context(id.clone());
-                cli::print_command_error(reason.command(), error);
-                RecipientState::Unreadable
-            },
-        }
-    }
 }
 
 /// What the check of one group of mailboxes gave.
 #[derive(Debug, Default)]
-struct GroupResult {
-    armed:      usize,
+struct GroupResult<'a> {
+    armed:        usize,
     /// The mailboxes with an error.
-    unverified: usize,
+    unverified:   usize,
+    /// The mailboxes that got no check, because the time for the checks ended.
+    unchecked:    usize,
+    /// The last mailbox with work that got its check.
+    last_checked: Option<&'a MailboxId>,
 }
 
-impl GroupResult {
+impl GroupResult<'_> {
     /// Counts and prints an error of the mailbox `id`.
     fn add_error(&mut self, id: &MailboxId, error: impl Into<anyhow::Error>) {
         self.unverified += 1;
@@ -350,20 +99,12 @@ impl GroupResult {
     }
 }
 
-/// The last mailbox of the last complete group that had a change or an error.
+/// The last mailbox of the last complete group that had a change or an error, or the last mailbox
+/// that got its check before the time for the checks ended.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RestorePosition {
     after: MailboxId,
-}
-
-/// The last failure of a `restore` for all mailboxes. The file is the only store of the alert about
-/// it.
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RestoreFailure {
-    error: LastError,
-    alert: AlertState,
 }
 
 /// The mailboxes that a call checks.
@@ -372,8 +113,8 @@ pub(super) enum Scope {
     One(MailboxId),
 }
 
-/// The check of each mailbox, in groups. A call after a stop begins after the last stored group.
-/// Then it checks the mailboxes up to there again, because a restart of the machine loses their
+/// The check of each mailbox, in groups. A call after a stop begins after the stored position. Then
+/// it checks the mailboxes up to there again, because a restart of the machine loses their
 /// timers too.
 pub(super) struct Restore<'a> {
     pub(super) state_root: &'a Path,
@@ -382,7 +123,8 @@ pub(super) struct Restore<'a> {
 
 impl Restore<'_> {
     /// Checks the mailboxes. After an error of one mailbox the others continue. The position only
-    /// saves time, so they also continue after an error of its file.
+    /// saves time, so they also continue after an error of its file. No check begins after the time
+    /// for the checks, so the caller can store the failure before the service manager stops it.
     pub(super) fn run(&self) -> Result<(), RestoreError> {
         let settings = self.check.settings;
         let file = StateFile::new(
@@ -391,7 +133,7 @@ impl Restore<'_> {
             RESTORE_FILE.to_owned(),
         );
         let mut position_errors = 0;
-        let position = match file.read::<RestorePosition>(&mut pass::attempt_budget(settings)) {
+        let position = match file.read::<RestorePosition>(&mut self.check.budget()) {
             Ok(StoredState::Present(position)) => Some(position),
             Ok(StoredState::Absent | StoredState::Damaged(_)) => None,
             Err(error) => {
@@ -404,23 +146,47 @@ impl Restore<'_> {
             .unwrap_or(usize::MAX)
             .max(1);
         let mut unverified = 0;
+        let mut last_checked = None;
         let mut groups = mailboxes.chunks(size).peekable();
         while let Some(group) = groups.next() {
             let GroupResult {
                 armed,
                 unverified: errors,
+                unchecked,
+                last_checked: last_in_group,
             } = self.restore_group(group);
             unverified += errors;
+            if unchecked > 0 {
+                // The next call begins with the mailboxes that got no check. When the reads of the
+                // first group use the whole time, there is no position. Those reads take no lock,
+                // so only a disk that does not answer or a very large group can do that.
+                if let Some(after) = last_in_group.or(last_checked)
+                    && let Err(error) =
+                        store_position(&file, after, &pass::attempt_budget(settings))
+                {
+                    print_position_error(error);
+                }
+                return Err(RestoreError::Stopped {
+                    unchecked: unchecked + groups.map(<[_]>::len).sum::<usize>(),
+                    unverified,
+                });
+            }
+            last_checked = group.last();
             // A group that needed nothing is quick to check again. After the last group no position
-            // is necessary.
+            // is necessary. When the time ended, the next turn stores the position.
             if armed + errors > 0
-                && let (Some(last), Some(_)) = (group.last(), groups.peek())
-                && let Err(error) = store_position(&file, last, settings)
+                && self.check.deadline.remaining().is_ok()
+                && let (Some(last), Some(_)) = (last_checked, groups.peek())
+                && let Err(error) = store_position(&file, last, &self.check.budget())
             {
                 count_error(&mut position_errors, error);
             }
         }
-        if let Err(error) = file.remove(&pass::attempt_budget(settings)) {
+        // The store of a failure needs the time after the checks. An old position only changes the
+        // order of the next call.
+        if self.check.deadline.remaining().is_ok()
+            && let Err(error) = file.remove(&self.check.budget())
+        {
             count_error(&mut position_errors, error);
         }
         if unverified > 0 {
@@ -434,16 +200,23 @@ impl Restore<'_> {
 
     /// Checks one group with one question about all of its timers. Each mailbox and the question
     /// have their own budgets, because another process can hold the lock of a mailbox for the whole
-    /// time of a budget. An error of the question is an error of each mailbox with work.
-    fn restore_group(&self, group: &[MailboxId]) -> GroupResult {
+    /// time of a budget. An error of the question is an error of each mailbox with work. A question
+    /// that had less than the time of one attempt and did not end is no check of a mailbox.
+    fn restore_group<'a>(&self, group: &'a [MailboxId]) -> GroupResult<'a> {
         let WakeCheck {
-            timers, settings, ..
+            timers, deadline, ..
         } = self.check;
         let mut result = GroupResult::default();
         let mut candidates = Vec::new();
         for id in group {
-            let budget = &mut pass::attempt_budget(settings);
-            match self.check.candidate(id, CheckReason::Restore, budget) {
+            if deadline.remaining().is_err() {
+                result.unchecked += 1;
+                continue;
+            }
+            match self
+                .check
+                .candidate(id, CheckReason::Restore, &mut self.check.budget())
+            {
                 Ok(candidate) => candidates.extend(candidate),
                 Err(error) => result.add_error(id, error),
             }
@@ -452,10 +225,22 @@ impl Restore<'_> {
             .iter()
             .filter_map(|candidate| candidate.wake.timer())
             .collect();
-        let states = timers
-            .states(&units, &mut pass::attempt_budget(settings))
-            .map_err(|error| format!("{:#}", anyhow::Error::from(error)));
+        let has_full_time = deadline
+            .remaining()
+            .is_ok_and(|time| time >= self.check.settings.delivery.timeout);
+        let states = match timers.states(&units, &mut self.check.budget()) {
+            Err(TimerError::Deadline(_)) if !has_full_time => {
+                result.unchecked += candidates.len();
+                return result;
+            },
+            states => states.map_err(|error| format!("{:#}", anyhow::Error::from(error))),
+        };
         for candidate in &candidates {
+            if deadline.remaining().is_err() {
+                result.unchecked += 1;
+                continue;
+            }
+            result.last_checked = Some(candidate.id);
             let timer = match (candidate.wake.timer(), &states) {
                 (_, Err(text)) => Err(anyhow::Error::msg(text.clone())),
                 (None, Ok(_)) => Ok(UnitState::Absent),
@@ -504,22 +289,9 @@ impl Restore<'_> {
     }
 }
 
-/// The `ReadFacts` of the commands. It can build the staff index, so the caller holds no lock.
-pub(super) fn read_facts(
-    id: &MailboxId,
-    settings: &Settings,
-    budget: &mut Budget,
-) -> Result<RecipientFacts, RoutingError> {
-    RecipientFacts::read(&Address::from(id), IndexBuild::Allowed, settings, budget)
-}
-
-/// Stores the last mailbox of a complete group.
-fn store_position(
-    file: &StateFile,
-    after: &MailboxId,
-    settings: &Settings,
-) -> Result<(), StateError> {
-    let lock = file.lock(&pass::attempt_budget(settings))?;
+/// Stores the mailbox after which the next call begins.
+fn store_position(file: &StateFile, after: &MailboxId, budget: &Budget) -> Result<(), StateError> {
+    let lock = file.lock(budget)?;
     let after = after.clone();
     file.store(&lock, &RestorePosition { after })
 }
@@ -527,43 +299,12 @@ fn store_position(
 /// Counts and prints an error of the position file.
 fn count_error(errors: &mut usize, error: StateError) {
     *errors += 1;
+    print_position_error(error);
+}
+
+fn print_position_error(error: StateError) {
     let error = anyhow::Error::from(error).context(RESTORE_FILE);
     cli::print_command_error(RESTORE_COMMAND, error);
-}
-
-fn failure_file(state_root: &Path) -> StateFile {
-    StateFile::new(
-        state_root,
-        state_root.to_owned(),
-        RESTORE_FAILURE_FILE.to_owned(),
-    )
-}
-
-/// Stores the error `text` of a `restore` for all mailboxes. The second failure in sequence opens
-/// the alert. An alert that is open or sent stays as it is. After a damaged file, the sequence
-/// begins again.
-pub(super) fn record_failure(
-    state_root: &Path,
-    text: &str,
-    settings: &Settings,
-) -> Result<(), StateError> {
-    let budget = &mut pass::attempt_budget(settings);
-    let file = failure_file(state_root);
-    let lock = file.lock(budget)?;
-    let alert = match file.read::<RestoreFailure>(budget)? {
-        StoredState::Absent | StoredState::Damaged(_) => AlertState::None,
-        StoredState::Present(stored) => match stored.alert {
-            AlertState::None => AlertState::Open,
-            alert @ (AlertState::Open | AlertState::Sent) => alert,
-        },
-    };
-    let error = LastError::reported(text);
-    file.store(&lock, &RestoreFailure { error, alert })
-}
-
-/// Ends the sequence of failures after a `restore` for all mailboxes with no error.
-pub(super) fn end_failure(state_root: &Path, settings: &Settings) -> Result<(), StateError> {
-    failure_file(state_root).remove(&pass::attempt_budget(settings))
 }
 
 pub(crate) fn run(arguments: Arguments, settings: &Settings) -> ExitCode {
@@ -579,19 +320,58 @@ pub(crate) fn run(arguments: Arguments, settings: &Settings) -> ExitCode {
     // A machine with no known name has no name for the timer and stores no failure.
     if let Some(owner) = &settings.machines.this {
         if matches!(scope, Scope::Each)
-            && let Err(error) = constants::state_root()
-                .map_err(StateError::from)
-                .and_then(|state_root| record_failure(&state_root, &text, settings))
+            && let Err(error) =
+                constants::state_root()
+                    .map_err(StateError::from)
+                    .and_then(|state_root| {
+                        restore_failure::record_failure(&state_root, &text, now, settings)
+                    })
         {
             cli::print_command_error(RESTORE_COMMAND, error);
         }
-        if let Err(error) = Timers::from_path(settings.machines.timer_place())
-            .and_then(|timers| restore_again(&scope, owner, &timers, now, settings))
-        {
+        if let Err(error) = follow_failure(&scope, owner, now, settings) {
             cli::print_command_error(RESTORE_COMMAND, error);
         }
     }
     arguments.failure(text)
+}
+
+/// Starts the next try after a failure. Then it sends the open alert about the failures of a
+/// `restore` for all mailboxes, also when that start failed. With no timer program the alert stays
+/// open, and stderr has one line about that.
+fn follow_failure(
+    scope: &Scope,
+    owner: &MachineName,
+    now: Timestamp,
+    settings: &Settings,
+) -> Result<(), NoticeError> {
+    let timers = match Timers::from_path(settings.machines.timer_place()) {
+        Ok(timers) => timers,
+        Err(error) => {
+            if matches!(scope, Scope::Each)
+                && restore_failure::open_failure(&constants::state_root()?, settings)?.is_some()
+            {
+                cli::print_command_error(RESTORE_COMMAND, NoticeError::NoTimers);
+            }
+            return Err(error.into());
+        },
+    };
+    if let Err(error) = restore_again(scope, owner, &timers, now, settings) {
+        cli::print_command_error(RESTORE_COMMAND, error);
+    }
+    match scope {
+        Scope::Each => restore_failure::send_failure_alert(
+            &constants::state_root()?,
+            &Notifier {
+                mailboxes: &mailbox::root()?,
+                timers: &timers,
+                find_owner: &notifier::alert_holder,
+                settings,
+                now,
+            },
+        ),
+        Scope::One(_) => Ok(()),
+    }
 }
 
 /// Starts one timer that runs `restore` with the same `scope` after the repair interval. Its
@@ -636,18 +416,19 @@ fn restore(scope: &Scope, now: Timestamp, settings: &Settings) -> Result<(), Res
     let check = WakeCheck {
         mailboxes: &mailbox::root()?,
         timers: &timers,
-        read_facts: &read_facts,
+        read_facts: &wake_check::read_facts,
         settings,
         now,
+        deadline: Deadline::after(RESTORE_TIME),
     };
     match scope {
         Scope::Each => {
             let state_root = &constants::state_root()?;
             Restore { state_root, check }.run()?;
-            Ok(end_failure(state_root, settings)?)
+            Ok(restore_failure::end_failure(state_root, settings)?)
         },
         Scope::One(id) => {
-            let checked = check.restore(id, &mut pass::attempt_budget(settings))?;
+            let checked = check.restore(id, &mut check.budget())?;
             writeln!(io::stdout().lock(), "{}", checked.word()).map_err(RestoreError::Output)
         },
     }

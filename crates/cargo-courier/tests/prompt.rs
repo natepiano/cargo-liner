@@ -78,6 +78,7 @@ impl Mail {
                 "allocated_bytes": 0,
             },
             "cleanup_position": null,
+            "delay": { "kind": "not_delayed" },
             "notices": [],
         })
     }

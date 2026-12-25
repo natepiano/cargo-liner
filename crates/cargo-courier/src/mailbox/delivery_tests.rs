@@ -21,7 +21,9 @@ use super::admission::Admitted;
 use super::capacity;
 use super::capacity::Admission;
 use super::claim;
+use super::claim::Cause;
 use super::claim::ClaimError;
+use super::claim::EarlierAttempt;
 use super::claim::NextAttempt;
 use super::claim::PreparedClaim;
 use super::claim::Sent;
@@ -62,9 +64,10 @@ use super::reserve::Reserve;
 use super::result;
 use super::result::ResultQuery;
 use super::result::StoredResult;
+use super::schedule::DeliveryCondition;
+use super::schedule::DeliveryNoticeState;
+use super::schedule::MailboxCondition;
 use super::schedule::Notice;
-use super::schedule::NoticeCondition;
-use super::schedule::NoticeState;
 use super::schedule::Reservation;
 use super::schedule::Schedule;
 use super::schedule::Writer;
@@ -121,6 +124,8 @@ pub(crate) enum Asks {
 pub(crate) enum Proof {
     Given,
     Refused,
+    /// The route does not find the conversation.
+    NotLive,
 }
 
 /// A transport that follows a script. With an empty script, the write of a submission is complete
@@ -186,10 +191,11 @@ impl Transport for ScriptedTransport<'_> {
     fn prove(&self, _: &Destination, budget: &mut Budget) -> Result<ProvenRoute, RouteError> {
         budget.reads.debit(self.proof_reads);
         (self.on_prove)();
-        if self.proof == Proof::Refused {
-            return Err(RouteError::NoServer);
+        match self.proof {
+            Proof::Given => Ok(route("codex:a")),
+            Proof::Refused => Err(RouteError::NoServer),
+            Proof::NotLive => Err(RouteError::NotLive),
         }
-        Ok(route("codex:a"))
     }
 
     fn submit(
@@ -385,6 +391,11 @@ impl Scene {
         claim
     }
 
+    /// Leaves the message in an attempt of this process that did not submit it yet.
+    pub(crate) fn prepare_claim(&self, message: &StoredMessage, now: Timestamp) {
+        self.claim(message, now);
+    }
+
     /// Holds the room of an urgent message that has no file yet.
     pub(crate) fn reserve_urgent(&self, writer: WriterState, now: Timestamp) {
         let mut reservation = Reservation {
@@ -405,7 +416,7 @@ impl Scene {
 
     pub(crate) fn request_notice(&self, at: Timestamp) {
         self.change(|schedule| {
-            schedule.request_notice(NoticeCondition::Full, at);
+            schedule.request_notice(MailboxCondition::Full, at);
         });
     }
 
@@ -470,10 +481,8 @@ impl Scene {
         for entry in fixture::index_entries(count) {
             let delivery = DeliveryId::new();
             schedule.counts.routine.add(entry.bytes);
-            schedule.notices.push(Notice {
-                condition: NoticeCondition::Failed { delivery },
-                state:     NoticeState::Open,
-            });
+            let condition = DeliveryCondition::Failed { delivery };
+            schedule.notices.push(Notice::open(condition, arrival()));
             index.entries.push(IndexEntry {
                 state: EntryState::Claimed(delivery),
                 ..entry
@@ -572,11 +581,9 @@ impl Scene {
     /// Records a notice for each of `count` deliveries that failed.
     pub(crate) fn add_failed_notices(&self, count: usize) {
         self.change(|schedule| {
-            schedule.notices.extend((0..count).map(|_| Notice {
-                condition: NoticeCondition::Failed {
-                    delivery: DeliveryId::new(),
-                },
-                state:     NoticeState::Open,
+            schedule.notices.extend((0..count).map(|_| {
+                let delivery = DeliveryId::new();
+                Notice::open(DeliveryCondition::Failed { delivery }, arrival())
             }));
         });
     }
@@ -585,10 +592,8 @@ impl Scene {
     pub(crate) fn doubt_claim(&self) {
         let delivery = self.delivery();
         self.change(|schedule| {
-            schedule.notices.push(Notice {
-                condition: NoticeCondition::Uncertain { delivery },
-                state:     NoticeState::Open,
-            });
+            let condition = DeliveryCondition::Uncertain { delivery };
+            schedule.notices.push(Notice::open(condition, arrival()));
         });
     }
 
@@ -622,8 +627,14 @@ impl Scene {
         claim.next_attempt
     }
 
-    /// Checks that the one claim is a rejected first attempt whose retry comes at `retry_at`.
+    /// Checks that the one claim is a refused first attempt whose retry comes at `retry_at`.
     pub(super) fn assert_first_attempt(&self, retry_at: Timestamp) {
+        self.assert_first_attempt_after(&RejectionReason::Refused, retry_at);
+    }
+
+    /// Checks that the one claim is a first attempt with the rejection `reason` whose retry comes
+    /// at `retry_at`.
+    pub(super) fn assert_first_attempt_after(&self, reason: &RejectionReason, retry_at: Timestamp) {
         let claims = self.claims();
         let [StoredClaim::Rejected(claim)] = &claims[..] else {
             panic!("{claims:?}");
@@ -632,6 +643,7 @@ impl Scene {
             (claim.facts.attempt.get(), claim.next_attempt),
             (1, NextAttempt::At(retry_at))
         );
+        assert_eq!(claim.cause, Cause::new(reason));
     }
 
     /// Takes each routine slot.
@@ -659,8 +671,14 @@ impl Scene {
             .count()
     }
 
-    /// Checks that a claim of its own ended the delivery of a message with no readable file.
-    pub(crate) fn assert_failed_alone(&self, id: MessageId) {
+    /// Checks that a claim of its own ended the delivery of a message with no readable file. The
+    /// loss was found at `since`, and the notice about it has the state `notice`.
+    pub(crate) fn assert_failed_alone(
+        &self,
+        id: MessageId,
+        since: Timestamp,
+        notice: &DeliveryNoticeState,
+    ) {
         let claims = self.claims();
         let claim = claims
             .iter()
@@ -674,7 +692,11 @@ impl Scene {
         let (schedule, index) = self.state();
         assert_eq!(
             json!(schedule.notices),
-            json!([{ "condition": { "kind": "failed", "delivery": delivery }, "state": "open" }])
+            json!([{
+                "condition": { "kind": "failed", "delivery": delivery },
+                "since": since,
+                "state": notice,
+            }])
         );
         let entry = index.find(id).unwrap();
         assert_eq!(entry.state, EntryState::Claimed(delivery));
@@ -1526,9 +1548,12 @@ fn a_rejection_of_an_older_attempt_changes_nothing() {
         let mut facts = claim.facts;
         facts.attempt = facts.attempt.saturating_add(1);
         let lock = scene.mailbox.lock(&fixture::budget()).unwrap();
-        StoredClaim::from(PreparedClaim { facts })
-            .save(&lock)
-            .unwrap();
+        StoredClaim::from(PreparedClaim {
+            facts,
+            earlier: EarlierAttempt::Failed(Cause::new(RejectionReason::Refused)),
+        })
+        .save(&lock)
+        .unwrap();
     };
     let transport = ScriptedTransport {
         on_permission: &next_attempt,
@@ -1672,6 +1697,80 @@ fn a_retry_that_does_not_submit_keeps_its_attempt() {
 }
 
 #[test]
+fn a_retry_that_loses_a_message_keeps_the_cause_of_its_first_attempt() {
+    let fixture = Fixture::new();
+    let scene = Scene::open(fixture.root());
+    let [lost, kept] = ["lost", "kept"].map(|body| scene.add_new(body, arrival()));
+    let transport = ScriptedTransport::with(&[REFUSED], &[]);
+    scene
+        .deliver(&transport, &select(&[&lost, &kept]), due())
+        .unwrap();
+    let delivery = scene.delivery();
+
+    fs::remove_file(scene.body_file(lost.id)).unwrap();
+    let refusing = ScriptedTransport {
+        proof: Proof::Refused,
+        ..ScriptedTransport::new()
+    };
+    let refused = scene.retry(&refusing, delivery, after(30)).unwrap();
+    assert!(
+        matches!(refused, Delivered::RouteRefused(RouteError::NoServer)),
+        "{refused:?}"
+    );
+    let claim = StoredClaim::read(&scene.mailbox, delivery, &mut fixture::budget()).unwrap();
+    let StoredClaim::Rejected(claim) = claim else {
+        panic!("{claim:?}");
+    };
+    assert_eq!(claim.facts.messages, [kept.id]);
+    assert_eq!(claim.facts.attempt.get(), 1);
+    assert_eq!(claim.cause, Cause::new(RejectionReason::Refused));
+}
+
+#[test]
+fn a_smaller_prepared_retry_has_the_cause_of_its_first_attempt_in_its_file() {
+    let fixture = Fixture::new();
+    let scene = Scene::open(fixture.root());
+    let messages = ["first", "second"].map(|body| scene.add_new(body, arrival()));
+    let transport = ScriptedTransport::with(&[REFUSED], &[]);
+    scene
+        .deliver(&transport, &select(&messages.each_ref()), due())
+        .unwrap();
+    let Some(StoredClaim::Rejected(rejected)) = scene.claims().pop() else {
+        panic!("the first attempt was not refused");
+    };
+
+    let budget = &mut fixture::budget();
+    let smaller = {
+        let lock = scene.mailbox.lock(budget).unwrap();
+        let terms = Terms {
+            settings: &scene.settings,
+            now:      after(30),
+            quiet:    QUIET,
+        };
+        let mut books = Books::open(&scene.mailbox, &lock, terms, budget).unwrap();
+        let retry = rejected.retry(destination("codex:a"), Writer::current(budget).unwrap());
+        books.save(retry.clone()).unwrap();
+        let smaller = books.shrink(retry, 1, budget).unwrap();
+        books.commit(budget).unwrap();
+        smaller
+    };
+    assert_eq!(smaller.facts.messages, [messages[0].id]);
+    let cause = Cause::new(RejectionReason::Refused);
+    assert_eq!(smaller.earlier, EarlierAttempt::Failed(cause));
+    let file = fs::read(recovery_tests::claim_file(&scene)).unwrap();
+    let file: Value = serde_json::from_slice(&file).unwrap();
+    assert_eq!(
+        (&file["state"], &file["attempt"], &file["cause"]),
+        (
+            &json!("prepared"),
+            &json!(2),
+            &json!("the recipient refused the message")
+        )
+    );
+    assert_eq!(scene.claims(), [StoredClaim::from(smaller)]);
+}
+
+#[test]
 fn too_many_session_record_bytes_use_no_attempt_at_the_last_retry() {
     let fixture = Fixture::new();
     let mut scene = Scene::open(fixture.root());
@@ -1795,7 +1894,11 @@ fn a_late_proof_completes_an_uncertain_delivery() {
     assert_eq!(schedule.deadlines.receipt_check, None);
     assert_eq!(
         json!(schedule.notices),
-        json!([{ "condition": { "kind": "uncertain", "delivery": delivery }, "state": "open" }])
+        json!([{
+            "condition": { "kind": "uncertain", "delivery": delivery },
+            "since": last,
+            "state": "open",
+        }])
     );
     assert_eq!(index.entries[0].state, EntryState::Claimed(delivery));
     assert_eq!(scene.files(PENDING_FOLDER), 1);
@@ -1884,7 +1987,11 @@ fn assert_ends_in_doubt(change: impl FnOnce(StoredMessage, &Path)) {
     assert_eq!(schedule.deadlines.receipt_check, None);
     assert_eq!(
         json!(schedule.notices),
-        json!([{ "condition": { "kind": "uncertain", "delivery": delivery }, "state": "open" }])
+        json!([{
+            "condition": { "kind": "uncertain", "delivery": delivery },
+            "since": last,
+            "state": "open",
+        }])
     );
 }
 
@@ -2083,7 +2190,7 @@ fn a_failed_message_stays_and_later_mail_goes() {
     let delivery = scene.delivery();
     let (schedule, index) = scene.state();
     assert_eq!(schedule.deadlines.retry, None);
-    assert!(schedule.has_notice(NoticeCondition::Failed { delivery }));
+    assert!(schedule.has_notice(DeliveryCondition::Failed { delivery }));
     assert_eq!(schedule.notices.len(), 1);
     assert_eq!(index.entries[0].state, EntryState::Claimed(delivery));
     assert_eq!(scene.files(PENDING_FOLDER), 1);
@@ -2277,7 +2384,7 @@ fn a_message_whose_file_is_lost_fails_with_no_attempt() {
         let result = scene.deliver(&transport, &select(&[&message]), due());
         assert!(matches!(result, Ok(Delivered::Lost)), "{result:?}");
         assert_eq!(transport.count(), 0);
-        scene.assert_failed_alone(message.id);
+        scene.assert_failed_alone(message.id, due(), &DeliveryNoticeState::Open);
     }
 }
 
@@ -2341,7 +2448,7 @@ fn a_delivery_that_gives_room_back_ends_the_full_notice() {
     let scene = Scene::open(fixture.root());
     let message = scene.add_new("body", arrival());
     scene.change(|schedule| {
-        schedule.request_notice(NoticeCondition::Full, arrival());
+        schedule.request_notice(MailboxCondition::Full, arrival());
     });
     let transport = ScriptedTransport::with(&[], &[ReceiptCheck::Confirmed]);
     scene

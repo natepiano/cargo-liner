@@ -98,6 +98,16 @@
 - Write one line without message text for each result to `log/courier.jsonl` in the state folder. The log has at most `courier.log.files` files of `courier.log.file_bytes` bytes, and a file without a new line for `courier.log.keep_days` days is removed.
 - Keep all reads of one delivery of stored mail, with its receipt checks, in `courier.attempt.read_bytes`. A group becomes smaller when its reads do not fit, and mail that does not fit at any size waits for `courier.repair.interval_seconds`.
 - Do not count a message whose file is absent or damaged as a copy of its text, so a new send of the text is not a repeat of it.
+- Send one notice to the sender of stored mail, and one alert to the owner, when a delivery is `failed` or `uncertain`. The alert goes to the holder of the duty in `courier.alert.duty`. A part that was sent is not sent again while another part is open.
+- Send one alert to the owner for a damaged message file, a full routine mailbox, a damaged receipt page and a `wake` that used its processor time while no work moved.
+- Send one notice to each sender whose due mail waits 15 minutes. The notice names the cause, for example a recipient that is not live, a read limit or the send limit.
+- Send the open alert of `repair` and of `restore` to the owner and mark it as sent. When no timer program is available, print one line that the alert stays open.
+- End the checks of `restore` 60 seconds after its start, and return 3 when mailboxes remain. The next call begins with them. Before, the service manager could stop the command, and then no failure was stored.
+- Ask `systemctl` for at most 256 timers at one time in `restore`.
+- Return 0 from a `wake` that finds a damaged receipt page.
+- Return 0 from a `wake` for a recipient that is not in the staff record. Its mail stays.
+- Store the cause of a rejected delivery in the mailbox.
+- Keep the requests of at most 576 damaged messages in one mailbox.
 - Refuse each change through a symbolic link in the place of the folders `repairs/`, `slots/`, `send_limit/` and `tmp/` of the state folder. Before, the commands wrote and removed files behind such a link.
 - Refuse a folder of the sockets behind a symbolic link in `listen` and in a delivery. At its end, a command removes its sockets only when its own folder is still at the path.
 - Write the endpoint file of `listen` only as a new file, so a link at its temporary name changes no other file.

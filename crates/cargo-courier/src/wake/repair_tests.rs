@@ -47,6 +47,7 @@ use crate::mailbox::fixture::STARTS;
 use crate::message::Hold;
 use crate::message::StoredMessage;
 use crate::message::Timestamp;
+use crate::routing::RoutingError;
 
 /// The version that the timer of the failed pass has. No schedule of these scenarios has a wake
 /// with this version.
@@ -112,9 +113,27 @@ impl Failed {
             mailbox: &self.mailbox,
             version,
             read_facts: &|_, _, _| Ok(self.scene.recipient.clone()),
+            // No agent has the alert duty, so an open alert stays open.
+            find_owner: &|settings, _| Err(RoutingError::Unknown(settings.alert_duty.clone())),
             settings: &self.scene.settings,
             now,
         })
+    }
+
+    /// Runs `repair` at `now` with an owner that gets the alert. `on_search` runs during the
+    /// search for the owner.
+    fn repair_with_owner(&self, now: Timestamp, on_search: &dyn Fn()) {
+        self.with_repair(FAILED, now, |repair| {
+            Repair {
+                find_owner: &|_, _| {
+                    on_search();
+                    Ok(pass_tests::owner())
+                },
+                ..*repair
+            }
+            .run(self.timers())
+        })
+        .unwrap();
     }
 
     fn timers(&self) -> Result<Timers, TimerError> {
@@ -142,6 +161,13 @@ impl Failed {
             .record_failure(version, text, now, &mut tests::ample())
             .unwrap();
     }
+
+    fn store_request(&self, request: &RepairRequest) {
+        fs::write(self.request_path(), json!(request).to_string()).unwrap();
+    }
+
+    /// Ends the request, as a pass with no failure does.
+    fn end_request(&self) { self.request_file().end(&tests::ample()).unwrap(); }
 
     /// The first request of the mailbox, which `repair` made at `now`.
     fn open_request(&self, now: Timestamp) -> RepairRequest {
@@ -298,7 +324,7 @@ fn a_second_repair_keeps_the_request_and_the_wake() {
             alert,
             ..failed.open_request(delivery_tests::due())
         };
-        fs::write(failed.request_path(), json!(request).to_string()).unwrap();
+        failed.store_request(&request);
         let wake = pass_tests::stored_wake(&failed.scene);
 
         failed.repair(FAILED, delivery_tests::after(1)).unwrap();
@@ -306,8 +332,7 @@ fn a_second_repair_keeps_the_request_and_the_wake() {
         assert_eq!(pass_tests::stored_wake(&failed.scene), wake);
         assert_eq!(pass_tests::starts(&failed.machine.calls()), 1);
 
-        // A pass with no failure does this.
-        failed.request_file().end(&tests::ample()).unwrap();
+        failed.end_request();
         assert_eq!(failed.request(), None);
     }
 }
@@ -468,6 +493,66 @@ fn the_second_failed_check_opens_the_alert() {
     let early = first.plus(interval.saturating_sub(CALENDAR_MARGIN / 2));
     let result = failed.repair(WakeVersion::Unknown, early);
     assert_state(result, AlertState::Open, &units);
+}
+
+#[test]
+fn an_open_request_gives_one_alert() {
+    for (error, cause) in [(None, "not reported"), (Some("the reason"), "the reason")] {
+        let failed = Failed::new();
+        let now = delivery_tests::due();
+        if let Some(error) = error {
+            failed.record_failure(FAILED, error, now);
+        }
+        // Nobody has the alert duty at first, so the alert waits for the next `repair`.
+        failed.repair(FAILED, now).unwrap();
+        assert_eq!(failed.request().unwrap().alert, AlertState::Open);
+        for seconds in [1, 2] {
+            failed.repair_with_owner(delivery_tests::after(seconds), &|| ());
+            assert_eq!(failed.request().unwrap().alert, AlertState::Sent);
+            assert_eq!(
+                pass_tests::alerts(&failed.machine),
+                [format!(
+                    "The wake of mailbox {MAILBOX} failed 4 times. A repair request is open. Last \
+                     error: {cause}."
+                )]
+            );
+        }
+    }
+}
+
+#[test]
+fn each_repair_request_gives_one_alert_of_its_own() {
+    let failed = Failed::new();
+    let [first, second, third, fourth] = [0, 10, 20, 30].map(delivery_tests::after);
+    let assert_state = |request: RepairRequest, alerts: usize| {
+        assert_eq!(failed.request(), Some(request));
+        assert_eq!(pass_tests::alerts(&failed.machine).len(), alerts);
+    };
+    let sent = |opened: Timestamp| RepairRequest {
+        alert: AlertState::Sent,
+        ..failed.open_request(opened)
+    };
+    failed.repair_with_owner(first, &|| ());
+    assert_state(sent(first), 1);
+
+    // The process stopped before it stored that the alert was sent.
+    failed.store_request(&failed.open_request(first));
+    failed.repair_with_owner(second, &|| ());
+    assert_state(sent(first), 1);
+
+    failed.end_request();
+    failed.repair_with_owner(second, &|| ());
+    assert_state(sent(second), 2);
+
+    // A new request comes while the alert about the old one goes out.
+    failed.end_request();
+    failed.repair_with_owner(third, &|| {
+        failed.end_request();
+        failed.store_request(&failed.open_request(fourth));
+    });
+    assert_state(failed.open_request(fourth), 3);
+    failed.repair_with_owner(fourth, &|| ());
+    assert_state(sent(fourth), 4);
 }
 
 #[test]

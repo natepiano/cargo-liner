@@ -14,6 +14,7 @@ use super::constants::SYSTEMCTL;
 use super::constants::SYSTEMD_RUN;
 use super::constants::TIMER_SUFFIX;
 use super::constants::USER_MANAGER;
+use super::notifier::Receiver;
 use super::pass::Pass;
 use super::pass::PassError;
 use super::pass::PassRoute;
@@ -21,9 +22,12 @@ use super::timer::ArmedWake;
 use super::timer::TimerError;
 use super::timer::Timers;
 use super::timer::WakeState;
+use crate::address::Address;
 use crate::budget::Budget;
 use crate::budget::tests;
+use crate::config::Settings;
 use crate::identity::Priority;
+use crate::identity::StaffId;
 use crate::mailbox::MailboxError;
 use crate::mailbox::arming;
 use crate::mailbox::delivery::IndexBuild;
@@ -45,8 +49,11 @@ use crate::mailbox::fixture::FAILS;
 use crate::mailbox::fixture::Fixture;
 use crate::mailbox::fixture::MAILBOX;
 use crate::mailbox::fixture::STARTS;
+use crate::mailbox::schedule::DeliveryNoticeState;
+use crate::message::BoundRecipient;
 use crate::message::Hold;
 use crate::message::QuietPeriod;
+use crate::message::ReplyAddress;
 use crate::message::StoredMessage;
 use crate::message::Timestamp;
 use crate::routing::RoutingError;
@@ -55,6 +62,8 @@ use crate::transport::ReceiptCheck;
 use crate::transport::SubmitResult;
 
 const SECOND_MAILBOX: &str = "staff-s0a1b2c3d4e6";
+/// The staff member that gets the alerts.
+const OWNER: &str = "s0a1b2c3d4e7";
 /// A `systemd-run` of `waits_once` waits while this file is in its folder.
 const HELD_FILE: &str = "held";
 /// The next `systemd-run` of `waits_once` changes the name of this file to `HELD_FILE`.
@@ -110,11 +119,17 @@ impl Machine {
         now: Timestamp,
     ) -> Result<(), PassError> {
         let start = read_recipient(IndexBuild::Allowed, &mut tests::ample())?;
+        let find_owner = |_: &Settings, _: &mut Budget| Ok(owner());
+        // The senders of the scenarios are on another machine.
+        let find_sender =
+            |_: &ReplyAddress, _: &Settings, _: &mut Budget| Err(RoutingError::NoIndex);
         Pass {
             root: self.fixture.root(),
             mailbox: &scene.mailbox,
             route,
             read_recipient,
+            find_owner: &find_owner,
+            find_sender: &find_sender,
             slots: &scene.slots,
             timers: &self.timers,
             used_unit,
@@ -125,6 +140,37 @@ impl Machine {
     }
 
     pub(super) fn calls(&self) -> Vec<String> { fixture::calls(self.programs.path()) }
+}
+
+/// The agent that gets the alerts. Its mailbox is in the folder of the other mailboxes.
+pub(super) fn owner() -> Receiver {
+    let staff_id = StaffId::try_from(OWNER).unwrap();
+    Receiver {
+        address: Address::Staff(staff_id.clone()),
+        bound:   BoundRecipient::Staff { staff_id },
+        quiet:   QuietPeriod::None,
+        hold:    Hold::Active,
+    }
+}
+
+/// The messages in the mailbox `name`, which can be absent.
+pub(super) fn messages(machine: &Machine, name: &str) -> Vec<StoredMessage> {
+    let [_, pending] = fixture::mail_folders(&machine.fixture.root().join(name));
+    if !pending.exists() {
+        return Vec::new();
+    }
+    fs::read_dir(pending)
+        .unwrap()
+        .map(|file| serde_json::from_slice(&fs::read(file.unwrap().path()).unwrap()).unwrap())
+        .collect()
+}
+
+/// The text of each alert in the mailbox of the owner.
+pub(super) fn alerts(machine: &Machine) -> Vec<String> {
+    messages(machine, &format!("staff-{OWNER}"))
+        .into_iter()
+        .map(|message| message.body)
+        .collect()
 }
 
 pub(super) fn stored_wake(scene: &Scene) -> Option<ArmedWake> {
@@ -1172,13 +1218,19 @@ fn a_cleanup_follows_the_delivery_and_continues_in_a_pass_at_once() {
 }
 
 #[test]
-fn a_notice_alone_starts_no_pass() {
+fn a_notice_alone_has_a_pass_that_sends_it() {
     let machine = Machine::new();
     let scene = machine.mailbox();
-    scene.request_notice(delivery_tests::arrival());
-    machine.pass(&scene, &ScriptedTransport::new(), delivery_tests::due());
-    assert_eq!(wake(&scene), None);
-    assert_eq!(machine.calls(), [""; 0]);
+    scene.request_notice(delivery_tests::due());
+    let transport = ScriptedTransport::new();
+    machine.pass(&scene, &transport, delivery_tests::arrival());
+    assert_eq!(wake(&scene), Some(delivery_tests::due()));
+    assert_eq!(scene.schedule()["notices"][0]["state"], "open");
+
+    machine.pass(&scene, &transport, delivery_tests::due());
+    assert_eq!(scene.schedule()["notices"][0]["state"], "sent");
+    assert!(scene.schedule()["deadlines"]["notice"].is_null());
+    assert_eq!(transport.count(), 0);
 }
 
 #[test]
@@ -1252,7 +1304,7 @@ fn a_message_that_is_lost_does_not_stop_later_mail() {
             assert_eq!(submitted.len(), 1);
             assert!(submitted[0].text.contains("later"));
             assert!(!submitted[0].text.contains("lost"));
-            scene.assert_failed_alone(lost.id);
+            scene.assert_failed_alone(lost.id, delivery_tests::due(), &DeliveryNoticeState::Sent);
             assert_eq!(file.exists(), content.is_some());
             let cleanup = cleanup_after(&scene, delivery_tests::due());
             assert_eq!(wake(&scene), Some(cleanup));
@@ -1278,7 +1330,7 @@ fn a_lost_message_leaves_its_batch() {
         let now = delivery_tests::due().plus(QUIET * periods);
         machine.pass(&scene, &transport, now);
     }
-    scene.assert_failed_alone(lost.id);
+    scene.assert_failed_alone(lost.id, delivery_tests::due(), &DeliveryNoticeState::Sent);
     let submitted = transport.submitted.lock().unwrap().clone();
     for (body, count) in [("early", 1), ("lost", 0), ("later", 1)] {
         let texts = submitted.iter().filter(|one| one.text.contains(body));
@@ -1317,7 +1369,11 @@ fn a_message_that_is_lost_before_a_retry_leaves_its_claim() {
         let now = delivery_tests::after(30).plus(QUIET * periods);
         machine.pass(&scene, &transport, now);
     }
-    scene.assert_failed_alone(lost.id);
+    scene.assert_failed_alone(
+        lost.id,
+        delivery_tests::after(30),
+        &DeliveryNoticeState::Sent,
+    );
     let submitted = transport.submitted.lock().unwrap().clone();
     assert_eq!(submitted.len(), 2);
     assert!(submitted[1].text.contains("early"));

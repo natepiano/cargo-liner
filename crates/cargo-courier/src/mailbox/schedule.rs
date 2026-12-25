@@ -10,6 +10,7 @@ use serde::Serialize;
 
 use super::Mailbox;
 use super::MailboxError;
+use super::claim::Cause;
 use super::constants::FIRST_GENERATION;
 use super::constants::INDEX_FILE;
 use super::constants::LAYOUT;
@@ -25,6 +26,7 @@ use super::lock::MailboxLock;
 use super::receipts::PageNumber;
 use super::record;
 use super::record::RecordError;
+use super::settlement::AttemptKind;
 use crate::bounded;
 use crate::bounded::ReadError;
 use crate::bounded::json_shape;
@@ -139,7 +141,7 @@ pub(super) struct Counts {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Usage {
-    pub(super) messages: u64,
+    pub(crate) messages: u64,
     pub(crate) bytes:    u64,
 }
 
@@ -176,21 +178,120 @@ pub(super) enum NoticeRequest {
     Repeated,
 }
 
-/// A notice to a person about one condition.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// The file form of each notice.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Notice {
-    pub(super) condition: NoticeCondition,
-    pub(super) state:     NoticeState,
+pub(super) struct NoticeRecord<Condition, State> {
+    pub(super) condition: Condition,
+    /// The start of the condition. The ID of each message about it comes from this time.
+    pub(super) since:     Timestamp,
+    pub(super) state:     State,
 }
 
+/// A notice to a person.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(super) enum Notice {
+    Requested(RequestedNotice),
+    /// It only shows that the sender of a message got the notice about the delay of its mail.
+    SenderTold(NoticeRecord<DelayCondition, DelayState>),
+}
+
+impl Notice {
+    /// The notice about `condition`, which started at `since`. No part of it is sent.
+    pub(super) fn open(condition: impl Into<NoticeCondition>, since: Timestamp) -> Self {
+        Self::Requested(match condition.into() {
+            NoticeCondition::Delivery(condition) => RequestedNotice::Delivery(NoticeRecord {
+                condition,
+                since,
+                state: DeliveryNoticeState::Open,
+            }),
+            NoticeCondition::Mailbox(condition) => RequestedNotice::Mailbox(NoticeRecord {
+                condition,
+                since,
+                state: MailboxNoticeState::Open,
+            }),
+        })
+    }
+}
+
+/// A notice that a pass sends because of a condition.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(super) enum RequestedNotice {
+    Delivery(NoticeRecord<DeliveryCondition, DeliveryNoticeState>),
+    Mailbox(NoticeRecord<MailboxCondition, MailboxNoticeState>),
+}
+
+impl RequestedNotice {
+    pub(super) const fn condition(&self) -> NoticeCondition {
+        match self {
+            Self::Delivery(notice) => NoticeCondition::Delivery(notice.condition),
+            Self::Mailbox(notice) => NoticeCondition::Mailbox(notice.condition),
+        }
+    }
+
+    /// The start of the condition.
+    pub(super) const fn since(&self) -> Timestamp {
+        match self {
+            Self::Delivery(notice) => notice.since,
+            Self::Mailbox(notice) => notice.since,
+        }
+    }
+
+    /// Whether a part of it is not sent.
+    pub(super) const fn is_open(&self) -> bool {
+        match self {
+            Self::Delivery(notice) => !matches!(notice.state, DeliveryNoticeState::Sent),
+            Self::Mailbox(notice) => matches!(notice.state, MailboxNoticeState::Open),
+        }
+    }
+
+    pub(super) fn mark_sent(&mut self) {
+        match self {
+            Self::Delivery(notice) => notice.state = DeliveryNoticeState::Sent,
+            Self::Mailbox(notice) => notice.state = MailboxNoticeState::Sent,
+        }
+    }
+}
+
+/// What a requested notice is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum NoticeCondition {
+    Delivery(DeliveryCondition),
+    Mailbox(MailboxCondition),
+}
+
+impl From<DeliveryCondition> for NoticeCondition {
+    fn from(condition: DeliveryCondition) -> Self { Self::Delivery(condition) }
+}
+
+impl From<MailboxCondition> for NoticeCondition {
+    fn from(condition: MailboxCondition) -> Self { Self::Mailbox(condition) }
+}
+
+/// Why the senders of a delivery and the owner get a notice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub(super) enum NoticeCondition {
-    /// A delivery ended with no confirmed receipt.
+pub(super) enum DeliveryCondition {
+    /// The delivery ended with no confirmed receipt.
     Failed { delivery: DeliveryId },
-    /// Nothing proves the result of a delivery.
+    /// Nothing proves the result of the delivery.
     Uncertain { delivery: DeliveryId },
+}
+
+impl DeliveryCondition {
+    pub(super) const fn delivery(self) -> DeliveryId {
+        match self {
+            Self::Failed { delivery } | Self::Uncertain { delivery } => delivery,
+        }
+    }
+}
+
+/// Why only the owner gets a notice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum MailboxCondition {
     /// The published file of a message gave no message.
     Damaged {
         message: MessageId,
@@ -198,12 +299,57 @@ pub(super) enum NoticeCondition {
     },
     /// The routine mailbox has no room.
     Full,
+    /// A pass used its processor time, and no work moved.
+    Stalled,
+    /// The cleanup cannot read this receipt page.
+    DamagedReceiptPage {
+        page:     PageNumber,
+        priority: Priority,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum DelayCondition {
+    /// This message waited for too long.
+    Delayed { message: MessageId },
+}
+
+/// Whether something keeps the due mail of the mailbox. Only a pass changes it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum MailDelay {
+    /// Nothing is known that keeps the mail.
+    NotDelayed,
+    /// Something keeps mail from the time `since`. The last pass that tried found `cause`.
+    Delayed { since: Timestamp, cause: Cause },
+}
+
+/// Which parts of the notice about a delivery were sent. A part that was sent is never sent again.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum NoticeState {
+pub(crate) enum DeliveryNoticeState {
     Open,
+    /// The alert is open. The senders of these messages need no more notice.
+    SendersTold(Vec<MessageId>),
+    /// The alert was sent, and a notice to a sender is open. The senders of these messages need no
+    /// more notice.
+    AlertSent(Vec<MessageId>),
+    Sent,
+}
+
+/// Whether the alert about a mailbox was sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum MailboxNoticeState {
+    Open,
+    Sent,
+}
+
+/// The one state of a notice that only shows what a sender knows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum DelayState {
     Sent,
 }
 
@@ -299,6 +445,7 @@ pub(crate) struct Schedule {
     pub(super) reservations:      Vec<Reservation>,
     pub(super) counts:            Counts,
     pub(super) cleanup_position:  CleanupPosition,
+    pub(super) delay:             MailDelay,
     pub(super) notices:           Vec<Notice>,
 }
 
@@ -320,6 +467,7 @@ impl Schedule {
             reservations: Vec::new(),
             counts: Counts::default(),
             cleanup_position: CleanupPosition::Complete,
+            delay: MailDelay::NotDelayed,
             notices: Vec::new(),
         }
     }
@@ -343,8 +491,8 @@ impl Schedule {
         require_generation(self.writer_generation, held)
     }
 
-    /// The time of the first work of any kind.
-    pub(super) fn earliest_deadline(&self) -> Option<Timestamp> {
+    /// The time of the first work of any kind. A pass does each kind.
+    pub(crate) fn earliest_deadline(&self) -> Option<Timestamp> {
         let Deadlines {
             delivery,
             receipt_check,
@@ -358,21 +506,24 @@ impl Schedule {
             .min()
     }
 
-    /// The first time of the mail, the receipt checks and the retries.
-    pub(crate) fn mail_due(&self) -> Option<Timestamp> {
+    /// The first time of the work that cannot wait for a cleanup: the mail, the receipt checks, the
+    /// retries and the notices.
+    pub(crate) fn urgent_due(&self) -> Option<Timestamp> {
         let Deadlines {
             delivery,
             receipt_check,
             retry,
+            notice,
             ..
         } = self.deadlines;
-        [delivery, receipt_check, retry].into_iter().flatten().min()
+        [delivery, receipt_check, retry, notice]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
-    /// The first time of the work that a pass does. A pass does no notice.
-    pub(crate) fn pass_due(&self) -> Option<Timestamp> {
-        self.mail_due().into_iter().chain(self.cleanup_due()).min()
-    }
+    /// The time of the open notices.
+    pub(crate) const fn notice_due(&self) -> Option<Timestamp> { self.deadlines.notice }
 
     /// The time of the next cleanup.
     pub(crate) const fn cleanup_due(&self) -> Option<Timestamp> { self.deadlines.cleanup }
@@ -390,6 +541,20 @@ impl Schedule {
                     .map_or(start, |prompt| prompt.max(start))
             })
             .map(|start| start.plus(quiet))
+    }
+
+    /// The time when routine mail can go. It is absent when nothing keeps the mail.
+    pub(super) fn routine_due(
+        &self,
+        attempt_kind: AttemptKind,
+        quiet: Duration,
+    ) -> Option<Timestamp> {
+        let after_prompt = self.last_user_prompt.map(|prompt| prompt.plus(quiet));
+        match attempt_kind {
+            AttemptKind::First => self.delivery_due(quiet).or(after_prompt),
+            // A retry had its batch interval before the first attempt.
+            AttemptKind::Later => after_prompt,
+        }
     }
 
     /// Adds the reservation with its room, and gives the time when its message is due.
@@ -416,7 +581,7 @@ impl Schedule {
     /// `pending/`, and they wait for the owner of the mailbox or for a new send of the message.
     pub(crate) fn open_reservations(&self) -> impl Iterator<Item = &Reservation> {
         self.reservations.iter().filter(|held| {
-            !self.has_notice(NoticeCondition::Damaged {
+            !self.has_notice(MailboxCondition::Damaged {
                 message: held.id,
                 place:   ItemPlace::Pending,
             })
@@ -519,36 +684,117 @@ impl Schedule {
     /// Asks the next pass for a notice about `condition`, one time while the condition continues.
     pub(super) fn request_notice(
         &mut self,
-        condition: NoticeCondition,
+        condition: impl Into<NoticeCondition>,
         now: Timestamp,
     ) -> NoticeRequest {
+        let condition = condition.into();
         if self.has_notice(condition) {
             return NoticeRequest::Repeated;
         }
-        self.notices.push(Notice {
-            condition,
-            state: NoticeState::Open,
-        });
+        self.notices.push(Notice::open(condition, now));
         self.deadlines.notice = Some(now);
         NoticeRequest::New
     }
 
-    pub(super) fn has_notice(&self, condition: NoticeCondition) -> bool {
-        self.notices
-            .iter()
-            .any(|notice| notice.condition == condition)
+    pub(super) fn has_notice(&self, condition: impl Into<NoticeCondition>) -> bool {
+        let condition = condition.into();
+        self.requested_notices()
+            .any(|notice| notice.condition() == condition)
     }
 
     /// Forgets the notice about a condition that ended.
-    pub(super) fn clear_notice(&mut self, condition: NoticeCondition) {
-        self.notices.retain(|notice| notice.condition != condition);
-        if self
-            .notices
-            .iter()
-            .all(|notice| notice.state == NoticeState::Sent)
-        {
+    pub(super) fn clear_notice(&mut self, condition: impl Into<NoticeCondition>) {
+        let condition = condition.into();
+        self.notices.retain(|notice| {
+            !matches!(notice, Notice::Requested(notice) if notice.condition() == condition)
+        });
+        self.end_notice_deadline();
+    }
+
+    /// Notes at `now` that nothing more is sent about `condition`, also when no notice was open.
+    pub(super) fn add_sent_notice(&mut self, condition: DeliveryCondition, now: Timestamp) {
+        if !self.has_notice(condition) {
+            let notice = RequestedNotice::Delivery(NoticeRecord {
+                condition,
+                since: now,
+                state: DeliveryNoticeState::Sent,
+            });
+            self.notices.push(Notice::Requested(notice));
+        }
+    }
+
+    /// Notes at `now` that the sender of `message` knows about the delay.
+    pub(super) fn mark_told(&mut self, message: MessageId, now: Timestamp) {
+        if !self.told_messages().any(|told| told == message) {
+            self.notices.push(Notice::SenderTold(NoticeRecord {
+                condition: DelayCondition::Delayed { message },
+                since:     now,
+                state:     DelayState::Sent,
+            }));
+        }
+    }
+
+    /// The messages whose senders know about the delay.
+    pub(super) fn told_messages(&self) -> impl Iterator<Item = MessageId> {
+        self.notices.iter().filter_map(|notice| match notice {
+            Notice::Requested(_) => None,
+            Notice::SenderTold(told) => {
+                let DelayCondition::Delayed { message } = told.condition;
+                Some(message)
+            },
+        })
+    }
+
+    pub(super) fn requested_notices(&self) -> impl Iterator<Item = &RequestedNotice> {
+        self.notices.iter().filter_map(|notice| match notice {
+            Notice::Requested(notice) => Some(notice),
+            Notice::SenderTold(_) => None,
+        })
+    }
+
+    /// The notices with a part that is not sent.
+    pub(super) fn open_notices(&self) -> impl Iterator<Item = &RequestedNotice> {
+        self.requested_notices().filter(|notice| notice.is_open())
+    }
+
+    /// Removes the notice deadline when no notice is open.
+    pub(super) fn end_notice_deadline(&mut self) {
+        if self.open_notices().next().is_none() {
             self.deadlines.notice = None;
         }
+    }
+
+    /// Notes at `now` that `cause` keeps the mail. The first time stays, but a time after `now`
+    /// comes from another clock setting and becomes `now`.
+    pub(super) fn note_delay(&mut self, cause: Cause, now: Timestamp) {
+        let since = match self.delay {
+            MailDelay::NotDelayed => now,
+            MailDelay::Delayed { since, .. } => since.min(now),
+        };
+        self.delay = MailDelay::Delayed { since, cause };
+    }
+
+    /// Lets the message `to` show that its sender knows about the delay, in the place of the
+    /// message `from`. With no other message of the sender, nothing shows it.
+    pub(super) fn move_marker(&mut self, from: MessageId, to: Option<MessageId>) {
+        let marked = DelayCondition::Delayed { message: from };
+        self.notices.retain_mut(|notice| match notice {
+            Notice::SenderTold(told) if told.condition == marked => match to {
+                Some(message) => {
+                    told.condition = DelayCondition::Delayed { message };
+                    true
+                },
+                None => false,
+            },
+            _ => true,
+        });
+    }
+
+    /// Ends the delay. A later delay gives each sender a new notice.
+    pub(super) fn end_delay(&mut self) {
+        self.delay = MailDelay::NotDelayed;
+        self.notices
+            .retain(|notice| matches!(notice, Notice::Requested(_)));
     }
 
     /// Stores a change that began from `read_version`.
@@ -693,41 +939,64 @@ pub(super) fn next_version(version: u64) -> Result<u64, ScheduleError> {
     reason = "tests should panic on unexpected values"
 )]
 mod tests {
+    use std::num::NonZeroU64;
+
     use serde_json::json;
 
+    use super::ArmedWake;
+    use super::Cause;
     use super::CleanupPosition;
+    use super::Counts;
     use super::Deadlines;
-    use super::NoticeCondition;
+    use super::DeliveryCondition;
+    use super::DeliveryNoticeState;
+    use super::MailDelay;
+    use super::MailboxCondition;
+    use super::Notice;
+    use super::NoticeRecord;
+    use super::PageNumber;
+    use super::ReceiptUsage;
+    use super::RequestedNotice;
     use super::Reservation;
     use super::SCHEDULE_LIMITS;
     use super::Schedule;
+    use super::Usage;
+    use super::WakeState;
     use super::Writer;
     use super::json_shape;
+    use crate::identity::DeliveryId;
     use crate::identity::MessageId;
+    use crate::identity::Priority;
+    use crate::mailbox::constants::CAUSE_BYTES;
     use crate::mailbox::constants::DAMAGED_ITEMS;
+    use crate::mailbox::constants::DAMAGED_NOTICES;
     use crate::mailbox::constants::MAILBOX_MESSAGES;
+    use crate::mailbox::constants::TEMPORARY_FOLDER;
     use crate::mailbox::damaged::ItemPlace;
     use crate::mailbox::fixture;
     use crate::mailbox::fixture::Fixture;
+    use crate::message::Timestamp;
     use crate::process::Pid;
+    use crate::wake::constants::UNIT_NAME_BYTES;
 
+    /// The bytes of the longest file name.
+    const FILE_NAME_BYTES: usize = 255;
     /// The longest form of a process start, which macOS gives.
     const LONGEST_START: &str = "Wed Sep 30 23:59:59 2026";
 
-    #[test]
-    fn a_full_mailbox_has_room_for_each_notice_about_a_damaged_message() {
-        let fixture = Fixture::new();
-        let now = fixture::time("2026-02-28T10:00:00.123456Z");
-        // A message with a reservation has no claim, so it has no notice about a delivery.
-        let largest = Reservation {
-            receipt_page: serde_json::from_value(json!(u64::MAX)).unwrap(),
-            writer: Writer {
-                pid:   Pid::from(u32::MAX),
-                start: serde_json::from_value(json!(LONGEST_START)).unwrap(),
-            },
-            ..fixture::reservation(MessageId::new(), u64::MAX, &fixture.settings)
+    /// A schedule with the longest form of each field that has no list.
+    fn full_schedule(now: Timestamp) -> Schedule {
+        let usage = Usage {
+            messages: u64::MAX,
+            bytes:    u64::MAX,
         };
+        // JSON writes this character as six bytes.
+        let name = "\u{1}".repeat(FILE_NAME_BYTES);
         let mut schedule = Schedule {
+            version: u64::MAX,
+            index_version: u64::MAX,
+            writer_generation: u64::MAX,
+            receipt_pages: NonZeroU64::MAX,
             batch_start: Some(now),
             last_user_prompt: Some(now),
             deadlines: Deadlines {
@@ -738,12 +1007,71 @@ mod tests {
                 cleanup:       Some(now),
             },
             cleanup_position: CleanupPosition::After {
-                entry:  MessageId::new().to_string(),
+                entry:  format!("{TEMPORARY_FOLDER}/{name}"),
                 expiry: Some(now),
             },
+            counts: Counts {
+                routine:         usage,
+                urgent:          usage,
+                receipts:        ReceiptUsage { entries: u64::MAX },
+                allocated_bytes: u64::MAX,
+            },
+            delay: MailDelay::Delayed {
+                since: now,
+                // JSON writes this character as two bytes.
+                cause: Cause::new("\\".repeat(CAUSE_BYTES)),
+            },
+            wake: Some(ArmedWake {
+                armed_for: now,
+                unit:      "w".repeat(UNIT_NAME_BYTES),
+                version:   u64::MAX,
+                state:     WakeState::Confirmed,
+            }),
             ..fixture::first_schedule()
         };
-        schedule.request_notice(NoticeCondition::Full, now);
+        for condition in [
+            MailboxCondition::Full,
+            MailboxCondition::Stalled,
+            MailboxCondition::DamagedReceiptPage {
+                page:     largest_page(),
+                priority: Priority::Routine,
+            },
+        ] {
+            schedule.request_notice(condition, now);
+        }
+        schedule
+    }
+
+    fn largest_page() -> PageNumber { serde_json::from_value(json!(u64::MAX)).unwrap() }
+
+    fn request_damaged(schedule: &mut Schedule, place: ItemPlace, count: usize, now: Timestamp) {
+        for _ in 0..count {
+            let message = MessageId::new();
+            schedule.request_notice(MailboxCondition::Damaged { message, place }, now);
+        }
+    }
+
+    /// The limits of a read apply to the bytes and to the count of values.
+    fn assert_fits(schedule: &Schedule) {
+        let bytes = schedule.to_bytes().unwrap();
+        let read: Schedule = json_shape::parse(&bytes, SCHEDULE_LIMITS).unwrap();
+        assert_eq!(read, *schedule);
+    }
+
+    #[test]
+    fn a_full_mailbox_has_room_for_each_notice_about_a_damaged_message() {
+        let fixture = Fixture::new();
+        let now = fixture::time("2026-02-28T10:00:00.123456Z");
+        // A message with a reservation has no claim, so it has no notice about a delivery.
+        let largest = Reservation {
+            receipt_page: largest_page(),
+            writer: Writer {
+                pid:   Pid::from(u32::MAX),
+                start: serde_json::from_value(json!(LONGEST_START)).unwrap(),
+            },
+            ..fixture::reservation(MessageId::new(), u64::MAX, &fixture.settings)
+        };
+        let mut schedule = full_schedule(now);
         for _ in 0..MAILBOX_MESSAGES {
             let message = MessageId::new();
             schedule.reservations.push(Reservation {
@@ -751,16 +1079,45 @@ mod tests {
                 ..largest.clone()
             });
             let place = ItemPlace::Pending;
-            schedule.request_notice(NoticeCondition::Damaged { message, place }, now);
+            schedule.request_notice(MailboxCondition::Damaged { message, place }, now);
         }
-        for _ in 0..DAMAGED_ITEMS {
+        request_damaged(&mut schedule, ItemPlace::Damaged, DAMAGED_ITEMS, now);
+        assert_fits(&schedule);
+    }
+
+    #[test]
+    fn a_full_mailbox_has_room_for_each_sender_that_knows_about_a_delay() {
+        let now = fixture::time("2026-02-28T10:00:00.123456Z");
+        let mut schedule = full_schedule(now);
+        for _ in 0..MAILBOX_MESSAGES {
             let message = MessageId::new();
-            let place = ItemPlace::Damaged;
-            schedule.request_notice(NoticeCondition::Damaged { message, place }, now);
+            schedule.mark_told(message, now);
         }
-        // The limits of a read apply to the bytes and to the count of values.
-        let bytes = schedule.to_bytes().unwrap();
-        let read: Schedule = json_shape::parse(&bytes, SCHEDULE_LIMITS).unwrap();
-        assert_eq!(read, schedule);
+        request_damaged(&mut schedule, ItemPlace::Damaged, DAMAGED_NOTICES, now);
+        assert_fits(&schedule);
+    }
+
+    #[test]
+    fn a_full_mailbox_has_room_for_the_sent_parts_of_each_delivery_notice() {
+        let now = fixture::time("2026-02-28T10:00:00.123456Z");
+        // The share of a message is the largest when each delivery has one message.
+        for state in [
+            DeliveryNoticeState::SendersTold,
+            DeliveryNoticeState::AlertSent,
+        ] {
+            let mut schedule = full_schedule(now);
+            for _ in 0..MAILBOX_MESSAGES {
+                let notice = RequestedNotice::Delivery(NoticeRecord {
+                    condition: DeliveryCondition::Uncertain {
+                        delivery: DeliveryId::new(),
+                    },
+                    since:     now,
+                    state:     state(vec![MessageId::new()]),
+                });
+                schedule.notices.push(Notice::Requested(notice));
+            }
+            request_damaged(&mut schedule, ItemPlace::Damaged, DAMAGED_NOTICES, now);
+            assert_fits(&schedule);
+        }
     }
 }

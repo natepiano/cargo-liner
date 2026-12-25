@@ -20,6 +20,14 @@ use super::constants::MAILBOX_OPTION;
 use super::constants::SCHEDULE_VERSION_OPTION;
 use super::constants::WAKE_COMMAND;
 use super::constants::WAKE_OPTIONS;
+use super::notices;
+use super::notices::DelayNotices;
+use super::notices::FindSender;
+use super::notices::MailboxNotices;
+use super::notices::NoticeProgress;
+use super::notifier;
+use super::notifier::FindOwner;
+use super::notifier::Notifier;
 use super::repair;
 use super::slots::SlotError;
 use super::slots::Slots;
@@ -37,6 +45,8 @@ use crate::cli::arguments::Arguments;
 use crate::cli::arguments::ReadArguments;
 use crate::config::Settings;
 use crate::constants::HomeError;
+use crate::identity::DeliveryId;
+use crate::identity::Family;
 use crate::identity::IdentityError;
 use crate::identity::MailboxId;
 use crate::identity::Priority;
@@ -48,6 +58,9 @@ use crate::mailbox::arming::PreparedWake;
 use crate::mailbox::cleanup;
 use crate::mailbox::cleanup::CleanupError;
 use crate::mailbox::cleanup::CleanupStep;
+use crate::mailbox::delay::DeliveryEvidence;
+use crate::mailbox::delay::PassMail;
+use crate::mailbox::delay::SeenRecipient;
 use crate::mailbox::delivery;
 use crate::mailbox::delivery::Delivered;
 use crate::mailbox::delivery::DeliveryContext;
@@ -61,9 +74,12 @@ use crate::mailbox::recovery;
 use crate::mailbox::recovery::RecoveryStep;
 use crate::mailbox::schedule::StoredSchedule;
 use crate::mailbox::settlement::Books;
+use crate::mailbox::settlement::ClaimTime;
 use crate::mailbox::settlement::Terms;
+use crate::message::Hold;
 use crate::message::Timestamp;
 use crate::routing;
+use crate::routing::CurrentDestination;
 use crate::routing::RoutingError;
 use crate::transport;
 use crate::transport::RouteError;
@@ -141,12 +157,19 @@ pub(super) enum PassError {
     Request(#[from] StateError),
 }
 
+/// Finds the route of an agent family.
+pub(super) type FindRoute<'a> =
+    dyn Fn(Family, &Settings) -> Result<Box<dyn Transport + '_>, RouteError> + 'a;
+
 /// The route of a pass.
 #[derive(Clone, Copy)]
 pub(super) enum PassRoute<'a> {
     /// The settings keep the route off.
     Off,
     On(&'a dyn Transport),
+    /// The staff record does not have the recipient, so its family is not known. Only a claim names
+    /// a route, which looks for the proof of its submission. All other mail waits.
+    OfClaims(&'a FindRoute<'a>),
 }
 
 /// What a part of the pass did.
@@ -171,6 +194,17 @@ enum PassAdvance {
     Moved,
 }
 
+/// How the work of a pass ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PassEnd {
+    /// The pass came to the end of its due work.
+    Complete,
+    /// The processor time ended after some work moved. The next pass continues at once.
+    Stopped,
+    /// The processor time ended and no work moved.
+    Stalled,
+}
+
 /// One pass of a mailbox at one time.
 pub(super) struct Pass<'a> {
     /// The folder of the mailboxes.
@@ -178,6 +212,8 @@ pub(super) struct Pass<'a> {
     pub(super) mailbox:        &'a Mailbox,
     pub(super) route:          PassRoute<'a>,
     pub(super) read_recipient: &'a ReadRecipient<'a>,
+    pub(super) find_owner:     &'a FindOwner<'a>,
+    pub(super) find_sender:    &'a FindSender<'a>,
     pub(super) slots:          &'a Slots,
     pub(super) timers:         &'a Timers,
     /// The timer that started this pass.
@@ -213,12 +249,15 @@ impl Pass<'_> {
             arming::wake_again(self.mailbox, self.now, self.timers, self.settings, budget)?;
             return Ok(());
         }
-        let mut due = self.due_work(recipient, &mut attempt_budget(self.settings))?;
+        let (mut due, claims_before) =
+            self.due_work(recipient, &mut attempt_budget(self.settings))?;
         let mut undone = Vec::new();
+        let mut evidence = DeliveryEvidence::default();
         let mut advance = PassAdvance::Stuck;
+        let mut end = PassEnd::Complete;
         let mut result = Ok(());
         while let Some(work) = due.pop_front() {
-            match self.perform(work, recipient) {
+            match self.perform(work, recipient, &mut evidence) {
                 Ok(Progress::Moved) => {
                     advance = PassAdvance::Moved;
                     if work == Work::Deliver(Priority::Urgent) {
@@ -243,21 +282,67 @@ impl Pass<'_> {
                     result = result.and(Err(error));
                 },
             }
-            if processor_time() > self.settings.wake.cpu_time {
-                if advance == PassAdvance::Stuck {
-                    // A pass at once would stop at the same work. Limit: when this work never moves
-                    // and always uses the whole time, the work after it never runs.
-                    undone.extend(due.into_iter().map(|work| Undone {
-                        work,
-                        wait: Wait::RepairInterval,
-                    }));
-                }
+            // The notices have a time limit of their own, so they do not wait.
+            if processor_time() > self.settings.wake.cpu_time
+                && due.iter().any(|work| *work != Work::Notify)
+            {
+                end = match advance {
+                    PassAdvance::Moved => PassEnd::Stopped,
+                    PassAdvance::Stuck => PassEnd::Stalled,
+                };
                 break;
             }
         }
+        let untried_priorities: Vec<_> = due
+            .iter()
+            .filter_map(|work| match work {
+                Work::Deliver(priority) => Some(*priority),
+                _ => None,
+            })
+            .collect();
+        if end == PassEnd::Stalled {
+            // A pass at once would stop at the same work. When this work never moves and always
+            // uses the whole time, the work after it never runs. This is the condition
+            // `MailboxCondition::Stalled`, and its notice tells the owner.
+            if due
+                .iter()
+                .any(|work| matches!(work, Work::Deliver(_) | Work::Retry { .. }))
+            {
+                evidence.add_untried();
+            }
+            let delayed = due.into_iter().filter(|work| *work != Work::Notify);
+            undone.extend(delayed.map(|work| Undone {
+                work,
+                wait: Wait::RepairInterval,
+            }));
+            if let Err(error) = self.report_stall(recipient, &evidence) {
+                undone.push(Undone {
+                    work: Work::Notify,
+                    wait: Wait::RepairInterval,
+                });
+                result = result.and_then(|()| Err(error.into()));
+            }
+        }
         // The wake is necessary also after an error.
-        let wake_left = self.leave_wake(recipient, &undone);
+        let mail = PassMail {
+            evidence:           &evidence,
+            claims_before:      &claims_before,
+            untried_priorities: &untried_priorities,
+        };
+        let wake_left = self.leave_wake(recipient, &undone, mail, end);
         result.and(wake_left)
+    }
+
+    /// Asks for the notice about a stall and sends each due notice one time.
+    fn report_stall(
+        &self,
+        recipient: &RecipientFacts,
+        evidence: &DeliveryEvidence,
+    ) -> Result<(), MailboxError> {
+        let notices = self.notices(recipient, evidence);
+        notices.request_stall_notice()?;
+        notices.send()?;
+        Ok(())
     }
 
     /// The entries that one repair or one cleanup can inspect.
@@ -273,11 +358,12 @@ impl Pass<'_> {
         }
     }
 
+    /// The due work, and the times of the claims before it.
     fn due_work(
         &self,
         recipient: &RecipientFacts,
         budget: &mut Budget,
-    ) -> Result<VecDeque<Work>, MailboxError> {
+    ) -> Result<(VecDeque<Work>, Vec<ClaimTime>), MailboxError> {
         let lock = self.mailbox.lock(budget)?;
         let terms = self.terms(recipient);
         agenda::read(
@@ -286,40 +372,51 @@ impl Pass<'_> {
             terms,
             recipient.hold,
             budget,
-            |agenda| agenda.due().into(),
+            |agenda| (agenda.due().into(), agenda.claim_times.to_vec()),
         )
     }
 
-    /// Does one part of the work with its own budget.
-    fn perform(&self, work: Work, recipient: &RecipientFacts) -> Result<Progress, PassError> {
+    /// Does one part of the work with its own budget. A delivery adds its result to `evidence`.
+    fn perform(
+        &self,
+        work: Work,
+        recipient: &RecipientFacts,
+        evidence: &mut DeliveryEvidence,
+    ) -> Result<Progress, PassError> {
+        match work {
+            Work::Deliver(priority) => self.deliver(priority, evidence, |context, budget| {
+                delivery::deliver(context, Mail::Oldest(priority), budget)
+            }),
+            Work::Check(delivery) => self.check(delivery),
+            Work::Retry { delivery, priority } => {
+                self.deliver(priority, evidence, |context, budget| {
+                    delivery::retry(context, delivery, budget)
+                })
+            },
+            Work::Clean => self.clean(recipient),
+            Work::Notify => Ok(match self.notices(recipient, evidence).send()? {
+                NoticeProgress::Sent => Progress::Moved,
+                NoticeProgress::Nothing => Progress::Waits,
+            }),
+        }
+    }
+
+    /// Makes one `attempt` with the route of the recipient, and gives its slot to a waiting
+    /// mailbox.
+    fn deliver(
+        &self,
+        priority: Priority,
+        evidence: &mut DeliveryEvidence,
+        attempt: impl FnOnce(&DeliveryContext<'_>, &mut Budget) -> Result<Delivered, DeliveryError>,
+    ) -> Result<Progress, PassError> {
         let PassRoute::On(transport) = self.route else {
-            return match work {
-                Work::Clean => self.clean(recipient),
-                Work::Deliver(_) | Work::Check(_) | Work::Retry { .. } => Ok(Progress::Blocked),
-            };
+            return Ok(Progress::Blocked);
         };
         let slot_use = Cell::default();
-        let context = DeliveryContext {
-            mailbox: self.mailbox,
-            transport,
-            read_recipient: self.read_recipient,
-            slots: self.slots,
-            slot_use: &slot_use,
-            settings: self.settings,
-            now: self.now,
-        };
-        let budget = &mut attempt_budget(self.settings);
-        let (delivered, priority) = match work {
-            Work::Check(delivery) => return progress(delivery::check(&context, delivery)),
-            Work::Clean => return self.clean(recipient),
-            Work::Retry { delivery, priority } => {
-                (delivery::retry(&context, delivery, budget), priority)
-            },
-            Work::Deliver(priority) => (
-                delivery::deliver(&context, Mail::Oldest(priority), budget),
-                priority,
-            ),
-        };
+        let delivered = attempt(
+            &self.context(transport, &slot_use),
+            &mut attempt_budget(self.settings),
+        );
         if slot_use.get() == SlotUse::Held {
             wake_waiting(
                 self.root,
@@ -331,7 +428,88 @@ impl Pass<'_> {
                 &mut attempt_budget(self.settings),
             );
         }
+        evidence.add(&delivered);
         progress(delivered)
+    }
+
+    /// Looks for the proof of a submission. With no known recipient, the claim names the route.
+    fn check(&self, delivery: DeliveryId) -> Result<Progress, PassError> {
+        let claim_route;
+        let transport = match self.route {
+            PassRoute::Off => return Ok(Progress::Blocked),
+            PassRoute::On(transport) => transport,
+            PassRoute::OfClaims(find_route) => {
+                let budget = &mut attempt_budget(self.settings);
+                let family = match delivery::submitted_family(self.mailbox, delivery, budget) {
+                    Err(error) if error.is_done_elsewhere() => return Ok(Progress::Waits),
+                    family => family?,
+                };
+                claim_route = match find_route(family, self.settings) {
+                    Err(RouteError::Off(_)) => return Ok(Progress::Blocked),
+                    route => route?,
+                };
+                claim_route.as_ref()
+            },
+        };
+        let slot_use = Cell::default();
+        progress(delivery::check(
+            &self.context(transport, &slot_use),
+            delivery,
+        ))
+    }
+
+    fn context<'c>(
+        &'c self,
+        transport: &'c dyn Transport,
+        slot_use: &'c Cell<SlotUse>,
+    ) -> DeliveryContext<'c> {
+        DeliveryContext {
+            mailbox: self.mailbox,
+            transport,
+            read_recipient: self.read_recipient,
+            slots: self.slots,
+            slot_use,
+            settings: self.settings,
+            now: self.now,
+        }
+    }
+
+    /// The notices of the mailbox after deliveries that gave `evidence`. With the route off, no
+    /// sender expects a delivery.
+    fn notices(
+        &self,
+        recipient: &RecipientFacts,
+        evidence: &DeliveryEvidence,
+    ) -> MailboxNotices<'_> {
+        MailboxNotices {
+            mailbox:       self.mailbox,
+            terms:         self.terms(recipient),
+            delay_notices: match (self.seen(recipient), evidence) {
+                (SeenRecipient::Excused, _) | (_, DeliveryEvidence::Reached) => {
+                    DelayNotices::Withheld
+                },
+                (SeenRecipient::Listed | SeenRecipient::Missing, _) => DelayNotices::Sent,
+            },
+            notifier:      Notifier {
+                mailboxes:  self.root,
+                timers:     self.timers,
+                find_owner: self.find_owner,
+                settings:   self.settings,
+                now:        self.now,
+            },
+            find_sender:   self.find_sender,
+        }
+    }
+
+    /// What `recipient` and the route say about the delivery of its mail.
+    fn seen(&self, recipient: &RecipientFacts) -> SeenRecipient {
+        if matches!(self.route, PassRoute::Off) || recipient.hold != Hold::Active {
+            return SeenRecipient::Excused;
+        }
+        match recipient.destination {
+            CurrentDestination::Known(_) => SeenRecipient::Listed,
+            CurrentDestination::None => SeenRecipient::Missing,
+        }
     }
 
     /// Removes what expired. A mailbox that is empty after this has no use for its wake.
@@ -353,7 +531,15 @@ impl Pass<'_> {
     /// The hold can change during the pass, so the facts about the recipient are read again under
     /// the lock. After an error there, the facts `start` remain and the stored wake stays. Each
     /// read of the recipient has its own budget, so it leaves the time and the bytes for the wake.
-    fn leave_wake(&self, start: &RecipientFacts, undone: &[Undone]) -> Result<(), PassError> {
+    /// The same change stores what the pass learned about a delay from `mail`, and the end of a
+    /// stall.
+    fn leave_wake(
+        &self,
+        start: &RecipientFacts,
+        undone: &[Undone],
+        mail: PassMail<'_>,
+        end: PassEnd,
+    ) -> Result<(), PassError> {
         // This read can build the staff index, so it is before the lock. The facts can change until
         // the lock, so only the second read decides.
         let _ = (self.read_recipient)(IndexBuild::Allowed, &mut attempt_budget(self.settings));
@@ -368,6 +554,12 @@ impl Pass<'_> {
             .schedule
             .restore_delivery(&books.index, books.terms.quiet);
         let claim_times = books.set_claim_deadlines(budget.deadline)?;
+        if let Ok(recipient) = &present {
+            books.record_delay(self.seen(recipient), mail, &claim_times);
+        }
+        if end == PassEnd::Complete {
+            books.end_stall();
+        }
         // This pass used the wake. The clock can show a time before the time of its timer.
         books.schedule.wake.take_if(|wake| {
             wake.armed_for <= self.now || self.used_unit == Some(wake.unit.as_str())
@@ -457,30 +649,57 @@ fn wake(
     };
     let timers = Timers::from_path(settings.machines.timer_place())?;
     let address = Address::from(id);
-    let recipient = routing::resolve_here(&address, settings, budget)?;
     let transport;
-    let route = match transport::for_family(recipient.family, settings) {
-        Ok(enabled) => {
-            transport = enabled;
-            PassRoute::On(transport.as_ref())
+    let (route, recipient) = match routing::resolve_here(&address, settings, budget) {
+        Err(RoutingError::Unknown(_)) => (
+            PassRoute::OfClaims(&transport::for_family),
+            RecipientFacts::removed(),
+        ),
+        recipient => {
+            let recipient = recipient?;
+            let route = match transport::for_family(recipient.family, settings) {
+                Ok(enabled) => {
+                    transport = enabled;
+                    PassRoute::On(transport.as_ref())
+                },
+                Err(RouteError::Off(_)) => PassRoute::Off,
+                Err(error) => return Err(error.into()),
+            };
+            (route, recipient.into())
         },
-        Err(RouteError::Off(_)) => PassRoute::Off,
-        Err(error) => return Err(error.into()),
     };
     Pass {
         root: &root,
         mailbox: &mailbox,
         route,
         read_recipient: &|index_build, budget| {
-            RecipientFacts::read(&address, index_build, settings, budget)
+            listed_or_removed(RecipientFacts::read(
+                &address,
+                index_build,
+                settings,
+                budget,
+            ))
         },
+        find_owner: &notifier::alert_holder,
+        find_sender: &notices::original_sender,
         slots: &Slots::open()?,
         timers: &timers,
         used_unit: version.unit(id, settings).as_deref(),
         settings,
         now,
     }
-    .run(&recipient.into())
+    .run(&recipient)
+}
+
+/// Gives the facts about a removed member for a recipient that is not in the staff record. Its mail
+/// stays, so this is no error of the pass.
+pub(super) fn listed_or_removed(
+    recipient: Result<RecipientFacts, RoutingError>,
+) -> Result<RecipientFacts, RoutingError> {
+    match recipient {
+        Err(RoutingError::Unknown(_)) => Ok(RecipientFacts::removed()),
+        recipient => recipient,
+    }
 }
 
 /// Gives the slot of a delivery that ended to the mailbox that waits longest. That mailbox also has

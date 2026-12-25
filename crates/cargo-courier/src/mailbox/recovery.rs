@@ -23,7 +23,7 @@ use super::pending;
 use super::receipts;
 use super::repeat;
 use super::schedule;
-use super::schedule::NoticeCondition;
+use super::schedule::DeliveryCondition;
 use super::schedule::Schedule;
 use super::schedule::Usage;
 use super::settlement::Books;
@@ -213,13 +213,13 @@ impl Books<'_> {
                         };
                         log::append(self.mailbox.state_root(), &event, self.terms.settings);
                         cli::print_error(format_args!("{PROGRAM}: {}", cause.into_loss_text()));
-                        self.settle_damaged(id, place);
+                        self.settle_damaged(id, place)?;
                     },
                 }
             } else {
                 if ItemPlace::Damaged.has_item(folder, id)? {
                     // An earlier repair stopped after it moved the item.
-                    self.settle_damaged(id, ItemPlace::Damaged);
+                    self.settle_damaged(id, ItemPlace::Damaged)?;
                 } else {
                     self.schedule
                         .release_reservation(id, &self.index, self.terms.quiet);
@@ -235,10 +235,10 @@ impl Books<'_> {
 
     /// Asks for one notice about a message whose item is at `place`. The message leaves the
     /// mailbox, but an item in `pending/` keeps its reservation.
-    fn settle_damaged(&mut self, message: MessageId, place: ItemPlace) {
+    fn settle_damaged(&mut self, message: MessageId, place: ItemPlace) -> Result<(), MailboxError> {
         let Terms { now, quiet, .. } = self.terms;
         self.schedule
-            .request_notice(NoticeCondition::Damaged { message, place }, now);
+            .request_damaged_notice(self.lock.folder(), (message, place), now)?;
         match place {
             ItemPlace::Damaged | ItemPlace::Absent => {
                 self.schedule
@@ -246,6 +246,7 @@ impl Books<'_> {
             },
             ItemPlace::Pending => self.schedule.restore_delivery(&self.index, quiet),
         }
+        Ok(())
     }
 
     fn repair_claims(
@@ -291,10 +292,10 @@ impl Books<'_> {
     ) -> Result<ClaimChange, MailboxError> {
         let doubted = self
             .schedule
-            .has_notice(NoticeCondition::Uncertain { delivery });
+            .has_notice(DeliveryCondition::Uncertain { delivery });
         let failed = self
             .schedule
-            .has_notice(NoticeCondition::Failed { delivery });
+            .has_notice(DeliveryCondition::Failed { delivery });
         let stopped = match content {
             ClaimContent::Damaged => !doubted,
             ClaimContent::Readable(claim) => match claim.as_ref() {
