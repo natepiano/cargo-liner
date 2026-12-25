@@ -13,6 +13,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process;
 use std::time::Duration;
+use std::time::UNIX_EPOCH;
 
 use serde_json::Value;
 use serde_json::json;
@@ -22,6 +23,8 @@ use super::Mailbox;
 use super::MailboxError;
 use super::constants::DAMAGED_FOLDER;
 use super::constants::DELIVERY_FOLDER;
+use super::constants::LOCK_FILE;
+use super::constants::MAILBOXES_FOLDER;
 use super::constants::PENDING_FOLDER;
 use super::constants::SCHEDULE_FILE;
 use super::index::IndexEntry;
@@ -34,6 +37,7 @@ use super::schedule::Writer;
 use crate::bounded::fixture;
 use crate::budget::Budget;
 use crate::config::Settings;
+use crate::constants::PRIVATE_FOLDER_MODE;
 use crate::identity::MachineName;
 use crate::identity::MailboxId;
 use crate::identity::MessageId;
@@ -115,6 +119,23 @@ pub(crate) fn make_unreadable(file: &Path) {
     fs::set_permissions(file, Permissions::from_mode(0o0)).unwrap();
 }
 
+/// Runs `work` while the system refuses each new, changed or removed name in `folder`.
+pub(crate) fn with_fixed_names<T>(folder: &Path, work: impl FnOnce() -> T) -> T {
+    fs::set_permissions(folder, Permissions::from_mode(0o500)).unwrap();
+    let result = work();
+    // The temporary folder of the test can then be removed.
+    fs::set_permissions(folder, Permissions::from_mode(PRIVATE_FOLDER_MODE)).unwrap();
+    result
+}
+
+/// Writes an empty file whose last change was at `at`.
+pub(super) fn write_at(path: &Path, at: Timestamp) {
+    fs::write(path, "").unwrap();
+    let since_1970 = at.since(time("1970-01-01T00:00:00Z"));
+    let file = File::options().write(true).open(path).unwrap();
+    file.set_modified(UNIX_EPOCH + since_1970).unwrap();
+}
+
 /// A temporary folder in memory, where the system has one. A change of a folder on the disk waits
 /// while another program flushes that disk.
 pub(crate) fn folder() -> TempDir {
@@ -127,7 +148,8 @@ pub(crate) fn folder() -> TempDir {
 
 /// A mailbox in its own state folder.
 pub(crate) struct Fixture {
-    root:                TempDir,
+    state:               TempDir,
+    root:                PathBuf,
     pub(super) settings: Settings,
     pub(super) budget:   Budget,
 }
@@ -138,24 +160,33 @@ impl Fixture {
     /// A mailbox on the disk, for a test that measures the disk.
     pub(super) fn on_disk() -> Self { Self::in_folder(TempDir::new().unwrap()) }
 
-    fn in_folder(root: TempDir) -> Self {
+    fn in_folder(state: TempDir) -> Self {
+        let root = state.path().join(MAILBOXES_FOLDER);
+        fs::create_dir(&root).unwrap();
         Self {
-            settings: settings(root.path()),
+            settings: settings(&root),
             budget: budget(),
+            state,
             root,
         }
     }
 
     pub(super) fn open(&mut self) -> Result<Mailbox, MailboxError> {
-        open_at(self.root.path(), &self.settings, &mut self.budget)
+        open_at(&self.root, &self.settings, &mut self.budget)
     }
 
     /// The folder that has the mailbox.
-    pub(crate) fn root(&self) -> &Path { self.root.path() }
+    pub(crate) fn root(&self) -> &Path { &self.root }
+
+    /// The state folder, which also has the log.
+    pub(super) fn state_root(&self) -> &Path { self.state.path() }
 }
 
 /// The schedule of the mailbox in `folder`.
 pub(crate) fn schedule_file(folder: &Path) -> PathBuf { folder.join(SCHEDULE_FILE) }
+
+/// The lock file of the mailbox in `folder`.
+pub(crate) fn lock_file(folder: &Path) -> PathBuf { folder.join(LOCK_FILE) }
 
 /// The folders of the claims and of the messages of the mailbox in `folder`.
 pub(crate) fn mail_folders(folder: &Path) -> [PathBuf; 2] {

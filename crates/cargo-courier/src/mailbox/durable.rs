@@ -18,6 +18,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process;
+use std::time::Duration;
 
 use super::constants::BLOCK_BYTES;
 use super::constants::PRIVATE_FILE_MODE;
@@ -27,6 +28,7 @@ use super::constants::TEMPORARY_SUFFIX;
 use super::fixture;
 use super::lock::MailboxLock;
 use crate::constants::PRIVATE_FOLDER_MODE;
+use crate::message::Timestamp;
 
 /// Why a change of the disk is not proved.
 #[derive(Debug, thiserror::Error)]
@@ -105,6 +107,18 @@ pub(super) fn allocated_bytes(path: &Path) -> Result<u64, DurableError> {
 }
 
 pub(crate) fn blocks(metadata: &Metadata) -> u64 { metadata.blocks().saturating_mul(BLOCK_BYTES) }
+
+/// The time when the age of the file `path` is `keep`. An absent file has none.
+pub(super) fn expiry(path: &Path, keep: Duration) -> Result<Option<Timestamp>, DurableError> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        metadata => metadata
+            .and_then(|metadata| metadata.modified())
+            .and_then(|modified| jiff::Timestamp::try_from(modified).map_err(Error::other))
+            .map(|modified| Some(Timestamp::from(modified).plus(keep)))
+            .map_err(DurableError::at(path)),
+    }
+}
 
 /// Creates `folder` with the folder of its temporary files, so that `replace` can write in it.
 pub(crate) fn create_record_folder(folder: &Path) -> Result<(), DurableError> {

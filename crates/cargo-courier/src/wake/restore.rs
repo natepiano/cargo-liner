@@ -135,7 +135,7 @@ impl WakeCheck<'_> {
         {
             return Ok(Checked::Verified);
         }
-        let Some(mailbox) = Mailbox::existing(self.mailboxes, id, self.settings, budget)? else {
+        let Some(mailbox) = Mailbox::existing(self.mailboxes, id, budget)? else {
             return Ok(Checked::Verified);
         };
         let replacement = arming::replace_missing(

@@ -182,6 +182,12 @@ The template needs the same `PATH` and the same variables for the folders as the
 Each failure of `wake` stores its error text in the repair request of the mailbox. A `wake` with no failure removes the request.
 A machine whose name is not known has no repair request.
 
+After the deliveries, `wake` removes what expired in the mailbox: old temporary files and reservations of stopped commands after `courier.temporary.expire_minutes`, and receipts after their end.
+One `wake` looks at about `courier.wake.cleanup_entries` entries, and a new timer continues the rest. The cleanup also runs when the route is off.
+It never removes a message that is not confirmed, or an item in `damaged/`.
+A damaged receipt page stays. The cleanup continues with the other pages, and the command then returns 3.
+A mailbox that holds nothing more loses its files and its timer. Only its `.lock` file stays, and the next message makes the files again. When `schedule.json` is gone and another file cannot be removed, the command names the error on stderr and still returns 0. A mailbox that moved to another writer keeps its files.
+
 ## `repair`
 
 `repair --owner <machine> --mailbox <name> [--version <number>]` arms the wake of a mailbox after its last `wake` failed.
@@ -392,6 +398,14 @@ Each other command returns 0 for success, 2 for a usage error or a refusal, and 
 When the result line cannot be written, `REFUSED` and `FAILED` keep their exit codes. Each other result returns 5, because the caller does not know it.
 Without a home folder and without `CONF_DIR`, `send` prints `REFUSED` and `status` prints `PENDING`.
 
+## Log
+
+The commands write one JSON line for each result to `log/courier.jsonl` in the state folder. Direct urgent mail writes no line.
+A line has the time, the step, the mailbox, the IDs of the messages and of the delivery, the outcome and the bytes. It never has the text of a message.
+When the file would pass `courier.log.file_bytes` (1 MiB), it becomes `courier.1.jsonl`, and each older file gets the next number. At most `courier.log.files` files (4) stay.
+The cleanup removes a log file that got no line for `courier.log.keep_days` days (7).
+An error of the log gives one line on stderr. It changes no result and no exit code.
+
 ## Settings
 
 The settings are in `send.conf`, `machines.conf`, `codex_daemon.conf`, `send_repeat_guard.conf` and `user_zone.conf`.
@@ -399,9 +413,18 @@ The folder is `$CONF_DIR`, or `~/.claude/config`.
 A setting that is absent or not valid takes its default, and the command names it on stderr.
 `courier.route.claude` and `courier.route.codex` are `off` by default.
 A changed `courier.receipt.pages` applies to new mailboxes only.
-A receipt page holds at most 256 receipts, also when `courier.receipt.page_entries` is larger.
-A mailbox holds at most 512 messages of both priorities, also when the settings permit more.
-Routine mail leaves the places of `courier.mailbox.urgent_messages` free. A value of 512 or more leaves no place for routine mail.
+These counts have a largest value. A value outside its range is not valid.
+
+| Setting | Range |
+| --- | --- |
+| `courier.batch.messages` | 1 to 32 |
+| `courier.mailbox.routine_messages` | 1 to 512 |
+| `courier.mailbox.urgent_messages` | 1 to 512 |
+| `courier.receipt.page_entries` | 1 to 256 |
+| `max_keys` in `send_repeat_guard.conf` | 1 to 512 |
+
+The sum of `courier.mailbox.routine_messages` and `courier.mailbox.urgent_messages` is at most 512. So each of them is at most 511. With a larger sum, both settings take their defaults.
+Routine mail leaves the places of `courier.mailbox.urgent_messages` free.
 `zone` in `user_zone.conf` names the time zone of the `Sent:` line in a message, for example `Europe/Paris`.
 A zone that is absent or not valid gives UTC.
 The zone file comes from the first of these folders that has it: `$TZDIR`, `/etc/zoneinfo` and `/usr/share/zoneinfo`.

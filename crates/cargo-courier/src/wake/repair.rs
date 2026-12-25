@@ -38,6 +38,7 @@ use crate::identity::MachineName;
 use crate::identity::MailboxId;
 use crate::mailbox;
 use crate::mailbox::MailboxError;
+use crate::mailbox::log;
 use crate::message::Timestamp;
 
 /// The error of the last pass of a mailbox. The request is the only store of the alert about it.
@@ -331,8 +332,9 @@ fn read_options(arguments: &Arguments) -> Result<Target, OptionError> {
 }
 
 fn repair(target: &Target, now: Timestamp, settings: &Settings) -> Result<(), RepairError> {
-    Repair {
-        state_root: &constants::state_root()?,
+    let state_root = constants::state_root()?;
+    let repaired = Repair {
+        state_root: &state_root,
         mailboxes: &mailbox::root()?,
         owner: &target.owner,
         mailbox: &target.mailbox,
@@ -340,7 +342,9 @@ fn repair(target: &Target, now: Timestamp, settings: &Settings) -> Result<(), Re
         settings,
         now,
     }
-    .run(Timers::from_path(settings.machines.timer_place()))
+    .run(Timers::from_path(settings.machines.timer_place()));
+    log::append_repair(&state_root, &target.mailbox, &repaired, now, settings);
+    repaired
 }
 
 /// Removes the request of a mailbox of this machine after a pass with no failure. A machine with no

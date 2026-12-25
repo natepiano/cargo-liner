@@ -80,3 +80,7 @@
 - Accept each `courier.receipt.check_bytes` that is at most `courier.attempt.read_bytes`. Before, three times this value had to fit.
 - Check an old settings file against the new defaults. With a `courier.attempt.read_bytes` below 1,048,576, also set a `courier.receipt.check_bytes` that is not larger, or both settings take their defaults. With the default checks, `courier.receipt.keep_hours` must now cover the sum of `courier.retry.delays_seconds` plus 900 seconds, not 90. If it does not, these two settings and `courier.receipt.check_offsets_seconds` take their defaults.
 - Add `measure`, which reports the time, the memory and the bytes that each command uses, and proves that a command stops at its limits.
+- Refuse a count in the settings that is above its largest value: `courier.batch.messages` above 32, `courier.receipt.page_entries` above 256, and `courier.mailbox.routine_messages`, `courier.mailbox.urgent_messages` or `max_keys` above 512. The setting then takes its default.
+- Refuse a sum of `courier.mailbox.routine_messages` and `courier.mailbox.urgent_messages` above 512. Both settings then take their defaults.
+- Remove expired receipts, old temporary files and old reservations in `wake`. A mailbox that holds nothing more keeps only its lock file.
+- Write one line without message text for each result to `log/courier.jsonl` in the state folder. The log has at most `courier.log.files` files of `courier.log.file_bytes` bytes, and a file without a new line for `courier.log.keep_days` days is removed.

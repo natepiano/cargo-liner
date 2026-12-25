@@ -19,6 +19,9 @@ use super::claim::RejectedClaim;
 use super::claim::StoredClaim;
 use super::lock::LockedFile;
 use super::lock::MailboxLock;
+use super::log;
+use super::log::LogCommand;
+use super::log::LogSubject;
 use super::record::RecordError;
 use super::schedule::Schedule;
 use super::schedule::Writer;
@@ -331,6 +334,19 @@ pub(crate) fn deliver(
     selection: &Selection,
     budget: &mut Budget,
 ) -> Result<Delivered, DeliveryError> {
+    let mut subject = LogSubject::selection(context.mailbox, selection.messages());
+    let delivered = submit_selection(context, selection, &mut subject, budget);
+    log::append_delivery(context, LogCommand::Delivery, subject, &delivered);
+    delivered
+}
+
+/// Puts the claim in `subject` when the messages have one.
+fn submit_selection(
+    context: &DeliveryContext<'_>,
+    selection: &Selection,
+    subject: &mut LogSubject,
+    budget: &mut Budget,
+) -> Result<Delivered, DeliveryError> {
     let Some(slot) = context.take_slot(selection.priority, budget)? else {
         return Ok(Delivered::SlotBusy);
     };
@@ -352,13 +368,14 @@ pub(crate) fn deliver(
         let generation = books.schedule.writer_generation;
         let claim = books.claim(selection, destination, budget)?;
         books.commit(budget)?;
+        *subject = LogSubject::claimed(context.mailbox, &claim.facts);
         Attempt {
             claim,
             quiet,
             generation,
         }
     };
-    let delivered = context.submit(attempt, budget);
+    let delivered = context.submit(attempt, subject, budget);
     drop(slot);
     delivered
 }
@@ -369,10 +386,24 @@ pub(crate) fn retry(
     delivery: DeliveryId,
     budget: &mut Budget,
 ) -> Result<Delivered, DeliveryError> {
+    let mut subject = LogSubject::Claim { delivery };
+    let delivered = submit_again(context, delivery, &mut subject, budget);
+    log::append_delivery(context, LogCommand::Retry, subject, &delivered);
+    delivered
+}
+
+/// Puts the messages of the claim in `subject`.
+fn submit_again(
+    context: &DeliveryContext<'_>,
+    delivery: DeliveryId,
+    subject: &mut LogSubject,
+    budget: &mut Budget,
+) -> Result<Delivered, DeliveryError> {
     let StoredClaim::Rejected(rejected) = StoredClaim::read(context.mailbox, delivery, budget)?
     else {
         return Err(ClaimError::NotReady(delivery).into());
     };
+    *subject = LogSubject::claimed(context.mailbox, &rejected.facts);
     if !matches!(rejected.next_attempt, NextAttempt::At(at) if at <= context.now) {
         return Ok(Delivered::Rejected);
     }
@@ -420,7 +451,7 @@ pub(crate) fn retry(
             generation: books.schedule.writer_generation,
         }
     };
-    let delivered = context.submit(attempt, budget);
+    let delivered = context.submit(attempt, subject, budget);
     drop(slot);
     delivered
 }
@@ -430,10 +461,23 @@ pub(crate) fn check(
     context: &DeliveryContext<'_>,
     delivery: DeliveryId,
 ) -> Result<Delivered, DeliveryError> {
+    let mut subject = LogSubject::Claim { delivery };
+    let delivered = check_stored(context, delivery, &mut subject);
+    log::append_delivery(context, LogCommand::Check, subject, &delivered);
+    delivered
+}
+
+/// Puts the messages of the claim in `subject`.
+fn check_stored(
+    context: &DeliveryContext<'_>,
+    delivery: DeliveryId,
+    subject: &mut LogSubject,
+) -> Result<Delivered, DeliveryError> {
     let budget = &mut settlement::budget(context.settings);
     // A transfer after this read refuses the change of the claim.
     let generation = Schedule::read(&context.mailbox.folder, budget)?.writer_generation;
     let claim = StoredClaim::read(context.mailbox, delivery, budget)?;
+    *subject = LogSubject::claimed(context.mailbox, claim.facts());
     context.check_claim(claim, generation, budget)
 }
 

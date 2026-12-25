@@ -5,6 +5,7 @@ use super::MailboxError;
 use super::lock::MailboxLock;
 use super::schedule;
 use super::schedule::Schedule;
+use super::schedule::StoredSchedule;
 use crate::budget::Budget;
 use crate::config::Settings;
 use crate::message::Timestamp;
@@ -80,7 +81,8 @@ impl PreparedWake {
 }
 
 /// Starts one more pass of the mailbox at `at`. It reads only the schedule, so an index that is
-/// newer than the schedule does not stop it. The next pass repairs that index.
+/// newer than the schedule does not stop it. The next pass repairs that index. A mailbox with no
+/// schedule has no work, so it gets no pass.
 pub(crate) fn wake_again(
     mailbox: &Mailbox,
     at: Timestamp,
@@ -89,8 +91,12 @@ pub(crate) fn wake_again(
     budget: &mut Budget,
 ) -> Result<(), MailboxError> {
     let lock = mailbox.lock(budget)?;
-    let schedule = Schedule::read(&mailbox.folder, budget)?;
-    wake_from(mailbox, lock, schedule, at, timers, settings, budget)
+    match StoredSchedule::read(mailbox, budget)? {
+        StoredSchedule::Absent => Ok(()),
+        StoredSchedule::Present(schedule) => {
+            wake_from(mailbox, lock, *schedule, at, timers, settings, budget)
+        },
+    }
 }
 
 /// Arms a wake for the first work of the mailbox in the place of the wake `missing`, which has no
@@ -105,7 +111,9 @@ pub(crate) fn replace_missing(
     budget: &mut Budget,
 ) -> Result<Replacement, MailboxError> {
     let lock = mailbox.lock(budget)?;
-    let schedule = Schedule::read(&mailbox.folder, budget)?;
+    let StoredSchedule::Present(schedule) = StoredSchedule::read(mailbox, budget)? else {
+        return Ok(Replacement::NotNeeded);
+    };
     if schedule.wake.as_ref() != missing {
         return Ok(Replacement::NotNeeded);
     }
@@ -113,8 +121,19 @@ pub(crate) fn replace_missing(
         return Ok(Replacement::NotNeeded);
     };
     let at = deadline.max(earliest);
-    wake_from(mailbox, lock, schedule, at, timers, settings, budget)?;
+    wake_from(mailbox, lock, *schedule, at, timers, settings, budget)?;
     Ok(Replacement::Armed)
+}
+
+/// The wake that the schedule of `mailbox` names.
+pub(crate) fn stored_wake(
+    mailbox: &Mailbox,
+    budget: &mut Budget,
+) -> Result<Option<ArmedWake>, MailboxError> {
+    Ok(match StoredSchedule::read(mailbox, budget)? {
+        StoredSchedule::Absent => None,
+        StoredSchedule::Present(schedule) => schedule.wake,
+    })
 }
 
 /// Stops a timer that has no use. A timer that stays starts one pass that finds no work.
@@ -142,7 +161,8 @@ fn wake_from(
 }
 
 /// Puts `wake` in the place of the wake `unit`. When the schedule does not name that unit, it
-/// stays as it is, and `wake` comes back if its timer has no use.
+/// stays as it is, and `wake` comes back if its timer has no use. A mailbox with no schedule uses
+/// no timer.
 fn replace_named(
     mailbox: &Mailbox,
     unit: &str,
@@ -150,7 +170,9 @@ fn replace_named(
     budget: &mut Budget,
 ) -> Result<Option<ArmedWake>, MailboxError> {
     let lock = mailbox.lock(budget)?;
-    let mut schedule = Schedule::read(&mailbox.folder, budget)?;
+    let StoredSchedule::Present(mut schedule) = StoredSchedule::read(mailbox, budget)? else {
+        return Ok(wake);
+    };
     if schedule
         .wake
         .as_ref()

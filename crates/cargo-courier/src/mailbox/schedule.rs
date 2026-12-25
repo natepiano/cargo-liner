@@ -10,6 +10,7 @@ use serde::Serialize;
 
 use super::Mailbox;
 use super::MailboxError;
+use super::constants::FIRST_GENERATION;
 use super::constants::INDEX_FILE;
 use super::constants::LAYOUT;
 use super::constants::SCHEDULE_FILE;
@@ -46,27 +47,20 @@ struct LayoutRecord {
     layout: u64,
 }
 
-/// How far the cleanup inspected the files. The file form is `null` or the name of a file.
+/// How far the cleanup inspected the entries. The file form is `null` or an object.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(from = "Option<String>", into = "Option<String>")]
+#[serde(untagged, deny_unknown_fields)]
 pub(super) enum CleanupPosition {
-    /// It inspected each file.
+    /// It inspected each entry.
     Complete,
-    /// It inspected the files up to this one.
-    After(String),
-}
-
-impl From<Option<String>> for CleanupPosition {
-    fn from(file: Option<String>) -> Self { file.map_or(Self::Complete, Self::After) }
-}
-
-impl From<CleanupPosition> for Option<String> {
-    fn from(position: CleanupPosition) -> Self {
-        match position {
-            CleanupPosition::Complete => None,
-            CleanupPosition::After(file) => Some(file),
-        }
-    }
+    /// It inspected the entries up to this one.
+    After {
+        /// The area and the name in it, for example `reservations/<MessageId>`.
+        entry:  String,
+        /// The first expiry that the calls of this cleanup saw. It is absent when no entry that
+        /// stays has one.
+        expiry: Option<Timestamp>,
+    },
 }
 
 /// A prompt of a Codex conversation that can be input of this program.
@@ -245,9 +239,16 @@ pub(crate) fn stored_schedule(
     id: &MailboxId,
     budget: &mut Budget,
 ) -> Result<StoredSchedule, MailboxError> {
-    match Schedule::read(&Mailbox::at(root, id).folder, budget) {
-        Err(ScheduleError::Record(RecordError::Missing)) => Ok(StoredSchedule::Absent),
-        schedule => Ok(StoredSchedule::Present(Box::new(schedule?))),
+    StoredSchedule::read(&Mailbox::at(root, id), budget)
+}
+
+impl StoredSchedule {
+    /// Reads the schedule of `mailbox`. A caller with the lock gets the last commit.
+    pub(crate) fn read(mailbox: &Mailbox, budget: &mut Budget) -> Result<Self, MailboxError> {
+        match Schedule::read(&mailbox.folder, budget) {
+            Err(ScheduleError::Record(RecordError::Missing)) => Ok(Self::Absent),
+            schedule => Ok(Self::Present(Box::new(schedule?))),
+        }
     }
 }
 
@@ -286,7 +287,7 @@ impl Schedule {
             layout: LAYOUT,
             version: index_version,
             index_version,
-            writer_generation: 1,
+            writer_generation: FIRST_GENERATION,
             receipt_pages,
             batch_start: None,
             last_user_prompt: None,
@@ -339,6 +340,9 @@ impl Schedule {
             .flatten()
             .min()
     }
+
+    /// The time of the next cleanup.
+    pub(crate) const fn cleanup_due(&self) -> Option<Timestamp> { self.deadlines.cleanup }
 
     /// Keeps the later of the stored prompt time and `at`.
     pub(super) fn record_prompt(&mut self, at: Timestamp) {
@@ -625,7 +629,10 @@ mod tests {
                 notice:        Some(now),
                 cleanup:       Some(now),
             },
-            cleanup_position: CleanupPosition::After(MessageId::new().to_string()),
+            cleanup_position: CleanupPosition::After {
+                entry:  MessageId::new().to_string(),
+                expiry: Some(now),
+            },
             ..fixture::first_schedule()
         };
         schedule.request_notice(NoticeCondition::Full, now);

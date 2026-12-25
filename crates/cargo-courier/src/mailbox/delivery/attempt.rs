@@ -24,6 +24,7 @@ use crate::mailbox::claim::Sent;
 use crate::mailbox::claim::StoredClaim;
 use crate::mailbox::claim::SubmittingClaim;
 use crate::mailbox::claim::UncertainClaim;
+use crate::mailbox::log::LogSubject;
 use crate::mailbox::pending;
 use crate::mailbox::pending::PendingError;
 use crate::mailbox::settlement;
@@ -83,15 +84,17 @@ impl DeliveryContext<'_> {
         }
     }
 
-    /// Prepares the attempt and submits it one time.
+    /// Prepares the attempt and submits it one time. When the claim loses messages before that, the
+    /// claim that stays is in `subject`.
     pub(super) fn submit(
         &self,
         attempt: Attempt,
+        subject: &mut LogSubject,
         budget: &mut Budget,
     ) -> Result<Delivered, DeliveryError> {
         let delivery = attempt.claim.facts.delivery;
         let (quiet, generation) = (attempt.quiet, attempt.generation);
-        let ready = match self.prepare(attempt, budget) {
+        let ready = match self.prepare(attempt, subject, budget) {
             Ok(Preparation::Ready(ready)) => *ready,
             Ok(Preparation::Refused(refusal)) => {
                 self.give_back(delivery, GiveBack::RouteRefused, quiet, generation)?;
@@ -168,6 +171,7 @@ impl DeliveryContext<'_> {
     fn prepare(
         &self,
         mut attempt: Attempt,
+        subject: &mut LogSubject,
         budget: &mut Budget,
     ) -> Result<Preparation, DeliveryError> {
         let settings = self.settings;
@@ -210,6 +214,7 @@ impl DeliveryContext<'_> {
                 attempt.claim = books.shrink(attempt.claim, kept, budget)?;
             }
             books.commit(budget)?;
+            *subject = LogSubject::claimed(self.mailbox, &attempt.claim.facts);
         }
         // The commit ended each lost message, so no later attempt prints its cause again.
         print_losses(causes);

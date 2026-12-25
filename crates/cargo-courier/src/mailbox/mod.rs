@@ -11,6 +11,13 @@ mod admission_tests;
 pub(crate) mod arming;
 mod capacity;
 mod claim;
+pub(crate) mod cleanup;
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod cleanup_tests;
 mod constants;
 mod damaged;
 pub(crate) mod delivery;
@@ -37,6 +44,13 @@ pub(crate) mod index;
 )]
 mod layout_tests;
 pub(crate) mod lock;
+pub(crate) mod log;
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod log_tests;
 mod pending;
 mod prompt;
 mod receipts;
@@ -66,6 +80,7 @@ mod result;
 pub(crate) mod review;
 pub(crate) mod schedule;
 pub(crate) mod settlement;
+mod support;
 
 use std::num::NonZeroU64;
 use std::path::Path;
@@ -74,6 +89,9 @@ use std::path::PathBuf;
 pub(crate) use admission::AdmitRefusal;
 pub(crate) use admission::AdmitRequest;
 pub(crate) use admission::Admitted;
+pub(crate) use constants::MAILBOX_MESSAGES;
+pub(crate) use constants::RECEIPT_PAGE_ENTRIES;
+pub(crate) use constants::REPEAT_TEXTS;
 pub(crate) use immediate::deliver_now;
 pub(crate) use immediate::wake_next;
 pub(crate) use prompt::record_prompt;
@@ -99,6 +117,7 @@ use self::receipts::ReceiptError;
 use self::record::RecordError;
 use self::schedule::Schedule;
 use self::schedule::ScheduleError;
+use self::schedule::StoredSchedule;
 use crate::bounded::json_shape::JsonError;
 use crate::budget::Budget;
 use crate::budget::DeadlineError;
@@ -176,11 +195,14 @@ pub(crate) fn admit(
     settings: &Settings,
     budget: &mut Budget,
 ) -> Result<Admitted, AdmitRefusal> {
-    // The timers come first, so a machine without them gets no folder.
+    // The timers come first, so a machine without them gets no mailbox.
     let timers =
-        Timers::from_path(settings.machines.timer_place()).map_err(AdmitRefusal::WakeFailed)?;
-    let mailbox = Mailbox::open(&request.message.mailbox(), settings, budget)?;
-    admission::admit(&mailbox, request, now, &timers, settings, budget)
+        Timers::from_path(settings.machines.timer_place()).map_err(AdmitRefusal::WakeFailed);
+    match state_root() {
+        Ok(state_root) => admission::admit_in(&state_root, request, now, timers, settings, budget),
+        // Without a state root the log has no place.
+        Err(error) => timers.and_then(|_| Err(error.into())),
+    }
 }
 
 /// Reads the stored result of one message on this machine. It creates nothing and takes no lock.
@@ -202,29 +224,21 @@ pub(crate) fn remove_record(lock: &MailboxLock, name: &str) -> Result<(), Durabl
 pub(crate) fn root() -> Result<PathBuf, HomeError> { Ok(state_root()?.join(MAILBOXES_FOLDER)) }
 
 impl Mailbox {
-    /// Opens the mailbox `id` and creates its files when they are absent.
-    fn open(
-        id: &MailboxId,
-        settings: &Settings,
-        budget: &mut Budget,
-    ) -> Result<Self, MailboxError> {
-        Self::open_in(&root()?, id, settings, budget)
-    }
-
-    /// Opens the mailbox `id` in the folder `root`. A mailbox that never had a message is absent,
-    /// and this creates nothing.
+    /// Opens the mailbox `id` in the folder `root`. A mailbox with no schedule is absent, because
+    /// it had no message yet or the cleanup removed its files. This creates nothing.
     pub(crate) fn existing(
         root: &Path,
         id: &MailboxId,
-        settings: &Settings,
         budget: &mut Budget,
     ) -> Result<Option<Self>, MailboxError> {
-        if !root.join(id.to_string()).is_dir() {
-            return Ok(None);
-        }
-        Self::open_in(root, id, settings, budget).map(Some)
+        let mailbox = Self::at(root, id);
+        Ok(match StoredSchedule::read(&mailbox, budget)? {
+            StoredSchedule::Absent => None,
+            StoredSchedule::Present(_) => Some(mailbox),
+        })
     }
 
+    /// Opens the mailbox `id` in the folder `root`, and creates its files when they are absent.
     fn open_in(
         root: &Path,
         id: &MailboxId,
@@ -252,6 +266,9 @@ impl Mailbox {
             folder: root.join(id.to_string()),
         }
     }
+
+    /// The state root, which has the folder of the mailboxes.
+    fn state_root(&self) -> &Path { self.folder.ancestors().nth(2).unwrap_or(&self.folder) }
 
     /// Takes the lock inside the time of `budget`.
     pub(crate) fn lock(&self, budget: &Budget) -> Result<MailboxLock, MailboxError> {
