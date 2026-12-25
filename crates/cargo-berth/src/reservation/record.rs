@@ -27,6 +27,7 @@ use super::merge_extent::MergeExtent;
 use super::merge_extent::ReservationProtection;
 use super::replay::ReservationReplayError;
 use super::retention::IntegrationTrunkSnapshot;
+use super::retention::ProtectedTips;
 use super::retention::RetainedProtectedTip;
 use super::scoped_patch_evaluation::IntegrationProofSubjectRevision;
 use super::scoped_patch_evaluation::RetainedScopedPatchTargetVerdicts;
@@ -94,7 +95,7 @@ pub(crate) struct Reservation {
     pub(super) actor:                                             JournalActor,
     pub(super) coordination_identity_provenance:                  CoordinationIdentityProvenance,
     pub(super) lifecycle:                                         ReservationLifecycle,
-    pub(super) retained_protected_tip:                            RetainedProtectedTip,
+    pub(super) protected_tips:                                    ProtectedTips,
     pub(super) integration_trunk_snapshot:                        IntegrationTrunkSnapshot,
     pub(super) integration_status:                                IntegrationEvidenceStatus,
     /// The work head and its integration commit when there is no checkpoint.
@@ -255,8 +256,21 @@ impl Reservation {
     pub(crate) const fn id(&self) -> ReservationId { self.id }
 
     /// The retained checkpoint stays through Outstanding and Released.
-    pub(crate) const fn protected_checkpoint(&self) -> &RetainedProtectedTip {
-        &self.retained_protected_tip
+    pub(crate) const fn protected_checkpoint(&self) -> RetainedProtectedTip<'_> {
+        self.protected_tips.current()
+    }
+
+    /// The protected tips that a later release or a rewrite replaced, oldest first.
+    ///
+    /// Another branch can still hold their commits. A released reservation has none.
+    pub(crate) fn replaced_protected_tips(&self) -> &[ProtectedReservationTip] {
+        self.protected_tips.replaced()
+    }
+
+    /// Record a checkpoint or a replacement of the protected tip.
+    pub(super) fn record_protected_tip(&mut self, protected_tip: &ProtectedReservationTip) {
+        self.protected_tips
+            .record(protected_tip, self.phase_start_head.as_ref());
     }
 
     pub(super) fn advance_revision(&mut self) -> Result<(), ReservationReplayError> {
@@ -695,7 +709,7 @@ impl Reservation {
                     integration_status: self.integration_status.clone(),
                 })
             },
-            ReservationLifecycle::Released { disposition } => match &self.retained_protected_tip {
+            ReservationLifecycle::Released { disposition } => match self.protected_checkpoint() {
                 RetainedProtectedTip::Retained(_) => {
                     let (protected_tip, trunk_snapshot) = self.checkpoint_evidence()?;
                     Ok(ReservationEvidenceState::Released {
@@ -743,7 +757,7 @@ impl Reservation {
     fn checkpoint_evidence(
         &self,
     ) -> Result<(ProtectedReservationTip, GitObjectId), ReservationReplayError> {
-        let RetainedProtectedTip::Retained(protected_tip) = &self.retained_protected_tip else {
+        let RetainedProtectedTip::Retained(protected_tip) = self.protected_checkpoint() else {
             return Err(ReservationReplayError::MissingProtectedTip(self.id));
         };
         let IntegrationTrunkSnapshot::AtCheckpoint(trunk_snapshot) =

@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use cargo_berth_test_support::CommandDeadlineExt as _;
 use cargo_berth_test_support::DirectorySnapshot;
 use cargo_berth_test_support::FixtureCommand as Command;
+use cargo_berth_test_support::LedgerTemplate;
 use cargo_berth_test_support::assert_reservation_open;
 use cargo_berth_test_support::berth_command;
 use serde_json::Value;
@@ -25,6 +26,8 @@ use super::json_output;
 use super::loose_refs;
 use super::reanchoring_templates;
 use super::reanchoring_templates::ABORTABLE_CHECKPOINT;
+use super::reanchoring_templates::ACCEPTED_FILE_CHANGED_AFTER_CHECKPOINT;
+use super::reanchoring_templates::ACCEPTED_FILE_CHECKPOINT;
 use super::reanchoring_templates::ACTIVE_BEFORE_OTHER_REBASE;
 use super::reanchoring_templates::APPLY_CONFLICTED_CHECKPOINT;
 use super::reanchoring_templates::APPLY_SIDE_BRANCH_CHECKPOINT;
@@ -55,6 +58,7 @@ use super::reanchoring_templates::SplitRefChange;
 use super::reanchoring_templates::SplitReservationStage;
 use super::reanchoring_templates::SplitWorkflow;
 use super::reanchoring_templates::StackedBranchWriteOrder;
+use super::reanchoring_templates::TWICE_CHANGED_ACCEPTED_FILE_CHECKPOINT;
 use super::reanchoring_templates::TWO_REBASE_HISTORY;
 use super::reanchoring_templates::TwoRebaseHistoryState;
 use super::reanchoring_templates::UNRESERVED_REBASE_PREFIX;
@@ -251,11 +255,10 @@ pub(super) fn an_amend_that_drops_an_accepted_file_keeps_the_protected_checkpoin
 /// Two commits change the accepted file, and the rebase drops the last of them. The file is still a
 /// changed file of the new range.
 pub(super) fn a_rebase_that_drops_a_change_of_an_accepted_file_keeps_the_protected_checkpoint() {
-    let fixture = RewriteFixture::from_repository(APPLY_CONFLICTED_CHECKPOINT.instantiate());
-    let reanchoring_templates::ApplyCheckpointState { id, .. } =
+    let fixture =
+        RewriteFixture::from_repository(ACCEPTED_FILE_CHANGED_AFTER_CHECKPOINT.instantiate());
+    let reanchoring_templates::ApplyCheckpointState { id, old_tip, .. } =
         reanchoring_templates::read_state(fixture.root());
-    commit_accepted_file(&fixture, "holder addition\nsecond addition\n");
-    let old_tip = protect_later_phase_work(&fixture, &id);
 
     GIT.run(
         &fixture.holder,
@@ -270,7 +273,7 @@ pub(super) fn a_rebase_that_drops_a_change_of_an_accepted_file_keeps_the_protect
 
 /// The new range does not change the accepted file, because the user skipped its commit.
 pub(super) fn a_skipped_commit_of_an_accepted_file_keeps_the_protected_checkpoint() {
-    assert_rebase_keeps_the_checkpoint(&["holder addition\n"], |holder| {
+    assert_rebase_keeps_the_checkpoint(ACCEPTED_FILE_CHECKPOINT, |holder| {
         GIT.run(holder, ["rebase", "--skip"]);
     });
 }
@@ -278,7 +281,7 @@ pub(super) fn a_skipped_commit_of_an_accepted_file_keeps_the_protected_checkpoin
 /// The user skips the first commit and resolves the second, so the new range still changes the
 /// accepted file.
 pub(super) fn one_skipped_commit_of_an_accepted_file_keeps_the_protected_checkpoint() {
-    assert_rebase_keeps_the_checkpoint(&["holder addition\n", "later addition\n"], |holder| {
+    assert_rebase_keeps_the_checkpoint(TWICE_CHANGED_ACCEPTED_FILE_CHECKPOINT, |holder| {
         let skipped = GIT.output(holder, ["rebase", "--skip"]);
         assert!(
             !skipped.status.success(),
@@ -294,16 +297,15 @@ pub(super) fn one_skipped_commit_of_an_accepted_file_keeps_the_protected_checkpo
     });
 }
 
-/// Commit each of `contents` to the accepted file, and rebase on a trunk that added the same file.
-/// Assert that the protected tip stays after `finish_rebase`, and that the release names the file.
-fn assert_rebase_keeps_the_checkpoint(contents: &[&str], finish_rebase: impl FnOnce(&Path)) {
-    let fixture = RewriteFixture::from_repository(APPLY_UNINTERRUPTED_CHECKPOINT.instantiate());
-    let reanchoring_templates::ApplyCheckpointState { id, .. } =
+/// Rebase the `checkpoint` on a trunk that added the accepted file too. Assert that the protected
+/// tip stays after `finish_rebase`, and that the release names the file.
+fn assert_rebase_keeps_the_checkpoint(
+    checkpoint: LedgerTemplate,
+    finish_rebase: impl FnOnce(&Path),
+) {
+    let fixture = RewriteFixture::from_repository(checkpoint.instantiate());
+    let reanchoring_templates::ApplyCheckpointState { id, old_tip, .. } =
         reanchoring_templates::read_state(fixture.root());
-    for content in contents {
-        commit_accepted_file(&fixture, content);
-    }
-    let old_tip = protect_later_phase_work(&fixture, &id);
 
     let stopped = GIT.output(&fixture.holder, ["rebase", "main"]);
     assert!(
@@ -316,25 +318,6 @@ fn assert_rebase_keeps_the_checkpoint(contents: &[&str], finish_rebase: impl FnO
     reanchoring_templates::board(fixture.root());
     assert_eq!(retained_tip(&fixture, &id), old_tip);
     assert_release_names_the_accepted_file(&fixture, &id);
-}
-
-fn commit_accepted_file(fixture: &RewriteFixture, content: &str) {
-    fs::write(fixture.holder.join("unreserved.txt"), content)
-        .expect("the accepted file should write");
-    GIT.run(&fixture.holder, ["add", "unreserved.txt"]);
-    GIT.run(
-        &fixture.holder,
-        ["commit", "--quiet", "-m", "change the accepted file"],
-    );
-}
-
-/// Commit more phase work, and assert that a second release of `id` protects it. Return the tip.
-fn protect_later_phase_work(fixture: &RewriteFixture, id: &str) -> String {
-    fixture.commit("two", "base");
-    let tip = fixture.head();
-    assert_reservation_open(&run_berth(&fixture.holder, &["release", id, "--json"]));
-    assert_eq!(retained_tip(fixture, id), tip);
-    tip
 }
 
 /// Release `id`. Assert that it stays open, and that the message names the accepted file and the

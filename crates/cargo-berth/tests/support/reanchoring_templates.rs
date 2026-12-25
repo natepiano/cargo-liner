@@ -185,6 +185,54 @@ pub(super) const APPLY_SIDE_BRANCH_CHECKPOINT: LedgerTemplate = LedgerTemplate {
     ..TWO_REBASE_HISTORY
 };
 
+/// An accepted file and later phase work, protected by a second release.
+pub(super) const ACCEPTED_FILE_CHECKPOINT: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "accepted-file-checkpoint",
+        build: |root| {
+            build_accepted_file_checkpoint(
+                root,
+                ApplyPreparation::Uninterrupted,
+                &["holder addition\n"],
+            );
+        },
+        ..REWRITE_MAIN
+    },
+    ..TWO_REBASE_HISTORY
+};
+
+/// The same checkpoint after two commits changed the accepted file.
+pub(super) const TWICE_CHANGED_ACCEPTED_FILE_CHECKPOINT: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "twice-changed-accepted-file-checkpoint",
+        build: |root| {
+            build_accepted_file_checkpoint(
+                root,
+                ApplyPreparation::Uninterrupted,
+                &["holder addition\n", "later addition\n"],
+            );
+        },
+        ..REWRITE_MAIN
+    },
+    ..TWO_REBASE_HISTORY
+};
+
+/// The first release accepted the file, and a later commit changed it again.
+pub(super) const ACCEPTED_FILE_CHANGED_AFTER_CHECKPOINT: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "accepted-file-changed-after-checkpoint",
+        build: |root| {
+            build_accepted_file_checkpoint(
+                root,
+                ApplyPreparation::Conflicted,
+                &["holder addition\nsecond addition\n"],
+            );
+        },
+        ..REWRITE_MAIN
+    },
+    ..TWO_REBASE_HISTORY
+};
+
 #[derive(Clone, Copy)]
 enum ApplyPreparation {
     Uninterrupted,
@@ -311,6 +359,36 @@ fn build_apply_checkpoint(root: &Path, preparation: ApplyPreparation) {
             first_tip,
             old_tip,
             trunk,
+        },
+    );
+}
+
+/// Commit each of `changes` to the accepted file, then more phase work. Assert that a second
+/// release protects the last commit, and record that commit as `old_tip`.
+fn build_accepted_file_checkpoint(root: &Path, preparation: ApplyPreparation, changes: &[&str]) {
+    build_apply_checkpoint(root, preparation);
+    let fixture = RewriteRepository::at_root(root);
+    let checkpoint: ApplyCheckpointState = read_state(root);
+    for change in changes {
+        commit_file(
+            &fixture.holder,
+            "unreserved.txt",
+            change,
+            "change the accepted file",
+        );
+    }
+    fixture.commit("two", "base");
+    let old_tip = fixture.head();
+    assert_reservation_open(&run_berth(
+        &fixture.holder,
+        &["release", &checkpoint.id, "--json"],
+    ));
+    assert_eq!(retained_tip(&fixture, &checkpoint.id), old_tip);
+    write_state(
+        root,
+        &ApplyCheckpointState {
+            old_tip,
+            ..checkpoint
         },
     );
 }

@@ -346,6 +346,21 @@ impl IntegrationConstraintProjection {
 }
 
 impl IntegrationHold {
+    /// Return whether an order puts a predecessor first that is not yet on the ordering target.
+    pub(crate) const fn awaits_predecessor_landing(&self) -> bool {
+        match self {
+            Self::OrderingEdge { readiness, .. } => match readiness {
+                EdgeReadiness::Holding { hold } => match hold {
+                    EdgeHold::AwaitingPredecessorCheckpoint
+                    | EdgeHold::PredecessorNotOnOrderingTarget { .. } => true,
+                    EdgeHold::AwaitingSuccessorIncorporation => false,
+                },
+                EdgeReadiness::Cancelled | EdgeReadiness::Fulfilled => false,
+            },
+            Self::DeferredOverlap { .. } => false,
+        }
+    }
+
     /// Return whether this relationship currently blocks the supplied reservation.
     fn blocks(&self, reservation_id: ReservationId) -> bool {
         match self {
