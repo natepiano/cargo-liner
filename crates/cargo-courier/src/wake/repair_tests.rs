@@ -1,0 +1,365 @@
+//! Scenarios of the repair of a wake.
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fs;
+use std::path::PathBuf;
+
+use serde_json::json;
+
+use super::constants::ERROR_TEXT_BYTES;
+use super::constants::REPAIR_WAKE_PREFIX;
+use super::pass::WakeVersion;
+use super::pass_tests;
+use super::pass_tests::Machine;
+use super::repair::AlertState;
+use super::repair::LastError;
+use super::repair::Repair;
+use super::repair::RepairError;
+use super::repair::RepairRequest;
+use super::repair::RequestFile;
+use super::state_file::StateError;
+use super::state_file::StoredState;
+use super::timer;
+use super::timer::TimerError;
+use super::timer::Timers;
+use super::timer::WakeRequest;
+use super::timer::WakeState;
+use crate::budget::tests;
+use crate::identity::MachineName;
+use crate::identity::MailboxId;
+use crate::mailbox::MailboxError;
+use crate::mailbox::delivery_tests;
+use crate::mailbox::delivery_tests::REFUSED;
+use crate::mailbox::delivery_tests::Scene;
+use crate::mailbox::delivery_tests::ScriptedTransport;
+use crate::mailbox::fixture;
+use crate::mailbox::fixture::FAILS;
+use crate::mailbox::fixture::MAILBOX;
+use crate::mailbox::fixture::STARTS;
+use crate::message::StoredMessage;
+use crate::message::Timestamp;
+
+/// The version that the timer of the failed pass has. No schedule of these scenarios has a wake
+/// with this version.
+const FAILED: WakeVersion = WakeVersion::Known(1);
+pub(super) const OTHER_MACHINE: &str = "laptop";
+const STATE_FOLDER: &str = "state";
+
+/// A mailbox with one routine message, whose pass failed on its machine.
+pub(super) struct Failed {
+    pub(super) machine: Machine,
+    pub(super) scene:   Scene,
+    owner:              MachineName,
+    pub(super) mailbox: MailboxId,
+    message:            StoredMessage,
+}
+
+impl Failed {
+    pub(super) fn new() -> Self {
+        let machine = Machine::new();
+        let scene = machine.mailbox();
+        Self {
+            message: scene.add_new("body", delivery_tests::arrival()),
+            owner: scene.settings.machines.this.clone().unwrap(),
+            mailbox: id(MAILBOX),
+            scene,
+            machine,
+        }
+    }
+
+    /// Runs `repair` after the pass `version` failed.
+    fn repair(&self, version: WakeVersion, now: Timestamp) -> Result<(), RepairError> {
+        Repair {
+            state_root: &state_root(&self.machine),
+            mailboxes: self.machine.fixture.root(),
+            owner: &self.owner,
+            mailbox: &self.mailbox,
+            version,
+            settings: &self.scene.settings,
+            now,
+        }
+        .run(Timers::in_folders(self.machine.programs.path().as_os_str()))
+    }
+
+    fn request_file(&self) -> RequestFile<'_> {
+        RequestFile::new(&state_root(&self.machine), &self.owner, &self.mailbox)
+    }
+
+    /// The path of the repair request.
+    fn request_path(&self) -> PathBuf { self.request_file().file.path() }
+
+    fn request(&self) -> Option<RepairRequest> {
+        let stored = self.request_file().read(&mut tests::ample()).unwrap();
+        assert!(!matches!(stored, StoredState::Damaged(_)), "{stored:?}");
+        match stored {
+            StoredState::Present(request) => Some(request),
+            _ => None,
+        }
+    }
+
+    fn record_failure(&self, version: WakeVersion, text: &str, now: Timestamp) {
+        self.request_file()
+            .record_failure(version, text, now, &mut tests::ample())
+            .unwrap();
+    }
+
+    /// The first request of the mailbox, which `repair` made at `now`.
+    fn open_request(&self, now: Timestamp) -> RepairRequest {
+        RepairRequest {
+            owner:   self.owner.clone(),
+            mailbox: self.mailbox.clone(),
+            version: FAILED,
+            opened:  now,
+            error:   LastError::NotReported,
+            alert:   AlertState::Open,
+        }
+    }
+
+    /// The unit that starts after the last failure of the wake `version`.
+    fn failure_unit(&self, version: u64) -> String {
+        let request = WakeRequest {
+            mailbox: self.mailbox.clone(),
+            version,
+            at: delivery_tests::due(),
+        };
+        timer::failure_unit(&self.owner, &request).unwrap()
+    }
+
+    /// The folder of the mailbox.
+    pub(super) fn folder(&self) -> PathBuf { self.machine.fixture.root().join(MAILBOX) }
+
+    /// Each file of the messages and of the claims with its content.
+    fn mail_files(&self) -> [BTreeMap<OsString, Vec<u8>>; 2] {
+        fixture::mail_folders(&self.folder()).map(|folder| {
+            fs::read_dir(folder)
+                .unwrap()
+                .map(|file| {
+                    let file = file.unwrap();
+                    (file.file_name(), fs::read(file.path()).unwrap())
+                })
+                .collect()
+        })
+    }
+}
+
+fn id(name: &str) -> MailboxId { MailboxId::try_from(name).unwrap() }
+
+/// The state root of the scenarios. It is not a mailbox, so its place is no problem for `restore`.
+pub(super) fn state_root(machine: &Machine) -> PathBuf { machine.fixture.root().join(STATE_FOLDER) }
+
+#[test]
+fn a_failed_pass_changes_only_the_version_and_the_error_of_its_request() {
+    let failed = Failed::new();
+    let now = delivery_tests::arrival();
+    failed.record_failure(FAILED, "first", now);
+    let first = RepairRequest {
+        error: LastError::Reported("first".to_owned()),
+        alert: AlertState::None,
+        ..failed.open_request(now)
+    };
+    assert_eq!(failed.request().as_ref(), Some(&first));
+
+    failed.repair(FAILED, delivery_tests::due()).unwrap();
+    // The limit is inside a character, so the text ends before it.
+    let long = format!("a{}", "é".repeat(ERROR_TEXT_BYTES));
+    failed.record_failure(WakeVersion::Unknown, &long, delivery_tests::after(1));
+    let second = RepairRequest {
+        version: WakeVersion::Unknown,
+        error: LastError::Reported(long[..ERROR_TEXT_BYTES - 1].to_owned()),
+        alert: AlertState::Open,
+        ..first
+    };
+    assert_eq!(failed.request(), Some(second));
+}
+
+#[test]
+fn a_repair_opens_one_request_and_arms_one_wake() {
+    let failed = Failed::new();
+    let Failed { machine, scene, .. } = &failed;
+    // The refused claim has a retry before the end of the repair interval.
+    let transport = ScriptedTransport::with(&[REFUSED], &[]);
+    machine.pass(scene, &transport, delivery_tests::due());
+    let used = pass_tests::stored_wake(scene).unwrap();
+    let files = failed.mail_files();
+    assert!(files.iter().all(|files| files.len() == 1), "{files:?}");
+
+    let earlier_calls = machine.calls().len();
+    let now = used.armed_for;
+    let version = WakeVersion::Known(used.version);
+    failed.repair(version, now).unwrap();
+    let request = RepairRequest {
+        version,
+        ..failed.open_request(now)
+    };
+    assert_eq!(failed.request(), Some(request));
+    let wake = pass_tests::stored_wake(scene).unwrap();
+    assert_eq!(
+        (wake.armed_for, wake.state),
+        (
+            now.plus(scene.settings.repair_interval),
+            WakeState::Confirmed
+        )
+    );
+    assert_eq!(failed.mail_files(), files);
+    let calls = machine.calls().split_off(earlier_calls);
+    assert_eq!(pass_tests::starts(&calls), 1, "{calls:?}");
+    assert_eq!(calls.last(), Some(&pass_tests::stop_of(&used)));
+}
+
+#[test]
+fn a_second_repair_keeps_the_request_and_the_wake() {
+    for alert in [AlertState::Open, AlertState::Sent] {
+        let failed = Failed::new();
+        failed.repair(FAILED, delivery_tests::due()).unwrap();
+        let request = RepairRequest {
+            alert,
+            ..failed.open_request(delivery_tests::due())
+        };
+        fs::write(failed.request_path(), json!(request).to_string()).unwrap();
+        let wake = pass_tests::stored_wake(&failed.scene);
+
+        failed.repair(FAILED, delivery_tests::after(1)).unwrap();
+        assert_eq!(failed.request(), Some(request));
+        assert_eq!(pass_tests::stored_wake(&failed.scene), wake);
+        assert_eq!(pass_tests::starts(&failed.machine.calls()), 1);
+
+        // A pass with no failure does this.
+        failed.request_file().end(&tests::ample()).unwrap();
+        assert_eq!(failed.request(), None);
+    }
+}
+
+#[test]
+fn a_repair_wake_has_work_only_while_the_request_is_open() {
+    let failed = Failed::new();
+    let now = delivery_tests::due();
+    let repair_again = || failed.repair(WakeVersion::Unknown, now).unwrap();
+    repair_again();
+    assert_eq!(failed.request(), None);
+    // The service manager still starts the pass again.
+    failed.record_failure(FAILED, "error", now);
+    repair_again();
+    assert_eq!(failed.request().unwrap().alert, AlertState::None);
+    assert_eq!(failed.machine.calls(), [""; 0]);
+
+    failed.request_file().end(&tests::ample()).unwrap();
+    fixture::write_programs(failed.machine.programs.path(), FAILS);
+    failed.repair(FAILED, now).unwrap_err();
+    assert_eq!(pass_tests::stored_wake(&failed.scene), None);
+    fixture::write_programs(failed.machine.programs.path(), STARTS);
+    repair_again();
+    assert!(pass_tests::stored_wake(&failed.scene).is_some());
+    assert_eq!(failed.request(), Some(failed.open_request(now)));
+}
+
+#[test]
+fn a_request_with_no_usable_content_does_not_stop_the_wake() {
+    let now = delivery_tests::due();
+    let damage = |failed: &Failed| fs::write(failed.request_path(), "{}").unwrap();
+    let hide = |failed: &Failed| fixture::make_unreadable(&failed.request_path());
+    for spoil in [damage as fn(&Failed), hide] {
+        let failed = Failed::new();
+        failed.record_failure(FAILED, "error", now);
+        spoil(&failed);
+        let result = failed.repair(WakeVersion::Unknown, now);
+        assert!(
+            matches!(result, Err(RepairError::Request(StateError::Record(_)))),
+            "{result:?}"
+        );
+        let wake = pass_tests::stored_wake(&failed.scene).unwrap();
+        assert_eq!(wake.state, WakeState::Confirmed);
+        assert_eq!(pass_tests::starts(&failed.machine.calls()), 1);
+    }
+
+    // The service manager knows that the last start of this pass failed.
+    let failed = Failed::new();
+    failed.record_failure(FAILED, "error", now);
+    damage(&failed);
+    failed.repair(FAILED, now).unwrap();
+    assert_eq!(failed.request(), Some(failed.open_request(now)));
+}
+
+#[test]
+fn a_wake_that_cannot_be_armed_gives_one_repair_wake() {
+    let failed = Failed::new();
+    let Failed {
+        machine,
+        scene,
+        owner,
+        mailbox,
+        ..
+    } = &failed;
+    let version = scene.schedule()["version"].as_u64().unwrap();
+    let absent = failed.failure_unit(version + 1);
+    fixture::forget_unit(machine.programs.path(), &absent);
+    // The calendar time is in the future for the service manager.
+    let now = Timestamp::now();
+    let result = failed.repair(FAILED, now);
+    assert!(
+        matches!(
+            &result,
+            Err(RepairError::Wake(MailboxError::Wake(TimerError::NoFailureAction(unit))))
+                if *unit == absent
+        ),
+        "{result:?}"
+    );
+    assert_eq!(pass_tests::stored_wake(scene), None);
+    assert_eq!(failed.request(), Some(failed.open_request(now)));
+    let calls = machine.calls();
+    assert_eq!(pass_tests::starts(&calls), 1, "{calls:?}");
+    let start = calls.last().unwrap();
+    let at = timer::calendar(now.plus(scene.settings.repair_interval));
+    let command = format!(" cargo-courier repair --owner {owner} --mailbox {mailbox}");
+    assert!(
+        start.contains(&format!(" --unit={REPAIR_WAKE_PREFIX}{mailbox}-")),
+        "{start}"
+    );
+    assert!(start.contains(&format!(" --on-calendar={at} ")), "{start}");
+    assert!(start.ends_with(&command), "{start}");
+
+    fixture::write_programs(machine.programs.path(), FAILS);
+    let result = failed.repair(FAILED, now);
+    assert!(
+        matches!(result, Err(RepairError::NoRepairWake { .. })),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn a_mailbox_of_another_machine_keeps_its_request() {
+    let failed = Failed {
+        owner: MachineName::try_from(OTHER_MACHINE).unwrap(),
+        ..Failed::new()
+    };
+    let now = delivery_tests::due();
+    let result = failed.repair(FAILED, now);
+    assert!(
+        matches!(result, Err(RepairError::Timer(TimerError::RemoteNotBuilt))),
+        "{result:?}"
+    );
+    assert_eq!(failed.request(), Some(failed.open_request(now)));
+    assert_eq!(pass_tests::stored_wake(&failed.scene), None);
+    assert_eq!(failed.machine.calls(), [""; 0]);
+}
+
+#[test]
+fn a_mailbox_with_a_newer_index_gets_a_wake_whose_pass_repairs_it() {
+    let failed = Failed::new();
+    let Failed { machine, scene, .. } = &failed;
+    let file = fixture::schedule_file(&failed.folder());
+    let schedule = fs::read(&file).unwrap();
+    let old_version = scene.schedule()["index_version"].clone();
+    let later = scene.add_new("later", delivery_tests::arrival());
+    // A writer that stops between its two files leaves the new index with the old schedule.
+    fs::write(&file, schedule).unwrap();
+
+    failed.repair(FAILED, delivery_tests::due()).unwrap();
+    let wake = pass_tests::stored_wake(scene).unwrap();
+    assert_eq!(scene.schedule()["index_version"], old_version);
+    machine.pass(scene, &ScriptedTransport::new(), wake.armed_for);
+    assert_ne!(scene.schedule()["index_version"], old_version);
+    for message in [&failed.message, &later] {
+        assert!(scene.body_file(message.id).exists());
+    }
+}

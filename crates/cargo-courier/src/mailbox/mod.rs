@@ -12,6 +12,7 @@ pub(crate) mod arming;
 mod capacity;
 mod claim;
 mod constants;
+mod damaged;
 pub(crate) mod delivery;
 #[cfg(test)]
 #[allow(
@@ -189,6 +190,12 @@ pub(crate) fn stored_result(
 ) -> Result<StoredResult, ResultError> {
     let mailbox = Mailbox::at(&root()?, &query.recipient);
     result::lookup(&mailbox, query, budget)
+}
+
+/// Removes the file `name` of the locked folder. A file that is already gone is no error.
+pub(crate) fn remove_record(lock: &MailboxLock, name: &str) -> Result<(), DurableError> {
+    durable::remove(lock, &[name.to_owned()])?;
+    Ok(())
 }
 
 /// The folder of the mailboxes of this machine.

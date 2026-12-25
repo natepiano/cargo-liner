@@ -9,11 +9,13 @@ use std::io::Read;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Child;
+use std::process::ChildStdout;
 use std::process::Command;
 use std::process::ExitCode;
 use std::process::ExitStatus;
 use std::process::Stdio;
 use std::thread;
+use std::time::Duration;
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -21,10 +23,24 @@ use serde::Serialize;
 use super::constants::CALENDAR_MARGIN;
 use super::constants::ERROR_TEXT_BYTES;
 use super::constants::EXIT_RETRY;
+use super::constants::INSTANCE_MARK;
+use super::constants::LOAD_STATE_OPTION;
+use super::constants::LOAD_STATE_PREFIX;
 use super::constants::MAILBOX_OPTION;
+use super::constants::ON_FAILURE;
 use super::constants::PATH_VARIABLE;
+use super::constants::REPAIR_UNIT_PREFIX;
+use super::constants::RESTART;
+use super::constants::RESTART_FIRST;
+use super::constants::RESTART_LAST;
+use super::constants::RESTART_MODE;
+use super::constants::RESTART_STEPS;
 use super::constants::SCHEDULE_VERSION_OPTION;
+use super::constants::SERVICE_SUFFIX;
 use super::constants::SHORTEST_DELAY;
+use super::constants::SHOW_COMMAND;
+use super::constants::START_LIMIT;
+use super::constants::START_LIMIT_INTERVAL;
 use super::constants::START_TIME_DIVISOR;
 use super::constants::STOP_COMMAND;
 use super::constants::SYSTEMCTL;
@@ -33,14 +49,22 @@ use super::constants::TIMER_ACCURACY;
 use super::constants::TIMER_SUFFIX;
 use super::constants::UNIT_ABSENT_STATUS;
 use super::constants::UNIT_COLLECTION;
+use super::constants::UNIT_LOADED;
+use super::constants::UNIT_NAME_BYTES;
+use super::constants::UNIT_NOT_FOUND;
+use super::constants::UNIT_STATE_BYTES;
 use super::constants::USER_MANAGER;
 use super::constants::WAKE_COMMAND;
 use super::constants::WAKE_UNIT_PREFIX;
+use crate::bounded;
+use crate::bounded::ReadError;
+use crate::budget::Budget;
 use crate::budget::Deadline;
 use crate::budget::DeadlineError;
 use crate::cli::arguments::Arguments;
 use crate::config::Settings;
 use crate::config::TimerPlace;
+use crate::identity::MachineName;
 use crate::identity::MailboxId;
 use crate::message::Timestamp;
 
@@ -60,7 +84,24 @@ pub(crate) struct WakeRequest {
     pub(crate) at:      Timestamp,
 }
 
-/// A timer that the service manager confirmed. It starts the next pass.
+/// Whether the service manager has the timer of a wake.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum WakeState {
+    /// The schedule names the timer before its start. The start can fail.
+    Starting,
+    /// The timer started.
+    Confirmed,
+}
+
+/// Whether the service manager knows a unit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum UnitState {
+    Loaded,
+    Absent,
+}
+
+/// A timer that starts the next pass.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ArmedWake {
@@ -70,15 +111,44 @@ pub(crate) struct ArmedWake {
     /// The version of the last schedule whose writer started this timer or kept it. That writer
     /// read all work before that version.
     pub(crate) version:   u64,
+    pub(crate) state:     WakeState,
 }
 
-/// Why a timer was not started or not stopped.
+impl WakeRequest {
+    /// The name of the timer.
+    pub(crate) fn unit(&self) -> String { unit_name(&self.mailbox, self.version) }
+
+    /// The wake for the schedule before the start of its timer.
+    pub(crate) fn starting_wake(&self) -> ArmedWake { self.wake(WakeState::Starting) }
+
+    fn wake(&self, state: WakeState) -> ArmedWake {
+        ArmedWake {
+            armed_for: self.at,
+            unit: self.unit(),
+            version: self.version,
+            state,
+        }
+    }
+}
+
+/// Why a timer was not started or not stopped, or the state of a unit is not known.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum TimerError {
     #[error("no folder of `PATH` has `{0}`")]
     ProgramMissing(&'static str),
     #[error("a timer on another machine is not built")]
     RemoteNotBuilt,
+    #[error("the name `{0}` is too long for a unit")]
+    NameTooLong(String),
+    #[error("the service manager does not know the unit `{0}`, which a failed wake needs")]
+    NoFailureAction(String),
+    #[error("`{unit}` has the unexpected state `{state}`")]
+    UnexpectedState { unit: String, state: String },
+    #[error("the output of `{program}` cannot be read")]
+    Unreadable {
+        program: PathBuf,
+        source:  ReadError,
+    },
     #[error("`{program}` cannot run")]
     Run { program: PathBuf, source: Error },
     #[error("`{program}` ended with {status}: {text}")]
@@ -114,42 +184,49 @@ impl Timers {
         })
     }
 
-    /// Starts one timer. The caller holds no lock, because the service manager can be slow.
+    /// Starts one timer. Its service starts again after a failure, and the last failure starts
+    /// `cargo-courier repair`. The caller holds no lock, because the service manager can be slow.
     pub(crate) fn arm(
         &self,
         request: &WakeRequest,
         settings: &Settings,
-        deadline: &Deadline,
+        budget: &mut Budget,
     ) -> Result<ArmedWake, TimerError> {
-        require_this_machine(settings.machines.timer_place())?;
-        let WakeRequest {
-            mailbox,
-            version,
-            at,
-        } = request;
-        let unit = unit_name(mailbox, *version);
+        let (TimerPlace::ThisMachine, Some(owner)) =
+            (settings.machines.timer_place(), &settings.machines.this)
+        else {
+            return Err(TimerError::RemoteNotBuilt);
+        };
+        let failure_unit = failure_unit(owner, request)?;
+        if self.state(&failure_unit, budget)? == UnitState::Absent {
+            return Err(TimerError::NoFailureAction(failure_unit));
+        }
         let command = [
             &settings.program,
             WAKE_COMMAND,
             MAILBOX_OPTION,
-            &mailbox.to_string(),
+            &request.mailbox.to_string(),
             SCHEDULE_VERSION_OPTION,
-            &version.to_string(),
+            &request.version.to_string(),
         ];
-        self.start(&unit, *at, &command, deadline)?;
-        Ok(ArmedWake {
-            armed_for: *at,
-            unit,
-            version: *version,
-        })
+        self.start(
+            &request.unit(),
+            request.at,
+            &failure_properties(&settings.wake.retry_delays, &failure_unit),
+            &command,
+            &budget.deadline,
+        )?;
+        Ok(request.wake(WakeState::Confirmed))
     }
 
-    /// Starts the timer `unit`, which runs `command` at `at`. The start uses only a part of the
-    /// time before `deadline`, so the caller can still stop a timer that is not confirmed.
+    /// Starts the timer `unit`, which runs `command` at `at` in a service with the options
+    /// `service`. The start uses only a part of the time before `deadline`, so the caller can still
+    /// stop a timer that is not confirmed.
     pub(super) fn start(
         &self,
         unit: &str,
         at: Timestamp,
+        service: &[String],
         command: &[&str],
         deadline: &Deadline,
     ) -> Result<(), TimerError> {
@@ -166,8 +243,47 @@ impl Timers {
         };
         let unit = format!("--unit={unit}");
         let options = [USER_MANAGER, UNIT_COLLECTION, &unit, &start, TIMER_ACCURACY];
+        let words: Vec<_> = options
+            .into_iter()
+            .chain(service.iter().map(String::as_str))
+            .chain(command.iter().copied())
+            .collect();
         let limit = deadline.within(deadline.remaining()? / START_TIME_DIVISOR);
-        run_to_end(&self.systemd_run, &[&options, command].concat(), &limit)
+        run_to_end(&self.systemd_run, &words, Stdio::null(), &limit).map(drop)
+    }
+
+    /// Whether the service manager knows the timer of `wake`.
+    pub(super) fn timer_state(
+        &self,
+        wake: &ArmedWake,
+        budget: &mut Budget,
+    ) -> Result<UnitState, TimerError> {
+        self.state(&format!("{}{TIMER_SUFFIX}", wake.unit), budget)
+    }
+
+    /// Whether the service manager knows `unit`, a name with its suffix. For a template unit, the
+    /// name must have an instance.
+    pub(super) fn state(&self, unit: &str, budget: &mut Budget) -> Result<UnitState, TimerError> {
+        let deadline = budget.deadline;
+        let limit = deadline.within(deadline.remaining()? / START_TIME_DIVISOR);
+        let words = [USER_MANAGER, SHOW_COMMAND, LOAD_STATE_OPTION, unit];
+        let ended = run_to_end(&self.systemctl, &words, Stdio::piped(), &limit)?;
+        let output = ended
+            .stdout
+            .map_or_else(|| Ok(Vec::new()), |output| state_text(output, budget))
+            .map_err(|source| TimerError::Unreadable {
+                program: self.systemctl.clone(),
+                source,
+            })?;
+        let text = String::from_utf8_lossy(&output);
+        match text.trim().strip_prefix(LOAD_STATE_PREFIX) {
+            Some(UNIT_LOADED) => Ok(UnitState::Loaded),
+            Some(UNIT_NOT_FOUND) => Ok(UnitState::Absent),
+            _ => Err(TimerError::UnexpectedState {
+                unit:  unit.to_owned(),
+                state: text.trim().to_owned(),
+            }),
+        }
     }
 
     /// Stops the timer `unit`. A pass that runs continues. A timer that does not exist is stopped.
@@ -176,6 +292,7 @@ impl Timers {
         match run_to_end(
             &self.systemctl,
             &[USER_MANAGER, STOP_COMMAND, &timer],
+            Stdio::null(),
             deadline,
         ) {
             Err(TimerError::Refused { status, .. })
@@ -183,7 +300,7 @@ impl Timers {
             {
                 Ok(())
             },
-            result => result,
+            result => result.map(drop),
         }
     }
 }
@@ -200,6 +317,45 @@ pub(super) fn unit_name(mailbox: &MailboxId, version: u64) -> String {
     format!("{WAKE_UNIT_PREFIX}{mailbox}-{version}")
 }
 
+/// The instance of the repair template that starts when the last start of a wake fails. Each
+/// character of the three parts is permitted in the name of a unit.
+pub(super) fn failure_unit(
+    owner: &MachineName,
+    request: &WakeRequest,
+) -> Result<String, TimerError> {
+    let WakeRequest {
+        mailbox, version, ..
+    } = request;
+    let unit = format!(
+        "{REPAIR_UNIT_PREFIX}{owner}{INSTANCE_MARK}{mailbox}{INSTANCE_MARK}{version}{SERVICE_SUFFIX}"
+    );
+    if unit.len() > UNIT_NAME_BYTES {
+        return Err(TimerError::NameTooLong(unit));
+    }
+    Ok(unit)
+}
+
+/// The options of a service that starts again after each wait of `delays` and then starts
+/// `failure_unit`. The service manager computes the waits between the first one and the last one,
+/// and the rule of the setting makes sure that they are the same.
+pub(super) fn failure_properties(delays: &[Duration], failure_unit: &str) -> Vec<String> {
+    let mut properties = vec![
+        format!("{ON_FAILURE}{failure_unit}"),
+        RESTART.to_owned(),
+        RESTART_MODE.to_owned(),
+        START_LIMIT_INTERVAL.to_owned(),
+        format!("{START_LIMIT}{}", delays.len() + 1),
+    ];
+    if let Some(first) = delays.first() {
+        properties.push(format!("{RESTART_FIRST}{}", first.as_secs()));
+    }
+    if let [_, later @ .., last] = delays {
+        properties.push(format!("{RESTART_STEPS}{}", later.len() + 1));
+        properties.push(format!("{RESTART_LAST}{}", last.as_secs()));
+    }
+    properties
+}
+
 pub(crate) fn run(arguments: Arguments, _: &Settings) -> ExitCode { arguments.not_built() }
 
 /// The form of a time that `--on-calendar` reads.
@@ -207,8 +363,13 @@ pub(super) fn calendar(at: Timestamp) -> String {
     at.to_string().replace('T', " ").replace('Z', " UTC")
 }
 
-/// Runs a program to its end before `deadline`.
-fn run_to_end(program: &Path, arguments: &[&str], deadline: &Deadline) -> Result<(), TimerError> {
+/// Runs a program to its end before `deadline`, and gives the ended process.
+fn run_to_end(
+    program: &Path,
+    arguments: &[&str],
+    output: Stdio,
+    deadline: &Deadline,
+) -> Result<Child, TimerError> {
     deadline.remaining()?;
     let failed = |source| TimerError::Run {
         program: program.to_owned(),
@@ -217,7 +378,7 @@ fn run_to_end(program: &Path, arguments: &[&str], deadline: &Deadline) -> Result
     let mut child = Command::new(program)
         .args(arguments)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(output)
         .stderr(Stdio::piped())
         .spawn()
         .map_err(failed)?;
@@ -235,7 +396,7 @@ fn run_to_end(program: &Path, arguments: &[&str], deadline: &Deadline) -> Result
         }
     };
     if status.success() {
-        return Ok(());
+        return Ok(child);
     }
     Err(TimerError::Refused {
         program: program.to_owned(),
@@ -244,13 +405,20 @@ fn run_to_end(program: &Path, arguments: &[&str], deadline: &Deadline) -> Result
     })
 }
 
+/// What a program that ended wrote to its output. A child of the program can keep the pipe open, so
+/// the read does not wait for its end.
+fn state_text(output: ChildStdout, budget: &mut Budget) -> Result<Vec<u8>, ReadError> {
+    rustix::io::ioctl_fionbio(&output, true).map_err(Error::from)?;
+    bounded::read_capped(output, UNIT_STATE_BYTES, budget)
+}
+
 /// The start of what the program wrote to its error output. The program ended, so its text is in
 /// the pipe. A child of the program can keep the pipe open, so the read does not wait for its end.
 fn error_text(child: Child) -> io::Result<String> {
     let mut text = Vec::new();
     if let Some(errors) = child.stderr {
         rustix::io::ioctl_fionbio(&errors, true)?;
-        match errors.take(ERROR_TEXT_BYTES).read_to_end(&mut text) {
+        match errors.take(ERROR_TEXT_BYTES as u64).read_to_end(&mut text) {
             Err(error) if error.kind() != ErrorKind::WouldBlock => return Err(error),
             _ => {},
         }

@@ -19,6 +19,8 @@ pub(super) const SCHEDULE_FILE: &str = "schedule.json";
 pub(super) const TEMPORARY_SUFFIX: &str = ".tmp";
 
 // folders
+/// The folder of the items that gave no message. The owner of the mailbox removes them.
+pub(super) const DAMAGED_FOLDER: &str = "damaged";
 pub(super) const DELIVERY_FOLDER: &str = "delivery";
 /// The folder of all mailboxes in the state root.
 pub(super) const MAILBOXES_FOLDER: &str = "mailboxes";
@@ -38,6 +40,14 @@ pub(super) const CLAIM_LIMITS: ShapeLimits =
 /// The largest share of one message in a claim.
 pub(super) const CLAIM_MESSAGE_BYTES: usize = 40;
 pub(super) const CLAIM_MESSAGE_VALUES: usize = 1;
+/// The items that `damaged/` can hold. A later item stays in `pending/`.
+pub(super) const DAMAGED_ITEMS: usize = 64;
+/// The largest share of one notice about a damaged message in the schedule.
+pub(super) const DAMAGED_NOTICE_BYTES: usize = 128;
+pub(super) const DAMAGED_NOTICE_VALUES: usize = 6;
+/// The notices about damaged messages that the schedule has room for: one for each item in
+/// `damaged/`, and one for each message whose item stays in `pending/`.
+pub(super) const DAMAGED_NOTICES: usize = DAMAGED_ITEMS + MAILBOX_MESSAGES;
 /// The largest share of one entry in the index.
 pub(super) const INDEX_ENTRY_BYTES: usize = 512;
 pub(super) const INDEX_ENTRY_VALUES: usize = 9;
@@ -77,13 +87,20 @@ pub(super) const REPEAT_LIMITS: ShapeLimits =
     record::list_limits(REPEAT_TEXTS, REPEAT_ENTRY_BYTES, REPEAT_ENTRY_VALUES);
 /// The texts that the repeat record can hold, also when a setting permits more.
 pub(super) const REPEAT_TEXTS: usize = 512;
-/// The schedule, and a file with a list of entries without those entries.
+/// The schedule, and a file with a list of entries without those entries. The first number of each
+/// sum is the room of the other fields of the schedule.
 pub(super) const SCHEDULE_LIMITS: ShapeLimits = ShapeLimits {
-    bytes:  131_072 + MAILBOX_MESSAGES * SCHEDULE_MESSAGE_BYTES,
+    bytes:  65_536
+        + MAILBOX_MESSAGES * SCHEDULE_MESSAGE_BYTES
+        + DAMAGED_NOTICES * DAMAGED_NOTICE_BYTES,
     depth:  8,
-    values: 3_584 + MAILBOX_MESSAGES * SCHEDULE_MESSAGE_VALUES,
+    values: 1_024
+        + MAILBOX_MESSAGES * SCHEDULE_MESSAGE_VALUES
+        + DAMAGED_NOTICES * DAMAGED_NOTICE_VALUES,
 };
-/// The largest share of one message in the schedule: its reservation, or later its notice.
+/// The largest share of one message in the schedule: its reservation, or later the notice about its
+/// delivery. The notice about a damaged message has its own share, because it can be there at the
+/// same time as the reservation.
 pub(super) const SCHEDULE_MESSAGE_BYTES: usize = 256;
 pub(super) const SCHEDULE_MESSAGE_VALUES: usize = 9;
 

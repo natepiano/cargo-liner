@@ -66,3 +66,9 @@
 - Accept `--summary` in `send` and do not use it.
 - Build the index one time when `send` finds no index or an index that does not fit the staff record.
 - Give the due time in the `kept` reply of `receive`, and the value `nothing` when the message waits for nothing.
+- Keep a damaged file in `damaged/` of the mailbox when the sender does not know that the message was stored. The folder holds at most 64 items, and no command deletes them. Remove an item by hand to free its place.
+- Start a failed `wake` again after each wait of `courier.wake.retry_delays_seconds`, and start `repair` after the last failure. A timer now needs the template unit `cargo-courier-repair@.service` of the systemd user manager.
+- Accept for `courier.wake.retry_delays_seconds` only a geometric series that stays equal or increases. Another list takes the default.
+- Add `repair`, which opens an alert for a mailbox whose last `wake` failed and arms its timer again.
+- Add `restore`, which arms each timer that the service manager does not have.
+- Store a timer in the mailbox before its start, so `restore` finds a timer that never started. The admission of a message starts its timer first and then stores it.

@@ -103,8 +103,8 @@ pub(super) enum GiveBack {
 pub(super) enum PublishedFile {
     /// The index has the message now.
     Complete,
-    /// The file gave no message. The message, its file and its reservation are gone. A folder in
-    /// the place of the file stays.
+    /// The file gave no message. The file and the reservation are still there, and the caller
+    /// keeps the file or replaces it.
     Lost(PendingError),
 }
 
@@ -459,8 +459,8 @@ impl<'a> Books<'a> {
         Ok(())
     }
 
-    /// Gives a published message its index entry. Its reservation has its room already. A message
-    /// whose file gives nothing goes away, because no later pass can deliver it. Its sender got
+    /// Gives a published message its index entry. Its reservation has its room already. When the
+    /// file gives no message, nothing changes, and no later pass can deliver it. Its sender got
     /// `Unsettled` or no result, so the caller must tell the loss or store the message again.
     pub(super) fn complete_publication(
         &mut self,
@@ -469,13 +469,7 @@ impl<'a> Books<'a> {
     ) -> Result<PublishedFile, MailboxError> {
         let folder = &self.mailbox.folder;
         let message = match pending::read(folder, id, budget) {
-            Err(error) if error.is_lost() => {
-                // The counts have no disk blocks of a message that never entered.
-                pending::remove(self.lock, &[id])?;
-                self.schedule
-                    .release_reservation(id, &self.index, self.terms.quiet);
-                return Ok(PublishedFile::Lost(error));
-            },
+            Err(error) if error.is_lost() => return Ok(PublishedFile::Lost(error)),
             message => message?,
         };
         let reservation = self

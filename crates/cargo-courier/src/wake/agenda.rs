@@ -94,8 +94,7 @@ impl Agenda<'_> {
         let reservations = self
             .books
             .schedule
-            .reservations
-            .iter()
+            .open_reservations()
             .filter(|held| self.can_go(held.priority))
             .map(|held| self.due_time(held.priority).max(now.plus(RESERVATION_WAIT)));
         mail.chain(claims).chain(reservations).min()

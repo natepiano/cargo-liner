@@ -3,7 +3,7 @@
 Send, store and confirm messages between agent sessions.
 One executable holds each command.
 
-`send`, `status`, `receive`, `staff-index`, `wake`, `prompt record`, `listen` and `hook-check` work.
+`send`, `status`, `receive`, `staff-index`, `wake`, `repair`, `restore`, `prompt record`, `listen` and `hook-check` work.
 Each other command prints a `REFUSED` line and returns 2.
 
 ## Commands
@@ -16,7 +16,7 @@ Each other command prints a `REFUSED` line and returns 2.
 | `staff-index` | Build or read the routing index |
 | `wake` | Do the due work of a mailbox |
 | `timer` | Arm or fire the timer of a mailbox |
-| `repair` | Find each mailbox that has no timer |
+| `repair` | Arm the timer of a mailbox after its last wake failed |
 | `restore` | Arm the timers again after a restart |
 | `prompt` | Record a user prompt (`record`, `hold`, `settle`) |
 | `hook-check` | Check one tool call before it sends |
@@ -144,11 +144,63 @@ After `courier.wake.cpu_seconds` of processor time, the command begins no more w
 The timer is a unit of the systemd user manager, so `systemd-run` and `systemctl` must be in `PATH`. A timer on another machine is not built.
 An absent mailbox or a mailbox with no work starts no timer and gives success.
 A recipient that cannot be read at the start gives a failure, and no deadline changes.
-A message whose file is absent or damaged before its delivery ends as `failed`, and the other mail goes. The command names the message and the cause on stderr. If the sender does not know that the message was stored, the command also removes it from the records.
+A message whose file is absent or damaged before its delivery ends as `failed`, and the other mail goes. The command names the message and the cause on stderr.
+
+If the sender does not know that the message was stored, the command keeps the damaged file. It moves the file unchanged to `damaged/` in the folder of the mailbox and records one notice. The message then leaves the mailbox. `damaged/` holds at most 64 items. When it is full, or has an item of the same message, the file stays in `pending/` and keeps its place in the mailbox. The other mail continues. No command deletes an item in `damaged/`. To free a place there, remove the item by hand. The place of a file that stays in `pending/` becomes free when its notice was sent and you removed the file. It also becomes free when the sender sends the same message again, which replaces the file.
+
 When the routing index is absent or does not fit the staff record, the command builds it again. The build uses the time limit and the read limit of a delivery.
-A staff record above the read limit that is left is not read, and the old index stays. At the start, the command then returns 3 and starts no timer. Run `staff-index build`, and then run `wake` for the mailbox again.
+A staff record above the read limit that is left is not read, and the old index stays. At the start, the command then returns 3 and starts no timer. Run `staff-index build`. If no timer started the command, run `wake` for the mailbox again.
 A failure in one part of the work does not stop the other parts. The command then returns 3.
 A route that refuses a delivery is no failure, and a rejected message is no failure. The cause goes to stderr, and the mail stays.
+
+When a `wake` that a timer started fails, the service manager starts it again after each wait of `courier.wake.retry_delays_seconds`. After the last failure it waits the last delay one more time, and then it starts `repair`.
+Each number of this setting is at least 1 and not smaller than the number before it, and the ratio between neighbors is the same. One number is permitted.
+This needs the template unit `cargo-courier-repair@.service` in the systemd user manager. Without it, no timer starts, and the command that needs the timer reports the failure:
+
+```ini
+[Unit]
+Description=Repair the wake of a mailbox
+
+[Service]
+Type=oneshot
+ExecStart=<absolute path of cargo-courier> repair --instance %i
+```
+
+The template needs the same `PATH` and the same variables for the folders as the other commands.
+Each failure of `wake` stores its error text in the repair request of the mailbox. A `wake` with no failure removes the request.
+A machine whose name is not known has no repair request.
+
+## `repair`
+
+`repair --owner <machine> --mailbox <name> [--version <number>]` arms the wake of a mailbox after its last `wake` failed.
+`repair --instance <machine>:<mailbox>:<version>` does the same for the template unit. `--instance` excludes the other options.
+The command sends no message and resets no limit of a delivery.
+
+With a version, the command first opens the alert in the repair request `repairs/<machine>-<mailbox>.json` in the state folder. An alert that is open or sent stays as it is.
+It writes a damaged request again.
+Without a version, the command has no work when the request is absent or has no alert.
+Then the command asks the service manager for the timer of the mailbox. When the timer is missing or used, it arms a new one. The new time is `courier.repair.interval_seconds` from now or later.
+A request that cannot be read does not stop this step, and the command returns 3 at the end. The same is true for a damaged request without a version.
+The request stays until a `wake` ends with no failure.
+
+When the timer cannot be armed, the command returns 3 and starts one timer that runs `repair` again after `courier.repair.interval_seconds`.
+For a mailbox of another machine, the command keeps the request and returns 3, because a timer on another machine is not built.
+
+## `restore`
+
+`restore` looks at each mailbox of this machine and arms each timer that the service manager does not have, for example after a restart of the machine.
+It reads no message and starts no delivery. Work that is already due gets a timer that starts at once.
+One group has at most `courier.wake.cleanup_entries` mailboxes, and each group has its own time limit and read limit.
+After each group, the command stores its position in `restore.json` in the state folder. A call after a stop checks the mailboxes after this position first. Then it checks the mailboxes up to and with the position, because a restart of the machine loses their timers too.
+An error of `restore.json` does not stop the command. The command names the error on stderr, checks each mailbox and then returns 3.
+An error of one mailbox does not stop the others. The command names the mailbox on stderr and then returns 3.
+
+`restore --mailbox <name>` checks one mailbox and prints one line:
+
+| Line | Meaning |
+| --- | --- |
+| `verified` | The service manager has the timer, another command changed the wake during the check, or the mailbox needs no timer |
+| `armed` | The timer was missing, and the command armed a new one |
 
 ## `prompt record`
 
