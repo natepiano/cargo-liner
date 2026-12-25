@@ -28,8 +28,8 @@ pub(super) const CODEX_REQUEST_TIMEOUT: Seconds = Seconds {
 // delivery
 pub(super) const ATTEMPT_READ_BYTES: Whole = Whole {
     key:     "courier.attempt.read_bytes",
-    limits:  Limits::between(1, 1_048_576),
-    default: 1_048_576,
+    limits:  Limits::between(1, 2_097_152),
+    default: 2_097_152,
 };
 pub(super) const DELIVERY_TIMEOUT: Seconds = Seconds {
     key:     "delivery_timeout",
@@ -170,18 +170,16 @@ pub(super) const SETTINGS_VERSION: Whole = Whole {
 };
 
 // receipts
-/// The receipt checks that one attempt must have room for.
-pub(super) const RECEIPT_CHECKS_IN_ATTEMPT: u64 = 3;
 /// The minimum is enough for a group of the default size in which JSON escapes no character.
 pub(super) const RECEIPT_CHECK_BYTES: Whole = Whole {
     key:     "courier.receipt.check_bytes",
     limits:  Limits::from(claude::smallest_check(BATCH_BYTES.default)),
-    default: 262_144,
+    default: 1_048_576,
 };
 pub(super) const RECEIPT_CHECK_OFFSETS: SecondsList = SecondsList {
     key:     "courier.receipt.check_offsets_seconds",
     order:   ListOrder::Ascending,
-    default: &[0, 30, 90],
+    default: &[0, 30, 90, 300, 900],
 };
 pub(super) const RECEIPT_CHECK_SECONDS: Whole = Whole {
     key:     "courier.receipt.check_seconds",
