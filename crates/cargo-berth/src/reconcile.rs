@@ -529,6 +529,18 @@ struct ReconciliationEvidenceContext<'context> {
     scoped_patch_evaluation_budget: &'context mut ReconciliationScopedPatchEvaluationBudget,
     successor_scoped_patch_evaluation_budget:
         &'context mut ReconciliationSuccessorScopedPatchEvaluationBudget,
+    unrecorded_commit_refs:                   UnrecordedCommitRefs<'context>,
+}
+
+/// When the commits that no record names get their refs.
+#[derive(Clone, Copy)]
+enum UnrecordedCommitRefs<'context> {
+    /// The append writes them under the ledger lock. A refused ref stops the append.
+    WithAppend,
+    /// The plan needs the result, because it leaves out the end of each refused reservation.
+    BeforeEnds {
+        stopped_commits: &'context [(ReservationId, GitObjectId)],
+    },
 }
 
 struct TargetIntegrationEvidenceContext<'context> {
@@ -1742,6 +1754,54 @@ enum CoverCreation {
     Created,
 }
 
+/// Commits that no record names. Each one needs a ref.
+#[derive(Default)]
+struct UnrecordedCommits {
+    commits:       Vec<(ReservationId, GitObjectId)>,
+    /// Reservations for which Git refused a ref. This pass does not end them.
+    refused_refs:  Vec<(ReservationId, LedgerError)>,
+    /// Reservations that this pass ends if Git accepts their refs.
+    withheld_ends: Vec<ReservationId>,
+}
+
+/// Whether this pass ends a reservation for which all other conditions of the end are true.
+enum PlannedEnd {
+    Permitted,
+    /// Git refused the ref of its commit.
+    Withheld,
+}
+
+impl UnrecordedCommits {
+    fn write_refs(&mut self, repository_root: &Path, reservations: &RetainedReservationSet) {
+        self.refused_refs =
+            git::protect_unrecorded_commits(repository_root, reservations, &self.commits);
+    }
+
+    /// Withhold and record the end of this reservation if Git refused its ref. Call this only when
+    /// all other conditions for the end are true.
+    fn plan_end(&mut self, reservation_id: ReservationId) -> PlannedEnd {
+        if self
+            .refused_refs
+            .iter()
+            .any(|(refused, _)| *refused == reservation_id)
+        {
+            self.withheld_ends.push(reservation_id);
+            return PlannedEnd::Withheld;
+        }
+        PlannedEnd::Permitted
+    }
+
+    /// Name each reservation that stays open because Git refused the ref of its commit.
+    fn report_refused_refs(&self) {
+        for (reservation_id, error) in &self.refused_refs {
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "{error}. Reservation {reservation_id} stays open. The next reconciliation will try again."
+            );
+        }
+    }
+}
+
 struct ReconciliationAction {
     journal:                       PathBuf,
     active_holders:                Vec<ActiveHolder>,
@@ -1757,8 +1817,7 @@ struct ReconciliationAction {
     retention_deletions:           Vec<ReservationId>,
     /// Kept tips that their targets have. Their refs can go.
     landed_kept_work:              Vec<(ReservationId, GitObjectId)>,
-    /// Commits that no record names. Each one needs a ref.
-    unrecorded_commits:            Vec<(ReservationId, GitObjectId)>,
+    unrecorded_commits:            UnrecordedCommits,
     retention_transaction:         PreparedRetentionRefTransaction,
     retention_maintenance:         RetentionMaintenance,
     alert_subjects:                Vec<AlertSubject>,
@@ -2638,6 +2697,7 @@ fn reconcile_with_open_ledger_once(
                             preflight,
                         ) {
                             Ok(prepared) => ReconciliationValidation::Apply {
+                                unrecorded_commits:     prepared.unrecorded_commits,
                                 operations:             prepared.operations,
                                 cover_actors:           prepared.cover_actors,
                                 recoverable_operations: prepared.recoverable_operations,
@@ -3794,6 +3854,7 @@ fn compare_mapped_phase(
 }
 
 struct PreparedReconciliationTransaction {
+    unrecorded_commits:     Vec<(ReservationId, GitObjectId)>,
     operations:             Vec<JournalOperation>,
     cover_actors:           HashMap<ReservationId, CoverClaimActor>,
     recoverable_operations: Vec<JournalOperation>,
@@ -3833,6 +3894,7 @@ fn prepare_reconciliation_transaction(
         evidence_read: ReservationEvidenceRead::for_repository(repository),
         scoped_patch_evaluation_budget: &mut scoped_patch_evaluation_budget,
         successor_scoped_patch_evaluation_budget: &mut successor_scoped_patch_evaluation_budget,
+        unrecorded_commit_refs: UnrecordedCommitRefs::WithAppend,
     };
     let mut reconciliation_plan = build_plan(
         &reservations,
@@ -3852,15 +3914,9 @@ fn prepare_reconciliation_transaction(
             ReconciliationPlanningError::WorktreeRegistry(error)
         },
     })?;
-    reconciliation_plan
-        .action
-        .unrecorded_commits
-        .extend(rewrite_preflight.stopped_commits);
-    git::protect_unrecorded_commits(
-        repository.repository_root(),
-        &reservations,
-        &reconciliation_plan.action.unrecorded_commits,
-    );
+    let mut unrecorded_commits =
+        std::mem::take(&mut reconciliation_plan.action.unrecorded_commits.commits);
+    unrecorded_commits.extend(rewrite_preflight.stopped_commits);
     let mut operations = rewrite_preflight.operations;
     operations.append(&mut reconciliation_plan.operations);
     reconciliation_plan.operations = operations;
@@ -3890,6 +3946,7 @@ fn prepare_reconciliation_transaction(
     reconciliation_plan.action.unrecorded_bypass_occurrences =
         pending_bypasses.take_unrecorded_occurrences();
     Ok(PreparedReconciliationTransaction {
+        unrecorded_commits,
         operations: reconciliation_plan.operations,
         cover_actors: reconciliation_plan.cover_actors,
         recoverable_operations,
@@ -4614,7 +4671,7 @@ fn build_plan(
             retention_repairs: changes.retention_repairs,
             retention_deletions: changes.retention_deletions,
             landed_kept_work,
-            unrecorded_commits: Vec::new(),
+            unrecorded_commits: UnrecordedCommits::default(),
             alert_subjects,
             settlements: Vec::new(),
             stale_unlanded: Vec::new(),
@@ -4681,6 +4738,13 @@ fn complete_reconciliation_plan(
     let covered_targets = covered_targets_for_pass(reservations, &extents, plan);
     plan.action.covered_targets.extend(covered_targets);
     list_unrecorded_heads(context.repository, reservations, &extents, plan);
+    if let UnrecordedCommitRefs::BeforeEnds { stopped_commits } = context.unrecorded_commit_refs {
+        let unrecorded_commits = &mut plan.action.unrecorded_commits;
+        unrecorded_commits
+            .commits
+            .extend_from_slice(stopped_commits);
+        unrecorded_commits.write_refs(&plan.action.repository_root, reservations);
+    }
     plan.operations.extend(extents.operations);
     let path_case = PathCase::read(context.repository.context().common_git_directory()).ok();
     let settlement_extents = judge_live_integration(reservations, &mut snapshots, plan, path_case)?;
@@ -4815,6 +4879,7 @@ fn list_unrecorded_heads(
         if !landed {
             plan.action
                 .unrecorded_commits
+                .commits
                 .push((reservation.id(), head.clone()));
         }
     }
@@ -5703,6 +5768,9 @@ pub(crate) fn prepare_gate_reconciliation(
         evidence_read: ReservationEvidenceRead::for_repository(repository),
         scoped_patch_evaluation_budget: &mut scoped_patch_evaluation_budget,
         successor_scoped_patch_evaluation_budget: &mut successor_scoped_patch_evaluation_budget,
+        unrecorded_commit_refs: UnrecordedCommitRefs::BeforeEnds {
+            stopped_commits: &rewrite_preflight.stopped_commits,
+        },
     };
     let mut reconciliation = build_plan(
         &reservations,
@@ -5723,8 +5791,17 @@ pub(crate) fn prepare_gate_reconciliation(
     let mut operations = rewrite_preflight.operations;
     operations.append(&mut reconciliation.operations);
     reconciliation.operations = operations;
-    reconciliation.action.completed_rewrite_markers = rewrite_preflight.completed_markers;
-    reconciliation.action.updated_rewrite_markers = rewrite_preflight.updated_markers;
+    // Only a marker names the commit of a stopped rewrite. After a refused ref, the next pass thus
+    // needs the markers.
+    if reconciliation
+        .action
+        .unrecorded_commits
+        .refused_refs
+        .is_empty()
+    {
+        reconciliation.action.completed_rewrite_markers = rewrite_preflight.completed_markers;
+        reconciliation.action.updated_rewrite_markers = rewrite_preflight.updated_markers;
+    }
     reconciliation.action.trunk_resolution_calls += rewrite_preflight.trunk_resolution_calls;
     let reservations = match purpose {
         GateReconciliationPurpose::PreparedDecision => reservations
@@ -6095,6 +6172,16 @@ impl GateReconciliation {
     pub(crate) fn judges(&self, reservation_id: ReservationId) -> bool {
         self.judged_reservations.contains(&reservation_id)
     }
+
+    /// Whether this pass ends the reservation if Git accepts the ref of its commit.
+    pub(crate) fn only_a_refused_ref_keeps_open(&self, reservation_id: ReservationId) -> bool {
+        self.reconciliation
+            .action
+            .unrecorded_commits
+            .withheld_ends
+            .contains(&reservation_id)
+    }
+
     /// Borrow the shared gate-and-board projection prepared at this generation.
     pub(crate) const fn constraints(&self) -> &IntegrationConstraintProjection { &self.constraints }
 
@@ -6254,6 +6341,7 @@ impl<Decision> GateReconciliationAction<Decision> {
         state: &ReplayedLedgerState<'_>,
         invoking_worktree: WorktreeId,
     ) -> Result<(ReconciliationReport, Decision), ReconcileError> {
+        self.reconciliation.unrecorded_commits.report_refused_refs();
         let report =
             self.reconciliation
                 .finish(state, invoking_worktree, ReportReservations::CopyReplay)?;
@@ -7064,6 +7152,12 @@ fn append_settlement_operations(
         if matches!(
             reconciliation.action.confirm_merge(reservation.id()),
             MergeConfirmation::Withheld
+        ) || matches!(
+            reconciliation
+                .action
+                .unrecorded_commits
+                .plan_end(reservation.id()),
+            PlannedEnd::Withheld
         ) {
             continue;
         }
@@ -7453,6 +7547,15 @@ fn append_orphan_retirements(
     }
     reconciliation.operations.extend(retained);
     for reservation_id in retired {
+        if matches!(
+            reconciliation
+                .action
+                .unrecorded_commits
+                .plan_end(reservation_id),
+            PlannedEnd::Withheld
+        ) {
+            continue;
+        }
         let disposition = ReleaseDisposition::RetiredOrphan(OrphanRetirementReason::derived());
         reconciliation.operations.push(JournalOperation::Release {
             reservation_id,

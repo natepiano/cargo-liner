@@ -37,6 +37,7 @@ use crate::config::InitializationState;
 use crate::constants::EARLIER_CLAIMS_NOT_READ_DETAIL;
 use crate::constants::EARLIER_CLAIMS_NOT_READ_SUMMARY;
 use crate::constants::IMMEDIATE_STOP_SUMMARY;
+use crate::constants::KEEP_HEAD_STEP;
 use crate::constants::KEPT_WORK_SUMMARY;
 use crate::constants::LIST_RESERVATIONS;
 use crate::constants::MAXIMUM_EARLIER_INCIDENTS;
@@ -6903,7 +6904,7 @@ fn ordering_edge_recovery(
             unintegrated_predecessor_recovery(subject, predecessor, ordering_target, evidence)
         },
         EdgeHold::AwaitingSuccessorIncorporation => format!(
-            "rebase this worktree onto current {} so it incorporates the predecessor. Run `cargo-berth integrate {subject}`",
+            "{KEEP_HEAD_STEP} Then rebase this worktree onto current {} so it incorporates the predecessor. Run `cargo-berth integrate {subject}`",
             ordering_target.branch_name()
         ),
     }
@@ -6918,21 +6919,14 @@ fn unintegrated_predecessor_recovery(
     let landing = predecessor_landing_step(predecessor, ordering_target);
     let branch = ordering_target.branch_name();
     match evidence {
-        UnintegratedPredecessorEvidence::NotIntegrated => match ordering_target {
-            EdgeOrderingTarget::CrossTarget {
-                predecessor: predecessor_target,
-                trunk,
-            } => {
-                let predecessor_target = predecessor_target.short_name();
-                format!(
-                    "{landing} before integrating this reservation. Run `cargo-berth integrate {subject}`. If {} gets {predecessor_target} only as new commits, such as a squash or a rebase, this hold can stay. After reservation {predecessor} lands on {predecessor_target}, merge {predecessor_target} into the worktree of reservation {subject}. Then land its `HEAD`. This also lands the newer commits of {predecessor_target}",
-                    trunk.short_name()
-                )
-            },
-            EdgeOrderingTarget::RepositoryTrunk(_)
-            | EdgeOrderingTarget::SharedTarget(_)
-            | EdgeOrderingTarget::Unreadable(_)
-            | EdgeOrderingTarget::Unavailable => landing,
+        UnintegratedPredecessorEvidence::NotIntegrated => match ordering_target.new_commits_step(
+            &format!("reservation {predecessor}"),
+            &format!("reservation {subject}"),
+        ) {
+            Some(step) => format!(
+                "{landing} before integrating this reservation. Run `cargo-berth integrate {subject}`. {step}"
+            ),
+            None => landing,
         },
         UnintegratedPredecessorEvidence::TrunkRewritten => format!(
             "re-record verified evidence with cargo-berth resolve {predecessor} --integrated-as <target-oid>"
@@ -8036,6 +8030,27 @@ mod tests {
         );
         assert!(!rendered.contains(&format!("integrate {predecessor}")));
         assert!(!rendered.contains("missing Git objects"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_recovery_that_rebases_first_keeps_a_branch() -> Result<(), Box<dyn std::error::Error>> {
+        let successor = ReservationId::new();
+        let trunk =
+            EdgeOrderingTarget::RepositoryTrunk(IntegrationTarget::from_branch_argument("main")?);
+        assert_eq!(
+            super::ordering_edge_recovery(
+                successor,
+                ReservationId::new(),
+                &trunk,
+                EdgeReadiness::Holding {
+                    hold: EdgeHold::AwaitingSuccessorIncorporation,
+                },
+            ),
+            format!(
+                "First run `git branch <name> HEAD`, because a rewrite can remove the last ref of a commit. Then rebase this worktree onto current main so it incorporates the predecessor. Run `cargo-berth integrate {successor}`"
+            )
+        );
         Ok(())
     }
 

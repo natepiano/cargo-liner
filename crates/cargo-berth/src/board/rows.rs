@@ -28,6 +28,7 @@ use crate::alert::AlertRouting;
 use crate::alert::IncursionStatement;
 use crate::answer::OverlapAuthorizationReason;
 use crate::constants::IMMEDIATE_STOP_SUMMARY;
+use crate::constants::KEEP_HEAD_STEP;
 use crate::edge::DeferralOrigin;
 use crate::edge::EdgeDeclaration;
 use crate::edge::EdgeHold;
@@ -1290,11 +1291,19 @@ pub(super) fn waiting_action(
         },
         EdgeHold::PredecessorNotOnOrderingTarget {
             evidence: UnintegratedPredecessorEvidence::NotIntegrated,
-        } => WaitingAction::PredecessorNotIntegrated {
-            instruction: format!(
+        } => {
+            let wait = format!(
                 "wait for the predecessor to reach {}",
                 ordering_target.wait_name()
-            ),
+            );
+            WaitingAction::PredecessorNotIntegrated {
+                instruction: match ordering_target
+                    .new_commits_step("the predecessor", "the successor")
+                {
+                    Some(step) => format!("{wait}. {step}"),
+                    None => wait,
+                },
+            }
         },
         EdgeHold::PredecessorNotOnOrderingTarget {
             evidence: UnintegratedPredecessorEvidence::TrunkRewritten,
@@ -1347,7 +1356,7 @@ pub(super) fn waiting_action(
         EdgeHold::AwaitingSuccessorIncorporation => {
             WaitingAction::SuccessorMustIncorporatePredecessor {
                 instruction: format!(
-                    "rebase this worktree onto current {}; only the reader's own rebase clears this hold",
+                    "{KEEP_HEAD_STEP} Then rebase this worktree onto current {}; only the reader's own rebase clears this hold",
                     ordering_target.branch_name()
                 ),
             }
@@ -1381,6 +1390,7 @@ mod tests {
     use crate::board::test_support::OverlapAnswerFixture;
     use crate::board::test_support::TestActor;
     use crate::config::Enrollment;
+    use crate::constants::KEEP_HEAD_STEP;
     use crate::edge::DeferralOrigin;
     use crate::edge::EdgeHold;
     use crate::edge::EdgeOrderingTarget;
@@ -1967,6 +1977,7 @@ mod tests {
             )
             .into());
         };
+        assert!(instruction.starts_with(KEEP_HEAD_STEP));
         assert!(instruction.contains("reader's own rebase"));
         assert!(matches!(
             &test_support::board_reservation_snapshot(

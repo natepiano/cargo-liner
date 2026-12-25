@@ -3419,7 +3419,7 @@ fn enforce_gate_names_the_step_that_works_after_a_squash_of_the_predecessor_targ
         assert!(!rejected.status.success(), "{denial}");
         assert!(
             denial.contains(&format!(
-                "If main gets integration only as new commits, such as a squash or a rebase, this hold can stay. After reservation {predecessor_id} lands on integration, merge integration into the worktree of reservation {successor_id}. Then land its `HEAD`. This also lands the newer commits of integration."
+                "If main gets integration only as new commits, such as a squash or a rebase, this hold can stay. After reservation {predecessor_id} lands on integration, merge integration and the target of reservation {successor_id} into the worktree of reservation {successor_id}. Then land its `HEAD`. This also lands the newer commits of integration."
             )),
             "{denial}"
         );
@@ -3439,6 +3439,16 @@ fn enforce_gate_names_the_step_that_works_after_a_squash_of_the_predecessor_targ
         "{}",
         String::from_utf8_lossy(&admitted.stderr)
     );
+
+    // The merge of `integration` alone does not let `main` fast-forward to the `HEAD`.
+    repo.git_without_hooks(repo.root(), &["reset", "--quiet", "--hard", &squash]);
+    let descends_from_squash =
+        |head: &str| GIT.succeeds(repo.root(), &["merge-base", "--is-ancestor", &squash, head]);
+    assert!(!descends_from_squash(&merged_head));
+    repo.git_without_hooks(&successor, &["merge", "--no-edit", "-X", "ours", "main"]);
+    let updated_head = repo.git_stdout(&successor, &["rev-parse", "HEAD"]);
+    assert!(descends_from_squash(&updated_head));
+    assert_success(&propose_trunk(repo.root(), &squash, &updated_head));
 }
 
 /// The successor has no commit of its own, so its protected tip is the start of its claim. That
@@ -6250,15 +6260,25 @@ fn integrate_does_not_accept_a_replaced_tip_as_the_current_work() {
 fn a_landed_replaced_tip_uses_the_forced_permit_of_its_reservation() {
     let fixture = ReceivedCheckpoint::new(RECEIVED_CHECKPOINT);
     fixture.release_peer_again();
-    let trunk = fixture.trunk();
-    // The lock stops the trunk update after the gate issued the permit.
-    let trunk_lock = fixture.root().join(".git/refs/heads/main.lock");
+    leave_an_unused_permit(fixture.root(), &fixture.state.peer, &fixture.state.peer_id);
+
+    assert_success(&fixture.propose_lane("enforce"));
+
+    assert_checkpoint_permit_audit(fixture.root(), &fixture.state.peer_id);
+}
+
+/// Force the integration of `reservation_id`, and stop the trunk update after the gate issued the
+/// permit.
+#[track_caller]
+fn leave_an_unused_permit(root: &Path, worktree: &Path, reservation_id: &str) {
+    let trunk = git_stdout(root, &["rev-parse", "main"]);
+    let trunk_lock = root.join(".git/refs/heads/main.lock");
     fs::write(&trunk_lock, "").expect("trunk lock should write");
     let stopped = run_berth(
-        &fixture.state.peer,
+        worktree,
         &[
             "integrate",
-            &fixture.state.peer_id,
+            reservation_id,
             "--force",
             "--why",
             "exercise the permit",
@@ -6267,15 +6287,50 @@ fn a_landed_replaced_tip_uses_the_forced_permit_of_its_reservation() {
     );
     fs::remove_file(&trunk_lock).expect("trunk lock should be removable");
     assert!(!stopped.status.success(), "{stopped:?}");
-    assert_eq!(fixture.trunk(), trunk);
+    assert_eq!(git_stdout(root, &["rev-parse", "main"]), trunk);
     assert!(
-        journal_events(fixture.root(), "consume_forced_integration_permit").is_empty(),
+        journal_events(root, "consume_forced_integration_permit").is_empty(),
         "{stopped:?}"
     );
+}
 
-    assert_success(&fixture.propose_lane("enforce"));
+/// The two reservations hold each other, and only the requester has a permit. Their work lands
+/// without the gate. The audit then records the permit of the requester.
+#[test]
+fn an_audit_records_a_permit_beside_a_landed_reservation_without_one() {
+    let repository =
+        BEFORE_OBSERVE_ENFORCE_AND_ONE_USE_FORCE_APPLY_TO_BOTH_DEFERRED_ENDPOINTS.instantiate();
+    let ObserveEnforceAndOneUseForceApplyToBothDeferredEndpointsState {
+        base,
+        requester_id,
+        holder_head,
+        requester_root,
+        ..
+    } = recorded_history::read(repository.path());
+    let root = repository.path();
+    commit_work(
+        &requester_root,
+        "src/lib.rs",
+        "pub fn requester_work() {}\n",
+        "requester work",
+    );
+    set_gate_mode(root, "enforce");
+    leave_an_unused_permit(root, &requester_root, &requester_id);
+    GIT.run_without_hooks(
+        &requester_root,
+        ["merge", "--quiet", "--no-edit", &holder_head],
+    );
+    let landed = git_stdout(&requester_root, &["rev-parse", "HEAD"]);
+    GIT.run_without_hooks(root, ["update-ref", "refs/heads/main", &landed]);
 
-    assert_checkpoint_permit_audit(fixture.root(), &fixture.state.peer_id);
+    let audited = run_private_hook(
+        root,
+        "committed",
+        &format!("{base} {landed} refs/heads/main\n"),
+    );
+
+    assert_success(&audited);
+    assert_checkpoint_permit_audit(root, &requester_id);
 }
 
 #[test]

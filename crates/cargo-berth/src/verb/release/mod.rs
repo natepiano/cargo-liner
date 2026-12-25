@@ -549,6 +549,7 @@ fn release_error_output(error: ReleaseError) -> OutputEnvelope {
 /// The action that supplies the missing checkpoint evidence.
 ///
 /// A step whose action needs the reservation id adds its text to `message` and gives no action.
+/// A step that asks for a rewrite first adds `KEEP_HEAD_STEP` to `message`.
 fn evidence_step_action(
     message: &mut String,
     reservation_id: ReservationId,
@@ -586,12 +587,18 @@ fn evidence_step_action(
         Some(CheckpointEvidenceStep::WorktreeRegistry) => {
             Some("Verify the holder path and its Git registration.")
         },
-        Some(CheckpointEvidenceStep::PathEncoding) => Some(
-            "Give the file a valid UTF-8 name in each of your commits that has it, for example with `git rebase`.",
-        ),
-        Some(CheckpointEvidenceStep::PathScope) => Some(
-            "Rename the file in each of your commits that has it, for example with `git rebase`. The name must not contain a backslash or start with a drive prefix such as `C:`.",
-        ),
+        Some(CheckpointEvidenceStep::PathEncoding) => {
+            let _ = write!(message, " {KEEP_HEAD_STEP}");
+            Some(
+                "Then give the file a valid UTF-8 name in each of your commits that has it, for example with `git rebase`.",
+            )
+        },
+        Some(CheckpointEvidenceStep::PathScope) => {
+            let _ = write!(message, " {KEEP_HEAD_STEP}");
+            Some(
+                "Then rename the file in each of your commits that has it, for example with `git rebase`. The name must not contain a backslash or start with a drive prefix such as `C:`.",
+            )
+        },
         Some(CheckpointEvidenceStep::PhaseLine) => {
             let _ = write!(
                 message,

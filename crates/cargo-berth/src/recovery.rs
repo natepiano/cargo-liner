@@ -309,6 +309,7 @@ fn execute_every_incursion_resolution(
                         incident_id: *incident_id,
                     })
                     .collect(),
+                unrecorded_commits:     Vec::new(),
                 recoverable_operations: Vec::new(),
                 action:                 incident_ids,
             }

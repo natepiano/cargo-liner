@@ -77,7 +77,10 @@ to a commit that its upstream already contains, the gate clears the move,
 reports the entering holds as observed, and needs no permit
 ([worktree-coordination.md](worktree-coordination.md) owns the gate).
 Board instructions and gate recovery name the shared target for a same-target
-edge and the repository trunk for an edge across targets.
+edge and the repository trunk for an edge across targets. Across targets, both also
+name the step after a squash or a rebase of the predecessor's target. That step merges
+that target and the successor's target into the successor's worktree, then lands its
+`HEAD`.
 
 
 Reconciliation judges each reservation at its recorded target. If an unreleased lane's non-trunk target ref disappears, the `target_missing` alert supplies `cargo-berth retarget <id> --target <branch>` and the board shows that target's commit as `"unresolved"`. Until the reservation is retargeted, the alert persists and reconciliation judges that reservation at the repository trunk. A released lane keeps its proof if its target branch is later deleted; lost evidence is reported only if the proving commits leave history and fail revalidation on two passes. This report ends 24 hours after the release, with the exceptions below. A deleted target remains in `gate-targets` while unreleased reservations record it, so a prepared update recreating it is judged at its proposed commit.

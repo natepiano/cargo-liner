@@ -168,15 +168,15 @@ pub(crate) struct PendingBranchRewrite {
 
 A file name that is not valid makes the move wait in each later pass. A claim of the same worktree whose start commit Git does not have can do the same.
 
-- The wait stops only its own reservation. In each pass with a rewrite that such a cause stops (`stopped_rewrites`), `evaluate_reservation` makes no scoped comparison of the old commits, so a squash of them does not end the reservation. If the target gets the old commits themselves, ancestry still ends it. All other reservations of the target settle as usual.
-- The new commit gets a ref below `heads/<id>/` (`stopped_commits`), also when no record names it.
+- The wait stops only its own reservation. In each pass with a rewrite that such a cause stops (`stopped_rewrites`), `evaluate_reservation` makes no scoped comparison of the old commits. No reconciliation thus ends the reservation after a squash of them. An explicit `release <id>` has its own check and can end it. The new commit then keeps its ref, `kept-work/<id>/<commit>`. If the target gets the old commits themselves, ancestry still ends the reservation in each pass. All other reservations of the target settle as usual.
+- The new commit gets a ref below `heads/<id>/` (`stopped_commits`), also when no record names it. If Git refuses that ref, an ordinary pass appends nothing, because the append can end the reservation. In the prepared gate, the refused ref does not refuse the update and only leaves the reservation open. The next pass tries the ref again.
 - The markers of later rewrites also stay. Each pass then reads the complete history, and the edit hook cannot use its short check.
 - A new amend that corrects the name does not end the wait, because the first marker still names the old commit.
 
 If neither HEAD nor the protected tip contains the other, `release <id>` names the cause and the next command (`waiting_rewrite_notice`):
 
 - For a wait that a later pass can end, it says to run `release <id>` again. It does not tell the user to move commits. If the next release gives the same message with the same protected tip, Git cannot compare the commits, so the message also names `release <id> --keep-work --why <why>`.
-- For a file name, it names the file and the ref that keeps the new commit. The user puts the commits directly on the protected tip with a different file name and runs `release <id>` again. As an alternative, `release <id> --keep-work --why <why>` ends the reservation and keeps the work on its branch.
+- For a file name, it names the file and the ref that keeps the new commit. The user first keeps a branch on HEAD. Then the user puts the commits directly on the protected tip with a different file name and runs `release <id>` again. As an alternative, `release <id> --keep-work --why <why>` ends the reservation and keeps the work on its branch.
 - If Git cannot read the history of the rewrite, there is no such notice. `separate_head_notice` names HEAD, the protected tip and the next command. It first says to keep a branch on HEAD. The same is true for a rewrite that does not have all the protected work.
 
 Under the lock, `RewriteReconciliationPreflight::project` checks each `RewriteSubjectValidation { reservation_id, subject }` against the locked replay and then applies accepted resnapshots with `with_pending_resnapshots`, before repository observation. A changed subject rejects the transaction without appending, and `retry_rewrite_reconciliation` retries the whole attempt up to three times. Retention refs move to the accepted tips, and markers are rewritten (`update_branch_rewrite_markers`, temp file plus rename) or deleted (`delete_branch_rewrite_markers`), only in the committed action after the append succeeds.

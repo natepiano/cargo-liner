@@ -553,6 +553,7 @@ pub(super) fn reanchor_rewritten_phases(
                         reservations,
                         events,
                     ),
+                    unrecorded_commits:     Vec::new(),
                     recoverable_operations: Vec::new(),
                     action:                 (),
                 }

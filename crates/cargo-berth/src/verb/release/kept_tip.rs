@@ -120,7 +120,7 @@ pub(super) fn waiting_rewrite_notice(
                     ) =>
                 {
                     format!(
-                        "{evidence}. Put your commits directly on {protected_tip} with a different name for the file. Then run `cargo-berth release {reservation_id}`. {}",
+                        "{evidence}. {KEEP_HEAD_STEP} Then put your commits directly on {protected_tip} with a different name for the file. Then run `cargo-berth release {reservation_id}`. {}",
                         keep_work_step(reservation_id)
                     )
                 },

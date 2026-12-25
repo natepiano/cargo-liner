@@ -183,6 +183,20 @@ In a worktree with no live reservation, `observe_edit_path` in `reconcile.rs` ca
 - While a holder is away from its claim branch and has work there that the target does not have, the recorded key has `left_branch`. A pass then does not use the recorded extent of that holder again. Each pass reads its changed files and compares both branches. `has_left_work` in `observe_merge_extent` makes this decision.
 - One live reservation with a `not_derived` or `unavailable` extent stops the short answer. Each first edit hook of a worktree with no live reservation then pays a complete pass, until a pass records an extent.
 
+## The cost of a stopped rewrite
+
+A rewrite is stopped while `rewritten_checkpoint` refuses its new commits, for example because a file name is not valid. The edit hook then makes a complete pass, and that pass has more Git work until a person corrects the cause.
+
+| Work in one pass | Before List 6407 | Now |
+| --- | --- | --- |
+| Scoped comparisons for each target commit | 1 | 2: one from `budget`, and one from `stopped_budget` only for stopped rewrites |
+| Checkpoint reads (`rewritten_checkpoint`) | at most 1 for each target commit | 1 for each stopped reservation |
+
+- One comparison of a stopped rewrite starts 12 to 24 Git processes.
+- A checkpoint read reads the files of the new commits, and starts one `rev-list` for each sibling that holds such a file.
+- A pass without a stopped rewrite has no second comparison.
+- The old limit is not possible with the current results. With one comparison for each target, a stopped rewrite uses the comparison that ends another reservation. Without a read for each stopped reservation, the new commit of a later one gets no ref.
+
 ## How it works
 
 ### Keyed scope reduction

@@ -228,7 +228,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Each read of a journal that a different command replaces stops after 32 attempts. Before, two limits were nested, so some commands could try 1024 times (List 6282).
 
-- The gate refuses an update that brings the released work of a successor without its predecessor when the two have different targets and the predecessor is not on the trunk. Before, the order counted as fulfilled when the `HEAD` of the successor's worktree contained the predecessor, also when the commit that landed did not. An update that brings only an earlier released commit of the successor is also refused. A squash or a different rewrite of the predecessor on its own target counts as the predecessor. A squash or a rebase of that target on the trunk does not count, because no record names the new commits. The order can thus hold although the trunk has the work. The refusal names the step that works: merge the target of the predecessor into the successor's worktree, and land its `HEAD`. This also lands the newer commits of that target (List 6282, List 6407).
+- The gate refuses an update that brings the released work of a successor without its predecessor when the two have different targets and the predecessor is not on the trunk. Before, the order counted as fulfilled when the `HEAD` of the successor's worktree contained the predecessor, also when the commit that landed did not. An update that brings only an earlier released commit of the successor is also refused. A squash or a different rewrite of the predecessor on its own target counts as the predecessor. A squash or a rebase of that target on the trunk does not count, because no record names the new commits. The order can thus hold although the trunk has the work. The refusal and the board line name the step that works. Merge the target of the predecessor and the target of the successor into the successor's worktree, and land its `HEAD`. This also lands the newer commits of the predecessor's target (List 6282, List 6407).
 
 - A refusal for an order between two targets names the check that failed: the predecessor, the `HEAD` of the successor's worktree, a worktree that is missing or that Berth cannot verify, or a branch. It gives `cargo-berth release <predecessor>` only for the predecessor. The board instruction names the same check. The JSON value stays `object_unknown` (List 6282).
 
@@ -487,7 +487,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A commit with a file name that is not valid, for example with a backslash, now also gets
   a ref. Before, no record and no ref named it. The board and the message to the owner name
   the file and the ref. A squash gives no proof for such a commit, so its ref can stay until
-  a person deletes it (List 6407).
+  a person deletes it. If Git refuses the ref, the command stops with an error and records
+  nothing. The refused ref does not stop a trunk update, but the reservation stays open until
+  a later command writes the ref. If only the ref keeps it open, its orders and overlaps do
+  not refuse the update. Before, the reservation could end, and then only a branch held the commit
+  (List 6407).
+- After an update of a target in `enforce` mode, the journal records the force permit of
+  each reservation that landed. Before, one other reservation with a hold and no permit
+  stopped all these records, and each permit stayed available. This occurred if the update
+  landed without the gate (List 6407).
 - After a landing, `cargo-berth` deletes `refs/cargo-berth/kept-work/<id>` only if the ref
   still holds the landed commit. Before, it also deleted a ref that a person moved, and the
   branch that a symbolic ref names. A `release --keep-work` that fails also keeps that
@@ -507,8 +515,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (List 6407).
 - The refusal for commits that do not continue from the start commit now first says to
   keep a branch on HEAD. A rewrite can remove the last ref of a commit. The message of a
-  second `release` says the same when HEAD does not contain the protected commit
-  (List 6407).
+  second `release` says the same when HEAD does not contain the protected commit. The
+  messages for a file name that is not valid, and for a rebase onto the target of a
+  predecessor, also say it (List 6407).
 - The owner of an ended reservation gets one message when no local branch and no worktree
   has a commit without a proof. The message names the commit and the commands that get it
   back or drop it (List 6291).

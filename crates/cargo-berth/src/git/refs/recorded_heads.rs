@@ -431,46 +431,57 @@ pub(crate) fn remove_landed_kept_work(root: &Path, landed: &[(ReservationId, Git
 /// Give a ref to each of `commits` that no record of its live reservation names.
 ///
 /// A file name that is not valid keeps a commit out of the journal, but not out of a ref. The end
-/// of the reservation then keeps the commit. A failure does not stop the reconciliation, because
-/// the next one has the same list.
+/// of the reservation then keeps the commit.
+///
+/// The result has each reservation for which Git refused a ref. It must stay open, because no later
+/// reconciliation lists the commits of a released one. Each reservation has its own transaction,
+/// so a refusal does not stop the refs of the others.
 pub(crate) fn protect_unrecorded_commits(
     root: &Path,
     reservations: &RetainedReservationSet,
     commits: &[(ReservationId, GitObjectId)],
-) {
-    if commits.is_empty() {
-        return;
+) -> Vec<(ReservationId, LedgerError)> {
+    let mut commits_by_reservation = BTreeMap::<ReservationId, Vec<&GitObjectId>>::new();
+    for (id, commit) in commits {
+        commits_by_reservation.entry(*id).or_default().push(commit);
     }
-    if let Err(error) = place_unrecorded_commits(root, reservations, commits) {
-        let _ = writeln!(
-            std::io::stderr().lock(),
-            "{error}. The next reconciliation will try again."
-        );
+    let mut held = None;
+    let mut refused = Vec::new();
+    for (id, commits) in commits_by_reservation {
+        let Ok(reservation) = reservations.reservation(id) else {
+            continue;
+        };
+        let placed = held
+            .take()
+            .map_or_else(|| held_commits(root), Ok)
+            .and_then(|read| {
+                let held = held.insert(read).entry(id).or_default();
+                place_unrecorded_commits(root, reservation, held, &commits)
+            });
+        if let Err(error) = placed {
+            refused.push((id, error));
+        }
     }
+    refused
 }
 
 fn place_unrecorded_commits(
     root: &Path,
-    reservations: &RetainedReservationSet,
-    commits: &[(ReservationId, GitObjectId)],
+    reservation: &Reservation,
+    held: &HeldCommits,
+    commits: &[&GitObjectId],
 ) -> Result<(), LedgerError> {
-    let mut held = held_commits(root)?;
+    let id = reservation.id();
+    let recorded_tip = phase_boundary::recorded_claim_tip(reservation);
     let mut changes = ReferenceChanges::default();
-    for (id, commit) in commits {
-        let Ok(reservation) = reservations.reservation(*id) else {
-            continue;
-        };
-        let recorded_tip = phase_boundary::recorded_claim_tip(reservation);
-        if commit == recorded_tip {
-            continue;
-        }
-        let held = &*held.entry(*id).or_default();
-        changes.keep_commit(*id, held, commit);
-        changes.retire_direct_parents(root, *id, held, commit, |parent| {
-            parent == recorded_tip
-                || commits
-                    .iter()
-                    .any(|(other, listed)| other == id && listed == parent)
+    for commit in commits
+        .iter()
+        .copied()
+        .filter(|commit| *commit != recorded_tip)
+    {
+        changes.keep_commit(id, held, commit);
+        changes.retire_direct_parents(root, id, held, commit, |parent| {
+            parent == recorded_tip || commits.contains(&parent)
         });
     }
     changes.write(root)?.finish_operation(root);

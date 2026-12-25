@@ -70,6 +70,9 @@ mod target_rebase_templates;
 #[path = "support/integration_templates.rs"]
 mod integration_templates;
 
+#[path = "support/gate_mode.rs"]
+mod gate_mode;
+
 #[path = "support/reanchoring.rs"]
 mod reanchoring;
 
@@ -140,6 +143,8 @@ use tempfile::tempdir;
 use timing::LOCK_CONTENTION_TOLERANCE_ENVIRONMENT;
 use timing::POLL_INTERVAL;
 
+/// A run that is not one of the two that hold the first reservations of a fixture.
+const THIRD_RUN: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1d";
 /// The Git arguments that disable the hooks of a fixture repository.
 const DISABLE_HOOKS: [&str; 3] = ["config", "core.hooksPath", "/dev/null"];
 const EXECUTABLE_PERMISSIONS: u32 = 0o755;
@@ -1012,6 +1017,41 @@ fn a_release_with_an_unreadable_rewrite_names_the_protected_tip() {
 #[test]
 fn a_release_keeps_an_amended_commit_that_it_cannot_judge() {
     reanchoring::a_release_keeps_an_amended_commit_that_it_cannot_judge();
+}
+
+#[test]
+fn a_reservation_stays_open_until_a_ref_holds_its_amended_commit() {
+    reanchoring::a_reservation_stays_open_until_a_ref_holds_its_amended_commit();
+}
+
+#[test]
+fn a_gate_that_ends_a_reservation_keeps_its_amended_commit() {
+    reanchoring::a_gate_that_ends_a_reservation_keeps_its_amended_commit();
+}
+
+#[test]
+fn a_gate_with_a_refused_ref_permits_the_update_and_ends_the_reservation_later() {
+    reanchoring::a_gate_with_a_refused_ref_permits_the_update_and_ends_the_reservation_later();
+}
+
+#[test]
+fn a_refused_ref_in_the_gate_does_not_keep_another_reservation_open() {
+    reanchoring::a_refused_ref_in_the_gate_does_not_keep_another_reservation_open();
+}
+
+#[test]
+fn an_order_does_not_refuse_a_reservation_that_only_a_refused_ref_keeps_open() {
+    reanchoring::an_order_does_not_refuse_a_reservation_that_only_a_refused_ref_keeps_open();
+}
+
+#[test]
+fn a_used_force_permit_is_recorded_beside_a_refused_ref() {
+    reanchoring::a_used_force_permit_is_recorded_beside_a_refused_ref();
+}
+
+#[test]
+fn an_order_still_refuses_unlanded_work_when_git_refuses_its_ref() {
+    reanchoring::an_order_still_refuses_unlanded_work_when_git_refuses_its_ref();
 }
 
 #[test]
@@ -2579,6 +2619,7 @@ mod merge_extent {
     use super::RELEASE_LANE_READY;
     use super::RETENTION_REF_PREFIX;
     use super::SESSION_MAPPING_PATH;
+    use super::THIRD_RUN;
     use super::integration_templates::ACTIVE_AFTER_OUTSTANDING_PHASE;
     use super::integration_templates::ACTIVE_BEFORE_LATER_KEPT_CHECKPOINT;
     use super::integration_templates::ACTIVE_BEFORE_LATER_KEPT_SUFFIX;
@@ -2661,9 +2702,6 @@ mod merge_extent {
             "CARGO_BERTH_BYPASS",
         ],
     };
-    /// Distinct runs allow a shared checkout race to be tested without a second account.
-    /// The independent branch making edit requests.
-    const THIRD_RUN: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1d";
     /// Each command and option that ends a reservation without integrated work.
     const RESERVATION_ENDINGS: [(&str, &str); 3] = [
         ("release", "--abandon"),
@@ -9100,13 +9138,13 @@ mod merge_extent {
                 r"bad\377.rs",
                 r"bad\xff.rs",
                 encoding.as_str(),
-                "Give the file a valid UTF-8 name in each of your commits that has it, for example with `git rebase`.",
+                "Then give the file a valid UTF-8 name in each of your commits that has it, for example with `git rebase`.",
             ),
             (
                 r"bad\\name.rs",
                 r"bad\\name.rs",
                 r"invalid repository-relative reservation scope path: bad\name.rs",
-                "Rename the file in each of your commits that has it, for example with `git rebase`. The name must not contain a backslash or start with a drive prefix such as `C:`.",
+                "Then rename the file in each of your commits that has it, for example with `git rebase`. The name must not contain a backslash or start with a drive prefix such as `C:`.",
             ),
         ] {
             let release = checkpoint_release_with_git_fixture(
@@ -9120,7 +9158,7 @@ mod merge_extent {
             assert_unavailable_checkpoint_evidence(
                 &release,
                 &format!(
-                    "Cannot read the reservation scope for path \"{named}\" for reservation {id}: {cause}. The reservation remains active. {advice} Run `cargo-berth release {id}`."
+                    "Cannot read the reservation scope for path \"{named}\" for reservation {id}: {cause}. The reservation remains active. First run `git branch <name> HEAD`, because a rewrite can remove the last ref of a commit. {advice} Run `cargo-berth release {id}`."
                 ),
             );
         }

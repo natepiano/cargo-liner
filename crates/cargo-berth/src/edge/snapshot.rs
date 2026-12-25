@@ -88,6 +88,24 @@ impl EdgeOrderingTarget {
             Self::Unavailable => "ordering target",
         }
     }
+
+    /// The step that ends a hold after the trunk got the target of the predecessor as new commits.
+    ///
+    /// The merge of the target of the successor lets that target fast-forward to the `HEAD`.
+    pub(crate) fn new_commits_step(&self, predecessor: &str, successor: &str) -> Option<String> {
+        let Self::CrossTarget {
+            predecessor: target,
+            trunk,
+        } = self
+        else {
+            return None;
+        };
+        let target = target.short_name();
+        let trunk = trunk.short_name();
+        Some(format!(
+            "If {trunk} gets {target} only as new commits, such as a squash or a rebase, this hold can stay. After {predecessor} lands on {target}, merge {target} and the target of {successor} into the worktree of {successor}. Then land its `HEAD`. This also lands the newer commits of {target}"
+        ))
+    }
 }
 
 /// Whether a protected predecessor or its integration proof has reached the target tip.

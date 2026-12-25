@@ -342,6 +342,7 @@ pub(super) fn evaluate_updates<StandAside>(
                     ReconciliationValidation::Apply {
                         operations,
                         cover_actors,
+                        unrecorded_commits: Vec::new(),
                         recoverable_operations: Vec::new(),
                         action,
                     }
@@ -579,6 +580,10 @@ fn entering_for_purpose(
         proposed_target,
         repository_trunk,
     );
+    // A refused ref stops no update, so the gate decides as if the reservation had ended.
+    entering.retain(|entering_reservation| {
+        !reconciliation.only_a_refused_ref_keeps_open(entering_reservation.reservation_id)
+    });
     if let GatePurpose::Integrate { reservation_id, .. } = purpose {
         // `GatePurpose::Integrate` answers "integrated" for this reservation, so an
         // `EnteringWork::ReplacedTip` cannot stand for its current work.
