@@ -98,3 +98,9 @@
 - Write one line without message text for each result to `log/courier.jsonl` in the state folder. The log has at most `courier.log.files` files of `courier.log.file_bytes` bytes, and a file without a new line for `courier.log.keep_days` days is removed.
 - Keep all reads of one delivery of stored mail, with its receipt checks, in `courier.attempt.read_bytes`. A group becomes smaller when its reads do not fit, and mail that does not fit at any size waits for `courier.repair.interval_seconds`.
 - Do not count a message whose file is absent or damaged as a copy of its text, so a new send of the text is not a repeat of it.
+- Refuse each change through a symbolic link in the place of the folders `repairs/`, `slots/`, `send_limit/` and `tmp/` of the state folder. Before, the commands wrote and removed files behind such a link.
+- Refuse a folder of the sockets behind a symbolic link in `listen` and in a delivery. At its end, a command removes its sockets only when its own folder is still at the path.
+- Write the endpoint file of `listen` only as a new file, so a link at its temporary name changes no other file.
+- Name an unknown entry in `tmp/`, `pending/` or `delivery/` of an empty mailbox in `wake`, and return 3. Before, such an entry kept the files with no error.
+- Refuse a symbolic link in the place of `run/` of the state folder in `listen` and in a delivery. The sockets are there without `XDG_RUNTIME_DIR`.
+- Move and remove nothing in the rotation of the log while an entry that is no file has the name of a log file, and name that entry on stderr. The cleanup still removes expired log files. Before, the entry moved, and then the log lost lines.

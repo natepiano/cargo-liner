@@ -1,6 +1,7 @@
 //! The `listen` command, which gives each wake of a sender to the Courier or checks an endpoint.
 
 use std::fs;
+use std::fs::File;
 use std::io;
 use std::io::Error;
 use std::io::ErrorKind;
@@ -195,7 +196,11 @@ impl CourierListener {
         let program = Program::current()?;
         let courier = courier_process(&session)?;
         let run_root = constants::run_root()?;
-        let folder = HeldFolder::take(&endpoint::folder(&run_root, &session), &ENDPOINT_FILES)?;
+        let folder = HeldFolder::take(
+            &run_root,
+            &endpoint::folder(&run_root, &session),
+            &ENDPOINT_FILES,
+        )?;
         let wake_socket = folder.path().join(WAKE_SOCKET);
         let listener = Self {
             listener: stream::listen(&wake_socket)?,
@@ -222,7 +227,8 @@ impl CourierListener {
             wake_socket,
         })?;
         let new = self.folder.path().join(NEW_ENDPOINT_FILE);
-        fs::write(&new, endpoint)?;
+        // The folder has no file with this name, so a link there is an error.
+        File::create_new(&new)?.write_all(&endpoint)?;
         fs::rename(new, self.folder.path().join(ENDPOINT_FILE))?;
         Ok(())
     }

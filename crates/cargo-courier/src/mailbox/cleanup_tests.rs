@@ -22,7 +22,9 @@ use super::cleanup;
 use super::cleanup::CleanupError;
 use super::cleanup::CleanupStep;
 use super::constants::DAMAGED_FOLDER;
+use super::constants::DELIVERY_FOLDER;
 use super::constants::INDEX_FILE;
+use super::constants::PENDING_FOLDER;
 use super::constants::RECEIPTS_FOLDER;
 use super::constants::RECORD_SUFFIX;
 use super::constants::REPEAT_FILE;
@@ -300,9 +302,13 @@ fn a_receipt_stays_while_a_message_with_its_id_waits() {
         delivery_tests::arrival(),
     );
     let end = end_of(&scene, delivery_tests::arrival());
+    // While a message waits, an unknown entry gives no error and sets no time.
+    let unknown = scene.mailbox.folder.join(TEMPORARY_FOLDER).join(ITEM);
+    fs::write(&unknown, BODY).unwrap();
     assert_mail_stays(&scene, slice::from_ref(&message), end);
     assert_eq!(scene.receipt(message.id), Some(ReceiptResult::Confirmed));
     assert_eq!(cleanup_deadline(&scene), Some(end_of(&scene, end)));
+    fs::remove_file(unknown).unwrap();
 
     clear_index(&scene);
     assert_eq!(clean(&scene, end), CleanupStep::Done);
@@ -553,6 +559,8 @@ fn an_open_notice_a_damaged_item_or_a_moved_writer_keeps_the_schedule() {
         let folder = fixture::damaged_folder(&scene.mailbox.folder);
         fs::create_dir(&folder).unwrap();
         fs::write(folder.join(ITEM), BODY).unwrap();
+        // The item ends the search, so the unknown entry in another folder is no error.
+        fs::write(scene.mailbox.folder.join(PENDING_FOLDER).join(ITEM), BODY).unwrap();
     };
     let now = delivery_tests::due().plus(TWO_DAYS);
     let later = Some(now.plus(Fixture::new().settings.receipts.keep));
@@ -604,7 +612,13 @@ fn an_unknown_entry_keeps_the_files_of_an_empty_mailbox() {
     let page_item = format!("{URGENT_RECEIPTS_FOLDER}/{ITEM}");
     // The name of a page has three digits when its number is small.
     let no_page = format!("{URGENT_RECEIPTS_FOLDER}/0001{RECORD_SUFFIX}");
-    let cases: [(&str, MakeEntry); 11] = [
+    let pending_item = format!("{PENDING_FOLDER}/{ITEM}");
+    let message = format!("{PENDING_FOLDER}/{}{RECORD_SUFFIX}", MessageId::new());
+    let delivery_item = format!("{DELIVERY_FOLDER}/{ITEM}");
+    let claim = format!("{DELIVERY_FOLDER}/{}{RECORD_SUFFIX}", DeliveryId::new());
+    let no_writer = format!("{TEMPORARY_FOLDER}/{ITEM}{TEMPORARY_SUFFIX}");
+    let temporary = format!("{TEMPORARY_FOLDER}/{ITEM}.1{TEMPORARY_SUFFIX}");
+    let cases: [(&str, MakeEntry); 20] = [
         (ITEM, file),
         (ITEM, folder),
         (&receipts_item, file),
@@ -616,6 +630,15 @@ fn an_unknown_entry_keeps_the_files_of_an_empty_mailbox() {
         (DAMAGED_FOLDER, file),
         (DAMAGED_FOLDER, link),
         (URGENT_RECEIPTS_FOLDER, file_for_folder),
+        (&pending_item, file),
+        (&message, folder),
+        (&message, link),
+        (&delivery_item, file),
+        (&claim, folder),
+        (&claim, link),
+        (&no_writer, file),
+        (&temporary, folder),
+        (&temporary, link),
     ];
     for (number, (name, make)) in cases.into_iter().enumerate() {
         let fixture = Fixture::new();

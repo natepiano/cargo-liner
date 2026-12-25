@@ -51,13 +51,6 @@ pub(super) const DELIVERY_FOLDER: &str = "delivery";
 pub(super) const LOG_FOLDER: &str = "log";
 /// The folder of all mailboxes in the state root.
 pub(super) const MAILBOXES_FOLDER: &str = "mailboxes";
-/// The folders that hold nothing in a mailbox with no mail.
-pub(super) const MAIL_FOLDERS: [&str; 4] = [
-    DAMAGED_FOLDER,
-    DELIVERY_FOLDER,
-    PENDING_FOLDER,
-    TEMPORARY_FOLDER,
-];
 pub(super) const PENDING_FOLDER: &str = "pending";
 /// The folder of the receipt pages, and the first part of a position of the cleanup in them.
 pub(super) const RECEIPTS_FOLDER: &str = "receipts";

@@ -12,6 +12,7 @@ use std::io::Write;
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+use std::path::PathBuf;
 
 use serde::Serialize;
 use serde_json::Error;
@@ -236,6 +237,37 @@ enum LogError {
     Form(#[from] Error),
     #[error("a log file cannot be examined")]
     File(#[from] DurableError),
+    #[error("`{0}` has the name of a log file and is no file")]
+    OtherEntry(PathBuf),
+}
+
+/// The entries of the folder that have the name of a log file.
+struct LogFiles {
+    /// The numbers of the files. The current file has the number zero. A link counts as a file,
+    /// because its move or its removal does not change its target.
+    numbers: Vec<u64>,
+    /// An entry of another kind, for example a folder. The log never moves or removes it.
+    other:   Option<PathBuf>,
+}
+
+impl LogFiles {
+    fn read(folder: &Path) -> io::Result<Self> {
+        let mut numbers = Vec::new();
+        let mut other = None;
+        for entry in fs::read_dir(folder)? {
+            let entry = entry?;
+            let Some(number) = entry.file_name().to_str().and_then(file_number) else {
+                continue;
+            };
+            let file_type = entry.file_type()?;
+            if file_type.is_file() || file_type.is_symlink() {
+                numbers.push(number);
+            } else {
+                other = Some(entry.path());
+            }
+        }
+        Ok(Self { numbers, other })
+    }
 }
 
 /// One result. The file has one JSON line for it.
@@ -342,6 +374,8 @@ fn change(root: &Path, work: impl FnOnce(&Path) -> Result<(), LogError>) -> Resu
     changed
 }
 
+/// Appends the line for `event` to the current file. An error of the move of the files does not
+/// stop the line, and the current file then passes its limit.
 fn append_line(folder: &Path, event: &LogEvent, settings: &Settings) -> Result<(), LogError> {
     let mut line = serde_json::to_vec(event)?;
     line.push(b'\n');
@@ -350,9 +384,12 @@ fn append_line(folder: &Path, event: &LogEvent, settings: &Settings) -> Result<(
         Err(error) if error.kind() == ErrorKind::NotFound => 0,
         metadata => metadata?.len(),
     };
-    if stored > 0 && stored.saturating_add(line.len() as u64) > settings.log.file_bytes {
-        move_files(folder, settings.log.files)?;
-    }
+    let moved = if stored > 0 && stored.saturating_add(line.len() as u64) > settings.log.file_bytes
+    {
+        move_files(folder, settings.log.files)
+    } else {
+        Ok(())
+    };
     OpenOptions::new()
         .append(true)
         .create(true)
@@ -360,23 +397,28 @@ fn append_line(folder: &Path, event: &LogEvent, settings: &Settings) -> Result<(
         .custom_flags(NO_FOLLOW)
         .open(&current)?
         .write_all(&line)?;
-    Ok(())
+    moved
 }
 
 fn remove_expired(folder: &Path, now: Timestamp, settings: &Settings) -> Result<(), LogError> {
-    for number in file_numbers(folder)? {
+    let LogFiles { numbers, other } = LogFiles::read(folder)?;
+    for number in numbers {
         let file = folder.join(file_name(number));
         if durable::expiry(&file, settings.log.keep)?.is_some_and(|expires| expires <= now) {
             fs::remove_file(&file)?;
         }
     }
-    Ok(())
+    other.map_or(Ok(()), |entry| Err(LogError::OtherEntry(entry)))
 }
 
 /// Gives each file the next higher number, so the current file is absent after this. A file whose
-/// new number is not below `files` is removed.
-fn move_files(folder: &Path, files: u64) -> io::Result<()> {
-    let mut numbers = file_numbers(folder)?;
+/// new number is not below `files` is removed. An entry that has the name of a log file and is no
+/// file is an error, and then nothing changes.
+fn move_files(folder: &Path, files: u64) -> Result<(), LogError> {
+    let LogFiles { mut numbers, other } = LogFiles::read(folder)?;
+    if let Some(entry) = other {
+        return Err(LogError::OtherEntry(entry));
+    }
     numbers.sort_unstable_by_key(|number| Reverse(*number));
     for number in numbers {
         let file = folder.join(file_name(number));
@@ -388,15 +430,6 @@ fn move_files(folder: &Path, files: u64) -> io::Result<()> {
         }
     }
     Ok(())
-}
-
-/// The numbers of the log files. The current file has the number zero.
-fn file_numbers(folder: &Path) -> io::Result<Vec<u64>> {
-    let mut numbers = Vec::new();
-    for entry in fs::read_dir(folder)? {
-        numbers.extend(entry?.file_name().to_str().and_then(file_number));
-    }
-    Ok(numbers)
 }
 
 /// The name of the log file that moved `number` times.

@@ -3,6 +3,7 @@
 use std::fs;
 use std::io;
 use std::io::ErrorKind;
+use std::path::Path;
 use std::path::PathBuf;
 
 use serde::Serialize;
@@ -24,8 +25,10 @@ use crate::mailbox::record::RecordError;
 /// One small file in the state root. It holds a `RepairRequest`, a `RestorePosition` or a
 /// `RestoreFailure`.
 pub(super) struct StateFile {
-    folder: PathBuf,
-    name:   String,
+    state_root: PathBuf,
+    /// The state root or a folder below it.
+    folder:     PathBuf,
+    name:       String,
 }
 
 /// What a read of a file of the wakes gave.
@@ -55,7 +58,13 @@ pub(super) enum StateError {
 }
 
 impl StateFile {
-    pub(super) const fn new(folder: PathBuf, name: String) -> Self { Self { folder, name } }
+    pub(super) fn new(state_root: &Path, folder: PathBuf, name: String) -> Self {
+        Self {
+            state_root: state_root.to_owned(),
+            folder,
+            name,
+        }
+    }
 
     pub(super) fn path(&self) -> PathBuf { self.folder.join(&self.name) }
 
@@ -72,9 +81,9 @@ impl StateFile {
         }
     }
 
-    /// Takes the lock for a change of the file.
+    /// Takes the lock for a change of the file. A link below the state root is an error.
     pub(super) fn lock(&self, budget: &Budget) -> Result<MailboxLock, StateError> {
-        durable::create_record_folder(&self.folder)?;
+        durable::create_record_folder_below(&self.state_root, &self.folder)?;
         Ok(MailboxLock::acquire(
             &self.folder,
             budget.deadline.remaining()?,
