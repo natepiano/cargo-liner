@@ -27,6 +27,7 @@ pub(crate) mod durable;
     reason = "tests should panic on unexpected values"
 )]
 pub(crate) mod fixture;
+mod immediate;
 pub(crate) mod index;
 #[cfg(test)]
 #[allow(
@@ -71,6 +72,8 @@ use std::path::PathBuf;
 pub(crate) use admission::AdmitRefusal;
 pub(crate) use admission::AdmitRequest;
 pub(crate) use admission::Admitted;
+pub(crate) use immediate::deliver_now;
+pub(crate) use immediate::wake_next;
 pub(crate) use prompt::record_prompt;
 pub(crate) use result::ResultError;
 pub(crate) use result::ResultQuery;

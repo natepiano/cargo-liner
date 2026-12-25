@@ -73,10 +73,6 @@ impl IdentityError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct MessageId(Uuid);
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "first user: the `send` command")
-)]
 impl MessageId {
     pub(crate) fn new() -> Self { Self(Uuid::now_v7()) }
 }

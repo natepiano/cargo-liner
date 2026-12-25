@@ -2,16 +2,22 @@
 
 use std::fs;
 use std::io;
+use std::io::Seek;
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::path::PathBuf;
+use std::process::Command;
 use std::process::Output;
 
+use tempfile::Builder;
 use tempfile::TempDir;
 
-use super::support;
+use super::folder;
 
+/// The mailbox of builder.
+pub(crate) const BUILDER: &str = "staff-s00000000001";
 /// The alias of the machine that starts the requests.
 pub(crate) const HERE: &str = "laptop";
 /// The alias of the machine of each staff member.
@@ -20,7 +26,8 @@ pub(crate) const THERE: &str = "server";
 pub(crate) const SYSTEMCTL: &str = "systemctl";
 pub(crate) const SYSTEMD_RUN: &str = "systemd-run";
 
-/// The staff record that both machines have. Two members have the name twin.
+/// The staff record that both machines have. Two members have the name twin, and courier delivers
+/// the Claude mail. Only builder, planner and sleeper have a quiet period, and sleeper is paused.
 const RECORD: &str = r#"{ "schema": 2, "rows": [
     { "id": "s00000000001", "kind": "unit", "name": "builder",
       "current_session": "00000000-0000-4000-8000-000000000001", "home": "/home/a/.claude",
@@ -30,16 +37,41 @@ const RECORD: &str = r#"{ "schema": 2, "rows": [
       "worktree": { "machine": "server", "path": "/w" }, "duties": [] },
     { "id": "s00000000003", "kind": "session", "name": "twin",
       "current_session": "00000000-0000-4000-8000-000000000003", "home": "/home/a/.claude",
-      "worktree": { "machine": "server", "path": "/w" }, "duties": [] }
+      "worktree": { "machine": "server", "path": "/w" }, "duties": [] },
+    { "id": "s00000000004", "kind": "producer", "name": "planner",
+      "current_session": "00000000-0000-4000-8000-000000000004", "home": "/home/a/.claude",
+      "worktree": { "machine": "server", "path": "/w" }, "duties": [] },
+    { "id": "s00000000005", "kind": "worker", "name": "helper",
+      "current_session": "00000000-0000-4000-8000-000000000005", "home": "/home/a/.claude",
+      "worktree": { "machine": "server", "path": "/w" }, "duties": [] },
+    { "id": "s00000000006", "kind": "session", "name": "courier",
+      "current_session": "00000000-0000-4000-8000-000000000006", "home": "/home/a/.claude",
+      "worktree": { "machine": "server", "path": "/w" }, "duties": ["claude-delivery"],
+      "delivery_generation": 1 },
+    { "id": "s00000000007", "kind": "session", "name": "reader",
+      "current_session": "00000000-0000-4000-8000-000000000007", "home": "/home/a/.claude",
+      "worktree": { "machine": "server", "path": "/w" }, "duties": [] },
+    { "id": "s00000000008", "kind": "unit", "name": "sleeper",
+      "current_session": "00000000-0000-4000-8000-000000000008", "home": "/home/a/.claude",
+      "worktree": { "machine": "server", "path": "/w" }, "duties": [],
+      "paused": { "since": "" } }
 ] }"#;
 
 pub(crate) struct Machine {
-    folder: TempDir,
+    program: PathBuf,
+    /// The folder of the sockets. Its path leaves room for the path of a socket.
+    runtime: TempDir,
+    folder:  TempDir,
 }
 
 impl Machine {
-    pub(crate) fn new(alias: &str) -> io::Result<Self> {
-        let machine = Self { folder: folder()? };
+    /// The machine with the alias `alias`, which runs the executable `program`.
+    pub(crate) fn new(alias: &str, program: &str) -> io::Result<Self> {
+        let machine = Self {
+            program: program.into(),
+            runtime: Builder::new().tempdir_in("/tmp")?,
+            folder:  folder::in_memory()?,
+        };
         let host = rustix::system::uname()
             .nodename()
             .to_string_lossy()
@@ -68,10 +100,7 @@ impl Machine {
         )?;
         fs::write(machine.staff_file(), RECORD)?;
         fs::create_dir(machine.programs())?;
-        symlink(
-            env!("CARGO_BIN_EXE_cargo-courier"),
-            machine.programs().join("cargo-courier"),
-        )?;
+        symlink(program, machine.programs().join("cargo-courier"))?;
         for program in [SYSTEMCTL, SYSTEMD_RUN] {
             machine.add_program(program, "")?;
         }
@@ -111,32 +140,46 @@ impl Machine {
 
     fn programs(&self) -> PathBuf { self.path("bin") }
 
-    fn settings(&self) -> PathBuf { self.path("config") }
+    /// The folder of the sockets, outside the folder of the state.
+    pub(crate) fn runtime(&self) -> &Path { self.runtime.path() }
+
+    /// The folder of the settings files.
+    pub(crate) fn settings(&self) -> PathBuf { self.path("config") }
 
     /// The folder of the state. It does not exist before the first message.
     pub(crate) fn state(&self) -> PathBuf { self.path("state") }
 
     pub(crate) fn staff_file(&self) -> PathBuf { self.path("staff.json") }
 
-    pub(crate) fn variables(&self) -> [(&'static str, PathBuf); 4] {
+    pub(crate) fn variables(&self) -> [(&'static str, PathBuf); 6] {
         [
+            ("HOME", self.root().to_owned()),
             ("PATH", self.programs()),
             ("CONF_DIR", self.settings()),
             ("STAFF_FILE", self.staff_file()),
+            ("XDG_RUNTIME_DIR", self.runtime().to_owned()),
             ("XDG_STATE_HOME", self.state()),
         ]
     }
 
+    /// The program with `words` on this machine, before its start.
+    pub(crate) fn command(&self, words: &[&str]) -> Command {
+        let mut command = Command::new(&self.program);
+        command
+            .args(words)
+            .current_dir(self.root())
+            .env_clear()
+            .envs(self.variables());
+        command
+    }
+
     /// Runs the program on this machine to its end.
     pub(crate) fn run(&self, words: &[&str], input: &[u8]) -> io::Result<Output> {
-        let variables = self.variables();
-        support::courier_with(
-            words,
-            input,
-            &variables
-                .each_ref()
-                .map(|(name, path)| (*name, path.as_path())),
-        )
+        // The file has no name, so the folders of the machine do not change.
+        let mut file = tempfile::tempfile()?;
+        file.write_all(input)?;
+        file.rewind()?;
+        self.command(words).stdin(file).output()
     }
 
     /// The folder of the mailbox `name`.
@@ -152,7 +195,3 @@ impl Machine {
         }
     }
 }
-
-/// A temporary folder in memory, where the system has one. A change of a folder on the disk waits
-/// while another program flushes that disk.
-fn folder() -> io::Result<TempDir> { TempDir::new_in("/dev/shm").or_else(|_| TempDir::new()) }

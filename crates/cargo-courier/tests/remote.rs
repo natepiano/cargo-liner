@@ -1,5 +1,7 @@
 //! The requests between two machines: `receive` and `status`.
 
+#[path = "support/folder.rs"]
+mod folder;
 #[path = "support/machine.rs"]
 mod machine;
 #[path = "support/request.rs"]
@@ -20,6 +22,7 @@ use std::thread;
 use std::time::Duration;
 use std::time::SystemTime;
 
+use machine::BUILDER;
 use machine::Machine;
 use machine::THERE;
 use request::Request;
@@ -29,13 +32,13 @@ use serde_json::Value;
 use serde_json::json;
 use support::courier;
 use two_machines::Connection;
+use two_machines::STAFF_INDEX;
 use two_machines::TwoMachines;
 use uuid::Uuid;
 
-const BUILDER: &str = "staff-s00000000001";
 const MAILBOX_INDEX: &str = "index.json";
+const PROGRAM: &str = env!("CARGO_BIN_EXE_cargo-courier");
 const SSH_CALL: &str = "-o BatchMode=yes -o ConnectTimeout=5 server -- cargo-courier receive\n";
-const STAFF_INDEX: &str = "staff.index.json";
 
 impl Request {
     /// The sender that `status --from tester` has where no conversation started the command.
@@ -84,7 +87,7 @@ fn assert_status(output: &Output, code: i32, header: &str, state: &str) {
 
 #[test]
 fn a_repeated_request_stores_one_message_with_its_sender() -> io::Result<()> {
-    let machines = TwoMachines::new(Connection::Works)?;
+    let machines = TwoMachines::new(Connection::Works, PROGRAM)?;
     let request = Request::new("First line.\nSecond \"line\".");
     request.assert_reply(&machines.there, "kept")?;
     request.assert_reply(&machines.there, "saved")?;
@@ -105,7 +108,7 @@ fn a_repeated_request_stores_one_message_with_its_sender() -> io::Result<()> {
 
 #[test]
 fn many_processes_with_one_id_store_one_message() -> io::Result<()> {
-    let machines = TwoMachines::new(Connection::Works)?;
+    let machines = TwoMachines::new(Connection::Works, PROGRAM)?;
     let request = Request::new("text");
     for _ in 0..4 {
         let replies = thread::scope(|scope| {
@@ -132,7 +135,7 @@ fn many_processes_with_one_id_store_one_message() -> io::Result<()> {
 
 #[test]
 fn a_request_that_does_not_fit_is_refused_and_nothing_is_kept() -> io::Result<()> {
-    let machines = TwoMachines::new(Connection::Works)?;
+    let machines = TwoMachines::new(Connection::Works, PROGRAM)?;
     let now = SystemTime::now();
     let hour = Duration::from_hours(1);
     for request in [
@@ -158,7 +161,7 @@ fn a_request_that_does_not_fit_is_refused_and_nothing_is_kept() -> io::Result<()
 
 #[test]
 fn a_large_request_gets_its_answer_before_its_body() -> io::Result<()> {
-    let machines = TwoMachines::new(Connection::Works)?;
+    let machines = TwoMachines::new(Connection::Works, PROGRAM)?;
     let large_body = Request::new("").with("/body_bytes", json!(16_385));
     // A header that cannot be read can be the header of a retry.
     let large_header = Request::new("").with("/message/to", json!("a".repeat(4_096)));
@@ -198,7 +201,7 @@ fn a_large_request_gets_its_answer_before_its_body() -> io::Result<()> {
 
 #[test]
 fn the_bytes_of_a_refused_text_count() -> io::Result<()> {
-    let machines = TwoMachines::new(Connection::Works)?;
+    let machines = TwoMachines::new(Connection::Works, PROGRAM)?;
     let text = "a".repeat(100);
     let mut request = Request::new(&text).with("/body_bytes", json!(16_385));
     let with_text = request.send(&machines.there)?;
@@ -215,10 +218,10 @@ fn the_bytes_of_a_refused_text_count() -> io::Result<()> {
 
 #[test]
 fn a_receiver_builds_an_index_that_does_not_fit_the_record() -> io::Result<()> {
-    let absent = TwoMachines::without_index(Connection::Works)?;
+    let absent = TwoMachines::without_index(Connection::Works, PROGRAM)?;
     Request::new("text").assert_reply(&absent.there, "kept")?;
 
-    let stale = TwoMachines::new(Connection::Works)?;
+    let stale = TwoMachines::new(Connection::Works, PROGRAM)?;
     let staff = stale.there.staff_file();
     let record = fs::read_to_string(&staff)?;
     fs::remove_file(&staff)?;
@@ -234,8 +237,8 @@ fn a_receiver_builds_an_index_that_does_not_fit_the_record() -> io::Result<()> {
 #[test]
 fn a_record_above_the_read_limit_of_the_request_gives_the_error_of_the_index() -> io::Result<()> {
     const READ_BYTES: usize = 50_000;
-    let absent = TwoMachines::without_index(Connection::Works)?;
-    let stale = TwoMachines::new(Connection::Works)?;
+    let absent = TwoMachines::without_index(Connection::Works, PROGRAM)?;
+    let stale = TwoMachines::new(Connection::Works, PROGRAM)?;
     let stored = Request::new("text").with("/remaining/read_bytes", json!(READ_BYTES));
     stored.assert_reply(&stale.there, "kept")?;
     let index = |machine: &Machine| machine.staff_file().with_file_name(STAFF_INDEX);
@@ -277,7 +280,7 @@ fn a_record_above_the_read_limit_of_the_request_gives_the_error_of_the_index() -
 
 #[test]
 fn an_expired_retry_with_no_record_stores_nothing() -> io::Result<()> {
-    let machines = TwoMachines::new(Connection::Works)?;
+    let machines = TwoMachines::new(Connection::Works, PROGRAM)?;
     let expired = json!(time(SystemTime::now() - Duration::from_hours(25)));
     Request::new("text")
         .with("/kind", json!("retry"))
@@ -294,7 +297,7 @@ fn an_expired_retry_with_no_record_stores_nothing() -> io::Result<()> {
 
 #[test]
 fn a_retry_never_says_that_a_stored_message_is_not_there() -> io::Result<()> {
-    let machines = TwoMachines::new(Connection::Works)?;
+    let machines = TwoMachines::new(Connection::Works, PROGRAM)?;
     let request = Request::new("text");
     request.assert_reply(&machines.there, "kept")?;
 
@@ -332,7 +335,7 @@ fn a_retry_never_says_that_a_stored_message_is_not_there() -> io::Result<()> {
 
 #[test]
 fn status_gives_the_result_and_changes_no_file() -> io::Result<()> {
-    let machines = TwoMachines::new(Connection::Works)?;
+    let machines = TwoMachines::new(Connection::Works, PROGRAM)?;
     let unknown = Uuid::now_v7().to_string();
     let before = (machines.here.tree()?, machines.there.tree()?);
     // The mailbox does not exist yet.
@@ -364,7 +367,7 @@ fn status_gives_the_result_and_changes_no_file() -> io::Result<()> {
 
 #[test]
 fn a_question_needs_no_equal_settings_and_no_equal_clocks() -> io::Result<()> {
-    let machines = TwoMachines::new(Connection::Works)?;
+    let machines = TwoMachines::new(Connection::Works, PROGRAM)?;
     let request = Request::new("text");
     request.assert_reply(&machines.there, "kept")?;
     let now = SystemTime::now();
@@ -384,7 +387,7 @@ fn a_question_needs_no_equal_settings_and_no_equal_clocks() -> io::Result<()> {
 
 #[test]
 fn a_lost_reply_leaves_the_result_unknown() -> io::Result<()> {
-    let machines = TwoMachines::new(Connection::LosesReply)?;
+    let machines = TwoMachines::new(Connection::LosesReply, PROGRAM)?;
     let request = Request::new("text").without_session();
     request.assert_reply(&machines.there, "kept")?;
     let output = status(&machines.here, &request.id(), &[])?;
@@ -399,7 +402,7 @@ fn a_lost_reply_leaves_the_result_unknown() -> io::Result<()> {
 
 #[test]
 fn a_damaged_mailbox_proves_nothing_about_a_message() -> io::Result<()> {
-    let machines = TwoMachines::new(Connection::Works)?;
+    let machines = TwoMachines::new(Connection::Works, PROGRAM)?;
     let request = Request::new("text").without_session();
     request.assert_reply(&machines.there, "kept")?;
     let index = machines.there.mailbox(BUILDER).join(MAILBOX_INDEX);

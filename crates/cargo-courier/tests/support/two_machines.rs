@@ -8,7 +8,6 @@ use std::path::PathBuf;
 use std::process::Child;
 use std::process::ChildStdin;
 use std::process::ChildStdout;
-use std::process::Command;
 use std::process::Stdio;
 use std::time::SystemTime;
 
@@ -16,7 +15,10 @@ use super::machine::HERE;
 use super::machine::Machine;
 use super::machine::THERE;
 
-const SSH: &str = "ssh";
+/// The name of the program that connects to the other machine.
+pub(crate) const SSH: &str = "ssh";
+/// The name of the index beside the staff record.
+pub(crate) const STAFF_INDEX: &str = "staff.index.json";
 
 /// What the fixture `ssh` does with the output of the command that it starts.
 #[derive(Clone, Copy)]
@@ -51,11 +53,8 @@ impl Drop for Running {
 impl Machine {
     /// Starts the program on this machine for a caller that holds its input open.
     pub(crate) fn start(&self, words: &[&str]) -> io::Result<Running> {
-        let process = Command::new(env!("CARGO_BIN_EXE_cargo-courier"))
-            .args(words)
-            .env_clear()
-            .env("HOME", self.root())
-            .envs(self.variables())
+        let process = self
+            .command(words)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -79,8 +78,8 @@ pub(crate) struct TwoMachines {
 
 impl TwoMachines {
     /// Both machines have the index of their staff record.
-    pub(crate) fn new(connection: Connection) -> io::Result<Self> {
-        let machines = Self::without_index(connection)?;
+    pub(crate) fn new(connection: Connection, program: &str) -> io::Result<Self> {
+        let machines = Self::without_index(connection, program)?;
         for machine in [&machines.here, &machines.there] {
             let output = machine.run(&["staff-index", "build"], b"")?;
             assert!(output.status.success(), "{output:?}");
@@ -88,10 +87,10 @@ impl TwoMachines {
         Ok(machines)
     }
 
-    pub(crate) fn without_index(connection: Connection) -> io::Result<Self> {
+    pub(crate) fn without_index(connection: Connection, program: &str) -> io::Result<Self> {
         let machines = Self {
-            here:  Machine::new(HERE)?,
-            there: Machine::new(THERE)?,
+            here:  Machine::new(HERE, program)?,
+            there: Machine::new(THERE, program)?,
         };
         machines
             .here

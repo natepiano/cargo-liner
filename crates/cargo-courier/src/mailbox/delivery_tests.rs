@@ -64,6 +64,7 @@ use crate::message::SenderKey;
 use crate::message::StoredMessage;
 use crate::message::Timestamp;
 use crate::process::ProcessStart;
+use crate::routing::CurrentDestination;
 use crate::transport::Destination;
 use crate::transport::PreWrite;
 use crate::transport::ProvenRoute;
@@ -224,7 +225,7 @@ impl Scene {
             recipient: RecipientFacts {
                 hold:        Hold::Active,
                 quiet:       QuietPeriod::Minutes(15.0),
-                destination: Some(destination("codex:a")),
+                destination: CurrentDestination::Known(destination("codex:a")),
             },
         }
     }
@@ -311,7 +312,9 @@ impl Scene {
             quiet: QUIET,
         };
         let mut books = Books::open(&self.mailbox, &lock, terms, budget).unwrap();
-        let destination = self.recipient.destination.clone().unwrap();
+        let CurrentDestination::Known(destination) = self.recipient.destination.clone() else {
+            panic!("the recipient has no conversation");
+        };
         let claim = books
             .claim(&select(&[message]), destination, budget)
             .unwrap();
@@ -504,6 +507,9 @@ pub(super) fn other_start() -> ProcessStart {
     serde_json::from_value(json!("another start")).unwrap()
 }
 
+/// The error of a delivery whose claim another process has.
+pub(crate) fn done_elsewhere() -> DeliveryError { ClaimError::NotReady(DeliveryId::new()).into() }
+
 pub(super) fn select(messages: &[&StoredMessage]) -> Selection {
     Selection {
         oldest:   messages[0].id,
@@ -641,7 +647,7 @@ fn a_new_conversation_of_the_recipient_stops_the_write() {
             "codex:b"
         };
         Ok(RecipientFacts {
-            destination: Some(destination(native_id)),
+            destination: CurrentDestination::Known(destination(native_id)),
             ..scene.recipient.clone()
         })
     };
@@ -1106,7 +1112,7 @@ fn a_retry_that_does_not_submit_keeps_its_attempt() {
     assert!(matches!(prompted, Delivered::Postponed), "{prompted:?}");
     assert_first_attempt(&scene, prompt_end);
 
-    scene.recipient.destination = None;
+    scene.recipient.destination = CurrentDestination::None;
     let absent = scene.retry(&transport, delivery, prompt_end).unwrap();
     assert!(
         matches!(absent, Delivered::RouteRefused(RouteError::NotLive)),
@@ -1361,7 +1367,7 @@ fn a_refused_route_keeps_the_mail_and_its_due_time() {
     };
     assert_unchanged(&scene);
 
-    scene.recipient.destination = None;
+    scene.recipient.destination = CurrentDestination::None;
     let result = scene
         .deliver(&transport, &select(&[&message]), after(5))
         .unwrap();

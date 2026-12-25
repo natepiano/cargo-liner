@@ -3,8 +3,7 @@
 Send, store and confirm messages between agent sessions.
 One executable holds each command.
 
-`send` checks its options and its message, and then refuses.
-`status`, `receive`, `staff-index`, `wake`, `prompt record`, `listen` and `hook-check` work.
+`send`, `status`, `receive`, `staff-index`, `wake`, `prompt record`, `listen` and `hook-check` work.
 Each other command prints a `REFUSED` line and returns 2.
 
 ## Commands
@@ -37,7 +36,7 @@ An option name has no short form: `--tex` is not `--text`.
 | `--text <text>` | The message |
 | `--file <path>` | The file that holds the message. `-` is the standard input. |
 | `--urgent` | Deliver the message without the wait for a group |
-| `--summary <text>` | A short label for the message |
+| `--summary <text>` | Accepted from old command lines and not used |
 | `--human` | A person wrote the message |
 | `--machine <alias>` | Find the recipient on this machine |
 | `--here` | Find the recipient only on the machine that runs the command |
@@ -49,6 +48,30 @@ A message above `courier.message.body_bytes` is refused.
 Each other option of `send.py` is refused, and the refusal names the option.
 A `--to` address of `user`, `uds:` or `worker:` is refused.
 A value that is the name of an option of the command needs the form `--summary=--urgent`. Only `--text` takes such a value as the next word.
+
+## Results of `send`
+
+`send` submits a message one time at most. Urgent mail between two conversations of one agent family on this machine goes direct, and no mailbox stores it.
+Each other message goes to the mailbox on the machine of the recipient. Stored urgent mail on this machine then goes at once.
+
+| Case | Header | `SEND_STATE` |
+| --- | --- | --- |
+| The recipient recorded the urgent message | `SENT` | `confirmed` |
+| The mailbox has the message, and the first line gives its due time or its next step | `KEPT` | `saved` |
+| The mailbox submitted the urgent message, and the receipt checks continue | `KEPT` | `submitted` |
+| The stored urgent message can be at the recipient, and the receipt checks ended with no proof | `PENDING` | `uncertain` |
+| The direct message can be at the recipient, and no proof came in time | `PENDING` | `unknown` |
+| Another task stores the message, or the mailbox or the other machine gave no sure answer | `PENDING` | `unknown` |
+| Proof exists that the message was not stored and did not go to the recipient. After a lost reply, this can also be the stored result: the delivery failed | `FAILED` | `failed` |
+| The mailbox is full, or the message or its address does not fit | `REFUSED` | none |
+| The repeat rule held the copy | `HELD` | none |
+
+After `PENDING`, do what `SEND_ACTION` says and do not send the message again.
+`status` knows only stored mail. For direct mail, ask the recipient.
+A `send` that is stopped before its end prints no result. The message can be stored or delivered, so ask the recipient before you send it again.
+The cause of a delivery that waits for the next try is on stderr.
+An urgent delivery on this machine uses one of the `courier.slots.urgent`, also when no mailbox stores the message. After it, `send` wakes the mailbox that waits longest for an urgent slot. An error of this wake does not change the result.
+`courier.urgent.total_seconds` is the time limit of urgent mail.
 
 ## `status`
 
@@ -118,7 +141,7 @@ A recipient that cannot be read at the start gives a failure, and no deadline ch
 When the routing index is absent or does not fit the staff record, the command builds it again. The build uses the time limit and the read limit of a delivery.
 A staff record above the read limit that is left is not read, and the old index stays. At the start, the command then returns 3 and starts no timer. Run `staff-index build`, and then run `wake` for the mailbox again.
 A failure in one part of the work does not stop the other parts. The command then returns 3.
-A route that refuses a delivery is no failure. Its cause goes to stderr, and the mail stays.
+A route that refuses a delivery is no failure, and a rejected message is no failure. The cause goes to stderr, and the mail stays.
 
 ## `prompt record`
 
@@ -276,6 +299,10 @@ SEND_ID: <message ID>
 SEND_STATE: saved | submitted | confirmed | failed | uncertain | unknown
 SEND_ACTION: <one sentence>
 ```
+
+`SEND_HANDOFF` shows what holds a routine message: `resume` for a paused or stopped recipient, `batch` for the quiet period.
+When the first request of `send` gives `KEPT`, an absent line means that no pause and no batch held the message at that time.
+`status` never prints the line. After a lost reply, `send` can also omit it. In these results, and after `PENDING`, an absent line does not prove that nothing holds the message.
 
 Each other command returns 0 for success, 2 for a usage error or a refusal, and 3 for a failure.
 When the result line cannot be written, `REFUSED` and `FAILED` keep their exit codes. Each other result returns 5, because the caller does not know it.

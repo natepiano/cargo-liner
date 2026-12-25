@@ -29,7 +29,7 @@ use crate::transport::claude::session_record;
 use crate::transport::claude::session_record::ParentError;
 
 /// The sender name that the recipient sees.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SenderName {
     /// The record of the sender gives the name.
     FromRecord,
@@ -41,7 +41,7 @@ pub(crate) enum SenderName {
 pub(crate) struct ResolvedSender {
     pub(crate) sender:      Sender,
     /// Absent when a reply cannot reach the sender.
-    pub(super) reply_route: Option<ReplyRoute>,
+    pub(crate) reply_route: Option<ReplyRoute>,
 }
 
 /// Why the conversation of the sender is not known. None of these causes proves that no
@@ -89,11 +89,7 @@ pub(crate) enum SenderError {
 }
 
 impl SenderError {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "first user: the `send` command")
-    )]
-    const fn outcome(&self) -> Outcome {
+    pub(crate) const fn outcome(&self) -> Outcome {
         match self {
             Self::NoName => Outcome::Refused,
             Self::Conversation(error) => error.outcome(),

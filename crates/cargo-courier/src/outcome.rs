@@ -25,10 +25,6 @@ pub(crate) enum Outcome {
     /// Rejected before any write. Nothing is kept.
     Refused,
     /// The repeat rule held this copy.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "first user: the `send` command")
-    )]
     Held,
 }
 
@@ -72,14 +68,18 @@ pub(crate) enum HandoffWait {
     Resume,
     /// The quiet period of the recipient.
     Batch,
+    /// The message goes at once. Each report that shows no wait also has this value.
+    Nothing,
 }
 
-impl Display for HandoffWait {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::Resume => "resume",
-            Self::Batch => "batch",
-        })
+impl HandoffWait {
+    /// The value of the line `SEND_HANDOFF`. A message that waits for nothing has no such line.
+    const fn word(self) -> Option<&'static str> {
+        match self {
+            Self::Resume => Some("resume"),
+            Self::Batch => Some("batch"),
+            Self::Nothing => None,
+        }
     }
 }
 
@@ -87,17 +87,9 @@ impl Display for HandoffWait {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DeliveryState {
     Saved,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "first user: the `send` command")
-    )]
     Submitted,
     Confirmed,
     Failed,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "first user: the `send` command")
-    )]
     Uncertain,
     Unknown,
 }
@@ -120,7 +112,7 @@ impl Display for DeliveryState {
 pub(crate) struct Report {
     outcome: Outcome,
     detail:  String,
-    handoff: Option<HandoffWait>,
+    handoff: HandoffWait,
     id:      Option<MessageId>,
     state:   Option<DeliveryState>,
     action:  Option<String>,
@@ -131,23 +123,14 @@ impl Report {
         Self {
             outcome,
             detail,
-            handoff: None,
+            handoff: HandoffWait::Nothing,
             id: None,
             state: None,
             action: None,
         }
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "first user: the `send` command")
-    )]
-    fn with_handoff(self, handoff_wait: HandoffWait) -> Self {
-        Self {
-            handoff: Some(handoff_wait),
-            ..self
-        }
-    }
+    pub(crate) fn with_handoff(self, handoff: HandoffWait) -> Self { Self { handoff, ..self } }
 
     pub(crate) fn with_id(self, message_id: MessageId) -> Self {
         Self {
@@ -163,11 +146,7 @@ impl Report {
         }
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "first user: the `send` command")
-    )]
-    fn with_action(self, action: String) -> Self {
+    pub(crate) fn with_action(self, action: String) -> Self {
         Self {
             action: Some(action),
             ..self
@@ -178,7 +157,7 @@ impl Report {
     /// each control character inside `detail` or `action` becomes a space.
     pub(crate) fn write(&self, out: &mut impl io::Write) -> io::Result<()> {
         writeln!(out, "{}: {}", self.outcome.header(), one_line(&self.detail))?;
-        if let Some(handoff) = self.handoff {
+        if let Some(handoff) = self.handoff.word() {
             writeln!(out, "SEND_HANDOFF: {handoff}")?;
         }
         if let Some(id) = &self.id {
@@ -208,7 +187,7 @@ pub(crate) fn one_line(text: &str) -> String { text.replace(char::is_control, " 
     clippy::unwrap_used,
     reason = "tests should panic on unexpected values"
 )]
-mod tests {
+pub(crate) mod tests {
     use std::process::ExitCode;
 
     use super::DeliveryState;
@@ -233,7 +212,8 @@ mod tests {
         ("ABSENT", 8),
     ];
 
-    fn text(report: &Report) -> String {
+    /// The lines of `report`.
+    pub(crate) fn text(report: &Report) -> String {
         let mut out = Vec::new();
         report.write(&mut out).unwrap();
         String::from_utf8(out).unwrap()
@@ -270,7 +250,18 @@ mod tests {
             let report = Report::new(Outcome::Pending, "x".to_owned()).with_state(state);
             assert_eq!(text(&report), format!("PENDING: x\nSEND_STATE: {word}\n"));
         }
-        assert_eq!(HandoffWait::Resume.to_string(), "resume");
+    }
+
+    #[test]
+    fn only_a_wait_has_a_handoff_line() {
+        for (wait, line) in [
+            (HandoffWait::Resume, "SEND_HANDOFF: resume\n"),
+            (HandoffWait::Batch, "SEND_HANDOFF: batch\n"),
+            (HandoffWait::Nothing, ""),
+        ] {
+            let report = Report::new(Outcome::Kept, "x".to_owned()).with_handoff(wait);
+            assert_eq!(text(&report), format!("KEPT: x\n{line}"));
+        }
     }
 
     #[test]

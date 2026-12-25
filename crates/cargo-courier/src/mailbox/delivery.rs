@@ -37,7 +37,9 @@ use crate::budget::Budget;
 use crate::budget::Deadline;
 use crate::budget::ReadAllowance;
 use crate::budget::RemainingBudget;
+use crate::cli;
 use crate::config::Settings;
+use crate::constants::PROGRAM;
 use crate::identity::Checksum;
 use crate::identity::DeliveryId;
 use crate::identity::MessageId;
@@ -47,13 +49,13 @@ use crate::message::QuietPeriod;
 use crate::message::StoredMessage;
 use crate::message::Timestamp;
 use crate::message::notice;
-use crate::routing::CurrentConversation;
+use crate::routing::CurrentDestination;
 use crate::routing::Recipient;
 use crate::routing::RoutingError;
-use crate::transport::Destination;
 use crate::transport::PreWrite;
 use crate::transport::ProvenRoute;
 use crate::transport::ReceiptCheck;
+use crate::transport::RejectionReason;
 use crate::transport::RouteError;
 use crate::transport::Submission;
 use crate::transport::SubmitResult;
@@ -66,20 +68,15 @@ use crate::wake::slots::Slots;
 pub(crate) struct RecipientFacts {
     pub(crate) hold:        Hold,
     pub(crate) quiet:       QuietPeriod,
-    /// The current conversation. A staff member can have none.
-    pub(crate) destination: Option<Destination>,
+    pub(crate) destination: CurrentDestination,
 }
 
 impl From<Recipient> for RecipientFacts {
     fn from(recipient: Recipient) -> Self {
-        let bound = &recipient.bound;
         Self {
             hold:        recipient.hold,
             quiet:       recipient.quiet_period,
-            destination: match recipient.current {
-                CurrentConversation::Known(native_id) => Some(Destination::new(native_id, bound)),
-                CurrentConversation::None => None,
-            },
+            destination: recipient.destination(),
         }
     }
 }
@@ -124,7 +121,7 @@ pub(crate) enum Delivered {
     Submitted,
     /// The mail waits as before, and no attempt was used.
     Postponed,
-    /// Nothing reached the recipient.
+    /// Nothing reached the recipient. The attempt printed the cause when it was rejected.
     Rejected,
     /// The checks ended with no proof.
     Uncertain,
@@ -336,17 +333,6 @@ impl DeliveryContext<'_> {
         }
     }
 
-    /// The budget for the records of the mailbox. A transport that used the whole attempt does not
-    /// take it away.
-    fn settlement_budget(&self) -> Budget { self.record_budget(Deadline::after(SETTLEMENT_TIME)) }
-
-    const fn record_budget(&self, deadline: Deadline) -> Budget {
-        Budget {
-            reads: ReadAllowance::new(self.settings.delivery.read_bytes),
-            deadline,
-        }
-    }
-
     /// Prepares the attempt and submits it one time.
     fn submit(&self, attempt: Attempt, budget: &mut Budget) -> Result<Delivered, DeliveryError> {
         let delivery = attempt.claim.facts.delivery;
@@ -376,11 +362,11 @@ impl DeliveryContext<'_> {
                 let _ = self.give_back(delivery, GiveBack::NotBefore(self.now), quiet, generation);
                 Err(error)
             },
-            (Stage::Waiting(ready), SubmitResult::Rejected(_)) => {
-                self.reject(ready.attempt.claim.facts, quiet, generation)
+            (Stage::Waiting(ready), SubmitResult::Rejected(reason)) => {
+                self.reject(ready.attempt.claim.facts, &reason, quiet, generation)
             },
-            (Stage::Begun(claim), SubmitResult::Rejected(_)) => {
-                self.reject(claim.facts, quiet, generation)
+            (Stage::Begun(claim), SubmitResult::Rejected(reason)) => {
+                self.reject(claim.facts, &reason, quiet, generation)
             },
             (Stage::Begun(claim), SubmitResult::Submitted | SubmitResult::Uncertain(_)) => {
                 let awaited = Awaited {
@@ -393,7 +379,7 @@ impl DeliveryContext<'_> {
             },
             // The transport wrote and did not ask before. The claim is never submitted again.
             (Stage::Waiting(ready), SubmitResult::Submitted | SubmitResult::Uncertain(_)) => {
-                let budget = &mut self.settlement_budget();
+                let budget = &mut settlement_budget(self.settings);
                 let lock = self.mailbox.lock(budget)?;
                 let books = self.held_books(&lock, quiet, generation, budget)?;
                 books.begin(
@@ -525,18 +511,19 @@ impl DeliveryContext<'_> {
             route,
         } = ready;
         // The transport holds the budget of the attempt.
-        let budget = &mut self.record_budget(deadline);
+        let budget = &mut record_budget(self.settings, deadline);
         let lock = self.mailbox.lock(budget)?;
         let recipient = self.recipient(budget)?;
         let quiet = recipient.quiet.into();
         let books = self.held_books(&lock, quiet, generation, budget)?;
         let facts = &claim.facts;
-        let held = if recipient.destination.as_ref() == Some(&facts.destination) {
-            let work = (facts.priority, facts.into());
-            self.held_until(&books.schedule, work, recipient.hold, quiet)
-        } else {
+        let held = match recipient.destination {
+            CurrentDestination::Known(destination) if destination == facts.destination => {
+                let work = (facts.priority, facts.into());
+                self.held_until(&books.schedule, work, recipient.hold, quiet)
+            },
             // The next pass finds the new conversation.
-            Some(self.now)
+            CurrentDestination::Known(_) | CurrentDestination::None => Some(self.now),
         };
         if let Some(due) = held {
             books.give_back(facts.delivery, GiveBack::NotBefore(due), budget)?;
@@ -575,22 +562,24 @@ impl DeliveryContext<'_> {
         quiet: Duration,
         generation: u64,
     ) -> Result<(), DeliveryError> {
-        let budget = &mut self.settlement_budget();
+        let budget = &mut settlement_budget(self.settings);
         let lock = self.mailbox.lock(budget)?;
         let books = self.held_books(&lock, quiet, generation, budget)?;
         books.give_back(delivery, give_back, budget)?;
         Ok(())
     }
 
-    /// Records the rejection of the attempt that `facts` names. A claim that has another attempt or
-    /// another end stays.
+    /// Prints `reason` and records the rejection of the attempt that `facts` names. A claim that
+    /// has another attempt or another end stays.
     fn reject(
         &self,
         facts: ClaimFacts,
+        reason: &RejectionReason,
         quiet: Duration,
         generation: u64,
     ) -> Result<Delivered, DeliveryError> {
-        let budget = &mut self.settlement_budget();
+        cli::print_error(format_args!("{PROGRAM}: {reason}"));
+        let budget = &mut settlement_budget(self.settings);
         let lock = self.mailbox.lock(budget)?;
         let mut books = self.held_books(&lock, quiet, generation, budget)?;
         match self.stored_claim(facts.delivery, budget)? {
@@ -629,12 +618,18 @@ impl DeliveryContext<'_> {
                     text,
                     checksum: sent.text_checksum.clone(),
                 };
-                self.check_receipt(&mut sent.route, &submission, budget)
+                check_receipt(
+                    self.transport,
+                    &mut sent.route,
+                    &submission,
+                    self.settings,
+                    budget,
+                )
             },
         };
         sent.remaining = RemainingBudget::from(&*budget);
 
-        let budget = &mut self.settlement_budget();
+        let budget = &mut settlement_budget(self.settings);
         let lock = self.mailbox.lock(budget)?;
         // The end of the claim does not use the quiet period.
         let mut books = self.held_books(&lock, Duration::ZERO, generation, budget)?;
@@ -672,34 +667,6 @@ impl DeliveryContext<'_> {
         Ok(delivered)
     }
 
-    /// Reads at most the bytes of one check, and debits them from `budget`. An empty budget reads
-    /// nothing, and a text that is not the submitted one is never looked for.
-    fn check_receipt(
-        &self,
-        route: &mut ProvenRoute,
-        submission: &Submission,
-        budget: &mut Budget,
-    ) -> ReceiptCheck {
-        if Checksum::of(&submission.text) != submission.checksum {
-            return ReceiptCheck::NotFound;
-        }
-        let receipts = &self.settings.receipts;
-        let bytes = receipts.check_bytes.min(budget.reads.remaining());
-        if bytes == 0 {
-            return ReceiptCheck::NotFound;
-        }
-        let Ok(reservation) = budget.reads.reserve(bytes) else {
-            return ReceiptCheck::NotFound;
-        };
-        let mut limits = Budget {
-            reads:    ReadAllowance::new(bytes),
-            deadline: budget.deadline.within(receipts.check_timeout),
-        };
-        let found = self.transport.check(route, submission, &mut limits);
-        budget.reads.settle(reservation, limits.reads.used());
-        found
-    }
-
     /// Ends a claim that was confirmed, if its file still says so.
     fn finish(
         &self,
@@ -712,6 +679,48 @@ impl DeliveryContext<'_> {
         let stored = self.stored_claim(delivery, budget)?;
         answer(books, stored, budget)
     }
+}
+
+/// The budget for the records of the mailbox. A transport that used the whole attempt does not take
+/// it away.
+pub(super) fn settlement_budget(settings: &Settings) -> Budget {
+    record_budget(settings, Deadline::after(SETTLEMENT_TIME))
+}
+
+const fn record_budget(settings: &Settings, deadline: Deadline) -> Budget {
+    Budget {
+        reads: ReadAllowance::new(settings.delivery.read_bytes),
+        deadline,
+    }
+}
+
+/// Reads at most the bytes of one check, and debits them from `budget`. An empty budget reads
+/// nothing, and a text that is not the submitted one is never looked for.
+pub(crate) fn check_receipt(
+    transport: &dyn Transport,
+    route: &mut ProvenRoute,
+    submission: &Submission,
+    settings: &Settings,
+    budget: &mut Budget,
+) -> ReceiptCheck {
+    if Checksum::of(&submission.text) != submission.checksum {
+        return ReceiptCheck::NotFound;
+    }
+    let receipts = &settings.receipts;
+    let bytes = receipts.check_bytes.min(budget.reads.remaining());
+    if bytes == 0 {
+        return ReceiptCheck::NotFound;
+    }
+    let Ok(reservation) = budget.reads.reserve(bytes) else {
+        return ReceiptCheck::NotFound;
+    };
+    let mut limits = Budget {
+        reads:    ReadAllowance::new(bytes),
+        deadline: budget.deadline.within(receipts.check_timeout),
+    };
+    let found = transport.check(route, submission, &mut limits);
+    budget.reads.settle(reservation, limits.reads.used());
+    found
 }
 
 /// Claims the selected messages and submits them one time.
@@ -735,7 +744,7 @@ pub(crate) fn deliver(
         {
             return Ok(Delivered::Postponed);
         }
-        let Some(destination) = recipient.destination else {
+        let CurrentDestination::Known(destination) = recipient.destination else {
             return Ok(Delivered::RouteRefused(RouteError::NotLive));
         };
         let generation = books.schedule.writer_generation;
@@ -782,10 +791,13 @@ pub(crate) fn retry(
             if let Some(due) = context.held_until(&books.schedule, work, recipient.hold, quiet) {
                 Err((due, Delivered::Postponed))
             } else {
-                recipient.destination.ok_or_else(|| {
-                    let refused = Delivered::RouteRefused(RouteError::NotLive);
-                    (books.repair_time(), refused)
-                })
+                match recipient.destination {
+                    CurrentDestination::Known(destination) => Ok(destination),
+                    CurrentDestination::None => {
+                        let refused = Delivered::RouteRefused(RouteError::NotLive);
+                        Err((books.repair_time(), refused))
+                    },
+                }
             };
         let destination = match postponed {
             Ok(destination) => destination,
@@ -816,7 +828,7 @@ pub(crate) fn check(
     context: &DeliveryContext<'_>,
     delivery: DeliveryId,
 ) -> Result<Delivered, DeliveryError> {
-    let budget = &mut context.settlement_budget();
+    let budget = &mut settlement_budget(context.settings);
     // A transfer after this read refuses the change of the claim.
     let generation = Schedule::read(&context.mailbox.folder, budget)?.writer_generation;
     let claim = StoredClaim::read(context.mailbox, delivery, budget)?;

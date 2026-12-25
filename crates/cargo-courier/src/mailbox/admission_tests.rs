@@ -188,7 +188,7 @@ fn a_message_enters_with_its_index_entry_and_its_wake() {
         admitted,
         Admitted::Stored {
             due:  start(),
-            wait: None,
+            wait: HandoffWait::Nothing,
         }
     );
 
@@ -372,7 +372,7 @@ fn only_an_earlier_deadline_starts_another_timer() {
             scene.admit(&request, now).unwrap(),
             Admitted::Stored {
                 due:  start.plus(quiet),
-                wait: Some(HandoffWait::Batch),
+                wait: HandoffWait::Batch,
             }
         );
     }
@@ -393,7 +393,7 @@ fn only_an_earlier_deadline_starts_another_timer() {
         scene.admit(&urgent, now).unwrap(),
         Admitted::Stored {
             due:  now,
-            wait: None,
+            wait: HandoffWait::Nothing,
         }
     );
     let wake = scene.state().0.wake.unwrap();
@@ -475,7 +475,7 @@ fn a_batch_after_a_stopped_writer_has_a_new_start() {
         scene.admit(&request, now).unwrap(),
         Admitted::Stored {
             due:  now.plus(QUIET),
-            wait: Some(HandoffWait::Batch),
+            wait: HandoffWait::Batch,
         }
     );
 }
@@ -549,7 +549,7 @@ fn a_held_recipient_gets_its_mail_after_it_resumes() {
         let Admitted::Stored { wait, .. } = scene.admit(&request, start()).unwrap() else {
             panic!("the message was not new");
         };
-        assert_eq!(wait, Some(HandoffWait::Resume));
+        assert_eq!(wait, HandoffWait::Resume);
     }
 }
 

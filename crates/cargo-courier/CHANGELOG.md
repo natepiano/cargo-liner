@@ -52,3 +52,11 @@
 - Add `prompt record`, which makes routine mail wait after a prompt of the user.
 - Look in the transcript of a Claude conversation for the proof that it recorded a message.
 - Raise the smallest value of `courier.receipt.check_bytes` from 1 to 147,466.
+- Deliver or store one message with `send`, and print what is proved about it.
+- Deliver urgent mail between two conversations of one agent family on the same machine direct, without a mailbox.
+- Send mail for another machine to the mailbox there, and repeat the request one time when its reply is lost.
+- Wake the mailbox that waits longest for an urgent slot after an urgent delivery of `send`.
+- Print the cause of a rejected delivery in `send` and `wake`.
+- Accept `--summary` in `send` and do not use it.
+- Build the index one time when `send` finds no index or an index that does not fit the staff record.
+- Give the due time in the `kept` reply of `receive`, and the value `nothing` when the message waits for nothing.

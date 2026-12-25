@@ -1,0 +1,952 @@
+//! The decision of `send` for one message. Both routes are off, except where a test sets one on.
+
+#[path = "support/claude_peers.rs"]
+mod claude_peers;
+#[path = "support/folder.rs"]
+mod folder;
+#[path = "support/live_process.rs"]
+mod live_process;
+#[path = "support/machine.rs"]
+mod machine;
+#[path = "support/two_machines.rs"]
+mod two_machines;
+
+use std::fs;
+use std::fs::File;
+use std::fs::OpenOptions;
+use std::io;
+use std::io::ErrorKind;
+use std::io::Read;
+use std::io::Write;
+use std::path::Path;
+use std::path::PathBuf;
+use std::process::Command;
+use std::process::Output;
+use std::process::Stdio;
+use std::str;
+use std::thread;
+use std::time::Duration;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
+
+use claude_peers::ClaudePeers;
+use claude_peers::Recording;
+use claude_peers::Scene;
+use jiff::Timestamp;
+use machine::BUILDER;
+use machine::Machine;
+use machine::SYSTEMCTL;
+use machine::SYSTEMD_RUN;
+use machine::THERE;
+use serde_json::Value;
+use serde_json::json;
+use two_machines::Connection;
+use two_machines::SSH;
+use two_machines::STAFF_INDEX;
+use two_machines::TwoMachines;
+use uuid::Uuid;
+
+/// The first word and its text, and then the handoff, the state and the action. An absent line is
+/// `None`.
+type Lines<'a> = ([&'a str; 2], [Option<&'a str>; 3]);
+
+/// Makes the command that sends an urgent text to builder.
+type UrgentCommand = fn(&Machine, &str) -> Command;
+
+const BUILDER_SESSION: &str = "00000000-0000-4000-8000-000000000001";
+const CLAUDE_ON: &str = "courier.route.claude=on\n";
+const CODEX_THREAD: &str = "CODEX_THREAD_ID";
+const COURIER_SESSION: &str = "00000000-0000-4000-8000-000000000006";
+/// The Claude route with one slot for urgent mail.
+const ONE_SLOT: &str = "courier.route.claude=on\ncourier.slots.urgent=1\n";
+/// Each first word that the command prints, with its exit code and its possible states. These are
+/// the rules of the programs that read the result.
+const OUTCOMES: [(&str, i32, &[&str]); 6] = [
+    ("FAILED", 3, &["failed"]),
+    ("HELD", 4, &[]),
+    ("KEPT", 0, &["saved", "submitted"]),
+    ("PENDING", 5, &["uncertain", "unknown"]),
+    ("REFUSED", 2, &[]),
+    ("SENT", 0, &["confirmed"]),
+];
+const PLANNER: &str = "staff-s00000000004";
+const PROGRAM: &str = env!("CARGO_BIN_EXE_cargo-courier");
+const READER: &str = "staff-s00000000007";
+const RECORDED: Lines<'static> = (
+    ["SENT", "the recipient recorded the message"],
+    [None, Some("confirmed"), None],
+);
+const SLEEPER: &str = "staff-s00000000008";
+const SLOTS: &str = "cargo-courier/slots";
+const TRIED_AGAIN: Lines<'static> = (
+    ["KEPT", "saved; the mailbox tries again"],
+    [None, Some("saved"), None],
+);
+
+/// The lines that the command prints. An absent line is `None`.
+#[derive(Debug)]
+struct SendResult {
+    outcome: String,
+    detail:  String,
+    handoff: Option<String>,
+    id:      Option<String>,
+    state:   Option<String>,
+    action:  Option<String>,
+}
+
+impl SendResult {
+    /// Reads the lines in their fixed order. Another line, a wrong exit code or a wrong state
+    /// fails the test.
+    fn read(output: &Output) -> io::Result<Self> {
+        let unknown = || io::Error::other(format!("no result: {output:?}"));
+        let text = str::from_utf8(&output.stdout).map_err(io::Error::other)?;
+        let mut lines = text
+            .strip_suffix('\n')
+            .unwrap_or(text)
+            .split('\n')
+            .peekable();
+        let first = lines.next().unwrap_or_default();
+        let (outcome, detail) = first.split_once(": ").ok_or_else(unknown)?;
+        let (_, code, states) = OUTCOMES
+            .iter()
+            .find(|(word, ..)| *word == outcome)
+            .ok_or_else(unknown)?;
+        assert_eq!(output.status.code(), Some(*code), "{output:?}");
+
+        let mut take = |prefix: &str| {
+            lines
+                .next_if(|line| line.starts_with(prefix))
+                .and_then(|line| line.strip_prefix(prefix))
+                .map(str::to_owned)
+        };
+        let result = Self {
+            outcome: outcome.to_owned(),
+            detail:  detail.to_owned(),
+            handoff: take("SEND_HANDOFF: "),
+            id:      take("SEND_ID: "),
+            state:   take("SEND_STATE: "),
+            action:  take("SEND_ACTION: "),
+        };
+        assert_eq!(lines.next(), None, "{text}");
+        assert!(
+            result
+                .handoff
+                .as_deref()
+                .is_none_or(|handoff| ["batch", "resume"].contains(&handoff)),
+            "{text}"
+        );
+        // Only a result with no state list has no state.
+        assert!(
+            result
+                .state
+                .as_deref()
+                .map_or(states.is_empty(), |state| states.contains(&state)),
+            "{text}"
+        );
+        // Only a refusal can have no ID.
+        assert!(
+            result
+                .id
+                .as_deref()
+                .map_or(outcome == "REFUSED", |id| Uuid::parse_str(id).is_ok()),
+            "{text}"
+        );
+        Ok(result)
+    }
+
+    fn assert(&self, lines: Lines<'_>) {
+        assert_eq!(
+            (
+                [self.outcome.as_str(), self.detail.as_str()],
+                [
+                    self.handoff.as_deref(),
+                    self.state.as_deref(),
+                    self.action.as_deref(),
+                ],
+            ),
+            lines
+        );
+    }
+}
+
+/// The machine of each staff member with its index and with `settings`. It records each call of
+/// the service manager and starts no timer.
+fn machine(settings: &str) -> io::Result<Machine> {
+    let machine = Machine::new(THERE, PROGRAM)?;
+    for program in [SYSTEMCTL, SYSTEMD_RUN] {
+        machine.add_recorder(program, "")?;
+    }
+    OpenOptions::new()
+        .append(true)
+        .open(machine.settings().join("send.conf"))?
+        .write_all(settings.as_bytes())?;
+    let output = machine.run(&["staff-index", "build"], b"")?;
+    assert!(output.status.success(), "{output:?}");
+    Ok(machine)
+}
+
+/// Sends `text` to `recipient` from a sender with no conversation.
+fn send(
+    machine: &Machine,
+    recipient: &str,
+    text: &str,
+    options: &[&str],
+) -> io::Result<SendResult> {
+    let words = [
+        "send", "--from", "tester", "--to", recipient, "--text", text,
+    ];
+    SendResult::read(&machine.run(&[&words[..], options].concat(), b"")?)
+}
+
+/// The command that sends the urgent `text` to builder from the conversation of the caller.
+fn urgent(machine: &Machine, text: &str) -> Command {
+    let mut command = machine.command(&["send", "--to", "builder", "--urgent", "--text", text]);
+    command.stdin(Stdio::null());
+    command
+}
+
+/// The same from a Codex conversation.
+fn urgent_from_codex(machine: &Machine, text: &str) -> Command {
+    let mut command = urgent(machine, text);
+    command.env(CODEX_THREAD, "c-1");
+    command
+}
+
+/// The Courier and builder on `machine`. This process is then a Claude conversation.
+fn peers(machine: &Machine) -> io::Result<ClaudePeers<'_>> {
+    ClaudePeers::start(Scene {
+        program:   Path::new(PROGRAM),
+        home:      machine.root(),
+        runtime:   machine.runtime(),
+        variables: machine.variables().into(),
+        courier:   COURIER_SESSION,
+        recipient: BUILDER_SESSION,
+    })
+}
+
+/// Runs `command` to its end during `work`, and gives its output and the result of the work.
+fn run_during<T>(
+    mut command: Command,
+    work: impl FnOnce() -> io::Result<T>,
+) -> io::Result<(Output, T)> {
+    thread::scope(|scope| {
+        let sender = scope.spawn(move || command.output());
+        let result = work();
+        let output = sender
+            .join()
+            .unwrap_or_else(|_| Err(io::Error::other("the thread of the sender stopped")))?;
+        let result = result.map_err(|error| io::Error::other(format!("{error}: {output:?}")))?;
+        Ok((output, result))
+    })
+}
+
+/// Runs `command` while `peers` deliver its message, and gives its result and the text that
+/// arrived.
+fn send_through(
+    peers: &ClaudePeers<'_>,
+    command: Command,
+    recording: Recording,
+) -> io::Result<(SendResult, String)> {
+    let (output, text) = run_during(command, || peers.deliver_next(recording))?;
+    Ok((SendResult::read(&output)?, text))
+}
+
+/// Takes the one urgent slot of `machine`. The slot is free again when the file closes.
+fn take_slot(machine: &Machine) -> io::Result<File> {
+    let slots = machine.state().join(SLOTS);
+    fs::create_dir_all(&slots)?;
+    let slot = File::create(slots.join("urgent-1.lock"))?;
+    slot.try_lock()?;
+    Ok(slot)
+}
+
+/// A machine with one free urgent slot. Reader has urgent mail and waits for that slot, because it
+/// was in use.
+fn machine_with_waiting_reader() -> io::Result<Machine> {
+    let machine = machine(ONE_SLOT)?;
+    let _slot = take_slot(&machine)?;
+    send(&machine, "reader", "first", &["--urgent"])?.assert(TRIED_AGAIN);
+    assert_wakes(&machine, READER, 2)?;
+    Ok(machine)
+}
+
+/// Makes the start of each timer write `record` as the staff record. An admission starts its timer
+/// after the first lookup of the recipient and before the message has its file.
+fn change_staff_at_wake(machine: &Machine, record: &str) -> io::Result<()> {
+    let staff = machine.staff_file();
+    machine.add_recorder(
+        SYSTEMD_RUN,
+        &format!("printf '%s' '{record}' > '{}'\n", staff.display()),
+    )
+}
+
+/// A file of the mailbox `mailbox`.
+fn stored(machine: &Machine, mailbox: &str, file: &str) -> io::Result<Value> {
+    read_json(&machine.mailbox(mailbox).join(file))
+}
+
+fn read_json(path: &Path) -> io::Result<Value> { Ok(serde_json::from_slice(&fs::read(path)?)?) }
+
+/// The one waiting message of the mailbox `mailbox`.
+fn only_message(machine: &Machine, mailbox: &str) -> io::Result<Value> {
+    let files = machine.pending(mailbox)?;
+    assert_eq!(files.len(), 1, "{files:?}");
+    read_json(&files[0])
+}
+
+/// The time of the next delivery in the mailbox `mailbox`.
+fn deadline(machine: &Machine, mailbox: &str) -> io::Result<String> {
+    let schedule = stored(machine, mailbox, "schedule.json")?;
+    let deadline = schedule["deadlines"]["delivery"].as_str();
+    Ok(deadline.unwrap_or_default().to_owned())
+}
+
+/// The text of a result for mail that is due at `deadline`. The machine has no zone setting.
+fn due(deadline: &str) -> String {
+    let minute: String = deadline.chars().take("2026-01-01T00:00".len()).collect();
+    format!("saved; due {} UTC", minute.replace('T', " "))
+}
+
+/// The time since 1970 in the unit of a stored time.
+fn now() -> io::Result<Duration> {
+    let since_1970 = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(io::Error::other)?;
+    Ok(Duration::from_micros(micros(since_1970.as_micros())?))
+}
+
+fn micros(count: impl TryInto<u64>) -> io::Result<u64> {
+    count.try_into().map_err(|_| ErrorKind::InvalidData.into())
+}
+
+/// Requires that `starts` timers started for the mailbox `mailbox`. Only the last one remains, and
+/// the schedule names it.
+fn assert_wakes(machine: &Machine, mailbox: &str, starts: usize) -> io::Result<()> {
+    let prefix = format!("cargo-courier-wake-{mailbox}-");
+    let started = machine.calls(SYSTEMD_RUN)?;
+    let started: Vec<_> = started
+        .split_whitespace()
+        .filter_map(|word| word.strip_prefix("--unit="))
+        .filter(|unit| unit.starts_with(&prefix))
+        .collect();
+    let stopped = machine.calls(SYSTEMCTL)?;
+    let stopped: Vec<_> = stopped
+        .split_whitespace()
+        .filter_map(|word| word.strip_suffix(".timer"))
+        .filter(|unit| unit.starts_with(&prefix))
+        .collect();
+    assert_eq!(started.len(), starts, "{started:?}");
+    let (last, earlier) = started
+        .split_last()
+        .ok_or_else(|| io::Error::other("no timer started"))?;
+    assert_eq!(stopped, earlier);
+    let schedule = stored(machine, mailbox, "schedule.json")?;
+    assert_eq!(schedule["wake"]["unit"], *last);
+    Ok(())
+}
+
+/// Requires that no file is below the folder of the state, except the files of the slots, and that
+/// no timer started.
+fn assert_nothing_stored(machine: &Machine) -> io::Result<()> {
+    let files: Vec<PathBuf> = machine
+        .tree()?
+        .into_keys()
+        .filter(|path| path.starts_with(machine.state()) && path.is_file())
+        .filter(|path| !path.starts_with(machine.state().join(SLOTS)))
+        .collect();
+    assert_eq!(files, Vec::<PathBuf>::new());
+    assert_eq!(machine.calls(SYSTEMD_RUN)?, "");
+    Ok(())
+}
+
+#[test]
+fn a_routine_message_for_a_producer_waits_for_its_batch() -> io::Result<()> {
+    let machine = machine("")?;
+    let result = send(&machine, "planner", "text", &[])?;
+    let due = due(&deadline(&machine, PLANNER)?);
+    result.assert((["KEPT", &due], [Some("batch"), Some("saved"), None]));
+    let message = only_message(&machine, PLANNER)?;
+    assert_eq!(message["id"].as_str(), result.id.as_deref());
+    assert_eq!(message["body"], "text");
+    assert_eq!(message["priority"], "routine");
+    assert_wakes(&machine, PLANNER, 1)
+}
+
+#[test]
+fn a_routine_message_with_no_quiet_period_is_due_now() -> io::Result<()> {
+    let machine = machine("")?;
+    let start = now()?;
+    let result = send(&machine, "reader", "text", &[])?;
+    let end = now()?;
+    let deadline = deadline(&machine, READER)?;
+    result.assert((["KEPT", &due(&deadline)], [None, Some("saved"), None]));
+    let time: Timestamp = deadline
+        .parse()
+        .map_err(|error| io::Error::other(format!("{deadline}: {error}")))?;
+    let time = Duration::from_micros(micros(time.as_microsecond())?);
+    assert!((start..=end).contains(&time), "{deadline}");
+    only_message(&machine, READER)?;
+    Ok(())
+}
+
+#[test]
+fn a_message_for_a_paused_member_waits_for_its_return() -> io::Result<()> {
+    let machine = machine("")?;
+    send(&machine, "sleeper", "text", &[])?.assert((
+        ["KEPT", "saved; the recipient is paused"],
+        [Some("resume"), Some("saved"), None],
+    ));
+    only_message(&machine, SLEEPER)?;
+    Ok(())
+}
+
+#[test]
+fn an_address_with_no_mailbox_is_refused_and_stores_nothing() -> io::Result<()> {
+    let machine = machine("")?;
+    for (address, reason) in [
+        (
+            "twin",
+            "`twin` is more than one staff member, for example staff:s00000000002 (session), \
+             staff:s00000000003 (session)",
+        ),
+        ("nobody", "no staff member has the address `nobody`"),
+        ("helper", "`s00000000005` is a worker; use send.py"),
+    ] {
+        for options in [&[][..], &["--urgent"]] {
+            let result = send(&machine, address, "text", options)?;
+            result.assert((["REFUSED", reason], [None; 3]));
+            assert_eq!(result.id, None);
+        }
+    }
+    assert_nothing_stored(&machine)
+}
+
+#[test]
+fn the_body_can_come_from_an_open_input() -> io::Result<()> {
+    let machine = machine("")?;
+    let mut send = machine.start(&["send", "--from", "tester", "--to", "reader"])?;
+    let mut input = send.input().ok_or(ErrorKind::BrokenPipe)?;
+    input.write_all(b"First line.\n")?;
+    input.write_all(b"Last line.\n\n")?;
+    drop(input);
+    let mut text = String::new();
+    send.output()
+        .ok_or(ErrorKind::BrokenPipe)?
+        .read_to_string(&mut text)?;
+    assert!(text.starts_with("KEPT: "), "{text}");
+    assert_eq!(
+        only_message(&machine, READER)?["body"],
+        "First line.\nLast line."
+    );
+    Ok(())
+}
+
+#[test]
+fn an_absent_or_old_index_is_built_before_the_lookup() -> io::Result<()> {
+    for scope in [&[][..], &["--here"], &["--machine", THERE]] {
+        let absent = machine("")?;
+        fs::remove_file(absent.staff_file().with_file_name(STAFF_INDEX))?;
+        let old = machine("")?;
+        let mut record = fs::read(old.staff_file())?;
+        record.push(b'\n');
+        fs::write(old.staff_file(), record)?;
+        for machine in [absent, old] {
+            let result = send(&machine, "reader", "text", scope)?;
+            assert_eq!(result.outcome, "KEPT", "{scope:?}: {result:?}");
+            only_message(&machine, READER)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_damaged_staff_record_is_a_failure_and_stores_nothing() -> io::Result<()> {
+    let machine = machine("")?;
+    fs::write(machine.staff_file(), "{")?;
+    for options in [&[][..], &["--urgent"]] {
+        let result = send(&machine, "reader", "text", options)?;
+        assert_eq!(result.outcome, "FAILED", "{result:?}");
+    }
+    assert_nothing_stored(&machine)
+}
+
+#[test]
+fn a_message_with_no_confirmed_wake_is_not_kept() -> io::Result<()> {
+    let machine = machine("")?;
+    machine.add_recorder(SYSTEMD_RUN, "exit 1\n")?;
+    let result = send(&machine, "reader", "text", &[])?;
+    assert_eq!(result.outcome, "FAILED", "{result:?}");
+    assert!(
+        result.detail.starts_with("no wake is confirmed: "),
+        "{result:?}"
+    );
+    assert_eq!(machine.pending(READER)?, Vec::<PathBuf>::new());
+    Ok(())
+}
+
+#[test]
+fn a_full_mailbox_refuses_routine_mail_and_takes_urgent_mail() -> io::Result<()> {
+    let machine = machine("courier.mailbox.routine_messages=1\n")?;
+    assert_eq!(send(&machine, "builder", "first", &[])?.outcome, "KEPT");
+    let refused = send(&machine, "builder", "second", &[])?;
+    refused.assert((
+        ["REFUSED", "the mailbox has no room for routine mail"],
+        [None; 3],
+    ));
+    assert!(refused.id.is_some(), "{refused:?}");
+    send(&machine, "builder", "third", &["--urgent"])?.assert(TRIED_AGAIN);
+    assert_eq!(machine.pending(BUILDER)?.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn the_third_copy_of_a_message_is_held() -> io::Result<()> {
+    let machine = machine("")?;
+    for _ in 0..2 {
+        assert_eq!(send(&machine, "builder", "text", &[])?.outcome, "KEPT");
+    }
+    send(&machine, "builder", "text", &[])?
+        .assert((["HELD", "repeat guard: copy 3 held"], [None; 3]));
+    assert_eq!(machine.pending(BUILDER)?.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn an_urgent_message_between_families_uses_the_urgent_reserve() -> io::Result<()> {
+    let machine = machine("")?;
+    let output = urgent_from_codex(&machine, "text").output()?;
+    let result = SendResult::read(&output)?;
+    result.assert(TRIED_AGAIN);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("the claude route is off"), "{stderr}");
+    let message = only_message(&machine, BUILDER)?;
+    assert_eq!(message["id"].as_str(), result.id.as_deref());
+    assert_eq!(message["priority"], "urgent");
+    let counts = stored(&machine, BUILDER, "schedule.json")?["counts"].take();
+    assert_eq!(counts["urgent"]["messages"], 1, "{counts}");
+    assert_eq!(counts["routine"]["messages"], 0, "{counts}");
+    // The route is off, so no delivery ran and only the admission started a timer.
+    assert_wakes(&machine, BUILDER, 1)
+}
+
+#[test]
+fn a_stored_urgent_message_with_no_free_slot_leaves_one_wake() -> io::Result<()> {
+    let machine = machine(ONE_SLOT)?;
+    let _slot = take_slot(&machine)?;
+    let output = urgent_from_codex(&machine, "text").output()?;
+    SendResult::read(&output)?.assert(TRIED_AGAIN);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("each slot is in use"), "{stderr}");
+    only_message(&machine, BUILDER)?;
+    assert_wakes(&machine, BUILDER, 2)
+}
+
+#[test]
+fn a_delivery_that_frees_its_slot_wakes_the_mailbox_that_waits() -> io::Result<()> {
+    let routes: [(&str, UrgentCommand); 2] = [("stored", urgent_from_codex), ("direct", urgent)];
+    for (route, command) in routes {
+        let machine = machine_with_waiting_reader()?;
+        let peers = peers(&machine)?;
+        let command = command(&machine, "second");
+        let (result, _) = send_through(&peers, command, Recording::Written)?;
+        result.assert(RECORDED);
+        assert_wakes(&machine, READER, 3)?;
+        let waiting = read_json(&machine.state().join(SLOTS).join("waiting.json"))?;
+        assert_eq!(waiting["entries"], json!([]), "{route}");
+        only_message(&machine, READER)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_failed_wake_of_a_waiting_mailbox_does_not_change_a_direct_result() -> io::Result<()> {
+    let machine = machine_with_waiting_reader()?;
+    let wake = stored(&machine, READER, "schedule.json")?["wake"].take();
+    machine.add_recorder(SYSTEMD_RUN, "exit 1\n")?;
+    let peers = peers(&machine)?;
+    let command = urgent(&machine, "second");
+    let (result, _) = send_through(&peers, command, Recording::Written)?;
+    result.assert(RECORDED);
+    peers.assert_no_arrival();
+    // The third start failed, so the second timer remains.
+    assert_eq!(machine.calls(SYSTEMD_RUN)?.lines().count(), 3);
+    assert_eq!(machine.calls(SYSTEMCTL)?.lines().count(), 1);
+    assert_eq!(stored(&machine, READER, "schedule.json")?["wake"], wake);
+    only_message(&machine, READER)?;
+    Ok(())
+}
+
+#[test]
+fn a_stored_urgent_message_goes_at_once() -> io::Result<()> {
+    let machine = machine(CLAUDE_ON)?;
+    let peers = peers(&machine)?;
+    let command = urgent_from_codex(&machine, "text");
+    let (result, text) = send_through(&peers, command, Recording::Written)?;
+    result.assert(RECORDED);
+    assert!(text.contains("URGENT: text"), "{text}");
+    peers.assert_no_arrival();
+    assert_eq!(machine.pending(BUILDER)?, Vec::<PathBuf>::new());
+    Ok(())
+}
+
+#[test]
+fn a_stored_urgent_message_goes_to_its_first_owner_after_the_name_moves() -> io::Result<()> {
+    let machine = machine(CLAUDE_ON)?;
+    let record = fs::read_to_string(machine.staff_file())?
+        .replace(r#""name": "builder""#, r#""name": "former-builder""#)
+        .replace(r#""name": "reader""#, r#""name": "builder""#);
+    change_staff_at_wake(&machine, &record)?;
+    let peers = peers(&machine)?;
+    let command = urgent_from_codex(&machine, "text");
+    let (result, text) = send_through(&peers, command, Recording::Written)?;
+    // The proof is in the transcript of the first owner, and a delivery submits one time.
+    result.assert(RECORDED);
+    assert!(text.contains("URGENT: text"), "{text}");
+    peers.assert_no_arrival();
+    assert_eq!(machine.pending(BUILDER)?, Vec::<PathBuf>::new());
+
+    let owner = machine.run(&["staff-index", "lookup", "builder"], b"")?;
+    let owner: Value = serde_json::from_slice(&owner.stdout)?;
+    assert_eq!(owner["recipient"]["mailbox"], READER, "{owner}");
+    assert!(!machine.mailbox(READER).exists());
+    Ok(())
+}
+
+#[test]
+fn a_stored_urgent_message_stays_when_the_staff_record_is_damaged() -> io::Result<()> {
+    let machine = machine(CLAUDE_ON)?;
+    change_staff_at_wake(&machine, "{")?;
+    let output = urgent_from_codex(&machine, "text").output()?;
+    SendResult::read(&output)?.assert((
+        ["KEPT", "saved; the mailbox continues the delivery"],
+        [None, Some("saved"), None],
+    ));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("the recipient cannot be read"), "{stderr}");
+    only_message(&machine, BUILDER)?;
+    assert_wakes(&machine, BUILDER, 2)
+}
+
+#[test]
+fn a_stored_urgent_message_stays_when_the_recipient_ends() -> io::Result<()> {
+    let machine = machine(CLAUDE_ON)?;
+    let peers = peers(&machine)?;
+    let command = urgent_from_codex(&machine, "text");
+    let (output, ()) = run_during(command, || peers.lose_recipient())?;
+    SendResult::read(&output)?.assert(TRIED_AGAIN);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("no running Claude process accepts messages for this conversation"),
+        "{stderr}"
+    );
+    peers.assert_no_arrival();
+    only_message(&machine, BUILDER)?;
+    assert_wakes(&machine, BUILDER, 2)
+}
+
+#[test]
+fn a_stored_urgent_message_that_another_task_delivers_goes_one_time() -> io::Result<()> {
+    let machine = machine(CLAUDE_ON)?;
+    assert_eq!(send(&machine, "builder", "first", &[])?.outcome, "KEPT");
+    // The admission of the urgent message stops the timer of the first one. The first stop runs a
+    // pass, which finds the urgent message before the command does.
+    let marker = machine.root().join("pass");
+    machine.add_recorder(
+        SYSTEMCTL,
+        &format!(
+            "[ -e '{marker}' ] && exit 0\n: > '{marker}'\ncargo-courier wake --mailbox {BUILDER}\n",
+            marker = marker.display()
+        ),
+    )?;
+    let peers = peers(&machine)?;
+    let command = urgent_from_codex(&machine, "second");
+    let (result, text) = send_through(&peers, command, Recording::Written)?;
+    result.assert((
+        ["KEPT", "saved; another task delivers the message"],
+        [None, Some("saved"), None],
+    ));
+    assert!(text.contains("URGENT: second"), "{text}");
+    peers.assert_no_arrival();
+    assert_eq!(only_message(&machine, BUILDER)?["body"], "first");
+    Ok(())
+}
+
+#[test]
+fn a_stored_urgent_message_with_no_receipt_leaves_its_checks_to_a_wake() -> io::Result<()> {
+    for (settings, lines) in [
+        (
+            "",
+            (
+                ["KEPT", "saved and submitted; receipt checks continue"],
+                [None, Some("submitted"), None],
+            ),
+        ),
+        // The check of the command is the last one.
+        (
+            "courier.receipt.check_offsets_seconds=0\n",
+            (
+                ["PENDING", "the delivery is uncertain"],
+                [
+                    None,
+                    Some("uncertain"),
+                    Some("do not send again; the mailbox keeps the message"),
+                ],
+            ),
+        ),
+    ] {
+        let machine = machine(&format!("{CLAUDE_ON}{settings}"))?;
+        let peers = peers(&machine)?;
+        let command = urgent_from_codex(&machine, "text");
+        let (result, _) = send_through(&peers, command, Recording::Missing)?;
+        result.assert(lines);
+        peers.assert_no_arrival();
+        only_message(&machine, BUILDER)?;
+        assert_wakes(&machine, BUILDER, 2)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_direct_message_arrives_one_time_and_stores_nothing() -> io::Result<()> {
+    let machine = machine(CLAUDE_ON)?;
+    let peers = peers(&machine)?;
+    // The sender can write the label, and the recipient sees it one time.
+    for body in ["stop the first work", "URGENT: stop the second work"] {
+        let command = urgent(&machine, body);
+        let (result, text) = send_through(&peers, command, Recording::Written)?;
+        result.assert(RECORDED);
+        let work = body.trim_start_matches("URGENT: ");
+        assert!(text.contains(&format!("URGENT: {work}")), "{text}");
+        assert_eq!(text.matches("URGENT:").count(), 1, "{text}");
+        peers.assert_no_arrival();
+    }
+    assert_nothing_stored(&machine)
+}
+
+#[test]
+fn a_direct_message_with_the_route_off_is_a_failure() -> io::Result<()> {
+    let machine = machine("")?;
+    let peers = peers(&machine)?;
+    SendResult::read(&urgent(&machine, "text").output()?)?.assert((
+        ["FAILED", "the claude route is off"],
+        [None, Some("failed"), None],
+    ));
+    peers.assert_no_arrival();
+    assert_nothing_stored(&machine)
+}
+
+#[test]
+fn a_direct_message_is_uncertain_when_its_receipt_cannot_be_checked() -> io::Result<()> {
+    let machine = machine(CLAUDE_ON)?;
+    let peers = peers(&machine)?;
+    let command = urgent(&machine, "text");
+    let (output, _) = run_during(command, || peers.deliver_next(Recording::TranscriptEmptied))?;
+    SendResult::read(&output)?.assert((
+        ["PENDING", "the delivery is uncertain"],
+        [
+            None,
+            Some("unknown"),
+            Some("do not send again; ask the recipient. status has no record of direct mail"),
+        ],
+    ));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("the record of the conversation is shorter than before"),
+        "{stderr}"
+    );
+    peers.assert_no_arrival();
+    assert_nothing_stored(&machine)
+}
+
+#[test]
+fn a_message_for_the_other_machine_is_stored_there() -> io::Result<()> {
+    let machines = TwoMachines::new(Connection::Works, PROGRAM)?;
+    let result = send(&machines.here, "planner", "text", &[])?;
+    let due = due(&deadline(&machines.there, PLANNER)?);
+    result.assert((["KEPT", &due], [Some("batch"), Some("saved"), None]));
+    let message = only_message(&machines.there, PLANNER)?;
+    assert_eq!(message["id"].as_str(), result.id.as_deref());
+    assert_eq!(message["body"], "text");
+    assert_nothing_stored(&machines.here)?;
+    assert_eq!(machines.ssh_calls()?.lines().count(), 1);
+    Ok(())
+}
+
+#[test]
+fn an_urgent_message_for_the_other_machine_uses_the_reserve_there() -> io::Result<()> {
+    let machines = TwoMachines::new(Connection::Works, PROGRAM)?;
+    // The sender and the recipient have the same family.
+    let peers = peers(&machines.here)?;
+    let output = urgent(&machines.here, "text").output()?;
+    let result = SendResult::read(&output)?;
+    let due = due(&deadline(&machines.there, BUILDER)?);
+    result.assert((["KEPT", &due], [None, Some("saved"), None]));
+    let message = only_message(&machines.there, BUILDER)?;
+    assert_eq!(message["sender_family"], "claude");
+    assert_eq!(message["priority"], "urgent");
+    peers.assert_no_arrival();
+    assert_nothing_stored(&machines.here)
+}
+
+#[test]
+fn a_connection_that_never_was_ready_is_a_failure() -> io::Result<()> {
+    let machines = TwoMachines::new(Connection::Works, PROGRAM)?;
+    machines.here.add_recorder(SSH, "exit 255\n")?;
+    let result = send(&machines.here, "builder", "text", &[])?;
+    assert_eq!(result.outcome, "FAILED", "{result:?}");
+    assert!(
+        result
+            .detail
+            .starts_with("the request did not go to the other machine"),
+        "{result:?}"
+    );
+    assert_eq!(machines.ssh_calls()?.lines().count(), 1);
+    Ok(())
+}
+
+#[test]
+fn two_lost_replies_leave_one_message_and_an_unknown_result() -> io::Result<()> {
+    let machines = TwoMachines::new(Connection::LosesReply, PROGRAM)?;
+    let result = send(&machines.here, "builder", "text", &[])?;
+    result.assert((
+        ["PENDING", "the other machine did not answer"],
+        [None, Some("unknown"), Some("ask with status")],
+    ));
+    assert_eq!(
+        only_message(&machines.there, BUILDER)?["id"].as_str(),
+        result.id.as_deref()
+    );
+    assert_eq!(machines.ssh_calls()?.lines().count(), 2);
+    Ok(())
+}
+
+#[test]
+fn a_lost_request_that_left_no_record_is_not_a_failure() -> io::Result<()> {
+    let machines = TwoMachines::new(Connection::Works, PROGRAM)?;
+    let headers = machines.here.root().join("headers");
+    machines.here.add_recorder(
+        SSH,
+        &answers(&headers, "", &reply(json!({ "result": "no_record" }))),
+    )?;
+    let result = send(&machines.here, "builder", "text", &["--timeout", "7"])?;
+    result.assert((
+        [
+            "PENDING",
+            "the mailbox did not take the message and has no record of it; it can be full",
+        ],
+        [
+            None,
+            Some("unknown"),
+            Some(
+                "ask with status after 7 seconds; no record then means that the message is not \
+                 stored",
+            ),
+        ],
+    ));
+
+    let headers = requests(&headers, &result)?;
+    assert_eq!(kinds(&headers), ["new", "retry"]);
+    // The first request got no more time than the result says.
+    let given = headers[0]["remaining"]["milliseconds"].as_u64();
+    assert!(given.is_some_and(|given| given <= 7_000), "{given:?}");
+    assert_eq!(machines.there.pending(BUILDER)?, Vec::<PathBuf>::new());
+    Ok(())
+}
+
+#[test]
+fn the_answer_of_the_other_machine_decides_the_result() -> io::Result<()> {
+    let machines = TwoMachines::new(Connection::Works, PROGRAM)?;
+    let in_progress = json!({ "result": "in_progress" });
+    let unknown = json!({ "result": "unknown", "detail": "a reason" });
+    let ask = [None, Some("unknown"), Some("ask with status")];
+    let stores_now = ["PENDING", "another task stores this message now"];
+    let saved = [None, Some("saved"), None];
+    let first_answers = [
+        (in_progress.clone(), (stores_now, ask)),
+        (unknown.clone(), (["PENDING", "a reason"], ask)),
+    ];
+    // The first reply is lost, so these are the answers to the second request.
+    let later_answers = [
+        (in_progress, (stores_now, ask)),
+        (unknown, (["PENDING", "a reason"], ask)),
+        (
+            json!({ "result": "saved" }),
+            (["KEPT", "the mailbox has the message"], saved),
+        ),
+        (
+            json!({ "result": "claimed" }),
+            (["KEPT", "a delivery has the message"], saved),
+        ),
+        (json!({ "result": "confirmed" }), RECORDED),
+        (
+            json!({ "result": "failed", "detail": "a reason" }),
+            (["FAILED", "a reason"], [None, Some("failed"), None]),
+        ),
+    ];
+    let rows =
+        first_answers
+            .into_iter()
+            .map(|(answer, lines)| (reply(answer), String::new(), &["new"][..], lines))
+            .chain(later_answers.into_iter().map(|(answer, lines)| {
+                (String::new(), reply(answer), &["new", "retry"][..], lines)
+            }));
+    for (number, (first, later, expected_kinds, lines)) in rows.enumerate() {
+        let headers = machines.here.root().join(format!("headers-{number}"));
+        machines
+            .here
+            .add_recorder(SSH, &answers(&headers, &first, &later))?;
+        let result = send(&machines.here, "builder", "text", &[])?;
+        result.assert(lines);
+        let headers = requests(&headers, &result)?;
+        assert_eq!(kinds(&headers), expected_kinds, "{first}{later}");
+    }
+    assert_eq!(machines.there.pending(BUILDER)?, Vec::<PathBuf>::new());
+    Ok(())
+}
+
+/// The headers in the file `headers`. Each one must have the message of `result`.
+fn requests(headers: &Path, result: &SendResult) -> io::Result<Vec<Value>> {
+    let headers: Vec<Value> = fs::read_to_string(headers)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    for header in &headers {
+        let id = header["message"]["id"].as_str();
+        assert_eq!(id, result.id.as_deref(), "{header}");
+    }
+    Ok(headers)
+}
+
+fn kinds(headers: &[Value]) -> Vec<&str> {
+    headers
+        .iter()
+        .filter_map(|header| header["kind"].as_str())
+        .collect()
+}
+
+/// The reply line of the other machine with `answer`.
+fn reply(mut answer: Value) -> String {
+    answer["v"] = json!(1);
+    answer["id"] = Value::Null;
+    answer["bytes_read"] = json!(0);
+    answer.to_string()
+}
+
+/// The script of an `ssh` that starts no command. It adds the header of each request to the file
+/// `headers`. The first request gets the reply `first`, and each later one gets `later`. An empty
+/// reply is a lost one.
+fn answers(headers: &Path, first: &str, later: &str) -> String {
+    format!(
+        r#"headers='{}'
+reply='{later}'
+[ -e "$headers" ] || reply='{first}'
+echo 'cargo-courier receive 1'
+IFS= read -r line
+printf '%s\n' "$line" >> "$headers"
+while IFS= read -r line; do :; done
+[ -n "$reply" ] || exit 255
+printf '%s\n' "$reply"
+"#,
+        headers.display()
+    )
+}

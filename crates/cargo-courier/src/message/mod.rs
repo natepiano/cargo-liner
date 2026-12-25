@@ -23,7 +23,9 @@ use serde::Serialize;
 pub(crate) use timestamp::Timestamp;
 pub(crate) use timestamp::TimestampError;
 pub(crate) use urgency::UrgentFlag;
+pub(crate) use urgency::priority;
 
+use crate::address::Address;
 use crate::identity::Family;
 use crate::identity::MachineName;
 use crate::identity::MailboxId;
@@ -36,19 +38,19 @@ use crate::identity::StaffId;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct StoredMessage {
-    pub(crate) id:        MessageId,
-    from:                 Sender,
+    pub(crate) id:            MessageId,
+    pub(crate) from:          Sender,
     /// Absent when no conversation of the sender is known.
-    sender_family:        Option<Family>,
+    pub(crate) sender_family: Option<Family>,
     /// The recipient address as the sender wrote it.
-    pub(crate) to:        String,
-    address_type:         AddressType,
-    pub(crate) recipient: BoundRecipient,
+    pub(crate) to:            String,
+    pub(crate) address_type:  AddressType,
+    pub(crate) recipient:     BoundRecipient,
     /// Absent when a reply cannot reach the sender.
-    reply_route:          Option<ReplyRoute>,
-    pub(crate) sent_at:   Timestamp,
-    pub(crate) priority:  Priority,
-    pub(crate) body:      String,
+    pub(crate) reply_route:   Option<ReplyRoute>,
+    pub(crate) sent_at:       Timestamp,
+    pub(crate) priority:      Priority,
+    pub(crate) body:          String,
 }
 
 impl StoredMessage {
@@ -71,6 +73,18 @@ impl StoredMessage {
 pub(crate) struct Sender {
     pub(crate) name:     String,
     pub(crate) identity: SenderIdentity,
+}
+
+impl Sender {
+    /// The agent family of the sender, or `None` when its conversation is not known.
+    pub(crate) const fn family(&self) -> Option<Family> {
+        match &self.identity {
+            SenderIdentity::Staff { native_id, .. } | SenderIdentity::Session { native_id } => {
+                Some(native_id.family())
+            },
+            SenderIdentity::Unavailable { .. } => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,11 +116,22 @@ pub(crate) enum UnavailableReason {
 /// The form of the address that the sender wrote.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum AddressType {
+pub(crate) enum AddressType {
     Name,
     Staff,
     Session,
     Codex,
+}
+
+impl From<&Address> for AddressType {
+    fn from(address: &Address) -> Self {
+        match address {
+            Address::Name(_) => Self::Name,
+            Address::Staff(_) => Self::Staff,
+            Address::Conversation(NativeId::Claude(_)) => Self::Session,
+            Address::Conversation(NativeId::Codex(_)) => Self::Codex,
+        }
+    }
 }
 
 /// The recipient that the address named when the message was accepted.
