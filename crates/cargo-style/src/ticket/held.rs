@@ -42,6 +42,9 @@ pub(super) fn hold(db: &Connection, input: &str) -> Result<Reply, WriteError> {
     let id = &request.identity;
     let ticket = &request.ticket;
     let now = &request.recorded_at;
+    if matches!(request.change, Judgment::TakeOver) {
+        reopen(db, id)?;
+    }
     match request.change {
         Judgment::New {
             rule,
@@ -97,6 +100,36 @@ pub(super) fn hold(db: &Connection, input: &str) -> Result<Reply, WriteError> {
         },
     }
     Ok(Reply::Applied)
+}
+
+/// Open a finding again that a later judgment withdrew, or whose declaration was gone.
+/// A finding that is withdrawn into a fold or another finding opens when that finding
+/// does not exist, was withdrawn for new rule text, or would open too. Every other
+/// withdrawal stays, also one for the new rule text of the finding itself. The empty ticket
+/// lets `hold` write the new owner and coordinate, also when the same ticket holds it again.
+fn reopen(db: &Connection, id: &str) -> Result<(), WriteError> {
+    db.execute(
+        "UPDATE main.held_findings SET state='unfiled',ticket='',proposal='',build_ticket='',
+         moved_from='',built_at='',withdrawn_by=0,declaration_gone_at='',duplicate_of=''
+         WHERE finding_id=?1 AND NOT EXISTS(
+             WITH RECURSIVE chain(id) AS (
+                 VALUES(?1)
+                 UNION SELECT h.duplicate_of FROM chain
+                     CROSS JOIN main.held_findings h ON h.finding_id=chain.id WHERE h.duplicate_of!=''
+             )
+             SELECT 1 FROM chain CROSS JOIN main.held_findings h ON h.finding_id=chain.id
+             WHERE h.state!='withdrawn'
+             OR NOT (h.duplicate_of!='' OR h.declaration_gone_at!=''
+                 OR (h.withdrawn_by>0 AND h.proposal='')
+                 OR EXISTS(SELECT 1 FROM main.rule_body_withdrawals
+                     WHERE finding_id=h.finding_id))
+             OR (h.finding_id=?1 AND EXISTS(
+                 SELECT 1 FROM main.rule_body_withdrawals WHERE finding_id=?1))
+             OR EXISTS(SELECT 1 FROM main.fold_withdrawals
+                 WHERE finding_id=h.finding_id AND unfolded_at!=''))",
+        [id],
+    )?;
+    Ok(())
 }
 
 #[derive(Deserialize)]

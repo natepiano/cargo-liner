@@ -88,6 +88,16 @@ impl<'a> SupersedingJudgments<'a> {
         {
             return Ok(NewerJudgment::NotJudgedAgain);
         }
+        // A held judgment settles an older finding only when its ticket has a finding at the cell.
+        if row.verdict == Verdict::Held
+            && !self
+                .ledger
+                .finding_paths(finding, &row.ticket)?
+                .iter()
+                .any(|held| path == if manifest { tip.crate_of(held) } else { held })
+        {
+            return Ok(NewerJudgment::NotJudgedAgain);
+        }
         let CommitResolution::Resolved(historical) = source.resolve_commit(&row.commit)?.clone()
         else {
             return Ok(NewerJudgment::NotJudgedAgain);

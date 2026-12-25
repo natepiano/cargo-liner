@@ -92,9 +92,8 @@ fn fold(db: &Connection, plan: Fold) -> Result<(), WriteError> {
 
 fn unfold(db: &Connection, plan: Unfold) -> Result<(), WriteError> {
     publication::check_revision(db, plan.revision)?;
-    for id in plan.restored {
-        db.execute("UPDATE main.held_findings SET state=CASE WHEN proposal='' THEN 'unfiled' ELSE 'filed' END,
-            duplicate_of='',updated_at=? WHERE finding_id=?", [&plan.recorded_at,&id])?;
+    for id in &plan.restored {
+        restore(db, id, &plan.recorded_at)?;
     }
     for id in &plan.withdrawn {
         db.execute(
@@ -108,6 +107,16 @@ fn unfold(db: &Connection, plan: Unfold) -> Result<(), WriteError> {
             [&id, &plan.recorded_at],
         )?;
     }
+    Ok(())
+}
+
+/// Make one member of a fold live again. A filed finding returns to its decision.
+pub(super) fn restore(db: &Connection, id: &str, now: &str) -> Result<(), WriteError> {
+    db.execute(
+        "UPDATE main.held_findings SET state=CASE WHEN proposal='' THEN 'unfiled' ELSE 'filed' END,
+         duplicate_of='',updated_at=? WHERE finding_id=?",
+        [now, id],
+    )?;
     Ok(())
 }
 

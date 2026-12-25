@@ -339,6 +339,18 @@ fn ticket_assignment_race_keeps_one_branch_and_first_base() -> TestResult<()> {
     Ok(())
 }
 
+const HOLD_COLUMNS: &str = "
+    ALTER TABLE held_findings ADD COLUMN moved_from TEXT DEFAULT '';
+    ALTER TABLE held_findings ADD COLUMN anchor_commit TEXT DEFAULT '';
+    ALTER TABLE held_findings ADD COLUMN line INTEGER DEFAULT 1;
+    ALTER TABLE held_findings ADD COLUMN text TEXT DEFAULT '';
+    ALTER TABLE held_findings ADD COLUMN followed_from TEXT DEFAULT '';
+    ALTER TABLE held_findings ADD COLUMN followed_from_line INTEGER DEFAULT 0;
+    ALTER TABLE held_findings ADD COLUMN followed_at TEXT DEFAULT '';
+    ALTER TABLE held_findings ADD COLUMN followed_from_commit TEXT DEFAULT '';
+    CREATE TABLE fold_withdrawals(finding_id TEXT PRIMARY KEY,unfolded_at TEXT NOT NULL);
+";
+
 fn edit_fixture(database: &Path) -> TestResult<Connection> {
     let db = Connection::open(database)?;
     db.execute_batch(SCHEMA)?;
@@ -354,6 +366,7 @@ fn edit_fixture(database: &Path) -> TestResult<Connection> {
         ALTER TABLE held_findings ADD COLUMN ticket TEXT DEFAULT '';
         INSERT INTO held_findings VALUES('b','rule','b.rs','filed','proposal.md','1','',''),
         ('c','rule','c.rs','filed','proposal.md','1','',''),('d','other','d.rs','filed','other.md','1','','');
+        ALTER TABLE held_findings ADD COLUMN duplicate_of TEXT DEFAULT '';
         INSERT INTO ticket_proposals VALUES('1','other.md');
         UPDATE tickets SET finding_ids='["finding","b","c","d"]', rules='["rule","other"]',
             rule_blobs='{"rule":"one","other":"two"}';
@@ -456,6 +469,128 @@ fn ticket_edit_path_and_refusal_keep_decisions() -> TestResult<()> {
     Ok(())
 }
 
+#[test]
+fn path_yield_drops_a_decision_without_findings() -> TestResult<()> {
+    let root = fixture_tempdir("ticket-path-decision-");
+    let path = root.path().join("db");
+    let db = edit_fixture(&path)?;
+    let request = edit(&json!({"action":"yield-path","path":"d.rs"}));
+    successful(&call(&path, "yield-path", &request)?)?;
+    let kept: (String, String, String) = db.query_row(
+        "SELECT rules,rule_blobs,(SELECT group_concat(proposal) FROM ticket_proposals)
+         FROM tickets",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    assert_eq!(
+        kept,
+        (
+            r#"["rule"]"#.into(),
+            r#"{"rule": "one"}"#.into(),
+            "proposal.md".into()
+        )
+    );
+    // The refusal checks each decision that the ticket still lists.
+    let refusal = edit(
+        &json!({"action":"refuse","entries":[{"identity":"c","reason":"first"}],
+        "decision_rules":{"proposal.md":"rule"}}),
+    );
+    successful(&call(&path, "refuse", &refusal)?)?;
+    Ok(())
+}
+
+#[test]
+fn path_yield_that_keeps_only_waived_findings_names_the_drop_command() -> TestResult<()> {
+    let root = fixture_tempdir("ticket-path-waived-");
+    let path = root.path().join("db");
+    let db = edit_fixture(&path)?;
+    db.execute_batch("UPDATE held_findings SET state='waived' WHERE finding_id!='b'")?;
+    let request = json!({"operation":"yield_path","id":"1","path":"b.rs"});
+    let output = call(&path, "yield-path", &request)?;
+    assert_eq!(output.status.code(), Some(2));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr).trim(),
+        "1: b.rs holds every finding the ticket has left; drop the ticket with style_ledger.py ticket drop"
+    );
+    Ok(())
+}
+
+#[test]
+fn path_yield_leaves_one_live_finding_for_each_member_that_is_held_again() -> TestResult<()> {
+    let root = fixture_tempdir("ticket-path-fold-");
+    let path = root.path().join("db");
+    let db = edit_fixture(&path)?;
+    db.execute_batch(HOLD_COLUMNS)?;
+    db.execute_batch(
+        r#"
+        ALTER TABLE held_findings ADD COLUMN withdrawn_by INTEGER DEFAULT 0;
+        ALTER TABLE held_findings ADD COLUMN declaration_gone_at TEXT DEFAULT '';
+        ALTER TABLE held_findings ADD COLUMN built_at TEXT DEFAULT '';
+        ALTER TABLE held_findings ADD COLUMN kind TEXT DEFAULT '';
+        ALTER TABLE held_findings ADD COLUMN before TEXT DEFAULT '';
+        ALTER TABLE held_findings ADD COLUMN after TEXT DEFAULT '';
+        ALTER TABLE held_findings ADD COLUMN rule_blob TEXT DEFAULT '';
+        ALTER TABLE held_findings ADD COLUMN created_at TEXT DEFAULT '';
+        CREATE TABLE rule_body_withdrawals(finding_id PRIMARY KEY,rule_blob);
+        UPDATE tickets SET kind='read',files='["a_tests.rs"]',finding_ids='[]';
+        INSERT INTO held_findings(finding_id,rule,path,state,proposal,build_ticket,updated_at,ticket,duplicate_of)
+        VALUES('fold','rule','a_tests.rs','unfiled','','','old','1',''),
+        ('earlier-fold','rule','a_tests.rs','withdrawn','','','old','1','fold'),
+        ('own','rule','a_tests.rs','withdrawn','','','old','1','fold'),
+        ('other-ticket','rule','a_tests.rs','withdrawn','','','old','2','fold'),
+        ('other-ticket-filed','rule','a_tests.rs','withdrawn','proposal.md','','old','2','fold'),
+        ('other-ticket-earlier','rule','a_tests.rs','withdrawn','','','old','2','earlier-fold'),
+        ('other-path','rule','moved_tests.rs','withdrawn','','','old','1','fold');
+        UPDATE held_findings SET line=3 WHERE finding_id='own';
+        UPDATE held_findings SET line=7 WHERE finding_id='other-ticket';
+    "#,
+    )?;
+    let request = edit(&json!({"action":"yield-path","path":"a_tests.rs"}));
+    successful(&call(&path, "yield-path", &request)?)?;
+    let findings: String = db.query_row(
+        "SELECT json_group_array(json_array(finding_id,state,duplicate_of)) FROM
+         (SELECT * FROM held_findings WHERE path LIKE '%_tests.rs' ORDER BY finding_id)",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(
+        serde_json::from_str::<Value>(&findings)?,
+        json!([
+            ["other-path", "unfiled", ""],
+            ["other-ticket", "unfiled", ""],
+            ["other-ticket-earlier", "unfiled", ""],
+            ["other-ticket-filed", "filed", ""]
+        ])
+    );
+
+    // The ledger extension selects "new" for a free identity and "take_over" for a stored one.
+    let new = json!({"new": {
+        "rule": "rule", "rule_blob": "", "kind": "restructure", "before": "", "after": ""
+    }});
+    for (identity, line, change) in [("own", 3, new), ("other-ticket", 7, json!("take_over"))] {
+        let request = json!({
+            "revision": 1, "identity": identity, "ticket": "3", "anchor": "base",
+            "path": "a_tests.rs", "line": line, "text": "", "recorded_at": "later",
+            "change": change
+        });
+        successful(&call(&path, "hold", &request)?)?;
+    }
+    let held: String = db.query_row(
+        "SELECT json_group_array(json_array(line,finding_id,state,ticket)) FROM
+         (SELECT * FROM held_findings WHERE line IN (3,7) ORDER BY line)",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(
+        serde_json::from_str::<Value>(&held)?,
+        json!([
+            [3, "own", "unfiled", "3"],
+            [7, "other-ticket", "unfiled", "3"]
+        ])
+    );
+    Ok(())
+}
+
 fn publication_fixture(path: &Path) -> TestResult<Connection> {
     let db = Connection::open(path)?;
     db.execute_batch(SCHEMA)?;
@@ -476,6 +611,107 @@ fn publication_fixture(path: &Path) -> TestResult<Connection> {
         END;
     ")?;
     Ok(db)
+}
+
+#[test]
+fn hold_reopens_only_a_finding_without_a_standing_withdrawal() -> TestResult<()> {
+    let root = fixture_tempdir("ticket-hold-again-");
+    let path = root.path().join("db");
+    let db = publication_fixture(&path)?;
+    db.execute_batch(HOLD_COLUMNS)?;
+    db.execute_batch(
+        "ALTER TABLE held_findings ADD COLUMN ticket TEXT DEFAULT '';
+         INSERT INTO held_findings(finding_id,rule,path,state,proposal,build_ticket,updated_at,
+             withdrawn_by,duplicate_of,declaration_gone_at,ticket) VALUES
+             ('judged','rule','src/lib.rs','withdrawn','','','old',7,'','','1'),
+             ('judged-no-base','rule','src/lib.rs','withdrawn','','','old',7,'','','1'),
+             ('gone','rule','src/lib.rs','withdrawn','','','old',0,'','tip','1'),
+             ('gone-filed','rule','src/lib.rs','withdrawn','proposal.md','','old',0,'','tip','1'),
+             ('gone-same-ticket','rule','src/lib.rs','withdrawn','','','old',0,'','tip','2'),
+             ('missing-fold','rule','src/lib.rs','withdrawn','','','old',0,'removed','','1'),
+             ('missing-fold-filed','rule','src/lib.rs','withdrawn','proposal.md','','old',0,'removed','','1'),
+             ('judged-fold','rule','src/lib.rs','withdrawn','','','old',7,'','','1'),
+             ('gone-fold','rule','src/lib.rs','withdrawn','proposal.md','','old',0,'','tip','1'),
+             ('judged-fold-member','rule','src/lib.rs','withdrawn','','','old',0,'judged-fold','','1'),
+             ('gone-fold-member','rule','src/lib.rs','withdrawn','proposal.md','','old',0,'gone-fold','','1'),
+             ('inner-fold','rule','src/lib.rs','withdrawn','','','old',0,'judged-fold','','1'),
+             ('inner-fold-member','rule','src/lib.rs','withdrawn','','','old',0,'inner-fold','','1'),
+             ('rule-text-fold','rule','src/lib.rs','withdrawn','','','old',0,'','','1'),
+             ('rule-text-fold-member','rule','src/lib.rs','withdrawn','','','old',0,'rule-text-fold','','1'),
+             ('waived-fold','rule','src/lib.rs','waived','','','old',0,'','','1'),
+             ('waived-fold-member','rule','src/lib.rs','withdrawn','','','old',0,'waived-fold','','1'),
+             ('built-fold','rule','src/lib.rs','built','proposal.md','','old',0,'','','1'),
+             ('built-fold-member','rule','src/lib.rs','withdrawn','','','old',0,'built-fold','','1'),
+             ('exception-member','rule','src/lib.rs','withdrawn','','','old',0,'exception','','1'),
+             ('unfolded-member','rule','src/lib.rs','withdrawn','','','old',0,'unfolded','','1'),
+             ('rule-text','rule','src/lib.rs','withdrawn','','','old',7,'','tip','1'),
+             ('duplicate','rule','src/lib.rs','withdrawn','','','old',7,'judged','tip','1'),
+             ('exception','rule','src/lib.rs','withdrawn','proposal.md','','old',7,'','','1'),
+             ('unfolded','rule','src/lib.rs','withdrawn','','','old',7,'','tip','1'),
+             ('no-reason','rule','src/lib.rs','withdrawn','','','old',0,'','','1');
+         INSERT INTO rule_body_withdrawals VALUES('rule-text','blob'),('rule-text-fold','blob');
+         INSERT INTO fold_withdrawals VALUES('unfolded','old');",
+    )?;
+    let revision: i64 =
+        db.query_row("SELECT revision FROM ledger_revision", [], |row| row.get(0))?;
+    let row = |identity: &str| -> TestResult<String> {
+        Ok(db.query_row(
+            "SELECT json_array(state,ticket,proposal,withdrawn_by,declaration_gone_at,duplicate_of,
+             line,updated_at) FROM held_findings WHERE finding_id=?",
+            [identity],
+            |row| row.get(0),
+        )?)
+    };
+    let hold = |identity: &str, anchor: &str| -> TestResult<()> {
+        let request = json!({
+            "revision": revision, "identity": identity, "ticket": "2", "anchor": anchor,
+            "path": "src/lib.rs", "line": 5, "text": "", "recorded_at": "now",
+            "change": "take_over"
+        });
+        assert_eq!(
+            successful(&call(&path, "hold", &request)?)?["status"],
+            "applied"
+        );
+        Ok(())
+    };
+    // A ticket without a base keeps the proved line.
+    for (identity, anchor, line) in [
+        ("judged", "base", 5),
+        ("judged-no-base", "", 1),
+        ("gone", "base", 5),
+        ("gone-filed", "base", 5),
+        ("gone-same-ticket", "base", 5),
+        ("missing-fold", "base", 5),
+        ("missing-fold-filed", "base", 5),
+        ("judged-fold-member", "base", 5),
+        ("gone-fold-member", "base", 5),
+        ("inner-fold-member", "base", 5),
+        ("rule-text-fold-member", "base", 5),
+    ] {
+        hold(identity, anchor)?;
+        assert_eq!(
+            row(identity)?,
+            json!(["unfiled", "2", "", 0, "", "", line, "now"]).to_string(),
+            "{identity}"
+        );
+    }
+    for identity in [
+        "rule-text",
+        "rule-text-fold",
+        "duplicate",
+        "exception",
+        "unfolded",
+        "no-reason",
+        "waived-fold-member",
+        "built-fold-member",
+        "exception-member",
+        "unfolded-member",
+    ] {
+        let before = row(identity)?;
+        hold(identity, "base")?;
+        assert_eq!(row(identity)?, before, "{identity}");
+    }
+    Ok(())
 }
 
 #[test]

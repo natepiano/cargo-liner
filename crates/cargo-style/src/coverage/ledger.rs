@@ -8,6 +8,7 @@ use serde::Serialize;
 
 use crate::ledger_read;
 use crate::ledger_read::LedgerReadFailure;
+use crate::ledger_read::decisions::DecisionFinding;
 use crate::site_ledger::InputScope;
 use crate::site_ledger::ReadScope;
 
@@ -171,6 +172,24 @@ impl<'a> CoverageLedger<'a> {
             result.push(Judgment::read(row)?);
         }
         Ok(result)
+    }
+
+    /// Read the path of each finding, in any state, that this ticket holds under the rule of
+    /// `older`. A finding that is withdrawn into `older` does not count.
+    pub(super) fn finding_paths(
+        &self,
+        older: &DecisionFinding,
+        ticket: &str,
+    ) -> Result<Vec<String>, LedgerReadFailure> {
+        let mut query = self.connection.prepare_cached(
+            "SELECT path FROM held_findings WHERE rule=?1 AND ticket=?2 AND duplicate_of!=?3",
+        )?;
+        let paths = query
+            .query_map([older.rule.as_str(), ticket, older.id.as_str()], |row| {
+                row.get(0)
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(paths)
     }
 
     pub(super) fn prior_generation(

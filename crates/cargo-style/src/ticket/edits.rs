@@ -11,6 +11,7 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use super::assignment;
+use super::fold;
 use super::store::Reply;
 use super::write_error::WriteError;
 use super::write_error::WriteError::Refused;
@@ -251,6 +252,7 @@ fn yield_path(
         "DELETE FROM main.judgments WHERE ticket=? AND path=?",
         [id, path],
     )?;
+    restore_members(db, id, now, path)?;
     db.execute(
         "DELETE FROM main.held_findings WHERE ticket=? AND path=? AND state='unfiled'",
         [id, path],
@@ -260,6 +262,26 @@ fn yield_path(
         [id, path, now],
     )?;
     Ok(Some(released))
+}
+
+/// Make each member of the folds that this path yield removes live again.
+fn restore_members(db: &Connection, id: &str, now: &str, path: &str) -> Result<(), WriteError> {
+    let mut query = db.prepare(
+        "SELECT finding_id FROM main.held_findings WHERE duplicate_of IN
+         (SELECT finding_id FROM main.held_findings WHERE ticket=? AND path=? AND state='unfiled')",
+    )?;
+    // A restored member can itself be a fold that the yield removes, so read again.
+    loop {
+        let members = query
+            .query_map([id, path], |row| row.get(0))?
+            .collect::<Result<Vec<String>, _>>()?;
+        if members.is_empty() {
+            return Ok(());
+        }
+        for member in &members {
+            fold::restore(db, member, now)?;
+        }
+    }
 }
 
 fn yield_findings(
@@ -336,7 +358,7 @@ fn release_members(
         "UPDATE main.tickets SET finding_ids=?,updated_at=? WHERE id=?",
         params![facts::spaced_python_json(&remaining)?, now, id],
     )?;
-    if action == "yield-findings" {
+    if action != "refuse" {
         trim(db, id, kept)?;
     }
     Ok(())

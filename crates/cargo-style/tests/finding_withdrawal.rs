@@ -22,18 +22,7 @@ fn finding_withdrawal_matches_python_and_keeps_builds() -> TestResult<()> {
     let oracle = python_reply(root)?;
     let database = root.join("ledger.sqlite");
     let saved = fs::read(&database)?;
-    let reply = json_reply(
-        &output_with_input(
-            FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"))
-                .env("STYLE_HISTORY_NATE_STYLE_DIR", root.join("global-rules"))
-                .args(["finding", "--withdraw", "--repo"])
-                .arg(root.join("repo"))
-                .arg("--ledger")
-                .arg(&database),
-            &[],
-        )?,
-        "Rust",
-    )?;
+    let reply = finding_withdrawal(root)?;
     assert_eq!(fs::read(database)?, saved);
     assert_eq!(reply["withdrawn"], oracle["withdrawn"]);
     assert_eq!(reply["kept"], oracle["kept"]);
@@ -47,7 +36,74 @@ fn finding_withdrawal_matches_python_and_keeps_builds() -> TestResult<()> {
     Ok(())
 }
 
-fn assert_finding_ids(entries: &Value, expected: [&str; 2]) -> TestResult<()> {
+fn finding_withdrawal(root: &Path) -> TestResult<Value> {
+    json_reply(
+        &output_with_input(
+            FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"))
+                .env("STYLE_HISTORY_NATE_STYLE_DIR", root.join("global-rules"))
+                .args(["finding", "--withdraw", "--repo"])
+                .arg(root.join("repo"))
+                .arg("--ledger")
+                .arg(root.join("ledger.sqlite")),
+            &[],
+        )?,
+        "Rust",
+    )
+}
+
+#[test]
+fn held_judgment_withdraws_only_when_its_ticket_has_a_finding_at_the_cell() -> TestResult<()> {
+    let directory = fixture_tempdir("cargo-style-held-judgment-");
+    let root = directory.path();
+    let _ = python_reply(root)?;
+    let db = Connection::open(root.join("ledger.sqlite"))?;
+    // The later ticket records "held", but it has no finding at either cell.
+    assert_eq!(
+        db.execute(
+            "UPDATE judgments SET verdict='held' WHERE ticket='newer'",
+            []
+        )?,
+        4
+    );
+    let reply = finding_withdrawal(root)?;
+    assert_finding_ids(&reply["withdrawn"], ["body-withdrawn"])?;
+    assert_finding_ids(&reply["kept"], ["body-kept"])?;
+
+    // A finding of the later ticket at a different cell does not count.
+    db.execute_batch(
+        "CREATE TEMP TABLE newer AS SELECT * FROM held_findings
+             WHERE finding_id IN ('judgment-withdrawn','judgment-kept');
+         UPDATE newer SET finding_id='newer-'||finding_id,ticket='newer',state='built',
+             build_ticket='',text='fn other_name() {}',before='other_name',path='src/stale.rs';
+         INSERT INTO held_findings SELECT * FROM newer;",
+    )?;
+    let reply = finding_withdrawal(root)?;
+    assert_finding_ids(&reply["withdrawn"], ["body-withdrawn"])?;
+    assert_finding_ids(&reply["kept"], ["body-kept"])?;
+
+    // A different finding at the cell counts in any state.
+    db.execute_batch(
+        "UPDATE held_findings SET path='src/withdrawn.rs' WHERE finding_id='newer-judgment-withdrawn';
+         UPDATE held_findings SET path='src/kept.rs' WHERE finding_id='newer-judgment-kept';",
+    )?;
+    let reply = finding_withdrawal(root)?;
+    assert_finding_ids(
+        &reply["withdrawn"],
+        ["body-withdrawn", "judgment-withdrawn"],
+    )?;
+    assert_finding_ids(&reply["kept"], ["body-kept", "judgment-kept"])?;
+
+    // A finding that is withdrawn into the older finding does not count.
+    db.execute_batch(
+        "UPDATE held_findings SET state='withdrawn',duplicate_of=substr(finding_id,length('newer-')+1)
+             WHERE ticket='newer';",
+    )?;
+    let reply = finding_withdrawal(root)?;
+    assert_finding_ids(&reply["withdrawn"], ["body-withdrawn"])?;
+    assert_finding_ids(&reply["kept"], ["body-kept"])
+}
+
+fn assert_finding_ids<const N: usize>(entries: &Value, expected: [&str; N]) -> TestResult<()> {
     let ids: Vec<Option<&str>> = entries
         .as_array()
         .ok_or("expected withdrawal entries")?

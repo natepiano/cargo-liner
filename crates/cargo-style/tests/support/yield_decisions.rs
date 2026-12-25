@@ -57,10 +57,10 @@ fn setup(repo: &Path) -> TestResult<Connection> {
         CREATE TABLE sync(id,tip);
         CREATE TABLE finding_needs(finding_id,path);
         CREATE TABLE blocked_finding_needs(finding_id,path);
-        CREATE TABLE held_findings(finding_id,path,kind,before,after);
-        INSERT INTO held_findings VALUES('a','src/a.rs','rename','Alpha','Rename src/a.rs to src/first.rs'),
-        ('b','src/b.rs','rename','Beta','Rename src/b.rs to src/second.rs'),
-        ('c','src/c.rs','type','u8','u16'),('d','src/d.rs','type','u8','u16');"#)?;
+        CREATE TABLE held_findings(finding_id,path,kind,before,after,state);
+        INSERT INTO held_findings VALUES('a','src/a.rs','rename','Alpha','Rename src/a.rs to src/first.rs','filed'),
+        ('b','src/b.rs','rename','Beta','Rename src/b.rs to src/second.rs','filed'),
+        ('c','src/c.rs','type','u8','u16','filed'),('d','src/d.rs','type','u8','u16','filed');"#)?;
     db.execute("INSERT INTO sync VALUES(1,?)", [tip])?;
     Ok(db)
 }

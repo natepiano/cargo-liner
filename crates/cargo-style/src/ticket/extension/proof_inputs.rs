@@ -122,11 +122,22 @@ impl Selection<'_> {
                 AND j.verdict!='removed' AND j.recorded_at>CASE WHEN h.followed_at='' THEN h.created_at ELSE h.updated_at END
                 AND (p.value->>2='manifest' OR j.path=h.path))",
             [&pins], |row| row.get(0))?;
+        // A held judgment settles a candidate only when its ticket has a finding at the cell.
+        let evidence: String = self.db.query_row(
+            "SELECT json_group_array(value) FROM (
+                SELECT value FROM json_each(?1)
+                UNION SELECT other.finding_id FROM json_each(?1) p
+                    JOIN held_findings h ON h.finding_id=p.value
+                    JOIN active_judgments j ON j.rule=h.rule AND j.ticket!=h.ticket AND j.verdict='held'
+                    JOIN held_findings other ON other.rule=j.rule AND other.ticket=j.ticket
+                    WHERE (j.path=h.path OR j.path='.' OR substr(h.path,1,length(j.path)+1)=j.path||'/')
+                    AND (j.path=other.path OR j.path='.' OR substr(other.path,1,length(j.path)+1)=j.path||'/'))",
+            [&ids], |row| row.get(0))?;
         let members = "WHERE finding_id IN (SELECT value FROM json_each(?))";
-        self.select(Evidence::Findings, members, [&ids])?;
+        self.select(Evidence::Findings, members, [&evidence])?;
         self.select(Evidence::RuleWithdrawals, members, [&ids])?;
         self.select(Evidence::FoldWithdrawals, members, [&ids])?;
-        self.select(Evidence::Tickets, "WHERE id IN (SELECT ticket FROM held_findings WHERE finding_id IN (SELECT value FROM json_each(?)))", [&ids])?;
+        self.select(Evidence::Tickets, "WHERE id IN (SELECT ticket FROM held_findings WHERE finding_id IN (SELECT value FROM json_each(?)))", [&evidence])?;
         // The Git reader resolves a manifest cell from the member paths at the synced tip.
         self.select(
             Evidence::Judgments,
