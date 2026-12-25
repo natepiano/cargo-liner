@@ -1,6 +1,7 @@
 mod command;
 mod handle;
 mod pause_state;
+mod project_availability;
 mod request;
 mod run_origin;
 mod supervisor;
@@ -40,7 +41,6 @@ pub(crate) use pause_state::LintPause;
 use pause_state::PauseState;
 pub(crate) use pause_state::ProjectPause;
 pub use request::RegisterProjectRequest;
-use request::project_availability;
 pub use request::project_is_eligible;
 pub use run_origin::LintRunOrigin;
 pub use supervisor::RuntimeHandle;
