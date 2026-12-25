@@ -5310,6 +5310,127 @@ fn a_plan_shrink_hold_releases_after_squash_integration() -> TestResult {
     Ok(())
 }
 
+/// Only the plan file lands. No claim holds `notes.md`, so the hold ends, and its ref is the last
+/// one that keeps the commit of `notes.md`.
+#[test]
+fn a_plan_shrink_hold_keeps_a_commit_with_a_file_that_did_not_land() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let trunk = repository.path();
+    let plan = "README.md";
+    let (_directory, holder) = add_worktree_without_configuration(&repository, "partial-shrink")?;
+    checkpoint_phase(
+        &holder,
+        &[
+            "claim",
+            "file:finished.rs",
+            "--plan",
+            plan,
+            "--phase",
+            "1",
+            "--json",
+        ],
+    )?;
+    let edit = run_pre_tool_use(&holder, &edit_payload(&holder, plan, Some("director")))?;
+    require_success(&edit, "the plan shrink edit")?;
+    let events = journal_events(trunk)?;
+    let hold = events
+        .iter()
+        .find(|event| event["source"]["kind"] == "plan_shrink")
+        .ok_or_else(|| failure("the edit should create a plan shrink hold"))?;
+    let id = required_string(hold, "/reservation_id", "the plan shrink hold")?;
+    fs::write(holder.join(plan), "# Phase one as built\n")?;
+    fs::write(holder.join("notes.md"), "# Notes\n")?;
+    GIT.run_without_hooks(&holder, ["add", plan, "notes.md"]);
+    GIT.run_without_hooks(&holder, ["commit", "--quiet", "-m", "shrink phase one"]);
+    let shrink = git_revision(&holder, "HEAD")?;
+    let recorded = run_berth(trunk, &["board", "--json"])?;
+    require_success(&recorded, "the board before the landing")?;
+    assert_eq!(
+        git_revision(trunk, &format!("refs/cargo-berth/heads/{id}/{shrink}"))?,
+        shrink
+    );
+
+    GIT.run_without_hooks(
+        trunk,
+        ["checkout", "partial-shrink", "--", plan, "finished.rs"],
+    );
+    GIT.run_without_hooks(trunk, ["commit", "--quiet", "-m", "integrate the plan"]);
+    GIT.run_without_hooks(&holder, ["switch", "--quiet", "--detach", TRUNK_BRANCH]);
+    GIT.run_without_hooks(&holder, ["branch", "--quiet", "-D", "partial-shrink"]);
+    let settled = run_berth(trunk, &["board", "--json"])?;
+    require_success(&settled, "the board after the landing")?;
+    assert!(
+        journal_events(trunk)?
+            .iter()
+            .any(|event| event["op"] == "release" && event["reservation_id"] == id)
+    );
+    assert_eq!(
+        git_revision(trunk, &format!("refs/cargo-berth/kept-work/{id}/{shrink}"))?,
+        shrink
+    );
+    Ok(())
+}
+
+/// The command that ends the reservation runs in another session. The owner session gets the
+/// message at its next hook, and no later hook repeats it.
+#[test]
+fn the_owner_session_learns_of_a_kept_commit_one_time() -> TestResult {
+    let repository = CONFIGURED_REPOSITORY.instantiate();
+    let trunk = repository.path();
+    let path = "kept.rs";
+    let (_directory, holder) = add_worktree_without_configuration(&repository, "kept")?;
+    let id = claim_path(&holder, path, HOLDER_SESSION)?;
+    commit_fixture_file(&holder, path)?;
+    let replaced = git_revision(&holder, "HEAD")?;
+    require_success(
+        &run_berth(trunk, &["board", "--json"])?,
+        "the board that records the first commit",
+    )?;
+    fs::write(holder.join(path), "amended file\n")?;
+    GIT.run_without_hooks(
+        &holder,
+        ["commit", "--quiet", "--all", "--amend", "--no-edit"],
+    );
+    require_success(
+        &run_berth(trunk, &["board", "--json"])?,
+        "the board that records the amended commit",
+    )?;
+    GIT.run_without_hooks(trunk, ["merge", "--quiet", "--squash", "kept"]);
+    GIT.run_without_hooks(trunk, ["commit", "--quiet", "-m", "integrate the file"]);
+    GIT.run_without_hooks(&holder, ["switch", "--quiet", "--detach", TRUNK_BRANCH]);
+    GIT.run_without_hooks(&holder, ["branch", "--quiet", "-D", "kept"]);
+    let ended = run_berth_with_session(trunk, &["board", "--json"], BOARD_SESSION)?;
+    require_success(&ended, "the board that ends the reservation")?;
+    assert_eq!(
+        git_revision(
+            trunk,
+            &format!("refs/cargo-berth/kept-work/{id}/{replaced}")
+        )?,
+        replaced
+    );
+
+    let told =
+        format!("Reservation {id} ended, but {TRUNK_BRANCH} has no proof of commit {replaced}.");
+    let output = run_post_tool_use(&holder, &bash_payload(&holder, HOLDER_SESSION))?;
+    let feedback = hook_feedback(&output, HookResponseEvent::PostToolUse, "the kept commit")?;
+    assert_eq!(
+        feedback.additional_context.matches(&told).count(),
+        1,
+        "{feedback:?}"
+    );
+    let repeated = run_session_start(
+        &holder,
+        &session_start_payload(&holder, Some(HOLDER_SESSION)),
+        &AmbientHarnessSession::Absent,
+    )?;
+    require_success(&repeated, "the next session start")?;
+    assert!(
+        !String::from_utf8_lossy(&repeated.stdout).contains(&told),
+        "{repeated:?}"
+    );
+    Ok(())
+}
+
 #[test]
 fn pre_tool_use_adds_a_plan_shrink_to_the_active_markerless_worktree_reservation() -> TestResult {
     let repository = CONFIGURED_REPOSITORY.instantiate();

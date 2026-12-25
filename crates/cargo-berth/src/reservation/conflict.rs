@@ -16,6 +16,7 @@ use crate::ids::CoordinationRunId;
 use crate::ids::RecordedAt;
 use crate::ids::ReservationId;
 use crate::ids::ReservationRevision;
+use crate::ids::ReservationScopePath;
 use crate::ids::WorktreeId;
 use crate::ledger::ClaimHeadSnapshot;
 use crate::ledger::ClaimSource;
@@ -43,6 +44,11 @@ pub(crate) struct ReservationConflict {
     pub(crate) purpose:                ReservationPurpose,
     /// The holder scopes that intersect the requested scopes.
     pub(crate) overlapping_scopes:     ReservationScopeSet,
+    /// The `overlapping_scopes` that the holder did not reserve. It protects them only because its
+    /// saved commits changed them. The refusal names them, and the payload does not have them.
+    #[schemars(skip)]
+    #[serde(skip)]
+    pub(crate) accepted_files:         Vec<ReservationScopePath>,
     /// When the holder acquired the reservation.
     #[schemars(with = "String", length(min = 1))]
     pub(super) claimed_at:             RecordedAt,
@@ -69,6 +75,7 @@ impl ReservationConflict {
             head_snapshot: holder.head_snapshot.clone(),
             source: holder.source.clone(),
             purpose: holder.purpose.clone(),
+            accepted_files: holder.accepted_files_in(&overlapping_scopes),
             overlapping_scopes,
             claimed_at: holder.claimed_at.clone(),
             activity: holder.freshness(observed_at).into(),

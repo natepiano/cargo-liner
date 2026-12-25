@@ -10,6 +10,7 @@
 #[cfg(test)]
 mod fixtures;
 mod journal_compaction;
+mod kept_history;
 mod maintenance;
 mod operation_records;
 mod superseded_extents;

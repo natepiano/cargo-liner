@@ -656,7 +656,7 @@ fn normalize_label(label: &str) -> String {
 
 Module qualification shows where a function belongs at each call site. Direct function imports hide
 that relationship; import the parent module instead. The fixer rewrites the `use` statement and
-qualifies its bare references in the file.
+qualifies its bare references in the scope of that `use`.
 See the [included files policy](#policy-included-files) for skipped files.
 
 **Before**
@@ -734,9 +734,17 @@ will not add `use io::Result;` where the file relies on prelude `Result` through
 
 #### Policy: Included files
 
-The import checks skip a file that a literal `include!("child.rs")` names. Its text shares the scope
+The import checks skip a file that `include!("child.rs")` or
+`include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/child.rs"))` names. Its text shares the scope
 of each file that includes it, so an added import could repeat a name there. `--fix` also keeps a
 re-export when its removal must add an import to such a file.
+
+In the file that has the `include!`, mend adds no import whose name is also in the included text.
+It also removes or renames no import whose name that text has. The import checks give no finding for
+such a fix. `--fix` and `--fix-pub-use` keep a re-export when its removal must make such a change.
+If mend cannot find or read the included text, such as in
+`include!(concat!(env!("OUT_DIR"), "/x.rs"))`, each name in that module counts as a name of the
+text.
 
 This policy applies to function imports, inline paths, local-relative imports, deep `super::` chains
 and imports inside a body.

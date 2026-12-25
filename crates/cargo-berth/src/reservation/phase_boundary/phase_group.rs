@@ -11,6 +11,7 @@ use crate::git;
 use crate::git::CheckpointEvidenceStep;
 use crate::git::CheckpointPathOwnership;
 use crate::git::CheckpointRefusal;
+use crate::git::CommitPaths;
 use crate::git::RepositorySnapshot;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationId;
@@ -137,19 +138,41 @@ impl PhaseWork {
         let commits = git::first_parent_commit_paths(repository_root, start, tip, landed)?;
         let off_line = own_line::commit_off_line(repository_root, start, &commits)?
             .map(|commit| commit.id.clone());
-        let mut changed = BTreeSet::new();
-        for commit in commits {
-            let phase_work = landed.iter().try_fold(Some(commit), |commit, tip| {
-                commit.map_or(Ok(None), |commit| commit.phase_work(repository, tip))
-            })?;
-            changed.extend(phase_work.into_iter().flat_map(|commit| commit.paths));
-        }
-        let files = changed
-            .iter()
-            .map(|path| checkpoint::file_scope(path))
-            .collect::<Result<_, _>>()?;
+        let files = changed_files(repository, commits, landed)?;
         Ok(Self { off_line, files })
     }
+}
+
+/// List the files that `commits` changed. A file that a trunk merge brought is not listed.
+pub(super) fn changed_files(
+    repository: &RepositorySnapshot,
+    commits: impl IntoIterator<Item = CommitPaths>,
+    landed: &[&GitObjectId],
+) -> Result<Vec<ReservationScope>, CheckpointRefusal> {
+    let mut changed = BTreeSet::new();
+    for commit in commits {
+        let phase_work = landed.iter().try_fold(Some(commit), |commit, tip| {
+            commit.map_or(Ok(None), |commit| commit.phase_work(repository, tip))
+        })?;
+        changed.extend(phase_work.into_iter().flat_map(|commit| commit.paths));
+    }
+    changed
+        .iter()
+        .map(|path| checkpoint::file_scope(path))
+        .collect()
+}
+
+/// List each of `files` that `reservation` does not hold.
+pub(super) fn unheld_files(
+    files: Vec<ReservationScope>,
+    reservation: &Reservation,
+    path_case: PathCase,
+) -> Vec<ReservationScopePath> {
+    files
+        .into_iter()
+        .filter(|scope| !checkpoint::owns_scope(reservation, scope, path_case))
+        .map(|scope| scope.path)
+        .collect()
 }
 
 /// Which paths the checkpoint must prove.
@@ -295,11 +318,7 @@ impl<'claim> PhaseGroup<'claim> {
         }
         let PhaseWork { off_line, files } =
             PhaseWork::read(repository, range.start, range.tip, landed)?;
-        let unreserved: Vec<_> = files
-            .into_iter()
-            .filter(|scope| !checkpoint::owns_scope(self.reservation, scope, path_case))
-            .map(|scope| scope.path)
-            .collect();
+        let unreserved = unheld_files(files, self.reservation, path_case);
         if let Some(commit) = off_line
             && let Some(path) = unreserved.first()
         {
@@ -376,7 +395,10 @@ impl<'claim> PhaseGroup<'claim> {
     }
 }
 
-fn reservation_session(event: &JournalEvent) -> Option<(ReservationId, &HarnessSessionId)> {
+/// The session that `event` gives to a reservation. The last event names the present owner.
+pub(crate) fn reservation_session(
+    event: &JournalEvent,
+) -> Option<(ReservationId, &HarnessSessionId)> {
     match &event.operation {
         JournalOperation::Claim { reservation_id, .. } => {
             Some((*reservation_id, event.harness_session()?))

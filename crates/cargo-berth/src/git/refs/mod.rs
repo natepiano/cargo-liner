@@ -16,11 +16,15 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Stdio;
 
+pub(crate) use recorded_heads::AppendedRecords;
+pub(crate) use recorded_heads::HeldCommits;
 pub(crate) use recorded_heads::RetireHeads;
 pub(crate) use recorded_heads::capture_head_warnings;
+pub(crate) use recorded_heads::held_commits;
+pub(crate) use recorded_heads::keep_commits_of_earlier_ends;
 pub(crate) use recorded_heads::protect_batch_heads;
 pub(crate) use recorded_heads::protect_claim;
-pub(crate) use recorded_heads::release as release_recorded_heads;
+pub(crate) use recorded_heads::remove_references;
 pub(crate) use remote_branch_copy::RemoteBranchCopy;
 
 use super::child::ChildProcess;
@@ -403,8 +407,8 @@ impl DeferredMaintenance {
         match self {
             Self::Retention(lock) => lock.maintenance_notice(),
             Self::HeadDeletion { references, lock } => format!(
-                "Git refused deletion of the recorded HEAD reference {}: {lock}. The next reconciliation will retry the deletion.",
-                references.join(", ")
+                "Git refused deletion of the {}: {lock}. The next reconciliation will retry the deletion.",
+                recorded_heads::described(references)
             ),
             Self::Both {
                 retention,

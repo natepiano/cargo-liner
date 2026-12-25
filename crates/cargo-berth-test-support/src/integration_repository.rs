@@ -28,6 +28,7 @@ use crate::berth_command;
 use crate::constants::CONFIGURATION_PATH;
 use crate::constants::FIRST_RUN;
 use crate::constants::JOURNAL_PATH;
+use crate::constants::PENDING_PREFIX;
 use crate::constants::RESERVATION_OPEN_EXIT_CODE;
 use crate::constants::SECOND_RUN;
 use crate::constants::SESSION_ENVIRONMENT;
@@ -948,6 +949,27 @@ pub fn read_journal(root: &Path) -> Vec<Value> {
         .expect("journal reads")
         .lines()
         .map(|line| serde_json::from_str(line).expect("journal entry decodes"))
+        .collect()
+}
+
+/// Each rewrite or bypass marker of the repository at `root` that no `cargo-berth` command settled.
+///
+/// # Panics
+///
+/// Panics when the common Git directory cannot be read.
+#[must_use]
+pub fn pending_markers(root: &Path) -> Vec<PathBuf> {
+    fs::read_dir(root.join(".git"))
+        .expect("common git directory should read")
+        .map(|entry| {
+            entry
+                .expect("common git directory entry should read")
+                .path()
+        })
+        .filter(|path| {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with(PENDING_PREFIX))
+        })
         .collect()
 }
 

@@ -4,6 +4,7 @@ use std::fmt::Write as _;
 
 use super::ReleaseRepositoryContext;
 use super::older_claim::OlderClaimWork;
+use crate::constants::KEEP_WORK_REASON;
 use crate::coordination_identity;
 use crate::git;
 use crate::git::CheckpointOwnershipCheck;
@@ -72,7 +73,8 @@ impl CheckpointRecovery {
                 " Only the holder of reservation {owner} can approve and run step 1. Do not run it for another holder. Wait until step 1 succeeds before you start step 2."
             );
             steps.push(format!(
-                "Only if the holder of {owner} agrees, that holder runs `cargo-berth release {owner} --keep-work --why 'Keep the original commit'`."
+                "Only if the holder of {owner} agrees, that holder runs `cargo-berth release {owner} --keep-work --why {}`.",
+                coordination_identity::shell_quote(KEEP_WORK_REASON)
             ));
         }
         steps.push(format!("`git switch -c <new-branch> {base}`"));

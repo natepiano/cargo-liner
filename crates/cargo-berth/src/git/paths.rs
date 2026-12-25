@@ -19,6 +19,7 @@ use super::checkpoint_evidence::CheckpointEvidence;
 use super::checkpoint_evidence::CheckpointEvidenceStep;
 use super::command;
 use super::command::GitReply;
+use super::constants::GIT_ANCESTOR_RANGE_INFIX;
 use super::constants::GIT_DENSE_COMBINED_ARG;
 use super::constants::GIT_DIFF_TREE_COMMAND;
 use super::constants::GIT_EXCLUDE_REVISION_PREFIX;
@@ -51,6 +52,7 @@ use super::constants::GIT_ROOT_ARG;
 use super::constants::GIT_STDIN_ARG;
 use super::constants::GIT_SYMMETRIC_RANGE_INFIX;
 use super::error::GitError;
+use super::error::GitOutputSource;
 use super::error::GitText;
 use super::object::CommitObjectResolution;
 use super::object::OperationObjectReader;
@@ -82,6 +84,7 @@ pub(crate) fn commit_range_touches_only(
             GIT_NAME_ONLY_ARG,
             GIT_NUL_TERMINATED_ARG,
             GIT_NO_RENAMES_ARG,
+            GIT_NO_SHOW_SIGNATURE_ARG,
             GIT_FIRST_PARENT_MERGE_DIFF_ARG,
             &range,
             GIT_PATHSPEC_SEPARATOR,
@@ -915,6 +918,7 @@ fn read_commit_paths<'argument>(
         GIT_NO_RENAMES_ARG,
         GIT_FIRST_PARENT_MERGE_DIFF_ARG,
         GIT_ROOT_ARG,
+        GIT_NO_SHOW_SIGNATURE_ARG,
     ]
     .into_iter()
     .map(str::to_owned)
@@ -1094,7 +1098,8 @@ pub(crate) fn checkpoint_range_intersection(
     unlanded_commit(repository_root, bases.lines(), excluded)
 }
 
-fn merge_bases(
+/// The merge bases of `left` and `right`, one in each line. Unrelated commits give no line.
+pub(crate) fn merge_bases(
     repository_root: &Path,
     left: &str,
     right: &str,
@@ -1388,12 +1393,13 @@ pub(crate) fn incursion_path_log(
 ) -> Result<GitReply, GitError> {
     let record_format =
         format!("--format=%x00{INCURSION_ATTRIBUTION_RECORD_MARKER}%x00%H%x00%ct%x00%s");
-    let mut arguments = Vec::with_capacity(boundary.len() + reservation_scope_paths.len() + 8);
+    let mut arguments = Vec::with_capacity(boundary.len() + reservation_scope_paths.len() + 9);
     arguments.extend([
         GIT_LOG_COMMAND.to_owned(),
         GIT_NUL_TERMINATED_ARG.to_owned(),
         GIT_NAME_ONLY_ARG.to_owned(),
         GIT_NO_RENAMES_ARG.to_owned(),
+        GIT_NO_SHOW_SIGNATURE_ARG.to_owned(),
         GIT_DENSE_COMBINED_ARG.to_owned(),
         record_format,
         target.to_string(),
@@ -1422,11 +1428,55 @@ pub(crate) fn files_without_commits_since(
     branch: &FullRefName,
     mut files: Vec<ReservationScopePath>,
 ) -> Result<Vec<ReservationScopePath>, GitError> {
+    let reply = touched_file_log(
+        repository_root,
+        GIT_MERGE_DIFF_PER_PARENT_ARG,
+        format!("{start}{GIT_SYMMETRIC_RANGE_INFIX}{branch}"),
+        &files,
+    )?;
+    let touched = touched_file_names(&reply).collect::<HashSet<_>>();
+    files.retain(|file| !touched.contains(file.as_str().as_bytes()));
+    Ok(files)
+}
+
+/// Return each file that a commit changed. The commits are those of `end` that `start` does not
+/// have.
+///
+/// A file stays in the result when a later commit removed it or gave it back its first content. A
+/// merge adds only the files that differ from all its parents.
+pub(crate) fn files_changed_since(
+    repository_root: &Path,
+    start: &GitObjectId,
+    end: &GitObjectId,
+) -> Result<Vec<ReservationScopePath>, GitError> {
+    let reply = touched_file_log(
+        repository_root,
+        GIT_DENSE_COMBINED_ARG,
+        format!("{start}{GIT_ANCESTOR_RANGE_INFIX}{end}"),
+        &[],
+    )?;
+    touched_file_names(&reply)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|name| {
+            let name = GitOutputSource::Child(&reply.source).text(name.to_vec())?;
+            GitOutputSource::Child(&reply.source).path(&name)
+        })
+        .collect()
+}
+
+/// Read the files that each commit of `range` touches. An empty list of `files` selects all files.
+fn touched_file_log(
+    repository_root: &Path,
+    merge_diff: &str,
+    range: String,
+    files: &[ReservationScopePath],
+) -> Result<GitReply, GitError> {
     let mut arguments = [
         GIT_LOG_COMMAND,
         GIT_NO_COMMIT_FORMAT_ARG,
         GIT_FULL_HISTORY_ARG,
-        GIT_MERGE_DIFF_PER_PARENT_ARG,
+        merge_diff,
         GIT_NAME_ONLY_ARG,
         GIT_NUL_TERMINATED_ARG,
         GIT_NO_RENAMES_ARG,
@@ -1436,15 +1486,19 @@ pub(crate) fn files_without_commits_since(
     ]
     .map(str::to_owned)
     .to_vec();
-    arguments.push(format!("{start}{GIT_SYMMETRIC_RANGE_INFIX}{branch}"));
+    arguments.push(range);
     arguments.push(GIT_PATHSPEC_SEPARATOR.to_owned());
     arguments.extend(
         files
             .iter()
             .map(|file| format!("{GIT_LITERAL_TOP_PATHSPEC_PREFIX}{file}")),
     );
-    let reply = command::query(repository_root, arguments)?.success()?;
-    let touched = reply
+    command::query(repository_root, arguments)?.success()
+}
+
+/// The file names of a [`touched_file_log`] reply.
+fn touched_file_names(reply: &GitReply) -> impl Iterator<Item = &[u8]> {
+    reply
         .output
         .stdout
         .split(|byte| *byte == 0)
@@ -1453,9 +1507,7 @@ pub(crate) fn files_without_commits_since(
             let start = name.iter().take_while(|byte| **byte == b'\n').count();
             &name[start..]
         })
-        .collect::<HashSet<_>>();
-    files.retain(|file| !touched.contains(file.as_str().as_bytes()));
-    Ok(files)
+        .filter(|name| !name.is_empty())
 }
 
 /// The record boundary emitted by the batched incursion-attribution log.
@@ -1473,11 +1525,14 @@ mod tests {
     use super::GitText;
     use super::checkout_imported_linear_candidate;
     use super::commit_range_touches_only;
+    use super::first_parent_commit_paths;
     use super::merge_bases;
     use super::merge_conflict_paths;
     use super::require_checkpoint_ancestry;
     use super::unlanded_commit_paths_fit;
     use crate::git;
+    use crate::git::ScopedPatchComparison;
+    use crate::git::fixture;
     use crate::git::fixture::FixtureResult;
     use crate::git::fixture::PRIMARY_PATH;
     use crate::git::fixture::PatchEquivalenceFixture;
@@ -1486,6 +1541,7 @@ mod tests {
     use crate::git::reachability::MergeTreeReply;
     use crate::git::reachability::MergeTreeStatus;
     use crate::git::refs;
+    use crate::ids::GitObjectId;
     use crate::ids::ReservationId;
     use crate::ids::ReservationScopePath;
 
@@ -1726,6 +1782,56 @@ mod tests {
         assert!(unowned_paths.iter().any(|finding| {
             finding.path == path && finding.check() == CheckpointOwnershipCheck::OrdinaryCommit
         }));
+        Ok(())
+    }
+
+    /// Git writes the reply of the signature program into each log when `log.showSignature` is set.
+    #[test]
+    fn a_signed_commit_does_not_change_the_reads_of_a_log() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        let root = fixture.root();
+        fixture.write(PRIMARY_PATH, "protected change\n")?;
+        let protected_tip = fixture.commit("protected change")?;
+        let git_text = |arguments: &[&str]| -> FixtureResult<String> {
+            let reply = git::command::query(root, arguments)?.success()?;
+            Ok(String::from_utf8(reply.output.stdout)?.trim().to_owned())
+        };
+        let tree_id = git_text(&["rev-parse", "HEAD^{tree}"])?;
+        let start = &fixture.phase_start_head;
+        let identity = "Test User <test@example.com> 0 +0000";
+        fixture.write(
+            "signed-commit",
+            &format!(
+                "tree {tree_id}\nparent {start}\nauthor {identity}\ncommitter {identity}\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n -----END PGP SIGNATURE-----\n\nsigned commit\n"
+            ),
+        )?;
+        let signed: GitObjectId =
+            git_text(&["hash-object", "-t", "commit", "-w", "signed-commit"])?.parse()?;
+        fixture.git(&["config", "log.showSignature", "true"])?;
+        // `cat` refuses the options of a signature program, so it writes an error text.
+        fixture.git(&["config", "gpg.program", "cat"])?;
+
+        let commits = first_parent_commit_paths(root, start, &signed, &[])
+            .map_err(|refusal| format!("{refusal:?}"))?;
+        assert_eq!(
+            commits
+                .iter()
+                .map(|commit| (&commit.id, commit.paths.as_slice()))
+                .collect::<Vec<_>>(),
+            [(&signed, &[PRIMARY_PATH.as_bytes().to_vec()][..])]
+        );
+        let touches_only_primary = commit_range_touches_only(root, start, &signed, |path| {
+            Ok(path == PRIMARY_PATH.as_bytes())
+        });
+        assert!(matches!(touches_only_primary, Ok(true)));
+        assert_eq!(
+            fixture.equivalence(
+                &fixture::file_scopes(&[PRIMARY_PATH])?,
+                &protected_tip,
+                &signed
+            )?,
+            ScopedPatchComparison::Equivalent
+        );
         Ok(())
     }
 

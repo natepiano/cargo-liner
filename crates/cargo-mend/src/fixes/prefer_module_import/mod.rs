@@ -1,6 +1,7 @@
 mod descendant_imports;
 mod function_imports;
 mod inline_calls;
+mod name_lookup;
 mod preserved_imports;
 mod references;
 mod scan;

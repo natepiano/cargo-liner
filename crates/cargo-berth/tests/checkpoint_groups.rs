@@ -5,43 +5,59 @@
 
 //! Release tests for claims that share a checkpoint start.
 
+#[path = "support/checkpoint_group_templates.rs"]
+mod checkpoint_group_templates;
+#[path = "support/loose_refs.rs"]
+mod loose_refs;
+
 use std::fs;
 use std::path::Path;
-use std::process::Output;
 
 use cargo_berth_test_support::CLAUDE_CODE_SESSION_ENVIRONMENT;
-use cargo_berth_test_support::CommandDeadlineExt as _;
-use cargo_berth_test_support::FIRST_RUN;
-use cargo_berth_test_support::FixtureCommand;
-use cargo_berth_test_support::GitDriver;
-use cargo_berth_test_support::IntegrationRepository;
-use cargo_berth_test_support::OptionalLocks;
+use cargo_berth_test_support::LedgerTemplate;
 use cargo_berth_test_support::USAGE_ERROR_EXIT_CODE;
-use cargo_berth_test_support::assert_reservation_open;
 use cargo_berth_test_support::assert_success;
-use cargo_berth_test_support::berth_command;
-use cargo_berth_test_support::claim_id;
 use cargo_berth_test_support::json;
+use checkpoint_group_templates::ACTIVE_SIBLING_COMMIT_BELOW_CLAIM;
+use checkpoint_group_templates::BUILDER_SESSION;
+use checkpoint_group_templates::CLAIM_SESSION;
+use checkpoint_group_templates::FIRST_FILE;
+use checkpoint_group_templates::FOURTH_FILE;
+use checkpoint_group_templates::GIT;
+use checkpoint_group_templates::PAINTER_SESSION;
+use checkpoint_group_templates::PARTLY_HELD_COMMIT_BELOW_CLAIM;
+use checkpoint_group_templates::REBASED_CLAIM_ABOVE_EARLIER_COMMIT;
+use checkpoint_group_templates::REBASED_CLAIMS_WITH_ONE_START;
+use checkpoint_group_templates::SECOND_FILE;
+use checkpoint_group_templates::SEPARATE_CLAIMS;
+use checkpoint_group_templates::SIBLING_COMMIT_BELOW_CLAIM;
+use checkpoint_group_templates::THIRD_FILE;
+use checkpoint_group_templates::UNHELD_COMMIT_BELOW_CLAIM;
+use checkpoint_group_templates::assert_protected_tip;
+use checkpoint_group_templates::berth;
+use checkpoint_group_templates::build_phase_repository;
+use checkpoint_group_templates::claim;
+use checkpoint_group_templates::claim_command;
+use checkpoint_group_templates::claimed_ids;
+use checkpoint_group_templates::claimed_reservation;
+use checkpoint_group_templates::commit_file;
+use checkpoint_group_templates::commit_files;
+use checkpoint_group_templates::file_scope;
+use checkpoint_group_templates::head_commit;
+use checkpoint_group_templates::land_file;
+use checkpoint_group_templates::open_release_data;
+use checkpoint_group_templates::open_release_response;
 use serde_json::Value;
 use tempfile::TempDir;
 use tempfile::tempdir;
 
-const BERTH: &str = env!("CARGO_BIN_EXE_cargo-berth");
-/// The work name of the first claim.
-const CLAIM_SESSION: &str = "widget.2026-12-14.12:13:07";
 /// A later work name of the unit of `CLAIM_SESSION`.
 const LATER_CLAIM_SESSION: &str = "widget.2026-12-14.12:13:09";
-const BUILDER_SESSION: &str = "builder.2026-12-14.12:13:08";
-const PAINTER_SESSION: &str = "painter.2026-12-14.12:13:09";
 const PLAIN_SESSION: &str = "9ee6e5e4-3643-40d6-a006-ad72b92068ab";
 const OTHER_PLAIN_SESSION: &str = "f08da3d7-5a71-4344-823a-2a748df480be";
-const FIRST_FILE: &str = "a.rs";
-const SECOND_FILE: &str = "b.rs";
-const THIRD_FILE: &str = "c.rs";
-const FOURTH_FILE: &str = "d.rs";
 /// The later claim holds the file of the earlier claim and one more file.
 const OVERLAPPING_CLAIMS: [(&str, &[&str]); 2] = [
-    (CLAIM_SESSION, &[FIRST_FILE]),
+    SEPARATE_CLAIMS[0],
     (BUILDER_SESSION, &[FIRST_FILE, SECOND_FILE]),
 ];
 /// The commit of `FIRST_FILE` and `SECOND_FILE` fits the second claim and changes a file of each
@@ -51,17 +67,6 @@ const THREE_CLAIMS: [(&str, &[&str]); 3] = [
     OVERLAPPING_CLAIMS[1],
     (PAINTER_SESSION, &[SECOND_FILE]),
 ];
-/// Three claims that share no file.
-const SEPARATE_CLAIMS: [(&str, &[&str]); 3] = [
-    OVERLAPPING_CLAIMS[0],
-    (BUILDER_SESSION, &[SECOND_FILE]),
-    (PAINTER_SESSION, &[THIRD_FILE]),
-];
-const GIT: GitDriver = GitDriver {
-    executable:          BERTH,
-    optional_locks:      OptionalLocks::Taken,
-    cleared_environment: &["CARGO_BERTH_RUN", "CARGO_BERTH_SESSION_ID"],
-};
 
 /// A merge into the phase branch, after the commit of the claims.
 #[derive(Clone, Copy)]
@@ -250,6 +255,8 @@ fn a_release_waits_for_the_file_of_a_sibling_in_its_commit() {
     let response = open_release_response(root, &first, CLAIM_SESSION);
     let data = &response["payload"]["data"];
     assert_eq!(data["status"], "evidence_revalidated");
+    assert_eq!(data["evidence"]["status"], "not_integrated");
+    assert_eq!(data["pending_paths"], serde_json::json!([SECOND_FILE]));
     let message = response["message"].as_str().expect("release message");
     let missing = format!(
         "The integration target does not have these files of reservation {first}: {SECOND_FILE}. "
@@ -410,6 +417,76 @@ fn a_merge_of_work_that_is_not_on_the_target_needs_an_owner() {
     assert_merge_needs_owners(PhaseMerge::OtherBranch, &[THIRD_FILE, FOURTH_FILE]);
 }
 
+/// The rebase puts the released commit of the sibling below the commit of the first claim.
+#[test]
+fn a_rebase_that_puts_a_sibling_commit_first_does_not_reserve_its_file() {
+    let (repository, [first, second]) = rewritten_claims(SIBLING_COMMIT_BELOW_CLAIM);
+    let root = repository.path();
+
+    assert_integrated(root, &[&first], CLAIM_SESSION);
+    open_release_data(root, &second, BUILDER_SESSION);
+}
+
+/// The sibling did not release its commit before the rebase.
+#[test]
+fn a_rebase_that_puts_a_commit_of_an_active_sibling_first_does_not_reserve_its_file() {
+    let (repository, [first, _]) = rewritten_claims(ACTIVE_SIBLING_COMMIT_BELOW_CLAIM);
+
+    assert_integrated(repository.path(), &[&first], CLAIM_SESSION);
+}
+
+/// The claims have one start, so the recorded phase of the second one also contains the commit of
+/// the first one. The move to the rewritten commits must not reserve the file of that commit.
+///
+/// One start of `cargo-berth` compares one rewritten phase with each target. Thus the first release
+/// moves only the first claim, and the second release moves the second claim.
+#[test]
+fn a_rebase_does_not_reserve_the_file_of_a_sibling_with_the_same_start() {
+    let (repository, [first, second]) = rewritten_claims(REBASED_CLAIMS_WITH_ONE_START);
+    let root = repository.path();
+
+    open_release_data(root, &first, CLAIM_SESSION);
+    assert_integrated(root, &[&second], BUILDER_SESSION);
+    assert_checkpoint_moved(root, &second);
+}
+
+/// The commit from before the claim stays below the commit of the claim. It is not work of the
+/// claim, so the move to the rewritten commits must not reserve its file.
+#[test]
+fn a_rebase_does_not_reserve_the_file_of_a_commit_from_before_the_claim() {
+    let (repository, [id]) = rewritten_claims(REBASED_CLAIM_ABOVE_EARLIER_COMMIT);
+    let root = repository.path();
+
+    assert_integrated(root, &[&id], CLAIM_SESSION);
+    assert_checkpoint_moved(root, &id);
+}
+
+/// The rebase puts two commits below the commit of the first claim. A sibling protects one of
+/// them, and no claim holds the file of the other.
+#[test]
+fn a_rebase_beside_a_sibling_reserves_a_file_that_no_claim_holds() {
+    let (repository, [first, _]) = rewritten_claims(UNHELD_COMMIT_BELOW_CLAIM);
+    let root = repository.path();
+
+    open_release_data(root, &first, CLAIM_SESSION);
+    land_file(root, THIRD_FILE);
+    assert_integrated(root, &[&first], CLAIM_SESSION);
+}
+
+/// One commit has a file of an active sibling and a file that no claim holds. The rebase puts it
+/// below the commit of the first claim.
+#[test]
+fn a_rebase_reserves_each_file_of_a_commit_that_a_sibling_holds_only_in_part() {
+    let (repository, [first, _]) = rewritten_claims(PARTLY_HELD_COMMIT_BELOW_CLAIM);
+    let root = repository.path();
+
+    for file in [THIRD_FILE, SECOND_FILE] {
+        open_release_data(root, &first, CLAIM_SESSION);
+        land_file(root, file);
+    }
+    assert_integrated(root, &[&first], CLAIM_SESSION);
+}
+
 #[test]
 fn one_claim_protects_a_commit_with_other_files() {
     let repository = phase_repository();
@@ -494,10 +571,18 @@ fn merged_shared_start(merge: PhaseMerge) -> (TempDir, [String; 2]) {
 
 fn phase_repository() -> TempDir {
     let repository = tempdir().expect("create the repository folder");
-    let root = repository.path();
-    IntegrationRepository::build_main_template(root, BERTH);
-    GIT.run_without_hooks(root, ["switch", "--quiet", "-c", "phase"]);
+    build_phase_repository(repository.path());
     repository
+}
+
+/// Copy a history with a pending rewrite, and return the reservation IDs in the order of the
+/// claims.
+fn rewritten_claims<const CLAIMS: usize>(template: LedgerTemplate) -> (TempDir, [String; CLAIMS]) {
+    let repository = template.instantiate();
+    let ids = claimed_ids(repository.path())
+        .try_into()
+        .expect("the template has one reservation for each claim");
+    (repository, ids)
 }
 
 /// Claim each list of files, then commit `FIRST_FILE` and `SECOND_FILE` together.
@@ -556,12 +641,16 @@ fn assert_checkpointed(root: &Path, ids: &[&str], commit: &str) {
     }
 }
 
+/// Check in the journal that the first move of the checkpoint was to the rewritten tip of `phase`.
 #[track_caller]
-fn assert_protected_tip(root: &Path, id: &str, session: &str, commit: &str) {
-    assert_eq!(
-        open_release_data(root, id, session)["protected_tip"],
-        commit
-    );
+fn assert_checkpoint_moved(root: &Path, id: &str) {
+    let events = events(root);
+    let moved = events
+        .iter()
+        .find(|event| event["op"] == "resnapshot" && event["reservation_id"] == id)
+        .expect("the checkpoint should move");
+    let rewritten_tip = loose_refs::read_loose_ref(root, "refs/heads/phase");
+    assert_eq!(moved["snapshot"]["protected_tip"], rewritten_tip);
 }
 
 /// Release each reservation, and check that the release ends it as integrated work.
@@ -572,20 +661,6 @@ fn assert_integrated(root: &Path, ids: &[&str], session: &str) {
         assert_success(&release);
         assert_eq!(json(&release)["status"], "integrated");
     }
-}
-
-/// Release a reservation that stays open, and return the answer.
-#[track_caller]
-fn open_release_response(root: &Path, id: &str, session: &str) -> Value {
-    let release = berth(root, &["release", id, "--json"], session);
-    assert_reservation_open(&release);
-    json(&release)
-}
-
-/// Release a reservation that stays open, and return `payload.data` of the answer.
-#[track_caller]
-fn open_release_data(root: &Path, id: &str, session: &str) -> Value {
-    open_release_response(root, id, session)["payload"]["data"].take()
 }
 
 /// Release a reservation that `cargo-berth` refuses to release, and return the `message` of the
@@ -605,11 +680,6 @@ fn refused_release_message(root: &Path, id: &str, session: &str) -> String {
         .to_owned()
 }
 
-/// Claim the files under one session and return the reservation ID.
-fn claim(root: &Path, (session, files): (&str, &[&str])) -> String {
-    claimed_reservation(&mut claim_command(root, files, session))
-}
-
 /// Claim the files from one Claude Code session and return the reservation ID.
 fn claim_from_claude_code(
     root: &Path,
@@ -620,39 +690,6 @@ fn claim_from_claude_code(
         claim_command(root, files, session)
             .env(CLAUDE_CODE_SESSION_ENVIRONMENT, claude_code_session),
     )
-}
-
-fn claim_command(root: &Path, files: &[&str], session: &str) -> FixtureCommand {
-    let mut command = selected_command(root, &["claim"], session);
-    command
-        .args(files.iter().copied().map(file_scope))
-        .arg("--json");
-    command
-}
-
-fn file_scope(file: &str) -> String { format!("file:{file}") }
-
-fn claimed_reservation(claim_command: &mut FixtureCommand) -> String {
-    let claim = claim_command.bounded_output().expect("run cargo-berth");
-    assert_success(&claim);
-    claim_id(&claim)
-}
-
-fn head_commit(root: &Path) -> String { GIT.stdout(root, ["rev-parse", "HEAD"]) }
-
-/// Write each file with its contents, commit the files together, and return the commit ID.
-fn commit_files(root: &Path, files: &[(&str, &str)], message: &str) -> String {
-    for (file, contents) in files {
-        fs::write(root.join(file), contents).expect("write the file");
-        GIT.run(root, ["add", file]);
-    }
-    GIT.run_without_hooks(root, ["commit", "--quiet", "-m", message]);
-    head_commit(root)
-}
-
-/// Commit one file and return the commit ID.
-fn commit_file(root: &Path, file: &str) -> String {
-    commit_files(root, &[(file, "// Work of one claim.\n")], file)
 }
 
 /// Commit `FIRST_FILE` and `SECOND_FILE` together and return the commit ID.
@@ -675,22 +712,6 @@ fn commit_sibling_work(root: &Path) -> String {
         &[(SECOND_FILE, "// Later work of the sibling.\n")],
         "Sibling work",
     )
-}
-
-fn berth(root: &Path, arguments: &[&str], session: &str) -> Output {
-    selected_command(root, arguments, session)
-        .bounded_output()
-        .expect("run cargo-berth")
-}
-
-fn selected_command(root: &Path, arguments: &[&str], session: &str) -> FixtureCommand {
-    let mut command = berth_command(BERTH);
-    command
-        .args(arguments)
-        .current_dir(root)
-        .env("CARGO_BERTH_RUN", FIRST_RUN)
-        .env("CARGO_BERTH_SESSION_ID", session);
-    command
 }
 
 fn events(root: &Path) -> Vec<Value> {

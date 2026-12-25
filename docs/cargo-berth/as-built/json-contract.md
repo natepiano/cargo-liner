@@ -766,10 +766,12 @@ tagged by `status`:
   "bytes" } }`. `operation` is the `op` value of the records. The operation with the
   most bytes is first, and the sums of the entries are `removed` and `remaining`.
 
-An automatic compaction has no response. It stores its counts in
-`journal-operations.json` in the ledger directory
-([operations.md](operations.md)). If another file replaced the journal that it
-read, it stores no counts.
+An automatic compaction has no response. It stores its counts, and the kept
+records and bytes of each cause, in `journal-operations.json` in the ledger
+directory ([operations.md](operations.md)). Each entry of
+`kept_history.largest_roots` in that file is `{ "cause", "reservation_id",
+"direct": { "records", "bytes" }, "chained": { "records", "bytes" } }`. If another
+file replaced the journal that it read, it stores no counts.
 
 A refused compaction returns status `ledger_unreadable` and exit code `4`, with
 a `message` that names the cause and ends with `The journal is unchanged.`. Lock
@@ -1232,8 +1234,14 @@ A completed `release` response carries `payload.kind = "release"`.
 - `target_unread`: the target must confirm the merge, but no read of its
   upstream answered. It carries `target` and `reason`. The `kind` of `reason` is
   `remote_failed` with `detail`, `branch_missing`, or `reads_disabled`.
-- `evidence_revalidated`: the evidence changed without settling and no
-  pending paths are known. It carries `evidence` and `marker`.
+- `evidence_revalidated`: the evidence changed without settling, and the
+  merge extent names no pending path. It carries `evidence` and `marker`. When
+  the reservation is open and `evidence` is `not_integrated`, it also carries
+  `pending_paths`: the files of the reservation, reserved or accepted, that the
+  target does not have or can lack. An accepted file is a file of the checkpoint
+  that the reservation did not hold at that time. The payload omits `pending_paths` for each other
+  `evidence`, and when Git cannot compare the files. The `message` gives the
+  reason and the same files.
 - `already_settled`: the reservation already carried its disposition. It
   carries `disposition` and `evidence`. `evidence` is absent when Git cannot
   verify the disposition: `kept_on_branch`, `abandoned`, `retired_orphan` and
@@ -1565,7 +1573,14 @@ These operation fields use the following tagged values:
   `phase_start_head`. An absent
   `phase_start_head` keeps the reservation's existing baseline; a present one
   replaces it when reconciliation re-anchors a rewritten phase. The optional
-  `accepted_files` names new files, as in a `checkpoint` record.
+  `accepted_files` names new files, as in a `checkpoint` record. A rewrite
+  record names each file of the rewritten commits that the reservation does not
+  hold and that is not from the target. This includes a later commit that a rebase
+  put below the released commit. A commit that only other open reservations of the
+  worktree protect is not included. If an included later commit has a file
+  for this list, `phase_start_head` is the first parent of the oldest one. A root
+  commit has no parent, so it does not move the start. A commit from before the old
+  phase start is not included.
   A resnapshot can update only an active claim snapshot or an outstanding
   protected tip and baseline. A resnapshot of a released reservation makes the journal
   unreadable.

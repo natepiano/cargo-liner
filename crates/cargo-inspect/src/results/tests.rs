@@ -3,11 +3,12 @@ use std::error::Error;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::fs::symlink;
+use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
+use std::process::ExitStatus;
 use std::rc::Rc;
-use std::time::Duration;
 
 use cargo_metadata::Metadata;
 use chrono::FixedOffset;
@@ -65,7 +66,9 @@ use crate::call::GpuTests;
 use crate::call::SavedResults;
 use crate::cli::tests;
 use crate::constants::CARGO;
+use crate::constants::EXPIRING_LIMIT;
 use crate::constants::GIT;
+use crate::constants::HANG_GUARD;
 use crate::constants::PREFIX;
 use crate::constants::TAPLO;
 use crate::workspace::WorkspaceFacts;
@@ -78,7 +81,12 @@ const VARIABLES: SessionVariables<'static> = SessionVariables {
     results:  &["UNIT_RUN_DIR", "UNIT_SESSION_DIR"],
     activity: "UNIT_SESSION_DIR",
 };
-const LIMIT: Duration = Duration::from_millis(500);
+const LINT_TOOLS: [LintTool; 4] = [
+    LintTool::Mend,
+    LintTool::Taplo,
+    LintTool::Rustfmt,
+    LintTool::Clippy,
+];
 
 type ResultOf<T> = Result<T, Box<dyn Error>>;
 
@@ -164,7 +172,41 @@ pub(super) fn executable(path: &Path, script: &str) -> ResultOf<()> {
     Ok(())
 }
 
-const MEND: &str = "git_hash: abc123\nbuild_id: first\n";
+/// Output of a fake tool, and the file that holds it.
+struct FakeVersion {
+    file: &'static str,
+    text: &'static str,
+}
+
+impl From<LintTool> for FakeVersion {
+    fn from(tool: LintTool) -> Self {
+        let (file, text) = match tool {
+            LintTool::Mend => ("cargo.d/mend", "git_hash: abc123\nbuild_id: first\n"),
+            LintTool::Taplo => ("taplo.d/version", "taplo 1\n"),
+            LintTool::Rustfmt => ("cargo.d/rustfmt", "fmt 1\n"),
+            LintTool::Clippy => ("cargo.d/clippy", "clippy 1\n"),
+        };
+        Self { file, text }
+    }
+}
+
+fn fake_identity(tool: LintTool) -> Result<String, ToolError> {
+    tool.identity(ExitStatus::default(), FakeVersion::from(tool).text.into())
+}
+
+/// Versions that the fake tools give, read without a process.
+fn fake_versions() -> LintVersions { LintVersions::collect(fake_identity) }
+
+/// Fake versions, with `status` and `stdout` as the output of `changed`.
+fn versions_with(changed: LintTool, status: ExitStatus, stdout: &[u8]) -> LintVersions {
+    LintVersions::collect(|tool| {
+        if tool == changed {
+            tool.identity(status, stdout.into())
+        } else {
+            fake_identity(tool)
+        }
+    })
+}
 
 fn fake_tools(folder: &Path) -> ResultOf<()> {
     fs::create_dir_all(folder)?;
@@ -189,13 +231,8 @@ while IFS= read -r line; do printf '%s\n' "$line"; done < "$0.d/version"
     )?;
     fs::create_dir(folder.join("cargo.d"))?;
     fs::create_dir(folder.join("taplo.d"))?;
-    for (file, version) in [
-        ("cargo.d/mend", MEND),
-        ("cargo.d/rustfmt", "fmt 1\n"),
-        ("cargo.d/clippy", "clippy 1\n"),
-        ("taplo.d/version", "taplo 1\n"),
-    ] {
-        fs::write(folder.join(file), version)?;
+    for FakeVersion { file, text } in LINT_TOOLS.map(FakeVersion::from) {
+        fs::write(folder.join(file), text)?;
     }
     Ok(())
 }
@@ -252,7 +289,7 @@ impl Project {
         let tree = tree::read(&root, &env, &VARIABLES.read(&env))?;
         Ok(Self {
             dir,
-            versions: tools::versions(&env, LIMIT),
+            versions: fake_versions(),
             env,
             facts: workspace(&root)?,
             inputs,
@@ -725,7 +762,7 @@ impl Project {
         let log = self.dir.path().join("ignored/output");
         fs::write(&log, LOG)?;
         let saved = ResultStore::new(&VARIABLES.read(&self.env), Transfer::Plain);
-        Ok(saved.record(start, end, &log, result, &self.env, LIMIT)?)
+        Ok(saved.record(start, end, &log, result, &self.env, HANG_GUARD)?)
     }
 }
 
@@ -1006,7 +1043,7 @@ fn lookup_facts<'a>(words: &'a str, env: &'a Environment) -> LookupFacts<'a> {
         saved: SavedResults::ByRule,
         membership: Membership::Valid,
         environment: env,
-        limit: LIMIT,
+        limit: HANG_GUARD,
         stage: LookupStage::First,
         display: DisplayMode::Full,
     }
@@ -1020,37 +1057,26 @@ fn lint_tool_versions() -> ResultOf<()> {
     let facts = lookup_facts("lint", &project.env);
     let result = run("lint")?;
     fs::create_dir_all(project.cache())?;
-    for (file, version, expected) in [
-        (
-            "cargo.d/mend",
-            "git_hash: abc123\nbuild_id: second\n",
-            LintTool::Mend,
-        ),
-        ("cargo.d/rustfmt", "fmt 2\n", LintTool::Rustfmt),
-        ("cargo.d/clippy", "clippy 2\n", LintTool::Clippy),
-        ("taplo.d/version", "taplo 2\n", LintTool::Taplo),
+    for (tool, version) in [
+        (LintTool::Mend, "git_hash: abc123\nbuild_id: second\n"),
+        (LintTool::Rustfmt, "fmt 2\n"),
+        (LintTool::Clippy, "clippy 2\n"),
+        (LintTool::Taplo, "taplo 2\n"),
     ] {
-        let path = project.dir.path().join("ignored").join(file);
-        let original = fs::read(&path)?;
-        fs::write(&path, version)?;
-        project.versions = tools::versions(&project.env, LIMIT);
+        let case = format!("{tool:?}");
+        project.versions = versions_with(tool, ExitStatus::default(), version.as_bytes());
         let current = project.pair(&project.tree, &project.inputs)?;
         assert!(matches!(current.lint.verdict, VerdictKey::Lint(_, _)));
         assert_ne!(
             baseline.lint.verdict.to_string(),
             current.lint.verdict.to_string(),
-            "{file}"
+            "{case}"
         );
-        baseline.compare(&current, LINT_ONLY, file);
-        fs::write(&path, "")?;
-        project.versions = tools::versions(&project.env, LIMIT);
-        assert!(
-            matches!(project.versions, LintVersions::Unknown(ToolError::NoVersion { tool }) if tool == expected),
-            "{file}"
-        );
+        baseline.compare(&current, LINT_ONLY, &case);
+        project.versions = versions_with(tool, ExitStatus::default(), b"");
         let unavailable = project.pair(&project.tree, &project.inputs)?;
-        assert_eq!(unavailable.lint.verdict, VerdictKey::UnknownTools, "{file}");
-        baseline.compare(&unavailable, LINT_ONLY, file);
+        assert_eq!(unavailable.lint.verdict, VerdictKey::UnknownTools, "{case}");
+        baseline.compare(&unavailable, LINT_ONLY, &case);
         assert!(matches!(
             saved.lookup(&unavailable.lint, Machine::Any, &facts),
             Lookup::Miss(Miss::Tools)
@@ -1060,28 +1086,9 @@ fn lint_tool_versions() -> ResultOf<()> {
             Record::Silent
         );
         assert_eq!(files(&project.cache())?, BTreeMap::new());
-        fs::write(&path, original)?;
-    }
-    for identity in [
-        "git_hash: unknown\nbuild_id: ok\n",
-        "git_hash: abc123\n",
-        "git_hash: abc123\nbuild_id: unknown\n",
-        "git_hash: a\ngit_hash: b\nbuild_id: first\n",
-    ] {
-        fs::write(project.dir.path().join("ignored/cargo.d/mend"), identity)?;
-        assert!(
-            matches!(
-                tools::versions(&project.env, LIMIT),
-                LintVersions::Unknown(ToolError::BadField {
-                    tool: LintTool::Mend,
-                    ..
-                })
-            ),
-            "{identity}"
-        );
     }
     executable(&project.dir.path().join("ignored/cargo"), "kill -STOP $$")?;
-    project.versions = tools::versions(&project.env, Duration::from_millis(20));
+    project.versions = tools::versions(&project.env, EXPIRING_LIMIT);
     assert!(matches!(
         project.versions,
         LintVersions::Unknown(ToolError::Timeout {
@@ -1095,29 +1102,73 @@ fn lint_tool_versions() -> ResultOf<()> {
 }
 
 #[test]
+fn tool_processes_give_all_versions() -> ResultOf<()> {
+    let dir = TempDir::new()?;
+    fake_tools(dir.path())?;
+    let env = Environment::from([("PATH".into(), dir.path().display().to_string())]);
+    match (tools::versions(&env, HANG_GUARD), fake_versions()) {
+        (LintVersions::Known(read), LintVersions::Known(expected)) => assert_eq!(read, expected),
+        unknown => return Err(format!("{unknown:?}").into()),
+    }
+    Ok(())
+}
+
+#[test]
+fn tool_output_without_an_identity() {
+    let success = ExitStatus::default();
+    let failure = ExitStatus::from_raw(1 << 8);
+    for tool in LINT_TOOLS {
+        let text = FakeVersion::from(tool).text;
+        for (status, stdout) in [(success, ""), (success, " \n"), (failure, text)] {
+            let versions = versions_with(tool, status, stdout.as_bytes());
+            assert!(
+                matches!(versions, LintVersions::Unknown(ToolError::NoVersion { tool: found }) if found == tool),
+                "{versions:?}"
+            );
+        }
+        for stdout in [b"\xff\n".as_slice(), b"a\0b\n"] {
+            let versions = versions_with(tool, success, stdout);
+            assert!(
+                matches!(versions, LintVersions::Unknown(ToolError::BadText { tool: found }) if found == tool),
+                "{versions:?}"
+            );
+        }
+    }
+    for identity in [
+        "git_hash: unknown\nbuild_id: ok\n",
+        "git_hash: abc123\n",
+        "git_hash: abc123\nbuild_id: unknown\n",
+        "git_hash: a\ngit_hash: b\nbuild_id: first\n",
+    ] {
+        assert!(
+            matches!(
+                versions_with(LintTool::Mend, success, identity.as_bytes()),
+                LintVersions::Unknown(ToolError::BadField {
+                    tool: LintTool::Mend,
+                    ..
+                })
+            ),
+            "{identity}"
+        );
+    }
+}
+
+#[test]
 fn tool_errors() -> ResultOf<()> {
     let dir = TempDir::new()?;
     let mut env = Environment::new();
     assert!(matches!(
-        tools::versions(&env, LIMIT),
+        tools::versions(&env, HANG_GUARD),
         LintVersions::Unknown(ToolError::MissingPath {
             tool: LintTool::Mend,
         })
     ));
     env.insert("PATH".into(), dir.path().display().to_string());
     assert!(matches!(
-        tools::versions(&env, LIMIT),
+        tools::versions(&env, HANG_GUARD),
         LintVersions::Unknown(ToolError::Start {
             tool: LintTool::Mend,
             ..
-        })
-    ));
-    fake_tools(dir.path())?;
-    fs::write(dir.path().join("taplo.d/version"), b"\xff\n")?;
-    assert!(matches!(
-        tools::versions(&env, LIMIT),
-        LintVersions::Unknown(ToolError::BadText {
-            tool: LintTool::Taplo,
         })
     ));
     let read = ToolError::Read {
@@ -1462,7 +1513,7 @@ fn disabled_store_neither_reads_nor_records() -> ResultOf<()> {
         let log = project.dir.path().join("ignored/not-saved");
         fs::write(&log, "new output")?;
         assert_eq!(
-            disabled.record(&mac, &mac, &log, &run("test a")?, env, LIMIT)?,
+            disabled.record(&mac, &mac, &log, &run("test a")?, env, HANG_GUARD)?,
             Record::Silent
         );
     }

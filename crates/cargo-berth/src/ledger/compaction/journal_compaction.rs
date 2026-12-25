@@ -25,10 +25,12 @@ use std::path::PathBuf;
 use serde::Serialize;
 use uuid::Uuid;
 
+use super::kept_history::KeptHistory;
 use super::maintenance;
 use super::operation_records;
 use super::operation_records::OperationNames;
 use super::operation_records::OperationRecords;
+use super::operation_records::PlannedRecords;
 use super::operation_records::PlannedRewrite;
 use crate::ids::RecordedAt;
 use crate::ids::RepoInstanceId;
@@ -142,25 +144,39 @@ pub(super) enum PublicationBoundary {
     AfterRename,
 }
 
+/// What a compaction plan reads from a journal, before it finds the expired history.
+struct JournalReading {
+    /// The replay of the whole journal.
+    replay:            JournalReplay,
+    /// The facts of each complete record, in append order.
+    records:           Vec<RecordFacts>,
+    /// The name of each operation in `records`.
+    operation_names:   OperationNames,
+    /// Whether each record stays when the rewrite removes only superseded observations.
+    extent_retentions: Vec<RecordRetention>,
+    /// The last selected reservation of each session.
+    session_roots:     BTreeSet<ReservationId>,
+}
+
 /// A journal's replay and the records its compaction keeps.
 struct CompactionPlan {
     /// The replay of the whole journal.
-    replay:     JournalReplay,
+    replay:          JournalReplay,
     /// Whether the rewrite keeps each complete record of the journal, in append order.
-    retentions: Vec<RecordRetention>,
+    retentions:      Vec<RecordRetention>,
     /// The original byte and record counts, before pruning its expected fold.
-    original:   JournalRecords,
+    original:        JournalRecords,
     /// The expired reservations that the plan removes.
-    removed:    BTreeSet<ReservationId>,
-    /// What the plan does with the records of each operation.
-    operations: Vec<OperationRecords>,
+    removed:         BTreeSet<ReservationId>,
+    /// What the plan does with the records, and why it keeps some.
+    planned_records: PlannedRecords,
 }
 
 /// A plan to replace the journal, or none because a replacement frees too few bytes.
 enum CompactionPlanning {
     Rewrite(Box<CompactionPlan>),
-    /// The records of each operation, with the ones that a replacement can remove.
-    Unchanged(Vec<OperationRecords>),
+    /// The counts of the records, with the ones that a replacement can remove.
+    Unchanged(PlannedRecords),
 }
 
 /// A verified rewrite bound to the exact journal file it replaces.
@@ -566,8 +582,8 @@ impl Ledger {
             path,
             minimum_freed_bytes,
         )?;
-        let (planned_rewrite, operations) = compaction_planning.operations();
-        self.record_operations(&source, now, planned_rewrite, operations);
+        let (planned_rewrite, planned_records) = compaction_planning.planned_records();
+        self.record_operations(&source, now, planned_rewrite, planned_records);
         let CompactionPlanning::Rewrite(plan) = compaction_planning else {
             return Ok(CompactionPreparation::Unchanged(source));
         };
@@ -576,7 +592,7 @@ impl Ledger {
             retentions,
             original,
             removed,
-            operations,
+            planned_records,
         } = *plan;
         let (journal_path, temporary_file) = self.create_compacted_journal()?;
         let checkpoint_path = journal_path.with_added_extension("checkpoint");
@@ -637,7 +653,7 @@ impl Ledger {
                 bytes:   original.bytes - remaining.bytes,
             },
             remaining,
-            operations,
+            operations: planned_records.operations,
         };
         prepared.replay = compacted;
         Ok(CompactionPreparation::Ready(Box::new(prepared)))
@@ -704,31 +720,26 @@ impl Ledger {
 }
 
 impl CompactionPlanning {
-    /// What the plan does with the journal, and with the records of each operation.
-    fn operations(&self) -> (PlannedRewrite, &[OperationRecords]) {
+    /// What the plan does with the journal and with its records.
+    fn planned_records(&self) -> (PlannedRewrite, &PlannedRecords) {
         match self {
-            Self::Rewrite(plan) => (PlannedRewrite::Started, &plan.operations),
-            Self::Unchanged(operations) => (PlannedRewrite::TooFewBytes, operations),
+            Self::Rewrite(plan) => (PlannedRewrite::Started, &plan.planned_records),
+            Self::Unchanged(planned_records) => (PlannedRewrite::TooFewBytes, planned_records),
         }
     }
 }
 
-impl CompactionPlan {
-    /// Plan a replacement when it frees at least one byte and at least `minimum_freed_bytes`.
-    ///
-    /// Reads `journal` to its end and keeps only the [`RecordFacts`] of each record.
+impl JournalReading {
+    /// Read `journal` to its end and keep only the [`RecordFacts`] of each record.
     fn of(
         journal: &mut impl BufRead,
         repo_instance_id: RepoInstanceId,
-        now: &RecordedAt,
-        repository_root: &Path,
         path: &Path,
-        minimum_freed_bytes: u64,
-    ) -> Result<CompactionPlanning, JournalCompactionError> {
+    ) -> Result<Self, JournalCompactionError> {
         let mut session_fold = SessionCompactionFold::default();
         let mut records = Vec::new();
         let mut operation_names = OperationNames::default();
-        let (mut replay, ending) = JournalReplay::empty()
+        let (replay, ending) = JournalReplay::empty()
             .extended_over_reader(journal, path, |event, bytes| {
                 session_fold.observe(event);
                 records.push(
@@ -778,13 +789,42 @@ impl CompactionPlan {
                 }
             })
             .collect::<Vec<_>>();
+        Ok(Self {
+            replay,
+            records,
+            operation_names,
+            extent_retentions,
+            session_roots: roots.reservations,
+        })
+    }
+}
+
+impl CompactionPlan {
+    /// Plan a replacement when it frees at least one byte and at least `minimum_freed_bytes`.
+    ///
+    /// Reads `journal` to its end and keeps only the [`RecordFacts`] of each record.
+    fn of(
+        journal: &mut impl BufRead,
+        repo_instance_id: RepoInstanceId,
+        now: &RecordedAt,
+        repository_root: &Path,
+        path: &Path,
+        minimum_freed_bytes: u64,
+    ) -> Result<CompactionPlanning, JournalCompactionError> {
+        let JournalReading {
+            mut replay,
+            records,
+            operation_names,
+            extent_retentions,
+            session_roots,
+        } = JournalReading::of(journal, repo_instance_id, path)?;
         let expired = ExpiredHistory::of(
             &replay,
             &records,
             &extent_retentions,
             now,
             repository_root,
-            &roots.reservations,
+            &session_roots,
         )
         .map_err(|error| LedgerError::JournalEncoding(path.to_owned(), error))?;
         let original = JournalRecords::replayed(&replay);
@@ -799,13 +839,17 @@ impl CompactionPlan {
                 }
             })
             .collect::<Vec<_>>();
-        let operations = operation_names.count(&records, &retentions);
-        let freed_bytes = operations
+        let planned_records = PlannedRecords {
+            operations:   operation_names.count(&records, &retentions),
+            kept_history: KeptHistory::of(&records, &retentions, &expired),
+        };
+        let freed_bytes = planned_records
+            .operations
             .iter()
             .map(|operation| operation.removed.bytes)
             .sum::<u64>();
         if freed_bytes == 0 || freed_bytes < minimum_freed_bytes {
-            return Ok(CompactionPlanning::Unchanged(operations));
+            return Ok(CompactionPlanning::Unchanged(planned_records));
         }
         expired
             .prune(&mut replay)
@@ -815,7 +859,7 @@ impl CompactionPlan {
             retentions,
             original,
             removed: expired.into_ids(),
-            operations,
+            planned_records,
         })))
     }
 }
@@ -937,6 +981,7 @@ mod tests {
     use super::LedgerError;
     use super::MUTATING_VERB_CONTENTION_TOLERANCE;
     use super::OriginalJournalLock;
+    use super::PlannedRecords;
     use super::PublicationBoundary;
     use super::PublicationLocking;
     use super::replays_agree;
@@ -954,6 +999,10 @@ mod tests {
     use crate::ledger::WorktreeContext;
     use crate::ledger::compaction::fixtures;
     use crate::ledger::compaction::fixtures::CompactionFixture;
+    use crate::ledger::compaction::fixtures::HistoryRecords;
+    use crate::ledger::compaction::fixtures::Neighbors;
+    use crate::ledger::compaction::fixtures::PLAN_DELAY;
+    use crate::ledger::compaction::fixtures::RootCase;
     use crate::ledger::compaction::fixtures::empty_extent;
     use crate::ledger::compaction::maintenance;
     use crate::ledger::constants::REPLAY_CHECKPOINT_STORE_FAILURE_FILE_NAME;
@@ -973,6 +1022,22 @@ mod tests {
     const GENERATED_OBSERVATIONS: usize = 12;
     /// The seeds of the generated journals.
     const GENERATED_SEEDS: RangeInclusive<u64> = 1..=8;
+    /// The claims of the fold sequence: one released reservation that the last record names, and
+    /// one active reservation.
+    const FOLD_CLAIMS: &[&str] = &["released", "active"];
+    /// The claims of the round-trip sequence. An open incursion names `entrant` and `released`.
+    const ROUND_TRIP_CLAIMS: &[&str] = &["released", "active", "entrant"];
+    /// The kept claims where current observations connect all the history to the sequence.
+    const ROUND_TRIP_AND_HISTORY: &[&str] = &[
+        "first history",
+        "second history",
+        "released",
+        "active",
+        "entrant",
+    ];
+    /// The one seed whose journal connects nothing to `first history`: later observations supersede
+    /// each one that connects it.
+    const SEED_WITHOUT_FIRST_HISTORY: u64 = 7;
     /// How long a test waits for a compaction to release the mutation lock. A correct compaction
     /// releases it at once.
     const MUTATION_LOCK_RELEASE_LIMIT: Duration = Duration::from_secs(5);
@@ -1274,6 +1339,200 @@ mod tests {
     }
 
     #[test]
+    fn each_root_keeps_expired_history() -> Result<(), Box<dyn Error>> {
+        let records = HistoryRecords::new()?;
+        let neighbors = Neighbors::new(&records)?;
+        for RootCase {
+            cause,
+            with_root,
+            without_root,
+        } in fixtures::root_cases(&records)?
+        {
+            assert_eq!(
+                removed_records(&records, neighbors.around(&with_root))?,
+                neighbors.unneeded.len(),
+                "{cause} keeps its records"
+            );
+            assert_eq!(
+                removed_records(&records, neighbors.around(&without_root))?,
+                neighbors.unneeded.len() + without_root.len(),
+                "nothing but {cause} keeps the records"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_later_selection_or_a_clear_ends_the_retention() -> Result<(), Box<dyn Error>> {
+        let records = HistoryRecords::new()?;
+        assert_removals(&records, selection_journals(&records)?)
+    }
+
+    #[test]
+    fn a_record_that_names_no_reservation_stays() -> Result<(), Box<dyn Error>> {
+        let records = HistoryRecords::new()?;
+        assert_removals(&records, [no_reservation_journal(&records)?])
+    }
+
+    #[test]
+    fn the_last_record_keeps_its_expired_reservation() -> Result<(), Box<dyn Error>> {
+        let records = HistoryRecords::new()?;
+        assert_removals(&records, last_record_journals(&records)?)
+    }
+
+    #[test]
+    fn a_chain_of_records_keeps_a_reservation_that_no_root_names() -> Result<(), Box<dyn Error>> {
+        let records = HistoryRecords::new()?;
+        assert_removals(&records, chain_journals(&records)?)
+    }
+
+    fn assert_removals(
+        records: &HistoryRecords,
+        journals: impl IntoIterator<Item = HistoryJournal>,
+    ) -> Result<(), Box<dyn Error>> {
+        for journal in journals {
+            assert_eq!(
+                removed_records(records, journal.events)?,
+                journal.removed_records,
+                "{}",
+                journal.case
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_current_observation_connects_reservations() -> Result<(), Box<dyn Error>> {
+        assert_kept_claims(&observation_claims(&HistoryRecords::new()?)?)
+    }
+
+    #[test]
+    fn each_sequence_keeps_its_fixed_set_of_reservations() -> Result<(), Box<dyn Error>> {
+        assert_kept_claims(&sequence_claims(&HistoryRecords::new()?)?)
+    }
+
+    /// Fails one time, with each case whose plan keeps other claims.
+    fn assert_kept_claims(cases: &[KeptClaims]) -> Result<(), Box<dyn Error>> {
+        let mut mismatches = Vec::new();
+        for case in cases {
+            let expected = case.kept.iter().copied().collect::<BTreeSet<_>>();
+            for plan_time in &case.plan_times {
+                let found = case.found_at(plan_time)?;
+                if found != expected {
+                    mismatches.push(format!(
+                        "{} at {plan_time:?}: expected {expected:?}, found {found:?}",
+                        case.case
+                    ));
+                }
+            }
+        }
+        assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+        Ok(())
+    }
+
+    /// A journal, and the claims that a plan keeps at each of its times.
+    struct KeptClaims {
+        /// What the journal shows.
+        case:       String,
+        events:     Vec<JournalEvent>,
+        plan_times: Vec<RecordedAt>,
+        /// A name for each claimed reservation, in the order of the claims.
+        claims:     Vec<&'static str>,
+        /// The names of the claims that the plan keeps.
+        kept:       &'static [&'static str],
+    }
+
+    impl KeptClaims {
+        /// The names of the claims that a plan at `now` does not remove.
+        fn found_at(&self, now: &RecordedAt) -> Result<BTreeSet<&'static str>, Box<dyn Error>> {
+            let claimed = claimed_reservations(&self.events);
+            assert_eq!(
+                claimed.len(),
+                self.claims.len(),
+                "{}: each claim has a name",
+                self.case
+            );
+            let (repository, journal, _) = fixtures::repository_journal(self.events.clone())?;
+            let removed = match plan_of(&journal, repository, now)? {
+                CompactionPlanning::Rewrite(plan) => plan.removed,
+                CompactionPlanning::Unchanged(_) => BTreeSet::new(),
+            };
+            Ok(claimed
+                .iter()
+                .zip(&self.claims)
+                .filter(|(id, _)| !removed.contains(*id))
+                .map(|(_, name)| *name)
+                .collect())
+        }
+    }
+
+    fn observation_claims(records: &HistoryRecords) -> Result<[KeptClaims; 2], Box<dyn Error>> {
+        let [live, old] = [(); 2].map(|()| ReservationId::new());
+        let plan_times = vec![records.later_by(PLAN_DELAY)];
+        Ok([
+            KeptClaims {
+                case:       "a superseded observation connects no reservations".to_owned(),
+                events:     observation_journal(records, live, old, &[live, old])?,
+                plan_times: plan_times.clone(),
+                claims:     vec!["old", "live"],
+                kept:       &["live"],
+            },
+            KeptClaims {
+                case: "a current observation connects its reservations".to_owned(),
+                events: observation_journal(records, live, old, &[])?,
+                plan_times,
+                claims: vec!["old", "live"],
+                kept: &["old", "live"],
+            },
+        ])
+    }
+
+    /// Each of the [`sequence_journals`] alone, and after history that the generated observations
+    /// can name.
+    fn sequence_claims(records: &HistoryRecords) -> Result<Vec<KeptClaims>, Box<dyn Error>> {
+        let now = RecordedAt::now();
+        let plan_times = vec![now.clone(), now.later_by(PLAN_DELAY)];
+        let history = [
+            records.finished(ReservationId::new())?,
+            records.finished(ReservationId::new())?,
+        ]
+        .concat();
+        let unneeded = records.finished(ReservationId::new())?;
+        let sequences = sequences();
+        let alone = sequence_journals(&[])?;
+        let after_history = sequence_journals(&history)?;
+        assert_eq!(
+            [alone.len(), after_history.len()],
+            [sequences.len(); 2],
+            "each sequence has a fixed set"
+        );
+        let mut cases = Vec::new();
+        for (sequence, (alone, after_history)) in
+            sequences.iter().zip(alone.into_iter().zip(after_history))
+        {
+            cases.push(KeptClaims {
+                case:       format!("{} alone", sequence.name),
+                events:     alone,
+                plan_times: plan_times.clone(),
+                claims:     sequence.claims.to_vec(),
+                kept:       sequence.claims,
+            });
+            cases.push(KeptClaims {
+                case:       format!("{} after history", sequence.name),
+                events:     [unneeded.as_slice(), &after_history].concat(),
+                plan_times: plan_times.clone(),
+                claims:     [
+                    &["unneeded", "first history", "second history"][..],
+                    sequence.claims,
+                ]
+                .concat(),
+                kept:       sequence.kept_after_history,
+            });
+        }
+        Ok(cases)
+    }
+
+    #[test]
     fn compaction_preserves_the_first_terminal_observation_clock() -> Result<(), Box<dyn Error>> {
         let mut claim = journal::fold_sequence_events()?
             .into_iter()
@@ -1335,16 +1594,9 @@ mod tests {
     #[test]
     fn compaction_preserves_every_replay_output() -> Result<(), Box<dyn Error>> {
         let repository = RepoInstanceId::new();
-        let fold = journal::fold_sequence_events()?;
-        let (round_trip, rejected) = fixtures::recent_round_trip_events()?;
-        let base = &round_trip[..rejected];
-        let mut journals = vec![accepted_prefix(&fold).to_vec(), base.to_vec()];
-        for seed in GENERATED_SEEDS {
-            journals.push(generated_journal(base, seed)?);
-        }
         let mut compacted_journals = 0;
 
-        for mut events in journals {
+        for mut events in sequence_journals(&[])? {
             fixtures::name_repository(&mut events, repository);
             let (bytes, _) = fixtures::journal_bytes(&events)?;
             let CompactionPlanning::Rewrite(plan) =
@@ -1617,10 +1869,7 @@ mod tests {
                 events.push(event);
             }
         }
-        fixtures::number_generations(&mut events);
-        let repository = RepoInstanceId::new();
-        fixtures::name_repository(&mut events, repository);
-        let (bytes, _) = fixtures::journal_bytes(&events)?;
+        let (repository, bytes, _) = fixtures::repository_journal(events)?;
         let CompactionPlanning::Rewrite(plan) = plan_of(&bytes, repository, &RecordedAt::now())?
         else {
             return Err("expired history must plan a rewrite".into());
@@ -1682,10 +1931,7 @@ mod tests {
             event.operation = fixtures::operation(operation)?;
             events.insert(1, event);
         }
-        fixtures::number_generations(&mut events);
-        let repository = RepoInstanceId::new();
-        fixtures::name_repository(&mut events, repository);
-        let (bytes, record_ends) = fixtures::journal_bytes(&events)?;
+        let (repository, bytes, record_ends) = fixtures::repository_journal(events)?;
         let (replay, _) = JournalReplay::empty().extended_over(&bytes)?;
         let now = RecordedAt::now();
         let counted = maintenance::removable_bytes(&replay, &replay.finished_history.expired(&now));
@@ -2241,6 +2487,20 @@ mod tests {
         )
     }
 
+    impl PlannedRecords {
+        /// What the compaction plan for `journal` does with its records.
+        pub(in crate::ledger::compaction) fn of_journal(
+            journal: &[u8],
+            repository: RepoInstanceId,
+            now: &RecordedAt,
+        ) -> Result<Self, JournalCompactionError> {
+            Ok(match plan_of(journal, repository, now)? {
+                CompactionPlanning::Rewrite(plan) => plan.planned_records,
+                CompactionPlanning::Unchanged(planned_records) => planned_records,
+            })
+        }
+    }
+
     /// The compacted journal that `plan` makes from `journal`.
     fn kept_bytes(plan: &CompactionPlan, mut journal: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
         let path = Path::new("/ledger/journal.ndjson");
@@ -2252,6 +2512,169 @@ mod tests {
             Some(last_record.as_slice())
         );
         Ok(kept)
+    }
+
+    /// A journal whose first records a compaction removes.
+    struct HistoryJournal {
+        /// What the journal shows.
+        case:            &'static str,
+        events:          Vec<JournalEvent>,
+        /// How many records the compaction removes from the start.
+        removed_records: usize,
+    }
+
+    /// A last selection of an ended session, and the same journal with each record that ends it.
+    fn selection_journals(records: &HistoryRecords) -> Result<[HistoryJournal; 3], Box<dyn Error>> {
+        let [released, live] = [(); 2].map(|()| ReservationId::new());
+        let mut events = records.finished(ReservationId::new())?;
+        let unneeded_records = events.len();
+        events.extend([
+            records.claim(released),
+            records.record(&fixtures::selection("ended-session", released))?,
+            records.release(released)?,
+        ]);
+        let expired_records = events.len();
+        events.push(records.claim(live));
+        events.push(records.record(&fixtures::selection("other-session", live))?);
+        let mut selected = events.clone();
+        selected.push(records.record(&fixtures::selection("ended-session", live))?);
+        let mut cleared = events.clone();
+        cleared.push(records.record(&fixtures::selection_clear("ended-session"))?);
+        Ok([
+            HistoryJournal {
+                case: "the last selection of a session keeps its reservation",
+                events,
+                removed_records: unneeded_records,
+            },
+            HistoryJournal {
+                case:            "a later selection ends the selection",
+                events:          selected,
+                removed_records: expired_records,
+            },
+            HistoryJournal {
+                case:            "a clear ends the selection",
+                events:          cleared,
+                removed_records: expired_records,
+            },
+        ])
+    }
+
+    fn no_reservation_journal(records: &HistoryRecords) -> Result<HistoryJournal, Box<dyn Error>> {
+        let mut events = records.finished(ReservationId::new())?;
+        let removed_records = events.len();
+        events.push(records.record(&fixtures::selection_clear("ended-session"))?);
+        events.push(records.claim(ReservationId::new()));
+        Ok(HistoryJournal {
+            case: "a record that names no reservation stays",
+            events,
+            removed_records,
+        })
+    }
+
+    /// An expired reservation that the last record names, and the same journal with a later claim.
+    fn last_record_journals(
+        records: &HistoryRecords,
+    ) -> Result<[HistoryJournal; 2], Box<dyn Error>> {
+        let unneeded = records.finished(ReservationId::new())?;
+        let last = records.finished(ReservationId::new())?;
+        let events = [unneeded.as_slice(), &last].concat();
+        let finished_records = events.len();
+        let mut with_live_claim = events.clone();
+        with_live_claim.push(records.claim(ReservationId::new()));
+        Ok([
+            HistoryJournal {
+                case: "the last record keeps its reservation",
+                events,
+                removed_records: unneeded.len(),
+            },
+            HistoryJournal {
+                case:            "an earlier record keeps no reservation",
+                events:          with_live_claim,
+                removed_records: finished_records,
+            },
+        ])
+    }
+
+    /// Two connected reservations that no root reaches, and the same journal with a record that
+    /// connects them to a live claim.
+    fn chain_journals(records: &HistoryRecords) -> Result<[HistoryJournal; 2], Box<dyn Error>> {
+        let [live, between, end] = [(); 3].map(|()| ReservationId::new());
+        let mut events = records.finished(ReservationId::new())?;
+        let unneeded_records = events.len();
+        events.extend(records.finished(between)?);
+        events.extend(records.finished(end)?);
+        events.push(records.record(&fixtures::refusal(&[between, end]))?);
+        let expired_records = events.len();
+        events.push(records.claim(live));
+        let mut connected = events.clone();
+        connected.push(records.record(&fixtures::refusal(&[live, between]))?);
+        // This last record names only the live reservation. Without it, the refusal is the last
+        // record and makes `between` a root.
+        connected.push(records.record(&fixtures::renewal(live))?);
+        Ok([
+            HistoryJournal {
+                case: "no root reaches the chain",
+                events,
+                removed_records: expired_records,
+            },
+            HistoryJournal {
+                case:            "the live claim keeps the complete chain",
+                events:          connected,
+                removed_records: unneeded_records,
+            },
+        ])
+    }
+
+    /// An observation that names `live` and the finished `old`, and then one observation for each
+    /// reservation in `observed_later`. The last record names only `live`.
+    fn observation_journal(
+        records: &HistoryRecords,
+        live: ReservationId,
+        old: ReservationId,
+        observed_later: &[ReservationId],
+    ) -> Result<Vec<JournalEvent>, Box<dyn Error>> {
+        let observation = |ids: &[ReservationId]| {
+            records.record(&serde_json::to_value(fixtures::holder_extent(ids)?)?)
+        };
+        let mut events = records.finished(old)?;
+        events.push(records.claim(live));
+        events.push(observation(&[live, old])?);
+        for id in observed_later {
+            events.push(observation(&[*id])?);
+        }
+        events.push(records.record(&fixtures::renewal(live))?);
+        Ok(events)
+    }
+
+    /// How many records a compaction removes from the start of the journal. The compacted journal
+    /// must hold every later record, byte for byte, and its replay must agree with the plan.
+    fn removed_records(
+        records: &HistoryRecords,
+        events: Vec<JournalEvent>,
+    ) -> Result<usize, Box<dyn Error>> {
+        let (repository, journal, record_ends) = fixtures::repository_journal(events)?;
+        let now = records.later_by(PLAN_DELAY);
+        let kept = match plan_of(&journal, repository, &now)? {
+            CompactionPlanning::Rewrite(plan) => {
+                let kept = kept_bytes(&plan, &journal)?;
+                let (compacted, _) = JournalReplay::empty().extended_over(&kept)?;
+                assert!(
+                    replays_agree(&plan.replay, &compacted),
+                    "the compacted journal replays as the plan expects"
+                );
+                kept
+            },
+            CompactionPlanning::Unchanged(_) => journal.clone(),
+        };
+        assert!(
+            journal.ends_with(&kept),
+            "the compaction removes only records at the start"
+        );
+        let removed_bytes = journal.len() - kept.len();
+        Ok(record_ends
+            .iter()
+            .position(|record_end| *record_end == removed_bytes)
+            .ok_or("the compaction removes complete records")?)
     }
 
     /// An `answer` operation that permits work beside `holder` on `scopes`.
@@ -2268,6 +2691,59 @@ mod tests {
         })
     }
 
+    /// The fixed sets of one of the [`sequence_journals`].
+    struct Sequence {
+        name:               String,
+        /// The names of the claims, in their order. A plan of the sequence alone keeps all of
+        /// them.
+        claims:             &'static [&'static str],
+        /// The names of the claims that a plan keeps when the sequence comes after history.
+        kept_after_history: &'static [&'static str],
+    }
+
+    /// The fixed sets of the [`sequence_journals`], in their order.
+    fn sequences() -> Vec<Sequence> {
+        [
+            Sequence {
+                name:               "fold".to_owned(),
+                claims:             FOLD_CLAIMS,
+                kept_after_history: FOLD_CLAIMS,
+            },
+            Sequence {
+                name:               "round trip".to_owned(),
+                claims:             ROUND_TRIP_CLAIMS,
+                kept_after_history: ROUND_TRIP_CLAIMS,
+            },
+        ]
+        .into_iter()
+        .chain(GENERATED_SEEDS.map(|seed| Sequence {
+            name:               format!("seed {seed}"),
+            claims:             ROUND_TRIP_CLAIMS,
+            kept_after_history: if seed == SEED_WITHOUT_FIRST_HISTORY {
+                &ROUND_TRIP_AND_HISTORY[1..]
+            } else {
+                ROUND_TRIP_AND_HISTORY
+            },
+        }))
+        .collect()
+    }
+
+    /// The accepted fold sequence, the accepted round-trip sequence, and one
+    /// [`generated_journal`] of the round-trip sequence for each of [`GENERATED_SEEDS`]. Each
+    /// sequence comes after `history`.
+    fn sequence_journals(
+        history: &[JournalEvent],
+    ) -> Result<Vec<Vec<JournalEvent>>, Box<dyn Error>> {
+        let fold = journal::fold_sequence_events()?;
+        let (round_trip, rejected) = fixtures::recent_round_trip_events()?;
+        let base = [history, &round_trip[..rejected]].concat();
+        let mut journals = vec![[history, accepted_prefix(&fold)].concat(), base.clone()];
+        for seed in GENERATED_SEEDS {
+            journals.push(generated_journal(&base, seed)?);
+        }
+        Ok(journals)
+    }
+
     /// The longest prefix of `events` that reservation replay accepts.
     fn accepted_prefix(events: &[JournalEvent]) -> &[JournalEvent] {
         let accepted = (0..=events.len())
@@ -2277,6 +2753,17 @@ mod tests {
         &events[..accepted]
     }
 
+    /// The reservations that `events` claim, in the order of the claims.
+    fn claimed_reservations(events: &[JournalEvent]) -> Vec<ReservationId> {
+        events
+            .iter()
+            .filter_map(|event| match &event.operation {
+                JournalOperation::Claim { reservation_id, .. } => Some(*reservation_id),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// `base` with up to [`GENERATED_OBSERVATIONS`] merge extent observations inserted, each at a
     /// position `seed` selects, naming one or two claimed reservations in either record form, and
     /// kept only where reservation replay accepts it.
@@ -2284,13 +2771,7 @@ mod tests {
         base: &[JournalEvent],
         seed: u64,
     ) -> Result<Vec<JournalEvent>, Box<dyn Error>> {
-        let claimed = base
-            .iter()
-            .filter_map(|event| match &event.operation {
-                JournalOperation::Claim { reservation_id, .. } => Some(*reservation_id),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
+        let claimed = claimed_reservations(base);
         let mut random = Xorshift(seed);
         let mut events = base.to_vec();
         for _ in 0..GENERATED_OBSERVATIONS {
