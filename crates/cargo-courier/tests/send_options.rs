@@ -3,6 +3,7 @@
 mod support;
 
 use std::io;
+use std::iter;
 
 use support::courier;
 
@@ -64,7 +65,6 @@ const REFUSED: [(&str, Option<&str>); 39] = [
     ("--forwarded-conversation", None),
 ];
 const LIMIT: usize = 16_384;
-const NOT_DELIVERED: &str = "REFUSED: cargo-courier send cannot deliver yet\n";
 
 /// Runs `send` and gives its exit code, its output and its last error line.
 fn send(words: &[&str], input: &[u8]) -> io::Result<(Option<i32>, String, String)> {
@@ -83,6 +83,16 @@ fn assert_refused(words: &[&str], input: &[u8], line: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Requires that the command accepts its options and its body. The home folder has no staff record,
+/// so the search for the recipient then fails.
+fn assert_accepted(words: &[&str], input: &[u8]) -> io::Result<()> {
+    let sender_and_recipient = ["--from", "tester", "--to", "builder"];
+    let (code, stdout, _) = send(&[&sender_and_recipient, words].concat(), input)?;
+    assert_eq!(code, Some(3), "{words:?}: {stdout}");
+    assert!(stdout.starts_with("FAILED: the staff "), "{stdout}");
+    Ok(())
+}
+
 fn assert_usage_error(words: &[&str], input: &[u8], message: &str) -> io::Result<()> {
     let (code, stdout, last) = send(words, input)?;
     assert_eq!((code, stdout.as_str()), (Some(2), ""), "{words:?}");
@@ -93,15 +103,22 @@ fn assert_usage_error(words: &[&str], input: &[u8], message: &str) -> io::Result
 #[test]
 fn each_handled_option_passes_the_option_check() -> io::Result<()> {
     for (name, value) in HANDLED {
-        let mut words = match name {
-            "--to" => vec![],
-            _ => vec!["--to", "builder"],
-        };
-        words.push(name);
-        words.extend(value);
-        assert_refused(&words, b"body", NOT_DELIVERED)?;
+        // Each command has these two.
+        if !["--from", "--to"].contains(&name) {
+            let words: Vec<_> = iter::once(name).chain(value).collect();
+            assert_accepted(&words, b"body")?;
+        }
     }
     Ok(())
+}
+
+#[test]
+fn a_sender_with_no_record_and_no_name_is_refused() -> io::Result<()> {
+    assert_refused(
+        &["--to", "builder"],
+        b"body",
+        "REFUSED: no record names the sender; use `--from`\n",
+    )
 }
 
 #[test]
@@ -185,11 +202,7 @@ fn options_that_do_not_fit_are_usage_errors() -> io::Result<()> {
 
 #[test]
 fn a_text_can_be_the_name_of_an_option() -> io::Result<()> {
-    assert_refused(
-        &["--to", "builder", "--text", "--urgent"],
-        b"",
-        NOT_DELIVERED,
-    )
+    assert_accepted(&["--text", "--urgent"], b"")
 }
 
 #[test]
@@ -215,13 +228,15 @@ fn the_size_limit_holds_for_each_source_of_the_body() -> io::Result<()> {
     let largest = "a".repeat(LIMIT);
     let above = "a".repeat(LIMIT + 1);
     let refusal = format!("REFUSED: the message has more than {LIMIT} bytes\n");
-    for (body, line) in [(&largest, NOT_DELIVERED), (&above, refusal.as_str())] {
-        let to = ["--to", "builder"];
-        assert_refused(&to, body.as_bytes(), line)?;
-        for source in [["--file", "input"], ["--file", "-"], ["--text", body]] {
-            assert_refused(&[to, source].concat(), body.as_bytes(), line)?;
-        }
+    let to = ["--to", "builder"];
+    assert_accepted(&[], largest.as_bytes())?;
+    assert_refused(&to, above.as_bytes(), &refusal)?;
+    for source in [["--file", "input"], ["--file", "-"]] {
+        assert_accepted(&source, largest.as_bytes())?;
+        assert_refused(&[to, source].concat(), above.as_bytes(), &refusal)?;
     }
+    assert_accepted(&["--text", &largest], b"")?;
+    assert_refused(&[&to[..], &["--text", &above]].concat(), b"", &refusal)?;
     // This input never ends.
     assert_refused(&["--to", "builder", "--file", "/dev/zero"], b"", &refusal)
 }

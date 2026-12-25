@@ -16,11 +16,7 @@ pub(crate) enum UrgentFlag {
 
 /// A message is urgent by the option or by the first word of its body. A director has more such
 /// words, in upper or lower case.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "first user: the `send` command")
-)]
-fn priority(flag: UrgentFlag, body: &str, role: RecipientRole) -> Priority {
+pub(crate) fn priority(flag: UrgentFlag, body: &str, role: RecipientRole) -> Priority {
     let urgent = flag == UrgentFlag::Present
         || body.starts_with(URGENT_PREFIX)
         || (role == RecipientRole::Director

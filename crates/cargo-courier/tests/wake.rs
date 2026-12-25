@@ -1,5 +1,7 @@
 //! The `wake` command. The settings of the machine name no route, so both routes are off.
 
+#[path = "support/folder.rs"]
+mod folder;
 #[path = "support/machine.rs"]
 mod machine;
 #[path = "support/request.rs"]
@@ -15,6 +17,7 @@ use std::process::Output;
 use std::thread;
 use std::time::SystemTime;
 
+use machine::BUILDER;
 use machine::Machine;
 use machine::SYSTEMCTL;
 use machine::SYSTEMD_RUN;
@@ -25,14 +28,14 @@ use serde_json::Value;
 use serde_json::json;
 use support::courier;
 
-const BUILDER: &str = "staff-s00000000001";
 const INDEX: &str = "index.json";
+const PROGRAM: &str = env!("CARGO_BIN_EXE_cargo-courier");
 const SCHEDULE: &str = "schedule.json";
 const WAKE: [&str; 3] = ["wake", "--mailbox", BUILDER];
 
 /// The machine of builder. It records each call of the service manager and starts no timer.
 fn machine() -> io::Result<Machine> {
-    let machine = Machine::new(THERE)?;
+    let machine = Machine::new(THERE, PROGRAM)?;
     for program in [SYSTEMCTL, SYSTEMD_RUN] {
         machine.add_recorder(program, "")?;
     }

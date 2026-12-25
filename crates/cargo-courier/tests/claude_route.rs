@@ -2,6 +2,8 @@
 
 #[path = "support/command_output.rs"]
 mod command_output;
+#[path = "support/live_process.rs"]
+mod live_process;
 mod support;
 
 use std::fs;
@@ -22,9 +24,6 @@ use std::process::Command;
 use std::process::ExitStatus;
 use std::process::Output;
 use std::process::Stdio;
-use std::thread;
-use std::time::Duration;
-use std::time::Instant;
 
 use serde_json::Value;
 use serde_json::json;
@@ -67,8 +66,6 @@ const SHELL: &str = "/bin/sh";
 const SHELL_SCRIPT: &str = r#"read -r line; exec 3<&0; "$0" "$@" <&3 & wait"#;
 /// The exit status that stops a tool call.
 const STOP_STATUS: i32 = 2;
-/// The longest wait for a change of `listen`. A test that passes does not wait so long.
-const WAIT_LIMIT: Duration = Duration::from_secs(30);
 const WAKE_SOCKET: &str = "wake.sock";
 
 /// A conversation of the Courier.
@@ -111,22 +108,15 @@ impl Listen {
 
     /// Waits until `is_ready` gives true. The end of the process is an error.
     fn wait_for(&mut self, is_ready: impl Fn() -> bool) -> io::Result<()> {
-        wait_until(|| {
+        live_process::poll(|| {
             if let Some(status) = self.process.try_wait()? {
                 return Err(io::Error::other(status.to_string()));
             }
-            Ok(is_ready())
+            Ok(is_ready().then_some(()))
         })
     }
 
-    fn wait(&mut self) -> io::Result<ExitStatus> {
-        let mut status = None;
-        wait_until(|| {
-            status = self.process.try_wait()?;
-            Ok(status.is_some())
-        })?;
-        status.ok_or_else(|| io::ErrorKind::TimedOut.into())
-    }
+    fn wait(&mut self) -> io::Result<ExitStatus> { live_process::poll(|| self.process.try_wait()) }
 }
 
 impl Drop for Listen {
@@ -155,7 +145,7 @@ impl Runtime {
         let record = json!({
             "pid": pid,
             "sessionId": session.id,
-            "procStart": process_start(pid)?,
+            "procStart": live_process::process_start(pid)?,
         });
         fs::create_dir_all(self.sessions())?;
         fs::write(
@@ -226,42 +216,6 @@ impl Runtime {
         listen.wait_for(|| endpoint.exists())?;
         Ok(listen)
     }
-}
-
-/// The start of a process in the form of a session record.
-#[cfg(target_os = "linux")]
-fn process_start(pid: u32) -> io::Result<String> {
-    let text = fs::read_to_string(format!("/proc/{pid}/stat"))?;
-    // The name of the process can have spaces. The start is field 22, and field 3 is the first one
-    // after the name.
-    text.rsplit(')')
-        .next()
-        .and_then(|fields| fields.split_ascii_whitespace().nth(19))
-        .map(str::to_owned)
-        .ok_or_else(|| io::ErrorKind::InvalidData.into())
-}
-
-/// The start of a process in the form of a session record.
-#[cfg(target_os = "macos")]
-fn process_start(pid: u32) -> io::Result<String> {
-    let output = Command::new("/bin/ps")
-        .args(["-o", "lstart=", "-p", &pid.to_string()])
-        .env("LC_ALL", "C")
-        .env("TZ", "UTC")
-        .output()?;
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
-}
-
-/// Asks `is_done` again after a short time until it gives true.
-fn wait_until(mut is_done: impl FnMut() -> io::Result<bool>) -> io::Result<()> {
-    let start = Instant::now();
-    while !is_done()? {
-        if start.elapsed() > WAIT_LIMIT {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
-        thread::sleep(Duration::from_millis(1));
-    }
-    Ok(())
 }
 
 #[test]
@@ -371,7 +325,7 @@ fn the_check_refuses_a_courier_process_that_ended() -> io::Result<()> {
     assert!(folder.join(ENDPOINT_FILE).exists());
 
     drop(input);
-    wait_until(|| Ok(!folder.exists()))
+    live_process::poll(|| Ok((!folder.exists()).then_some(())))
 }
 
 #[test]
@@ -384,7 +338,10 @@ fn a_shell_between_the_courier_and_listen_is_not_the_courier() -> io::Result<()>
     shell.wait_for(|| folder.join(ENDPOINT_FILE).exists())?;
     let endpoint: Value = serde_json::from_slice(&fs::read(folder.join(ENDPOINT_FILE))?)?;
     assert_eq!(endpoint["pid"], process::id());
-    assert_eq!(endpoint["start"], process_start(process::id())?);
+    assert_eq!(
+        endpoint["start"],
+        live_process::process_start(process::id())?
+    );
     assert!(runtime.check(&FIRST_SESSION)?.status.success());
 
     assert!(shell.finish()?.status.success());

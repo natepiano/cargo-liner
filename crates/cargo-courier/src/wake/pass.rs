@@ -222,7 +222,15 @@ impl Pass<'_> {
             },
         };
         if slot_use.get() == SlotUse::Held {
-            self.wake_waiting(priority);
+            wake_waiting(
+                self.root,
+                self.slots,
+                priority,
+                self.now,
+                self.timers,
+                self.settings,
+                &mut attempt_budget(self.settings),
+            );
         }
         progress(delivered)
     }
@@ -241,18 +249,6 @@ impl Pass<'_> {
             recipient.quiet,
             self.settings,
         ))
-    }
-
-    /// Gives the slot of a delivery that ended to the mailbox that waits longest. That mailbox also
-    /// has its own next wake, so an error here stops nothing.
-    fn wake_waiting(&self, priority: Priority) {
-        let budget = &mut attempt_budget(self.settings);
-        let Ok(Some(id)) = self.slots.oldest_waiting(priority, budget) else {
-            return;
-        };
-        if let Ok(Some(mailbox)) = Mailbox::existing(self.root, &id, self.settings, budget) {
-            let _ = arming::wake_again(&mailbox, self.now, self.timers, self.settings, budget);
-        }
     }
 
     /// Leaves one wake for the first work that remains, also for work that came during the pass.
@@ -350,10 +346,7 @@ fn wake(id: &MailboxId, version: Option<u64>, settings: &Settings) -> Result<(),
         return Ok(());
     };
     let timers = Timers::from_path()?;
-    let address = match id {
-        MailboxId::Staff(id) => Address::Staff(id.clone()),
-        MailboxId::Conversation(native_id) => Address::Conversation(native_id.clone()),
-    };
+    let address = Address::from(id);
     let recipient = routing::resolve_here(&address, settings, budget)?;
     let transport;
     let route = match transport::for_family(recipient.family, settings) {
@@ -378,6 +371,25 @@ fn wake(id: &MailboxId, version: Option<u64>, settings: &Settings) -> Result<(),
         now,
     }
     .run(&recipient.into())
+}
+
+/// Gives the slot of a delivery that ended to the mailbox that waits longest. That mailbox also has
+/// its own next wake, so an error here stops nothing.
+pub(crate) fn wake_waiting(
+    root: &Path,
+    slots: &Slots,
+    priority: Priority,
+    now: Timestamp,
+    timers: &Timers,
+    settings: &Settings,
+    budget: &mut Budget,
+) {
+    let Ok(Some(id)) = slots.oldest_waiting(priority, budget) else {
+        return;
+    };
+    if let Ok(Some(mailbox)) = Mailbox::existing(root, &id, settings, budget) {
+        let _ = arming::wake_again(&mailbox, now, timers, settings, budget);
+    }
 }
 
 /// The limits of one delivery. The records of a pass have the same limits.

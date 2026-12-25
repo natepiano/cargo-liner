@@ -127,7 +127,7 @@ pub(crate) struct DeliverySettings {
     /// The wait before each retry. The count is the retry limit.
     pub(crate) retry_delays:   Vec<Duration>,
     pub(crate) timeout:        Duration,
-    urgent_total:              Duration,
+    pub(crate) urgent_total:   Duration,
 }
 
 /// The memory that one idle helper adds: the proportional set size on Linux and the physical

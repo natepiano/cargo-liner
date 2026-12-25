@@ -171,18 +171,29 @@ fn reject(arguments: Arguments, error: OptionError) -> ExitCode {
 mod tests {
     use super::Answer;
     use super::Report;
+    use crate::message::Timestamp;
     use crate::outcome::HandoffWait;
+    use crate::outcome::tests;
 
     #[test]
     fn each_answer_has_its_header_and_its_state() {
+        let due = Timestamp::try_from("2026-02-28T10:00:00Z").unwrap();
         let detail = || "a reason".to_owned();
         for (answer, header, state) in [
             (Answer::Confirmed, "SENT", "confirmed"),
             (Answer::Saved, "KEPT", "saved"),
-            (Answer::Kept { wait: None }, "KEPT", "saved"),
             (
                 Answer::Kept {
-                    wait: Some(HandoffWait::Batch),
+                    due,
+                    wait: HandoffWait::Nothing,
+                },
+                "KEPT",
+                "saved",
+            ),
+            (
+                Answer::Kept {
+                    due,
+                    wait: HandoffWait::Batch,
                 },
                 "KEPT",
                 "saved",
@@ -196,9 +207,7 @@ mod tests {
             (Answer::NoRecord, "PENDING", "unknown"),
         ] {
             let name = format!("{answer:?}");
-            let mut out = Vec::new();
-            Report::from(answer).write(&mut out).unwrap();
-            let text = String::from_utf8(out).unwrap();
+            let text = tests::text(&Report::from(answer));
             assert!(text.starts_with(&format!("{header}: ")), "{name}: {text}");
             assert!(
                 text.ends_with(&format!("\nSEND_STATE: {state}\n")),

@@ -52,17 +52,17 @@ use crate::wake::timer::WakeRequest;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct AdmitRequest {
     pub(crate) message:    StoredMessage,
-    pub(super) quiet:      QuietPeriod,
-    pub(super) hold:       Hold,
-    pub(super) protection: Protection,
+    pub(crate) quiet:      QuietPeriod,
+    pub(crate) hold:       Hold,
+    pub(crate) protection: Protection,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Admitted {
     Stored {
         due:  Timestamp,
-        /// What the message waits for. It is absent for a message that goes at once.
-        wait: Option<HandoffWait>,
+        /// What the message waits for.
+        wait: HandoffWait,
     },
     /// The mailbox has this message from an earlier call.
     AlreadyStored(StoredResult),
@@ -82,7 +82,7 @@ pub(crate) enum AdmitRefusal {
     /// Another writer stores this message now. Its result is not known.
     #[error("another writer stores this message")]
     InProgress,
-    #[error("the message is copy {copy} of one text")]
+    #[error("repeat guard: copy {copy} held")]
     RepeatHeld { copy: u64 },
     #[error("the message is older than its receipt can be")]
     Expired,
@@ -467,10 +467,10 @@ fn withdraw(
     Ok(Withdrawn::Removed)
 }
 
-fn wait(request: &AdmitRequest, due: Timestamp, now: Timestamp) -> Option<HandoffWait> {
+fn wait(request: &AdmitRequest, due: Timestamp, now: Timestamp) -> HandoffWait {
     match (request.message.priority, request.hold) {
-        (Priority::Urgent, _) => None,
-        (Priority::Routine, Hold::Paused | Hold::Exited) => Some(HandoffWait::Resume),
-        (Priority::Routine, Hold::Active) => (due > now).then_some(HandoffWait::Batch),
+        (Priority::Routine, Hold::Paused | Hold::Exited) => HandoffWait::Resume,
+        (Priority::Routine, Hold::Active) if due > now => HandoffWait::Batch,
+        (Priority::Urgent, _) | (Priority::Routine, Hold::Active) => HandoffWait::Nothing,
     }
 }
