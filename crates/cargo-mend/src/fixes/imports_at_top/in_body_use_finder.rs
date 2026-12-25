@@ -29,6 +29,7 @@ use crate::reporting::Finding;
 use crate::reporting::FixSupport;
 use crate::reporting::ItemVisibility;
 use crate::reporting::Severity;
+use crate::rust_syntax::IncludedText;
 
 /// An active module scope required by every import move and insertion.
 /// The file scan installs the root scope, and entering a module replaces it
@@ -93,9 +94,11 @@ impl InBodyUseFinder<'_> {
         // conditionally compiled and the attributes travel with it to the top.
         let mut conditional_attributes = self.conditional_attributes.clone();
         conditional_attributes.extend(self.attributes(&use_item.attrs));
+        let item_offset = SourcePosition::new(self.source, use_item.span().start())?.offset;
         let movement = self.imports.move_import(
             self.scope.insertion_offset,
             use_item,
+            item_offset,
             &conditional_attributes,
         );
         self.emit_move(use_item, &bare_paths, &conditional_attributes, movement)
@@ -294,7 +297,14 @@ pub(super) fn scan(
     path: &Path,
     display_path: &str,
 ) -> anyhow::Result<(Vec<Finding>, Vec<UseFix>)> {
-    scan_at_module(syntax, text, path, display_path, &[])
+    scan_at_module(
+        syntax,
+        text,
+        path,
+        display_path,
+        &[],
+        IncludedText::default(),
+    )
 }
 
 pub(super) fn scan_at_module(
@@ -303,6 +313,7 @@ pub(super) fn scan_at_module(
     path: &Path,
     display_path: &str,
     module: &[String],
+    included_text: IncludedText,
 ) -> anyhow::Result<(Vec<Finding>, Vec<UseFix>)> {
     let indexed = ImportSource::new(text);
     let root_scope = compute_scope_for_items(&syntax.items, text, &indexed, "", 0)?;
@@ -312,7 +323,8 @@ pub(super) fn scan_at_module(
         path,
         display_path,
         scope: root_scope,
-        imports: ModuleImports::from_syntax(syntax, &indexed, module)?,
+        imports: ModuleImports::from_syntax(syntax, &indexed, module)?
+            .with_included_text(included_text),
         conditional_attributes: ConditionalAttributes::default(),
         result: Ok(()),
         findings: Vec::new(),
@@ -561,9 +573,26 @@ pub mod child {
         Ok(())
     }
 
+    /// Applies the fixes of `scan` to each source and compares the result.
+    fn assert_imports_moved(cases: &[(&str, &str)]) -> anyhow::Result<()> {
+        for (source, expected) in cases {
+            let temp = tempfile::tempdir()?;
+            let path = temp.path().join("fixture.rs");
+            std::fs::write(&path, source)?;
+            let syntax = syn::parse_file(source)?;
+            let (_, fixes) = super::scan(&syntax, source, &path, "fixture.rs")?;
+            let fixes = crate::fixes::imports::ValidatedFixSet::try_from(fixes)?;
+            crate::fixes::imports::apply_fixes(&fixes)?;
+            let rewritten = std::fs::read_to_string(&path)?;
+            syn::parse_file(&rewritten)?;
+            assert_eq!(rewritten, *expected, "moved imports: {source}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn moving_imports_checks_glob_scope_and_cfg_overlap() -> anyhow::Result<()> {
-        for (source, expected) in [
+        assert_imports_moved(&[
             (
                 "use crate::api::*;\nfn f() { use crate::api::Apply; }\n",
                 "use crate::api::*;\nfn f() { use crate::api::Apply; }\n",
@@ -576,19 +605,72 @@ pub mod child {
                 "#[cfg(flag)] use crate::api::*;\nfn f() { #[cfg(not(flag))] use crate::api::Apply; }\n",
                 "#[cfg(flag)] use crate::api::*;\n#[cfg(not(flag))]\nuse crate::api::Apply;\nfn f() {  }\n",
             ),
+        ])
+    }
+
+    /// The inner import moved first. Its `tools::run()` then used the import of the outer block.
+    #[test]
+    fn a_different_import_of_an_outer_block_keeps_the_import() -> anyhow::Result<()> {
+        assert_imports_moved(&[(
+            "fn f() { { use crate::first::tools; tools::run(); } use crate::second::tools; tools::run(); }\n",
+            "use crate::second::tools;\nfn f() { { use crate::first::tools; tools::run(); }  tools::run(); }\n",
+        )])
+    }
+
+    /// After the move, a binding that stays in a block hides the moved import. In the last row,
+    /// that binding supplies the first name of the import path.
+    #[test]
+    fn a_nearer_binding_that_stays_keeps_the_import() -> anyhow::Result<()> {
+        for source in [
+            "fn f() { #[allow(unused_imports)] use crate::second::tools; { use crate::first::tools; tools::run(); } }\n",
+            "fn f() { mod tools {} { use crate::first::tools; tools::run(); } }\n",
+            "fn f() { use crate::second::*; { use crate::first::tools; tools::run(); } }\n",
+            "fn f() { use crate::second::*; use crate::first::tools; tools::run(); }\n",
+            "fn f() { #[allow(unused_imports)] use tools::v2 as tools; { use tools::run; run(); } }\n",
         ] {
-            let temp = tempfile::tempdir()?;
-            let path = temp.path().join("fixture.rs");
-            std::fs::write(&path, source)?;
-            let syntax = syn::parse_file(source)?;
-            let (_, fixes) = super::scan(&syntax, source, &path, "fixture.rs")?;
-            let fixes = crate::fixes::imports::ValidatedFixSet::try_from(fixes)?;
-            crate::fixes::imports::apply_fixes(&fixes)?;
-            let rewritten = std::fs::read_to_string(&path)?;
-            syn::parse_file(&rewritten)?;
-            assert_eq!(rewritten, expected, "glob scope and cfg: {source}");
+            assert_imports_moved(&[(source, source)])?;
         }
         Ok(())
+    }
+
+    /// At the module, `Choice` is not in scope (E0432).
+    #[test]
+    fn an_import_through_a_block_item_stays() -> anyhow::Result<()> {
+        let source = "fn f() { enum Choice { First } use Choice::First; let _ = First; }\n";
+        assert_imports_moved(&[(source, source)])
+    }
+
+    /// The rows have these bindings:
+    ///
+    /// - an unrelated name
+    /// - the same module
+    /// - a binding in a block next to the import
+    /// - a binding in a block outside the module of the import
+    /// - `use tools::tools`, where the inner `tools` is a function or a macro
+    #[test]
+    fn a_block_binding_that_cannot_hide_the_import_permits_the_move() -> anyhow::Result<()> {
+        assert_imports_moved(&[
+            (
+                "fn f() { #[allow(unused_imports)] use crate::second::helpers; { use crate::first::tools; tools::run(); } }\n",
+                "use crate::first::tools;\nfn f() { #[allow(unused_imports)] use crate::second::helpers; {  tools::run(); } }\n",
+            ),
+            (
+                "fn f() { #[allow(unused_imports)] use crate::first::tools; { use crate::first::tools; tools::run(); } }\n",
+                "use crate::first::tools;\nfn f() { #[allow(unused_imports)] use crate::first::tools; {  tools::run(); } }\n",
+            ),
+            (
+                "fn f() { { #[allow(unused_imports)] use crate::second::tools; } use crate::first::tools; tools::run(); }\n",
+                "use crate::first::tools;\nfn f() { { #[allow(unused_imports)] use crate::second::tools; }  tools::run(); }\n",
+            ),
+            (
+                "fn f() { #[allow(unused_imports)] use crate::second::tools;\nmod inner {\nfn g() { use crate::first::tools; tools::run(); }\n} }\n",
+                "fn f() { #[allow(unused_imports)] use crate::second::tools;\nmod inner {\nuse crate::first::tools;\nfn g() {  tools::run(); }\n} }\n",
+            ),
+            (
+                "fn f() { #[allow(unused_imports)] use tools::tools; { use tools::run; run(); } }\n",
+                "use tools::run;\nfn f() { #[allow(unused_imports)] use tools::tools; {  run(); } }\n",
+            ),
+        ])
     }
 
     #[test]

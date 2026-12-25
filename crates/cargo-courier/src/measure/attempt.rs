@@ -1,0 +1,179 @@
+//! One private machine and the measured commands that run on it.
+
+use std::cell::RefCell;
+use std::fs;
+use std::fs::File;
+use std::fs::OpenOptions;
+use std::io;
+use std::io::ErrorKind;
+use std::io::Write;
+use std::path::Path;
+use std::path::PathBuf;
+use std::process::Command;
+use std::process::Output;
+
+use super::child;
+use super::child::ChildRecord;
+use super::constants::CHILD;
+use super::constants::COMMAND_MARK;
+use super::constants::COURIER_SESSION;
+use super::constants::MEASURE;
+use super::constants::RECIPIENT_SESSION;
+use super::constants::RECORDS_FOLDER;
+use super::constants::STAFF_INDEX_BUILD;
+use super::peers;
+use super::peers::ClaudePeers;
+use super::peers::Machine;
+use super::peers::Scene;
+use super::peers::THERE;
+use super::report::NamedChild;
+use super::report::Run;
+use super::step;
+use super::step::StepError;
+use super::workspace::RunFolders;
+use super::workspace::Workspace;
+use crate::config::SEND_FILE;
+use crate::config::Settings;
+use crate::mailbox::durable;
+
+/// A machine with its folders. A command of it gets no variable and no path of the caller, and it
+/// runs through its own helper process.
+pub(super) struct Attempt {
+    machine:  Machine,
+    /// The program that each helper starts.
+    program:  PathBuf,
+    /// The name of each command. The place of a name is the number of its record.
+    commands: RefCell<Vec<String>>,
+    folders:  RunFolders,
+}
+
+impl Attempt {
+    /// A machine with `settings` and with the index of its staff record.
+    pub(super) fn new(workspace: &Workspace, settings: &str) -> Result<Self, StepError> {
+        let folders = workspace.run_folders()?;
+        let machine = Machine::new(THERE, &workspace.helper, folders.paths())?;
+        fs::create_dir(folders.root().join(RECORDS_FOLDER))?;
+        OpenOptions::new()
+            .append(true)
+            .open(machine.settings().join(SEND_FILE))?
+            .write_all(settings.as_bytes())?;
+        // The index is a part of the machine, so nothing measures this command.
+        let output = machine.run(&STAFF_INDEX_BUILD, b"")?;
+        step::require_success(&STAFF_INDEX_BUILD.join(" "), &output)?;
+        Ok(Self {
+            machine,
+            program: workspace.program.clone(),
+            commands: RefCell::default(),
+            folders,
+        })
+    }
+
+    pub(super) const fn machine(&self) -> &Machine { &self.machine }
+
+    /// The settings that each command of the machine reads.
+    pub(super) fn settings(&self) -> Settings { Settings::load(&self.machine.settings()) }
+
+    /// The command with `words` that the report calls `name`, before its start.
+    pub(super) fn command(&self, name: &str, words: &[&str]) -> Command {
+        let mut commands = self.commands.borrow_mut();
+        let mut command = self.machine.command(&[MEASURE, CHILD]);
+        command
+            .arg(self.record(commands.len()))
+            .arg(COMMAND_MARK)
+            .arg(&self.program)
+            .args(words);
+        commands.push(name.to_owned());
+        command
+    }
+
+    /// Runs the command with `words` and with `input` as its standard input.
+    pub(super) fn run(&self, name: &str, words: &[&str], input: &[u8]) -> io::Result<Output> {
+        let mut command = self.command(name, words);
+        // A file, because a command can end before it reads the complete input.
+        let path = self.folders.root().join("input");
+        fs::write(&path, input)?;
+        command.stdin(File::open(path)?).output()
+    }
+
+    /// The Courier and builder on this machine. This process is then the conversation of both.
+    pub(super) fn peers(&self) -> io::Result<ClaudePeers<'_>> {
+        ClaudePeers::start(Scene {
+            command:   Box::new(move |words| {
+                self.command(words.first().copied().unwrap_or_default(), words)
+            }),
+            home:      self.machine.root(),
+            runtime:   self.machine.runtime(),
+            courier:   COURIER_SESSION,
+            recipient: RECIPIENT_SESSION,
+        })
+    }
+
+    /// The process ID of the first command `name`, which runs now.
+    pub(super) fn pid(&self, name: &str) -> io::Result<u32> {
+        let number = self
+            .commands
+            .borrow()
+            .iter()
+            .position(|command| command == name)
+            .ok_or(ErrorKind::NotFound)?;
+        let path = child::pid_file(&self.record(number));
+        // The helper writes the file directly after the start of the command.
+        peers::poll(|| {
+            Ok(fs::read_to_string(&path)
+                .ok()
+                .and_then(|pid| pid.parse().ok()))
+        })
+    }
+
+    /// The usage of each command, in the order of the calls of `command`. Each one must be at its
+    /// end.
+    pub(super) fn children(&self) -> Result<Vec<NamedChild>, StepError> {
+        self.commands
+            .borrow()
+            .iter()
+            .enumerate()
+            .map(|(number, name)| {
+                let bytes = fs::read(self.record(number)).map_err(|source| StepError::Record {
+                    name: name.clone(),
+                    source,
+                })?;
+                let record: ChildRecord = serde_json::from_slice(&bytes)?;
+                Ok(NamedChild {
+                    name: name.clone(),
+                    record,
+                })
+            })
+            .collect()
+    }
+
+    /// The run of the commands with the present size of the state.
+    pub(super) fn finish(&self) -> Result<Run, StepError> {
+        let allocated_bytes = allocated_bytes(&self.machine.state())?;
+        Ok(Run::new(self.children()?, allocated_bytes))
+    }
+
+    fn record(&self, number: usize) -> PathBuf {
+        self.folders
+            .root()
+            .join(RECORDS_FOLDER)
+            .join(number.to_string())
+    }
+}
+
+/// The bytes that `folder` and all files below it use on the disk. An absent folder uses none.
+fn allocated_bytes(folder: &Path) -> io::Result<u64> {
+    let entries = match fs::read_dir(folder) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(0),
+        entries => entries?,
+    };
+    let mut bytes = durable::blocks(&folder.symlink_metadata()?);
+    for entry in entries {
+        let entry = entry?;
+        bytes += if entry.file_type()?.is_dir() {
+            allocated_bytes(&entry.path())?
+        } else {
+            durable::blocks(&entry.metadata()?)
+        };
+    }
+    Ok(bytes)
+}

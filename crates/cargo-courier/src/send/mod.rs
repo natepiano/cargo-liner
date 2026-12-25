@@ -11,6 +11,8 @@ mod report;
 use std::process::ExitCode;
 
 use body::BodyError;
+pub(crate) use constants::TEXT;
+pub(crate) use constants::URGENT;
 use decision::Draft;
 use options::SendOptions;
 pub(crate) use refusal::run_without_settings;
@@ -35,6 +37,7 @@ pub(crate) fn run(arguments: Arguments, settings: &Settings) -> ExitCode {
         Err(error) => return arguments.usage_error(error),
     };
     let draft = Draft {
+        id_source: options.id_source,
         recipient: options.recipient,
         body,
         urgent: options.urgent,

@@ -656,7 +656,7 @@ fn normalize_label(label: &str) -> String {
 
 Module qualification shows where a function belongs at each call site. Direct function imports hide
 that relationship; import the parent module instead. The fixer rewrites the `use` statement and
-qualifies its bare references in the file.
+qualifies its bare references in the scope of that `use`.
 See the [included files policy](#policy-included-files) for skipped files.
 
 **Before**
@@ -734,9 +734,17 @@ will not add `use io::Result;` where the file relies on prelude `Result` through
 
 #### Policy: Included files
 
-The import checks skip a file that a literal `include!("child.rs")` names. Its text shares the scope
+The import checks skip a file that `include!("child.rs")` or
+`include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/child.rs"))` names. Its text shares the scope
 of each file that includes it, so an added import could repeat a name there. `--fix` also keeps a
 re-export when its removal must add an import to such a file.
+
+In the file that has the `include!`, mend adds no import whose name is also in the included text.
+It also removes or renames no import whose name that text has. The import checks give no finding for
+such a fix. `--fix` and `--fix-pub-use` keep a re-export when its removal must make such a change.
+If mend cannot find or read the included text, such as in
+`include!(concat!(env!("OUT_DIR"), "/x.rs"))`, each name in that module counts as a name of the
+text.
 
 This policy applies to function imports, inline paths, local-relative imports, deep `super::` chains
 and imports inside a body.
@@ -747,6 +755,10 @@ and imports inside a body.
 A crate-rooted import within one local module boundary makes the relationship look more global than
 it is. When importer and imported module share a parent, prefer the local-relative form. Here
 `cargo_detector` and `process` are peers under `support`.
+
+An import of a child module inside a body keeps its `crate::` path and gives no finding.
+In `use child::Item`, `child` could name a different import or item of the body.
+After a move to the top, the import can be shortened.
 
 The fixer preserves the original `use` visibility (`use`, `pub use`, `pub(crate) use`, etc.) and rolls
 edits back if the follow-up `cargo check` fails.
@@ -1016,6 +1028,11 @@ or shadow a name at its destination:
   `#[cfg(...)]` and `#[cfg_attr(...)]` gates on the import or its enclosing constructs travel with
   a moved import so it stays conditionally compiled.
 - Glob imports inside a body are left in place because they may shadow arbitrary names.
+  An import also stays in place when its own block or an enclosing block has a glob import.
+- When an enclosing block binds the bare name to a different path or an item, the import stays in
+  place. After the move, the code would use the binding of that block.
+- The import stays in place when its path starts with a name that an enclosing block binds.
+  An example is `use Choice::First` with a local enum `Choice`.
 - When the bare name is already bound at the destination by an import of a different full path or
   a struct, enum, function, or other item, the in-body import stays in place to avoid an `E0255`
   collision. A gated import stays in place if any binding already has that bare name.

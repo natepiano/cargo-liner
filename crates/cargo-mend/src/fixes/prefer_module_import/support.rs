@@ -216,7 +216,7 @@ impl ModuleResolutionPass<'_, '_> {
                 .flat_map(|parent| {
                     self.resolve_binding(ModuleBinding {
                         parent,
-                        name: unraw_name(name).to_owned(),
+                        name: rust_syntax::unraw_name(name).to_owned(),
                     })
                 })
                 .collect();
@@ -312,7 +312,7 @@ fn reexport_target(item_use: &ItemUse, module_path: &[String], name: &str) -> Op
         .rename
         .as_ref()
         .unwrap_or(&flattened_import.leaf);
-    if unraw_name(bound) != unraw_name(name) {
+    if rust_syntax::unraw_name(bound) != rust_syntax::unraw_name(name) {
         return None;
     }
     match flattened_import.anchor() {
@@ -338,10 +338,8 @@ fn reexport_target(item_use: &ItemUse, module_path: &[String], name: &str) -> Op
     }
 }
 
-fn unraw_name(name: &str) -> &str { name.strip_prefix("r#").unwrap_or(name) }
-
 fn find_mod_item<'a>(items: &'a [Item], name: &str) -> Option<&'a ItemMod> {
-    let name = unraw_name(name);
+    let name = rust_syntax::unraw_name(name);
     items.iter().find_map(|item| match item {
         Item::Mod(item_mod) if item_mod.ident.unraw() == name => Some(item_mod),
         _ => None,

@@ -964,6 +964,21 @@ fn a_mailbox_with_no_schedule_has_no_result() {
 }
 
 #[test]
+fn a_receipt_stays_as_long_as_its_message_is_accepted() {
+    let settings = &Fixture::new().settings;
+    let keep = settings.receipts.keep;
+    let early = fixture::index_entry(&message("body"));
+    let late = IndexEntry {
+        sent_at: end().plus(Duration::from_secs(5)),
+        ..early.clone()
+    };
+    for (message, expires) in [(&early, end().plus(keep)), (&late, late.sent_at.plus(keep))] {
+        let receipt = receipt(message, ReceiptResult::Confirmed, settings);
+        assert_eq!(receipt.expires, expires);
+    }
+}
+
+#[test]
 fn only_an_expired_receipt_without_a_reference_leaves() {
     let mut fixture = Fixture::new();
     let mailbox = fixture.open().unwrap();

@@ -9,6 +9,7 @@ use rusqlite::Connection;
 use serde_json::Value;
 use serde_json::json;
 
+use super::fixture_ledger;
 use super::git_command;
 use super::process;
 use super::process::TestResult;
@@ -33,15 +34,17 @@ fn setup(root: &Path) -> TestResult<Connection> {
         "---\ntier: D\nfamily: modules\ninput_scope: file\n---\nMove tests.\n",
     )?;
     git_command::git_input(root, &["init", "-q", "--object-format=sha1"], &[])?;
-    let db = Connection::open(root.join("ledger.sqlite"))?;
-    db.execute_batch("CREATE TABLE ledger_revision(revision INTEGER);
+    let db = fixture_ledger(
+        &root.join("ledger.sqlite"),
+        "CREATE TABLE ledger_revision(revision INTEGER);
         INSERT INTO ledger_revision VALUES(3);
         CREATE TABLE held_findings(finding_id TEXT PRIMARY KEY,rule TEXT DEFAULT 'local:docs/style/move.md',
         path TEXT DEFAULT 'src/widget_tests.rs',text TEXT DEFAULT '',after TEXT DEFAULT 'Move into lib.rs.',
         state TEXT DEFAULT 'unfiled',rule_blob TEXT DEFAULT 'pin',proposal TEXT DEFAULT '',created_at TEXT DEFAULT '',
         build_ticket TEXT DEFAULT '',duplicate_of TEXT DEFAULT '',anchor_commit TEXT DEFAULT '');
         CREATE TABLE rule_body_withdrawals(finding_id TEXT);
-        CREATE TABLE fold_withdrawals(finding_id TEXT);")?;
+        CREATE TABLE fold_withdrawals(finding_id TEXT);",
+    )?;
     Ok(db)
 }
 

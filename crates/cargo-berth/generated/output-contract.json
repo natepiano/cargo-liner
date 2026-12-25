@@ -10085,6 +10085,16 @@
                   "$ref": "#/$defs/coordination_run_marker_retirement",
                   "description": "What happened to the worktree coordination-run marker."
                 },
+                "pending_paths": {
+                  "description": "The files of the reservation, reserved or accepted, that the target does not have or\ncan lack. Absent when the reservation ended, when the evidence is not `not_integrated`,\nand when Git cannot compare the files.",
+                  "items": {
+                    "$ref": "#/$defs/ReservationScopePath"
+                  },
+                  "type": [
+                    "array",
+                    "null"
+                  ]
+                },
                 "reservation_id": {
                   "$ref": "#/$defs/uuid_v7_identifier",
                   "description": "The reservation whose evidence was checked."
@@ -17809,6 +17819,16 @@
                 "marker": {
                   "$ref": "#/$defs/coordination_run_marker_retirement",
                   "description": "What happened to the worktree coordination-run marker."
+                },
+                "pending_paths": {
+                  "description": "The files of the reservation, reserved or accepted, that the target does not have or\ncan lack. Absent when the reservation ended, when the evidence is not `not_integrated`,\nand when Git cannot compare the files.",
+                  "items": {
+                    "$ref": "#/$defs/ReservationScopePath"
+                  },
+                  "type": [
+                    "array",
+                    "null"
+                  ]
                 },
                 "reservation_id": {
                   "$ref": "#/$defs/uuid_v7_identifier",

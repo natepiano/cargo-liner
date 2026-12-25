@@ -15993,8 +15993,9 @@ mod tests {
             );
 
             let state = loaded_ci(&app, project.path());
-            assert!(
-                !state.ci_pagination.is_exhausted(),
+            assert_eq!(
+                state.ci_pagination,
+                CiPagination::HasMore,
                 "Sync should not mark exhausted when no new runs found"
             );
         }
@@ -16024,8 +16025,9 @@ mod tests {
             );
 
             let state = loaded_ci(&app, project.path());
-            assert!(
-                state.ci_pagination.is_exhausted(),
+            assert_eq!(
+                state.ci_pagination,
+                CiPagination::Exhausted,
                 "CiFetchKind::Older should mark exhausted when no new runs found"
             );
         }
@@ -16087,8 +16089,9 @@ mod tests {
             );
 
             let state = loaded_ci(&app, project.path());
-            assert!(
-                !state.ci_pagination.is_exhausted(),
+            assert_eq!(
+                state.ci_pagination,
+                CiPagination::HasMore,
                 "Sync should clear exhaustion when new runs found"
             );
             assert_eq!(state.runs.len(), 2);

@@ -5,6 +5,7 @@ mod kept_tip;
 mod older_claim;
 mod removed_holder;
 
+use std::borrow::Cow;
 use std::fmt;
 use std::fmt::Display;
 use std::fmt::Formatter;
@@ -21,6 +22,7 @@ use removed_holder::removed_holder_operation;
 use crate::config::BerthConfig;
 use crate::config::ConfigError;
 use crate::config::Enrollment;
+use crate::constants::KEEP_WORK_REASON;
 use crate::coordination_identity;
 use crate::coordination_identity::RecoveryCommandLine;
 use crate::edge;
@@ -45,6 +47,7 @@ use crate::ids::GitObjectId;
 use crate::ids::ReservationId;
 use crate::ids::ReservationScopePath;
 use crate::ids::WorktreeId;
+use crate::kept_work;
 use crate::ledger;
 use crate::ledger::CanonicalWorktreeRoot;
 use crate::ledger::ClaimHeadSnapshot;
@@ -215,6 +218,11 @@ fn release(release_request: &ReleaseRequest) -> OutputEnvelope {
     };
     let maintenance = reconciliation_report.retention_maintenance.clone();
     let mut target_upstreams = reconciliation_report.target_upstreams.clone();
+    let observed = reconciliation_report.journal_snapshot.shared_reservations();
+    let ended = reconciliation_report
+        .ended()
+        .chain([release_request.reservation_id])
+        .collect::<Vec<_>>();
     let output = match (
         &release_request.selection,
         target_upstreams.unread_for(release_request.reservation_id),
@@ -232,7 +240,9 @@ fn release(release_request: &ReleaseRequest) -> OutputEnvelope {
         )
         .with_target_upstreams(&target_upstreams),
     };
-    output.with_retention_maintenance(&maintenance)
+    output
+        .with_retention_maintenance(&maintenance)
+        .with_kept_work(kept_work::review(&invocation_directory, &ended, &observed))
 }
 
 /// Complete a release request using the settlements and evidence just revalidated.
@@ -524,9 +534,13 @@ fn release_error_output(error: ReleaseError) -> OutputEnvelope {
                     Some(CheckpointEvidenceStep::PathScope) => Some(
                         "Rename the file in each of your commits that has it, for example with `git rebase`. The name must not contain a backslash or start with a drive prefix such as `C:`.",
                     ),
-                    Some(CheckpointEvidenceStep::PhaseLine) => Some(
-                        "Put your own commits directly on the start commit, for example with `git rebase --onto`.",
-                    ),
+                    Some(CheckpointEvidenceStep::PhaseLine) => {
+                        let _ = write!(
+                            message,
+                            " Put your own commits directly on the start commit, for example with `git rebase --onto`. Then run `cargo-berth release {reservation_id}`. To end the reservation and keep the work on its branch, run `cargo-berth release {reservation_id} --keep-work --why <why>`. If the owner dropped the work, run `cargo-berth release {reservation_id} --abandon --why <why>`."
+                        );
+                        None
+                    },
                     _ => Some("Restore the checkpoint evidence."),
                 },
                 CheckpointRefusal::UnsupportedGit { .. } => {
@@ -639,7 +653,7 @@ fn checkpoint_recovery_command(
         }
         return Some(format!(
             "cargo-berth release {reservation_id} --keep-work --why {}",
-            coordination_identity::shell_quote("Preserve the work on its branch")
+            coordination_identity::shell_quote(KEEP_WORK_REASON)
         ));
     }
     RecoveryCommandLine::scope_command(
@@ -1174,7 +1188,7 @@ fn operation_for_state(
     }
 }
 
-/// Name the accepted files that keep the reservation open.
+/// Name the files that keep the reservation open.
 fn with_unlanded_accepted_files(
     release_repository_context: &ReleaseRepositoryContext<'_>,
     reservation: &Reservation,
@@ -1184,21 +1198,23 @@ fn with_unlanded_accepted_files(
     else {
         return append;
     };
-    if !append.payload_seed.target_can_lack_protected_work() {
-        return append;
-    }
-    let Some(accepted_files) = reservation.accepted_file_scopes() else {
+    let scopes = match append.payload_seed.unlanded_file_report() {
+        UnlandedFileReport::Nothing => None,
+        UnlandedFileReport::AcceptedFiles => reservation.accepted_file_scopes().map(Cow::Owned),
+        UnlandedFileReport::AllFiles => Some(reservation.landing_scopes()),
+    };
+    let Some(scopes) = scopes else {
         return append;
     };
     let files = release_repository_context.current_trunk().map_or_else(
-        |_| UnlandedAcceptedFiles::unread(&accepted_files),
+        |_| UnlandedAcceptedFiles::unread(&scopes),
         |target| {
             UnlandedAcceptedFiles::read(
                 release_repository_context.repository.repository_root(),
                 reservation.phase_start_head().as_ref(),
                 protected_tip.as_ref(),
                 &target,
-                &accepted_files,
+                &scopes,
             )
         },
     );
@@ -1803,16 +1819,23 @@ fn resnapshot_operation(
     let Ok(head) = repository.head_object_id() else {
         return SecondCheckpoint::UNCHANGED;
     };
-    let repository_root = repository.repository_root();
-    if head == protected_tip.as_ref()
-        || !matches!(
-            git::reachability(repository_root, protected_tip.as_ref(), head),
-            Ok(Reachability::Ancestor)
-        )
-    {
+    let reservation_id = reservation.id();
+    if head == protected_tip.as_ref() {
         return SecondCheckpoint::UNCHANGED;
     }
-    let reservation_id = reservation.id();
+    match git::reachability(repository.repository_root(), protected_tip.as_ref(), head) {
+        Ok(Reachability::Ancestor) => {},
+        Ok(Reachability::NotAncestor) => {
+            return separate_head_checkpoint(
+                release_repository_context,
+                reservation,
+                protected_tip,
+                head,
+                current_trunk,
+            );
+        },
+        Ok(Reachability::ObjectUnknown) | Err(_) => return SecondCheckpoint::UNCHANGED,
+    }
     let reservations = release_repository_context.reservations;
     let later = reservation::phase_boundary::later_checkpoint(
         repository,
@@ -1872,6 +1895,57 @@ fn resnapshot_operation(
     );
     append.prerequisites.extend(widen);
     SecondCheckpoint::Moved(Box::new(append))
+}
+
+/// Keep the protected tip when `head` does not contain it. A notice names `head` when it has
+/// commits that did not land and that the protected tip does not contain. If a rewrite of the
+/// protected commits waits, another notice names the cause.
+fn separate_head_checkpoint(
+    release_repository_context: &ReleaseRepositoryContext<'_>,
+    reservation: &Reservation,
+    protected_tip: &ProtectedReservationTip,
+    head: &GitObjectId,
+    current_trunk: &GitObjectId,
+) -> SecondCheckpoint {
+    let ReleaseRepositoryContext {
+        repository,
+        repository_trunk,
+        reservations,
+        ..
+    } = release_repository_context;
+    let protected_tip_contains_head = matches!(
+        git::reachability(repository.repository_root(), head, protected_tip.as_ref()),
+        Ok(Reachability::Ancestor)
+    );
+    if protected_tip_contains_head
+        || !reservation::phase_boundary::has_unlanded_commits(
+            repository,
+            head,
+            current_trunk,
+            repository_trunk,
+        )
+    {
+        return SecondCheckpoint::UNCHANGED;
+    }
+    let reservation_id = reservation.id();
+    let waiting_rewrite = reconcile::waiting_rewrite_refusal(
+        repository,
+        reservations,
+        reservation,
+        current_trunk,
+        repository_trunk,
+    )
+    .map(|refusal| kept_tip::waiting_rewrite_notice(&refusal, reservation_id, protected_tip));
+    SecondCheckpoint::Kept {
+        notices: waiting_rewrite
+            .into_iter()
+            .chain([kept_tip::separate_head_notice(
+                head,
+                reservation_id,
+                protected_tip,
+            )])
+            .collect(),
+    }
 }
 
 fn released_evidence_plan(
@@ -2332,7 +2406,7 @@ enum ReleaseNotice {
         worktree_root:     CanonicalWorktreeRoot,
         uncommitted_paths: Vec<ReservationScopePath>,
     },
-    /// The target can lack files that the reservation protects and does not hold.
+    /// The target can lack files that the reservation protects.
     UnlandedAcceptedFiles {
         reservation_id: ReservationId,
         files:          UnlandedAcceptedFiles,
@@ -2367,6 +2441,16 @@ impl ReleaseNotice {
             } => output.with_claim_branch_work(reservation_id, &kept_tip, &branch),
         }
     }
+}
+
+/// Which files a release compares with the target.
+enum UnlandedFileReport {
+    /// The outcome names no such file.
+    Nothing,
+    /// The outcome already names the reserved files, or it cannot judge them.
+    AcceptedFiles,
+    /// The outcome is `not_integrated`, so it names the reserved and the accepted files.
+    AllFiles,
 }
 
 enum ReleasePayloadSeed {
@@ -2430,19 +2514,24 @@ enum ReleasePayloadSeed {
 }
 
 impl ReleasePayloadSeed {
-    /// Whether no proof shows that the target has the work of the protected tip.
-    fn target_can_lack_protected_work(&self) -> bool {
+    /// The files that the target can lack and that this outcome must name.
+    fn unlanded_file_report(&self) -> UnlandedFileReport {
         match self {
-            Self::Outstanding { .. } | Self::Resnapshotted { .. } => true,
-            Self::EvidenceRevalidated { evidence, .. } => {
-                !matches!(evidence, IntegrationEvidenceStatus::Integrated { .. })
+            Self::Outstanding { .. } | Self::Resnapshotted { .. } => {
+                UnlandedFileReport::AcceptedFiles
             },
-            Self::WithNotice { outcome, .. } => outcome.target_can_lack_protected_work(),
+            Self::EvidenceRevalidated { evidence, .. } => match evidence {
+                IntegrationEvidenceStatus::NotIntegrated => UnlandedFileReport::AllFiles,
+                IntegrationEvidenceStatus::TrunkRewritten
+                | IntegrationEvidenceStatus::ObjectUnknown => UnlandedFileReport::AcceptedFiles,
+                IntegrationEvidenceStatus::Integrated { .. } => UnlandedFileReport::Nothing,
+            },
+            Self::WithNotice { outcome, .. } => outcome.unlanded_file_report(),
             Self::LaterWork { .. }
             | Self::Checkpointed { .. }
             | Self::AlreadySettled { .. }
             | Self::EndedWithoutEvidence { .. }
-            | Self::Released { .. } => false,
+            | Self::Released { .. } => UnlandedFileReport::Nothing,
         }
     }
 

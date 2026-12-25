@@ -1,5 +1,7 @@
 //! The decision of `send` for one message. Both routes are off, except where a test sets one on.
 
+#[path = "support/claude_faults.rs"]
+mod claude_faults;
 #[path = "support/claude_peers.rs"]
 mod claude_peers;
 #[path = "support/claude_recording.rs"]
@@ -12,6 +14,14 @@ mod live_process;
 mod machine;
 #[path = "support/recorded_machine.rs"]
 mod recorded_machine;
+#[path = "support/recorders.rs"]
+mod recorders;
+#[path = "support/running_command.rs"]
+mod running_command;
+#[path = "support/temporary_machine.rs"]
+mod temporary_machine;
+#[path = "support/tree.rs"]
+mod tree;
 #[path = "support/two_machines.rs"]
 mod two_machines;
 
@@ -27,7 +37,6 @@ use std::process::Command;
 use std::process::Output;
 use std::process::Stdio;
 use std::str;
-use std::thread;
 use std::time::Duration;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
@@ -43,6 +52,7 @@ use machine::SYSTEMD_RUN;
 use machine::THERE;
 use serde_json::Value;
 use serde_json::json;
+use temporary_machine::TemporaryMachine;
 use two_machines::Connection;
 use two_machines::SSH;
 use two_machines::STAFF_INDEX;
@@ -56,10 +66,18 @@ type Lines<'a> = ([&'a str; 2], [Option<&'a str>; 3]);
 /// Makes the command that sends an urgent text to builder.
 type UrgentCommand = fn(&Machine, &str) -> Command;
 
+/// The default of `courier.attempt.read_bytes`, which is also its largest value.
+const ATTEMPT_READ_BYTES: usize = 2_097_152;
 const BUILDER_SESSION: &str = "00000000-0000-4000-8000-000000000001";
 const CLAUDE_ON: &str = "courier.route.claude=on\n";
 const CODEX_THREAD: &str = "CODEX_THREAD_ID";
 const COURIER_SESSION: &str = "00000000-0000-4000-8000-000000000006";
+const HAS_MESSAGE: Lines<'static> = (
+    ["KEPT", "the mailbox has the message"],
+    [None, Some("saved"), None],
+);
+/// The length that a refused HTTP message declares.
+const LARGE_LENGTH: u64 = 1_260_000_000;
 /// The log of the results below the folder of the state.
 const LOG_FILE: &str = "cargo-courier/log/courier.jsonl";
 /// The Claude route with one slot for urgent mail.
@@ -84,6 +102,8 @@ const RECORDED: Lines<'static> = (
 );
 /// The folder of the send limit below the folder of the state.
 const SEND_LIMIT: &str = "cargo-courier/send_limit";
+/// The part of the body that a message with `LARGE_LENGTH` sends.
+const SENT_BODY_BYTES: usize = 131_072;
 const SLEEPER: &str = "staff-s00000000008";
 const SLOTS: &str = "cargo-courier/slots";
 /// The smallest value that the program accepts for `courier.receipt.check_bytes`. It comes from the
@@ -184,7 +204,9 @@ impl SendResult {
 
 /// The machine of each staff member with its index and with `settings`. It records each call of
 /// the service manager and starts no timer.
-fn machine(settings: &str) -> io::Result<Machine> { recorded_machine::new(PROGRAM, settings) }
+fn machine(settings: &str) -> io::Result<TemporaryMachine> {
+    recorded_machine::new(PROGRAM, settings)
+}
 
 /// The Claude route with the fewest bytes that the settings can give to one attempt.
 fn fewest_bytes() -> String {
@@ -207,6 +229,13 @@ fn send(
     SendResult::read(&machine.run(&[&words[..], options].concat(), b"")?)
 }
 
+/// An ID whose time is `time` after 1970.
+fn id_of(time: Duration) -> io::Result<String> {
+    let milliseconds = u64::try_from(time.as_millis()).map_err(io::Error::other)?;
+    let id = uuid::Builder::from_unix_timestamp_millis(milliseconds, &[7; 10]).into_uuid();
+    Ok(id.to_string())
+}
+
 /// The command that sends the urgent `text` to builder from the conversation of the caller.
 fn urgent(machine: &Machine, text: &str) -> Command {
     let mut command = machine.command(&["send", "--to", "builder", "--urgent", "--text", text]);
@@ -224,28 +253,11 @@ fn urgent_from_codex(machine: &Machine, text: &str) -> Command {
 /// The Courier and builder on `machine`. This process is then a Claude conversation.
 fn peers(machine: &Machine) -> io::Result<ClaudePeers<'_>> {
     ClaudePeers::start(Scene {
-        program:   Path::new(PROGRAM),
+        command:   Box::new(|words| machine.command(words)),
         home:      machine.root(),
         runtime:   machine.runtime(),
-        variables: machine.variables().into(),
         courier:   COURIER_SESSION,
         recipient: BUILDER_SESSION,
-    })
-}
-
-/// Runs `command` to its end during `work`, and gives its output and the result of the work.
-fn run_during<T>(
-    mut command: Command,
-    work: impl FnOnce() -> io::Result<T>,
-) -> io::Result<(Output, T)> {
-    thread::scope(|scope| {
-        let sender = scope.spawn(move || command.output());
-        let result = work();
-        let output = sender
-            .join()
-            .unwrap_or_else(|_| Err(io::Error::other("the thread of the sender stopped")))?;
-        let result = result.map_err(|error| io::Error::other(format!("{error}: {output:?}")))?;
-        Ok((output, result))
     })
 }
 
@@ -256,7 +268,8 @@ fn send_through(
     command: Command,
     recording: Recording,
 ) -> io::Result<(SendResult, String)> {
-    let (output, text) = run_during(command, || peers.deliver_next(recording))?;
+    let (output, text) =
+        running_command::output_during(command, || peers.deliver_next(recording, || {}))?;
     Ok((SendResult::read(&output)?, text))
 }
 
@@ -271,7 +284,7 @@ fn take_slot(machine: &Machine) -> io::Result<File> {
 
 /// A machine with one free urgent slot. Reader has urgent mail and waits for that slot, because it
 /// was in use.
-fn machine_with_waiting_reader() -> io::Result<Machine> {
+fn machine_with_waiting_reader() -> io::Result<TemporaryMachine> {
     let machine = machine(ONE_SLOT)?;
     let _slot = take_slot(&machine)?;
     send(&machine, "reader", "first", &["--urgent"])?.assert(TRIED_AGAIN);
@@ -568,6 +581,69 @@ fn the_third_copy_of_a_message_is_held() -> io::Result<()> {
 }
 
 #[test]
+fn a_repeat_of_routine_mail_gives_the_stored_result() -> io::Result<()> {
+    let machine = machine("")?;
+    let id = Uuid::now_v7().to_string();
+    let options = ["--id", id.as_str()];
+    let first = send(&machine, "builder", "text", &options)?;
+    assert_eq!(first.outcome, "KEPT", "{first:?}");
+    assert_eq!(first.id.as_deref(), Some(id.as_str()));
+    // The third command is no third copy.
+    for _ in 0..2 {
+        let repeat = send(&machine, "builder", "text", &options)?;
+        repeat.assert(HAS_MESSAGE);
+        assert_eq!(repeat.id, first.id);
+    }
+    assert_eq!(
+        only_message(&machine, BUILDER)?["id"].as_str(),
+        Some(id.as_str())
+    );
+    assert_wakes(&machine, BUILDER, 1)
+}
+
+#[test]
+fn a_repeat_after_a_lost_result_stores_no_second_copy() -> io::Result<()> {
+    let machine = machine("")?;
+    let id = Uuid::now_v7().to_string();
+    let words = [
+        "send", "--from", "tester", "--to", "builder", "--text", "text", "--id", &id,
+    ];
+    let (reader, writer) = io::pipe()?;
+    drop(reader);
+    let mut lost = machine.command(&words);
+    let status = lost.stdin(Stdio::null()).stdout(writer).status()?;
+    assert_eq!(status.code(), Some(5));
+    let stored = only_message(&machine, BUILDER)?;
+
+    SendResult::read(&machine.run(&words, b"")?)?.assert(HAS_MESSAGE);
+    assert_eq!(only_message(&machine, BUILDER)?, stored);
+    Ok(())
+}
+
+#[test]
+fn an_id_of_another_text_or_of_a_wrong_time_is_refused() -> io::Result<()> {
+    let machine = machine("")?;
+    let id = Uuid::now_v7().to_string();
+    let first = send(&machine, "builder", "text", &["--id", &id])?;
+    assert_eq!(first.outcome, "KEPT", "{first:?}");
+    let day = Duration::from_hours(24);
+    for (id, detail) in [
+        (id, "another message has this ID"),
+        (
+            id_of(now()?.saturating_sub(30 * day))?,
+            "the message is older than its receipt can be",
+        ),
+        (id_of(now()? + day)?, "the message has a time in the future"),
+    ] {
+        let refused = send(&machine, "builder", "other", &["--id", &id])?;
+        refused.assert((["REFUSED", detail], [None; 3]));
+        assert_eq!(refused.id, Some(id));
+    }
+    assert_eq!(only_message(&machine, BUILDER)?["body"], "text");
+    Ok(())
+}
+
+#[test]
 fn an_urgent_message_between_families_uses_the_urgent_reserve() -> io::Result<()> {
     let machine = machine("")?;
     let output = urgent_from_codex(&machine, "text").output()?;
@@ -676,6 +752,24 @@ fn a_stored_urgent_message_goes_at_once() -> io::Result<()> {
 }
 
 #[test]
+fn a_repeat_of_delivered_urgent_mail_starts_no_second_delivery() -> io::Result<()> {
+    let machine = machine(CLAUDE_ON)?;
+    let peers = peers(&machine)?;
+    let id = Uuid::now_v7().to_string();
+    let command = || {
+        let mut command = urgent_from_codex(&machine, "text");
+        command.args(["--id", &id]);
+        command
+    };
+    let (result, _) = send_through(&peers, command(), Recording::Written)?;
+    result.assert(RECORDED);
+    SendResult::read(&command().output()?)?.assert(RECORDED);
+    peers.assert_no_arrival();
+    assert_eq!(machine.pending(BUILDER)?, Vec::<PathBuf>::new());
+    Ok(())
+}
+
+#[test]
 fn a_stored_urgent_message_goes_to_its_first_owner_after_the_name_moves() -> io::Result<()> {
     let machine = machine(CLAUDE_ON)?;
     let record = fs::read_to_string(machine.staff_file())?
@@ -718,7 +812,7 @@ fn a_stored_urgent_message_stays_when_the_recipient_ends() -> io::Result<()> {
     let machine = machine(CLAUDE_ON)?;
     let peers = peers(&machine)?;
     let command = urgent_from_codex(&machine, "text");
-    let (output, ()) = run_during(command, || peers.lose_recipient())?;
+    let (output, ()) = running_command::output_during(command, || peers.lose_recipient())?;
     SendResult::read(&output)?.assert(TRIED_AGAIN);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -836,7 +930,9 @@ fn a_direct_message_arrives_one_time_and_stores_nothing() -> io::Result<()> {
     // The sender can write the label, and the recipient sees it one time.
     for body in ["stop the first work", "URGENT: stop the second work"] {
         let command = urgent(&machine, body);
-        let (output, text) = run_during(command, || peers.deliver_next(Recording::Written))?;
+        let (output, text) = running_command::output_during(command, || {
+            peers.deliver_next(Recording::Written, || {})
+        })?;
         SendResult::read(&output)?.assert(RECORDED);
         assert_no_cause(&machine, &output)?;
         let work = body.trim_start_matches("URGENT: ");
@@ -844,6 +940,39 @@ fn a_direct_message_arrives_one_time_and_stores_nothing() -> io::Result<()> {
         assert_eq!(text.matches("URGENT:").count(), 1, "{text}");
         peers.assert_no_arrival();
     }
+    peers.finish()?;
+    assert_nothing_stored(&machine)
+}
+
+#[test]
+fn a_message_with_a_large_declared_length_closes_its_connection() -> io::Result<()> {
+    let machine = machine(CLAUDE_ON)?;
+    let peers = peers(&machine)?;
+    let command = urgent(&machine, "text");
+    // The refused call does not end the request, so the message still arrives one time.
+    let (output, text) = running_command::output_during(command, || {
+        peers.refuse_large_message(LARGE_LENGTH, SENT_BODY_BYTES)
+    })?;
+    SendResult::read(&output)?.assert(RECORDED);
+    assert_no_cause(&machine, &output)?;
+    assert!(text.contains("URGENT: text"), "{text}");
+    peers.assert_no_arrival();
+    assert_nothing_stored(&machine)
+}
+
+#[test]
+fn a_native_request_above_the_allowance_is_not_sent() -> io::Result<()> {
+    let machine = machine(CLAUDE_ON)?;
+    let peers = peers(&machine)?;
+    let command = urgent(&machine, "text");
+    // The command also reads other bytes, so this request does not fit.
+    let (output, ()) =
+        running_command::output_during(command, || peers.submit_large_request(ATTEMPT_READ_BYTES))?;
+    let result = SendResult::read(&output)?;
+    assert_eq!(result.outcome, "FAILED", "{result:?}");
+    assert_eq!(result.state.as_deref(), Some("failed"), "{result:?}");
+    assert!(result.detail.contains("0 bytes are left"), "{result:?}");
+    peers.assert_no_arrival();
     assert_nothing_stored(&machine)
 }
 
@@ -865,19 +994,17 @@ fn a_queued_direct_message_is_submitted_and_has_no_cause() -> io::Result<()> {
     let machine = machine(&fewest_bytes())?;
     let peers = peers(&machine)?;
     let command = urgent(&machine, "text");
-    let (output, _) = run_during(command, || peers.deliver_next(Recording::Queued))?;
+    let (output, _) =
+        running_command::output_during(command, || peers.deliver_next(Recording::Queued, || {}))?;
     SendResult::read(&output)?.assert((
         [
             "SENT",
-            "the session of the recipient accepted the message; no record is proved yet",
+            "the input queue of the session has the message; the session can end before it reads it",
         ],
         [
             None,
             Some("submitted"),
-            Some(
-                "do not send again; the session takes the message at its next step. status has no \
-                 record of direct mail",
-            ),
+            Some("do not send again; status has no record of direct mail"),
         ],
     ));
     assert_no_cause(&machine, &output)?;
@@ -890,7 +1017,8 @@ fn a_direct_message_is_uncertain_when_its_receipt_cannot_be_checked() -> io::Res
     let machine = machine(CLAUDE_ON)?;
     let peers = peers(&machine)?;
     let command = urgent(&machine, "text");
-    let (output, _) = run_during(command, || peers.deliver_next(Recording::TranscriptEmptied))?;
+    let (output, _) =
+        running_command::output_during(command, || peers.deliver_with_empty_transcript())?;
     SendResult::read(&output)?.assert((
         ["PENDING", "the delivery is uncertain"],
         [
@@ -993,8 +1121,8 @@ fn a_stored_message_waits_while_the_session_records_have_too_many_bytes() -> io:
     // order. A wake of a refused command would come first, and its request is gone, so this
     // delivery also proves that the refused commands sent no wake.
     peers.remove_large_records()?;
-    let (delivered, text) = run_during(machine.command(&pass), || {
-        peers.deliver_next(Recording::Written)
+    let (delivered, text) = running_command::output_during(machine.command(&pass), || {
+        peers.deliver_next(Recording::Written, || {})
     })?;
     assert!(delivered.status.success(), "{delivered:?}");
     assert!(text.contains("URGENT: text"), "{text}");
@@ -1047,7 +1175,7 @@ fn a_connection_that_never_was_ready_is_a_failure() -> io::Result<()> {
         assert!(
             result
                 .detail
-                .starts_with("nothing was sent and nothing is stored"),
+                .starts_with("this command sent nothing and stored nothing"),
             "{script}{result:?}"
         );
         assert!(
@@ -1120,6 +1248,7 @@ fn the_answer_of_the_other_machine_decides_the_result() -> io::Result<()> {
     let ask = [None, Some("unknown"), Some("ask with status")];
     let stores_now = ["PENDING", "another task stores this message now"];
     let saved = [None, Some("saved"), None];
+    let failed = [None, Some("failed"), None];
     let first_answers = [
         (in_progress.clone(), (stores_now, ask)),
         (unknown.clone(), (["PENDING", "a reason"], ask)),
@@ -1139,7 +1268,17 @@ fn the_answer_of_the_other_machine_decides_the_result() -> io::Result<()> {
         (json!({ "result": "confirmed" }), RECORDED),
         (
             json!({ "result": "failed", "detail": "a reason" }),
-            (["FAILED", "a reason"], [None, Some("failed"), None]),
+            (["PENDING", "a reason"], ask),
+        ),
+        (
+            json!({ "result": "delivery_failed", "at": "2026-01-02T03:04:05.000000Z" }),
+            (
+                [
+                    "FAILED",
+                    "the delivery failed at 2026-01-02T03:04:05.000000Z",
+                ],
+                failed,
+            ),
         ),
     ];
     let rows =

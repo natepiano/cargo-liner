@@ -1,25 +1,23 @@
-//! What only the tests of `send` require from the recipient of the Claude route.
+//! What the tests of `send` and the scenarios of `measure` do on the Claude route.
 
-use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::io::ErrorKind;
+use std::io::Read;
+use std::io::Write;
+use std::os::unix::net::UnixStream;
 
 use serde_json::json;
 
 use super::claude_peers;
 use super::claude_peers::ClaudePeers;
-use super::claude_peers::RECIPIENT_RECORD;
-use super::claude_peers::SESSIONS;
+use super::claude_peers::HEAD_END;
 use super::claude_peers::SMALL_RECORD;
 
-/// The size of each record of `ClaudePeers::add_large_records`, the largest that the program reads.
-const LARGE_RECORD_BYTES: usize = 4_096;
-/// These records alone have 131,072 bytes, the limit of one search. The records of the two
-/// conversations bring the sum above it.
-const LARGE_RECORDS: usize = 32;
 /// The number of small records after a queue row. A command with the smallest read limit cannot
-/// read all of them.
+/// read all of them, and also not one whose allowance only pays for a delivery.
 const LATER_RECORDS: usize = 64 * 1_024;
+/// The first line of the call that `hook-check` makes.
+const POST_VERIFY: &str = "POST /verify HTTP/1.1";
 
 /// What the transcript of the recipient shows about a message that it takes.
 #[derive(Clone, Copy)]
@@ -29,47 +27,51 @@ pub(crate) enum Recording {
     /// The message waits in the input queue. `LATER_RECORDS` come after its row.
     Queued,
     Missing,
-    /// The transcript is empty, so no later check can find the message.
-    TranscriptEmptied,
 }
 
 impl ClaudePeers<'_> {
     /// Delivers the next request as `deliver_next_with` does. The transcript shows `recording`.
-    pub(crate) fn deliver_next(&self, recording: Recording) -> io::Result<String> {
+    /// `when_recorded` runs directly after the record of `Recording::Written`, and not for another
+    /// `recording`.
+    pub(crate) fn deliver_next(
+        &self,
+        recording: Recording,
+        when_recorded: impl FnOnce(),
+    ) -> io::Result<String> {
         self.deliver_next_with(|envelope| match recording {
-            Recording::Written => self.record(envelope),
+            Recording::Written => {
+                self.record(envelope)?;
+                when_recorded();
+                Ok(())
+            },
             Recording::Queued => self.queue(envelope),
             Recording::Missing => Ok(()),
-            Recording::TranscriptEmptied => fs::write(self.scene.transcript(), ""),
         })
     }
 
-    /// Does the work of the Courier for the next request, and ends the conversation of the
-    /// recipient before the input of the Courier. The Courier gets no reply.
-    pub(crate) fn lose_recipient(&self) -> io::Result<()> {
+    /// Declares a body of `declared` bytes to the next request and sends `sent` bytes of it. The
+    /// program must close the connection with no reply. The same request is then delivered as
+    /// `Recording::Written`, and the result is the text that arrived.
+    pub(crate) fn refuse_large_message(&self, declared: u64, sent: usize) -> io::Result<String> {
+        let socket = self.next_socket()?;
+        let mut call = claude_peers::connect(&socket)?;
+        let head = format!("{POST_VERIFY}\r\nContent-Length: {declared}{HEAD_END}");
+        require_refusal(&mut call, &[head.into_bytes(), vec![b' '; sent]].concat())?;
+        self.deliver(&self.request_at(&socket)?, |envelope| self.record(envelope))
+    }
+
+    /// Writes `length` spaces as the input of the Courier for the next request. The program must
+    /// close the connection with no reply, before or after the last byte.
+    pub(crate) fn submit_large_request(&self, length: usize) -> io::Result<()> {
         let request = self.next_request()?;
-        fs::remove_file(self.scene.home.join(SESSIONS).join(RECIPIENT_RECORD))?;
-        let mut submitted = claude_peers::submit(&request, &claude_peers::envelope(&request)?)?;
-        claude_peers::assert_no_reply(&mut submitted.courier)
+        let mut courier = claude_peers::connect(claude_peers::delivery_socket(&request)?)?;
+        require_refusal(&mut courier, &vec![b' '; length])
     }
 
-    /// Adds valid session records of other conversations. All records together are then above the
-    /// limit of one search.
-    pub(crate) fn add_large_records(&self) -> io::Result<()> {
-        let record = json!({ "pid": 1, "sessionId": "other", "procStart": "1" }).to_string();
-        // The spaces do not change the value of the record.
-        let record = format!("{record:<LARGE_RECORD_BYTES$}");
-        self.large_records()
-            .try_for_each(|path| fs::write(path, &record))
-    }
-
-    pub(crate) fn remove_large_records(&self) -> io::Result<()> {
-        self.large_records().try_for_each(fs::remove_file)
-    }
-
-    fn large_records(&self) -> impl Iterator<Item = PathBuf> {
-        let sessions = self.scene.home.join(SESSIONS);
-        (0..LARGE_RECORDS).map(move |number| sessions.join(format!("other-{number}.json")))
+    /// Ends `listen`, which must end with no error.
+    pub(crate) fn finish(mut self) -> io::Result<()> {
+        let status = self.end_listen()?;
+        claude_peers::require(status.success(), &format!("`listen` ended: {status}"))
     }
 
     /// Adds the queue row of the message in `envelope` and then `LATER_RECORDS`.
@@ -83,4 +85,25 @@ impl ClaudePeers<'_> {
         });
         self.append(&format!("{row}\n{}", SMALL_RECORD.repeat(LATER_RECORDS)))
     }
+}
+
+/// Writes `bytes`, and requires that the program closes the connection with no reply, before or
+/// after the last byte.
+fn require_refusal(stream: &mut UnixStream, bytes: &[u8]) -> io::Result<()> {
+    let written = stream.write_all(bytes);
+    let mut reply = Vec::new();
+    let read = stream.read_to_end(&mut reply).map(drop);
+    for result in [written, read] {
+        match result {
+            // The program closed the connection before it read each byte.
+            // macOS gives `NotConnected` when the close comes during a write.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::BrokenPipe | ErrorKind::ConnectionReset | ErrorKind::NotConnected
+                ) => {},
+            result => result?,
+        }
+    }
+    claude_peers::require(reply.is_empty(), &String::from_utf8_lossy(&reply))
 }

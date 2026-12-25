@@ -28,10 +28,10 @@ use rustix::fs::CWD;
 use rustix::fs::Timespec;
 use rustix::fs::Timestamps;
 
-use super::machine::Machine;
 use super::machine::SYSTEMCTL;
 use super::machine::SYSTEMD_RUN;
 use super::recorded_machine;
+use super::temporary_machine::TemporaryMachine;
 
 const BWRAP: &str = "bwrap";
 /// The text of each file that is not of the program.
@@ -128,7 +128,7 @@ enum Content {
 }
 
 pub(crate) struct Sandbox {
-    pub(crate) machine: Machine,
+    pub(crate) machine: TemporaryMachine,
     /// The script that starts the program in the sandbox.
     program:            PathBuf,
     /// Its user namespace is the one of each command. A process can examine a peer only in its own
@@ -196,9 +196,6 @@ impl Sandbox {
             options.join(" ")
         )
     }
-
-    /// The executable that runs the program in the sandbox.
-    pub(crate) fn program(&self) -> &Path { &self.program }
 
     fn outside(&self) -> PathBuf { self.machine.root().join("outside") }
 

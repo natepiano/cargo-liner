@@ -232,6 +232,15 @@ fn analyze_pub_use_candidates(
             skipped += 1;
             continue;
         };
+        // `plan_module_imports` declines the parent edit alone when the included text can have
+        // the exported name. The child edit does not compile without it (E0364).
+        if sources
+            .included_text(&fact.parent_module)
+            .can_have_name(&[], &parent_export.exported_name)
+        {
+            skipped += 1;
+            continue;
+        }
 
         let source_root = facade_redirect::find_source_root(&fact.parent_module)
             .context("failed to determine src root for parent module")?;
@@ -395,14 +404,106 @@ fn normalize_rel_path(path: impl AsRef<Path>) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+    use std::fs;
+    use std::path::Path;
     use std::path::PathBuf;
+    use std::rc::Rc;
+
+    use tempfile::tempdir;
 
     use super::BarePubKeyword;
     use super::NarrowablePubUseCandidate;
     use super::PubUseCandidate;
     use super::build_validated_plan;
     use super::group_parent_pub_use_plans;
+    use super::scan_selection;
+    use crate::config::GeneratedSourcesConfig;
+    use crate::fixes::fixture_analysis;
+    use crate::fixes::imports;
     use crate::fixes::pub_use_fixes::parent_boundary::ParentBoundaryKey;
+    use crate::reporting::PubUseFixFact;
+    use crate::reporting::Report;
+    use crate::reporting::ReportFacts;
+    use crate::rust_syntax::ParsedSources;
+    use crate::rust_syntax::SourceOwnershipClassifier;
+    use crate::support;
+
+    const PARENT_FILE: &str = "src/parent/mod.rs";
+    const CHILD_FILE: &str = "src/parent/child.rs";
+
+    /// The planner declined only the parent edit. The child item then had `pub(super)`
+    /// visibility below its re-export (E0364).
+    #[test]
+    fn a_name_of_the_parent_included_text_drops_the_parent_and_child_edits() -> anyhow::Result<()> {
+        for (include, expected_files, skipped) in [
+            (
+                "include!(\"unrelated.rs\");\n",
+                BTreeSet::from([PARENT_FILE, CHILD_FILE]),
+                0,
+            ),
+            ("include!(\"comment.rs\");\n", BTreeSet::new(), 1),
+            (
+                "include!(concat!(env!(\"OUT_DIR\"), \"/table.rs\"));\n",
+                BTreeSet::new(),
+                1,
+            ),
+        ] {
+            let temp = tempdir()?;
+            let root = fs::canonicalize(temp.path())?;
+            let parent = format!("mod child;\npub use child::Item;\n{include}");
+            support::write_fixture_files(
+                &root,
+                &[
+                    ("src/lib.rs", "mod parent;\n"),
+                    (PARENT_FILE, parent.as_str()),
+                    (CHILD_FILE, "pub struct Item;\n"),
+                    ("src/parent/unrelated.rs", "const OTHER: u8 = 0;\n"),
+                    ("src/parent/comment.rs", "// Item\n"),
+                ],
+            )?;
+            let selection = fixture_analysis::fixture_selection(&root, &["src/lib.rs"]);
+            let sources = Rc::new(ParsedSources::for_selection(&selection));
+            let source_ownership = SourceOwnershipClassifier::for_selection(
+                Rc::clone(&sources),
+                &GeneratedSourcesConfig::default(),
+                &selection,
+            );
+            let report = Report {
+                facts: ReportFacts {
+                    pub_use_fix_facts: vec![PubUseFixFact {
+                        child_path:      CHILD_FILE.to_string(),
+                        child_line:      1,
+                        child_item_name: "Item".to_string(),
+                        parent_path:     PARENT_FILE.to_string(),
+                        parent_line:     2,
+                        child_module:    "child".to_string(),
+                    }]
+                    .into(),
+                    ..ReportFacts::default()
+                },
+                ..Report::default()
+            };
+            let scan = scan_selection(&selection, &report, &sources, &source_ownership)?;
+            assert_eq!(scan.skipped, skipped, "{include}");
+            let plan = imports::plan_module_imports(
+                scan.fixes.tagged().cloned().collect(),
+                &sources,
+                &selection.package_roots,
+            )?;
+            let edited_files = plan
+                .fixes
+                .iter()
+                .map(|tagged| tagged.fix.path.strip_prefix(&root))
+                .collect::<Result<BTreeSet<_>, _>>()?;
+            assert_eq!(
+                edited_files,
+                expected_files.into_iter().map(Path::new).collect(),
+                "{include}"
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn plan_validation_preserves_narrowing_and_parent_export_groups() -> anyhow::Result<()> {

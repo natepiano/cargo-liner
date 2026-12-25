@@ -37,6 +37,7 @@ use crate::config::InitializationState;
 use crate::constants::EARLIER_CLAIMS_NOT_READ_DETAIL;
 use crate::constants::EARLIER_CLAIMS_NOT_READ_SUMMARY;
 use crate::constants::IMMEDIATE_STOP_SUMMARY;
+use crate::constants::KEPT_WORK_SUMMARY;
 use crate::constants::LIST_RESERVATIONS;
 use crate::constants::MAXIMUM_EARLIER_INCIDENTS;
 use crate::constants::RETENTION_MAINTENANCE_DEFERRED_SUMMARY;
@@ -2064,6 +2065,11 @@ enum ReleasePayload {
         reservation_id: ReservationId,
         /// What the reservation's integration target proves.
         evidence:       IntegrationEvidenceStatus,
+        /// The files of the reservation, reserved or accepted, that the target does not have or
+        /// can lack. Absent when the reservation ended, when the evidence is not `not_integrated`,
+        /// and when Git cannot compare the files.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pending_paths:  Option<Vec<ReservationScopePath>>,
         /// What happened to the worktree coordination-run marker.
         marker:         CoordinationRunMarkerRetirement,
     },
@@ -4019,14 +4025,30 @@ impl OutputEnvelope {
         )
     }
 
-    /// Name the accepted files that the target does not have or can lack, and the commands that end
-    /// the reservation. Without such a file, the response stays the same.
+    /// Name the `files` that the target does not have or can lack, and the commands that end the
+    /// reservation. Without such a file, the message stays the same.
+    ///
+    /// The `pending_paths` of `not_integrated` evidence come from the same `files`, so the message
+    /// and the payload agree.
     pub(crate) fn with_unlanded_accepted_files(
-        self,
+        mut self,
         reservation_id: ReservationId,
         files: &UnlandedAcceptedFiles,
     ) -> Self {
-        let UnlandedAcceptedFiles { missing, unproved } = files;
+        if let OutputFacts::Release(ReleasePayload::EvidenceRevalidated {
+            evidence: IntegrationEvidenceStatus::NotIntegrated,
+            pending_paths,
+            ..
+        }) = &mut self.payload.facts
+        {
+            *pending_paths = files.pending_paths();
+        }
+        let (missing, unproved) = match files {
+            UnlandedAcceptedFiles::Compared { missing, unproved } => {
+                (missing.as_slice(), unproved.as_slice())
+            },
+            UnlandedAcceptedFiles::NotCompared(scopes) => ([].as_slice(), scopes.as_slice()),
+        };
         let mut sentences = Vec::new();
         if !missing.is_empty() {
             sentences.push(format!(
@@ -4048,7 +4070,7 @@ impl OutputEnvelope {
             sentences.push(unproved_work_exits(reservation_id));
         }
         self.with_notices(
-            "The reservation protects files that it does not hold.",
+            "The integration target can lack files of the reservation.",
             vec![sentences.join(" ")],
         )
     }
@@ -4264,6 +4286,7 @@ impl OutputEnvelope {
             ReleasePayload::EvidenceRevalidated {
                 reservation_id,
                 evidence,
+                pending_paths: None,
                 marker,
             },
             finished_release,
@@ -4291,6 +4314,7 @@ impl OutputEnvelope {
                 ReleasePayload::EvidenceRevalidated {
                     reservation_id,
                     evidence,
+                    pending_paths: None,
                     marker,
                 },
                 ReleaseReservationState::AlreadyEnded,
@@ -4303,6 +4327,7 @@ impl OutputEnvelope {
                 ReleasePayload::EvidenceRevalidated {
                     reservation_id,
                     evidence,
+                    pending_paths: None,
                     marker,
                 },
                 FinishedRelease::AlreadyEnded,
@@ -4741,6 +4766,11 @@ impl OutputEnvelope {
             "A stale reservation still protects released work.",
             stale_unlanded_notices(reservations),
         )
+    }
+
+    /// State the commits of ended reservations that only a cargo-berth ref keeps.
+    pub(crate) fn with_kept_work(self, messages: Vec<String>) -> Self {
+        self.with_notices(KEPT_WORK_SUMMARY, messages)
     }
 
     /// State each target branch that the command could not read or compared only locally.
@@ -5605,6 +5635,10 @@ fn blocked_message(
             message.push_str(&disposition);
         },
     }
+    for release in accepted_file_releases(conflicts) {
+        message.push(' ');
+        message.push_str(&release);
+    }
     let _ = write!(
         message,
         " Run `cargo-berth board --json` to inspect the holders.\n\n{}",
@@ -5904,6 +5938,7 @@ fn blocked_claim_refusal_detail(
     let mut sections = vec![claim_holder_facts(conflicts)];
     sections.push(blocked_edit_answer_guidance(conflicts, approver));
     append_first_touch_holder_recovery_guidance(&mut sections, conflicts);
+    sections.extend(accepted_file_releases(conflicts));
     append_several_holders_guidance(&mut sections, conflicts);
     sections.join("\n\n")
 }
@@ -5916,8 +5951,24 @@ fn blocked_edit_refusal_detail(
     let mut sections = vec![blocked_edit_holder_facts(requested_scopes, conflicts)];
     sections.push(blocked_edit_answer_guidance(conflicts, approver));
     append_first_touch_holder_recovery_guidance(&mut sections, conflicts);
+    sections.extend(accepted_file_releases(conflicts));
     append_several_holders_guidance(&mut sections, conflicts);
     sections.join("\n\n")
+}
+
+/// For each holder that only accepted a requested file, name the command that frees the file.
+fn accepted_file_releases(conflicts: &[ReservationConflict]) -> Vec<String> {
+    conflicts
+        .iter()
+        .filter(|conflict| !conflict.accepted_files.is_empty())
+        .map(|conflict| {
+            let reservation_id = conflict.reservation_id;
+            format!(
+                "Reservation {reservation_id} did not reserve these files, but its saved commits changed them: {}. When the integration target has them, run `cargo-berth release {reservation_id}` to free them.",
+                joined_paths(&conflict.accepted_files)
+            )
+        })
+        .collect()
 }
 
 /// Answers 1-3 name every holder by repeating their flag, answers 1 and 2 mix, and an override
@@ -7558,7 +7609,7 @@ mod tests {
     fn unlanded_files_name_each_way_out_one_time() -> Result<(), Box<dyn std::error::Error>> {
         let id = ReservationId::new();
         let marker = super::CoordinationRunMarkerRetirement::AlreadyAbsent;
-        let files = super::UnlandedAcceptedFiles {
+        let files = super::UnlandedAcceptedFiles::Compared {
             missing:  vec!["missing.rs".parse()?],
             unproved: vec!["changed.rs".parse()?],
         };

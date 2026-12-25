@@ -18,7 +18,7 @@ pub(super) const START_TIME_DIVISOR: u32 = 2;
 /// The option of `cargo-courier repair` that has the text of `%i` in a template unit.
 pub(super) const INSTANCE_OPTION: &str = "--instance";
 /// The option that names the mailbox.
-pub(super) const MAILBOX_OPTION: &str = "--mailbox";
+pub(crate) const MAILBOX_OPTION: &str = "--mailbox";
 /// The option of `cargo-courier repair` that names the machine of the mailbox.
 pub(super) const OWNER_OPTION: &str = "--owner";
 pub(super) const REPAIR_COMMAND: &str = "repair";

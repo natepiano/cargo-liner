@@ -2,6 +2,7 @@
 
 use crate::coordination_identity;
 use crate::git::CheckpointRefusal;
+use crate::ids::GitObjectId;
 use crate::ids::ReservationId;
 use crate::ids::ReservationScopePath;
 use crate::output;
@@ -53,13 +54,43 @@ pub(super) fn unprotected_file_notices(
         .collect()
 }
 
+/// Tell the user that `head` has commits which the reservation does not protect.
+pub(super) fn separate_head_notice(
+    head: &GitObjectId,
+    reservation_id: ReservationId,
+    protected_tip: &ProtectedReservationTip,
+) -> String {
+    format!(
+        "HEAD {head} does not contain protected tip {protected_tip}, so reservation {reservation_id} does not protect the commits of HEAD. If they are work of this reservation, put them directly on {protected_tip}. Then run `cargo-berth release {reservation_id}`."
+    )
+}
+
 /// Name the cause that keeps the protected tip, and the next command.
 pub(super) fn refusal_notice(
     refusal: &CheckpointRefusal,
     reservation_id: ReservationId,
     protected_tip: &ProtectedReservationTip,
 ) -> String {
-    let cause = match refusal {
+    format!(
+        "cargo-berth kept protected tip {protected_tip} for reservation {reservation_id}. {} Then run `cargo-berth release {reservation_id}`.",
+        refusal_cause(refusal, protected_tip)
+    )
+}
+
+/// Name the cause that keeps the protected tip on the commits before a rewrite.
+pub(super) fn waiting_rewrite_notice(
+    refusal: &CheckpointRefusal,
+    reservation_id: ReservationId,
+    protected_tip: &ProtectedReservationTip,
+) -> String {
+    format!(
+        "cargo-berth did not move reservation {reservation_id} to its rewritten commits. {}",
+        refusal_cause(refusal, protected_tip)
+    )
+}
+
+fn refusal_cause(refusal: &CheckpointRefusal, protected_tip: &ProtectedReservationTip) -> String {
+    match refusal {
         CheckpointRefusal::UnavailableEvidence(evidence) => {
             format!("{evidence}. Correct the cause.")
         },
@@ -69,10 +100,7 @@ pub(super) fn refusal_notice(
         CheckpointRefusal::Ownership { .. } => format!(
             "The commits after {protected_tip} can have work of another reservation. Put your own commits directly on {protected_tip}."
         ),
-    };
-    format!(
-        "cargo-berth kept protected tip {protected_tip} for reservation {reservation_id}. {cause} Then run `cargo-berth release {reservation_id}`."
-    )
+    }
 }
 
 fn claim_command(

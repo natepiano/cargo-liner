@@ -39,6 +39,7 @@ fn a_command_that_is_not_built_is_refused() -> io::Result<()> {
         "restore",
         "hook-check",
         "listen",
+        "measure",
     ];
     for command in COMMANDS
         .into_iter()
@@ -138,6 +139,41 @@ fn a_usage_error_names_the_command() -> io::Result<()> {
             &["prompt", "hold", "--id=1"],
             "cargo-courier prompt hold: unknown option `--id`",
         ),
+        (
+            &["measure"],
+            "cargo-courier measure: the scenario is missing",
+        ),
+        (
+            &["measure", "other"],
+            "cargo-courier measure: unknown scenario `other`. The scenarios are: startup, \
+             send-stored, send-direct-claude, claude-stored, hook-check, listen-idle, \
+             receipt-checks, status, prompt-record, urgent-deadline, limits",
+        ),
+        (
+            &["measure", "startup"],
+            "cargo-courier measure: `--out` is required",
+        ),
+        (
+            &["measure", "startup", "a"],
+            "cargo-courier measure: unexpected word `a`",
+        ),
+        (
+            &["measure", "startup", "--out", "/a", "--runs", "0"],
+            "cargo-courier measure: `--runs`: `0` is not a whole number above 0",
+        ),
+        (
+            &["measure", "startup", "--out", "/"],
+            "cargo-courier measure: `--out`: `/` is not empty",
+        ),
+        (
+            &["measure", "startup", "--out", "/dev/null"],
+            "cargo-courier measure: `--out`: `/dev/null` cannot be used: Not a directory (os \
+             error 20)",
+        ),
+        (
+            &["measure", "startup", "--out", "/a:b"],
+            "cargo-courier measure: `--out`: `/a:b` has a `:`, which ends a folder name in `PATH`",
+        ),
     ] {
         let output = courier(words, b"")?;
         assert_eq!(output.status.code(), Some(2), "{output:?}");
@@ -171,7 +207,7 @@ fn a_command_without_a_home_folder_states_what_is_proved() -> io::Result<()> {
              SEND_STATE: unknown\n",
         ),
         ("status --to builder", 2, ""),
-        ("measure", 3, ""),
+        ("review", 3, ""),
     ] {
         let words: Vec<_> = words.split(' ').collect();
         let output = courier_with(&words, b"", &[("HOME", absent), ("CONF_DIR", absent)])?;
@@ -214,7 +250,7 @@ fn the_zone_folder_of_the_environment_comes_first() -> io::Result<()> {
     fs::write(folder.path().join("user_zone.conf"), "zone=UTC\n")?;
     fs::write(folder.path().join("UTC"), "not a zone")?;
     let output = courier_with(
-        &["measure"],
+        &["review"],
         b"",
         &[("CONF_DIR", folder.path()), ("TZDIR", folder.path())],
     )?;

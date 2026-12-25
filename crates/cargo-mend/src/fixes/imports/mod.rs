@@ -6,6 +6,7 @@ mod import_scan;
 mod module_imports;
 mod path;
 mod scan;
+mod scope_kind;
 mod use_binding;
 
 pub(super) use chain_edits::ChainEdits;
@@ -41,9 +42,11 @@ pub(super) use module_imports::RewrittenPaths;
 pub(super) use module_imports::plan_module_imports;
 pub(super) use path::ImportSource;
 pub(super) use scan::scan_selection;
+pub(super) use scope_kind::ScopeKind;
 use syn::UseTree;
 pub(super) use use_binding::BindingSpelling;
 pub(super) use use_binding::UseBinding;
+pub(super) use use_binding::path_segments;
 
 pub(super) fn collect_use_bindings(tree: &UseTree) -> Vec<UseBinding> {
     use_binding::collect_use_bindings(tree)

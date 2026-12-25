@@ -38,8 +38,11 @@ use super::source_text::SourceLines;
 use super::use_tree;
 use crate::fixes::imports;
 use crate::fixes::imports::OwnedFix;
+use crate::fixes::imports::ScopeKind;
 use crate::fixes::imports::UseBinding;
 use crate::fixes::imports::UseFix;
+use crate::fixes::inline_path_qualified_type::BlockBinding;
+use crate::fixes::inline_path_qualified_type::BlockBindings;
 use crate::rust_syntax;
 use crate::rust_syntax::AttributeTestGate;
 use crate::rust_syntax::ParsedSources;
@@ -117,6 +120,7 @@ fn redirect_callers_in_syntax(
         module_path,
         scope,
         outer_scopes: Vec::new(),
+        block_scopes: Vec::new(),
         redirects,
         module_aliases,
         fixes: Vec::new(),
@@ -131,13 +135,6 @@ fn redirect_callers_in_syntax(
         outside_used:        rewriter.outside_used,
         named_owner_modules: rewriter.named_owner_modules,
     }
-}
-
-/// Whether a binding scope is a module, where name lookup stops, or a block,
-/// which sees the names of the module around it.
-enum ScopeKind {
-    Module,
-    Block,
 }
 
 /// The names the `use` items of one scope bind, each mapped to the
@@ -332,6 +329,8 @@ struct CallerRewriter<'a> {
     module_path:         Vec<String>,
     scope:               ActiveBindingScope,
     outer_scopes:        Vec<ActiveBindingScope>,
+    /// The names that each enclosing block of the current module binds, outermost first.
+    block_scopes:        Vec<BlockBindings>,
     redirects:           &'a [FacadeRedirect],
     module_aliases:      &'a ModuleAliases,
     fixes:               Vec<OwnedFix>,
@@ -357,6 +356,7 @@ impl Visit<'_> for CallerRewriter<'_> {
                 AttributeTestGate::NotDirectCfgTest => {},
             }
             self.module_path.push(item_mod.ident.unraw().to_string());
+            let outer_block_scopes = mem::take(&mut self.block_scopes);
             let scope = Self::binding_scope(
                 items.iter(),
                 ScopeKind::Module,
@@ -370,6 +370,7 @@ impl Visit<'_> for CallerRewriter<'_> {
                     rewriter.visit_item(item);
                 }
             });
+            self.block_scopes = outer_block_scopes;
             self.module_path.pop();
             match cfg_test {
                 AttributeTestGate::DirectCfgTest => self.cfg_test_depth -= 1,
@@ -391,7 +392,10 @@ impl Visit<'_> for CallerRewriter<'_> {
             self.module_aliases,
             &self.lines,
         );
+        self.block_scopes
+            .push(BlockBindings::collect(block, |_| false));
         self.in_scope(scope, |rewriter| visit::visit_block(rewriter, block));
+        self.block_scopes.pop();
     }
 
     fn visit_item_use(&mut self, node: &ItemUse) {
@@ -474,7 +478,7 @@ impl<'a> CallerRewriter<'a> {
                 let UseBinding::Named { name, path } = binding else {
                     continue;
                 };
-                let segments = split_path(&path);
+                let segments = imports::path_segments(&path);
                 let Some(absolute) = module_path::absolute_use_path(module_path, &segments) else {
                     continue;
                 };
@@ -607,7 +611,7 @@ impl<'a> CallerRewriter<'a> {
                 UseBinding::Named { path, .. } => (path, ImportLeafKind::Named),
                 UseBinding::Glob { path } => (path, ImportLeafKind::Glob),
             };
-            let segments = split_path(&path);
+            let segments = imports::path_segments(&path);
             let disposition = match kind {
                 ImportLeafKind::Glob => {
                     if let Some(module) = self.resolved(&segments)
@@ -787,12 +791,12 @@ impl<'a> CallerRewriter<'a> {
                     .redirected
                     .entry(target[..target.len().saturating_sub(1)].to_vec())
                     .or_default()
-                    .push(module_path::import_path(&self.module_path, target, alias));
+                    .push(self.import_path(target, alias));
             },
             UseLeafDisposition::Kept { path } => {
                 let rendered = self.absolute(&path).map_or_else(
                     || render_written(&path, alias),
-                    |absolute| module_path::import_path(&self.module_path, &absolute, alias),
+                    |absolute| self.import_path(&absolute, alias),
                 );
                 lines.kept.push(rendered);
             },
@@ -871,7 +875,7 @@ impl<'a> CallerRewriter<'a> {
     fn render_kept_subtree(&self, written: &[String], tree: &UseTree) -> String {
         let prefix = self.absolute(written).map_or_else(
             || render_written(written, None),
-            |absolute| module_path::import_path(&self.module_path, &absolute, None),
+            |absolute| self.import_path(&absolute, None),
         );
         format!("{prefix}::{}", use_tree::render_use_tree(tree))
     }
@@ -912,9 +916,23 @@ impl<'a> CallerRewriter<'a> {
         else {
             return;
         };
-        let replacement =
-            anchored.unwrap_or_else(|| module_path::import_path(&self.module_path, target, None));
+        let replacement = anchored.unwrap_or_else(|| self.import_path(target, None));
         self.push_fix(start, end, replacement);
+    }
+
+    /// How the current scope spells the crate-relative `target`.
+    ///
+    /// The path starts with `crate` when an enclosing block can bind the first name of the
+    /// shorter child path. The shorter path would then name a different module.
+    fn import_path(&self, target: &[String], rename: Option<&str>) -> String {
+        let child_binding = module_path::child_name(&self.module_path, target)
+            .map(|name| BlockBindings::lookup_name(&self.block_scopes, name));
+        match child_binding {
+            Some(BlockBinding::MayBind) => module_path::crate_path(target, rename),
+            Some(BlockBinding::Absent) | None => {
+                module_path::import_path(&self.module_path, target, rename)
+            },
+        }
     }
 
     /// `target` written through `anchor`, the caller's first segment, when
@@ -981,8 +999,6 @@ impl<'a> CallerRewriter<'a> {
         });
     }
 }
-
-fn split_path(path: &str) -> Vec<String> { path.split("::").map(str::to_string).collect() }
 
 /// The written path and bound name of a `use` leaf, given its written path
 /// and alias.
@@ -1463,6 +1479,7 @@ mod tests {
                 deferred:      Vec::new(),
             },
             outer_scopes: Vec::new(),
+            block_scopes: Vec::new(),
             redirects,
             module_aliases: aliases,
             fixes: Vec::new(),
@@ -1529,6 +1546,83 @@ mod tests {
             ),
             expected
         );
+    }
+
+    /// The short path `staging::X` found the `staging` of a block.
+    #[test]
+    fn a_target_whose_first_name_a_block_can_bind_gets_the_crate_path() {
+        for (source, expected) in [
+            (
+                "fn f() { use crate::other::staging; crate::tool::X(); }\n",
+                "fn f() { use crate::other::staging; crate::tool::staging::X(); }\n",
+            ),
+            (
+                "fn f() { use crate::other::staging; { crate::tool::X(); } }\n",
+                "fn f() { use crate::other::staging; { crate::tool::staging::X(); } }\n",
+            ),
+            (
+                "fn f() { mod staging {} crate::tool::X(); }\n",
+                "fn f() { mod staging {} crate::tool::staging::X(); }\n",
+            ),
+            (
+                "fn f() { use crate::other::*; crate::tool::X(); }\n",
+                "fn f() { use crate::other::*; crate::tool::staging::X(); }\n",
+            ),
+            (
+                "fn f() { use crate::other::staging; use crate::tool::X; X(); }\n",
+                "fn f() { use crate::other::staging; use crate::tool::staging::X; X(); }\n",
+            ),
+        ] {
+            assert_eq!(
+                rewritten(source, "tool", &[redirect("tool::X", "tool::staging::X")]),
+                expected
+            );
+        }
+    }
+
+    /// Only `X` moves. The new lines of `Y` and `Other` must still name `tool::staging`.
+    #[test]
+    fn a_kept_leaf_whose_first_name_a_block_binds_keeps_the_crate_path() {
+        assert_eq!(
+            rewritten(
+                concat!(
+                    "fn f() {\nuse crate::other::staging;\n",
+                    "use crate::tool::staging::{deep::Y, Other, X};\n}\n",
+                ),
+                "tool",
+                &[redirect("tool::staging::X", "tool::parts::X")],
+            ),
+            concat!(
+                "fn f() {\nuse crate::other::staging;\n",
+                "use crate::tool::staging::deep::Y;\n",
+                "use crate::tool::staging::Other;\n",
+                "use parts::X;\n}\n",
+            )
+        );
+    }
+
+    #[test]
+    fn a_target_whose_first_name_no_block_binds_stays_short() {
+        for (source, expected) in [
+            (
+                "fn f() { crate::tool::X(); }\n",
+                "fn f() { staging::X(); }\n",
+            ),
+            (
+                "fn f() { { use crate::other::staging; } crate::tool::X(); }\n",
+                "fn f() { { use crate::other::staging; } staging::X(); }\n",
+            ),
+            (
+                "fn f() { use crate::other::staging; mod m { fn g() { crate::tool::X(); } } }\n",
+                "fn f() { use crate::other::staging; mod m { fn g() { super::staging::X(); } } }\n",
+            ),
+            ("use crate::tool::X;\n", "use staging::X;\n"),
+        ] {
+            assert_eq!(
+                rewritten(source, "tool", &[redirect("tool::X", "tool::staging::X")]),
+                expected
+            );
+        }
     }
 
     #[test]

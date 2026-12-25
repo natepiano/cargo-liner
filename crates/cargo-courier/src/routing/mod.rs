@@ -16,6 +16,8 @@ mod staff_index;
 mod staff_row;
 
 pub(crate) use command::run;
+pub(crate) use constants::BUILD;
+pub(crate) use constants::CODEX_THREAD;
 pub(crate) use duty::Duty;
 pub(crate) use duty::DutyHolder;
 pub(crate) use duty::duty_holder;

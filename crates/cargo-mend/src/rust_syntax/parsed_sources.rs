@@ -13,7 +13,10 @@ use rustc_hash::FxHashSet;
 use syn::File;
 use syn::parse_file;
 
+use super::IdentifierCharacter;
+use super::IncludedText;
 use super::SourcePathKey;
+use super::identifier_character;
 use super::module_map::ModuleMap;
 use super::source_path_key::SourcePathKeys;
 use crate::compiler::SOURCE_DIR_SRC;
@@ -28,6 +31,7 @@ thread_local! {
 pub(crate) struct ParsedSource {
     text:   String,
     syntax: OnceCell<syn::Result<File>>,
+    words:  OnceCell<FxHashSet<String>>,
 }
 
 impl ParsedSource {
@@ -40,6 +44,31 @@ impl ParsedSource {
             .get_or_init(|| parse_file(&self.text))
             .as_ref()
             .map_err(Clone::clone)
+    }
+
+    /// Whether the text has `word`, also in a comment or a literal. The word set is kept,
+    /// so a second call does not read the text again. A raw name has its word without `r#`.
+    pub(super) fn has_word(&self, word: &str) -> bool {
+        self.words
+            .get_or_init(|| {
+                self.text
+                    .split(|character| {
+                        identifier_character(character) == IdentifierCharacter::NonMember
+                    })
+                    .map(str::to_string)
+                    .collect()
+            })
+            .contains(word)
+    }
+}
+
+impl From<String> for ParsedSource {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            syntax: OnceCell::new(),
+            words: OnceCell::new(),
+        }
     }
 }
 
@@ -59,9 +88,12 @@ pub(crate) struct ParsedSources {
     pub(super) path_keys: Rc<SourcePathKeys>,
     sources:              RefCell<FxHashMap<SourcePathKey, Rc<ParsedSource>>>,
     module_maps:          RefCell<FxHashMap<SourcePathKey, Rc<ModuleMap>>>,
-    /// The files that a literal `include!` names. All packages share this set, because
-    /// one package can include a file of another package.
+    /// The files that `IncludedText::files` gives for the declared files. All packages share this
+    /// set, because one package can include a file of another package.
     included:             RefCell<FxHashSet<SourcePathKey>>,
+    /// The manifest directory of each package that compiles a file. `env!("CARGO_MANIFEST_DIR")`
+    /// in the file has these values.
+    manifest_directories: RefCell<FxHashMap<SourcePathKey, BTreeSet<PathBuf>>>,
 }
 
 impl From<&BTreeMap<PathBuf, String>> for ParsedSources {
@@ -71,10 +103,7 @@ impl From<&BTreeMap<PathBuf, String>> for ParsedSources {
         for (path, text) in files {
             sources.sources.borrow_mut().insert(
                 sources.path_key(path),
-                Rc::new(ParsedSource {
-                    text:   text.clone(),
-                    syntax: OnceCell::new(),
-                }),
+                Rc::new(ParsedSource::from(text.clone())),
             );
         }
         sources
@@ -110,13 +139,40 @@ impl ParsedSources {
                 .iter()
                 .map(|target_metadata| target_metadata.src_path.clone())
                 .collect::<Vec<_>>();
-            let map = ModuleMap::for_crate_roots(&crate_roots, &parsed_sources);
+            let map = ModuleMap::for_package(&package_metadata.root, &crate_roots, &parsed_sources);
             parsed_sources
                 .module_maps
                 .borrow_mut()
                 .insert(source_root, Rc::new(map));
         }
         parsed_sources
+    }
+
+    /// Read proposed source text that keeps the manifest directories of `self`. The edits of
+    /// a batch do not change which packages compile a file.
+    pub(crate) fn with_proposed_text(&self, files: &BTreeMap<PathBuf, String>) -> Self {
+        Self {
+            manifest_directories: self.manifest_directories.clone(),
+            ..Self::from(files)
+        }
+    }
+
+    pub(super) fn record_manifest_directories(&self, file: &Path, directories: &BTreeSet<PathBuf>) {
+        self.manifest_directories
+            .borrow_mut()
+            .entry(self.path_key(file))
+            .or_default()
+            .extend(directories.iter().cloned());
+    }
+
+    /// The recorded manifest directories for `file`. The set is empty when no resolved
+    /// `ModuleMap` declares `file`.
+    pub(super) fn manifest_directories(&self, file: &Path) -> BTreeSet<PathBuf> {
+        self.manifest_directories
+            .borrow()
+            .get(&self.path_key(file))
+            .cloned()
+            .unwrap_or_default()
     }
 
     pub(super) fn record_included(&self, path: &Path) {
@@ -130,6 +186,12 @@ impl ParsedSources {
     /// import finding or new `use` line is safe there.
     pub(crate) fn is_included(&self, path: &Path) -> bool {
         self.included.borrow().contains(&self.path_key(path))
+    }
+
+    /// The text that `include!` adds to `file`. A fix in `file` must not add,
+    /// remove or rename a binding whose name this text has.
+    pub(crate) fn included_text(&self, file: &Path) -> IncludedText {
+        IncludedText::for_file(file, self)
     }
 
     /// Keep all declared paths for files that resolve through a symlink.
@@ -156,10 +218,7 @@ impl ParsedSources {
         }
         #[cfg(test)]
         SOURCE_READ_ATTEMPTS.set(SOURCE_READ_ATTEMPTS.get() + 1);
-        let source = Rc::new(ParsedSource {
-            text:   fs::read_to_string(path)?,
-            syntax: OnceCell::new(),
-        });
+        let source = Rc::new(ParsedSource::from(fs::read_to_string(path)?));
         self.sources.borrow_mut().insert(key, Rc::clone(&source));
         Ok(source)
     }

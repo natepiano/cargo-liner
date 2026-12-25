@@ -1,0 +1,349 @@
+//! The scenarios with the Courier and a Claude recipient.
+
+use std::fs;
+use std::io;
+use std::io::ErrorKind;
+use std::path::Path;
+use std::process::Command;
+use std::process::Output;
+use std::thread;
+use std::time::Instant;
+
+use super::attempt::Attempt;
+use super::child;
+use super::claim::ClaimFile;
+use super::constants::BUILDER_NAME;
+use super::constants::CLAUDE_ON;
+use super::constants::CODEX_CONVERSATION;
+use super::constants::FILL;
+use super::constants::GROUP_TEXT_BYTES;
+use super::constants::IDLE_TIME;
+use super::constants::LAST_CHECK;
+use super::constants::LISTEN;
+use super::constants::ONE_MESSAGE;
+use super::constants::QUIET_WAIT;
+use super::constants::SEND;
+use super::constants::SHORT_QUIET;
+use super::constants::SHORT_URGENT;
+use super::constants::SMALL_TEXT_BYTES;
+use super::constants::WAKE;
+use super::constants::WAKES;
+use super::peers;
+use super::peers::BUILDER;
+use super::peers::ClaudePeers;
+use super::peers::Recording;
+use super::platform::LiveMemory;
+use super::report::FirstInput;
+use super::report::MailboxTime;
+use super::report::MemoryPoint;
+use super::report::RouteTimes;
+use super::report::Run;
+use super::step;
+use super::step::StepError;
+use super::workspace::Workspace;
+use crate::constants::PROGRAM;
+use crate::constants::TO;
+use crate::outcome::DeliveryState;
+use crate::outcome::Outcome;
+use crate::routing::CODEX_THREAD;
+use crate::send::TEXT;
+use crate::send::URGENT;
+use crate::transport::claude::SEND_LIMIT_FOLDER;
+use crate::transport::claude::SEND_PLACES;
+
+/// What the recipient of one delivery got.
+#[derive(Clone, Copy)]
+pub(super) struct Arrival {
+    /// The time of `child::now` at which the recipient recorded the message.
+    first_input:  FirstInput,
+    /// The bytes of the text that arrived.
+    notice_bytes: usize,
+}
+
+/// The stored messages of one notice, with a name for each of their commands.
+struct StoredDelivery {
+    name:  &'static str,
+    /// The name of each `send` and the bytes of its text.
+    sends: &'static [(&'static str, usize)],
+    wake:  &'static str,
+}
+
+impl StoredDelivery {
+    const ALL: [Self; 2] = [
+        Self {
+            name:  ONE_MESSAGE,
+            sends: &[(SEND, SMALL_TEXT_BYTES)],
+            wake:  WAKE[0],
+        },
+        Self {
+            name:  "a group",
+            sends: &[
+                ("send first of group", GROUP_TEXT_BYTES[0]),
+                ("send second of group", GROUP_TEXT_BYTES[1]),
+            ],
+            wake:  "wake for group",
+        },
+    ];
+
+    /// Stores the messages, and delivers all of them with one `wake` after the quiet period.
+    fn run(&self, attempt: &Attempt, peers: &ClaudePeers<'_>) -> Result<Arrival, StepError> {
+        for (name, bytes) in self.sends {
+            let text = FILL.repeat(*bytes);
+            let words = [SEND, TO, BUILDER_NAME, TEXT, &text];
+            let output = attempt.run(name, &words, b"")?;
+            step::require_result(name, &output, Outcome::Kept, DeliveryState::Saved)?;
+        }
+        thread::sleep(QUIET_WAIT);
+        let command = attempt.command(self.wake, &WAKE);
+        let (output, arrival) = deliver(peers, command, Recording::Written)?;
+        step::require_success(self.wake, &output)?;
+        let pending = attempt.machine().pending(BUILDER)?;
+        step::require(pending.is_empty(), self.wake, format_args!("{pending:?}"))?;
+        Ok(arrival)
+    }
+
+    fn times(&self, run: &Run, arrival: Arrival) -> Result<RouteTimes, StepError> {
+        let ([(first, _), ..], [.., (last, _)]) = (self.sends, self.sends) else {
+            return Err(StepError::Unexpected {
+                step:  self.name.to_owned(),
+                found: "no message".to_owned(),
+            });
+        };
+        let stored = run.child(last)?.ended;
+        let mailbox_time = MailboxTime::Lasted {
+            time: run.child(self.wake)?.ended.saturating_sub(stored),
+        };
+        route_times(run, self.name, first, arrival, mailbox_time)
+    }
+}
+
+/// The command that sends the urgent `text` to builder and stores nothing.
+pub(super) fn direct(attempt: &Attempt, name: &str, text: &str) -> Command {
+    let words = [SEND, TO, BUILDER_NAME, URGENT, TEXT, text];
+    attempt.command(name, &words)
+}
+
+/// The command that stores the urgent `text` for builder and then delivers it at once.
+pub(super) fn through_mailbox(attempt: &Attempt, name: &str, text: &str) -> Command {
+    let mut command = direct(attempt, name, text);
+    command.env(CODEX_THREAD, CODEX_CONVERSATION);
+    command
+}
+
+/// Runs `command` while `peers` deliver its message. Gives its output and what the recipient
+/// got.
+pub(super) fn deliver(
+    peers: &ClaudePeers<'_>,
+    command: Command,
+    recording: Recording,
+) -> Result<(Output, Arrival), StepError> {
+    let mut first_input = FirstInput::NotRecorded;
+    let (output, text) = peers::output_during(command, || {
+        peers.deliver_next(recording, || {
+            first_input = FirstInput::Recorded {
+                after: child::now(),
+            };
+        })
+    })?;
+    let arrival = Arrival {
+        first_input,
+        notice_bytes: text.len(),
+    };
+    Ok((output, arrival))
+}
+
+/// The size and the times of the delivery `name`, whose first `send` is the command `send` of
+/// `run`.
+fn route_times(
+    run: &Run,
+    name: &'static str,
+    send: &str,
+    arrival: Arrival,
+    mailbox_time: MailboxTime,
+) -> Result<RouteTimes, StepError> {
+    let send = run.child(send)?;
+    Ok(RouteTimes {
+        name,
+        notice_bytes: arrival.notice_bytes,
+        first_input: match arrival.first_input {
+            FirstInput::Recorded { after } => FirstInput::Recorded {
+                after: after.saturating_sub(send.started),
+            },
+            FirstInput::NotRecorded => FirstInput::NotRecorded,
+        },
+        result: send.ended.saturating_sub(send.started),
+        mailbox_time,
+    })
+}
+
+/// One urgent message to a recipient that reads it at once.
+pub(super) fn send_direct(workspace: &Workspace) -> Result<Run, StepError> {
+    direct_run(
+        workspace,
+        CLAUDE_ON,
+        Recording::Written,
+        DeliveryState::Confirmed,
+    )
+}
+
+/// The deadline of urgent mail with a recipient whose input queue has the message.
+pub(super) fn urgent_deadline(workspace: &Workspace) -> Result<Run, StepError> {
+    direct_run(
+        workspace,
+        SHORT_URGENT,
+        Recording::Queued,
+        DeliveryState::Submitted,
+    )
+}
+
+/// One urgent message that no mailbox stores. Its `send` must end with `delivery_state`.
+fn direct_run(
+    workspace: &Workspace,
+    settings: &str,
+    recording: Recording,
+    delivery_state: DeliveryState,
+) -> Result<Run, StepError> {
+    let attempt = Attempt::new(workspace, settings)?;
+    let peers = attempt.peers()?;
+    let command = direct(&attempt, SEND, &FILL.repeat(SMALL_TEXT_BYTES));
+    let (output, arrival) = deliver(&peers, command, recording)?;
+    step::require_result(SEND, &output, Outcome::Sent, delivery_state)?;
+    peers.finish()?;
+    let mut run = attempt.finish()?;
+    let times = route_times(&run, ONE_MESSAGE, SEND, arrival, MailboxTime::Direct)?;
+    run.routes.push(times);
+    Ok(run)
+}
+
+/// One stored message, and then two stored messages that share one notice.
+pub(super) fn stored(workspace: &Workspace) -> Result<Run, StepError> {
+    let attempt = Attempt::new(workspace, SHORT_QUIET)?;
+    let peers = attempt.peers()?;
+    let [single, group] = StoredDelivery::ALL;
+    let single_arrival = single.run(&attempt, &peers)?;
+    let group_arrival = group.run(&attempt, &peers)?;
+    peers.finish()?;
+    let mut run = attempt.finish()?;
+    run.routes = vec![
+        single.times(&run, single_arrival)?,
+        group.times(&run, group_arrival)?,
+    ];
+    Ok(run)
+}
+
+/// The memory of one `listen` that waits.
+pub(super) fn listen_idle(workspace: &Workspace) -> Result<Run, StepError> {
+    let attempt = Attempt::new(workspace, CLAUDE_ON)?;
+    let peers = attempt.peers()?;
+    let pid = attempt.pid(LISTEN)?;
+    let memory = |moment| -> Result<MemoryPoint, StepError> {
+        let LiveMemory {
+            resident,
+            added,
+            swapped,
+        } = LiveMemory::of(pid)?;
+        Ok(MemoryPoint {
+            moment,
+            resident_bytes: resident,
+            added_bytes: added,
+            swapped_bytes: swapped,
+        })
+    };
+    let start = memory("after its start")?;
+    thread::sleep(IDLE_TIME);
+    let idle = memory("after the idle time")?;
+    for number in 0..WAKES {
+        if number.is_multiple_of(SEND_PLACES) {
+            remove_send_limit(&attempt.machine().state())?;
+        }
+        // Each text is different, because the program holds a text that comes again and again.
+        let command = direct(&attempt, SEND, &format!("wake {number}"));
+        let (output, _) = deliver(&peers, command, Recording::Written)?;
+        step::require_result(SEND, &output, Outcome::Sent, DeliveryState::Confirmed)?;
+    }
+    let used = memory("after the wakes")?;
+    peers.finish()?;
+    let mut run = attempt.finish()?;
+    run.memory = vec![start, idle, used];
+    Ok(run)
+}
+
+/// Removes the times of the earlier messages from the state folder `state` of a machine, so the
+/// next messages need no wait.
+fn remove_send_limit(state: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(state.join(PROGRAM).join(SEND_LIMIT_FOLDER)) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+/// One stored message with a recipient that records nothing, and each later check at its default
+/// time.
+pub(super) fn receipt_checks(workspace: &Workspace) -> Result<Run, StepError> {
+    let attempt = Attempt::new(workspace, CLAUDE_ON)?;
+    let peers = attempt.peers()?;
+    let command = through_mailbox(&attempt, SEND, &FILL.repeat(SMALL_TEXT_BYTES));
+    let (output, arrival) = deliver(&peers, command, Recording::Missing)?;
+    // The submission was before this moment, so each check is due when its wait ends.
+    let submitted = Instant::now();
+    step::require_result(SEND, &output, Outcome::Kept, DeliveryState::Submitted)?;
+    let settings = attempt.settings();
+    // `send` did the check at the offset zero.
+    for offset in settings.receipts.check_offsets.iter().skip(1) {
+        thread::sleep(offset.saturating_sub(submitted.elapsed()));
+        let name = format!("wake after {} seconds", offset.as_secs());
+        let output = attempt.run(&name, &WAKE, b"")?;
+        step::require_success(&name, &output)?;
+    }
+    let claim = ClaimFile::read(attempt.machine())?;
+    let uncertain = DeliveryState::Uncertain.to_string();
+    step::require(*claim.state() == uncertain, LAST_CHECK, claim.state())?;
+    let pending = attempt.machine().pending(BUILDER)?;
+    step::require(pending.len() == 1, LAST_CHECK, format_args!("{pending:?}"))?;
+    peers.require_no_arrival()?;
+    peers.finish()?;
+    let mut run = attempt.finish()?;
+    let mailbox_time = MailboxTime::StillWaiting;
+    let times = route_times(&run, ONE_MESSAGE, SEND, arrival, mailbox_time)?;
+    run.routes.push(times);
+    Ok(run)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::io;
+
+    use tempfile::TempDir;
+
+    use super::PROGRAM;
+    use super::SEND_LIMIT_FOLDER;
+    use crate::mailbox::MAILBOXES_FOLDER;
+
+    const KNOWN_FILE: &str = "known";
+
+    #[test]
+    fn only_the_send_limit_of_the_machine_is_removed() -> io::Result<()> {
+        let state = TempDir::new()?;
+        // A folder of the same name outside the folder of the program stays.
+        let removed = state.path().join(PROGRAM).join(SEND_LIMIT_FOLDER);
+        let kept = [
+            state.path().join(SEND_LIMIT_FOLDER),
+            state.path().join(PROGRAM).join(MAILBOXES_FOLDER),
+        ];
+        for folder in kept.iter().chain([&removed]) {
+            fs::create_dir_all(folder)?;
+            fs::write(folder.join(KNOWN_FILE), "")?;
+        }
+
+        // The second call has no folder to remove.
+        for _ in 0..2 {
+            super::remove_send_limit(state.path())?;
+            assert!(!removed.exists());
+            for folder in &kept {
+                assert!(folder.join(KNOWN_FILE).exists(), "{}", folder.display());
+            }
+        }
+        Ok(())
+    }
+}

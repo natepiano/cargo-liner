@@ -13,10 +13,16 @@ mod live_process;
 mod machine;
 #[path = "support/recorded_machine.rs"]
 mod recorded_machine;
+#[path = "support/recorders.rs"]
+mod recorders;
 #[path = "support/request.rs"]
 mod request;
+#[path = "support/request_replies.rs"]
+mod request_replies;
 #[path = "support/sandbox.rs"]
 mod sandbox;
+#[path = "support/temporary_machine.rs"]
+mod temporary_machine;
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -103,7 +109,7 @@ fn sandbox_with_mail(settings: &str) -> io::Result<Sandbox> {
 
 /// Stores one message for builder.
 fn receive(sandbox: &Sandbox, body: &str) -> io::Result<Output> {
-    let output = sandbox.run(sandbox.command(&RECEIVE), &Request::new(body).bytes())?;
+    let output = sandbox.run(sandbox.command(&RECEIVE), &Request::new(body).input())?;
     assert_result(&output, "kept")?;
     Ok(output)
 }
@@ -340,7 +346,7 @@ fn a_link_at_the_name_of_a_temporary_file_is_removed() -> io::Result<()> {
     ] {
         let sandbox = sandbox_with_mail("")?;
         let folder = sandbox.machine.mailbox(BUILDER);
-        let output = remove_temporary_link(&sandbox, &folder, name, &RECEIVE, &request.bytes())?;
+        let output = remove_temporary_link(&sandbox, &folder, name, &RECEIVE, &request.input())?;
         assert_result(&output, result)?;
     }
 
@@ -393,7 +399,7 @@ fn a_link_in_the_place_of_a_folder_is_not_followed() -> io::Result<()> {
     ] {
         planted.push(sandbox.plant(&folder, &UNKNOWN)?);
         // The third copy of one text is held, so each message has its own text.
-        let body = Request::new(&folder.display().to_string()).bytes();
+        let body = Request::new(&folder.display().to_string()).input();
         let output = run_with_folder_link(&sandbox, &folder, &RECEIVE, &body)?;
         assert_result(&output, result)?;
     }
@@ -723,10 +729,9 @@ fn leave_sockets(sandbox: &Sandbox) -> io::Result<(PathBuf, [PathBuf; 4])> {
 fn start_peers(sandbox: &Sandbox) -> io::Result<ClaudePeers<'_>> {
     let machine = &sandbox.machine;
     ClaudePeers::start(Scene {
-        program:   sandbox.program(),
+        command:   Box::new(|words| sandbox.command(words)),
         home:      machine.root(),
         runtime:   machine.runtime(),
-        variables: machine.variables().into(),
         courier:   COURIER_SESSION,
         recipient: BUILDER_SESSION,
     })
@@ -923,6 +928,5 @@ fn the_claude_route_removes_only_its_own_records() -> io::Result<()> {
     fs::rename(&limit, state(&sandbox, "moved"))?;
     symlink(sandbox.outside_folder(), &limit)?;
     send(sandbox.command(&urgent("fourth")))?;
-    peers.assert_no_arrival();
-    Ok(())
+    peers.require_no_arrival()
 }
