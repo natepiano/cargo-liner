@@ -81,6 +81,12 @@ fn assert_waiting(machine: &Machine, requests: &[Request]) -> io::Result<()> {
     Ok(())
 }
 
+/// The file of the repair request of builder.
+fn repair_request(machine: &Machine) -> PathBuf {
+    let name = format!("{THERE}-{BUILDER}.json");
+    machine.state().join("cargo-courier/repairs").join(name)
+}
+
 /// The version in the unit name of `wake`. A pass that keeps a wake changes its stored version, and
 /// the name stays.
 fn unit_version(wake: &Value) -> &str {
@@ -107,8 +113,8 @@ fn armed_wake(machine: &Machine) -> io::Result<Value> {
         .lines()
         .filter(|line| line.contains(&option) && line.ends_with(&command));
     assert_eq!(started.count(), 1, "{wake}: {starts}");
-    let stops = machine.calls(SYSTEMCTL)?;
-    assert!(!stops.contains(&format!(" {unit}.timer\n")), "{stops}");
+    let calls = machine.calls(SYSTEMCTL)?;
+    assert!(!calls.contains(&format!(" stop {unit}.timer\n")), "{calls}");
     Ok(wake)
 }
 
@@ -235,6 +241,7 @@ fn a_wake_for_an_unknown_recipient_fails_and_keeps_each_deadline() -> io::Result
     };
     let before = state()?;
     let staff = machine.staff_file();
+    let members = fs::read(&staff)?;
     fs::remove_file(&staff)?;
     fs::write(&staff, r#"{ "schema": 2, "rows": [] }"#)?;
 
@@ -246,5 +253,101 @@ fn a_wake_for_an_unknown_recipient_fails_and_keeps_each_deadline() -> io::Result
         "{stderr}"
     );
     assert_eq!(state()?, before);
+    let request: Value = serde_json::from_slice(&fs::read(repair_request(&machine))?)?;
+    assert_eq!(
+        (&request["owner"], &request["mailbox"], &request["version"]),
+        (&json!(THERE), &json!(BUILDER), &Value::Null)
+    );
+    assert_eq!(request["alert"], "none");
+    let error = request["error"].as_str().unwrap_or_default();
+    assert!(
+        !error.is_empty() && stderr.contains(error),
+        "{request}: {stderr}"
+    );
+
+    fs::remove_file(&staff)?;
+    fs::write(&staff, members)?;
+    assert_done(&machine.run(&WAKE, b"")?);
+    assert!(!repair_request(&machine).exists());
+    Ok(())
+}
+
+#[test]
+fn a_repair_opens_one_request_and_arms_one_wake() -> io::Result<()> {
+    let machine = machine()?;
+    Request::new("text").assert_reply(&machine, "kept")?;
+    let used = armed_wake(&machine)?;
+    let version = unit_version(&used);
+    let instance = format!("{THERE}:{BUILDER}:{version}");
+    assert_done(&machine.run(&["repair", "--instance", &instance], b"")?);
+    let next = armed_wake(&machine)?;
+    assert_ne!(next["unit"], used["unit"]);
+    let stored = fs::read(repair_request(&machine))?;
+    let request: Value = serde_json::from_slice(&stored)?;
+    assert_eq!(request["version"].to_string(), version);
+    assert_eq!(
+        (&request["error"], &request["alert"]),
+        (&Value::Null, &json!("open"))
+    );
+
+    // The same repair with its other options finds the new wake.
+    let words = [
+        "repair",
+        "--owner",
+        THERE,
+        "--mailbox",
+        BUILDER,
+        "--version",
+        version,
+    ];
+    assert_done(&machine.run(&words, b"")?);
+    assert_eq!(armed_wake(&machine)?, next);
+    assert_eq!(fs::read(repair_request(&machine))?, stored);
+    Ok(())
+}
+
+#[test]
+fn a_restore_of_one_mailbox_prints_its_result() -> io::Result<()> {
+    let machine = machine()?;
+    Request::new("text").assert_reply(&machine, "kept")?;
+    let restore = |result: &str| -> io::Result<()> {
+        let output = machine.run(&["restore", "--mailbox", BUILDER], b"")?;
+        assert_done(&output);
+        assert_eq!(String::from_utf8_lossy(&output.stdout), result);
+        Ok(())
+    };
+    restore("verified\n")?;
+    let mut schedule = stored(&machine, SCHEDULE)?;
+    schedule["wake"] = Value::Null;
+    fs::write(
+        machine.mailbox(BUILDER).join(SCHEDULE),
+        schedule.to_string(),
+    )?;
+    restore("armed\n")?;
+    let wake = armed_wake(&machine)?;
+    restore("verified\n")?;
+
+    let output = machine.run(&["restore"], b"")?;
+    assert_done(&output);
+    assert_eq!(output.stdout, b"");
+    assert_eq!(armed_wake(&machine)?, wake);
+    Ok(())
+}
+
+#[test]
+fn options_that_name_no_repair_and_no_restore_are_refused() -> io::Result<()> {
+    let instance = format!("{THERE}:{BUILDER}:1");
+    let cases = [
+        &["repair"][..],
+        &["repair", "--mailbox", BUILDER],
+        &["repair", "--instance", THERE],
+        &["repair", "--instance", &instance, "--mailbox", BUILDER],
+        &["restore", BUILDER],
+        &["restore", "--mailbox", "builder"],
+    ];
+    for words in cases {
+        let output = courier(words, b"")?;
+        assert_eq!(output.status.code(), Some(2), "{words:?}: {output:?}");
+    }
     Ok(())
 }

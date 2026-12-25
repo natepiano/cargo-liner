@@ -117,6 +117,7 @@ mod tests {
     use crate::mailbox::lock::LockError;
     use crate::mailbox::prompt;
     use crate::wake::timer::ArmedWake;
+    use crate::wake::timer::WakeState;
 
     const OTHER_MAILBOX: &str = "session-a";
     const PROMPT: &str = "2026-02-28T10:12:00.000000Z";
@@ -142,6 +143,7 @@ mod tests {
             armed_for: deadline,
             unit: "timer".to_owned(),
             version,
+            state: WakeState::Confirmed,
         });
         schedule.commit(&lock, version, budget).unwrap();
         mailbox

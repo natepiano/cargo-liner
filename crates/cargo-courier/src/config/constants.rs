@@ -276,7 +276,7 @@ pub(super) const WAKE_CPU_SECONDS: Whole = Whole {
 };
 pub(super) const WAKE_RETRY_DELAYS: SecondsList = SecondsList {
     key:     "courier.wake.retry_delays_seconds",
-    order:   ListOrder::Any,
+    order:   ListOrder::Geometric,
     default: &[30, 60, 120],
 };
 

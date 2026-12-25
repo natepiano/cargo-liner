@@ -571,7 +571,9 @@ fn a_failed_wake_of_a_waiting_mailbox_does_not_change_a_direct_result() -> io::R
     peers.assert_no_arrival();
     // The third start failed, so the second timer remains.
     assert_eq!(machine.calls(SYSTEMD_RUN)?.lines().count(), 3);
-    assert_eq!(machine.calls(SYSTEMCTL)?.lines().count(), 1);
+    let calls = machine.calls(SYSTEMCTL)?;
+    let stops = calls.lines().filter(|call| call.contains(" stop "));
+    assert_eq!(stops.count(), 1, "{calls}");
     assert_eq!(stored(&machine, READER, "schedule.json")?["wake"], wake);
     only_message(&machine, READER)?;
     Ok(())

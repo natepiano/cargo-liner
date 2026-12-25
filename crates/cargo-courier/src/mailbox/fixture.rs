@@ -20,6 +20,10 @@ use tempfile::TempDir;
 
 use super::Mailbox;
 use super::MailboxError;
+use super::constants::DAMAGED_FOLDER;
+use super::constants::DELIVERY_FOLDER;
+use super::constants::PENDING_FOLDER;
+use super::constants::SCHEDULE_FILE;
 use super::index::IndexEntry;
 use super::lock::MailboxLock;
 use super::pending;
@@ -46,15 +50,18 @@ use crate::wake::timer::Timers;
 const READ_BYTES: u64 = 64 * 1_024 * 1_024;
 pub(super) const WAIT: Duration = Duration::from_secs(10);
 
+/// The folder with one file for each unit that the service manager does not know.
+const ABSENT_UNITS: &str = "absent";
 const CALLS_FILE: &str = "calls";
 /// The mailbox of most scenarios.
-pub(super) const MAILBOX: &str = "staff-s0a1b2c3d4e5";
+pub(crate) const MAILBOX: &str = "staff-s0a1b2c3d4e5";
 /// The end of a `systemd-run` that starts no timer.
 pub(crate) const FAILS: &str = "echo no manager >&2; exit 1";
 /// The end of a `systemd-run` that starts each timer.
 pub(crate) const STARTS: &str = "exit 0";
 
-/// A script in the place of the programs of the service manager. It records each call.
+/// A script in the place of the programs of the service manager. It records each call, and it knows
+/// each unit that `forget_unit` did not name.
 ///
 /// The two programs are one file with two names. macOS examines each new file at its first start,
 /// and the test waits for that.
@@ -63,8 +70,13 @@ pub(crate) fn write_programs(folder: &Path, systemd_run: &str) {
     let calls = folder.join(CALLS_FILE);
     let script = format!(
         "#!/bin/sh\nname=${{0##*/}}\necho \"$name $*\" >> '{}'\n\
-         if [ \"$name\" = {SYSTEMCTL} ]; then {STARTS}; fi\n{systemd_run}\n",
-        calls.display()
+         if [ \"$name\" = {SYSTEMCTL} ]; then\n\
+         case \"$*\" in *' show '*)\n\
+         state=loaded\n\
+         for word; do if [ -e '{}'/\"$word\" ]; then state=not-found; fi; done\n\
+         echo LoadState=$state;;\nesac\n{STARTS}\nfi\n{systemd_run}\n",
+        calls.display(),
+        folder.join(ABSENT_UNITS).display()
     );
     fs::write(&path, script).unwrap();
     fs::set_permissions(&path, Permissions::from_mode(0o700)).unwrap();
@@ -80,6 +92,13 @@ pub(crate) fn scripted(end: &str) -> (Timers, TempDir) {
     write_programs(programs.path(), end);
     let timers = Timers::in_folders(programs.path().as_os_str()).unwrap();
     (timers, programs)
+}
+
+/// The service manager of the programs in `folder` does not know `unit` after this.
+pub(crate) fn forget_unit(folder: &Path, unit: &str) {
+    let absent = folder.join(ABSENT_UNITS);
+    fs::create_dir_all(&absent).unwrap();
+    fs::write(absent.join(unit), "").unwrap();
 }
 
 /// The calls of the programs in `folder`.
@@ -135,11 +154,23 @@ impl Fixture {
     pub(crate) fn root(&self) -> &Path { self.root.path() }
 }
 
+/// The schedule of the mailbox in `folder`.
+pub(crate) fn schedule_file(folder: &Path) -> PathBuf { folder.join(SCHEDULE_FILE) }
+
+/// The folders of the claims and of the messages of the mailbox in `folder`.
+pub(crate) fn mail_folders(folder: &Path) -> [PathBuf; 2] {
+    [DELIVERY_FOLDER, PENDING_FOLDER].map(|name| folder.join(name))
+}
+
+/// The folder of the kept damaged items of the mailbox in `folder`.
+pub(crate) fn damaged_folder(folder: &Path) -> PathBuf { folder.join(DAMAGED_FOLDER) }
+
 /// The approved defaults on the machine that has the timers.
 pub(super) fn settings(root: &Path) -> Settings {
     // The folder has no settings file.
     let mut settings = Settings::load(root);
-    settings.machines.this = Some(MachineName::try_from("natedev").unwrap());
+    let timer_machine = MachineName::try_from(settings.machines.timer.as_str()).unwrap();
+    settings.machines.this = Some(timer_machine);
     settings
 }
 
@@ -277,7 +308,7 @@ thread_local! {
 pub(super) fn at_next_flush(work: impl FnOnce() + 'static) { ON_FLUSH.set(Some(Box::new(work))); }
 
 /// Runs `work` one time, before the next read of `file` in this thread.
-pub(super) fn at_read_of(file: PathBuf, work: impl FnOnce() + 'static) {
+pub(crate) fn at_read_of(file: PathBuf, work: impl FnOnce() + 'static) {
     ON_READ.set(Some((file, Box::new(work))));
 }
 

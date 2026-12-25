@@ -94,7 +94,7 @@ impl Command {
             Self::StaffIndex => "Build or read the routing index",
             Self::Wake => "Do the due work of a mailbox",
             Self::Timer => "Arm or fire the timer of a mailbox",
-            Self::Repair => "Find each mailbox that has no timer",
+            Self::Repair => "Arm the timer of a mailbox after its last wake failed",
             Self::Restore => "Arm the timers again after a restart",
             Self::Prompt => "Record a user prompt (record, hold, settle)",
             Self::HookCheck => "Check one tool call before it sends",

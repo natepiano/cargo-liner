@@ -58,6 +58,7 @@ use crate::identity::DeliveryId;
 use crate::identity::MessageId;
 use crate::identity::Priority;
 use crate::wake::timer::ArmedWake;
+use crate::wake::timer::WakeState;
 
 const HELD_FILE: &str = "held";
 const LOCK_FOLDER: &str = "COURIER_TEST_LOCK_FOLDER";
@@ -801,6 +802,7 @@ fn a_later_writer_keeps_its_wake() {
         armed_for,
         unit: format!("wake-{version}"),
         version,
+        state: WakeState::Confirmed,
     };
     assert!(!schedule.has_wake_for(3, late, early));
     assert_eq!(schedule.keep_later_wake(wake(3, late)), None);
