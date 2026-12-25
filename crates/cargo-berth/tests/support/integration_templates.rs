@@ -494,6 +494,27 @@ pub(super) const LONE_UNIT_AFTER_FIRST_RELEASE: LedgerTemplate = LedgerTemplate 
     ..CHECKPOINT_WITH_LATER_WORK
 };
 
+/// The same unit after a later commit of its reserved file and a second release.
+pub(super) const LONE_UNIT_AFTER_SECOND_RELEASE: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "lone-unit-after-second-release",
+        build: |root| build_lone_unit(root, LoneUnitStage::SecondRelease),
+        ..CHECKPOINT_WITH_LATER_WORK.repository
+    },
+    ..CHECKPOINT_WITH_LATER_WORK
+};
+
+/// The released commit of this unit also adds `other.rs`, which no reservation holds. Only
+/// `phase.rs` is on `main`, and the worktree is detached there.
+pub(super) const LONE_UNIT_WITH_ONE_FILE_LANDED: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "lone-unit-with-one-file-landed",
+        build: |root| build_lone_unit(root, LoneUnitStage::OneFileLanded),
+        ..CHECKPOINT_WITH_LATER_WORK.repository
+    },
+    ..CHECKPOINT_WITH_LATER_WORK
+};
+
 /// The same unit after a commit of `held.rs`, which another worktree holds.
 pub(super) const LONE_UNIT_WITH_FOREIGN_FILE: LedgerTemplate = LedgerTemplate {
     repository: RepositoryTemplate {
@@ -508,6 +529,8 @@ pub(super) const LONE_UNIT_WITH_FOREIGN_FILE: LedgerTemplate = LedgerTemplate {
 enum LoneUnitStage {
     PhaseWork,
     FirstRelease,
+    SecondRelease,
+    OneFileLanded,
     FileOfAnotherWorktree,
 }
 
@@ -876,8 +899,27 @@ fn build_lone_unit(root: &Path, stage: LoneUnitStage) {
     match stage {
         LoneUnitStage::PhaseWork => record_checkpoint_fixture(root, &repo, phase, tip),
         LoneUnitStage::FirstRelease => {
-            let release = berth(&holder, &["release", &phase, "--json"], FIRST_RUN);
-            assert_reservation_open(&release);
+            release_unlanded(&holder, &phase);
+            record_checkpoint_fixture(root, &repo, phase, tip);
+        },
+        LoneUnitStage::SecondRelease => {
+            release_unlanded(&holder, &phase);
+            repo.commit_file(&holder, PHASE_PATH, "later phase work\n", "later work");
+            release_unlanded(&holder, &phase);
+            let tip = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
+            record_checkpoint_fixture(root, &repo, phase, tip);
+        },
+        LoneUnitStage::OneFileLanded => {
+            fs::write(holder.join("other.rs"), "work without a reservation\n")
+                .expect("unreserved file should write");
+            repo.git(&holder, &["add", "other.rs"]);
+            repo.git(&holder, &["commit", "--amend", "--quiet", "--no-edit"]);
+            release_unlanded(&holder, &phase);
+            let tip = repo.git_stdout(&holder, &["rev-parse", "HEAD"]);
+            let take = ["checkout", "--quiet", CHECKPOINT_LANE, "--", PHASE_PATH];
+            repo.git(repo.root(), &take);
+            repo.git(repo.root(), &["commit", "--quiet", "-m", PHASE_PATH]);
+            repo.git(&holder, &["switch", "--quiet", "--detach", "main"]);
             record_checkpoint_fixture(root, &repo, phase, tip);
         },
         LoneUnitStage::FileOfAnotherWorktree => {
@@ -891,6 +933,12 @@ fn build_lone_unit(root: &Path, stage: LoneUnitStage) {
                 .expect("foreign ID should write");
         },
     }
+}
+
+/// Release a reservation whose work is not on the target, so it stays open.
+fn release_unlanded(holder: &Path, reservation: &str) {
+    let release = berth(holder, &["release", reservation, "--json"], FIRST_RUN);
+    assert_reservation_open(&release);
 }
 
 fn build_second_unit_work(root: &Path, stage: SecondUnitStage) {
@@ -910,8 +958,7 @@ fn build_second_unit_work(root: &Path, stage: SecondUnitStage) {
             let _ = repo.board();
         },
         SecondUnitStage::CommitAfterCheckpoint | SecondUnitStage::CheckpointForLanding => {
-            let release = berth(&holder, &["release", &unit, "--json"], FIRST_RUN);
-            assert_reservation_open(&release);
+            release_unlanded(&holder, &unit);
         },
     }
     if matches!(stage, SecondUnitStage::CommitAfterCheckpoint) {

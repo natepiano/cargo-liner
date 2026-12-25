@@ -462,6 +462,17 @@ end it: `release <id>` after the merge, `resolve <id> --retire-orphan` for work
 that is not needed, and `resolve <id> --recovered` in a new worktree. Work on a
 branch other than the claim branch is not found.
 
+After its release, a reservation can also stay open for a file that it does not
+hold. The released commit can have such a file. If the release accepts the file, the
+reservation stays open until the target has it. This is true also when a different
+reservation holds the file. It is also true after an amend or a squash that adds the
+file later, and after a rebase that puts a later commit with the file below the
+released commit. A rebase does not add the files of a commit that only other
+reservations of the worktree protect. The answer of `release` names each accepted
+file that the target does not have. When the files are there, run `cargo-berth release <id>`.
+Each file can land in its own commit. If the owner dropped the work, run
+`cargo-berth release <id> --abandon --why <why>`.
+
 A live holder can change to a different branch before its claim branch is on the
 target. The unmerged paths of the reservation on the claim branch then stay in
 its merge extent. `check`, `claim` and the edit hook refuse them to other

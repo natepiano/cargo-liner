@@ -195,6 +195,8 @@ pub(super) const GIT_BRANCH_UPSTREAM_FORMAT_ARG: &str = "--format=%(refname)%00%
 pub(super) const GIT_CACHED_ARG: &str = "--cached";
 /// Mark commits that have a patch-equivalent on the other side of a symmetric difference.
 pub(super) const GIT_CHERRY_MARK_ARG: &str = "--cherry-mark";
+/// Show a merge path only when no parent has its result.
+pub(super) const GIT_COMBINED_MERGE_DIFF_ARG: &str = "--diff-merges=combined";
 /// Read the value of one configuration key.
 pub(super) const GIT_CONFIG_GET_ARG: &str = "--get";
 /// Read each configuration key that matches a pattern.
@@ -234,10 +236,16 @@ pub(super) const GIT_MESSAGES_ARG: &str = "--messages";
 pub(super) const GIT_NAME_ONLY_ARG: &str = "--name-only";
 /// Print each affected repository path with its change status.
 pub(super) const GIT_NAME_STATUS_ARG: &str = "--name-status";
+/// Print each object ID in full.
+pub(super) const GIT_NO_ABBREV_ARG: &str = "--no-abbrev";
 /// Do not start maintenance after a fetch.
 pub(super) const GIT_NO_AUTO_MAINTENANCE_ARG: &str = "--no-auto-maintenance";
+/// Keep the output of `color.ui` out of a parsed patch.
+pub(super) const GIT_NO_COLOR_ARG: &str = "--no-color";
 /// Omit commit headers from a path listing.
 pub(super) const GIT_NO_COMMIT_FORMAT_ARG: &str = "--format=";
+/// Do not start the diff program of the user.
+pub(super) const GIT_NO_EXTERNAL_DIFF_ARG: &str = "--no-ext-diff";
 /// Do not follow a file through a rename.
 pub(super) const GIT_NO_FOLLOW_ARG: &str = "--no-follow";
 /// Omit merge commits, which carry no patch of their own to compare.
@@ -252,6 +260,8 @@ pub(super) const GIT_NO_RENAMES_ARG: &str = "--no-renames";
 pub(super) const GIT_NO_SHOW_SIGNATURE_ARG: &str = "--no-show-signature";
 /// Do not fetch tags.
 pub(super) const GIT_NO_TAGS_ARG: &str = "--no-tags";
+/// Do not start the text conversion program of the user.
+pub(super) const GIT_NO_TEXT_CONVERSION_ARG: &str = "--no-textconv";
 /// Leave `FETCH_HEAD` unchanged.
 pub(super) const GIT_NO_WRITE_FETCH_HEAD_ARG: &str = "--no-write-fetch-head";
 /// Terminate each porcelain field with NUL so worktree paths remain verbatim.
@@ -259,6 +269,8 @@ pub(super) const GIT_NUL_TERMINATED_ARG: &str = "-z";
 /// Find one common ancestor across every supplied commit.
 /// Print each selected commit with its direct parents.
 pub(super) const GIT_PARENTS_ARG: &str = "--parents";
+/// Print the patch of each selected commit.
+pub(super) const GIT_PATCH_ARG: &str = "--patch";
 /// Separate revision arguments from repository pathspecs.
 pub(super) const GIT_PATHSPEC_SEPARATOR: &str = "--";
 /// Ask `rev-parse` to resolve a repository path after configuration overrides.
@@ -271,6 +283,8 @@ pub(super) const GIT_POINTS_AT_ARG_PREFIX: &str = "--points-at=";
 pub(super) const GIT_PORCELAIN_ARG: &str = "--porcelain";
 /// Suppress progress output.
 pub(super) const GIT_QUIET_ARG: &str = "--quiet";
+/// Print the modes, the object IDs and the status of each changed path.
+pub(super) const GIT_RAW_ARG: &str = "--raw";
 /// Recurse into subtrees while comparing tree objects.
 pub(super) const GIT_RECURSIVE_ARG: &str = "-r";
 /// Show entries from the named reflog.
@@ -284,11 +298,15 @@ pub(super) const GIT_REMOTE_BRANCH_FORMAT_ARG: &str =
 pub(super) const GIT_REVERSE_ARG: &str = "--reverse";
 /// Compare a parentless commit with the empty tree.
 pub(super) const GIT_ROOT_ARG: &str = "--root";
+/// Print a submodule change as its two commits.
+pub(super) const GIT_SHORT_SUBMODULE_DIFF_ARG: &str = "--submodule=short";
 /// Ask `rev-parse` for the repository worktree root.
 /// Read revision arguments from standard input.
 pub(super) const GIT_STDIN_ARG: &str = "--stdin";
 /// Disable rename detection through the merge strategy option boundary.
 pub(super) const GIT_STRATEGY_OPTION_NO_RENAMES_ARG: &str = "-Xno-renames";
+/// Print three context lines, also when `diff.context` has another number.
+pub(super) const GIT_THREE_CONTEXT_LINES_ARG: &str = "--unified=3";
 /// List registered worktrees.
 pub(super) const GIT_WORKTREE_LIST_ARG: &str = "list";
 /// Ask `merge-tree` to write its result tree object.
@@ -296,7 +314,7 @@ pub(super) const GIT_WRITE_TREE_ARG: &str = "--write-tree";
 /// `ssh` refuses each prompt with this option.
 pub(super) const SSH_BATCH_MODE_ARG: &str = "-oBatchMode=yes";
 
-// Output spellings: `GIT_AMBIGUOUS_OBJECT_SUFFIX` through `GIT_RIGHT_COMMIT_MARK`.
+// Output spellings: `GIT_AMBIGUOUS_OBJECT_SUFFIX` through `RAW_MERGE_ENTRY_START`.
 /// Suffix reported by `cat-file --batch-check` for an ambiguous object expression.
 pub(super) const GIT_AMBIGUOUS_OBJECT_SUFFIX: &str = " ambiguous";
 /// Object type required by commit-resolution queries.
@@ -311,6 +329,17 @@ pub(super) const GIT_MISSING_OBJECT_SUFFIX: &str = " missing";
 pub(super) const GIT_RANGE_COMMIT_RECORD_MARKER: &str = "cargo-berth-range-commit";
 /// Prefix `--left-right` gives a commit found only on the right side.
 pub(super) const GIT_RIGHT_COMMIT_MARK: char = '>';
+/// Start of the line before each hunk of a patch.
+pub(super) const HUNK_START: &[u8] = b"@@";
+/// First line of each file in a patch. A line of file content always starts with a space, `+`, `-`
+/// or `\`.
+pub(super) const PATCH_SECTION_START: &[u8] = b"diff --git ";
+/// Record boundary that the path patch log writes before each commit.
+pub(super) const PATH_PATCH_RECORD_MARKER: &str = "cargo-berth-path-patch";
+/// Start of a `--raw` entry.
+pub(super) const RAW_ENTRY_START: u8 = b':';
+/// Start of a `--raw` entry of a merge, which has one more `RAW_ENTRY_START` for each more parent.
+pub(super) const RAW_MERGE_ENTRY_START: &[u8] = b"::";
 
 // Reference spellings: `GIT_ANCESTOR_RANGE_INFIX` through `RESERVATION_RETENTION_REF_PREFIX`.
 /// Infix selecting the commits reachable from the second revision but not the first.

@@ -385,6 +385,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   changed file that has no protection. The message also names the command that protects
   the file. A rebase or an amend that drops a change of an accepted file keeps the old
   checkpoint.
+- A rebase, an amend or a squash after the release can add a file that the reservation
+  does not hold. The `resnapshot` record now names this file in `accepted_files`, and the
+  reservation stays open until the target has the file. This is also true when a rebase
+  puts a later commit below the released commit. A commit that only other reservations of
+  the worktree protect does not add its files. Before, no record named the file, and
+  the reservation could end without it. If Git cannot read the new files, or a file name
+  is not valid, the old checkpoint stays. A `release` from the new commits then names the
+  cause. This version adds no file to a checkpoint that an older version already moved.
+  A second `release` on the same commit also does not add it (List 6281 part 2).
+- `release` ends a reservation when the files of one commit landed in several commits of
+  the target. Before, the reservation stayed open, although the target had each file. An
+  edit of a protected file between these commits still keeps it open. A negative result
+  of an older version stays in use until the target moves. To check again before that,
+  run `cargo-berth release <id>` (List 6281 part 2).
+- A second `release` names HEAD when HEAD has work that is not on the target, and
+  neither HEAD nor the protected commit contains the other. Before, the message did not
+  say that this work has no protection. The refusal for commits that do not continue
+  from the start commit now also names `release --keep-work` and `release --abandon`
+  (List 6281 part 2).
+- The setting `log.showSignature` no longer changes the commit and path lists that
+  cargo-berth reads from `git log` (List 6281 part 2).
+- After the installation of this version, the first command in each repository reads the
+  full journal one time, because the saved state has a new format. Other commands wait
+  for it (List 6281).
+- A hook compares an open incursion by its incident, its paths and its holders, and not
+  by its text. A changed text thus does not state the same incursion again. A new path or
+  a new holder is still stated. After the update, a hook can state an old incident one
+  more time (List 6281).
 - A release that stays open names the accepted files that the target does not have. It
   also names the command that ends the reservation in each state.
 - A stale outstanding reservation no longer ends as `unchanged_scopes` while the

@@ -1,8 +1,10 @@
 //! Commit ownership inferred from recorded phase boundaries.
 
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::path::Path;
 
+use super::phase_group;
 use super::phase_group::CheckpointScopeProof;
 use super::phase_group::PhaseCheckpointRange;
 use super::phase_group::PhaseGroup;
@@ -1239,6 +1241,190 @@ pub(crate) fn later_checkpoint(
         unreserved_files: with_other_holders(reservations, reservation, paths, path_case),
         path_case,
     }))
+}
+
+/// Whether `head` has a commit that the target, the trunk and the upstream of the trunk do not
+/// have.
+///
+/// When Git gives no answer, the function returns `false`.
+pub(crate) fn has_unlanded_commits(
+    repository: &RepositorySnapshot,
+    head: &GitObjectId,
+    target: &GitObjectId,
+    repository_trunk: &IntegrationTarget,
+) -> bool {
+    CheckpointLandedHistory::read(repository, target, repository_trunk)
+        .tips()
+        .into_iter()
+        .all(|tip| {
+            matches!(
+                git::reachability(repository.repository_root(), head, tip),
+                Ok(Reachability::NotAncestor)
+            )
+        })
+}
+
+/// The start and the accepted files of a checkpoint that moves to rewritten commits.
+pub(crate) struct RewrittenCheckpoint {
+    /// The landing proof compares only the commits after this commit.
+    pub(crate) phase_start_head: GitObjectId,
+    pub(crate) accepted_files:   Vec<ReservationScopePath>,
+}
+
+/// The commits after a rewrite that replace a checkpoint.
+pub(crate) struct RewrittenRange<'commit> {
+    /// The parent of the first commit that replaces a released commit.
+    pub(crate) start:         &'commit GitObjectId,
+    pub(crate) tip:           &'commit GitObjectId,
+    /// The later commits that a rebase put below `start`.
+    pub(crate) lower_commits: Vec<GitObjectId>,
+}
+
+/// One rewritten commit and the files that it changed.
+struct RewrittenCommitFiles {
+    id:           GitObjectId,
+    /// The parent of a commit below `RewrittenRange::start`. A commit of the range and a root
+    /// commit have none here, because they do not move the start.
+    lower_parent: Option<GitObjectId>,
+    files:        Vec<ReservationScope>,
+}
+
+/// Select the checkpoint of `reservation` for the commits of `range`.
+///
+/// If a commit of `lower_commits` changed a file that `reservation` does not hold, the checkpoint
+/// starts before that commit. A root commit has no parent, so the start does not move below it.
+///
+/// A commit that only sibling claims protect does not count (`sibling_commits`). Another claim can
+/// still own an accepted file of a commit that counts. The list delays the end of `reservation`
+/// until the target has the file. Until then, it can also block the other claim.
+///
+/// `protected_by` gives the commits of its list that have work which the claim protects.
+pub(crate) fn rewritten_checkpoint(
+    repository: &RepositorySnapshot,
+    reservations: &RetainedReservationSet,
+    reservation: &Reservation,
+    range: &RewrittenRange<'_>,
+    target: &GitObjectId,
+    repository_trunk: &IntegrationTarget,
+    protected_by: impl Fn(
+        &Reservation,
+        &[&GitObjectId],
+    ) -> Result<HashSet<GitObjectId>, CheckpointRefusal>,
+) -> Result<RewrittenCheckpoint, CheckpointRefusal> {
+    let path_case = read_checkpoint_path_case(repository)?;
+    let history = CheckpointLandedHistory::read(repository, target, repository_trunk);
+    let commits = rewritten_commit_files(repository, reservation, range, &history.tips())?;
+    let siblings = other_checkout_claims(reservations, reservation)
+        .filter(|claim| !matches!(claim.lifecycle(), ReservationLifecycle::Released { .. }));
+    let sibling_work = sibling_commits(reservation, siblings, &commits, path_case, protected_by)?;
+    let mut checkpoint = RewrittenCheckpoint {
+        phase_start_head: range.start.clone(),
+        accepted_files:   Vec::new(),
+    };
+    for commit in commits.into_iter().rev() {
+        if sibling_work.contains(&commit.id) {
+            continue;
+        }
+        let files = phase_group::unheld_files(commit.files, reservation, path_case);
+        if files.is_empty() {
+            continue;
+        }
+        if let Some(lower_parent) = commit.lower_parent {
+            checkpoint.phase_start_head = lower_parent;
+        }
+        for file in files {
+            if !checkpoint.accepted_files.contains(&file) {
+                checkpoint.accepted_files.push(file);
+            }
+        }
+    }
+    Ok(checkpoint)
+}
+
+/// Read the files of the commits of `range` and of its `lower_commits`, oldest first.
+fn rewritten_commit_files(
+    repository: &RepositorySnapshot,
+    reservation: &Reservation,
+    range: &RewrittenRange<'_>,
+    landed: &[&GitObjectId],
+) -> Result<Vec<RewrittenCommitFiles>, CheckpointRefusal> {
+    let start = if range.lower_commits.is_empty() {
+        range.start
+    } else {
+        reservation.phase_start_head().as_ref()
+    };
+    let commits =
+        git::first_parent_commit_paths(repository.repository_root(), start, range.tip, landed)?;
+    let lower_count = commits
+        .iter()
+        .position(|commit| commit.id == *range.start)
+        .map_or(0, |start_index| start_index + 1);
+    commits
+        .into_iter()
+        .enumerate()
+        .filter(|(index, commit)| *index >= lower_count || range.lower_commits.contains(&commit.id))
+        .map(|(index, commit)| {
+            Ok(RewrittenCommitFiles {
+                id:           commit.id.clone(),
+                lower_parent: commit
+                    .first_parent()
+                    .filter(|_| index < lower_count)
+                    .cloned(),
+                files:        phase_group::changed_files(repository, [commit], landed)?,
+            })
+        })
+        .collect()
+}
+
+/// List each of `commits` that only `siblings` of `reservation` protect.
+///
+/// For each file of such a commit, a sibling holds the file and protects the commit. A commit that
+/// also changed a file of `reservation`, or a file without such a sibling, is not in the list.
+fn sibling_commits<'claim>(
+    reservation: &Reservation,
+    siblings: impl Iterator<Item = &'claim Reservation>,
+    commits: &[RewrittenCommitFiles],
+    path_case: PathCase,
+    protected_by: impl Fn(
+        &Reservation,
+        &[&GitObjectId],
+    ) -> Result<HashSet<GitObjectId>, CheckpointRefusal>,
+) -> Result<HashSet<GitObjectId>, CheckpointRefusal> {
+    let holds_a_file = |commit: &&RewrittenCommitFiles| {
+        commit
+            .files
+            .iter()
+            .any(|file| owns_scope(reservation, file, path_case))
+    };
+    let foreign = commits
+        .iter()
+        .filter(|commit| !commit.files.is_empty() && !holds_a_file(commit))
+        .collect::<Vec<_>>();
+    let mut unprotected = foreign
+        .iter()
+        .copied()
+        .flat_map(|commit| commit.files.iter().map(move |file| (&commit.id, file)))
+        .collect::<Vec<_>>();
+    for sibling in siblings {
+        let held = unprotected
+            .iter()
+            .filter(|(_, file)| owns_scope(sibling, file, path_case))
+            .map(|(commit, _)| *commit)
+            .collect::<Vec<_>>();
+        if held.is_empty() {
+            continue;
+        }
+        let protected = protected_by(sibling, &held)?;
+        unprotected.retain(|(commit, file)| {
+            !protected.contains(*commit) || !owns_scope(sibling, file, path_case)
+        });
+    }
+    Ok(foreign
+        .into_iter()
+        .map(|commit| &commit.id)
+        .filter(|id| unprotected.iter().all(|(commit, _)| commit != id))
+        .cloned()
+        .collect())
 }
 
 /// Whether `claim` is open, or ended with work that is not on its target.

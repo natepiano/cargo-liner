@@ -1565,7 +1565,14 @@ These operation fields use the following tagged values:
   `phase_start_head`. An absent
   `phase_start_head` keeps the reservation's existing baseline; a present one
   replaces it when reconciliation re-anchors a rewritten phase. The optional
-  `accepted_files` names new files, as in a `checkpoint` record.
+  `accepted_files` names new files, as in a `checkpoint` record. A rewrite
+  record names each file of the rewritten commits that the reservation does not
+  hold and that is not from the target. This includes a later commit that a rebase
+  put below the released commit. A commit that only other open reservations of the
+  worktree protect is not included. If an included later commit has a file
+  for this list, `phase_start_head` is the first parent of the oldest one. A root
+  commit has no parent, so it does not move the start. A commit from before the old
+  phase start is not included.
   A resnapshot can update only an active claim snapshot or an outstanding
   protected tip and baseline. A resnapshot of a released reservation makes the journal
   unreadable.
