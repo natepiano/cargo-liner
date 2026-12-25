@@ -4,18 +4,23 @@
 mod folder;
 #[path = "support/machine.rs"]
 mod machine;
+#[path = "support/mark_names.rs"]
+mod mark_names;
 #[path = "support/recorders.rs"]
 mod recorders;
 #[path = "support/request.rs"]
 mod request;
 #[path = "support/request_replies.rs"]
 mod request_replies;
+#[path = "support/staff_record.rs"]
+mod staff_record;
 mod support;
 #[path = "support/temporary_machine.rs"]
 mod temporary_machine;
 
 use std::array;
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::fs;
 use std::io;
 use std::os::unix::fs::symlink;
@@ -31,10 +36,16 @@ use machine::Machine;
 use machine::SYSTEMCTL;
 use machine::SYSTEMD_RUN;
 use machine::THERE;
+use mark_names::DIRECT_FAILURES;
+use mark_names::MACHINE_FAILURES;
+use mark_names::SESSION_RECORDS;
 use request::Request;
 use request::time;
 use serde_json::Value;
 use serde_json::json;
+use staff_record::OWNER_DUTY;
+use staff_record::change_staff;
+use staff_record::set_duties;
 use support::courier;
 use temporary_machine::TemporaryMachine;
 
@@ -89,24 +100,6 @@ fn forget_staff(machine: &Machine) -> io::Result<()> {
     let staff = machine.staff_file();
     fs::remove_file(&staff)?;
     fs::write(&staff, r#"{ "schema": 2, "rows": [] }"#)
-}
-
-/// Writes the staff record again after `change`.
-fn change_staff(machine: &Machine, change: fn(&mut Value)) -> io::Result<()> {
-    let file = machine.staff_file();
-    let mut staff = serde_json::from_slice(&fs::read(&file)?)?;
-    change(&mut staff);
-    fs::remove_file(&file)?;
-    fs::write(&file, staff.to_string())
-}
-
-/// Gives reader the duty that gets the alerts.
-fn add_alert_duty(staff: &mut Value) {
-    for row in staff["rows"].as_array_mut().into_iter().flatten() {
-        if row["name"] == "reader" {
-            row["duties"] = json!(["message-owner-notices"]);
-        }
-    }
 }
 
 /// The text of each message in the mailbox `mailbox`.
@@ -452,7 +445,7 @@ fn a_notice_goes_to_a_sender_of_this_machine_and_to_the_holder_of_the_alert_duty
         let is_here = sender_machine == THERE;
         let machine = machine()?;
         machine.add_recorder("ssh", "")?;
-        change_staff(&machine, add_alert_duty)?;
+        set_duties(&machine, &[("reader", &[OWNER_DUTY])])?;
         let body = "a text for the recipient only";
         let route = json!({ "address": "staff:s00000000004", "machine": sender_machine });
         let request = Request::new(body).with("/message/reply_route", route);
@@ -543,7 +536,7 @@ fn a_damaged_receipt_page_gives_one_alert_and_no_failure() -> io::Result<()> {
         assert!(stderr.contains(error), "{stderr}");
         assert_eq!(stored(&machine, SCHEDULE)?["notices"][0]["state"], "open");
 
-        change_staff(&machine, add_alert_duty)?;
+        set_duties(&machine, &[("reader", &[OWNER_DUTY])])?;
         make_due("notice")?;
         for _ in 0..3 {
             wake()?;
@@ -554,6 +547,41 @@ fn a_damaged_receipt_page_gives_one_alert_and_no_failure() -> io::Result<()> {
         }
         assert_eq!(fs::read_to_string(&page)?, "{");
     }
+    Ok(())
+}
+
+#[test]
+fn a_cleanup_keeps_only_the_failure_marks_of_listed_recipients() -> io::Result<()> {
+    let machine = machine()?;
+    Request::new("text").assert_reply(&machine, "kept")?;
+    let state = machine.state().join("cargo-courier");
+    let [marks, machine_marks] = [DIRECT_FAILURES, MACHINE_FAILURES].map(|name| state.join(name));
+    fs::create_dir_all(&marks)?;
+    fs::create_dir_all(&machine_marks)?;
+    let machine_mark = machine_marks.join(format!("{SESSION_RECORDS}.sent"));
+    fs::write(&machine_mark, "")?;
+    // Builder and its current conversation are in the staff record.
+    let listed = [
+        "session-00000000-0000-4000-8000-000000000001.sent".to_owned(),
+        format!("{BUILDER}.sent"),
+    ];
+    let unlisted = [
+        "session-00000000-0000-4000-8000-000000000099.sent".to_owned(),
+        "staff-s00000000099.sent".to_owned(),
+    ];
+    for name in listed.iter().chain(&unlisted) {
+        fs::write(marks.join(name), "")?;
+    }
+    let mut schedule = stored(&machine, SCHEDULE)?;
+    schedule["deadlines"]["cleanup"] = json!(PAST);
+    store(&machine, SCHEDULE, &schedule)?;
+
+    assert_done(&machine.run(&WAKE, b"")?);
+    let left: BTreeSet<_> = fs::read_dir(&marks)?
+        .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+        .collect::<io::Result<_>>()?;
+    assert_eq!(left, BTreeSet::from(listed));
+    assert!(machine_mark.exists());
     Ok(())
 }
 

@@ -11,6 +11,8 @@ mod folder;
 mod live_process;
 #[path = "support/machine.rs"]
 mod machine;
+#[path = "support/mark_names.rs"]
+mod mark_names;
 #[path = "support/recorded_machine.rs"]
 mod recorded_machine;
 #[path = "support/recorders.rs"]
@@ -41,6 +43,9 @@ use machine::BUILDER;
 use machine::Machine;
 use machine::SYSTEMD_RUN;
 use machine::THERE;
+use mark_names::DIRECT_FAILURES;
+use mark_names::MACHINE_FAILURES;
+use mark_names::SESSION_RECORDS;
 use request::Request;
 use sandbox::Names;
 use sandbox::Planted;
@@ -50,6 +55,8 @@ use serde_json::Value;
 use serde_json::json;
 use uuid::Uuid;
 
+/// A mailbox whose recipient is not in the staff record.
+const ABSENT: &str = "staff-s00000000099";
 const BUILDER_SESSION: &str = "00000000-0000-4000-8000-000000000001";
 /// The start of the text of a checksum.
 const CHECKSUM_PREFIX: &str = "sha256:";
@@ -60,6 +67,8 @@ const LISTEN: [&str; 3] = ["listen", "--session", COURIER_SESSION];
 const LOG: &str = "log";
 /// The current file of the log.
 const LOG_FILE: &str = "courier.jsonl";
+/// The ends of the names of a mark.
+const MARK_ENDS: [&str; 2] = [".open", ".sent"];
 /// The digits of the checksum in the name of the folder of a `listen` process.
 const NAME_DIGITS: usize = 16;
 /// A time that is past.
@@ -241,6 +250,15 @@ fn make_cleanup_due(sandbox: &Sandbox, position: &Value) -> io::Result<()> {
     schedule["deadlines"]["cleanup"] = json!(PAST);
     schedule["cleanup_position"] = position.clone();
     fs::write(path, schedule.to_string())
+}
+
+/// Makes the two marks of `name` in `folder`.
+fn make_marks(folder: &Path, name: &str) -> io::Result<[PathBuf; 2]> {
+    let marks = MARK_ENDS.map(|end| folder.join(format!("{name}{end}")));
+    for mark in &marks {
+        fs::write(mark, "")?;
+    }
+    Ok(marks)
 }
 
 /// Puts an expired receipt outside, and a link to its page in the mailbox of builder.
@@ -473,6 +491,42 @@ fn the_cleanup_removes_only_expired_entries_of_the_mailbox() -> io::Result<()> {
         assert_removed(&state(&sandbox, LOG).join(link));
     }
     planted_logs.assert_kept()
+}
+
+#[test]
+#[ignore = "it needs `bwrap`: cargo nextest run -p cargo-courier --test removal --run-ignored only"]
+fn the_cleanup_removes_only_the_marks_of_absent_recipients() -> io::Result<()> {
+    let sandbox = sandbox_with_mail("")?;
+    let folder = state(&sandbox, DIRECT_FAILURES);
+    // Three entries have the name of a mark of an absent recipient.
+    let hostile = Names {
+        file_link:   "staff-s00000000098.sent",
+        folder_link: "staff-s00000000097.open",
+        file:        "notes",
+        folder:      "staff-s00000000096.sent",
+    };
+    let planted = sandbox.plant(&folder, &hostile)?;
+    let unknown = [sandbox.plant(&folder.join("folders"), &UNKNOWN)?];
+    let absent = make_marks(&folder, ABSENT)?;
+    let listed = make_marks(&folder, READER)?;
+    make_cleanup_due(&sandbox, &Value::Null)?;
+    run(&sandbox, &WAKE)?;
+    for mark in &absent {
+        assert_removed(mark);
+    }
+    // A link goes, and its target stays.
+    for link in [hostile.file_link, hostile.folder_link] {
+        assert_removed(&folder.join(link));
+    }
+    planted.assert_kept()?;
+    assert_all_kept(&unknown)?;
+    assert!(listed.iter().all(|mark| mark.exists()));
+
+    make_marks(&sandbox.outside_folder(), ABSENT)?;
+    make_cleanup_due(&sandbox, &Value::Null)?;
+    let output = run_with_folder_link(&sandbox, &folder, &WAKE, b"")?;
+    assert!(output.status.success(), "{output:?}");
+    planted.assert_kept()
 }
 
 #[test]
@@ -929,4 +983,50 @@ fn the_claude_route_removes_only_its_own_records() -> io::Result<()> {
     symlink(sandbox.outside_folder(), &limit)?;
     send(sandbox.command(&urgent("fourth")))?;
     peers.require_no_arrival()
+}
+
+#[test]
+#[ignore = "it needs `bwrap`: cargo nextest run -p cargo-courier --test removal --run-ignored only"]
+fn a_confirmed_delivery_removes_only_its_own_marks() -> io::Result<()> {
+    let sandbox = Sandbox::new(CLAUDE_ON, Writable::StateAndSockets)?;
+    let peers = start_peers(&sandbox)?;
+    // The delivery to builder ends its condition, and its small search ends the one of the machine.
+    let conditions = [
+        (state(&sandbox, DIRECT_FAILURES), BUILDER),
+        (state(&sandbox, MACHINE_FAILURES), SESSION_RECORDS),
+    ];
+    let mut planted = Vec::new();
+    let mut others = Vec::new();
+    for (folder, _) in &conditions {
+        planted.push(sandbox.plant(folder, &UNKNOWN)?);
+        others.extend(make_marks(folder, READER)?);
+    }
+    for (is_link, text) in [(false, "first"), (true, "second")] {
+        let mut marks = Vec::new();
+        for (folder, name) in &conditions {
+            marks.extend(make_marks(folder, name)?);
+        }
+        if is_link {
+            for mark in &marks {
+                sandbox.move_outside(mark)?;
+            }
+        }
+        deliver(&sandbox, &peers, text)?;
+        for mark in &marks {
+            assert_removed(mark);
+        }
+    }
+
+    // A link is in the place of each folder.
+    for (folder, name) in &conditions {
+        make_marks(&sandbox.outside_folder(), name)?;
+        let moved = folder.with_extension("moved");
+        fs::rename(folder, &moved)?;
+        symlink(sandbox.outside_folder(), folder)?;
+        deliver(&sandbox, &peers, name)?;
+        fs::remove_file(folder)?;
+        fs::rename(&moved, folder)?;
+    }
+    assert!(others.iter().all(|mark| mark.exists()));
+    assert_all_kept(&planted)
 }

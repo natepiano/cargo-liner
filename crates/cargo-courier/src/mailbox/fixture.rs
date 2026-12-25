@@ -60,6 +60,8 @@ const ABSENT_UNITS: &str = "absent";
 const CALLS_FILE: &str = "calls";
 /// The mailbox of most scenarios.
 pub(crate) const MAILBOX: &str = "staff-s0a1b2c3d4e5";
+/// The other mailbox of the scenarios with two recipients.
+pub(crate) const SECOND_MAILBOX: &str = "staff-s0a1b2c3d4e6";
 /// The end of a `systemd-run` that starts no timer.
 pub(crate) const FAILS: &str = "echo no manager >&2; exit 1";
 /// The end of a `systemd-run` that starts each timer.

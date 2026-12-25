@@ -222,7 +222,7 @@ A damaged receipt page stays. The cleanup continues with the other pages, and th
 A mailbox that holds nothing more loses its files and its timer. Only its `.lock` file stays, and the next message makes the files again. The cleanup removes only the files and folders of a mailbox. When the folder of an empty mailbox holds something else, or a symbolic link, the mailbox keeps all its files. The command then names the path and returns 3, and the next cleanup is after `courier.receipt.keep_hours`. Each later cleanup fails in the same way until a person removes the entry. The next start of `wake` has no cleanup to do, so it succeeds and removes the repair request. Thus this error opens no alert. In `tmp/`, `pending/` and `delivery/`, only a file with the name of a temporary file, a message or a claim is mail. Any other entry there also keeps the files and gives the same error. When `schedule.json` is gone and another file cannot be removed, the command names the error on stderr and still returns 0. A mailbox that moved to another writer keeps its files.
 
 No command changes or removes a file through a symbolic link in a mailbox. When `mailboxes/` of the state folder, the folder of a mailbox, a folder in it, a temporary file or the `.lock` file is a link, the change stops with an error. The state folder itself can be a link.
-The same rule applies to the folders `repairs/`, `slots/`, `send_limit/` and `tmp/` of the state folder, and to the folders of the sockets. Without `XDG_RUNTIME_DIR`, the sockets are in `run/` of the state folder, and `run/` can be no link. With `XDG_RUNTIME_DIR`, its folder `cargo-courier/` can be a link. A link in the place of a record or a socket is replaced or removed, and its target stays the same.
+The same rule applies to the folders `repairs/`, `slots/`, `send_limit/`, `direct-failures/`, `machine-failures/` and `tmp/` of the state folder, and to the folders of the sockets. Without `XDG_RUNTIME_DIR`, the sockets are in `run/` of the state folder, and `run/` can be no link. With `XDG_RUNTIME_DIR`, its folder `cargo-courier/` can be a link. A link in the place of a record or a socket is replaced or removed, and its target stays the same.
 
 ### Notices and alerts
 
@@ -233,14 +233,17 @@ Both are normal messages from `delivery service` in the mailbox of their receive
 | --- | --- | --- |
 | A delivery is `failed` | yes | yes |
 | A delivery is `uncertain` | yes | yes |
-| Something keeps due mail for 15 minutes | yes | no |
+| Something keeps due mail for 15 minutes | yes | only when no notice can reach a sender |
 | The stored file of a message is damaged | no | yes |
 | The routine mailbox is full | no | yes |
 | A `wake` used its processor time and no work moved | no | yes |
 | A receipt page is damaged | no | yes |
+| A direct message failed | no | yes, with the exceptions below |
+| The files that a delivery must read before its write are too large | no | yes |
+| The session records of Claude have more than 98,304 bytes | no | yes |
 
 Each open condition gives one notice to each sender and one alert, as the table shows. A part that was sent is not sent again, also when another part cannot be stored for a long time. When a condition ends and starts again, it gives new ones. A hold of the recipient and a route that is `off` do not keep them back.
-A sender on another machine, a sender with no reply route and a sender that the staff record does not know get no notice. The same is true for the sender of a message whose file cannot be read. The alert about a delivery names these senders and the reason.
+A sender on another machine, a sender with no reply route and a sender that the staff record does not know get no notice. The same is true for the sender of a message whose file cannot be read. The alert about a delivery or about due mail names these senders and the reason.
 A notice of the delivery service itself gives no other notice when its delivery fails.
 A mailbox keeps the requests of at most 576 damaged messages. A new one then replaces the oldest one whose file is gone.
 
@@ -254,10 +257,40 @@ The notice about due mail has the cause in its text. These causes keep mail:
 - Another error stops the delivery before its text goes out.
 
 The 15 minutes start when a `wake` finds a cause, and not before the message is due. A routine message is due at the end of the quiet period of its batch. A retry is due when the quiet period after the last prompt is over. A different cause does not start the 15 minutes again. Each sender with a due message gets one notice while the delay continues.
-The delay ends when a `wake` tries all mail that something kept, an attempt has the proof of its route and nothing keeps mail. New mail that is not due does not keep the delay. It also ends when no mail waits, or when a hold or a route that is `off` keeps the mail. A paused, stopped or held recipient and a route that is `off` give no such notice.
+When no notice can reach some of the senders, the owner gets one alert while the delay continues. It names only these senders. A sender whose mail is late after this alert is named only on stderr. When the owner no longer has the receipt of the alert, or the duty moved to another staff member, the alert about this sender is stored.
+The delay ends when a `wake` tries all mail that something kept, an attempt has the proof of its route and nothing keeps mail. New mail that is not due does not keep the delay. It also ends when no mail waits, or when a hold or a route that is `off` keeps the mail. A paused, stopped or held recipient and a route that is `off` give no such notice and no such alert.
 One `wake` stores one cause for all mail of the mailbox: the first one that it finds. The notice names the cause that the `wake` before it stored.
 
 When a notice or an alert cannot be stored, for example because no staff member holds the duty, the command names the cause on stderr and tries again after `courier.repair.interval_seconds`. This is no failure of `wake`.
+
+### Alerts about deliveries that stopped before their write
+
+The sender of a direct message always gets the result from `send`. The owner also gets an alert when the message failed because of a fault. These causes give an alert:
+
+- no slot is free before the time limit, or the slots cannot be used
+- the staff record cannot be read immediately before the write
+- no Courier has the route, or its endpoint is stale
+- the transcript of the conversation is absent, or there is more than one
+- no server, more than one server, or a server that refuses the connection
+- the recipient refuses direct mail or the message
+- the time limit or the read limit ends before the write
+- another fault before the first byte of the message
+
+These causes are no fault and give no alert:
+
+- the route is `off` or not built
+- the recipient is not live, has another conversation now, or cannot have direct mail because of its row in the staff record
+- the limit of messages to the recipient is reached
+- the message is a notice or an alert of the delivery service
+
+A recipient gets one alert, and a later failure of a direct message to it gives no other one. A confirmed delivery to this recipient ends the condition, also a delivery of stored mail. A `wake` that removes expired records also ends the condition of a recipient that is not in the staff record.
+Direct mail and stored mail both give the alert about files that are too large, and they share the one alert of the recipient. The alert has the cause with its numbers.
+An alert about a delivery to the owner is not stored, because it would wait for the same delivery.
+
+One search of the session records of Claude reads at most 131,072 bytes. Above this limit, no message can go to a Claude agent on the machine, and that includes an alert. Thus the alert opens at a search with more than 98,304 bytes, while each delivery still works. The machine has one such alert at a time. It ends at a search with 98,304 bytes or less. To make the records smaller, end Claude sessions that are not in use. A killed session leaves its record in `~/.claude/sessions` until the next start of a Claude session, which removes it.
+
+An empty file marks each open condition: `direct-failures/<mailbox>.sent` for a recipient and `machine-failures/session-records.sent` for the session records, both in the state folder. The ending is `.open` while a command stores the alert. An `.open` file older than `courier.urgent.total_seconds` is from a command that stopped, and the next failure uses it again.
+These alerts change no result of `send` or `wake`. `send` prints its result before it stores an alert, and it ends after that. When an alert cannot be stored, the command names the cause on stderr, and the next failure tries again.
 
 ## `repair`
 

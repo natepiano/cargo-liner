@@ -66,6 +66,22 @@ enum Told {
     No(String),
 }
 
+/// What one due notice did.
+enum NoticeEnd<'a> {
+    Done,
+    /// The notice about a delay cannot reach its sender, so the owner must learn it.
+    Missed(MissedSender<'a>),
+}
+
+/// A sender that no notice about the delay of its mail can reach.
+struct MissedSender<'a> {
+    delayed_mail: &'a DelayedMail,
+    /// The first message of the sender that waits.
+    message:      MessageId,
+    /// The line with the reason.
+    line:         String,
+}
+
 /// One due notice of a mailbox.
 enum DueNotice {
     Condition(OpenNotice),
@@ -92,22 +108,35 @@ impl MailboxNotices<'_> {
         let mut sent = 0;
         let mut errors = 0;
         let mut failed = Vec::new();
+        let mut missed = Vec::new();
         for notice in &notices {
             if deadline.remaining().is_err() {
                 break;
             }
             let result = match notice {
-                DueNotice::Condition(notice) => self.send_about(*notice),
+                DueNotice::Condition(notice) => self.send_about(*notice).map(|()| NoticeEnd::Done),
                 DueNotice::Delay(mail) => self.send_delay(mail),
             };
             match result {
-                Ok(()) => sent += 1,
+                Ok(NoticeEnd::Done) => sent += 1,
+                Ok(NoticeEnd::Missed(sender)) => missed.push(sender),
                 Err(error) => {
                     errors += 1;
                     // The notice about a delay has no request, so it has no stored place.
                     if let DueNotice::Condition(notice) = notice {
                         failed.push(*notice);
                     }
+                    cli::print_command_error(WAKE_COMMAND, error);
+                },
+            }
+        }
+        if let Some(first) = missed.first()
+            && deadline.remaining().is_ok()
+        {
+            match self.send_delay_alert(first.delayed_mail, &missed) {
+                Ok(()) => sent += missed.len(),
+                Err(error) => {
+                    errors += missed.len();
                     cli::print_command_error(WAKE_COMMAND, error);
                 },
             }
@@ -145,8 +174,8 @@ impl MailboxNotices<'_> {
                 .map(DueNotice::Condition)
                 .collect();
             if self.delay_notices == DelayNotices::Sent {
-                let delayed = books.delayed_mail(&books.claim_times(budget.deadline)?);
-                due.extend(delayed.into_iter().map(DueNotice::Delay));
+                let delayed_mail = books.delayed_mail(&books.claim_times(budget.deadline)?);
+                due.extend(delayed_mail.into_iter().map(DueNotice::Delay));
             }
             Ok(due)
         })
@@ -293,34 +322,75 @@ impl MailboxNotices<'_> {
     }
 
     /// Tells one sender that its due mail waits, and notes that the sender knows it. A sender that
-    /// no notice can reach counts as told, because no other person gets this notice.
-    fn send_delay(&self, delayed: &DelayedMail) -> Result<(), NoticeError> {
+    /// no notice can reach is not told until the owner has the alert.
+    fn send_delay<'a>(&self, delayed_mail: &'a DelayedMail) -> Result<NoticeEnd<'a>, NoticeError> {
         let DelayedMail {
             since,
             cause,
             messages,
-        } = delayed;
+        } = delayed_mail;
         let mail = self.read(|books, budget| books.first_mail(messages, budget))?;
         let Some(first) = mail.first() else {
-            return Ok(());
+            return Ok(NoticeEnd::Done);
         };
-        let route = mail.iter().find_map(|mail| match &mail.origin {
-            MailOrigin::Known { reply_route, .. } => reply_route.as_ref(),
-            MailOrigin::Unread(_) => None,
-        });
-        if let Some(route) = route {
-            let lines: Vec<_> = mail
-                .iter()
-                .map(|mail| self.delay_line(cause, mail))
-                .collect();
-            let mut text = lines.join("\n");
-            append_count(&mut text, messages.len() - mail.len(), "messages wait");
+        let lines: Vec<_> = mail
+            .iter()
+            .map(|mail| self.delay_line(cause, mail))
+            .collect();
+        let mut text = lines.join("\n");
+        append_count(&mut text, messages.len() - mail.len(), "messages wait");
+        // One route that reaches the sender is sufficient for all of its messages.
+        let mut missed = Vec::new();
+        for (route, _) in senders(&mail, &mut missed) {
             let id = self.notice_id(*since, &format!("delayed {}", route.address));
-            if let Told::No(reason) = self.tell(route, id, text)? {
-                cli::print_error(missed_line(first, &reason));
+            match self.tell(route, id, text.clone())? {
+                Told::Yes => {
+                    missed.clear();
+                    break;
+                },
+                Told::No(reason) => missed.push(missed_line(first, &reason)),
             }
         }
-        Ok(self.change(|books| books.mark_sender_told(first.id, *since))?)
+        if let Some(line) = missed.into_iter().next() {
+            // The alert of an earlier pass does not have this line, and no second alert follows
+            // while the owner has its receipt.
+            cli::print_error(&line);
+            return Ok(NoticeEnd::Missed(MissedSender {
+                delayed_mail,
+                message: first.id,
+                line,
+            }));
+        }
+        self.change(|books| books.mark_sender_told(first.id, *since))?;
+        Ok(NoticeEnd::Done)
+    }
+
+    /// Tells the owner which senders do not know that their due mail waits, and notes these senders
+    /// as told. The ID comes from the start of the delay, so one delay stores one alert while the
+    /// owner has its receipt.
+    fn send_delay_alert(
+        &self,
+        delayed_mail: &DelayedMail,
+        missed: &[MissedSender<'_>],
+    ) -> Result<(), NoticeError> {
+        let DelayedMail { since, cause, .. } = delayed_mail;
+        let mut text = format!(
+            "Mail to {} waits for {DELAY_MINUTES} minutes or more. Cause: {cause}. The mailbox \
+             keeps the mail and tries again.",
+            self.recipient()
+        );
+        let lines: Vec<_> = missed.iter().map(|sender| sender.line.clone()).collect();
+        append_lines(&mut text, &lines, "senders got no notice");
+        append_line(
+            &mut text,
+            &format!("See cargo-courier review --mailbox {}.", self.mailbox.id()),
+        );
+        self.alert(self.notice_id(*since, "delayed alert"), text)?;
+        Ok(self.change(|books| {
+            for sender in missed {
+                books.mark_sender_told(sender.message, *since);
+            }
+        })?)
     }
 
     /// Stores the notice `text` for the sender that `route` names. A sender on another machine gets

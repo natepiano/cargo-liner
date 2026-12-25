@@ -119,6 +119,7 @@ pub(crate) use prompt::record_prompt;
 pub(crate) use result::ResultError;
 pub(crate) use result::ResultQuery;
 pub(crate) use result::StoredResult;
+pub(crate) use support::text_with_causes;
 
 use self::capacity::CapacityError;
 use self::claim::ClaimError;

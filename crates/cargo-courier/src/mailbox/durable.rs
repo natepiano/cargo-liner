@@ -157,7 +157,7 @@ pub(crate) fn create_record_folder_below(base: &Path, folder: &Path) -> Result<(
 }
 
 /// Creates `folder` below `base` as `create_folder` does. A link between the two is an error.
-pub(super) fn create_folder_below(base: &Path, folder: &Path) -> Result<(), DurableError> {
+pub(crate) fn create_folder_below(base: &Path, folder: &Path) -> Result<(), DurableError> {
     require_folders(base, folder)?;
     create_folder(folder)
 }

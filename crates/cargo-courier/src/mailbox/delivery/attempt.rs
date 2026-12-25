@@ -236,18 +236,11 @@ impl DeliveryContext<'_> {
                 let refusal = RouteError::SessionRecordsTooLarge(limit);
                 Outcome::Unsent(Unsent::refused(refusal, quiet))
             },
-            // The other reasons are answers and no failed reads.
-            (
-                Stage::Waiting(_),
-                SubmitResult::Rejected(
-                    reason @ (RejectionReason::NothingWritten(_) | RejectionReason::NoRequest(_)),
-                ),
-            ) if is_used_up(budget) => {
-                support::print_with_causes(reason);
-                Outcome::Unsent(Unsent::refused(read_limit(budget), quiet))
-            },
             (Stage::Waiting(ready), SubmitResult::Rejected(reason)) => {
-                Outcome::Rejected(ready.attempt.claim.facts, reason)
+                match read_limit_of_submission(reason, budget) {
+                    Ok(refusal) => Outcome::Unsent(Unsent::refused(refusal, quiet)),
+                    Err(reason) => Outcome::Rejected(ready.attempt.claim.facts, reason),
+                }
             },
             (Stage::Begun(claim), SubmitResult::Rejected(reason)) => {
                 Outcome::Rejected(claim.facts, reason)
@@ -324,19 +317,7 @@ impl DeliveryContext<'_> {
         let proof = budget.reads.used() - used;
         let route = match proven {
             Ok(route) => route,
-            Err(refusal) => {
-                let is_read_limit = match refusal {
-                    RouteError::Allowance(_) => true,
-                    RouteError::Read(_) => is_used_up(budget),
-                    _ => false,
-                };
-                return Ok(Preparation::Refused(if is_read_limit {
-                    support::print_with_causes(refusal);
-                    read_limit(budget)
-                } else {
-                    refusal
-                }));
-            },
+            Err(error) => return Ok(Preparation::Refused(proof_refusal(error, budget))),
         };
 
         let left = kept + budget.reads.remaining();
@@ -650,6 +631,39 @@ impl DeliveryContext<'_> {
             },
             stored => self.answer(&lock, head, stored, budget),
         }
+    }
+}
+
+/// The refusal of a route whose proof gave `error`. A proof that ended at the limit of `budget`
+/// gives `RouteError::ReadLimit`, and stderr has the cause.
+pub(crate) fn proof_refusal(error: RouteError, budget: &Budget) -> RouteError {
+    let is_read_limit = match error {
+        RouteError::Allowance(_) => true,
+        RouteError::Read(_) => is_used_up(budget),
+        _ => false,
+    };
+    if !is_read_limit {
+        return error;
+    }
+    support::print_with_causes(error);
+    read_limit(budget)
+}
+
+/// Gives `RouteError::ReadLimit` when a submission with no written byte ended at the limit of
+/// `budget`, and stderr has the cause. Each other `reason` comes back as the error.
+pub(crate) fn read_limit_of_submission(
+    reason: RejectionReason,
+    budget: &Budget,
+) -> Result<RouteError, RejectionReason> {
+    match reason {
+        // The other reasons are answers and no failed reads.
+        RejectionReason::NothingWritten(_) | RejectionReason::NoRequest(_)
+            if is_used_up(budget) =>
+        {
+            support::print_with_causes(reason);
+            Ok(read_limit(budget))
+        },
+        reason => Err(reason),
     }
 }
 
