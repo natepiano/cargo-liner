@@ -1,4 +1,5 @@
-//! How many journal records of each operation a compaction removes and keeps.
+//! How many journal records of each operation a compaction removes and keeps, and the file that
+//! stores these counts with the rules that keep the records.
 
 use std::cmp::Reverse;
 use std::collections::HashMap;
@@ -15,6 +16,7 @@ use serde::Serialize;
 use serde_json::Error;
 
 use super::journal_compaction::JournalRecords;
+use super::kept_history::KeptHistory;
 use crate::ids::RecordedAt;
 use crate::ledger::constants::JOURNAL_OPERATIONS_FILE_NAME;
 use crate::ledger::handle::Ledger;
@@ -35,6 +37,14 @@ pub(super) enum PlannedRewrite {
     TooFewBytes,
 }
 
+/// What a compaction plan does with the journal records, and why it keeps some.
+pub(super) struct PlannedRecords {
+    /// The records of each operation, the operation with the most bytes first.
+    pub(super) operations:   Vec<OperationRecords>,
+    /// Which rules keep the kept records.
+    pub(super) kept_history: KeptHistory,
+}
+
 /// The file in which a person can read the counts of the last compaction plan.
 #[derive(Serialize)]
 struct OperationReport<'plan> {
@@ -43,6 +53,7 @@ struct OperationReport<'plan> {
     #[serde(rename = "rewrite")]
     planned_rewrite: PlannedRewrite,
     operations:      &'plan [OperationRecords],
+    kept_history:    &'plan KeptHistory,
 }
 
 /// The `op` field of a journal record.
@@ -124,7 +135,7 @@ impl Ledger {
         journal: &Metadata,
         planned_at: &RecordedAt,
         planned_rewrite: PlannedRewrite,
-        operations: &[OperationRecords],
+        planned_records: &PlannedRecords,
     ) {
         let Ok(_operations_lock) = self.lock_operations() else {
             return;
@@ -139,7 +150,8 @@ impl Ledger {
             &OperationReport {
                 planned_at,
                 planned_rewrite,
-                operations,
+                operations: &planned_records.operations,
+                kept_history: &planned_records.kept_history,
             },
         );
     }
@@ -200,21 +212,22 @@ fn sort_by_bytes(operations: &mut [OperationRecords]) {
 mod tests {
     use std::error::Error;
     use std::fs;
-    #[cfg(target_os = "linux")]
     use std::fs::File;
     use std::fs::OpenOptions;
+    use std::fs::TryLockError;
     use std::io;
     use std::io::Write;
-    #[cfg(target_os = "linux")]
     use std::os::unix::fs::OpenOptionsExt;
     use std::path::Path;
     use std::process::Command;
+    use std::sync::OnceLock;
     use std::thread;
 
     use cargo_berth_test_support::CommandDeadlineExt as _;
     use serde_json::Value;
 
     use super::OperationRecords;
+    use super::PlannedRecords;
     use super::PlannedRewrite;
     use crate::ids::RecordedAt;
     use crate::ledger::compaction::fixtures;
@@ -223,6 +236,7 @@ mod tests {
     use crate::ledger::compaction::journal_compaction::CompactionPreparation;
     use crate::ledger::compaction::journal_compaction::JournalCompaction;
     use crate::ledger::compaction::journal_compaction::JournalRecords;
+    use crate::ledger::compaction::kept_history::KeptHistory;
     use crate::ledger::constants::JOURNAL_OPERATIONS_FILE_NAME;
     use crate::ledger::handle::Ledger;
     #[cfg(target_os = "linux")]
@@ -264,6 +278,7 @@ mod tests {
         let report = report(&fixture)?;
         assert_eq!(report["rewrite"], "started");
         assert_eq!(report["operations"], serde_json::to_value(&operations)?);
+        assert!(report["kept_history"]["causes"].is_object());
         Ok(())
     }
 
@@ -329,6 +344,7 @@ mod tests {
             })
             .sum::<Option<u64>>();
         assert_eq!(bytes, Some(u64::try_from(journal.len())?));
+        assert!(report["kept_history"]["causes"].is_object());
         assert_eq!(fixture.journal()?, journal);
         Ok(())
     }
@@ -344,7 +360,7 @@ mod tests {
                 journal,
                 &RecordedAt::now(),
                 PlannedRewrite::TooFewBytes,
-                &[],
+                &no_records(),
             );
         };
 
@@ -363,13 +379,23 @@ mod tests {
     -> Result<(), Box<dyn Error>> {
         let fixture = CompactionFixture::round_trip()?;
         let records = fixture.journal()?;
+        // One record always fits in the buffer of the FIFO, so its write does not wait.
+        let first_record = records
+            .split_inclusive(|byte| *byte == b'\n')
+            .next()
+            .ok_or("the journal has records")?;
         let journal = &fixture.ledger.paths.journal;
         let replacement = fixture.ledger.paths.directory.join("journal.replacement");
         fs::rename(journal, &replacement)?;
         make_fifo(journal)?;
 
+        let reader = OnceLock::new();
         let is_planned = thread::scope(|scope| {
             let compaction = scope.spawn(|| {
+                let _reader = ReaderAfterWork {
+                    path:   journal,
+                    reader: &reader,
+                };
                 matches!(
                     fixture.ledger.prepare_compaction(
                         fixture.repo_instance_id,
@@ -380,10 +406,10 @@ mod tests {
                     Ok(CompactionPreparation::Unchanged(_))
                 )
             });
-            // This open returns when the compaction opens the FIFO.
+            // This open returns when the compaction opens the FIFO or ends.
             let mut writer = OpenOptions::new().write(true).open(journal)?;
             fs::rename(&replacement, journal)?;
-            writer.write_all(&records)?;
+            writer.write_all(first_record)?;
             drop(writer);
             compaction
                 .join()
@@ -392,6 +418,19 @@ mod tests {
 
         assert!(is_planned);
         assert!(!fixture.ledger.operations_path().exists());
+        Ok(())
+    }
+
+    #[test]
+    fn the_operations_lock_excludes_a_second_lock() -> Result<(), Box<dyn Error>> {
+        let fixture = CompactionFixture::round_trip()?;
+        let ledger = &fixture.ledger;
+        let other = File::open(&ledger.paths.repo_instance_id)?;
+
+        let lock = ledger.lock_operations()?;
+        assert!(matches!(other.try_lock(), Err(TryLockError::WouldBlock)));
+        drop(lock);
+        other.try_lock()?;
         Ok(())
     }
 
@@ -416,14 +455,15 @@ mod tests {
                     &planned,
                     &RecordedAt::now(),
                     PlannedRewrite::TooFewBytes,
-                    &[],
+                    &no_records(),
                 );
             },
             || fs::rename(&replacement, journal),
         )?;
         assert!(!operations.exists());
 
-        // The removal of the counts and the replacement of the journal are in the same lock.
+        // Neither the removal of the counts nor the replacement of the journal starts before the
+        // lock. This does not prove where the lock ends.
         fs::write(&operations, b"{}")?;
         let current = JournalFileIdentity::from(&fs::metadata(journal)?);
         let discarded = while_operations_lock_is_held(
@@ -477,35 +517,61 @@ mod tests {
         let path = &ledger.paths.repo_instance_id;
         fs::remove_file(path)?;
         make_fifo(path)?;
-        let open_reader = || {
-            OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NONBLOCK)
-                .open(path)
-        };
         let open_writer = || OpenOptions::new().write(true).open(path);
         // The first writer needs a reader. After it, no reader stays open.
-        let reader = open_reader()?;
+        let first_reader = open_reader(path)?;
         let lock: File = open_writer()?;
-        drop(reader);
+        drop(first_reader);
         lock.lock()?;
+        let reader = OnceLock::new();
         thread::scope(|scope| {
             let operation = scope.spawn(|| {
-                let output = operation();
-                // An operation without the lock gets here first. This reader then lets the test
+                // An operation without the lock ends first. This reader then lets the test
                 // continue, and `check` or a later assertion fails.
-                (output, open_reader())
+                let _reader = ReaderAfterWork {
+                    path,
+                    reader: &reader,
+                };
+                operation()
             });
             let writer = open_writer()?;
             check()?;
             drop(lock);
-            let (output, reader) = operation
+            let output = operation
                 .join()
                 .map_err(|_| io::Error::other("the operation panicked"))?;
-            reader?;
             drop(writer);
             Ok(output)
         })
+    }
+
+    /// Opens `path` for a read when the work of a thread ends, also after a panic.
+    ///
+    /// An open of a FIFO for a write waits for a reader. Without this one, work that ends before
+    /// its own open would let the test wait without end. `reader` keeps the file open.
+    struct ReaderAfterWork<'test> {
+        path:   &'test Path,
+        reader: &'test OnceLock<io::Result<File>>,
+    }
+
+    impl Drop for ReaderAfterWork<'_> {
+        fn drop(&mut self) { std::mem::drop(self.reader.set(open_reader(self.path))); }
+    }
+
+    /// Open `path` for a read without a wait for a writer.
+    fn open_reader(path: &Path) -> io::Result<File> {
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+    }
+
+    /// The counts of a plan for an empty journal.
+    fn no_records() -> PlannedRecords {
+        PlannedRecords {
+            operations:   Vec::new(),
+            kept_history: KeptHistory::empty(),
+        }
     }
 
     fn make_fifo(path: &Path) -> io::Result<()> {
