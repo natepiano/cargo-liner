@@ -26,7 +26,7 @@ const MEMBER_MAILBOX: &str = "staff-s00000001995";
 /// The content of an index that no build wrote.
 const OLD: &str = "old";
 /// The largest value of `courier.attempt.read_bytes`.
-const READ_LIMIT: usize = 1_048_576;
+const READ_LIMIT: usize = 2_097_152;
 const RECORD: &str = r#"{ "schema": 2, "rows": [
     { "id": "s00000000001", "kind": "unit", "name": "builder", "current_session": "c-1" }
 ] }"#;

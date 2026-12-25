@@ -62,9 +62,11 @@ use super::schedule::Schedule;
 use super::schedule::Writer;
 use super::settlement::Books;
 use super::settlement::Terms;
+use crate::bounded::file_tail;
 use crate::budget::Budget;
 use crate::config::Settings;
 use crate::identity::DeliveryId;
+use crate::identity::Family;
 use crate::identity::MessageId;
 use crate::identity::Priority;
 use crate::message::Hold;
@@ -76,12 +78,14 @@ use crate::message::Timestamp;
 use crate::process::ProcessStart;
 use crate::routing::CurrentDestination;
 use crate::routing::RoutingError;
+use crate::transport;
 use crate::transport::Destination;
 use crate::transport::PreWrite;
 use crate::transport::ProvenRoute;
 use crate::transport::ReceiptCheck;
 use crate::transport::RejectionReason;
 use crate::transport::RouteError;
+use crate::transport::RouteState;
 use crate::transport::StopReason;
 use crate::transport::Submission;
 use crate::transport::SubmitResult;
@@ -418,6 +422,20 @@ impl Scene {
         })
     }
 
+    /// Delivers with the bytes that the settings give to one attempt.
+    fn deliver_in_attempt(
+        &self,
+        transport: &ScriptedTransport<'_>,
+        selection: &Selection,
+        now: Timestamp,
+    ) -> Result<Delivered, DeliveryError> {
+        let limits = self.settings.new_attempt(self.settings.delivery.timeout);
+        let budget = &mut Budget::for_attempt(&self.settings, limits);
+        self.with_context(transport, now, |context| {
+            delivery::deliver(context, selection, budget)
+        })
+    }
+
     pub(super) fn retry(
         &self,
         transport: &ScriptedTransport<'_>,
@@ -437,6 +455,15 @@ impl Scene {
     ) -> Result<Delivered, DeliveryError> {
         self.with_context(transport, now, |context| delivery::check(context, delivery))
     }
+
+    /// The times of the checks after the first one, for a submission at `due`.
+    fn later_checks(&self) -> Vec<Timestamp> {
+        let offsets = self.settings.receipts.check_offsets.iter().skip(1);
+        offsets.map(|offset| due().plus(*offset)).collect()
+    }
+
+    /// The time of the last check, for a submission at `due`.
+    fn last_check(&self) -> Timestamp { self.later_checks().pop().unwrap() }
 
     pub(super) fn claims(&self) -> Vec<StoredClaim> {
         claim::list(&self.mailbox.folder)
@@ -1013,10 +1040,9 @@ fn a_slow_check_keeps_the_later_checks_and_their_bytes() {
         .deliver(&transport, &select(&[&message]), due())
         .unwrap();
     let (old, generation) = (scene.claims().remove(0), scene.generation());
-    for seconds in [90, 100] {
-        scene
-            .check(&transport, scene.delivery(), after(seconds))
-            .unwrap();
+    let last = scene.last_check();
+    for now in [last, last.plus(Duration::from_secs(10))] {
+        scene.check(&transport, scene.delivery(), now).unwrap();
     }
     let stored = || {
         let claims = scene.claims();
@@ -1054,9 +1080,14 @@ fn each_check_starts_where_the_last_one_stopped() {
         .deliver(&transport, &select(&[&message]), due())
         .unwrap();
     let delivery = scene.delivery();
-    // The check at 90 seconds makes the delivery uncertain, and a later check can still come.
-    for seconds in [30, 90, 600] {
-        scene.check(&transport, delivery, after(seconds)).unwrap();
+    // The last check makes the delivery uncertain, and a later check can still come.
+    let last = scene.last_check();
+    for now in [
+        scene.later_checks()[0],
+        last,
+        last.plus(Duration::from_secs(10)),
+    ] {
+        scene.check(&transport, delivery, now).unwrap();
     }
     assert_eq!(
         *starts.lock().unwrap(),
@@ -1120,10 +1151,27 @@ fn a_check_that_loses_its_claim_stores_no_route() {
 #[test]
 fn the_offsets_add_checks_and_all_checks_share_the_bytes_of_the_attempt() {
     let fixture = Fixture::new();
-    let offsets = "courier.receipt.check_offsets_seconds=0 30 90 300 900\n";
-    fs::write(fixture.root().join("send.conf"), offsets).unwrap();
+    let defaults = fixture::settings(fixture.root());
+    let mut offsets = defaults.receipts.check_offsets;
+    offsets.push(*offsets.last().unwrap() + Duration::from_mins(1));
+    // Full checks before the last offset need all bytes of the attempt. The records of the mailbox
+    // and the settings file use some of them, so the last one of these checks gets the rest.
+    let check_bytes = defaults.delivery.read_bytes / (offsets.len() as u64 - 1);
+    let seconds: Vec<_> = offsets
+        .iter()
+        .map(|offset| offset.as_secs().to_string())
+        .collect();
+    let file = format!(
+        "courier.receipt.check_offsets_seconds={}\ncourier.receipt.check_bytes={check_bytes}\n",
+        seconds.join(" ")
+    );
+    fs::write(fixture.root().join("send.conf"), &file).unwrap();
     let scene = Scene::open(fixture.root());
     let settings = &scene.settings;
+    assert_eq!(settings.receipts.check_offsets, offsets);
+    assert_eq!(settings.receipts.check_bytes, check_bytes);
+    assert_eq!(settings.bytes_read, file.len() as u64);
+
     let message = scene.add_new("body", arrival());
     let reads = Mutex::new(Vec::new());
     // Each check uses all its bytes and moves its position.
@@ -1140,34 +1188,117 @@ fn the_offsets_add_checks_and_all_checks_share_the_bytes_of_the_attempt() {
         on_check: &read_all,
         ..ScriptedTransport::new()
     };
-    let limits = settings.new_attempt(settings.delivery.timeout);
-    let delivered = scene.with_context(&transport, due(), |context| {
-        let budget = &mut Budget::for_attempt(settings, limits);
-        delivery::deliver(context, &select(&[&message]), budget)
-    });
+    let delivered = scene.deliver_in_attempt(&transport, &select(&[&message]), due());
     assert!(
         matches!(delivered, Ok(Delivered::Submitted)),
         "{delivered:?}"
     );
     let delivery = scene.delivery();
-    for seconds in [30, 90, 300] {
-        let result = scene.check(&transport, delivery, after(seconds));
+    let bytes_left = || {
+        let claims = scene.claims();
+        let [StoredClaim::Submitting(claim)] = &claims[..] else {
+            panic!("{claims:?}");
+        };
+        claim.sent.remaining.read_bytes
+    };
+    let checks = scene.later_checks();
+    let (last, others) = checks.split_last().unwrap();
+    for now in others {
+        let before = bytes_left();
+        let result = scene.check(&transport, delivery, *now);
         assert!(matches!(result, Ok(Delivered::Submitted)), "{result:?}");
+        // The process of each check reads the settings file again.
+        let read = *reads.lock().unwrap().last().unwrap();
+        assert_eq!(bytes_left() + read + settings.bytes_read, before);
     }
-    // The first three checks are full, and the fourth one gets the rest.
     let before = reads.lock().unwrap().clone();
-    let check_bytes = settings.receipts.check_bytes;
-    assert_eq!(before.len(), 4);
-    assert_eq!(before[..3], [check_bytes; 3]);
-    assert!(before[3] < check_bytes, "{before:?}");
+    assert_eq!(before.len(), offsets.len() - 1);
+    let (rest, full) = before.split_last().unwrap();
+    assert!(full.iter().all(|read| *read == check_bytes), "{before:?}");
+    assert!((1..check_bytes).contains(rest), "{before:?}");
     assert!(before.iter().sum::<u64>() <= settings.delivery.read_bytes);
 
     // The last check has no bytes. It reads nothing, and the claim stays with its position.
-    let result = scene.check(&transport, delivery, after(900));
+    let result = scene.check(&transport, delivery, *last);
     assert!(matches!(result, Ok(Delivered::Uncertain)), "{result:?}");
     assert_eq!(*reads.lock().unwrap(), before);
     assert_eq!(scene.delivery(), delivery);
-    assert_eq!(scene.stored_route(), route("codex:4"));
+    assert_eq!(
+        scene.stored_route(),
+        route(&format!("codex:{}", before.len()))
+    );
+}
+
+#[test]
+fn a_check_finds_an_input_behind_more_records_than_one_check_reads() {
+    let fixture = Fixture::new();
+    let mut scene = Scene::open(fixture.root());
+    scene.settings.routes.claude = RouteState::On;
+    // The bytes end a check here, and not the time.
+    scene.settings.receipts.check_timeout = fixture::WAIT;
+    let message = scene.add_new("body", arrival());
+
+    let transcript = fixture.root().join("transcript.jsonl");
+    fs::write(&transcript, "").unwrap();
+    let cursor = file_tail::cursor_at_end(&transcript, &mut fixture::budget()).unwrap();
+    let start: ProvenRoute = serde_json::from_value(json!({
+        "kind": "claude",
+        "session": "session:a",
+        "courier": {
+            "staff_id": "s00000000001",
+            "session": "session:courier",
+            "machine": "natedev",
+            "generation": 1,
+        },
+        "cursor": cursor,
+    }))
+    .unwrap();
+    // The first check gives the claim its place in the transcript.
+    let start_in_transcript =
+        |checked: &mut ProvenRoute, _: &mut Budget| checked.clone_from(&start);
+    let scripted = ScriptedTransport {
+        on_check: &start_in_transcript,
+        ..ScriptedTransport::new()
+    };
+    let delivered = scene.deliver_in_attempt(&scripted, &select(&[&message]), due());
+    assert!(
+        matches!(delivered, Ok(Delivered::Submitted)),
+        "{delivered:?}"
+    );
+
+    let text = scripted.submitted.lock().unwrap()[0].text.clone();
+    let input = json!({
+        "type": "user",
+        "sessionId": "a",
+        "isSidechain": false,
+        "message": {
+            "content": format!("<cross-session-message>\n{text}\n</cross-session-message>"),
+        },
+        "origin": { "kind": "peer" },
+    });
+    let record = format!("\"{}\"\n", "a".repeat(1_000));
+    let check_bytes = usize::try_from(scene.settings.receipts.check_bytes).unwrap();
+    let earlier = record.repeat(check_bytes / record.len() + 1);
+    fs::write(&transcript, format!("{earlier}{input}\n")).unwrap();
+
+    let claude = transport::for_family(Family::Claude, &scene.settings).unwrap();
+    let delivery = scene.delivery();
+    let checks = scene.later_checks();
+    let check = |now: Timestamp| {
+        scene.with_context(&scripted, now, |context| {
+            let context = DeliveryContext {
+                transport: claude.as_ref(),
+                ..*context
+            };
+            delivery::check(&context, delivery)
+        })
+    };
+    let first = check(checks[0]);
+    assert!(matches!(first, Ok(Delivered::Submitted)), "{first:?}");
+    assert_ne!(scene.stored_route(), start);
+    let second = check(checks[1]);
+    assert!(matches!(second, Ok(Delivered::Confirmed)), "{second:?}");
+    scene.assert_delivered(&[message.id]);
 }
 
 #[test]
@@ -1196,7 +1327,7 @@ fn a_late_rejection_ends_the_doubt_about_its_attempt() {
     let message = scene.add_new("body", arrival());
     let finds_nothing = ScriptedTransport::new();
     let last_check = || {
-        let checked = scene.check(&finds_nothing, scene.delivery(), after(90));
+        let checked = scene.check(&finds_nothing, scene.delivery(), scene.last_check());
         assert!(matches!(checked, Ok(Delivered::Uncertain)), "{checked:?}");
     };
     let transport = ScriptedTransport {
@@ -1261,7 +1392,7 @@ fn a_check_of_an_older_claim_changes_nothing() {
     let old = read.lock().unwrap().remove(0);
     let generation = scene.generation();
     let check_old = || {
-        scene.with_context(&ScriptedTransport::new(), after(90), |context| {
+        scene.with_context(&ScriptedTransport::new(), scene.last_check(), |context| {
             context.check_claim(old.clone(), generation, &mut fixture::budget())
         })
     };
@@ -1386,12 +1517,18 @@ fn a_late_proof_completes_an_uncertain_delivery() {
         .unwrap();
     assert!(matches!(delivered, Delivered::Submitted), "{delivered:?}");
     let delivery = scene.delivery();
-    assert_eq!(scene.state().0.deadlines.receipt_check, Some(after(30)));
-    let second = scene.check(&transport, delivery, after(30)).unwrap();
-    assert!(matches!(second, Delivered::Submitted), "{second:?}");
-    assert_eq!(scene.state().0.deadlines.receipt_check, Some(after(90)));
-    let third = scene.check(&transport, delivery, after(90)).unwrap();
-    assert!(matches!(third, Delivered::Uncertain), "{third:?}");
+    let checks = scene.later_checks();
+    assert_eq!(scene.state().0.deadlines.receipt_check, Some(checks[0]));
+    for (now, next) in checks.iter().zip(&checks[1..]) {
+        let result = scene.check(&transport, delivery, *now).unwrap();
+        assert!(matches!(result, Delivered::Submitted), "{result:?}");
+        let (schedule, _) = scene.state();
+        assert_eq!(schedule.deadlines.receipt_check, Some(*next));
+        assert_eq!(schedule.notices.len(), 0);
+    }
+    let last = scene.last_check();
+    let ended = scene.check(&transport, delivery, last).unwrap();
+    assert!(matches!(ended, Delivered::Uncertain), "{ended:?}");
 
     let (schedule, index) = scene.state();
     assert_eq!(schedule.deadlines.receipt_check, None);
@@ -1402,10 +1539,11 @@ fn a_late_proof_completes_an_uncertain_delivery() {
     assert_eq!(index.entries[0].state, EntryState::Claimed(delivery));
     assert_eq!(scene.files(PENDING_FOLDER), 1);
 
-    let later = scene.add_new("later", after(500));
-    let later_due = Some(after(500).plus(QUIET));
+    let after_last = |seconds| last.plus(Duration::from_secs(seconds));
+    let later = scene.add_new("later", after_last(100));
+    let later_due = Some(after_last(100).plus(QUIET));
     assert_eq!(scene.state().0.deadlines.delivery, later_due);
-    let still = scene.check(&transport, delivery, after(600)).unwrap();
+    let still = scene.check(&transport, delivery, after_last(200)).unwrap();
     assert!(matches!(still, Delivered::Uncertain), "{still:?}");
     assert_eq!(scene.state().0.notices.len(), 1);
 
@@ -1414,7 +1552,7 @@ fn a_late_proof_completes_an_uncertain_delivery() {
         .lock()
         .unwrap()
         .push_back(ReceiptCheck::Confirmed);
-    let late = scene.check(&transport, delivery, after(1_010)).unwrap();
+    let late = scene.check(&transport, delivery, after_last(600)).unwrap();
     assert!(matches!(late, Delivered::Confirmed), "{late:?}");
     assert_eq!(transport.count(), 1);
     assert_eq!(scene.receipt(first.id), Some(ReceiptResult::Confirmed));
@@ -1424,6 +1562,36 @@ fn a_late_proof_completes_an_uncertain_delivery() {
     assert_eq!(schedule.deadlines.notice, None);
     let waiting: Vec<_> = index.entries.iter().map(|entry| entry.id).collect();
     assert_eq!(waiting, [later.id]);
+}
+
+#[test]
+fn an_input_between_two_checks_is_confirmed_with_no_notice() {
+    let fixture = Fixture::new();
+    let scene = Scene::open(fixture.root());
+    let message = scene.add_new("body", arrival());
+    let transport = ScriptedTransport::new();
+    scene
+        .deliver(&transport, &select(&[&message]), due())
+        .unwrap();
+    let delivery = scene.delivery();
+    let input = after(100);
+    let checks = scene.later_checks();
+    let (before, later) = checks.split_at(checks.partition_point(|check| *check < input));
+    assert_eq!(later[0], after(300));
+    for now in before {
+        let result = scene.check(&transport, delivery, *now).unwrap();
+        assert!(matches!(result, Delivered::Submitted), "{result:?}");
+    }
+    assert_eq!(scene.state().0.notices.len(), 0);
+
+    transport
+        .checks
+        .lock()
+        .unwrap()
+        .push_back(ReceiptCheck::Confirmed);
+    let result = scene.check(&transport, delivery, later[0]).unwrap();
+    assert!(matches!(result, Delivered::Confirmed), "{result:?}");
+    scene.assert_delivered(&[message.id]);
 }
 
 /// Changes the message file of a submission. Each check then counts and looks for nothing.
@@ -1440,10 +1608,14 @@ fn assert_ends_in_doubt(change: impl FnOnce(StoredMessage, &Path)) {
     change(message, &path);
 
     let confirms = ScriptedTransport::with(&[], &[ReceiptCheck::Confirmed]);
-    let second = scene.check(&confirms, delivery, after(30)).unwrap();
-    assert!(matches!(second, Delivered::Submitted), "{second:?}");
-    let last = scene.check(&confirms, delivery, after(90)).unwrap();
-    assert!(matches!(last, Delivered::Uncertain), "{last:?}");
+    let checks = scene.later_checks();
+    let (last, others) = checks.split_last().unwrap();
+    for now in others {
+        let result = scene.check(&confirms, delivery, *now).unwrap();
+        assert!(matches!(result, Delivered::Submitted), "{result:?}");
+    }
+    let ended = scene.check(&confirms, delivery, *last).unwrap();
+    assert!(matches!(ended, Delivered::Uncertain), "{ended:?}");
     assert_eq!(confirms.checks.lock().unwrap().len(), 1);
     let (schedule, _) = scene.state();
     assert_eq!(schedule.deadlines.receipt_check, None);
@@ -1539,7 +1711,8 @@ fn one_late_check_covers_the_checks_before_it() {
     let delivery = scene.delivery();
     let early = scene.check(&transport, delivery, after(29)).unwrap();
     assert!(matches!(early, Delivered::Submitted), "{early:?}");
-    let late = scene.check(&transport, delivery, after(100)).unwrap();
+    let after_last = scene.last_check().plus(Duration::from_secs(10));
+    let late = scene.check(&transport, delivery, after_last).unwrap();
     assert!(matches!(late, Delivered::Uncertain), "{late:?}");
 }
 
@@ -1700,13 +1873,8 @@ fn a_mailbox_at_its_fixed_limit_still_ends_each_delivery() {
         }
 
         let transport = ScriptedTransport::with(&[result], &[ReceiptCheck::Confirmed]);
-        let settings = &scene.settings;
-        let limits = settings.new_attempt(settings.delivery.timeout);
-        let budget = &mut Budget::for_attempt(settings, limits);
         scene
-            .with_context(&transport, due(), |context| {
-                delivery::deliver(context, &select(&[&message]), budget)
-            })
+            .deliver_in_attempt(&transport, &select(&[&message]), due())
             .unwrap();
         let (schedule, index) = scene.state();
         assert_eq!(schedule.notices.len(), full - freed);

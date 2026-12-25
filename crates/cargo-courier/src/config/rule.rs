@@ -57,7 +57,7 @@ pub(crate) enum RelatedRule {
     BatchFitsMailbox,
     BodyFitsBatch,
     HelperTargetBelowMaximum,
-    ReceiptChecksFitAttempt,
+    ReceiptCheckFitsAttempt,
     ReceiptsOutlastRetries,
 }
 
@@ -71,8 +71,8 @@ impl Display for RelatedRule {
             Self::HelperTargetBelowMaximum => {
                 "courier.helper.target_bytes is at most courier.helper.maximum_bytes"
             },
-            Self::ReceiptChecksFitAttempt => {
-                "three times courier.receipt.check_bytes is at most courier.attempt.read_bytes"
+            Self::ReceiptCheckFitsAttempt => {
+                "courier.receipt.check_bytes is at most courier.attempt.read_bytes"
             },
             Self::ReceiptsOutlastRetries => {
                 "courier.receipt.keep_hours covers the sum of courier.retry.delays_seconds and \
