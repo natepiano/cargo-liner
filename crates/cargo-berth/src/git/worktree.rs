@@ -9,9 +9,12 @@ use std::path::PathBuf;
 
 use gix::Repository;
 use gix::bstr::BStr;
+use gix::bstr::BString;
 use gix::bstr::ByteSlice as _;
+use gix::refs::FullName;
 use gix::refs::Target;
 use gix::refs::packed::Buffer;
+use gix::worktree::Proxy;
 
 use super::constants::GIT_LOCAL_BRANCH_REF_PREFIX;
 use super::error::GitError;
@@ -64,12 +67,11 @@ pub(super) fn worktrees(root: &Path) -> Result<RepositoryRead<Vec<u8>>, GitError
     }
     linked.sort_by(|(left, _), (right, _)| left.root.cmp(&right.root));
     for (registration, proxy) in linked {
-        let id = proxy
-            .id()
-            .map_err(|error| read::failure(root, "read worktree registration name", error))?;
-        let mut head_name = b"worktrees/".to_vec();
-        head_name.extend_from_slice(id.as_ref());
-        head_name.extend_from_slice(b"/HEAD");
+        let Some(head_name) = linked_head_name(&proxy) else {
+            return Ok(RepositoryRead::GitRequired(
+                GitReadRequirement::ExtendedWorktreeRegistration,
+            ));
+        };
         append_worktree_root(&mut bytes, &registration.root);
         if let RepositoryRead::GitRequired(reason) =
             append_worktree_head(&mut bytes, &main, packed, head_name.as_bstr())?
@@ -214,6 +216,16 @@ fn append_worktree_root(output: &mut Vec<u8>, root: &Path) {
     output.push(0);
 }
 
+/// Name the HEAD of a linked worktree in the shared ref store. Git accepts a registration
+/// folder that is not a valid reference component, such as `.removing-1`, but
+/// `Store::try_find_packed` refuses its name.
+fn linked_head_name(proxy: &Proxy<'_>) -> Option<FullName> {
+    let mut name = BString::from("worktrees/");
+    name.extend_from_slice(proxy.id().ok()?);
+    name.extend_from_slice(b"/HEAD");
+    FullName::try_from(name).ok()
+}
+
 /// Resolve the HEAD and its shared branch through the same ref store.
 fn append_worktree_head(
     output: &mut Vec<u8>,
@@ -273,8 +285,13 @@ mod tests {
     use super::worktrees;
     use crate::git::RepositorySnapshot;
     use crate::git::command;
+    use crate::git::constants::GIT_NUL_TERMINATED_ARG;
+    use crate::git::constants::GIT_PORCELAIN_ARG;
+    use crate::git::constants::GIT_WORKTREE_COMMAND;
+    use crate::git::constants::GIT_WORKTREE_LIST_ARG;
     use crate::git::fixture::FixtureResult;
     use crate::git::fixture::PatchEquivalenceFixture;
+    use crate::git::read::GitReadRequirement;
     use crate::git::read::RepositoryRead;
 
     fn in_process(read: RepositoryRead<Vec<u8>>) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
@@ -344,16 +361,56 @@ mod tests {
         assert_worktree_registration_route(&fixture)
     }
 
+    #[test]
+    fn registration_folder_with_an_invalid_reference_name_uses_git() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        let parent = tempfile::tempdir()?;
+        let linked = parent.path().join("linked");
+        fixture.git(&[
+            GIT_WORKTREE_COMMAND,
+            "add",
+            "--detach",
+            linked.to_str().ok_or("path encoding")?,
+        ])?;
+        let registered = git_worktree_list(&fixture)?;
+        let registrations = fixture.root().join(".git/worktrees");
+        std::fs::rename(
+            registrations.join("linked"),
+            registrations.join(".removing-123-0123456789abcdef"),
+        )?;
+
+        assert!(matches!(
+            worktrees(fixture.root())?,
+            RepositoryRead::GitRequired(GitReadRequirement::ExtendedWorktreeRegistration)
+        ));
+        assert_eq!(git_worktree_list(&fixture)?, registered);
+        Ok(())
+    }
+
     fn assert_worktree_registration_route(fixture: &PatchEquivalenceFixture) -> FixtureResult {
-        let expected =
-            command::git_output(fixture.root(), ["worktree", "list", "--porcelain", "-z"])?;
+        let expected = git_worktree_list(fixture)?;
+        assert_eq!(in_process(worktrees(fixture.root())?)?, expected);
+        Ok(())
+    }
+
+    /// Return the worktree list of Git after a check that `RepositorySnapshot` gives the same
+    /// bytes.
+    fn git_worktree_list(fixture: &PatchEquivalenceFixture) -> FixtureResult<Vec<u8>> {
+        let expected = command::git_output(
+            fixture.root(),
+            [
+                GIT_WORKTREE_COMMAND,
+                GIT_WORKTREE_LIST_ARG,
+                GIT_PORCELAIN_ARG,
+                GIT_NUL_TERMINATED_ARG,
+            ],
+        )?;
         assert!(expected.status.success(), "{expected:?}");
-        assert_eq!(in_process(worktrees(fixture.root())?)?, expected.stdout);
         assert_eq!(
             RepositorySnapshot::discover(fixture.root())?.worktree_list_porcelain()?,
             expected.stdout
         );
-        Ok(())
+        Ok(expected.stdout)
     }
 
     #[test]

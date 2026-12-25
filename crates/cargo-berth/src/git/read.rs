@@ -1635,7 +1635,6 @@ mod tests {
             "read worktree HEAD",
             "read worktree branch",
             "read worktree changes",
-            "read worktree registration name",
             "read worktree registry",
             "resolve main worktree",
             "resolve relative worktree path",

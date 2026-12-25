@@ -7,8 +7,10 @@ use std::io::Result as IoResult;
 use std::io::Write;
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
+use std::time::Duration;
 
 use super::constants::REPLY_BYTES;
+use super::constants::REPLY_TIMEOUT;
 use super::constants::WRITE_BYTES;
 use super::frame::Frame;
 use super::live_session::LiveSession;
@@ -59,12 +61,17 @@ impl VerifiedConnection {
                 Err(error) => return WriteResult::Partial(error),
             }
         }
-        let reply = self
-            .stream
-            .shutdown(Shutdown::Write)
-            .map_err(ReadError::Io)
-            .and_then(|()| bounded::read_capped(Reply::new(stream), REPLY_BYTES, budget));
-        WriteResult::Complete { reply }
+        WriteResult::Complete {
+            reply: self.read_reply(REPLY_TIMEOUT, budget),
+        }
+    }
+
+    /// Ends the input of the process and reads its `Reply`. The read ends after `limit`, or at
+    /// `Budget::deadline` when that is sooner.
+    fn read_reply(&self, limit: Duration, budget: &mut Budget) -> Result<Vec<u8>, ReadError> {
+        self.stream.shutdown(Shutdown::Write)?;
+        let stream = TimedStream::new(&self.stream, budget.deadline.within(limit));
+        bounded::read_capped(Reply::new(stream), REPLY_BYTES, budget)
     }
 }
 
@@ -253,6 +260,21 @@ mod tests {
             "{result:?}"
         );
         assert_eq!(received(claude), frame.bytes());
+    }
+
+    #[test]
+    fn a_reply_that_does_not_come_ends_only_its_own_wait() {
+        let fixture = Fixture::new();
+        let connection = fixture.connect().unwrap();
+        // This end stays open until the end of the test and sends nothing.
+        let _claude = fixture.accept();
+        let mut budget = tests::ample();
+        let reply = connection.read_reply(Duration::ZERO, &mut budget);
+        assert!(
+            matches!(&reply, Err(ReadError::Io(error)) if error.kind() == ErrorKind::TimedOut),
+            "{reply:?}"
+        );
+        assert!(budget.deadline.remaining().is_ok());
     }
 
     #[test]
