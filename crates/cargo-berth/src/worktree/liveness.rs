@@ -36,7 +36,9 @@ use super::identity::ValidatedWorktreeOwner;
 use crate::git;
 use crate::git::GitError;
 use crate::git::HeadAttachment;
+use crate::git::ObservedWorktreeHead;
 use crate::git::RepositorySnapshot;
+use crate::git::WorktreeHeadComparison;
 use crate::ids::CoordinationRunId;
 use crate::ids::GitObjectId;
 use crate::ids::InvalidGitObjectId;
@@ -199,6 +201,29 @@ impl WorktreeRegistration {
         }
     }
 
+    /// The HEAD from the registry read, when it names a commit.
+    fn observed_head(&self) -> Option<ObservedWorktreeHead<'_>> {
+        let (
+            RegisteredWorktreeLocation::Discovered { context, .. },
+            WorktreeHead::Resolved(commit),
+        ) = (&self.location, &self.head)
+        else {
+            return None;
+        };
+        let attachment = match &self.attachment {
+            WorktreeBranchAttachment::Attached(branch) => HeadAttachment::Branch {
+                full_ref: branch.clone(),
+            },
+            WorktreeBranchAttachment::Detached => HeadAttachment::Detached,
+            WorktreeBranchAttachment::Unreported => return None,
+        };
+        Some(ObservedWorktreeHead {
+            administrative_directory: context.administrative_directory(),
+            commit,
+            attachment,
+        })
+    }
+
     fn confirm_checkout_removal(&self) -> Result<(), String> {
         match self.root.symlink_metadata() {
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
@@ -323,6 +348,28 @@ impl WorktreeRegistry {
         .into_iter()
         .map(|registration| (registration.root, registration.head))
         .collect())
+    }
+
+    /// Compare the HEAD of the worktrees of these holders with this registry read.
+    ///
+    /// The answer is `Moved` when this read has no commit or no branch name for one of them.
+    pub(crate) fn compare_holder_heads(
+        &self,
+        repository: &RepositorySnapshot,
+        holders: &HashSet<WorktreeId>,
+    ) -> Result<WorktreeHeadComparison, GitError> {
+        self.registrations
+            .iter()
+            .filter(|registration| {
+                registration
+                    .resolved_identity()
+                    .is_some_and(|identity| holders.contains(&identity))
+            })
+            .map(WorktreeRegistration::observed_head)
+            .collect::<Option<Vec<_>>>()
+            .map_or(Ok(WorktreeHeadComparison::Moved), |observed| {
+                repository.compare_worktree_heads(&observed)
+            })
     }
 
     /// Integration without a checkpoint counts every registration, including one with

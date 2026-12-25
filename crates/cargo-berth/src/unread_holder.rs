@@ -197,6 +197,8 @@ fn unjudged_files<'facts>(
             })
             .flat_map(|reservation| reservation.scopes().as_slice()),
     );
+    // The overlap rule joins the protection of all the reservations of one checkout, so each of
+    // them gives the same scopes here.
     let protected = reservations.first().map_or_else(Vec::new, |holder| {
         facts.scopes_protected_from(holder, acting_worktree, path_case)
     });

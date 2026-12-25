@@ -608,14 +608,17 @@ mod cost_tests {
     use crate::ledger::AnswerSubject;
     use crate::ledger::ClaimSource;
     use crate::ledger::HARNESS_SESSION_ENVIRONMENT;
+    use crate::ledger::IntegrationTarget;
     use crate::ledger::JournalOperation;
     use crate::ledger::Ledger;
     use crate::ledger::LedgerTransactionOutcome;
+    use crate::ledger::ReservationScope;
     use crate::ledger::ScopeKind;
     use crate::ledger::TransactionValidation;
     use crate::ledger::publication::sync_tests;
     use crate::ledger::publication::sync_tests::SyncStep;
     use crate::output::OutputEnvelope;
+    use crate::reconcile;
     use crate::reconcile::RecoveredBypassReporting;
     use crate::reservation::MergeExtent;
     use crate::reservation::ReservationRunStatus;
@@ -1282,6 +1285,36 @@ mod cost_tests {
         )
     }
 
+    /// Work of a holder that comes after its status read must not pass the short check.
+    #[test]
+    fn a_holder_that_moves_its_head_gives_the_short_check_no_proof() -> Result<(), Box<dyn Error>> {
+        run_edit_observation_test(
+            "verb::check::cost_tests::a_holder_that_moves_its_head_gives_the_short_check_no_proof",
+            || {
+                let fixture = EditCheckFixture::new()?;
+                fixture.record_a_clean_holder()?;
+
+                assert!(fixture.short_check_proves(UNRESERVED_PATH, || Ok(()))?);
+                assert!(
+                    !fixture.short_check_proves(UNRESERVED_PATH, || {
+                        fs::write(fixture.foreign.join(UNRESERVED_PATH), "holder work\n")?;
+                        run_git(&fixture.foreign, &["add", UNRESERVED_PATH])?;
+                        fixture.commit_holder()
+                    })?,
+                    "the holder committed the edited file"
+                );
+                assert!(fixture.short_check_proves("second.rs", || Ok(()))?);
+                assert!(
+                    !fixture.short_check_proves("second.rs", || {
+                        run_git(&fixture.foreign, &["reset", "--quiet", "--hard", "HEAD~1"])
+                    })?,
+                    "the holder moved back to its first commit"
+                );
+                Ok(())
+            },
+        )
+    }
+
     #[test]
     fn edit_hook_fully_observes_non_ascii_edits_in_a_case_insensitive_checkout()
     -> Result<(), Box<dyn Error>> {
@@ -1685,6 +1718,35 @@ mod cost_tests {
                 "the last extent of the holder must be empty"
             );
             Ok(())
+        }
+
+        /// Whether the short check of the edit hook gives a proof when the holder makes a step
+        /// after the status read.
+        fn short_check_proves(
+            &self,
+            file: &str,
+            holder_step: impl Fn() -> Result<(), Box<dyn Error>>,
+        ) -> Result<bool, Box<dyn Error>> {
+            let repository = RepositorySnapshot::discover(self.root())?;
+            let acting_worktree = ledger::resolve_identity(repository.context())?.worktree_id;
+            let trunk = IntegrationTarget::from_branch_argument("main")?;
+            let scope = ReservationScope::file(file.parse()?);
+            Ledger::for_edit_check(repository.context()).with_validated_reservation_facts(
+                |reservations, position| {
+                    let observation = reconcile::observe_edit_path(
+                        &repository,
+                        reservations.map_err(ToString::to_string)?,
+                        acting_worktree,
+                        &trunk,
+                        &scope,
+                        PathCase::Sensitive,
+                        position,
+                    )
+                    .ok_or("the first reads must find no work in the file")?;
+                    holder_step()?;
+                    Ok(observation.prove(&repository).is_some())
+                },
+            )?
         }
 
         fn damage_holder_index(&self) -> Result<(), std::io::Error> {

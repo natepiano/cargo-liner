@@ -1972,7 +1972,35 @@ impl DisjointEditProof {
     }
 }
 
-/// Prove that whole-worktree reconciliation cannot add or answer an overlap on this path.
+/// One read of the holders that found no work in the edited path.
+///
+/// The read of all the worktrees takes time, and a holder can commit during it. Thus this is not
+/// yet a proof.
+pub(crate) struct DisjointEditObservation {
+    registry: WorktreeRegistry,
+    /// The worktrees with a live reservation.
+    holders:  HashSet<WorktreeId>,
+    position: ReplayPosition,
+}
+
+impl DisjointEditObservation {
+    /// Read the HEAD of each holder again, and give the proof when no HEAD moved.
+    pub(crate) fn prove(&self, repository: &git::RepositorySnapshot) -> Option<DisjointEditProof> {
+        let unchanged = self.holders.is_empty()
+            || matches!(
+                self.registry
+                    .compare_holder_heads(repository, &self.holders),
+                Ok(git::WorktreeHeadComparison::Unchanged)
+            );
+        unchanged.then_some(DisjointEditProof {
+            position: self.position,
+        })
+    }
+}
+
+/// Observe that whole-worktree reconciliation cannot add or answer an overlap on this path.
+///
+/// Only `DisjointEditObservation::prove` makes this answer a proof.
 pub(crate) fn observe_edit_path(
     repository: &git::RepositorySnapshot,
     reservations: &ReservationFacts,
@@ -1981,7 +2009,7 @@ pub(crate) fn observe_edit_path(
     edit_scope: &ReservationScope,
     path_case: PathCase,
     position: ReplayPosition,
-) -> Option<DisjointEditProof> {
+) -> Option<DisjointEditObservation> {
     if (path_case == PathCase::Insensitive && !edit_scope.path.as_str().is_ascii())
         || reservations.foreign_protection_overlaps(edit_scope, acting_worktree, path_case)
         || !permit::pending_branch_rewrite_markers(repository.common_directory())
@@ -2050,7 +2078,14 @@ pub(crate) fn observe_edit_path(
             return None;
         }
     }
-    Some(DisjointEditProof { position })
+    let holders = live()
+        .map(|reservation| reservation.actor().worktree)
+        .collect();
+    Some(DisjointEditObservation {
+        registry,
+        holders,
+        position,
+    })
 }
 
 fn holder_commit_protection_is_disjoint(

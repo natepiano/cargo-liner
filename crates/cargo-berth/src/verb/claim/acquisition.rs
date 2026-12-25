@@ -1188,7 +1188,8 @@ impl FirstTouchRepositoryObservation<'_> {
                 scope,
                 path_case,
                 position,
-            )
+            )?
+            .prove(repository)
         })?;
         proof.map(Some).ok_or_else(required)
     }

@@ -186,11 +186,10 @@ Known limits of the second read:
 - The holder changes a file after the second read and before the ledger records the claim of the caller. The change passes.
 - A Bash command changed a file while the holder was not readable. Drift then reserves the file for the caller without a statement, and later edits of this file pass.
 - The ledger was full, and the maintenance of the claim read the holders a second time. This claim does not judge a holder that only this second pass could not read.
-- The holder commits and resets to the same commit during one check. The comparison of `HEAD` finds no move.
+- The holder commits and resets to the same commit during one check. The comparison of `HEAD` finds no move. The short answer of the edit hook has the same limit.
 - The holder is not readable, and it changed a file that it did not reserve. The change of this file passes with the alert.
 - The target renamed a folder, and the holder added a file to the old folder. Git can move that file to a requested file, and the comparison of the requested file does not see it. The same is true for a requested folder that has a file which the target renamed and the holder changed under its old name. The next complete read of the holder finds it.
 - While a holder is not readable, some answers are more strict than usual. An overlap answer does not permit a file that the holder reserved and that its last extent does not protect. An outstanding reservation with an empty extent also refuses the files that it declared. The read compares the holder with the target, so a caller that contains the work of the holder can also get a refusal.
-- The first-touch proof (`observe_edit_path`) does not read `HEAD` of the holders again. A commit of a holder during this proof can stay unseen, and the edit then passes.
 
 Git reports a changed file as unchanged while its index entry has the `skip-worktree` or the `assume-unchanged` flag. The complete status and this read give the same answer, so Berth does not see such a change.
 The index names the tree that it holds until a change is staged. If this is the tree of `HEAD`, no file needs a lookup in `HEAD`.
@@ -229,6 +228,9 @@ In a worktree with no live reservation, `observe_edit_path` in `reconcile.rs` ca
 - If the holder is not on the claim branch, and the reservation contains the edited path, it also reads the tip of the claim branch. If that tip is not the commit of the holder, it compares the tip with the target. This adds one reference read and at most one comparison for each such reservation.
 - The worktree registry read already names the branch of each worktree. A holder on its claim branch thus adds no read.
 - While a holder is away from its claim branch and has work there that the target does not have, the recorded key has `left_branch`. A pass then does not use the recorded extent of that holder again. Each pass reads its changed files and compares both branches. `has_left_work` in `observe_merge_extent` makes this decision.
+- The last step reads the `HEAD` of each holder worktree again (`DisjointEditObservation::prove`). A different commit, a different branch or a failed read gives no proof, and the hook then makes the complete pass. Thus the step finds a commit that a holder makes before this read.
+- This step starts no Git process. Its cost is counted from the code, not measured: one open of the repository (8 to 13 files) for the complete step, and two files for each holder worktree, which are its `HEAD` and its branch. A detached `HEAD` needs one file. A branch that is only in `packed-refs` costs eight open calls for each holder, and six of them find no file. The step opens `packed-refs` one time, after it read the branch files of all holders. With 200 worktrees, the short check opens at least 3,394 files before this step. When each branch has its own file, the step adds about 30 files for 10 holder worktrees, and about 410 for 199.
+- In a repository that needs a Git process for this read, the hook always makes the complete pass while a holder exists. Examples are replacement references, `reftable`, SHA-256 objects, a changed Git configuration environment, and a branch that is a symbolic reference.
 - One live reservation with a `not_derived` or `unavailable` extent stops the short answer. Each first edit hook of a worktree with no live reservation then pays a complete pass, until a pass records an extent.
 
 ## How it works

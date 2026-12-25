@@ -344,6 +344,8 @@ pub(super) const RAW_MERGE_ENTRY_START: &[u8] = b"::";
 // Read steps that a failure names
 /// The step that compares file names after a read without letter case.
 pub(super) const COMPARE_FILE_NAMES: &str = "compare file names without letter case";
+/// The step that reads the packed references of the registered worktrees.
+pub(super) const READ_PACKED_WORKTREE_REFS: &str = "read packed worktree refs";
 /// The step of a read that must not start a Git process.
 pub(super) const READ_WITHOUT_GIT_PROCESS: &str = "read the repository without a Git process";
 
@@ -368,6 +370,8 @@ pub(super) const GIT_HOOKS_PATH: &str = "hooks";
 pub(super) const GIT_INDEX_LOCK_PATH: &str = "index.lock";
 /// The prefix for local branch refs.
 pub(super) const GIT_LOCAL_BRANCH_REF_PREFIX: &str = "refs/heads/";
+/// `HEAD` of the main worktree. Git accepts this name in each worktree of the repository.
+pub(super) const GIT_MAIN_WORKTREE_HEAD: &str = "main-worktree/HEAD";
 /// Git's per-worktree marker for a merge awaiting completion.
 pub(super) const GIT_MERGE_STATE_PATH: &str = "MERGE_HEAD";
 /// Git's per-worktree state directory for a rebase or `am` running on the apply backend.

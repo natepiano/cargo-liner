@@ -38,6 +38,8 @@ use super::refs::HeadAttachment;
 use super::refs::ReferenceLookup;
 use super::saved_merge::SavedMerges;
 use super::worktree;
+use super::worktree::ObservedWorktreeHead;
+use super::worktree::WorktreeHeadComparison;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationScopePath;
 use crate::ledger::LedgerError;
@@ -242,6 +244,15 @@ impl RepositorySnapshot {
                 })
             })
             .map(Vec::as_slice)
+    }
+
+    /// Compare the HEAD of each worktree with the registry read. This starts no Git process.
+    pub(crate) fn compare_worktree_heads(
+        &self,
+        observed: &[ObservedWorktreeHead<'_>],
+    ) -> Result<WorktreeHeadComparison, GitError> {
+        let root = self.repository_root();
+        worktree::compare_heads(root, self.common_directory(), observed)?.without_git(root)
     }
 
     /// Keep one status result for staged, unstaged and untracked paths.

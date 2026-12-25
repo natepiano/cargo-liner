@@ -167,6 +167,8 @@ pub(crate) use snapshot::HolderFilesRead;
 pub(crate) use snapshot::HolderFilesRequest;
 pub(crate) use snapshot::RepositorySnapshot;
 pub(crate) use trunk_merge_index::TrunkMergeIndex;
+pub(crate) use worktree::ObservedWorktreeHead;
+pub(crate) use worktree::WorktreeHeadComparison;
 pub(crate) use worktree::registration_directory;
 pub(crate) use worktree_operation::WorktreeOperation;
 pub(crate) use worktree_operation::WorktreeSettlement;

@@ -11,15 +11,20 @@ use gix::Repository;
 use gix::bstr::BStr;
 use gix::bstr::BString;
 use gix::bstr::ByteSlice as _;
+use gix::hash::ObjectId;
 use gix::refs::FullName;
 use gix::refs::Target;
 use gix::refs::packed::Buffer;
 
 use super::constants::GIT_LOCAL_BRANCH_REF_PREFIX;
+use super::constants::GIT_MAIN_WORKTREE_HEAD;
+use super::constants::READ_PACKED_WORKTREE_REFS;
 use super::error::GitError;
 use super::read;
 use super::read::GitReadRequirement;
 use super::read::RepositoryRead;
+use super::refs::HeadAttachment;
+use crate::ids::GitObjectId;
 
 /// Report linked worktrees from one registry scan and one packed-ref snapshot.
 pub(super) fn worktrees(root: &Path) -> Result<RepositoryRead<Vec<u8>>, GitError> {
@@ -36,7 +41,7 @@ pub(super) fn worktrees(root: &Path) -> Result<RepositoryRead<Vec<u8>>, GitError
     let snapshot = repository
         .refs
         .cached_packed_buffer()
-        .map_err(|error| read::failure(root, "read packed worktree refs", error))?;
+        .map_err(|error| read::failure(root, READ_PACKED_WORKTREE_REFS, error))?;
     let packed = snapshot.as_deref().map(|snapshot| &**snapshot);
 
     let mut bytes = Vec::new();
@@ -242,55 +247,199 @@ fn linked_head_name(entry_name: &BStr) -> Option<FullName> {
     FullName::try_from(name).ok()
 }
 
+/// The HEAD that a registry read gave for one worktree.
+pub(crate) struct ObservedWorktreeHead<'registry> {
+    pub(crate) administrative_directory: &'registry Path,
+    pub(crate) commit:                   &'registry GitObjectId,
+    pub(crate) attachment:               HeadAttachment,
+}
+
+/// The result of a second read of the HEAD of each worktree.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum WorktreeHeadComparison {
+    /// Each worktree still has its commit and its branch.
+    Unchanged,
+    /// At least one worktree has a different commit or a different branch.
+    Moved,
+}
+
+/// Compare the HEAD of each worktree with the commit and the branch that the registry read gave.
+///
+/// The files of `HEAD` and of the branch give the answer. A branch without its own file needs
+/// `packed-refs`. This function opens `packed-refs` one time, after it read the branch files of
+/// all worktrees. A buffer from before such a read can miss a commit, because `git pack-refs` can
+/// move the branch out of its file at any moment.
+pub(super) fn compare_heads(
+    root: &Path,
+    common_directory: &Path,
+    observed: &[ObservedWorktreeHead<'_>],
+) -> Result<RepositoryRead<WorktreeHeadComparison>, GitError> {
+    let repository = match read::open(root)? {
+        RepositoryRead::InProcess(repository) => repository,
+        RepositoryRead::GitRequired(reason) => return Ok(RepositoryRead::GitRequired(reason)),
+    };
+    let mut heads_without_branch_file = Vec::new();
+    for head in observed {
+        let Some(head_name) = registered_head_name(common_directory, head.administrative_directory)
+        else {
+            return Ok(RepositoryRead::GitRequired(
+                GitReadRequirement::ExtendedWorktreeRegistration,
+            ));
+        };
+        let current = match read_worktree_head(&repository, None, head_name.as_bstr())? {
+            RepositoryRead::InProcess(current) => current,
+            RepositoryRead::GitRequired(reason) => return Ok(RepositoryRead::GitRequired(reason)),
+        };
+        if matches!(current, WorktreeHeadReferences::Branch { commit: None, .. }) {
+            heads_without_branch_file.push((head, head_name));
+        } else if current.compare_with(head) == WorktreeHeadComparison::Moved {
+            return Ok(RepositoryRead::InProcess(WorktreeHeadComparison::Moved));
+        }
+    }
+    if heads_without_branch_file.is_empty() {
+        return Ok(RepositoryRead::InProcess(WorktreeHeadComparison::Unchanged));
+    }
+
+    let packed = repository
+        .refs
+        .open_packed_buffer()
+        .map_err(|error| read::failure(root, READ_PACKED_WORKTREE_REFS, error))?;
+    for (head, head_name) in heads_without_branch_file {
+        let current = match read_worktree_head(&repository, packed.as_ref(), head_name.as_bstr())? {
+            RepositoryRead::InProcess(current) => current,
+            RepositoryRead::GitRequired(reason) => return Ok(RepositoryRead::GitRequired(reason)),
+        };
+        if current.compare_with(head) == WorktreeHeadComparison::Moved {
+            return Ok(RepositoryRead::InProcess(WorktreeHeadComparison::Moved));
+        }
+    }
+    Ok(RepositoryRead::InProcess(WorktreeHeadComparison::Unchanged))
+}
+
+/// Name the HEAD of a worktree from its administrative directory.
+fn registered_head_name(
+    common_directory: &Path,
+    administrative_directory: &Path,
+) -> Option<FullName> {
+    if administrative_directory == common_directory {
+        return FullName::try_from(GIT_MAIN_WORKTREE_HEAD).ok();
+    }
+    linked_head_name(
+        administrative_directory
+            .file_name()?
+            .as_encoded_bytes()
+            .as_bstr(),
+    )
+}
+
+/// One HEAD, read through the shared ref store.
+enum WorktreeHeadReferences {
+    Branch {
+        branch: FullName,
+        /// `None` when the read finds no commit for the branch.
+        commit: Option<ObjectId>,
+    },
+    Detached(ObjectId),
+}
+
+impl WorktreeHeadReferences {
+    fn compare_with(&self, observed: &ObservedWorktreeHead<'_>) -> WorktreeHeadComparison {
+        let commit = match (self, &observed.attachment) {
+            (Self::Detached(commit), HeadAttachment::Detached) => Some(commit),
+            (Self::Branch { branch, commit }, HeadAttachment::Branch { full_ref })
+                if branch.as_bstr().as_bytes() == full_ref.as_str().as_bytes() =>
+            {
+                commit.as_ref()
+            },
+            _ => None,
+        };
+        let observed_commit = ObjectId::from_hex(observed.commit.to_string().as_bytes());
+        match (commit, observed_commit) {
+            (Some(commit), Ok(observed_commit)) if *commit == observed_commit => {
+                WorktreeHeadComparison::Unchanged
+            },
+            _ => WorktreeHeadComparison::Moved,
+        }
+    }
+}
+
 /// Resolve the HEAD and its shared branch through the same ref store.
+fn read_worktree_head(
+    repository: &Repository,
+    packed: Option<&Buffer>,
+    head_name: &BStr,
+) -> Result<RepositoryRead<WorktreeHeadReferences>, GitError> {
+    let Some(head) = repository
+        .refs
+        .try_find_packed(head_name, packed)
+        .map_err(|error| read::failure(repository.git_dir(), "read worktree HEAD", error))?
+    else {
+        return Ok(RepositoryRead::GitRequired(
+            GitReadRequirement::ExtendedWorktreeRegistration,
+        ));
+    };
+    let branch = match head.target {
+        Target::Object(commit) => {
+            return Ok(RepositoryRead::InProcess(WorktreeHeadReferences::Detached(
+                commit,
+            )));
+        },
+        Target::Symbolic(branch) => branch,
+    };
+    if !branch
+        .as_bstr()
+        .starts_with(GIT_LOCAL_BRANCH_REF_PREFIX.as_bytes())
+    {
+        return Ok(RepositoryRead::GitRequired(
+            GitReadRequirement::SymbolicReference,
+        ));
+    }
+    let reference = repository
+        .refs
+        .try_find_packed(&branch, packed)
+        .map_err(|error| read::failure(repository.git_dir(), "read worktree branch", error))?;
+    let commit = match reference.map(|reference| reference.target) {
+        Some(Target::Object(commit)) => Some(commit),
+        Some(Target::Symbolic(_)) => {
+            return Ok(RepositoryRead::GitRequired(
+                GitReadRequirement::SymbolicReference,
+            ));
+        },
+        None => None,
+    };
+    Ok(RepositoryRead::InProcess(WorktreeHeadReferences::Branch {
+        branch,
+        commit,
+    }))
+}
+
+/// Write the HEAD and its branch in the format of `git worktree list --porcelain`.
 fn append_worktree_head(
     output: &mut Vec<u8>,
     main: &Repository,
     packed: Option<&Buffer>,
     head_name: &BStr,
 ) -> Result<RepositoryRead<()>, GitError> {
-    let Some(head) = main
-        .refs
-        .try_find_packed(head_name, packed)
-        .map_err(|error| read::failure(main.git_dir(), "read worktree HEAD", error))?
-    else {
-        return Ok(RepositoryRead::GitRequired(
-            GitReadRequirement::ExtendedWorktreeRegistration,
-        ));
+    let head = match read_worktree_head(main, packed, head_name)? {
+        RepositoryRead::InProcess(head) => head,
+        RepositoryRead::GitRequired(reason) => return Ok(RepositoryRead::GitRequired(reason)),
     };
-    let (head_id, attachment) = match head.target {
-        Target::Object(id) => (id, b"detached".as_slice().to_vec()),
-        Target::Symbolic(branch) => {
-            if !branch
-                .as_bstr()
-                .starts_with(GIT_LOCAL_BRANCH_REF_PREFIX.as_bytes())
-            {
-                return Ok(RepositoryRead::GitRequired(
-                    GitReadRequirement::SymbolicReference,
-                ));
-            }
-            let reference = main
-                .refs
-                .try_find_packed(&branch, packed)
-                .map_err(|error| read::failure(main.git_dir(), "read worktree branch", error))?;
-            let head_id = match reference.map(|reference| reference.target) {
-                Some(Target::Object(id)) => id,
-                Some(Target::Symbolic(_)) => {
-                    return Ok(RepositoryRead::GitRequired(
-                        GitReadRequirement::SymbolicReference,
-                    ));
-                },
-                None => gix::hash::ObjectId::null(main.object_hash()),
-            };
-            let mut attachment = b"branch ".to_vec();
-            attachment.extend_from_slice(branch.as_bstr());
-            (head_id, attachment)
+    let commit = match &head {
+        WorktreeHeadReferences::Branch { commit, .. } => {
+            commit.unwrap_or_else(|| ObjectId::null(main.object_hash()))
         },
+        WorktreeHeadReferences::Detached(commit) => *commit,
     };
     output.extend_from_slice(b"HEAD ");
-    output.extend_from_slice(head_id.to_string().as_bytes());
+    output.extend_from_slice(commit.to_string().as_bytes());
     output.push(0);
-    output.extend_from_slice(&attachment);
+    match head {
+        WorktreeHeadReferences::Branch { branch, .. } => {
+            output.extend_from_slice(b"branch ");
+            output.extend_from_slice(branch.as_bstr());
+        },
+        WorktreeHeadReferences::Detached(_) => output.extend_from_slice(b"detached"),
+    }
     output.push(0);
     Ok(RepositoryRead::InProcess(()))
 }
@@ -301,6 +450,9 @@ mod tests {
     use std::path::PathBuf;
 
     use super::LinkedWorktree;
+    use super::ObservedWorktreeHead;
+    use super::WorktreeHeadComparison;
+    use super::compare_heads;
     use super::registration_directory;
     use super::worktrees;
     use crate::git::RepositorySnapshot;
@@ -313,6 +465,9 @@ mod tests {
     use crate::git::fixture::PatchEquivalenceFixture;
     use crate::git::read::GitReadRequirement;
     use crate::git::read::RepositoryRead;
+    use crate::git::refs;
+    use crate::git::refs::HeadAttachment;
+    use crate::ids::GitObjectId;
 
     /// The name that an unfinished worktree removal leaves in `.git/worktrees`.
     const LEFT_ENTRY: &str = ".removing-123-0123456789abcdef";
@@ -469,6 +624,56 @@ mod tests {
             expected.stdout
         );
         Ok(expected.stdout)
+    }
+
+    #[test]
+    fn a_second_read_of_the_heads_finds_each_move() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        let parent = tempfile::tempdir()?;
+        let linked = add_linked_worktree(&fixture, parent.path())?;
+        let common = fixture.root().join(".git");
+        let registration = common.join("worktrees/linked");
+        let first = refs::head_object_id(fixture.root())?;
+        let main = HeadAttachment::Branch {
+            full_ref: "refs/heads/main".parse()?,
+        };
+        let detached = HeadAttachment::Detached;
+        let unchanged = |directory: &Path, commit: &GitObjectId, attachment: &HeadAttachment| {
+            // The linked worktree must find the main worktree too.
+            compare_heads(
+                &linked,
+                &common,
+                &[ObservedWorktreeHead {
+                    administrative_directory: directory,
+                    commit,
+                    attachment: attachment.clone(),
+                }],
+            )?
+            .without_git(&linked)
+            .map(|comparison| comparison == WorktreeHeadComparison::Unchanged)
+        };
+
+        assert!(unchanged(&common, &first, &main)?);
+        assert!(unchanged(&registration, &first, &detached)?);
+        assert!(!unchanged(&registration, &first, &main)?);
+
+        fixture.git(&["pack-refs", "--all"])?;
+        assert!(!common.join("refs/heads/main").exists());
+        assert!(unchanged(&common, &first, &main)?);
+
+        fixture.git(&["commit", "--quiet", "--allow-empty", "-m", "later work"])?;
+        let second = refs::head_object_id(fixture.root())?;
+        assert!(!unchanged(&common, &first, &main)?);
+        assert!(unchanged(&common, &second, &main)?);
+
+        fixture.git(&["switch", "--quiet", "-c", "other"])?;
+        assert!(!unchanged(&common, &second, &main)?);
+        fixture.git(&["checkout", "--quiet", "--orphan", "unborn"])?;
+        let unborn = HeadAttachment::Branch {
+            full_ref: "refs/heads/unborn".parse()?,
+        };
+        assert!(!unchanged(&common, &second, &unborn)?);
+        Ok(())
     }
 
     #[test]
