@@ -734,7 +734,8 @@ will not add `use io::Result;` where the file relies on prelude `Result` through
 
 #### Policy: Included files
 
-The import checks skip a file that a literal `include!("child.rs")` names. Its text shares the scope
+The import checks skip a file that `include!("child.rs")` or
+`include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/child.rs"))` names. Its text shares the scope
 of each file that includes it, so an added import could repeat a name there. `--fix` also keeps a
 re-export when its removal must add an import to such a file.
 

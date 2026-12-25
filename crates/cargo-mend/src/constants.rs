@@ -10,3 +10,6 @@ pub(crate) const FINGERPRINT_HEX_WIDTH: usize = 16;
 
 // `HELP_URL_BASE` is the base URL for cargo-mend help links.
 pub(crate) const HELP_URL_BASE: &str = "https://github.com/natepiano/cargo-mend";
+
+// `PACKAGE_ROOT_ENV` names the variable that Cargo sets to the manifest directory of a package.
+pub(crate) const PACKAGE_ROOT_ENV: &str = "CARGO_MANIFEST_DIR";

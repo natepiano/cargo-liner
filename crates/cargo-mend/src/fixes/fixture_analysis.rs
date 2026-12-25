@@ -96,6 +96,10 @@ fn including(_: std::time::Duration) {
     const REPEATED_ITEMS: &str = "struct Duration;\nstruct Kind;\nmod tools {}\n";
 
     const INCLUDE: &str = "include!(\"area/text.rs\");\n";
+    const MANIFEST_INCLUDE: &str =
+        "include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/src/area/text.rs\"));\n";
+    const MANIFEST_SHARED_INCLUDE: &str =
+        "include!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/src/area/shared.rs\"));\n";
     const UNRELATED_ITEM: &str = "const OTHER: u8 = 0;\n";
 
     fn diagnostic_codes(selection: &Selection) -> Result<BTreeSet<DiagnosticCode>> {
@@ -161,6 +165,9 @@ fn including(_: std::time::Duration) {
             ),
             (INCLUDE, "include!(\"nested.rs\");\n", BTreeSet::new()),
             ("include!(\"absent.rs\");\n", "", BTreeSet::new()),
+            // The manifest directory is known, so only the names of the text count.
+            (MANIFEST_INCLUDE, UNRELATED_ITEM, all_scans.clone()),
+            (MANIFEST_INCLUDE, REPEATED_ITEMS, BTreeSet::new()),
             (
                 "include!(concat!(\"area/\", \"text.rs\"));\n",
                 "",
@@ -237,13 +244,20 @@ fn including(_: std::time::Duration) {
             DiagnosticCode::ImportsAtTop,
         ]);
         for (area_mount, second_library, expected_codes) in [
-            ("mod shared;\n", "", all_scans),
+            ("mod shared;\n", "", all_scans.clone()),
             ("include!(\"area/shared.rs\");\n", "", BTreeSet::new()),
             // The first package is scanned before the package that has the include.
             (
                 "",
                 "include!(\"../../first/src/area/shared.rs\");\n",
                 BTreeSet::new(),
+            ),
+            (MANIFEST_SHARED_INCLUDE, "", BTreeSet::new()),
+            // Only the second package compiles `outside.rs`, so its path is in that package.
+            (
+                "mod shared;\n",
+                "#[path = \"../../first/outside.rs\"]\nmod outside;\n",
+                all_scans,
             ),
         ] {
             let temp = tempdir()?;
@@ -252,6 +266,7 @@ fn including(_: std::time::Duration) {
             support::write_fixture_files(
                 &root,
                 &[
+                    ("first/Cargo.toml", ""),
                     ("first/src/lib.rs", "mod area;\nmod tools;\n"),
                     (
                         "first/src/tools.rs",
@@ -260,6 +275,8 @@ fn including(_: std::time::Duration) {
                     ("first/src/area.rs", area.as_str()),
                     ("first/src/area/helper.rs", "pub(super) struct Item;\n"),
                     ("first/src/area/shared.rs", SHARED_SOURCE),
+                    ("first/outside.rs", MANIFEST_SHARED_INCLUDE),
+                    ("second/Cargo.toml", ""),
                     ("second/src/lib.rs", second_library),
                 ],
             )?;
