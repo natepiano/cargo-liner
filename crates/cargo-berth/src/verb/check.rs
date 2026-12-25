@@ -1188,56 +1188,88 @@ mod cost_tests {
         )
     }
 
+    /// The claim branch of a checkpointed holder that moved to a different commit.
+    #[derive(Clone, Copy)]
+    enum LeftClaimBranch {
+        /// The branch keeps the paths of its work protected.
+        Kept,
+        /// No branch has the work, so no path is protected.
+        Deleted,
+    }
+
     #[test]
     fn edit_hook_counts_a_checkpointed_holder_with_new_work_at_capacity()
     -> Result<(), Box<dyn Error>> {
         run_edit_observation_test(
             "verb::check::cost_tests::edit_hook_counts_a_checkpointed_holder_with_new_work_at_capacity",
-            || {
-                let fixture = EditCheckFixture::new()?;
-                fixture.set_reservation_limit_to_one()?;
-                fixture.checkpoint_holder()?;
-                run_git(&fixture.foreign, &["switch", "--quiet", "--detach", "main"])?;
-                // The claim branch would keep its paths protected, and this test needs no
-                // protected path.
-                run_git(fixture.root(), &["branch", "--quiet", "-D", "holder"])?;
-                assert_eq!(
-                    board_settlements(fixture.root())?,
-                    Vec::<ReservationId>::new()
-                );
-                let ledger = Ledger::open(fixture.root())?;
-                let holder = fixture.holder_reservation_id()?;
-                let reservations = ledger.read_validated_live_reservations()??;
-                let reservation = reservations
-                    .iter()
-                    .find(|reservation| reservation.id() == holder)
-                    .ok_or("expected the checkpointed holder")?;
-                assert_eq!(reservation.run_status(), ReservationRunStatus::Ended);
-                assert!(matches!(
-                    reservation.merge_extent(),
-                    MergeExtent::Empty { .. }
-                ));
-                fs::write(fixture.foreign.join("z.rs"), "uncommitted work\n")?;
-
-                let edit = serde_json::to_value(edit_check(fixture.root(), UNRESERVED_PATH)?)?;
-                let full = serde_json::to_value(check_with_selection(
-                    fixture.root(),
-                    UNRESERVED_PATH,
-                    CheckReservationSelection::SessionMappingOrSingleActive,
-                )?)?;
-                let expected = serde_json::to_value(
-                    OutputEnvelope::check_reservation_limit_reached(1, ledger.journal_path()),
-                )?;
-                assert_eq!(edit["status"], expected["status"], "{edit}");
-                assert_eq!(
-                    edit["payload"]["data"], expected["payload"]["data"],
-                    "{edit}"
-                );
-                assert_eq!(edit["status"], full["status"], "{full}");
-                assert_eq!(edit["payload"]["data"], full["payload"]["data"], "{full}");
-                fixture.assert_holder_not_released()
-            },
+            || assert_new_work_counts_at_capacity(LeftClaimBranch::Deleted),
         )
+    }
+
+    #[test]
+    fn edit_hook_counts_a_checkpointed_holder_with_a_claim_branch_at_capacity()
+    -> Result<(), Box<dyn Error>> {
+        run_edit_observation_test(
+            "verb::check::cost_tests::edit_hook_counts_a_checkpointed_holder_with_a_claim_branch_at_capacity",
+            || assert_new_work_counts_at_capacity(LeftClaimBranch::Kept),
+        )
+    }
+
+    fn assert_new_work_counts_at_capacity(
+        left_claim_branch: LeftClaimBranch,
+    ) -> Result<(), Box<dyn Error>> {
+        let fixture = EditCheckFixture::new()?;
+        fixture.set_reservation_limit_to_one()?;
+        fixture.checkpoint_holder()?;
+        run_git(&fixture.foreign, &["switch", "--quiet", "--detach", "main"])?;
+        match left_claim_branch {
+            LeftClaimBranch::Kept => {},
+            LeftClaimBranch::Deleted => {
+                run_git(fixture.root(), &["branch", "--quiet", "-D", "holder"])?;
+            },
+        }
+        assert_eq!(
+            board_settlements(fixture.root())?,
+            Vec::<ReservationId>::new()
+        );
+        let ledger = Ledger::open(fixture.root())?;
+        let holder = fixture.holder_reservation_id()?;
+        let reservations = ledger.read_validated_live_reservations()??;
+        let reservation = reservations
+            .iter()
+            .find(|reservation| reservation.id() == holder)
+            .ok_or("expected the checkpointed holder")?;
+        assert_eq!(reservation.run_status(), ReservationRunStatus::Ended);
+        match left_claim_branch {
+            LeftClaimBranch::Kept => assert!(matches!(
+                reservation.merge_extent(),
+                MergeExtent::Protected { .. }
+            )),
+            LeftClaimBranch::Deleted => assert!(matches!(
+                reservation.merge_extent(),
+                MergeExtent::Empty { .. }
+            )),
+        }
+        fs::write(fixture.foreign.join("z.rs"), "uncommitted work\n")?;
+
+        let edit = serde_json::to_value(edit_check(fixture.root(), UNRESERVED_PATH)?)?;
+        let full = serde_json::to_value(check_with_selection(
+            fixture.root(),
+            UNRESERVED_PATH,
+            CheckReservationSelection::SessionMappingOrSingleActive,
+        )?)?;
+        let expected = serde_json::to_value(OutputEnvelope::check_reservation_limit_reached(
+            1,
+            ledger.journal_path(),
+        ))?;
+        assert_eq!(edit["status"], expected["status"], "{edit}");
+        assert_eq!(
+            edit["payload"]["data"], expected["payload"]["data"],
+            "{edit}"
+        );
+        assert_eq!(edit["status"], full["status"], "{full}");
+        assert_eq!(edit["payload"]["data"], full["payload"]["data"], "{full}");
+        fixture.assert_holder_not_released()
     }
 
     #[test]

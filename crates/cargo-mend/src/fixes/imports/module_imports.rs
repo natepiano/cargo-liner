@@ -561,8 +561,10 @@ impl ModuleImports {
     ) {
         let mut condition = candidates[index].gates.clone();
         if !condition.overlaps(&ImportCondition::Always) {
-            // No build compiles this import, so it neither supplies nor needs a
-            // configuration. The source keeps it; a proposal adds it at most once.
+            // No build compiles this import, so its `ImportClaim` neither supplies nor
+            // needs a configuration. The source keeps an `ImportOrigin::Retained` import.
+            // A proposal adds the import at most once: when `claims` already holds the
+            // name, the leaf becomes `ImportLeaf::Removed`.
             if claims.is_empty() || matches!(candidates[index].origin, ImportOrigin::Retained(_)) {
                 claims.push(ImportClaim {
                     candidate: index,
@@ -987,10 +989,8 @@ fn prune_tree(tree: &mut UseTree, retained: &mut impl Iterator<Item = bool>) -> 
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
     use std::fs;
     use std::ops::Range;
-    use std::path::Path;
 
     use anyhow::Result;
     use syn::Item;
@@ -998,46 +998,12 @@ mod tests {
     use tempfile::tempdir;
 
     use super::plan_module_imports;
+    use crate::fixes::fixture_analysis;
     use crate::fixes::imports;
     use crate::fixes::imports::TaggedFix;
     use crate::fixes::imports::UseFix;
     use crate::fixes::imports::ValidatedFixSet;
     use crate::rust_syntax::ParsedSources;
-    use crate::selection::CARGO_TARGET_KIND_LIB;
-    use crate::selection::PackageMetadata;
-    use crate::selection::Selection;
-    use crate::selection::SelectionScope;
-    use crate::selection::TargetMetadata;
-    use crate::selection::TargetSupport;
-
-    fn fixture_selection(root: &Path, crate_root: &Path) -> Selection {
-        Selection {
-            manifest_path:    root.join("Cargo.toml"),
-            manifest_dir:     root.to_path_buf(),
-            workspace_root:   root.to_path_buf(),
-            target_directory: root.join("target"),
-            analysis_root:    root.to_path_buf(),
-            scope:            SelectionScope::SinglePackage,
-            package_roots:    vec![root.to_path_buf()],
-            packages:         vec![PackageMetadata {
-                id:               "import_fixture".to_string(),
-                manifest_path:    root.join("Cargo.toml"),
-                root:             root.to_path_buf(),
-                dependency_names: BTreeSet::new(),
-                targets:          vec![TargetMetadata {
-                    kind:              vec![CARGO_TARGET_KIND_LIB.to_string()],
-                    crate_types:       vec![CARGO_TARGET_KIND_LIB.to_string()],
-                    name:              "import_fixture".to_string(),
-                    src_path:          crate_root.to_path_buf(),
-                    edition:           "2024".to_string(),
-                    required_features: Vec::new(),
-                    doc:               TargetSupport::Enabled,
-                    doctest:           TargetSupport::Enabled,
-                    test:              TargetSupport::Enabled,
-                }],
-            }],
-        }
-    }
 
     fn apply(source: &str, edits: &[(Range<usize>, &str)]) -> Result<String> {
         let temp = tempdir()?;
@@ -1061,7 +1027,7 @@ mod tests {
                 },
             })
             .collect();
-        let selection = fixture_selection(&root, &path);
+        let selection = fixture_analysis::fixture_selection(&root, &["src/lib.rs"]);
         let sources = ParsedSources::for_selection(&selection);
         let fixes = ValidatedFixSet::try_from(
             plan_module_imports(fixes, &sources, &selection.package_roots)?.fixes,

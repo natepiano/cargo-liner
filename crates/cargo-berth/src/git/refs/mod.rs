@@ -5,6 +5,7 @@
 //! reservation's protected commit.
 
 mod recorded_heads;
+mod remote_branch_copy;
 
 use std::fmt;
 use std::fmt::Display;
@@ -20,6 +21,7 @@ pub(crate) use recorded_heads::capture_head_warnings;
 pub(crate) use recorded_heads::protect_batch_heads;
 pub(crate) use recorded_heads::protect_claim;
 pub(crate) use recorded_heads::release as release_recorded_heads;
+pub(crate) use remote_branch_copy::RemoteBranchCopy;
 
 use super::child::ChildProcess;
 use super::command;
@@ -35,7 +37,6 @@ use super::constants::GIT_REFLOG_SHOW_ARG;
 use super::constants::GIT_REFLOG_SUBJECT_FORMAT_ARG;
 use super::constants::GIT_REV_PARSE_COMMAND;
 use super::constants::GIT_STDIN_ARG;
-use super::constants::GIT_TRACKING_REF_PREFIX;
 use super::constants::GIT_UPDATE_REF_COMMAND;
 use super::constants::KEPT_WORK_REF_PREFIX;
 use super::constants::RESERVATION_RETENTION_REF_PREFIX;
@@ -73,22 +74,24 @@ pub(crate) enum IntegrationProofRef {
 impl IntegrationProofRef {
     pub(crate) fn resolve(objects: &OperationObjectReader, branch: &str) -> Result<Self, GitError> {
         let reference = format!("{GIT_LOCAL_BRANCH_REF_PREFIX}{branch}");
-        match objects.upstream_references()?.get(&reference) {
-            Some(BranchUpstream::Configured(upstream) | BranchUpstream::Unmapped(upstream)) => {
-                Ok(Self::Upstream(upstream.clone()))
-            },
-            Some(BranchUpstream::Unconfigured) | None => reference
-                .parse()
-                .map(Self::LocalOnly)
-                .map_err(|_| GitError::InvalidReferenceName {
-                    source: format!(
-                        "Integration branch selection at {}",
-                        objects.root().display()
-                    )
-                    .into(),
-                    reference,
-                }),
+        if let Some(upstream) = objects
+            .upstream_references()?
+            .get(&reference)
+            .and_then(BranchUpstream::proof_reference)
+        {
+            return Ok(Self::Upstream(upstream.clone()));
         }
+        reference
+            .parse()
+            .map(Self::LocalOnly)
+            .map_err(|_| GitError::InvalidReferenceName {
+                source: format!(
+                    "Integration branch selection at {}",
+                    objects.root().display()
+                )
+                .into(),
+                reference,
+            })
     }
 
     pub(crate) fn commit(&self, objects: &OperationObjectReader) -> Result<GitObjectId, GitError> {
@@ -112,50 +115,6 @@ impl IntegrationProofRef {
     }
 }
 
-/// The local copy of a remote branch, in the words of a user.
-pub(crate) struct RemoteBranchCopy {
-    /// The short name of the copy, such as `origin/main`.
-    pub(crate) name:          String,
-    pub(crate) remote:        String,
-    /// The command that updates the copy.
-    pub(crate) fetch_command: String,
-}
-
-impl RemoteBranchCopy {
-    /// The copy that judges a merge into this branch. A branch with no remote has none.
-    pub(crate) fn of(
-        objects: &OperationObjectReader,
-        branch: &str,
-    ) -> Result<Option<Self>, GitError> {
-        let branch = format!("{GIT_LOCAL_BRANCH_REF_PREFIX}{branch}");
-        let upstream = objects.upstream_references()?.get(&branch);
-        let Some(BranchUpstream::Configured(reference) | BranchUpstream::Unmapped(reference)) =
-            upstream
-        else {
-            return Ok(None);
-        };
-        let Some(name) = reference.as_str().strip_prefix(GIT_TRACKING_REF_PREFIX) else {
-            return Ok(None);
-        };
-        let (remote, remote_branch) = name.split_once('/').unwrap_or((name, name));
-        let fetch_command = match upstream {
-            // Without a refspec, a plain fetch does not update the copy.
-            Some(BranchUpstream::Unmapped(_)) => {
-                format!(
-                    "git fetch {remote} +{remote_branch}:{reference}",
-                    reference = reference.as_str()
-                )
-            },
-            _ => format!("git fetch {remote}"),
-        };
-        Ok(Some(Self {
-            name: name.to_owned(),
-            remote: remote.to_owned(),
-            fetch_command,
-        }))
-    }
-}
-
 /// The target's upstream commit, if its ref and object are available locally.
 pub(crate) enum LocalTargetUpstream {
     Available(GitObjectId),
@@ -167,9 +126,10 @@ pub(crate) fn local_target_upstream(
     branch: &str,
 ) -> Result<LocalTargetUpstream, GitError> {
     let branch = format!("{GIT_LOCAL_BRANCH_REF_PREFIX}{branch}");
-    let upstreams = objects.upstream_references()?;
-    let Some(BranchUpstream::Configured(reference) | BranchUpstream::Unmapped(reference)) =
-        upstreams.get(&branch)
+    let Some(reference) = objects
+        .upstream_references()?
+        .get(&branch)
+        .and_then(BranchUpstream::proof_reference)
     else {
         return Ok(LocalTargetUpstream::Unavailable);
     };

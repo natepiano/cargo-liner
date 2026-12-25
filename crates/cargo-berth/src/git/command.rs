@@ -17,6 +17,7 @@ use super::child::ChildProcess;
 use super::constants::BERTH_EXECUTABLE_ENVIRONMENT;
 use super::constants::CHILD_NO_OPTIONAL_LOCKS_ARG as GIT_NO_OPTIONAL_LOCKS_ARG;
 use super::constants::GIT_BINARY;
+use super::constants::GIT_COMMAND_DEADLINE;
 use super::constants::GIT_CONFIG_COUNT_ENVIRONMENT;
 use super::constants::GIT_CONFIG_KEY_PREFIX;
 use super::constants::GIT_CONFIG_VALUE_PREFIX;
@@ -57,7 +58,7 @@ pub(crate) fn with_spawn_lock<T>(operation: impl FnOnce() -> T) -> io::Result<T>
 
 /// Capture output without holding the spawn lock while the child runs.
 pub(super) fn command_output(command: &mut Command) -> io::Result<Output> {
-    child::command_output(command, child::GIT_COMMAND_DEADLINE)
+    child::command_output(command, GIT_COMMAND_DEADLINE)
         .map_err(|error| command_error(command, error))
 }
 
@@ -299,7 +300,7 @@ fn command_output_with_input(mut command: Command, input: &[u8]) -> io::Result<O
 pub(super) fn child_output_with_input(child: ChildProcess, input: &[u8]) -> io::Result<Output> {
     let description = child.command().to_owned();
     child
-        .output(input.to_vec(), child::GIT_COMMAND_DEADLINE, |_| {})
+        .output(input.to_vec(), GIT_COMMAND_DEADLINE, |_| {})
         .map_err(|error| child::process_error(&description, error))
 }
 

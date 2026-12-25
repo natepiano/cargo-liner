@@ -446,8 +446,7 @@ fn observe_target_footprint(
         })?;
     let paths = committed
         .into_iter()
-        .chain(working_tree.tracked_paths.iter().cloned())
-        .chain(working_tree.untracked_paths.iter().cloned())
+        .chain(working_tree.uncommitted_paths().cloned())
         .collect();
     let Ok(scopes) = DeclaredReservationScopeSet::from_file_paths(paths) else {
         return Ok(FootprintObservation::Empty);
@@ -763,8 +762,7 @@ impl EnrollmentComparisons {
                                     comparison_diagnostic(&other.head, &worktree.head, &error),
                                 )
                             })?;
-                        remaining.extend(worktree.working_tree.tracked_paths.iter().cloned());
-                        remaining.extend(worktree.working_tree.untracked_paths.iter().cloned());
+                        remaining.extend(worktree.working_tree.uncommitted_paths().cloned());
                         Ok(remaining)
                     });
             }

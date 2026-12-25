@@ -756,7 +756,6 @@ fn build_reference_fixes(
 mod tests {
     use std::cmp::Reverse;
     use std::collections::BTreeSet;
-    use std::path::Path;
 
     use anyhow::Context;
     use proc_macro2::LineColumn;
@@ -765,15 +764,10 @@ mod tests {
 
     use super::FunctionImportPolicy;
     use super::ImportRewritePlan;
+    use crate::fixes::fixture_analysis;
     use crate::fixes::imports::ImportSource;
     use crate::fixes::imports::ModuleImports;
     use crate::rust_syntax::ParsedSources;
-    use crate::selection::CARGO_TARGET_KIND_LIB;
-    use crate::selection::PackageMetadata;
-    use crate::selection::Selection;
-    use crate::selection::SelectionScope;
-    use crate::selection::TargetMetadata;
-    use crate::selection::TargetSupport;
 
     #[test]
     fn module_import_keeps_test_binding_reached_through_super() -> anyhow::Result<()> {
@@ -1012,7 +1006,8 @@ mod tests {
         ] {
             std::fs::write(root.join(file), text)?;
         }
-        let selection = selection_with_targets(&root, &["src/lib.rs", "tests/ticket.rs"]);
+        let selection =
+            fixture_analysis::fixture_selection(&root, &["src/lib.rs", "tests/ticket.rs"]);
         let sources = ParsedSources::for_selection(&selection);
         let scan = super::scan_selection(&selection, &sources)?;
         let reported = scan
@@ -1022,38 +1017,6 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(reported.is_empty(), "{reported:?}");
         Ok(())
-    }
-
-    fn selection_with_targets(root: &Path, crate_roots: &[&str]) -> Selection {
-        Selection {
-            manifest_path:    root.join("Cargo.toml"),
-            manifest_dir:     root.to_path_buf(),
-            workspace_root:   root.to_path_buf(),
-            target_directory: root.join("target"),
-            analysis_root:    root.to_path_buf(),
-            scope:            SelectionScope::SinglePackage,
-            package_roots:    vec![root.to_path_buf()],
-            packages:         vec![PackageMetadata {
-                id:               "switched_off_fixture".to_string(),
-                manifest_path:    root.join("Cargo.toml"),
-                root:             root.to_path_buf(),
-                dependency_names: BTreeSet::new(),
-                targets:          crate_roots
-                    .iter()
-                    .map(|crate_root| TargetMetadata {
-                        kind:              vec![CARGO_TARGET_KIND_LIB.to_string()],
-                        crate_types:       vec![CARGO_TARGET_KIND_LIB.to_string()],
-                        name:              (*crate_root).to_string(),
-                        src_path:          root.join(crate_root),
-                        edition:           "2024".to_string(),
-                        required_features: Vec::new(),
-                        doc:               TargetSupport::Enabled,
-                        doctest:           TargetSupport::Enabled,
-                        test:              TargetSupport::Enabled,
-                    })
-                    .collect(),
-            }],
-        }
     }
 
     #[test]

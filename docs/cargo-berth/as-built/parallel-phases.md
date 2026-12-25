@@ -72,7 +72,7 @@ Callers:
   - `append_merged_run_endings` handles an active run that did work, has an `Empty` extent, and has a head that is an ancestor of trunk. If the holder went to a commit that is not the tip of its claim branch, `observe_left_work` adds the unmerged paths of the reservation on that branch to its extent, so the extent is not `Empty`. It appends `Checkpoint`, `EvidenceRevalidated` and `Release`, but only when `judge_integration` returns `Integrated` and `TargetUpstreams::confirm_merge` returns `Confirmed`.
 - **`verb/release/mod.rs`.** `outstanding_operation` calls it (see below).
 
-### One-call integrated release (`crates/cargo-berth/src/verb/release/mod.rs`, `crates/cargo-berth/src/ledger/handle.rs`)
+### One-call integrated release (`crates/cargo-berth/src/verb/release/mod.rs`, `crates/cargo-berth/src/verb/release/removed_holder.rs`, `crates/cargo-berth/src/ledger/handle.rs`)
 
 `execute` reconciles first. A bare `release` calls `reconcile_for_release`, which can read the upstream. A `--keep-work` or `--abandon` release calls `reconcile::reconcile`, which reads no remote. If the upstream read for the requested reservation fails, a bare `release` returns `release_target_unread` (exit 8, `reservation_state` `open`), and the reservation stays open. Otherwise `release_reconciled_request` checks in this order:
 

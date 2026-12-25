@@ -538,7 +538,9 @@ branch of a merged reservation:
 
 A `check` or `claim` that an overlap blocks adds one line for each blocking
 reservation whose merge is only in the local target branch, and for each one
-whose upstream has no local copy.
+whose upstream has no local copy. It adds no line for a reservation when a
+requested file that the reservation blocks has an uncommitted or untracked change
+in the holder's worktree, or when the holder has no commit after its claim.
 
 These lines come before the automatic release lines. The `presentation` adds one
 block for each, with the summary

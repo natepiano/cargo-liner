@@ -266,7 +266,7 @@ fn snapshot(
     hooked: HashMap<ReservationScopePath, CoordinationRunId>,
 ) -> Observation {
     let mut files = Files::new();
-    for path in current.tracked_paths.iter().chain(&current.untracked_paths) {
+    for path in current.uncommitted_paths() {
         let previous = saved.and_then(|before| before.files.get(path));
         let content = Content::read(&repository.repository_root().join(path.as_str()), previous)
             .unwrap_or(Content::Unknown);

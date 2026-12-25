@@ -54,6 +54,7 @@ pub use constants::BLOCKED_BY_ORDERING_EXIT_CODE;
 pub use constants::CLAUDE_CODE_SESSION_ENVIRONMENT;
 pub use constants::CONFIGURATION_PATH;
 pub use constants::FIRST_RUN;
+use constants::GIT_COMMAND_DEADLINE;
 pub use constants::MAIN_COORDINATION_RUN_ID;
 pub use constants::RESERVATION_OPEN_EXIT_CODE;
 pub use constants::RESERVATION_UNJUDGED_EXIT_CODE;
@@ -118,7 +119,7 @@ pub use test_process_group::TestProcessGroup;
 /// # Errors
 /// Returns a named timeout, spawn error, or pipe error.
 pub fn command_output(command: &mut Command) -> std::io::Result<Output> {
-    child_process::command_output(command, child_process::GIT_COMMAND_DEADLINE)
+    child_process::command_output(command, GIT_COMMAND_DEADLINE)
 }
 
 /// Capture a fixture whose full setup needs a caller-selected deadline.

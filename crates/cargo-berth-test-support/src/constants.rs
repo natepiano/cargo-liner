@@ -1,5 +1,7 @@
 //! Constants shared by more than one fixture module.
 
+use std::time::Duration;
+
 include!("../../cargo-berth/src/git/constants/child.rs");
 
 // coordination runs
