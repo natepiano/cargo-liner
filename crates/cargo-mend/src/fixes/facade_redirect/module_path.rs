@@ -1,4 +1,7 @@
+use std::borrow::Cow;
 use std::iter;
+
+use syn::Ident;
 
 use crate::rust_syntax::PathAnchor;
 
@@ -86,6 +89,20 @@ pub(super) fn child_name<'a>(
     }
 }
 
+/// The path of `segments` in source code.
+pub(super) fn source_path<'a>(segments: impl Iterator<Item = &'a str>) -> String {
+    segments.map(source_segment).collect::<Vec<_>>().join("::")
+}
+
+/// `segment` in source code, where a name that is a keyword starts with `r#`.
+fn source_segment(segment: &str) -> Cow<'_, str> {
+    if PathAnchor::from(segment) == PathAnchor::Name && syn::parse_str::<Ident>(segment).is_err() {
+        Cow::Owned(format!("r#{segment}"))
+    } else {
+        Cow::Borrowed(segment)
+    }
+}
+
 /// The relationship that determines an import's accepted spelling.
 enum ImportPathRelation<'a> {
     CurrentModule,
@@ -111,17 +128,16 @@ impl<'a> ImportPathRelation<'a> {
     }
 
     fn render(&self, rename: Option<&str>) -> String {
-        let segments: Vec<&str> = match self {
-            Self::CurrentModule => vec!["self"],
-            Self::Descendant { suffix } => suffix.iter().map(String::as_str).collect(),
-            Self::SharedParent { suffix } => iter::once("super")
-                .chain(suffix.iter().map(String::as_str))
-                .collect(),
-            Self::CrateRooted { target } => iter::once("crate")
-                .chain(target.iter().map(String::as_str))
-                .collect(),
+        let mut path = match self {
+            Self::CurrentModule => "self".to_owned(),
+            Self::Descendant { suffix } => source_path(suffix.iter().map(String::as_str)),
+            Self::SharedParent { suffix } => {
+                source_path(iter::once("super").chain(suffix.iter().map(String::as_str)))
+            },
+            Self::CrateRooted { target } => {
+                source_path(iter::once("crate").chain(target.iter().map(String::as_str)))
+            },
         };
-        let mut path = segments.join("::");
         if let Some(rename) = rename {
             path.push_str(" as ");
             path.push_str(rename);

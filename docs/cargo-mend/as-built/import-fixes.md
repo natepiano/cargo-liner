@@ -80,6 +80,34 @@ A destination glob that can provide the binding or trait prevents redundant impo
 - The block binds the first name of the import path. The moved import and an import such as `use anyhow::anyhow` do not count. An alias such as `use tools::v2 as tools` counts.
 
 An import whose `cfg` condition does not overlap the moved import does not count.
+`move_import` also keeps an import of a `macro_rules!` macro of the same scope or of a block around the import. At the top of the module, that macro is not yet in scope (E0432).
+
+`TargetModule::move_conflict` in `fixes/imports_at_top/name_uses.rs` looks for each use of the imported name before `imports_at_top` moves an import.
+It follows name lookup from each use out to the module, and keeps the import in these cases:
+
+- The use finds the import now, and finds a parameter, a variable or a generic parameter after the move.
+- The use finds the import now, and a macro of a block between the import and the module can declare the name.
+- The use finds nothing in the module now, such as the prelude name `Result`, and finds the import after the move.
+- A block around the import has a macro that can declare the first name of the import path.
+
+A child module counts when a glob leads from it to the module. `move_conflict` reads the files of child modules through the module map.
+A value use counts only when `can_supply_value` cannot prove that the import supplies no value.
+A use in the tokens of a macro counts as each kind of use.
+
+The check has these limits:
+
+- It reads a pattern name with a lowercase first letter as a new variable, not as a constant.
+- It does not know the names that an item macro declares in a module.
+- It does not look at method calls. A moved trait can add a second method of the same name (E0034).
+- It does not see that a tuple struct with the name of its crate hides that crate.
+
+These correct moves do not occur:
+
+- The import is of a prelude item, such as `std::convert::TryFrom`, and other code uses the prelude name.
+- A closure in the tokens of a macro has a parameter with the name of the import.
+- A macro has the name of its crate, and its block and other code both use a path of that crate.
+- A child module has a glob of an enum from a different crate or from a block.
+- A child module has a glob, and mend cannot find the module of its path.
 
 `plan_module_imports` declines an inserted import in an included file and permits the replacement of an existing one.
 It also declines an edit that adds, removes or renames a name that the included text of the file has.
@@ -101,7 +129,11 @@ Three fixes therefore write no child path in a block when a binding can hide its
 - `analyze_function_import` keeps the written module path when the shorter path starts with a child name.
 - `CallerRewriter::import_path` in `fixes/facade_redirect/caller_rewrite.rs` writes `crate_path` when `BlockBindings::lookup_name` returns `MayBind` for the child name.
   `BlockBindings` comes from `fixes/inline_path_qualified_type/block_bindings.rs`.
-  A glob or a statement macro such as `println!` can bind each name.
+  A glob can bind each name. A statement macro can also bind each name, except a macro of the standard library that `MacroBindings::binds_no_name` knows.
+
+`CallerRewriter` also makes no change to a caller path whose first name a nearer block can bind.
+`CallerRewriter::decline_unproven` then records the redirect in `FileRedirects::declined`.
+`plan_file_callers` and `pub_use_fixes::scan_selection` keep each re-export that has a declined redirect.
 
 An import in a function body that depends on a name of another such import moves to the file top one pass later.
 A chain of three such imports can therefore need a second `mend --fix`.

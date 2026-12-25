@@ -110,24 +110,14 @@ const BUILT_IN_ATTRIBUTES: BuiltInAttributes = BuiltInAttributes {
 
 impl BlockBindings {
     pub(in crate::fixes) fn collect(block: &Block, binds_no_name: impl Fn(&Path) -> bool) -> Self {
+        if macro_binding(block, binds_no_name) == BlockBinding::MayBind {
+            return Self::Unknown;
+        }
         let mut names = BTreeSet::new();
         for statement in &block.stmts {
-            let item = match statement {
-                Stmt::Item(item) => item,
-                Stmt::Macro(StmtMacro { attrs, mac, .. })
-                | Stmt::Expr(Expr::Macro(ExprMacro { attrs, mac }), _) => {
-                    if attribute_binding(attrs) == BlockBinding::MayBind
-                        || !binds_no_name(&mac.path)
-                    {
-                        return Self::Unknown;
-                    }
-                    continue;
-                },
-                _ => continue,
+            let Stmt::Item(item) = statement else {
+                continue;
             };
-            if attribute_binding(imports::item_attributes(item)) == BlockBinding::MayBind {
-                return Self::Unknown;
-            }
             let name = match item {
                 Item::Use(item_use) => {
                     for binding in imports::collect_use_bindings(&item_use.tree) {
@@ -155,12 +145,6 @@ impl BlockBindings {
                     names.extend(foreign_names);
                     continue;
                 },
-                Item::Macro(item)
-                    if item.mac.path.is_ident("macro_rules") && item.ident.is_some() =>
-                {
-                    continue;
-                },
-                Item::Macro(_) | Item::Verbatim(_) => return Self::Unknown,
                 _ => {
                     let Some(name) = scope::declared_item_name(item) else {
                         continue;
@@ -207,6 +191,36 @@ impl BlockBindings {
                 Self::Named(_) => {},
             }
         }
+        BlockBinding::Absent
+    }
+}
+
+/// Whether a macro, an attribute or an item that `syn` does not parse can declare a name in
+/// `block`. `binds_no_name` tells whether a statement macro declares none.
+pub(in crate::fixes) fn macro_binding(
+    block: &Block,
+    binds_no_name: impl Fn(&Path) -> bool,
+) -> BlockBinding {
+    let can_bind = block.stmts.iter().any(|statement| match statement {
+        Stmt::Item(item) => {
+            attribute_binding(imports::item_attributes(item)) == BlockBinding::MayBind
+                || match item {
+                    Item::Macro(item) => {
+                        !item.mac.path.is_ident("macro_rules") || item.ident.is_none()
+                    },
+                    Item::Verbatim(_) => true,
+                    _ => false,
+                }
+        },
+        Stmt::Macro(StmtMacro { attrs, mac, .. })
+        | Stmt::Expr(Expr::Macro(ExprMacro { attrs, mac }), _) => {
+            attribute_binding(attrs) == BlockBinding::MayBind || !binds_no_name(&mac.path)
+        },
+        Stmt::Local(_) | Stmt::Expr(..) => false,
+    });
+    if can_bind {
+        BlockBinding::MayBind
+    } else {
         BlockBinding::Absent
     }
 }

@@ -240,18 +240,7 @@ pub(crate) fn scan_selection(
     for package_root in &selection.package_roots {
         let source_root = package_root.join(SOURCE_DIR_SRC);
         let module_map = sources.module_map(&source_root);
-        // The library of the package is an external crate for its other targets. A file can belong
-        // to more than one target, so the name counts in each file.
-        let external_crates = selection
-            .package_at(package_root)
-            .map_or_default(|package| {
-                package
-                    .dependency_names
-                    .iter()
-                    .cloned()
-                    .chain(package.library_name())
-                    .collect::<BTreeSet<_>>()
-            });
+        let external_crates = selection.external_crates(package_root);
         for path in ModuleImports::source_files(sources, package_root) {
             let (findings, fixes) = scan_file(
                 selection.analysis_root.as_path(),

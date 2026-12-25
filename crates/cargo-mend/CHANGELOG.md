@@ -37,6 +37,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Change the calls of a function import in signatures, types, patterns and generic arguments. `--fix` changed the import but not these calls, so the build failed with E0425 or the call used a different function.
 - Keep a path that starts with `crate::` in a block when the shorter path can find a different module. `--fix` and `--fix-pub-use` wrote `tools::Item` next to a different `tools` import. The code then used a different item, or the build failed and all fixes were rolled back.
 - Keep an import in its block when a nearer import, item or glob of an outer block can take its name after the move. Also keep it when its path starts with a name of a block, such as `use Choice::First` with a local enum `Choice`. `--fix` moved the import, so the code used a different item, or the build failed and all fixes were rolled back.
+- Keep an import in its block when the move can change what a name means. Examples:
+  - A parameter, a variable or a generic parameter outside the block has the name of the import.
+  - Other code of the module uses the name without an import, such as `Result` or `drop`. The code of a child module with `use super::*` counts.
+  - A macro of a block can make the name.
+  - The import is of a `macro_rules!` macro of the same file.
+
+  `--fix` moved the import, so the code used a different item, or the build failed and all fixes were rolled back.
+- Keep a re-export when a caller in a block writes its path through a name that the block can bind to a different module. `--fix` and `--fix-pub-use` changed the path of that caller.
+- Change a caller that writes the path of a re-export through a raw module name such as `r#async`. `--fix` did not find that caller.
 
 ## [0.23.0] - 2026-12-01
 

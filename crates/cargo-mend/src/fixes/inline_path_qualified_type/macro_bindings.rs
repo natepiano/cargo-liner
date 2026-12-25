@@ -19,6 +19,7 @@ const STANDARD_MACROS: &[(&str, MacroCrates)] = &[
     ("assert", MacroCrates::StdAndCore),
     ("assert_eq", MacroCrates::StdAndCore),
     ("assert_ne", MacroCrates::StdAndCore),
+    ("dbg", MacroCrates::Std),
     ("debug", MacroCrates::LogAndTracing),
     ("debug_assert", MacroCrates::StdAndCore),
     ("debug_assert_eq", MacroCrates::StdAndCore),
@@ -46,6 +47,7 @@ const STANDARD_MACROS: &[(&str, MacroCrates)] = &[
     ("todo", MacroCrates::StdAndCore),
     ("trace", MacroCrates::LogAndTracing),
     ("trace_span", MacroCrates::Tracing),
+    ("unimplemented", MacroCrates::StdAndCore),
     ("unreachable", MacroCrates::StdAndCore),
     ("vec", MacroCrates::StdAndAlloc),
     ("warn", MacroCrates::LogAndTracing),
@@ -78,7 +80,7 @@ impl MacroCrates {
 }
 
 #[derive(Default)]
-pub(super) struct MacroBindings {
+pub(in crate::fixes) struct MacroBindings {
     shadowing_names: BTreeSet<String>,
     prelude:         PreludeMacros,
 }
@@ -91,14 +93,18 @@ enum PreludeMacros {
 }
 
 impl MacroBindings {
-    pub(super) fn collect(file: &File) -> Self {
+    pub(in crate::fixes) fn collect(file: &File) -> Self {
         let mut bindings = Self::default();
         bindings.record_attributes(&file.attrs);
         bindings.visit_file(file);
         bindings
     }
 
-    pub(super) fn binds_no_name(&self, path: &Path, module_imports: &MacroImports) -> bool {
+    pub(in crate::fixes) fn binds_no_name(
+        &self,
+        path: &Path,
+        module_imports: &MacroImports,
+    ) -> bool {
         let mut segments = path.segments.iter();
         let Some(first) = segments.next() else {
             return false;
@@ -166,12 +172,12 @@ impl Visit<'_> for MacroBindings {
 }
 
 #[derive(Default)]
-pub(super) struct MacroImports {
+pub(in crate::fixes) struct MacroImports {
     targets: BTreeMap<String, String>,
 }
 
 impl MacroImports {
-    pub(super) fn collect(items: &[Item]) -> Self {
+    pub(in crate::fixes) fn collect(items: &[Item]) -> Self {
         let mut targets = BTreeMap::new();
         for item in items {
             if let Item::Use(item) = item

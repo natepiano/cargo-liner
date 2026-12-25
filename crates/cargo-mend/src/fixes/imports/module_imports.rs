@@ -41,6 +41,24 @@ use crate::rust_syntax::IncludedText;
 use crate::rust_syntax::ParsedSources;
 use crate::rust_syntax::PathAnchor;
 
+/// Where the lookup of the first name of an import path starts.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PathStart {
+    Scope,
+    /// The path starts with `::`, so its first name is a crate.
+    CrateList,
+}
+
+impl From<&ItemUse> for PathStart {
+    fn from(item_use: &ItemUse) -> Self {
+        if item_use.leading_colon.is_some() {
+            Self::CrateList
+        } else {
+            Self::Scope
+        }
+    }
+}
+
 /// A resolved target and the identifier it binds in one lexical scope.
 #[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
 struct ImportedName {
@@ -49,11 +67,11 @@ struct ImportedName {
 }
 
 impl ImportedName {
-    fn resolve(binding: &UseBinding, absolute: bool, scope: &ScopeImports) -> Self {
+    fn resolve(binding: &UseBinding, path_start: PathStart, scope: &ScopeImports) -> Self {
         let module = &scope.module;
         let path = binding.path();
         let segments = path.split("::").collect::<Vec<_>>();
-        let target = if absolute {
+        let target = if path_start == PathStart::CrateList {
             format!("::{path}")
         } else {
             match segments.first().copied() {
@@ -102,10 +120,19 @@ enum ItemBinding {
 }
 
 struct ScopeImports {
-    range:  Range<usize>,
-    module: Vec<String>,
-    names:  BTreeMap<ImportedName, Vec<ImportClaim>>,
-    items:  BTreeMap<String, ItemBinding>,
+    range:        Range<usize>,
+    module:       Vec<String>,
+    names:        BTreeMap<ImportedName, Vec<ImportClaim>>,
+    items:        BTreeMap<String, ItemBinding>,
+    /// The `macro_rules!` macros of the module. A `use` can name one only below its definition.
+    local_macros: BTreeSet<String>,
+}
+
+impl ScopeImports {
+    /// Whether the import path `path` names a `macro_rules!` macro of the scope.
+    fn names_local_macro(&self, path: &str) -> bool {
+        self.local_macros.contains(path) && !self.items.contains_key(path)
+    }
 }
 
 /// One owner for retained imports, scan-time reservations and final proposals.
@@ -290,7 +317,7 @@ impl ModuleImports {
         collect_use_bindings(&item.tree).iter().any(|binding| {
             binding.name().is_some_and(|name| {
                 !self.edited_names.contains(&(scope, name.to_string()))
-                    && !self.covered(scope, binding, item.leading_colon.is_some(), &condition)
+                    && !self.covered(scope, binding, PathStart::from(item), &condition)
                     && self.included_text_can_have(scope, name)
             })
         })
@@ -372,10 +399,11 @@ impl ModuleImports {
     ) -> Result<Self> {
         let mut imports = Self {
             scopes:          vec![ScopeImports {
-                range:  0..usize::MAX,
-                module: module.to_vec(),
-                names:  BTreeMap::new(),
-                items:  BTreeMap::new(),
+                range:        0..usize::MAX,
+                module:       module.to_vec(),
+                names:        BTreeMap::new(),
+                items:        BTreeMap::new(),
+                local_macros: BTreeSet::new(),
             }],
             candidates:      Vec::new(),
             edited_names:    BTreeSet::new(),
@@ -504,14 +532,11 @@ impl ModuleImports {
         let bindings = collect_use_bindings(&item.tree);
         if bindings
             .iter()
-            .all(|binding| self.covered(scope, binding, item.leading_colon.is_some(), &condition))
+            .all(|binding| self.covered(scope, binding, PathStart::from(&item), &condition))
         {
             let existing = bindings.iter().any(|binding| {
-                let key = ImportedName::resolve(
-                    binding,
-                    item.leading_colon.is_some(),
-                    &self.scopes[scope],
-                );
+                let key =
+                    ImportedName::resolve(binding, PathStart::from(&item), &self.scopes[scope]);
                 self.scopes[scope].names.get(&key).is_some_and(|claims| {
                     claims.iter().any(|claim| {
                         matches!(
@@ -552,11 +577,11 @@ impl ModuleImports {
         &self,
         scope: usize,
         binding: &UseBinding,
-        absolute: bool,
+        path_start: PathStart,
         condition: &ImportCondition,
     ) -> bool {
         let scope = &self.scopes[scope];
-        let key = ImportedName::resolve(binding, absolute, scope);
+        let key = ImportedName::resolve(binding, path_start, scope);
         scope.names.get(&key).is_some_and(|claims| {
             let coverage = claims
                 .iter()
@@ -565,6 +590,32 @@ impl ModuleImports {
                 });
             condition.implies(&coverage)
         })
+    }
+
+    /// The path of the module at `offset`.
+    pub(in crate::fixes) fn module_at(&self, offset: usize) -> &[String] {
+        &self.scopes[self.scope_at(offset)].module
+    }
+
+    /// Whether an import or an item of the module at `offset` binds `name` in some build.
+    pub(in crate::fixes) fn binds_name(&self, offset: usize, name: &str) -> bool {
+        let scope = &self.scopes[self.scope_at(offset)];
+        scope.items.contains_key(name) || scope.names.keys().any(|binding| binding.name == name)
+    }
+
+    /// Whether the module at `offset` has the import `binding` of `item` in each build.
+    pub(in crate::fixes) fn has_import(
+        &self,
+        offset: usize,
+        binding: &UseBinding,
+        item: &ItemUse,
+    ) -> bool {
+        self.covered(
+            self.scope_at(offset),
+            binding,
+            PathStart::from(item),
+            &ImportCondition::Always,
+        )
     }
 
     /// Plans the move of `item`, which starts at `item_offset`, to the scope at `offset`.
@@ -596,8 +647,10 @@ impl ModuleImports {
         let bindings = collect_use_bindings(&item.tree);
         let mut duplicate = true;
         for binding in &bindings {
-            let key = ImportedName::resolve(binding, item.leading_colon.is_some(), scope);
-            if scope.items.contains_key(&key.name) {
+            let key = ImportedName::resolve(binding, PathStart::from(item), scope);
+            let names_local_macro =
+                item.leading_colon.is_none() && scope.names_local_macro(binding.path());
+            if names_local_macro || scope.items.contains_key(&key.name) {
                 return ImportMove::Blocked;
             }
             let mut same = false;
@@ -638,7 +691,7 @@ impl ModuleImports {
         item_offset: usize,
         condition: &ImportCondition,
     ) -> bool {
-        let absolute = item.leading_colon.is_some();
+        let path_start = PathStart::from(item);
         let bindings = collect_use_bindings(&item.tree);
         self.scopes
             .iter()
@@ -648,7 +701,7 @@ impl ModuleImports {
             .any(|(index, scope)| {
                 matches!(self.scope_globs(index, condition), ScopeGlobs::Unlisted)
                     || bindings.iter().any(|binding| {
-                        let key = ImportedName::resolve(binding, absolute, scope);
+                        let key = ImportedName::resolve(binding, path_start, scope);
                         scope.items.contains_key(&key.name)
                             || scope.names.iter().any(|(existing, claims)| {
                                 existing.name == key.name
@@ -657,7 +710,7 @@ impl ModuleImports {
                                         .iter()
                                         .any(|claim| claim.condition.overlaps(condition))
                             })
-                            || (!absolute
+                            || (path_start == PathStart::Scope
                                 && self.supplies_first_name(index, binding, item_offset, condition))
                     })
             })
@@ -682,6 +735,7 @@ impl ModuleImports {
             return false;
         }
         self.scopes[scope].items.contains_key(first_name)
+            || self.scopes[scope].names_local_macro(path)
             || self.candidates.iter().any(|candidate| {
                 let is_moving_import = matches!(
                     &candidate.origin,
@@ -739,14 +793,14 @@ impl ModuleImports {
         for index in order {
             let candidate = &self.candidates[index];
             let scope_index = candidate.scope;
-            let absolute = candidate.item.leading_colon.is_some();
+            let path_start = PathStart::from(&candidate.item);
             let bindings = collect_use_bindings(&candidate.item.tree);
             for (leaf, binding) in bindings.into_iter().enumerate() {
                 if matches!(binding.name(), None | Some("_")) {
                     continue;
                 }
                 let scope = &mut self.scopes[scope_index];
-                let key = ImportedName::resolve(&binding, absolute, scope);
+                let key = ImportedName::resolve(&binding, path_start, scope);
                 let claims = scope.names.entry(key).or_default();
                 Self::reserve_binding(&mut self.candidates, claims, index, leaf);
             }
@@ -1106,6 +1160,7 @@ impl RetainedImports<'_, '_> {
                     module,
                     names: BTreeMap::new(),
                     items: BTreeMap::new(),
+                    local_macros: BTreeSet::new(),
                 });
                 visit(self);
                 self.scope = parent;
@@ -1167,6 +1222,13 @@ impl<'ast> Visit<'ast> for RetainedImports<'_, '_> {
             ),
             _ => None,
         };
+        if let Item::Macro(item_macro) = item
+            && let Some(macro_name) = &item_macro.ident
+        {
+            self.imports.scopes[self.scope]
+                .local_macros
+                .insert(macro_name.to_string());
+        }
         if let Some(name) = name {
             self.imports.scopes[self.scope].items.insert(
                 name,
@@ -1592,7 +1654,12 @@ mod tests {
         ));
         let module: ItemUse = syn::parse_str("use crate::m;")?;
         let bindings = super::collect_use_bindings(&module.tree);
-        assert!(owner.covered(0, &bindings[0], false, &super::ImportCondition::Always));
+        assert!(owner.covered(
+            0,
+            &bindings[0],
+            super::PathStart::Scope,
+            &super::ImportCondition::Always
+        ));
         let offset = text
             .find("use crate::m::one")
             .ok_or_else(|| anyhow::anyhow!("function import"))?;
