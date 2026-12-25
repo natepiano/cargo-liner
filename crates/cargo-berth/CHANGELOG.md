@@ -206,6 +206,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A command no longer waits without a limit for a process that Git started outside its process group and that holds an output pipe open. The read of the output ends at the time limit of the command, and the error names the command and the held pipe (List 5687).
 
+- A command no longer fails with "could not read worktree HEAD" while another program removes a worktree. The removal can give the folder in `.git/worktrees` a temporary name. That name can be an invalid Git reference name, for example when it starts with a dot. `cargo-berth` now asks Git for the list of worktrees in that case (List 6402).
+
 - Calls from different worktrees now record the same evidence status for released work that has no proof on the target. Before, a call that did not ask Git for the target commit of the checkpoint recorded `object_unknown`, and the next call recorded `not_integrated` again. Each of these records ended the quiet answer of the other sessions (List 6127).
 
 - A command no longer stops with "projection is ahead of the journal" when other commands compact the journal three times during its read. It reads the new journal again (List 6127).
