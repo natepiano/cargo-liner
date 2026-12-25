@@ -146,7 +146,7 @@ pub(super) fn module_resolution(
 
 /// A crate-relative path to a declared module. The empty path names the crate root.
 #[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
-struct CanonicalModulePath(Vec<String>);
+pub(super) struct CanonicalModulePath(pub(super) Vec<String>);
 
 /// One name in the module namespace of `parent`.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -155,13 +155,13 @@ struct ModuleBinding {
     name:   String,
 }
 
-struct ModuleResolver<'a> {
+pub(super) struct ModuleResolver<'a> {
     crate_sources: CrateSources<'a>,
     candidates:    BTreeMap<ModuleBinding, BTreeSet<CanonicalModulePath>>,
 }
 
 impl<'a> ModuleResolver<'a> {
-    const fn new(crate_sources: CrateSources<'a>) -> Self {
+    pub(super) const fn new(crate_sources: CrateSources<'a>) -> Self {
         Self {
             crate_sources,
             candidates: BTreeMap::new(),
@@ -170,7 +170,10 @@ impl<'a> ModuleResolver<'a> {
 
     /// Resolve `absolute_segments` until the candidate sets reach a fixed point.
     /// A repeat adds a candidate to a finite set, so re-export cycles terminate.
-    fn resolve_path(&mut self, absolute_segments: &[String]) -> BTreeSet<CanonicalModulePath> {
+    pub(super) fn resolve_path(
+        &mut self,
+        absolute_segments: &[String],
+    ) -> BTreeSet<CanonicalModulePath> {
         loop {
             let mut pass = ModuleResolutionPass {
                 crate_sources:  self.crate_sources,

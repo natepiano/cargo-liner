@@ -35,6 +35,7 @@ use crate::compiler::SOURCE_DIR_SRC;
 use crate::fixes::facade_redirect::IdentifierUse;
 use crate::fixes::facade_redirect::NamingTokens;
 use crate::reporting::FixKind;
+use crate::rust_syntax;
 use crate::rust_syntax::FileModulePath;
 use crate::rust_syntax::IncludedText;
 use crate::rust_syntax::ParsedSources;
@@ -111,13 +112,15 @@ struct ScopeImports {
 /// Scanners ask this owner whether a rewrite is safe; they never maintain a
 /// second set of imports or decide whether two written paths are duplicates.
 pub(in crate::fixes) struct ModuleImports {
-    scopes:        Vec<ScopeImports>,
-    candidates:    Vec<ImportCandidate>,
+    scopes:          Vec<ScopeImports>,
+    candidates:      Vec<ImportCandidate>,
     /// The scope index and the name of each binding whose `ItemUse` a `TaggedFix` edits.
-    edited_names:  BTreeSet<(usize, String)>,
+    edited_names:    BTreeSet<(usize, String)>,
     /// The `edited_names` that the edited `ItemUse` no longer binds.
-    removed_names: BTreeSet<(usize, String)>,
-    included_text: IncludedText,
+    removed_names:   BTreeSet<(usize, String)>,
+    included_text:   IncludedText,
+    /// The names of the dependencies and of the library of the package.
+    external_crates: BTreeSet<String>,
 }
 
 enum ImportOrigin {
@@ -229,6 +232,19 @@ impl ModuleImports {
             included_text,
             ..self
         }
+    }
+
+    /// Let `collides` and `has_external_crate` see the external crates that a path can name without
+    /// an import.
+    pub(in crate::fixes) fn with_external_crates(self, external_crates: BTreeSet<String>) -> Self {
+        Self {
+            external_crates,
+            ..self
+        }
+    }
+
+    pub(in crate::fixes) fn has_external_crate(&self, name: &str) -> bool {
+        names_external_crate(name, &self.external_crates)
     }
 
     /// Whether the text that `include!` adds to the module at `offset` can use `name`. A fix
@@ -355,16 +371,17 @@ impl ModuleImports {
         edits: &[&TaggedFix],
     ) -> Result<Self> {
         let mut imports = Self {
-            scopes:        vec![ScopeImports {
+            scopes:          vec![ScopeImports {
                 range:  0..usize::MAX,
                 module: module.to_vec(),
                 names:  BTreeMap::new(),
                 items:  BTreeMap::new(),
             }],
-            candidates:    Vec::new(),
-            edited_names:  BTreeSet::new(),
-            removed_names: BTreeSet::new(),
-            included_text: IncludedText::default(),
+            candidates:      Vec::new(),
+            edited_names:    BTreeSet::new(),
+            removed_names:   BTreeSet::new(),
+            included_text:   IncludedText::default(),
+            external_crates: BTreeSet::new(),
         };
         let mut collector = RetainedImports {
             source,
@@ -387,10 +404,11 @@ impl ModuleImports {
     }
 
     /// A new binding of `name` collides with a binding of another target in its scope. In a
-    /// scope with a glob, it also collides when the file uses `name` outside
-    /// `rewritten_paths`: the new binding would hide a `name` the glob may bring in. An
-    /// ungated binding of the same target already hides the glob's `name`, so the new binding
-    /// changes nothing. Without such a binding, a `name` in the included text also collides.
+    /// scope with a glob, it also collides when the file uses `name` outside `rewritten_paths`.
+    /// The same is true when `name` is an external crate. The new binding would hide the crate or
+    /// a `name` that the glob may bring in. An ungated binding of the same target already hides
+    /// that `name`, so the new binding changes nothing. Without such a binding, a `name` in the
+    /// included text also collides.
     pub(in crate::fixes) fn collides(
         &self,
         offset: usize,
@@ -419,18 +437,12 @@ impl ModuleImports {
         }
         let repeats_included_name = self.included_text_can_have(scope_index, name);
         match self.scope_globs(scope_index, &ImportCondition::Always) {
-            ScopeGlobs::Absent if !repeats_included_name => return false,
+            ScopeGlobs::Absent if !repeats_included_name && !self.has_external_crate(name) => {
+                return false;
+            },
             ScopeGlobs::Absent | ScopeGlobs::Unlisted => {},
         }
-        let same_target_coverage = scope
-            .names
-            .iter()
-            .filter(|(binding, _)| binding.name == name && binding.target == target)
-            .flat_map(|(_, claims)| claims)
-            .fold(ImportCondition::Never, |coverage, claim| {
-                coverage.union(&claim.condition)
-            });
-        if same_target_coverage.is_always() {
+        if self.imports_module(offset, name, absolute_module) {
             return false;
         }
         if repeats_included_name {
@@ -440,6 +452,25 @@ impl ModuleImports {
             IdentifierUse::Absent => false,
             IdentifierUse::Present | IdentifierUse::Unparseable => true,
         }
+    }
+
+    /// Whether the scope at `offset` imports `absolute_module` as `name` in each build.
+    pub(in crate::fixes) fn imports_module(
+        &self,
+        offset: usize,
+        name: &str,
+        absolute_module: &[String],
+    ) -> bool {
+        let target = format!("crate::{}", absolute_module.join("::"));
+        self.scopes[self.scope_at(offset)]
+            .names
+            .iter()
+            .filter(|(binding, _)| binding.name == name && binding.target == target)
+            .flat_map(|(_, claims)| claims)
+            .fold(ImportCondition::Never, |coverage, claim| {
+                coverage.union(&claim.condition)
+            })
+            .is_always()
     }
 
     /// The globs of `scope` that exist under `condition`.
@@ -918,6 +949,16 @@ fn render_candidate(candidate: &ImportCandidate) -> String {
         rendered.push_str(&item.to_token_stream().to_string());
     }
     rendered
+}
+
+/// Whether `name` is `core`, `std` or one of `external_crates`, which a path can name without an
+/// import.
+pub(in crate::fixes) fn names_external_crate(
+    name: &str,
+    external_crates: &BTreeSet<String>,
+) -> bool {
+    let name = rust_syntax::unraw_name(name);
+    matches!(name, "core" | "std") || external_crates.contains(name)
 }
 
 /// Import-safe proposals and the files whose proposals require their owners
