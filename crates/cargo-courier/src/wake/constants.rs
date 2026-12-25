@@ -35,8 +35,8 @@ pub(super) const PATH_VARIABLE: &str = "PATH";
 /// The delay of a pass that is due.
 pub(super) const SHORTEST_DELAY: Duration = Duration::from_millis(1);
 pub(super) const STOP_COMMAND: &str = "stop";
-pub(super) const SYSTEMCTL: &str = "systemctl";
-pub(super) const SYSTEMD_RUN: &str = "systemd-run";
+pub(crate) const SYSTEMCTL: &str = "systemctl";
+pub(crate) const SYSTEMD_RUN: &str = "systemd-run";
 /// A timer can start one minute late without this property.
 pub(super) const TIMER_ACCURACY: &str = "--timer-property=AccuracySec=1ms";
 pub(super) const TIMER_SUFFIX: &str = ".timer";

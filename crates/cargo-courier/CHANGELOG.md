@@ -61,6 +61,8 @@
 - Print `SENT` with the state `submitted` when the session of the recipient replied to a direct message and no proof of a record came in time.
 - Print `PENDING` with the state `unknown` when that session gave no readable reply to a direct message and no proof of a record came in time.
 - Print the cause of a rejected delivery in `send` and `wake`.
+- Print `FAILED` in `send` when the file of a stored urgent message is absent or damaged before the delivery.
+- Name each message whose file is absent or damaged before its delivery, and the cause, on stderr of `send` and `wake`.
 - Accept `--summary` in `send` and do not use it.
 - Build the index one time when `send` finds no index or an index that does not fit the staff record.
 - Give the due time in the `kept` reply of `receive`, and the value `nothing` when the message waits for nothing.

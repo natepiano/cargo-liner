@@ -1,11 +1,13 @@
 //! The names and limits of the mailbox files.
 
+use std::num::NonZeroUsize;
 use std::time::Duration;
 
+use super::record;
 use crate::bounded::json_shape::ShapeLimits;
 
 // delivery
-/// The time for the change of the mailbox after the transport used the time of the attempt.
+/// The time for a change of the mailbox after its attempt used the time of its own budget.
 pub(super) const SETTLEMENT_TIME: Duration = Duration::from_secs(5);
 
 // files
@@ -18,15 +20,6 @@ pub(super) const TEMPORARY_SUFFIX: &str = ".tmp";
 
 // folders
 pub(super) const DELIVERY_FOLDER: &str = "delivery";
-/// Each folder that can hold files, in the order of a recount. The first one is the mailbox.
-pub(super) const FILE_FOLDERS: [&str; 6] = [
-    "",
-    DELIVERY_FOLDER,
-    PENDING_FOLDER,
-    ROUTINE_RECEIPTS_FOLDER,
-    URGENT_RECEIPTS_FOLDER,
-    TEMPORARY_FOLDER,
-];
 /// The folder of all mailboxes in the state root.
 pub(super) const MAILBOXES_FOLDER: &str = "mailboxes";
 pub(super) const PENDING_FOLDER: &str = "pending";
@@ -39,12 +32,21 @@ pub(super) const URGENT_RECEIPTS_FOLDER: &str = "receipts/urgent";
 pub(super) const LAYOUT: u64 = 1;
 
 // limits
+/// The limits of the file of one claim.
+pub(super) const CLAIM_LIMITS: ShapeLimits =
+    record::list_limits(MAILBOX_MESSAGES, CLAIM_MESSAGE_BYTES, CLAIM_MESSAGE_VALUES);
 /// The largest share of one message in a claim.
 pub(super) const CLAIM_MESSAGE_BYTES: usize = 40;
 pub(super) const CLAIM_MESSAGE_VALUES: usize = 1;
 /// The largest share of one entry in the index.
-pub(super) const INDEX_ENTRY_BYTES: usize = 1_024;
+pub(super) const INDEX_ENTRY_BYTES: usize = 512;
 pub(super) const INDEX_ENTRY_VALUES: usize = 9;
+/// The limits of the index. No setting changes them, so a changed setting never hides the mail.
+pub(super) const INDEX_LIMITS: ShapeLimits =
+    record::list_limits(MAILBOX_MESSAGES, INDEX_ENTRY_BYTES, INDEX_ENTRY_VALUES);
+/// The messages of both priorities that a mailbox can hold, also when a setting permits more. The
+/// index and the schedule have room for the longest form of each one.
+pub(super) const MAILBOX_MESSAGES: usize = 512;
 /// A stored message. The largest body is 16 KiB, and JSON can write one byte as six.
 pub(super) const MESSAGE_LIMITS: ShapeLimits = ShapeLimits {
     bytes:  131_072,
@@ -54,17 +56,36 @@ pub(super) const MESSAGE_LIMITS: ShapeLimits = ShapeLimits {
 /// The largest share of one entry in a receipt page.
 pub(super) const RECEIPT_ENTRY_BYTES: usize = 512;
 pub(super) const RECEIPT_ENTRY_VALUES: usize = 11;
+/// The receipts that a page can hold, also when a setting permits more.
+pub(super) const RECEIPT_PAGE_ENTRIES: usize = 256;
+/// The limits of a receipt page. No setting changes them, so a changed setting never hides a
+/// receipt.
+pub(super) const RECEIPT_PAGE_LIMITS: ShapeLimits = record::list_limits(
+    RECEIPT_PAGE_ENTRIES,
+    RECEIPT_ENTRY_BYTES,
+    RECEIPT_ENTRY_VALUES,
+);
 /// The files that one step of a recount reads.
-pub(super) const RECOUNT_FILES: usize = 64;
+pub(super) const RECOUNT_FILES: NonZeroUsize = NonZeroUsize::new(64).unwrap();
+/// The last copies of one text whose messages the repeat record names.
+pub(super) const REPEAT_COPIES: usize = 4;
 /// The largest share of one entry in the repeat record.
-pub(super) const REPEAT_ENTRY_BYTES: usize = 256;
-pub(super) const REPEAT_ENTRY_VALUES: usize = 5;
+pub(super) const REPEAT_ENTRY_BYTES: usize = 512;
+pub(super) const REPEAT_ENTRY_VALUES: usize = 16;
+/// The limits of the repeat record. No setting changes them, so a changed setting never hides it.
+pub(super) const REPEAT_LIMITS: ShapeLimits =
+    record::list_limits(REPEAT_TEXTS, REPEAT_ENTRY_BYTES, REPEAT_ENTRY_VALUES);
+/// The texts that the repeat record can hold, also when a setting permits more.
+pub(super) const REPEAT_TEXTS: usize = 512;
 /// The schedule, and a file with a list of entries without those entries.
 pub(super) const SCHEDULE_LIMITS: ShapeLimits = ShapeLimits {
-    bytes:  262_144,
+    bytes:  131_072 + MAILBOX_MESSAGES * SCHEDULE_MESSAGE_BYTES,
     depth:  8,
-    values: 8_192,
+    values: 3_584 + MAILBOX_MESSAGES * SCHEDULE_MESSAGE_VALUES,
 };
+/// The largest share of one message in the schedule: its reservation, or later its notice.
+pub(super) const SCHEDULE_MESSAGE_BYTES: usize = 256;
+pub(super) const SCHEDULE_MESSAGE_VALUES: usize = 9;
 
 // lock
 /// The wait between two tries to take the lock.

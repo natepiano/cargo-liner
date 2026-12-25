@@ -673,6 +673,42 @@ fn a_stored_urgent_message_that_another_task_delivers_goes_one_time() -> io::Res
 }
 
 #[test]
+fn a_stored_urgent_message_with_a_damaged_file_is_a_failure() -> io::Result<()> {
+    let machine = machine(CLAUDE_ON)?;
+    assert_eq!(send(&machine, "builder", "first", &[])?.outcome, "KEPT");
+    // The admission of the urgent message stops the timer of the first one, after the urgent
+    // message has its file. The stop damages each file. A JSON error would quote the new content.
+    machine.add_recorder(
+        SYSTEMCTL,
+        &format!(
+            "for file in '{}'/*; do printf '\"quoted\"' > \"$file\"; done\n",
+            machine.mailbox(BUILDER).join("pending").display()
+        ),
+    )?;
+    let peers = peers(&machine)?;
+    let output = urgent_from_codex(&machine, "second").output()?;
+    peers.assert_no_arrival();
+    let result = SendResult::read(&output)?;
+    result.assert((
+        [
+            "FAILED",
+            "the file of the message was lost before the delivery",
+        ],
+        [None, Some("failed"), None],
+    ));
+    let id = result.id.unwrap_or_default();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let line = format!(
+        "cargo-courier: a stored message is lost: message {id} cannot be read: the file holds no \
+         valid message"
+    );
+    assert_eq!(stderr.lines().filter(|found| *found == line).count(), 1);
+    assert_eq!(stderr.matches(&id).count(), 1, "{stderr}");
+    assert!(!stderr.contains("quoted"), "{stderr}");
+    Ok(())
+}
+
+#[test]
 fn a_stored_urgent_message_with_no_receipt_leaves_its_checks_to_a_wake() -> io::Result<()> {
     for (settings, lines) in [
         (

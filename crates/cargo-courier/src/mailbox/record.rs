@@ -1,19 +1,23 @@
 //! The bounded read of one JSON file of a mailbox.
 
-use std::fs::File;
 use std::io::Error;
 use std::io::ErrorKind;
 use std::path::Path;
 
+use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::de::IgnoredAny;
 
 use super::constants::SCHEDULE_LIMITS;
+#[cfg(test)]
+use super::fixture;
 use crate::bounded;
 use crate::bounded::ReadError;
 use crate::bounded::json_shape;
 use crate::bounded::json_shape::JsonError;
 use crate::bounded::json_shape::ShapeLimits;
 use crate::budget::Budget;
+use crate::support::regular_file;
 
 /// Why a mailbox file gave no value.
 #[derive(Debug, thiserror::Error)]
@@ -22,6 +26,8 @@ pub(crate) enum RecordError {
     Missing,
     #[error("the file cannot be opened")]
     Open(#[source] Error),
+    #[error("the path holds no regular file")]
+    NotRegular(#[source] Error),
     #[error(transparent)]
     Read(#[from] ReadError),
     #[error(transparent)]
@@ -37,7 +43,10 @@ impl RecordError {
 
     /// Whether the file exists and its content gives no value.
     pub(super) const fn is_damaged(&self) -> bool {
-        matches!(self, Self::Json(_) | Self::Read(ReadError::TooLarge))
+        matches!(
+            self,
+            Self::NotRegular(_) | Self::Json(_) | Self::Read(ReadError::TooLarge)
+        )
     }
 }
 
@@ -74,9 +83,19 @@ pub(super) fn read_bytes(
     limits: ShapeLimits,
     budget: &mut Budget,
 ) -> Result<Vec<u8>, RecordError> {
-    let file = File::open(path).map_err(|error| match error.kind() {
+    #[cfg(test)]
+    fixture::before_read(path);
+    let file = regular_file::open(path).map_err(|error| match error.kind() {
         ErrorKind::NotFound => RecordError::Missing,
+        ErrorKind::InvalidInput => RecordError::NotRegular(error),
         _ => RecordError::Open(error),
     })?;
     Ok(bounded::read_capped(file, limits.bytes, budget)?)
+}
+
+/// The JSON form of `value`, which a read with the same `limits` accepts.
+pub(super) fn to_bytes<T: Serialize>(value: &T, limits: ShapeLimits) -> Result<Vec<u8>, JsonError> {
+    let json = serde_json::to_vec(value)?;
+    json_shape::parse::<IgnoredAny>(&json, limits)?;
+    Ok(json)
 }

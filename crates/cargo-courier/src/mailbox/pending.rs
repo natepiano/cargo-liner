@@ -56,16 +56,24 @@ impl PendingError {
             _ => false,
         }
     }
+
+    /// The text about a message that is lost for this cause. A `JsonError` can quote the text of
+    /// the message, so its own text is not here.
+    pub(super) fn into_loss_text(self) -> String {
+        let cause = match self {
+            Self::Record(_, RecordError::Json(_)) => {
+                format!("{self}: the file holds no valid message")
+            },
+            cause => format!("{:#}", anyhow::Error::from(cause)),
+        };
+        format!("a stored message is lost: {cause}")
+    }
 }
 
 impl TemporaryMessage {
     /// Gives the file its name in `pending/`.
     pub(super) fn publish(self, lock: &MailboxLock) -> Result<(), PendingError> {
-        Ok(durable::publish(
-            lock,
-            &self.path,
-            &path(lock.folder(), self.id),
-        )?)
+        Ok(durable::publish(lock, &self.path, &file_name(self.id))?)
     }
 
     /// The size of the disk blocks of the file.
@@ -133,18 +141,52 @@ pub(super) fn allocated_bytes(folder: &Path, id: MessageId) -> Result<u64, Pendi
     Ok(durable::allocated_bytes(&path(folder, id))?)
 }
 
-/// Removes the files of the messages `ids`, and gives the size of their disk blocks. The receipt of
-/// each message is durable before this call.
+/// Removes the files of the messages `ids`, and gives the size of their disk blocks. Before this
+/// call, each message has a durable receipt, or its sender got no result.
 pub(super) fn remove(lock: &MailboxLock, ids: &[MessageId]) -> Result<u64, PendingError> {
-    let paths: Vec<_> = ids.iter().map(|id| path(lock.folder(), *id)).collect();
-    Ok(durable::remove(lock, &paths)?)
+    let files: Vec<_> = ids.iter().copied().map(file_name).collect();
+    Ok(durable::remove(lock, &files)?)
 }
 
 /// The checksum of the body.
 pub(super) fn checksum(message: &StoredMessage) -> Checksum { Checksum::of(&message.body) }
 
-fn path(folder: &Path, id: MessageId) -> PathBuf {
-    folder
-        .join(PENDING_FOLDER)
-        .join(format!("{id}{RECORD_SUFFIX}"))
+/// The path of the final file of message `id`.
+pub(super) fn path(folder: &Path, id: MessageId) -> PathBuf { folder.join(file_name(id)) }
+
+/// The file of message `id` in the folder of the mailbox.
+fn file_name(id: MessageId) -> String { format!("{PENDING_FOLDER}/{id}{RECORD_SUFFIX}") }
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod tests {
+    use super::PendingError;
+    use super::RecordError;
+    use crate::bounded::json_shape::JsonError;
+    use crate::identity::MessageId;
+    use crate::message::StoredMessage;
+
+    #[test]
+    fn the_text_of_a_loss_has_the_cause_and_not_the_content() {
+        let id = MessageId::new();
+        let syntax = serde_json::from_str::<StoredMessage>(r#""private""#).unwrap_err();
+        assert!(syntax.to_string().contains("private"), "{syntax}");
+        let damaged = "the file holds no valid message";
+        for (error, cause) in [
+            (RecordError::Json(syntax.into()), damaged),
+            (
+                RecordError::Json(JsonError::DuplicateKey("private".to_owned())),
+                damaged,
+            ),
+            (RecordError::Missing, "the file does not exist"),
+        ] {
+            assert_eq!(
+                PendingError::Record(id, error).into_loss_text(),
+                format!("a stored message is lost: message {id} cannot be read: {cause}")
+            );
+        }
+    }
 }

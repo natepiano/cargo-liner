@@ -101,7 +101,6 @@ impl Prompt {
             root,
             mailboxes,
             self.at,
-            settings,
             || Deadline::after(RECORD_TIMEOUT),
             &mut budget,
         )

@@ -9,7 +9,6 @@ use super::schedule::Schedule;
 use super::schedule::ScheduleError;
 use crate::budget::Budget;
 use crate::budget::Deadline;
-use crate::config::Settings;
 use crate::identity::MailboxId;
 use crate::message::Timestamp;
 
@@ -24,14 +23,13 @@ pub(crate) fn record_prompt(
     root: &Path,
     ids: Vec<MailboxId>,
     at: Timestamp,
-    settings: &Settings,
     mut new_deadline: impl FnMut() -> Deadline,
     budget: &mut Budget,
 ) -> Vec<(MailboxId, MailboxError)> {
     ids.into_iter()
         .filter_map(|id| {
             budget.deadline = new_deadline();
-            let mailbox = Mailbox::at(root, &id, settings);
+            let mailbox = Mailbox::at(root, &id);
             record(&mailbox, at, budget).err().map(|error| (id, error))
         })
         .collect()
@@ -46,7 +44,7 @@ fn record(mailbox: &Mailbox, at: Timestamp, budget: &mut Budget) -> Result<(), M
         return Ok(());
     }
     let lock = mailbox.lock(budget)?;
-    let (schedule, _) = mailbox.read(&lock, budget)?;
+    let (schedule, _) = Mailbox::read(&lock, budget)?;
     let read_version = schedule.version;
     if let Some(schedule) = with_prompt(schedule, at) {
         schedule.commit(&lock, read_version, budget)?;
@@ -115,6 +113,7 @@ mod tests {
     use crate::mailbox::fixture::Fixture;
     use crate::mailbox::fixture::MAILBOX;
     use crate::mailbox::fixture::WAIT;
+    use crate::mailbox::index::Index;
     use crate::mailbox::lock::LockError;
     use crate::mailbox::prompt;
     use crate::wake::timer::ArmedWake;
@@ -133,7 +132,7 @@ mod tests {
         let mailbox =
             fixture::open_mailbox(fixture.root(), name, &fixture.settings, budget).unwrap();
         let lock = mailbox.lock(budget).unwrap();
-        let (mut schedule, _) = mailbox.read(&lock, budget).unwrap();
+        let (mut schedule, _) = Mailbox::read(&lock, budget).unwrap();
         let version = schedule.version;
         let deadline = fixture::time("2026-02-28T10:15:00Z");
         schedule.counts.routine.add(4);
@@ -199,7 +198,7 @@ mod tests {
     fn an_absent_mailbox_stays_absent() {
         let mut fixture = Fixture::new();
         let id = MailboxId::try_from("staff-s0a1b2c3d4e5").unwrap();
-        let mailbox = Mailbox::at(fixture.root(), &id, &fixture.settings);
+        let mailbox = Mailbox::at(fixture.root(), &id);
         record_at(&mailbox, PROMPT, &mut fixture.budget);
         assert_eq!(fs::read_dir(fixture.root()).unwrap().count(), 0);
     }
@@ -209,7 +208,7 @@ mod tests {
         let mut fixture = Fixture::new();
         let mailbox = fixture.open().unwrap();
         let lock = mailbox.lock(&fixture.budget).unwrap();
-        let mut index = mailbox.index(&mut fixture.budget).unwrap();
+        let mut index = Index::read(&mailbox.folder, &mut fixture.budget).unwrap();
         let entry = fixture::publish(&lock, &fixture::message("body"), Priority::Routine);
         index.entries.push(entry);
         let bytes = serde_json::to_vec(&index).unwrap();
@@ -222,7 +221,8 @@ mod tests {
             matches!(result, Err(MailboxError::ScheduleMissing)),
             "{result:?}"
         );
-        assert_eq!(mailbox.index(&mut fixture.budget).unwrap(), index);
+        let stored = Index::read(&mailbox.folder, &mut fixture.budget).unwrap();
+        assert_eq!(stored, index);
         assert!(!mailbox.folder.join(SCHEDULE_FILE).exists());
     }
 
@@ -273,7 +273,6 @@ mod tests {
             &root,
             vec![busy.id, other.id.clone()],
             fixture::time(PROMPT),
-            &fixture.settings,
             || Deadline::after(limits.next().unwrap()),
             &mut fixture.budget,
         );

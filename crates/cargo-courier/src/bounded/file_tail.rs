@@ -20,6 +20,7 @@ use super::constants::COMPRESSED_MARK_BYTES;
 use super::constants::COMPRESSED_MARKS;
 use super::constants::RECORD_END;
 use crate::budget::Budget;
+use crate::support::regular_file;
 
 /// The file behind a path. A new file at the same path has another identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -152,7 +153,7 @@ enum Progress {
 /// The position after the last byte of the file. It reads the first bytes, which show whether the
 /// file is compressed, and the last byte.
 pub(crate) fn cursor_at_end(path: &Path, budget: &mut Budget) -> Result<Cursor, TailError> {
-    let mut file = File::open(path).map_err(CountedReadError::from)?;
+    let mut file = regular_file::open(path).map_err(CountedReadError::from)?;
     let metadata = file.metadata().map_err(CountedReadError::from)?;
     let position = match NonZeroU64::new(metadata.len()) {
         None => Position::StartOfFile,
@@ -251,7 +252,7 @@ pub(crate) fn read_records(
 
 /// Opens the file of `cursor` at `Cursor::position` after it proves that the position is the same.
 fn open_at(cursor: &Cursor, budget: &mut Budget) -> Result<File, TailStop> {
-    let mut file = File::open(&cursor.path)?;
+    let mut file = regular_file::open(&cursor.path)?;
     let metadata = file.metadata()?;
     if FileIdentity::from(&metadata) != cursor.identity {
         return Err(TailStop::Replaced);

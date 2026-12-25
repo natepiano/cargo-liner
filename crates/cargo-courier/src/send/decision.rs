@@ -24,6 +24,7 @@ use crate::mailbox;
 use crate::mailbox::AdmitRequest;
 use crate::mailbox::delivery::Delivered;
 use crate::mailbox::delivery::DeliveryError;
+use crate::mailbox::delivery::RecipientFacts;
 use crate::message;
 use crate::message::AddressType;
 use crate::message::Protection;
@@ -180,7 +181,7 @@ fn store_here(
         Ok(transport) => delivered_report(mailbox::deliver_now(
             &request.message,
             transport.as_ref(),
-            &|budget| Ok(routing::resolve_here(&address, settings, budget)?.into()),
+            &|index_build, budget| RecipientFacts::read(&address, index_build, settings, budget),
             now,
             settings,
             budget,
@@ -275,8 +276,8 @@ fn known_report(answer: Answer, zone: &Zone) -> Report {
     }
 }
 
-/// The result of the delivery of a stored message. It is never a failure, because the mailbox has
-/// the message.
+/// The result of the delivery of a stored message. Only `Delivered::Lost` is a failure. After each
+/// other result, the recipient recorded the message or the mailbox keeps it.
 fn delivered_report(result: Result<Delivered, DeliveryError>) -> Report {
     match result {
         Ok(Delivered::Confirmed) => Report::from(Answer::Confirmed),
@@ -288,9 +289,14 @@ fn delivered_report(result: Result<Delivered, DeliveryError>) -> Report {
             DeliveryState::Uncertain,
             "do not send again; the mailbox keeps the message",
         ),
-        Ok(Delivered::Postponed) => tried_again("the recipient changed before the delivery"),
+        Ok(Delivered::Postponed) => {
+            tried_again("the recipient or the routing index changed before the delivery")
+        },
         // The delivery printed the cause.
         Ok(Delivered::Rejected) => kept_for_retry(),
+        Ok(Delivered::Lost) => Report::from(Answer::Failed {
+            detail: "the file of the message was lost before the delivery".to_owned(),
+        }),
         Ok(Delivered::RouteRefused(error)) => tried_again(Error::from(error)),
         Ok(Delivered::SlotBusy) => tried_again(SlotError::Busy),
         Err(error) if error.is_done_elsewhere() => kept(
@@ -449,7 +455,7 @@ mod tests {
     }
 
     #[test]
-    fn a_stored_urgent_message_never_fails() {
+    fn a_stored_urgent_message_fails_only_when_its_file_is_lost() {
         let again = "KEPT: saved; the mailbox tries again\nSEND_STATE: saved\n";
         for (result, expected) in [
             (
@@ -467,6 +473,11 @@ mod tests {
             ),
             (Ok(Delivered::Postponed), again),
             (Ok(Delivered::Rejected), again),
+            (
+                Ok(Delivered::Lost),
+                "FAILED: the file of the message was lost before the delivery\nSEND_STATE: \
+                 failed\n",
+            ),
             (Ok(Delivered::RouteRefused(RouteError::NotLive)), again),
             (Ok(Delivered::SlotBusy), again),
             (

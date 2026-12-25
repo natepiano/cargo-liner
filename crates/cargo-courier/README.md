@@ -64,6 +64,7 @@ Each other message goes to the mailbox on the machine of the recipient. Stored u
 | The direct message can be at the recipient, but its session did not confirm that it accepted the message, and no proof came in time | `PENDING` | `unknown` |
 | Another task stores the message, or the mailbox or the other machine gave no sure answer | `PENDING` | `unknown` |
 | Proof exists that the message was not stored and did not go to the recipient. After a lost reply, this can also be the stored result: the delivery failed | `FAILED` | `failed` |
+| The file of the stored urgent message was absent or damaged before the delivery. Nothing went to the recipient, and no try follows. You can send the message again | `FAILED` | `failed` |
 | The mailbox is full, or the message or its address does not fit | `REFUSED` | none |
 | The repeat rule held the copy | `HELD` | none |
 
@@ -74,7 +75,7 @@ After `SENT` with `submitted`, the session takes the message at its next step. D
 After `PENDING`, do what `SEND_ACTION` says and do not send the message again.
 `status` knows only stored mail. For direct mail, ask the recipient.
 A `send` that is stopped before its end prints no result. The message can be stored or delivered, so ask the recipient before you send it again.
-The cause of a delivery that waits for the next try is on stderr.
+The cause of a delivery that waits for the next try is on stderr. The cause of a lost message file is there too.
 An urgent delivery on this machine uses one of the `courier.slots.urgent`, also when no mailbox stores the message. A direct delivery uses the slot only until its submission ends, and its receipt checks use no slot. When the slot is free again, `send` wakes the mailbox that waits longest for an urgent slot. An error of this wake does not change the result.
 `courier.urgent.total_seconds` is the time limit of urgent mail.
 
@@ -143,6 +144,7 @@ After `courier.wake.cpu_seconds` of processor time, the command begins no more w
 The timer is a unit of the systemd user manager, so `systemd-run` and `systemctl` must be in `PATH`. A timer on another machine is not built.
 An absent mailbox or a mailbox with no work starts no timer and gives success.
 A recipient that cannot be read at the start gives a failure, and no deadline changes.
+A message whose file is absent or damaged before its delivery ends as `failed`, and the other mail goes. The command names the message and the cause on stderr. If the sender does not know that the message was stored, the command also removes it from the records.
 When the routing index is absent or does not fit the staff record, the command builds it again. The build uses the time limit and the read limit of a delivery.
 A staff record above the read limit that is left is not read, and the old index stays. At the start, the command then returns 3 and starts no timer. Run `staff-index build`, and then run `wake` for the mailbox again.
 A failure in one part of the work does not stop the other parts. The command then returns 3.
@@ -319,6 +321,10 @@ The settings are in `send.conf`, `machines.conf`, `codex_daemon.conf`, `send_rep
 The folder is `$CONF_DIR`, or `~/.claude/config`.
 A setting that is absent or not valid takes its default, and the command names it on stderr.
 `courier.route.claude` and `courier.route.codex` are `off` by default.
+A changed `courier.receipt.pages` applies to new mailboxes only.
+A receipt page holds at most 256 receipts, also when `courier.receipt.page_entries` is larger.
+A mailbox holds at most 512 messages of both priorities, also when the settings permit more.
+Routine mail leaves the places of `courier.mailbox.urgent_messages` free. A value of 512 or more leaves no place for routine mail.
 `zone` in `user_zone.conf` names the time zone of the `Sent:` line in a message, for example `Europe/Paris`.
 A zone that is absent or not valid gives UTC.
 The zone file comes from the first of these folders that has it: `$TZDIR`, `/etc/zoneinfo` and `/usr/share/zoneinfo`.
