@@ -781,6 +781,17 @@ pub(in crate::fixes) fn plan_module_imports(
             // selected together with a re-export's relocation.
             continue;
         }
+        if sources.is_included(&path)
+            && proposals.iter().any(|proposal| {
+                let fix = &fixes[proposal.edit].fix;
+                fix.start == fix.end
+            })
+        {
+            // An inserted import can repeat a name of the file that includes this one.
+            // A replaced import binds in the place of the old one, so it stays allowed.
+            deferred_files.insert(path);
+            continue;
+        }
         let parsed = match sources.source(&path) {
             Ok(parsed) => parsed,
             Err(error) if error.kind() == ErrorKind::NotFound => continue,
@@ -991,6 +1002,7 @@ fn prune_tree(tree: &mut UseTree, retained: &mut impl Iterator<Item = bool>) -> 
 mod tests {
     use std::fs;
     use std::ops::Range;
+    use std::path::Path;
 
     use anyhow::Result;
     use syn::Item;
@@ -1005,6 +1017,20 @@ mod tests {
     use crate::fixes::imports::ValidatedFixSet;
     use crate::rust_syntax::ParsedSources;
 
+    fn tagged_fix(path: &Path, range: &Range<usize>, replacement: &str) -> TaggedFix {
+        TaggedFix {
+            fix_kind: None,
+            fix:      UseFix {
+                path:         path.to_path_buf(),
+                start:        range.start,
+                end:          range.end,
+                replacement:  replacement.to_string(),
+                import_group: None,
+                finding:      None,
+            },
+        }
+    }
+
     fn apply(source: &str, edits: &[(Range<usize>, &str)]) -> Result<String> {
         let temp = tempdir()?;
         // Match Cargo's canonical package paths, including macOS temp symlinks.
@@ -1015,17 +1041,7 @@ mod tests {
         fs::write(&path, source)?;
         let fixes = edits
             .iter()
-            .map(|(range, replacement)| TaggedFix {
-                fix_kind: None,
-                fix:      UseFix {
-                    path:         path.clone(),
-                    start:        range.start,
-                    end:          range.end,
-                    replacement:  (*replacement).to_string(),
-                    import_group: None,
-                    finding:      None,
-                },
-            })
+            .map(|(range, replacement)| tagged_fix(&path, range, replacement))
             .collect();
         let selection = fixture_analysis::fixture_selection(&root, &["src/lib.rs"]);
         let sources = ParsedSources::for_selection(&selection);
@@ -1045,26 +1061,14 @@ mod tests {
         fs::write(&imported, "use crate::old::Item;\n")?;
         fs::write(&referenced, "fn run() { old::run(); }\n")?;
         let fixes = [
-            (
-                imported.clone(),
-                0.."use crate::old::Item;".len(),
+            tagged_fix(
+                &imported,
+                &(0.."use crate::old::Item;".len()),
                 "use crate::new::Item;",
             ),
-            (referenced.clone(), 11..19, "new::run"),
+            tagged_fix(&referenced, &(11..19), "new::run"),
         ]
-        .into_iter()
-        .map(|(path, range, replacement)| TaggedFix {
-            fix_kind: None,
-            fix:      UseFix {
-                path,
-                start: range.start,
-                end: range.end,
-                replacement: replacement.to_string(),
-                import_group: None,
-                finding: None,
-            },
-        })
-        .collect();
+        .into();
         // Both files lie outside a declared target: only the import requires
         // a module context. A reference-only edit must remain usable.
         let plan = plan_module_imports(fixes, &ParsedSources::default(), &[root])?;
@@ -1072,6 +1076,33 @@ mod tests {
         assert_eq!(plan.fixes.len(), 1);
         assert_eq!(plan.fixes[0].fix.path, referenced);
         assert_eq!(plan.fixes[0].fix.replacement, "new::run");
+        Ok(())
+    }
+
+    #[test]
+    fn module_imports_decline_an_insertion_in_an_included_file() -> Result<()> {
+        let temp = tempdir()?;
+        let root = fs::canonicalize(temp.path())?;
+        let included = root.join("src/shared.rs");
+        let import = "use crate::old::Item;";
+        fs::create_dir(root.join("src"))?;
+        fs::write(root.join("src/lib.rs"), "include!(\"shared.rs\");\n")?;
+        fs::write(&included, format!("{import}\n"))?;
+        let selection = fixture_analysis::fixture_selection(&root, &["src/lib.rs"]);
+        let sources = ParsedSources::for_selection(&selection);
+        for (range, replacement, declined_files, kept_fixes) in [
+            (0..0, "use crate::new::Other;\n", vec![included.clone()], 0),
+            (0..import.len(), "use crate::new::Item;", Vec::new(), 1),
+        ] {
+            let fixes = vec![tagged_fix(&included, &range, replacement)];
+            let plan = plan_module_imports(fixes, &sources, &selection.package_roots)?;
+            assert_eq!(
+                plan.declined_files,
+                declined_files.into_iter().collect(),
+                "{replacement}"
+            );
+            assert_eq!(plan.fixes.len(), kept_fixes, "{replacement}");
+        }
         Ok(())
     }
 

@@ -19,7 +19,9 @@ use syn::Lit;
 use syn::LitStr;
 use syn::Macro;
 use syn::Meta;
+use syn::Token;
 use syn::ext::IdentExt;
+use syn::parse::ParseStream;
 use syn::visit;
 use syn::visit::Visit;
 
@@ -692,9 +694,41 @@ impl ModuleWalk<'_> {
         if let Ok(parsed_source) = self.sources.source(file)
             && let Ok(syntax) = parsed_source.syntax()
         {
+            self.record_includes(file);
             self.walk_items(&syntax.items, module_directories, module);
         }
         self.visiting.remove(&visit);
+    }
+
+    /// Record in `ParsedSources` each file that a literal `include!` in `file` names,
+    /// and each file that such an included file names in turn.
+    fn record_includes(&self, file: &Path) {
+        let mut pending = vec![file.to_path_buf()];
+        while let Some(including_file) = pending.pop() {
+            let Ok(parsed_source) = self.sources.source(&including_file) else {
+                continue;
+            };
+            // Most files have no include, so the text decides before a syntax visit.
+            if !parsed_source.text().contains("include") {
+                continue;
+            }
+            let (Ok(syntax), Some(directory)) = (parsed_source.syntax(), including_file.parent())
+            else {
+                continue;
+            };
+            let mut includes = SourceReachEdges::default();
+            includes.visit_file(syntax);
+            for include in includes.targets {
+                let SourceReachEdge::LiteralInclude(literal) = include else {
+                    continue;
+                };
+                let included_file = directory.join(literal);
+                if !self.sources.is_included(&included_file) {
+                    self.sources.record_included(&included_file);
+                    pending.push(included_file);
+                }
+            }
+        }
     }
 
     fn walk_items(
@@ -768,10 +802,14 @@ impl<'ast> Visit<'ast> for SourceReachEdges {
             .is_some_and(|segment| segment.ident.unraw() == "include")
         {
             self.targets.push(
-                syn::parse2::<LitStr>(node.tokens.clone())
-                    .map_or(SourceReachEdge::Unresolved, |literal| {
-                        SourceReachEdge::LiteralInclude(literal.value())
-                    }),
+                node.parse_body_with(|input: ParseStream<'_>| -> syn::Result<LitStr> {
+                    let literal = input.parse()?;
+                    input.parse::<Option<Token![,]>>()?;
+                    Ok(literal)
+                })
+                .map_or(SourceReachEdge::Unresolved, |literal| {
+                    SourceReachEdge::LiteralInclude(literal.value())
+                }),
             );
         }
         visit::visit_macro(self, node);

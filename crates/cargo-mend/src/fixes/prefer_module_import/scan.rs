@@ -267,6 +267,9 @@ fn scan_file(
     path: &Path,
     module_map: &ModuleMap,
 ) -> Result<(Vec<Finding>, Vec<UseFix>)> {
+    if crate_sources.sources.is_included(path) {
+        return Ok((Vec::new(), Vec::new()));
+    }
     let Some(current_module_path) =
         module_map.scannable_module_path(crate_sources.source_root, path)?
     else {
