@@ -538,7 +538,9 @@ branch of a merged reservation:
 
 A `check` or `claim` that an overlap blocks adds one line for each blocking
 reservation whose merge is only in the local target branch, and for each one
-whose upstream has no local copy.
+whose upstream has no local copy. It adds no line for a reservation when a
+requested file that the reservation blocks has an uncommitted or untracked change
+in the holder's worktree, or when the holder has no commit after its claim.
 
 These lines come before the automatic release lines. The `presentation` adds one
 block for each, with the summary
@@ -606,7 +608,7 @@ carries only alerts whose reservation the invoking worktree holds; `TargetUncove
 held when any of its `waiting_reservations` is. A `SessionStart` board states, among its notice
 blocks, those alerts and also alerts no live worktree holds (every holder is `unavailable`,
 `orphan_candidate`, `orphaned` or `unknown`). It routes each outstanding incursion the same way,
-by the reservation that entered the paths (`AlertRouting::incursion_statement`): the worktree that
+by the reservation that entered the paths (`AlertRouting::delivery`): the worktree that
 holds that reservation gets `STOP` and the resolve commands, a session elsewhere gets nothing while
 that worktree is live, and when no live worktree holds it each opening session gets a notice without
 `STOP`. After its notice blocks it states an
@@ -764,9 +766,10 @@ tagged by `status`:
   "bytes" } }`. `operation` is the `op` value of the records. The operation with the
   most bytes is first, and the sums of the entries are `removed` and `remaining`.
 
-An automatic compaction has no response. Its counts are in
+An automatic compaction has no response. It stores its counts in
 `journal-operations.json` in the ledger directory
-([operations.md](operations.md)).
+([operations.md](operations.md)). If another file replaced the journal that it
+read, it stores no counts.
 
 A refused compaction returns status `ledger_unreadable` and exit code `4`, with
 a `message` that names the cause and ends with `The journal is unchanged.`. Lock
@@ -902,7 +905,9 @@ that would exceed the limit returns the same status and exit code with
 `payload.kind = "claim"` and the same `data`. Before either command refuses, it
 releases every stale reservation whose scopes have no change against its
 target (disposition `unchanged_scopes`) and tries once more. It refuses only
-when the count is still at the limit.
+when the count is still at the limit. The `message` then names each stale
+reservation that stays for its released work, its protected commit, and the
+commands that end it.
 
 `session_mapping_publication.status` has these values:
 
@@ -1104,6 +1109,11 @@ no higher-priority drift status is present, the envelope has
 `status = "object_unknown"` and `exit_code = 1`. It is never represented as an
 empty committed-path set, does not append a drift consequence to the journal,
 and does not publish a fingerprint cache entry.
+The `PostToolUse` hook states each such reservation and its phase start as a
+notice, also beside other drift results. The notice is no stop cause.
+When a result has an incursion, `presentation` does not state the incursion.
+It then has one block for the collisions and one block for the unreadable phase
+starts, if the report has them.
 
 A `changed` entry lists its `effects[]`. The effect `{ "kind": "narrowed",
 "removed_scopes": [...] }` names files that drift added before and that hold no
@@ -1252,11 +1262,13 @@ The payload and journal keep the same fields.
 `released` has `integrated` for an `integrated` or `rewritten_integration`
 disposition and `released` otherwise.
 
-`release <id> --keep-work --why <reason>` and `release <id> --abandon --why
-<reason>` end an active or outstanding reservation without a checkpoint or an
-integration check. Each appends one `release` record and answers `released`
-with disposition `kept_on_branch` or `abandoned`, whose `evidence` is the
-trimmed reason. On a reservation that already has a disposition, either form
+`release <id> --keep-work --why <reason>` and
+`release <id> --abandon --why <reason>` end an active or outstanding
+reservation without a checkpoint or an integration check. Each appends one
+`release` record and answers `released` with disposition `kept_on_branch` or
+`abandoned`, whose `evidence` is the trimmed reason. If the claim branch can
+have work that the kept ref does not protect, the `message` of `--keep-work`
+names that branch. On a reservation that already has a disposition, either form
 returns `invalid_input` at exit `5`.
 
 An integrated release appends
@@ -1429,7 +1441,7 @@ The operation union is:
 | `merge_extent_observed` | `reservation_id`, `extent`, optional `run_status` |
 | `widen` | `reservation_id`, `added_scopes`, `cause`, `authorization`, `edit_blocking_status` |
 | `narrow` | `reservation_id`, `removed_scopes` |
-| `checkpoint` | `reservation_id`, `protected_tip`, `trunk_snapshot` |
+| `checkpoint` | `reservation_id`, `protected_tip`, `trunk_snapshot`, optional `accepted_files` |
 | `resnapshot` | `reservation_id`, `snapshot` |
 | `retarget` | `reservation_id`, `target`, `source`, `target_commit` |
 | `unrecorded_targets_pinned` | `target` |
@@ -1545,11 +1557,15 @@ These operation fields use the following tagged values:
   informational. Effective blocking is derived from the
   replayed lifecycle and integration evidence, and a released reservation is
   always effectively `clear` even when the record it replays says `blocking`.
+- `accepted_files` of a `checkpoint` record names the files that the checkpoint
+  contains and the reservation did not hold. The target must have these files
+  before the reservation ends. The record omits an empty list.
 - `snapshot.stage` is `active` with `claim_snapshot`, or `outstanding` with
   `protected_tip`, `trunk_oid` (the judged branch's tip), and optional
   `phase_start_head`. An absent
   `phase_start_head` keeps the reservation's existing baseline; a present one
-  replaces it when reconciliation re-anchors a rewritten phase.
+  replaces it when reconciliation re-anchors a rewritten phase. The optional
+  `accepted_files` names new files, as in a `checkpoint` record.
   A resnapshot can update only an active claim snapshot or an outstanding
   protected tip and baseline. A resnapshot of a released reservation makes the journal
   unreadable.

@@ -2,6 +2,7 @@
 
 use cargo_berth_test_support::FIRST_RUN;
 use cargo_berth_test_support::SECOND_RUN;
+use cargo_berth_test_support::SESSION_ENVIRONMENT;
 use cargo_berth_test_support::assert_reservation_open;
 use cargo_berth_test_support::berth_command;
 use cargo_berth_test_support::deferring_run_scope;
@@ -17,7 +18,6 @@ use std::process::Output;
 
 use presentation_templates::CONFIGURATION_PATH;
 use presentation_templates::IntegrationPhase;
-use presentation_templates::SESSION_ENVIRONMENT;
 use presentation_templates::TestResult;
 use presentation_templates::add_worktree;
 use presentation_templates::claim;

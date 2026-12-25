@@ -27,12 +27,14 @@ pub(crate) struct WorkingTreeFingerprint {
 }
 
 impl WorkingTreeFingerprint {
+    /// The tracked paths and then the untracked paths, each in its recorded order.
+    pub(crate) fn uncommitted_paths(&self) -> impl Iterator<Item = &ReservationScopePath> {
+        self.tracked_paths.iter().chain(&self.untracked_paths)
+    }
+
     /// Every path this fingerprint reports as modified in the working tree.
     pub(super) fn modified_paths(&self) -> HashSet<&ReservationScopePath> {
-        self.tracked_paths
-            .iter()
-            .chain(&self.untracked_paths)
-            .collect()
+        self.uncommitted_paths().collect()
     }
 
     /// Whether each of `files` has the same state in both fingerprints.

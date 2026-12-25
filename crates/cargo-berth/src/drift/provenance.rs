@@ -142,19 +142,18 @@ fn record_released_sibling_checkpoints(
     let checkpointed = git::commits_in_intervals(repository_root, &intervals).map_err(
         DriftFingerprintError::query_at("read commit history", repository_root),
     )?;
-    for anchor in anchors.values_mut() {
-        anchor
-            .finished_work
-            .extend(checkpointed.intersection(&anchor.range_commits).cloned());
-    }
+    record_finished_work(&checkpointed, anchors);
     Ok(())
 }
 
 /// Record, on each anchor, the finished work of other worktrees that the merge at `HEAD` received.
 ///
 /// A checkpoint fixes the work of its reservation, so the unit that merges that work did not write
-/// it. The trunk gate finds the protected tip in the merge and still applies each order of that
-/// reservation. The parent graph that the observation already read gives the commits.
+/// it. `entering_reservations` of the trunk gate finds the protected tip in the merge, also after a
+/// later tip replaced it. The gate still applies each order of that reservation whose predecessor
+/// is not yet on the ordering target.
+/// `PhaseStartTargetFirstParentHistories::finished_work_in_target_merge` gives the commits from
+/// the parent graph that the observation already read.
 fn record_received_finished_work(
     reservations: &RetainedReservationSet,
     ancestry: &PhaseStartTargetFirstParentHistories,
@@ -168,11 +167,19 @@ fn record_received_finished_work(
             reservation.phase_start_head().as_ref(),
             protected_tip.as_ref(),
         );
-        for anchor in anchors.values_mut() {
-            anchor
-                .finished_work
-                .extend(finished.intersection(&anchor.range_commits).cloned());
-        }
+        record_finished_work(&finished, anchors);
+    }
+}
+
+/// Add the `finished` commits in `range_commits` of each anchor to its `finished_work`.
+fn record_finished_work(
+    finished: &HashSet<GitObjectId>,
+    anchors: &mut HashMap<GitObjectId, IncursionAnchorAttribution>,
+) {
+    for anchor in anchors.values_mut() {
+        anchor
+            .finished_work
+            .extend(finished.intersection(&anchor.range_commits).cloned());
     }
 }
 
@@ -881,16 +888,7 @@ mod tests {
     use std::collections::HashMap;
     use std::collections::HashSet;
     use std::error::Error;
-    use std::fmt::Write as _;
-    use std::fs;
-    use std::iter;
-    use std::path::Path;
-    use std::process::Stdio;
 
-    use cargo_berth_test_support::CommandDeadlineExt as _;
-    use cargo_berth_test_support::TestProcessGroup;
-    use cargo_berth_test_support::assert_success;
-    use cargo_berth_test_support::fixture_git_command;
     use serde_json::Value;
     use serde_json::json;
 
@@ -898,64 +896,19 @@ mod tests {
     use super::IncursionAttributionAnchorState;
     use super::IncursionAttributionSubjectAnchor;
     use super::origin_reservation_for_path;
-    use crate::drift::git_output;
     use crate::drift::identity::DriftActingIdentity;
     use crate::edge::RepositorySnapshot;
     use crate::edge::TargetObservation;
     use crate::git;
+    use crate::git::HistoryCommit;
     use crate::ids::CoordinationRunId;
     use crate::ids::GitObjectId;
     use crate::ids::ReservationId;
-    use crate::ids::ReservationScopePath;
     use crate::ids::WorktreeId;
     use crate::ledger::IntegrationTarget;
     use crate::ledger::JournalEvent;
     use crate::reservation::RetainedReservationSet;
     use crate::test_work::WorkCounter;
-
-    /// Import one line of `count` commits. The first commit is the oldest.
-    fn import_line(checkout: &Path, count: usize) -> Result<Vec<GitObjectId>, Box<dyn Error>> {
-        let mut history = String::new();
-        for mark in 1..=count {
-            writeln!(
-                history,
-                "commit refs/heads/main\nmark :{mark}\n\
-                 committer Test <test@example.com> {} +0000\ndata 4\nWork",
-                1_700_000_000 + mark
-            )?;
-        }
-        import(checkout, &history)
-    }
-
-    /// Import a `git fast-import` stream that marks its commits from 1. The oldest commit is first.
-    fn import(checkout: &Path, history: &str) -> Result<Vec<GitObjectId>, Box<dyn Error>> {
-        assert_success(
-            &fixture_git_command()
-                .args(["init", "--quiet", "--initial-branch", "main"])
-                .current_dir(checkout)
-                .bounded_output()?,
-        );
-        let import = TestProcessGroup::spawn(
-            fixture_git_command()
-                .args([
-                    "fast-import",
-                    "--quiet",
-                    "--export-marks=.git/fixture-marks",
-                ])
-                .current_dir(checkout)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped()),
-        )?;
-        assert_success(&import.output_with_input(history.as_bytes())?);
-        fs::read_to_string(checkout.join(".git/fixture-marks"))?
-            .lines()
-            .map(|line| {
-                let (_, commit) = line.split_once(' ').ok_or("invalid fixture mark")?;
-                Ok(commit.parse()?)
-            })
-            .collect()
-    }
 
     /// The journal of one worktree.
     struct WorktreeJournal {
@@ -1015,6 +968,21 @@ mod tests {
         }
     }
 
+    /// One usable anchor without finished work.
+    fn usable_anchor(
+        anchor: &GitObjectId,
+        range_commits: &[GitObjectId],
+    ) -> HashMap<GitObjectId, IncursionAnchorAttribution> {
+        HashMap::from([(
+            anchor.clone(),
+            IncursionAnchorAttribution {
+                state:         IncursionAttributionAnchorState::UsableAncestor,
+                range_commits: range_commits.iter().cloned().collect(),
+                finished_work: HashSet::new(),
+            },
+        )])
+    }
+
     /// Each of four released phases has one commit. An unowned commit is before each of them.
     /// The range of the subject starts after the first phase. The start commit of one more released
     /// phase is missing, so that phase gives no commit.
@@ -1022,7 +990,7 @@ mod tests {
     fn one_history_walk_reads_the_checkpoints_of_all_released_siblings()
     -> Result<(), Box<dyn Error>> {
         let checkout = tempfile::tempdir()?;
-        let commits = import_line(checkout.path(), 9)?;
+        let commits = git::import_line(checkout.path(), 9)?;
         let mut journal = WorktreeJournal {
             worktree: WorktreeId::new(),
             events:   Vec::new(),
@@ -1036,14 +1004,7 @@ mod tests {
         journal.checkpoint(without_start, &commits[8])?;
         let subject = journal.claim("subject.rs", &commits[1])?;
         let reservations = RetainedReservationSet::replay(&journal.events)?;
-        let mut anchors = HashMap::from([(
-            commits[1].clone(),
-            IncursionAnchorAttribution {
-                state:         IncursionAttributionAnchorState::UsableAncestor,
-                range_commits: commits[2..].iter().cloned().collect(),
-                finished_work: HashSet::new(),
-            },
-        )]);
+        let mut anchors = usable_anchor(&commits[1], &commits[2..]);
 
         let work = WorkCounter::start();
         super::record_released_sibling_checkpoints(
@@ -1076,7 +1037,7 @@ mod tests {
             (&[6, 5], &[("f", "4"), ("g", "1")]),
         ];
         let checkout = tempfile::tempdir()?;
-        let commits = import_commits(checkout.path(), &history)?;
+        let commits = git::import_commits(checkout.path(), &history)?;
         let ancestry = git::head_commit_reachability(
             &git::RepositorySnapshot::discover(checkout.path())?,
             &commits[..1],
@@ -1088,14 +1049,7 @@ mod tests {
         };
         let peer = journal.claim("f", &commits[0])?;
         let received = |events: &[JournalEvent]| -> Result<_, Box<dyn Error>> {
-            let mut anchors = HashMap::from([(
-                commits[0].clone(),
-                IncursionAnchorAttribution {
-                    state:         IncursionAttributionAnchorState::UsableAncestor,
-                    range_commits: commits[1..].iter().cloned().collect(),
-                    finished_work: HashSet::new(),
-                },
-            )]);
+            let mut anchors = usable_anchor(&commits[0], &commits[1..]);
             let work = WorkCounter::start();
             super::record_received_finished_work(
                 &RetainedReservationSet::replay(events)?,
@@ -1115,65 +1069,6 @@ mod tests {
             Some([2, 3].map(|index| commits[index].clone()).into())
         );
         Ok(())
-    }
-
-    /// The marks of the parents of one commit and the text of each file that it writes.
-    type HistoryCommit<'a> = (&'a [usize], &'a [(&'a str, &'a str)]);
-
-    /// One commit of a path log and its paths.
-    type LoggedCommit = (GitObjectId, Vec<ReservationScopePath>);
-
-    /// Import each commit with its marked parents. A commit without parents is a root.
-    fn import_commits(
-        checkout: &Path,
-        commits: &[HistoryCommit<'_>],
-    ) -> Result<Vec<GitObjectId>, Box<dyn Error>> {
-        let mut stream = String::new();
-        for (index, (parents, files)) in commits.iter().enumerate() {
-            let mark = index + 1;
-            if parents.is_empty() {
-                // Without a reset, the commit gets the last commit of the branch as its parent.
-                writeln!(stream, "reset refs/heads/main")?;
-            }
-            writeln!(
-                stream,
-                "commit refs/heads/main\nmark :{mark}\n\
-                 committer Test <test@example.com> {} +0000\ndata 4\nWork",
-                1_700_000_000 + mark
-            )?;
-            for (parent, word) in parents
-                .iter()
-                .zip(iter::once("from").chain(iter::repeat("merge")))
-            {
-                writeln!(stream, "{word} :{parent}")?;
-            }
-            for (path, text) in *files {
-                writeln!(
-                    stream,
-                    "M 100644 inline {path}\ndata {}\n{text}",
-                    text.len()
-                )?;
-            }
-        }
-        import(checkout, &stream)
-    }
-
-    /// The commits of one path log and the paths of each commit.
-    fn path_log(
-        checkout: &Path,
-        target: &GitObjectId,
-        boundary: &[GitObjectId],
-        paths: &[&str],
-    ) -> Result<Vec<LoggedCommit>, Box<dyn Error>> {
-        let paths = paths
-            .iter()
-            .map(|path| path.parse())
-            .collect::<Result<Vec<ReservationScopePath>, _>>()?;
-        let log = git::incursion_path_log(checkout, target, boundary, &paths)?.success()?;
-        Ok(git_output::parse_incursion_path_log(&log.output.stdout)?
-            .into_iter()
-            .map(|commit| (commit.commit, commit.paths))
-            .collect())
     }
 
     /// Two phases start on the two sides of a merge. The octopus merge 11 joins an old branch and
@@ -1196,7 +1091,7 @@ mod tests {
         ];
         let checkout = tempfile::tempdir()?;
         let root = checkout.path();
-        let commits = import_commits(root, &history)?;
+        let commits = git::import_commits(root, &history)?;
         let (target, first_parent) = (&commits[11], &commits[10]);
         let starts = [commits[4].clone(), commits[5].clone()];
         let ancestry =
@@ -1226,77 +1121,18 @@ mod tests {
             target,
         )?;
         for paths in [&["f"][..], &["g"], &["f", "g"]] {
-            let mut expected = path_log(root, target, &[], paths)?;
+            let mut expected = git::path_log(root, target, &[], paths)?;
             let complete = expected.len();
             expected.retain(|(commit, _)| ranges.iter().any(|range| range.contains(commit)));
             assert!(expected.len() < complete, "{paths:?}");
             assert_eq!(
-                path_log(root, target, &boundary, paths)?,
+                git::path_log(root, target, &boundary, paths)?,
                 expected,
                 "{paths:?}"
             );
         }
-        let of_g = path_log(root, target, &boundary, &["g"])?;
+        let of_g = git::path_log(root, target, &boundary, &["g"])?;
         assert!(of_g.iter().any(|(commit, _)| *commit == commits[9]));
-        Ok(())
-    }
-
-    /// Commit 4 is a merge below the limits, and commit 9 starts a branch at an old commit. The
-    /// merge 8 keeps its own text of `f`, and the merge 11 takes back the `f` of the old commit 5.
-    #[test]
-    fn a_limited_path_log_selects_the_commits_of_the_complete_walk() -> Result<(), Box<dyn Error>> {
-        let commits: [HistoryCommit<'_>; 14] = [
-            (&[], &[("f", "0"), ("g", "0"), ("h", "0")]),
-            (&[1], &[("f", "1")]),
-            (&[1], &[("g", "1")]),
-            (&[2, 3], &[("g", "1")]),
-            (&[4], &[("h", "1")]),
-            (&[5], &[("f", "2")]),
-            (&[5], &[("g", "2")]),
-            (&[7, 6], &[]),
-            (&[3], &[("f", "9")]),
-            (&[8, 9], &[("f", "1 and 9")]),
-            (&[10, 5], &[("f", "1")]),
-            (&[11], &[("h", "2")]),
-            (&[11], &[("g", "3")]),
-            (&[12, 13], &[("g", "3")]),
-        ];
-        let checkout = tempfile::tempdir()?;
-        let commits = import_commits(checkout.path(), &commits)?;
-        let root = checkout.path();
-        let (target, first_parent) = (&commits[13], &commits[11]);
-        let ancestry = git::head_commit_reachability(
-            &git::RepositorySnapshot::discover(root)?,
-            &commits[..13],
-        )?
-        .target_histories;
-        for paths in [&["f"][..], &["g"], &["h"], &["f", "g"]] {
-            let complete = path_log(root, target, &[], paths)?;
-            for start in [2, 5, 7, 8, 10, 11, 12, 14].map(|mark| &commits[mark - 1]) {
-                let ranges = git::incursion_range_commits(
-                    root,
-                    &[start.clone(), first_parent.clone()],
-                    target,
-                )?;
-                let expected = complete
-                    .iter()
-                    .filter(|(commit, _)| ranges.iter().any(|range| range.contains(commit)))
-                    .cloned()
-                    .collect::<Vec<_>>();
-                let boundary = ancestry.path_log_boundary(std::slice::from_ref(start));
-                let limited = path_log(root, target, &boundary, paths)?;
-                assert_eq!(limited, expected, "{paths:?} after {start}");
-            }
-        }
-        // The merge 11 has the old parent 5. Without its name in the limit, Git ignores it.
-        let starts = &commits[5..7];
-        assert_ne!(
-            path_log(root, target, starts, &["f"])?,
-            path_log(root, target, &ancestry.path_log_boundary(starts), &["f"])?
-        );
-        // An unknown start gives no limit.
-        let unknown = "1111111111111111111111111111111111111111".parse()?;
-        assert_eq!(ancestry.path_log_boundary(&[unknown]), Vec::new());
         Ok(())
     }
 

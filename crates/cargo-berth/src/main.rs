@@ -47,6 +47,8 @@ mod session;
 mod target_upstreams;
 #[cfg(test)]
 mod test_work;
+mod told_incursion;
+mod unconfirmed_merge;
 mod verb;
 mod worktree;
 

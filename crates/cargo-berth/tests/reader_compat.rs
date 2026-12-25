@@ -106,10 +106,7 @@ fn init_pins_legacy_claim_target_once_and_keeps_it_after_trunk_edit() -> TestRes
         "migration preserves the fixture prefix"
     );
     let pin_events = |bytes: &[u8]| -> TestResult<Vec<Value>> {
-        Ok(String::from_utf8(bytes.to_vec())?
-            .lines()
-            .map(serde_json::from_str::<Value>)
-            .collect::<Result<Vec<_>, _>>()?
+        Ok(journal_records(std::str::from_utf8(bytes)?)?
             .into_iter()
             .filter(|event| event["op"] == "unrecorded_targets_pinned")
             .collect())
@@ -285,10 +282,7 @@ fn a_removal_does_not_resume_an_earlier_reservation_of_the_session() -> TestResu
             .output()?;
         require_readable(&claimed, "claim a file for the session")?;
         let journal = fs::read_to_string(root.join(JOURNAL_PATH))?;
-        journal
-            .lines()
-            .map(serde_json::from_str::<Value>)
-            .collect::<Result<Vec<_>, _>>()?
+        journal_records(&journal)?
             .iter()
             .rfind(|event| event["op"] == "claim")
             .and_then(|event| event["reservation_id"].as_str())
@@ -483,6 +477,14 @@ fn fixture_claim() -> TestResult<(Value, String)> {
     Ok((claim, reservation_id))
 }
 
+/// Each record of `journal`, in append order.
+fn journal_records(journal: &str) -> TestResult<Vec<Value>> {
+    Ok(journal
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?)
+}
+
 /// Append one record for each operation, with the envelope of the last record.
 fn append_operations(root: &Path, operations: &[Value]) -> TestResult {
     let path = root.join(JOURNAL_PATH);
@@ -571,10 +573,7 @@ fn fixture_repository() -> TestResult<TempDir> {
     ] {
         fs::copy(fixture.join(source), repository.path().join(destination))?;
     }
-    let records = JOURNAL
-        .lines()
-        .map(serde_json::from_str::<Value>)
-        .collect::<Result<Vec<_>, _>>()?;
+    let records = journal_records(JOURNAL)?;
     assert_eq!(
         records.len(),
         2,

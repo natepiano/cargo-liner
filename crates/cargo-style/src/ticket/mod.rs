@@ -15,12 +15,12 @@ mod maintenance;
 mod merge;
 mod proof_rows;
 mod publication;
-mod quiet;
 mod reads;
 mod recheck;
 mod store;
 mod test_files;
 mod unfold;
+mod write_error;
 mod yield_couplings;
 mod yield_path;
 mod yields;
@@ -141,11 +141,23 @@ fn answer(arguments: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[cfg(test)]
+#[path = "../../tests/support/ticket_fixture.rs"]
+mod ticket_fixture;
+
+#[cfg(test)]
 mod tests {
+    use std::error::Error;
+
+    use rusqlite::Connection;
+
     use super::PROTOCOL_VERSION;
     use super::ReaderRefusal;
     use super::ReaderRequirements;
+    use super::store;
     use super::store::PROTOCOL;
+    use super::store::Reply;
+    use super::ticket_fixture::SCHEMA;
+    use super::ticket_fixture::draft;
 
     #[test]
     fn reader_requirements_identify_the_refusal() {
@@ -189,5 +201,36 @@ mod tests {
             };
             assert_eq!(requirements.check(), expected);
         }
+    }
+
+    #[test]
+    fn ticket_writes_respect_the_callers_savepoint() -> Result<(), Box<dyn Error>> {
+        let mut db = Connection::open_in_memory()?;
+        db.execute_batch(SCHEMA)?;
+        let mut transaction = db.transaction()?;
+        let reserved = store::write(&transaction, "reserve-id", "{}")?;
+        assert!(matches!(reserved, Reply::Reserved { id } if id == "1"));
+        let mut savepoint = transaction.savepoint()?;
+        let added = store::write(&savepoint, "add", &draft().to_string())?;
+        assert!(matches!(added, Reply::Queued));
+        let check = |connection: &Connection, count: i64, claim: &str| {
+            connection.query_row(
+                "SELECT (SELECT value FROM ticket_counter) = 1
+                    AND (SELECT revision FROM ledger_revision) = ?1
+                    AND (SELECT build_ticket FROM held_findings) = ?2
+                    AND (SELECT count(*) FROM tickets) = ?1
+                    AND (SELECT count(*) FROM ticket_proposals) = ?1
+                    AND (SELECT count(*) FROM ticket_batch_owners) = ?1
+                    AND (SELECT count(*) FROM rule_texts) = ?1",
+                (count, claim),
+                |row| row.get::<_, bool>(0),
+            )
+        };
+        assert!(check(&savepoint, 1, "1")?);
+        savepoint.rollback()?;
+        savepoint.commit()?;
+        transaction.commit()?;
+        assert!(check(&db, 0, "")?);
+        Ok(())
     }
 }

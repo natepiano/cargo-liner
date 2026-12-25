@@ -7,6 +7,7 @@ use cargo_berth_test_support::GitDriver;
 use cargo_berth_test_support::LedgerTemplate;
 use cargo_berth_test_support::OptionalLocks;
 use cargo_berth_test_support::RepositoryTemplate;
+use cargo_berth_test_support::SESSION_ENVIRONMENT;
 use cargo_berth_test_support::berth_command;
 
 use crate::git_configuration;
@@ -24,7 +25,6 @@ pub(crate) const GIT: GitDriver = GitDriver {
 pub(crate) const CONFIGURATION_PATH: &str = ".claude/config/berth.toml";
 pub(crate) const INITIAL_COMMIT_TAG: &str = "initial-state";
 pub(crate) const RUN_ENVIRONMENT: &str = "CARGO_BERTH_RUN";
-pub(crate) const SESSION_ENVIRONMENT: &str = "CARGO_BERTH_SESSION_ID";
 
 #[derive(Clone, Copy)]
 pub(crate) enum GitReferenceStorage {

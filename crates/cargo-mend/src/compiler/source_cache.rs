@@ -554,7 +554,9 @@ fn cfg_attr_all_features_coverage(list: &MetaList) -> AllFeaturesCoverage {
         |coverage, meta| coverage.merge(attribute_meta_all_features_coverage(meta)),
     );
     if attributes.iter().any(attribute_can_remove_code) {
-        // A feature that applies the attribute can hide code that the build has without it.
+        // `attribute_can_remove_code` found an attribute that can hide code. A feature that
+        // applies the attribute can hide code that the build has without it, so the result
+        // also merges the `AllFeaturesCoverage` of the negated `predicate`.
         attribute_coverage.merge(cfg_predicate_all_features_coverage(
             &predicate,
             PredicatePolarity::Negated,

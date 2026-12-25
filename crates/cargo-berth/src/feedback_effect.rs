@@ -37,33 +37,13 @@ pub(crate) enum StopCause {
 #[serde(transparent)]
 pub(crate) struct StopCauses(BTreeSet<StopCause>);
 
-/// The lines of one feedback, and the causes its stop lines give.
-///
-/// A stop line enters only together with its cause. A new stop line can then never leave the
-/// feedback a notice.
-#[derive(Debug, Default)]
-pub(crate) struct FeedbackLines {
-    stop_causes:  BTreeSet<StopCause>,
-    stop_lines:   Vec<String>,
-    notice_lines: Vec<String>,
-}
-
-impl FeedbackLines {
-    /// State one line that stops the run, with its cause.
-    pub(crate) fn stop(&mut self, cause: StopCause, line: String) {
-        self.stop_causes.insert(cause);
-        self.stop_lines.push(line);
-    }
-
-    /// State one line that lets the run continue.
-    pub(crate) fn notice(&mut self, line: String) { self.notice_lines.push(line); }
-
-    /// Return every cause, and every line with the lines of a stop first.
-    pub(crate) fn into_causes_and_lines(self) -> (BTreeSet<StopCause>, Vec<String>) {
-        let mut lines = self.stop_lines;
-        lines.extend(self.notice_lines);
-        (self.stop_causes, lines)
-    }
+/// Whether one stated fact tells the run to stop, and for which cause.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum FactEffect {
+    /// The run must stop for this cause.
+    Stop(StopCause),
+    /// The fact informs the run, and the run continues.
+    Notice,
 }
 
 /// Whether one `PostToolUse` feedback tells the run to stop changing this worktree.
@@ -123,6 +103,8 @@ mod tests {
     use super::StopCause;
 
     const JSON_CONTRACT: &str = include_str!("../../../docs/cargo-berth/as-built/json-contract.md");
+    /// The heading of the table in [`JSON_CONTRACT`] that names each [`StopCause`].
+    const STOP_CAUSE_TABLE_HEADING: &str = "| Value | Cause | Text line |";
 
     /// The table in the JSON contract names every cause a front end can read, and no other value.
     #[test]
@@ -137,7 +119,7 @@ mod tests {
             .collect::<BTreeSet<_>>();
         let documented = JSON_CONTRACT
             .lines()
-            .skip_while(|line| *line != "| Value | Cause | Text line |")
+            .skip_while(|line| *line != STOP_CAUSE_TABLE_HEADING)
             .skip(2)
             .map_while(|line| line.strip_prefix("| `")?.split_once('`'))
             .map(|(value, _)| value)

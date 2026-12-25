@@ -1,7 +1,10 @@
 //! The journal, append-only between compactions, and its complete version-one operation union.
 
 mod checkpoint_coordination;
+mod claim_records;
+mod ending;
 mod parallel_replay;
+mod session_journal;
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -27,9 +30,18 @@ use std::sync::Arc;
 
 pub(super) use checkpoint_coordination::CheckpointCoordinationRecord;
 pub(super) use checkpoint_coordination::CheckpointOrderingRecord;
+pub(crate) use claim_records::ClaimRecordsRead;
+pub(crate) use claim_records::read_claim_records;
+pub(super) use ending::JournalEnding;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
+pub(crate) use session_journal::SessionJournalAppend;
+pub(crate) use session_journal::SessionJournalPosition;
+pub(crate) use session_journal::SessionJournalTailRead;
+use session_journal::WrittenSessionJournalAppend;
+pub(crate) use session_journal::read_session_journal;
+pub(crate) use session_journal::read_session_journal_after;
 use uuid::Uuid;
 
 use super::FileOperationError;
@@ -597,6 +609,10 @@ pub(crate) enum JournalOperation {
         protected_tip:  ProtectedReservationTip,
         /// The trunk commit observed at the checkpoint.
         trunk_snapshot: GitObjectId,
+        /// The files of the released commits that the reservation did not hold. Each of them must
+        /// be on the target before the reservation ends as integrated.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        accepted_files: Vec<ReservationScopePath>,
     },
     /// Replace the comparison points after a rebase or trunk rewrite.
     Resnapshot {
@@ -912,224 +928,6 @@ impl From<AnswerSubject> for AnswerSubjectWire {
             },
         }
     }
-}
-
-/// The complete journal prefix represented by a session index.
-#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
-pub(crate) struct SessionJournalPosition {
-    #[serde(flatten)]
-    file:       JournalFileIdentity,
-    end:        u64,
-    generation: ProjectionGeneration,
-}
-
-impl SessionJournalPosition {
-    pub(crate) fn is_current(self, directory: &Path) -> bool {
-        let Ok(mut journal) = File::open(directory.join(super::constants::JOURNAL_FILE_NAME))
-        else {
-            return false;
-        };
-        journal.metadata().is_ok_and(|metadata| {
-            self.end == metadata.len() && self.matches_prefix(&mut journal, &metadata)
-        })
-    }
-
-    /// The journal bytes between an earlier position and this one.
-    pub(crate) const fn bytes_after(self, earlier: Self) -> u64 {
-        self.end.saturating_sub(earlier.end)
-    }
-
-    fn matches_prefix(self, journal: &mut File, metadata: &Metadata) -> bool {
-        if self.file != JournalFileIdentity::from(metadata) || self.end > metadata.len() {
-            return false;
-        }
-        if self.end == 0 {
-            return self.generation == ProjectionGeneration::from(0);
-        }
-
-        let mut bytes = Vec::new();
-        let maximum = MAXIMUM_DERIVED_JOURNAL_RECORD_BYTES as u64 + 1;
-        let mut size = 4096_u64;
-        // Find the record before the saved offset. Most records fit in the first read.
-        loop {
-            let start = self.end.saturating_sub(size);
-            let Ok(length) = usize::try_from(self.end - start) else {
-                return false;
-            };
-            bytes.resize(length, 0);
-            if journal.seek(SeekFrom::Start(start)).is_err()
-                || journal.read_exact(&mut bytes).is_err()
-            {
-                return false;
-            }
-            let Some(record_end) = bytes.strip_suffix(b"\n") else {
-                return false;
-            };
-            let previous_end = record_end.iter().rposition(|byte| *byte == b'\n');
-            if start == 0 || previous_end.is_some() {
-                let record = &record_end[previous_end.map_or(0, |index| index + 1)..];
-                return serde_json::from_slice::<JournalGenerationHeader>(record)
-                    .is_ok_and(|header| header.projection_generation == self.generation);
-            }
-            if size == maximum {
-                return false;
-            }
-            size = (size * 2).min(maximum);
-        }
-    }
-}
-
-#[derive(Deserialize)]
-struct JournalGenerationHeader {
-    projection_generation: ProjectionGeneration,
-}
-
-/// The positions on either side of one durable append.
-pub(crate) enum SessionJournalAppend {
-    Empty,
-    Written(WrittenSessionJournalAppend),
-}
-
-/// A durable append and the byte offset where it began.
-pub(crate) struct WrittenSessionJournalAppend {
-    start: u64,
-    end:   SessionJournalPosition,
-}
-
-impl WrittenSessionJournalAppend {
-    pub(crate) fn continues(&self, position: SessionJournalPosition) -> bool {
-        position.file == self.end.file && position.end == self.start
-    }
-
-    pub(crate) const fn position(&self) -> SessionJournalPosition { self.end }
-}
-
-/// Fold the records after a validated prefix, or fold the whole journal.
-pub(crate) fn read_session_journal(
-    directory: &Path,
-    position: Option<SessionJournalPosition>,
-    apply: impl FnMut(JournalEvent),
-) -> Result<SessionJournalPosition, JournalError> {
-    let path = &directory.join(super::constants::JOURNAL_FILE_NAME);
-    let (mut journal, metadata) = open_session_journal(path)?;
-    let position = position.filter(|position| position.matches_prefix(&mut journal, &metadata));
-    read_session_records(path, &mut journal, &metadata, position, apply)
-}
-
-/// Read only the records after `position`.
-///
-/// Returns `None` without a record when `position` names no prefix of the journal.
-pub(crate) fn read_session_journal_after(
-    directory: &Path,
-    position: SessionJournalPosition,
-    apply: impl FnMut(JournalEvent),
-) -> Result<Option<SessionJournalPosition>, JournalError> {
-    let path = &directory.join(super::constants::JOURNAL_FILE_NAME);
-    let (mut journal, metadata) = open_session_journal(path)?;
-    if !position.matches_prefix(&mut journal, &metadata) {
-        return Ok(None);
-    }
-    read_session_records(path, &mut journal, &metadata, Some(position), apply).map(Some)
-}
-
-/// How far one bounded read of the claim records came.
-pub(crate) enum ClaimRecordsRead {
-    /// More records can follow this position.
-    To(SessionJournalPosition),
-    /// The read reached the end of the journal.
-    All,
-}
-
-/// Read the claim records after `position`, one record at a time.
-///
-/// The read ends after `maximum_bytes`, at the end of a record. A position that names no prefix of
-/// the journal starts the read again at the first record. The text search finds the few claims
-/// before a decode, and memory holds one record.
-pub(crate) fn read_claim_records(
-    directory: &Path,
-    position: Option<SessionJournalPosition>,
-    maximum_bytes: u64,
-    mut apply: impl FnMut(&JournalEvent),
-) -> Result<ClaimRecordsRead, JournalError> {
-    const CLAIM_OPERATION: &str = r#""op":"claim""#;
-
-    let path = &directory.join(JOURNAL_FILE_NAME);
-    let (mut journal, metadata) = open_session_journal(path)?;
-    let start = position
-        .filter(|position| position.matches_prefix(&mut journal, &metadata))
-        .map_or(0, |position| position.end);
-    journal
-        .seek(SeekFrom::Start(start))
-        .map_err(FileOperationError::at(SEEK_JOURNAL, path))?;
-    let mut journal = BufReader::new(journal);
-    let mut record = Vec::new();
-    let mut end = start;
-    loop {
-        record.clear();
-        let bytes = journal
-            .read_until(b'\n', &mut record)
-            .map_err(FileOperationError::at(READ_JOURNAL, path))?;
-        let Some(complete) = record.strip_suffix(b"\n") else {
-            return Ok(ClaimRecordsRead::All);
-        };
-        end += u64::try_from(bytes).map_err(JournalError::too_large)?;
-        // Only a complete ledger replay reports a damaged record. Its claim stays missing here.
-        if std::str::from_utf8(complete).is_ok_and(|text| text.contains(CLAIM_OPERATION))
-            && let Ok(event) = decode_record(complete, 1)
-        {
-            apply(&event);
-        }
-        if end - start >= maximum_bytes
-            && let Ok(header) = serde_json::from_slice::<JournalGenerationHeader>(complete)
-        {
-            return Ok(ClaimRecordsRead::To(SessionJournalPosition {
-                file: JournalFileIdentity::from(&metadata),
-                end,
-                generation: header.projection_generation,
-            }));
-        }
-    }
-}
-
-fn open_session_journal(path: &Path) -> Result<(File, Metadata), JournalError> {
-    let journal = File::open(path).map_err(FileOperationError::at(OPEN_JOURNAL, path))?;
-    let metadata = journal
-        .metadata()
-        .map_err(FileOperationError::at(INSPECT_JOURNAL, path))?;
-    Ok((journal, metadata))
-}
-
-fn read_session_records(
-    path: &Path,
-    journal: &mut File,
-    metadata: &Metadata,
-    position: Option<SessionJournalPosition>,
-    mut apply: impl FnMut(JournalEvent),
-) -> Result<SessionJournalPosition, JournalError> {
-    let start = position.map_or(0, |position| position.end);
-    let mut generation = position.map_or_else(
-        || ProjectionGeneration::from(0),
-        |position| position.generation,
-    );
-    journal
-        .seek(SeekFrom::Start(start))
-        .map_err(FileOperationError::at(SEEK_JOURNAL, path))?;
-    let mut bytes = Vec::new();
-    journal
-        .read_to_end(&mut bytes)
-        .map_err(FileOperationError::at(READ_JOURNAL, path))?;
-    let complete = decode_complete_records(&bytes, 1, |event, _| {
-        generation = event.projection_generation();
-        apply(event);
-    })
-    .map_err(JournalError::at(path))?;
-    let complete = u64::try_from(complete)
-        .map_err(|error| JournalError::JournalTooLarge(path.to_owned(), error))?;
-    Ok(SessionJournalPosition {
-        file: JournalFileIdentity::from(metadata),
-        end: start + complete,
-        generation,
-    })
 }
 
 /// Who chose a record's size, and therefore who can act on its being too large.
@@ -1828,6 +1626,14 @@ pub(crate) struct ReservationScope {
 }
 
 impl ReservationScope {
+    /// The scope of one file.
+    pub(crate) const fn file(path: ReservationScopePath) -> Self {
+        Self {
+            path,
+            kind: ScopeKind::File,
+        }
+    }
+
     /// Return whether this scope covers a case-sensitive raw repository path.
     pub(crate) fn covers_path(&self, repository_path: &[u8]) -> bool {
         self.covers_path_by(repository_path, |scope_component, repository_component| {
@@ -1869,10 +1675,10 @@ impl ReservationScopeSet {
         (&self.0[0], &self.0[1..])
     }
 
-    /// Union two nonempty footprints without weakening their construction guarantee.
-    pub(crate) fn with_added(&self, added: &Self) -> Self {
+    /// Add scopes to a nonempty footprint without weakening its construction guarantee.
+    pub(crate) fn with_added(&self, added: &[ReservationScope]) -> Self {
         let mut scopes = self.0.clone();
-        for scope in &added.0 {
+        for scope in added {
             if !scopes.contains(scope) {
                 scopes.push(scope.clone());
             }
@@ -2444,6 +2250,10 @@ pub(crate) enum ReservationSnapshot {
         /// A replacement phase baseline; legacy records preserve the existing baseline.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         phase_start_head: Option<ProtectedPhaseStartHead>,
+        /// More files of the released commits that the reservation did not hold. They join the
+        /// `accepted_files` of the checkpoint.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        accepted_files:   Vec<ReservationScopePath>,
     },
 }
 
@@ -2746,15 +2556,6 @@ pub(super) struct JournalReplay {
     /// Never serialized: a checkpoint always describes a complete replay.
     #[serde(skip)]
     pub(super) history:             ReplayHistory,
-}
-
-/// What the last bytes of a journal are.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum JournalEnding {
-    /// The journal is empty, or it ends with a complete record.
-    CompleteRecord,
-    /// Bytes follow the final newline. No replay includes them.
-    IncompleteRecord,
 }
 
 /// Which checkpointed history a replay holds.
@@ -3856,75 +3657,6 @@ mod tests {
             error.to_string(),
             format!("Cannot read the journal at {}: {cause}", path.display())
         );
-        Ok(())
-    }
-
-    fn write_claim_journal(
-        directory: &Path,
-        claims: usize,
-    ) -> Result<Vec<ReservationId>, Box<dyn std::error::Error>> {
-        let ids = (0..claims)
-            .map(|_| ReservationId::new())
-            .collect::<Vec<_>>();
-        let mut journal = fs::File::create(directory.join(JOURNAL_FILE_NAME))?;
-        for id in &ids {
-            let mut event = serde_json::to_value(fully_populated_claim_event())?;
-            event["reservation_id"] = serde_json::to_value(id)?;
-            // The journal keeps the field order of `JournalEvent`.
-            let event: JournalEvent = serde_json::from_value(event)?;
-            writeln!(journal, "{}", serde_json::to_string(&event)?)?;
-        }
-        Ok(ids)
-    }
-
-    /// Read parts of one record each, and return the claims and the number of parts.
-    fn read_claims_in_parts(
-        directory: &Path,
-        mut position: Option<super::SessionJournalPosition>,
-    ) -> Result<(Vec<ReservationId>, usize), JournalError> {
-        let mut claims = Vec::new();
-        for parts in 1.. {
-            let read = super::read_claim_records(directory, position, 1, |event| {
-                if let JournalOperation::Claim { reservation_id, .. } = &event.operation {
-                    claims.push(*reservation_id);
-                }
-            })?;
-            match read {
-                super::ClaimRecordsRead::To(end) => position = Some(end),
-                super::ClaimRecordsRead::All => return Ok((claims, parts)),
-            }
-        }
-        Ok((claims, 0))
-    }
-
-    /// The last part finds only a record that another process still writes.
-    #[test]
-    fn claim_record_parts_continue_where_the_last_part_ended()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let directory = tempdir()?;
-        let ids = write_claim_journal(directory.path(), 3)?;
-        let mut journal = fs::File::options()
-            .append(true)
-            .open(directory.path().join(JOURNAL_FILE_NAME))?;
-        journal.write_all(br#"{"op":"claim""#)?;
-
-        assert_eq!(read_claims_in_parts(directory.path(), None)?, (ids, 4));
-        Ok(())
-    }
-
-    #[test]
-    fn a_replaced_journal_gives_its_claim_records_from_the_start()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let (old, new) = (tempdir()?, tempdir()?);
-        write_claim_journal(old.path(), 1)?;
-        let super::ClaimRecordsRead::To(position) =
-            super::read_claim_records(old.path(), None, 1, |_| {})?
-        else {
-            return Err("the part should end at the first record".into());
-        };
-        let ids = write_claim_journal(new.path(), 2)?;
-
-        assert_eq!(read_claims_in_parts(new.path(), Some(position))?, (ids, 3));
         Ok(())
     }
 
@@ -5539,7 +5271,7 @@ mod tests {
         }
     }
 
-    fn fully_populated_claim_event() -> JournalEvent {
+    pub(super) fn fully_populated_claim_event() -> JournalEvent {
         JournalEvent {
             schema_version:        SchemaVersion::from(CURRENT_SCHEMA_VERSION),
             event_id:              "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1b"

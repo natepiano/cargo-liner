@@ -5,7 +5,7 @@ use rusqlite::params;
 use serde::Deserialize;
 
 use super::store::Reply;
-use super::store::WriteError;
+use super::write_error::WriteError;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

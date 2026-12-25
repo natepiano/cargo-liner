@@ -1,0 +1,45 @@
+[
+  {
+    "exit_code": 0,
+    "name": "held-structure",
+    "reply": {
+      "exclusions": [
+        {
+          "path": "crates/alpha/src/lib.rs",
+          "reason": {
+            "kind": "held_unchanged_site"
+          },
+          "rule": "local:docs/style/structure.md"
+        }
+      ],
+      "observed": {
+        "ledger_revision": "absent",
+        "main_tip": "852a8525fe903cd0197d9ebe8dbad90fafa6b95e",
+        "rule_pins": {
+          "local:docs/style/names.md": "67a13f64a58d93d70a208fb9aec299943ca7c9dc",
+          "local:docs/style/structure.md": "35199fd7e8898070469d88afd64cfe2380bac36c"
+        },
+        "synced_tip": "852a8525fe903cd0197d9ebe8dbad90fafa6b95e",
+        "unit_tip": "852a8525fe903cd0197d9ebe8dbad90fafa6b95e"
+      },
+      "schema": 1,
+      "status": "queue",
+      "tickets": [
+        {
+          "cells": [],
+          "crate": "crates/alpha",
+          "family": "names",
+          "files": [
+            "crates/alpha/src/lib.rs"
+          ],
+          "kind": "read",
+          "rule": "",
+          "rules": [
+            "local:docs/style/names.md"
+          ],
+          "sites": []
+        }
+      ]
+    }
+  }
+]

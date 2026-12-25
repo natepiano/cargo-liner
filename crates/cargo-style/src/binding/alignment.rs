@@ -540,11 +540,18 @@ fn restored_presence(
 #[cfg(test)]
 mod tests {
     use std::error::Error;
+    use std::fs;
 
     use super::AlignmentProof;
+    use super::AppliedCompanions;
+    use super::BindingRename;
     use super::BindingScan;
+    use super::CurrentAdmission;
+    use super::Declaration;
+    use super::PolicyInput;
     use super::RenamePairs;
     use super::binding_alignment;
+    use super::map_current_rename;
 
     const COMPACT: &str = "fn normalize(commands: &[Config]) -> usize {\n    commands.len()\n}\n";
     const WRAPPED: &str =
@@ -597,6 +604,44 @@ mod tests {
                 "Accepted {edited:?}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_shorthand_pattern_maps_to_the_new_binding() -> Result<(), Box<dyn Error>> {
+        let source = "fn f() {\n    let Foo { old } = input;\n    consume(old);\n}\n";
+        let edited = "fn f() {\n    let Foo { old: fresh } = input;\n    consume(fresh);\n}\n";
+        let file = tempfile::NamedTempFile::new()?;
+        fs::write(file.path(), "inert_attributes = []\nstd_macros = []\n")?;
+        let policy = PolicyInput::from(file.path().to_owned());
+        let rename = BindingRename {
+            line: 2,
+            text: "    let Foo { old } = input;",
+            old:  "old",
+            new:  "fresh",
+        };
+        let previous = BindingScan::read(source.to_owned())?;
+        let Ok(Declaration::Local(scope)) = previous.declare(&rename) else {
+            return Err("the shorthand pattern is not a local binding".into());
+        };
+        let CurrentAdmission::Mapped(mapped) = map_current_rename(
+            edited,
+            &rename,
+            &previous,
+            &scope,
+            &policy,
+            &AppliedCompanions::NoTicketProof,
+        ) else {
+            return Err("the rename of the shorthand pattern was refused".into());
+        };
+        assert_eq!(mapped.declaration_position, 23);
+        // Offset 23 is the field `old` in the edited pattern, and offset 28 is `fresh`.
+        let declaration: Vec<_> = mapped
+            .edit_mapping
+            .into_iter()
+            .filter(|&(before, _)| before == 23)
+            .collect();
+        assert_eq!(declaration, [(23, 28)]);
         Ok(())
     }
 }

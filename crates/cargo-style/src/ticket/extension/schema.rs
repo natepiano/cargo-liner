@@ -4,12 +4,11 @@ use rusqlite::Connection;
 use serde_json::Value;
 use serde_json::json;
 
-pub(super) use self::inventory::Ignore;
 pub(super) use self::inventory::owner;
 pub(super) use self::ledger::cell_scope;
 pub(super) use self::ledger::pin_matches;
 use super::store::Reply;
-use super::store::WriteError;
+use super::write_error::WriteError;
 
 #[path = "../../tree_inventory/ledger.rs"]
 mod inventory;
@@ -93,7 +92,7 @@ pub(super) fn decide(db: &Connection, action: &str, request: &str) -> Result<Val
             Ok(Value::Null)
         },
         name if name.starts_with("decide-rule-tree-") => inventory::decide(name, request),
-        _ => ledger::decide(db, action, request),
+        _ => ledger::decide(action, request),
     }
 }
 

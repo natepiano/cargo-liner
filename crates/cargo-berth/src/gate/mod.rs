@@ -10,6 +10,7 @@ mod reference_transaction;
 mod rewrite;
 pub(crate) mod rewrite_map;
 
+pub(crate) use decision::EnteringWork;
 pub(crate) use decision::GateDecision;
 pub(crate) use decision::GateResult;
 pub(crate) use decision::IntegrationRequest;

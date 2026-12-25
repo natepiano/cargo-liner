@@ -198,6 +198,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A refused `check`, `claim` or edit no longer tells you to push the target branch when the holder is still at the commit where its claim started, or when a requested file that the reservation blocks has an uncommitted change. The text is also absent when the current commit of a checkpointed holder is a later commit on top of its checkpoint, and the local target branch does not contain that commit. Before, you could get this text although a push did not free the files. The refusal text for an unconfirmed merge now also names the configured remote in `git fetch`. Before, a remote name with a slash was cut, and a copy in a different ref folder gave the name of the folder (List 6278).
+
+- An automatic compaction no longer stores the counts of a discarded journal in `journal-operations.json` after `init --reinitialize-after-review` (List 3020).
+
 - `release` no longer refuses the first checkpoint of a unit because of a file that the unit committed without a reservation. The commit must be on the unit's own line after the claim, and no other unit can own the file. When the release compares the files with the reservations of the unit, its text names each such file. It names no file for a unit that is alone in its worktree, or when it only excludes the work of an earlier reservation. The text also names each other open reservation that holds the file; that reservation does not change. The release still refuses the file when another unit has an open reservation in the same worktree that can hold later work. It also refuses the file when a reservation of another unit ended after the claim and its work is not on the target of this release. The release still refuses the commits that a merge commit brought from a branch that is not on the target. After a fast-forward or a reset to another branch, the commits of that branch count as commits of the unit, because Git does not show who made them. The refusal names each reservation that can own the work. `drift` now names the files that earlier commits changed and that no reservation holds; its exit code does not change. The text of `drift` for a check without a new result no longer says that no changed path is outside the reservation, because that was not always true. The text of `drift` no longer says that it found no new problem before it refuses a second run (List 6233).
 
 - `release` no longer refuses with "Cannot prove a separate checkpoint" for the files that a merge of the target brought, when two reservations of one worktree have the same start. Before, each file of the target needed a reservation. Now only a file that differs from Git's own merge needs one. A merge of a branch that is not on the target still needs an owner for each file (List 6158).
@@ -371,9 +375,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Carried as two independent sets, an answered path stopped matching its own
   incident as soon as an unrelated path added a holder. The `incursion` record now
   writes `blocked_paths`; records in the two-array layout replay unchanged.
+- A checkpoint file that the reservation does not hold stays protected until it is on
+  the integration target. This is also true when another reservation holds the file.
+  Before, a squash or a cherry-pick without the file could end the reservation. The
+  `checkpoint` and `resnapshot` records now keep the names in `accepted_files`. An older
+  binary ignores this field.
+- When the later commits of the unit continue from the protected commit, a second
+  release protects them, also outside the scopes. If it cannot, its message names each
+  changed file that has no protection. The message also names the command that protects
+  the file. A rebase or an amend that drops a change of an accepted file keeps the old
+  checkpoint.
+- A release that stays open names the accepted files that the target does not have. It
+  also names the command that ends the reservation in each state.
+- A stale outstanding reservation no longer ends as `unchanged_scopes` while the
+  integration target does not have the work of its protected commit. Before, this
+  occurred when the holder worktree was at the target and the claim branch was deleted
+  or reset. Work that landed still ends the reservation, also when the target changed
+  the same file later. `board` and a request at the reservation limit now name each
+  such reservation, its protected commit, and the commands that end it.
+- A `release` can stay open because the target does not have the protected commit. It
+  then also names `resolve --integrated-as`, for work that landed in a different commit.
+  It names `release --abandon` for work that the owner dropped. This command is also for
+  work that later work replaced, when each file of the reservation is on the target with
+  its final content.
+- `release --keep-work` can keep the tip of a claim branch that the holder left with
+  work. It does so only if that tip or the integration target contains HEAD. In each
+  other case it keeps HEAD. The message names the claim branch if it can have work that
+  the ref does not protect.
 - The batched-attribution benchmark no longer sits in the test suite: it timed two
   hand-copied git command lines against each other with a 25ms margin and never
   ran cargo-berth at all.
+- The gate applies an integration order also to work that another branch received
+  before a second release or a rebase replaced the protected tip. Before, that
+  work could reach main ahead of its predecessor without a refusal or a warning.
+  The refusal and the warning name the replaced commit.
+- The `PostToolUse` hook names each reservation whose phase-start commit Git cannot
+  read. It does so also when the same drift check finds an incursion, a collision, a
+  widening or a first touch. Before, the hook left out that reservation, and nothing
+  told the session to restore the commit. Beside an incursion, the `presentation` of
+  `drift --json` now also has the collisions and these reservations.
 
 ### Notes
 

@@ -561,8 +561,10 @@ impl ModuleImports {
     ) {
         let mut condition = candidates[index].gates.clone();
         if !condition.overlaps(&ImportCondition::Always) {
-            // No build compiles this import, so it neither supplies nor needs a
-            // configuration. The source keeps it; a proposal adds it at most once.
+            // No build compiles this import, so its `ImportClaim` neither supplies nor
+            // needs a configuration. The source keeps an `ImportOrigin::Retained` import.
+            // A proposal adds the import at most once: when `claims` already holds the
+            // name, the leaf becomes `ImportLeaf::Removed`.
             if claims.is_empty() || matches!(candidates[index].origin, ImportOrigin::Retained(_)) {
                 claims.push(ImportClaim {
                     candidate: index,
@@ -779,6 +781,17 @@ pub(in crate::fixes) fn plan_module_imports(
             // selected together with a re-export's relocation.
             continue;
         }
+        if sources.is_included(&path)
+            && proposals.iter().any(|proposal| {
+                let fix = &fixes[proposal.edit].fix;
+                fix.start == fix.end
+            })
+        {
+            // An inserted import can repeat a name of the file that includes this one.
+            // A replaced import binds in the place of the old one, so it stays allowed.
+            deferred_files.insert(path);
+            continue;
+        }
         let parsed = match sources.source(&path) {
             Ok(parsed) => parsed,
             Err(error) if error.kind() == ErrorKind::NotFound => continue,
@@ -987,7 +1000,6 @@ fn prune_tree(tree: &mut UseTree, retained: &mut impl Iterator<Item = bool>) -> 
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
     use std::fs;
     use std::ops::Range;
     use std::path::Path;
@@ -998,44 +1010,24 @@ mod tests {
     use tempfile::tempdir;
 
     use super::plan_module_imports;
+    use crate::fixes::fixture_analysis;
     use crate::fixes::imports;
     use crate::fixes::imports::TaggedFix;
     use crate::fixes::imports::UseFix;
     use crate::fixes::imports::ValidatedFixSet;
     use crate::rust_syntax::ParsedSources;
-    use crate::selection::CARGO_TARGET_KIND_LIB;
-    use crate::selection::PackageMetadata;
-    use crate::selection::Selection;
-    use crate::selection::SelectionScope;
-    use crate::selection::TargetMetadata;
-    use crate::selection::TargetSupport;
 
-    fn fixture_selection(root: &Path, crate_root: &Path) -> Selection {
-        Selection {
-            manifest_path:    root.join("Cargo.toml"),
-            manifest_dir:     root.to_path_buf(),
-            workspace_root:   root.to_path_buf(),
-            target_directory: root.join("target"),
-            analysis_root:    root.to_path_buf(),
-            scope:            SelectionScope::SinglePackage,
-            package_roots:    vec![root.to_path_buf()],
-            packages:         vec![PackageMetadata {
-                id:               "import_fixture".to_string(),
-                manifest_path:    root.join("Cargo.toml"),
-                root:             root.to_path_buf(),
-                dependency_names: BTreeSet::new(),
-                targets:          vec![TargetMetadata {
-                    kind:              vec![CARGO_TARGET_KIND_LIB.to_string()],
-                    crate_types:       vec![CARGO_TARGET_KIND_LIB.to_string()],
-                    name:              "import_fixture".to_string(),
-                    src_path:          crate_root.to_path_buf(),
-                    edition:           "2024".to_string(),
-                    required_features: Vec::new(),
-                    doc:               TargetSupport::Enabled,
-                    doctest:           TargetSupport::Enabled,
-                    test:              TargetSupport::Enabled,
-                }],
-            }],
+    fn tagged_fix(path: &Path, range: &Range<usize>, replacement: &str) -> TaggedFix {
+        TaggedFix {
+            fix_kind: None,
+            fix:      UseFix {
+                path:         path.to_path_buf(),
+                start:        range.start,
+                end:          range.end,
+                replacement:  replacement.to_string(),
+                import_group: None,
+                finding:      None,
+            },
         }
     }
 
@@ -1049,19 +1041,9 @@ mod tests {
         fs::write(&path, source)?;
         let fixes = edits
             .iter()
-            .map(|(range, replacement)| TaggedFix {
-                fix_kind: None,
-                fix:      UseFix {
-                    path:         path.clone(),
-                    start:        range.start,
-                    end:          range.end,
-                    replacement:  (*replacement).to_string(),
-                    import_group: None,
-                    finding:      None,
-                },
-            })
+            .map(|(range, replacement)| tagged_fix(&path, range, replacement))
             .collect();
-        let selection = fixture_selection(&root, &path);
+        let selection = fixture_analysis::fixture_selection(&root, &["src/lib.rs"]);
         let sources = ParsedSources::for_selection(&selection);
         let fixes = ValidatedFixSet::try_from(
             plan_module_imports(fixes, &sources, &selection.package_roots)?.fixes,
@@ -1079,26 +1061,14 @@ mod tests {
         fs::write(&imported, "use crate::old::Item;\n")?;
         fs::write(&referenced, "fn run() { old::run(); }\n")?;
         let fixes = [
-            (
-                imported.clone(),
-                0.."use crate::old::Item;".len(),
+            tagged_fix(
+                &imported,
+                &(0.."use crate::old::Item;".len()),
                 "use crate::new::Item;",
             ),
-            (referenced.clone(), 11..19, "new::run"),
+            tagged_fix(&referenced, &(11..19), "new::run"),
         ]
-        .into_iter()
-        .map(|(path, range, replacement)| TaggedFix {
-            fix_kind: None,
-            fix:      UseFix {
-                path,
-                start: range.start,
-                end: range.end,
-                replacement: replacement.to_string(),
-                import_group: None,
-                finding: None,
-            },
-        })
-        .collect();
+        .into();
         // Both files lie outside a declared target: only the import requires
         // a module context. A reference-only edit must remain usable.
         let plan = plan_module_imports(fixes, &ParsedSources::default(), &[root])?;
@@ -1106,6 +1076,33 @@ mod tests {
         assert_eq!(plan.fixes.len(), 1);
         assert_eq!(plan.fixes[0].fix.path, referenced);
         assert_eq!(plan.fixes[0].fix.replacement, "new::run");
+        Ok(())
+    }
+
+    #[test]
+    fn module_imports_decline_an_insertion_in_an_included_file() -> Result<()> {
+        let temp = tempdir()?;
+        let root = fs::canonicalize(temp.path())?;
+        let included = root.join("src/shared.rs");
+        let import = "use crate::old::Item;";
+        fs::create_dir(root.join("src"))?;
+        fs::write(root.join("src/lib.rs"), "include!(\"shared.rs\");\n")?;
+        fs::write(&included, format!("{import}\n"))?;
+        let selection = fixture_analysis::fixture_selection(&root, &["src/lib.rs"]);
+        let sources = ParsedSources::for_selection(&selection);
+        for (range, replacement, declined_files, kept_fixes) in [
+            (0..0, "use crate::new::Other;\n", vec![included.clone()], 0),
+            (0..import.len(), "use crate::new::Item;", Vec::new(), 1),
+        ] {
+            let fixes = vec![tagged_fix(&included, &range, replacement)];
+            let plan = plan_module_imports(fixes, &sources, &selection.package_roots)?;
+            assert_eq!(
+                plan.declined_files,
+                declined_files.into_iter().collect(),
+                "{replacement}"
+            );
+            assert_eq!(plan.fixes.len(), kept_fixes, "{replacement}");
+        }
         Ok(())
     }
 

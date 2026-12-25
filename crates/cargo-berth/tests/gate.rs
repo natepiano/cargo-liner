@@ -13,8 +13,11 @@ mod gate_fixtures;
 
 use cargo_berth_test_support::DirectorySnapshot;
 use cargo_berth_test_support::LedgerTemplate;
+use cargo_berth_test_support::SESSION_ENVIRONMENT;
 use cargo_berth_test_support::assert_reservation_open;
 use cargo_berth_test_support::fixture_tempdir;
+use cargo_berth_test_support::journal_events;
+use cargo_berth_test_support::read_journal;
 use edges_templates::INITIAL_INTEGRATION_PAIR;
 use gate_fixtures::AssertReferenceTransactionRejectsSessionWorktreeMismatchHistory;
 use gate_fixtures::AssertReferenceTransactionRejectsStaleMarkerHistory;
@@ -36,6 +39,7 @@ use gate_fixtures::CommittedFeatureRebaseHookPhasesHistory;
 use gate_fixtures::DEFAULT_ANSWERED_SUCCESSOR_RETRY;
 use gate_fixtures::DeferredEndpointsHistory;
 use gate_fixtures::DeferredPair;
+use gate_fixtures::EMPTY_CHECKPOINT;
 use gate_fixtures::EXECUTABLE_ENVIRONMENT;
 use gate_fixtures::FIRST_RUN;
 use gate_fixtures::ForcedCheckpointConsumesItsPermitBeforeOrdinaryReconciliationSettlesItState;
@@ -89,6 +93,9 @@ use gate_fixtures::ListedTargetHistory;
 use gate_fixtures::ListedTargetInRepositoryPathWithBackslashIsGatedState;
 use gate_fixtures::MARKER_PATH;
 use gate_fixtures::OBSERVED_TRUNK_UPDATE_OF_ONE_HELD_RESERVATION;
+use gate_fixtures::ORDERED_HOLDER_BRANCH;
+use gate_fixtures::ORDERED_HOLDER_PATH;
+use gate_fixtures::ORDERED_PEER_PATH;
 use gate_fixtures::ORDERED_SUCCESSOR_RETRY;
 use gate_fixtures::ObserveEnforceAndOneUseForceApplyToBothDeferredEndpointsState;
 use gate_fixtures::OpenOptions;
@@ -104,14 +111,15 @@ use gate_fixtures::PreparedGateComparisonState;
 use gate_fixtures::PreparedGateScopedComparisonFixture;
 use gate_fixtures::PreparedGateSettlesActualTrunkEvidenceButNeverAProposedWitnessState;
 use gate_fixtures::PreparedTrunkUpdateHookPhasesHistory;
+use gate_fixtures::RECEIVED_CHECKPOINT;
 use gate_fixtures::RECOVERY_BRANCH_HISTORIES;
 use gate_fixtures::RUN_ENVIRONMENT;
+use gate_fixtures::ReceivedCheckpointState;
 use gate_fixtures::ReleaseValve;
 use gate_fixtures::RenamedTrunkRefusalNamesItsBranchState;
 use gate_fixtures::RepositoryTemplate;
 use gate_fixtures::RetentionRefPass;
 use gate_fixtures::SECOND_RUN;
-use gate_fixtures::SESSION_ENVIRONMENT;
 use gate_fixtures::SESSION_MAPPING_PATH;
 use gate_fixtures::STAGED_CONFIGURATION_REPOSITORY;
 use gate_fixtures::SettledPredecessorGateHistory;
@@ -437,21 +445,42 @@ fn configure_trunk_upstream(root: &Path, tip: &str) {
     git(root, &["config", "branch.main.merge", "refs/heads/main"]);
 }
 
-fn assert_trunk_ordering_refused(pair: &TargetPair) {
-    let root = pair.repository.root();
-    let denied = propose_trunk(root, &pair.integration_before, &pair.successor_tip);
+/// Assert that the gate refuses `branch` at `proposed` and names each reservation of the order.
+fn assert_ordering_refused(
+    root: &Path,
+    branch: &str,
+    proposed: &str,
+    ordered_reservation_ids: [&str; 2],
+) -> String {
+    let previous = git_stdout(root, &["rev-parse", branch]);
+    let denied = propose_branch(root, branch, &previous, proposed);
     assert!(
         !denied.status.success(),
         "held move should be refused: {denied:?}"
     );
-    let diagnostic = String::from_utf8_lossy(&denied.stderr);
-    assert!(diagnostic.contains(&pair.predecessor_id), "{diagnostic}");
-    assert!(diagnostic.contains(&pair.successor_id), "{diagnostic}");
+    let diagnostic = String::from_utf8_lossy(&denied.stderr).into_owned();
+    for reservation_id in ordered_reservation_ids {
+        assert!(diagnostic.contains(reservation_id), "{diagnostic}");
+    }
+    assert_eq!(git_stdout(root, &["rev-parse", branch]), previous);
+    diagnostic
+}
+
+fn assert_pair_ordering_refused(pair: &TargetPair, branch: &str) {
+    let root = pair.repository.root();
     assert_eq!(
-        git_stdout(root, &["rev-parse", "main"]),
+        git_stdout(root, &["rev-parse", branch]),
         pair.integration_before
     );
+    assert_ordering_refused(
+        root,
+        branch,
+        &pair.successor_tip,
+        [&pair.predecessor_id, &pair.successor_id],
+    );
 }
+
+fn assert_trunk_ordering_refused(pair: &TargetPair) { assert_pair_ordering_refused(pair, "main"); }
 
 fn gate_targets(root: &Path) -> Vec<String> {
     match fs::read_to_string(root.join(GATE_TARGETS_PATH)) {
@@ -531,10 +560,7 @@ fn enrollment_authorizes_both_edits_but_holds_integration(mode: &str, acting_ind
 
 /// Reconstruct the phase start retained by claim or its latest active reanchor.
 fn assert_lower_phase_start(root: &Path, id: &str, trunk: &str, second_split: &str) {
-    let events = journal_text(root)
-        .lines()
-        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("journal should decode"))
-        .collect::<Vec<_>>();
+    let events = read_journal(root);
     let latest = events
         .iter()
         .rev()
@@ -564,10 +590,7 @@ fn assert_split_checkpoint_interval(
     first_split: &str,
     second_split: &str,
 ) {
-    let events = journal_text(root)
-        .lines()
-        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("journal should decode"))
-        .collect::<Vec<_>>();
+    let events = read_journal(root);
     let checkpoint = events
         .iter()
         .rev()
@@ -808,12 +831,7 @@ fn two_pending_rewrites_with_ordering_hold() -> DeferredRewriteGateFixture {
 }
 
 fn assert_second_rewrite_remains_deferred(fixture: &DeferredRewriteGateFixture) {
-    let operations = journal_text(fixture.pair.repository.path())
-        .lines()
-        .map(|line| {
-            serde_json::from_str::<serde_json::Value>(line).expect("journal event should decode")
-        })
-        .collect::<Vec<_>>();
+    let operations = read_journal(fixture.pair.repository.path());
     assert!(operations.iter().any(|event| event["op"] == "resnapshot" && event["reservation_id"] == fixture.first_id),
         "first distinct subject must consume the acceptance budget: {operations:?}");
     assert!(
@@ -837,10 +855,7 @@ fn assert_second_rewrite_remains_deferred(fixture: &DeferredRewriteGateFixture) 
 /// Tie the one-use consumption and bypass audit to the checkpoint's issued permit.
 fn assert_checkpoint_permit_audit(repository_root: &Path, reservation_id: &str) {
     assert_forced_permit_consumed(repository_root);
-    let records = journal_text(repository_root)
-        .lines()
-        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("event should decode"))
-        .collect::<Vec<_>>();
+    let records = read_journal(repository_root);
     let issued = records
         .iter()
         .find(|event| event["op"] == "forced_integration_permit")
@@ -951,11 +966,8 @@ fn assert_target_compared_each_reservation(
     fixture: &PreparedGateScopedComparisonFixture,
     target: &str,
 ) {
-    let records = journal_text(fixture.repository.path())
-        .lines()
-        .map(|record| {
-            serde_json::from_str::<serde_json::Value>(record).expect("journal record should parse")
-        })
+    let records = read_journal(fixture.repository.path())
+        .into_iter()
         .filter(|record| {
             record["op"] == "scoped_patch_equivalence_checked" && record["target"] == target
         })
@@ -2223,19 +2235,7 @@ fn non_trunk_upstream_contains_held_tip_still_refuses_ordering() {
         root,
         &["config", "branch.integration.merge", "refs/heads/main"],
     );
-    let denied = propose_branch(
-        root,
-        "integration",
-        &pair.integration_before,
-        &pair.successor_tip,
-    );
-    assert!(
-        !denied.status.success(),
-        "held move should be refused: {denied:?}"
-    );
-    let diagnostic = String::from_utf8_lossy(&denied.stderr);
-    assert!(diagnostic.contains(&pair.predecessor_id), "{diagnostic}");
-    assert!(diagnostic.contains(&pair.successor_id), "{diagnostic}");
+    assert_pair_ordering_refused(&pair, "integration");
 }
 
 #[test]
@@ -3486,11 +3486,8 @@ impl ResetToOwnCommit {
 
     /// Each start that a rewrite of the branch recorded for the reservation.
     fn recorded_starts(&self) -> Vec<serde_json::Value> {
-        journal_text(self.repository.path())
-            .lines()
-            .map(|line| {
-                serde_json::from_str::<serde_json::Value>(line).expect("journal should decode")
-            })
+        read_journal(self.repository.path())
+            .into_iter()
             .filter(|event| event["op"] == "resnapshot" && event["reservation_id"] == self.id)
             .map(|event| event["snapshot"]["claim_snapshot"].clone())
             .collect()
@@ -3575,10 +3572,7 @@ fn uninterrupted_apply_rebase_reanchors_active_reservation_above_unrelated_trunk
 
     // Read before any berth command can reconcile: the managed hook must already
     // anchor this still-active phase after the unrelated upstream commit.
-    let events = journal_text(root)
-        .lines()
-        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("journal should decode"))
-        .collect::<Vec<_>>();
+    let events = read_journal(root);
     let reanchor = events
         .iter()
         .rev()
@@ -3594,10 +3588,9 @@ fn uninterrupted_apply_rebase_reanchors_active_reservation_above_unrelated_trunk
     let checkpointed = run_berth(&holder, &["release", &id, "--json"]);
     assert_reservation_open(&checkpointed);
     assert_eq!(json_output(&checkpointed)["status"], "outstanding");
-    let checkpoint = journal_text(root)
-        .lines()
+    let checkpoint = read_journal(root)
+        .into_iter()
         .rev()
-        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("journal should decode"))
         .find(|event| event["op"] == "checkpoint" && event["reservation_id"] == id)
         .expect("rebased active work should have an outstanding checkpoint");
     assert_eq!(checkpoint["protected_tip"], rewritten_tip, "{checkpoint}");
@@ -5261,12 +5254,8 @@ fn managed_hook_journals_an_environment_bypass_when_the_journal_is_writable() {
         "bypass should succeed: {}",
         String::from_utf8_lossy(&bypassed.stderr)
     );
-    let bypass_record = journal_text(repository.path())
-        .lines()
-        .map(|record| {
-            serde_json::from_str::<serde_json::Value>(record)
-                .expect("journal record should deserialize")
-        })
+    let bypass_record = read_journal(repository.path())
+        .into_iter()
         .find(|record| record["op"] == "bypass")
         .expect("environment bypass should be journalled");
     assert_eq!(bypass_record["action"], "integration");
@@ -5873,6 +5862,272 @@ fn permit_consumption_waits_for_committed_and_aborted_does_not_spend_it() {
     assert!(phases.lines().any(|phase| phase == "aborted"));
 }
 
+/// A lane that holds the first checkpoint of a peer, while the peer moves its protected tip.
+struct ReceivedCheckpoint {
+    repository: TempDir,
+    state:      ReceivedCheckpointState,
+}
+
+impl ReceivedCheckpoint {
+    fn new(template: LedgerTemplate) -> Self {
+        let repository = template.instantiate();
+        let state = recorded_history::read(repository.path());
+        Self { repository, state }
+    }
+
+    fn root(&self) -> &Path { self.repository.path() }
+
+    /// Commit more peer work and release it, so a new tip replaces the received tip.
+    fn release_peer_again(&self) {
+        commit_work_without_hooks(
+            &self.state.peer,
+            ORDERED_PEER_PATH,
+            "pub fn second() {}\n",
+            "second peer work",
+        );
+        let released = run_berth(
+            &self.state.peer,
+            &["release", &self.state.peer_id, "--json"],
+        );
+        assert_eq!(
+            json_output(&released)["payload"]["data"]["status"],
+            "resnapshotted",
+            "{released:?}"
+        );
+        self.assert_received_tip_replaced();
+    }
+
+    /// Assert that the journal moved the peer to its present head, which the lane does not hold.
+    fn assert_received_tip_replaced(&self) {
+        let peer_head = git_stdout(&self.state.peer, &["rev-parse", "HEAD"]);
+        assert_ne!(peer_head, self.state.received_tip);
+        let resnapshots = journal_events(self.root(), "resnapshot");
+        let replacement = resnapshots
+            .iter()
+            .rfind(|event| event["reservation_id"] == self.state.peer_id)
+            .expect("the peer tip should move");
+        assert_eq!(
+            replacement["snapshot"]["protected_tip"], peer_head,
+            "{replacement}"
+        );
+    }
+
+    /// Merge main into the lane, so the trunk can move to the lane.
+    fn update_lane_from_main(&self) {
+        GIT.run_without_hooks(&self.state.lane, ["merge", "--quiet", "--no-edit", "main"]);
+    }
+
+    fn trunk(&self) -> String { git_stdout(self.root(), &["rev-parse", "main"]) }
+
+    fn propose_lane(&self, gate_mode: &str) -> Output {
+        set_gate_mode(self.root(), gate_mode);
+        propose_trunk(self.root(), &self.trunk(), &self.lane_head())
+    }
+
+    fn lane_head(&self) -> String { git_stdout(&self.state.lane, &["rev-parse", "HEAD"]) }
+
+    fn assert_lane_refused(&self) {
+        set_gate_mode(self.root(), "enforce");
+        let diagnostic = assert_ordering_refused(
+            self.root(),
+            "main",
+            &self.lane_head(),
+            [&self.state.holder_id, &self.state.peer_id],
+        );
+        self.assert_names_received_tip(&diagnostic);
+    }
+
+    fn assert_lane_lands_with_a_warning(&self) {
+        let observed = self.propose_lane("observe");
+        assert_success(&observed);
+        let diagnostic = String::from_utf8_lossy(&observed.stderr);
+        assert!(
+            diagnostic.contains(OBSERVED_TRUNK_UPDATE_OF_ONE_HELD_RESERVATION),
+            "{diagnostic}"
+        );
+        self.assert_names_received_tip(&diagnostic);
+    }
+
+    /// Assert that `diagnostic` names the commit of the lane that the order holds.
+    fn assert_names_received_tip(&self, diagnostic: &str) {
+        let named_tip = format!(
+            "This update brings commit {}, an earlier protected tip of reservation {}.",
+            self.state.received_tip, self.state.peer_id
+        );
+        assert!(diagnostic.contains(&named_tip), "{diagnostic}");
+    }
+
+    fn assert_lane_lands_without_a_warning(&self) {
+        let trunk = self.trunk();
+        let observed = self.propose_lane("observe");
+        assert_success(&observed);
+        assert!(
+            !String::from_utf8_lossy(&observed.stderr)
+                .contains(OBSERVED_TRUNK_UPDATE_OF_ONE_HELD_RESERVATION),
+            "{observed:?}"
+        );
+        restore_trunk(self.root(), &self.trunk(), &trunk);
+        assert_success(&self.propose_lane("enforce"));
+    }
+}
+
+#[test]
+fn a_second_release_keeps_the_order_of_the_received_tip() {
+    let fixture = ReceivedCheckpoint::new(RECEIVED_CHECKPOINT);
+    fixture.release_peer_again();
+
+    fixture.assert_lane_refused();
+    fixture.assert_lane_lands_with_a_warning();
+}
+
+#[test]
+fn a_rebase_keeps_the_order_of_the_received_tip() {
+    let fixture = ReceivedCheckpoint::new(RECEIVED_CHECKPOINT);
+    commit_work_without_hooks(
+        fixture.root(),
+        "unrelated.txt",
+        "trunk work\n",
+        "unrelated trunk work",
+    );
+    git(&fixture.state.peer, &["rebase", "--quiet", "main"]);
+    // The board records the new tip of the rebased checkpoint.
+    assert_success(&run_berth(&fixture.state.peer, &["board", "--json"]));
+    fixture.assert_received_tip_replaced();
+    fixture.update_lane_from_main();
+
+    fixture.assert_lane_refused();
+}
+
+#[test]
+fn a_replaced_tip_lands_freely_after_its_predecessor() {
+    let fixture = ReceivedCheckpoint::new(RECEIVED_CHECKPOINT);
+    fixture.release_peer_again();
+    let holder = &fixture.state.holder;
+    commit_work_without_hooks(
+        holder,
+        ORDERED_HOLDER_PATH,
+        "pub fn held() {}\n",
+        "holder work",
+    );
+    assert_reservation_open(&run_berth(
+        holder,
+        &["release", &fixture.state.holder_id, "--json"],
+    ));
+    GIT.run_without_hooks(
+        fixture.root(),
+        ["merge", "--quiet", "--ff-only", ORDERED_HOLDER_BRANCH],
+    );
+    fixture.update_lane_from_main();
+
+    fixture.assert_lane_lands_without_a_warning();
+}
+
+#[test]
+fn a_replaced_tip_that_main_already_holds_does_not_enter_again() {
+    let fixture = ReceivedCheckpoint::new(RECEIVED_CHECKPOINT);
+    fixture.release_peer_again();
+    GIT.run_without_hooks(
+        fixture.root(),
+        ["merge", "--quiet", "--ff-only", &fixture.state.received_tip],
+    );
+
+    fixture.assert_lane_lands_without_a_warning();
+}
+
+#[test]
+fn a_landed_replaced_tip_leaves_the_reservation_open() {
+    let fixture = ReceivedCheckpoint::new(RECEIVED_CHECKPOINT);
+    fixture.release_peer_again();
+    fixture.assert_lane_lands_with_a_warning();
+
+    let released = run_berth(
+        &fixture.state.peer,
+        &["release", &fixture.state.peer_id, "--json"],
+    );
+
+    assert_reservation_open(&released);
+    assert!(
+        !journal_events(fixture.root(), "release")
+            .iter()
+            .any(|event| event["reservation_id"] == fixture.state.peer_id),
+        "{released:?}"
+    );
+}
+
+#[test]
+fn an_empty_first_checkpoint_does_not_hold_the_lane_that_it_started_from() {
+    let fixture = ReceivedCheckpoint::new(EMPTY_CHECKPOINT);
+    assert_eq!(fixture.lane_head(), fixture.state.received_tip);
+    fixture.release_peer_again();
+    fixture.update_lane_from_main();
+
+    fixture.assert_lane_lands_without_a_warning();
+}
+
+#[test]
+fn integrate_does_not_accept_a_replaced_tip_as_the_current_work() {
+    let fixture = ReceivedCheckpoint::new(RECEIVED_CHECKPOINT);
+    fixture.release_peer_again();
+    // The end of the holder cancels the order, so no hold applies to the peer.
+    assert_success(&run_berth(
+        &fixture.state.holder,
+        &[
+            "release",
+            &fixture.state.holder_id,
+            "--abandon",
+            "--why",
+            "discard the holder work",
+            "--json",
+        ],
+    ));
+    let trunk = fixture.trunk();
+
+    let integrated = run_berth(
+        &fixture.state.lane,
+        &["integrate", &fixture.state.peer_id, "--json"],
+    );
+
+    assert!(!integrated.status.success(), "{integrated:?}");
+    let message = json_output(&integrated)["message"].to_string();
+    assert!(
+        message.contains("is not newly reachable in the proposed target update"),
+        "{message}"
+    );
+    assert_eq!(fixture.trunk(), trunk);
+}
+
+#[test]
+fn a_landed_replaced_tip_uses_the_forced_permit_of_its_reservation() {
+    let fixture = ReceivedCheckpoint::new(RECEIVED_CHECKPOINT);
+    fixture.release_peer_again();
+    let trunk = fixture.trunk();
+    // The lock stops the trunk update after the gate issued the permit.
+    let trunk_lock = fixture.root().join(".git/refs/heads/main.lock");
+    fs::write(&trunk_lock, "").expect("trunk lock should write");
+    let stopped = run_berth(
+        &fixture.state.peer,
+        &[
+            "integrate",
+            &fixture.state.peer_id,
+            "--force",
+            "--why",
+            "exercise the permit",
+            "--json",
+        ],
+    );
+    fs::remove_file(&trunk_lock).expect("trunk lock should be removable");
+    assert!(!stopped.status.success(), "{stopped:?}");
+    assert_eq!(fixture.trunk(), trunk);
+    assert!(
+        journal_events(fixture.root(), "consume_forced_integration_permit").is_empty(),
+        "{stopped:?}"
+    );
+
+    assert_success(&fixture.propose_lane("enforce"));
+
+    assert_checkpoint_permit_audit(fixture.root(), &fixture.state.peer_id);
+}
+
 #[test]
 fn pending_rebase_checkpoint_obeys_ordering_in_direct_integration() {
     let fixture = pending_rebase_checkpoint_with_ordering_hold();
@@ -6094,10 +6349,9 @@ fn forced_checkpoint_consumes_its_permit_before_ordinary_reconciliation_settles_
     );
     let board = run_berth(root, &["board", "--json"]);
     assert!(board.status.success(), "{}", json_output(&board));
-    let settlements = journal_text(root)
-        .lines()
+    let settlements = read_journal(root)
+        .into_iter()
         .skip(before)
-        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("event should decode"))
         .filter(|event| event["op"] == "release" && event["reservation_id"] == fixture.blocked_id)
         .count();
     assert_eq!(

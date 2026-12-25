@@ -164,7 +164,7 @@ impl MergeExtent {
         format!("cannot derive merge extent: holder worktree {root} is unavailable")
     }
 
-    /// Name the commit that moved the holder while a pass read its files.
+    /// Name the holder worktree whose HEAD changed while a pass read its files.
     pub(crate) fn holder_moved(root: &CanonicalWorktreeRoot) -> String {
         format!(
             "the HEAD of holder worktree {root} changed while cargo-berth read it; the next command reads it again"

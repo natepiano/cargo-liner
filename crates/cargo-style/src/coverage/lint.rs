@@ -20,6 +20,7 @@ use crate::finding_source::FindingSource;
 use crate::finding_source::SourceText;
 use crate::finding_source::TreeEntries;
 use crate::outside_reads;
+use crate::support::digest_encoding;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -151,7 +152,7 @@ pub(crate) fn config_digest(
     {
         let bytes = outside_reads::read(&path)
             .map_err(|source| CoverageError::GlobalLintConfig { path, source })?;
-        let digest = facts::hexadecimal(&Sha256::digest(bytes));
+        let digest = digest_encoding::hexadecimal(&Sha256::digest(bytes));
         inputs.push(("global:cargo-mend/config.toml", digest));
     }
     Ok(facts::python_json_digest(&inputs)?)

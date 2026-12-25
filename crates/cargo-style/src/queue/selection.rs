@@ -292,3 +292,115 @@ fn blocked_crates(state: &QueueState, cells: &[Cell], held: &CellKeys<'_>) -> Ve
         .into_iter()
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+    use std::error::Error;
+
+    use cargo_berth_test_support::fixture_tempdir;
+    use rusqlite::Connection;
+    use serde_json::json;
+
+    use super::BusyFiles;
+    use super::CandidateQueue;
+    use super::Catalog;
+    use super::Cell;
+    use super::CellKeys;
+    use super::FindingSource;
+    use super::QueueState;
+    use super::RankedWork;
+    use super::SiteProjection;
+    use super::TicketInputs;
+    use super::blocked_crates;
+
+    fn names_state() -> serde_json::Result<QueueState> {
+        serde_json::from_value(json!({
+            "schema": 1,
+            "unit": {"staff_id": "101", "branch": "names"},
+            "branch_point": "",
+            "families": ["names"],
+            "family_pilot_scopes": {"names": {"kind": "all_crates"}},
+            "first_files": [],
+            "board": {"status": "available", "reservations": []},
+            "unit_file_holders": {},
+        }))
+    }
+
+    /// One names cell for each whole crate, and one structure cell for a file of `crates/alpha`.
+    fn crate_cells() -> serde_json::Result<Vec<Cell>> {
+        serde_json::from_value(json!([
+            {
+                "rule": "names", "path": "crates/alpha", "crate": "crates/alpha",
+                "tier": "B", "family": "names", "state": "open",
+            },
+            {
+                "rule": "names", "path": "crates/beta", "crate": "crates/beta",
+                "tier": "B", "family": "names", "state": "open",
+            },
+            {
+                "rule": "structure", "path": "crates/alpha/src/other.rs", "crate": "crates/alpha",
+                "tier": "D", "family": "modules", "state": "open",
+            },
+        ]))
+    }
+
+    #[test]
+    fn a_crate_cell_waits_only_for_structure_in_its_crate() -> Result<(), Box<dyn Error>> {
+        let directory = fixture_tempdir("cargo-style-crate-cell-wait-");
+        let repository = gix::init(directory.path())?;
+        let synced = gix::ObjectId::empty_tree(repository.object_hash()).to_string();
+        let connection = Connection::open_in_memory()?;
+        connection.execute_batch(
+            "CREATE TABLE tickets (id TEXT, unit TEXT, state TEXT, created_at TEXT);
+             CREATE TABLE ticket_reservations (ticket TEXT, plan TEXT);
+             CREATE TABLE listed_rules (rule TEXT, rule_blob TEXT, tip TEXT);
+             CREATE TABLE listed_sites (rule TEXT, path TEXT, line INTEGER, text TEXT, tip TEXT);",
+        )?;
+        let state = names_state()?;
+        let cells = crate_cells()?;
+        let mut source = FindingSource::open(directory.path())?;
+        let tip = source.tip(&synced)?;
+        // The fixture has no rule files, so the catalog and the site membership are empty.
+        let sites = Catalog::read_at(directory.path(), None)?.membership(
+            directory.path(),
+            &connection,
+            &synced,
+            &mut source,
+            &tip,
+            SiteProjection::Coordinates,
+        )?;
+        let queue = CandidateQueue::read(
+            &mut source,
+            &cells,
+            &state,
+            TicketInputs {
+                tip:      &tip,
+                sites:    &sites,
+                ranked:   &RankedWork::default(),
+                busy:     &BusyFiles::read(&connection, &state, &[])?,
+                held:     &CellKeys::new(),
+                repeated: &CellKeys::new(),
+                absent:   &HashSet::new(),
+            },
+        )?;
+        assert_eq!(
+            serde_json::to_value(&queue.exclusions)?,
+            json!([{
+                "rule": "names",
+                "path": "crates/alpha",
+                "reason": {"kind": "blocked_by_structure"},
+            }])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_crate_cell_blocks_only_the_crate_with_structure() -> Result<(), Box<dyn Error>> {
+        assert_eq!(
+            blocked_crates(&names_state()?, &crate_cells()?, &CellKeys::new()),
+            ["crates/alpha"]
+        );
+        Ok(())
+    }
+}

@@ -9,10 +9,10 @@ use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
 
-use super::cells;
-use super::cells::Publication;
-use super::paths::FootprintPaths;
-use super::store::WriteError;
+use super::footprint_paths::FootprintPaths;
+use super::refill_rows;
+use super::refill_rows::Publication;
+use super::write_error::WriteError;
 
 #[derive(Deserialize)]
 struct FindingSources {
@@ -220,16 +220,14 @@ pub(super) fn read(db: &Connection, action: &str, request: &str) -> Result<Value
             let objects = query.query_map([catalog], |row| row.get::<_, String>(0))?;
             Ok(json!(objects.collect::<Result<Vec<_>, _>>()?))
         },
-        "lookup-footprint" | "lookup-footprint-follow-outcome" => {
-            lookup_footprint(db, action, request)
-        },
+        "lookup-footprint" => lookup_footprint(db, request),
         _ => Err(WriteError::Refused("unknown footprint lookup".into())),
     }
 }
 
 pub(super) fn save(db: &Connection, request: &str) -> Result<(), WriteError> {
     let (mut publication, encoded): (Publication, String) = serde_json::from_str(request)?;
-    if cells::versions(db)? != publication.versions {
+    if refill_rows::versions(db)? != publication.versions {
         return Ok(());
     }
     let field = |name: &str| {
@@ -242,11 +240,13 @@ pub(super) fn save(db: &Connection, request: &str) -> Result<(), WriteError> {
     };
     let key = field("consumer_key")?;
     let digest = field("result")?;
-    let finding = field("finding_id")?;
-    publication.edges.insert(
-        0,
-        ["finding_needs_membership".into(), finding, String::new()],
-    );
+    if field("view")?.starts_with("footprint:") {
+        let finding = field("finding_id")?;
+        publication.edges.insert(
+            0,
+            ["finding_needs_membership".into(), finding, String::new()],
+        );
+    }
     let previous = db
         .query_row(
             "SELECT result FROM refill_findings WHERE consumer_key=?",
@@ -258,7 +258,7 @@ pub(super) fn save(db: &Connection, request: &str) -> Result<(), WriteError> {
         "INSERT OR IGNORE INTO refill_finding_results VALUES (?,?)",
         [&digest, &encoded],
     )?;
-    cells::replace(db, "refill_findings", &publication)?;
+    refill_rows::replace(db, "refill_findings", &publication)?;
     if let Some(old) = previous.filter(|old| *old != digest) {
         db.execute(
             "DELETE FROM refill_finding_results WHERE digest=?1
@@ -324,24 +324,13 @@ fn footprint_paths(db: &Connection, request: &str) -> Result<Value, WriteError> 
     Ok(json!(files.paths))
 }
 
-fn lookup_footprint(db: &Connection, action: &str, request: &str) -> Result<Value, WriteError> {
+fn lookup_footprint(db: &Connection, request: &str) -> Result<Value, WriteError> {
     let key: [String; 2] = serde_json::from_str(request)?;
-    // The stored proofs use the original Python type names.
-    let projection = if action == "lookup-footprint-follow-outcome" {
-        "CASE json_extract(r.result,'$.tuple[0].type')
-                 WHEN 'scripts.style.style_ledger.DeclarationInPlace' THEN 'in_place'
-                 WHEN 'scripts.style.style_ledger.DeclarationNotRead' THEN 'not_read'
-                 ELSE json_extract(r.result,'$.tuple[0]') END"
-    } else {
-        "r.result"
-    };
     let proof = db
         .query_row(
-            &format!(
-                "SELECT {projection},f.objects,f.approvals FROM refill_findings f
+            "SELECT r.result,f.objects,f.approvals FROM refill_findings f
                 JOIN refill_finding_results r ON r.digest=f.result
-                WHERE f.consumer_key=? AND f.input_identity=? AND f.dirty_version=0"
-            ),
+                WHERE f.consumer_key=? AND f.input_identity=? AND f.dirty_version=0",
             key,
             |row| Ok([row.get::<_, String>(0)?, row.get(1)?, row.get(2)?]),
         )

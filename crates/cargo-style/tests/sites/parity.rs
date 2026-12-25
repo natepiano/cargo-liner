@@ -16,29 +16,31 @@ use wal::read_wal;
 
 use crate::support;
 use crate::support::TestResult;
+use crate::support::parity::STATE_DIRECTORY;
+use crate::support::parity::process;
 
 #[derive(Deserialize)]
-struct SitesParityCase {
-    name:     String,
-    rule:     String,
-    ledger:   String,
-    expected: ExpectedSites,
+pub(super) struct SitesParityCase {
+    name:                String,
+    pub(super) rule:     String,
+    ledger:              String,
+    pub(super) expected: ExpectedSites,
 }
 
 #[derive(Deserialize)]
 #[serde(untagged)]
-enum ExpectedSites {
+pub(super) enum ExpectedSites {
     Refusal { refusal: Vec<String> },
     Reply(Value),
 }
 
 impl SitesParityCase {
-    fn run(&self, root: &Path) -> TestResult<Output> {
+    fn run(&self, root: &Path, reader: &mut FixtureCommand) -> TestResult<Output> {
         let ledger = root.join(&self.ledger);
         let before = std::fs::read(&ledger)?;
         let wal_before = read_wal(&ledger)?;
-        let output = support::parity::output_with_input(
-            FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"))
+        let output = process::start(
+            reader
                 .env("PATH", search::path()?)
                 .env("HOME", root.join("home"))
                 .env_remove("CONF_DIR")
@@ -51,8 +53,8 @@ impl SitesParityCase {
                 .arg("--ledger")
                 .arg(&ledger)
                 .arg(&self.rule),
-            b"",
-        )?;
+        )?
+        .output_with_input(b"")?;
         assert_eq!(
             std::fs::read(&ledger)?,
             before,
@@ -67,9 +69,50 @@ impl SitesParityCase {
         );
         Ok(output)
     }
+
+    /// Run the case with a new `reader` command. Return the name, the expected reply and the
+    /// actual reply if the replies differ. Panic if the exit status, the stderr text or the
+    /// refusal is wrong.
+    pub(super) fn difference(
+        &self,
+        root: &Path,
+        reader: &mut FixtureCommand,
+    ) -> TestResult<Option<(String, Value, Value)>> {
+        let output = self.run(root, reader)?;
+        let name = &self.name;
+        let diagnostic = String::from_utf8_lossy(&output.stderr);
+        match &self.expected {
+            ExpectedSites::Reply(expected) => {
+                assert!(
+                    output.status.success(),
+                    "{name}: cargo style sites: {diagnostic}"
+                );
+                assert_eq!(output.stderr.as_slice(), b"", "{name}");
+                let actual: Value = serde_json::from_slice(&output.stdout)?;
+                Ok((actual != *expected).then(|| (name.clone(), expected.clone(), actual)))
+            },
+            ExpectedSites::Refusal { refusal } => {
+                assert!(!output.status.success(), "{name}");
+                assert_eq!(output.stdout.as_slice(), b"", "{name}");
+                assert_eq!(diagnostic.lines().count(), 1, "{name}: {diagnostic}");
+                for fragment in refusal {
+                    assert!(diagnostic.contains(fragment), "{name}: {diagnostic}");
+                }
+                Ok(None)
+            },
+        }
+    }
 }
 
-fn oracle_cases(root: &Path, oracle: &str) -> TestResult<Vec<SitesParityCase>> {
+/// Create a reader command that keeps its state in `state`. A later command with the same folder
+/// reads what an earlier command stored.
+pub(super) fn reader(state: &Path) -> FixtureCommand {
+    let mut command = FixtureCommand::new(env!("CARGO_BIN_EXE_cargo-style"));
+    command.env(STATE_DIRECTORY, state);
+    command
+}
+
+pub(super) fn oracle_cases(root: &Path, oracle: &str) -> TestResult<Vec<SitesParityCase>> {
     let repo = root.join("repo");
     std::fs::create_dir(&repo)?;
     let _ = support::git(
@@ -99,30 +142,8 @@ pub(super) fn run_sites_parity(oracle: &str, directory_prefix: &str) -> TestResu
     let cases = oracle_cases(root, oracle)?;
     assert!(!cases.is_empty(), "empty group {oracle}");
     for case in cases {
-        let output = case.run(root)?;
-        let name = case.name;
-        let diagnostic = String::from_utf8_lossy(&output.stderr);
-        match case.expected {
-            ExpectedSites::Reply(expected) => {
-                assert!(
-                    output.status.success(),
-                    "{name}: cargo style sites: {diagnostic}"
-                );
-                assert_eq!(output.stderr.as_slice(), b"", "{name}");
-                let actual: Value = serde_json::from_slice(&output.stdout)?;
-                if actual != expected {
-                    mismatches.push((name, expected, actual));
-                }
-            },
-            ExpectedSites::Refusal { refusal } => {
-                assert!(!output.status.success(), "{name}");
-                assert_eq!(output.stdout.as_slice(), b"", "{name}");
-                assert_eq!(diagnostic.lines().count(), 1, "{name}: {diagnostic}");
-                for fragment in refusal {
-                    assert!(diagnostic.contains(&fragment), "{name}: {diagnostic}");
-                }
-            },
-        }
+        let state = fixture_tempdir("cargo-style-sites-state-");
+        mismatches.extend(case.difference(root, &mut reader(state.path()))?);
     }
     assert!(
         mismatches.is_empty(),

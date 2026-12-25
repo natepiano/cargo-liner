@@ -282,7 +282,7 @@ mod tests {
             confique::toml::template::<CargoPortConfig>(confique::toml::FormatOptions::default());
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("config.toml");
+        let path = dir.path().join(CONFIG_FILE);
         std::fs::write(&path, &template).expect("write template");
 
         // `template` comments out every setting, so
@@ -299,7 +299,7 @@ mod tests {
     #[test]
     fn partial_config_fills_defaults() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("config.toml");
+        let path = dir.path().join(CONFIG_FILE);
         std::fs::write(&path, "[tui]\nci_run_count = 10\n").expect("write");
 
         let cargo_port_config = CargoPortConfig::builder()
@@ -346,7 +346,7 @@ mod tests {
     #[test]
     fn legacy_toast_tui_keys_do_not_break_config_load() {
         let temp_dir = tempfile::tempdir().expect("tempdir");
-        let path = temp_dir.path().join("config.toml");
+        let path = temp_dir.path().join(CONFIG_FILE);
         std::fs::write(
             &path,
             "[tui]\nstatus_flash_secs = 5.0\ntask_linger_secs = 1.0\n",
@@ -389,7 +389,7 @@ mod tests {
     #[test]
     fn empty_config_gets_defaults() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("config.toml");
+        let path = dir.path().join(CONFIG_FILE);
         std::fs::write(&path, "").expect("write");
 
         let cargo_port_config = CargoPortConfig::builder()
@@ -403,7 +403,7 @@ mod tests {
     #[test]
     fn save_and_reload_round_trip() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("config.toml");
+        let path = dir.path().join(CONFIG_FILE);
 
         let mut cargo_port_config = CargoPortConfig::default();
         cargo_port_config.cache.root = "/tmp/cargo-port-cache".to_string();

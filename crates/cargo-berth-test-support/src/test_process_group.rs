@@ -6,7 +6,7 @@ use std::process::Output;
 
 use crate::FixtureCommand as Command;
 use crate::child_process::ChildProcess;
-use crate::child_process::GIT_COMMAND_DEADLINE;
+use crate::constants::GIT_COMMAND_DEADLINE;
 
 /// A test command whose entire process group is terminated when its owner unwinds.
 /// Keep this guard before the temporary directories used by a pausing shim are removed.

@@ -30,7 +30,6 @@ use edges_fixtures::Path;
 use edges_fixtures::PathBuf;
 use edges_fixtures::ReleasedPredecessorRefRetiresOnlyAfterEverySuccessorIsTerminalState;
 use edges_fixtures::SECOND_RUN;
-use edges_fixtures::SESSION_ENVIRONMENT;
 use edges_fixtures::SameTargetEdgeWaitsForPredecessorToReachIntegrationState;
 use edges_fixtures::SequenceRejectsEachInvalidIdentityAndCarriesAlertsState;
 use edges_fixtures::SuccessorHeadAndCurrentTrunkBothControlReadinessState;
@@ -65,6 +64,7 @@ mod edges_templates;
 #[path = "support/recorded_history.rs"]
 mod recorded_history;
 
+use cargo_berth_test_support::SESSION_ENVIRONMENT;
 use cargo_berth_test_support::assert_reservation_open;
 pub use cargo_berth_test_support::deferring_run_path;
 use cargo_berth_test_support::json;

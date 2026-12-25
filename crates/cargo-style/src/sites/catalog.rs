@@ -686,8 +686,8 @@ fn candidates(fields: &Fields, path: &Path) -> Result<Candidates, String> {
     Ok(Candidates::Declared { surface, generator })
 }
 
-/// Check the rule fields in the order of Python `_rule_from_text`, so the first refusal reason
-/// is the same.
+/// Check the rule fields in a fixed order, so that a rule with several faults always gives the
+/// same refusal reason.
 fn classify(fields: &Fields, origin: Origin, path: &Path) -> Result<(RulePolicy, Listing), String> {
     let candidates = candidates(fields, path)?;
     let classified = matches!(origin, Origin::Local)

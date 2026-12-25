@@ -1,0 +1,96 @@
+[
+  {
+    "after": {
+      "pending_sync": null,
+      "sync_waits": [
+        "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+      ],
+      "ticket_counter": 0,
+      "tickets": {}
+    },
+    "before": {
+      "pending_sync": null,
+      "sync_waits": [],
+      "ticket_counter": 0,
+      "tickets": {}
+    },
+    "board_reads": 0,
+    "effects": [
+      {
+        "kind": "wait_for_sync",
+        "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+      }
+    ],
+    "expectation": "parity",
+    "name": "no-tip",
+    "notes": [],
+    "observed": {
+      "ledger_revision": "absent",
+      "main_tip": "4148168ea4f67c25edb301e213256d1c9a6863c7",
+      "rule_pins": {
+        "global:rust/module-structure.md": "7c25cfda80c2e342265484512a9ce59bf2dff31e",
+        "global:rust/prefer-type-named-fields-and-bindings.md": "d91941a0c12dd304fe8008a3f4f71964b812665d",
+        "global:rust/split-by-type-ownership.md": "22082334eadadcaa62dbabb3763ffbde8eda30ee",
+        "global:rust/test-module-allow-boilerplate.md": "5abd1e94ea6eb0a870a3ab414f5389ed81195349",
+        "global:rust/types-live-with-their-behavior.md": "692917f88b4c34e3266cbb94efc4e2ec1ae919a0",
+        "local:docs/style/names.md": "67a13f64a58d93d70a208fb9aec299943ca7c9dc"
+      },
+      "synced_tip": null,
+      "unit_tip": "4148168ea4f67c25edb301e213256d1c9a6863c7"
+    },
+    "outcome": {
+      "families": [],
+      "reason": "touched set unknown: no synced tip; run set-tip first",
+      "status": "sync_wait",
+      "unclassified": 0
+    },
+    "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+  },
+  {
+    "after": {
+      "pending_sync": null,
+      "sync_waits": [
+        "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+      ],
+      "ticket_counter": 0,
+      "tickets": {}
+    },
+    "before": {
+      "pending_sync": null,
+      "sync_waits": [],
+      "ticket_counter": 0,
+      "tickets": {}
+    },
+    "board_reads": 0,
+    "effects": [
+      {
+        "kind": "wait_for_sync",
+        "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+      }
+    ],
+    "expectation": "parity",
+    "name": "unknown-main",
+    "notes": [],
+    "observed": {
+      "ledger_revision": "absent",
+      "main_tip": "91c169ec34581f0fcd5be69c03f9a52d4bd171f2",
+      "rule_pins": {
+        "global:rust/module-structure.md": "7c25cfda80c2e342265484512a9ce59bf2dff31e",
+        "global:rust/prefer-type-named-fields-and-bindings.md": "d91941a0c12dd304fe8008a3f4f71964b812665d",
+        "global:rust/split-by-type-ownership.md": "22082334eadadcaa62dbabb3763ffbde8eda30ee",
+        "global:rust/test-module-allow-boilerplate.md": "5abd1e94ea6eb0a870a3ab414f5389ed81195349",
+        "global:rust/types-live-with-their-behavior.md": "692917f88b4c34e3266cbb94efc4e2ec1ae919a0",
+        "local:docs/style/names.md": "67a13f64a58d93d70a208fb9aec299943ca7c9dc"
+      },
+      "synced_tip": "466d520ca289919a479d7793754ff03043932453",
+      "unit_tip": "466d520ca289919a479d7793754ff03043932453"
+    },
+    "outcome": {
+      "families": [],
+      "reason": "touched set unknown: synced tip is not an ancestor of main",
+      "status": "sync_wait",
+      "unclassified": 0
+    },
+    "unit": "519c25c8-ef68-5f96-9d3b-e397387e64cd"
+  }
+]

@@ -23,9 +23,11 @@ use super::answers::RecordedOverlapAnswer;
 use super::answers::ReleasedOverlapAnswerCount;
 use super::error::BoardError;
 use super::overview;
+use crate::alert::AlertDelivery;
 use crate::alert::AlertRouting;
 use crate::alert::IncursionStatement;
 use crate::answer::OverlapAuthorizationReason;
+use crate::constants::IMMEDIATE_STOP_SUMMARY;
 use crate::edge::DeferralOrigin;
 use crate::edge::EdgeDeclaration;
 use crate::edge::EdgeHold;
@@ -582,13 +584,13 @@ impl BoardModel {
         let mut immediate_stop_details = Vec::new();
         let mut ownerless_incursion_details = Vec::new();
         for incursion in &self.outstanding_incursions.entries {
-            let Some(statement) =
-                alert_routing.incursion_statement(incursion.straying_reservation_id())
+            let AlertDelivery::Delivered(incursion_statement) =
+                alert_routing.delivery(&[incursion.straying_reservation_id()])
             else {
                 continue;
             };
-            let detail = alerts::outstanding_incursion_detail(incursion, statement);
-            match statement {
+            let detail = alerts::outstanding_incursion_detail(incursion, incursion_statement);
+            match incursion_statement {
                 IncursionStatement::Stop => immediate_stop_details.push(detail),
                 IncursionStatement::OwnerlessNotice => ownerless_incursion_details.push(detail),
             }
@@ -618,7 +620,7 @@ impl BoardModel {
         }
         immediate_stop_details.extend(actionable_notice_details);
         vec![presentation::engine_message_block(
-            "cargo-berth detected drift that requires an immediate stop.",
+            IMMEDIATE_STOP_SUMMARY,
             &immediate_stop_details.join("\n"),
         )]
     }
@@ -2008,6 +2010,7 @@ mod tests {
                     phase_start_head: None,
                     protected_tip:    ProtectedReservationTip::from(unknown_tip),
                     trunk_oid:        checkpoint_trunk,
+                    accepted_files:   Vec::new(),
                 },
             },
         )?;

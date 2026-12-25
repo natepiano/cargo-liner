@@ -1,0 +1,98 @@
+[
+  {
+    "exit_code": 0,
+    "name": "widened-and-reference-paths-102",
+    "reply": {
+      "exclusions": [
+        {
+          "path": "crates/alpha/src/lib.rs",
+          "reason": {
+            "holder": "open_ticket",
+            "kind": "busy"
+          },
+          "rule": "local:docs/style/names.md"
+        },
+        {
+          "path": "crates/alpha/src/widened.rs",
+          "reason": {
+            "holder": "open_ticket",
+            "kind": "busy"
+          },
+          "rule": "local:docs/style/names.md"
+        },
+        {
+          "path": "crates/alpha/src/reference.rs",
+          "reason": {
+            "holder": "open_ticket",
+            "kind": "busy"
+          },
+          "rule": "local:docs/style/names.md"
+        }
+      ],
+      "observed": {
+        "ledger_revision": "absent",
+        "main_tip": "1529b94be9d32c2cb128bdac7b99541708bd6cc6",
+        "rule_pins": {
+          "local:docs/style/names.md": "67a13f64a58d93d70a208fb9aec299943ca7c9dc"
+        },
+        "synced_tip": "1529b94be9d32c2cb128bdac7b99541708bd6cc6",
+        "unit_tip": "1529b94be9d32c2cb128bdac7b99541708bd6cc6"
+      },
+      "schema": 1,
+      "status": "queue",
+      "tickets": [
+        {
+          "cells": [],
+          "crate": "crates/alpha",
+          "family": "names",
+          "files": [
+            "crates/alpha/src/free.rs"
+          ],
+          "kind": "read",
+          "rule": "",
+          "rules": [
+            "local:docs/style/names.md"
+          ],
+          "sites": []
+        }
+      ]
+    }
+  },
+  {
+    "exit_code": 0,
+    "name": "widened-and-reference-paths-101",
+    "reply": {
+      "exclusions": [],
+      "observed": {
+        "ledger_revision": "absent",
+        "main_tip": "1529b94be9d32c2cb128bdac7b99541708bd6cc6",
+        "rule_pins": {
+          "local:docs/style/names.md": "67a13f64a58d93d70a208fb9aec299943ca7c9dc"
+        },
+        "synced_tip": "1529b94be9d32c2cb128bdac7b99541708bd6cc6",
+        "unit_tip": "1529b94be9d32c2cb128bdac7b99541708bd6cc6"
+      },
+      "schema": 1,
+      "status": "queue",
+      "tickets": [
+        {
+          "cells": [],
+          "crate": "crates/alpha",
+          "family": "names",
+          "files": [
+            "crates/alpha/src/free.rs",
+            "crates/alpha/src/lib.rs",
+            "crates/alpha/src/reference.rs",
+            "crates/alpha/src/widened.rs"
+          ],
+          "kind": "read",
+          "rule": "",
+          "rules": [
+            "local:docs/style/names.md"
+          ],
+          "sites": []
+        }
+      ]
+    }
+  }
+]

@@ -777,16 +777,6 @@ mod tests {
     const OTHER_HEAD: &str = "3333333333333333333333333333333333333333";
     const OTHER_ID: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1e";
 
-    /// A linked checkout, with its folder and its Git directory in one test parent.
-    struct LinkedCheckout {
-        folder:       &'static str,
-        registration: &'static str,
-        identity:     &'static str,
-        head:         &'static str,
-        /// The porcelain fields of `git worktree list` after the HEAD.
-        state:        &'static str,
-    }
-
     const HOLDER_AT_RECORDED_ROOT: LinkedCheckout = LinkedCheckout {
         folder:       "recorded",
         registration: "holder",
@@ -815,6 +805,16 @@ mod tests {
         head:         OTHER_HEAD,
         state:        "",
     };
+
+    /// A linked checkout, with its folder and its Git directory in one test parent.
+    struct LinkedCheckout {
+        folder:       &'static str,
+        registration: &'static str,
+        identity:     &'static str,
+        head:         &'static str,
+        /// The porcelain fields of `git worktree list` after the HEAD.
+        state:        &'static str,
+    }
 
     #[test]
     fn a_moved_holder_is_live_when_another_checkout_uses_its_recorded_root() {

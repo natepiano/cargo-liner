@@ -7,6 +7,7 @@ pub(super) use cargo_berth_test_support::IntegrationRepository;
 pub(super) use cargo_berth_test_support::OptionalLocks;
 pub(super) use cargo_berth_test_support::RepositoryTemplate;
 pub(super) use cargo_berth_test_support::SECOND_RUN;
+use cargo_berth_test_support::SESSION_ENVIRONMENT;
 pub(super) use cargo_berth_test_support::assert_success;
 pub(super) use cargo_berth_test_support::berth_command;
 pub(super) use cargo_berth_test_support::claim_id;
@@ -61,8 +62,6 @@ pub(super) const CONFIGURATION_PATH: &str = ".claude/config/berth.toml";
 pub(super) const FIFTH_RUN: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1f";
 
 pub(super) const JOURNAL_PATH: &str = ".git/cargo-berth/journal.ndjson";
-
-pub(super) const SESSION_ENVIRONMENT: &str = "CARGO_BERTH_SESSION_ID";
 
 pub(super) const THIRD_RUN: &str = "01900a1b-2c3d-7e4f-8a5b-6c7d8e9f0a1d";
 

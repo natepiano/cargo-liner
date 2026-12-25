@@ -657,6 +657,7 @@ fn normalize_label(label: &str) -> String {
 Module qualification shows where a function belongs at each call site. Direct function imports hide
 that relationship; import the parent module instead. The fixer rewrites the `use` statement and
 qualifies its bare references in the file.
+See the [included files policy](#policy-included-files) for skipped files.
 
 **Before**
 
@@ -692,6 +693,7 @@ trait paths in `impl Trait for Type`.
 
 The fixer adds a `use` import at the top of the file and replaces inline occurrences with the bare
 type name. See the [import shadowing policy](#policy-inline-type-import-shadowing) for skipped cases.
+See the [included files policy](#policy-included-files) for skipped files.
 
 **Before**
 
@@ -715,7 +717,7 @@ use crate::pane::Hittable;
 use ratatui::Frame;
 
 fn initial_pose() -> CameraPose {
-    CameraPose::new()
+    crate::scene::CameraPose::new()
 }
 
 fn render(frame: &mut Frame<'_>) {}
@@ -730,6 +732,15 @@ impl Hittable for ToastManager { /* ... */ }
 The fix is skipped when adding an import would shadow a name the file already uses. For example, it
 will not add `use io::Result;` where the file relies on prelude `Result` through `Result::ok`.
 
+#### Policy: Included files
+
+The import checks skip a file that a literal `include!("child.rs")` names. Its text shares the scope
+of each file that includes it, so an added import could repeat a name there. `--fix` also keeps a
+re-export when its removal must add an import to such a file.
+
+This policy applies to function imports, inline paths, local-relative imports, deep `super::` chains
+and imports inside a body.
+
 <a id="shorten-local-crate-import"></a>
 ### Crate-relative import can be shortened to a local-relative import
 
@@ -739,6 +750,7 @@ it is. When importer and imported module share a parent, prefer the local-relati
 
 The fixer preserves the original `use` visibility (`use`, `pub use`, `pub(crate) use`, etc.) and rolls
 edits back if the follow-up `cargo check` fails.
+See the [included files policy](#policy-included-files) for skipped files.
 
 **Before**
 
@@ -762,6 +774,7 @@ use super::cargo_detector::TargetType;
 `super::super::` and deeper chains force readers to count hops to locate an import. When one
 `super::` is not enough, a named `crate::` path makes the destination clear. Chains of any depth,
 including `super::super::super::` and beyond, are rewritten to the equivalent crate-rooted path.
+See the [included files policy](#policy-included-files) for skipped files.
 
 **Before**
 
@@ -969,6 +982,7 @@ reaches the body. Move it to the top of the file or enclosing `mod { ... }` bloc
 
 The fixer lifts supported imports and removes duplicates without introducing name collisions. See
 the [lifting policy](#policy-lifting-imports-safely) for attributes, globs, and existing bindings.
+See the [included files policy](#policy-included-files) for skipped files.
 
 **Before**
 

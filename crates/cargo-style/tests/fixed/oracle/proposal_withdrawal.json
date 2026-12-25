@@ -1,0 +1,33 @@
+{
+  "pending": {
+    "closes": [
+      {
+        "issue": "@FIXTURE@/close.md",
+        "reason": "nothing left to build: withdrawn: body-withdrawn (rule body changed to 01234567)"
+      }
+    ],
+    "refreshes": [
+      "@FIXTURE@/refresh.md"
+    ]
+  },
+  "request": {
+    "body-withdrawn": {
+      "issue": "@FIXTURE@/close.md",
+      "reason": {
+        "kind": "rule_body_changed",
+        "value": "0123456789abcdef"
+      }
+    }
+  },
+  "stored": {
+    "closes": [
+      {
+        "issue": "@FIXTURE@/close.md",
+        "reason": "nothing left to build: withdrawn: body-withdrawn (rule body changed to 01234567)"
+      }
+    ],
+    "refreshes": [
+      "@FIXTURE@/refresh.md"
+    ]
+  }
+}

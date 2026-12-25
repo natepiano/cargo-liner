@@ -1,0 +1,40 @@
+{
+  "kept": [
+    {
+      "finding_id": "body-kept",
+      "reason": {
+        "kind": "rule_body_changed",
+        "rule_blob": "8ddc67c2ee4adf9b86dadee4aa5adbd64b24536a"
+      },
+      "ticket": "1"
+    },
+    {
+      "finding_id": "judgment-kept",
+      "reason": {
+        "judgment_id": 4,
+        "kind": "superseding_judgment",
+        "rule_blob": "993f120b3fe81739e593a341acbdf6e570ccd31a",
+        "verdict": "clean"
+      },
+      "ticket": "2"
+    }
+  ],
+  "withdrawn": [
+    {
+      "finding_id": "body-withdrawn",
+      "reason": {
+        "kind": "rule_body_changed",
+        "rule_blob": "8ddc67c2ee4adf9b86dadee4aa5adbd64b24536a"
+      }
+    },
+    {
+      "finding_id": "judgment-withdrawn",
+      "reason": {
+        "judgment_id": 2,
+        "kind": "superseding_judgment",
+        "rule_blob": "993f120b3fe81739e593a341acbdf6e570ccd31a",
+        "verdict": "clean"
+      }
+    }
+  ]
+}

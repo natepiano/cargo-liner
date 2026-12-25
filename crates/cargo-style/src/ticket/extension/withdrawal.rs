@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
 
-use super::store::WriteError;
+use super::write_error::WriteError;
 
 #[derive(Deserialize)]
 struct Rule {
