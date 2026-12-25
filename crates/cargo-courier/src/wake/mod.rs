@@ -11,8 +11,21 @@ pub(crate) mod pass;
 )]
 mod pass_tests;
 pub(crate) mod repair;
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod repair_tests;
 pub(crate) mod restore;
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod restore_tests;
 pub(crate) mod slots;
+mod state_file;
 pub(crate) mod timer;
 #[cfg(test)]
 #[allow(

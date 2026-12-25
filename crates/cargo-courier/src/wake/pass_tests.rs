@@ -11,6 +11,7 @@ use tempfile::TempDir;
 use super::constants::RESERVATION_WAIT;
 use super::constants::STOP_COMMAND;
 use super::constants::SYSTEMCTL;
+use super::constants::SYSTEMD_RUN;
 use super::constants::TIMER_SUFFIX;
 use super::constants::USER_MANAGER;
 use super::pass::Pass;
@@ -19,6 +20,7 @@ use super::pass::PassRoute;
 use super::timer::ArmedWake;
 use super::timer::TimerError;
 use super::timer::Timers;
+use super::timer::WakeState;
 use crate::budget::Budget;
 use crate::budget::tests;
 use crate::identity::Priority;
@@ -40,6 +42,7 @@ use crate::mailbox::delivery_tests::WriterState;
 use crate::mailbox::fixture;
 use crate::mailbox::fixture::FAILS;
 use crate::mailbox::fixture::Fixture;
+use crate::mailbox::fixture::MAILBOX;
 use crate::mailbox::fixture::STARTS;
 use crate::message::Hold;
 use crate::message::QuietPeriod;
@@ -49,18 +52,20 @@ use crate::routing::RoutingError;
 use crate::transport::ReceiptCheck;
 
 const SECOND_MAILBOX: &str = "staff-s0a1b2c3d4e6";
-/// A `systemd-run` can wait while this file is in its folder.
-const WAIT_FILE: &str = "wait";
+/// A `systemd-run` of `waits_once` waits while this file is in its folder.
+const HELD_FILE: &str = "held";
+/// The next `systemd-run` of `waits_once` changes the name of this file to `HELD_FILE`.
+const HOLD_FILE: &str = "hold";
 
 /// The state folder and the service manager of some mailboxes.
-struct Machine {
-    fixture:  Fixture,
-    programs: TempDir,
-    timers:   Timers,
+pub(super) struct Machine {
+    pub(super) fixture:  Fixture,
+    pub(super) programs: TempDir,
+    pub(super) timers:   Timers,
 }
 
 impl Machine {
-    fn new() -> Self { Self::with_systemd_run(STARTS) }
+    pub(super) fn new() -> Self { Self::with_systemd_run(STARTS) }
 
     /// A machine whose `systemd-run` ends with the lines `end`.
     fn with_systemd_run(end: &str) -> Self {
@@ -72,11 +77,11 @@ impl Machine {
         }
     }
 
-    fn mailbox(&self) -> Scene { Scene::open(self.fixture.root()) }
+    pub(super) fn mailbox(&self) -> Scene { Scene::open(self.fixture.root()) }
 
     fn second_mailbox(&self) -> Scene { Scene::open_mailbox(self.fixture.root(), SECOND_MAILBOX) }
 
-    fn pass(&self, scene: &Scene, transport: &ScriptedTransport<'_>, now: Timestamp) {
+    pub(super) fn pass(&self, scene: &Scene, transport: &ScriptedTransport<'_>, now: Timestamp) {
         self.pass_on(scene, PassRoute::On(transport), now).unwrap();
     }
 
@@ -114,20 +119,76 @@ impl Machine {
         .run(&start)
     }
 
-    fn calls(&self) -> Vec<String> { fixture::calls(self.programs.path()) }
+    pub(super) fn calls(&self) -> Vec<String> { fixture::calls(self.programs.path()) }
 }
 
-fn stored_wake(scene: &Scene) -> Option<ArmedWake> {
+pub(super) fn stored_wake(scene: &Scene) -> Option<ArmedWake> {
     serde_json::from_value(scene.schedule()["wake"].clone()).unwrap()
 }
 
 /// The time of the stored wake.
 fn wake(scene: &Scene) -> Option<Timestamp> { stored_wake(scene).map(|wake| wake.armed_for) }
 
+/// The call that stops the timer of `wake`.
+pub(super) fn stop_of(wake: &ArmedWake) -> String {
+    format!(
+        "{SYSTEMCTL} {USER_MANAGER} {STOP_COMMAND} {}{TIMER_SUFFIX}",
+        wake.unit
+    )
+}
+
 /// The call that stops the timer of the stored wake.
-fn stop_call(scene: &Scene) -> String {
-    let unit = stored_wake(scene).unwrap().unit;
-    format!("{SYSTEMCTL} {USER_MANAGER} {STOP_COMMAND} {unit}{TIMER_SUFFIX}")
+fn stop_call(scene: &Scene) -> String { stop_of(&stored_wake(scene).unwrap()) }
+
+/// The number of starts of a timer in `calls`.
+pub(super) fn starts(calls: &[String]) -> usize {
+    calls
+        .iter()
+        .filter(|call| call.starts_with(SYSTEMD_RUN))
+        .count()
+}
+
+/// The lines of a `systemd-run` whose next start after `HOLD_FILE` waits and then ends with the
+/// lines `end`. Each other start starts its timer.
+fn waits_once(end: &str) -> String {
+    format!(
+        "folder=${{0%/*}}\n\
+         if mv \"$folder/{HOLD_FILE}\" \"$folder/{HELD_FILE}\" 2>/dev/null; then\n\
+         while [ -e \"$folder/{HELD_FILE}\" ]; do sleep 0.01; done\n{end}\nfi"
+    )
+}
+
+/// Starts one more pass of the mailbox at `at`, and does `work` while the start of its timer
+/// waits. The machine has a `systemd-run` of `waits_once`.
+fn work_during_a_start(
+    machine: &Machine,
+    scene: &Scene,
+    at: Timestamp,
+    work: impl FnOnce(),
+) -> Result<(), MailboxError> {
+    let folder = machine.programs.path();
+    let held = folder.join(HELD_FILE);
+    fs::write(folder.join(HOLD_FILE), "").unwrap();
+    thread::scope(|scope| {
+        let writer = scope.spawn(|| wake_again(machine, scene, at));
+        while !held.exists() {
+            assert!(!writer.is_finished());
+            thread::sleep(Duration::from_millis(1));
+        }
+        work();
+        fs::remove_file(&held).unwrap();
+        writer.join().unwrap()
+    })
+}
+
+fn wake_again(machine: &Machine, scene: &Scene, at: Timestamp) -> Result<(), MailboxError> {
+    arming::wake_again(
+        &scene.mailbox,
+        at,
+        &machine.timers,
+        &scene.settings,
+        &mut tests::ample(),
+    )
 }
 
 fn confirms(checks: usize) -> ScriptedTransport<'static> {
@@ -321,7 +382,7 @@ fn mail_that_comes_during_the_pass_of_its_wake_has_a_new_wake() {
     let admit = || {
         scene.admit(&urgent, &machine.timers, due);
         // The stored wake is the one that this pass uses, so the writer starts no timer.
-        assert_eq!(machine.calls().len(), 1);
+        assert_eq!(starts(&machine.calls()), 1);
     };
     let transport = ScriptedTransport {
         on_write: &admit,
@@ -330,7 +391,8 @@ fn mail_that_comes_during_the_pass_of_its_wake_has_a_new_wake() {
     machine.pass(&scene, &transport, due);
     assert_eq!((transport.count(), scene.unclaimed()), (1, 1));
     assert_eq!(wake(&scene), Some(due));
-    assert_eq!(machine.calls().len(), 2);
+    let calls = machine.calls();
+    assert_eq!((starts(&calls), calls.len()), (2, 4), "{calls:?}");
 
     let transport = confirms(1);
     machine.pass(&scene, &transport, due);
@@ -444,46 +506,113 @@ fn a_pass_stops_a_timer_that_has_no_use() {
 
 #[test]
 fn a_used_wake_does_not_replace_the_wake_that_its_pass_kept() {
-    let waits = format!("while [ -e \"${{0%/*}}/{WAIT_FILE}\" ]; do sleep 0.01; done");
-    let machine = Machine::with_systemd_run(&waits);
+    let machine = Machine::with_systemd_run(&waits_once(STARTS));
     let scene = machine.mailbox();
     scene.add_new("body", delivery_tests::arrival());
     let _slots = scene.take_slots();
     let transport = ScriptedTransport::new();
     machine.pass(&scene, &transport, delivery_tests::due());
-    let kept = stored_wake(&scene).unwrap();
-    let stop = stop_call(&scene);
+    let replaced = stop_call(&scene);
 
     let earlier_calls = machine.calls().len();
-    let wait_file = machine.programs.path().join(WAIT_FILE);
-    fs::write(&wait_file, "").unwrap();
     let now = delivery_tests::after(10);
-    thread::scope(|scope| {
-        let writer = scope.spawn(|| {
-            let budget = &mut tests::ample();
-            arming::wake_again(
-                &scene.mailbox,
-                now,
-                &machine.timers,
-                &scene.settings,
-                budget,
-            )
-        });
-        while machine.calls().len() == earlier_calls {
-            assert!(!writer.is_finished());
-            thread::sleep(Duration::from_millis(1));
-        }
-        // The new timer fires before its writer stores it. Its pass finds no slot.
+    let mut of_pass = None;
+    work_during_a_start(&machine, &scene, now, || {
+        // The new timer fires before its writer confirms it. Its pass finds no slot.
         machine.pass(&scene, &transport, now);
-        fs::remove_file(&wait_file).unwrap();
-        writer.join().unwrap().unwrap();
-    });
+        of_pass = stored_wake(&scene);
+    })
+    .unwrap();
     let stored = stored_wake(&scene).unwrap();
-    assert_eq!((stored.armed_for, stored.unit), (kept.armed_for, kept.unit));
-    // The writer started one timer and stopped the same one.
+    assert_eq!(
+        (stored.armed_for, stored.state),
+        (
+            now.plus(scene.settings.repair_interval),
+            WakeState::Confirmed
+        )
+    );
+    let stop = stop_of(&stored);
+    assert_eq!(Some(stored), of_pass);
+    // The writer and the pass started one timer each. The writer stopped the timer that it replaced
+    // and its own.
     let calls = machine.calls().split_off(earlier_calls);
-    assert_eq!(calls.len(), 2);
+    assert_eq!((starts(&calls), calls.len()), (2, 6), "{calls:?}");
+    assert!(calls.contains(&replaced), "{calls:?}");
     assert!(!calls.contains(&stop), "{calls:?}");
+}
+
+#[test]
+fn a_wake_that_its_pass_used_covers_no_later_message() {
+    let machine = Machine::with_systemd_run(&waits_once(STARTS));
+    let scene = machine.mailbox();
+    let due = delivery_tests::due();
+    work_during_a_start(&machine, &scene, due, || {
+        machine.pass(&scene, &ScriptedTransport::new(), due);
+    })
+    .unwrap();
+    assert_eq!(wake(&scene), None);
+
+    // The clock of the next writer shows a time before the used wake, and the message is due at the
+    // time of that wake.
+    scene.admit(
+        &fixture::message("body"),
+        &machine.timers,
+        delivery_tests::arrival(),
+    );
+    assert_eq!(wake(&scene), Some(due));
+    assert_eq!(starts(&machine.calls()), 2);
+}
+
+#[test]
+fn a_start_that_fails_gives_the_replaced_wake_back() {
+    let machine = Machine::new();
+    let scene = machine.mailbox();
+    let now = delivery_tests::arrival();
+    scene.add_new("body", now);
+    machine.pass(&scene, &ScriptedTransport::new(), now);
+    let stored = stored_wake(&scene);
+    assert_eq!(wake(&scene), Some(delivery_tests::due()));
+
+    fixture::write_programs(machine.programs.path(), FAILS);
+    let result = wake_again(&machine, &scene, now);
+    assert!(
+        matches!(result, Err(MailboxError::Wake(TimerError::Refused { .. }))),
+        "{result:?}"
+    );
+    assert_eq!(stored_wake(&scene), stored);
+    let calls = machine.calls();
+    assert!(!calls.contains(&stop_call(&scene)), "{calls:?}");
+}
+
+#[test]
+fn a_message_during_a_start_that_fails_has_its_own_wake() {
+    let machine = Machine::with_systemd_run(&waits_once(FAILS));
+    let scene = machine.mailbox();
+    let now = delivery_tests::arrival();
+    scene.add_new("routine", now);
+    machine.pass(&scene, &ScriptedTransport::new(), now);
+    let mut urgent = fixture::message("urgent");
+    urgent.priority = Priority::Urgent;
+
+    let mut of_message = None;
+    let result = work_during_a_start(&machine, &scene, now, || {
+        // The wake in the schedule has the time of this message, but its timer does not run.
+        assert_eq!(stored_wake(&scene).unwrap().state, WakeState::Starting);
+        scene.admit(&urgent, &machine.timers, now);
+        of_message = stored_wake(&scene);
+    });
+    assert!(
+        matches!(result, Err(MailboxError::Wake(TimerError::Refused { .. }))),
+        "{result:?}"
+    );
+    let stored = stored_wake(&scene).unwrap();
+    assert_eq!(
+        (stored.armed_for, stored.state),
+        (now, WakeState::Confirmed)
+    );
+    let calls = machine.calls();
+    assert!(!calls.contains(&stop_of(&stored)), "{calls:?}");
+    assert_eq!(Some(stored), of_message);
 }
 
 #[test]
@@ -521,7 +650,7 @@ fn a_resume_during_the_pass_keeps_its_wake() {
     // The pass of the resume also waited for the end of the submission.
     let next = now.plus(scene.settings.delivery.timeout);
     assert_eq!(wake(&scene), Some(next));
-    assert_eq!(machine.calls().len(), 1);
+    assert_eq!(machine.calls().len(), 2);
 }
 
 #[test]
@@ -556,7 +685,7 @@ fn a_recipient_that_cannot_be_read_at_the_end_keeps_the_stored_wake() {
     );
     assert!(matches!(result, Err(PassError::Recipient(_))), "{result:?}");
     assert_eq!(wake(&scene), due);
-    assert_eq!(machine.calls().len(), 1);
+    assert_eq!(machine.calls().len(), 2);
 }
 
 #[test]
@@ -647,13 +776,13 @@ fn a_pass_before_the_time_of_its_timer_starts_a_new_one() {
     let used = stored_wake(&scene).unwrap();
     pass(Some("another"));
     assert_eq!(stored_wake(&scene).unwrap().unit, used.unit);
-    assert_eq!(machine.calls().len(), 1);
+    assert_eq!(machine.calls().len(), 2);
 
     pass(Some(&used.unit));
     let stored = stored_wake(&scene).unwrap();
     assert_eq!(stored.armed_for, used.armed_for);
     assert_ne!(stored.unit, used.unit);
-    assert_eq!(machine.calls().len(), 2);
+    assert_eq!(machine.calls().len(), 4);
 }
 
 #[test]
@@ -896,6 +1025,28 @@ fn a_reservation_gives_its_writer_a_little_time() {
         wake(&scene),
         Some(delivery_tests::arrival().plus(RESERVATION_WAIT))
     );
+}
+
+#[test]
+fn a_damaged_file_that_stays_needs_no_wake() {
+    let machine = Machine::new();
+    let scene = machine.mailbox();
+    scene.reserve_urgent(WriterState::Stopped, delivery_tests::arrival());
+    let id = serde_json::from_value(scene.schedule()["reservations"][0]["id"].clone()).unwrap();
+    let published = scene.body_file(id);
+    fs::write(&published, "{}").unwrap();
+    // The file has no place in `damaged/`, because an item there has its name.
+    let damaged = fixture::damaged_folder(&machine.fixture.root().join(MAILBOX));
+    fs::create_dir(&damaged).unwrap();
+    fs::write(damaged.join(published.file_name().unwrap()), "").unwrap();
+
+    let transport = ScriptedTransport::new();
+    machine.pass(&scene, &transport, delivery_tests::arrival());
+    assert!(published.exists());
+    assert_eq!(wake(&scene), None);
+    let stored = scene.schedule();
+    machine.pass(&scene, &transport, delivery_tests::due());
+    assert_eq!(scene.schedule(), stored);
 }
 
 #[test]

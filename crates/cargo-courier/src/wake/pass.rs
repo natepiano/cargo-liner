@@ -8,6 +8,8 @@ use std::time::Duration;
 
 use rustix::time;
 use rustix::time::ClockId;
+use serde::Deserialize;
+use serde::Serialize;
 
 use super::agenda::Agenda;
 use super::agenda::Work;
@@ -16,16 +18,21 @@ use super::constants::MAILBOX_OPTION;
 use super::constants::SCHEDULE_VERSION_OPTION;
 use super::constants::WAKE_COMMAND;
 use super::constants::WAKE_OPTIONS;
+use super::repair;
 use super::slots::SlotError;
 use super::slots::Slots;
+use super::state_file::StateError;
 use super::timer;
+use super::timer::ArmedWake;
 use super::timer::TimerError;
 use super::timer::Timers;
+use super::timer::WakeState;
 use crate::address::Address;
 use crate::budget::Budget;
 use crate::cli;
 use crate::cli::arguments::ArgumentError;
 use crate::cli::arguments::Arguments;
+use crate::cli::arguments::ReadArguments;
 use crate::config::Settings;
 use crate::constants::HomeError;
 use crate::constants::PROGRAM;
@@ -36,6 +43,7 @@ use crate::mailbox;
 use crate::mailbox::Mailbox;
 use crate::mailbox::MailboxError;
 use crate::mailbox::arming;
+use crate::mailbox::arming::PreparedWake;
 use crate::mailbox::delivery;
 use crate::mailbox::delivery::Delivered;
 use crate::mailbox::delivery::DeliveryContext;
@@ -56,14 +64,52 @@ use crate::transport;
 use crate::transport::RouteError;
 use crate::transport::Transport;
 
+/// Why the options of `wake`, `repair` or `restore` are not usable.
 #[derive(Debug, thiserror::Error)]
-enum OptionError {
+pub(super) enum OptionError {
     #[error(transparent)]
     Argument(#[from] ArgumentError),
     #[error(transparent)]
-    Mailbox(#[from] IdentityError),
+    Identity(#[from] IdentityError),
     #[error("`{0}` is not a version of a schedule")]
     Version(String),
+    #[error("`{0}` is not `<owner>:<mailbox>:<version>`")]
+    Instance(String),
+}
+
+/// The version of the schedule that names the timer of a pass. The file form is a number or `null`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(super) enum WakeVersion {
+    Known(u64),
+    /// A person or a repair wake started the command.
+    Unknown,
+}
+
+impl WakeVersion {
+    /// Reads the option `--version`, which can be absent.
+    pub(super) fn from_option(read: &ReadArguments) -> Result<Self, OptionError> {
+        read.filled(SCHEDULE_VERSION_OPTION)?
+            .map_or(Ok(Self::Unknown), Self::try_from)
+    }
+
+    /// The timer of `mailbox` that this version names.
+    pub(super) fn unit(self, mailbox: &MailboxId) -> Option<String> {
+        match self {
+            Self::Known(version) => Some(timer::unit_name(mailbox, version)),
+            Self::Unknown => None,
+        }
+    }
+}
+
+impl TryFrom<&str> for WakeVersion {
+    type Error = OptionError;
+
+    fn try_from(text: &str) -> Result<Self, Self::Error> {
+        text.parse()
+            .map(Self::Known)
+            .map_err(|_| OptionError::Version(text.to_owned()))
+    }
 }
 
 /// Why a pass did not do all of its work.
@@ -83,6 +129,8 @@ pub(super) enum PassError {
     Slot(#[from] SlotError),
     #[error(transparent)]
     Delivery(#[from] DeliveryError),
+    #[error("the repair request cannot be removed")]
+    Request(#[from] StateError),
 }
 
 /// The route of a pass.
@@ -287,30 +335,28 @@ impl Pass<'_> {
         .next_wake(undone);
 
         let wake = &mut books.schedule.wake;
-        let uncovered = next.filter(|at| wake.as_ref().is_none_or(|stored| stored.armed_for > *at));
+        // The timer of a wake that is not confirmed can fail to start, so it covers no work.
+        let covers = |stored: &ArmedWake, at: Timestamp| {
+            stored.state == WakeState::Confirmed && stored.armed_for <= at
+        };
+        let uncovered = next.filter(|at| wake.as_ref().is_none_or(|stored| !covers(stored, *at)));
         let unused = if next.is_none() && present.is_ok() {
             wake.take()
         } else {
             None
         };
-        if uncovered.is_none() {
+        let prepared = uncovered
+            .map(|at| PreparedWake::store_in(&mut books.schedule, self.mailbox, at))
+            .transpose()?;
+        if prepared.is_none() {
             books.keep_wake()?;
         }
-        let version = if uncovered.is_some() || books.schedule != before {
-            books.commit_schedule(budget)?.version
-        } else {
-            books.schedule.version
-        };
+        if books.schedule != before {
+            books.commit_schedule(budget)?;
+        }
         drop(lock);
-        if let Some(at) = uncovered {
-            arming::start_wake(
-                self.mailbox,
-                version,
-                at,
-                self.timers,
-                self.settings,
-                budget,
-            )?;
+        if let Some(prepared) = prepared {
+            prepared.start(self.mailbox, self.timers, self.settings, budget)?;
         }
         arming::retire(unused, self.timers, budget);
         present?;
@@ -323,32 +369,39 @@ pub(crate) fn run(arguments: Arguments, settings: &Settings) -> ExitCode {
         Ok(options) => options,
         Err(error) => return arguments.usage_error(error),
     };
-    match wake(&mailbox, version, settings) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => arguments.failure(format!("{:#}", anyhow::Error::from(error))),
+    let now = Timestamp::now();
+    let result = wake(&mailbox, version, now, settings)
+        .and_then(|()| Ok(repair::end_request(&mailbox, settings)?));
+    let Err(error) = result else {
+        return ExitCode::SUCCESS;
+    };
+    let text = format!("{:#}", anyhow::Error::from(error));
+    if let Err(error) = repair::record_failure(&mailbox, version, &text, now, settings) {
+        cli::print_error(format_args!(
+            "{PROGRAM} {WAKE_COMMAND}: {:#}",
+            anyhow::Error::from(error)
+        ));
     }
+    arguments.failure(text)
 }
 
 /// Reads the mailbox and the version. The version only names the timer that started the pass, and a
 /// person can start a pass with no version. The due work comes from the stored state.
-fn read_options(arguments: &Arguments) -> Result<(MailboxId, Option<u64>), OptionError> {
+fn read_options(arguments: &Arguments) -> Result<(MailboxId, WakeVersion), OptionError> {
     let read = arguments.read(&WAKE_OPTIONS)?;
     read.no_words()?;
-    let version = read
-        .filled(SCHEDULE_VERSION_OPTION)?
-        .map(|version| {
-            version
-                .parse()
-                .map_err(|_| OptionError::Version(version.to_owned()))
-        })
-        .transpose()?;
+    let version = WakeVersion::from_option(&read)?;
     let mailbox = MailboxId::try_from(read.required(MAILBOX_OPTION)?)?;
     Ok((mailbox, version))
 }
 
 /// Does one pass of the mailbox `id` of this machine. The timer of `version` started it.
-fn wake(id: &MailboxId, version: Option<u64>, settings: &Settings) -> Result<(), PassError> {
-    let now = Timestamp::now();
+fn wake(
+    id: &MailboxId,
+    version: WakeVersion,
+    now: Timestamp,
+    settings: &Settings,
+) -> Result<(), PassError> {
     let budget = &mut attempt_budget(settings);
     let root = mailbox::root()?;
     let Some(mailbox) = Mailbox::existing(&root, id, settings, budget)? else {
@@ -375,9 +428,7 @@ fn wake(id: &MailboxId, version: Option<u64>, settings: &Settings) -> Result<(),
         },
         slots: &Slots::open()?,
         timers: &timers,
-        used_unit: version
-            .map(|version| timer::unit_name(id, version))
-            .as_deref(),
+        used_unit: version.unit(id).as_deref(),
         settings,
         now,
     }
@@ -404,7 +455,7 @@ pub(crate) fn wake_waiting(
 }
 
 /// The limits of one delivery. The records of a pass have the same limits.
-fn attempt_budget(settings: &Settings) -> Budget {
+pub(super) fn attempt_budget(settings: &Settings) -> Budget {
     Budget::for_attempt(settings, settings.new_attempt(settings.delivery.timeout))
 }
 

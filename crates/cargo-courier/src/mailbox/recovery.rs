@@ -9,6 +9,8 @@ use super::claim::ClaimContent;
 use super::claim::NextAttempt;
 use super::claim::StoredClaim;
 use super::constants::RECOUNT_FILES;
+use super::damaged;
+use super::damaged::ItemPlace;
 use super::index::EntryState;
 use super::index::Index;
 use super::pending;
@@ -24,6 +26,7 @@ use crate::budget::Budget;
 use crate::cli;
 use crate::constants::PROGRAM;
 use crate::identity::DeliveryId;
+use crate::identity::MessageId;
 use crate::identity::Priority;
 use crate::process::Liveness;
 
@@ -78,11 +81,12 @@ pub(crate) fn recover(
         });
     }
     let index_is_newer = index.version > schedule.index_version;
-    let before = schedule.deadlines.clone();
+    let before = schedule.clone();
     let mut books = Books::new(mailbox, &lock, terms, (schedule, index));
     if index_is_newer {
         books.adopt_index(budget)?;
     }
+    books.schedule.forget_removed_items(&mailbox.folder)?;
     let mut repairs = Repairs { done: 0, limit };
     let mut step = books.repair_reservations(&mut repairs, budget)?;
     if step == RecoveryStep::Clean {
@@ -93,7 +97,7 @@ pub(crate) fn recover(
         books.commit(budget)?;
     } else {
         books.set_claim_deadlines(budget)?;
-        if books.schedule.deadlines != before {
+        if books.schedule != before {
             books.commit_schedule(budget)?;
         }
     }
@@ -171,8 +175,11 @@ impl Books<'_> {
         repairs: &mut Repairs,
         budget: &mut Budget,
     ) -> Result<RecoveryStep, MailboxError> {
-        for reservation in self.schedule.reservations.clone() {
-            let published = pending::is_published(&self.mailbox.folder, reservation.id)?;
+        let folder = &self.mailbox.folder;
+        let reservations: Vec<_> = self.schedule.open_reservations().cloned().collect();
+        for reservation in reservations {
+            let id = reservation.id;
+            let published = pending::is_published(folder, id)?;
             if !published && reservation.writer.liveness(budget)? == Liveness::Alive {
                 continue;
             }
@@ -180,22 +187,44 @@ impl Books<'_> {
                 return Ok(RecoveryStep::More);
             }
             if published {
-                match self.complete_publication(reservation.id, budget)? {
+                match self.complete_publication(id, budget)? {
                     PublishedFile::Complete => continue,
                     PublishedFile::Lost(cause) => {
+                        let place = damaged::keep(self.lock, id)?;
                         cli::print_error(format_args!("{PROGRAM}: {}", cause.into_loss_text()));
+                        self.settle_damaged(id, place);
                     },
                 }
             } else {
-                self.schedule
-                    .release_reservation(reservation.id, &self.index, self.terms.quiet);
+                if ItemPlace::Damaged.has_item(folder, id)? {
+                    // An earlier repair stopped after it moved the item.
+                    self.settle_damaged(id, ItemPlace::Damaged);
+                } else {
+                    self.schedule
+                        .release_reservation(id, &self.index, self.terms.quiet);
+                }
                 // The writer can have left a temporary file.
                 schedule::keep_earliest(&mut self.schedule.deadlines.cleanup, reservation.expires);
             }
             // The message did not enter, so it is no copy of its text.
-            repeat::take_back(self.lock, reservation.id, self.terms.settings);
+            repeat::take_back(self.lock, id, self.terms.settings);
         }
         Ok(RecoveryStep::Clean)
+    }
+
+    /// Asks for one notice about a message whose item is at `place`. The message leaves the
+    /// mailbox, but an item in `pending/` keeps its reservation.
+    fn settle_damaged(&mut self, message: MessageId, place: ItemPlace) {
+        let Terms { now, quiet, .. } = self.terms;
+        self.schedule
+            .request_notice(NoticeCondition::Damaged { message, place }, now);
+        match place {
+            ItemPlace::Damaged | ItemPlace::Absent => {
+                self.schedule
+                    .release_reservation(message, &self.index, quiet);
+            },
+            ItemPlace::Pending => self.schedule.restore_delivery(&self.index, quiet),
+        }
     }
 
     fn repair_claims(

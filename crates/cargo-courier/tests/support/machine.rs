@@ -26,6 +26,9 @@ pub(crate) const THERE: &str = "server";
 pub(crate) const SYSTEMCTL: &str = "systemctl";
 pub(crate) const SYSTEMD_RUN: &str = "systemd-run";
 
+/// The answer of the fixture `systemctl` to a question about a unit. It knows each unit.
+const KNOWS_EACH_UNIT: &str = "case \"$*\" in *' show '*) echo LoadState=loaded; exit 0;; esac\n";
+
 /// The staff record that both machines have. Two members have the name twin, and courier delivers
 /// the Claude mail. Only builder, planner and sleeper have a quiet period, and sleeper is paused.
 const RECORD: &str = r#"{ "schema": 2, "rows": [
@@ -102,7 +105,7 @@ impl Machine {
         fs::create_dir(machine.programs())?;
         symlink(program, machine.programs().join("cargo-courier"))?;
         for program in [SYSTEMCTL, SYSTEMD_RUN] {
-            machine.add_program(program, "")?;
+            machine.add_program(program, &answers(program, ""))?;
         }
         Ok(machine)
     }
@@ -113,12 +116,17 @@ impl Machine {
         fs::set_permissions(path, PermissionsExt::from_mode(0o700))
     }
 
-    /// Puts a program in the place of `name` that records its words and then runs `script`.
+    /// Puts a program in the place of `name` that records its words and then runs `script`. A
+    /// question about a unit does not run the `script` of `systemctl`.
     pub(crate) fn add_recorder(&self, name: &str, script: &str) -> io::Result<()> {
         let log = self.log(name);
         self.add_program(
             name,
-            &format!("printf '%s\\n' \"$*\" >> '{}'\n{script}", log.display()),
+            &format!(
+                "printf '%s\\n' \"$*\" >> '{}'\n{}",
+                log.display(),
+                answers(name, script)
+            ),
         )
     }
 
@@ -194,4 +202,14 @@ impl Machine {
             entries => entries?.map(|entry| Ok(entry?.path())).collect(),
         }
     }
+}
+
+/// The lines of the program `name` that runs `script`.
+fn answers(name: &str, script: &str) -> String {
+    let answer = if name == SYSTEMCTL {
+        KNOWS_EACH_UNIT
+    } else {
+        ""
+    };
+    format!("{answer}{script}")
 }

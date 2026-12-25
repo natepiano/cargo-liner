@@ -35,6 +35,8 @@ pub(crate) enum SettingError {
     DecimalOutOfRange(Limits<f64>),
     #[error("the numbers are not in ascending order")]
     NotAscending,
+    #[error("the numbers are not a geometric series that stays equal or increases")]
+    NotGeometric,
     #[error("the value is not `off` or `on`")]
     NotRouteState,
     #[error("the value is not `linux` or `darwin`")]
@@ -197,6 +199,9 @@ impl Rule for Seconds {
 pub(super) enum ListOrder {
     Any,
     Ascending,
+    /// Each number is at least 1 and not smaller than the one before it, and the ratio between
+    /// neighbors is the same.
+    Geometric,
 }
 
 /// Whole seconds with white space between them.
@@ -229,9 +234,21 @@ impl Rule for SecondsList {
             ListOrder::Ascending if !seconds.is_sorted_by(|left, right| left < right) => {
                 Err(SettingError::NotAscending)
             },
-            ListOrder::Any | ListOrder::Ascending => Ok(seconds),
+            ListOrder::Geometric if !is_geometric(&seconds) => Err(SettingError::NotGeometric),
+            ListOrder::Any | ListOrder::Ascending | ListOrder::Geometric => Ok(seconds),
         }
     }
+}
+
+/// Whether `ListOrder::Geometric` admits the list. A product that is too large refuses it.
+fn is_geometric(delays: &[Duration]) -> bool {
+    let product = |left: Duration, right: Duration| left.as_secs().checked_mul(right.as_secs());
+    delays.first().is_some_and(|first| !first.is_zero())
+        && delays.is_sorted()
+        && delays.windows(3).all(|neighbors| {
+            let outer = product(neighbors[0], neighbors[2]);
+            outer.is_some() && outer == product(neighbors[1], neighbors[1])
+        })
 }
 
 /// The state of the route to one agent family. Each route is off by default.
@@ -290,4 +307,36 @@ fn decimal(text: &str, limits: Limits<f64>) -> Result<f64, SettingError> {
     limits
         .admit(value)
         .ok_or(SettingError::DecimalOutOfRange(limits))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::ListOrder;
+    use super::Rule;
+    use super::SecondsList;
+    use super::SettingError;
+
+    #[test]
+    fn a_geometric_list_stays_equal_or_increases_with_one_ratio() {
+        let rule = SecondsList {
+            key:     "delays",
+            order:   ListOrder::Geometric,
+            default: &[],
+        };
+        for (text, numbers) in [("30 60 120", vec![30, 60, 120]), ("30", vec![30])] {
+            let delays: Vec<_> = numbers.into_iter().map(Duration::from_secs).collect();
+            assert!(
+                matches!(rule.parse(text), Ok(parsed) if parsed == delays),
+                "{text}"
+            );
+        }
+        for text in ["30 60 100", "120 60 30", "0 0"] {
+            assert!(
+                matches!(rule.parse(text), Err(SettingError::NotGeometric)),
+                "{text}"
+            );
+        }
+    }
 }

@@ -152,7 +152,7 @@ pub(crate) struct MachineSettings {
     /// The alias of this machine.
     pub(crate) this:            Option<MachineName>,
     /// The alias of the machine that holds each timer.
-    timer:                      String,
+    pub(crate) timer:           String,
 }
 
 /// The machine whose service manager has the timers.
@@ -228,7 +228,8 @@ pub(crate) struct SlotSettings {
 pub(crate) struct WakeSettings {
     pub(crate) cleanup_entries: u64,
     pub(crate) cpu_time:        Duration,
-    retry_delays:               Vec<Duration>,
+    /// The wait before each restart of a wake that failed.
+    pub(crate) retry_delays:    Vec<Duration>,
 }
 
 impl MachineSettings {
