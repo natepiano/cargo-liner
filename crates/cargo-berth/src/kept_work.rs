@@ -1,8 +1,8 @@
 //! Judge the commits that only a cargo-berth ref can hold, and tell their owner one time.
 //!
 //! `crate::git` keeps each commit of an ended reservation until a proof permits the deletion of its
-//! ref. A full pass gives that proof here. A hook only delivers a message that waits for its
-//! session.
+//! ref. A `board` or a `release` by hand gives that proof here. A `claim` gives none. A hook only
+//! delivers a message that waits for its session.
 //!
 //! The record file is disposable: without it, a commit gets one more proof and an owner can get one
 //! more message. The refs do not depend on it.
@@ -664,7 +664,7 @@ pub(crate) fn review(
             .unwrap_or_else(|error| {
                 let _ = writeln!(
                     std::io::stderr().lock(),
-                    "cargo-berth could not check its kept commits: {error}. Their refs stay. The next `cargo-berth board` checks them again."
+                    "cargo-berth could not check its kept commits: {error}. Their refs stay. The next `cargo-berth board` or `cargo-berth release` checks them again."
                 );
                 Vec::new()
             })
@@ -784,7 +784,7 @@ fn review_kept_commits(
         // The proofs are complete, so the pass still saves them.
         let _ = writeln!(
             std::io::stderr().lock(),
-            "cargo-berth could not find the branches of its kept commits: {error}. The next `cargo-berth board` gives the messages."
+            "cargo-berth could not find the branches of its kept commits: {error}. The next `cargo-berth board` or `cargo-berth release` gives the messages."
         );
         BTreeMap::new()
     });

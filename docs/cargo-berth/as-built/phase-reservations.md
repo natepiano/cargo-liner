@@ -213,13 +213,15 @@ Without `--reservation`, a permissive claim opens a new reservation and an ordin
 - One holder: `Reservation <H> (coordination run <run>) on <branch> (<source>, <purpose>) holds paths that overlap the requested paths; reduce the requested scopes or coordinate with the holder, then retry.`
 - Several holders: `<n> reservations hold paths that overlap the requested paths: reservation <H> (coordination run <run>) on <branch> (<source>, <purpose>); …; reduce the requested scopes or coordinate with the holders, then retry.` Entries are joined by `; `.
 
+A blocked `claim` adds one paragraph for each holder with a saved checkpoint that did not land (`with_waiting_proofs`, `IntegrationProofState::Waits`): "The proof of reservation <H> waits. When the integration target has its work, run `cargo-berth release <H>`. That command ends the reservation, or it tells why the reservation stays open." A `check` does not have this paragraph, and no JSON field has the state.
+
 `ReservationConflict.holder_run_id` supplies the run. The README's collision example carries the same text.
 
 ### Incomplete overlap answer
 
 `bind_claim_authorization` (permissive answers) and `bind_answer_authorizations` (`--defer` and the default answer) in `src/verb/claim/authorization.rs` compare the holders an answer names with the conflicts recomputed under the ledger lock. When the sets differ and some holder still overlaps, the claim is refused as `ClaimRejection::IncompleteAnswer`, carrying an `IncompleteClaimAnswerRejection` (`src/verb/claim/incomplete_answer.rs`). This holds for a plain claim and for `claim --reservation`. An answer whose holders no longer overlap at all stays `invalid_input`.
 
-`OutputEnvelope::blocked_claim_with_answer_recovery` (`src/output.rs`) keeps the `blocked_claim` contract: status `blocked_by_overlap`, exit 1, `blocked_by` and the `ClaimPayload::Blocked` payload. Its `message` is the repair text alone; the presentation detail is that text, then `claim_holder_facts`, then `overlap_answer_chooser`, so the configured chooser guidance follows the holder facts. The repair text, ids comma-joined in wire order:
+`OutputEnvelope::blocked_claim_with_answer_recovery` (`src/output.rs`) keeps the `blocked_claim` contract: status `blocked_by_overlap`, exit 1, `blocked_by` and the `ClaimPayload::Blocked` payload. Its `message` is the repair text, with the paragraph for each holder whose proof waits; the presentation detail is that text, then `claim_holder_facts`, then `overlap_answer_chooser`, so the configured chooser guidance follows the holder facts. The repair text, ids comma-joined in wire order:
 
 - Some holder left unnamed: `The answer names <named> but not <unnamed>, which also holds paths that overlap the requested paths; one claim answers every holder.` (`hold` when several are unnamed).
 - Every current holder named, plus ids that no longer overlap: `The answer names <named>, including reservations that no longer overlap the requested paths; one claim answers every holder.`

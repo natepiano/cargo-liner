@@ -52,7 +52,6 @@ use crate::ids::CoordinationRunId;
 use crate::ids::ReservationId;
 use crate::ids::WireOrderedReservationIds;
 use crate::ids::WorktreeId;
-use crate::kept_work;
 use crate::ledger;
 use crate::ledger::AnswerSubject;
 use crate::ledger::CanonicalWorktreeRoot;
@@ -139,11 +138,6 @@ impl ClaimCapacityRecovery {
         Ok(())
     }
 
-    /// The reservations that the retries ended.
-    fn ended(&self) -> impl Iterator<Item = ReservationId> {
-        self.reports.iter().flat_map(ReconciliationReport::ended)
-    }
-
     pub(crate) fn into_output(self, output: OutputEnvelope) -> OutputEnvelope {
         self.reports
             .into_iter()
@@ -205,7 +199,6 @@ pub(crate) fn execute(
     let reservation_selection = *reservation_selection;
     let mut capacity_recovery = ClaimCapacityRecovery::default();
     let target_upstreams = reconciliation_report.target_upstreams.clone();
-    let observed = reconciliation_report.journal_snapshot.shared_reservations();
     let answer = claim_acquisition_output(
         acquire(claim_request, recovery_command_line, &mut capacity_recovery),
         reservation_selection,
@@ -214,15 +207,10 @@ pub(crate) fn execute(
         &invocation_directory,
     )
     .with_unconfirmed_merges(&reconciliation_report);
-    let ended = reconciliation_report
-        .ended()
-        .chain(capacity_recovery.ended())
-        .collect::<Vec<_>>();
     let output = reconciliation_report.into_output(answer);
     capacity_recovery
         .into_output(output)
         .with_target_upstreams(&target_upstreams)
-        .with_kept_work(kept_work::review(&invocation_directory, &ended, &observed))
 }
 
 /// Render one acquisition result while preserving its blocked envelope contract.

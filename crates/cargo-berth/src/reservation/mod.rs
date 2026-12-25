@@ -29,6 +29,7 @@ pub(crate) use absent_holder::HolderIntegration;
 pub(crate) use absent_holder::HolderIntegrationChecks;
 pub(crate) use absent_holder::HolderIntegrationRefusal;
 pub(crate) use absent_holder::RecordedWorkHead;
+pub(crate) use conflict::IntegrationProofState;
 pub(crate) use conflict::ReservationConflict;
 pub(crate) use containment::ActingHeadContainment;
 pub(crate) use evidence::IntegrationEvidenceObservation;

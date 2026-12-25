@@ -636,8 +636,10 @@ wait.
 
 When a reservation ends, `cargo-berth` keeps a ref for each of its commits that
 has no proof on the target. If no branch has such a commit, the owner gets one
-message with the commit and the commands. A later `board`, `claim` or `release`
-by hand removes the ref after the target has the work.
+message with the commit and the commands. A later `board` or `release` by hand
+removes the ref after the target has the work. A `claim` gives no such proof. If a
+saved reservation refuses a `claim`, the message names the command that gives its
+proof: `cargo-berth release <id>`.
 
 - List the kept commits: `git for-each-ref refs/cargo-berth/kept-work/`.
 - Get a commit back: `git branch <name> <commit>`.

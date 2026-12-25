@@ -9,6 +9,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
 
+use super::lifecycle::ReservationLifecycle;
 use super::record::Reservation;
 use super::record::ReservationHolderActivity;
 use crate::answer::OverlapScopeRevision;
@@ -22,6 +23,16 @@ use crate::ledger::ClaimHeadSnapshot;
 use crate::ledger::ClaimSource;
 use crate::ledger::ReservationPurpose;
 use crate::ledger::ReservationScopeSet;
+
+/// Whether a command must still prove that the target has the saved work of a holder.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum IntegrationProofState {
+    /// The holder has no saved work that waits for its landing.
+    #[default]
+    NotNeeded,
+    /// The next `release` or `board` gives the proof after the landing.
+    Waits,
+}
 
 /// One foreign holder whose retained reservation intersects requested scopes.
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
@@ -49,6 +60,11 @@ pub(crate) struct ReservationConflict {
     #[schemars(skip)]
     #[serde(skip)]
     pub(crate) accepted_files:         Vec<ReservationScopePath>,
+    /// Whether the proof of the holder waits. A refused claim names the command that gives the
+    /// proof, and the payload does not have this state.
+    #[schemars(skip)]
+    #[serde(skip)]
+    pub(crate) integration_proof:      IntegrationProofState,
     /// When the holder acquired the reservation.
     #[schemars(with = "String", length(min = 1))]
     pub(super) claimed_at:             RecordedAt,
@@ -76,6 +92,12 @@ impl ReservationConflict {
             source: holder.source.clone(),
             purpose: holder.purpose.clone(),
             accepted_files: holder.accepted_files_in(&overlapping_scopes),
+            integration_proof: match &holder.lifecycle {
+                ReservationLifecycle::Outstanding { .. } => IntegrationProofState::Waits,
+                ReservationLifecycle::Active | ReservationLifecycle::Released { .. } => {
+                    IntegrationProofState::NotNeeded
+                },
+            },
             overlapping_scopes,
             claimed_at: holder.claimed_at.clone(),
             activity: holder.freshness(observed_at).into(),

@@ -10750,6 +10750,68 @@ mod merge_extent {
         );
     }
 
+    /// The answer has the same status and holder as for each other overlap. Its message names the
+    /// command that gives the proof.
+    #[test]
+    fn a_claim_beside_a_saved_checkpoint_gives_no_proof() {
+        let fixture = Repository::with_trunk_requester();
+        let (id, _, refused) = claim_beside_a_replaced_commit(&fixture);
+
+        assert_eq!(refused["status"], "blocked_by_overlap", "{refused}");
+        assert_eq!(refused["exit_code"], 1, "{refused}");
+        assert_eq!(refused["blocked_by"], serde_json::json!([id]), "{refused}");
+        assert_message_names(
+            &refused,
+            &[&format!(
+                "The proof of reservation {id} waits. When the integration target has its work, run `cargo-berth release {id}`."
+            )],
+        );
+    }
+
+    /// The requester runs the command that the refused claim named. The holder left its branch
+    /// before, because a file in its checkout that the target does not have keeps the reservation
+    /// open.
+    #[test]
+    fn a_release_after_a_refused_claim_gives_the_proof_and_ends_the_reservation() {
+        let fixture = Repository::with_trunk_requester();
+        let (id, replaced, _) = claim_beside_a_replaced_commit(&fixture);
+        let unlanded = head_of(&fixture.holder);
+        squash_into_trunk(&fixture, &replaced);
+        delete_claim_branch(&fixture.holder);
+
+        let release = berth(fixture.trunk(), &["release", &id, "--json"], THIRD_RUN);
+        assert_release_answer(&release, 0, "ended_now");
+        // The target has the replaced commit, but not the last commit.
+        assert_eq!(kept_commits(&fixture, &id), BTreeSet::from([unlanded]));
+    }
+
+    /// Save a checkpoint, record one later commit, and replace it with a commit of another file.
+    /// Then claim the reserved file from `main`. The claim keeps the ref of the replaced commit and
+    /// records no result of a proof. Return the reservation, the replaced commit and the answer.
+    fn claim_beside_a_replaced_commit(fixture: &Repository) -> (String, String, Value) {
+        let claim_saved_file = || {
+            let output = berth(
+                fixture.trunk(),
+                &["claim", "file:branch.rs", "--run", THIRD_RUN, "--json"],
+                THIRD_RUN,
+            );
+            json(&output)
+        };
+        let id = save_checkpoint(fixture);
+        let saved = head_of(&fixture.holder);
+        commit(&fixture.holder, "later.rs", "later work\n");
+        let replaced = head_of(&fixture.holder);
+        claim_saved_file();
+        GIT.run(&fixture.holder, ["reset", "--quiet", "--hard", &saved]);
+        commit(&fixture.holder, "other.rs", "other work\n");
+        let before = proof_results(fixture);
+
+        let refused = claim_saved_file();
+        assert!(kept_commits(fixture, &id).contains(&replaced), "{refused}");
+        assert_eq!(proof_results(fixture), before, "{refused}");
+        (id, replaced, refused)
+    }
+
     /// Git gives no answer about the branches after the proof. The record keeps the proof, and the
     /// next board gives the message.
     #[test]

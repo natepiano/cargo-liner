@@ -494,6 +494,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   branch now (List 6407).
 - A busy lock or a failed read of the branches no longer loses the finished proofs of the
   kept commits (List 6407).
+- A `claim` no longer gives the proofs of the kept commits before its answer, because a unit
+  waits for that answer. The next `board` or `release` by hand gives them. A `claim` that a
+  saved reservation refuses has the same status and holders as before. Its message now says
+  that the proof waits, and names `cargo-berth release <id>` (List 6407).
 - The owner of an ended reservation gets one message when no local branch and no worktree
   has a commit without a proof. The message names the commit and the commands that get it
   back or drop it (List 6291).

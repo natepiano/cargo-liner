@@ -126,6 +126,7 @@ use crate::reconcile::StaleUnlandedReservation;
 use crate::reservation::EffectiveMergeExtent;
 use crate::reservation::IncursionIncidentStatus;
 use crate::reservation::IntegrationEvidenceStatus;
+use crate::reservation::IntegrationProofState;
 use crate::reservation::IntegrationTrunkSnapshot;
 use crate::reservation::LifecycleTransitionError;
 use crate::reservation::ProtectedReservationTip;
@@ -3552,7 +3553,8 @@ impl OutputEnvelope {
             .iter()
             .map(|conflict| conflict.reservation_id)
             .collect();
-        let message = blocked_message(&conflicts, approver.as_ref());
+        let message =
+            with_waiting_proofs(blocked_message(&conflicts, approver.as_ref()), &conflicts);
         let refusal_detail = blocked_claim_refusal_detail(&conflicts, approver.as_ref());
         let presentation = presentation::blocked_edit_refusal_block(&refusal_detail).into();
         Self {
@@ -3579,6 +3581,7 @@ impl OutputEnvelope {
         approver: Option<OverlapApprover>,
         message: String,
     ) -> Self {
+        let message = with_waiting_proofs(message, &conflicts);
         let detail = format!(
             "{message}\n\n{}\n\n{}",
             claim_holder_facts(&conflicts),
@@ -5940,7 +5943,27 @@ fn blocked_claim_refusal_detail(
     append_first_touch_holder_recovery_guidance(&mut sections, conflicts);
     sections.extend(accepted_file_releases(conflicts));
     append_several_holders_guidance(&mut sections, conflicts);
-    sections.join("\n\n")
+    with_waiting_proofs(sections.join("\n\n"), conflicts)
+}
+
+/// Add to `message` the command that gives the proof of each holder whose saved work waits.
+///
+/// The reconciliation of this claim did not end the holder, so the reader must run that command
+/// after the landing.
+fn with_waiting_proofs(mut message: String, conflicts: &[ReservationConflict]) -> String {
+    for conflict in conflicts {
+        match conflict.integration_proof {
+            IntegrationProofState::NotNeeded => {},
+            IntegrationProofState::Waits => {
+                let reservation_id = conflict.reservation_id;
+                let _ = write!(
+                    message,
+                    "\n\nThe proof of reservation {reservation_id} waits. When the integration target has its work, run `cargo-berth release {reservation_id}`. That command ends the reservation, or it tells why the reservation stays open."
+                );
+            },
+        }
+    }
+    message
 }
 
 fn blocked_edit_refusal_detail(
