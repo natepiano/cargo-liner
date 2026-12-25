@@ -138,6 +138,7 @@ use crate::reservation::ReservationReplayError;
 use crate::reservation::RetainedReservationSet;
 use crate::reservation::phase_boundary::UnreservedCheckpointFile;
 use crate::session::CurrentSessionMappingRemoval;
+use crate::session::EarlierClaimsNotRead;
 use crate::session::SessionIdentityMappingPublication;
 use crate::target_upstreams::TargetUpstreams;
 use crate::target_upstreams::UnreadTargetReason;
@@ -3453,8 +3454,8 @@ impl OutputEnvelope {
         reservation_id: ReservationId,
         reason: CoordinationIdentityRejection,
     ) -> Self {
-        if reason.awaits_earlier_claims() {
-            return Self::earlier_claims_not_read(CommandVerb::Integrate);
+        if let Some(not_read) = reason.earlier_claims_not_read() {
+            return Self::earlier_claims_not_read(CommandVerb::Integrate, not_read);
         }
         let message = reason.to_string();
         let summary = format!("cargo-berth rejected integration for reservation {reservation_id}.");
@@ -3481,8 +3482,8 @@ impl OutputEnvelope {
         command_verb: CommandVerb,
         reason: CoordinationIdentityRejection,
     ) -> Self {
-        if reason.awaits_earlier_claims() {
-            return Self::earlier_claims_not_read(command_verb);
+        if let Some(not_read) = reason.earlier_claims_not_read() {
+            return Self::earlier_claims_not_read(command_verb, not_read);
         }
         let reservations = reason.reservation_ids();
         let message = reason.to_string();
@@ -3920,7 +3921,10 @@ impl OutputEnvelope {
     /// Report that the session index does not hold the claims from before an update yet.
     ///
     /// The hook of a Bash call states nothing, because the next call checks the files again.
-    pub(crate) fn earlier_claims_not_read(command_verb: CommandVerb) -> Self {
+    pub(crate) fn earlier_claims_not_read(
+        command_verb: CommandVerb,
+        not_read: &EarlierClaimsNotRead,
+    ) -> Self {
         let output = Self::contention(command_verb, EARLIER_CLAIMS_NOT_READ_SUMMARY);
         if matches!(
             EngineAnswerOccasion::current(),
@@ -3928,12 +3932,10 @@ impl OutputEnvelope {
         ) {
             return output;
         }
+        let detail = format!("{not_read}{EARLIER_CLAIMS_NOT_READ_DETAIL}");
         Self {
-            message: format!("{EARLIER_CLAIMS_NOT_READ_SUMMARY} {EARLIER_CLAIMS_NOT_READ_DETAIL}"),
-            presentation: engine_result_presentation(
-                EARLIER_CLAIMS_NOT_READ_SUMMARY,
-                EARLIER_CLAIMS_NOT_READ_DETAIL,
-            ),
+            message: format!("{EARLIER_CLAIMS_NOT_READ_SUMMARY} {detail}"),
+            presentation: engine_result_presentation(EARLIER_CLAIMS_NOT_READ_SUMMARY, &detail),
             ..output
         }
     }

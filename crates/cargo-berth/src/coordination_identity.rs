@@ -29,6 +29,7 @@ use crate::reservation::Reservation;
 use crate::reservation::ReservationFacts;
 use crate::reservation::WorktreeOccupancy;
 use crate::session;
+use crate::session::EarlierClaimsNotRead;
 use crate::session::HarnessSessionId;
 use crate::session::HarnessSessionIdentity;
 use crate::session::LocalSessionClaim;
@@ -676,7 +677,7 @@ enum MismatchRetry {
         path_arguments: String,
     },
     /// The session index does not hold every claim yet, so a local claim can exist.
-    EarlierClaimsNotRead,
+    EarlierClaimsNotRead(EarlierClaimsNotRead),
 }
 
 impl MismatchRetry {
@@ -700,7 +701,7 @@ impl MismatchRetry {
                 path_arguments: selection_path_arguments(commands),
             },
             LocalSessionClaim::Unproved => self,
-            LocalSessionClaim::NotRead => Self::EarlierClaimsNotRead,
+            LocalSessionClaim::NotRead(not_read) => Self::EarlierClaimsNotRead(not_read),
         }
     }
 }
@@ -739,9 +740,15 @@ impl CoordinationIdentityRejection {
         }
     }
 
-    /// Whether a claim that the session index does not hold yet can end this rejection.
-    pub(crate) fn awaits_earlier_claims(&self) -> bool {
-        matches!(self, Self::SessionWorktreeMismatch(rejection) if rejection.retry == MismatchRetry::EarlierClaimsNotRead)
+    /// Why the session index does not hold a claim that can end this rejection.
+    pub(crate) fn earlier_claims_not_read(&self) -> Option<&EarlierClaimsNotRead> {
+        if let Self::SessionWorktreeMismatch(rejection) = self
+            && let MismatchRetry::EarlierClaimsNotRead(not_read) = &rejection.retry
+        {
+            Some(not_read)
+        } else {
+            None
+        }
     }
 
     /// Return reservation ids directly named by this rejection.
@@ -902,8 +909,9 @@ impl Display for SessionWorktreeMismatchRejection {
                 formatter,
                 "This session or another key of its unit owns reservation {reservation_id} in the issuing folder. To select it, run `cargo-berth check --reservation {reservation_id} {path_arguments}`. If the check reports an overlap, resolve the overlap first. ",
             ),
-            MismatchRetry::EarlierClaimsNotRead => formatter.write_str(
-                "cargo-berth does not have the earlier claims of this repository yet, so it does not know if this session has a claim in the issuing folder. For work in the issuing folder, run the same command again before you start a claim. ",
+            MismatchRetry::EarlierClaimsNotRead(not_read) => write!(
+                formatter,
+                "cargo-berth does not have the earlier claims of this repository yet, so it does not know if this session has a claim in the issuing folder. {not_read}For work in the issuing folder, run the same command again before you start a claim. ",
             ),
             MismatchRetry::Git => write!(
                 formatter,
@@ -1273,6 +1281,7 @@ mod tests {
     use super::CoordinationIdentityRecoveryAction;
     use super::CoordinationIdentityRecoveryActions;
     use super::CoordinationIdentityRejection;
+    use super::EarlierClaimsNotRead;
     use super::IssuingWorktreeWork;
     use super::MAXIMUM_NAMED_UNCLAIMED_FILES;
     use super::MismatchRetry;
@@ -1653,6 +1662,31 @@ mod tests {
             assert!(message.ends_with(&line), "{message}");
             // The literal value fixes the documented limit of 20 changed files on purpose.
             assert_eq!(message.matches("\"many/").count(), 20, "{message}");
+        }
+    }
+
+    /// The trunk gate of Git states this text.
+    #[test]
+    fn a_mismatch_names_the_cause_that_stops_the_read_of_the_earlier_claims() {
+        const UNKNOWN_CLAIM: &str =
+            "so it does not know if this session has a claim in the issuing folder. ";
+        const REPEAT: &str = "For work in the issuing folder, run the same command again";
+        let blocked = EarlierClaimsNotRead::Blocked {
+            diagnostic: "Cannot read the journal at /ledger: denied".to_owned(),
+        };
+        for (not_read, cause) in [
+            (EarlierClaimsNotRead::Unfinished, ""),
+            (
+                blocked,
+                "The read of these claims stopped: Cannot read the journal at /ledger: denied. Repair the cause. ",
+            ),
+        ] {
+            let mut rejection =
+                mismatch_rejection(current_root(), Vec::new(), IssuingWorktreeWork::Unknown);
+            rejection.retry = MismatchRetry::EarlierClaimsNotRead(not_read);
+            let message = rejection.to_string();
+            let expected = format!("{UNKNOWN_CLAIM}{cause}{REPEAT}");
+            assert!(message.contains(&expected), "{message}");
         }
     }
 

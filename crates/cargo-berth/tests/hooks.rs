@@ -4162,6 +4162,52 @@ fn no_command_states_a_mismatch_while_another_process_reads_the_earlier_claims()
     Ok(())
 }
 
+/// The read cannot start, so each command that needs the earlier claims stops at the same error
+/// until its cause is repaired.
+#[test]
+fn a_refusal_names_the_cause_that_stops_the_read_of_the_earlier_claims() -> TestResult {
+    let named = NamedClaims::new(&[("file:first.rs", PHASE_WORK_NAME, HOLDER_SESSION)])?;
+    let root = named.repository.path();
+    named.make_index_older()?;
+    let lock_path = root.join(EARLIER_CLAIMS_LOCK_PATH);
+    fs::create_dir(&lock_path)?;
+    let error = File::options()
+        .write(true)
+        .open(&lock_path)
+        .err()
+        .ok_or("a folder is not a lock file")?;
+    let cause = format!(
+        "{EARLIER_CLAIMS_LOCK_PATH}: {error}. Repair the cause. Repeat the edit or the cargo-berth command."
+    );
+
+    let check = ["check", "--path", "later.rs", "--json"];
+    let check = json_output(&run_berth_with_session(root, &check, QUIET_DRIFT_SESSION)?)?;
+    assert_eq!(check["status"], "contention");
+    assert_eq!(check["exit_code"], 6);
+    let message = check["message"].as_str().ok_or("the message is a string")?;
+    assert!(message.ends_with(&cause), "{message}");
+    let edit = edit_payload(root, "later.rs", Some(QUIET_DRIFT_SESSION));
+    assert_refusal_states(
+        &run_pre_tool_use(root, &edit)?,
+        &cause,
+        "edit without a lock file",
+    )?;
+    // The session of this claim needs no earlier claims.
+    let id = named.reservation_ids[0].as_str();
+    let own = ["check", "--reservation", id, "--path", "first.rs", "--json"];
+    let own = run_berth_with_session(root, &own, PHASE_WORK_NAME)?;
+    require_success(&own, "check of an own claim during the blocked read")?;
+    assert!(lock_path.is_dir());
+    assert_ne!(named.index()?["earlier_claims"], "read");
+
+    fs::remove_dir(&lock_path)?;
+    let check = ["check", "--path", "later.rs", "--json"];
+    let check = json_output(&run_berth_with_session(root, &check, QUIET_DRIFT_SESSION)?)?;
+    assert_ne!(check["status"], "contention", "{check}");
+    assert_eq!(named.index()?["earlier_claims"], "read");
+    Ok(())
+}
+
 /// The saved position is after the claim record, so only a read from the start can find it.
 #[test]
 fn a_reader_continues_at_the_saved_position() -> TestResult {

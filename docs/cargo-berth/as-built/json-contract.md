@@ -784,6 +784,10 @@ rejection object at `payload.data.reason`.
 While the first read of the earlier claims after an update is not complete, these
 commands return `status = "contention"` and `exit_code = 6` in place of
 `session_worktree_mismatch`, with no rejection object. Repeat the command.
+If an error stops this read, `message` and `presentation` name the file and the
+error. Repair that cause first, then repeat the command. The error can be a lock
+file that does not open, a journal that cannot be read, or a session index that
+cannot be saved. No other field carries the cause.
 See [worktree-coordination.md](worktree-coordination.md).
 
 The rejection object is one of these tagged alternatives:
