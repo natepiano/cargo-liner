@@ -146,7 +146,7 @@ An absent mailbox or a mailbox with no work starts no timer and gives success.
 A recipient that cannot be read at the start gives a failure, and no deadline changes.
 A message whose file is absent or damaged before its delivery ends as `failed`, and the other mail goes. The command names the message and the cause on stderr.
 
-If the sender does not know that the message was stored, the command keeps the damaged file. It moves the file unchanged to `damaged/` in the folder of the mailbox and records one notice. The message then leaves the mailbox. `damaged/` holds at most 64 items. When it is full, or has an item of the same message, the file stays in `pending/` and keeps its place in the mailbox. The other mail continues. No command deletes an item in `damaged/`. To free a place there, remove the item by hand. The place of a file that stays in `pending/` becomes free when its notice was sent and you removed the file. It also becomes free when the sender sends the same message again, which replaces the file.
+If the sender does not know that the message was stored, the command keeps the damaged file. It moves the file unchanged to `damaged/` in the folder of the mailbox and records one notice. The message then leaves the mailbox. `damaged/` holds at most 64 items. When it is full, or has an item of the same message, the file stays in `pending/` and keeps its place in the mailbox. The other mail continues. No command deletes an item in `damaged/`. To free a place there, remove the item by hand. The place of a file that stays in `pending/` becomes free when its notice was sent and you removed the file. It also becomes free when the sender sends the same message again, which replaces the file. The program does not send the notice yet, so only a new send of the same message frees the place now.
 
 When the routing index is absent or does not fit the staff record, the command builds it again. The build uses the time limit and the read limit of a delivery.
 A staff record above the read limit that is left is not read, and the old index stays. At the start, the command then returns 3 and starts no timer. Run `staff-index build`. If no timer started the command, run `wake` for the mailbox again.
@@ -331,11 +331,20 @@ An idle conversation records the message as a `user` record. A conversation at w
 A record of the input queue is no proof.
 A conversation with no transcript, or with two different ones, gets no delivery.
 
-`courier.receipt.check_offsets_seconds` gives the times of the checks after the submission. More numbers give more checks.
-Each check starts where the last one stopped, and reads `courier.receipt.check_bytes` at most.
+`courier.receipt.check_offsets_seconds` applies to stored mail only. It gives the times of the checks after the submission. More numbers give more checks.
+The default is 0, 30, 90, 300 and 900 seconds. Thus a recipient at work can take a stored message up to 15 minutes later, and the last check can still find it.
+Direct mail has one check each second until its time limit `courier.urgent.total_seconds`. The checks end earlier with a proof, with no bytes left or when the transcript cannot be read.
+
+Each check starts where the last one stopped, and reads `courier.receipt.check_bytes` at most. The default is 1,048,576.
+This limit is also valid for the last check. It can miss an input that comes after more bytes of other records, and the delivery is then `uncertain`.
 The smallest value of `courier.receipt.check_bytes` is 147,466, which is enough for the record of a group with the default `courier.batch.bytes`. For larger groups, or for text with many quotes or line ends, increase it.
-All checks of one attempt share `courier.attempt.read_bytes`. A check with no bytes left reads nothing.
-A message with no proof after the last check stays in the mailbox, and the program does not send it again.
+All checks of one attempt share `courier.attempt.read_bytes`. Its default and its largest value are 2,097,152. A check with no bytes left reads nothing.
+`courier.receipt.check_bytes` must be at most `courier.attempt.read_bytes`. If it is larger, both settings take their defaults.
+
+A stored message with no proof after the last check stays in the mailbox, and the program does not send it again.
+Its delivery is then `uncertain`, and the mailbox stores one request for a notice to the owner.
+A damaged delivery record in the mailbox also gives one request for this notice, at any time. The program does not send the notice yet.
+No mailbox stores a direct message. With no proof at the end of its checks, `send` prints `submitted` or `unknown`, and no later check follows.
 
 ## Results
 

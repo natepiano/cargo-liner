@@ -37,7 +37,6 @@ use constants::PROGRAM_NAME;
 use constants::RECEIPT_CHECK_BYTES;
 use constants::RECEIPT_CHECK_OFFSETS;
 use constants::RECEIPT_CHECK_SECONDS;
-use constants::RECEIPT_CHECKS_IN_ATTEMPT;
 use constants::RECEIPT_KEEP_HOURS;
 use constants::RECEIPT_PAGE_BYTES;
 use constants::RECEIPT_PAGE_ENTRIES;
@@ -372,12 +371,8 @@ impl Settings {
             .iter()
             .chain(self.receipts.check_offsets.last())
             .fold(Duration::ZERO, |sum, delay| sum.saturating_add(*delay));
-        let check_bytes = self
-            .receipts
-            .check_bytes
-            .saturating_mul(RECEIPT_CHECKS_IN_ATTEMPT);
-        if check_bytes > self.delivery.read_bytes {
-            Some(RelatedRule::ReceiptChecksFitAttempt)
+        if self.receipts.check_bytes > self.delivery.read_bytes {
+            Some(RelatedRule::ReceiptCheckFitsAttempt)
         } else if self.batch.bytes > self.mailbox.routine.bytes {
             Some(RelatedRule::BatchFitsMailbox)
         } else if self.body_bytes > self.batch.bytes {
@@ -394,7 +389,7 @@ impl Settings {
     /// Puts each setting of the rule on its default. Gives the first key of the rule.
     fn reset(&mut self, related_rule: RelatedRule) -> &'static str {
         match related_rule {
-            RelatedRule::ReceiptChecksFitAttempt => {
+            RelatedRule::ReceiptCheckFitsAttempt => {
                 self.receipts.check_bytes = RECEIPT_CHECK_BYTES.default;
                 self.delivery.read_bytes = ATTEMPT_READ_BYTES.default;
                 RECEIPT_CHECK_BYTES.key
@@ -526,9 +521,9 @@ courier.settings.version=1
 courier.route.claude=off
 courier.route.codex=off
 courier.urgent.total_seconds=30
-courier.attempt.read_bytes=1048576
-courier.receipt.check_offsets_seconds=0 30 90
-courier.receipt.check_bytes=262144
+courier.attempt.read_bytes=2097152
+courier.receipt.check_offsets_seconds=0 30 90 300 900
+courier.receipt.check_bytes=1048576
 courier.receipt.check_seconds=2
 courier.receipt.keep_hours=24
 courier.receipt.pages=128
@@ -679,7 +674,8 @@ max_keys=256
         let settings = load(&format!(
             "courier.route.claude=on\ncourier.urgent.total_seconds.builder=1.5\n\
              courier.retry.delays_seconds=60 5\ncourier.timer.machine=laptop\n\
-             courier.receipt.check_bytes={check_bytes}",
+             courier.receipt.check_bytes={check_bytes}\n\
+             courier.attempt.read_bytes={check_bytes}",
         ));
         assert_eq!(fault_lines(&settings), [""; 0]);
         assert_eq!(settings.routes.claude, RouteState::On);
@@ -690,7 +686,9 @@ max_keys=256
             [Duration::from_secs(60), Duration::from_secs(5)]
         );
         assert_eq!(settings.machines.timer, "laptop");
+        // `RelatedRule::ReceiptCheckFitsAttempt` permits a check of the same size as the attempt.
         assert_eq!(settings.receipts.check_bytes, check_bytes);
+        assert_eq!(settings.delivery.read_bytes, check_bytes);
     }
 
     #[test]
@@ -710,6 +708,10 @@ max_keys=256
             (
                 "courier.message.body_bytes=16385",
                 "not in the range 1..16384",
+            ),
+            (
+                "courier.attempt.read_bytes=2097153",
+                "not in the range 1..2097152",
             ),
             // The fault names the line of the host.
             (
@@ -812,7 +814,7 @@ max_keys=256
         let defaults = values(load(""));
         for (lines, keys) in [
             (
-                "courier.receipt.check_bytes=400000\ncourier.attempt.read_bytes=1000000",
+                "courier.receipt.check_bytes=400000\ncourier.attempt.read_bytes=399999",
                 &["courier.receipt.check_bytes"][..],
             ),
             (

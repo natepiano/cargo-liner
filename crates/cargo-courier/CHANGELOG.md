@@ -55,7 +55,7 @@
 - Deliver or store one message with `send`, and print what is proved about it.
 - Deliver urgent mail between two conversations of one agent family on the same machine direct, without a mailbox.
 - Send mail for another machine to the mailbox there, and repeat the request one time when its reply is lost.
-- Wake the mailbox that waits longest for an urgent slot after an urgent delivery of `send`.
+- Wake the mailbox that waits longest for an urgent slot when an urgent delivery of `send` gives its slot back.
 - Use the slot of a direct delivery only until its submission ends, and not during its receipt checks.
 - Wait 10 seconds at most for the reply of a Claude session to a message.
 - Print `SENT` with the state `submitted` when the session of the recipient replied to a direct message and no proof of a record came in time.
@@ -72,3 +72,7 @@
 - Add `repair`, which opens an alert for a mailbox whose last `wake` failed and arms its timer again.
 - Add `restore`, which arms each timer that the service manager does not have.
 - Store a timer in the mailbox before its start, so `restore` finds a timer that never started. The admission of a message starts its timer first and then stores it.
+- Look for the receipt of stored mail also 300 and 900 seconds after its submission. The delivery is `uncertain` only after the last check.
+- Raise the default of `courier.receipt.check_bytes` to 1,048,576, and the default and the largest value of `courier.attempt.read_bytes` to 2,097,152.
+- Accept each `courier.receipt.check_bytes` that is at most `courier.attempt.read_bytes`. Before, three times this value had to fit.
+- Check an old settings file against the new defaults. With a `courier.attempt.read_bytes` below 1,048,576, also set a `courier.receipt.check_bytes` that is not larger, or both settings take their defaults. With the default checks, `courier.receipt.keep_hours` must now cover the sum of `courier.retry.delays_seconds` plus 900 seconds, not 90. If it does not, these two settings and `courier.receipt.check_offsets_seconds` take their defaults.
