@@ -2,26 +2,40 @@ use std::fmt::Write;
 
 use super::Refusal;
 use super::routing;
-use crate::call::CallContext;
 use crate::call::ListItem;
 use crate::call::ListItemChoice;
 use crate::call::SessionFolderChoice;
 
-pub(super) fn context<'a>(words: &[&'a str]) -> Result<(CallContext, Vec<&'a str>), Refusal> {
+/// The parts of a call before the checks of the command.
+pub(super) struct CallWords<'a> {
+    pub(super) session:  SessionFolderChoice,
+    pub(super) item:     ListItemChoice,
+    /// The values of `--replace`. The help commands do not read them.
+    pub(super) replaces: Vec<&'a str>,
+    pub(super) command:  Vec<&'a str>,
+}
+
+pub(super) fn scan<'a>(words: &[&'a str]) -> Result<CallWords<'a>, Refusal> {
     let mut item = ListItemChoice::ByRule;
+    let mut replaces = Vec::new();
     let mut args = Vec::new();
     let mut iter = words.iter().copied();
     while let Some(word) = iter.next() {
-        if word == "--item" {
-            if item != ListItemChoice::ByRule {
+        match word {
+            "--item" if item != ListItemChoice::ByRule => {
                 return Err(Refusal::Unexpected(word.into()));
-            }
-            item = ListItemChoice::Named(ListItem::try_from(iter.next().ok_or(Refusal::Item)?)?);
-        } else {
-            args.push(word);
-            if word == "--session-dir" || routing::takes_value(word) {
-                args.extend(iter.next());
-            }
+            },
+            "--item" => {
+                item =
+                    ListItemChoice::Named(ListItem::try_from(iter.next().ok_or(Refusal::Item)?)?);
+            },
+            "--replace" => replaces.push(iter.next().unwrap_or_default()),
+            _ => {
+                args.push(word);
+                if word == "--session-dir" || routing::takes_value(word) {
+                    args.extend(iter.next());
+                }
+            },
         }
     }
     let session = match args.as_slice() {
@@ -33,11 +47,18 @@ pub(super) fn context<'a>(words: &[&'a str]) -> Result<(CallContext, Vec<&'a str
         ["--session-dir", ..] => return Err(Refusal::Usage),
         _ => SessionFolderChoice::ByRule,
     };
-    Ok((CallContext { session, item }, args))
+    Ok(CallWords {
+        session,
+        item,
+        replaces,
+        command: args,
+    })
 }
 
 pub(super) fn split<'a>(words: &[&'a str]) -> Result<Vec<Vec<&'a str>>, Refusal> {
-    let verb = words.first().ok_or(Refusal::Usage)?;
+    let Some(verb) = words.first() else {
+        return Ok(Vec::new());
+    };
     if verb.contains(',') && words.len() <= 2 {
         return Ok(vec![words.to_vec()]);
     }
