@@ -14,7 +14,8 @@ use crate::identity::MessageId;
 /// The result of a send or a status request. Each header and exit code is a fixed contract.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
-    /// The intended conversation recorded the complete input.
+    /// The session of the recipient has the message. `DeliveryState` says if a record of it is
+    /// proved.
     Sent,
     /// The mailbox has the complete message and a recovery deadline.
     Kept,

@@ -19,6 +19,9 @@ pub(super) const SESSION_OPTION: &str = "--session";
 // connection
 /// The largest reply that is read.
 pub(super) const REPLY_BYTES: usize = 65_536;
+/// The longest wait for the reply after a complete write. A process can keep its side open and send
+/// no reply, and the slot of the delivery stays in use during this wait.
+pub(super) const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 /// The bytes of one write. A socket takes a write of this size in one step, so an error of the
 /// first write proves that no byte left.
 pub(super) const WRITE_BYTES: usize = 4_096;

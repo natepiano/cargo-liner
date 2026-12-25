@@ -295,6 +295,7 @@ mod tests {
     use crate::stream;
     use crate::stream::TimedStream;
     use crate::transport::ConversationOwner;
+    use crate::transport::UncertainReason;
     use crate::transport::claude::body;
     use crate::transport::claude::constants::CONFLICT;
     use crate::transport::claude::constants::COURIER_FOLDER;
@@ -304,6 +305,7 @@ mod tests {
     use crate::transport::claude::constants::HOOK_EVENT;
     use crate::transport::claude::constants::OK;
     use crate::transport::claude::constants::RECORD_EXTENSION;
+    use crate::transport::claude::constants::REPLY_BYTES;
     use crate::transport::claude::constants::REQUEST_SOCKET;
     use crate::transport::claude::constants::SEND_TOOL;
     use crate::transport::claude::constants::UDS_PREFIX;
@@ -698,8 +700,8 @@ mod tests {
         );
     }
 
-    /// Takes one connection to the recipient and gives its bytes.
-    fn receive(recipient: &UnixListener) -> Vec<u8> {
+    /// Takes one connection to the recipient, answers it with `reply` and gives its bytes.
+    fn receive(recipient: &UnixListener, reply: &[u8]) -> Vec<u8> {
         let deadline = tests::ample().deadline;
         recipient.set_nonblocking(true).unwrap();
         let stream = loop {
@@ -711,8 +713,8 @@ mod tests {
         let mut timed = TimedStream::new(&stream, deadline);
         let mut bytes = Vec::new();
         timed.read_to_end(&mut bytes).unwrap();
-        // A sender that stopped does not read the reply.
-        let _ = timed.write_all(REPLY);
+        // A sender that stopped does not read the reply, and a sender reads no more than its limit.
+        let _ = timed.write_all(reply);
         bytes
     }
 
@@ -735,7 +737,7 @@ mod tests {
                 let frame = &frame;
                 let calls =
                     [first, second].map(|stream| scope.spawn(move || exchange(stream, frame)));
-                assert_eq!(receive(&fixture.recipient), *frame);
+                assert_eq!(receive(&fixture.recipient, REPLY), *frame);
                 calls.map(|call| call.join().unwrap())
             });
             // The sender takes one of the two connections.
@@ -743,6 +745,28 @@ mod tests {
             assert_eq!(replies, [&b""[..], REPLY]);
         });
         assert!(matches!(result, SubmitResult::Submitted), "{result:?}");
+        fixture.assert_no_arrival();
+    }
+
+    #[test]
+    fn a_request_without_a_usable_reply_is_uncertain() {
+        let fixture = Fixture::new();
+        let frame = frame_of(TEXT);
+        let large = vec![b'a'; REPLY_BYTES + 1];
+        for (reply, reason) in [
+            (&b""[..], UncertainReason::Disconnected),
+            (large.as_slice(), UncertainReason::UnknownReply),
+        ] {
+            let result = fixture.submit(PreWrite::Proceed, |courier| {
+                courier.approve();
+                thread::scope(|scope| {
+                    let courier_reply = scope.spawn(|| courier.deliver(&frame));
+                    assert_eq!(receive(&fixture.recipient, reply), frame);
+                    assert_eq!(courier_reply.join().unwrap(), b"");
+                });
+            });
+            assert_eq!(result, SubmitResult::Uncertain(reason));
+        }
         fixture.assert_no_arrival();
     }
 
@@ -831,7 +855,7 @@ mod tests {
             courier.approve();
             thread::scope(|scope| {
                 let reply = scope.spawn(|| courier.deliver(&frame));
-                assert_eq!(receive(&fixture.recipient), frame);
+                assert_eq!(receive(&fixture.recipient, REPLY), frame);
                 assert_eq!(reply.join().unwrap(), REPLY);
             });
         });
@@ -897,7 +921,7 @@ mod tests {
             "{result:?}"
         );
         // The connection is there before the last answer of the caller, and it carries no byte.
-        assert_eq!(receive(&fixture.recipient), b"");
+        assert_eq!(receive(&fixture.recipient, REPLY), b"");
 
         let result = fixture.submit(PreWrite::Proceed, |courier| {
             courier.approve();
