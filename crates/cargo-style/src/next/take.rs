@@ -40,7 +40,6 @@ use crate::ledger_read::tickets;
 use crate::ledger_read::tickets::StoredTicket;
 use crate::queue::busy::BusyFiles;
 use crate::queue::busy::FileAvailability;
-use crate::queue::ranking;
 use crate::queue::reply::Ticket;
 use crate::queue::reply::TicketKind;
 use crate::queue::reply::TicketWithSiteRules;
@@ -180,29 +179,32 @@ impl<'repo> TicketSelection<'_, 'repo> {
         {
             return Ok(outcome);
         }
+        let before_loop = self.effects.len();
+        let rank_position = self.notes.len();
+        let decisions = self.decision_selection().decision_loop(&work, &mut sites)?;
+        let candidates = self.coverage_since(before_loop, candidates)?;
         let mut rank_notes = std::mem::take(&mut self.work.rank_notes);
         self.decision_selection()
-            .decision_rank_notes(&work, &mut rank_notes);
+            .decision_rank_notes(&work, &mut rank_notes)?;
+        // The rank waits come before the notes of the decision loop.
+        let loop_notes = self.notes.split_off(rank_position);
         self.notes.extend(
             rank_notes
                 .into_iter()
-                .map(|(path, (family, higher_family))| Note::RankWait {
+                .map(|((path, family), higher_family)| Note::RankWait {
                     family,
                     path,
                     higher_family,
                 }),
         );
-        let before_loop = self.effects.len();
-        let decisions = self.decision_selection().decision_loop(&work, &mut sites)?;
+        self.notes.extend(loop_notes);
         if !decisions.candidates.is_empty() {
-            let candidates = self.coverage_since(before_loop, candidates)?;
             return self.take_before_build(&deferred, &candidates, &work, &decisions, &mut sites);
         }
         if matches!(decisions.renumber, RenumberAfterClose::Required) {
             self.effects.push(Effect::Renumber);
         }
         if matches!(self.turn, Turn::Build { .. }) {
-            let candidates = self.coverage_since(before_loop, candidates)?;
             let wait = decisions.wait.into_outcome();
             return self.finish_build_turn(deferred, candidates, wait, &work, &mut sites);
         }
@@ -212,7 +214,6 @@ impl<'repo> TicketSelection<'_, 'repo> {
         if let Some(wait) = decisions.wait.into_outcome() {
             return Ok(wait);
         }
-        let candidates = self.coverage_since(before_loop, candidates)?;
         if !candidates.is_empty() {
             return Ok(self
                 .take_reads(candidates.iter())?
@@ -315,6 +316,8 @@ impl<'repo> TicketSelection<'_, 'repo> {
             self.work.structure_files = work.structure_files;
             self.work.repeated = work.repeated;
             self.work.blocked_crates = work.blocked_crates;
+            self.work.note_ranks = work.ranked;
+            self.work.rank_notes = work.rank_notes;
             Ok(work.queue.tickets)
         } else {
             Ok(candidates)
@@ -340,8 +343,7 @@ impl<'repo> TicketSelection<'_, 'repo> {
         let counts = &self.work.queue.blocked_counts;
         let coverage = candidates.iter().filter(|candidate| {
             candidate.family == Family::Modules
-                || first.kind != TicketKind::Structure
-                    && ranking::family_rank(candidate.family) < ranking::family_rank(first.family)
+                || first.kind != TicketKind::Structure && candidate.family < first.family
         });
         let has_structure = coverage
             .clone()
@@ -392,9 +394,7 @@ impl<'repo> TicketSelection<'_, 'repo> {
             && primary.kind != TicketKind::Structure
             && let Some(outcome @ NextOutcome::Selected { .. }) =
                 self.take_reads(candidates.iter().filter(|ticket| {
-                    ticket.work.kind() != TicketKind::Structure
-                        && ranking::family_rank(ticket.family)
-                            < ranking::family_rank(primary.family)
+                    ticket.work.kind() != TicketKind::Structure && ticket.family < primary.family
                 }))?
         {
             return Ok(outcome);
@@ -457,7 +457,7 @@ impl<'repo> TicketSelection<'_, 'repo> {
         Ok(())
     }
 
-    fn ticket_order(&self, ticket: &StoredTicket) -> (bool, Reverse<usize>, u8) {
+    fn ticket_order(&self, ticket: &StoredTicket) -> (bool, Reverse<usize>, Family) {
         self.work
             .queue
             .blocked_counts
