@@ -1,7 +1,6 @@
 //! The files of the messages that wait for a receipt. A published file is never changed.
 
 use std::ffi::OsStr;
-use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -25,8 +24,10 @@ use crate::message::StoredMessage;
 #[derive(Debug)]
 #[must_use = "publish the message"]
 pub(super) struct TemporaryMessage {
-    id:   MessageId,
-    path: PathBuf,
+    id:     MessageId,
+    /// The folder of the mailbox.
+    folder: PathBuf,
+    path:   PathBuf,
 }
 
 /// Why a message file was not written or not read.
@@ -84,8 +85,8 @@ impl TemporaryMessage {
 
 impl Drop for TemporaryMessage {
     fn drop(&mut self) {
-        // A published file has no temporary name. The cleanup removes a file that stays.
-        let _ = fs::remove_file(&self.path);
+        // A published file has no temporary name.
+        durable::remove_temporary(&self.folder, &self.path);
     }
 }
 
@@ -108,9 +109,10 @@ pub(super) fn write_temporary(
 ) -> Result<TemporaryMessage, PendingError> {
     let temporary = TemporaryMessage {
         id,
+        folder: folder.to_owned(),
         path: durable::temporary_path(folder, OsStr::new(&id.to_string())),
     };
-    durable::write_flushed(&temporary.path, bytes)?;
+    durable::write_flushed(folder, &temporary.path, bytes)?;
     Ok(temporary)
 }
 

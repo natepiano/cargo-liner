@@ -80,7 +80,7 @@ pub(super) fn keep(lock: &MailboxLock, id: MessageId) -> Result<ItemPlace, Durab
         return Ok(ItemPlace::Absent);
     }
     let folder = mailbox.join(DAMAGED_FOLDER);
-    durable::create_folder(&folder)?;
+    durable::create_folder_below(mailbox, &folder)?;
     let items = fs::read_dir(&folder)
         .map_err(DurableError::at(&folder))?
         .take(DAMAGED_ITEMS)

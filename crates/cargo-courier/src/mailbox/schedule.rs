@@ -14,6 +14,8 @@ use super::constants::FIRST_GENERATION;
 use super::constants::INDEX_FILE;
 use super::constants::LAYOUT;
 use super::constants::SCHEDULE_FILE;
+use super::constants::SCHEDULE_HEAD_BYTES;
+use super::constants::SCHEDULE_HEAD_FIELDS;
 use super::constants::SCHEDULE_LIMITS;
 use super::damaged::ItemPlace;
 use super::durable;
@@ -23,6 +25,8 @@ use super::lock::MailboxLock;
 use super::receipts::PageNumber;
 use super::record;
 use super::record::RecordError;
+use crate::bounded;
+use crate::bounded::ReadError;
 use crate::bounded::json_shape;
 use crate::bounded::json_shape::JsonError;
 use crate::budget::Budget;
@@ -38,6 +42,7 @@ use crate::process::ProcessError;
 use crate::process::ProcessStart;
 use crate::process::liveness;
 use crate::process::process_start;
+use crate::support::regular_file;
 use crate::wake::timer::ArmedWake;
 use crate::wake::timer::WakeState;
 
@@ -134,12 +139,12 @@ pub(super) struct Counts {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Usage {
-    pub(crate) messages: u64,
+    pub(super) messages: u64,
     pub(crate) bytes:    u64,
 }
 
 impl Usage {
-    pub(crate) const fn add(&mut self, bytes: u64) {
+    pub(super) const fn add(&mut self, bytes: u64) {
         self.messages = self.messages.saturating_add(1);
         self.bytes = self.bytes.saturating_add(bytes);
     }
@@ -227,24 +232,25 @@ pub(crate) enum ScheduleError {
 /// What `schedule.json` of a mailbox gave.
 #[derive(Debug)]
 pub(crate) enum StoredSchedule {
-    /// The mailbox has no schedule, so it has no work.
+    /// The mailbox has no schedule. This says nothing about its mail, which
+    /// `Mailbox::stored_schedule` looks for.
     Absent,
     Present(Box<Schedule>),
 }
 
 /// Reads the schedule of the mailbox `id` in the folder `root`. It creates nothing and takes no
-/// lock.
+/// lock. Mail with no schedule is an error.
 pub(crate) fn stored_schedule(
     root: &Path,
     id: &MailboxId,
     budget: &mut Budget,
 ) -> Result<StoredSchedule, MailboxError> {
-    StoredSchedule::read(&Mailbox::at(root, id), budget)
+    Mailbox::at(root, id).stored_schedule(budget)
 }
 
 impl StoredSchedule {
     /// Reads the schedule of `mailbox`. A caller with the lock gets the last commit.
-    pub(crate) fn read(mailbox: &Mailbox, budget: &mut Budget) -> Result<Self, MailboxError> {
+    pub(super) fn read(mailbox: &Mailbox, budget: &mut Budget) -> Result<Self, MailboxError> {
         match Schedule::read(&mailbox.folder, budget) {
             Err(ScheduleError::Record(RecordError::Missing)) => Ok(Self::Absent),
             schedule => Ok(Self::Present(Box::new(schedule?))),
@@ -252,7 +258,24 @@ impl StoredSchedule {
     }
 }
 
-/// The one record that decides when a mailbox has work.
+/// The first fields of the schedule. A step that needs no other field reads only these.
+#[derive(Clone, Copy, Debug, Deserialize)]
+pub(super) struct ScheduleHead {
+    layout:                       u64,
+    version:                      u64,
+    pub(super) writer_generation: u64,
+    pub(super) receipt_pages:     NonZeroU64,
+}
+
+/// Whether mail of one priority waits for a delivery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Waiting {
+    Nothing,
+    Mail,
+}
+
+/// The one record that decides when a mailbox has work. The first five fields keep their place,
+/// because `ScheduleHead` reads them from the first bytes of the file.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Schedule {
@@ -317,17 +340,11 @@ impl Schedule {
     /// Refuses a writer that read the generation `held` at its first lock and lost the mailbox to a
     /// transfer after that.
     pub(super) const fn require_generation(&self, held: u64) -> Result<(), ScheduleError> {
-        if self.writer_generation > held {
-            return Err(ScheduleError::Superseded {
-                held,
-                stored: self.writer_generation,
-            });
-        }
-        Ok(())
+        require_generation(self.writer_generation, held)
     }
 
     /// The time of the first work of any kind.
-    pub(crate) fn earliest_deadline(&self) -> Option<Timestamp> {
+    pub(super) fn earliest_deadline(&self) -> Option<Timestamp> {
         let Deadlines {
             delivery,
             receipt_check,
@@ -339,6 +356,22 @@ impl Schedule {
             .into_iter()
             .flatten()
             .min()
+    }
+
+    /// The first time of the mail, the receipt checks and the retries.
+    pub(crate) fn mail_due(&self) -> Option<Timestamp> {
+        let Deadlines {
+            delivery,
+            receipt_check,
+            retry,
+            ..
+        } = self.deadlines;
+        [delivery, receipt_check, retry].into_iter().flatten().min()
+    }
+
+    /// The first time of the work that a pass does. A pass does no notice.
+    pub(crate) fn pass_due(&self) -> Option<Timestamp> {
+        self.mail_due().into_iter().chain(self.cleanup_due()).min()
     }
 
     /// The time of the next cleanup.
@@ -410,18 +443,36 @@ impl Schedule {
 
     /// Sets the delivery deadline again after a reservation went away.
     pub(crate) fn restore_delivery(&mut self, index: &Index, quiet: Duration) {
-        let waits = |priority| {
-            index.oldest_unclaimed(priority).is_some()
-                || self
-                    .open_reservations()
-                    .any(|held| held.priority == priority)
-        };
-        let (routine, urgent) = (waits(Priority::Routine), waits(Priority::Urgent));
-        if !routine {
+        let routine = self.waits(index, Priority::Routine);
+        let urgent = self.waits(index, Priority::Urgent);
+        if routine == Waiting::Nothing {
             self.batch_start = None;
         }
-        if !urgent {
+        if urgent == Waiting::Nothing {
             self.deadlines.delivery = self.delivery_due(quiet);
+        }
+    }
+
+    /// Removes the delivery deadline when no mail waits. Other mail keeps its deadline.
+    pub(super) fn clear_delivery(&mut self, index: &Index) {
+        let nothing = [Priority::Routine, Priority::Urgent]
+            .into_iter()
+            .all(|priority| self.waits(index, priority) == Waiting::Nothing);
+        if nothing {
+            self.batch_start = None;
+            self.deadlines.delivery = None;
+        }
+    }
+
+    fn waits(&self, index: &Index, priority: Priority) -> Waiting {
+        let reserved = || {
+            self.open_reservations()
+                .any(|held| held.priority == priority)
+        };
+        if index.oldest_unclaimed(priority).is_some() || reserved() {
+            Waiting::Mail
+        } else {
+            Waiting::Nothing
         }
     }
 
@@ -544,7 +595,7 @@ impl Schedule {
         read_version: u64,
         budget: &mut Budget,
     ) -> Result<(), ScheduleError> {
-        let stored = Self::read(lock.folder(), budget)?;
+        let stored = ScheduleHead::read(lock.folder(), budget)?;
         if stored.version != read_version {
             return Err(ScheduleError::Stale {
                 read:   read_version,
@@ -567,6 +618,63 @@ impl Schedule {
             source,
         })
     }
+}
+
+impl ScheduleHead {
+    /// Reads the first bytes of the schedule. It reads the complete schedule only when these bytes
+    /// have another form.
+    pub(super) fn read(folder: &Path, budget: &mut Budget) -> Result<Self, ScheduleError> {
+        let head = match Self::read_start(folder, budget).map_err(RecordError::from)? {
+            Some(head) => head,
+            None => Schedule::read(folder, budget)?.into(),
+        };
+        if head.layout > LAYOUT {
+            return Err(ScheduleError::NewerLayout(head.layout));
+        }
+        Ok(head)
+    }
+
+    fn read_start(folder: &Path, budget: &mut Budget) -> Result<Option<Self>, ReadError> {
+        // The read of the complete schedule gives the error of a file that does not open.
+        let Ok(file) = regular_file::open(&folder.join(SCHEDULE_FILE)) else {
+            return Ok(None);
+        };
+        let mut bytes = bounded::read_start(file, SCHEDULE_HEAD_BYTES, budget)?;
+        let end = bytes
+            .iter()
+            .enumerate()
+            .filter(|(_, byte)| **byte == b',')
+            .nth(SCHEDULE_HEAD_FIELDS - 1);
+        let Some((end, _)) = end else {
+            return Ok(None);
+        };
+        bytes.truncate(end);
+        bytes.push(b'}');
+        Ok(serde_json::from_slice(&bytes).ok())
+    }
+
+    /// Refuses a change that began at the writer generation `held` before a transfer.
+    pub(super) const fn require_generation(&self, held: u64) -> Result<(), ScheduleError> {
+        require_generation(self.writer_generation, held)
+    }
+}
+
+impl From<Schedule> for ScheduleHead {
+    fn from(schedule: Schedule) -> Self {
+        Self {
+            layout:            schedule.layout,
+            version:           schedule.version,
+            writer_generation: schedule.writer_generation,
+            receipt_pages:     schedule.receipt_pages,
+        }
+    }
+}
+
+const fn require_generation(stored: u64, held: u64) -> Result<(), ScheduleError> {
+    if stored > held {
+        return Err(ScheduleError::Superseded { held, stored });
+    }
+    Ok(())
 }
 
 /// Keeps the earlier one of a deadline and `at`.

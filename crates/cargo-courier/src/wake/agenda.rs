@@ -1,8 +1,12 @@
 //! The due work of a mailbox and the time of its next pass.
 
 use super::constants::RESERVATION_WAIT;
+use crate::budget::Budget;
 use crate::identity::DeliveryId;
 use crate::identity::Priority;
+use crate::mailbox::Mailbox;
+use crate::mailbox::MailboxError;
+use crate::mailbox::lock::MailboxLock;
 use crate::mailbox::settlement::Books;
 use crate::mailbox::settlement::ClaimTime;
 use crate::mailbox::settlement::ClaimWork;
@@ -111,7 +115,7 @@ impl Agenda<'_> {
             .iter()
             .filter_map(|claim| match claim.work {
                 ClaimWork::Attempt => Some(claim.at),
-                ClaimWork::Check | ClaimWork::Retry => {
+                ClaimWork::Check | ClaimWork::Retry(_) => {
                     Some(next_time(self.claim_work(claim)?, claim.at))
                 },
             });
@@ -149,15 +153,32 @@ impl Agenda<'_> {
 
     /// The work of a claim that waits for a pass.
     fn claim_work(&self, claim: &ClaimTime) -> Option<Work> {
-        let ClaimTime {
-            delivery, priority, ..
-        } = *claim;
-        match claim.work {
+        let ClaimTime { delivery, work, .. } = *claim;
+        match work {
             ClaimWork::Check => Some(Work::Check(delivery)),
-            ClaimWork::Retry => self
+            ClaimWork::Retry(priority) => self
                 .can_go(priority)
                 .then_some(Work::Retry { delivery, priority }),
             ClaimWork::Attempt => None,
         }
     }
+}
+
+/// Reads the agenda of the locked `mailbox`, whose recipient has the hold `hold`, and gives it to
+/// `answer`. It changes nothing.
+pub(super) fn read<T>(
+    mailbox: &Mailbox,
+    lock: &MailboxLock,
+    terms: Terms<'_>,
+    hold: Hold,
+    budget: &mut Budget,
+    answer: impl FnOnce(&Agenda<'_>) -> T,
+) -> Result<T, MailboxError> {
+    let books = Books::open(mailbox, lock, terms, budget)?;
+    let claim_times = books.claim_times(budget.deadline)?;
+    Ok(answer(&Agenda {
+        books: &books,
+        claim_times: &claim_times,
+        hold,
+    }))
 }

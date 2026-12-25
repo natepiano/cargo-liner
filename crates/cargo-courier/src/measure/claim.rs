@@ -52,9 +52,7 @@ impl ClaimFile {
     }
 
     /// The bytes that the later checks of the claim can read.
-    pub(super) fn read_bytes(&self) -> Result<u64, StepError> {
-        self.number("/remaining/read_bytes")
-    }
+    pub(super) fn read_bytes(&self) -> Result<u64, StepError> { self.number("/read_bytes_left") }
 
     fn number(&self, pointer: &str) -> Result<u64, StepError> {
         self.claim

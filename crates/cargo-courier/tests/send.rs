@@ -75,6 +75,8 @@ const HAS_MESSAGE: Lines<'static> = (
 );
 /// The length that a refused HTTP message declares.
 const LARGE_LENGTH: u64 = 1_260_000_000;
+/// The log of the results below the folder of the state.
+const LOG_FILE: &str = "cargo-courier/log/courier.jsonl";
 /// The Claude route with one slot for urgent mail.
 const ONE_SLOT: &str = "courier.route.claude=on\ncourier.slots.urgent=1\n";
 /// Each first word that the command prints, with its exit code and its possible states. These are
@@ -213,6 +215,14 @@ fn machine(settings: &str) -> io::Result<TemporaryMachine> {
     Ok(machine)
 }
 
+/// The Claude route with the fewest bytes that the settings can give to one attempt.
+fn fewest_bytes() -> String {
+    format!(
+        "{CLAUDE_ON}courier.receipt.check_bytes={SMALLEST_CHECK_BYTES}\n\
+         courier.attempt.read_bytes={SMALLEST_CHECK_BYTES}\n"
+    )
+}
+
 /// Sends `text` to `recipient` from a sender with no conversation.
 fn send(
     machine: &Machine,
@@ -313,6 +323,14 @@ fn only_message(machine: &Machine, mailbox: &str) -> io::Result<Value> {
     read_json(&files[0])
 }
 
+/// The last line of the log.
+fn last_event(machine: &Machine) -> io::Result<Value> {
+    let log = fs::read_to_string(machine.state().join(LOG_FILE))?;
+    Ok(serde_json::from_str(
+        log.lines().last().unwrap_or_default(),
+    )?)
+}
+
 /// The time of the next delivery in the mailbox `mailbox`.
 fn deadline(machine: &Machine, mailbox: &str) -> io::Result<String> {
     let schedule = stored(machine, mailbox, "schedule.json")?;
@@ -341,7 +359,7 @@ fn micros(count: impl TryInto<u64>) -> io::Result<u64> {
 /// Requires that `starts` timers started for the mailbox `mailbox`. Only the last one remains, and
 /// the schedule names it.
 fn assert_wakes(machine: &Machine, mailbox: &str, starts: usize) -> io::Result<()> {
-    let prefix = format!("cargo-courier-wake-{mailbox}-");
+    let prefix = format!("cargo-courier-wake-{THERE}-{mailbox}-");
     let started = machine.calls(SYSTEMD_RUN)?;
     let started: Vec<_> = started
         .split_whitespace()
@@ -663,6 +681,28 @@ fn a_stored_urgent_message_with_no_free_slot_leaves_one_wake() -> io::Result<()>
 }
 
 #[test]
+fn a_stored_urgent_message_with_too_few_bytes_has_no_claim_and_starts_one_pass() -> io::Result<()> {
+    let machine = machine(&fewest_bytes())?;
+    let peers = peers(&machine)?;
+    let output = urgent_from_codex(&machine, "text").output()?;
+    let result = SendResult::read(&output)?;
+    result.assert(TRIED_AGAIN);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("the delivery needs "), "{stderr}");
+    peers.assert_no_arrival();
+    let message = only_message(&machine, BUILDER)?;
+    assert_eq!(message["id"].as_str(), result.id.as_deref());
+    // The line of an attempt with a claim also has the ID of the delivery.
+    let event = last_event(&machine)?;
+    assert_eq!(event["command"], "delivery", "{event}");
+    assert_eq!(event["outcome"], "route_refused", "{event}");
+    assert_eq!(event["messages"], json!([result.id]));
+    assert_eq!(event.get("delivery"), None, "{event}");
+    // The admission starts the first timer, and the refusal starts one pass.
+    assert_wakes(&machine, BUILDER, 2)
+}
+
+#[test]
 fn a_delivery_that_frees_its_slot_wakes_the_mailbox_that_waits() -> io::Result<()> {
     let routes: [(&str, UrgentCommand); 2] = [("stored", urgent_from_codex), ("direct", urgent)];
     for (route, command) in routes {
@@ -958,10 +998,7 @@ fn a_direct_message_with_the_route_off_is_a_failure() -> io::Result<()> {
 #[test]
 fn a_queued_direct_message_is_submitted_and_has_no_cause() -> io::Result<()> {
     // The first check uses the last byte of the command, so no later check comes.
-    let machine = machine(&format!(
-        "{CLAUDE_ON}courier.receipt.check_bytes={SMALLEST_CHECK_BYTES}\n\
-         courier.attempt.read_bytes={SMALLEST_CHECK_BYTES}\n"
-    ))?;
+    let machine = machine(&fewest_bytes())?;
     let peers = peers(&machine)?;
     let command = urgent(&machine, "text");
     let (output, _) =

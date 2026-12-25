@@ -12,6 +12,7 @@ use super::claude_scenarios;
 use super::constants::ADDED_PEAK_BYTES;
 use super::constants::ADDED_READ_BYTES;
 use super::constants::CLAUDE_ON;
+use super::constants::DELIVERY_BYTES;
 use super::constants::EXHAUSTED_CHECK;
 use super::constants::FIRST_CHECK;
 use super::constants::JSON_VALUES;
@@ -56,10 +57,10 @@ type Proof = fn(&Attempt) -> Result<(), StepError>;
 enum GroupSettings {
     Defaults,
     ClaudeOn,
-    /// The Claude route with the smallest receipt checks, and an allowance for `count` of them.
-    SmallestChecks {
-        count: u64,
-    },
+    /// The Claude route with the smallest receipt checks. The allowance pays for several of them.
+    SmallestChecks,
+    /// The Claude route with an allowance that is too small for a second receipt check.
+    OneCheck,
 }
 
 impl GroupSettings {
@@ -67,11 +68,14 @@ impl GroupSettings {
         match self {
             Self::Defaults => String::new(),
             Self::ClaudeOn => CLAUDE_ON.to_owned(),
-            Self::SmallestChecks { count } => format!(
+            Self::SmallestChecks => format!(
                 "{CLAUDE_ON}courier.receipt.check_bytes={SMALLEST_RECEIPT_CHECK}\n\
+                 courier.receipt.check_seconds={LARGE_CHECK_SECONDS}\n"
+            ),
+            Self::OneCheck => format!(
+                "{CLAUDE_ON}courier.receipt.check_bytes={DELIVERY_BYTES}\n\
                  courier.receipt.check_seconds={LARGE_CHECK_SECONDS}\n\
-                 courier.attempt.read_bytes={}\n",
-                count * SMALLEST_RECEIPT_CHECK
+                 courier.attempt.read_bytes={DELIVERY_BYTES}\n"
             ),
         }
     }
@@ -136,7 +140,7 @@ static GROUPS: [Group; 6] = [
         cases:    &[("receive-allowance", receive_allowance)],
     },
     Group {
-        settings: GroupSettings::SmallestChecks { count: 3 },
+        settings: GroupSettings::SmallestChecks,
         // The second case uses the claim that the first one leaves.
         cases:    &[
             ("receipt-allowance", receipt_allowance),
@@ -144,7 +148,7 @@ static GROUPS: [Group; 6] = [
         ],
     },
     Group {
-        settings: GroupSettings::SmallestChecks { count: 1 },
+        settings: GroupSettings::OneCheck,
         cases:    &[("exhausted", exhausted)],
     },
     Group {
@@ -218,13 +222,18 @@ fn receive_allowance(attempt: &Attempt) -> Result<(), StepError> {
     step::require(pending.is_empty(), RECEIVE, format_args!("{pending:?}"))
 }
 
-/// Stores one message whose recipient records only its queue row and many later records. Gives the
-/// claim after the first receipt check.
-fn submit(attempt: &Attempt) -> Result<ClaimFile, StepError> {
+/// Stores one message whose recipient records only its queue row and many later records. Its
+/// `send` must end with `outcome` and `delivery_state`. Gives the claim after the first receipt
+/// check.
+fn submit(
+    attempt: &Attempt,
+    outcome: Outcome,
+    delivery_state: DeliveryState,
+) -> Result<ClaimFile, StepError> {
     let peers = attempt.peers()?;
     let command = claude_scenarios::through_mailbox(attempt, SEND, SHORT_TEXT);
     let (output, _) = claude_scenarios::deliver(&peers, command, Recording::Queued)?;
-    step::require_result(SEND, &output, Outcome::Kept, DeliveryState::Submitted)?;
+    step::require_result(SEND, &output, outcome, delivery_state)?;
     peers.require_no_arrival()?;
     peers.finish()?;
     let claim = ClaimFile::read(attempt.machine())?;
@@ -232,8 +241,9 @@ fn submit(attempt: &Attempt) -> Result<ClaimFile, StepError> {
     Ok(claim)
 }
 
-/// Makes the second check of `claim` due, runs it in a new process and gives the claim after it.
-fn check_again(attempt: &Attempt, claim: ClaimFile) -> Result<ClaimFile, StepError> {
+/// Moves the submission of `claim` back to the time of the second check, runs `wake` in a new
+/// process and gives the claim after it.
+fn wake_later(attempt: &Attempt, claim: ClaimFile) -> Result<ClaimFile, StepError> {
     let [wake, ..] = WAKE;
     let settings = attempt.settings();
     let offsets = &settings.receipts.check_offsets;
@@ -244,28 +254,27 @@ fn check_again(attempt: &Attempt, claim: ClaimFile) -> Result<ClaimFile, StepErr
     claim.submit_earlier(*second)?;
     let output = attempt.run(wake, &WAKE, b"")?;
     step::require_success(wake, &output)?;
-    let claim = ClaimFile::read(attempt.machine())?;
-    // With another number, the check did not run and the case proves nothing.
-    claim.require_checks(SECOND_CHECK, 2)?;
-    Ok(claim)
+    ClaimFile::read(attempt.machine())
 }
 
-/// A check that uses all bytes of its own limit and stops before the end of the transcript.
+/// A check that uses the bytes of its own limit and stops before the end of the transcript.
 fn receipt_allowance(attempt: &Attempt) -> Result<(), StepError> {
-    let claim = submit(attempt)?;
-    let settings = attempt.settings();
-    let limit = settings.receipts.check_bytes;
-    let used = settings
-        .delivery
-        .read_bytes
-        .saturating_sub(claim.read_bytes()?);
-    // A check that stops for another cause leaves bytes of its limit.
+    let claim = submit(attempt, Outcome::Kept, DeliveryState::Submitted)?;
+    let limit = attempt.settings().receipts.check_bytes;
+    // The delivery has bytes for one more check, so its own allowance did not stop this one. With
+    // no limit of the check, the cursor is at the end of the transcript.
+    let left = claim.read_bytes()?;
     step::require(
-        used >= limit,
+        left > limit,
         FIRST_CHECK,
-        format_args!("it used {used} of {limit} bytes"),
+        format_args!("the delivery has {left} bytes left, and a check can read {limit}"),
     )?;
     let offset = claim.cursor_offset()?;
+    step::require(
+        offset > limit / 2,
+        FIRST_CHECK,
+        format_args!("the cursor is at {offset}, and a check can read {limit} bytes"),
+    )?;
     let transcript = claim.cursor()["path"].as_str().unwrap_or_default();
     let length = fs::metadata(transcript)?.len();
     step::require(
@@ -279,7 +288,9 @@ fn receipt_allowance(attempt: &Attempt) -> Result<(), StepError> {
 fn restart(attempt: &Attempt) -> Result<(), StepError> {
     let before = ClaimFile::read(attempt.machine())?;
     let (offset, read_bytes) = (before.cursor_offset()?, before.read_bytes()?);
-    let after = check_again(attempt, before)?;
+    let after = wake_later(attempt, before)?;
+    // With another number, the check did not run and the case proves nothing.
+    after.require_checks(SECOND_CHECK, 2)?;
     let moved = after.cursor_offset()?.saturating_sub(offset);
     step::require(
         moved > 0,
@@ -294,11 +305,14 @@ fn restart(attempt: &Attempt) -> Result<(), StepError> {
     )
 }
 
-/// A check with too few bytes left. The cursor, the claim and the message stay.
+/// A delivery with too few bytes left for its second check. It is uncertain after the first one,
+/// and at the time of the second one the cursor, the claim and the message stay.
 fn exhausted(attempt: &Attempt) -> Result<(), StepError> {
-    let before = submit(attempt)?;
+    let before = submit(attempt, Outcome::Pending, DeliveryState::Uncertain)?;
     let (cursor, read_bytes) = (before.cursor().clone(), before.read_bytes()?);
-    let after = check_again(attempt, before)?;
+    let after = wake_later(attempt, before)?;
+    let uncertain = DeliveryState::Uncertain.to_string();
+    step::require(*after.state() == uncertain, EXHAUSTED_CHECK, after.state())?;
     step::require(
         *after.cursor() == cursor,
         EXHAUSTED_CHECK,

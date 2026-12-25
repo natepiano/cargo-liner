@@ -11,11 +11,11 @@ use rustix::time::ClockId;
 use serde::Deserialize;
 use serde::Serialize;
 
+use super::agenda;
 use super::agenda::Agenda;
 use super::agenda::Undone;
 use super::agenda::Wait;
 use super::agenda::Work;
-use super::batch;
 use super::constants::MAILBOX_OPTION;
 use super::constants::SCHEDULE_VERSION_OPTION;
 use super::constants::WAKE_COMMAND;
@@ -37,7 +37,6 @@ use crate::cli::arguments::Arguments;
 use crate::cli::arguments::ReadArguments;
 use crate::config::Settings;
 use crate::constants::HomeError;
-use crate::constants::PROGRAM;
 use crate::identity::IdentityError;
 use crate::identity::MailboxId;
 use crate::identity::Priority;
@@ -54,9 +53,9 @@ use crate::mailbox::delivery::Delivered;
 use crate::mailbox::delivery::DeliveryContext;
 use crate::mailbox::delivery::DeliveryError;
 use crate::mailbox::delivery::IndexBuild;
+use crate::mailbox::delivery::Mail;
 use crate::mailbox::delivery::ReadRecipient;
 use crate::mailbox::delivery::RecipientFacts;
-use crate::mailbox::delivery::Selection;
 use crate::mailbox::delivery::SlotUse;
 use crate::mailbox::recovery;
 use crate::mailbox::recovery::RecoveryStep;
@@ -99,11 +98,12 @@ impl WakeVersion {
             .map_or(Ok(Self::Unknown), Self::try_from)
     }
 
-    /// The timer of `mailbox` that this version names.
-    pub(super) fn unit(self, mailbox: &MailboxId) -> Option<String> {
-        match self {
-            Self::Known(version) => Some(timer::unit_name(mailbox, version)),
-            Self::Unknown => None,
+    /// The timer of `mailbox` of this machine that this version names. A machine with no alias
+    /// has no timer.
+    pub(super) fn unit(self, mailbox: &MailboxId, settings: &Settings) -> Option<String> {
+        match (self, &settings.machines.this) {
+            (Self::Known(version), Some(owner)) => Some(timer::unit_name(owner, mailbox, version)),
+            (Self::Unknown, _) | (_, None) => None,
         }
     }
 }
@@ -192,7 +192,10 @@ impl Pass<'_> {
     /// failure.
     pub(super) fn run(&self, recipient: &RecipientFacts) -> Result<(), PassError> {
         self.do_due_work(recipient).or_else(|error| {
-            match StoredSchedule::read(self.mailbox, &mut attempt_budget(self.settings)) {
+            match self
+                .mailbox
+                .stored_schedule(&mut attempt_budget(self.settings))
+            {
                 Ok(StoredSchedule::Absent) => Ok(()),
                 _ => Err(error),
             }
@@ -205,6 +208,8 @@ impl Pass<'_> {
         let limit = self.entry_limit();
         let step = recovery::recover(self.mailbox, self.terms(recipient), limit, budget)?;
         if step == RecoveryStep::More {
+            // The repair can use its budget up, and the wake is necessary after it.
+            let budget = &mut attempt_budget(self.settings);
             arming::wake_again(self.mailbox, self.now, self.timers, self.settings, budget)?;
             return Ok(());
         }
@@ -274,14 +279,15 @@ impl Pass<'_> {
         budget: &mut Budget,
     ) -> Result<VecDeque<Work>, MailboxError> {
         let lock = self.mailbox.lock(budget)?;
-        let books = Books::open(self.mailbox, &lock, self.terms(recipient), budget)?;
-        let claim_times = books.claim_times(budget)?;
-        let agenda = Agenda {
-            books:       &books,
-            claim_times: &claim_times,
-            hold:        recipient.hold,
-        };
-        Ok(agenda.due().into())
+        let terms = self.terms(recipient);
+        agenda::read(
+            self.mailbox,
+            &lock,
+            terms,
+            recipient.hold,
+            budget,
+            |agenda| agenda.due().into(),
+        )
     }
 
     /// Does one part of the work with its own budget.
@@ -309,16 +315,10 @@ impl Pass<'_> {
             Work::Retry { delivery, priority } => {
                 (delivery::retry(&context, delivery, budget), priority)
             },
-            Work::Deliver(priority) => {
-                // The delivery reads the records again under its own lock, so this read is not a
-                // part of its budget.
-                let selected =
-                    self.select(priority, recipient, &mut attempt_budget(self.settings))?;
-                let Some(selection) = selected else {
-                    return Ok(Progress::Waits);
-                };
-                (delivery::deliver(&context, &selection, budget), priority)
-            },
+            Work::Deliver(priority) => (
+                delivery::deliver(&context, Mail::Oldest(priority), budget),
+                priority,
+            ),
         };
         if slot_use.get() == SlotUse::Held {
             wake_waiting(
@@ -349,22 +349,6 @@ impl Pass<'_> {
         }
     }
 
-    fn select(
-        &self,
-        priority: Priority,
-        recipient: &RecipientFacts,
-        budget: &mut Budget,
-    ) -> Result<Option<Selection>, MailboxError> {
-        let lock = self.mailbox.lock(budget)?;
-        let books = Books::open(self.mailbox, &lock, self.terms(recipient), budget)?;
-        Ok(batch::select(
-            &books.index,
-            priority,
-            recipient.quiet,
-            self.settings,
-        ))
-    }
-
     /// Leaves one wake for the first work that remains, also for work that came during the pass.
     /// The hold can change during the pass, so the facts about the recipient are read again under
     /// the lock. After an error there, the facts `start` remain and the stored wake stays. Each
@@ -383,7 +367,7 @@ impl Pass<'_> {
         books
             .schedule
             .restore_delivery(&books.index, books.terms.quiet);
-        let claim_times = books.set_claim_deadlines(budget)?;
+        let claim_times = books.set_claim_deadlines(budget.deadline)?;
         // This pass used the wake. The clock can show a time before the time of its timer.
         books.schedule.wake.take_if(|wake| {
             wake.armed_for <= self.now || self.used_unit == Some(wake.unit.as_str())
@@ -407,7 +391,7 @@ impl Pass<'_> {
             None
         };
         let prepared = uncovered
-            .map(|at| PreparedWake::store_in(&mut books.schedule, self.mailbox, at))
+            .map(|at| PreparedWake::store_in(&mut books.schedule, self.mailbox, at, self.settings))
             .transpose()?;
         if prepared.is_none() {
             books.keep_wake()?;
@@ -438,10 +422,13 @@ pub(crate) fn run(arguments: Arguments, settings: &Settings) -> ExitCode {
     };
     let text = format!("{:#}", anyhow::Error::from(error));
     if let Err(error) = repair::record_failure(&mailbox, version, &text, now, settings) {
-        cli::print_error(format_args!(
-            "{PROGRAM} {WAKE_COMMAND}: {:#}",
-            anyhow::Error::from(error)
-        ));
+        cli::print_command_error(WAKE_COMMAND, error);
+    }
+    // The service manager starts a wake with a version again.
+    if version == WakeVersion::Unknown
+        && let Err(error) = repair::repair_after_pass(&mailbox, now, settings)
+    {
+        cli::print_command_error(WAKE_COMMAND, error);
     }
     arguments.failure(text)
 }
@@ -489,7 +476,7 @@ fn wake(
         },
         slots: &Slots::open()?,
         timers: &timers,
-        used_unit: version.unit(id).as_deref(),
+        used_unit: version.unit(id, settings).as_deref(),
         settings,
         now,
     }
@@ -526,6 +513,7 @@ fn progress(delivered: Result<Delivered, DeliveryError>) -> Result<Progress, Pas
     match delivered {
         Ok(
             Delivered::Confirmed
+            | Delivered::ConfirmedOpen
             | Delivered::Submitted
             | Delivered::Rejected
             | Delivered::Lost
@@ -534,10 +522,7 @@ fn progress(delivered: Result<Delivered, DeliveryError>) -> Result<Progress, Pas
         Ok(Delivered::Postponed) => Ok(Progress::Waits),
         Ok(Delivered::Later(at)) => Ok(Progress::WaitsUntil(at)),
         Ok(Delivered::RouteRefused(error)) => {
-            cli::print_error(format_args!(
-                "{PROGRAM} {WAKE_COMMAND}: {:#}",
-                anyhow::Error::from(error)
-            ));
+            cli::print_command_error(WAKE_COMMAND, error);
             Ok(Progress::Blocked)
         },
         Ok(Delivered::SlotBusy) => Ok(Progress::Blocked),

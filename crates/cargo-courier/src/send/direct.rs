@@ -4,7 +4,6 @@
 //! goes out one time at most, and each later step only looks for the proof.
 
 use std::cell::OnceCell;
-use std::cell::RefCell;
 use std::thread;
 use std::thread::Builder;
 use std::time::Duration;
@@ -16,7 +15,6 @@ use super::constants::DIRECT_INTERVAL;
 use super::report;
 use crate::address::Address;
 use crate::budget::Budget;
-use crate::budget::ReadAllowance;
 use crate::config::Settings;
 use crate::identity::Checksum;
 use crate::identity::DeliveryId;
@@ -142,13 +140,8 @@ impl DirectDelivery<'_> {
     ) -> Result<UnprovenDelivery, DirectError> {
         let route = self.transport.prove(destination, budget)?;
 
-        // The transport holds the budget during the submission.
-        let lookup = RefCell::new(Budget {
-            reads:    ReadAllowance::new(budget.reads.remaining()),
-            deadline: budget.deadline,
-        });
         let stop = OnceCell::new();
-        let before_write = || match self.compare(destination, &mut lookup.borrow_mut()) {
+        let before_write = |budget: &mut Budget| match self.compare(destination, budget) {
             Ok(()) => PreWrite::Proceed,
             Err(error) => {
                 let _ = stop.set(error);
@@ -159,7 +152,6 @@ impl DirectDelivery<'_> {
             .transport
             .submit(&route, submission, &before_write, budget);
         drop(slot);
-        budget.reads.debit(lookup.into_inner().reads.used());
         let progress = match result {
             SubmitResult::Rejected(reason) => {
                 return Err(stop.into_inner().unwrap_or_else(|| reason.into()));
@@ -322,7 +314,6 @@ mod tests {
     use super::Destination;
     use super::DirectDelivery;
     use super::DirectError;
-    use super::ReadAllowance;
     use super::ReceiptCheck;
     use super::RoutingError;
     use super::Slots;
@@ -330,6 +321,7 @@ mod tests {
     use super::SubmitResult;
     use super::Timestamp;
     use crate::budget::Deadline;
+    use crate::budget::ReadAllowance;
     use crate::config::Settings;
     use crate::constants::SHUTDOWN_HEADROOM;
     use crate::identity::NativeId;

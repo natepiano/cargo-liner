@@ -67,23 +67,23 @@ pub(super) fn recover(
     recovery::recover(&scene.mailbox, terms, limit, &mut fixture::budget())
 }
 
-fn change_file(path: &Path, change: impl FnOnce(&mut Value)) {
+pub(super) fn change_file(path: &Path, change: impl FnOnce(&mut Value)) {
     let mut value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
     change(&mut value);
     fs::write(path, value.to_string()).unwrap();
 }
 
 /// The file of the one claim.
-fn claim_file(scene: &Scene) -> PathBuf {
+pub(super) fn claim_file(scene: &Scene) -> PathBuf {
     let folder = scene.mailbox.folder.join(DELIVERY_FOLDER);
     folder.join(format!("{}{RECORD_SUFFIX}", scene.delivery()))
 }
 
 /// Gives a claim a state that has no submission.
-fn set_state(claim: &mut Value, state: &str) {
+pub(super) fn set_state(claim: &mut Value, state: &str) {
     claim["state"] = json!(state);
     claim["checks_done"] = json!(0);
-    for field in ["text_checksum", "route", "submitted_at", "remaining"] {
+    for field in ["text_checksum", "route", "submitted_at", "read_bytes_left"] {
         claim[field] = Value::Null;
     }
 }
@@ -98,7 +98,7 @@ fn stop_before_schedule(scene: &Scene, change: impl FnOnce()) {
 
 /// Completes the one delivery and leaves its claim, as a process does that stops before the last
 /// step.
-fn complete_and_keep_claim(scene: &Scene, now: Timestamp) {
+pub(super) fn complete_and_keep_claim(scene: &Scene, now: Timestamp) {
     let path = claim_file(scene);
     let before = fs::read(&path).unwrap();
     let transport = ScriptedTransport::with(&[], &[ReceiptCheck::Confirmed]);
@@ -109,7 +109,7 @@ fn complete_and_keep_claim(scene: &Scene, now: Timestamp) {
 }
 
 /// Makes each reservation and each claim the work of a process that stopped.
-fn stop_writers(scene: &Scene) {
+pub(super) fn stop_writers(scene: &Scene) {
     let stopped = json!(delivery_tests::other_start());
     let folder = &scene.mailbox.folder;
     change_file(&folder.join(SCHEDULE_FILE), |schedule| {
@@ -251,7 +251,7 @@ fn a_stop_at_each_point_of_a_retry_gives_one_copy_at_most() {
 }
 
 /// A mailbox with one message and the claim of a stopped process in the state after `submits`.
-fn stopped(fixture: &Fixture, submits: &[SubmitResult]) -> (Scene, StoredMessage) {
+pub(super) fn stopped(fixture: &Fixture, submits: &[SubmitResult]) -> (Scene, StoredMessage) {
     let scene = Scene::open(fixture.root());
     let message = fixture::message("body");
     scene.add(&message, delivery_tests::arrival());
@@ -770,7 +770,8 @@ fn a_mailbox_at_its_fixed_limit_recovers_and_delivers_each_message() {
     let mut scene = Scene::open(fixture.root());
     scene.settings.mailbox.routine.messages = u64::MAX;
     scene.settings.mailbox.routine.bytes = u64::MAX;
-    scene.settings.batch.bytes = u64::MAX;
+    scene.settings.batch.messages = MAILBOX_MESSAGES as u64;
+    scene.settings.batch.bytes = MAILBOX_MESSAGES as u64 * scene.settings.body_bytes;
     scene.settings.receipts.pages = 8;
     let messages: Vec<_> = (0..MAILBOX_MESSAGES)
         .map(|_| fixture::message("body"))

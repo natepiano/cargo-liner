@@ -39,7 +39,7 @@
 - Refuse a staff record with an unknown `schema` or above the size limit.
 - Keep a file of another program that has the name of a temporary index when it has other content.
 - Stop the build of the index at the deadline of a `receive` request or a `wake`, and count its bytes in the read limit.
-- Return 3 from a `wake` that cannot read the staff record inside this limit at its start, and start no timer. `staff-index build` repairs the index.
+- Return 3 from a `wake` that cannot read the staff record inside this limit at its start. `staff-index build` repairs the index.
 - Find the staff member of a conversation also when many members of the other agent family have the same ID.
 - Print `assumed_machine` for a conversation that no staff member has.
 - Name the cause when the conversation of the sender is not known: a damaged session record, an unreadable process or an invalid `CODEX_THREAD_ID`.
@@ -74,6 +74,18 @@
 - Accept for `courier.wake.retry_delays_seconds` only a geometric series that stays equal or increases. Another list takes the default.
 - Add `repair`, which opens an alert for a mailbox whose last `wake` failed and arms its timer again.
 - Add `restore`, which arms each timer that the service manager does not have.
+- Arm a new timer in `restore` and `repair` also when the timer of a mailbox starts too late for its work, for example after a pause of the recipient.
+- Arm a timer after a `wake` without `--version` that fails, or start a timer that runs `repair`. The alert opens when none of them can start.
+- Check the mailbox in each `repair` without `--version`, also when the repair request has no alert or is absent. Open the alert when it cannot arm the timer.
+- Start at most one timer that runs `repair` for each mailbox and each `courier.repair.interval_seconds`. The time in its name is a multiple of this interval.
+- Arm a timer in `restore` and `repair` for a mailbox with a damaged claim, so the next `wake` records its notice.
+- Start `restore` again after `courier.repair.interval_seconds` when it returns 3, until a run succeeds.
+- Store the last failure of a `restore` for all mailboxes in `restore-failure.json`. The second failure in sequence opens one alert, and a run with no error removes the file.
+- Describe the user units `cargo-courier-restore.service` and `cargo-courier-restore.timer` in the README.
+- Ask for the states of all timers of a group with one process in `restore`, and write no file when nothing is to do.
+- Return an error for a mailbox that holds mail and has no `schedule.json`.
+- Put the machine of the mailbox in the name of each timer: `cargo-courier-wake-<owner>-<mailbox>-<version>` and `cargo-courier-repair-wake-<owner>-<mailbox>-<time>`. A name that is too long starts no timer.
+- Give each mailbox its own time limit and read limit in `restore`.
 - Store a timer in the mailbox before its start, so `restore` finds a timer that never started. The admission of a message starts its timer first and then stores it.
 - Look for the receipt of stored mail also 300 and 900 seconds after its submission. The delivery is `uncertain` only after the last check.
 - Raise the default of `courier.receipt.check_bytes` to 1,048,576, and the default and the largest value of `courier.attempt.read_bytes` to 2,097,152.
@@ -82,8 +94,11 @@
 - Add `measure`, which reports the time, the memory and the bytes that each command uses, and proves that a command stops at its limits.
 - Refuse a count in the settings that is above its largest value: `courier.batch.messages` above 32, `courier.receipt.page_entries` above 256, and `courier.mailbox.routine_messages`, `courier.mailbox.urgent_messages` or `max_keys` above 512. The setting then takes its default.
 - Refuse a sum of `courier.mailbox.routine_messages` and `courier.mailbox.urgent_messages` above 512. Both settings then take their defaults.
-- Remove expired receipts, old temporary files and old reservations in `wake`. A mailbox that holds nothing more keeps only its lock file.
+- Remove expired receipts, old temporary files and old reservations in `wake`. A mailbox that holds nothing more keeps only its lock file. When its folder holds an unknown entry, it keeps all its files and `wake` names the path.
+- Refuse each change of a mailbox that would follow a symbolic link out of the state folder. The state folder itself can be a link.
 - Write one line without message text for each result to `log/courier.jsonl` in the state folder. The log has at most `courier.log.files` files of `courier.log.file_bytes` bytes, and a file without a new line for `courier.log.keep_days` days is removed.
+- Keep all reads of one delivery of stored mail, with its receipt checks, in `courier.attempt.read_bytes`. A group becomes smaller when its reads do not fit, and mail that does not fit at any size waits for `courier.repair.interval_seconds`.
+- Do not count a message whose file is absent or damaged as a copy of its text, so a new send of the text is not a repeat of it.
 - Add `send --id`, which gives a message its ID. A repeat of the same command then prints the stored result and stores no second copy. It does not protect direct mail.
 - Refuse a `session:` or `codex:` address whose ID is no lower-case UUID, in `send`, `status`, `staff-index lookup` and `receive`.
 - Give a stored result also when the message is older than its receipt can be.

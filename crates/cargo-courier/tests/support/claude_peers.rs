@@ -42,7 +42,7 @@ const GET_REQUEST: &[u8] = b"GET /request HTTP/1.1\r\nContent-Length: 0\r\n\r\n"
 /// The end of the head of an HTTP message.
 const HEAD_END: &str = "\r\n\r\n";
 /// The number of small records after a queue row. A command with the smallest read limit cannot
-/// read all of them.
+/// read all of them, and also not one whose allowance only pays for a delivery.
 const LATER_RECORDS: usize = 64 * 1_024;
 const OK: &str = "HTTP/1.1 200 OK\r\n";
 /// The first line of the call that `hook-check` makes.
@@ -54,7 +54,7 @@ const SEND_TOOL: &str = "SendMessage";
 /// The session records below the home folder.
 const SESSIONS: &str = ".claude/sessions";
 /// A record with no use for the check.
-const SMALL_RECORD: &str = "{}\n";
+const SMALL_RECORD: &str = "{\"a\":[]}\n";
 /// The folder of one project with its transcripts below the home folder.
 const TRANSCRIPTS: &str = ".claude/projects/project";
 const UDS_PREFIX: &str = "uds:";

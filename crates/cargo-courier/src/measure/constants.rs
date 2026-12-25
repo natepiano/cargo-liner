@@ -72,6 +72,9 @@ pub(super) const ADDED_PEAK_BYTES: u64 = 4_194_304;
 /// The largest number of bytes that a refused HTTP message can add to the reads of `send`. It is
 /// half of `MESSAGE_BYTES`, where a command that ignores the declared length stops its read.
 pub(super) const ADDED_READ_BYTES: u64 = SENT_BODY_BYTES as u64 / 4;
+/// An allowance that pays for the delivery of one short message. The transcript of
+/// `Recording::Queued` has more bytes, so the first check uses all bytes that it can have.
+pub(super) const DELIVERY_BYTES: u64 = 524_288;
 /// More values than `SCHEDULE_LIMITS` accepts.
 pub(super) const JSON_VALUES: usize = 10_000;
 /// The time of one receipt check in a case. It is much longer than the check needs, so the check

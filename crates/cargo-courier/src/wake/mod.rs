@@ -1,7 +1,6 @@
 //! The timers of the mailboxes and the work that they start.
 
 mod agenda;
-mod batch;
 pub(crate) mod constants;
 pub(crate) mod pass;
 #[cfg(test)]

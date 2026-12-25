@@ -50,6 +50,7 @@ use crate::message::QuietPeriod;
 use crate::message::StoredMessage;
 use crate::message::Timestamp;
 use crate::routing::RoutingError;
+use crate::transport::ProvenRoute;
 use crate::transport::ReceiptCheck;
 use crate::transport::SubmitResult;
 
@@ -58,6 +59,8 @@ const SECOND_MAILBOX: &str = "staff-s0a1b2c3d4e6";
 const HELD_FILE: &str = "held";
 /// The next `systemd-run` of `waits_once` changes the name of this file to `HELD_FILE`.
 const HOLD_FILE: &str = "hold";
+/// Pays for the records of a small mailbox, but not for a delivery.
+const FEW_BYTES: u64 = 65_536;
 
 /// The state folder and the service manager of some mailboxes.
 pub(super) struct Machine {
@@ -363,6 +366,163 @@ fn a_refused_retry_waits_for_the_repair_interval() {
     assert_eq!(machine.calls(), calls);
 }
 
+/// The step of an attempt that has too few bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shortage {
+    Claim,
+    /// The transport reads all bytes before its write.
+    Write,
+}
+
+#[test]
+fn work_whose_bytes_do_not_fit_waits_for_the_repair_interval() {
+    for shortage in [Shortage::Claim, Shortage::Write] {
+        // New mail, and then the retry of a claim.
+        for refusals in 0..2 {
+            let machine = Machine::new();
+            let mut scene = machine.mailbox();
+            scene.add_new("body", delivery_tests::arrival());
+            let refuses = ScriptedTransport::with(&vec![REFUSED; refusals], &[]);
+            let mut now = delivery_tests::due();
+            for delay in scene.settings.delivery.retry_delays.iter().take(refusals) {
+                machine.pass(&scene, &refuses, now);
+                now = now.plus(*delay);
+            }
+            assert_eq!(refuses.count(), refusals);
+
+            let read_bytes = scene.settings.delivery.read_bytes;
+            if shortage == Shortage::Claim {
+                scene.settings.delivery.read_bytes = FEW_BYTES;
+            }
+            let reads_all = ScriptedTransport {
+                on_submit: &|budget: &mut Budget| budget.reads.debit(u64::MAX),
+                ..ScriptedTransport::new()
+            };
+            machine.pass(&scene, &reads_all, now);
+            assert_eq!(reads_all.count(), 0, "{shortage:?}");
+            let next = now.plus(scene.settings.repair_interval);
+            assert_eq!(wake(&scene), Some(next));
+
+            scene.settings.delivery.read_bytes = read_bytes;
+            let transport = ScriptedTransport::with(&[WRITTEN], &[ReceiptCheck::Confirmed]);
+            machine.pass(&scene, &transport, next);
+            assert_eq!((transport.count(), scene.unclaimed()), (1, 0));
+            assert_eq!(wake(&scene), Some(cleanup_after(&scene, next)));
+        }
+    }
+}
+
+#[test]
+fn a_claim_that_waits_for_its_checks_does_not_hold_later_mail() {
+    for priority in [Priority::Routine, Priority::Urgent] {
+        let quiet = match priority {
+            Priority::Routine => Duration::from_mins(1),
+            Priority::Urgent => Duration::ZERO,
+        };
+        // The claim then waits for one of the last two checks.
+        for checks_left in [2, 1] {
+            let machine = Machine::new();
+            let mut scene = machine.mailbox();
+            scene.recipient.quiet = QuietPeriod::Minutes(1.0);
+            let admit = |body: &str, at: Timestamp| {
+                let mut message = fixture::message(body);
+                message.priority = priority;
+                scene.admit(&message, &machine.timers, at);
+                message.id
+            };
+            let first = admit("first", delivery_tests::arrival());
+            let submitted_at = delivery_tests::arrival().plus(quiet);
+            let transport = ScriptedTransport::with(&[WRITTEN], &[]);
+            let offsets = &scene.settings.receipts.check_offsets;
+            let checks_done = offsets.len() - checks_left;
+            let mut now = submitted_at;
+            for offset in &offsets[..checks_done] {
+                now = submitted_at.plus(*offset);
+                machine.pass(&scene, &transport, now);
+            }
+            let next_check = submitted_at.plus(offsets[checks_done]);
+            assert_eq!(scene.next_checks(), [(vec![first], next_check)]);
+
+            let arrival = now.plus(Duration::from_secs(10));
+            let second = admit("second", arrival);
+            let due = arrival.plus(quiet);
+            assert_eq!(wake(&scene), Some(due));
+            let transport = ScriptedTransport::with(&[WRITTEN], &[]);
+            machine.pass(&scene, &transport, due);
+            let submitted = transport.submitted.lock().unwrap().clone();
+            assert_eq!(submitted.len(), 1, "{priority:?}");
+            assert!(submitted[0].text.contains("second"));
+            assert!(!submitted[0].text.contains("first"));
+            let second_check = due.plus(offsets[1]);
+            assert_eq!(
+                scene.next_checks(),
+                [(vec![second], second_check), (vec![first], next_check)]
+            );
+            assert_eq!(wake(&scene), Some(second_check));
+
+            machine.pass(&scene, &confirms(2), next_check);
+            assert_eq!(scene.next_checks().first(), None);
+            assert_eq!(scene.schedule()["counts"]["receipts"]["entries"], 2);
+        }
+    }
+}
+
+#[test]
+fn a_confirmed_claim_that_did_not_end_has_a_pass_at_once() {
+    // A notice that nothing proves the result of the claim can be there before the proof.
+    let no_doubt: fn(&Scene) = |_| ();
+    for add_doubt in [no_doubt, Scene::doubt_claim] {
+        let machine = Machine::new();
+        let mut scene = machine.mailbox();
+        scene.settings.receipts.check_bytes = u64::MAX;
+        scene.add_new("body", delivery_tests::arrival());
+        let notices = usize::try_from(scene.settings.mailbox.routine.messages).unwrap();
+        // The end of the claim reads the schedule, and the check leaves too few bytes for it.
+        let grow_and_read = |_: &mut ProvenRoute, budget: &mut Budget| {
+            add_doubt(&scene);
+            scene.add_failed_notices(notices);
+            budget.reads.debit(u64::MAX);
+        };
+        let transport = ScriptedTransport {
+            on_check: &grow_and_read,
+            ..ScriptedTransport::with(&[WRITTEN], &[ReceiptCheck::Confirmed])
+        };
+        let due = delivery_tests::due();
+        machine.pass(&scene, &transport, due);
+        assert_eq!(scene.unclaimed(), 0);
+        assert_eq!(scene.schedule()["counts"]["receipts"]["entries"], 0);
+        assert_eq!(wake(&scene), Some(due));
+
+        machine.pass(&scene, &transport, due);
+        assert_eq!(transport.count(), 1);
+        assert_eq!(scene.next_checks().first(), None);
+        assert_eq!(scene.schedule()["counts"]["receipts"]["entries"], 1);
+        assert_eq!(wake(&scene), Some(cleanup_after(&scene, due)));
+    }
+}
+
+#[test]
+fn a_pass_reads_more_claims_than_its_own_bytes_permit() {
+    let machine = Machine::new();
+    let mut scene = machine.mailbox();
+    let claims = 8;
+    for number in 0..claims {
+        scene.add_urgent(&number.to_string(), delivery_tests::due());
+    }
+    let transport = ScriptedTransport::with(&vec![WRITTEN; claims], &[]);
+    machine.pass(&scene, &transport, delivery_tests::due());
+    assert_eq!(scene.next_checks().len(), claims);
+
+    scene.settings.delivery.read_bytes = scene.pad_claims() - 1;
+    let first_check = delivery_tests::due().plus(scene.settings.receipts.check_offsets[1]);
+    // No work is due, so this pass only reads the claims and leaves the wake.
+    machine.pass(&scene, &transport, delivery_tests::after(1));
+    assert_eq!(wake(&scene), Some(first_check));
+    machine.pass(&scene, &confirms(claims), first_check);
+    assert_eq!(scene.next_checks().first(), None);
+    assert_eq!(scene.schedule()["counts"]["receipts"]["entries"], claims);
+}
+
 #[test]
 fn one_refusal_at_the_limit_starts_one_timer_for_the_next_free_place() {
     let free = delivery_tests::after(3);
@@ -533,6 +693,9 @@ fn a_mailbox_that_gets_a_slot_later_wakes_the_next_one() {
     let kept = delivery_tests::due().plus(scene.settings.repair_interval);
     assert_eq!((transport.count(), wake(&scene)), (1, Some(kept)));
     assert_eq!(wake(&second), Some(delivery_tests::after(10)));
+    machine.pass(&scene, &transport, kept);
+    let cleanup = cleanup_after(&scene, delivery_tests::after(10));
+    assert_eq!(wake(&scene), Some(cleanup));
 }
 
 #[test]
@@ -962,15 +1125,14 @@ fn a_file_that_an_empty_mailbox_cannot_remove_stops_no_pass() {
     let end = wake(&scene).unwrap();
     let stop = stop_call(&scene);
     let mailbox = machine.fixture.root().join(MAILBOX);
-    let folder = mailbox.join("folder");
-    let file = folder.join("file");
-    fs::create_dir(&folder).unwrap();
-    fs::write(&file, "").unwrap();
+    let receipts = mailbox.join("receipts");
     let result =
-        fixture::with_fixed_names(&folder, || machine.pass_on(&scene, PassRoute::Off, end));
+        fixture::with_fixed_names(&receipts, || machine.pass_on(&scene, PassRoute::Off, end));
     result.unwrap();
-    assert!(file.exists());
-    assert!(!fixture::schedule_file(&mailbox).exists());
+    // The removal continues after the error, so only the lock and the receipts folder stay.
+    assert!(fixture::lock_file(&mailbox).exists());
+    assert!(receipts.join("routine").exists());
+    assert_eq!(fs::read_dir(&mailbox).unwrap().count(), 2);
     assert_eq!(machine.calls().last(), Some(&stop));
 }
 

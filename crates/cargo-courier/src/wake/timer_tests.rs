@@ -1,6 +1,7 @@
 //! Scenarios of the timers. Two of them use the real service manager of the user.
 
 use std::env;
+use std::fmt::Debug;
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -15,17 +16,24 @@ use rustix::process::Signal;
 
 use super::constants::EXIT_RETRY;
 use super::constants::INSTANCE_MARK;
+use super::constants::LOAD_STATE_PREFIX;
 use super::constants::SERVICE_SUFFIX;
+use super::constants::SHOW_COMMAND;
 use super::constants::STOP_COMMAND;
 use super::constants::SYSTEMCTL;
 use super::constants::TIMER_SUFFIX;
 use super::constants::UNIT_ABSENT_STATUS;
+use super::constants::UNIT_ID_PREFIX;
+use super::constants::UNIT_LOADED;
 use super::constants::UNIT_NAME_BYTES;
 use super::constants::UNIT_NOT_FOUND;
 use super::constants::USER_MANAGER;
+use super::constants::WAKE_UNIT_PREFIX;
 use super::pass_tests;
 use super::pass_tests::Machine;
+use super::repair_tests;
 use super::repair_tests::OTHER_MACHINE;
+use super::repair_tests::OWNERS;
 use super::timer;
 use super::timer::TimerError;
 use super::timer::Timers;
@@ -35,7 +43,6 @@ use crate::budget::Deadline;
 use crate::budget::tests;
 use crate::config::Settings;
 use crate::config::TimerPlace;
-use crate::identity::MachineName;
 use crate::identity::MailboxId;
 use crate::identity::MessageId;
 use crate::mailbox::delivery_tests;
@@ -53,6 +60,8 @@ use crate::process::process_start;
 const CLOCK_STEP: Duration = Duration::from_millis(10);
 /// The file in which a script writes the ID of its child.
 const CHILD_FILE: &str = "child";
+/// The bytes that a pipe holds. A program that writes more waits for a read.
+const PIPE_BYTES: usize = 64 * 1_024;
 /// A service of the real service manager waits this long before each new start.
 const RETRY_DELAY: Duration = Duration::from_secs(1);
 /// The time of a program in a script that does not end by itself.
@@ -153,7 +162,7 @@ struct ScriptChild {
 impl ScriptChild {
     /// The child of the script in `folder`. It must run. A panic shows `started`, the result of
     /// the script.
-    fn in_folder(folder: &Path, started: &Result<(), TimerError>) -> Self {
+    fn in_folder(folder: &Path, started: &impl Debug) -> Self {
         let child = folder.join(CHILD_FILE);
         assert!(child.exists(), "no child: {started:?}");
         let text = fs::read_to_string(child).unwrap();
@@ -236,6 +245,68 @@ fn a_child_that_keeps_the_error_output_does_not_delay_the_refusal() {
 }
 
 #[test]
+fn a_child_that_keeps_the_output_does_not_hide_the_state() {
+    let (timers, programs) = fixture::scripted(STARTS);
+    // The script ends well, and its child keeps the output.
+    let state_with = |text: &str| {
+        let script = format!(
+            "#!/bin/sh\nsleep 60 &\necho $! > \"${{0%/*}}/{CHILD_FILE}\"\n\
+             echo Id={UNIT}\nprintf '{text}'\n"
+        );
+        fs::write(programs.path().join(SYSTEMCTL), script).unwrap();
+        let state = timers.state(UNIT, &mut tests::ample());
+        let child = ScriptChild::in_folder(programs.path(), &state);
+        assert_eq!(child.liveness(), Liveness::Alive);
+        state
+    };
+    let loaded = state_with("LoadState=loaded");
+    assert!(matches!(loaded, Ok(UnitState::Loaded)), "{loaded:?}");
+    let absent = state_with("LoadState=not-found");
+    assert!(matches!(absent, Ok(UnitState::Absent)), "{absent:?}");
+    // No text and a part of the text do not show that the timer is absent.
+    for text in ["", "LoadState=not-fo"] {
+        let unknown = state_with(text);
+        assert!(
+            matches!(&unknown, Err(TimerError::UnexpectedState { state, .. }) if state == text),
+            "{unknown:?}"
+        );
+    }
+}
+
+#[test]
+fn a_question_ends_at_its_deadline() {
+    let (timers, programs) = fixture::scripted(STARTS);
+    // The answer is complete, but the program does not end.
+    let script = format!(
+        "#!/bin/sh\nif [ \"$2\" = {SHOW_COMMAND} ]; then\necho {UNIT_ID_PREFIX}{UNIT}\n\
+         echo {LOAD_STATE_PREFIX}{UNIT_LOADED}\nexec sleep 60\nfi\n"
+    );
+    fs::write(programs.path().join(SYSTEMCTL), script).unwrap();
+    // The first start of a new script can be slow, so it is not in the short time.
+    timers.retire(UNIT, &deadline()).unwrap();
+    let mut budget = tests::ample();
+    budget.deadline = Deadline::after(SHORT_TIME);
+    let state = timers.state(UNIT, &mut budget);
+    assert!(matches!(state, Err(TimerError::Deadline(_))), "{state:?}");
+}
+
+#[test]
+fn an_answer_that_is_larger_than_a_pipe_is_complete() {
+    let (timers, programs) = fixture::scripted(STARTS);
+    // The answer has each name, so the names alone fill the pipe.
+    let width = UNIT_NAME_BYTES - TIMER_SUFFIX.len();
+    let units: Vec<_> = (0..PIPE_BYTES.div_ceil(UNIT_NAME_BYTES))
+        .map(|number| format!("{number:0width$}{TIMER_SUFFIX}"))
+        .collect();
+    let units: Vec<_> = units.iter().map(String::as_str).collect();
+    let (first, last) = (units[0], units[units.len() - 1]);
+    fixture::forget_unit(programs.path(), last);
+    let states = timers.states(&units, &mut tests::ample()).unwrap();
+    assert_eq!(states.of(first).unwrap(), UnitState::Loaded);
+    assert_eq!(states.of(last).unwrap(), UnitState::Absent);
+}
+
+#[test]
 fn a_timer_that_does_not_exist_is_stopped() {
     let (timers, programs) = fixture::scripted(STARTS);
     let stop_with = |status: i32| {
@@ -254,7 +325,7 @@ fn a_timer_that_does_not_exist_is_stopped() {
 #[test]
 fn a_unit_with_an_unexpected_state_is_an_error() {
     let (timers, programs) = fixture::scripted(STARTS);
-    let script = "#!/bin/sh\necho LoadState=masked\n";
+    let script = format!("#!/bin/sh\necho Id={UNIT}\necho LoadState=masked\n");
     fs::write(programs.path().join(SYSTEMCTL), script).unwrap();
     let result = timers.state(UNIT, &mut tests::ample());
     assert!(
@@ -265,6 +336,30 @@ fn a_unit_with_an_unexpected_state_is_an_error() {
         ),
         "{result:?}"
     );
+}
+
+#[test]
+fn the_name_in_the_answer_decides_the_state_of_a_unit() {
+    let (timers, programs) = fixture::scripted(STARTS);
+    let answer = |text: &str| {
+        let script = format!("#!/bin/sh\nprintf '{text}'\n");
+        fs::write(programs.path().join(SYSTEMCTL), script).unwrap();
+        timers
+            .states(&["first", "second"], &mut tests::ample())
+            .unwrap()
+    };
+    let states = answer(r"Id=second\nLoadState=not-found\n\nId=first\nLoadState=loaded\n");
+    assert_eq!(states.of("first").unwrap(), UnitState::Loaded);
+    assert_eq!(states.of("second").unwrap(), UnitState::Absent);
+
+    let states = answer(r"Id=first\nLoadState=loaded\n\nId=first\nLoadState=not-found\n");
+    for name in ["first", "second"] {
+        let state = states.of(name);
+        assert!(
+            matches!(&state, Err(TimerError::NoSingleState(unit)) if unit == name),
+            "{state:?}"
+        );
+    }
 }
 
 #[test]
@@ -282,29 +377,64 @@ fn a_service_with_one_retry_has_no_steps() {
     );
 }
 
+/// A wake of one mailbox and one version on the machine of `settings`.
+fn request(settings: &Settings) -> WakeRequest {
+    let mailbox = MailboxId::try_from(MAILBOX).unwrap();
+    WakeRequest::new(&mailbox, 7, delivery_tests::due(), settings).unwrap()
+}
+
+#[test]
+fn a_wake_has_the_machine_of_its_mailbox_in_its_name() {
+    let machine = Machine::new();
+    let mut scene = machine.mailbox();
+    for owner in OWNERS {
+        let settings = &mut scene.settings;
+        repair_tests::set_machine(settings, owner);
+        let request = request(settings);
+        let armed = machine
+            .timers
+            .arm(&request, settings, &mut tests::ample())
+            .unwrap();
+        let unit = format!("{WAKE_UNIT_PREFIX}{owner}-{MAILBOX}-7");
+        assert_eq!([request.starting_wake().unit, armed.unit], [&*unit; 2]);
+        let calls = machine.calls();
+        let start = calls.last().unwrap();
+        assert!(start.contains(&format!(" --unit={unit} ")), "{start}");
+    }
+}
+
+#[test]
+fn a_timer_whose_service_has_a_too_long_name_does_not_start() {
+    let (timers, programs) = fixture::scripted(STARTS);
+    let longest = "a".repeat(UNIT_NAME_BYTES - SERVICE_SUFFIX.len());
+    let start = |unit: &str| timers.start(unit, Timestamp::now(), &[], &["true"], &deadline());
+    start(&longest).unwrap();
+    let refused = start(&format!("{longest}a"));
+    assert!(
+        matches!(refused, Err(TimerError::NameTooLong(_))),
+        "{refused:?}"
+    );
+    assert_eq!(pass_tests::starts(&fixture::calls(programs.path())), 1);
+}
+
 #[test]
 fn a_wake_with_no_failure_action_does_not_start() {
     let machine = Machine::new();
     let mut scene = machine.mailbox();
-    let request = WakeRequest {
-        mailbox: MailboxId::try_from(MAILBOX).unwrap(),
-        version: 7,
-        at:      delivery_tests::due(),
-    };
-    let owner = scene.settings.machines.this.clone().unwrap();
-    let absent = timer::failure_unit(&owner, &request).unwrap();
+    let absent = timer::failure_unit(&request(&scene.settings)).unwrap();
     fixture::forget_unit(machine.programs.path(), &absent);
-    let arm = |settings: &Settings| machine.timers.arm(&request, settings, &mut tests::ample());
+    let arm = |settings: &Settings| {
+        machine
+            .timers
+            .arm(&request(settings), settings, &mut tests::ample())
+    };
     let result = arm(&scene.settings);
     assert!(
         matches!(&result, Err(TimerError::NoFailureAction(unit)) if *unit == absent),
         "{result:?}"
     );
 
-    let long = "a".repeat(UNIT_NAME_BYTES);
-    let machines = &mut scene.settings.machines;
-    machines.this = Some(MachineName::try_from(long.as_str()).unwrap());
-    machines.timer = long;
+    repair_tests::set_machine(&mut scene.settings, &"a".repeat(UNIT_NAME_BYTES));
     let result = arm(&scene.settings);
     assert!(
         matches!(result, Err(TimerError::NameTooLong(_))),

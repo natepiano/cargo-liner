@@ -76,9 +76,11 @@ pub(crate) fn write_programs(folder: &Path, systemd_run: &str) {
         "#!/bin/sh\nname=${{0##*/}}\necho \"$name $*\" >> '{}'\n\
          if [ \"$name\" = {SYSTEMCTL} ]; then\n\
          case \"$*\" in *' show '*)\n\
+         for word; do case \"$word\" in *.service|*.timer)\n\
          state=loaded\n\
-         for word; do if [ -e '{}'/\"$word\" ]; then state=not-found; fi; done\n\
-         echo LoadState=$state;;\nesac\n{STARTS}\nfi\n{systemd_run}\n",
+         if [ -e '{}'/\"$word\" ]; then state=not-found; fi\n\
+         echo \"Id=$word\"; echo LoadState=$state; echo;;\n\
+         esac; done;;\nesac\n{STARTS}\nfi\n{systemd_run}\n",
         calls.display(),
         folder.join(ABSENT_UNITS).display()
     );
@@ -103,6 +105,11 @@ pub(crate) fn forget_unit(folder: &Path, unit: &str) {
     let absent = folder.join(ABSENT_UNITS);
     fs::create_dir_all(&absent).unwrap();
     fs::write(absent.join(unit), "").unwrap();
+}
+
+/// The service manager of the programs in `folder` knows `unit` again after `forget_unit`.
+pub(crate) fn remember_unit(folder: &Path, unit: &str) {
+    fs::remove_file(folder.join(ABSENT_UNITS).join(unit)).unwrap();
 }
 
 /// The calls of the programs in `folder`.
@@ -249,7 +256,7 @@ pub(super) fn reservation(id: MessageId, bytes: u64, settings: &Settings) -> Res
     }
 }
 
-pub(super) fn time(text: &str) -> Timestamp { Timestamp::try_from(text).unwrap() }
+pub(crate) fn time(text: &str) -> Timestamp { Timestamp::try_from(text).unwrap() }
 
 pub(crate) fn message(body: &str) -> StoredMessage { message_from("session:a", body) }
 

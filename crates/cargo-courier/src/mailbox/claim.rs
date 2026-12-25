@@ -20,7 +20,8 @@ use super::record::RecordError;
 use super::schedule::Writer;
 use crate::bounded::json_shape::JsonError;
 use crate::budget::Budget;
-use crate::budget::RemainingBudget;
+use crate::budget::Deadline;
+use crate::budget::ReadAllowance;
 use crate::identity::Checksum;
 use crate::identity::DeliveryId;
 use crate::identity::MessageId;
@@ -47,12 +48,13 @@ pub(super) struct ClaimFacts {
 /// The submission that can have reached the recipient.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Sent {
-    pub(super) text_checksum: Checksum,
-    pub(super) route:         ProvenRoute,
-    pub(super) submitted_at:  Timestamp,
-    pub(super) checks_done:   usize,
-    /// What the later receipt checks can still use.
-    pub(super) remaining:     RemainingBudget,
+    pub(super) text_checksum:   Checksum,
+    pub(super) route:           ProvenRoute,
+    pub(super) submitted_at:    Timestamp,
+    pub(super) checks_done:     usize,
+    /// The bytes that the later receipt checks can still read. It is the smallest number that is
+    /// sure, so a process that stops never gives bytes back.
+    pub(super) read_bytes_left: u64,
 }
 
 /// The transport has no permission to write yet.
@@ -145,20 +147,20 @@ pub(crate) enum ClaimError {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ClaimRecord {
-    delivery:      DeliveryId,
-    state:         StateRecord,
-    messages:      Vec<MessageId>,
-    priority:      Priority,
-    destination:   Destination,
-    attempt:       NonZeroU32,
-    owner:         Writer,
-    text_checksum: Option<Checksum>,
-    route:         Option<ProvenRoute>,
-    submitted_at:  Option<Timestamp>,
-    checks_done:   usize,
-    remaining:     Option<RemainingBudget>,
+    delivery:        DeliveryId,
+    state:           StateRecord,
+    messages:        Vec<MessageId>,
+    priority:        Priority,
+    destination:     Destination,
+    attempt:         NonZeroU32,
+    owner:           Writer,
+    text_checksum:   Option<Checksum>,
+    route:           Option<ProvenRoute>,
+    submitted_at:    Option<Timestamp>,
+    checks_done:     usize,
+    read_bytes_left: Option<u64>,
     /// The time of the next attempt. It is absent when no attempt remains.
-    retry_at:      Option<Timestamp>,
+    retry_at:        Option<Timestamp>,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -178,14 +180,12 @@ struct ClaimFormError(DeliveryId);
 
 impl PreparedClaim {
     /// Stores that a write is possible. The transport can write only after this call.
+    /// The caller compared the claim with its file under `lock`.
     pub(super) fn begin_submission(
         self,
-        mailbox: &Mailbox,
         lock: &MailboxLock,
         sent: Sent,
-        budget: &mut Budget,
     ) -> Result<SubmittingClaim, ClaimError> {
-        self.require_owner(mailbox, budget)?;
         let claim = SubmittingClaim {
             facts: self.facts,
             sent,
@@ -262,13 +262,19 @@ impl StoredClaim {
     }
 
     /// Reads a claim that other work must not wait for. Damaged content is no error. An error of
-    /// the system or of the budget stays an error.
+    /// the system stays an error. Each claim has an allowance of its own, so the number of claims
+    /// cannot stop the work of a pass.
     pub(super) fn read_content(
         mailbox: &Mailbox,
         delivery: DeliveryId,
-        budget: &mut Budget,
+        deadline: Deadline,
     ) -> Result<ClaimContent, ClaimError> {
-        match Self::read(mailbox, delivery, budget) {
+        let mut budget = Budget {
+            // The read needs one more byte to find the end of the file.
+            reads: ReadAllowance::new(CLAIM_LIMITS.bytes as u64 + 1),
+            deadline,
+        };
+        match Self::read(mailbox, delivery, &mut budget) {
             Ok(claim) => Ok(ClaimContent::Readable(Box::new(claim))),
             Err(ClaimError::OtherClaim { .. }) => Ok(ClaimContent::Damaged),
             Err(ClaimError::Record(_, error)) if error.is_damaged() => Ok(ClaimContent::Damaged),
@@ -340,7 +346,7 @@ impl From<StoredClaim> for ClaimRecord {
             route: None,
             submitted_at: None,
             checks_done: 0,
-            remaining: None,
+            read_bytes_left: None,
             retry_at,
         };
         if let Some(sent) = sent {
@@ -348,7 +354,7 @@ impl From<StoredClaim> for ClaimRecord {
             record.route = Some(sent.route);
             record.submitted_at = Some(sent.submitted_at);
             record.checks_done = sent.checks_done;
-            record.remaining = Some(sent.remaining);
+            record.read_bytes_left = Some(sent.read_bytes_left);
         }
         record
     }
@@ -374,15 +380,17 @@ impl TryFrom<ClaimRecord> for StoredClaim {
             record.text_checksum,
             record.route,
             record.submitted_at,
-            record.remaining,
+            record.read_bytes_left,
         ) {
-            (Some(text_checksum), Some(route), Some(submitted_at), Some(remaining)) => Some(Sent {
-                text_checksum,
-                route,
-                submitted_at,
-                checks_done: record.checks_done,
-                remaining,
-            }),
+            (Some(text_checksum), Some(route), Some(submitted_at), Some(read_bytes_left)) => {
+                Some(Sent {
+                    text_checksum,
+                    route,
+                    submitted_at,
+                    checks_done: record.checks_done,
+                    read_bytes_left,
+                })
+            },
             (None, None, None, None) => None,
             _ => return Err(ClaimFormError(delivery)),
         };

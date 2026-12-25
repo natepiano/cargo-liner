@@ -47,11 +47,15 @@ pub(super) const RESERVATION_WAIT: Duration = Duration::from_secs(1);
 pub(super) const INSTANCE_MARK: char = ':';
 /// The folder of the repair requests in the state root.
 pub(super) const REPAIRS_FOLDER: &str = "repairs";
+/// The start of the name of the timer that runs `cargo-courier restore` again after a failure.
+pub(super) const RESTORE_AGAIN_PREFIX: &str = "cargo-courier-restore-again-";
+/// The file in the state root with the last failure of a `cargo-courier restore` for all mailboxes.
+pub(super) const RESTORE_FAILURE_FILE: &str = "restore-failure.json";
 /// The file in the state root with the position of `cargo-courier restore`.
 pub(super) const RESTORE_FILE: &str = "restore.json";
 pub(super) const STATE_FILE_SUFFIX: &str = ".json";
-/// The limits of a repair request and of the position of `restore`. JSON can write one byte of the
-/// error text as six.
+/// The limits of a repair request, of the last failure of `restore` and of its position. JSON can
+/// write one byte of the error text as six.
 pub(super) const STATE_LIMITS: ShapeLimits = ShapeLimits {
     bytes:  16_384,
     depth:  2,
@@ -59,11 +63,14 @@ pub(super) const STATE_LIMITS: ShapeLimits = ShapeLimits {
 };
 
 // service manager
-/// A pass that is due sooner has a delay in place of a calendar time.
+/// A pass that is due sooner has a delay in place of a calendar time, and a new repair wake is
+/// never due sooner.
 pub(super) const CALENDAR_MARGIN: Duration = Duration::from_secs(10);
-/// The question for the property `LoadState` of a unit, and the start of the answer.
+/// The question for the property `LoadState` of a unit, and the start of its line in the answer.
 pub(super) const LOAD_STATE_OPTION: &str = "--property=LoadState";
 pub(super) const LOAD_STATE_PREFIX: &str = "LoadState=";
+/// The service manager starts a service with this property again after each failure.
+pub(super) const NO_START_LIMIT: &str = "--property=StartLimitIntervalSec=0";
 /// The property with the unit that starts when the service fails for the last time.
 pub(super) const ON_FAILURE: &str = "--property=OnFailure=";
 pub(super) const PATH_VARIABLE: &str = "PATH";
@@ -97,16 +104,22 @@ pub(super) const TIMER_ACCURACY: &str = "--timer-property=AccuracySec=1ms";
 pub(super) const TIMER_SUFFIX: &str = ".timer";
 /// The exit status of `systemctl stop` for a unit that does not exist.
 pub(super) const UNIT_ABSENT_STATUS: i32 = 5;
+/// The mark between the answers for two units.
+pub(super) const UNIT_ANSWER_MARK: &str = "\n\n";
 /// The service manager forgets a unit that failed.
 pub(super) const UNIT_COLLECTION: &str = "--collect";
+/// The question for the name of a unit, and the start of its line in the answer.
+pub(super) const UNIT_ID_OPTION: &str = "--property=Id";
+pub(super) const UNIT_ID_PREFIX: &str = "Id=";
 /// The answer for a unit that the service manager knows.
 pub(super) const UNIT_LOADED: &str = "loaded";
 /// The longest name of a unit with its suffix.
 pub(super) const UNIT_NAME_BYTES: usize = 255;
 /// The answer for a unit that the service manager does not know.
 pub(super) const UNIT_NOT_FOUND: &str = "not-found";
-/// The largest answer to the question for one property.
-pub(super) const UNIT_STATE_BYTES: usize = 256;
+/// The largest answer for one unit: its longest name, its state and the names of the two
+/// properties.
+pub(super) const UNIT_STATE_BYTES: usize = 512;
 /// The service manager of the user, not of the system.
 pub(super) const USER_MANAGER: &str = "--user";
 pub(super) const WAKE_UNIT_PREFIX: &str = "cargo-courier-wake-";
