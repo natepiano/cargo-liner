@@ -109,7 +109,7 @@ pub(crate) fn discover_historical_integration_candidate(
     )
 }
 
-enum ScopedPatchComparisonError {
+pub(super) enum ScopedPatchComparisonError {
     Git(GitError),
 }
 
@@ -185,7 +185,7 @@ enum ProtectedScopedChanges {
 
 /// Whether a scoped replay must follow a rename inside the protected scope.
 #[derive(Clone, Copy)]
-enum ScopedReplayRenameDetection {
+pub(super) enum ScopedReplayRenameDetection {
     /// No protected-scope rename was detected, so rename following stays disabled.
     DisabledWithoutProtectedRename,
     /// A protected-scope rename was detected, so rename following is required.
@@ -715,6 +715,43 @@ fn target_contains_protected_scoped_change(
     scopes: &ReservationScopeSet,
     scoped_replay_rename_detection: ScopedReplayRenameDetection,
 ) -> Result<ScopedPatchComparison, ScopedPatchComparisonError> {
+    let replay = replay_protected_change(
+        repository_root,
+        phase_start_head,
+        protected_tip,
+        target,
+        scopes,
+        scoped_replay_rename_detection,
+    )?;
+    Ok(match replay {
+        ProtectedChangeReplay::Contained => ScopedPatchComparison::Equivalent,
+        ProtectedChangeReplay::Conflict | ProtectedChangeReplay::Missing => {
+            ScopedPatchComparison::Different
+        },
+        ProtectedChangeReplay::Unavailable => ScopedPatchComparison::Unavailable,
+    })
+}
+
+/// The result of a replay of the protected scoped change on a target.
+pub(super) enum ProtectedChangeReplay {
+    /// The replay changes no scoped file, because the target has the change.
+    Contained,
+    /// The change conflicts with the target in a scoped file.
+    Conflict,
+    /// The change applies, and it changes a scoped file of the target.
+    Missing,
+    /// Git could not replay the change.
+    Unavailable,
+}
+
+pub(super) fn replay_protected_change(
+    repository_root: &Path,
+    phase_start_head: &GitObjectId,
+    protected_tip: &GitObjectId,
+    target: &GitObjectId,
+    scopes: &ReservationScopeSet,
+    scoped_replay_rename_detection: ScopedReplayRenameDetection,
+) -> Result<ProtectedChangeReplay, ScopedPatchComparisonError> {
     let mut replay_arguments = vec![
         GIT_MERGE_TREE_COMMAND.to_owned(),
         GIT_WRITE_TREE_ARG.to_owned(),
@@ -745,45 +782,54 @@ fn target_contains_protected_scoped_change(
                 ScopedMergeConflictCoverage::OutsideReservationScopes => {},
                 ScopedMergeConflictCoverage::CoveredByReservation
                 | ScopedMergeConflictCoverage::DisplacedReservedFile => {
-                    return Ok(ScopedPatchComparison::Different);
+                    return Ok(ProtectedChangeReplay::Conflict);
                 },
                 ScopedMergeConflictCoverage::Unreadable => {
-                    return Ok(ScopedPatchComparison::Unavailable);
+                    return Ok(ProtectedChangeReplay::Unavailable);
                 },
             }
         },
-        _ => return Ok(ScopedPatchComparison::Unavailable),
+        _ => return Ok(ProtectedChangeReplay::Unavailable),
     }
     let Some(replayed_tree) = replay_output.stdout.split(|byte| *byte == b'\0').next() else {
-        return Ok(ScopedPatchComparison::Unavailable);
+        return Ok(ProtectedChangeReplay::Unavailable);
     };
     let Ok(replayed_tree) = str::from_utf8(replayed_tree) else {
-        return Ok(ScopedPatchComparison::Unavailable);
+        return Ok(ProtectedChangeReplay::Unavailable);
     };
     let Ok(replayed_tree) = replayed_tree.parse::<GitObjectId>() else {
-        return Ok(ScopedPatchComparison::Unavailable);
+        return Ok(ProtectedChangeReplay::Unavailable);
     };
 
-    let mut diff_arguments = vec![
-        GIT_DIFF_COMMAND.to_owned(),
-        GIT_NAME_ONLY_ARG.to_owned(),
-        GIT_NO_RENAMES_ARG.to_owned(),
-        replayed_tree.to_string(),
-        target.to_string(),
-        GIT_PATHSPEC_SEPARATOR.to_owned(),
-    ];
-    diff_arguments.extend(scope_pathspecs(scopes));
-    let diff_output = scoped_patch_command_output(
-        command::git_output_dynamic(repository_root, &diff_arguments).into(),
-    )?;
+    let diff_output = scoped_name_diff(repository_root, &replayed_tree, target, scopes)?;
     if !diff_output.status.success() {
-        return Ok(ScopedPatchComparison::Unavailable);
+        return Ok(ProtectedChangeReplay::Unavailable);
     }
     Ok(if diff_output.stdout.is_empty() {
-        ScopedPatchComparison::Equivalent
+        ProtectedChangeReplay::Contained
     } else {
-        ScopedPatchComparison::Different
+        ProtectedChangeReplay::Missing
     })
+}
+
+/// List the paths of `scopes` that differ between two trees. A NUL ends each path.
+pub(super) fn scoped_name_diff(
+    repository_root: &Path,
+    left: &GitObjectId,
+    right: &GitObjectId,
+    scopes: &ReservationScopeSet,
+) -> Result<Output, ScopedPatchComparisonError> {
+    let mut arguments = vec![
+        GIT_DIFF_COMMAND.to_owned(),
+        GIT_NAME_ONLY_ARG.to_owned(),
+        GIT_NUL_TERMINATED_ARG.to_owned(),
+        GIT_NO_RENAMES_ARG.to_owned(),
+        left.to_string(),
+        right.to_string(),
+        GIT_PATHSPEC_SEPARATOR.to_owned(),
+    ];
+    arguments.extend(scope_pathspecs(scopes));
+    scoped_patch_command_output(command::git_output_dynamic(repository_root, &arguments).into())
 }
 
 fn target_scoped_change_position(

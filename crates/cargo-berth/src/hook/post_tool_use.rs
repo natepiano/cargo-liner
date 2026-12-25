@@ -51,6 +51,7 @@ use crate::presentation;
 use crate::reconcile;
 use crate::reconcile::ReconciliationReport;
 use crate::session;
+use crate::told_incursion::ToldIncursions;
 
 const HOOK_EVENT_NAME: &str = "PostToolUse";
 const INVALID_PAYLOAD_SUMMARY: &str = "cargo-berth rejected an invalid PostToolUse payload.";
@@ -225,7 +226,7 @@ impl ObservedBashCall {
                 widening: PostCommitWideningSelection::SoleRunCandidate,
             },
         };
-        let (output, rendering) = answer_for(
+        let (output, rendering, told_incursions) = answer_for(
             drift::execute(request, &drift_recovery(), foreign_held_files),
             &reader,
         );
@@ -236,7 +237,7 @@ impl ObservedBashCall {
         if Ledger::has_stopped_hook() {
             discard_current_baseline();
             return Ok(PostToolUseAnswer::recorded_by(&output)
-                .told_once_to(&reader)
+                .told_once_to(&reader, &told_incursions)
                 .after_stop());
         }
         // The next call must see these files again, so that it states their incursions.
@@ -248,14 +249,14 @@ impl ObservedBashCall {
             let recorded = PostToolUseAnswer::recorded_by(&output);
             let effect = recorded.effect();
             return Ok(recorded
-                .told_once_to(&reader)
+                .told_once_to(&reader, &told_incursions)
                 .with_unverified_incursions(effect));
         }
         let stated = PostToolUseAnswer::from_rendering(rendering);
         let drift_check_end = output.drift_check_end();
         // The next reconciliation must try the deferred maintenance again.
         let repeats = !output.has_deferred_maintenance() && stated.repeats_after(drift_check_end);
-        let answer = stated.told_once_to(&reader);
+        let answer = stated.told_once_to(&reader, &told_incursions);
         // Drift appended a record, and then another process held the mutation lock.
         if matches!(drift_check_end, DriftCheckEnd::NotCompleted)
             && matches!(answer, PostToolUseAnswer::Silent)
@@ -430,7 +431,8 @@ impl PostToolUseAnswer {
     /// keeps its complete `detail`, so the reader finds in that answer what stops the run. A
     /// [`FeedbackEffect::Notice`] keeps only the untold lines.
     /// The `summary` stays as the engine stated it, so the user still reads the whole state.
-    fn told_once_to(self, hook_reader: &HookReader) -> Self {
+    /// `told_incursions` gives the facts of the incursion lines in `detail`.
+    fn told_once_to(self, hook_reader: &HookReader, told_incursions: &ToldIncursions) -> Self {
         match self {
             Self::Silent => Self::Silent,
             Self::Unchecked => Self::Unchecked,
@@ -438,7 +440,7 @@ impl PostToolUseAnswer {
                 summary,
                 detail,
                 effect,
-            } => match hook_reader.tell_once(&detail) {
+            } => match hook_reader.tell_once(&detail, told_incursions) {
                 UntoldDetail::NothingNew => Self::Silent,
                 UntoldDetail::Untold(untold_lines) => Self::Stated {
                     summary,
@@ -526,30 +528,31 @@ fn discard_current_baseline() {
 ///
 /// The incursions stay undecided when nothing confirms their current state. The returned output
 /// also holds the notices of the second reconciliation, because no later call finds its releases
-/// again.
+/// again. The returned incursions are those that the reader was told and those that the rendering
+/// states.
 fn answer_for(
     output: OutputEnvelope,
     reader: &HookReader,
-) -> (OutputEnvelope, PostToolUseRendering) {
+) -> (OutputEnvelope, PostToolUseRendering, ToldIncursions) {
     let rendering = output.post_tool_use_rendering();
     if !matches!(
         rendering,
         PostToolUseRendering::FeedbackDecidedByLiveIncursionState
     ) {
-        return (output, rendering);
+        return (output, rendering, ToldIncursions::default());
     }
     let LiveIncursionState::Read(live_report) = live_incursion_state() else {
-        return (output, rendering);
+        return (output, rendering, ToldIncursions::default());
     };
     let output = output
         .with_retention_maintenance(&live_report.retention_maintenance)
         .with_automatic_releases(&live_report.settlements);
-    let told_lines = reader.told_lines();
+    let mut told_incursions = reader.told_incursions();
     let rendering = output.post_tool_use_rendering_with_live_incursions(
         live_report.journal_snapshot.reservations(),
-        &told_lines,
+        &mut told_incursions,
     );
-    (output, rendering)
+    (output, rendering, told_incursions)
 }
 
 /// Reconcile again before the hook states an incursion, because an answer can resolve the incident
@@ -615,7 +618,7 @@ mod tests {
             None,
         );
 
-        let (output, rendering) = super::answer_for(output, &reader);
+        let (output, rendering, _) = super::answer_for(output, &reader);
 
         assert!(matches!(rendering, PostToolUseRendering::NoFeedback));
         assert_eq!(output.drift_check_end(), DriftCheckEnd::NotCompleted);

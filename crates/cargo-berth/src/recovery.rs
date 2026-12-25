@@ -1057,7 +1057,7 @@ fn verify_integration_commit_carries_work(
     match reservation::integration_status(
         repository_root,
         reservation.phase_start_head(),
-        reservation.scopes(),
+        &reservation.landing_scopes(),
         protected_tip,
         commit.as_ref(),
         PriorIntegrationStatus::Unproven,

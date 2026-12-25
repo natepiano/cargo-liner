@@ -486,22 +486,43 @@ branch it is judged at.
 A stale reservation with no change left against its target also needs no
 command. A reservation is stale after 24 hours with no owner activity. When no
 path in its scopes differs between its live holder worktree and its judged
-target, reconciliation releases it with disposition `unchanged_scopes`.
-Commits since the merge base, staged, unstaged, and untracked paths (both sides
-of a rename) count as differences. A failed Git read keeps the reservation. An
-unmerged path in these scopes on the claim branch also keeps it. A
-reservation that waits for an upstream read also stays open.
-This scan runs on a hand-run `board`, and when a `claim`, `check`, or first-touch
-claim reaches `maximum_reservations`: the scan runs first, and the claim then
-retries once. Hook-driven boards do not scan. The disposition cancels the
-reservation's ordering constraints and claims no integration.
+target, reconciliation releases it with disposition `unchanged_scopes`. Commits
+since the merge base, staged, unstaged, and untracked paths (both sides of a
+rename) count as differences. A failed Git read keeps the reservation. An
+unmerged path in these scopes on the claim branch also keeps it. An outstanding
+reservation also stays while the target does not have the work of its protected
+commit. This work is in the reserved files and in the files that the checkpoint
+accepted. The reservation also stays after someone deletes or resets the claim
+branch. The target has the work when its content is the same. If the content is
+different, the target must contain the protected commit. A commit in its history
+with the same change, for example a squash, is also sufficient. A later change
+of the target thus does not keep the reservation. A reservation that waits for
+an upstream read also stays open. This scan runs on a hand-run `board`, and when
+a `claim`, `check`, or first-touch claim reaches `maximum_reservations`: the
+scan runs first, and the claim then retries once. An outstanding reservation
+with an empty merge extent stays open but does not use a slot. The extent is
+empty when Git shows no unmerged work of the reservation in the holder worktree
+or on the claim branch. Hook-driven boards do not scan. The disposition cancels
+the reservation's ordering constraints and claims no integration.
+
+When this scan keeps an outstanding reservation for its released work, the answer of
+`board`, `claim` or `check` has this notice:
+
+```text
+Reservation <id> had no owner activity for 24 hours, but it stays open. cargo-berth cannot prove that refs/heads/<target> has the work of its protected commit <oid>. When the work is there, run `cargo-berth release <id>`. If a commit of the target has the work of all files of the reservation, run `cargo-berth resolve <id> --integrated-as <commit>`. If the owner dropped the work, or if later work replaced it and each file of the reservation is on the target with its final content, run `cargo-berth release <id> --abandon --why <why>`. This command ends the protection of all files of the reservation.
+```
 
 `release` also records two explicit decisions for a reservation that is active
 or outstanding:
 
 - `release <id> --keep-work --why <text>` records `kept_on_branch` for work that
   stays on its branch for a later phase. The branch and files stay unchanged.
-- `release <id> --abandon --why <text>` records `abandoned` for discarded work.
+  A ref keeps one commit. If the claim branch can have other work of the
+  reservation, the message names the branch. Do not delete that branch until the
+  integration target has the work.
+- `release <id> --abandon --why <text>` records `abandoned` for work that the owner
+  dropped. It is also for work that later work replaced, when each file of the
+  reservation is on the target with its final content.
 
 Both stop blocking, free a `maximum_reservations` slot, and cancel the
 reservation's ordering constraints. Neither claims integration.

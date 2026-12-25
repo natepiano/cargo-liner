@@ -106,7 +106,7 @@ struct OrderingOverlapScopeSet(ReservationScopeSet);
 
 impl OrderingOverlapScopeSet {
     /// Keep every scope approved under this relationship across later claims.
-    fn with_added(&self, added: &Self) -> Self { Self(self.0.with_added(&added.0)) }
+    fn with_added(&self, added: &Self) -> Self { Self(self.0.with_added(added.0.as_slice())) }
 
     fn from_authorized_overlaps(
         blocker: ReservationId,

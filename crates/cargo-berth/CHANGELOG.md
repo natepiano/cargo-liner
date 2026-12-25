@@ -371,6 +371,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Carried as two independent sets, an answered path stopped matching its own
   incident as soon as an unrelated path added a holder. The `incursion` record now
   writes `blocked_paths`; records in the two-array layout replay unchanged.
+- A checkpoint file that the reservation does not hold stays protected until it is on
+  the integration target. This is also true when another reservation holds the file.
+  Before, a squash or a cherry-pick without the file could end the reservation. The
+  `checkpoint` and `resnapshot` records now keep the names in `accepted_files`. An older
+  binary ignores this field.
+- When the later commits of the unit continue from the protected commit, a second
+  release protects them, also outside the scopes. If it cannot, its message names each
+  changed file that has no protection. The message also names the command that protects
+  the file. A rebase or an amend that drops a change of an accepted file keeps the old
+  checkpoint.
+- A release that stays open names the accepted files that the target does not have. It
+  also names the command that ends the reservation in each state.
+- A stale outstanding reservation no longer ends as `unchanged_scopes` while the
+  integration target does not have the work of its protected commit. Before, this
+  occurred when the holder worktree was at the target and the claim branch was deleted
+  or reset. Work that landed still ends the reservation, also when the target changed
+  the same file later. `board` and a request at the reservation limit now name each
+  such reservation, its protected commit, and the commands that end it.
+- A `release` can stay open because the target does not have the protected commit. It
+  then also names `resolve --integrated-as`, for work that landed in a different commit.
+  It names `release --abandon` for work that the owner dropped. This command is also for
+  work that later work replaced, when each file of the reservation is on the target with
+  its final content.
+- `release --keep-work` can keep the tip of a claim branch that the holder left with
+  work. It does so only if that tip or the integration target contains HEAD. In each
+  other case it keeps HEAD. The message names the claim branch if it can have work that
+  the ref does not protect.
 - The batched-attribution benchmark no longer sits in the test suite: it timed two
   hand-copied git command lines against each other with a 25ms margin and never
   ran cargo-berth at all.

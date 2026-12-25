@@ -6,6 +6,7 @@
 //! holder activity, evidence state, and the lifecycle snapshot the board and output contract
 //! serialize.
 
+use std::borrow::Cow;
 use std::time::Duration;
 
 use schemars::JsonSchema;
@@ -42,6 +43,7 @@ use crate::ids::GitObjectId;
 use crate::ids::RecordedAt;
 use crate::ids::ReservationId;
 use crate::ids::ReservationRevision;
+use crate::ids::ReservationScopePath;
 use crate::ids::WorktreeId;
 use crate::ledger::CanonicalWorktreeRoot;
 use crate::ledger::ClaimHeadSnapshot;
@@ -76,6 +78,8 @@ pub(crate) struct Reservation {
     pub(super) race_scopes:                                       ReservationScopeSet,
     /// The files of `race_scopes` that a drift check added and that the unit did not declare.
     pub(super) drift_added:                                       Vec<ReservationScope>,
+    /// The files of the released commits that this reservation did not hold at that time.
+    pub(super) accepted_files:                                    Vec<ReservationScope>,
     /// Independently derived branch protection; widening never mutates this field.
     pub(super) merge_extent:                                      MergeExtent,
     pub(super) authorizations:                                    Vec<ConflictAuthorization>,
@@ -428,6 +432,49 @@ impl Reservation {
 
     /// Borrow the historical run declaration used by widening and checkpoint evidence.
     pub(crate) const fn scopes(&self) -> &ReservationScopeSet { &self.race_scopes }
+
+    /// The files of the released commits that this reservation did not hold at that time, or `None`
+    /// when there are none.
+    pub(crate) fn accepted_file_scopes(&self) -> Option<ReservationScopeSet> {
+        ReservationScopeSet::try_from(self.accepted_files.clone()).ok()
+    }
+
+    /// Add the files that a checkpoint accepts to `accepted_files`.
+    pub(super) fn accept_files(&mut self, paths: &[ReservationScopePath]) {
+        for path in paths {
+            let file = ReservationScope::file(path.clone());
+            if !self.accepted_files.contains(&file) {
+                self.accepted_files.push(file);
+            }
+        }
+    }
+
+    /// The `race_scopes` and the `accepted_files`. The target must have all their work before the
+    /// reservation ends as integrated, or before a stale checkpoint ends as `UnchangedScopes`.
+    pub(crate) fn landing_scopes(&self) -> Cow<'_, ReservationScopeSet> {
+        if self.accepted_files.is_empty() {
+            return Cow::Borrowed(&self.race_scopes);
+        }
+        Cow::Owned(self.race_scopes.with_added(&self.accepted_files))
+    }
+
+    /// The `race_scopes` without the `accepted_files`.
+    ///
+    /// A rebase can resolve a conflict in an accepted file, so `git::rewritten_accepted_files`
+    /// decides for that file whether the rewritten commits replace the protected tip.
+    pub(crate) fn scopes_without_accepted_files(&self) -> Cow<'_, ReservationScopeSet> {
+        if self.accepted_files.is_empty() {
+            return Cow::Borrowed(&self.race_scopes);
+        }
+        let reserved = self
+            .race_scopes
+            .as_slice()
+            .iter()
+            .filter(|scope| !self.accepted_files.contains(scope))
+            .cloned()
+            .collect::<Vec<_>>();
+        ReservationScopeSet::try_from(reserved).map_or(Cow::Borrowed(&self.race_scopes), Cow::Owned)
+    }
 
     /// Borrow this run's declaration when acquiring additional editing paths.
     pub(crate) const fn declared_race_scopes(&self) -> &ReservationScopeSet { &self.race_scopes }

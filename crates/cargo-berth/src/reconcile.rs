@@ -189,6 +189,8 @@ pub(crate) struct ReconciliationReport {
     pub(crate) evidence:                      Vec<ReconciledEvidence>,
     /// Reservations released by this actual-trunk reconciliation transaction.
     pub(crate) settlements:                   Vec<ReconciledSettlement>,
+    /// Stale reservations that this pass kept, because their released work has no proof.
+    pub(crate) stale_unlanded:                Vec<StaleUnlandedReservation>,
     /// Target branches that this command read, could not read, or compared locally.
     pub(crate) target_upstreams:              TargetUpstreams,
     /// Present integration branches whose checkout carried a fresh cover extent this pass.
@@ -259,6 +261,7 @@ impl ReconciliationReport {
             .with_alerts(self.alerts)
             .with_retention_maintenance(&self.retention_maintenance)
             .with_automatic_releases(&self.settlements)
+            .with_stale_unlanded_work(&self.stale_unlanded)
     }
 
     /// Route this report's alerts for a response that answers on `occasion`.
@@ -447,6 +450,41 @@ pub(crate) struct ReconciledSettlement {
     pub(crate) reservation_id: ReservationId,
     /// The evidence or retirement decision retained by the release.
     pub(crate) disposition:    ReleaseDisposition,
+}
+
+/// A stale `Outstanding` reservation that stays, because nothing proves its released work on the
+/// target.
+#[derive(Clone)]
+pub(crate) struct StaleUnlandedReservation {
+    pub(crate) reservation_id: ReservationId,
+    pub(crate) protected_tip:  ProtectedReservationTip,
+    pub(crate) target:         IntegrationTarget,
+}
+
+impl StaleUnlandedReservation {
+    /// Return `reservation` when `target_commit`, the tip of `target`, does not have its released
+    /// work. An active reservation has no released work.
+    fn find(
+        repository: &git::RepositorySnapshot,
+        reservation: &Reservation,
+        target_commit: &GitObjectId,
+        target: &IntegrationTarget,
+    ) -> Option<Self> {
+        let ReservationLifecycle::Outstanding { protected_tip } = reservation.lifecycle() else {
+            return None;
+        };
+        let landed = reservation::phase_boundary::target_has_released_work(
+            repository,
+            reservation,
+            protected_tip.as_ref(),
+            target_commit,
+        );
+        (!landed).then(|| Self {
+            reservation_id: reservation.id(),
+            protected_tip:  protected_tip.clone(),
+            target:         target.clone(),
+        })
+    }
 }
 
 struct ReconciliationPlan {
@@ -1606,6 +1644,7 @@ struct ReconciliationAction {
     trunk_resolution_calls:        u64,
     merge_extent_git_cost:         MergeExtentGitCost,
     settlements:                   Vec<ReconciledSettlement>,
+    stale_unlanded:                Vec<StaleUnlandedReservation>,
     target_upstreams:              TargetUpstreams,
 }
 
@@ -2019,15 +2058,9 @@ fn holder_commit_protection_is_disjoint(
         repository
             .unmerged_branch_paths(reservation.worktree_root().as_ref(), trunk, tip)
             .is_ok_and(|(paths, _)| {
-                paths.into_iter().all(|path| {
-                    !edit_scope.overlaps(
-                        &ReservationScope {
-                            path,
-                            kind: ScopeKind::File,
-                        },
-                        path_case,
-                    )
-                })
+                paths
+                    .into_iter()
+                    .all(|path| !edit_scope.overlaps(&ReservationScope::file(path), path_case))
             })
     };
     if !is_disjoint(&head) {
@@ -2957,6 +2990,23 @@ fn outstanding_rewrite_candidate(
         )
 }
 
+/// Move the checkpoint of an outstanding reservation to its rewritten phase.
+fn rewritten_phase_resnapshot(
+    reservation_id: ReservationId,
+    interval: MappedPhaseInterval,
+    trunk_oid: GitObjectId,
+) -> JournalOperation {
+    JournalOperation::Resnapshot {
+        reservation_id,
+        snapshot: ReservationSnapshot::Outstanding {
+            phase_start_head: Some(ProtectedPhaseStartHead::from(interval.phase_start_head)),
+            protected_tip: ProtectedReservationTip::from(interval.protected_tip),
+            trunk_oid,
+            accepted_files: Vec::new(),
+        },
+    }
+}
+
 /// Compare this marker's outstanding phases and retain deferred work for a later pass.
 fn import_rewrite_candidates(
     repository: &git::RepositorySnapshot,
@@ -3025,16 +3075,8 @@ fn import_rewrite_candidates(
             ScopedPatchComparisonObservation::Observed(
                 ScopedPatchIntegrationEvaluation::Equivalent(_),
             ) => {
-                let operation = JournalOperation::Resnapshot {
-                    reservation_id,
-                    snapshot: ReservationSnapshot::Outstanding {
-                        phase_start_head: Some(ProtectedPhaseStartHead::from(
-                            interval.phase_start_head,
-                        )),
-                        protected_tip:    ProtectedReservationTip::from(interval.protected_tip),
-                        trunk_oid:        target_tip.clone(),
-                    },
-                };
+                let operation =
+                    rewritten_phase_resnapshot(reservation_id, interval, target_tip.clone());
                 preflight
                     .validations
                     .push(RewriteSubjectValidation::capture(reservation));
@@ -3088,12 +3130,12 @@ fn compare_mapped_phase(
     interval: &MappedPhaseInterval,
     budget: &mut ReconciliationScopedPatchEvaluationBudget,
 ) -> ScopedPatchComparisonObservation {
+    let scopes = reservation.scopes_without_accepted_files();
     let key = ScopedPatchEvaluationKey {
         phase_start_head: reservation.phase_start_head().as_ref().clone(),
         protected_tip:    protected_tip.as_ref().clone(),
         target_trunk:     target_tip.clone(),
-        scopes:           reservation
-            .scopes()
+        scopes:           scopes
             .as_slice()
             .iter()
             .map(|scope| ScopedPatchEvaluationScope {
@@ -3106,11 +3148,11 @@ fn compare_mapped_phase(
             destinations: interval.destinations.clone(),
         },
     };
-    budget.evaluate(key, || {
+    let comparison = budget.evaluate(key, || {
         git::scoped_patch_equivalence_with_target_history(
             repository_root,
             reservation.phase_start_head().as_ref(),
-            reservation.scopes(),
+            &scopes,
             protected_tip.as_ref(),
             &interval.protected_tip,
             ScopedPatchTargetHistory::MappedDestinations {
@@ -3119,7 +3161,26 @@ fn compare_mapped_phase(
         )
         .unwrap_or(ScopedPatchComparison::Unavailable)
         .into()
-    })
+    });
+    if matches!(
+        comparison,
+        ScopedPatchComparisonObservation::Observed(ScopedPatchIntegrationEvaluation::Equivalent(_))
+    ) && let Some(accepted_files) = reservation.accepted_file_scopes()
+    {
+        // The key has no accepted file, so the budget cannot keep this result.
+        return ScopedPatchComparisonObservation::Observed(
+            git::rewritten_accepted_files(
+                repository_root,
+                reservation.phase_start_head().as_ref(),
+                protected_tip.as_ref(),
+                &interval.phase_start_head,
+                &interval.protected_tip,
+                &accepted_files,
+            )
+            .into(),
+        );
+    }
+    comparison
 }
 
 struct PreparedReconciliationTransaction {
@@ -3801,13 +3862,7 @@ fn observe_merge_extent(
     paths.extend(key.working_tree.untracked_paths.iter().cloned());
     paths.sort_by_key(ToString::to_string);
     paths.dedup();
-    let scopes = paths
-        .into_iter()
-        .map(|path| ReservationScope {
-            path,
-            kind: ScopeKind::File,
-        })
-        .collect();
+    let scopes = paths.into_iter().map(ReservationScope::file).collect();
     Ok(reservation::MergeExtent::derived(key, scopes))
 }
 
@@ -3840,13 +3895,11 @@ fn observe_left_work(
             .unmerged_branch_paths(root, &key.trunk, &tip)
             .map_err(|error| error.to_string())?;
         git_cost.path_queries += path_queries;
-        let own = crate::scope::ScopeContainmentIndex::new(holder.scopes().as_slice().iter());
+        let landing_scopes = holder.landing_scopes();
+        let own = crate::scope::ScopeContainmentIndex::new(landing_scopes.as_slice().iter());
         let mut scopes = paths
             .into_iter()
-            .map(|path| ReservationScope {
-                path,
-                kind: ScopeKind::File,
-            })
+            .map(ReservationScope::file)
             .filter(|scope| own.contains(scope))
             .collect::<Vec<_>>();
         if scopes.is_empty() {
@@ -3941,6 +3994,7 @@ fn build_plan(
             retention_deletions: changes.retention_deletions,
             alert_subjects,
             settlements: Vec::new(),
+            stale_unlanded: Vec::new(),
             target_upstreams: reconciliation_evidence_context
                 .target_upstreams
                 .for_next_pass(),
@@ -5720,7 +5774,7 @@ fn integration_status_with_retained_verdict(
                 protected_tip:    protected_tip.as_ref().clone(),
                 target_trunk:     target.clone(),
                 scopes:           reservation
-                    .scopes()
+                    .landing_scopes()
                     .as_slice()
                     .iter()
                     .map(|scope| ScopedPatchEvaluationScope {
@@ -5791,13 +5845,14 @@ fn evaluate_reservation_scoped_integration(
     target: &GitObjectId,
     integration_reachability: &TargetIntegrationReachability,
 ) -> ScopedPatchIntegrationEvaluation {
+    let landing_scopes = reservation.landing_scopes();
     evaluate_historical_then_current_trunk(
         target,
         || {
             git::discover_historical_integration_candidate(
                 repository_root,
                 reservation.phase_start_head().as_ref(),
-                reservation.scopes(),
+                &landing_scopes,
                 protected_tip.as_ref(),
                 target,
                 &integration_reachability.target_histories,
@@ -5813,7 +5868,7 @@ fn evaluate_reservation_scoped_integration(
             git::scoped_patch_equivalence_with_target_history(
                 repository_root,
                 reservation.phase_start_head().as_ref(),
-                reservation.scopes(),
+                &landing_scopes,
                 protected_tip.as_ref(),
                 destination,
                 history,
@@ -6450,6 +6505,7 @@ fn append_merged_run_endings(
                 reservation_id: reservation.id(),
                 protected_tip: protected_tip.clone(),
                 trunk_snapshot,
+                accepted_files: Vec::new(),
             });
         reconciliation
             .operations
@@ -6635,13 +6691,7 @@ fn orphan_branch_work(
         return OrphanBranchWork::Unknown;
     };
     git_cost.path_queries += path_queries;
-    let scopes = paths
-        .into_iter()
-        .map(|path| ReservationScope {
-            path,
-            kind: ScopeKind::File,
-        })
-        .collect();
+    let scopes = paths.into_iter().map(ReservationScope::file).collect();
     let at_phase_start = tip == *reservation.phase_start_head().as_ref();
     let key = MergeExtentKey {
         trunk: trunk.clone(),
@@ -6656,8 +6706,11 @@ fn orphan_branch_work(
 }
 
 /// Release stale declarations only from complete current holder observations.
-/// One diff and the already shared status read serve every reservation in a holder/target.
+/// One diff and the already shared status read serve every reservation in a holder/target. Each
+/// `Outstanding` reservation that passes the earlier conditions adds its own comparison.
 /// A holder without an accepted extent in this pass has no complete current observation.
+/// An `Outstanding` reservation ends only when the target also has the work of its protected
+/// commit.
 fn append_stale_unchanged_releases(
     repository: &git::RepositorySnapshot,
     reservations: &RetainedReservationSet,
@@ -6726,6 +6779,13 @@ fn append_stale_unchanged_releases(
             .unwrap_or_else(|| reservation.merge_extent())
             .protects_any(reservation.scopes())
         {
+            continue;
+        }
+        // The holder can move away from its protected commit and delete the claim branch.
+        if let Some(unlanded) =
+            StaleUnlandedReservation::find(repository, reservation, target, &observed_holder.1)
+        {
+            plan.action.stale_unlanded.push(unlanded);
             continue;
         }
         // Work that the holder committed in these scopes is unchanged only because the target
@@ -7550,6 +7610,7 @@ impl ReconciliationAction {
             alerts,
             evidence: self.evidence,
             settlements: self.settlements,
+            stale_unlanded: self.stale_unlanded,
             target_upstreams: self.target_upstreams,
             covered_targets: self.covered_targets,
             cover_creation: self.cover_creation,
@@ -8088,6 +8149,7 @@ mod tests {
                 reservation_id: checkpointed,
                 protected_tip:  head.clone().into(),
                 trunk_snapshot: head,
+                accepted_files: Vec::new(),
             },
         )?;
         // A second reconcile_for_board call must preserve MergeExtentKey.reservation_group after
