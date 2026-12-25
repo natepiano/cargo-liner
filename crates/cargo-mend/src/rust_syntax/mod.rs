@@ -26,6 +26,7 @@ pub(crate) use identifier_character::IdentifierCharacter;
 pub(crate) use identifier_character::identifier_character;
 pub(crate) use included_text::IncludedText;
 pub(crate) use included_text::unraw_name;
+pub(crate) use included_text::unraw_segments;
 pub(crate) use lexical_regions::LexicalRegions;
 pub(crate) use lexical_regions::SourceEndpoint;
 pub(crate) use module_map::FileModulePath;

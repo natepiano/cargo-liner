@@ -20,6 +20,7 @@ use crate::rust_syntax;
 #[derive(Clone, Copy)]
 enum SearchedItem<'a> {
     Value,
+    Enum,
     /// A module that is not one of these modules.
     ModuleExcept(&'a BTreeSet<CanonicalModulePath>),
 }
@@ -29,6 +30,9 @@ impl SearchedItem<'_> {
     fn is_declared_by(self, item: &Item, module: &[String], name: &str) -> bool {
         match self {
             Self::Value => value_ident(item).is_some_and(|ident| ident.unraw() == name),
+            Self::Enum => {
+                matches!(item, Item::Enum(item_enum) if item_enum.ident.unraw() == name)
+            },
             Self::ModuleExcept(excluded) => {
                 let Item::Mod(item_mod) = item else {
                     return false;
@@ -44,7 +48,7 @@ impl SearchedItem<'_> {
     const fn unlisted_answer(self) -> bool {
         match self {
             Self::Value => true,
-            Self::ModuleExcept(_) => false,
+            Self::Enum | Self::ModuleExcept(_) => false,
         }
     }
 }
@@ -82,10 +86,7 @@ impl<'a> ItemSearch<'a> {
     /// Whether the module at `module_path` can supply the searched item as `name` to `reader`.
     fn finds(&mut self, module_path: &[String], name: &str, reader: &[String]) -> bool {
         let name = rust_syntax::unraw_name(name);
-        let reader: Vec<String> = reader
-            .iter()
-            .map(|segment| rust_syntax::unraw_name(segment).to_owned())
-            .collect();
+        let reader = rust_syntax::unraw_segments(reader);
         if !self.visited.insert(ItemQuery {
             module: module_path.to_vec(),
             name:   name.to_owned(),
@@ -194,7 +195,7 @@ impl<'a> ItemSearch<'a> {
 ///
 /// `false` proves that it supplies none. The answer is `true` when mend cannot list the names, as
 /// for an item macro or a glob of an external crate. An item behind a `cfg` counts in every build.
-pub(super) fn can_supply_value(
+pub(in crate::fixes) fn can_supply_value(
     crate_sources: CrateSources<'_>,
     module_path: &[String],
     name: &str,
@@ -223,6 +224,79 @@ pub(super) fn supplies_other_module(
     })
 }
 
+/// Whether a glob of the module at `module_path` can supply a private import of the module at
+/// `target_module`, directly or through more globs. Only `target_module` and the modules below it
+/// see such an import.
+///
+/// The answer is `true` when mend cannot list the items of a module. An enum has no globs.
+pub(in crate::fixes) fn globs_reach_module(
+    crate_sources: CrateSources<'_>,
+    module_path: &[String],
+    target_module: &[String],
+    external_crates: &BTreeSet<String>,
+) -> bool {
+    let target_module = rust_syntax::unraw_segments(target_module);
+    let mut visited = BTreeSet::new();
+    let mut unread = vec![module_path.to_vec()];
+    while let Some(module_path) = unread.pop() {
+        if !visited.insert(module_path.clone()) {
+            continue;
+        }
+        let modules = ModuleResolver::new(crate_sources).resolve_path(&module_path);
+        if modules
+            .iter()
+            .any(|CanonicalModulePath(module)| *module == target_module)
+        {
+            return true;
+        }
+        let sees_import = if modules.is_empty() {
+            !names_enum(crate_sources, &module_path)
+        } else {
+            modules
+                .iter()
+                .any(|CanonicalModulePath(module)| module.starts_with(&target_module))
+        };
+        if !sees_import {
+            continue;
+        }
+        let is_unlisted = ItemSearch::new(crate_sources, SearchedItem::Value).any_item(
+            &module_path,
+            |_, module, item| {
+                if let Item::Use(item_use) = item
+                    && item_use.leading_colon.is_none()
+                {
+                    unread.extend(
+                        imports::collect_use_bindings(&item_use.tree)
+                            .iter()
+                            .filter(|use_binding| matches!(use_binding, UseBinding::Glob { .. }))
+                            .map(|use_binding| imports::path_segments(use_binding.path()))
+                            .filter(|segments| {
+                                segments.first().is_none_or(|first_name| {
+                                    !imports::names_external_crate(first_name, external_crates)
+                                })
+                            })
+                            .filter_map(|segments| {
+                                facade_redirect::absolute_use_path(module, &segments)
+                            }),
+                    );
+                }
+                false
+            },
+        );
+        if is_unlisted {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `path` names an enum that its parent module declares or imports.
+fn names_enum(crate_sources: CrateSources<'_>, path: &[String]) -> bool {
+    path.split_last().is_some_and(|(name, module)| {
+        ItemSearch::new(crate_sources, SearchedItem::Enum).finds(module, name, module)
+    })
+}
+
 /// Whether a glob of the module at `module_path` can supply a value `name` to that module. The
 /// answer is `true` in the same cases as for `can_supply_value`.
 pub(super) fn can_glob_supply_value(
@@ -243,7 +317,7 @@ pub(super) fn can_glob_supply_value(
 }
 
 /// The name of the value that `item` declares. A tuple or unit struct declares its constructor.
-pub(super) const fn value_ident(item: &Item) -> Option<&Ident> {
+pub(in crate::fixes) const fn value_ident(item: &Item) -> Option<&Ident> {
     match item {
         Item::Const(item_const) => Some(&item_const.ident),
         Item::Fn(item_fn) => Some(&item_fn.sig.ident),
@@ -257,7 +331,7 @@ pub(super) const fn value_ident(item: &Item) -> Option<&Ident> {
 }
 
 /// The name of the function or static that an `extern` block declares with `foreign_item`.
-pub(super) const fn foreign_value_ident(foreign_item: &ForeignItem) -> Option<&Ident> {
+pub(in crate::fixes) const fn foreign_value_ident(foreign_item: &ForeignItem) -> Option<&Ident> {
     match foreign_item {
         ForeignItem::Fn(foreign_item_fn) => Some(&foreign_item_fn.sig.ident),
         ForeignItem::Static(foreign_item_static) => Some(&foreign_item_static.ident),

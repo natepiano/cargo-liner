@@ -19,9 +19,9 @@ use crate::rust_syntax::PathAnchor;
 
 /// A crate's source root, and the sources its module files are read through.
 #[derive(Clone, Copy)]
-pub(super) struct CrateSources<'a> {
-    pub(super) source_root: &'a Path,
-    pub(super) sources:     &'a ParsedSources,
+pub(in crate::fixes) struct CrateSources<'a> {
+    pub(in crate::fixes) source_root: &'a Path,
+    pub(in crate::fixes) sources:     &'a ParsedSources,
 }
 
 /// A flattened leaf import always names a leaf, including when it has no prefix.

@@ -48,6 +48,21 @@ impl Selection {
             .iter()
             .find(|package| package.root == package_root)
     }
+
+    /// The names of the external crates that the source code of the package can use.
+    ///
+    /// The library of the package is an external crate for its other targets. A file can belong
+    /// to more than one target, so the name counts in each file.
+    pub(crate) fn external_crates(&self, package_root: &Path) -> BTreeSet<String> {
+        self.package_at(package_root).map_or_default(|package| {
+            package
+                .dependency_names
+                .iter()
+                .cloned()
+                .chain(package.library_name())
+                .collect()
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

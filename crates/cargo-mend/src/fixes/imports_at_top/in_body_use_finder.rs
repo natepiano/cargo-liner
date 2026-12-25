@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use anyhow::Context;
@@ -13,9 +14,15 @@ use syn::UseTree;
 use syn::spanned::Spanned;
 use syn::visit::Visit;
 
+use super::name_uses::ExistingImport;
+use super::name_uses::FirstName;
+use super::name_uses::MoveConflict;
+use super::name_uses::MovedName;
+use super::name_uses::TargetModule;
 use crate::config::DiagnosticCode;
 use crate::fixes::constants::IMPORTS_AT_TOP_MESSAGE;
 use crate::fixes::constants::IMPORTS_AT_TOP_SUGGESTION;
+use crate::fixes::facade_redirect;
 use crate::fixes::imports;
 use crate::fixes::imports::ConditionalAttributes;
 use crate::fixes::imports::GateSource;
@@ -24,12 +31,17 @@ use crate::fixes::imports::ImportGroup;
 use crate::fixes::imports::ImportMove;
 use crate::fixes::imports::ImportSource;
 use crate::fixes::imports::ModuleImports;
+use crate::fixes::imports::UseBinding;
 use crate::fixes::imports::UseFix;
+use crate::fixes::inline_path_qualified_type::MacroBindings;
+use crate::fixes::prefer_module_import;
+use crate::fixes::prefer_module_import::CrateSources;
 use crate::reporting::Finding;
 use crate::reporting::FixSupport;
 use crate::reporting::ItemVisibility;
 use crate::reporting::Severity;
-use crate::rust_syntax::IncludedText;
+use crate::rust_syntax;
+use crate::rust_syntax::PathAnchor;
 
 /// An active module scope required by every import move and insertion.
 /// The file scan installs the root scope, and entering a module replaces it
@@ -44,6 +56,10 @@ struct ScopedUseFinder {
 }
 
 struct InBodyUseFinder<'a> {
+    syntax:                 &'a File,
+    macro_bindings:         MacroBindings,
+    crate_sources:          CrateSources<'a>,
+    external_crates:        &'a BTreeSet<String>,
     source:                 &'a ImportSource<'a>,
     text:                   &'a str,
     path:                   &'a Path,
@@ -89,6 +105,10 @@ impl InBodyUseFinder<'_> {
             return Ok(());
         }
 
+        if self.changes_name_use(use_item) {
+            return Ok(());
+        }
+
         // `conditional_attributes` combines every enclosing `#[cfg]` plus
         // any `#[cfg]` on the `use` itself. Non-empty means the import is
         // conditionally compiled and the attributes travel with it to the top.
@@ -102,6 +122,78 @@ impl InBodyUseFinder<'_> {
             &conditional_attributes,
         );
         self.emit_move(use_item, &bare_paths, &conditional_attributes, movement)
+    }
+
+    /// Whether the move of `use_item` changes what a use of one of its names means.
+    fn changes_name_use(&self, use_item: &ItemUse) -> bool {
+        let is_absolute = use_item.leading_colon.is_some();
+        let insertion_offset = self.scope.insertion_offset;
+        let module = rust_syntax::unraw_segments(self.imports.module_at(insertion_offset));
+        let target_module = TargetModule {
+            syntax:          self.syntax,
+            macro_bindings:  &self.macro_bindings,
+            path:            &module,
+            crate_sources:   self.crate_sources,
+            external_crates: self.external_crates,
+        };
+        imports::collect_use_bindings(&use_item.tree)
+            .iter()
+            .any(|binding| {
+                let UseBinding::Named { name, path } = binding else {
+                    return false;
+                };
+                if name == "_" {
+                    return false;
+                }
+                let existing_import =
+                    if self.imports.has_import(insertion_offset, binding, use_item) {
+                        ExistingImport::Present
+                    } else {
+                        ExistingImport::Absent
+                    };
+                let first_name = path.split("::").next().unwrap_or(path);
+                let is_proven = is_absolute
+                    || PathAnchor::from(first_name) != PathAnchor::Name
+                    || self.imports.has_external_crate(first_name)
+                    || self.imports.binds_name(insertion_offset, first_name);
+                let move_conflict = target_module.move_conflict(MovedName {
+                    name: rust_syntax::unraw_name(name),
+                    path,
+                    item_start: use_item.span().start(),
+                    existing_import,
+                    first_name: if is_proven {
+                        FirstName::Proven
+                    } else {
+                        FirstName::Unproven
+                    },
+                });
+                match move_conflict {
+                    MoveConflict::Absent => false,
+                    MoveConflict::WithValue => is_absolute || self.can_supply_value(&module, path),
+                    MoveConflict::Present => true,
+                }
+            })
+    }
+
+    /// Whether the import of `path` in `module` can supply a value.
+    fn can_supply_value(&self, module: &[String], path: &str) -> bool {
+        let segments = rust_syntax::unraw_segments(&imports::path_segments(path));
+        if segments
+            .first()
+            .is_some_and(|first_name| self.imports.has_external_crate(first_name))
+        {
+            return true;
+        }
+        facade_redirect::absolute_use_path(module, &segments).is_none_or(|item_path| {
+            item_path.split_last().is_some_and(|(item, item_module)| {
+                prefer_module_import::can_supply_value(
+                    self.crate_sources,
+                    item_module,
+                    item,
+                    module,
+                )
+            })
+        })
     }
 
     /// Push the finding and the insertion/deletion fixes for a movable `use`.
@@ -303,7 +395,11 @@ pub(super) fn scan(
         path,
         display_path,
         &[],
-        IncludedText::default(),
+        CrateSources {
+            source_root: Path::new("missing-source-root"),
+            sources:     &rust_syntax::ParsedSources::default(),
+        },
+        &BTreeSet::new(),
     )
 }
 
@@ -313,18 +409,24 @@ pub(super) fn scan_at_module(
     path: &Path,
     display_path: &str,
     module: &[String],
-    included_text: IncludedText,
+    crate_sources: CrateSources<'_>,
+    external_crates: &BTreeSet<String>,
 ) -> anyhow::Result<(Vec<Finding>, Vec<UseFix>)> {
     let indexed = ImportSource::new(text);
     let root_scope = compute_scope_for_items(&syntax.items, text, &indexed, "", 0)?;
     let mut visitor = InBodyUseFinder {
+        syntax,
+        macro_bindings: MacroBindings::collect(syntax),
+        crate_sources,
+        external_crates,
         source: &indexed,
         text,
         path,
         display_path,
         scope: root_scope,
         imports: ModuleImports::from_syntax(syntax, &indexed, module)?
-            .with_included_text(included_text),
+            .with_included_text(crate_sources.sources.included_text(path))
+            .with_external_crates(external_crates.clone()),
         conditional_attributes: ConditionalAttributes::default(),
         result: Ok(()),
         findings: Vec::new(),
@@ -669,6 +771,149 @@ pub mod child {
             (
                 "fn f() { #[allow(unused_imports)] use tools::tools; { use tools::run; run(); } }\n",
                 "use tools::run;\nfn f() { #[allow(unused_imports)] use tools::tools; {  run(); } }\n",
+            ),
+        ])
+    }
+
+    fn assert_imports_stay(sources: &[&str]) -> anyhow::Result<()> {
+        for source in sources {
+            assert_imports_moved(&[(source, source)])?;
+        }
+        Ok(())
+    }
+
+    /// After the move, the call used the variable and not the function of `tools`.
+    #[test]
+    fn a_variable_outside_the_block_keeps_the_import() -> anyhow::Result<()> {
+        assert_imports_stay(&[
+            "fn f(stop: fn()) { use crate::tools::stop; stop(); }\n",
+            "fn f() { let LIMIT = 1; { use crate::tools::LIMIT; run(LIMIT); } }\n",
+            "fn f() { let stop = run; { use crate::tools::stop; println!(\"{}\", stop()); } }\n",
+            "fn f() { let stop = run; { use crate::tools::STOP as stop; println!(\"{stop}\"); } }\n",
+            "fn f() { if let Some(stop) = next() { use crate::tools::stop; stop(); } }\n",
+            "fn f() { while let Some(stop) = next() { use crate::tools::stop; stop(); } }\n",
+            "fn f() { for stop in all() { use crate::tools::stop; stop(); } }\n",
+            "fn f() { match next() { Some(stop) => { use crate::tools::stop; stop(); }, None => {} } }\n",
+            "fn f() { run(|stop| { use crate::tools::stop; stop(); }); }\n",
+            "fn f<const LIMIT: usize>() { use crate::tools::LIMIT; run(LIMIT); }\n",
+        ])
+    }
+
+    #[test]
+    fn a_generic_parameter_outside_the_block_keeps_the_import() -> anyhow::Result<()> {
+        assert_imports_stay(&[
+            "fn f<Item>() { use crate::tools::Item; let _: Item; }\n",
+            "impl<Item> Tool<Item> { fn f() { use crate::tools::Item; let _ = Item::new(); } }\n",
+            "trait Tool<Item> { fn f() { use crate::tools::Item; let _: Item; } }\n",
+        ])
+    }
+
+    /// The moved `Result` replaced the prelude `Result` in the other function.
+    #[test]
+    fn a_prelude_name_of_other_code_keeps_the_import() -> anyhow::Result<()> {
+        assert_imports_stay(&[
+            "fn f() { use crate::tools::Result; let _: Result<()>; }\nfn g() -> Result<(), ()> { Ok(()) }\n",
+            "fn f() { use crate::tools::drop; drop(1); }\nfn g() { drop(2); }\n",
+            "fn f() { { use crate::tools::drop; drop(1); } drop(2); }\n",
+            "fn f() { use crate::tools::Ok; Ok(1); }\nfn g() { let Ok(_) = next() else { return }; }\n",
+            "fn f() { use crate::tools::None; run(None); }\nfn g() { match next() { None => {}, _ => {} } }\n",
+            "fn f() { use crate::tools::vec; vec::run(); }\nfn g() { vec![1]; }\n",
+            "fn f() { use crate::tools::Vec; Vec::run(); }\nfn g() { println!(\"{:?}\", Vec::<u8>::new()); }\n",
+            "fn f() { use crate::tools::drop; drop(1); }\nmacro_rules! end { () => { drop(2) }; }\n",
+            "fn f() { use crate::tools::Eq; let _: Eq; }\n#[derive(PartialEq, Eq)]\nstruct Tool;\n",
+            "fn f() { use crate::tools::Result; let _: Result<()>; }\nmod inner { use super::*; fn g() -> Result<(), ()> { Ok(()) } }\n",
+            "fn f() { use crate::tools::Result; let _: Result<()>; }\nmod inner { fn g() { use super::*; let _: Result<(), ()> = Ok(()); } }\n",
+        ])
+    }
+
+    /// At the top of the file, the module `tools::tools` hid the crate `tools` (E0425).
+    #[test]
+    fn a_module_with_the_name_of_its_crate_keeps_the_import() -> anyhow::Result<()> {
+        assert_imports_stay(&[
+            "fn f() { use tools::tools; tools::run(); }\nfn g() { tools::stop(); }\n",
+            "fn f() { use tools::tools; let _: tools; }\nfn g() { tools::stop(); }\n",
+        ])
+    }
+
+    /// The macro can declare a nearer `tools`, or the `tools` that the import path uses.
+    #[test]
+    fn a_name_that_a_macro_of_a_block_can_make_keeps_the_import() -> anyhow::Result<()> {
+        assert_imports_stay(&[
+            "fn f() { make_tools!(); { use crate::first::tools; tools::run(); } }\n",
+            "fn f() { make_tools! {} { use crate::first::tools; tools::run(); } }\n",
+            "fn f() { #[make_tools] struct Tool; { use crate::first::tools; tools::run(); } }\n",
+            "fn f() { make_tools!(); use tools::run; run(); }\n",
+            "fn f() { make_tools!(); { use tools::run; run(); } }\n",
+        ])
+    }
+
+    /// At the top of the file, `helper` is not in scope (E0432).
+    #[test]
+    fn an_import_of_a_local_macro_stays() -> anyhow::Result<()> {
+        assert_imports_stay(&[
+            "fn f() { macro_rules! helper { () => {} } use helper as run; run!(); }\n",
+            "fn f() { macro_rules! helper { () => {} } { use helper as run; run!(); } }\n",
+            "macro_rules! helper { () => {} }\nfn f() { use helper as run; run!(); }\n",
+        ])
+    }
+
+    /// The rows have these bindings and uses of the name:
+    ///
+    /// - a variable that hides the import before and after the move
+    /// - a variable, a field, a method and a local function in a different function
+    /// - an import of the same name in a different function
+    /// - a path that starts at a module
+    /// - a child module that does not import the names of its parent
+    /// - a statement macro of the standard library
+    /// - a derive of the imported standard trait
+    /// - an external path beside a macro
+    /// - a macro with the name of its crate
+    #[test]
+    fn a_name_with_the_same_meaning_permits_the_move() -> anyhow::Result<()> {
+        assert_imports_moved(&[
+            (
+                "fn f() { use crate::tools::stop; stop(); let stop = 1; run(stop); }\n",
+                "use crate::tools::stop;\nfn f() {  stop(); let stop = 1; run(stop); }\n",
+            ),
+            (
+                "fn f() { use crate::tools::stop; stop(); }\nfn g(stop: Tool) { stop.stop(); run(stop.stop); println!(\"{stop}\"); }\n",
+                "use crate::tools::stop;\nfn f() {  stop(); }\nfn g(stop: Tool) { stop.stop(); run(stop.stop); println!(\"{stop}\"); }\n",
+            ),
+            (
+                "fn f() { use crate::tools::stop; stop(); }\nfn g() { stop(); fn stop() {} }\n",
+                "use crate::tools::stop;\nfn f() {  stop(); }\nfn g() { stop(); fn stop() {} }\n",
+            ),
+            (
+                "fn f() { use crate::tools::Result; let _: Result<()>; }\nfn g() { #[allow(unused_imports)] use crate::other::Result; let _: Result<()>; }\n",
+                "use crate::tools::Result;\nfn f() {  let _: Result<()>; }\nfn g() { #[allow(unused_imports)] use crate::other::Result; let _: Result<()>; }\n",
+            ),
+            (
+                "fn f() { use crate::tools::Result; let _: Result<()>; }\nfn g() -> std::fmt::Result { Ok(()) }\n",
+                "use crate::tools::Result;\nfn f() {  let _: Result<()>; }\nfn g() -> std::fmt::Result { Ok(()) }\n",
+            ),
+            (
+                "fn f() { use crate::tools::Result; let _: Result<()>; }\nmod inner { fn g() -> Result<(), ()> { Ok(()) } }\n",
+                "use crate::tools::Result;\nfn f() {  let _: Result<()>; }\nmod inner { fn g() -> Result<(), ()> { Ok(()) } }\n",
+            ),
+            (
+                "fn f() { println!(); { use crate::first::tools; tools::run(); } }\n",
+                "use crate::first::tools;\nfn f() { println!(); {  tools::run(); } }\n",
+            ),
+            (
+                "fn f() { use std::fmt::Debug; run::<dyn Debug>(); }\n#[derive(Debug)]\nstruct Tool;\n",
+                "use std::fmt::Debug;\nfn f() {  run::<dyn Debug>(); }\n#[derive(Debug)]\nstruct Tool;\n",
+            ),
+            (
+                "fn f() { use std::fmt::Debug; run::<dyn Debug>(); }\n#[cfg_attr(test, derive(Debug))]\nstruct Tool;\n",
+                "use std::fmt::Debug;\nfn f() {  run::<dyn Debug>(); }\n#[cfg_attr(test, derive(Debug))]\nstruct Tool;\n",
+            ),
+            (
+                "fn f() { make_tools!(); use std::mem; mem::take(tool); }\n",
+                "use std::mem;\nfn f() { make_tools!();  mem::take(tool); }\n",
+            ),
+            (
+                "fn f() { use tools::tools; run(tools!(1)); }\nfn g() -> tools::Result<()> { run() }\n",
+                "use tools::tools;\nfn f() {  run(tools!(1)); }\nfn g() -> tools::Result<()> { run() }\n",
             ),
         ])
     }

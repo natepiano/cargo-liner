@@ -148,7 +148,7 @@ impl ScopeImports {
     }
 }
 
-pub(super) fn declared_item_name(item: &Item) -> Option<&Ident> {
+pub(in crate::fixes) fn declared_item_name(item: &Item) -> Option<&Ident> {
     match item {
         Item::Const(item) => Some(&item.ident),
         Item::Enum(item) => Some(&item.ident),
