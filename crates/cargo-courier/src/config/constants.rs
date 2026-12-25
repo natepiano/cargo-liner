@@ -62,7 +62,7 @@ pub(super) const FILE_BYTES: usize = 64 * 1024;
 pub(super) const LOAD_BYTES: u64 = 1_048_576;
 pub(super) const MACHINES_FILE: &str = "machines.conf";
 pub(super) const REPEAT_FILE: &str = "send_repeat_guard.conf";
-pub(super) const SEND_FILE: &str = "send.conf";
+pub(crate) const SEND_FILE: &str = "send.conf";
 pub(super) const ZONE_FILE: &str = "user_zone.conf";
 
 // limits
@@ -170,10 +170,9 @@ pub(super) const SETTINGS_VERSION: Whole = Whole {
 };
 
 // receipts
-/// The minimum is enough for a group of the default size in which JSON escapes no character.
 pub(super) const RECEIPT_CHECK_BYTES: Whole = Whole {
     key:     "courier.receipt.check_bytes",
-    limits:  Limits::from(claude::smallest_check(BATCH_BYTES.default)),
+    limits:  Limits::from(SMALLEST_RECEIPT_CHECK),
     default: 1_048_576,
 };
 pub(super) const RECEIPT_CHECK_OFFSETS: SecondsList = SecondsList {
@@ -206,6 +205,9 @@ pub(super) const RECEIPT_PAGE_ENTRIES: Whole = Whole {
     limits:  Limits::from(1),
     default: 64,
 };
+/// The minimum of `RECEIPT_CHECK_BYTES`. It is enough for a group of the default size in which JSON
+/// escapes no character.
+pub(crate) const SMALLEST_RECEIPT_CHECK: u64 = claude::smallest_check(BATCH_BYTES.default);
 
 // repeats
 pub(super) const RECEIVER_RATE_COUNT: Whole = Whole {

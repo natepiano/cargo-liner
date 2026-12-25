@@ -11,6 +11,8 @@ mod report;
 use std::process::ExitCode;
 
 use body::BodyError;
+pub(crate) use constants::TEXT;
+pub(crate) use constants::URGENT;
 use decision::Draft;
 use options::SendOptions;
 pub(crate) use refusal::run_without_settings;

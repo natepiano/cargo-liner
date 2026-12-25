@@ -21,5 +21,7 @@ pub(crate) mod json_shape;
 mod json_shape_tests;
 
 pub(crate) use self::capped_read::ReadError;
+pub(crate) use self::capped_read::count_read;
+pub(crate) use self::capped_read::counted_reads;
 pub(crate) use self::capped_read::read_capped;
 pub(crate) use self::frame::check_length;

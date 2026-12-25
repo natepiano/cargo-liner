@@ -31,9 +31,9 @@ pub(super) const HUMAN: &str = "--human";
 /// The `--file` value that names the standard input.
 pub(super) const STANDARD_INPUT: &str = "-";
 pub(super) const SUMMARY: &str = "--summary";
-pub(super) const TEXT: &str = "--text";
+pub(crate) const TEXT: &str = "--text";
 pub(super) const TIMEOUT: &str = "--timeout";
-pub(super) const URGENT: &str = "--urgent";
+pub(crate) const URGENT: &str = "--urgent";
 
 // refused options
 /// Each option of `send.py` that `send` knows and refuses.

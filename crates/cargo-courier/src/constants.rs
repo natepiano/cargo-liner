@@ -89,6 +89,8 @@ pub(crate) const LINE_BREAKS: [char; 10] = [
 
 // variables
 const HOME: &str = "HOME";
+/// The file that gets the count of the bytes that a command read. `measure` sets this variable.
+pub(crate) const MEASURE_FILE: &str = "COURIER_MEASURE_FILE";
 const RUNTIME_DIRECTORY: &str = "XDG_RUNTIME_DIR";
 const SESSIONS_DIRECTORY: &str = "NOTIFIER_SESSIONS_DIR";
 const SETTINGS_DIRECTORY: &str = "CONF_DIR";
@@ -138,6 +140,9 @@ pub(crate) fn run_root() -> Result<PathBuf, HomeError> {
         |runtime| Ok(runtime.join(PROGRAM)),
     )
 }
+
+/// The file of `MEASURE_FILE`. A command that `measure` does not start has none.
+pub(crate) fn measure_file() -> Option<PathBuf> { path_variable(MEASURE_FILE) }
 
 /// The staff record: `$STAFF_FILE` or `~/.local/state/staff/staff.json`.
 pub(crate) fn staff_record() -> Result<PathBuf, HomeError> {

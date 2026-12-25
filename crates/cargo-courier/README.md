@@ -3,7 +3,7 @@
 Send, store and confirm messages between agent sessions.
 One executable holds each command.
 
-`send`, `status`, `receive`, `staff-index`, `wake`, `repair`, `restore`, `prompt record`, `listen` and `hook-check` work.
+`send`, `status`, `receive`, `staff-index`, `wake`, `repair`, `restore`, `prompt record`, `listen`, `hook-check` and `measure` work.
 Each other command prints a `REFUSED` line and returns 2.
 
 ## Commands
@@ -406,6 +406,48 @@ Routine mail leaves the places of `courier.mailbox.urgent_messages` free. A valu
 A zone that is absent or not valid gives UTC.
 The zone file comes from the first of these folders that has it: `$TZDIR`, `/etc/zoneinfo` and `/usr/share/zoneinfo`.
 A relative path in `XDG_STATE_HOME` or `XDG_RUNTIME_DIR` is ignored.
+
+## `measure`
+
+`measure <scenario> --out <path> [--runs <number>]` runs other commands of the program and reports what each of them uses.
+The folder `--out` must be absent or empty, and its absolute path must not have a `:`, which ends a folder name in `PATH`. `--runs` repeats the scenario, and its default is 1.
+Each run has its own machine, and `limits` has one for each group of cases. A machine is a folder with its own settings, staff record and state. No command gets a variable or a path of the caller, and no message goes to a real conversation. `measure` itself does the work of the Claude Courier and of the recipient, so no time in the report is the time of a model.
+At the end, `measure` removes the machines. A signal that stops `measure` can leave folders with the name `courier-<process ID>-<number>` in `--out` and in `/tmp`. Remove them by hand.
+The command returns 0 for success, 2 for a usage error, and 3 when a run or a case failed. The first failed run is the last one.
+When `--out` has a file or a link with the name of a report file at the end, it stays as it is, and the command returns 3.
+
+| Scenario | What it measures |
+| --- | --- |
+| `startup` | The start of the program, first with no page of it in the file cache, then with all of them |
+| `send-stored` | `send` to a mailbox with a short text, a long text and a long text that JSON makes longer |
+| `send-direct-claude` | `send --urgent` to a Claude conversation that reads the message at once |
+| `claude-stored` | The delivery of one stored message, and of a group of two long messages in one notice |
+| `hook-check` | `hook-check` with the largest input that it accepts |
+| `listen-idle` | The memory of `listen` after its start, after 60 seconds and after 100 requests. It takes more than one minute. |
+| `receipt-checks` | Each receipt check of a message that the recipient never records. It takes 15 minutes. |
+| `status` | `status` of a stored message |
+| `prompt-record` | `prompt record` for a conversation with a stored message |
+| `urgent-deadline` | `send --urgent` to a conversation that does not read the message before the deadline |
+| `limits` | Commands that reach a limit. Each case passes only when the command stops there and gives the correct result. |
+
+### Report of `measure`
+
+`report.md` is a table for a person. `report.json` has the same numbers for a program, with times in microseconds and sizes in bytes.
+Each run has one row for each command and one row for the sum. The processor time and the peak memory of a command include the programs that it started and waited for.
+
+- The elapsed time of a run is the time from the start of its first command to the end of its last one. It includes the waits between them.
+- The `Floor` is the peak memory of the small process that starts a command, before that start. On Linux, the peak memory of the command includes it, so a peak near the `Floor` does not show how much less the command used. Both counts are approximate, so the peak can be a little below the `Floor`. On macOS, the peak does not include the `Floor`.
+- The size of a notice is the size of the text that the recipient got, with the lines of the program.
+- The time of the first input ends at the approved request, before the command writes the message to the recipient.
+- The peak memory of a sum is the largest peak of one process.
+- `Read` and `Written` are the counts of the system. They include the line with which the command gives its own count to `measure`, but not the bytes that it took from a socket.
+- `Counted` is the count of the program itself. It also has the bytes from a socket and the text of `--text`. The bytes that no reader counts are the unused input of `listen`, the error text of a timer program that failed, and the data that macOS gives about a process.
+
+A count can be incomplete. The report then gives the reason and no number, and each sum with that count is incomplete too.
+
+- On macOS, `Read` and `Written` are always incomplete, because the system does not give them.
+- `Counted` is incomplete when a signal stopped the command, or when the command could not write its count.
+- The first start of `startup` is absent on macOS, and also when `--out` is on a file system in memory. The program cannot be removed from the file cache there.
 
 ## Memory of a helper
 

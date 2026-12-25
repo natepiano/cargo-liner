@@ -30,7 +30,7 @@ pub(crate) enum Outcome {
 }
 
 impl Outcome {
-    const fn header(self) -> &'static str {
+    pub(crate) const fn header(self) -> &'static str {
         match self {
             Self::Sent => "SENT",
             Self::Kept => "KEPT",
@@ -41,7 +41,7 @@ impl Outcome {
         }
     }
 
-    const fn exit_code(self) -> u8 {
+    pub(crate) const fn exit_code(self) -> u8 {
         match self {
             Self::Sent | Self::Kept => 0,
             Self::Refused => 2,

@@ -3,11 +3,17 @@
 use std::io::Error;
 use std::io::ErrorKind;
 use std::io::Read;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
 use super::constants::CHUNK_BYTES;
 use crate::budget::AllowanceError;
 use crate::budget::Budget;
 use crate::budget::DeadlineError;
+
+/// The bytes that this process read. An inner and an outer `ReadAllowance` can both settle one
+/// byte, so an allowance cannot give this count.
+static READ_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// Why a bounded read stopped.
 #[derive(Debug, thiserror::Error)]
@@ -76,11 +82,22 @@ impl<'budget, R: Read> CountedReader<'budget, R> {
             );
             match result {
                 Err(error) if error.kind() == ErrorKind::Interrupted => {},
-                result => return Ok(result?),
+                result => {
+                    let count = result?;
+                    count_read(count);
+                    return Ok(count);
+                },
             }
         }
     }
 }
+
+/// Adds the bytes of one read to the count of this process. `CountedReader` does this for its own
+/// reads. A reader that does not use it calls this function one time for each byte that it reads.
+pub(crate) fn count_read(bytes: usize) { READ_BYTES.fetch_add(bytes as u64, Ordering::Relaxed); }
+
+/// The bytes that this process read until now.
+pub(crate) fn counted_reads() -> u64 { READ_BYTES.load(Ordering::Relaxed) }
 
 /// Reads the whole input. It holds at most `cap` bytes and reads at most one byte more, which
 /// shows that the input is too large.
@@ -120,6 +137,7 @@ mod tests {
     use std::time::Duration;
 
     use super::CHUNK_BYTES;
+    use super::CountedReader;
     use super::ReadError;
     use super::read_capped;
     use crate::bounded::fixture;
@@ -142,6 +160,21 @@ mod tests {
         let error = read_capped(input(usize::MAX), cap, &mut budget).unwrap_err();
         assert!(matches!(error, ReadError::TooLarge));
         assert_eq!(budget.reads.used(), cap as u64 + 1);
+    }
+
+    #[test]
+    fn the_count_has_each_read_one_time() {
+        // Other tests of this process can read at the same time, but not so many bytes.
+        const INPUT_BYTES: usize = 16 * 1_024 * 1_024;
+        let before = super::counted_reads();
+        let mut budget = fixture::budget(u64::MAX);
+        let mut reader = CountedReader::new(input(INPUT_BYTES), &mut budget);
+        let mut chunk = [0; CHUNK_BYTES];
+        while reader.read(&mut chunk).unwrap() > 0 {}
+
+        let count = super::counted_reads() - before;
+        let expected = INPUT_BYTES as u64;
+        assert!((expected..2 * expected).contains(&count), "{count}");
     }
 
     #[test]

@@ -288,11 +288,15 @@ mod tests {
             });
             connection.write_once(&frame, LONG_WAIT, &mut tests::ample())
         });
+        // macOS gives `NotConnected` when the close comes during a write.
         assert!(
             matches!(
                 &result,
                 WriteResult::Partial(error)
-                    if matches!(error.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset)
+                    if matches!(
+                        error.kind(),
+                        ErrorKind::BrokenPipe | ErrorKind::ConnectionReset | ErrorKind::NotConnected
+                    )
             ),
             "{result:?}"
         );

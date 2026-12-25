@@ -4,9 +4,17 @@
 mod folder;
 #[path = "support/machine.rs"]
 mod machine;
+#[path = "support/recorders.rs"]
+mod recorders;
 #[path = "support/request.rs"]
 mod request;
+#[path = "support/request_replies.rs"]
+mod request_replies;
 mod support;
+#[path = "support/temporary_machine.rs"]
+mod temporary_machine;
+#[path = "support/tree.rs"]
+mod tree;
 #[path = "support/two_machines.rs"]
 mod two_machines;
 

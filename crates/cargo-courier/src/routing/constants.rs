@@ -6,7 +6,7 @@ use crate::bounded::json_shape::ShapeLimits;
 use crate::cli::arguments::OptionForm;
 
 // command line
-pub(super) const BUILD: &str = "build";
+pub(crate) const BUILD: &str = "build";
 pub(super) const BUILD_COMMAND: &str = "staff-index build";
 pub(super) const BUILD_OPTIONS: [(&str, OptionForm); 2] = [
     (OUT_OPTION, OptionForm::Value),

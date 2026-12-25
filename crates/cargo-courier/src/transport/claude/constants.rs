@@ -98,7 +98,7 @@ pub(super) const HOOK_EVENT: &str = "PreToolUse";
 /// The bytes of the hook input besides the message.
 const HOOK_FIELD_BYTES: usize = 32_768;
 /// The largest hook input that is read.
-pub(super) const HOOK_INPUT_BYTES: usize =
+pub(crate) const HOOK_INPUT_BYTES: usize =
     HOOK_MESSAGE_COPIES * ESCAPED_BYTES * HOOK_MESSAGE_BYTES + HOOK_FIELD_BYTES;
 pub(super) const HOOK_LIMITS: ShapeLimits = ShapeLimits {
     bytes:  HOOK_INPUT_BYTES,
@@ -172,7 +172,7 @@ pub(super) const PLACE_INTERVAL: Duration = Duration::from_secs(3);
 /// The time after which each place is free again when all places are in use.
 pub(super) const PLACES_WINDOW: Duration = PLACE_INTERVAL.saturating_mul(SEND_PLACES);
 /// The folder of the send limit in the state root.
-pub(super) const SEND_LIMIT_FOLDER: &str = "send_limit";
+pub(crate) const SEND_LIMIT_FOLDER: &str = "send_limit";
 pub(super) const SEND_LIMIT_LIMITS: ShapeLimits = ShapeLimits {
     bytes:  4_096,
     depth:  1,
@@ -181,7 +181,7 @@ pub(super) const SEND_LIMIT_LIMITS: ShapeLimits = ShapeLimits {
 /// The version of a file of the send limit.
 pub(super) const SEND_LIMIT_VERSION: u64 = 1;
 /// The messages that the Courier can send at once to one recipient.
-pub(super) const SEND_PLACES: u32 = 24;
+pub(crate) const SEND_PLACES: u32 = 24;
 
 /// The Courier always stays below the limit of Claude Code.
 const _: () =
