@@ -5,6 +5,7 @@ use std::fmt::Display;
 use std::fmt::Formatter;
 use std::time::Duration;
 
+use crate::mailbox::MAILBOX_MESSAGES;
 use crate::message::QuietPeriod;
 use crate::transport::RouteState;
 use crate::zone::ZoneError;
@@ -52,34 +53,26 @@ pub(crate) enum SettingError {
 }
 
 /// A rule between several settings.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub(crate) enum RelatedRule {
+    #[error("courier.batch.bytes is at most courier.mailbox.routine_bytes")]
     BatchFitsMailbox,
+    #[error("courier.message.body_bytes is at most courier.batch.bytes")]
     BodyFitsBatch,
+    #[error("courier.helper.target_bytes is at most courier.helper.maximum_bytes")]
     HelperTargetBelowMaximum,
+    #[error(
+        "the sum of courier.mailbox.routine_messages and courier.mailbox.urgent_messages is at \
+         most {MAILBOX_MESSAGES}"
+    )]
+    MessagesFitMailbox,
+    #[error("courier.receipt.check_bytes is at most courier.attempt.read_bytes")]
     ReceiptCheckFitsAttempt,
+    #[error(
+        "courier.receipt.keep_hours covers the sum of courier.retry.delays_seconds and the last \
+         number of courier.receipt.check_offsets_seconds"
+    )]
     ReceiptsOutlastRetries,
-}
-
-impl Display for RelatedRule {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::BatchFitsMailbox => {
-                "courier.batch.bytes is at most courier.mailbox.routine_bytes"
-            },
-            Self::BodyFitsBatch => "courier.message.body_bytes is at most courier.batch.bytes",
-            Self::HelperTargetBelowMaximum => {
-                "courier.helper.target_bytes is at most courier.helper.maximum_bytes"
-            },
-            Self::ReceiptCheckFitsAttempt => {
-                "courier.receipt.check_bytes is at most courier.attempt.read_bytes"
-            },
-            Self::ReceiptsOutlastRetries => {
-                "courier.receipt.keep_hours covers the sum of courier.retry.delays_seconds and \
-                 the last number of courier.receipt.check_offsets_seconds"
-            },
-        })
-    }
 }
 
 /// The smallest and the largest value of a number.

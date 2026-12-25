@@ -531,26 +531,30 @@ fn a_reservation_belongs_to_its_writer_while_it_runs() {
 
 #[test]
 fn a_batch_after_a_stopped_writer_has_a_new_start() {
-    let scene = Scene::new();
     let request = batched(fixture::message("body"));
-    scene.stop_a_writer(request.message.id, QUIET);
-    // The damaged file of the writer stayed in `pending/`, and the owner removed it.
-    scene.change(|schedule| {
-        let notice = NoticeCondition::Damaged {
-            message: request.message.id,
-            place:   ItemPlace::Pending,
-        };
-        schedule.request_notice(notice, start());
-    });
-    let now = start().plus(Duration::from_mins(20));
-    assert_eq!(
-        scene.admit(&request, now).unwrap(),
-        Admitted::Stored {
-            due:  now.plus(QUIET),
-            wait: HandoffWait::Batch,
+    let damaged = NoticeCondition::Damaged {
+        message: request.message.id,
+        place:   ItemPlace::Pending,
+    };
+    // The writer left no file. Or its damaged file stayed in `pending/`, and the owner removed it.
+    for notice in [None, Some(damaged)] {
+        let scene = Scene::new();
+        scene.stop_a_writer(request.message.id, QUIET);
+        if let Some(notice) = notice {
+            scene.change(|schedule| {
+                schedule.request_notice(notice, start());
+            });
         }
-    );
-    assert_eq!(scene.state().0.notices, []);
+        let now = start().plus(Duration::from_mins(20));
+        assert_eq!(
+            scene.admit(&request, now).unwrap(),
+            Admitted::Stored {
+                due:  now.plus(QUIET),
+                wait: HandoffWait::Batch,
+            }
+        );
+        assert_eq!(scene.state().0.notices, []);
+    }
 }
 
 #[test]

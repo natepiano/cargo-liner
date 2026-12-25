@@ -70,6 +70,7 @@ use setting_reader::SettingReader;
 use crate::budget::RemainingBudget;
 use crate::constants::zone_folders;
 use crate::identity::MachineName;
+use crate::mailbox::MAILBOX_MESSAGES;
 use crate::transport::RouteState;
 use crate::zone::Zone;
 
@@ -379,6 +380,10 @@ impl Settings {
             Some(RelatedRule::BodyFitsBatch)
         } else if self.helper.target_bytes > self.helper.maximum_bytes {
             Some(RelatedRule::HelperTargetBelowMaximum)
+        } else if self.mailbox.routine.messages + self.mailbox.urgent.messages
+            > MAILBOX_MESSAGES as u64
+        {
+            Some(RelatedRule::MessagesFitMailbox)
         } else if self.receipts.keep < retry_end {
             Some(RelatedRule::ReceiptsOutlastRetries)
         } else {
@@ -408,6 +413,11 @@ impl Settings {
                 self.helper.target_bytes = HELPER_TARGET_BYTES.default;
                 self.helper.maximum_bytes = HELPER_MAXIMUM_BYTES.default;
                 HELPER_TARGET_BYTES.key
+            },
+            RelatedRule::MessagesFitMailbox => {
+                self.mailbox.routine.messages = MAILBOX_ROUTINE_MESSAGES.default;
+                self.mailbox.urgent.messages = MAILBOX_URGENT_MESSAGES.default;
+                MAILBOX_ROUTINE_MESSAGES.key
             },
             RelatedRule::ReceiptsOutlastRetries => {
                 self.receipts.keep = hours(RECEIPT_KEEP_HOURS.default);
@@ -497,15 +507,25 @@ mod tests {
     use tempfile::TempDir;
 
     use super::BATCH_BYTES;
+    use super::BATCH_MESSAGES;
     use super::CODEX_DAEMON_FILE;
     use super::MACHINES_FILE;
+    use super::MAILBOX_ROUTINE_MESSAGES;
+    use super::MAILBOX_URGENT_MESSAGES;
     use super::Machine;
     use super::Platform;
+    use super::RECEIPT_PAGE_ENTRIES;
     use super::REPEAT_FILE;
+    use super::REPEAT_KEYS;
+    use super::Rule;
     use super::SEND_FILE;
     use super::Settings;
     use super::ZONE_FILE;
+    use super::constants::LARGEST_BATCH_MESSAGES;
     use crate::identity::MachineName;
+    use crate::mailbox::MAILBOX_MESSAGES;
+    use crate::mailbox::RECEIPT_PAGE_ENTRIES as LARGEST_RECEIPT_PAGE_ENTRIES;
+    use crate::mailbox::REPEAT_TEXTS;
     use crate::transport::RouteState;
     use crate::transport::claude;
     use crate::zone::Zone;
@@ -741,6 +761,71 @@ max_keys=256
             assert!(lines[0].contains(reason), "{lines:?}");
             assert_eq!(values(settings), defaults, "{line}");
         }
+    }
+
+    #[test]
+    fn a_count_outside_its_range_takes_the_default() {
+        let defaults = values(load(""));
+        for (file, rule, last) in [
+            (SEND_FILE, BATCH_MESSAGES, LARGEST_BATCH_MESSAGES),
+            (
+                SEND_FILE,
+                RECEIPT_PAGE_ENTRIES,
+                LARGEST_RECEIPT_PAGE_ENTRIES as u64,
+            ),
+            (SEND_FILE, MAILBOX_ROUTINE_MESSAGES, MAILBOX_MESSAGES as u64),
+            (SEND_FILE, MAILBOX_URGENT_MESSAGES, MAILBOX_MESSAGES as u64),
+            (REPEAT_FILE, REPEAT_KEYS, REPEAT_TEXTS as u64),
+        ] {
+            let key = rule.key;
+            // A load is no proof here, because the largest count of one priority leaves no place
+            // for the other one.
+            assert_eq!(rule.parse(&last.to_string()).unwrap(), last, "{key}");
+
+            for refused in [0, last + 1] {
+                let folder = folder_with("", "zone=Fixed", Some(MACHINES));
+                let path = folder.path().join(file);
+                let text = fs::read_to_string(&path).unwrap();
+                fs::write(&path, format!("{key}={refused}\n{text}")).unwrap();
+                let settings = load_from(&folder);
+                assert_eq!(
+                    fault_lines(&settings),
+                    [format!(
+                        "{file}: {key}: the value is not in the range 1..{last}"
+                    )]
+                );
+                assert_eq!(values(settings), defaults, "{key}={refused}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_message_counts_of_both_priorities_share_one_mailbox() {
+        // No count has its default, so the reset of each key shows.
+        let urgent = MAILBOX_URGENT_MESSAGES.default + 1;
+        let routine = MAILBOX_MESSAGES as u64 - urgent;
+        let load_counts = |routine: u64| {
+            load(&format!(
+                "courier.mailbox.routine_messages={routine}\n\
+                 courier.mailbox.urgent_messages={urgent}"
+            ))
+        };
+
+        let full = load_counts(routine);
+        assert_eq!(fault_lines(&full), [""; 0]);
+        assert_eq!(full.mailbox.routine.messages, routine);
+        assert_eq!(full.mailbox.urgent.messages, urgent);
+
+        let above = load_counts(routine + 1);
+        assert_eq!(
+            fault_lines(&above),
+            [format!(
+                "send.conf: courier.mailbox.routine_messages: this rule is not met: the sum of \
+                 courier.mailbox.routine_messages and courier.mailbox.urgent_messages is at most \
+                 {MAILBOX_MESSAGES}"
+            )]
+        );
+        assert_eq!(values(above), values(load("")));
     }
 
     #[test]
