@@ -155,6 +155,14 @@ impl ScriptedTransport<'_> {
     }
 
     pub(crate) fn count(&self) -> usize { self.submitted.lock().unwrap().len() }
+
+    /// The next answer, when it is `SubmitResult::Later`.
+    fn take_later(&self) -> Option<SubmitResult> {
+        self.submits
+            .lock()
+            .unwrap()
+            .pop_front_if(|result| matches!(result, SubmitResult::Later(_)))
+    }
 }
 
 impl Transport for ScriptedTransport<'_> {
@@ -173,6 +181,10 @@ impl Transport for ScriptedTransport<'_> {
         before_write: &dyn Fn() -> PreWrite,
         _: &mut Budget,
     ) -> SubmitResult {
+        // A route with no free place does not ask, and no text goes out.
+        if let Some(later) = self.take_later() {
+            return later;
+        }
         if self.asks != Asks::Never && before_write() == PreWrite::Stop {
             return SubmitResult::Rejected(RejectionReason::Stopped);
         }
@@ -1501,6 +1513,88 @@ fn a_retry_that_does_not_submit_keeps_its_attempt() {
 }
 
 #[test]
+fn too_many_session_record_bytes_use_no_attempt_at_the_last_retry() {
+    let fixture = Fixture::new();
+    let mut scene = Scene::open(fixture.root());
+    // The first retry is the last attempt, so a normal rejection ends the delivery.
+    scene.settings.delivery.retry_delays = vec![Duration::from_secs(30)];
+    let (delivery, _) = scene.refuse_new();
+    // The transport finds this before it asks for the permission to write.
+    let transport = ScriptedTransport {
+        asks: Asks::Never,
+        ..ScriptedTransport::with(
+            &[SubmitResult::Rejected(
+                RejectionReason::SessionRecordsTooLarge(131_072),
+            )],
+            &[],
+        )
+    };
+
+    let refused = scene.retry(&transport, delivery, after(30)).unwrap();
+    assert!(
+        matches!(
+            refused,
+            Delivered::RouteRefused(RouteError::SessionRecordsTooLarge(131_072))
+        ),
+        "{refused:?}"
+    );
+    let repair_time = after(30).plus(scene.settings.repair_interval);
+    scene.assert_first_attempt(repair_time);
+    let (schedule, _) = scene.state();
+    assert_eq!(schedule.deadlines.retry, Some(repair_time));
+    assert_eq!(schedule.notices.len(), 0);
+    assert_eq!(scene.files(PENDING_FOLDER), 1);
+}
+
+#[test]
+fn a_refusal_at_the_limit_uses_no_attempt_and_makes_no_notice() {
+    let fixture = Fixture::new();
+    let scene = Scene::open(fixture.root());
+    let message = scene.add_new("body", arrival());
+    let selection = select(&[&message]);
+    let transport = ScriptedTransport::with(
+        &[
+            SubmitResult::Later(after(3)),
+            REFUSED,
+            SubmitResult::Later(after(40)),
+        ],
+        &[ReceiptCheck::Confirmed],
+    );
+
+    let first = scene.deliver(&transport, &selection, due()).unwrap();
+    assert!(
+        matches!(first, Delivered::Later(free) if free == after(3)),
+        "{first:?}"
+    );
+    assert_eq!((transport.count(), scene.unclaimed()), (0, 1));
+    assert_eq!(scene.claims(), []);
+    assert_eq!(scene.files(PENDING_FOLDER), 1);
+    assert_eq!(scene.state().0.notices.len(), 0);
+
+    // The next attempt is the first one that counts.
+    let refused = scene.deliver(&transport, &selection, after(3)).unwrap();
+    assert!(matches!(refused, Delivered::Rejected), "{refused:?}");
+    scene.assert_first_attempt(after(33));
+
+    let delivery = scene.delivery();
+    let retry = scene.retry(&transport, delivery, after(33)).unwrap();
+    assert!(
+        matches!(retry, Delivered::Later(free) if free == after(40)),
+        "{retry:?}"
+    );
+    scene.assert_first_attempt(after(40));
+    let (schedule, _) = scene.state();
+    assert_eq!(schedule.deadlines.retry, Some(after(40)));
+    assert_eq!(schedule.notices.len(), 0);
+    assert_eq!(transport.count(), 1);
+
+    let last = scene.retry(&transport, delivery, after(40)).unwrap();
+    assert!(matches!(last, Delivered::Confirmed), "{last:?}");
+    assert_eq!(transport.count(), 2);
+    scene.assert_delivered(&[message.id]);
+}
+
+#[test]
 fn a_late_proof_completes_an_uncertain_delivery() {
     let fixture = Fixture::new();
     let scene = Scene::open(fixture.root());
@@ -1510,6 +1604,8 @@ fn a_late_proof_completes_an_uncertain_delivery() {
         &[
             ReceiptCheck::NotFound,
             ReceiptCheck::Stopped(StopReason::Unreadable),
+            // The input still waits, so this answer changes nothing.
+            ReceiptCheck::Queued,
         ],
     );
     let delivered = scene

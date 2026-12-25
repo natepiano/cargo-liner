@@ -57,27 +57,39 @@ Each other message goes to the mailbox on the machine of the recipient. Stored u
 | Case | Header | `SEND_STATE` |
 | --- | --- | --- |
 | The recipient recorded the urgent message | `SENT` | `confirmed` |
-| The session of the recipient accepted the direct message, and no proof of a record came in time | `SENT` | `submitted` |
+| The direct message is in the input queue of the recipient, and no proof came in time that the conversation read it | `SENT` | `submitted` |
 | The mailbox has the message, and the first line gives its due time or its next step | `KEPT` | `saved` |
+| The limit of messages to the recipient is reached. The mailbox has the urgent message and tries again at the time in the first line | `KEPT` | `saved` |
 | The mailbox submitted the urgent message, and the receipt checks continue | `KEPT` | `submitted` |
 | The stored urgent message can be at the recipient, and the receipt checks ended with no proof | `PENDING` | `uncertain` |
-| The direct message can be at the recipient, but its session did not confirm that it accepted the message, and no proof came in time | `PENDING` | `unknown` |
+| The direct message can be at the recipient, and no proof came in time | `PENDING` | `unknown` |
 | Another task stores the message, or the mailbox or the other machine gave no sure answer | `PENDING` | `unknown` |
 | Proof exists that the message was not stored and did not go to the recipient. After a lost reply, this can also be the stored result: the delivery failed | `FAILED` | `failed` |
+| The limit of messages to the recipient is reached for a direct message. Nothing was sent, and the first line gives the time from which the next message can go | `FAILED` | `failed` |
 | The file of the stored urgent message was absent or damaged before the delivery. Nothing went to the recipient, and no try follows. You can send the message again | `FAILED` | `failed` |
 | The mailbox is full, or the message or its address does not fit | `REFUSED` | none |
 | The repeat rule held the copy | `HELD` | none |
 
-`SENT` means that the session of the recipient has the message. `SEND_STATE` says if a record of it is proved (`confirmed`) or not proved (`submitted`).
-A session accepts a direct message when it replies to the complete message. A closed connection, a passed time limit or a reply that is not readable does not prove that.
-The wait for this reply is 10 seconds at most. The receipt checks use the time that is then left of `courier.urgent.total_seconds`, and it can be zero.
-After `SENT` with `submitted`, the session takes the message at its next step. Do not send the message again.
+`SENT` means that the session of the recipient has the message. `SEND_STATE` says if the conversation read it (`confirmed`) or if only its input queue is proved to have it (`submitted`).
+`submitted` does not prove that the conversation read the message. A complete write alone proves nothing, and its result is `PENDING`.
+The receipt checks use the time that is left of `courier.urgent.total_seconds` after the write, and it can be zero.
+After `SENT` with `submitted`, the message waits in the input queue of the session. The session can end before it reads the message. Do not send the message again.
 After `PENDING`, do what `SEND_ACTION` says and do not send the message again.
 `status` knows only stored mail. For direct mail, ask the recipient.
 A `send` that is stopped before its end prints no result. The message can be stored or delivered, so ask the recipient before you send it again.
-The cause of a delivery that waits for the next try is on stderr. The cause of a lost message file is there too.
+The cause of a delivery that waits for the next try is on stderr. The cause of a lost message file is there too. At the limit of messages to the recipient, only the first line gives the cause.
 An urgent delivery on this machine uses one of the `courier.slots.urgent`, also when no mailbox stores the message. A direct delivery uses the slot only until its submission ends, and its receipt checks use no slot. When the slot is free again, `send` wakes the mailbox that waits longest for an urgent slot. An error of this wake does not change the result.
 `courier.urgent.total_seconds` is the time limit of urgent mail.
+A `send` to a recipient on a machine without `cargo-courier` gives `FAILED`, and nothing is sent or stored.
+
+### Limit of messages to a Claude conversation
+
+A Claude session silently drops messages that come too fast from one sender address. Thus the program limits its messages before it writes them.
+24 messages can go at once from one sender address to one conversation. After that, one more message can go each 3 seconds.
+The limit counts direct mail and stored mail together, and each try that is about to write counts.
+At the limit, nothing goes out. A stored message stays in the mailbox and goes later, and this uses no try. A direct message gives `FAILED`, and you can send it again from the time in the first line.
+The program keeps the limit in the folder `send_limit/` of the state folder. When this folder cannot be used, nothing goes out.
+The limit uses the clock of the machine. A clock that goes forward can free places too early, and the session can then drop a message.
 
 ## `status`
 
@@ -139,7 +151,7 @@ A route that is `off` keeps all mail. The Codex route is not built, so its mail 
 Before the first byte leaves, the mailbox records that the delivery can reach the recipient. After that, only proof that the recipient got nothing permits another try.
 A delivery without proof is not sent again.
 
-At its end, the command makes sure that a timer exists for the first work that remains. It keeps a timer that already covers this work. Work that no route or slot takes waits `courier.repair.interval_seconds`.
+At its end, the command makes sure that a timer exists for the first work that remains. It keeps a timer that already covers this work. Work that no route or slot takes waits `courier.repair.interval_seconds`. Mail that is at the limit of messages to the recipient waits only until the next message can go. The other work keeps its time.
 After `courier.wake.cpu_seconds` of processor time, the command begins no more work and leaves the rest to the next timer.
 The timer is a unit of the systemd user manager, so `systemd-run` and `systemctl` must be in `PATH`. A timer on another machine is not built.
 An absent mailbox or a mailbox with no work starts no timer and gives success.
@@ -261,6 +273,10 @@ A sender gives it one request at a time through sockets. No file holds the text 
 The folder of the sockets is `$XDG_RUNTIME_DIR/cargo-courier`.
 With no `XDG_RUNTIME_DIR`, it is `run` in the state folder `$XDG_STATE_HOME/cargo-courier`.
 
+A delivery searches the Claude session records for the process of the recipient. One search accepts at most 256 records with 131,072 bytes together.
+Above a limit, nothing goes out, and the cause names the limit. This does not mean that the recipient has no process.
+Direct mail then gives `FAILED`. Above the byte limit, stored mail stays in the mailbox and goes later, and this uses no try.
+
 ### `listen`
 
 `listen --session <ID>` waits for the requests to the Courier.
@@ -328,7 +344,7 @@ The Courier then gets no approval from the check, and the sender refuses the req
 A message is `confirmed` only when the transcript of the conversation has its complete text.
 The transcript is the file `<conversation>.jsonl` in one project folder of `~/.claude/projects`.
 An idle conversation records the message as a `user` record. A conversation at work records it as an `attachment` record when its running step ends.
-A record of the input queue is no proof.
+A record of the input queue never makes a message `confirmed`. For direct mail it proves `submitted`, and the checks continue. For stored mail it changes nothing.
 A conversation with no transcript, or with two different ones, gets no delivery.
 
 `courier.receipt.check_offsets_seconds` applies to stored mail only. It gives the times of the checks after the submission. More numbers give more checks.
@@ -344,7 +360,7 @@ All checks of one attempt share `courier.attempt.read_bytes`. Its default and it
 A stored message with no proof after the last check stays in the mailbox, and the program does not send it again.
 Its delivery is then `uncertain`, and the mailbox stores one request for a notice to the owner.
 A damaged delivery record in the mailbox also gives one request for this notice, at any time. The program does not send the notice yet.
-No mailbox stores a direct message. With no proof at the end of its checks, `send` prints `submitted` or `unknown`, and no later check follows.
+No mailbox stores a direct message. With no proof that the conversation read it at the end of its checks, `send` prints `submitted` or `unknown`, and no later check follows.
 
 ## Results
 
@@ -352,7 +368,7 @@ No mailbox stores a direct message. With no proof at the end of its checks, `sen
 
 | Header | Exit | Meaning |
 | --- | ---: | --- |
-| `SENT` | 0 | The session of the recipient has the message. `SEND_STATE` says if a record of the complete input is proved. |
+| `SENT` | 0 | The session of the recipient has the message. `SEND_STATE` says if it is proved that the conversation read the message. |
 | `KEPT` | 0 | The mailbox has the complete message and a recovery deadline. |
 | `REFUSED` | 2 | Rejected before any write. Nothing is kept. |
 | `FAILED` | 3 | Proof exists that the destination did not accept the message. |

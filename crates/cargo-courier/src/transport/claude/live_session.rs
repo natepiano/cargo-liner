@@ -9,11 +9,16 @@ use std::path::PathBuf;
 use serde_json::Value;
 
 use super::constants::MAX_RECORDS;
+use super::constants::MAX_SEARCH_BYTES;
 use super::constants::RECORD_EXTENSION;
+use super::endpoint::Endpoint;
 use super::session_record;
 use super::session_record::RecordError;
+use super::session_record::SessionRecord;
 use crate::bounded::ReadError;
 use crate::budget::Budget;
+use crate::budget::ReadAllowance;
+use crate::identity::NativeId;
 use crate::process;
 use crate::process::Liveness;
 use crate::process::Pid;
@@ -36,6 +41,9 @@ pub(super) enum SessionError {
     Ambiguous,
     #[error("the folder has more than {MAX_RECORDS} session records")]
     TooManyRecords,
+    /// The search did not read each record, so this says nothing about the conversation.
+    #[error("the session records have more than {MAX_SEARCH_BYTES} bytes")]
+    TooManyBytes,
     #[error("the folder of the session records is not readable")]
     Folder(#[source] Error),
     /// A record that is not readable can be the record of the conversation.
@@ -57,32 +65,85 @@ impl From<ProcessError> for SessionError {
     }
 }
 
+impl From<RecordError> for SessionError {
+    fn from(error: RecordError) -> Self {
+        match error {
+            RecordError::Absent => Self::NotLive,
+            RecordError::Read(error @ (ReadError::Allowance(_) | ReadError::Deadline(_))) => {
+                Self::Stopped(error)
+            },
+            error => Self::Unreadable(error),
+        }
+    }
+}
+
+/// What the read of all records gives for one conversation.
+struct Search {
+    /// The records of the conversation.
+    records:   Vec<SessionRecord>,
+    /// The error when no record gives a running process.
+    not_found: SessionError,
+}
+
+/// Whether a process accepts messages.
+enum MessageSocket {
+    Open(PathBuf),
+    Closed,
+}
+
+/// The socket of the Courier session, from the one record of the process of `endpoint`.
+///
+/// `Endpoint::of_holder` proves that this process runs. This function does not look for a second
+/// process of the conversation.
+pub(super) fn courier_socket(
+    sessions: &Path,
+    endpoint: &Endpoint,
+    budget: &mut Budget,
+) -> Result<PathBuf, SessionError> {
+    let (NativeId::Claude(session) | NativeId::Codex(session)) = &endpoint.session;
+    let record = session_record::read(&session_record::path(endpoint.pid, sessions), budget)?;
+    if (record.pid, &record.proc_start, &record.session_id)
+        != (endpoint.pid, &endpoint.start, session)
+    {
+        return Err(SessionError::NotLive);
+    }
+    match message_socket(record.messaging_socket_path)? {
+        MessageSocket::Open(socket) => Ok(socket),
+        MessageSocket::Closed => Err(SessionError::NotLive),
+    }
+}
+
 /// Finds the one running process of the conversation `session` in the folder `sessions`.
 pub(super) fn find(
     sessions: &Path,
     session: &str,
     budget: &mut Budget,
 ) -> Result<LiveSession, SessionError> {
+    let left = budget.reads.remaining();
+    let mut search_budget = Budget {
+        reads:    ReadAllowance::new(left.min(MAX_SEARCH_BYTES + 1)),
+        deadline: budget.deadline,
+    };
+    let result = search(sessions, session, &mut search_budget);
+    budget.reads.debit(search_budget.reads.used());
+    let Search {
+        records,
+        mut not_found,
+    } = match result {
+        // The attempt had enough bytes, so the limit of the search stopped it.
+        Err(SessionError::Stopped(ReadError::Allowance(_))) if left > MAX_SEARCH_BYTES => {
+            return Err(SessionError::TooManyBytes);
+        },
+        result => result?,
+    };
+
     let mut found = None;
-    let mut unreadable = None;
-    for path in record_paths(sessions)? {
-        let record = match session_record::read(&path, budget) {
-            Ok(record) if record.session_id == session => record,
-            // Claude removes the record of a process that ends.
-            Ok(_) | Err(RecordError::Absent) => continue,
-            Err(RecordError::Read(error @ (ReadError::Allowance(_) | ReadError::Deadline(_)))) => {
-                return Err(SessionError::Stopped(error));
-            },
+    for record in records {
+        let socket = match message_socket(record.messaging_socket_path) {
+            Ok(MessageSocket::Open(socket)) => socket,
+            Ok(MessageSocket::Closed) => continue,
             Err(error) => {
-                unreadable = Some(error);
-                continue;
-            },
-        };
-        let socket = match record.messaging_socket_path {
-            Value::String(path) if is_socket(Path::new(&path)) => PathBuf::from(path),
-            Value::Null | Value::String(_) => continue,
-            _ => {
-                unreadable = Some(RecordError::Socket);
+                not_found = SessionError::Unreadable(error);
                 continue;
             },
         };
@@ -98,7 +159,25 @@ pub(super) fn find(
             return Err(SessionError::Ambiguous);
         }
     }
-    found.ok_or_else(|| unreadable.map_or(SessionError::NotLive, SessionError::Unreadable))
+    found.ok_or(not_found)
+}
+
+/// Reads each record of the folder `sessions` for the conversation `session`.
+fn search(sessions: &Path, session: &str, budget: &mut Budget) -> Result<Search, SessionError> {
+    let mut records = Vec::new();
+    let mut not_found = SessionError::NotLive;
+    for path in record_paths(sessions)? {
+        match session_record::read(&path, budget) {
+            Ok(record) if record.session_id == session => records.push(record),
+            // Claude removes the record of a process that ends.
+            Ok(_) | Err(RecordError::Absent) => {},
+            Err(error) => match SessionError::from(error) {
+                error @ SessionError::Stopped(_) => return Err(error),
+                error => not_found = error,
+            },
+        }
+    }
+    Ok(Search { records, not_found })
 }
 
 /// The other files of the folder are not session records.
@@ -117,6 +196,17 @@ fn record_paths(sessions: &Path) -> Result<Vec<PathBuf>, SessionError> {
     Ok(paths)
 }
 
+/// Reads the `messagingSocketPath` of a record.
+fn message_socket(path: Value) -> Result<MessageSocket, RecordError> {
+    match path {
+        Value::String(path) if is_socket(Path::new(&path)) => {
+            Ok(MessageSocket::Open(PathBuf::from(path)))
+        },
+        Value::Null | Value::String(_) => Ok(MessageSocket::Closed),
+        _ => Err(RecordError::Socket),
+    }
+}
+
 fn is_socket(path: &Path) -> bool {
     path.is_absolute() && fs::metadata(path).is_ok_and(|file| file.file_type().is_socket())
 }
@@ -129,6 +219,7 @@ fn is_socket(path: &Path) -> bool {
 mod tests {
     use std::fs;
     use std::os::unix::net::UnixListener;
+    use std::path::PathBuf;
     use std::process;
     use std::time::Duration;
 
@@ -136,10 +227,15 @@ mod tests {
     use serde_json::json;
     use tempfile::TempDir;
 
+    use super::Endpoint;
     use super::LiveSession;
     use super::MAX_RECORDS;
+    use super::MAX_SEARCH_BYTES;
+    use super::NativeId;
+    use super::RECORD_EXTENSION;
     use super::RecordError;
     use super::SessionError;
+    use super::courier_socket;
     use super::find;
     use crate::bounded::ReadError;
     use crate::budget::Budget;
@@ -280,6 +376,83 @@ mod tests {
                 ));
             }
         }
+    }
+
+    #[test]
+    fn the_search_reads_records_up_to_its_byte_limit() {
+        let fixture = Fixture::new();
+        // The spaces do not change the value of a record.
+        let largest =
+            |changes: &Value| format!("{:<1$}", fixture.record(changes), RECORD_LIMITS.bytes);
+        let bytes = RECORD_LIMITS.bytes as u64;
+        let records = MAX_SEARCH_BYTES / bytes;
+        assert_eq!(records * bytes, MAX_SEARCH_BYTES);
+        fixture.write(RECORD, &largest(&json!({})));
+        for number in 1..records {
+            fixture.write(
+                &format!("a{number}.json"),
+                &largest(&json!({ "sessionId": OTHER_SESSION })),
+            );
+        }
+        assert_eq!(fixture.find().unwrap(), fixture.live());
+
+        fixture.write("b.json", " ");
+        let mut budget = tests::ample();
+        assert!(matches!(
+            fixture.find_with(&mut budget),
+            Err(SessionError::TooManyBytes)
+        ));
+        assert_eq!(budget.reads.used(), MAX_SEARCH_BYTES + 1);
+
+        // Here the attempt has no more bytes, so the limit of the search is not the cause.
+        budget.reads = ReadAllowance::new(MAX_SEARCH_BYTES);
+        assert!(matches!(
+            fixture.find_with(&mut budget),
+            Err(SessionError::Stopped(ReadError::Allowance(_)))
+        ));
+        assert_eq!(budget.reads.remaining(), 0);
+    }
+
+    #[test]
+    fn the_socket_of_the_courier_comes_only_from_the_record_of_its_process() {
+        let fixture = Fixture::new();
+        let LiveSession { pid, start, socket } = fixture.live();
+        let file = format!("{pid}.{RECORD_EXTENSION}");
+        let endpoint = Endpoint {
+            session: NativeId::Claude(SESSION.to_owned()),
+            pid,
+            start,
+            wake_socket: PathBuf::new(),
+        };
+        let mut budget = tests::ample();
+        let mut read = || courier_socket(fixture.folder.path(), &endpoint, &mut budget);
+
+        // This record has the same process and conversation, but not the name of the process.
+        fixture.write_record("a.json", &json!({}));
+        assert!(matches!(read(), Err(SessionError::NotLive)));
+        for changes in [
+            json!({ "pid": 1 }),
+            json!({ "sessionId": OTHER_SESSION }),
+            json!({ "procStart": "1" }),
+            json!({ "messagingSocketPath": null }),
+        ] {
+            fixture.write_record(&file, &changes);
+            assert!(matches!(read(), Err(SessionError::NotLive)), "{changes}");
+        }
+        fixture.write_record(&file, &json!({ "messagingSocketPath": 5 }));
+        assert!(matches!(
+            read(),
+            Err(SessionError::Unreadable(RecordError::Socket))
+        ));
+
+        fixture.write_record(&file, &json!({}));
+        assert_eq!(read().unwrap(), socket);
+        let before = budget.reads.used();
+        courier_socket(fixture.folder.path(), &endpoint, &mut budget).unwrap();
+        assert_eq!(
+            budget.reads.used() - before,
+            fixture.record(&json!({})).len() as u64
+        );
     }
 
     #[test]

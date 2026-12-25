@@ -37,14 +37,23 @@ const ENDPOINT_FILE: &str = "endpoint.json";
 const GET_REQUEST: &[u8] = b"GET /request HTTP/1.1\r\nContent-Length: 0\r\n\r\n";
 /// The end of the head of an HTTP message.
 const HEAD_END: &str = "\r\n\r\n";
+/// The size of each record of `ClaudePeers::add_large_records`, the largest that the program reads.
+const LARGE_RECORD_BYTES: usize = 4_096;
+/// These records alone have 131,072 bytes, the limit of one search. The records of the two
+/// conversations bring the sum above it.
+const LARGE_RECORDS: usize = 32;
+/// The number of small records after a queue row. A command with the smallest read limit cannot
+/// read all of them.
+const LATER_RECORDS: usize = 64 * 1_024;
 const OK: &str = "HTTP/1.1 200 OK\r\n";
 /// The session record of the recipient.
 const RECIPIENT_RECORD: &str = "recipient.json";
 const RECIPIENT_SOCKET: &str = "recipient.sock";
-const REPLY: &str = "accepted";
 const SEND_TOOL: &str = "SendMessage";
 /// The session records below the home folder.
 const SESSIONS: &str = ".claude/sessions";
+/// A record with no use for the check.
+const SMALL_RECORD: &str = "{}\n";
 /// The folder of one project with its transcripts below the home folder.
 const TRANSCRIPTS: &str = ".claude/projects/project";
 const UDS_PREFIX: &str = "uds:";
@@ -102,7 +111,7 @@ impl Scene<'_> {
             fs::write(sessions.join(file), record.to_string())?;
         }
         fs::create_dir_all(self.home.join(TRANSCRIPTS))?;
-        fs::write(self.transcript(), "{}\n")
+        fs::write(self.transcript(), SMALL_RECORD)
     }
 
     /// Whether `listen` wrote its endpoint.
@@ -115,16 +124,16 @@ impl Scene<'_> {
     }
 }
 
-/// What the recipient does with a message that it takes.
+/// What the transcript of the recipient shows about a message that it takes.
 #[derive(Clone, Copy)]
 pub(crate) enum Recording {
-    /// It adds the message to its transcript.
+    /// The conversation read the message.
     Written,
+    /// The message waits in the input queue. `LATER_RECORDS` come after its row.
+    Queued,
     Missing,
-    /// It empties its transcript, so no later check can find the message.
+    /// The transcript is empty, so no later check can find the message.
     TranscriptEmptied,
-    /// It empties its transcript and closes the connection with no reply.
-    Unanswered,
 }
 
 /// The two conversations with the `listen` process of the Courier. The drop ends that process.
@@ -140,10 +149,9 @@ pub(crate) struct ClaudePeers<'a> {
 
 /// The input that the Courier gave to a request.
 struct Submitted {
-    /// The connection that waits for the reply.
-    courier:  UnixStream,
-    envelope: String,
-    frame:    String,
+    /// The connection that waits for the end of the request.
+    courier: UnixStream,
+    frame:   String,
 }
 
 impl<'a> ClaudePeers<'a> {
@@ -183,37 +191,26 @@ impl<'a> ClaudePeers<'a> {
     }
 
     /// Does the work of the Courier and of the recipient for the next request, and gives the text
-    /// that arrived.
+    /// that arrived. The recipient closes the connection with no reply, as a session does.
     pub(crate) fn deliver_next(&self, recording: Recording) -> io::Result<String> {
         let request = self.next_request()?;
-        let Submitted {
-            mut courier,
-            envelope,
-            frame,
-        } = submit(&request)?;
+        let envelope = envelope(&request)?;
+        // `send` cannot write before it has the input of the Courier, so the transcript has its
+        // last state before a check.
+        match recording {
+            Recording::Written => self.record(&envelope)?,
+            Recording::Queued => self.queue(&envelope)?,
+            Recording::Missing => {},
+            Recording::TranscriptEmptied => fs::write(self.scene.transcript(), "")?,
+        }
+        let Submitted { mut courier, frame } = submit(&request, &envelope)?;
 
         let mut sender = self.accept()?;
         let mut arrived = String::new();
         sender.read_to_string(&mut arrived)?;
         assert_eq!(arrived, frame);
-        match recording {
-            Recording::Written => self.record(&envelope)?,
-            Recording::Missing => {},
-            Recording::TranscriptEmptied | Recording::Unanswered => {
-                fs::write(self.scene.transcript(), "")?;
-            },
-        }
-        let reply = match recording {
-            Recording::Written | Recording::Missing | Recording::TranscriptEmptied => REPLY,
-            Recording::Unanswered => "",
-        };
-        // `send` waits for the reply or for the end of the connection, so the transcript has its
-        // last state before a check.
-        sender.write_all(reply.as_bytes())?;
         drop(sender);
-        let mut courier_reply = String::new();
-        courier.read_to_string(&mut courier_reply)?;
-        assert_eq!(courier_reply, reply);
+        assert_no_reply(&mut courier)?;
         Ok(field(&request, "message")?.to_owned())
     }
 
@@ -222,11 +219,27 @@ impl<'a> ClaudePeers<'a> {
     pub(crate) fn lose_recipient(&self) -> io::Result<()> {
         let request = self.next_request()?;
         fs::remove_file(self.scene.home.join(SESSIONS).join(RECIPIENT_RECORD))?;
-        let mut courier = submit(&request)?.courier;
-        let mut reply = String::new();
-        courier.read_to_string(&mut reply)?;
-        assert_eq!(reply, "");
-        Ok(())
+        let mut submitted = submit(&request, &envelope(&request)?)?;
+        assert_no_reply(&mut submitted.courier)
+    }
+
+    /// Adds valid session records of other conversations. All records together are then above the
+    /// limit of one search.
+    pub(crate) fn add_large_records(&self) -> io::Result<()> {
+        let record = json!({ "pid": 1, "sessionId": "other", "procStart": "1" }).to_string();
+        // The spaces do not change the value of the record.
+        let record = format!("{record:<LARGE_RECORD_BYTES$}");
+        self.large_records()
+            .try_for_each(|path| fs::write(path, &record))
+    }
+
+    pub(crate) fn remove_large_records(&self) -> io::Result<()> {
+        self.large_records().try_for_each(fs::remove_file)
+    }
+
+    fn large_records(&self) -> impl Iterator<Item = PathBuf> {
+        let sessions = self.scene.home.join(SESSIONS);
+        (0..LARGE_RECORDS).map(move |number| sessions.join(format!("other-{number}.json")))
     }
 
     /// Requires that no message waits at the recipient.
@@ -281,7 +294,7 @@ impl<'a> ClaudePeers<'a> {
         Ok(stream)
     }
 
-    /// Adds the message in `envelope` to the transcript, as an idle conversation does.
+    /// Adds the read record of the message in `envelope`, as an idle conversation does.
     fn record(&self, envelope: &str) -> io::Result<()> {
         let record = json!({
             "sessionId": self.scene.recipient,
@@ -293,10 +306,26 @@ impl<'a> ClaudePeers<'a> {
             },
             "origin": { "kind": "peer" },
         });
+        self.append(&format!("{record}\n"))
+    }
+
+    /// Adds the queue row of the message in `envelope` and then `LATER_RECORDS`.
+    fn queue(&self, envelope: &str) -> io::Result<()> {
+        let row = json!({
+            "type": "queue-operation",
+            "operation": "enqueue",
+            "timestamp": "2026-01-01T00:00:00.000Z",
+            "sessionId": self.scene.recipient,
+            "content": envelope,
+        });
+        self.append(&format!("{row}\n{}", SMALL_RECORD.repeat(LATER_RECORDS)))
+    }
+
+    fn append(&self, records: &str) -> io::Result<()> {
         let mut transcript = OpenOptions::new()
             .append(true)
             .open(self.scene.transcript())?;
-        transcript.write_all(format!("{record}\n").as_bytes())
+        transcript.write_all(records.as_bytes())
     }
 }
 
@@ -322,13 +351,17 @@ fn get_request(socket: &str) -> io::Result<Value> {
     Ok(serde_json::from_str(body)?)
 }
 
-/// Gives the text of `request` to its address, as Claude does for the approved tool call.
-fn submit(request: &Value) -> io::Result<Submitted> {
+/// The text of `request` in the envelope that Claude puts around it.
+fn envelope(request: &Value) -> io::Result<String> {
     let text = field(request, "message")?;
-    let address = field(request, "to")?;
-    let envelope = format!(
+    Ok(format!(
         "<cross-session-message from=\"a\" from-name=\"b\">\n{text}\n</cross-session-message>"
-    );
+    ))
+}
+
+/// Gives `envelope` to the address of `request`, as Claude does for the approved tool call.
+fn submit(request: &Value, envelope: &str) -> io::Result<Submitted> {
+    let address = field(request, "to")?;
     let frame = json!({
         "type": "user",
         "priority": "next",
@@ -338,11 +371,15 @@ fn submit(request: &Value) -> io::Result<Submitted> {
     let mut courier = connect(address.strip_prefix(UDS_PREFIX).unwrap_or(address))?;
     courier.write_all(frame.as_bytes())?;
     courier.shutdown(Shutdown::Write)?;
-    Ok(Submitted {
-        courier,
-        envelope,
-        frame,
-    })
+    Ok(Submitted { courier, frame })
+}
+
+/// Requires that the connection of the Courier ends with no byte.
+fn assert_no_reply(courier: &mut UnixStream) -> io::Result<()> {
+    let mut reply = String::new();
+    courier.read_to_string(&mut reply)?;
+    assert_eq!(reply, "");
+    Ok(())
 }
 
 fn connect(socket: &str) -> io::Result<UnixStream> {

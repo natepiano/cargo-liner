@@ -27,6 +27,10 @@ pub(crate) enum RouteError {
     StaleEndpoint,
     #[error("the recipient is not live")]
     NotLive,
+    /// The search for the process of the recipient stopped at this limit, so this says nothing
+    /// about the recipient.
+    #[error("the session records have more than {0} bytes")]
+    SessionRecordsTooLarge(u64),
     #[error("the record of the conversation is not found")]
     NoTranscript,
     #[error("more than one record of the conversation exists")]

@@ -77,8 +77,15 @@ const RECORDED: Lines<'static> = (
     ["SENT", "the recipient recorded the message"],
     [None, Some("confirmed"), None],
 );
+/// The folder of the send limit below the folder of the state.
+const SEND_LIMIT: &str = "cargo-courier/send_limit";
 const SLEEPER: &str = "staff-s00000000008";
 const SLOTS: &str = "cargo-courier/slots";
+/// The smallest value that the program accepts for `courier.receipt.check_bytes`. It comes from the
+/// default of `courier.batch.bytes`, and the README names it.
+const SMALLEST_CHECK_BYTES: u64 = 147_466;
+/// The cause when the session records are above the limit of one search.
+const TOO_MANY_RECORD_BYTES: &str = "the session records have more than 131072 bytes";
 const TRIED_AGAIN: Lines<'static> = (
     ["KEPT", "saved; the mailbox tries again"],
     [None, Some("saved"), None],
@@ -346,17 +353,56 @@ fn assert_wakes(machine: &Machine, mailbox: &str, starts: usize) -> io::Result<(
     Ok(())
 }
 
-/// Requires that no file is below the folder of the state, except the files of the slots, and that
-/// no timer started.
+/// Requires that no file is below the folder of the state, except the files of the slots and of the
+/// send limit, and that no timer started.
 fn assert_nothing_stored(machine: &Machine) -> io::Result<()> {
     let files: Vec<PathBuf> = machine
         .tree()?
         .into_keys()
         .filter(|path| path.starts_with(machine.state()) && path.is_file())
-        .filter(|path| !path.starts_with(machine.state().join(SLOTS)))
+        .filter(|path| {
+            [SLOTS, SEND_LIMIT]
+                .iter()
+                .all(|folder| !path.starts_with(machine.state().join(folder)))
+        })
         .collect();
     assert_eq!(files, Vec::<PathBuf>::new());
     assert_eq!(machine.calls(SYSTEMD_RUN)?, "");
+    Ok(())
+}
+
+/// Requires that the command of `output` printed no cause to stderr. Each command prints the faults
+/// of the settings, and a lookup with a result prints nothing more.
+fn assert_no_cause(machine: &Machine, output: &Output) -> io::Result<()> {
+    let lookup = machine.run(&["staff-index", "lookup", "builder"], b"")?;
+    assert!(lookup.status.success(), "{lookup:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&lookup.stderr)
+    );
+    Ok(())
+}
+
+/// Takes each place of the one pair that has a file of the send limit. A time that is too late
+/// counts as the time when all places are in use.
+fn take_places(machine: &Machine) -> io::Result<()> {
+    let mut changed = 0;
+    for entry in fs::read_dir(machine.state().join(SEND_LIMIT))? {
+        let path = entry?.path();
+        // The lock file has no record.
+        let Ok(Value::Object(mut record)) = read_json(&path) else {
+            continue;
+        };
+        for value in record.values_mut() {
+            let time = value.as_str().map(str::parse::<Timestamp>);
+            if matches!(time, Some(Ok(_))) {
+                *value = json!("2100-01-01T00:00:00Z");
+                changed += 1;
+            }
+        }
+        fs::write(path, Value::Object(record).to_string())?;
+    }
+    assert_eq!(changed, 1);
     Ok(())
 }
 
@@ -587,8 +633,14 @@ fn a_stored_urgent_message_goes_at_once() -> io::Result<()> {
     let (result, text) = send_through(&peers, command, Recording::Written)?;
     result.assert(RECORDED);
     assert!(text.contains("URGENT: text"), "{text}");
-    peers.assert_no_arrival();
     assert_eq!(machine.pending(BUILDER)?, Vec::<PathBuf>::new());
+
+    // The message took a place of the limit that direct mail has too.
+    take_places(&machine)?;
+    let direct = SendResult::read(&urgent(&machine, "direct").output()?)?;
+    assert_eq!(direct.outcome, "FAILED", "{direct:?}");
+    assert!(direct.detail.contains("can go from "), "{direct:?}");
+    peers.assert_no_arrival();
     Ok(())
 }
 
@@ -712,17 +764,18 @@ fn a_stored_urgent_message_with_a_damaged_file_is_a_failure() -> io::Result<()> 
 
 #[test]
 fn a_stored_urgent_message_with_no_receipt_leaves_its_checks_to_a_wake() -> io::Result<()> {
-    for (settings, lines) in [
-        (
-            "",
-            (
-                ["KEPT", "saved and submitted; receipt checks continue"],
-                [None, Some("submitted"), None],
-            ),
-        ),
+    let submitted = (
+        ["KEPT", "saved and submitted; receipt checks continue"],
+        [None, Some("submitted"), None],
+    );
+    for (settings, recording, lines) in [
+        ("", Recording::Missing, submitted),
+        // The queue row does not prove that the conversation has the message.
+        ("", Recording::Queued, submitted),
         // The check of the command is the last one.
         (
             "courier.receipt.check_offsets_seconds=0\n",
+            Recording::Missing,
             (
                 ["PENDING", "the delivery is uncertain"],
                 [
@@ -736,7 +789,7 @@ fn a_stored_urgent_message_with_no_receipt_leaves_its_checks_to_a_wake() -> io::
         let machine = machine(&format!("{CLAUDE_ON}{settings}"))?;
         let peers = peers(&machine)?;
         let command = urgent_from_codex(&machine, "text");
-        let (result, _) = send_through(&peers, command, Recording::Missing)?;
+        let (result, _) = send_through(&peers, command, recording)?;
         result.assert(lines);
         peers.assert_no_arrival();
         only_message(&machine, BUILDER)?;
@@ -752,8 +805,9 @@ fn a_direct_message_arrives_one_time_and_stores_nothing() -> io::Result<()> {
     // The sender can write the label, and the recipient sees it one time.
     for body in ["stop the first work", "URGENT: stop the second work"] {
         let command = urgent(&machine, body);
-        let (result, text) = send_through(&peers, command, Recording::Written)?;
-        result.assert(RECORDED);
+        let (output, text) = run_during(command, || peers.deliver_next(Recording::Written))?;
+        SendResult::read(&output)?.assert(RECORDED);
+        assert_no_cause(&machine, &output)?;
         let work = body.trim_start_matches("URGENT: ");
         assert!(text.contains(&format!("URGENT: {work}")), "{text}");
         assert_eq!(text.matches("URGENT:").count(), 1, "{text}");
@@ -775,11 +829,15 @@ fn a_direct_message_with_the_route_off_is_a_failure() -> io::Result<()> {
 }
 
 #[test]
-fn a_direct_message_is_submitted_when_its_receipt_cannot_be_checked() -> io::Result<()> {
-    let machine = machine(CLAUDE_ON)?;
+fn a_queued_direct_message_is_submitted_and_has_no_cause() -> io::Result<()> {
+    // The first check uses the last byte of the command, so no later check comes.
+    let machine = machine(&format!(
+        "{CLAUDE_ON}courier.receipt.check_bytes={SMALLEST_CHECK_BYTES}\n\
+         courier.attempt.read_bytes={SMALLEST_CHECK_BYTES}\n"
+    ))?;
     let peers = peers(&machine)?;
     let command = urgent(&machine, "text");
-    let (output, _) = run_during(command, || peers.deliver_next(Recording::TranscriptEmptied))?;
+    let (output, _) = run_during(command, || peers.deliver_next(Recording::Queued))?;
     SendResult::read(&output)?.assert((
         [
             "SENT",
@@ -794,21 +852,17 @@ fn a_direct_message_is_submitted_when_its_receipt_cannot_be_checked() -> io::Res
             ),
         ],
     ));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("the record of the conversation is shorter than before"),
-        "{stderr}"
-    );
+    assert_no_cause(&machine, &output)?;
     peers.assert_no_arrival();
     assert_nothing_stored(&machine)
 }
 
 #[test]
-fn a_direct_message_without_a_reply_is_uncertain() -> io::Result<()> {
+fn a_direct_message_is_uncertain_when_its_receipt_cannot_be_checked() -> io::Result<()> {
     let machine = machine(CLAUDE_ON)?;
     let peers = peers(&machine)?;
     let command = urgent(&machine, "text");
-    let (output, _) = run_during(command, || peers.deliver_next(Recording::Unanswered))?;
+    let (output, _) = run_during(command, || peers.deliver_next(Recording::TranscriptEmptied))?;
     SendResult::read(&output)?.assert((
         ["PENDING", "the delivery is uncertain"],
         [
@@ -818,12 +872,107 @@ fn a_direct_message_without_a_reply_is_uncertain() -> io::Result<()> {
         ],
     ));
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("the connection closed before a reply"),
-        "{stderr}"
-    );
+    for cause in [
+        "the write of the message is complete, and no proof of its arrival was found",
+        "the record of the conversation is shorter than before",
+    ] {
+        assert!(stderr.contains(cause), "{stderr}");
+    }
     peers.assert_no_arrival();
     assert_nothing_stored(&machine)
+}
+
+#[test]
+fn stored_and_direct_mail_share_the_send_limit() -> io::Result<()> {
+    let machine = machine(CLAUDE_ON)?;
+    let peers = peers(&machine)?;
+    // Direct mail starts no timer, so each timer below comes from the stored message.
+    let command = urgent(&machine, "direct");
+    let (result, _) = send_through(&peers, command, Recording::Written)?;
+    result.assert(RECORDED);
+
+    take_places(&machine)?;
+    let direct = SendResult::read(&urgent(&machine, "direct").output()?)?;
+    assert_eq!(direct.outcome, "FAILED", "{direct:?}");
+    assert!(direct.detail.starts_with("nothing was sent"), "{direct:?}");
+    // The machine has no zone setting.
+    for part in ["can go from ", " UTC"] {
+        assert!(direct.detail.contains(part), "{direct:?}");
+    }
+    assert_eq!(machine.pending(BUILDER)?, Vec::<PathBuf>::new());
+
+    take_places(&machine)?;
+    let stored = SendResult::read(&urgent_from_codex(&machine, "stored").output()?)?;
+    assert_eq!(stored.outcome, "KEPT", "{stored:?}");
+    assert_eq!(stored.state.as_deref(), Some("saved"), "{stored:?}");
+    assert_eq!(only_message(&machine, BUILDER)?["body"], "stored");
+    peers.assert_no_arrival();
+    // The admission starts one timer, and the refusal starts a pass at once.
+    assert_wakes(&machine, BUILDER, 2)
+}
+
+#[test]
+fn a_direct_message_with_too_many_session_record_bytes_is_a_failure() -> io::Result<()> {
+    let machine = machine(CLAUDE_ON)?;
+    let peers = peers(&machine)?;
+    peers.add_large_records()?;
+    SendResult::read(&urgent(&machine, "text").output()?)?.assert((
+        ["FAILED", TOO_MANY_RECORD_BYTES],
+        [None, Some("failed"), None],
+    ));
+    peers.assert_no_arrival();
+    assert_nothing_stored(&machine)?;
+
+    // The Courier takes its wakes in order. A wake of the refused command would come first, and its
+    // request is gone, so this delivery also proves that the refused command sent no wake.
+    peers.remove_large_records()?;
+    let command = urgent(&machine, "second");
+    let (result, text) = send_through(&peers, command, Recording::Written)?;
+    result.assert(RECORDED);
+    assert!(text.contains("URGENT: second"), "{text}");
+    peers.assert_no_arrival();
+    assert_nothing_stored(&machine)
+}
+
+#[test]
+fn a_stored_message_waits_while_the_session_records_have_too_many_bytes() -> io::Result<()> {
+    let machine = machine(CLAUDE_ON)?;
+    let peers = peers(&machine)?;
+    peers.add_large_records()?;
+    // The message has its file, and no delivery has it. A used attempt would leave a claim.
+    let assert_waits = |output: &Output, command: &str| -> io::Result<()> {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let line = format!("cargo-courier {command}: {TOO_MANY_RECORD_BYTES}");
+        assert!(stderr.lines().any(|found| found == line), "{stderr}");
+        peers.assert_no_arrival();
+        assert_eq!(only_message(&machine, BUILDER)?["body"], "text");
+        let index = stored(&machine, BUILDER, "index.json")?;
+        assert_eq!(index["entries"][0]["state"], "pending", "{index}");
+        Ok(())
+    };
+
+    let sent = urgent_from_codex(&machine, "text").output()?;
+    SendResult::read(&sent)?.assert(TRIED_AGAIN);
+    assert_waits(&sent, "send")?;
+    assert_wakes(&machine, BUILDER, 2)?;
+
+    let pass = ["wake", "--mailbox", BUILDER];
+    let refused = machine.run(&pass, b"")?;
+    assert!(refused.status.success(), "{refused:?}");
+    assert_waits(&refused, "wake")?;
+
+    // Urgent mail is due at each pass, so this one needs no wait. The Courier takes its wakes in
+    // order. A wake of a refused command would come first, and its request is gone, so this
+    // delivery also proves that the refused commands sent no wake.
+    peers.remove_large_records()?;
+    let (delivered, text) = run_during(machine.command(&pass), || {
+        peers.deliver_next(Recording::Written)
+    })?;
+    assert!(delivered.status.success(), "{delivered:?}");
+    assert!(text.contains("URGENT: text"), "{text}");
+    peers.assert_no_arrival();
+    assert_eq!(machine.pending(BUILDER)?, Vec::<PathBuf>::new());
+    Ok(())
 }
 
 #[test]
@@ -858,17 +1007,31 @@ fn an_urgent_message_for_the_other_machine_uses_the_reserve_there() -> io::Resul
 
 #[test]
 fn a_connection_that_never_was_ready_is_a_failure() -> io::Result<()> {
-    let machines = TwoMachines::new(Connection::Works, PROGRAM)?;
-    machines.here.add_recorder(SSH, "exit 255\n")?;
-    let result = send(&machines.here, "builder", "text", &[])?;
-    assert_eq!(result.outcome, "FAILED", "{result:?}");
-    assert!(
-        result
-            .detail
-            .starts_with("the request did not go to the other machine"),
-        "{result:?}"
-    );
-    assert_eq!(machines.ssh_calls()?.lines().count(), 1);
+    // The remote shell ends with 127 when the other machine does not have the program.
+    for script in ["exit 255\n", "exit 127\n"] {
+        let machines = TwoMachines::new(Connection::Works, PROGRAM)?;
+        machines.here.add_recorder(SSH, script)?;
+        for machine in [&machines.here, &machines.there] {
+            machine.add_recorder(SYSTEMD_RUN, "")?;
+        }
+        let result = send(&machines.here, "builder", "text", &[])?;
+        assert_eq!(result.outcome, "FAILED", "{result:?}");
+        assert!(
+            result
+                .detail
+                .starts_with("nothing was sent and nothing is stored"),
+            "{script}{result:?}"
+        );
+        assert!(
+            result
+                .detail
+                .contains("the request did not go to the other machine"),
+            "{script}{result:?}"
+        );
+        assert_eq!(machines.ssh_calls()?.lines().count(), 1);
+        assert_nothing_stored(&machines.here)?;
+        assert_nothing_stored(&machines.there)?;
+    }
     Ok(())
 }
 

@@ -21,7 +21,8 @@ serde_through_text!(Timestamp);
 pub(crate) struct Timestamp(jiff::Timestamp);
 
 impl Timestamp {
-    /// Reads the clock. A command calls this one time at its start.
+    /// Reads the clock. The work of a command uses the time of its start. Call this again only for
+    /// a step that needs the present time.
     pub(crate) fn now() -> Self {
         let since_1970 = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -45,6 +46,15 @@ impl Timestamp {
 
     /// The text `YYYY-MM-DD HH:MM <zone label>` in `zone`.
     pub(crate) fn to_minute(self, zone: &Zone) -> String { zone.minute(self.0) }
+
+    /// The text `YYYY-MM-DD HH:MM:SS <zone label>` in `zone`. A part of a second is rounded up, so
+    /// the text is never before this time.
+    pub(crate) fn to_second(self, zone: &Zone) -> String {
+        let whole_second = TimestampRound::new()
+            .smallest(Unit::Second)
+            .mode(RoundMode::Ceil);
+        zone.second(self.0.round(whole_second).unwrap_or(self.0))
+    }
 }
 
 impl From<jiff::Timestamp> for Timestamp {
@@ -95,6 +105,7 @@ mod tests {
     use std::time::Duration;
 
     use super::Timestamp;
+    use super::Zone;
 
     #[test]
     fn the_text_has_whole_microseconds_and_z() {
@@ -124,6 +135,18 @@ mod tests {
         }
         let now = Timestamp::now();
         assert_eq!(Timestamp::try_from(now.to_string().as_str()), Ok(now));
+    }
+
+    #[test]
+    fn a_part_of_a_second_is_rounded_up() {
+        for (time, text) in [
+            ("2026-02-28T10:00:03Z", "2026-02-28 10:00:03 UTC"),
+            ("2026-02-28T10:00:03.000001Z", "2026-02-28 10:00:04 UTC"),
+            ("2026-02-28T23:59:59.5Z", "2026-03-01 00:00:00 UTC"),
+        ] {
+            let time = Timestamp::try_from(time).unwrap();
+            assert_eq!(time.to_second(&Zone::UTC), text);
+        }
     }
 
     #[test]

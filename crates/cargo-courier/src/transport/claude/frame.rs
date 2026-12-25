@@ -8,6 +8,7 @@ use std::str::Utf8Error;
 use serde::Deserialize;
 use serde::Deserializer;
 use serde::de::IgnoredAny;
+use serde_json::Value;
 
 use super::body;
 use super::constants::ATTRIBUTES;
@@ -15,11 +16,31 @@ use super::constants::ENVELOPE_CLOSE;
 use super::constants::ENVELOPE_OPEN;
 use super::constants::MAX_FRAME_BYTES;
 
+/// The address in the field `from` of the `user` row. The session counts the messages of each
+/// address.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) enum Sender {
+    /// The field is absent or holds no text.
+    #[default]
+    Unnamed,
+    Address(String),
+}
+
+impl<'de> Deserialize<'de> for Sender {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Value::deserialize(deserializer).map(|value| match value {
+            Value::String(address) => Self::Address(address),
+            _ => Self::Unnamed,
+        })
+    }
+}
+
 /// One checked request with the exact bytes that go to the session.
 pub(super) struct Frame {
-    bytes: Vec<u8>,
+    bytes:  Vec<u8>,
     /// The encoded text between the tags of the envelope.
-    body:  String,
+    body:   String,
+    sender: Sender,
 }
 
 impl Frame {
@@ -48,6 +69,7 @@ impl Frame {
         let Row::User {
             priority: Priority::Next,
             file_attachments: Attachments::Absent,
+            from,
             message:
                 UserMessage {
                     role: Role::User,
@@ -59,8 +81,9 @@ impl Frame {
         };
         let body = envelope_body(&content).ok_or(FrameError::Envelope)?;
         Ok(Self {
-            bytes: bytes.to_vec(),
-            body:  body.to_owned(),
+            bytes:  bytes.to_vec(),
+            body:   body.to_owned(),
+            sender: from,
         })
     }
 
@@ -74,6 +97,8 @@ impl Frame {
     }
 
     pub(super) fn bytes(&self) -> &[u8] { &self.bytes }
+
+    pub(super) const fn sender(&self) -> &Sender { &self.sender }
 }
 
 /// Shows no content, because `bytes` can hold the token of the `auth` row.
@@ -112,6 +137,8 @@ enum Row {
         priority:         Priority,
         #[serde(default)]
         file_attachments: Attachments,
+        #[serde(default)]
+        from:             Sender,
         message:          UserMessage,
     },
 }
@@ -185,9 +212,11 @@ mod tests {
     use super::Frame;
     use super::FrameError;
     use super::MAX_FRAME_BYTES;
+    use super::Sender;
     use crate::transport::claude::body;
     use crate::transport::claude::fixture;
 
+    const ADDRESS: &str = "uds:/run/a.sock";
     const TEXT: &str = "Line 1\nA <cross-session-message> tag";
     const TOKEN: &str = "secret";
 
@@ -218,6 +247,8 @@ mod tests {
             let frame = parse(&rows).unwrap();
             assert!(frame.carries(TEXT).is_ok());
             assert_eq!(frame.bytes(), format!("{rows}\n").as_bytes());
+            // The attribute of the envelope is not the address of the row.
+            assert_eq!(*frame.sender(), Sender::Unnamed);
         }
     }
 
@@ -242,7 +273,7 @@ mod tests {
         for (key, value) in [
             ("msgV", json!(1)),
             ("msg_id", json!("00000000-0000-4000-8000-000000000001")),
-            ("from", json!("uds:/run/a.sock")),
+            ("from", json!(ADDRESS)),
             ("config_dir_id", json!("a")),
             ("from_plugin", json!("b")),
         ] {
@@ -250,6 +281,10 @@ mod tests {
         }
         let frame = parse(&row.to_string()).unwrap();
         assert!(frame.carries(TEXT).is_ok());
+        assert_eq!(*frame.sender(), Sender::Address(ADDRESS.to_owned()));
+
+        let frame = parse(&with(row, "from", json!(1)).to_string()).unwrap();
+        assert_eq!(*frame.sender(), Sender::Unnamed);
     }
 
     #[test]

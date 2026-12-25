@@ -29,8 +29,9 @@ pub(crate) trait Transport {
         budget: &mut Budget,
     ) -> Result<ProvenRoute, RouteError>;
 
-    /// Submits the exact text one time on the proven route. Calls `before_write` one time,
-    /// immediately before the first byte to the recipient.
+    /// Submits the exact text one time on the proven route. Calls `before_write` one time at most,
+    /// immediately before the first byte to the recipient. A route that takes no message now gives
+    /// `SubmitResult::Later` without this call.
     fn submit(
         &self,
         route: &ProvenRoute,
@@ -39,8 +40,10 @@ pub(crate) trait Transport {
         budget: &mut Budget,
     ) -> SubmitResult;
 
-    /// Checks the original submission only. Reads from the saved cursor, and moves it only after
-    /// records that are not the submission. The caller stores the route for the next check.
+    /// Checks the original submission only. Reads from the saved cursor, and never moves it after
+    /// the record that confirms the submission. The caller stores the route for the next check.
+    /// The cursor can move after the proof of `ReceiptCheck::Queued`, so a later check can give
+    /// `ReceiptCheck::NotFound`, and the caller keeps this fact.
     fn check(
         &self,
         route: &mut ProvenRoute,

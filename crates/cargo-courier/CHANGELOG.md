@@ -57,9 +57,12 @@
 - Send mail for another machine to the mailbox there, and repeat the request one time when its reply is lost.
 - Wake the mailbox that waits longest for an urgent slot when an urgent delivery of `send` gives its slot back.
 - Use the slot of a direct delivery only until its submission ends, and not during its receipt checks.
-- Wait 10 seconds at most for the reply of a Claude session to a message.
-- Print `SENT` with the state `submitted` when the session of the recipient replied to a direct message and no proof of a record came in time.
-- Print `PENDING` with the state `unknown` when that session gave no readable reply to a direct message and no proof of a record came in time.
+- Print `SENT` with the state `submitted` when a direct message is in the input queue of the recipient and no proof came in time that the conversation read it.
+- Print `PENDING` with the state `unknown` when a direct message can be at the recipient and no proof came in time.
+- Print no cause on stderr when a direct message is `submitted` or `confirmed`.
+- Limit the messages from one sender address to one Claude conversation: 24 at once, and then one each 3 seconds. Stored mail waits in the mailbox. A direct message gives `FAILED` with the time from which the next message can go.
+- Limit one search of the Claude session records to 131,072 bytes. Above this limit, nothing goes out, stored mail stays in the mailbox, and the cause names the limit.
+- Say that nothing was sent and nothing is stored when `send` cannot give the request to the other machine.
 - Print the cause of a rejected delivery in `send` and `wake`.
 - Print `FAILED` in `send` when the file of a stored urgent message is absent or damaged before the delivery.
 - Name each message whose file is absent or damaged before its delivery, and the cause, on stderr of `send` and `wake`.
