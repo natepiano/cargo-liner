@@ -5,6 +5,7 @@ use std::io::Write;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::path::PathBuf;
+use std::process::Command;
 use std::time::Duration;
 
 use serde_json::json;
@@ -111,6 +112,24 @@ fn a_changed_file_stops_with_its_cause() {
     assert!(matches!(stop_of(&cursor), TailStop::Replaced));
 
     fs::remove_file(&path).unwrap();
+    assert!(matches!(stop_of(&cursor), TailStop::Io(_)));
+}
+
+#[test]
+fn a_named_pipe_in_place_of_the_file_stops_at_once() {
+    let (_directory, path) = file_with(b"one\n");
+    let cursor = end_of(&path);
+    fs::remove_file(&path).unwrap();
+    // No program writes to this pipe.
+    assert!(
+        Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let result = file_tail::cursor_at_end(&path, &mut fixture::budget(END_BYTES));
+    assert!(matches!(result, Err(TailError::Read(_))), "{result:?}");
     assert!(matches!(stop_of(&cursor), TailStop::Io(_)));
 }
 

@@ -25,6 +25,8 @@ use super::claim::ClaimError;
 use super::claim::NextAttempt;
 use super::claim::PreparedClaim;
 use super::claim::StoredClaim;
+use super::claim::SubmittingClaim;
+use super::claim::UncertainClaim;
 use super::constants::DELIVERY_FOLDER;
 use super::constants::INDEX_FILE;
 use super::constants::MAILBOX_MESSAGES;
@@ -72,6 +74,7 @@ use crate::message::SenderKey;
 use crate::message::StoredMessage;
 use crate::message::Timestamp;
 use crate::process::ProcessStart;
+use crate::routing::CurrentDestination;
 use crate::routing::RoutingError;
 use crate::transport::Destination;
 use crate::transport::PreWrite;
@@ -112,6 +115,8 @@ pub(crate) struct ScriptedTransport<'a> {
     pub(crate) checks:        Mutex<VecDeque<ReceiptCheck>>,
     /// Each text that a recipient can have.
     pub(crate) submitted:     Mutex<Vec<Submission>>,
+    /// What a check does to the route, and what it reads after its first byte.
+    pub(crate) on_check:      &'a (dyn Fn(&mut ProvenRoute, &mut Budget) + Sync),
     /// What another program does after the proof of the route.
     pub(crate) on_prove:      &'a (dyn Fn() + Sync),
     /// What another program does between the permission to write and the answer.
@@ -128,6 +133,7 @@ impl ScriptedTransport<'_> {
             submits:       Mutex::default(),
             checks:        Mutex::default(),
             submitted:     Mutex::default(),
+            on_check:      &|_, _| (),
             on_prove:      &|| (),
             on_permission: &|| (),
             on_write:      &|| (),
@@ -153,7 +159,7 @@ impl Transport for ScriptedTransport<'_> {
         if self.proof == Proof::Refused {
             return Err(RouteError::NoServer);
         }
-        Ok(serde_json::from_value(json!({ "kind": "codex", "native_id": "codex:a" })).unwrap())
+        Ok(route("codex:a"))
     }
 
     fn submit(
@@ -179,16 +185,27 @@ impl Transport for ScriptedTransport<'_> {
         result
     }
 
-    fn check(&self, _: &ProvenRoute, submission: &Submission, budget: &mut Budget) -> ReceiptCheck {
+    fn check(
+        &self,
+        route: &mut ProvenRoute,
+        submission: &Submission,
+        budget: &mut Budget,
+    ) -> ReceiptCheck {
         let original = self.submitted.lock().unwrap().last().cloned();
         if let Some(original) = original {
             assert_eq!(original, *submission);
         }
         let reservation = budget.reads.reserve(1).unwrap();
         budget.reads.settle(reservation, 1);
+        (self.on_check)(route, budget);
         let result = self.checks.lock().unwrap().pop_front();
         result.unwrap_or(ReceiptCheck::NotFound)
     }
+}
+
+/// A route to `native_id`. The checks take a change of this ID for a new position.
+fn route(native_id: &str) -> ProvenRoute {
+    serde_json::from_value(json!({ "kind": "codex", "native_id": native_id })).unwrap()
 }
 
 /// Whether the process that wrote a record still runs.
@@ -219,7 +236,7 @@ impl Scene {
             recipient: RecipientFacts {
                 hold:        Hold::Active,
                 quiet:       QuietPeriod::Minutes(15.0),
-                destination: Some(destination("codex:a")),
+                destination: CurrentDestination::Known(destination("codex:a")),
             },
         }
     }
@@ -315,7 +332,9 @@ impl Scene {
             quiet: QUIET,
         };
         let mut books = Books::open(&self.mailbox, &lock, terms, budget).unwrap();
-        let destination = self.recipient.destination.clone().unwrap();
+        let CurrentDestination::Known(destination) = self.recipient.destination.clone() else {
+            panic!("the recipient has no conversation");
+        };
         let claim = books
             .claim(&select(&[message]), destination, budget)
             .unwrap();
@@ -432,6 +451,17 @@ impl Scene {
         let claims = self.claims();
         assert_eq!(claims.len(), 1);
         claims[0].facts().delivery
+    }
+
+    /// The route of the one claim, which has a submission.
+    fn stored_route(&self) -> ProvenRoute {
+        match self.claims().pop() {
+            Some(
+                StoredClaim::Submitting(SubmittingClaim { sent, .. })
+                | StoredClaim::Uncertain(UncertainClaim { sent, .. }),
+            ) => sent.route,
+            claim => panic!("{claim:?}"),
+        }
     }
 
     /// The next attempt of the one claim, which is rejected.
@@ -613,6 +643,9 @@ pub(super) fn other_start() -> ProcessStart {
     serde_json::from_value(json!("another start")).unwrap()
 }
 
+/// The error of a delivery whose claim another process has.
+pub(crate) fn done_elsewhere() -> DeliveryError { ClaimError::NotReady(DeliveryId::new()).into() }
+
 pub(super) fn select(messages: &[&StoredMessage]) -> Selection {
     Selection {
         oldest:   messages[0].id,
@@ -750,7 +783,7 @@ fn a_new_conversation_of_the_recipient_stops_the_write() {
             "codex:b"
         };
         Ok(RecipientFacts {
-            destination: Some(destination(native_id)),
+            destination: CurrentDestination::Known(destination(native_id)),
             ..scene.recipient.clone()
         })
     };
@@ -876,7 +909,7 @@ fn assert_goes_again(
 fn a_retry_that_cannot_go_under_the_lock_does_not_wait_for_its_delay_again() {
     let now = after(30);
     assert_goes_again(
-        |recipient| recipient.destination = Some(destination("codex:b")),
+        |recipient| recipient.destination = CurrentDestination::Known(destination("codex:b")),
         None,
         |_| now,
     );
@@ -885,7 +918,7 @@ fn a_retry_that_cannot_go_under_the_lock_does_not_wait_for_its_delay_again() {
     let prompt = arrival().plus(Duration::from_secs(40));
     assert_goes_again(|_| {}, Some(prompt), |_| after(40));
     assert_goes_again(
-        |recipient| recipient.destination = None,
+        |recipient| recipient.destination = CurrentDestination::None,
         None,
         |settings| now.plus(settings.repair_interval),
     );
@@ -1000,6 +1033,141 @@ fn a_slow_check_keeps_the_later_checks_and_their_bytes() {
     });
     assert!(matches!(result, Ok(Delivered::Uncertain)), "{result:?}");
     assert_eq!(stored(), before);
+}
+
+#[test]
+fn each_check_starts_where_the_last_one_stopped() {
+    let fixture = Fixture::new();
+    let scene = Scene::open(fixture.root());
+    let message = scene.add_new("body", arrival());
+    let starts = Mutex::new(Vec::new());
+    let next = Mutex::new(VecDeque::from(["codex:b", "codex:c", "codex:c", "codex:d"]));
+    let move_route = |checked: &mut ProvenRoute, _: &mut Budget| {
+        starts.lock().unwrap().push(checked.clone());
+        *checked = route(next.lock().unwrap().pop_front().unwrap());
+    };
+    let transport = ScriptedTransport {
+        on_check: &move_route,
+        ..ScriptedTransport::new()
+    };
+    scene
+        .deliver(&transport, &select(&[&message]), due())
+        .unwrap();
+    let delivery = scene.delivery();
+    // The check at 90 seconds makes the delivery uncertain, and a later check can still come.
+    for seconds in [30, 90, 600] {
+        scene.check(&transport, delivery, after(seconds)).unwrap();
+    }
+    assert_eq!(
+        *starts.lock().unwrap(),
+        ["codex:a", "codex:b", "codex:c", "codex:c"].map(route)
+    );
+    assert_eq!(scene.stored_route(), route("codex:d"));
+}
+
+#[test]
+fn a_check_that_does_not_move_the_route_keeps_a_later_one() {
+    let fixture = Fixture::new();
+    let scene = Scene::open(fixture.root());
+    let message = scene.add_new("body", arrival());
+    scene
+        .deliver(&ScriptedTransport::new(), &select(&[&message]), due())
+        .unwrap();
+    let delivery = scene.delivery();
+    let moving = ScriptedTransport {
+        on_check: &|checked, _| *checked = route("codex:b"),
+        ..ScriptedTransport::new()
+    };
+    // Another process completes its check during this one.
+    let other_check = |_: &mut ProvenRoute, _: &mut Budget| {
+        scene.check(&moving, delivery, after(30)).unwrap();
+    };
+    let transport = ScriptedTransport {
+        on_check: &other_check,
+        ..ScriptedTransport::new()
+    };
+    scene.check(&transport, delivery, after(30)).unwrap();
+    assert_eq!(scene.stored_route(), route("codex:b"));
+}
+
+#[test]
+fn a_check_that_loses_its_claim_stores_no_route() {
+    let fixture = Fixture::new();
+    let scene = Scene::open(fixture.root());
+    let message = scene.add_new("body", arrival());
+    scene
+        .deliver(&ScriptedTransport::new(), &select(&[&message]), due())
+        .unwrap();
+    // Another process submits the next attempt during the check.
+    let lose_claim = |checked: &mut ProvenRoute, _: &mut Budget| {
+        *checked = route("codex:b");
+        let Some(StoredClaim::Submitting(mut claim)) = scene.claims().pop() else {
+            panic!("the claim has another state");
+        };
+        claim.facts.attempt = claim.facts.attempt.saturating_add(1);
+        let lock = scene.mailbox.lock(&fixture::budget()).unwrap();
+        StoredClaim::from(claim).save(&lock).unwrap();
+    };
+    let transport = ScriptedTransport {
+        on_check: &lose_claim,
+        ..ScriptedTransport::new()
+    };
+    let result = scene.check(&transport, scene.delivery(), after(30));
+    assert!(matches!(result, Ok(Delivered::Submitted)), "{result:?}");
+    assert_eq!(scene.stored_route(), route("codex:a"));
+}
+
+#[test]
+fn the_offsets_add_checks_and_all_checks_share_the_bytes_of_the_attempt() {
+    let fixture = Fixture::new();
+    let offsets = "courier.receipt.check_offsets_seconds=0 30 90 300 900\n";
+    fs::write(fixture.root().join("send.conf"), offsets).unwrap();
+    let scene = Scene::open(fixture.root());
+    let settings = &scene.settings;
+    let message = scene.add_new("body", arrival());
+    let reads = Mutex::new(Vec::new());
+    // Each check uses all its bytes and moves its position.
+    let read_all = |checked: &mut ProvenRoute, budget: &mut Budget| {
+        budget.reads.debit(u64::MAX);
+        let number = {
+            let mut reads = reads.lock().unwrap();
+            reads.push(budget.reads.used());
+            reads.len()
+        };
+        *checked = route(&format!("codex:{number}"));
+    };
+    let transport = ScriptedTransport {
+        on_check: &read_all,
+        ..ScriptedTransport::new()
+    };
+    let limits = settings.new_attempt(settings.delivery.timeout);
+    let delivered = scene.with_context(&transport, due(), |context| {
+        let budget = &mut Budget::for_attempt(settings, limits);
+        delivery::deliver(context, &select(&[&message]), budget)
+    });
+    assert!(
+        matches!(delivered, Ok(Delivered::Submitted)),
+        "{delivered:?}"
+    );
+    let delivery = scene.delivery();
+    for seconds in [30, 90, 300] {
+        let result = scene.check(&transport, delivery, after(seconds));
+        assert!(matches!(result, Ok(Delivered::Submitted)), "{result:?}");
+    }
+    // The first three checks are full, and the fourth one gets the rest.
+    let before = reads.lock().unwrap().clone();
+    let check_bytes = settings.receipts.check_bytes;
+    assert_eq!(before.len(), 4);
+    assert_eq!(before[..3], [check_bytes; 3]);
+    assert!(before[3] < check_bytes, "{before:?}");
+    assert!(before.iter().sum::<u64>() <= settings.delivery.read_bytes);
+
+    // The last check has no bytes. It reads nothing, and the claim stays with its position.
+    let result = scene.check(&transport, delivery, after(900));
+    assert!(matches!(result, Ok(Delivered::Uncertain)), "{result:?}");
+    assert_eq!(*reads.lock().unwrap(), before);
+    assert_eq!(scene.delivery(), delivery);
+    assert_eq!(scene.stored_route(), route("codex:4"));
 }
 
 #[test]
@@ -1191,7 +1359,7 @@ fn a_retry_that_does_not_submit_keeps_its_attempt() {
     assert!(matches!(prompted, Delivered::Postponed), "{prompted:?}");
     assert_first_attempt(&scene, prompt_end);
 
-    scene.recipient.destination = None;
+    scene.recipient.destination = CurrentDestination::None;
     let absent = scene.retry(&transport, delivery, prompt_end).unwrap();
     assert!(
         matches!(absent, Delivered::RouteRefused(RouteError::NotLive)),
@@ -1443,7 +1611,7 @@ fn a_refused_route_keeps_the_mail_and_its_due_time() {
     };
     assert_unchanged(&scene);
 
-    scene.recipient.destination = None;
+    scene.recipient.destination = CurrentDestination::None;
     let result = scene
         .deliver(&transport, &select(&[&message]), after(5))
         .unwrap();
@@ -1651,6 +1819,54 @@ fn a_transport_that_never_wrote_uses_one_attempt() {
         .unwrap();
     assert!(matches!(result, Delivered::Rejected), "{result:?}");
     assert_eq!(scene.next_attempt(), NextAttempt::At(after(30)));
+}
+
+#[test]
+fn a_message_whose_file_is_lost_fails_with_no_attempt() {
+    // The file is absent, and then it is damaged.
+    for content in [None, Some("{}")] {
+        let fixture = Fixture::new();
+        let scene = Scene::open(fixture.root());
+        let message = scene.add_new("body", arrival());
+        let file = scene.body_file(message.id);
+        fs::remove_file(&file).unwrap();
+        if let Some(content) = content {
+            fs::write(&file, content).unwrap();
+        }
+        let transport = ScriptedTransport::new();
+        let result = scene.deliver(&transport, &select(&[&message]), due());
+        assert!(matches!(result, Ok(Delivered::Lost)), "{result:?}");
+        assert_eq!(transport.count(), 0);
+        scene.assert_failed_alone(message.id);
+    }
+}
+
+#[test]
+fn a_message_whose_file_cannot_be_read_now_is_not_lost() {
+    let fixture = Fixture::new();
+    let scene = Scene::open(fixture.root());
+    let message = scene.add_urgent("body", arrival());
+    let file = scene.body_file(message.id);
+    let content = fs::read(&file).unwrap();
+    fixture::make_unreadable(&file);
+    let transport = ScriptedTransport::with(&[], &[ReceiptCheck::Confirmed]);
+    let result = scene.deliver(&transport, &select(&[&message]), arrival());
+    assert!(
+        matches!(
+            result,
+            Err(DeliveryError::Mailbox(MailboxError::Pending(_)))
+        ),
+        "{result:?}"
+    );
+    assert_eq!((transport.count(), scene.unclaimed()), (0, 1));
+    assert_eq!(scene.receipt(message.id), None);
+
+    // The next try finds the message again.
+    fs::remove_file(&file).unwrap();
+    fs::write(&file, content).unwrap();
+    let result = scene.deliver(&transport, &select(&[&message]), arrival());
+    assert!(matches!(result, Ok(Delivered::Confirmed)), "{result:?}");
+    scene.assert_delivered(&[message.id]);
 }
 
 #[test]

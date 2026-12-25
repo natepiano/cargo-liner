@@ -27,6 +27,7 @@ pub(crate) mod durable;
     reason = "tests should panic on unexpected values"
 )]
 pub(crate) mod fixture;
+mod immediate;
 pub(crate) mod index;
 #[cfg(test)]
 #[allow(
@@ -36,6 +37,7 @@ pub(crate) mod index;
 mod layout_tests;
 pub(crate) mod lock;
 mod pending;
+mod prompt;
 mod receipts;
 #[cfg(test)]
 #[allow(
@@ -71,6 +73,9 @@ use std::path::PathBuf;
 pub(crate) use admission::AdmitRefusal;
 pub(crate) use admission::AdmitRequest;
 pub(crate) use admission::Admitted;
+pub(crate) use immediate::deliver_now;
+pub(crate) use immediate::wake_next;
+pub(crate) use prompt::record_prompt;
 pub(crate) use result::ResultError;
 pub(crate) use result::ResultQuery;
 pub(crate) use result::StoredResult;
@@ -180,7 +185,6 @@ pub(crate) fn admit(
 /// Reads the stored result of one message on this machine. It creates nothing and takes no lock.
 pub(crate) fn stored_result(
     query: &ResultQuery,
-    _: &Settings,
     budget: &mut Budget,
 ) -> Result<StoredResult, ResultError> {
     let mailbox = Mailbox::at(&root()?, &query.recipient);
@@ -261,6 +265,17 @@ impl Mailbox {
         Ok((schedule, index))
     }
 
+    /// The index of a mailbox with no schedule, or `None` when the index is absent too. Such an
+    /// index must hold no mail.
+    fn index_without_schedule(&self, budget: &mut Budget) -> Result<Option<Index>, MailboxError> {
+        match Index::read(&self.folder, budget) {
+            Ok(index) if index.entries.is_empty() => Ok(Some(index)),
+            Ok(_) => Err(MailboxError::ScheduleMissing),
+            Err(RecordError::Missing) => Ok(None),
+            Err(error) => Err(MailboxError::Index(error)),
+        }
+    }
+
     /// Creates the folders and the first two files. The schedule is the last one, so an interrupted
     /// call starts again.
     fn create(
@@ -287,15 +302,12 @@ impl Mailbox {
         for folder in [PENDING_FOLDER, ROUTINE_RECEIPTS_FOLDER] {
             durable::flush_parent(&self.folder.join(folder))?;
         }
-        let index = match Index::read(&self.folder, budget) {
-            Ok(index) if index.entries.is_empty() => index,
-            Ok(_) => return Err(MailboxError::ScheduleMissing),
-            Err(RecordError::Missing) => {
-                let index = Index::first();
-                durable::replace(lock, INDEX_FILE, &index.to_bytes()?)?;
-                index
-            },
-            Err(error) => return Err(MailboxError::Index(error)),
+        let index = if let Some(index) = self.index_without_schedule(budget)? {
+            index
+        } else {
+            let index = Index::first();
+            durable::replace(lock, INDEX_FILE, &index.to_bytes()?)?;
+            index
         };
         let receipt_pages = NonZeroU64::new(settings.receipts.pages).unwrap_or(NonZeroU64::MIN);
         Schedule::first(index.version, receipt_pages).store(lock, index.version)?;

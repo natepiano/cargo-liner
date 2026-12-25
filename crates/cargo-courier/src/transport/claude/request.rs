@@ -400,7 +400,6 @@ mod tests {
     use std::fs;
     use std::io::Read;
     use std::io::Write;
-    use std::num::NonZeroU64;
     use std::os::unix::fs as unix_fs;
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
@@ -439,6 +438,7 @@ mod tests {
     use crate::budget::Deadline;
     use crate::budget::ReadAllowance;
     use crate::budget::tests;
+    use crate::constants::CONVERSATION_LENGTH;
     use crate::constants::MACOS_SOCKET_PATH_BYTES;
     use crate::constants::PRIVATE_FOLDER_MODE;
     use crate::constants::SHUTDOWN_HEADROOM;
@@ -483,7 +483,6 @@ mod tests {
             Self {
                 folder:     fixture::short_folder(),
                 courier:    Endpoint {
-                    generation: 4.try_into().unwrap(),
                     session: NativeId::try_from(SESSION).unwrap(),
                     pid,
                     start: process::process_start(pid, &mut tests::ample()).unwrap(),
@@ -847,10 +846,11 @@ mod tests {
     fn each_socket_path_has_spare_bytes_on_macos() {
         let run_root = Path::new(MACOS_RUN_ROOT);
         let folder = SendFolder::new(run_root, DeliveryId::new());
+        let session = NativeId::Claude("a".repeat(CONVERSATION_LENGTH));
         for path in [
             folder.request_socket(),
             folder.deliver_socket(),
-            endpoint::folder(run_root, NonZeroU64::MAX).join(WAKE_SOCKET),
+            endpoint::folder(run_root, &session).join(WAKE_SOCKET),
         ] {
             let bytes = path.as_os_str().len();
             assert!(

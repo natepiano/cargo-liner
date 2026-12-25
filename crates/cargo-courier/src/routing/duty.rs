@@ -56,12 +56,12 @@ impl Display for Duty {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DutyHolder {
-    staff_id:              StaffId,
+    staff_id:           StaffId,
     /// The current conversation, with its family.
-    pub(crate) session:    NativeId,
-    pub(crate) machine:    MachineName,
-    /// An endpoint of the holder with a different number is stale.
-    pub(crate) generation: NonZeroU64,
+    pub(crate) session: NativeId,
+    pub(crate) machine: MachineName,
+    /// A change of this number stops a submission that started before the change.
+    generation:         NonZeroU64,
 }
 
 /// Finds the holder of `duty` through the index of the staff record `staff`.

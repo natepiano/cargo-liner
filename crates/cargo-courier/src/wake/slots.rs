@@ -75,7 +75,7 @@ struct WaitingEntry {
 
 impl Slots {
     /// Opens the slots of the state root.
-    pub(super) fn open() -> Result<Self, SlotError> { Self::open_in(&constants::state_root()?) }
+    pub(crate) fn open() -> Result<Self, SlotError> { Self::open_in(&constants::state_root()?) }
 
     pub(crate) fn open_in(root: &Path) -> Result<Self, SlotError> {
         let folder = root.join(SLOTS_FOLDER);

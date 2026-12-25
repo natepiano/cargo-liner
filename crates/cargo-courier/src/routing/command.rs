@@ -25,6 +25,8 @@ use super::staff_index::IndexError;
 use crate::address::Address;
 use crate::address::AddressError;
 use crate::budget::Budget;
+use crate::budget::Deadline;
+use crate::budget::ReadAllowance;
 use crate::cli;
 use crate::cli::arguments::ArgumentError;
 use crate::cli::arguments::Arguments;
@@ -84,20 +86,24 @@ impl Paths {
 pub(crate) fn run(mut arguments: Arguments, settings: &Settings) -> ExitCode {
     let word = arguments.take_word();
     match word.as_deref().and_then(OsStr::to_str) {
-        Some(BUILD) => run_build(arguments.renamed(BUILD_COMMAND), settings),
+        Some(BUILD) => run_build(arguments.renamed(BUILD_COMMAND)),
         Some(LOOKUP) => run_lookup(arguments.renamed(LOOKUP_COMMAND), settings),
         _ => arguments.usage_error(format!("the next word must be `{BUILD}` or `{LOOKUP}`")),
     }
 }
 
-fn run_build(arguments: Arguments, settings: &Settings) -> ExitCode {
+fn run_build(arguments: Arguments) -> ExitCode {
     let Paths { staff, index } = match Paths::read(&arguments) {
         Ok(paths) => paths,
         Err(PathError::Argument(error)) => return arguments.usage_error(error),
         Err(PathError::Home(error)) => return arguments.failure(error),
     };
-    // No message waits for this build, so its deadline is the longest one.
-    let mut budget = Budget::for_attempt(settings, settings.new_attempt(LONGEST_DEADLINE));
+    // This build is no attempt. `RECORD_BYTES` limits each of its reads, and no message waits for
+    // it.
+    let mut budget = Budget {
+        reads:    ReadAllowance::new(u64::MAX),
+        deadline: Deadline::after(LONGEST_DEADLINE),
+    };
     match staff_index::write_index(&staff, &index, &mut budget) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error @ IndexError::SameFile(_)) => arguments.usage_error(error),
@@ -142,7 +148,8 @@ fn read_address(arguments: &Arguments) -> Result<Address, LookupError> {
     }
 }
 
-/// Builds the index of the current staff record at its usual place.
+/// Builds the index of the current staff record at its usual place, inside the `budget` of an
+/// attempt.
 pub(super) fn build_index(budget: &mut Budget) -> Result<(), IndexError> {
     let staff = constants::staff_record()?;
     staff_index::write_index(&staff, &staff.with_file_name(INDEX_FILE), budget)

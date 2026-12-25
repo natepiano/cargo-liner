@@ -35,7 +35,6 @@ use crate::bounded::json_shape::JsonError;
 use crate::budget::Budget;
 use crate::budget::Deadline;
 use crate::budget::DeadlineError;
-use crate::budget::ReadAllowance;
 use crate::constants::HomeError;
 use crate::routing::constants::BLOCK_BYTES;
 use crate::routing::constants::BUILD_TRIES;
@@ -138,20 +137,14 @@ impl Drop for NewIndex {
 
 /// Makes the index of the staff record `staff` and puts it at `index`.
 ///
-/// The build ends at the deadline of `budget`. Its bytes count in `ReadAllowance::used`, but the
-/// allowance does not refuse them, because `RECORD_BYTES` is their limit.
+/// The build ends at the deadline of `budget` and debits each byte that it reads. A record that
+/// does not fit in the allowance that is left gives a `ReadError::Allowance`.
 pub(in crate::routing) fn write_index(
     staff: &Path,
     index: &Path,
     budget: &mut Budget,
 ) -> Result<(), IndexError> {
-    let mut build_budget = Budget {
-        reads:    ReadAllowance::new(u64::MAX),
-        deadline: budget.deadline,
-    };
-    let result = replace_index(staff, index, &mut build_budget, read_record);
-    budget.reads.count(build_budget.reads.used());
-    result
+    replace_index(staff, index, budget, read_record)
 }
 
 /// Replaces the index in one step. An error leaves the old index.
@@ -187,10 +180,14 @@ fn replace_index(
     Err(IndexError::Changed(staff.to_owned()))
 }
 
-/// Reads the whole staff record.
+/// Reads the whole staff record. A record that does not fit in the allowance debits nothing, so the
+/// attempt can still read other files.
 fn read_record(path: &Path, budget: &mut Budget) -> Result<(Vec<u8>, RecordVersion), ReadError> {
     let record = regular_file::open(path)?;
     let version = RecordVersion::of(&record)?;
+    // The read needs one more byte to find the end of the record.
+    let reservation = budget.reads.reserve(version.bytes.saturating_add(1))?;
+    budget.reads.settle(reservation, 0);
     let text = bounded::read_capped(record, RECORD_BYTES, budget)?;
     Ok((text, version))
 }
@@ -405,7 +402,6 @@ mod tests {
     use super::JsonError;
     use super::RECORD_BYTES;
     use super::ROWS_PER_KEY;
-    use super::ReadAllowance;
     use super::RecordVersion;
     use super::SPLIT_BYTES;
     use super::STAFF_SCHEMA;
@@ -418,6 +414,7 @@ mod tests {
     use super::split;
     use super::write_index;
     use crate::bounded::ReadError;
+    use crate::budget::ReadAllowance;
     use crate::budget::tests;
     use crate::routing::constants::HEADER_START;
     use crate::routing::constants::INDEX_FILE;
@@ -485,13 +482,22 @@ mod tests {
 
     #[test]
     fn a_large_record_has_each_key_in_its_block() {
-        const MEMBERS: usize = 3_000;
+        // Two of the long names are in one of the `FEWEST_BLOCKS` blocks. Together they are above
+        // `SPLIT_BYTES`, so the record needs few members.
+        const LONG_NAMES: usize = FEWEST_BLOCKS + 1;
+        const LONG_NAME_BYTES: usize = SPLIT_BYTES / 2;
+        const MEMBERS: usize = 50;
         let rows: Vec<_> = (0..MEMBERS)
             .map(|number| {
+                let bytes = if number < LONG_NAMES {
+                    LONG_NAME_BYTES
+                } else {
+                    0
+                };
                 json!({
                     "id": format!("s{number:011}"),
                     "kind": "session",
-                    "name": format!("member-{number}"),
+                    "name": format!("member-{number}{}", "a".repeat(bytes)),
                     "current_session": format!("00000000-0000-4000-8000-{number:012}"),
                 })
             })
@@ -770,13 +776,32 @@ mod tests {
     }
 
     #[test]
-    fn a_build_counts_its_bytes_and_needs_no_read_allowance() {
+    fn a_build_debits_its_bytes() {
         let fixture = Fixture::new();
+        let bytes = record(1).len() as u64;
         let mut budget = tests::ample();
-        budget.reads = ReadAllowance::new(1);
+        budget.reads = ReadAllowance::new(bytes + 1);
         write_index(&fixture.staff(), &fixture.index(), &mut budget).unwrap();
-        assert_eq!(budget.reads.remaining(), 1);
-        assert_eq!(budget.reads.used(), record(1).len() as u64);
+        assert_eq!((budget.reads.remaining(), budget.reads.used()), (1, bytes));
+    }
+
+    #[test]
+    fn a_record_above_the_allowance_debits_nothing_and_keeps_the_old_index() {
+        let fixture = Fixture::new();
+        fs::write(fixture.index(), "old").unwrap();
+        let bytes = record(1).len() as u64;
+        let mut budget = tests::ample();
+        budget.reads = ReadAllowance::new(bytes);
+        assert!(matches!(
+            write_index(&fixture.staff(), &fixture.index(), &mut budget),
+            Err(IndexError::Read {
+                error: ReadError::Allowance(_),
+                ..
+            })
+        ));
+        assert_eq!((budget.reads.remaining(), budget.reads.used()), (bytes, 0));
+        assert_eq!(fs::read_to_string(fixture.index()).unwrap(), "old");
+        assert_eq!(fixture.files(), 2);
     }
 
     #[test]

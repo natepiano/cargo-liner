@@ -44,7 +44,7 @@ impl Timestamp {
     }
 
     /// The text `YYYY-MM-DD HH:MM <zone label>` in `zone`.
-    pub(super) fn to_minute(self, zone: &Zone) -> String { zone.minute(self.0) }
+    pub(crate) fn to_minute(self, zone: &Zone) -> String { zone.minute(self.0) }
 }
 
 impl From<jiff::Timestamp> for Timestamp {

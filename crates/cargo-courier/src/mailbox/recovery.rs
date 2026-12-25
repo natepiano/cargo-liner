@@ -182,10 +182,9 @@ impl Books<'_> {
             if published {
                 match self.complete_publication(reservation.id, budget)? {
                     PublishedFile::Complete => continue,
-                    PublishedFile::Lost(cause) => cli::print_error(format_args!(
-                        "{PROGRAM}: a stored message is lost: {:#}",
-                        anyhow::Error::from(cause)
-                    )),
+                    PublishedFile::Lost(cause) => {
+                        cli::print_error(format_args!("{PROGRAM}: {}", cause.into_loss_text()));
+                    },
                 }
             } else {
                 self.schedule

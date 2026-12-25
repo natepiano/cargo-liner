@@ -38,11 +38,27 @@
 - Refuse the staff record as the `--out` path of `staff-index build`.
 - Refuse a staff record with an unknown `schema` or above the size limit.
 - Keep a file of another program that has the name of a temporary index when it has other content.
-- Stop the build of the index at the deadline of a `receive` request, and count its bytes.
+- Stop the build of the index at the deadline of a `receive` request or a `wake`, and count its bytes in the read limit.
+- Return 3 from a `wake` that cannot read the staff record inside this limit at its start, and start no timer. `staff-index build` repairs the index.
 - Find the staff member of a conversation also when many members of the other agent family have the same ID.
 - Print `assumed_machine` for a conversation that no staff member has.
 - Name the cause when the conversation of the sender is not known: a damaged session record, an unreadable process or an invalid `CODEX_THREAD_ID`.
-- Print `REFUSED` when `courier.attempt.read_bytes` is too small for a message.
 - Deny an input of `hook-check` with more than 128 levels.
 - Try again for a short time when another process holds the folder of a new `listen`.
 - End `listen` when its standard input closes, also while it waits for a sender.
+- Give each conversation of the Courier its own endpoint, so `listen` continues when only the `delivery_generation` changes.
+- Add `listen --check`, which tells whether a sender can use the endpoint of a conversation.
+- Refuse a `listen` that the Claude process of `--session` did not start. A shell between them is permitted.
+- Add `prompt record`, which makes routine mail wait after a prompt of the user.
+- Look in the transcript of a Claude conversation for the proof that it recorded a message.
+- Raise the smallest value of `courier.receipt.check_bytes` from 1 to 147,466.
+- Deliver or store one message with `send`, and print what is proved about it.
+- Deliver urgent mail between two conversations of one agent family on the same machine direct, without a mailbox.
+- Send mail for another machine to the mailbox there, and repeat the request one time when its reply is lost.
+- Wake the mailbox that waits longest for an urgent slot after an urgent delivery of `send`.
+- Print the cause of a rejected delivery in `send` and `wake`.
+- Print `FAILED` in `send` when the file of a stored urgent message is absent or damaged before the delivery.
+- Name each message whose file is absent or damaged before its delivery, and the cause, on stderr of `send` and `wake`.
+- Accept `--summary` in `send` and do not use it.
+- Build the index one time when `send` finds no index or an index that does not fit the staff record.
+- Give the due time in the `kept` reply of `receive`, and the value `nothing` when the message waits for nothing.

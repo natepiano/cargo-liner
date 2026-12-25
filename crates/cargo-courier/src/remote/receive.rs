@@ -130,10 +130,10 @@ fn perform(
         Action::Retry(mail) => {
             let query = ResultQuery::from(&mail.admit_request.message);
             let admitted = checked.and_then(|()| admit(*mail, input, now, budget, settings));
-            retry_answer(admitted, || stored_result(&query, budget, settings))
+            retry_answer(admitted, || stored_result(&query, budget))
         },
         // The question changes nothing, so it needs no equal versions and no equal clocks.
-        Action::Status(query) => stored_result(&query, budget, settings),
+        Action::Status(query) => stored_result(&query, budget),
     }
 }
 
@@ -183,8 +183,8 @@ fn retry_answer(
 }
 
 /// A mailbox that cannot be read proves nothing about the message, so its result is unknown.
-fn stored_result(query: &ResultQuery, budget: &mut Budget, settings: &Settings) -> Answer {
-    mailbox::stored_result(query, settings, budget).map_or_else(Answer::unknown, Answer::from)
+fn stored_result(query: &ResultQuery, budget: &mut Budget) -> Answer {
+    mailbox::stored_result(query, budget).map_or_else(Answer::unknown, Answer::from)
 }
 
 #[cfg(test)]

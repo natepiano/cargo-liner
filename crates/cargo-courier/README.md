@@ -3,8 +3,7 @@
 Send, store and confirm messages between agent sessions.
 One executable holds each command.
 
-`send` checks its options and its message, and then refuses.
-`status`, `receive`, `staff-index`, `wake`, `listen` and `hook-check` work.
+`send`, `status`, `receive`, `staff-index`, `wake`, `prompt record`, `listen` and `hook-check` work.
 Each other command prints a `REFUSED` line and returns 2.
 
 ## Commands
@@ -37,7 +36,7 @@ An option name has no short form: `--tex` is not `--text`.
 | `--text <text>` | The message |
 | `--file <path>` | The file that holds the message. `-` is the standard input. |
 | `--urgent` | Deliver the message without the wait for a group |
-| `--summary <text>` | A short label for the message |
+| `--summary <text>` | Accepted from old command lines and not used |
 | `--human` | A person wrote the message |
 | `--machine <alias>` | Find the recipient on this machine |
 | `--here` | Find the recipient only on the machine that runs the command |
@@ -49,6 +48,31 @@ A message above `courier.message.body_bytes` is refused.
 Each other option of `send.py` is refused, and the refusal names the option.
 A `--to` address of `user`, `uds:` or `worker:` is refused.
 A value that is the name of an option of the command needs the form `--summary=--urgent`. Only `--text` takes such a value as the next word.
+
+## Results of `send`
+
+`send` submits a message one time at most. Urgent mail between two conversations of one agent family on this machine goes direct, and no mailbox stores it.
+Each other message goes to the mailbox on the machine of the recipient. Stored urgent mail on this machine then goes at once.
+
+| Case | Header | `SEND_STATE` |
+| --- | --- | --- |
+| The recipient recorded the urgent message | `SENT` | `confirmed` |
+| The mailbox has the message, and the first line gives its due time or its next step | `KEPT` | `saved` |
+| The mailbox submitted the urgent message, and the receipt checks continue | `KEPT` | `submitted` |
+| The stored urgent message can be at the recipient, and the receipt checks ended with no proof | `PENDING` | `uncertain` |
+| The direct message can be at the recipient, and no proof came in time | `PENDING` | `unknown` |
+| Another task stores the message, or the mailbox or the other machine gave no sure answer | `PENDING` | `unknown` |
+| Proof exists that the message was not stored and did not go to the recipient. After a lost reply, this can also be the stored result: the delivery failed | `FAILED` | `failed` |
+| The file of the stored urgent message was absent or damaged before the delivery. Nothing went to the recipient, and no try follows. You can send the message again | `FAILED` | `failed` |
+| The mailbox is full, or the message or its address does not fit | `REFUSED` | none |
+| The repeat rule held the copy | `HELD` | none |
+
+After `PENDING`, do what `SEND_ACTION` says and do not send the message again.
+`status` knows only stored mail. For direct mail, ask the recipient.
+A `send` that is stopped before its end prints no result. The message can be stored or delivered, so ask the recipient before you send it again.
+The cause of a delivery that waits for the next try is on stderr. The cause of a lost message file is there too.
+An urgent delivery on this machine uses one of the `courier.slots.urgent`, also when no mailbox stores the message. After it, `send` wakes the mailbox that waits longest for an urgent slot. An error of this wake does not change the result.
+`courier.urgent.total_seconds` is the time limit of urgent mail.
 
 ## `status`
 
@@ -79,7 +103,8 @@ The request comes from the standard input: one line of JSON and then the text of
 The command first prints the line `cargo-courier receive 1`. The sender sends nothing before it reads this line.
 Then the command stores the message or reads its result, and prints one line of JSON.
 When the routing index is absent or does not fit the staff record, the command builds it again. This writes the index file beside the staff record.
-The build ends at the time limit of the request. Its bytes count in `bytes_read` of the reply, but the read limit does not refuse them.
+The build uses the time limit and the read limit of the request, and its bytes count in `bytes_read` of the reply.
+A staff record above the read limit that is left is not read, and the old index stays. A `new` request then gives `failed`. Run `staff-index build` on the receiver.
 The same request two times stores one message.
 A sender that repeats a request must give it the kind `retry`. The kind `new` is only for a message that no earlier request stored.
 The answer to a `retry` request is `kept`, a stored result, `in_progress`, `no_record` or `unknown` with a reason.
@@ -107,16 +132,39 @@ A hold of the recipient keeps the routine mail. Urgent mail still goes.
 A route that is `off` keeps all mail. The Codex route is not built, so its mail also stays.
 `courier.slots.routine` and `courier.slots.urgent` limit the deliveries at one time on the machine. When a delivery ends, the command wakes the mailbox that waits longest for a slot.
 Before the first byte leaves, the mailbox records that the delivery can reach the recipient. After that, only proof that the recipient got nothing permits another try.
-No route can read a receipt yet. A delivery without proof is not sent again.
+A delivery without proof is not sent again.
 
 At its end, the command makes sure that a timer exists for the first work that remains. It keeps a timer that already covers this work. Work that no route or slot takes waits `courier.repair.interval_seconds`.
 After `courier.wake.cpu_seconds` of processor time, the command begins no more work and leaves the rest to the next timer.
 The timer is a unit of the systemd user manager, so `systemd-run` and `systemctl` must be in `PATH`. A timer on another machine is not built.
 An absent mailbox or a mailbox with no work starts no timer and gives success.
 A recipient that cannot be read at the start gives a failure, and no deadline changes.
-A message whose file is absent or damaged ends as `failed`, and the other mail goes. If its sender does not know that it was stored, the command removes it from the records and names it on stderr.
+A message whose file is absent or damaged before its delivery ends as `failed`, and the other mail goes. The command names the message and the cause on stderr. If the sender does not know that the message was stored, the command also removes it from the records.
+When the routing index is absent or does not fit the staff record, the command builds it again. The build uses the time limit and the read limit of a delivery.
+A staff record above the read limit that is left is not read, and the old index stays. At the start, the command then returns 3 and starts no timer. Run `staff-index build`, and then run `wake` for the mailbox again.
 A failure in one part of the work does not stop the other parts. The command then returns 3.
-A route that refuses a delivery is no failure. Its cause goes to stderr, and the mail stays.
+A route that refuses a delivery is no failure, and a rejected message is no failure. The cause goes to stderr, and the mail stays.
+
+## `prompt record`
+
+`prompt record --native <conversation> --at <time>` tells the mailboxes of a conversation that the user typed a prompt. Routine mail then waits for its quiet period after the prompt.
+`--native` is `session:<id>` for a Claude conversation or `codex:<id>` for a Codex conversation.
+`--at` is the time of the prompt in UTC, for example `2026-02-28T10:12:00Z`. Another offset is a usage error.
+So is a time that is later than the clock by more than `courier.clock.skew_seconds`.
+A time that is later than the clock by less than this counts as the present time.
+
+The command looks at the mailbox of the conversation and at the mailbox of the staff member that has this conversation now.
+A mailbox that does not exist is not created, and a mailbox with no routine mail does not change.
+An earlier prompt never replaces a later one, so a second call with the same time changes nothing.
+The command starts no timer and changes no stored deadline. At the deadline, the delivery compares the prompt time with the quiet period and waits longer when necessary.
+
+The command prints nothing to the standard output. It returns 0 when each mailbox that it found has the time or does not need it.
+It returns 3 when it cannot confirm this, and stderr names each cause. These are examples:
+
+- The routing index is absent or does not fit the staff record. The mailbox of the conversation still gets the time. The command does not build the index, because the user waits for the prompt.
+- Another process holds a mailbox for one second, or a mailbox is damaged, for example when it holds mail and has no schedule. The other mailbox still gets the time.
+
+After the repair of the cause, the same call is safe.
 
 ## Routing index
 
@@ -124,6 +172,7 @@ A route that refuses a delivery is no failure. Its cause goes to stderr, and the
 `--staff <path>` names the record. The default is `$STAFF_FILE`, or `~/.local/state/staff/staff.json`.
 `--out <path>` names the index. The default is `staff.index.json` in the folder of the record. A path that is the staff record itself is a usage error.
 A row that cannot be read stops the build, and the old index stays. So does a record with a `schema` other than 2 or with more than 16,777,216 bytes. A record without `schema` is accepted.
+The read limit `courier.attempt.read_bytes` does not apply to this command.
 A record that changes during the build starts it again. After three tries the build stops, and the old index stays.
 Two builds do not replace an index at the same time, and an index never replaces the index of a newer record.
 
@@ -157,10 +206,15 @@ With no `XDG_RUNTIME_DIR`, it is `run` in the state folder `$XDG_STATE_HOME/carg
 
 ### `listen`
 
-`listen --session <ID> --generation <number>` waits for the requests to the Courier.
-The Courier starts it as a child process and reads its output.
+`listen --session <ID>` waits for the requests to the Courier.
+The Courier starts it and reads its output. Other processes, for example a shell, can be between the Claude process and the command.
 Its standard input must be a pipe or a socket that the Courier holds open. The command refuses another input, because only a pipe or a socket shows the end of the Courier.
-`--session` is the conversation of the Courier. `--generation` is the `delivery_generation` in its staff row.
+`--session` is the conversation of the Courier. The command does not read the staff record.
+At its start, the command goes up its parent processes to the first one with a valid Claude session record. The record must have the conversation of `--session`. If it has another conversation, or if no parent has a record, the command returns 3 with the reason and makes no file.
+A nearer session record that is damaged or too large stops the search. The command then also returns 3 and makes no file.
+The session records are in `$NOTIFIER_SESSIONS_DIR`, or in `~/.claude/sessions`.
+A sender finds the command through the conversation of the duty holder. When the duty moves to another conversation, start the command for that conversation. A new `delivery_generation` alone needs no new start.
+When the Claude process of the Courier changes its conversation, end that `listen` and start one for the new conversation.
 The command prints one line for each request:
 
 ```json
@@ -168,9 +222,15 @@ The command prints one line for each request:
 ```
 
 It accepts a request only from a process that runs the same program.
-Only one process can listen for one generation.
+Only one process can listen for one conversation.
 At its start, the command removes the sockets of each sender that a signal ended. A folder that it cannot remove does not stop it.
 The command ends when the other end of its standard input closes, and then removes its files.
+
+`listen --check --session <ID>` tells whether a sender can use the endpoint of this conversation.
+It requires that the Claude process of the Courier and its `listen` process run. It sends no request, makes no file and does not read the staff record. It accepts any standard input.
+The exit status is 0 when the endpoint is usable, 3 when it is not usable and 2 for a wrong command line.
+The command prints nothing on stdout. With the status 3, the reason is the last line on stderr.
+Faults of the settings can print lines on stderr before the reason, also with the status 0.
 
 ### `hook-check`
 
@@ -206,6 +266,20 @@ The check decides about a request in 5 seconds or less. Keep the time limit of t
 Claude lets the tool call run when the hook reaches its time limit, when a signal ends the hook and when the program is absent.
 The Courier then gets no approval from the check, and the sender refuses the request.
 
+## Receipt from a Claude conversation
+
+A message is `confirmed` only when the transcript of the conversation has its complete text.
+The transcript is the file `<conversation>.jsonl` in one project folder of `~/.claude/projects`.
+An idle conversation records the message as a `user` record. A conversation at work records it as an `attachment` record when its running step ends.
+A record of the input queue is no proof.
+A conversation with no transcript, or with two different ones, gets no delivery.
+
+`courier.receipt.check_offsets_seconds` gives the times of the checks after the submission. More numbers give more checks.
+Each check starts where the last one stopped, and reads `courier.receipt.check_bytes` at most.
+The smallest value of `courier.receipt.check_bytes` is 147,466, which is enough for the record of a group with the default `courier.batch.bytes`. For larger groups, or for text with many quotes or line ends, increase it.
+All checks of one attempt share `courier.attempt.read_bytes`. A check with no bytes left reads nothing.
+A message with no proof after the last check stays in the mailbox, and the program does not send it again.
+
 ## Results
 
 `send` and `status` print one result line, `<HEADER>: <detail>`.
@@ -227,6 +301,10 @@ SEND_ID: <message ID>
 SEND_STATE: saved | submitted | confirmed | failed | uncertain | unknown
 SEND_ACTION: <one sentence>
 ```
+
+`SEND_HANDOFF` shows what holds a routine message: `resume` for a paused or stopped recipient, `batch` for the quiet period.
+When the first request of `send` gives `KEPT`, an absent line means that no pause and no batch held the message at that time.
+`status` never prints the line. After a lost reply, `send` can also omit it. In these results, and after `PENDING`, an absent line does not prove that nothing holds the message.
 
 Each other command returns 0 for success, 2 for a usage error or a refusal, and 3 for a failure.
 When the result line cannot be written, `REFUSED` and `FAILED` keep their exit codes. Each other result returns 5, because the caller does not know it.

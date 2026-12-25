@@ -20,8 +20,16 @@ mod http;
 pub(crate) mod listen;
 mod live_session;
 mod peer;
+mod receipt;
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod receipt_tests;
 mod request;
 pub(crate) mod session_record;
 
 pub(super) use claude_transport::ClaudeRoute;
 pub(super) use claude_transport::ClaudeTransport;
+pub(crate) use receipt::smallest_check;

@@ -56,6 +56,18 @@ impl PendingError {
             _ => false,
         }
     }
+
+    /// The text about a message that is lost for this cause. A `JsonError` can quote the text of
+    /// the message, so its own text is not here.
+    pub(super) fn into_loss_text(self) -> String {
+        let cause = match self {
+            Self::Record(_, RecordError::Json(_)) => {
+                format!("{self}: the file holds no valid message")
+            },
+            cause => format!("{:#}", anyhow::Error::from(cause)),
+        };
+        format!("a stored message is lost: {cause}")
+    }
 }
 
 impl TemporaryMessage {
@@ -144,3 +156,37 @@ pub(super) fn path(folder: &Path, id: MessageId) -> PathBuf { folder.join(file_n
 
 /// The file of message `id` in the folder of the mailbox.
 fn file_name(id: MessageId) -> String { format!("{PENDING_FOLDER}/{id}{RECORD_SUFFIX}") }
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod tests {
+    use super::PendingError;
+    use super::RecordError;
+    use crate::bounded::json_shape::JsonError;
+    use crate::identity::MessageId;
+    use crate::message::StoredMessage;
+
+    #[test]
+    fn the_text_of_a_loss_has_the_cause_and_not_the_content() {
+        let id = MessageId::new();
+        let syntax = serde_json::from_str::<StoredMessage>(r#""private""#).unwrap_err();
+        assert!(syntax.to_string().contains("private"), "{syntax}");
+        let damaged = "the file holds no valid message";
+        for (error, cause) in [
+            (RecordError::Json(syntax.into()), damaged),
+            (
+                RecordError::Json(JsonError::DuplicateKey("private".to_owned())),
+                damaged,
+            ),
+            (RecordError::Missing, "the file does not exist"),
+        ] {
+            assert_eq!(
+                PendingError::Record(id, error).into_loss_text(),
+                format!("a stored message is lost: message {id} cannot be read: {cause}")
+            );
+        }
+    }
+}
