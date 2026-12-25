@@ -8,9 +8,9 @@ use crate::bounded::json_shape::ShapeLimits;
 use crate::cli::arguments::OptionForm;
 
 // command line
-pub(super) const GENERATION_OPTION: &str = "--generation";
+pub(super) const CHECK_OPTION: &str = "--check";
 pub(super) const LISTEN_OPTIONS: [(&str, OptionForm); 2] = [
-    (GENERATION_OPTION, OptionForm::Value),
+    (CHECK_OPTION, OptionForm::Flag),
     (SESSION_OPTION, OptionForm::Value),
 ];
 pub(super) const OTHERWISE_OPTION: &str = "--otherwise";
@@ -29,8 +29,11 @@ pub(super) const WRITE_BYTES: usize = 4_096;
 pub(super) const COURIER_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
 // endpoint
-/// The folder of the Courier endpoints in the run root. Each generation has its own folder.
+/// The folder of the Courier endpoints in the run root. Each conversation has its own folder.
 pub(super) const COURIER_FOLDER: &str = "claude";
+/// The hexadecimal digits of the checksum of a conversation ID that name its folder. The system
+/// limits the path of a socket, and an ID can be longer.
+pub(super) const COURIER_NAME_DIGITS: usize = 16;
 /// The processes between a tool call check and the Courier process, and the check itself.
 pub(super) const DESCENT_STEPS: usize = 4;
 pub(super) const ENDPOINT_FILE: &str = "endpoint.json";
@@ -50,7 +53,8 @@ pub(super) const WAKE_LIMITS: ShapeLimits = ShapeLimits {
     depth:  1,
     values: 4,
 };
-/// The bytes that the check of one wake can read, with the records of the processes.
+/// The bytes that the check of one wake can read, with the records of the processes. The start of
+/// `listen` and its `--check` have the same limit.
 pub(super) const WAKE_READ_BYTES: u64 = 65_536;
 pub(super) const WAKE_SOCKET: &str = "wake.sock";
 /// The time that one sender has for its wake.
@@ -119,6 +123,22 @@ pub(super) const NOT_FOUND: &str = "HTTP/1.1 404 Not Found";
 pub(super) const OK: &str = "HTTP/1.1 200 OK";
 pub(super) const POST_VERIFY: &str = "POST /verify HTTP/1.1";
 
+// receipt
+/// The bytes that a read of one record needs beside the record: the byte before the cursor and the
+/// line end.
+pub(super) const ALLOWANCE_BESIDE_RECORD: u64 = 2;
+/// The quotes around a text in JSON.
+pub(super) const JSON_QUOTES: u64 = 2;
+/// The project folders that one search looks into. Folders of old projects stay, so this is much
+/// more than the number of projects in use.
+pub(super) const MAX_PROJECTS: usize = 4_096;
+/// The room for the fields of an input record beside the copies of its text.
+pub(super) const RECORD_FIELD_BYTES: usize = 16_384;
+/// Claude writes the text of one input at most three times in a record, so there is room for four
+/// copies.
+pub(super) const TEXT_COPIES: u64 = 4;
+pub(super) const TRANSCRIPT_EXTENSION: &str = "jsonl";
+
 // request
 pub(super) const DELIVER_SOCKET: &str = "out";
 /// The version of the wake and of the request.
@@ -136,15 +156,19 @@ pub(super) const VERIFY_LIMITS: ShapeLimits = ShapeLimits {
 };
 
 // session records
-/// The records that one search reads. Records of processes that ended can stay, and all accounts
-/// use one folder, so this is much more than the number of live conversations.
+/// The records that one search reads. Records of processes that ended can stay, so this is much
+/// more than the number of live conversations.
 pub(super) const MAX_RECORDS: usize = 256;
+/// The parent processes that can have the session record of a command.
+pub(super) const PARENT_STEPS: usize = 32;
 pub(super) const RECORD_EXTENSION: &str = "json";
 pub(super) const RECORD_LIMITS: ShapeLimits = ShapeLimits {
     bytes:  4_096,
     depth:  8,
     values: 256,
 };
+/// The processes that have no parent. The system gives `0` as the parent of the first process.
+pub(super) const TOP_PROCESSES: [u32; 2] = [0, 1];
 
 // tag characters
 /// The characters that Claude reads as the end of a tag.

@@ -2,12 +2,9 @@
 
 mod support;
 
-use std::fs;
 use std::io;
 
 use support::courier;
-use support::courier_with;
-use tempfile::TempDir;
 
 const HANDLED: [(&str, Option<&str>); 10] = [
     ("--to", Some("builder")),
@@ -227,24 +224,4 @@ fn the_size_limit_holds_for_each_source_of_the_body() -> io::Result<()> {
     }
     // This input never ends.
     assert_refused(&["--to", "builder", "--file", "/dev/zero"], b"", &refusal)
-}
-
-#[test]
-fn a_read_limit_below_the_message_is_no_usage_error() -> io::Result<()> {
-    let settings = TempDir::new()?;
-    fs::write(
-        settings.path().join("send.conf"),
-        "courier.attempt.read_bytes=1000\ncourier.receipt.check_bytes=1\n",
-    )?;
-    let output = courier_with(
-        &["send", "--to", "builder"],
-        "a".repeat(2_000).as_bytes(),
-        &[("CONF_DIR", settings.path())],
-    )?;
-    assert_eq!(output.status.code(), Some(2), "{output:?}");
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
-        "REFUSED: `courier.attempt.read_bytes` is too small for the message\n"
-    );
-    Ok(())
 }

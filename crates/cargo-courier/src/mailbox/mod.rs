@@ -36,6 +36,7 @@ pub(crate) mod index;
 mod layout_tests;
 pub(crate) mod lock;
 mod pending;
+mod prompt;
 mod receipts;
 #[cfg(test)]
 #[allow(
@@ -70,6 +71,7 @@ use std::path::PathBuf;
 pub(crate) use admission::AdmitRefusal;
 pub(crate) use admission::AdmitRequest;
 pub(crate) use admission::Admitted;
+pub(crate) use prompt::record_prompt;
 pub(crate) use result::ResultError;
 pub(crate) use result::ResultQuery;
 pub(crate) use result::StoredResult;
@@ -277,6 +279,17 @@ impl Mailbox {
         Index::read(&self.folder, self.entries, budget)
     }
 
+    /// The index of a mailbox with no schedule, or `None` when the index is absent too. Such an
+    /// index must hold no mail.
+    fn index_without_schedule(&self, budget: &mut Budget) -> Result<Option<Index>, MailboxError> {
+        match self.index(budget) {
+            Ok(index) if index.entries.is_empty() => Ok(Some(index)),
+            Ok(_) => Err(MailboxError::ScheduleMissing),
+            Err(RecordError::Missing) => Ok(None),
+            Err(error) => Err(MailboxError::Index(error)),
+        }
+    }
+
     /// Creates the folders and the first two files. The schedule is the last one, so an interrupted
     /// call starts again.
     fn create(&self, lock: &MailboxLock, budget: &mut Budget) -> Result<(), MailboxError> {
@@ -289,19 +302,16 @@ impl Mailbox {
         ] {
             durable::create_folder(&self.folder.join(folder))?;
         }
-        let index = match self.index(budget) {
-            Ok(index) if index.entries.is_empty() => index,
-            Ok(_) => return Err(MailboxError::ScheduleMissing),
-            Err(RecordError::Missing) => {
-                let index = Index::first();
-                durable::replace(
-                    lock,
-                    &self.folder.join(INDEX_FILE),
-                    &serde_json::to_vec(&index)?,
-                )?;
-                index
-            },
-            Err(error) => return Err(MailboxError::Index(error)),
+        let index = if let Some(index) = self.index_without_schedule(budget)? {
+            index
+        } else {
+            let index = Index::first();
+            durable::replace(
+                lock,
+                &self.folder.join(INDEX_FILE),
+                &serde_json::to_vec(&index)?,
+            )?;
+            index
         };
         Schedule::first(index.version).store(lock, index.version)?;
         Ok(())

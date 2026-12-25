@@ -25,7 +25,7 @@ pub(crate) enum ReadError {
 /// Why `CountedReader::read` gave no bytes. It has no size limit, so it never finds an input that
 /// is too large.
 #[derive(Debug, thiserror::Error)]
-pub(super) enum CountedReadError {
+pub(crate) enum CountedReadError {
     #[error(transparent)]
     Allowance(#[from] AllowanceError),
     #[error(transparent)]

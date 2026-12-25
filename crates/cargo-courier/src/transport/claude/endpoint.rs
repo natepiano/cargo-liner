@@ -4,7 +4,6 @@ use std::fs::File;
 use std::io::ErrorKind;
 use std::io::Write;
 use std::net::Shutdown;
-use std::num::NonZeroU64;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -13,6 +12,7 @@ use serde::Serialize;
 use serde_json::Error as SerdeError;
 
 use super::constants::COURIER_FOLDER;
+use super::constants::COURIER_NAME_DIGITS;
 use super::constants::DESCENT_STEPS;
 use super::constants::ENDPOINT_FILE;
 use super::constants::ENDPOINT_LIMITS;
@@ -24,6 +24,8 @@ use crate::bounded::ReadError;
 use crate::bounded::json_shape;
 use crate::bounded::json_shape::JsonError;
 use crate::budget::Budget;
+use crate::constants::CHECKSUM_PREFIX;
+use crate::identity::Checksum;
 use crate::identity::NativeId;
 use crate::process;
 use crate::process::Liveness;
@@ -37,9 +39,9 @@ use crate::stream::TimedStream;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Endpoint {
-    pub(super) generation:  NonZeroU64,
+    /// The conversation of the Courier. The name of the folder has only a part of its checksum.
     pub(super) session:     NativeId,
-    /// The Claude process that started `listen`.
+    /// The Claude process that started `listen`, directly or through other processes.
     pub(super) pid:         Pid,
     pub(super) start:       ProcessStart,
     pub(super) wake_socket: PathBuf,
@@ -52,24 +54,42 @@ impl Endpoint {
         holder: &DutyHolder,
         budget: &mut Budget,
     ) -> Result<Self, EndpointError> {
-        let path = folder(run_root, holder.generation).join(ENDPOINT_FILE);
+        Self::read(run_root, &holder.session, budget)
+    }
+
+    /// Requires that the Courier process of `session` and its `listen` process run. This changes
+    /// no file and sends no wake.
+    pub(super) fn require_usable(
+        run_root: &Path,
+        session: &NativeId,
+        budget: &mut Budget,
+    ) -> Result<(), EndpointError> {
+        Self::read(run_root, session, budget)?.require_listener(run_root)
+    }
+
+    fn read(
+        run_root: &Path,
+        session: &NativeId,
+        budget: &mut Budget,
+    ) -> Result<Self, EndpointError> {
+        let path = folder(run_root, session).join(ENDPOINT_FILE);
         let file = File::open(path).map_err(|error| match error.kind() {
             ErrorKind::NotFound => EndpointError::Absent,
             _ => ReadError::Io(error).into(),
         })?;
         let text = bounded::read_capped(file, ENDPOINT_LIMITS.bytes, budget)?;
         let endpoint: Self = json_shape::parse(&text, ENDPOINT_LIMITS)?;
-        if endpoint.generation != holder.generation || endpoint.session != holder.session {
-            return Err(EndpointError::OtherCourier);
+        if endpoint.session != *session {
+            return Err(EndpointError::OtherConversation);
         }
         endpoint.require_live(budget)?;
         Ok(endpoint)
     }
 
-    /// Requires that a `listen` process of this generation runs. The file of a `listen` that a
+    /// Requires that a `listen` process of this conversation runs. The file of a `listen` that a
     /// signal ended stays while the Courier runs, but its lock on the folder does not.
-    pub(super) fn require_listener(&self, run_root: &Path) -> Result<(), EndpointError> {
-        if HeldFolder::is_held(&folder(run_root, self.generation)).map_err(ReadError::Io)? {
+    fn require_listener(&self, run_root: &Path) -> Result<(), EndpointError> {
+        if HeldFolder::is_held(&folder(run_root, &self.session)).map_err(ReadError::Io)? {
             Ok(())
         } else {
             Err(EndpointError::NoListener)
@@ -108,7 +128,7 @@ impl Endpoint {
     ) -> Result<(), WakeError> {
         let wake = serde_json::to_vec(&Wake {
             version: PROTOCOL_VERSION,
-            generation: self.generation,
+            session: self.session.clone(),
             request_socket,
         })?;
         let stream = stream::connect(&self.wake_socket).map_err(ReadError::Io)?;
@@ -120,18 +140,20 @@ impl Endpoint {
     }
 }
 
-/// Why the duty holder has no usable endpoint.
+/// Why a conversation has no usable endpoint.
 #[derive(Debug, thiserror::Error)]
 pub(super) enum EndpointError {
-    #[error("the Courier has no endpoint for its generation")]
+    #[error("the conversation of the Courier has no endpoint")]
     Absent,
     #[error("the endpoint of the Courier is not readable")]
     Read(#[from] ReadError),
     #[error("the endpoint of the Courier has an unknown form")]
     Form(#[from] JsonError),
+    #[error("the endpoint names a different conversation")]
+    OtherConversation,
     #[error("the endpoint is not the one of the duty holder")]
     OtherCourier,
-    #[error("no `listen` process runs for the generation of the Courier")]
+    #[error("no `listen` process runs for the conversation of the Courier")]
     NoListener,
     #[error(transparent)]
     Peer(#[from] PeerError),
@@ -151,11 +173,44 @@ pub(super) enum WakeError {
 pub(super) struct Wake {
     #[serde(rename = "v")]
     pub(super) version:        u64,
-    pub(super) generation:     NonZeroU64,
+    /// The conversation of the Courier.
+    pub(super) session:        NativeId,
     pub(super) request_socket: PathBuf,
 }
 
-/// The folder of the Courier with this `generation`.
-pub(super) fn folder(run_root: &Path, generation: NonZeroU64) -> PathBuf {
-    run_root.join(COURIER_FOLDER).join(generation.to_string())
+/// The folder of the Courier with the conversation `session`.
+pub(super) fn folder(run_root: &Path, session: &NativeId) -> PathBuf {
+    let (NativeId::Claude(id) | NativeId::Codex(id)) = session;
+    let name: String = Checksum::of(id)
+        .to_string()
+        .chars()
+        .skip(CHECKSUM_PREFIX.len())
+        .take(COURIER_NAME_DIGITS)
+        .collect();
+    run_root.join(COURIER_FOLDER).join(name)
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    reason = "tests should panic on unexpected values"
+)]
+mod tests {
+    use super::NativeId;
+    use super::PROTOCOL_VERSION;
+    use super::Wake;
+    use crate::constants::CONVERSATION_LENGTH;
+    use crate::constants::SOCKET_PATH_BYTES;
+    use crate::transport::claude::constants::WAKE_LIMITS;
+
+    #[test]
+    fn the_largest_wake_fits_its_limit() {
+        let wake = serde_json::to_vec(&Wake {
+            version:        PROTOCOL_VERSION,
+            session:        NativeId::Claude("a".repeat(CONVERSATION_LENGTH)),
+            request_socket: "a".repeat(SOCKET_PATH_BYTES - 1).into(),
+        })
+        .unwrap();
+        assert!(wake.len() <= WAKE_LIMITS.bytes, "{}", wake.len());
+    }
 }

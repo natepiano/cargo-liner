@@ -64,6 +64,7 @@ pub(crate) const STATUS_OPTIONS: [(&str, OptionForm); 5] = [
 pub(crate) const TO: &str = "--to";
 
 // paths
+const HOME_PROJECTS: &str = ".claude/projects";
 const HOME_SESSIONS: &str = ".claude/sessions";
 const HOME_SETTINGS: &str = ".claude/config";
 const HOME_STAFF_RECORD: &str = ".local/state/staff/staff.json";
@@ -113,7 +114,7 @@ pub(crate) const ZONE_TRANSITION_BYTES: usize = 5;
 pub(crate) struct HomeError;
 
 /// The folder of the Claude session records: `$NOTIFIER_SESSIONS_DIR` or `~/.claude/sessions`.
-/// Each account has a link to the one folder in the home folder.
+/// The program does not find a session record in another place.
 pub(crate) fn session_records() -> Result<PathBuf, HomeError> {
     path_variable(SESSIONS_DIRECTORY).map_or_else(|| in_home(HOME_SESSIONS), Ok)
 }
@@ -141,6 +142,10 @@ pub(crate) fn run_root() -> Result<PathBuf, HomeError> {
 pub(crate) fn staff_record() -> Result<PathBuf, HomeError> {
     path_variable(STAFF_FILE).map_or_else(|| in_home(HOME_STAFF_RECORD), Ok)
 }
+
+/// The folder of the Claude transcripts, `~/.claude/projects`, with one folder for each project.
+/// A transcript in another place gives no route.
+pub(crate) fn transcripts() -> Result<PathBuf, HomeError> { in_home(HOME_PROJECTS) }
 
 /// The folders of the zone files, in the order of the search. `TZDIR` can be absent in a service.
 pub(crate) fn zone_folders() -> Vec<PathBuf> {

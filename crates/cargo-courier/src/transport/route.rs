@@ -39,10 +39,11 @@ pub(crate) trait Transport {
         budget: &mut Budget,
     ) -> SubmitResult;
 
-    /// Checks the original submission only. Reads from the saved cursor.
+    /// Checks the original submission only. Reads from the saved cursor, and moves it only after
+    /// records that are not the submission. The caller stores the route for the next check.
     fn check(
         &self,
-        route: &ProvenRoute,
+        route: &mut ProvenRoute,
         submission: &Submission,
         budget: &mut Budget,
     ) -> ReceiptCheck;
@@ -188,13 +189,13 @@ mod tests {
             CodexTransport.prove(&destination, &mut budget),
             Err(RouteError::NotBuilt)
         ));
-        let route = ProvenRoute::Codex(CodexRoute { native_id });
+        let mut route = ProvenRoute::Codex(CodexRoute { native_id });
         assert!(matches!(
             CodexTransport.submit(&route, &submission, &|| PreWrite::Proceed, &mut budget),
             SubmitResult::Rejected(RejectionReason::NotBuilt)
         ));
         assert_eq!(
-            CodexTransport.check(&route, &submission, &mut budget),
+            CodexTransport.check(&mut route, &submission, &mut budget),
             ReceiptCheck::Stopped(StopReason::NotBuilt)
         );
     }

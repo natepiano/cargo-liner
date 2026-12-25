@@ -2,7 +2,7 @@
 
 mod capped_read;
 mod constants;
-mod file_tail;
+pub(crate) mod file_tail;
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,

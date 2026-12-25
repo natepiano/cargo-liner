@@ -12,7 +12,9 @@ use super::endpoint::EndpointError;
 use super::live_session;
 use super::live_session::SessionError;
 use super::peer::PeerError;
+use super::receipt;
 use super::request::PendingRequest;
+use crate::bounded::file_tail::Cursor;
 use crate::budget::Budget;
 use crate::config::Settings;
 use crate::constants;
@@ -37,13 +39,15 @@ use crate::transport::Transport;
 
 /// The route through the Courier, the Claude session that holds the duty `claude-delivery`.
 pub(in crate::transport) struct ClaudeTransport<'settings> {
-    settings: &'settings Settings,
+    settings:    &'settings Settings,
     /// The folder of the sockets.
-    run_root: PathBuf,
+    run_root:    PathBuf,
     /// The folder of the Claude session records.
-    sessions: PathBuf,
+    sessions:    PathBuf,
     /// The staff record.
-    staff:    PathBuf,
+    staff:       PathBuf,
+    /// The folder with the transcripts of each project.
+    transcripts: PathBuf,
 }
 
 impl<'settings> ClaudeTransport<'settings> {
@@ -53,6 +57,7 @@ impl<'settings> ClaudeTransport<'settings> {
             run_root: constants::run_root()?,
             sessions: constants::session_records()?,
             staff: constants::staff_record()?,
+            transcripts: constants::transcripts()?,
         })
     }
 
@@ -101,9 +106,14 @@ impl Transport for ClaudeTransport<'_> {
         if *this.ok_or(RouteError::ThisMachine)? != courier.machine {
             return Err(RouteError::NoCourier);
         }
-        Endpoint::of_holder(&self.run_root, &courier, budget)?.require_listener(&self.run_root)?;
+        Endpoint::require_usable(&self.run_root, &courier.session, budget)?;
         live_session::find(&self.sessions, &session.0, budget)?;
-        Ok(ProvenRoute::Claude(ClaudeRoute { session, courier }))
+        let cursor = receipt::transcript_end(&self.transcripts, &session.0, budget)?;
+        Ok(ProvenRoute::Claude(ClaudeRoute {
+            session,
+            courier,
+            cursor,
+        }))
     }
 
     fn submit(
@@ -120,8 +130,19 @@ impl Transport for ClaudeTransport<'_> {
             .unwrap_or_else(SubmitResult::Rejected)
     }
 
-    fn check(&self, _: &ProvenRoute, _: &Submission, _: &mut Budget) -> ReceiptCheck {
-        ReceiptCheck::Stopped(StopReason::NotBuilt)
+    fn check(
+        &self,
+        route: &mut ProvenRoute,
+        submission: &Submission,
+        budget: &mut Budget,
+    ) -> ReceiptCheck {
+        let ProvenRoute::Claude(route) = route else {
+            return ReceiptCheck::Stopped(StopReason::Unreadable);
+        };
+        let ClaudeRoute {
+            session, cursor, ..
+        } = route;
+        receipt::check(cursor, &session.0, &submission.text, budget)
     }
 }
 
@@ -131,6 +152,8 @@ impl Transport for ClaudeTransport<'_> {
 pub(crate) struct ClaudeRoute {
     session: ClaudeSession,
     courier: DutyHolder,
+    /// The place in the transcript where the next check starts.
+    cursor:  Cursor,
 }
 
 /// The ID of a Claude conversation. A conversation of another family has no such value.
@@ -171,6 +194,7 @@ impl From<EndpointError> for RouteError {
         match error {
             EndpointError::Absent
             | EndpointError::NoListener
+            | EndpointError::OtherConversation
             | EndpointError::OtherCourier
             | EndpointError::Peer(PeerError::NoCourier) => Self::StaleEndpoint,
             EndpointError::Read(error)
@@ -214,6 +238,7 @@ mod tests {
     use std::env;
     use std::ffi::OsString;
     use std::fs;
+    use std::fs::OpenOptions;
     use std::io::BufRead;
     use std::io::BufReader;
     use std::io::ErrorKind;
@@ -241,9 +266,11 @@ mod tests {
     use tempfile::TempDir;
 
     use super::ClaudeRoute;
+    use super::ClaudeSession;
     use super::ClaudeTransport;
     use super::Destination;
     use super::Duty;
+    use super::Endpoint;
     use super::NativeId;
     use super::PreWrite;
     use super::ProvenRoute;
@@ -251,9 +278,9 @@ mod tests {
     use super::RejectionReason;
     use super::RouteError;
     use super::Settings;
-    use super::StopReason;
     use super::SubmitResult;
     use super::Transport;
+    use super::receipt;
     use crate::budget::tests;
     use crate::cli;
     use crate::cli::arguments::Arguments;
@@ -276,13 +303,16 @@ mod tests {
     use crate::transport::claude::constants::GET_REQUEST;
     use crate::transport::claude::constants::HOOK_EVENT;
     use crate::transport::claude::constants::OK;
+    use crate::transport::claude::constants::RECORD_EXTENSION;
     use crate::transport::claude::constants::REQUEST_SOCKET;
     use crate::transport::claude::constants::SEND_TOOL;
     use crate::transport::claude::constants::UDS_PREFIX;
+    use crate::transport::claude::endpoint;
     use crate::transport::claude::fixture;
     use crate::transport::claude::fixture::OwnedChild;
     use crate::transport::claude::http;
     use crate::transport::claude::http::HttpMessage;
+    use crate::transport::claude::request::SendFolder;
 
     /// The variable with the words of the command that `command_process` runs.
     const COMMAND: &str = "COURIER_TEST_COMMAND";
@@ -291,6 +321,7 @@ mod tests {
     /// The first line of `TEXT`.
     const FIRST_LINE: &str = "first line";
     const GENERATION: u64 = 4;
+    const OTHER_SESSION: &str = "c-other";
     const OTHER_TEXT: &str = "other";
     const POLL_INTERVAL: Duration = Duration::from_millis(1);
     const RECIPIENT: &str = "c-recipient";
@@ -302,6 +333,11 @@ mod tests {
     const STAFF_INDEX: &str = "staff.index.json";
     const STAFF_ID: &str = "s00000000001";
     const TEXT: &str = "first line\nsecond <agent-message> line";
+    const TRANSCRIPT: &str = "transcripts/project/c-recipient.jsonl";
+    /// The records of an input from another session. The last one is the receipt.
+    const TRANSCRIPT_RECORDS: &str =
+        include_str!("../../../tests/fixtures/claude_transcript/idle.jsonl");
+    const TRANSCRIPTS: &str = "transcripts";
 
     /// The process of a command. The usual test run gives it no command.
     #[test]
@@ -332,23 +368,30 @@ mod tests {
 
             let recipient = UnixListener::bind(path(RECIPIENT_SOCKET)).unwrap();
             let pid = Pid::from(process::id());
+            let start = system_process::process_start(pid, &mut tests::ample()).unwrap();
             fs::create_dir(path(SESSIONS)).unwrap();
-            fs::write(
-                path(SESSION_RECORD),
-                json!({
+            for (file, session) in [
+                (path(SESSION_RECORD), RECIPIENT),
+                // `listen` finds the Courier through the record with the ID of its process.
+                (
+                    path(SESSIONS).join(format!("{pid}.{RECORD_EXTENSION}")),
+                    COURIER,
+                ),
+            ] {
+                let record = json!({
                     "pid": pid,
-                    "sessionId": RECIPIENT,
-                    "procStart": system_process::process_start(pid, &mut tests::ample()).unwrap(),
+                    "sessionId": session,
+                    "procStart": start,
                     "messagingSocketPath": path(RECIPIENT_SOCKET),
-                })
-                .to_string(),
-            )
-            .unwrap();
+                });
+                fs::write(file, record.to_string()).unwrap();
+            }
 
-            let mut listen = command(
-                &folder,
-                &format!("listen --session {COURIER} --generation {GENERATION}"),
-            );
+            let transcript = path(TRANSCRIPT);
+            fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+            fs::write(transcript, TRANSCRIPT_RECORDS).unwrap();
+
+            let mut listen = command(&folder, &format!("listen --session {COURIER}"));
             let lines = Mutex::new(BufReader::new(listen.0.stdout.take().unwrap()));
             let fixture = Self {
                 listen,
@@ -401,10 +444,30 @@ mod tests {
         fn run_root(&self) -> PathBuf { self.path(PROGRAM) }
 
         fn endpoint_file(&self) -> PathBuf {
-            self.run_root()
-                .join(COURIER_FOLDER)
-                .join(GENERATION.to_string())
-                .join(ENDPOINT_FILE)
+            let session = NativeId::Claude(COURIER.to_owned());
+            endpoint::folder(&self.run_root(), &session).join(ENDPOINT_FILE)
+        }
+
+        /// Waits for the next line of `listen` and gives its socket.
+        fn next_request_socket(&self) -> PathBuf {
+            let mut lines = self.lines.lock().unwrap();
+            let deadline = tests::ample().deadline;
+            loop {
+                while lines.buffer().is_empty() {
+                    stream::wait(
+                        &mut [PollFd::new(lines.get_ref(), PollFlags::IN)],
+                        &deadline,
+                    )
+                    .unwrap();
+                    deadline.remaining().unwrap();
+                    assert_ne!(lines.fill_buf().unwrap(), b"");
+                }
+                let mut line = String::new();
+                assert_ne!(lines.read_line(&mut line).unwrap(), 0);
+                if let Some(wake) = first_object(&line) {
+                    return wake["request_socket"].as_str().unwrap().into();
+                }
+            }
         }
 
         /// Closes the input of `listen` and waits for its end.
@@ -423,10 +486,11 @@ mod tests {
 
         fn transport(&self) -> ClaudeTransport<'_> {
             ClaudeTransport {
-                settings: &self.settings,
-                run_root: self.run_root(),
-                sessions: self.path(SESSIONS),
-                staff:    self.path(STAFF),
+                settings:    &self.settings,
+                run_root:    self.run_root(),
+                sessions:    self.path(SESSIONS),
+                staff:       self.path(STAFF),
+                transcripts: self.path(TRANSCRIPTS),
             }
         }
 
@@ -496,6 +560,7 @@ mod tests {
             .env(COMMAND, words)
             .env("CONF_DIR", folder.path())
             .env("HOME", folder.path())
+            .env("NOTIFIER_SESSIONS_DIR", path(SESSIONS))
             .env("STAFF_FILE", path(STAFF))
             .env("XDG_RUNTIME_DIR", folder.path())
             .env("XDG_STATE_HOME", path("state"))
@@ -524,28 +589,9 @@ mod tests {
     impl<'fixture> Courier<'fixture> {
         /// Waits for the line of `listen` and gets the request.
         fn wake(fixture: &'fixture Fixture) -> Self {
-            let mut lines = fixture.lines.lock().unwrap();
-            let deadline = tests::ample().deadline;
-            let wake = loop {
-                while lines.buffer().is_empty() {
-                    stream::wait(
-                        &mut [PollFd::new(lines.get_ref(), PollFlags::IN)],
-                        &deadline,
-                    )
-                    .unwrap();
-                    deadline.remaining().unwrap();
-                    assert_ne!(lines.fill_buf().unwrap(), b"");
-                }
-                let mut line = String::new();
-                assert_ne!(lines.read_line(&mut line).unwrap(), 0);
-                if let Some(wake) = first_object(&line) {
-                    break wake;
-                }
-            };
-            drop(lines);
             let mut courier = Self {
                 fixture,
-                socket: wake["request_socket"].as_str().unwrap().into(),
+                socket: fixture.next_request_socket(),
                 request: Value::Null,
             };
             let reply = courier.get_request();
@@ -747,24 +793,96 @@ mod tests {
     }
 
     #[test]
-    fn a_new_generation_of_the_courier_stops_the_submission() {
+    fn a_change_of_the_duty_holder_stops_the_submission() {
         let fixture = Fixture::new();
-        let changes = json!({ "delivery_generation": GENERATION + 1 });
-        let result = fixture.submit(PreWrite::Proceed, |courier| {
-            courier.approve();
-            fixture.write_staff(&changes);
-            courier.deliver(&frame_of(TEXT));
-        });
-        assert_nothing_written(&result);
+        let other_session = json!({ "current_session": OTHER_SESSION });
+        for changes in [
+            &json!({ "delivery_generation": GENERATION + 1 }),
+            &other_session,
+        ] {
+            fixture.write_staff(&json!({}));
+            let result = fixture.submit(PreWrite::Proceed, |courier| {
+                courier.approve();
+                fixture.write_staff(changes);
+                courier.deliver(&frame_of(TEXT));
+            });
+            assert_nothing_written(&result);
+        }
 
         fixture.write_staff(&json!({}));
         let result = fixture.submit(PreWrite::Proceed, |courier| {
-            fixture.write_staff(&changes);
+            fixture.write_staff(&other_session);
             courier.assert_denied(|_| {});
             courier.deliver(&frame_of(TEXT));
         });
         assert_no_request(&result);
         fixture.assert_no_arrival();
+    }
+
+    #[test]
+    fn the_same_listen_gets_the_wake_of_a_new_generation() {
+        let fixture = Fixture::new();
+        let old_route = fixture.route();
+        fixture.write_staff(&json!({ "delivery_generation": GENERATION + 1 }));
+        assert_ne!(fixture.route(), old_route);
+
+        let frame = frame_of(TEXT);
+        let result = fixture.submit(PreWrite::Proceed, |courier| {
+            courier.approve();
+            thread::scope(|scope| {
+                let reply = scope.spawn(|| courier.deliver(&frame));
+                assert_eq!(receive(&fixture.recipient), frame);
+                assert_eq!(reply.join().unwrap(), REPLY);
+            });
+        });
+        assert!(matches!(result, SubmitResult::Submitted), "{result:?}");
+    }
+
+    #[test]
+    fn the_old_listen_gets_no_wake_after_the_duty_moves() {
+        let fixture = Fixture::new();
+        fixture.write_staff(&json!({ "current_session": OTHER_SESSION }));
+        let transport = fixture.transport();
+        let budget = &mut tests::ample();
+        let route = ProvenRoute::Claude(ClaudeRoute {
+            session: ClaudeSession(RECIPIENT.to_owned()),
+            courier: transport.courier(budget).unwrap(),
+            cursor:  receipt::transcript_end(&transport.transcripts, RECIPIENT, budget).unwrap(),
+        });
+        let result = transport.submit(
+            &route,
+            &fixture::submission(TEXT),
+            &|| PreWrite::Proceed,
+            &mut tests::ample(),
+        );
+        assert_nothing_written(&result);
+
+        // The next line of `listen` is the one of the next request.
+        fixture.write_staff(&json!({}));
+        let result = fixture.submit(PreWrite::Stop, |courier| {
+            courier.approve();
+            courier.deliver(&frame_of(TEXT));
+        });
+        assert!(
+            matches!(result, SubmitResult::Rejected(RejectionReason::Stopped)),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn a_wake_for_another_conversation_gives_no_line() {
+        let fixture = Fixture::new();
+        let text = fs::read(fixture.endpoint_file()).unwrap();
+        let mut endpoint: Endpoint = serde_json::from_slice(&text).unwrap();
+        let mut wake = |session: &str| {
+            endpoint.session = NativeId::Claude(session.to_owned());
+            let socket = SendFolder::new(&fixture.run_root(), DeliveryId::new()).request_socket();
+            endpoint.wake(socket.clone(), &mut tests::ample()).unwrap();
+            socket
+        };
+        wake(OTHER_SESSION);
+        let request_socket = wake(COURIER);
+        assert_eq!(fixture.next_request_socket(), request_socket);
     }
 
     #[test]
@@ -795,12 +913,6 @@ mod tests {
         let mut fixture = Fixture::new();
         let route = fixture.route();
         let submission = fixture::submission(TEXT);
-        assert!(matches!(
-            fixture
-                .transport()
-                .check(&route, &submission, &mut tests::ample()),
-            ReceiptCheck::Stopped(StopReason::NotBuilt)
-        ));
         fixture.end_listen();
         let result = fixture.transport().submit(
             &route,
@@ -813,6 +925,39 @@ mod tests {
     }
 
     #[test]
+    fn a_stored_route_finds_the_receipt_of_its_submission() {
+        let fixture = Fixture::new();
+        let route = serde_json::to_string(&fixture.route()).unwrap();
+        let mut route: ProvenRoute = serde_json::from_str(&route).unwrap();
+        let submission = fixture::submission(TEXT);
+        let transport = fixture.transport();
+        let mut check = || transport.check(&mut route, &submission, &mut tests::ample());
+        assert_eq!(check(), ReceiptCheck::NotFound);
+
+        let mut record: Value =
+            serde_json::from_str(TRANSCRIPT_RECORDS.lines().next_back().unwrap()).unwrap();
+        record["message"] = fixture::user_row(&body::encode(TEXT))["message"].take();
+        let mut transcript = OpenOptions::new()
+            .append(true)
+            .open(fixture.path(TRANSCRIPT))
+            .unwrap();
+        writeln!(transcript, "{record}").unwrap();
+        assert_eq!(check(), ReceiptCheck::Confirmed);
+        // The cursor stays before the receipt, so a repeated check gives the same answer.
+        assert_eq!(check(), ReceiptCheck::Confirmed);
+    }
+
+    #[test]
+    fn a_route_needs_the_transcript_of_the_recipient() {
+        let fixture = Fixture::new();
+        fs::remove_file(fixture.path(TRANSCRIPT)).unwrap();
+        assert!(matches!(
+            fixture.prove(&format!("session:{RECIPIENT}")),
+            Err(RouteError::NoTranscript)
+        ));
+    }
+
+    #[test]
     fn a_route_needs_the_current_courier_and_a_live_recipient() {
         let mut fixture = Fixture::new();
         let recipient = format!("session:{RECIPIENT}");
@@ -821,7 +966,7 @@ mod tests {
             Err(RouteError::WrongFamily)
         ));
         assert!(matches!(
-            fixture.prove("session:c-other"),
+            fixture.prove(&format!("session:{OTHER_SESSION}")),
             Err(RouteError::NotLive)
         ));
         for changes in [
@@ -834,29 +979,29 @@ mod tests {
             let result = fixture.prove(&recipient);
             assert!(matches!(result, Err(RouteError::NoCourier)), "{changes}");
         }
+        fixture.write_staff(&json!({ "current_session": OTHER_SESSION }));
+        assert!(matches!(
+            fixture.prove(&recipient),
+            Err(RouteError::StaleEndpoint)
+        ));
+
+        fixture.write_staff(&json!({}));
+        let file = fixture.endpoint_file();
+        let text = fs::read_to_string(&file).unwrap();
+        let endpoint: Value = serde_json::from_str(&text).unwrap();
         for changes in [
-            json!({ "current_session": "c-other" }),
-            json!({ "delivery_generation": GENERATION + 1 }),
+            json!({ "session": format!("session:{OTHER_SESSION}") }),
+            // Another process has the ID of the Courier process now.
+            json!({ "start": "1" }),
         ] {
-            fixture.write_staff(&changes);
+            let endpoint = shared_fixture::changed(endpoint.clone(), &changes);
+            shared_fixture::replace_file(&file, &endpoint.to_string());
             let result = fixture.prove(&recipient);
             assert!(
                 matches!(result, Err(RouteError::StaleEndpoint)),
                 "{changes}"
             );
         }
-
-        fixture.write_staff(&json!({}));
-        let file = fixture.endpoint_file();
-        let text = fs::read_to_string(&file).unwrap();
-        let mut endpoint: Value = serde_json::from_str(&text).unwrap();
-        // Another process has the ID of the Courier process now.
-        endpoint["start"] = "1".into();
-        shared_fixture::replace_file(&file, &endpoint.to_string());
-        assert!(matches!(
-            fixture.prove(&recipient),
-            Err(RouteError::StaleEndpoint)
-        ));
 
         fixture.end_listen();
         assert!(!file.exists());
@@ -893,6 +1038,7 @@ mod tests {
     #[test]
     fn a_stored_route_names_a_claude_conversation_only() {
         let route = json!({
+            "kind": "claude",
             "session": format!("session:{RECIPIENT}"),
             "courier": {
                 "staff_id": STAFF_ID,
@@ -900,11 +1046,16 @@ mod tests {
                 "generation": GENERATION,
                 "machine": SERVER,
             },
+            "cursor": {
+                "path": "/a.jsonl",
+                "identity": { "device": 1, "inode": 2 },
+                "position": { "after": { "offset": 3, "byte": 10 } },
+            },
         });
-        let read: ClaudeRoute = serde_json::from_value(route.clone()).unwrap();
+        let read: ProvenRoute = serde_json::from_value(route.clone()).unwrap();
         assert_eq!(serde_json::to_value(read).unwrap(), route);
         let mut other = route;
         other["session"] = "codex:a".into();
-        assert!(serde_json::from_value::<ClaudeRoute>(other).is_err());
+        assert!(serde_json::from_value::<ProvenRoute>(other).is_err());
     }
 }

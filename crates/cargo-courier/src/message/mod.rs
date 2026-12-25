@@ -21,6 +21,7 @@ pub(crate) use sender_key::SenderKey;
 use serde::Deserialize;
 use serde::Serialize;
 pub(crate) use timestamp::Timestamp;
+pub(crate) use timestamp::TimestampError;
 pub(crate) use urgency::UrgentFlag;
 
 use crate::identity::Family;

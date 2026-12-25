@@ -65,7 +65,6 @@ pub(crate) enum ReceiptCheck {
 }
 
 /// Why a receipt check cannot give an answer.
-#[expect(dead_code, reason = "first user: the receipt check")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StopReason {
     NotBuilt,

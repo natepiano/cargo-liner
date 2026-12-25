@@ -7,8 +7,6 @@ use std::path::PathBuf;
 use std::process;
 
 use super::constants::CODEX_THREAD;
-use super::constants::PARENT_STEPS;
-use super::constants::TOP_PROCESSES;
 use super::error::RoutingError;
 use super::staff_index;
 use super::staff_index::IndexKey;
@@ -26,11 +24,9 @@ use crate::message::Sender;
 use crate::message::SenderIdentity;
 use crate::message::UnavailableReason;
 use crate::outcome::Outcome;
-use crate::process as system_process;
 use crate::process::Pid;
-use crate::process::ProcessError;
 use crate::transport::claude::session_record;
-use crate::transport::claude::session_record::RecordError;
+use crate::transport::claude::session_record::ParentError;
 
 /// The sender name that the recipient sees.
 #[derive(Debug, PartialEq, Eq)]
@@ -56,20 +52,8 @@ pub(crate) enum ConversationError {
     ThreadNotText,
     #[error("`{CODEX_THREAD}` is not valid")]
     Thread(#[source] IdentityError),
-    #[error("`{}` cannot be used", .path.display())]
-    Record {
-        path:   PathBuf,
-        source: RecordError,
-    },
-    #[error("`{}` names no valid conversation", .path.display())]
-    Session {
-        path:   PathBuf,
-        source: IdentityError,
-    },
-    #[error("a parent process of the command is not known")]
-    Process(#[from] ProcessError),
-    #[error("the command has more than {PARENT_STEPS} parent processes")]
-    ManyParents,
+    #[error(transparent)]
+    Parent(#[from] ParentError),
 }
 
 impl ConversationError {
@@ -77,9 +61,7 @@ impl ConversationError {
     const fn reason(&self) -> UnavailableReason {
         match self {
             Self::ThreadNotText | Self::Thread(_) => UnavailableReason::InvalidSession,
-            Self::Record { .. } | Self::Session { .. } | Self::Process(_) | Self::ManyParents => {
-                UnavailableReason::RecordUnreadable
-            },
+            Self::Parent(_) => UnavailableReason::RecordUnreadable,
         }
     }
 
@@ -87,9 +69,7 @@ impl ConversationError {
     const fn outcome(&self) -> Outcome {
         match self {
             Self::ThreadNotText | Self::Thread(_) => Outcome::Refused,
-            Self::Record { .. } | Self::Session { .. } | Self::Process(_) | Self::ManyParents => {
-                Outcome::Failed
-            },
+            Self::Parent(_) => Outcome::Failed,
         }
     }
 }
@@ -152,26 +132,18 @@ impl ConversationSource {
 
     /// The conversation, or `None` when no conversation started the command.
     fn conversation(&self, budget: &mut Budget) -> Result<Option<NativeId>, ConversationError> {
-        let (process, sessions) = match self {
+        match self {
             Self::CodexThread(id) => {
                 let id = id.to_str().ok_or(ConversationError::ThreadNotText)?;
-                return NativeId::new(Family::Codex, id)
+                NativeId::new(Family::Codex, id)
                     .map(Some)
-                    .map_err(ConversationError::Thread);
+                    .map_err(ConversationError::Thread)
             },
-            Self::Parents { process, sessions } => (*process, sessions),
-        };
-        let mut pid = process;
-        for _ in 0..PARENT_STEPS {
-            pid = system_process::parent(pid, budget)?;
-            if let Some(native_id) = session_of(pid, sessions, budget)? {
-                return Ok(Some(native_id));
-            }
-            if TOP_PROCESSES.map(Pid::from).contains(&pid) {
-                return Ok(None);
-            }
+            Self::Parents { process, sessions } => {
+                let parent = session_record::find_parent(*process, sessions, budget)?;
+                Ok(parent.map(|parent| parent.session))
+            },
         }
-        Err(ConversationError::ManyParents)
     }
 }
 
@@ -249,27 +221,6 @@ fn unavailable(name: &str, reason: UnavailableReason) -> ResolvedSender {
     }
 }
 
-/// The conversation of the process `pid`, from its record in the folder `sessions`. The record of
-/// an earlier process with the same `pid` says nothing.
-fn session_of(
-    pid: Pid,
-    sessions: &Path,
-    budget: &mut Budget,
-) -> Result<Option<NativeId>, ConversationError> {
-    let path = sessions.join(format!("{pid}.json"));
-    let record = match session_record::read(&path, budget) {
-        Ok(record) => record,
-        Err(RecordError::Absent) => return Ok(None),
-        Err(source) => return Err(ConversationError::Record { path, source }),
-    };
-    if record.pid != pid || record.proc_start != system_process::process_start(pid, budget)? {
-        return Ok(None);
-    }
-    NativeId::new(Family::Claude, &record.session_id)
-        .map(Some)
-        .map_err(|source| ConversationError::Session { path, source })
-}
-
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -292,13 +243,12 @@ mod tests {
     use super::CODEX_THREAD;
     use super::ConversationError;
     use super::ConversationSource;
+    use super::ParentError;
     use super::ResolvedSender;
     use super::RoutingError;
     use super::SenderError;
     use super::SenderName;
     use super::resolve;
-    use super::session_of;
-    use super::system_process;
     use crate::budget::Budget;
     use crate::budget::RemainingBudget;
     use crate::budget::tests;
@@ -312,6 +262,7 @@ mod tests {
     use crate::message::SenderIdentity;
     use crate::message::UnavailableReason;
     use crate::outcome::Outcome;
+    use crate::process as system_process;
     use crate::process::Pid;
     use crate::routing::constants::INDEX_FILE;
     use crate::routing::fixture;
@@ -542,8 +493,8 @@ mod tests {
         ));
     }
 
-    /// macOS does not show the record of the first process to each user.
-    #[cfg(target_os = "linux")]
+    /// The first process belongs to root. macOS does not show its record to another user, and Linux
+    /// gives it no parent.
     #[test]
     fn the_first_process_ends_the_search() {
         let fixture = Fixture::new();
@@ -552,20 +503,6 @@ mod tests {
             sessions: fixture.path().to_owned(),
         };
         assert_eq!(source.conversation(&mut tests::ample()).unwrap(), None);
-    }
-
-    #[test]
-    fn a_record_of_another_process_is_not_a_session() {
-        let fixture = Fixture::new();
-        let parent = Pid::from(unix_process::parent_id());
-        let session = || session_of(parent, fixture.path(), &mut tests::ample()).unwrap();
-        assert_eq!(session(), None);
-        for changes in [json!({ "procStart": "1" }), json!({ "pid": 1 })] {
-            fixture.write_session(&changes);
-            assert_eq!(session(), None, "{changes}");
-        }
-        fixture.write_session(&json!({}));
-        assert!(session().is_some());
     }
 
     #[test]
@@ -594,7 +531,7 @@ mod tests {
     #[test]
     fn a_session_record_that_cannot_be_read_is_not_an_absent_one() {
         let fixture = Fixture::new();
-        let assert_unknown = |is_cause: fn(&ConversationError) -> bool| {
+        let assert_unknown = |is_cause: fn(&ParentError) -> bool| {
             assert_eq!(
                 fixture.resolve(None, given()),
                 unavailable(UnavailableReason::RecordUnreadable)
@@ -604,19 +541,22 @@ mod tests {
                 .unwrap_err();
             assert_eq!(error.outcome(), Outcome::Failed);
             assert!(
-                matches!(&error, SenderError::Conversation(cause) if is_cause(cause)),
+                matches!(
+                    &error,
+                    SenderError::Conversation(ConversationError::Parent(cause)) if is_cause(cause)
+                ),
                 "{error:?}"
             );
         };
         for text in ["", "{}"] {
             shared_fixture::replace_file(&fixture.session_file(), text);
-            assert_unknown(|cause| matches!(cause, ConversationError::Record { .. }));
+            assert_unknown(|cause| matches!(cause, ParentError::Record { .. }));
         }
         // A valid record above the size limit.
         fixture.write_session(&json!({ "name": "a".repeat(4_096) }));
-        assert_unknown(|cause| matches!(cause, ConversationError::Record { .. }));
+        assert_unknown(|cause| matches!(cause, ParentError::Record { .. }));
         fixture.write_session(&json!({ "sessionId": "../c" }));
-        assert_unknown(|cause| matches!(cause, ConversationError::Session { .. }));
+        assert_unknown(|cause| matches!(cause, ParentError::Session { .. }));
     }
 
     #[test]
@@ -640,7 +580,7 @@ mod tests {
         assert_eq!(error.outcome(), Outcome::Failed);
         assert!(matches!(
             error,
-            SenderError::Conversation(ConversationError::Process(_))
+            SenderError::Conversation(ConversationError::Parent(ParentError::Process(_)))
         ));
     }
 

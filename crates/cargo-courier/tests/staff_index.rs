@@ -25,6 +25,8 @@ const MEMBER_ID: &str = "s00000001995";
 const MEMBER_MAILBOX: &str = "staff-s00000001995";
 /// The content of an index that no build wrote.
 const OLD: &str = "old";
+/// The largest value of `courier.attempt.read_bytes`.
+const READ_LIMIT: usize = 1_048_576;
 const RECORD: &str = r#"{ "schema": 2, "rows": [
     { "id": "s00000000001", "kind": "unit", "name": "builder", "current_session": "c-1" }
 ] }"#;
@@ -66,6 +68,17 @@ fn a_build_writes_the_index_beside_the_record() -> io::Result<()> {
     assert_eq!(fs::read_to_string(&other)?, text);
     assert_eq!(index.metadata()?.permissions().mode() & 0o777, 0o600);
     assert_eq!(fs::read_dir(folder.path())?.count(), 3);
+    Ok(())
+}
+
+#[test]
+fn a_build_accepts_a_record_above_the_read_limit_of_an_attempt() -> io::Result<()> {
+    let folder = TempDir::new()?;
+    let staff = folder.path().join(STAFF);
+    fs::write(&staff, format!("{RECORD}{}", " ".repeat(READ_LIMIT)))?;
+    let output = build(&[&staff])?;
+    assert!(output.status.success(), "{output:?}");
+    assert!(folder.path().join(INDEX).exists());
     Ok(())
 }
 

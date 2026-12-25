@@ -607,7 +607,8 @@ impl DeliveryContext<'_> {
         }
     }
 
-    /// Does one receipt check inside `budget` and stores what it found.
+    /// Does one receipt check inside `budget` and stores what it found, with the position where the
+    /// next check starts.
     fn look_for_proof(
         &self,
         awaited: Awaited,
@@ -619,6 +620,7 @@ impl DeliveryContext<'_> {
             text,
             generation,
         } = awaited;
+        let first_route = sent.route.clone();
         let found = match text {
             SubmittedText::Lost => ReceiptCheck::NotFound,
             SubmittedText::Found(text) => {
@@ -627,7 +629,7 @@ impl DeliveryContext<'_> {
                     text,
                     checksum: sent.text_checksum.clone(),
                 };
-                self.check_receipt(&sent.route, &submission, budget)
+                self.check_receipt(&mut sent.route, &submission, budget)
             },
         };
         sent.remaining = RemainingBudget::from(&*budget);
@@ -645,6 +647,10 @@ impl DeliveryContext<'_> {
         };
         if found == ReceiptCheck::Confirmed {
             return answer(books, Some(ConfirmedClaim { facts }.into()), budget);
+        }
+        if sent.route == first_route {
+            // Another process can have stored a later position.
+            sent.route = stored.route;
         }
         let offsets = &self.settings.receipts.check_offsets;
         let elapsed = self.now.since(sent.submitted_at);
@@ -670,7 +676,7 @@ impl DeliveryContext<'_> {
     /// nothing, and a text that is not the submitted one is never looked for.
     fn check_receipt(
         &self,
-        route: &ProvenRoute,
+        route: &mut ProvenRoute,
         submission: &Submission,
         budget: &mut Budget,
     ) -> ReceiptCheck {

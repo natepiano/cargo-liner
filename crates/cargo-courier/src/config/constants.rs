@@ -11,6 +11,7 @@ use super::rule::SecondsList;
 use super::rule::Text;
 use super::rule::Whole;
 use crate::constants::PROGRAM;
+use crate::transport::claude;
 
 // codex daemon
 pub(super) const CODEX_QUEUE_TIMEOUT: Seconds = Seconds {
@@ -171,9 +172,10 @@ pub(super) const SETTINGS_VERSION: Whole = Whole {
 // receipts
 /// The receipt checks that one attempt must have room for.
 pub(super) const RECEIPT_CHECKS_IN_ATTEMPT: u64 = 3;
+/// The minimum is enough for a group of the default size in which JSON escapes no character.
 pub(super) const RECEIPT_CHECK_BYTES: Whole = Whole {
     key:     "courier.receipt.check_bytes",
-    limits:  Limits::from(1),
+    limits:  Limits::from(claude::smallest_check(BATCH_BYTES.default)),
     default: 262_144,
 };
 pub(super) const RECEIPT_CHECK_OFFSETS: SecondsList = SecondsList {

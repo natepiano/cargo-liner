@@ -1,4 +1,4 @@
-//! The `listen` command, which gives each wake of a sender to the Courier.
+//! The `listen` command, which gives each wake of a sender to the Courier or checks an endpoint.
 
 use std::fs;
 use std::io;
@@ -7,7 +7,6 @@ use std::io::ErrorKind;
 use std::io::Read;
 use std::io::Result as IoResult;
 use std::io::Write;
-use std::num::NonZeroU64;
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixListener;
 use std::os::unix::net::UnixStream;
@@ -24,9 +23,9 @@ use rustix::io::Errno;
 use serde::Serialize;
 use serde_json::Error as SerdeError;
 
+use super::constants::CHECK_OPTION;
 use super::constants::ENDPOINT_FILE;
 use super::constants::ENDPOINT_FILES;
-use super::constants::GENERATION_OPTION;
 use super::constants::LISTEN_OPTIONS;
 use super::constants::NEW_ENDPOINT_FILE;
 use super::constants::PROTOCOL_VERSION;
@@ -38,12 +37,16 @@ use super::constants::WAKE_SOCKET;
 use super::constants::WAKE_TIMEOUT;
 use super::endpoint;
 use super::endpoint::Endpoint;
+use super::endpoint::EndpointError;
 use super::endpoint::Wake;
 use super::held_folder::HeldFolder;
 use super::held_folder::HoldError;
 use super::peer::PeerError;
 use super::peer::Program;
 use super::request::SendFolder;
+use super::session_record;
+use super::session_record::ParentError;
+use super::session_record::SessionProcess;
 use crate::bounded;
 use crate::bounded::ReadError;
 use crate::bounded::json_shape;
@@ -54,6 +57,7 @@ use crate::budget::ReadAllowance;
 use crate::cli;
 use crate::cli::arguments::ArgumentError;
 use crate::cli::arguments::Arguments;
+use crate::cli::arguments::Flag;
 use crate::config::Settings;
 use crate::constants;
 use crate::constants::HomeError;
@@ -61,40 +65,44 @@ use crate::constants::PROGRAM;
 use crate::identity::Family;
 use crate::identity::IdentityError;
 use crate::identity::NativeId;
-use crate::process as system_process;
 use crate::process::Pid;
 use crate::process::ProcessError;
 use crate::stream;
 use crate::stream::TimedStream;
+use crate::transport;
 
-/// Runs until the process at the other end of the standard input ends.
+/// Runs until the process at the other end of the standard input ends. With `--check`, it only
+/// tells whether a sender can use the endpoint.
 pub(crate) fn run(arguments: Arguments, _: &Settings) -> ExitCode {
     let options = match ListenOptions::read(&arguments) {
         Ok(options) => options,
         Err(error) => return arguments.usage_error(error),
     };
-    match CourierListener::start(options).and_then(|listener| listener.serve()) {
+    let result = match options.check {
+        Flag::Present => check(&options.session),
+        Flag::Absent => {
+            CourierListener::start(options.session).and_then(|listener| listener.serve())
+        },
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
-        Err(error) => arguments.failure(error),
+        Err(error) => arguments.failure(transport::cause(error)),
     }
 }
 
-/// The current conversation and the `delivery_generation` of the Courier.
 struct ListenOptions {
-    session:    NativeId,
-    generation: NonZeroU64,
+    check:   Flag,
+    /// The conversation of the Courier.
+    session: NativeId,
 }
 
 impl ListenOptions {
     fn read(arguments: &Arguments) -> Result<Self, OptionError> {
         let read = arguments.read(&LISTEN_OPTIONS)?;
         read.no_words()?;
-        let generation = read.required(GENERATION_OPTION)?;
         Ok(Self {
-            session:    NativeId::new(Family::Claude, read.required(SESSION_OPTION)?)?,
-            generation: generation
-                .parse()
-                .map_err(|_| OptionError::Generation(generation.to_owned()))?,
+            check:   read.flag(CHECK_OPTION),
+            session: NativeId::new(Family::Claude, read.required(SESSION_OPTION)?)?,
         })
     }
 }
@@ -105,8 +113,6 @@ enum OptionError {
     Argument(#[from] ArgumentError),
     #[error(transparent)]
     Session(#[from] IdentityError),
-    #[error("`{0}` is not a delivery generation")]
-    Generation(String),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -115,15 +121,25 @@ enum ListenError {
     Home(#[from] HomeError),
     #[error(transparent)]
     Process(#[from] ProcessError),
+    #[error(transparent)]
+    Endpoint(#[from] EndpointError),
     #[error(
         "the standard input is not a pipe or a socket, so it cannot show the end of the Courier"
     )]
     Input,
-    #[error("another process listens for this generation")]
+    #[error(transparent)]
+    Parent(#[from] ParentError),
+    #[error("no parent process of the command has a Claude session record")]
+    NoSession,
+    #[error(
+        "the parent process of the command has the conversation `{0}`, not the one of `{SESSION_OPTION}`"
+    )]
+    OtherSession(NativeId),
+    #[error("another process listens for this conversation")]
     Held,
-    #[error("the endpoint of the Courier: {0}")]
+    #[error("the endpoint of the Courier")]
     Io(#[from] Error),
-    #[error("the endpoint of the Courier: {0}")]
+    #[error("the endpoint of the Courier")]
     Form(#[from] SerdeError),
 }
 
@@ -157,18 +173,18 @@ struct OpenRequest {
     request_socket: PathBuf,
 }
 
-/// The endpoint of one generation. Its folder permits one process, and the drop of the folder
-/// removes the files of this generation only.
+/// The endpoint of one conversation. Its folder permits one process, and the drop of the folder
+/// removes the files of this conversation only.
 struct CourierListener {
-    run_root:   PathBuf,
-    folder:     HeldFolder,
-    listener:   UnixListener,
-    generation: NonZeroU64,
-    program:    Program,
+    run_root: PathBuf,
+    folder:   HeldFolder,
+    listener: UnixListener,
+    session:  NativeId,
+    program:  Program,
 }
 
 impl CourierListener {
-    fn start(options: ListenOptions) -> Result<Self, ListenError> {
+    fn start(session: NativeId) -> Result<Self, ListenError> {
         let input = rustix::fs::fstat(io::stdin()).map_err(Error::from)?;
         if !matches!(
             FileType::from_raw_mode(input.st_mode),
@@ -177,20 +193,18 @@ impl CourierListener {
             return Err(ListenError::Input);
         }
         let program = Program::current()?;
+        let courier = courier_process(&session)?;
         let run_root = constants::run_root()?;
-        let folder = HeldFolder::take(
-            &endpoint::folder(&run_root, options.generation),
-            &ENDPOINT_FILES,
-        )?;
+        let folder = HeldFolder::take(&endpoint::folder(&run_root, &session), &ENDPOINT_FILES)?;
         let wake_socket = folder.path().join(WAKE_SOCKET);
         let listener = Self {
             listener: stream::listen(&wake_socket)?,
             run_root,
             folder,
-            generation: options.generation,
+            session,
             program,
         };
-        listener.publish(options.session, wake_socket)?;
+        listener.publish(courier, wake_socket)?;
         if let Err(error) = SendFolder::remove_left(&listener.run_root) {
             cli::print_error(format_args!(
                 "{PROGRAM} listen: the folder of a sender that ended stays: {error}"
@@ -200,14 +214,11 @@ impl CourierListener {
     }
 
     /// Writes the endpoint file in one step, after the socket accepts connections.
-    fn publish(&self, session: NativeId, wake_socket: PathBuf) -> Result<(), ListenError> {
-        let mut budget = wake_budget();
-        let pid = system_process::parent(Pid::from(process::id()), &mut budget)?;
+    fn publish(&self, courier: SessionProcess, wake_socket: PathBuf) -> Result<(), ListenError> {
         let endpoint = serde_json::to_vec(&Endpoint {
-            generation: self.generation,
-            session,
-            pid,
-            start: system_process::process_start(pid, &mut budget)?,
+            session: courier.session,
+            pid: courier.pid,
+            start: courier.start,
             wake_socket,
         })?;
         let new = self.folder.path().join(NEW_ENDPOINT_FILE);
@@ -253,7 +264,7 @@ impl CourierListener {
         };
         let text = bounded::read_capped(reader, WAKE_LIMITS.bytes, &mut budget)?;
         let wake: Wake = json_shape::parse(&text, WAKE_LIMITS)?;
-        if wake.version != PROTOCOL_VERSION || wake.generation != self.generation {
+        if wake.version != PROTOCOL_VERSION || wake.session != self.session {
             return Err(ReceiveError::OtherCourier);
         }
         SendFolder::around(&self.run_root, &wake.request_socket)
@@ -293,6 +304,31 @@ impl<Input: AsFd> Read for WakeReader<'_, Input> {
             }
         }
     }
+}
+
+/// The Claude process that started this command, directly or through other processes. Its session
+/// record must have the conversation `session`.
+fn courier_process(session: &NativeId) -> Result<SessionProcess, ListenError> {
+    let courier = session_record::find_parent(
+        Pid::from(process::id()),
+        &constants::session_records()?,
+        &mut wake_budget(),
+    )?
+    .ok_or(ListenError::NoSession)?;
+    if courier.session == *session {
+        Ok(courier)
+    } else {
+        Err(ListenError::OtherSession(courier.session))
+    }
+}
+
+/// Makes the same check of the endpoint as a sender.
+fn check(session: &NativeId) -> Result<(), ListenError> {
+    Ok(Endpoint::require_usable(
+        &constants::run_root()?,
+        session,
+        &mut wake_budget(),
+    )?)
 }
 
 /// Reads the part of `input` that is ready and discards it. Data that stays there makes each
