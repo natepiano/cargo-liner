@@ -7,7 +7,7 @@ import subprocess
 import sys
 import time
 
-sys.path.insert(0, "/session/style-warm1684/warm1684-recall")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import pilot as p
 
 root = Path(sys.argv[1])
