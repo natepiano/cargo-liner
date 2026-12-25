@@ -1528,10 +1528,7 @@ pub(crate) fn files_changed_since(
     touched_file_names(&reply)
         .collect::<BTreeSet<_>>()
         .into_iter()
-        .map(|name| {
-            let name = GitOutputSource::Child(&reply.source).text(name.to_vec())?;
-            GitOutputSource::Child(&reply.source).path(&name)
-        })
+        .map(|name| GitOutputSource::Child(&reply.source).file_name(name))
         .collect()
 }
 

@@ -22,12 +22,14 @@ use cargo_berth_test_support::json;
 use checkpoint_group_templates::ACTIVE_SIBLING_COMMIT_BELOW_CLAIM;
 use checkpoint_group_templates::BUILDER_SESSION;
 use checkpoint_group_templates::CLAIM_SESSION;
+use checkpoint_group_templates::CLAIMS_REBASED_TWICE;
 use checkpoint_group_templates::FIRST_FILE;
 use checkpoint_group_templates::FOURTH_FILE;
 use checkpoint_group_templates::GIT;
 use checkpoint_group_templates::PAINTER_SESSION;
 use checkpoint_group_templates::PARTLY_HELD_COMMIT_BELOW_CLAIM;
 use checkpoint_group_templates::REBASED_CLAIM_ABOVE_EARLIER_COMMIT;
+use checkpoint_group_templates::REBASED_CLAIMS_WITH_ADDED_FILE;
 use checkpoint_group_templates::REBASED_CLAIMS_WITH_ONE_START;
 use checkpoint_group_templates::SECOND_FILE;
 use checkpoint_group_templates::SEPARATE_CLAIMS;
@@ -622,6 +624,58 @@ fn a_rebase_does_not_reserve_the_file_of_a_sibling_with_the_same_start() {
     assert_checkpoint_moved(root, &second);
 }
 
+/// The release names the second claim, so that claim moves before the first one. The release then
+/// judges the new commit.
+#[test]
+fn a_release_after_a_rebase_moves_the_named_reservation_first() {
+    let (repository, [_, second]) = rewritten_claims(REBASED_CLAIMS_WITH_ONE_START);
+    let root = repository.path();
+
+    assert_integrated(root, &[&second], BUILDER_SESSION);
+    assert_checkpoint_moved(root, &second);
+}
+
+/// The rebase added a file to the released commit of the second claim, and the target does not have
+/// that file. The first command after the rebase is the release of the second claim.
+#[test]
+fn a_release_after_a_rebase_waits_for_a_file_that_the_rebase_added() {
+    let (repository, [_, second]) = rewritten_claims(REBASED_CLAIMS_WITH_ADDED_FILE);
+    let root = repository.path();
+
+    open_release_data(root, &second, BUILDER_SESSION);
+    assert_checkpoint_moved(root, &second);
+    land_file(root, FOURTH_FILE);
+    assert_integrated(root, &[&second], BUILDER_SESSION);
+}
+
+/// The range of the second claim also contains the commit of the first claim. The second claim
+/// reads the markers of the two rebases before the first claim reads one. Each release moves the
+/// claim over one rebase.
+#[test]
+fn a_claim_that_moves_before_its_sibling_does_not_reserve_the_file_of_the_sibling() {
+    let (repository, [_, second]) = rewritten_claims(CLAIMS_REBASED_TWICE);
+    let root = repository.path();
+
+    for _ in 0..2 {
+        open_release_data(root, &second, BUILDER_SESSION);
+    }
+    assert_moves_without_a_new_file(root, &second);
+}
+
+/// The first claim reads the markers of the two rebases before the second claim reads one.
+#[test]
+fn a_claim_that_moves_after_its_sibling_does_not_reserve_the_file_of_the_sibling() {
+    let (repository, [first, second]) = rewritten_claims(CLAIMS_REBASED_TWICE);
+    let root = repository.path();
+
+    for (id, session) in [(&first, CLAIM_SESSION), (&second, BUILDER_SESSION)] {
+        for _ in 0..2 {
+            open_release_data(root, id, session);
+        }
+    }
+    assert_moves_without_a_new_file(root, &second);
+}
+
 /// The commit from before the claim stays below the commit of the claim. It is not work of the
 /// claim, so the move to the rewritten commits must not reserve its file.
 #[test]
@@ -889,13 +943,34 @@ fn assert_first_commit_moves_the_tip(root: &Path, id: &str, start: &str) {
 /// Check in the journal that the first move of the checkpoint was to the rewritten tip of `phase`.
 #[track_caller]
 fn assert_checkpoint_moved(root: &Path, id: &str) {
-    let events = events(root);
-    let moved = events
-        .iter()
-        .find(|event| event["op"] == "resnapshot" && event["reservation_id"] == id)
-        .expect("the checkpoint should move");
+    let moves = checkpoint_moves(root, id);
+    let first_move = moves.first().expect("the checkpoint should move");
     let rewritten_tip = loose_refs::read_loose_ref(root, "refs/heads/phase");
-    assert_eq!(moved["snapshot"]["protected_tip"], rewritten_tip);
+    assert_eq!(first_move["protected_tip"], rewritten_tip);
+}
+
+/// Check in the journal that the last move of the checkpoint was to the rewritten tip of `phase`,
+/// and that no move accepted a file.
+#[track_caller]
+fn assert_moves_without_a_new_file(root: &Path, id: &str) {
+    let moves = checkpoint_moves(root, id);
+    let last_move = moves.last().expect("the checkpoint should move");
+    let rewritten_tip = loose_refs::read_loose_ref(root, "refs/heads/phase");
+    assert_eq!(last_move["protected_tip"], rewritten_tip);
+    let accepted_files = moves
+        .iter()
+        .filter_map(|snapshot| snapshot.get("accepted_files"))
+        .collect::<Vec<_>>();
+    assert_eq!(accepted_files, [] as [&Value; 0]);
+}
+
+/// Read the snapshot of each move of the checkpoint from the journal, in recorded order.
+fn checkpoint_moves(root: &Path, id: &str) -> Vec<Value> {
+    journal_events(root, "resnapshot")
+        .into_iter()
+        .filter(|event| event["reservation_id"] == id)
+        .map(|mut event| event["snapshot"].take())
+        .collect()
 }
 
 /// Release each reservation, and check that the release ends it as integrated work.

@@ -6234,6 +6234,32 @@ fn pending_rebase_checkpoint_obeys_ordering_in_direct_integration() {
     assert_eq!(git_stdout(root, &["rev-parse", "main"]), base);
 }
 
+/// The amend dropped the protected work and added a file with a name that no reservation can hold.
+/// The new commit thus does not replace the checkpoint, and the ordering edge does not hold it.
+#[test]
+fn an_amend_that_dropped_the_protected_work_enters_without_the_ordering_edge() {
+    let fixture = pending_rebase_checkpoint_with_ordering_hold();
+    let root = fixture.repository.path();
+    let base = git_stdout(root, &["rev-parse", "main"]);
+    assert_success(&run_berth(root, &["board", "--json"]));
+    assert_eq!(pending_bypass_count(root), 0);
+    for (file, contents) in [
+        ("src/lib.rs", "pub fn different_work() {}\n"),
+        (r"bad\name.txt", "work without a reservation\n"),
+    ] {
+        fs::write(fixture.blocked_root.join(file), contents).expect("amend source should write");
+        git(&fixture.blocked_root, &["--literal-pathspecs", "add", file]);
+    }
+    git(
+        &fixture.blocked_root,
+        &["commit", "--quiet", "--amend", "--no-edit"],
+    );
+    let amended = git_stdout(&fixture.blocked_root, &["rev-parse", "HEAD"]);
+
+    assert_success(&propose_trunk(root, &base, &amended));
+    assert_eq!(git_stdout(root, &["rev-parse", "main"]), amended);
+}
+
 #[test]
 fn pending_rebase_checkpoint_obeys_ordering_in_explicit_integration() {
     let fixture = pending_rebase_checkpoint_with_ordering_hold();

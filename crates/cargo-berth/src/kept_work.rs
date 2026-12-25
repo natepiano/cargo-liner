@@ -71,7 +71,7 @@ struct KeptReservation {
 ///
 /// The history of `target_commit` has their changes. Each later commit of the target keeps that
 /// history, so it needs no new proof. A target without `target_commit` in its history does.
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct ProvedCommits {
     target_commit: GitObjectId,
     commits:       Vec<GitObjectId>,
@@ -115,13 +115,16 @@ struct Judgment {
 
 #[derive(Clone, Deserialize, Serialize)]
 enum JudgmentResult {
-    /// The pass had no proof left for the other commits of the range. The next attempt continues
-    /// after the [`ProvedCommits`].
+    /// The pass had no proof left for the other commits of the range, or it could not remove the
+    /// refs of a proved commit. The next attempt continues after the [`ProvedCommits`].
     Incomplete,
     /// The result stays valid until one of these commits changes.
     Unproved {
-        target_commit: GitObjectId,
-        holder_tip:    Option<GitObjectId>,
+        target_commit:   GitObjectId,
+        holder_tip:      Option<GitObjectId>,
+        /// The quoted name that prevents each comparison of the content.
+        #[serde(default)]
+        unholdable_file: Option<String>,
     },
     /// Git could not read the evidence.
     Unavailable,
@@ -229,10 +232,10 @@ impl KeptWorkRecord {
     }
 
     /// Save the proofs of a pass. A reservation without a judgment has no range to continue.
-    fn save_proofs(&mut self, proved: BTreeMap<ReservationId, ProvedCommits>) {
+    fn save_proofs(&mut self, proved: &BTreeMap<ReservationId, ProvedCommits>) {
         for (id, proved) in proved {
-            if let Some(reservation) = self.reservations.get_mut(&id) {
-                reservation.proved = proved;
+            if let Some(reservation) = self.reservations.get_mut(id) {
+                reservation.proved.clone_from(proved);
             }
         }
     }
@@ -281,7 +284,7 @@ impl KeptWorkRecord {
     /// it.
     fn issue_messages(
         &mut self,
-        unreported: BTreeMap<ReservationId, Vec<&KeptCommit>>,
+        unreported: &BTreeMap<ReservationId, Vec<&KeptCommit>>,
         held: &BTreeMap<ReservationId, HeldCommits>,
         events: &[JournalEvent],
         ended: &[ReservationId],
@@ -292,12 +295,12 @@ impl KeptWorkRecord {
             .filter_map(phase_boundary::reservation_session)
             .collect::<BTreeMap<_, _>>();
         let mut messages = Vec::new();
-        for (id, kept) in unreported {
+        for (&id, kept) in unreported {
             let Some(reservation) = self.reservations.get_mut(&id) else {
                 continue;
             };
             let commits = kept
-                .into_iter()
+                .iter()
                 .map(|kept| NamedCommit {
                     commit:     kept.commit.clone(),
                     references: references(held, id, &kept.commit),
@@ -308,7 +311,7 @@ impl KeptWorkRecord {
             if commits.is_empty() || !matches!(reservation.message, OwnerMessage::NotIssued) {
                 continue;
             }
-            let text = message_text(id, &reservation.target, &commits);
+            let text = message_text(id, reservation, &commits);
             reservation.message = match owners.get(&id) {
                 Some(owner) if session.as_ref() != Some(*owner) => {
                     if ended.contains(&id) {
@@ -346,7 +349,7 @@ impl KeptWorkRecord {
                     session: owner,
                     commits,
                 } if owner == session => {
-                    let text = message_text(*id, &reservation.target, commits);
+                    let text = message_text(*id, reservation, commits);
                     reservation.message = OwnerMessage::Issued;
                     Some(text)
                 },
@@ -402,18 +405,19 @@ impl ReviewResult<'_> {
     /// Remove the proved refs, save the judgments, and return the messages.
     ///
     /// Another command can change the record and the refs before this one has the lock, so both are
-    /// read again.
+    /// read again. If this one cannot get the lock, the next pass does not repeat the proofs.
     fn apply(
-        self,
+        &self,
         ledger: &Ledger,
         repository: &RepositorySnapshot,
         events: &[JournalEvent],
         ended: &[ReservationId],
+        lock_wait: Duration,
     ) -> Result<Vec<String>, ReviewError> {
         let repository_root = repository.repository_root();
         let record_path = KeptWorkRecord::path(repository.context());
         ledger
-            .under_mutation_lock(MUTATING_VERB_CONTENTION_TOLERANCE, || {
+            .under_mutation_lock(lock_wait, || {
                 let mut record = KeptWorkRecord::read(&record_path);
                 let held = git::held_commits(repository_root)?;
                 let references = self
@@ -422,18 +426,49 @@ impl ReviewResult<'_> {
                     .flat_map(|kept| references(&held, kept.reservation_id, &kept.commit))
                     .collect();
                 git::remove_references(repository_root, references);
-                for (kept, result) in self.judged {
-                    record.insert(kept, result);
-                }
-                record.save_proofs(self.ranges);
+                self.save_judgments(&mut record);
                 let held = git::held_commits(repository_root)?;
                 record.retain_held(&held);
-                let messages = record.issue_messages(self.unreported, &held, events, ended);
+                let messages = record.issue_messages(&self.unreported, &held, events, ended);
                 record.publish(&record_path);
                 Ok(messages)
             })
-            .map_err(ReviewError::from)
+            .map_err(|error| {
+                self.save_without_lock(&record_path);
+                ReviewError::from(error)
+            })
     }
+
+    fn save_judgments(&self, record: &mut KeptWorkRecord) {
+        for (kept, result) in &self.judged {
+            record.insert(kept, result.clone());
+        }
+        record.save_proofs(&self.ranges);
+    }
+
+    /// Save the results of the proofs, but remove no ref and issue no message.
+    ///
+    /// A command that has the lock can write the record at the same time. One of the two writes is
+    /// then lost, so a later pass can repeat its proofs and its messages.
+    fn save_without_lock(&self, record_path: &Path) {
+        if self.proved.is_empty() && self.judged.is_empty() {
+            return;
+        }
+        let mut record = KeptWorkRecord::read(record_path);
+        for kept in &self.proved {
+            record.insert(kept, JudgmentResult::Incomplete);
+        }
+        self.save_judgments(&mut record);
+        record.publish(record_path);
+    }
+}
+
+/// What one full pass can use.
+#[derive(Clone, Copy)]
+struct PassLimits {
+    proofs:    usize,
+    /// How long the pass waits for the lock after its proofs.
+    lock_wait: Duration,
 }
 
 /// The proofs of one full pass.
@@ -469,7 +504,8 @@ impl ProofPass<'_> {
                 proved.commits.push(commit.clone());
                 Ok(())
             },
-            CommitProof::Unproved => Err(kept.unproved()),
+            CommitProof::Unproved => Err(kept.unproved(None)),
+            CommitProof::UnholdableFile(file) => Err(kept.unproved(Some(file))),
             CommitProof::Unavailable => Err(JudgmentResult::Unavailable),
         }
     }
@@ -534,7 +570,7 @@ impl KeptCommit {
         !last.is_some_and(|judgment| {
             matches!(
                 &judgment.result,
-                JudgmentResult::Unproved { target_commit, holder_tip }
+                JudgmentResult::Unproved { target_commit, holder_tip, .. }
                     if *target_commit == self.target_commit && *holder_tip == self.holder_tip
             )
         })
@@ -547,10 +583,11 @@ impl KeptCommit {
             || !self.is_due(last)
     }
 
-    fn unproved(&self) -> JudgmentResult {
+    fn unproved(&self, unholdable_file: Option<String>) -> JudgmentResult {
         JudgmentResult::Unproved {
             target_commit: self.target_commit.clone(),
-            holder_tip:    self.holder_tip.clone(),
+            holder_tip: self.holder_tip.clone(),
+            unholdable_file,
         }
     }
 
@@ -575,14 +612,18 @@ impl KeptCommit {
             return Ok(());
         }
         // Only the holder tip moved, so the target gives the same answer.
-        if last.is_some_and(|judgment| {
-            matches!(
-                &judgment.result,
-                JudgmentResult::Unproved { target_commit, .. }
-                    if *target_commit == self.target_commit
-            )
-        }) {
-            return Err(self.unproved());
+        if let Some(Judgment {
+            result:
+                JudgmentResult::Unproved {
+                    target_commit,
+                    unholdable_file,
+                    ..
+                },
+            ..
+        }) = last
+            && *target_commit == self.target_commit
+        {
+            return Err(self.unproved(unholdable_file.clone()));
         }
         // A target that has the commit in its history keeps it. The read starts no Git process.
         if matches!(
@@ -615,7 +656,10 @@ pub(crate) fn review(
                 invocation_directory,
                 ended,
                 observed,
-                MAXIMUM_KEPT_WORK_PROOFS,
+                PassLimits {
+                    proofs:    MAXIMUM_KEPT_WORK_PROOFS,
+                    lock_wait: MUTATING_VERB_CONTENTION_TOLERANCE,
+                },
             )
             .unwrap_or_else(|error| {
                 let _ = writeln!(
@@ -670,7 +714,7 @@ fn review_kept_commits(
     invocation_directory: &Path,
     ended: &[ReservationId],
     observed: &RetainedReservationSet,
-    limit: usize,
+    limits: PassLimits,
 ) -> Result<Vec<String>, ReviewError> {
     let repository = RepositorySnapshot::discover(invocation_directory)?;
     let mut record = KeptWorkRecord::read(&KeptWorkRecord::path(repository.context()));
@@ -691,7 +735,7 @@ fn review_kept_commits(
         && current_session().is_none_or(|session| !record.has_message_for(&session));
     if describes_refs(observed, &held, ended) {
         let kept = kept_commits(&repository, &record, &held, observed, &trunk);
-        if record.due(&kept, limit).is_empty() {
+        if record.due(&kept, limits.proofs).is_empty() {
             let unreported = unreported_commits(&repository, &record, &kept)?;
             if record_is_current && unreported.is_empty() {
                 return Ok(Vec::new());
@@ -704,7 +748,7 @@ fn review_kept_commits(
                 ranges: BTreeMap::new(),
                 unreported,
             };
-            return result.apply(&ledger, &repository, &events, ended);
+            return result.apply(&ledger, &repository, &events, ended, limits.lock_wait);
         }
     }
     let ledger = Ledger::open_from_discovered_worktree(repository.context())?;
@@ -717,10 +761,10 @@ fn review_kept_commits(
     let mut pass = ProofPass {
         repository:  &repository,
         record:      &record,
-        proofs_left: limit,
+        proofs_left: limits.proofs,
         ranges:      BTreeMap::new(),
     };
-    for (last, kept) in record.due(&kept, limit) {
+    for (last, kept) in record.due(&kept, limits.proofs) {
         match kept.prove(&mut pass, last) {
             Ok(()) => proved.push(kept),
             Err(result) => judged.push((kept, result)),
@@ -735,7 +779,15 @@ fn review_kept_commits(
         &repository,
         &record,
         kept.iter().filter(|kept| !proved.contains(kept)),
-    )?;
+    )
+    .unwrap_or_else(|error| {
+        // The proofs are complete, so the pass still saves them.
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "cargo-berth could not find the branches of its kept commits: {error}. The next `cargo-berth board` gives the messages."
+        );
+        BTreeMap::new()
+    });
     if record_is_current && proved.is_empty() && judged.is_empty() && unreported.is_empty() {
         return Ok(Vec::new());
     }
@@ -745,7 +797,7 @@ fn review_kept_commits(
         ranges,
         unreported,
     };
-    result.apply(&ledger, &repository, &events, ended)
+    result.apply(&ledger, &repository, &events, ended, limits.lock_wait)
 }
 
 /// The full name of each ref that holds `commit` for reservation `id`.
@@ -758,6 +810,17 @@ fn references(
         .into_iter()
         .flat_map(|held| held.references(id, commit))
         .collect()
+}
+
+/// Tell which ref holds `commit` for reservation `id`. Without such a ref there is no answer.
+pub(crate) fn commit_location(
+    repository_root: &Path,
+    id: ReservationId,
+    commit: &GitObjectId,
+) -> Option<String> {
+    let held = git::held_commits(repository_root).ok()?;
+    let reference = references(&held, id, commit).into_iter().next()?;
+    Some(format!("cargo-berth keeps commit {commit} at {reference}"))
 }
 
 /// Whether `reservations` tells how each reservation with unproved commits ended.
@@ -905,8 +968,24 @@ fn unreported_commits<'kept>(
 }
 
 /// The message for the commits of one reservation.
-fn message_text(id: ReservationId, target: &IntegrationTarget, commits: &[NamedCommit]) -> String {
-    let target = target.short_name();
+fn message_text(id: ReservationId, kept: &KeptReservation, commits: &[NamedCommit]) -> String {
+    let target = kept.target.short_name();
+    let causes = kept
+        .judgments
+        .iter()
+        .filter(|judgment| commits.iter().any(|named| named.commit == judgment.commit))
+        .filter_map(|judgment| match &judgment.result {
+            JudgmentResult::Unproved {
+                unholdable_file: Some(file),
+                ..
+            } => Some(format!(
+                " cargo-berth cannot compare the work of commit {}, because no reservation can hold the file name {file}.",
+                judgment.commit
+            )),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .concat();
     let commands = commits
         .iter()
         .flat_map(|named| &named.references)
@@ -915,7 +994,7 @@ fn message_text(id: ReservationId, target: &IntegrationTarget, commits: &[NamedC
         .join(" and ");
     if let [NamedCommit { commit, .. }] = commits {
         format!(
-            "Reservation {id} ended, but {target} has no proof of commit {commit}. cargo-berth keeps the commit. To continue the work, run `git branch <name> {commit}`. If you do not need it, run {commands}."
+            "Reservation {id} ended, but {target} has no proof of commit {commit}.{causes} cargo-berth keeps the commit. To continue the work, run `git branch <name> {commit}`. If you do not need it, run {commands}."
         )
     } else {
         let commits = commits
@@ -924,7 +1003,7 @@ fn message_text(id: ReservationId, target: &IntegrationTarget, commits: &[NamedC
             .collect::<Vec<_>>()
             .join(", ");
         format!(
-            "Reservation {id} ended, but {target} has no proof of commits {commits}. cargo-berth keeps the commits. To continue the work, run `git branch <name> <commit>` for each commit. If you do not need them, run {commands}."
+            "Reservation {id} ended, but {target} has no proof of commits {commits}.{causes} cargo-berth keeps the commits. To continue the work, run `git branch <name> <commit>` for each commit. If you do not need them, run {commands}."
         )
     }
 }
@@ -947,6 +1026,7 @@ mod tests {
     use super::MessagePolicy;
     use super::NamedCommit;
     use super::OwnerMessage;
+    use super::PassLimits;
     use crate::constants::KEPT_WORK_RECORD_FILE_NAME;
     use crate::constants::MAXIMUM_KEPT_WORK_PROOFS;
     use crate::git;
@@ -984,8 +1064,9 @@ mod tests {
 
     fn unproved(target_commit: &str) -> Result<JudgmentResult, Box<dyn Error>> {
         Ok(JudgmentResult::Unproved {
-            target_commit: target_commit.parse()?,
-            holder_tip:    None,
+            target_commit:   target_commit.parse()?,
+            holder_tip:      None,
+            unholdable_file: None,
         })
     }
 
@@ -1106,9 +1187,30 @@ mod tests {
             self.review_with_limit(MAXIMUM_KEPT_WORK_PROOFS)
         }
 
-        fn review_with_limit(&self, limit: usize) -> Result<Vec<String>, String> {
-            super::review_kept_commits(self.root(), &[], &RetainedReservationSet::default(), limit)
-                .map_err(|error| error.to_string())
+        fn review_with_limit(&self, proofs: usize) -> Result<Vec<String>, String> {
+            super::review_kept_commits(
+                self.root(),
+                &[],
+                &RetainedReservationSet::default(),
+                PassLimits {
+                    proofs,
+                    lock_wait: Duration::ZERO,
+                },
+            )
+            .map_err(|error| error.to_string())
+        }
+
+        /// Do one pass while another command has the lock.
+        fn assert_busy_review(&self) -> Result<(), Box<dyn Error>> {
+            let review = Ledger::open(self.root())?
+                .under_mutation_lock(Duration::ZERO, || Ok(self.review()))?;
+            assert!(review.is_err(), "the pass cannot get the lock");
+            assert_eq!(
+                self.references()?.len(),
+                1,
+                "a pass without the lock removes no ref"
+            );
+            Ok(())
         }
 
         /// Do `COUNT` passes that each give one proof. Return the number of refs after each pass.
@@ -1244,6 +1346,31 @@ mod tests {
         Ok(())
     }
 
+    /// The range needs two proofs. After the busy pass, one more proof is sufficient only if that
+    /// pass saved its proofs.
+    #[test]
+    fn a_busy_lock_keeps_each_proof_for_the_next_pass() -> Result<(), Box<dyn Error>> {
+        let landed = KeptRef::before_target(&[
+            (&[], NO_PART),
+            (&[1], FIRST_PART),
+            (&[2], BOTH_PARTS),
+            (&[1], BOTH_PARTS),
+        ])?;
+        landed.assert_busy_review()?;
+        assert_eq!(landed.refs_after_passes_of_one_proof()?, [0]);
+        Ok(())
+    }
+
+    /// A saved judgment needs no second proof, so the next pass does not read the ledger.
+    #[test]
+    fn a_busy_lock_keeps_each_judgment_for_the_next_pass() -> Result<(), Box<dyn Error>> {
+        let kept = KeptRef::before_target(&UNPROVED_HISTORY)?;
+        kept.assert_busy_review()?;
+        fs::remove_file(Ledger::open(kept.root())?.journal_path())?;
+        assert_eq!(kept.review()?, Vec::<String>::new());
+        Ok(())
+    }
+
     /// The target has the last commit of the range, but not the part that the first one had.
     #[test]
     fn a_stopped_pass_keeps_the_ref_of_an_undone_part() -> Result<(), Box<dyn Error>> {
@@ -1312,7 +1439,7 @@ mod tests {
             let mut record = KeptWorkRecord::read(&path);
             record.insert(judged, unproved(TARGET_COMMIT)?);
             let unreported = BTreeMap::from([(kept.reservation_id, vec![&kept])]);
-            let messages = record.issue_messages(unreported, &held, &[], &[]);
+            let messages = record.issue_messages(&unreported, &held, &[], &[]);
             record.publish(&path);
             Ok(messages.len())
         };

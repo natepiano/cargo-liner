@@ -19,6 +19,7 @@ use crate::git::CheckpointRangeIntersection;
 use crate::git::CheckpointRefusal;
 use crate::git::CommitPaths;
 use crate::git::ForeignCheckpointWork;
+use crate::git::GitError;
 use crate::git::HistoricalIntegrationCandidateDiscovery;
 use crate::git::LocalTargetUpstream;
 use crate::git::OpenCheckpointOwner;
@@ -2128,6 +2129,9 @@ pub(crate) enum CommitProof {
     Proved,
     /// The target does not have the work, or Git does not have the commit.
     Unproved,
+    /// The commit, or an earlier one that the target does not have, changed a file with this quoted
+    /// name. No reservation can hold the name, so the proof cannot compare the file.
+    UnholdableFile(String),
     /// Git could not read the evidence.
     Unavailable,
 }
@@ -2170,12 +2174,9 @@ pub(crate) fn commit_proof_on(
             .unmerged_branch_paths(repository_root, target, commit)
             .map(|(files, _)| file_scopes(files))
     };
-    let Ok(changed) = git::files_changed_since(repository_root, target, commit) else {
-        // Each attempt fails while the commit is missing, so the next one waits for a new target.
-        return match repository.object_reader().commit_is_available(commit) {
-            Ok(false) => CommitProof::Unproved,
-            Ok(true) | Err(_) => CommitProof::Unavailable,
-        };
+    let changed = match git::files_changed_since(repository_root, target, commit) {
+        Ok(changed) => changed,
+        Err(error) => return unread_files_proof(repository, commit, &error),
     };
     let Some(changed) = file_scopes(changed) else {
         return match unmerged_files() {
@@ -2218,6 +2219,22 @@ pub(crate) fn commit_proof_on(
     match prove_saved_work(repository, &start, &unmerged, commit, target) {
         Ok(()) => CommitProof::Proved,
         Err(unproved) => unproved.into(),
+    }
+}
+
+/// Judge a `commit` whose files gave `error`.
+fn unread_files_proof(
+    repository: &RepositorySnapshot,
+    commit: &GitObjectId,
+    error: &GitError,
+) -> CommitProof {
+    if let Some(file) = error.unholdable_file() {
+        return CommitProof::UnholdableFile(file);
+    }
+    // Each attempt fails while the commit is missing, so the next one waits for a new target.
+    match repository.object_reader().commit_is_available(commit) {
+        Ok(false) => CommitProof::Unproved,
+        Ok(true) | Err(_) => CommitProof::Unavailable,
     }
 }
 

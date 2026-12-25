@@ -163,16 +163,26 @@ fn write_error(root: &Path, references: &[String], error: GitError) -> LedgerErr
     LedgerError::reference("write the", root, described(references), error)
 }
 
+/// One change of a cargo-berth ref. No change follows a symbolic ref to the branch that it names.
+#[derive(Clone, Copy)]
+enum ReferenceEdit<'commit> {
+    Place(&'commit GitObjectId),
+    Delete,
+    /// Delete the ref only while it holds this commit.
+    DeleteAt(&'commit GitObjectId),
+}
+
 /// Keep first touches and post-commit observations within their Git process limits.
-fn edit_heads(root: &Path, changes: &[(&str, Option<&GitObjectId>)]) -> Result<(), GitError> {
+fn edit_heads(root: &Path, changes: &[(&str, ReferenceEdit<'_>)]) -> Result<(), GitError> {
     static CLEANUP_READY: OnceLock<bool> = OnceLock::new();
     let git_edit = || {
         let mut input = String::new();
-        for (reference, tip) in changes {
+        for (reference, edit) in changes {
             input.push_str("option no-deref\n");
-            let _ = match tip {
-                Some(id) => writeln!(input, "update {reference} {id}"),
-                None => writeln!(input, "delete {reference}"),
+            let _ = match edit {
+                ReferenceEdit::Place(commit) => writeln!(input, "update {reference} {commit}"),
+                ReferenceEdit::Delete => writeln!(input, "delete {reference}"),
+                ReferenceEdit::DeleteAt(commit) => writeln!(input, "delete {reference} {commit}"),
             };
         }
         apply_transaction_with_policy(
@@ -188,28 +198,36 @@ fn edit_heads(root: &Path, changes: &[(&str, Option<&GitObjectId>)]) -> Result<(
     if !*CLEANUP_READY.get_or_init(|| install_lock_cleanup().is_ok()) {
         return git_edit();
     }
+    let object_id = |commit: &GitObjectId| {
+        gix::ObjectId::from_hex(commit.to_string().as_bytes())
+            .map_err(|error| read::failure(root, "parse recorded HEAD", error))
+    };
     let mut edits = Vec::with_capacity(changes.len());
-    for &(reference, tip) in changes {
+    for &(reference, edit) in changes {
         let name = reference
             .try_into()
             .map_err(|error| read::failure(root, "parse recorded HEAD reference", error))?;
-        let change = if let Some(tip) = tip {
-            let id = gix::ObjectId::from_hex(tip.to_string().as_bytes())
-                .map_err(|error| read::failure(root, "parse recorded HEAD", error))?;
-            // Unlike git update-ref, gix can create a ref to a missing object.
-            repository
-                .find_commit(id)
-                .map_err(|error| read::failure(root, "verify recorded HEAD", error))?;
-            Change::Update {
-                log:      gix::refs::transaction::LogChange::default(),
-                expected: PreviousValue::Any,
-                new:      Target::Object(id),
-            }
-        } else {
-            Change::Delete {
-                expected: PreviousValue::Any,
-                log:      RefLog::AndReference,
-            }
+        let delete = |expected| Change::Delete {
+            expected,
+            log: RefLog::AndReference,
+        };
+        let change = match edit {
+            ReferenceEdit::Place(commit) => {
+                let id = object_id(commit)?;
+                // Unlike git update-ref, gix can create a ref to a missing object.
+                repository
+                    .find_commit(id)
+                    .map_err(|error| read::failure(root, "verify recorded HEAD", error))?;
+                Change::Update {
+                    log:      gix::refs::transaction::LogChange::default(),
+                    expected: PreviousValue::Any,
+                    new:      Target::Object(id),
+                }
+            },
+            ReferenceEdit::Delete => delete(PreviousValue::Any),
+            ReferenceEdit::DeleteAt(commit) => delete(PreviousValue::MustExistAndMatch(
+                Target::Object(object_id(commit)?),
+            )),
         };
         edits.push(RefEdit::new(name, change));
     }
@@ -245,7 +263,7 @@ pub(crate) fn protect_claim(root: &Path, operation: &JournalOperation) -> Result
 
 fn protect_head(root: &Path, id: ReservationId, tip: &GitObjectId) -> Result<(), LedgerError> {
     let reference = name(id, tip);
-    edit_heads(root, &[(&reference, Some(tip))])
+    edit_heads(root, &[(&reference, ReferenceEdit::Place(tip))])
         .map_err(|error| write_error(root, &[reference], error))
 }
 
@@ -375,6 +393,88 @@ pub(crate) fn held_commits(
 /// Remove refs whose commits have a proof. A failure keeps them for the next full pass.
 pub(crate) fn remove_references(root: &Path, references: Vec<String>) {
     RetireHeads { stale: references }.delete(root, DeletionRetry::FullPass);
+}
+
+/// Delete each ref `kept-work/<id>` that still holds the tip of `landed`.
+///
+/// The target has these tips. A person can move the ref to a commit that the target does not have,
+/// and that ref stays. No deletion changes the branch that a symbolic ref names. A failure keeps
+/// the refs for the next reconciliation and does not stop this one.
+pub(crate) fn remove_landed_kept_work(root: &Path, landed: &[(ReservationId, GitObjectId)]) {
+    if landed.is_empty() {
+        return;
+    }
+    let deletion = read_references(root, &[KEPT_WORK_REF_PREFIX]).and_then(|current| {
+        let deletes = landed
+            .iter()
+            .map(|(id, tip)| (kept_work_ref_name(*id), tip))
+            .filter(|(reference, tip)| current.get(reference) == Some(&tip.to_string()))
+            .collect::<Vec<_>>();
+        if deletes.is_empty() {
+            return Ok(());
+        }
+        let edits = deletes
+            .iter()
+            .map(|(reference, tip)| (reference.as_str(), ReferenceEdit::DeleteAt(tip)))
+            .collect::<Vec<_>>();
+        edit_heads(root, &edits)
+    });
+    if let Err(error) = deletion {
+        let references = landed
+            .iter()
+            .map(|(id, _)| kept_work_ref_name(*id))
+            .collect::<Vec<_>>();
+        report_failed_deletion(root, &references, error, DeletionRetry::Reconciliation);
+    }
+}
+
+/// Give a ref to each of `commits` that no record of its live reservation names.
+///
+/// A file name that is not valid keeps a commit out of the journal, but not out of a ref. The end
+/// of the reservation then keeps the commit. A failure does not stop the reconciliation, because
+/// the next one has the same list.
+pub(crate) fn protect_unrecorded_commits(
+    root: &Path,
+    reservations: &RetainedReservationSet,
+    commits: &[(ReservationId, GitObjectId)],
+) {
+    if commits.is_empty() {
+        return;
+    }
+    if let Err(error) = place_unrecorded_commits(root, reservations, commits) {
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "{error}. The next reconciliation will try again."
+        );
+    }
+}
+
+fn place_unrecorded_commits(
+    root: &Path,
+    reservations: &RetainedReservationSet,
+    commits: &[(ReservationId, GitObjectId)],
+) -> Result<(), LedgerError> {
+    let mut held = held_commits(root)?;
+    let mut changes = ReferenceChanges::default();
+    for (id, commit) in commits {
+        let Ok(reservation) = reservations.reservation(*id) else {
+            continue;
+        };
+        let recorded_tip = phase_boundary::recorded_claim_tip(reservation);
+        if commit == recorded_tip {
+            continue;
+        }
+        let held = &*held.entry(*id).or_default();
+        changes.keep_commit(*id, held, commit);
+        changes.retire_direct_parents(root, *id, held, commit, |parent| {
+            parent == recorded_tip
+                || commits
+                    .iter()
+                    .any(|(other, listed)| other == id && listed == parent)
+        });
+    }
+    changes.write(root)?.finish_operation(root);
+    Ok(())
 }
 
 /// Read the loose and packed refs below each of the `prefixes`.
@@ -542,34 +642,54 @@ impl ReferenceChanges {
         held: &HeldCommits,
         tip: &GitObjectId,
     ) {
-        if held.recorded.iter().any(|recorded| recorded != tip) {
-            let parents = direct_parents(root, tip);
-            self.stale.extend(
-                held.recorded
-                    .iter()
-                    .filter(|recorded| parents.contains(&recorded.to_string()))
-                    .map(|recorded| name(id, recorded)),
-            );
-        }
+        self.retire_direct_parents(root, id, held, tip, |_| false);
         if held.kept.contains(tip) {
             self.stale.push(kept_name(id, tip));
         }
     }
 
-    /// Keep the checkpoint that a live reservation replaced, until the next full pass judges it.
-    fn keep_replaced_checkpoint(
+    /// Retire the ref of each direct parent of `child`, unless the parent `stays`.
+    fn retire_direct_parents(
         &mut self,
+        root: &Path,
         id: ReservationId,
         held: &HeldCommits,
-        replaced: &GitObjectId,
+        child: &GitObjectId,
+        stays: impl Fn(&GitObjectId) -> bool,
     ) {
-        if !held.commits().any(|commit| commit == replaced) {
-            self.wanted.push(CommitPlacement {
-                reference: name(id, replaced),
-                commit:    replaced.clone(),
-                previous:  None,
-            });
+        let mut earlier = held
+            .recorded
+            .iter()
+            .filter(|recorded| *recorded != child && !stays(recorded))
+            .peekable();
+        if earlier.peek().is_none() {
+            return;
         }
+        let parents = direct_parents(root, child);
+        for parent in earlier.filter(|recorded| parents.contains(&recorded.to_string())) {
+            let reference = name(id, parent);
+            if !self.stale.contains(&reference) {
+                self.stale.push(reference);
+            }
+        }
+    }
+
+    /// Keep a commit of a live reservation until the next full pass judges it.
+    fn keep_commit(&mut self, id: ReservationId, held: &HeldCommits, commit: &GitObjectId) {
+        let reference = name(id, commit);
+        if held.commits().any(|held| held == commit)
+            || self
+                .wanted
+                .iter()
+                .any(|placement| placement.reference == reference)
+        {
+            return;
+        }
+        self.wanted.push(CommitPlacement {
+            reference,
+            commit: commit.clone(),
+            previous: None,
+        });
     }
 
     /// Delete a ref whose commit has a second ref.
@@ -610,11 +730,11 @@ impl ReferenceChanges {
         let changes = self
             .placed
             .iter()
-            .map(|(reference, commit)| (reference.as_str(), Some(commit)))
+            .map(|(reference, commit)| (reference.as_str(), ReferenceEdit::Place(commit)))
             .chain(
                 self.blocked
                     .iter()
-                    .map(|reference| (reference.as_str(), None)),
+                    .map(|reference| (reference.as_str(), ReferenceEdit::Delete)),
             )
             .collect::<Vec<_>>();
         if !changes.is_empty()
@@ -787,6 +907,26 @@ enum DeletionRetry {
     FullPass,
 }
 
+/// Name the refs that stay after a failed deletion, and the command that tries it again.
+fn report_failed_deletion(
+    root: &Path,
+    references: &[String],
+    error: GitError,
+    retry: DeletionRetry,
+) {
+    let failure = LedgerError::reference("remove the", root, described(references), error);
+    let next_attempt = match retry {
+        DeletionRetry::ReportedReconciliation | DeletionRetry::Reconciliation => {
+            "The next reconciliation"
+        },
+        DeletionRetry::FullPass => "The next `cargo-berth board`",
+    };
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "{failure}. {next_attempt} will retry the deletion."
+    );
+}
+
 /// Defer deletion until the journal confirms the replacement or release.
 #[derive(Default)]
 pub(crate) struct RetireHeads {
@@ -824,7 +964,7 @@ impl RetireHeads {
             } else {
                 changes.follow_head(root, id, &commits, tip);
                 if let Some(replaced) = replaced.filter(|replaced| *replaced != tip) {
-                    changes.keep_replaced_checkpoint(id, &commits, replaced);
+                    changes.keep_commit(id, &commits, replaced);
                 }
             }
             if needs_head(reservation.lifecycle()) && !commits.recorded.contains(tip) {
@@ -892,7 +1032,7 @@ impl RetireHeads {
                     let held = held_commits(root)?
                         .remove(reservation_id)
                         .unwrap_or_default();
-                    changes.keep_replaced_checkpoint(*reservation_id, &held, replaced);
+                    changes.keep_commit(*reservation_id, &held, replaced);
                 }
                 return changes.write(root);
             },
@@ -933,7 +1073,7 @@ impl RetireHeads {
         let deletes = self
             .stale
             .iter()
-            .map(|reference| (reference.as_str(), None))
+            .map(|reference| (reference.as_str(), ReferenceEdit::Delete))
             .collect::<Vec<_>>();
         if let Err(error) = edit_heads(root, &deletes) {
             if matches!(retry, DeletionRetry::ReportedReconciliation)
@@ -941,17 +1081,7 @@ impl RetireHeads {
             {
                 return RetentionMaintenance::defer_deletion(self.stale, lock);
             }
-            let failure = LedgerError::reference("remove the", root, described(&self.stale), error);
-            let next_attempt = match retry {
-                DeletionRetry::ReportedReconciliation | DeletionRetry::Reconciliation => {
-                    "The next reconciliation"
-                },
-                DeletionRetry::FullPass => "The next `cargo-berth board`",
-            };
-            let _ = writeln!(
-                std::io::stderr().lock(),
-                "{failure}. {next_attempt} will retry the deletion."
-            );
+            report_failed_deletion(root, &self.stale, error, retry);
         }
         RetentionMaintenance::Completed
     }

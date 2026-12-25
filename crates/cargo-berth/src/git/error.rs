@@ -103,6 +103,17 @@ impl GitOutputSource<'_> {
             .map_err(|error| GitError::InvalidReservationPath(self.description(), error))
     }
 
+    /// Parse one file name of a list that Git printed without quotation.
+    pub(crate) fn file_name(self, name: &[u8]) -> Result<ReservationScopePath, GitError> {
+        let name = std::str::from_utf8(name).map_err(|_| {
+            GitError::InvalidPathEncoding(
+                self.description(),
+                name.escape_ascii().to_string().into_boxed_str(),
+            )
+        })?;
+        self.path(name)
+    }
+
     pub(super) fn invalid_record(self, line: String) -> GitError {
         GitError::InvalidScopedHistoryLine {
             source: self.description(),
@@ -150,6 +161,8 @@ pub(crate) enum GitError {
     InvalidObjectId(Box<str>, InvalidGitObjectId),
     /// Git printed a path that cannot identify a repository-relative reservation scope.
     InvalidReservationPath(Box<str>, InvalidReservationScopePath),
+    /// Git printed a file name that is not UTF-8. The second text is the escaped name.
+    InvalidPathEncoding(Box<str>, Box<str>),
     /// A supplied or returned full reference name is invalid.
     InvalidReferenceName {
         source:    Box<str>,
@@ -343,6 +356,9 @@ impl Display for GitError {
             Self::InvalidReservationPath(source, error) => {
                 write!(f, "{source}: {error}")
             },
+            Self::InvalidPathEncoding(source, name) => {
+                write!(f, "{source}: file name that is not UTF-8: \"{name}\"")
+            },
             Self::InvalidReferenceName { source, reference } => {
                 write!(
                     f,
@@ -425,6 +441,15 @@ impl std::error::Error for GitError {
 }
 
 impl GitError {
+    /// The quoted name of the file that no reservation can hold, when it caused this failure.
+    pub(crate) fn unholdable_file(&self) -> Option<String> {
+        match self {
+            Self::InvalidReservationPath(_, error) => Some(format!("{:?}", error.as_str())),
+            Self::InvalidPathEncoding(_, name) => Some(format!("\"{name}\"")),
+            _ => None,
+        }
+    }
+
     pub(crate) fn file_io(operation: &'static str, path: &Path, source: std::io::Error) -> Self {
         Self::Io(std::io::Error::new(
             source.kind(),

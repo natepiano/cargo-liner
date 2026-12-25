@@ -1,12 +1,16 @@
 //! The notices of a second release that keeps its protected tip.
 
+use std::path::Path;
+
 use crate::coordination_identity;
 use crate::git::CheckpointEvidenceStep;
 use crate::git::CheckpointRefusal;
 use crate::ids::GitObjectId;
 use crate::ids::ReservationId;
 use crate::ids::ReservationScopePath;
+use crate::kept_work;
 use crate::output;
+use crate::reconcile::WaitingRewrite;
 use crate::reservation::ProtectedReservationTip;
 use crate::reservation::phase_boundary::UnprotectedLaterFiles;
 
@@ -78,15 +82,54 @@ pub(super) fn refusal_notice(
     )
 }
 
-/// Name the cause that keeps the protected tip on the commits before a rewrite.
+/// Name the cause that keeps the protected tip on the commits before a rewrite, and the command
+/// that ends the wait. A rewrite that cannot move also has the ref that keeps its new commits.
 pub(super) fn waiting_rewrite_notice(
-    refusal: &CheckpointRefusal,
+    repository_root: &Path,
+    waiting: &WaitingRewrite,
     reservation_id: ReservationId,
     protected_tip: &ProtectedReservationTip,
 ) -> String {
+    let next_step = match waiting {
+        WaitingRewrite::NextPass => {
+            format!(
+                "To move it, run `cargo-berth release {reservation_id}` again. If the next release gives this message with the same protected tip {protected_tip}, Git cannot compare the commits. {}",
+                keep_work_step(reservation_id)
+            )
+        },
+        WaitingRewrite::Refused { refusal, new_tip } => {
+            let next_step = match refusal {
+                CheckpointRefusal::UnavailableEvidence(evidence)
+                    if matches!(
+                        evidence.step,
+                        Some(
+                            CheckpointEvidenceStep::PathEncoding
+                                | CheckpointEvidenceStep::PathScope
+                        )
+                    ) =>
+                {
+                    format!(
+                        "{evidence}. Put your commits directly on {protected_tip} with a different name for the file. Then run `cargo-berth release {reservation_id}`. {}",
+                        keep_work_step(reservation_id)
+                    )
+                },
+                _ => refusal_cause(refusal, reservation_id, protected_tip),
+            };
+            match kept_work::commit_location(repository_root, reservation_id, new_tip) {
+                Some(location) => format!("{next_step} {location}."),
+                None => next_step,
+            }
+        },
+    };
     format!(
-        "cargo-berth did not move reservation {reservation_id} to its rewritten commits. {}",
-        refusal_cause(refusal, reservation_id, protected_tip)
+        "cargo-berth did not move reservation {reservation_id} to its rewritten commits. {next_step}"
+    )
+}
+
+/// The command that ends a reservation whose checkpoint cannot move.
+fn keep_work_step(reservation_id: ReservationId) -> String {
+    format!(
+        "To end the reservation and keep the work on its branch, run `cargo-berth release {reservation_id} --keep-work --why <why>`."
     )
 }
 

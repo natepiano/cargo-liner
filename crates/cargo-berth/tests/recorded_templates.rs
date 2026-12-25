@@ -107,7 +107,9 @@ use reanchoring_templates::SPLIT_LOWER_CHECKPOINT_UPDATED_SIBLING;
 use reanchoring_templates::SPLIT_OUTSTANDING_PHASE;
 use reanchoring_templates::STACKED_UPPER_CHECKPOINT;
 use reanchoring_templates::TWICE_CHANGED_ACCEPTED_FILE_CHECKPOINT;
+use reanchoring_templates::TWO_CHECKPOINTS_WITH_PENDING_AMENDS;
 use reanchoring_templates::TWO_REBASE_HISTORY;
+use reanchoring_templates::UNHOLDABLE_REWRITE_BESIDE_OTHER_CHECKPOINT;
 use reanchoring_templates::UNRESERVED_REBASE_PREFIX;
 use reanchoring_templates::UPPER_FIRST_SPLIT;
 use target_rebase_templates::ADVANCED_TARGET_CHECKPOINT;
@@ -427,7 +429,7 @@ fn run_selected_setup_test() -> SetupTestSelection {
     SetupTestSelection::NoSelection
 }
 
-const fn round_two_histories() -> [LedgerTemplate; 82] {
+const fn round_two_histories() -> [LedgerTemplate; 84] {
     [
         ENDED_FIRST_COVER,
         ACTIVE_BEFORE_LATER_PHASE,
@@ -508,6 +510,8 @@ const fn round_two_histories() -> [LedgerTemplate; 82] {
         UNRESERVED_REBASE_PREFIX,
         ACTIVE_BEFORE_OTHER_REBASE,
         CHECKPOINT_BEFORE_OTHER_REBASE,
+        UNHOLDABLE_REWRITE_BESIDE_OTHER_CHECKPOINT,
+        TWO_CHECKPOINTS_WITH_PENDING_AMENDS,
         RECONCILED_INTERACTIVE_CHECKPOINT_SPLIT,
         RECONCILED_SOFT_ACTIVE_SPLIT,
         RECONCILED_SOFT_CHECKPOINT_SPLIT,
@@ -866,6 +870,8 @@ const STARTING_REPOSITORIES: &[LedgerTemplate] = &[
     checkpoint_group_templates::UNHELD_COMMIT_BELOW_CLAIM,
     checkpoint_group_templates::PARTLY_HELD_COMMIT_BELOW_CLAIM,
     checkpoint_group_templates::REBASED_CLAIMS_WITH_ONE_START,
+    checkpoint_group_templates::REBASED_CLAIMS_WITH_ADDED_FILE,
+    checkpoint_group_templates::CLAIMS_REBASED_TWICE,
     checkpoint_group_templates::REBASED_CLAIM_ABOVE_EARLIER_COMMIT,
 ];
 

@@ -136,12 +136,71 @@ pub(super) const CHECKPOINT_AMENDED_WITH_UNHOLDABLE_FILE: LedgerTemplate = Ledge
 
 fn build_amended_checkpoint(root: &Path, unreserved_file: &str) {
     ONE_HUNK_CHECKPOINT.restore_into(root);
-    let fixture = RewriteRepository::at_root(root);
-    fixture.stage_unreserved_file(unreserved_file);
-    GIT.run(
-        &fixture.holder,
-        ["commit", "--amend", "--quiet", "--no-edit"],
+    amend_with_unreserved_file(&RewriteRepository::at_root(root).holder, unreserved_file);
+}
+
+fn amend_with_unreserved_file(worktree: &Path, unreserved_file: &str) {
+    stage_unreserved_file(worktree, unreserved_file);
+    GIT.run(worktree, ["commit", "--amend", "--quiet", "--no-edit"]);
+}
+
+/// Write `file`, which no reservation holds, and add it to the index of `worktree`.
+fn stage_unreserved_file(worktree: &Path, file: &str) {
+    fs::write(worktree.join(file), "work without a reservation\n")
+        .expect("unreserved file should write");
+    GIT.run(worktree, ["--literal-pathspecs", "add", file]);
+}
+
+/// Two checkpoints in two worktrees. An amend added a file with a backslash in its name to the
+/// checkpoint of the holder, and the rewrite marker is pending.
+pub(super) const UNHOLDABLE_REWRITE_BESIDE_OTHER_CHECKPOINT: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "unholdable-rewrite-beside-other-checkpoint",
+        build: |root| {
+            restore_two_checkpoints(root);
+            let holder = RewriteRepository::at_root(root).holder;
+            amend_with_unreserved_file(&holder, r"bad\name.txt");
+        },
+        ..REWRITE_MAIN
+    },
+    ..TWO_REBASE_HISTORY
+};
+
+/// Two checkpoints in two worktrees, each with its own pending rewrite marker. Each amend added a
+/// file that no reservation holds.
+pub(super) const TWO_CHECKPOINTS_WITH_PENDING_AMENDS: LedgerTemplate = LedgerTemplate {
+    repository: RepositoryTemplate {
+        name: "two-checkpoints-with-pending-amends",
+        build: |root| {
+            restore_two_checkpoints(root);
+            let journal = root.join(JOURNAL_PATH);
+            // The hooks cannot write to the journal, so each marker stays.
+            let permissions = make_read_only(&journal);
+            let holder = RewriteRepository::at_root(root).holder;
+            amend_with_unreserved_file(&holder, "holder-new.txt");
+            amend_with_unreserved_file(&other_reservation_worktree(root), "other-new.txt");
+            fs::set_permissions(&journal, permissions).expect("journal permissions should restore");
+            assert_eq!(pending_markers(root).len(), 2);
+        },
+        ..REWRITE_MAIN
+    },
+    ..TWO_REBASE_HISTORY
+};
+
+/// Restore [`CHECKPOINT_BEFORE_OTHER_REBASE`], and release the other reservation too.
+fn restore_two_checkpoints(root: &Path) {
+    CHECKPOINT_BEFORE_OTHER_REBASE.restore_into(root);
+    let OtherReservationState { other_id, .. } = read_state(root);
+    let release = run_berth(
+        &other_reservation_worktree(root),
+        &["release", &other_id, "--json"],
     );
+    assert_reservation_open(&release);
+}
+
+/// The worktree of the other reservation in [`CHECKPOINT_BEFORE_OTHER_REBASE`].
+pub(super) fn other_reservation_worktree(root: &Path) -> PathBuf {
+    root.join(".git/fixture-worktrees/other-reservation")
 }
 
 /// The same checkpoint after a rebase that put a later commit of `new.txt` below the released
@@ -158,7 +217,7 @@ pub(super) const CHECKPOINT_ABOVE_LATER_COMMIT: LedgerTemplate = LedgerTemplate 
 fn build_checkpoint_above_later_commit(root: &Path) {
     ONE_HUNK_CHECKPOINT.restore_into(root);
     let fixture = RewriteRepository::at_root(root);
-    fixture.stage_unreserved_file("new.txt");
+    stage_unreserved_file(&fixture.holder, "new.txt");
     GIT.run(&fixture.holder, ["commit", "--quiet", "-m", "later work"]);
     let editor_directory = cargo_berth_test_support::fixture_tempdir("reverse-editor-");
     let editor = editor_directory.path().join("sequence-editor");
@@ -350,9 +409,9 @@ fn build_before_other_rebase(root: &Path, stage: SplitReservationStage) {
     REWRITE_MAIN.restore_into(root);
     let fixture = RewriteRepository::at_root(root);
     let trunk = GIT.stdout(root, ["rev-parse", "main"]);
-    let parent = root.join(".git/fixture-worktrees");
-    fs::create_dir_all(&parent).expect("worktree parent should exist");
-    let other = parent.join("other-reservation");
+    let other = other_reservation_worktree(root);
+    fs::create_dir_all(other.parent().expect("the worktree has a parent"))
+        .expect("worktree parent should exist");
     GIT.add_worktree_without_hooks(root, &other, "other-reservation", "HEAD");
     let other_claim = claim(&other, "file:other.txt", SECOND_RUN);
     assert!(
@@ -684,13 +743,6 @@ impl RewriteRepository {
                 "phase.txt",
             ],
         );
-    }
-
-    /// Write `file`, which no reservation holds, and add it to the index.
-    fn stage_unreserved_file(&self, file: &str) {
-        fs::write(self.holder.join(file), "work without a reservation\n")
-            .expect("unreserved file should write");
-        GIT.run(&self.holder, ["--literal-pathspecs", "add", file]);
     }
 
     pub(super) fn checkpoint(&self, id: &str) {

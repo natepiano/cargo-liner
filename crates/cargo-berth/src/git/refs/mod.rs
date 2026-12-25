@@ -24,6 +24,8 @@ pub(crate) use recorded_heads::held_commits;
 pub(crate) use recorded_heads::keep_commits_of_earlier_ends;
 pub(crate) use recorded_heads::protect_batch_heads;
 pub(crate) use recorded_heads::protect_claim;
+pub(crate) use recorded_heads::protect_unrecorded_commits;
+pub(crate) use recorded_heads::remove_landed_kept_work;
 pub(crate) use recorded_heads::remove_references;
 pub(crate) use remote_branch_copy::RemoteBranchCopy;
 
@@ -473,14 +475,17 @@ pub(crate) fn write_kept_work_ref(
     write_retention_ref(repository_root, kept_work_ref_name(reservation_id), tip)
 }
 
-/// Remove the ref written for a failed kept release.
+/// Remove the ref written for a failed kept release. A branch that a symbolic ref names stays.
 pub(crate) fn delete_kept_work_ref(
     repository_root: &Path,
     reservation_id: ReservationId,
     tip: &GitObjectId,
 ) -> Result<(), GitError> {
     let reference = kept_work_ref_name(reservation_id);
-    apply_transaction(repository_root, &format!("delete {reference} {tip}\n"))
+    apply_transaction(
+        repository_root,
+        &format!("option no-deref\ndelete {reference} {tip}\n"),
+    )
 }
 
 /// Create or update a reservation's retention ref.
@@ -585,7 +590,6 @@ impl PreparedRetentionRefTransaction {
         objects: &OperationObjectReader,
         repairs: &[ReservationRetentionRefRepair],
         deletions: &[ReservationId],
-        kept_work_deletions: &[ReservationId],
         resolved_candidates: &ResolvedBatchCommitCandidates,
     ) -> Result<Self, GitError> {
         let mut writes = Vec::new();
@@ -601,13 +605,6 @@ impl PreparedRetentionRefTransaction {
             }
         }
         writes.extend(Self::writes(objects, &unresolved, deletions)?);
-        writes.extend(
-            kept_work_deletions
-                .iter()
-                .map(|id| RetentionRefMutation::Retire {
-                    reference: kept_work_ref_name(*id),
-                }),
-        );
         Self::start(repository_root, writes)
     }
 
@@ -1105,6 +1102,27 @@ mod tests {
         assert_eq!(
             super::reference_lookup(fixture.root(), &reference)?,
             super::ReferenceLookup::Present(fixture.phase_start_head)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_removal_of_a_kept_ref_keeps_the_branch_that_the_ref_names() -> FixtureResult {
+        let fixture = PatchEquivalenceFixture::new()?;
+        let id = ReservationId::new();
+        let reference = super::kept_work_ref_name(id);
+        let branch = "refs/heads/kept";
+        let tip = &fixture.phase_start_head;
+        fixture.git(&["update-ref", branch, &tip.to_string()])?;
+        fixture.git(&["symbolic-ref", &reference, branch])?;
+
+        super::delete_kept_work_ref(fixture.root(), id, tip)?;
+
+        let git_directory = fixture.root().join(".git");
+        assert!(!git_directory.join(reference).exists());
+        assert_eq!(
+            fs::read_to_string(git_directory.join(branch))?.trim(),
+            tip.to_string()
         );
         Ok(())
     }

@@ -995,6 +995,31 @@ fn a_release_names_the_file_that_stops_the_move_to_an_amended_commit() {
 }
 
 #[test]
+fn a_release_between_two_rewrites_asks_for_the_same_command_again() {
+    reanchoring::a_release_between_two_rewrites_asks_for_the_same_command_again();
+}
+
+#[test]
+fn a_release_imports_its_rewrite_before_the_earlier_marker_of_another_reservation() {
+    reanchoring::a_release_imports_its_rewrite_before_the_earlier_marker_of_another_reservation();
+}
+
+#[test]
+fn a_release_with_an_unreadable_rewrite_names_the_protected_tip() {
+    reanchoring::a_release_with_an_unreadable_rewrite_names_the_protected_tip();
+}
+
+#[test]
+fn a_release_keeps_an_amended_commit_that_it_cannot_judge() {
+    reanchoring::a_release_keeps_an_amended_commit_that_it_cannot_judge();
+}
+
+#[test]
+fn a_rewrite_that_cannot_move_does_not_stop_the_end_of_another_reservation() {
+    reanchoring::a_rewrite_that_cannot_move_does_not_stop_the_end_of_another_reservation();
+}
+
+#[test]
 fn a_rebase_that_drops_a_change_of_an_accepted_file_keeps_the_protected_checkpoint() {
     reanchoring::a_rebase_that_drops_a_change_of_an_accepted_file_keeps_the_protected_checkpoint();
 }
@@ -9105,12 +9130,27 @@ mod merge_extent {
         pattern: &str,
         script: &str,
     ) -> Output {
+        berth_with_git_fixture(
+            &repo.recorded_lane(CHECKPOINT_LANE),
+            &["release", id, "--json"],
+            pattern,
+            script,
+        )
+    }
+
+    /// Run `cargo-berth` in `root`. A Git command that fits `pattern` runs `script` instead.
+    fn berth_with_git_fixture(
+        root: &Path,
+        arguments: &[&str],
+        pattern: &str,
+        script: &str,
+    ) -> Output {
         let (_wrapper, path) = super::git_wrapper(&format!(
             "#!/bin/sh\ncase \" $* \" in {pattern}) {script} ;; esac\nexec \"$CARGO_BERTH_TEST_REAL_GIT\" \"$@\"\n"
         ));
         berth_command(BERTH)
-            .args(["release", id, "--json"])
-            .current_dir(repo.recorded_lane(CHECKPOINT_LANE))
+            .args(arguments)
+            .current_dir(root)
             .env("PATH", path)
             .env("CARGO_BERTH_TEST_REAL_GIT", real_git())
             .env("CARGO_BERTH_RUN", FIRST_RUN)
@@ -10660,6 +10700,136 @@ mod merge_extent {
                 });
             }
         });
+    }
+
+    /// A reservation cannot hold a file name with a backslash. The commit still gets a ref, and the
+    /// message comes after its branch goes. The board and the message name the file and the ref.
+    #[test]
+    fn a_later_commit_with_a_name_that_no_reservation_holds_keeps_a_ref() {
+        let fixture = Repository::with_trunk_requester();
+        let id = save_checkpoint(&fixture);
+        let saved = head_of(&fixture.holder);
+        let file = r"bad\name.rs";
+        write(&fixture.holder, file, "later work\n");
+        GIT.run(&fixture.holder, ["--literal-pathspecs", "add", file]);
+        GIT.run(&fixture.holder, ["commit", "--quiet", "-m", "later work"]);
+        let later = head_of(&fixture.holder);
+        let observed = board(fixture.trunk());
+        assert!(kept_commits(&fixture, &id).contains(&later));
+        let recorded_ref = format!("refs/cargo-berth/heads/{id}/{later}");
+        assert!(
+            observed["payload"]["data"]["alerts"]["entries"]
+                .as_array()
+                .expect("board should list alerts")
+                .iter()
+                .any(|alert| alert["kind"] == "merge_extent_unavailable"
+                    && alert["reservation_id"] == id
+                    && alert["failure"].as_str().is_some_and(
+                        |failure| failure.contains(file) && failure.contains(&recorded_ref)
+                    )),
+            "{observed}"
+        );
+
+        squash_into_trunk(&fixture, &saved);
+        delete_claim_branch(&fixture.holder);
+        let ended = assert_board_stage(&fixture, &id, "released");
+        assert_eq!(kept_commits(&fixture, &id), BTreeSet::from([later.clone()]));
+        assert_message_names(
+            &ended,
+            &[
+                &format!("no proof of commit {later}"),
+                r#""bad\\name.rs""#,
+                &format!("{}/{later}", kept_work_ref(&id)),
+            ],
+        );
+        // The commit gets no new proof for the same target.
+        let record = proof_results(&fixture).expect("the pass should save its results");
+        assert!(
+            record.contains("Unproved") && !record.contains("Unavailable"),
+            "{record}"
+        );
+    }
+
+    /// Git gives no answer about the branches after the proof. The record keeps the proof, and the
+    /// next board gives the message.
+    #[test]
+    fn a_failed_read_of_the_branches_keeps_the_results_of_the_proofs() {
+        let fixture = Repository::with_trunk_requester();
+        let (id, [later]) = record_unlanded_commits(&fixture, ["later work\n"]);
+        delete_claim_branch(&fixture.holder);
+        let failed = berth_with_git_fixture(
+            fixture.trunk(),
+            &["board", "--json"],
+            "*' --ignore-missing '*' --not --branches'*",
+            "exit 128",
+        );
+        succeed(&failed);
+        let record = proof_results(&fixture).expect("the pass should save its results");
+        assert!(record.contains(&later), "{record}");
+
+        let told = assert_board_stage(&fixture, &id, "released");
+        assert_message_names(&told, &[&format!("no proof of commit {later}")]);
+    }
+
+    /// Read the file with the results of the proofs, if a pass saved it.
+    fn proof_results(fixture: &Repository) -> Option<String> {
+        fs::read_to_string(fixture.trunk().join(".git/cargo-berth/kept-work.json")).ok()
+    }
+
+    /// A person changed the ref of a kept tip. The landing of that tip proves nothing about the
+    /// new value, so the ref and the branch stay. The ref of another landed tip goes in the same
+    /// pass.
+    #[test]
+    fn a_landing_keeps_a_kept_ref_that_a_person_changed() {
+        std::thread::scope(|scope| {
+            for change in [KeptRefChange::OtherCommit, KeptRefChange::SymbolicRef] {
+                scope.spawn(move || assert_landing_keeps_the_changed_ref(change));
+            }
+        });
+    }
+
+    /// How a person changed `kept-work/<id>`. After each change, the ref gives the last commit of
+    /// `holder`.
+    #[derive(Clone, Copy, Debug)]
+    enum KeptRefChange {
+        OtherCommit,
+        SymbolicRef,
+    }
+
+    #[track_caller]
+    fn assert_landing_keeps_the_changed_ref(change: KeptRefChange) {
+        let fixture = Repository::with_trunk_requester();
+        let [changed, unchanged] = ["first.rs", "second.rs"].map(|file| {
+            let id = save_checkpoint_of(&fixture, &format!("file:{file}"), &[file]);
+            succeed(&keep_work(&fixture, &id));
+            kept_work_ref(&id)
+        });
+        let landed = head_of(&fixture.holder);
+        commit(&fixture.holder, "own.rs", "work of a person\n");
+        let own = head_of(&fixture.holder);
+        match change {
+            KeptRefChange::OtherCommit => {
+                GIT.run(fixture.trunk(), ["update-ref", &changed, &own]);
+            },
+            KeptRefChange::SymbolicRef => {
+                GIT.run(
+                    fixture.trunk(),
+                    ["symbolic-ref", &changed, "refs/heads/holder"],
+                );
+            },
+        }
+        GIT.run(fixture.trunk(), ["merge", "--quiet", "--ff-only", &landed]);
+        board(fixture.trunk());
+
+        let held = |reference: &str| {
+            GIT.stdout(
+                fixture.trunk(),
+                ["for-each-ref", "--format=%(objectname)", reference],
+            )
+        };
+        assert_eq!(held(&changed), own, "{change:?}");
+        assert_eq!(held("refs/heads/holder"), own, "{change:?}");
+        assert_eq!(held(&unchanged), "", "{change:?}");
     }
 
     /// The second reservation starts on the commit of the first one and removes a part of it. The

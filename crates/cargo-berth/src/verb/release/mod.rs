@@ -86,6 +86,7 @@ use crate::output::ReleaseReservationState;
 use crate::reconcile;
 use crate::reconcile::ReconciliationReport;
 use crate::reconcile::RecoveredBypassReporting;
+use crate::reconcile::WaitingRewrite;
 use crate::reservation;
 use crate::reservation::AbandonmentReason;
 use crate::reservation::EditBlockingStatus;
@@ -1966,8 +1967,11 @@ fn resnapshot_operation(
 }
 
 /// Keep the protected tip when `head` does not contain it. A notice names `head` when it has
-/// commits that did not land and that the protected tip does not contain. If a rewrite of the
-/// protected commits waits, another notice names the cause.
+/// commits that did not land and that the protected tip does not contain.
+///
+/// If a rewrite of the protected commits waits, a notice names the cause and the next command. A
+/// rewrite that the next command can move is the full reason, so `head` then gets no notice. When
+/// Git cannot read the history of the rewrite, only the notice for `head` stays.
 fn separate_head_checkpoint(
     release_repository_context: &ReleaseRepositoryContext<'_>,
     reservation: &Reservation,
@@ -1985,34 +1989,36 @@ fn separate_head_checkpoint(
         git::reachability(repository.repository_root(), head, protected_tip.as_ref()),
         Ok(Reachability::Ancestor)
     );
-    if protected_tip_contains_head
-        || !reservation::phase_boundary::has_unlanded_commits(
-            repository,
-            head,
-            current_trunk,
-            repository_trunk,
-        )
-    {
+    if protected_tip_contains_head {
         return SecondCheckpoint::UNCHANGED;
     }
     let reservation_id = reservation.id();
-    let waiting_rewrite = reconcile::waiting_rewrite_refusal(
+    let waiting_rewrite = reconcile::waiting_rewrite(
         repository,
         reservations,
         reservation,
         current_trunk,
         repository_trunk,
-    )
-    .map(|refusal| kept_tip::waiting_rewrite_notice(&refusal, reservation_id, protected_tip));
+    );
+    let head_needs_notice = !matches!(waiting_rewrite, Some(WaitingRewrite::NextPass))
+        && reservation::phase_boundary::has_unlanded_commits(
+            repository,
+            head,
+            current_trunk,
+            repository_trunk,
+        );
+    let rewrite_notice = waiting_rewrite.map(|waiting| {
+        kept_tip::waiting_rewrite_notice(
+            repository.repository_root(),
+            &waiting,
+            reservation_id,
+            protected_tip,
+        )
+    });
+    let head_notice = head_needs_notice
+        .then(|| kept_tip::separate_head_notice(head, reservation_id, protected_tip));
     SecondCheckpoint::Kept {
-        notices: waiting_rewrite
-            .into_iter()
-            .chain([kept_tip::separate_head_notice(
-                head,
-                reservation_id,
-                protected_tip,
-            )])
-            .collect(),
+        notices: rewrite_notice.into_iter().chain(head_notice).collect(),
     }
 }
 

@@ -414,10 +414,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reservation stays open until the target has the file. This is also true when a rebase
   puts a later commit below the released commit. A commit that only other reservations of
   the worktree protect does not add its files. Before, no record named the file, and
-  the reservation could end without it. If Git cannot read the new files, or a file name
-  is not valid, the old checkpoint stays. A `release` from the new commits then names the
-  cause. This version adds no file to a checkpoint that an older version already moved.
-  A second `release` on the same commit also does not add it (List 6281 part 2).
+  the reservation could end without it. One command compares one rewrite for each target
+  commit, so the other reservations of a rebase move in the next commands. A `release`
+  moves its own reservation first, and it says when to run the same command again. If Git
+  cannot read the new files, or a file name is not valid, the reservation waits at the old
+  checkpoint. This stops no other reservation. A `release` from the new commits then names
+  the cause, the ref that keeps the new commit and the next command. This version adds no
+  file to a checkpoint that an older version already moved. A second `release` on the same
+  commit also does not add it (List 6281 part 2).
 - `release` ends a reservation when the files of one commit landed in several commits of
   the target. Before, the reservation stayed open, although the target had each file. An
   edit of a protected file between these commits still keeps it open. A negative result
@@ -432,7 +436,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cargo-berth reads from `git log` (List 6281 part 2).
 - After the installation of this version, the first command in each repository reads the
   full journal one time, because the saved state has a new format. Other commands wait
-  for it (List 6281).
+  for it. While a program of an older version still runs, for example an open board, it can
+  write the old format again. The next command then reads the full journal again
+  (List 6281).
 - A hook compares an open incursion by its incident, its paths and its holders, and not
   by its text. A changed text thus does not state the same incursion again. A new path or
   a new holder is still stated. After the update, a hook can state an old incident one
@@ -473,10 +479,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   old one. Now the commits stay at
   `refs/cargo-berth/kept-work/<id>/<commit>` until the target has the work. A commit
   with a file, or a part of a file, that a later commit removed also stays.
-  `release --keep-work` also keeps the protected commit. `--abandon` and
+  `release --keep-work` also keeps the protected commit. Its other commits stay at
+  `refs/cargo-berth/heads/<id>/<commit>`. `--abandon` and
   `--retire-orphan` keep no ref. A commit that an earlier version left only at
   `refs/cargo-berth/reservations/<id>` also gets a ref before `cargo-berth` deletes that
   one (List 6291).
+- A commit with a file name that is not valid, for example with a backslash, now also gets
+  a ref. Before, no record and no ref named it. The board and the message to the owner name
+  the file and the ref. A squash gives no proof for such a commit, so its ref can stay until
+  a person deletes it (List 6407).
+- After a landing, `cargo-berth` deletes `refs/cargo-berth/kept-work/<id>` only if the ref
+  still holds the landed commit. Before, it also deleted a ref that a person moved, and the
+  branch that a symbolic ref names. A `release --keep-work` that fails also keeps that
+  branch now (List 6407).
+- A busy lock or a failed read of the branches no longer loses the finished proofs of the
+  kept commits (List 6407).
 - The owner of an ended reservation gets one message when no local branch and no worktree
   has a commit without a proof. The message names the commit and the commands that get it
   back or drop it (List 6291).

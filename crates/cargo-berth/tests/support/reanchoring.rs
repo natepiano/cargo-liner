@@ -63,8 +63,10 @@ use super::reanchoring_templates::SplitReservationStage;
 use super::reanchoring_templates::SplitWorkflow;
 use super::reanchoring_templates::StackedBranchWriteOrder;
 use super::reanchoring_templates::TWICE_CHANGED_ACCEPTED_FILE_CHECKPOINT;
+use super::reanchoring_templates::TWO_CHECKPOINTS_WITH_PENDING_AMENDS;
 use super::reanchoring_templates::TWO_REBASE_HISTORY;
 use super::reanchoring_templates::TwoRebaseHistoryState;
+use super::reanchoring_templates::UNHOLDABLE_REWRITE_BESIDE_OTHER_CHECKPOINT;
 use super::reanchoring_templates::UNRESERVED_REBASE_PREFIX;
 use super::reanchoring_templates::UPPER_FIRST_SPLIT;
 use super::run_berth;
@@ -272,14 +274,7 @@ pub(super) fn an_amend_that_adds_an_unreserved_file_protects_it_until_it_lands()
     let release = run_berth(&fixture.holder, &["release", &id, "--json"]);
     assert_reservation_open(&release);
 
-    GIT.run_without_hooks(
-        fixture.root(),
-        ["checkout", "--quiet", "holder", "--", "phase.txt"],
-    );
-    GIT.run_without_hooks(
-        fixture.root(),
-        ["commit", "--quiet", "-m", "land only the reserved file"],
-    );
+    land_files(fixture.root(), &[("holder", "phase.txt")]);
     GIT.run_without_hooks(&fixture.holder, ["switch", "--quiet", "--detach", "main"]);
     let settled = reanchoring_templates::board(fixture.root());
     assert_eq!(
@@ -360,10 +355,178 @@ pub(super) fn a_release_names_the_file_that_stops_the_move_to_an_amended_commit(
     let response = json_output(&release);
     let message = response["message"].as_str().expect("release message");
     let cause = format!("did not move reservation {id} to its rewritten commits");
+    let way_out = format!("cargo-berth release {id} --keep-work --why <why>");
+    let kept = format!("refs/cargo-berth/heads/{id}/{}.", fixture.head());
+    for fact in [cause.as_str(), r#""bad\\name.txt""#, &way_out, &kept] {
+        assert!(message.contains(fact), "{fact} is not in: {message}");
+    }
+}
+
+/// Two amends wait, and one command moves the checkpoint over only one of them. The release asks
+/// for the same command again, and that command moves the checkpoint to HEAD.
+pub(super) fn a_release_between_two_rewrites_asks_for_the_same_command_again() {
+    let (fixture, id) = RewriteFixture::one_hunk_checkpoint();
+    let journal = fixture.root().join(JOURNAL_PATH);
+    let permissions = reanchoring_templates::make_read_only(&journal);
+    for message in ["first amend", "second amend"] {
+        GIT.run(
+            &fixture.holder,
+            ["commit", "--amend", "--quiet", "-m", message],
+        );
+    }
+    fs::set_permissions(&journal, permissions).expect("journal permissions should restore");
+
+    let next_step = format!(
+        "did not move reservation {id} to its rewritten commits. To move it, run `cargo-berth release {id}` again."
+    );
+    let way_out = format!("cargo-berth release {id} --keep-work --why <why>");
+    for waits in [true, false] {
+        let release = run_berth(&fixture.holder, &["release", &id, "--json"]);
+        assert_reservation_open(&release);
+        let response = json_output(&release);
+        let message = response["message"].as_str().expect("release message");
+        assert_eq!(message.contains(&next_step), waits, "{message}");
+        assert_eq!(message.contains(&way_out), waits, "{message}");
+        assert!(!message.contains("put them directly on"), "{message}");
+        let protected_tip = retained_tip(&fixture, &id);
+        let repeated = format!("with the same protected tip {protected_tip}, Git cannot compare");
+        assert_eq!(message.contains(&repeated), waits, "{message}");
+        assert_ne!(protected_tip == fixture.head(), waits);
+    }
+}
+
+/// The amend added a file with a name that no reservation can hold. The target has only the
+/// reserved file, and no branch has the new commit. The release ends the reservation, and a ref and
+/// a message name the new commit. The result is the same without an earlier command after the
+/// amend.
+pub(super) fn a_release_keeps_an_amended_commit_that_it_cannot_judge() {
+    let run_no_command: fn(&Path) = |_| {};
+    let run_board: fn(&Path) = |root| {
+        reanchoring_templates::board(root);
+    };
+    for earlier_command in [run_no_command, run_board] {
+        let (fixture, reanchoring_templates::SplitPhaseState { id, .. }) =
+            RewriteFixture::released_phase(CHECKPOINT_AMENDED_WITH_UNHOLDABLE_FILE);
+        let amended = fixture.head();
+        earlier_command(fixture.root());
+        land_files(fixture.root(), &[("holder", "phase.txt")]);
+        GIT.run_without_hooks(&fixture.holder, ["switch", "--quiet", "--detach", "main"]);
+        GIT.run_without_hooks(fixture.root(), ["branch", "--quiet", "-D", "holder"]);
+
+        let release = run_berth(&fixture.holder, &["release", &id, "--json"]);
+        let response = json_output(&release);
+        assert!(release.status.success(), "{response}");
+        let kept = GIT.stdout(
+            fixture.root(),
+            [
+                "for-each-ref",
+                "--format=%(objectname)",
+                &format!("refs/cargo-berth/kept-work/{id}/{amended}"),
+            ],
+        );
+        assert_eq!(kept, amended);
+        let message = response["message"].as_str().expect("release message");
+        for fact in [
+            r#""bad\\name.txt""#,
+            &format!("no proof of commit {amended}"),
+            &format!("refs/cargo-berth/kept-work/{id}/{amended}"),
+        ] {
+            assert!(message.contains(fact), "{fact} is not in: {message}");
+        }
+    }
+}
+
+/// Each of two reservations has its own marker. The release names the reservation of the second
+/// marker, and the target has only its reserved file. The release moves that checkpoint first, so
+/// the reservation stays open for the file that its amend added.
+pub(super) fn a_release_imports_its_rewrite_before_the_earlier_marker_of_another_reservation() {
+    let fixture =
+        RewriteFixture::from_repository(TWO_CHECKPOINTS_WITH_PENDING_AMENDS.instantiate());
+    let root = fixture.root();
+    let reanchoring_templates::OtherReservationState { id, other_id, .. } =
+        reanchoring_templates::read_state(root);
+    let mut markers = pending_markers(root);
+    markers.sort();
+    let [_, second] =
+        <[PathBuf; 2]>::try_from(markers).expect("each amend should leave one marker");
+    let marker = serde_json::from_slice::<Value>(&fs::read(second).expect("marker should read"))
+        .expect("marker should decode");
+    let is_other = marker["worktree_administrative_directory"]
+        .as_str()
+        .is_some_and(|directory| directory.ends_with("other-reservation"));
+    let (id, branch, file, worktree) = if is_other {
+        let worktree = reanchoring_templates::other_reservation_worktree(root);
+        (other_id, "other-reservation", "other.txt", worktree)
+    } else {
+        (id, "holder", "phase.txt", fixture.holder.clone())
+    };
+    let amended = GIT.stdout(&worktree, ["rev-parse", "HEAD"]);
+    assert_ne!(retained_tip(&fixture, &id), amended);
+    land_files(root, &[(branch, file)]);
+    GIT.run_without_hooks(&worktree, ["switch", "--quiet", "--detach", "main"]);
+
+    let release = run_berth(&worktree, &["release", &id, "--json"]);
+    assert_reservation_open(&release);
+    assert_eq!(retained_tip(&fixture, &id), amended);
+}
+
+/// The marker names a commit that Git no longer has. A new release cannot move the checkpoint, so
+/// the message tells how to continue from the protected tip.
+pub(super) fn a_release_with_an_unreadable_rewrite_names_the_protected_tip() {
+    let (fixture, reanchoring_templates::SplitPhaseState { id, old_tip }) =
+        RewriteFixture::released_phase(ONE_HUNK_CHECKPOINT);
+    let marker = fixture.deferred_amend("one", "base");
+    let missing = "1".repeat(old_tip.len());
+    let rewrite = fs::read_to_string(&marker)
+        .expect("marker should read")
+        .replace(&fixture.head(), &missing);
+    fs::write(&marker, rewrite).expect("marker should write");
+
+    let release = run_berth(&fixture.holder, &["release", &id, "--json"]);
+    assert_reservation_open(&release);
+    let response = json_output(&release);
+    let message = response["message"].as_str().expect("release message");
     assert!(
-        message.contains(&cause) && message.contains(r#""bad\\name.txt""#),
+        message.contains(&format!("put them directly on {old_tip}")),
         "{message}"
     );
+    assert!(!message.contains("To move it, run"), "{message}");
+}
+
+/// One rewrite waits until a person corrects a file name. The other reservation landed by squash,
+/// and one board ends it.
+pub(super) fn a_rewrite_that_cannot_move_does_not_stop_the_end_of_another_reservation() {
+    let fixture =
+        RewriteFixture::from_repository(UNHOLDABLE_REWRITE_BESIDE_OTHER_CHECKPOINT.instantiate());
+    let reanchoring_templates::OtherReservationState { id, other_id, .. } =
+        reanchoring_templates::read_state(fixture.root());
+    land_files(
+        fixture.root(),
+        &[("holder", "phase.txt"), ("other-reservation", "other.txt")],
+    );
+    for worktree in [
+        fixture.holder.clone(),
+        reanchoring_templates::other_reservation_worktree(fixture.root()),
+    ] {
+        GIT.run_without_hooks(&worktree, ["switch", "--quiet", "--detach", "main"]);
+    }
+
+    let board = reanchoring_templates::board(fixture.root());
+    for (reservation, stage) in [(&other_id, "released"), (&id, "outstanding")] {
+        assert_eq!(
+            reanchoring_templates::snapshot(&board, reservation)["lifecycle"]["stage"],
+            stage,
+            "{board}"
+        );
+    }
+}
+
+/// Commit each file of its branch on `main` in one commit.
+fn land_files(root: &Path, files: &[(&str, &str)]) {
+    for &(branch, file) in files {
+        GIT.run_without_hooks(root, ["checkout", "--quiet", branch, "--", file]);
+    }
+    GIT.run_without_hooks(root, ["commit", "--quiet", "-m", "land the reserved files"]);
 }
 
 /// Two commits change the accepted file, and the rebase drops the last of them. The file is still a

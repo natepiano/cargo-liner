@@ -318,7 +318,7 @@ In a worktree with no live reservation, `observe_edit_path` in `reconcile.rs` ca
 
 ## Invariants
 
-- A hook gives no proof for a kept commit and starts no Git process for it. When a recorded HEAD moves, `ReferenceChanges::follow_head` reads one commit object in process. Without a waiting message, `kept_work::take_messages` reads only `kept-work.json`. With one, it also takes the mutation lock and writes the file. See [Kept commits](worktree-coordination.md#kept-commits).
+- A hook gives no proof for a kept commit and starts no Git process for it. At each reconciliation, `ReferenceChanges::follow_head` reads one commit object in process for each live reservation that has a ref below `heads/<id>/` to a commit other than its recorded HEAD. Without a waiting message, `kept_work::take_messages` reads only `kept-work.json`. With one, it also takes the mutation lock and writes the file. See [Kept commits](worktree-coordination.md#kept-commits).
 - Every answer is unchanged: the same conflicts, the same holders in the same order, the same `overlapping_scopes`, the same scope order, the same JSON.
 - Keyed `reduce` equals the pairwise rule scope for scope and in order. The pairwise rule drops a candidate when another scope contains it and either the candidate does not contain that scope, or that scope comes first. So:
   - a scope under a strict-ancestor `Tree` goes;

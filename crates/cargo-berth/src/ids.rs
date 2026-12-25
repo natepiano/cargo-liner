@@ -703,6 +703,11 @@ impl std::error::Error for InvalidGitObjectId {}
 #[derive(Debug)]
 pub(crate) struct InvalidReservationScopePath(String);
 
+impl InvalidReservationScopePath {
+    /// Borrow the refused text.
+    pub(crate) fn as_str(&self) -> &str { &self.0 }
+}
+
 impl Display for InvalidReservationScopePath {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
         write!(

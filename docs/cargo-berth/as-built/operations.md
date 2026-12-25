@@ -475,6 +475,26 @@ file that the target does not have. When the files are there, run `cargo-berth r
 Each file can land in its own commit. If the owner dropped the work, run
 `cargo-berth release <id> --abandon --why <why>`.
 
+After a rewrite, the reservation can wait before it moves to the new commits. Its
+old commit stays protected. There are two usual causes:
+
+- One command compares one rewrite for each target commit. If a rebase rewrites
+  the commits of several reservations, the others wait for the next commands. A
+  `release` moves its own reservation first. If it says that the reservation did
+  not move, run the same command again. A reservation moves over one rewrite for each
+  command. If the next answer names the same protected tip, Git cannot compare the
+  commits. To end the reservation, use the command with `--keep-work` below.
+- A file name that is not valid, for example with a backslash, stops the move
+  until you correct it. `release` names the file and the ref that keeps the new
+  commit. Put the commits directly on the protected commit with a different name
+  for the file, and run `release <id>` again. To end the reservation, run
+  `cargo-berth release <id> --keep-work --why <why>`. Other reservations still
+  end by themselves.
+
+If Git cannot read the new commits, `release` names that cause. If Git cannot read
+their history, `release` names only your HEAD and the protected commit, with the
+commands that you can use.
+
 A live holder can change to a different branch before its claim branch is on the
 target. The unmerged paths of the reservation on the claim branch then stay in
 its merge extent. `check`, `claim` and the edit hook refuse them to other
@@ -608,7 +628,7 @@ happen; rerun the command or let the next reconciliation repair the Git side
 effect. Do not repeat the underlying work.
 
 Exit 6 is the opposite: another mutation held the lock until the command's
-ten-second wait was exhausted, so nothing was decided. Run the command again by
+sixty-second wait was exhausted, so nothing was decided. Run the command again by
 hand. Do not wrap it in another retry loop that multiplies the already-spent
 wait.
 
